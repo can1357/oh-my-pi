@@ -34,6 +34,7 @@ import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
 import { datedCost } from "../pricing";
 import {
+	INPUT_MODALITIES,
 	type InputModality,
 	KIND_API_KINDS,
 	MODEL_KINDS,
@@ -139,6 +140,21 @@ function toModelName(value: unknown, fallback: string): string {
 
 function toInputCapabilities(value: unknown): ("text" | "image")[] {
 	return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"];
+}
+
+/** Map OpenRouter Decisions `architecture.input_modalities` into catalog `InputModality[]`, normalizing `"file"` to `"document"`. */
+function toDecisionInputCapabilities(value: unknown): InputModality[] {
+	if (!Array.isArray(value)) return ["text"];
+	const modalities = new Set<InputModality>();
+	for (const entry of value) {
+		if (entry === "text" || entry === "image" || entry === "audio" || entry === "video" || entry === "document") {
+			modalities.add(entry);
+		} else if (entry === "file") {
+			modalities.add("document");
+		}
+	}
+	if (modalities.size === 0) modalities.add("text");
+	return INPUT_MODALITIES.filter(modality => modalities.has(modality));
 }
 
 /**
@@ -2670,10 +2686,11 @@ export function openrouterModelManagerOptions(config?: ProviderConfig): ModelMan
 					"",
 					entry => {
 						const pricing = isRecord(entry.pricing) ? entry.pricing : {};
+						const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
 						return {
 							baseUrl: decisionsBaseUrl,
 							kind: "judge",
-							input: ["text"],
+							input: toDecisionInputCapabilities(architecture?.input_modalities),
 							cost: {
 								input: openRouterPerMillion(pricing.prompt),
 								output: openRouterPerMillion(pricing.completion),

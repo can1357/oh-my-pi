@@ -1,24 +1,221 @@
 /**
- * Typed judgments: small, structured decisions over a JSON state.
+ * Typed judgments: small, structured decisions over text, JSON state, and multimodal media.
  *
  * A {@link Judge} answers a map of named questions — {@link ChoiceQuestion}
  * (one option from a fixed set), {@link NoulQuestion} (probability that a
  * yes/no condition holds), {@link ScoreQuestion} (position on ordered levels),
  * {@link BoxQuestion} (where a target is in one of the request's images, native
- * judges only) — about one {@link JudgmentState}. Every question in a request sees the same
- * state and is answered independently, so callers batch independent questions
- * into one call. The shape mirrors TypeSafe's System One API so the native
- * backend ({@link NativeJudge}) forwards requests verbatim, while the text
- * bridge ({@link TextJudge}) renders the same questions into keyword prompts
- * for an ordinary chat model.
+ * judges only) — about one shared input ({@link JudgmentState} and/or media
+ * attachments: `images`, `audio`, `videos`, `documents`, or ordered `media`).
+ * Every question in a request sees the same input and is answered independently,
+ * so callers batch independent questions into one call.
  */
+import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import type {
+	JudgmentMediaAggregateLimits,
+	JudgmentMediaInputBounds,
+	JudgmentModality,
+	JudgmentQuestionKind,
+	JudgmentUploadMode,
+	JudgmentUriKind,
+} from "@oh-my-pi/pi-catalog/compat/judgment-media";
 import type { ImageContent, Usage } from "../types";
+
+export type {
+	JudgmentMediaAggregateLimits,
+	JudgmentMediaInputBounds,
+	JudgmentModality,
+	JudgmentQuestionKind,
+	JudgmentUploadMode,
+	JudgmentUriKind,
+};
 
 /** JSON-compatible value; readonly containers are accepted so `as const` state passes through. */
 export type JsonValue = string | number | boolean | null | readonly JsonValue[] | { readonly [key: string]: JsonValue };
 
 /** The content a request evaluates: plain text, or a named-field object / array for multi-part context. */
 export type JudgmentState = string | { readonly [key: string]: JsonValue } | readonly JsonValue[];
+
+/** Media payload source: inline base64 bytes, a remote/provider URI, or a replayable Blob (e.g. `Bun.file()`). */
+export type JudgmentMediaSource =
+	| {
+			/** Base64-encoded payload bytes. */
+			data: string;
+			uri?: never;
+			blob?: never;
+	  }
+	| {
+			/** Remote HTTP(S) URL, YouTube URL, or provider file URI. */
+			uri: string;
+			data?: never;
+			blob?: never;
+	  }
+	| {
+			/** Replayable byte source (such as `Bun.file(path)` or an in-memory `Blob`). */
+			blob: Blob;
+			data?: never;
+			uri?: never;
+	  };
+
+/** Shared resolution hint levels supported by multimodal decision backends. */
+export type JudgmentResolution = "low" | "medium" | "high";
+
+/** Image resolution levels (Gemini Decisions additionally supports `ultra_high`). */
+export type JudgmentImageResolution = JudgmentResolution | "ultra_high";
+
+/** Document processing controls supported by multimodal decision backends (e.g. Gemini Decisions PDFs). */
+export interface JudgmentDocumentProcessing {
+	/** Explicit 1-based pages or page range to evaluate. */
+	pages?: readonly number[] | { start?: number; end?: number };
+	/** Document content layers to inspect (provider-defined). */
+	layers?: readonly string[];
+}
+
+interface JudgmentMediaCommon {
+	mimeType: string;
+	filename?: string;
+	/** Optional duration in seconds for audio/video bounds checking when known. */
+	durationSeconds?: number;
+}
+
+/** Image attachment accepted on `JudgmentRequest.images` (superset of `ImageContent`). */
+export type JudgmentImageInputItem = JudgmentMediaCommon &
+	JudgmentMediaSource & {
+		type?: "image";
+		detail?: ImageContent["detail"];
+		resolution?: JudgmentImageResolution;
+	};
+
+/** Audio attachment accepted on `JudgmentRequest.audio`. */
+export type JudgmentAudioInputItem = JudgmentMediaCommon &
+	JudgmentMediaSource & {
+		type?: "audio";
+	};
+
+/** Video attachment accepted on `JudgmentRequest.videos`. */
+export type JudgmentVideoInputItem = JudgmentMediaCommon &
+	JudgmentMediaSource & {
+		type?: "video";
+		resolution?: JudgmentResolution;
+	};
+
+/** Document (e.g. PDF) attachment accepted on `JudgmentRequest.documents`. */
+export type JudgmentDocumentInputItem = JudgmentMediaCommon &
+	JudgmentMediaSource & {
+		type?: "document";
+		resolution?: JudgmentResolution;
+		processing?: JudgmentDocumentProcessing;
+	};
+
+/** Canonical discriminated media attachment used in `JudgmentRequest.media` and internal pipelines. */
+export type JudgmentMedia =
+	| (JudgmentMediaCommon &
+			JudgmentMediaSource & {
+				type: "image";
+				detail?: ImageContent["detail"];
+				resolution?: JudgmentImageResolution;
+			})
+	| (JudgmentMediaCommon &
+			JudgmentMediaSource & {
+				type: "audio";
+			})
+	| (JudgmentMediaCommon &
+			JudgmentMediaSource & {
+				type: "video";
+				resolution?: JudgmentResolution;
+			})
+	| (JudgmentMediaCommon &
+			JudgmentMediaSource & {
+				type: "document";
+				resolution?: JudgmentResolution;
+				processing?: JudgmentDocumentProcessing;
+			});
+
+/** Prepared inline media block ready for synchronous wire encoding. */
+export type InlineJudgmentMedia =
+	| {
+			type: "image";
+			kind: "inline";
+			mimeType: string;
+			data: string;
+			filename?: string;
+			detail?: ImageContent["detail"];
+			resolution?: JudgmentImageResolution;
+	  }
+	| {
+			type: "audio";
+			kind: "inline";
+			mimeType: string;
+			data: string;
+			filename?: string;
+	  }
+	| {
+			type: "video";
+			kind: "inline";
+			mimeType: string;
+			data: string;
+			filename?: string;
+			resolution?: JudgmentResolution;
+	  }
+	| {
+			type: "document";
+			kind: "inline";
+			mimeType: string;
+			data: string;
+			filename?: string;
+			resolution?: JudgmentResolution;
+			processing?: JudgmentDocumentProcessing;
+	  };
+
+/** Prepared URI-backed media block (caller URI or credential-scoped uploaded handle) ready for synchronous wire encoding. */
+export type UriJudgmentMedia =
+	| {
+			type: "image";
+			kind: "uri";
+			mimeType: string;
+			uri: string;
+			uriKind: JudgmentUriKind;
+			filename?: string;
+			detail?: ImageContent["detail"];
+			resolution?: JudgmentImageResolution;
+	  }
+	| {
+			type: "audio";
+			kind: "uri";
+			mimeType: string;
+			uri: string;
+			uriKind: JudgmentUriKind;
+			filename?: string;
+	  }
+	| {
+			type: "video";
+			kind: "uri";
+			mimeType: string;
+			uri: string;
+			uriKind: JudgmentUriKind;
+			filename?: string;
+			resolution?: JudgmentResolution;
+	  }
+	| {
+			type: "document";
+			kind: "uri";
+			mimeType: string;
+			uri: string;
+			uriKind: JudgmentUriKind;
+			filename?: string;
+			resolution?: JudgmentResolution;
+			processing?: JudgmentDocumentProcessing;
+	  };
+
+/** Prepared media attachment delivered to a wire encoder. */
+export type PreparedJudgmentMedia = InlineJudgmentMedia | UriJudgmentMedia;
+
+/** Normalized and media-prepared request passed to a synchronous {@link JudgmentWire}. */
+export interface PreparedJudgmentRequest<Q extends Questions = Questions> {
+	state?: JudgmentState;
+	questions: Q;
+	media: readonly PreparedJudgmentMedia[];
+}
 
 /** Pick one option from a fixed set. `criteria` maps option → rubric (`null` when the name suffices). */
 export interface ChoiceQuestion<L extends string = string> {
@@ -44,13 +241,14 @@ export interface ScoreQuestion {
 /**
  * Where one target is in an image (TypeSafe Box, Jev 1.14+): https://docs.typesafe.ai/primitives/box.
  * Only native judges answer it. `instructions` must name the target and, among several images, which
- * one to search; `image` stays local and says which entry of {@link JudgmentRequest.images} the
- * answer's edges measure, so a judge that resizes or pads that image can map them back.
+ * one to search; `image` stays local and says which entry of {@link JudgmentRequest.images} (or which
+ * image entry of {@link JudgmentRequest.media}) the answer's edges measure, so a judge that resizes or
+ * pads that image can map them back.
  */
 export interface BoxQuestion {
 	type: "box";
 	instructions: string;
-	/** Index into the request's `images` of the image searched. */
+	/** Zero-based index among the request's image attachments. */
 	image: number;
 }
 
@@ -122,11 +320,44 @@ export type AnswerFor<Q extends Question> =
 				? BoxAnswer
 				: ScoreAnswer;
 
-export interface JudgmentRequest<Q extends Questions = Questions> {
-	state: JudgmentState;
+/** Mutually exclusive attachment fields on a public {@link JudgmentRequest}. */
+export type JudgmentAttachments =
+	| {
+			/**
+			 * Ordered mixed-modality attachments when interleaved ordering across modalities matters.
+			 * Mutually exclusive with `images`, `audio`, `videos`, and `documents`.
+			 */
+			media: readonly JudgmentMedia[];
+			images?: never;
+			audio?: never;
+			videos?: never;
+			documents?: never;
+	  }
+	| {
+			media?: never;
+			/** Images evaluated alongside the state; `BoxQuestion.image` indexes this array directly. */
+			images?: readonly JudgmentImageInputItem[];
+			/** Audio clips evaluated alongside the state. */
+			audio?: readonly JudgmentAudioInputItem[];
+			/** Video clips evaluated alongside the state. */
+			videos?: readonly JudgmentVideoInputItem[];
+			/** Documents (such as PDFs) evaluated alongside the state. */
+			documents?: readonly JudgmentDocumentInputItem[];
+	  };
+
+export type JudgmentRequest<Q extends Questions = Questions> = {
+	/** Text or structured JSON evaluated alongside any attachments; optional when media is supplied on a media-only capable backend. */
+	state?: JudgmentState;
 	questions: Q;
-	/** Images evaluated alongside the state; never part of the JSON state itself. */
-	images?: readonly ImageContent[];
+} & JudgmentAttachments;
+
+/** Single normalized internal representation consumed across routing, planning, caching, and transport. */
+export interface CanonicalJudgmentRequest<Q extends Questions = Questions> {
+	state?: JudgmentState;
+	questions: Q;
+	media: readonly JudgmentMedia[];
+	/** `"ordered"` when supplied via `media` (cross-modality order matters); `"grouped"` when supplied via split fields. */
+	ordering: "grouped" | "ordered";
 }
 
 export interface JudgmentResult<Q extends Questions = Questions> {
@@ -150,14 +381,74 @@ export interface JudgmentGatewayRoute {
 	model: string;
 }
 
-export interface JudgeOptions {
+/** Resolved multimodal, primitive, and upload capabilities for a concrete judgment backend. */
+export interface JudgmentCapabilities {
+	/** Per-modality bounds; presence of a key means that modality is supported. */
+	modalities: Readonly<Partial<Record<JudgmentModality, JudgmentMediaInputBounds>>>;
+	/** Question primitives this backend answers. */
+	questionTypes: readonly JudgmentQuestionKind[];
+	/** Whether requests with media and no text/JSON `state` are accepted. */
+	allowsMediaOnly: boolean;
+	/** Whether interleaved cross-modality order in `media` is preserved on the wire; defaults to true. */
+	preservesCrossModalityOrder?: boolean;
+	/** True when the wire discards per-image `detail` metadata (used to project cache identity). */
+	ignoresImageDetail?: boolean;
+	/** True when the wire forwards document `filename` metadata (used to project cache identity). */
+	forwardsDocumentFilename?: boolean;
+	/** Maximum questions per single wire request, if capped. */
+	maxQuestions?: number;
+	/** Cross-modality aggregate payload limits. */
+	limits?: JudgmentMediaAggregateLimits;
+	/** Out-of-band media upload transport available for oversized local media. */
+	upload: JudgmentUploadMode;
+	/** Asset-reference map transport when supported (`typesafe`). */
+	assets?: "typesafe-image";
+}
+
+/** One item in a validated media preparation plan. */
+export interface PlannedJudgmentMedia {
+	item: JudgmentMedia;
+	/** Decoded byte length when local (`data` or `blob`), `undefined` for caller URIs. */
+	decodedBytes?: number;
+	/** Classified URI kind when `item.uri` is set. */
+	uriKind?: JudgmentUriKind;
+	/** Whether this local item must be uploaded via `capabilities.upload` before encoding. */
+	requiresUpload: boolean;
+}
+
+export interface JudgmentMediaPlan {
+	items: PlannedJudgmentMedia[];
+	requiresUpload: boolean;
+}
+
+export interface PrepareMediaContext {
+	uploadMode: JudgmentUploadMode;
+	baseUrl: string;
+	apiKey: string;
+	fetch?: FetchImpl;
 	signal?: AbortSignal;
 }
 
-/** Answers typed questions about a state. Implementations are stateless and safe to share. */
+/** Scoped media upload and preparation lifecycle shared across a request or batch. */
+export interface JudgmentMediaSessionHandle {
+	prepare(plan: JudgmentMediaPlan, context: PrepareMediaContext): Promise<PreparedJudgmentMedia[]>;
+	dispose(): Promise<void>;
+}
+
+export interface JudgeOptions {
+	signal?: AbortSignal;
+	/** Optional shared upload session (e.g. owned by a `JudgmentBatch` to deduplicate Files API uploads across rows). */
+	mediaSession?: JudgmentMediaSessionHandle;
+	/** Per-candidate deadline applied strictly to inference attempts (excluding media upload/processing phases). */
+	inferenceTimeoutMs?: number;
+}
+
+/** Answers typed questions about a state and/or multimodal attachments. Implementations are stateless and safe to share. */
 export interface Judge {
-	/** Whether this backend can consume separate image content blocks. */
+	/** Whether this backend can consume image attachments; derived from `capabilities.modalities.image`. */
 	readonly supportsImages?: boolean;
+	/** Resolved multimodal and primitive capabilities; populated on all built-in judges. */
+	readonly capabilities?: JudgmentCapabilities;
 	/** Backend description for logs, e.g. `typesafe/jev-latest`. */
 	readonly label: string;
 	judge<Q extends Questions>(request: JudgmentRequest<Q>, options?: JudgeOptions): Promise<JudgmentResult<Q>>;

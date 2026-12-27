@@ -211,17 +211,52 @@ export const cfgModelRoleStorage = register({
 
 export const cfgModelRoles = register({ id: "modelRoles", type: "record", default: EMPTY_STRING_RECORD });
 
+function positiveSafeIntValidator(id: string): (raw: unknown) => void {
+	return raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
+			throw new Error(`${id} must be a positive safe integer`);
+		}
+	};
+}
+
 /** Total provider budget for one native judge candidate, including setup and retries. */
 export const cfgJudgmentAttemptTimeoutMs = register({
 	id: "judgment.attemptTimeoutMs",
 	type: "number",
 	default: 3_000,
-	validate: raw => {
-		if (raw === undefined || raw === null) return;
-		if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
-			throw new Error("judgment.attemptTimeoutMs must be a positive safe integer");
-		}
-	},
+	validate: positiveSafeIntValidator("judgment.attemptTimeoutMs"),
+});
+
+/** Permit provider-native out-of-band media uploads (e.g. Gemini Files API) for oversized local judgment files. */
+export const cfgJudgmentMediaUpload = register({
+	id: "judgment.mediaUpload",
+	type: "boolean",
+	default: true,
+});
+
+/** Maximum upload transfer duration in ms for a single out-of-band judgment media file. */
+export const cfgJudgmentMediaUploadTimeoutMs = register({
+	id: "judgment.mediaUploadTimeoutMs",
+	type: "number",
+	default: 120_000,
+	validate: positiveSafeIntValidator("judgment.mediaUploadTimeoutMs"),
+});
+
+/** Maximum time in ms to wait for an uploaded judgment file to become ACTIVE on the provider. */
+export const cfgJudgmentMediaProcessingTimeoutMs = register({
+	id: "judgment.mediaProcessingTimeoutMs",
+	type: "number",
+	default: 60_000,
+	validate: positiveSafeIntValidator("judgment.mediaProcessingTimeoutMs"),
+});
+
+/** Maximum concurrent out-of-band media uploads within a judgment request or batch. */
+export const cfgJudgmentMediaUploadConcurrency = register({
+	id: "judgment.mediaUploadConcurrency",
+	type: "number",
+	default: 4,
+	validate: positiveSafeIntValidator("judgment.mediaUploadConcurrency"),
 });
 
 /** Named model presets; no settings-panel UI — managed by `/modelpreset` and the model hub. */

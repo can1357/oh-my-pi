@@ -26,9 +26,37 @@ provider "cloudflare-workers-ai" {
 			limits context=24576
 			supports-tools #false
 		}
+		// developers.cloudflare.com/workers-ai/models/clef-omni/: text, image,
+		// audio, and video input (inline data URLs only).
+		model "@cf/cloudflare/clef-omni" name="Clef Omni" {
+			reasoning #false
+			input "text" "image" "audio" "video"
+			cost input=0.24 output=0 cache-read=0 cache-write=0
+			limits context=65536
+			supports-tools #false
+		}
 	}
 
 	models "*" {
 		kind "judge"
+		judgment-question-types "noul" "choice" "score"
+		judgment-upload "none"
+	}
+	models "@cf/cloudflare/clef-omni" {
+		judgment-audio-input {
+			mime-types "audio/mpeg,audio/mp3,audio/wav,audio/flac,audio/ogg,audio/opus,audio/aac,audio/webm,audio/mp4,audio/m4a"
+			max-count 4
+			max-bytes 8388608
+			max-duration-seconds 300
+		}
+		judgment-video-input {
+			mime-types "video/mp4,video/webm,video/mpeg,video/mov,video/quicktime,video/avi,video/x-matroska"
+			max-count 2
+			max-bytes 16777216
+			max-duration-seconds 60
+		}
+		judgment-media-limits {
+			max-audio-video-bytes 16777216
+		}
 	}
 }

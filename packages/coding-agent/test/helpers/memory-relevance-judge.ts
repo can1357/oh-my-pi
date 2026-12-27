@@ -61,7 +61,7 @@ export function memoryRelevanceJudge(
 			requests.push(Object.keys(request.questions).length);
 			const answers: Record<string, ChoiceAnswer> = {};
 			for (const key in request.questions) {
-				const choice = decide(candidateText(request.state, key));
+				const choice = decide(candidateText(request.state ?? "", key));
 				answers[key] = { type: "choice", choice, confidence: 1, probabilities: { [choice]: 1 } };
 			}
 			if (!answersEvery(request.questions, answers)) {

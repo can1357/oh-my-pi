@@ -16,8 +16,13 @@
  * batch survives kernel resets (`attach(id)`) until `close()` or its owner
  * session releases it.
  */
-import type { ImageContent, JudgmentState, Question } from "@oh-my-pi/pi-ai";
+import { idMap, JudgmentMediaSession, type JudgmentRequest, type JudgmentState, type Question } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import {
+	cfgJudgmentMediaProcessingTimeoutMs,
+	cfgJudgmentMediaUploadConcurrency,
+	cfgJudgmentMediaUploadTimeoutMs,
+} from "../config/model-settings";
 import { formatCost } from "../modes/view-model/overlays/agent-hub-renderer";
 import type { ChainJudge } from "../judgment";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -29,9 +34,12 @@ import { JUDGMENT_BATCH_PROGRESS_EVENT_CHANNEL, type JudgmentBatchProgress } fro
 import type { JsStatusEvent } from "./js/shared/types";
 import {
 	type CellAnswer,
-	loadEvalJudgmentImages,
+	EVAL_MEDIA_FIELDS,
+	type EvalJudgmentAttachments,
+	type EvalMediaField,
+	loadEvalJudgmentAttachments,
+	parseOptionalState,
 	parseQuestions,
-	parseState,
 	sessionJudge,
 	toEvalJudgmentResult,
 } from "./judgment-bridge";
@@ -93,16 +101,16 @@ export interface EvalJudgmentBatchBridgeOptions {
 export type EvalJudgmentBatchResult =
 	| JudgmentBatchStatus
 	| { items: JudgmentBatchItem[] }
-	| { results: Record<string, Record<string, CellAnswer>> }
-	| { failed: Record<string, string> }
+	| { results: Record<string, Record<string, CellAnswer>>; entries?: Array<[BatchKey, Record<string, CellAnswer>]> }
+	| { failed: Record<string, string>; entries?: Array<[BatchKey, string]> }
 	| { cancelled: boolean }
 	| { closed: boolean };
 
 interface BatchInput {
 	key: BatchKey;
-	state: JudgmentState;
-	imageSources?: unknown;
-	imageSourceError?: string;
+	state?: JudgmentState;
+	mediaSources?: Partial<Record<EvalMediaField, unknown>>;
+	mediaSourceError?: string;
 }
 
 interface BatchOptions {
@@ -127,15 +135,28 @@ function parseItems(value: unknown): BatchInput[] {
 		if (!isRecord(entry) || !isBatchKey(entry.key)) throw invalid(`item ${index} needs a string or number key`);
 		if (seen.has(entry.key)) throw invalid(`duplicate item key ${JSON.stringify(entry.key)}`);
 		seen.add(entry.key);
-		const input: BatchInput = { key: entry.key, state: parseState(entry.state) };
-		if (Object.hasOwn(entry, "images")) {
-			if (Array.isArray(entry.images)) {
-				input.imageSources = entry.images;
+		const mediaSources: Partial<Record<EvalMediaField, unknown>> = {};
+		let hasMediaField = false;
+		let mediaSourceError: string | undefined;
+		for (const field of EVAL_MEDIA_FIELDS) {
+			if (!Object.hasOwn(entry, field) || entry[field] === undefined) continue;
+			hasMediaField = true;
+			if (Array.isArray(entry[field])) {
+				mediaSources[field] = entry[field];
 			} else {
-				input.imageSourceError = `images for input ${JSON.stringify(String(entry.key))} must be an array of paths or image attachments`;
+				mediaSourceError ??=
+					field === "images"
+						? `images for input ${JSON.stringify(String(entry.key))} must be an array of paths or image attachments`
+						: `${field} for input ${JSON.stringify(String(entry.key))} must be an array of paths, URIs, or media attachments`;
 			}
 		}
-		return input;
+		const state = parseOptionalState(entry.state, hasMediaField);
+		return {
+			key: entry.key,
+			...(state !== undefined ? { state } : {}),
+			...(hasMediaField ? { mediaSources } : {}),
+			...(mediaSourceError !== undefined ? { mediaSourceError } : {}),
+		};
 	});
 }
 
@@ -291,14 +312,26 @@ export class JudgmentBatch {
 	}
 
 	results(): Record<string, Record<string, CellAnswer>> {
-		const out: Record<string, Record<string, CellAnswer>> = {};
+		const out: Record<string, Record<string, CellAnswer>> = idMap();
 		for (const item of this.#settled) if (item.answers) out[String(item.key)] = item.answers;
 		return out;
 	}
 
+	resultEntries(): Array<[BatchKey, Record<string, CellAnswer>]> {
+		const out: Array<[BatchKey, Record<string, CellAnswer>]> = [];
+		for (const item of this.#settled) if (item.answers) out.push([item.key, item.answers]);
+		return out;
+	}
+
 	failed(): Record<string, string> {
-		const out: Record<string, string> = {};
+		const out: Record<string, string> = idMap();
 		for (const item of this.#settled) if (item.error !== undefined) out[String(item.key)] = item.error;
+		return out;
+	}
+
+	failedEntries(): Array<[BatchKey, string]> {
+		const out: Array<[BatchKey, string]> = [];
+		for (const item of this.#settled) if (item.error !== undefined) out.push([item.key, item.error]);
 		return out;
 	}
 
@@ -375,6 +408,12 @@ export class JudgmentBatch {
 			this.#error = message;
 			return;
 		}
+		// Share one media upload session across all rows so duplicated oversized files upload once and clean up when the batch settles.
+		const mediaSession = new JudgmentMediaSession({
+			maxConcurrentUploads: cfgJudgmentMediaUploadConcurrency.get(this.#session.settings),
+			uploadTimeoutMs: cfgJudgmentMediaUploadTimeoutMs.get(this.#session.settings),
+			processingTimeoutMs: cfgJudgmentMediaProcessingTimeoutMs.get(this.#session.settings),
+		});
 		// Workers pull from a shared index so completion order follows the
 		// backend, not the input order; the cursor exposes items as they land.
 		let next = 0;
@@ -382,12 +421,18 @@ export class JudgmentBatch {
 			while (next < this.#inputs.length) {
 				const input = this.#inputs[next++];
 				this.#settle(
-					signal.aborted ? { key: input.key, error: "cancelled" } : await this.#judgeItem(judge, input, signal),
+					signal.aborted
+						? { key: input.key, error: "cancelled" }
+						: await this.#judgeItem(judge, input, mediaSession, signal),
 				);
 				await this.#reportProgress(reportProgress, false);
 			}
 		};
-		await Promise.all(Array.from({ length: Math.min(this.#options.concurrency, this.total) }, worker));
+		try {
+			await Promise.all(Array.from({ length: Math.min(this.#options.concurrency, this.total) }, worker));
+		} finally {
+			await mediaSession.dispose();
+		}
 		const ok = this.#settled.length - this.#failed;
 		if (signal.aborted) this.#error = "judge_batch cancelled";
 		else if (ok < this.#options.minOk) {
@@ -395,9 +440,14 @@ export class JudgmentBatch {
 		}
 	}
 
-	async #judgeItem(judge: ChainJudge, input: BatchInput, signal: AbortSignal): Promise<JudgmentBatchItem> {
+	async #judgeItem(
+		judge: ChainJudge,
+		input: BatchInput,
+		mediaSession: JudgmentMediaSession,
+		signal: AbortSignal,
+	): Promise<JudgmentBatchItem> {
 		if (signal.aborted) return { key: input.key, error: "cancelled" };
-		if (input.imageSourceError) return { key: input.key, error: input.imageSourceError };
+		if (input.mediaSourceError) return { key: input.key, error: input.mediaSourceError };
 		try {
 			await evalRequestSlots.acquire(signal);
 		} catch {
@@ -406,27 +456,30 @@ export class JudgmentBatch {
 		try {
 			if (signal.aborted) return { key: input.key, error: "cancelled" };
 
-			let images: ImageContent[] | undefined;
-			try {
-				images = await loadEvalJudgmentImages(input.imageSources, this.#session.cwd);
-			} catch (error) {
-				return { key: input.key, error: error instanceof Error ? error.message : String(error) };
+			let attachments: EvalJudgmentAttachments = {};
+			if (input.mediaSources) {
+				try {
+					attachments = await loadEvalJudgmentAttachments(input.mediaSources, {
+						cwd: this.#session.cwd,
+						artifactsDir: this.#session.getArtifactsDir?.(),
+						sessionId: this.#session.getSessionId?.(),
+					});
+				} catch (error) {
+					return { key: input.key, error: error instanceof Error ? error.message : String(error) };
+				}
 			}
+
+			const request: JudgmentRequest = {
+				...(input.state !== undefined ? { state: input.state } : {}),
+				questions: this.#questions,
+				...attachments,
+			};
 
 			let lastError: unknown;
 			for (let attempt = 0; attempt <= this.#options.retries; attempt++) {
 				if (signal.aborted) return { key: input.key, error: "cancelled" };
 				try {
-					const result = toEvalJudgmentResult(
-						await judge.judge(
-							{
-								state: input.state,
-								questions: this.#questions,
-								...(images === undefined ? {} : { images }),
-							},
-							{ signal },
-						),
-					);
+					const result = toEvalJudgmentResult(await judge.judge(request, { signal, mediaSession }));
 					return { key: input.key, answers: result.answers, model: result.model };
 				} catch (error) {
 					lastError = error;
@@ -532,7 +585,9 @@ export async function runEvalJudgmentBatch(
 	const { session } = options;
 	switch (args.op) {
 		case "create": {
-			if (Object.hasOwn(args, "images")) throw invalid("images must be provided on each item");
+			for (const field of EVAL_MEDIA_FIELDS) {
+				if (Object.hasOwn(args, field)) throw invalid(`${field} must be provided on each item`);
+			}
 			const items = parseItems(args.items);
 			const questions = parseQuestions(args.questions);
 			const batch = new JudgmentBatch(
@@ -562,10 +617,18 @@ export async function runEvalJudgmentBatch(
 			const items = await withBridgeTimeoutPause(options.emitStatus, () => batch.drain(timeoutMs, options.signal));
 			return { items };
 		}
-		case "results":
-			return { results: requireBatch(args, session).results() };
-		case "failed":
-			return { failed: requireBatch(args, session).failed() };
+		case "results": {
+			const batch = requireBatch(args, session);
+			return args.typedKeys === true
+				? { results: batch.results(), entries: batch.resultEntries() }
+				: { results: batch.results() };
+		}
+		case "failed": {
+			const batch = requireBatch(args, session);
+			return args.typedKeys === true
+				? { failed: batch.failed(), entries: batch.failedEntries() }
+				: { failed: batch.failed() };
+		}
 		case "cancel": {
 			const batch = requireBatch(args, session);
 			const cancelled = batch.cancel();

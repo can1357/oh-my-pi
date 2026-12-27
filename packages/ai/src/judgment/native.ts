@@ -2,73 +2,76 @@
  * Native judgment client: the {@link Judge} backend for catalog models whose
  * API answers typed questions directly ({@link isJudgmentApi}).
  *
- * Each judgment API is one wire dialect: TypeSafe's System One route
- * (`POST /v1/systemone`), OpenRouter Decisions (`POST /api/alpha/decisions`,
- * same body), Cloudflare Workers AI (`POST /ai/run/{model}`, same body plus
- * top-level data URL images; `systemone.ts`), SubQ Snap
- * (`POST /v1/systemone`, same body plus `{ mediaType, base64 }` images),
- * Ollama (`POST /v1/systemone`, same body plus bare base64 images),
- * OpenAI Decisions (`POST /v1/decisions`, translated both ways;
- * `openai-decisions.ts`), and Gemini Decisions (`POST /v1beta/decisions`,
- * positional question keys and an `x-goog-api-key` credential;
- * `google-decisions.ts`).
- * Credentials flow through {@link withAuth}, so a stored key rotates on
- * 401/403 exactly like chat providers; transient 429/5xx responses retry with
- * bounded, `retry-after`-aware backoff, except a gateway's 502 that
- * {@link isGatewayCredentialsExhausted}. Endpoints that cap the questions per
- * request (the catalog's `judgment-questions-max`, e.g. OpenJEV at 16) get
- * oversized requests split into chunks under `maxQuestions`, at most
- * {@link CHUNK_PARALLEL} in flight at once.
- *
- * Environment (mirrors the official TypeSafe SDK, for judges built without an
- * explicit model): `TYPESAFE_API_KEY` is resolved by the auth registry
- * (`rules/auth/typesafe.kdl`), `TYPESAFE_BASE_URL` overrides the API root,
- * `TYPESAFE_DEFAULT_MODEL` the model.
+ * Supports text, structured JSON state, images, audio, video, and documents
+ * (including PDFs) via unified capability resolution, credential-bound media
+ * preparation (inline base64, caller URIs, or Gemini Files API uploads),
+ * concurrent question chunking, credential rotation, and bounded retries.
  */
+import { type JudgmentImageInput, resolveJudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import {
-	type JudgmentImageInput,
-	judgmentImagePatches,
-	resolveJudgmentImageInput,
-} from "@oh-my-pi/pi-catalog/compat/judgment-images";
+	JUDGMENT_MODALITIES,
+	type JudgmentMediaInputBounds,
+	type JudgmentModality,
+	type JudgmentQuestionKind,
+	type JudgmentUploadMode,
+	resolveJudgmentMediaPolicy,
+} from "@oh-my-pi/pi-catalog/compat/judgment-media";
 import { resolveJudgmentBasePath, resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
 import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
-import { $env, isRecord, parseImageMetadata, tryParseJson } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, tryParseJson } from "@oh-my-pi/pi-utils";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import { validateImageInput } from "../images/shared";
 import { resolveCopilotRequestIdentity, resolveGitHubCopilotBaseUrl } from "../providers/github-copilot-headers";
+import { isOfficialGeminiFilesBaseUrl } from "../providers/google-files";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { googleDecisionsWire } from "./google-decisions";
+import {
+	intersectAggregateLimits,
+	intersectMediaBounds,
+	normalizeJudgmentRequest,
+	planJudgmentRequest,
+	planJudgmentRequestAsync,
+	requestImageCount,
+	validateImageBounds,
+} from "./media";
+import { JudgmentMediaSession } from "./media-session";
 import { openaiDecisionsWire } from "./openai-decisions";
 import {
 	liquidWire,
 	naceWire,
 	ollamaWire,
 	openrouterDecisionsWire,
+	piNativeGatewayWire,
 	referencedImageAssets,
-	subqWire,
 	stencilSystemOneWire,
+	subqWire,
 	typesafeWire,
 	workersAiWire,
 } from "./systemone";
 import {
 	type Answer,
+	type CanonicalJudgmentRequest,
 	idMap,
 	type Judge,
 	type JudgeOptions,
+	type JudgmentCapabilities,
 	type JudgmentGatewayRoute,
+	type JudgmentMediaPlan,
+	type JudgmentMediaSessionHandle,
 	type JudgmentRequest,
 	type JudgmentResult,
 	type JudgmentState,
+	type PreparedJudgmentRequest,
 	type Questions,
 	tokenUsage,
 } from "./types";
 import type { JudgmentImageAssets, JudgmentWire } from "./wire";
+
 export type { JudgmentImageAssets } from "./wire";
 
 export const TYPESAFE_PROVIDER = "typesafe";
@@ -95,30 +98,85 @@ export function isJudgmentApi(api: Api): api is JudgmentApi {
 	return Object.hasOwn(JUDGMENT_WIRES, api);
 }
 
-/** Whether both the native protocol and catalog model support image input. */
-export function nativeJudgmentSupportsImages(model: Model): boolean {
-	return isJudgmentApi(model.api) && JUDGMENT_WIRES[model.api].images !== undefined && model.input.includes("image");
+/**
+ * Resolve the effective multimodal, question-primitive, and upload capabilities for a catalog
+ * native judgment model by intersecting its wire dialect, `model.input`, KDL media/question policy,
+ * and endpoint eligibility. Returns `undefined` when `model.api` is not a judgment API.
+ */
+export function resolveNativeJudgmentCapabilities(
+	model: Model,
+	options: { allowUpload?: boolean } = {},
+): JudgmentCapabilities | undefined {
+	if (!isJudgmentApi(model.api)) return undefined;
+	const wire = JUDGMENT_WIRES[model.api];
+	const wireCaps = wire.capabilities;
+	const policy = resolveJudgmentMediaPolicy(model);
+
+	const modalities: Partial<Record<JudgmentModality, JudgmentMediaInputBounds>> = {};
+	for (const modality of JUDGMENT_MODALITIES) {
+		const wireBounds = wireCaps.modalities[modality];
+		if (wireBounds === undefined) continue;
+		if (!model.input.includes(modality)) continue;
+		const catalogBounds = policy[modality];
+		modalities[modality] = catalogBounds === undefined ? wireBounds : intersectMediaBounds(wireBounds, catalogBounds);
+	}
+
+	const questionTypes: JudgmentQuestionKind[] = policy.questionTypes
+		? wireCaps.questionTypes.filter(type => policy.questionTypes?.includes(type))
+		: [...wireCaps.questionTypes];
+
+	const wireUpload: JudgmentUploadMode = wireCaps.upload ?? "none";
+	const policyUpload: JudgmentUploadMode | undefined = policy.upload;
+	let upload: JudgmentUploadMode =
+		policyUpload !== undefined ? (policyUpload === wireUpload ? policyUpload : "none") : wireUpload;
+	// Pi-native gateway models delegate provider-side uploads to the gateway.
+	if (options.allowUpload === false || model.transport === "pi-native") upload = "none";
+	if (upload === "google-files" && !isOfficialGeminiFilesBaseUrl(model.baseUrl)) {
+		upload = "none";
+	}
+
+	const allowsMediaOnly =
+		policy.allowsMediaOnly !== undefined
+			? Boolean(wireCaps.allowsMediaOnly && policy.allowsMediaOnly)
+			: Boolean(wireCaps.allowsMediaOnly);
+
+	const limits = intersectAggregateLimits(wireCaps.limits, policy.limits);
+	const maxQuestions = resolveJudgmentQuestionsMax(model);
+
+	return {
+		modalities,
+		questionTypes,
+		allowsMediaOnly,
+		...(wireCaps.preservesCrossModalityOrder === false && { preservesCrossModalityOrder: false }),
+		...(wire.ignoresImageDetail === true && { ignoresImageDetail: true }),
+		...(wireCaps.forwardsDocumentFilename === true && { forwardsDocumentFilename: true }),
+		...(maxQuestions !== undefined && { maxQuestions }),
+		...(limits !== undefined && { limits }),
+		upload,
+		...(wire.supportsImageAssets === true && { assets: "typesafe-image" }),
+	};
 }
 
-/** Whether `model`'s native judgment takes images and its wire forwards box questions. The model itself may still refuse them (Box needs Jev 1.14+). */
+/** Whether both the native protocol and catalog model support image input. */
+export function nativeJudgmentSupportsImages(model: Model): boolean {
+	return resolveNativeJudgmentCapabilities(model)?.modalities.image !== undefined;
+}
+
+/** Whether `model`'s native judgment takes images and answers `box` questions (wire and catalog policy both permit it). */
 export function nativeJudgmentSupportsBoxes(model: Model): boolean {
-	return nativeJudgmentSupportsImages(model) && isJudgmentApi(model.api) && JUDGMENT_WIRES[model.api].boxes === true;
+	const caps = resolveNativeJudgmentCapabilities(model);
+	return caps !== undefined && caps.modalities.image !== undefined && caps.questionTypes.includes("box");
 }
 
 /**
  * Every image bound `model`'s native judgment enforces: its wire's transport limits tightened by the
- * catalog's model bounds. `undefined` when it takes no images. Native APIs reject images outside these
- * rather than resizing them, so callers size images to them first.
+ * catalog's model bounds. `undefined` when it takes no images.
  */
 export function nativeJudgmentImageBounds(model: Model): JudgmentImageInput | undefined {
-	if (!isJudgmentApi(model.api) || !model.input.includes("image")) return undefined;
-	const wire = JUDGMENT_WIRES[model.api].images;
-	if (wire === undefined) return undefined;
-	const catalog = resolveJudgmentImageInput(model);
-	return catalog === undefined ? wire : intersectImageInput(wire, catalog);
+	return resolveNativeJudgmentCapabilities(model)?.modalities.image;
 }
 
-/** Whether `model`'s native judgment API takes these exact images: image support within every {@link nativeJudgmentImageBounds}. */
+/** Whether `model`'s native judgment API takes these exact images within every bound. */
 export function nativeJudgmentAcceptsImages(model: Model, images: readonly ImageContent[]): boolean {
 	const bounds = nativeJudgmentImageBounds(model);
 	return bounds !== undefined && judgmentImagesWithin(images, bounds);
@@ -126,67 +184,89 @@ export function nativeJudgmentAcceptsImages(model: Model, images: readonly Image
 
 /** Whether `images` fall within every cap and floor of `bounds`. */
 export function judgmentImagesWithin(images: readonly ImageContent[], bounds: JudgmentImageInput): boolean {
-	return imageLimitViolation(images, bounds) === undefined;
-}
-
-/** The bounds both `a` and `b` allow: shared MIME types, the lower of each cap, the higher of each floor. */
-function intersectImageInput(a: JudgmentImageInput, b: JudgmentImageInput): JudgmentImageInput {
-	const bounds: JudgmentImageInput = {};
-	const mimeTypes =
-		a.mimeTypes && b.mimeTypes
-			? a.mimeTypes.filter(type => b.mimeTypes?.includes(type))
-			: (a.mimeTypes ?? b.mimeTypes);
-	if (mimeTypes !== undefined) bounds.mimeTypes = mimeTypes;
-	for (const cap of ["maxCount", "maxBytes", "maxTotalBytes", "maxPixels", "maxSide", "maxTotalPatches"] as const) {
-		const limit = a[cap] === undefined ? b[cap] : b[cap] === undefined ? a[cap] : Math.min(a[cap], b[cap]);
-		if (limit !== undefined) bounds[cap] = limit;
-	}
-	for (const floor of ["minPixels", "minSide"] as const) {
-		const limit =
-			a[floor] === undefined ? b[floor] : b[floor] === undefined ? a[floor] : Math.max(a[floor], b[floor]);
-		if (limit !== undefined) bounds[floor] = limit;
-	}
-	return bounds;
+	return validateImageBounds(images, bounds);
 }
 
 /**
- * Reject images that `model`'s native judgment API cannot take — no image support, an unsupported or
- * unreferenced asset, or a transport or catalog bound exceeded — before any credential or upstream work.
+ * Reject a native judgment request that `model` cannot serve (unsupported modality, MIME type, URI,
+ * primitive, unreferenced asset, or exceeded limit) before any credential or upstream work.
  * @throws {AIError.ValidationError} naming the reason.
  */
+export function checkNativeJudgmentRequest(
+	model: Model,
+	request: JudgmentRequest | CanonicalJudgmentRequest,
+	imageAssets?: JudgmentImageAssets,
+	options: { allowUpload?: boolean; allowWireOmittedImageIndex?: boolean } = {},
+): void {
+	const label = `${model.provider}/${model.id}`;
+	const caps = resolveNativeJudgmentCapabilities(model, options);
+	const canonical = normalizeJudgmentRequest(request);
+	if (!caps) {
+		if (canonical.media.length > 0 || Object.keys(imageAssets ?? {}).length > 0) {
+			throw new AIError.ValidationError(`Native judgment backend ${label} does not support media inputs`);
+		}
+		throw new AIError.ValidationError(`Model ${label} does not answer native judgments`);
+	}
+	checkReferencedAssets(label, canonical, imageAssets);
+	checkBoxQuestions(canonical, {
+		imageAssetCount: Object.keys(imageAssets ?? {}).length,
+		allowWireOmittedImageIndex: options.allowWireOmittedImageIndex,
+	});
+	planJudgmentRequest(label, canonical, canonical.media, caps, {
+		imageAssets,
+		allowUpload: options.allowUpload,
+		backendPrefix: "Native judgment backend",
+	});
+}
+
+/** Backwards-compatible alias for {@link checkNativeJudgmentRequest}. */
 export function checkNativeJudgmentImages(
 	model: Model,
 	request: JudgmentRequest,
 	imageAssets?: JudgmentImageAssets,
 ): void {
-	const label = `${model.provider}/${model.id}`;
-	if (isJudgmentApi(model.api)) {
-		checkJudgmentImages(
-			label,
-			JUDGMENT_WIRES[model.api],
-			model.input.includes("image"),
-			request,
-			imageAssets,
-			resolveJudgmentImageInput(model),
-		);
-	} else if ((request.images?.length ?? 0) > 0 || Object.keys(imageAssets ?? {}).length > 0) {
-		throw new AIError.ValidationError(`Native judgment backend ${label} does not support image inputs`);
-	}
+	checkNativeJudgmentRequest(model, request, imageAssets);
 }
 
 /**
- * Reject box questions whose `image` is not an index into `request.images`: nothing would say which
- * image their edges measure.
+ * Reject box questions whose `image` is not an index into the request's image attachments.
+ * Gateway System One ingress sets `allowWireOmittedImageIndex` because TypeSafe wire box questions
+ * deliberately omit the local `image` index while still requiring at least one image or image asset.
  * @throws {AIError.ValidationError} naming the question.
  */
-export function checkBoxQuestions(request: JudgmentRequest): void {
-	const count = request.images?.length ?? 0;
+export function checkBoxQuestions(
+	request: JudgmentRequest | CanonicalJudgmentRequest,
+	options: { imageAssetCount?: number; allowWireOmittedImageIndex?: boolean } = {},
+): void {
+	const count = requestImageCount(request);
+	const totalImages = count + (options.imageAssetCount ?? 0);
 	for (const id in request.questions) {
 		const question = request.questions[id];
 		if (question.type !== "box") continue;
+		if (options.allowWireOmittedImageIndex && question.image === undefined) {
+			if (totalImages > 0) continue;
+			throw new AIError.ValidationError(`judgment: box question "${id}" requires at least one image or image asset`);
+		}
 		if (Number.isInteger(question.image) && question.image >= 0 && question.image < count) continue;
 		throw new AIError.ValidationError(
 			`judgment: box question "${id}" names image ${question.image}, but the request has ${count} images`,
+		);
+	}
+}
+
+function checkReferencedAssets(
+	label: string,
+	request: JudgmentRequest,
+	imageAssets: JudgmentImageAssets | undefined,
+): void {
+	if (!imageAssets) return;
+	const keys = Object.keys(imageAssets);
+	if (keys.length === 0) return;
+	const referenced = referencedImageAssets(request, imageAssets);
+	for (const reference of keys) {
+		if (Object.hasOwn(referenced, reference)) continue;
+		throw new AIError.ValidationError(
+			`Native judgment backend ${label}: image asset ${JSON.stringify(reference)} is not referenced in state, instructions, or criteria`,
 		);
 	}
 }
@@ -207,6 +287,12 @@ export interface NativeJudgeConnection {
 	/** Static headers attached to judgment requests (e.g. proxy routing, gateway auth). */
 	headers?: Record<string, string>;
 	fetch?: FetchImpl;
+	/** Permit or disable provider-native out-of-band uploads (e.g. Gemini Files API). Defaults to true when supported. */
+	allowUpload?: boolean;
+	uploadTimeoutMs?: number;
+	processingTimeoutMs?: number;
+	pollIntervalMs?: number;
+	maxConcurrentUploads?: number;
 }
 
 export interface NativeJudgeOptions extends NativeJudgeConnection {
@@ -234,24 +320,28 @@ export interface NativeJudgeOptions extends NativeJudgeConnection {
 	supportsImages?: boolean;
 	/** Catalog-selected image bounds, applied in addition to the wire's transport constraints. */
 	imageInput?: JudgmentImageInput;
+	/** Explicit resolved capabilities (overrides individual wire/image flags when supplied). */
+	capabilities?: JudgmentCapabilities;
 	/** Fields merged over every encoded request body (e.g. OpenRouter `provider` routing preferences). */
 	extraBody?: Record<string, unknown>;
+	/** Route through the auth-gateway's `/v1/systemone` wire (`transport: "pi-native"`). */
+	usePiNativeGateway?: boolean;
 }
 
 /** Per-call options for {@link NativeJudge.judge}. */
 export interface NativeJudgeCallOptions extends JudgeOptions {
 	/** Assets keyed by their existing references; wires without asset transport reject them. */
 	imageAssets?: JudgmentImageAssets;
+	/** Gateway System One ingress flag allowing wire-encoded box questions without a local `image` index. */
+	allowWireOmittedImageIndex?: boolean;
 	/**
 	 * Called before a judgment rejects with usage the provider billed for it: a rejected response's own
-	 * usage, or for a split judgment the summed usage of every chunk that answered or was rejected, as
-	 * their answers are discarded with the failure. Not called when no response reported usage.
+	 * usage, or for a split judgment the summed usage of every chunk that answered or was rejected.
 	 */
 	onPartialUsage?: (usage: Usage) => void;
 	/**
 	 * Prices one request's unbilled usage (`cost.total` 0) in place, given the route a gateway reported
-	 * serving that request with. A split judgment calls it once per chunk before summing usage, so each
-	 * chunk is priced at the model that actually served it.
+	 * serving that request with.
 	 */
 	priceUsage?: (usage: Usage, gatewayRoute: JudgmentGatewayRoute | undefined) => void;
 }
@@ -292,106 +382,82 @@ function isAnswerOf(value: unknown, type: Answer["type"]): value is Answer {
 	return isRecord(value) && value.type === type;
 }
 
-/** The first documented cap `images` exceed, phrased to follow the backend label; `undefined` when within every cap. */
-function imageLimitViolation(images: readonly ImageContent[], limits: JudgmentImageInput): string | undefined {
-	if (limits.maxCount !== undefined && images.length > limits.maxCount) {
-		return `accepts at most ${limits.maxCount} images, got ${images.length}`;
+function buildDirectCapabilities(wire: JudgmentWire, options: NativeJudgeOptions): JudgmentCapabilities {
+	if (options.capabilities) {
+		const maxQuestions = options.maxQuestions ?? options.capabilities.maxQuestions;
+		return {
+			...options.capabilities,
+			...(maxQuestions !== undefined ? { maxQuestions } : {}),
+			...(options.allowUpload === false ? { upload: "none" } : {}),
+		};
 	}
-	let totalBytes = 0;
-	let totalPatches = 0;
-	const { minPixels, maxPixels, minSide, maxSide, maxTotalPatches } = limits;
-	const checkDimensions =
-		minPixels !== undefined ||
-		maxPixels !== undefined ||
-		minSide !== undefined ||
-		maxSide !== undefined ||
-		maxTotalPatches !== undefined;
-	const needsBytes = limits.maxBytes !== undefined || limits.maxTotalBytes !== undefined;
-	for (const [index, image] of images.entries()) {
-		const mimeType = image.mimeType.toLowerCase();
-		if (limits.mimeTypes && !limits.mimeTypes.includes(mimeType)) {
-			return `does not accept ${mimeType} images (images[${index}]); use ${limits.mimeTypes.join(", ")}`;
-		}
-		if (!needsBytes && !checkDimensions) continue;
-		const bytes = Buffer.from(image.data, "base64");
-		totalBytes += bytes.length;
-		if (limits.maxBytes !== undefined && bytes.length > limits.maxBytes) {
-			return `accepts images up to ${limits.maxBytes} bytes; images[${index}] is ${bytes.length} bytes`;
-		}
-		if (!checkDimensions) continue;
-		const metadata = parseImageMetadata(bytes);
-		if (!metadata?.width || !metadata.height) continue;
-		const { width, height } = metadata;
-		totalPatches += judgmentImagePatches(width, height);
-		const size = `images[${index}] is ${width}x${height}`;
-		if (maxPixels !== undefined && width * height > maxPixels)
-			return `accepts images up to ${maxPixels} pixels; ${size}`;
-		if (minPixels !== undefined && width * height < minPixels) {
-			return `accepts images of at least ${minPixels} pixels; ${size}`;
-		}
-		if (maxSide !== undefined && Math.max(width, height) > maxSide) {
-			return `accepts images up to ${maxSide} pixels per side; ${size}`;
-		}
-		if (minSide !== undefined && Math.min(width, height) < minSide) {
-			return `accepts images of at least ${minSide} pixels per side; ${size}`;
+	const wireCaps = wire.capabilities;
+	const optedIntoImages = options.supportsImages ?? wire.imagesRequireOptIn !== true;
+	const modalities: Partial<Record<JudgmentModality, JudgmentMediaInputBounds>> = {};
+	for (const modality of JUDGMENT_MODALITIES) {
+		const bounds = wireCaps.modalities[modality];
+		if (bounds === undefined) continue;
+		if (modality === "image") {
+			if (!optedIntoImages) continue;
+			modalities.image = options.imageInput ? intersectMediaBounds(bounds, options.imageInput) : bounds;
+		} else {
+			modalities[modality] = bounds;
 		}
 	}
-	if (limits.maxTotalBytes !== undefined && totalBytes > limits.maxTotalBytes) {
-		return `accepts at most ${limits.maxTotalBytes} image bytes per request, got ${totalBytes}`;
+	const baseUrl = (options.baseUrl ?? typesafeBaseUrl()).replace(/\/+$/, "");
+	let upload: JudgmentUploadMode = options.allowUpload === false ? "none" : (wireCaps.upload ?? "none");
+	if (upload === "google-files" && !isOfficialGeminiFilesBaseUrl(baseUrl)) {
+		upload = "none";
 	}
-	if (maxTotalPatches !== undefined && totalPatches > maxTotalPatches) {
-		return `accepts at most ${maxTotalPatches} 32x32 image patches per request, got ${totalPatches}`;
-	}
-	return undefined;
+	return {
+		modalities,
+		questionTypes: [...wireCaps.questionTypes],
+		allowsMediaOnly: Boolean(wireCaps.allowsMediaOnly),
+		...(wireCaps.preservesCrossModalityOrder === false && { preservesCrossModalityOrder: false }),
+		...(wire.ignoresImageDetail === true && { ignoresImageDetail: true }),
+		...(wireCaps.forwardsDocumentFilename === true && { forwardsDocumentFilename: true }),
+		...(options.maxQuestions !== undefined && { maxQuestions: options.maxQuestions }),
+		...(wireCaps.limits !== undefined && { limits: wireCaps.limits }),
+		upload,
+		...(wire.supportsImageAssets === true && { assets: "typesafe-image" }),
+	};
 }
 
-/**
- * Reject images `wire` would refuse: assets on a wire without asset transport, images when they are
- * disabled, an asset `request` never references (TypeSafe refuses those), malformed data, or a
- * documented cap exceeded.
- * @throws {AIError.ValidationError} naming the first problem.
- */
-function checkJudgmentImages(
-	label: string,
-	wire: JudgmentWire,
-	imagesEnabled: boolean,
-	request: JudgmentRequest,
-	imageAssets: JudgmentImageAssets | undefined,
-	modelImageInput?: JudgmentImageInput,
-): void {
-	const assets = Object.values(imageAssets ?? {});
-	if (assets.length > 0 && wire.supportsImageAssets !== true) {
-		throw new AIError.ValidationError(`Native judgment backend ${label} does not support image assets`);
-	}
-	const images = [...(request.images ?? []), ...assets];
-	if (images.length === 0) return;
-	if (!imagesEnabled || wire.images === undefined) {
-		throw new AIError.ValidationError(`Native judgment backend ${label} does not support image inputs`);
-	}
-	if (imageAssets !== undefined && assets.length > 0) {
-		const referenced = referencedImageAssets(request, imageAssets);
-		for (const reference in imageAssets) {
-			if (Object.hasOwn(referenced, reference)) continue;
-			throw new AIError.ValidationError(
-				`Native judgment backend ${label}: image asset ${JSON.stringify(reference)} is not referenced in state, instructions, or criteria`,
-			);
+/** Estimate non-payload serialized JSON overhead (state + largest question chunk + media envelopes + extraBody). */
+function estimateSerializedOverhead(
+	request: CanonicalJudgmentRequest,
+	maxQuestions: number | undefined,
+	extraBody: Record<string, unknown> | undefined,
+): number {
+	const stateBytes = request.state === undefined ? 0 : Buffer.byteLength(JSON.stringify(request.state));
+	const ids = Object.keys(request.questions);
+	let maxChunkQuestionBytes = 0;
+	if (maxQuestions === undefined || ids.length <= maxQuestions) {
+		maxChunkQuestionBytes = Buffer.byteLength(JSON.stringify(request.questions));
+	} else {
+		for (let start = 0; start < ids.length; start += maxQuestions) {
+			const chunk: Questions = idMap();
+			for (const id of ids.slice(start, start + maxQuestions)) chunk[id] = request.questions[id];
+			const bytes = Buffer.byteLength(JSON.stringify(chunk));
+			if (bytes > maxChunkQuestionBytes) maxChunkQuestionBytes = bytes;
 		}
 	}
-	for (const image of images) validateImageInput(image);
-	for (const limits of [wire.images, modelImageInput]) {
-		if (limits === undefined) continue;
-		const violation = imageLimitViolation(images, limits);
-		if (violation !== undefined) throw new AIError.ValidationError(`Native judgment backend ${label} ${violation}`);
+	let mediaEnvelopeBytes = 0;
+	for (const item of request.media) {
+		// Account for JSON keys, mime_type/type wrapper, optional URI, filename, resolution, and document processing.
+		mediaEnvelopeBytes += 48 + Buffer.byteLength(item.mimeType);
+		if (item.uri !== undefined) mediaEnvelopeBytes += Buffer.byteLength(item.uri);
+		if (item.filename !== undefined) mediaEnvelopeBytes += Buffer.byteLength(item.filename);
+		if (item.type === "document" && item.processing !== undefined) {
+			mediaEnvelopeBytes += Buffer.byteLength(JSON.stringify(item.processing));
+		}
 	}
+	const extraBytes = extraBody ? Buffer.byteLength(JSON.stringify(extraBody)) : 0;
+	return stateBytes + maxChunkQuestionBytes + mediaEnvelopeBytes + extraBytes + 64;
 }
 
 /**
  * The route a Bifrost gateway reports serving a request with in place of the model `sent`, or `undefined`.
- *
- * Bifrost writes `x-bifrost-routing-info-requested-provider`/`-requested-model` from what the caller sent
- * (the provider is empty for a bare model) and `x-bifrost-routing-info-provider`/`-model` from the attempt
- * that answered. Only a different model is a route: a bare id Bifrost merely resolved to a provider, or a
- * fallback to the same model on another provider, is not. Headers that do not echo `sent` are ignored.
  */
 export function bifrostGatewayRoute(headers: Headers, sent: string): JudgmentGatewayRoute | undefined {
 	const requestedModel = headers.get("x-bifrost-routing-info-requested-model");
@@ -405,7 +471,9 @@ export function bifrostGatewayRoute(headers: Headers, sent: string): JudgmentGat
 
 export class NativeJudge implements Judge {
 	readonly label: string;
-	/** True when the selected native wire and model or direct-call option permit image input. */
+	/** Resolved multimodal, primitive, and upload capabilities. */
+	readonly capabilities: JudgmentCapabilities;
+	/** Derived convenience flag: true when `capabilities.modalities.image` is present. */
 	readonly supportsImages?: boolean;
 	readonly api: JudgmentApi;
 	readonly provider: string;
@@ -419,13 +487,16 @@ export class NativeJudge implements Judge {
 	readonly #fetch: FetchImpl;
 	readonly #timeoutMs: number;
 	readonly #maxQuestions: number | undefined;
-	readonly #imageInput: JudgmentImageInput | undefined;
 	readonly #extraBody: Record<string, unknown> | undefined;
+	readonly #uploadTimeoutMs: number | undefined;
+	readonly #processingTimeoutMs: number | undefined;
+	readonly #pollIntervalMs: number | undefined;
+	readonly #maxConcurrentUploads: number | undefined;
 
 	constructor(options: NativeJudgeOptions) {
 		this.#apiKey = options.apiKey;
 		this.api = options.api ?? TYPESAFE_PROVIDER;
-		this.#wire = JUDGMENT_WIRES[this.api];
+		this.#wire = options.usePiNativeGateway ? piNativeGatewayWire : JUDGMENT_WIRES[this.api];
 		this.provider = options.provider ?? TYPESAFE_PROVIDER;
 		this.baseUrl = (options.baseUrl ?? typesafeBaseUrl()).replace(/\/+$/, "");
 		this.#basePath = options.basePath ?? "";
@@ -433,14 +504,18 @@ export class NativeJudge implements Judge {
 		this.#headers = options.headers;
 		this.#fetch = options.fetch ?? fetch;
 		this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-		if (options.maxQuestions !== undefined && !(Number.isInteger(options.maxQuestions) && options.maxQuestions > 0)) {
-			throw new RangeError(`NativeJudge maxQuestions must be a positive integer, got ${options.maxQuestions}`);
-		}
-		this.#maxQuestions = options.maxQuestions;
-		this.#imageInput = options.imageInput;
 		this.#extraBody = options.extraBody;
-		const optedIntoImages = options.supportsImages ?? this.#wire.imagesRequireOptIn !== true;
-		if (this.#wire.images !== undefined && optedIntoImages) this.supportsImages = true;
+		this.#uploadTimeoutMs = options.uploadTimeoutMs;
+		this.#processingTimeoutMs = options.processingTimeoutMs;
+		this.#pollIntervalMs = options.pollIntervalMs;
+		this.#maxConcurrentUploads = options.maxConcurrentUploads;
+		this.capabilities = buildDirectCapabilities(this.#wire, options);
+		const resolvedMaxQuestions = this.capabilities.maxQuestions;
+		if (resolvedMaxQuestions !== undefined && !(Number.isInteger(resolvedMaxQuestions) && resolvedMaxQuestions > 0)) {
+			throw new RangeError(`NativeJudge maxQuestions must be a positive integer, got ${resolvedMaxQuestions}`);
+		}
+		this.#maxQuestions = resolvedMaxQuestions;
+		if (this.capabilities.modalities.image !== undefined) this.supportsImages = true;
 		this.label = `${this.provider}/${this.model}`;
 	}
 
@@ -448,28 +523,54 @@ export class NativeJudge implements Judge {
 		request: JudgmentRequest<Q>,
 		options?: NativeJudgeCallOptions,
 	): Promise<JudgmentResult<Q>> {
+		return this.judgeCanonical(normalizeJudgmentRequest(request), options);
+	}
+
+	/** Execute an already normalized {@link CanonicalJudgmentRequest} without re-normalizing attachments. */
+	async judgeCanonical<Q extends Questions>(
+		canonical: CanonicalJudgmentRequest<Q>,
+		options?: NativeJudgeCallOptions,
+	): Promise<JudgmentResult<Q>> {
 		// The state goes to the wire as is, past the message transforms that redact chat requests.
-		const redacted = redactSensitiveInObject(request.state);
-		if (redacted.changed) request = { ...request, state: redacted.result as JudgmentState };
-		checkJudgmentImages(
-			this.label,
-			this.#wire,
-			this.supportsImages === true,
-			request,
-			options?.imageAssets,
-			this.#imageInput,
-		);
-		checkBoxQuestions(request);
-		if (this.#wire.boxes !== true) {
-			for (const id in request.questions) {
-				if (request.questions[id].type !== "box") continue;
-				throw new AIError.ValidationError(`Native judgment backend ${this.label} does not answer box questions`);
-			}
+		let activeRequest = canonical;
+		if (canonical.state !== undefined) {
+			const redacted = redactSensitiveInObject(canonical.state);
+			if (redacted.changed) activeRequest = { ...canonical, state: redacted.result as JudgmentState };
 		}
-		const ids = Object.keys(request.questions);
+		checkReferencedAssets(this.label, activeRequest, options?.imageAssets);
+		checkBoxQuestions(activeRequest, {
+			imageAssetCount: Object.keys(options?.imageAssets ?? {}).length,
+			allowWireOmittedImageIndex: options?.allowWireOmittedImageIndex,
+		});
+		const overhead = estimateSerializedOverhead(activeRequest, this.#maxQuestions, this.#extraBody);
+		const plan = await planJudgmentRequestAsync(this.label, activeRequest, activeRequest.media, this.capabilities, {
+			imageAssets: options?.imageAssets,
+			serializedOverheadBytes: overhead,
+			backendPrefix: "Native judgment backend",
+		});
+
+		const callerSession = options?.mediaSession;
+		const ownedSession =
+			callerSession === undefined && plan.items.length > 0
+				? new JudgmentMediaSession({
+						maxConcurrentUploads: this.#maxConcurrentUploads,
+						uploadTimeoutMs: this.#uploadTimeoutMs,
+						processingTimeoutMs: this.#processingTimeoutMs,
+						pollIntervalMs: this.#pollIntervalMs,
+					})
+				: undefined;
+		const session: JudgmentMediaSessionHandle | undefined = callerSession ?? ownedSession;
+
+		const ids = Object.keys(activeRequest.questions);
 		const cap = this.#maxQuestions;
-		if (cap !== undefined && ids.length > cap) return this.#judgeChunked(request, ids, cap, options);
-		return this.#judgeOnce(request, options);
+		try {
+			if (cap !== undefined && ids.length > cap) {
+				return await this.#judgeChunked(activeRequest, plan, session, ids, cap, options);
+			}
+			return await this.#judgeOnce(activeRequest, plan, session, options);
+		} finally {
+			if (ownedSession) await ownedSession.dispose();
+		}
 	}
 
 	/** Effective image detail for cache identity after applying this wire's forwarding behavior. */
@@ -479,12 +580,12 @@ export class NativeJudge implements Judge {
 
 	/**
 	 * Answer `request` in requests of at most `cap` questions each, {@link CHUNK_PARALLEL} at a time;
-	 * answers merge and usage sums. The first failing chunk aborts its in-flight siblings and stops
-	 * dispatch, so a doomed judgment stops spending; once every chunk settles, the usage of those that
-	 * answered or were rejected goes to `onPartialUsage` before the judgment rejects.
+	 * answers merge and usage sums. All chunks share `session` so oversized files upload once.
 	 */
 	async #judgeChunked<Q extends Questions>(
-		request: JudgmentRequest<Q>,
+		request: CanonicalJudgmentRequest<Q>,
+		plan: JudgmentMediaPlan,
+		session: JudgmentMediaSessionHandle | undefined,
 		ids: string[],
 		cap: number,
 		options: NativeJudgeCallOptions | undefined,
@@ -504,12 +605,12 @@ export class NativeJudge implements Judge {
 		const drain = async (): Promise<void> => {
 			while (next < chunks.length && !signal.aborted) {
 				const index = next++;
-				const chunk = { ...request, questions: chunks[index] };
-				// TypeSafe refuses unreferenced assets: a chunk carries only those its own questions or the state use.
+				const chunk: CanonicalJudgmentRequest = { ...request, questions: chunks[index] };
 				const chunkAssets = imageAssets === undefined ? undefined : referencedImageAssets(chunk, imageAssets);
 				try {
-					results[index] = await this.#judgeOnce(chunk, {
+					results[index] = await this.#judgeOnce(chunk, plan, session, {
 						signal,
+						inferenceTimeoutMs: options?.inferenceTimeoutMs,
 						imageAssets: chunkAssets,
 						priceUsage: options?.priceUsage,
 						onPartialUsage: usage => rejected.push(usage),
@@ -520,7 +621,6 @@ export class NativeJudge implements Judge {
 				}
 			}
 		};
-		// Settle every worker, not just the first failure, so no sibling's billed result goes uncounted.
 		await Promise.allSettled(Array.from({ length: Math.min(CHUNK_PARALLEL, chunks.length) }, drain));
 		const answers: Record<string, Answer> = idMap();
 		let settled = 0;
@@ -540,12 +640,10 @@ export class NativeJudge implements Judge {
 			output += usage.output;
 			cost += usage.cost.total;
 		}
-		// Every chunk failure aborts `failed`, so `signal` carries the first failure or the caller's abort.
 		if (signal.aborted) {
 			if (settled > 0 || rejected.length > 0) options?.onPartialUsage?.(tokenUsage(input, output, cost));
 			throw signal.reason;
 		}
-		// Chunks are routed independently and priced at their own routes; any route marks the judgment as routed.
 		const gatewayRoute = results.find(result => result.gatewayRoute !== undefined)?.gatewayRoute;
 		return {
 			api: this.api,
@@ -558,20 +656,83 @@ export class NativeJudge implements Judge {
 	}
 
 	async #judgeOnce<Q extends Questions>(
-		request: JudgmentRequest<Q>,
+		request: CanonicalJudgmentRequest<Q>,
+		plan: JudgmentMediaPlan,
+		session: JudgmentMediaSessionHandle | undefined,
 		options: NativeJudgeCallOptions | undefined,
 	): Promise<JudgmentResult<Q>> {
-		const encoded = this.#wire.encode(request, this.model, options?.imageAssets);
-		const body = JSON.stringify(this.#extraBody ? { ...encoded, ...this.#extraBody } : encoded);
-		const hasImages = (request.images?.length ?? 0) > 0 || Object.keys(options?.imageAssets ?? {}).length > 0;
+		const hasImages =
+			plan.items.some(entry => entry.item.type === "image") || Object.keys(options?.imageAssets ?? {}).length > 0;
 		const requestHeaders = hasImages ? this.#wire.imageHeaders : undefined;
 		const signal = options?.signal;
+		const maxRequestBytes = this.capabilities.limits?.maxRequestBytes;
+
+		const serializeBody = (prepared: PreparedJudgmentRequest<Q>): string => {
+			const encoded = this.#wire.encode(prepared, this.model, options?.imageAssets);
+			const serialized = JSON.stringify(this.#extraBody ? { ...encoded, ...this.#extraBody } : encoded);
+			if (maxRequestBytes !== undefined) {
+				const byteLength = Buffer.byteLength(serialized);
+				if (byteLength > maxRequestBytes) {
+					throw new AIError.ValidationError(
+						`Native judgment backend ${this.label} serialized request (${byteLength} bytes) exceeds ${maxRequestBytes} byte limit`,
+					);
+				}
+			}
+			return serialized;
+		};
+
+		// When no credential-bound upload is required, prepare inline/URI media once before auth attempts.
+		let staticPrepared: PreparedJudgmentRequest<Q> | undefined;
+		let staticBody: string | undefined;
+		if (!plan.requiresUpload) {
+			const preparedMedia =
+				plan.items.length > 0 && session
+					? await session.prepare(plan, {
+							uploadMode: "none",
+							baseUrl: this.baseUrl,
+							apiKey: "",
+							fetch: this.#fetch,
+							signal,
+						})
+					: [];
+			staticPrepared = { state: request.state, questions: request.questions, media: preparedMedia };
+			staticBody = serializeBody(staticPrepared);
+		}
+
+		let lastPrepared: PreparedJudgmentRequest<Q> = staticPrepared ?? {
+			state: request.state,
+			questions: request.questions,
+			media: [],
+		};
+
 		const { payload, headers } = await withAuth(
 			this.#apiKey,
-			key => this.#attempt(body, key, signal, requestHeaders),
+			async key => {
+				const endpoint = this.#endpoint(key);
+				let body = staticBody;
+				if (body === undefined) {
+					const preparedMedia = await session!.prepare(plan, {
+						uploadMode: this.capabilities.upload,
+						baseUrl: `${endpoint.baseUrl}${this.#basePath}`,
+						apiKey: endpoint.key,
+						fetch: this.#fetch,
+						signal,
+					});
+					lastPrepared = { state: request.state, questions: request.questions, media: preparedMedia };
+					body = serializeBody(lastPrepared);
+				}
+				const inferenceSignal =
+					options?.inferenceTimeoutMs !== undefined
+						? signal
+							? AbortSignal.any([signal, AbortSignal.timeout(options.inferenceTimeoutMs)])
+							: AbortSignal.timeout(options.inferenceTimeoutMs)
+						: signal;
+				return this.#attempt(body, endpoint, inferenceSignal, requestHeaders);
+			},
 			{ signal },
 		);
-		const decoded = this.#wire.decode(payload, request);
+
+		const decoded = this.#wire.decode(payload, lastPrepared);
 		if (!decoded) {
 			throw new AIError.ProviderResponseError(`${this.label} returned a malformed judgment response`, {
 				provider: this.provider,
@@ -580,7 +741,6 @@ export class NativeJudge implements Judge {
 		}
 		const gatewayRoute = bifrostGatewayRoute(headers, this.model);
 		const usage = decoded.usage;
-		// A rejected response was still billed: report its usage before throwing.
 		const reject = (message: string, kind: "content-blocked" | "envelope") => {
 			if (usage.totalTokens > 0 || usage.cost.total > 0) {
 				if (usage.cost.total === 0) options?.priceUsage?.(usage, gatewayRoute);
@@ -598,7 +758,6 @@ export class NativeJudge implements Judge {
 			if (!isAnswerOf(answer, type)) {
 				throw reject(`${this.label} response is missing a "${type}" answer for question "${id}"`, "envelope");
 			}
-			// Wires forward `noul` verbatim; a value outside [0, 1] (NaN included) must not be cached as an answer.
 			if (answer.type === "noul" && !(typeof answer.noul === "number" && answer.noul >= 0 && answer.noul <= 1)) {
 				throw reject(
 					`${this.label} response has an out-of-range "noul" answer for question "${id}": ${answer.noul}`,
@@ -612,18 +771,12 @@ export class NativeJudge implements Judge {
 			api: this.api,
 			provider: this.provider,
 			model: decoded.model ?? this.model,
-			// Each id was checked against its question's type above.
 			answers: answers as JudgmentResult<Q>["answers"],
 			usage,
 			...(gatewayRoute === undefined ? {} : { gatewayRoute }),
 		};
 	}
 
-	/**
-	 * Base URL and bearer for one attempt's credential. A GitHub Copilot credential is a JSON
-	 * envelope: its GitHub token is the bearer and its plan or enterprise endpoint the host, so a
-	 * rotated credential reaches its own account, as on the chat routes.
-	 */
 	#endpoint(key: string): { baseUrl: string; key: string } {
 		if (this.provider !== "github-copilot") return { baseUrl: this.baseUrl, key };
 		return {
@@ -634,11 +787,10 @@ export class NativeJudge implements Judge {
 
 	async #attempt(
 		body: string,
-		key: string,
+		endpoint: { baseUrl: string; key: string },
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
 	): Promise<{ payload: unknown; headers: Headers }> {
-		const endpoint = this.#endpoint(key);
 		const target = this.#wire.target(`${endpoint.baseUrl}${this.#basePath}`, this.model, endpoint.key);
 		const headers: Record<string, string> = {
 			...this.#headers,
@@ -684,11 +836,6 @@ export class NativeJudge implements Judge {
 	}
 }
 
-/**
- * Copilot judge identity: a caller's explicit `Copilot-Integration-Id`, else `COPILOT_INTEGRATION_ID`,
- * replaces the catalog's CLI default (the identity decision routes were verified with), as on the
- * chat routes. Unset keeps the default; judges make no reverse retry on an identity denial.
- */
 function applyCopilotIdentity(
 	headers: Record<string, string>,
 	requestHeaders: Readonly<Record<string, string>> | undefined,
@@ -702,39 +849,33 @@ function applyCopilotIdentity(
 }
 
 /**
- * The {@link NativeJudge} for a catalog judge model: its API's dialect, wire id
- * (`requestModelId ?? id`), base URL, catalog question cap
- * (`judgment-questions-max`), and, for OpenRouter Decisions, the compat
- * `openRouterRouting` (sent as `provider`) and `extraBody` request controls.
- * Shared by the coding agent's judge chain and the auth-gateway System One
- * route so both address a model the same way.
- *
- * @throws ConfigurationError when the model's API is not a judgment API.
+ * The {@link NativeJudge} for a catalog judge model, wiring its API dialect, resolved multimodal
+ * capabilities, question cap, and OpenRouter Decisions routing controls.
  */
 export function createNativeJudge(model: Model, connection: NativeJudgeConnection): NativeJudge {
 	if (!isJudgmentApi(model.api)) {
 		throw new AIError.ConfigurationError(`${model.provider}/${model.id} does not answer native judgments`);
 	}
+	const isPiNativeGateway = model.transport === "pi-native";
+	const capabilities = resolveNativeJudgmentCapabilities(model, {
+		allowUpload: isPiNativeGateway ? false : connection.allowUpload,
+	});
 	return new NativeJudge({
 		...connection,
 		api: model.api,
 		provider: model.provider,
-		model: model.requestModelId ?? model.id,
+		model: isPiNativeGateway ? `${model.provider}/${model.id}` : (model.requestModelId ?? model.id),
 		baseUrl: model.baseUrl,
-		basePath: resolveJudgmentBasePath(model),
+		basePath: isPiNativeGateway ? "" : resolveJudgmentBasePath(model),
 		maxQuestions: resolveJudgmentQuestionsMax(model),
-		supportsImages: nativeJudgmentSupportsImages(model),
+		supportsImages: capabilities?.modalities.image !== undefined,
 		imageInput: resolveJudgmentImageInput(model),
-		extraBody: openRouterDecisionsBody(model),
+		capabilities,
+		extraBody: isPiNativeGateway ? undefined : openRouterDecisionsBody(model),
+		usePiNativeGateway: isPiNativeGateway,
 	});
 }
 
-/**
- * OpenRouter Decisions request controls from the model's configured compat, in the chat vocabulary:
- * `openRouterRouting` becomes `provider`, then `extraBody` overlays the body as on chat requests.
- * Judgment APIs resolve no compat, so the sparse user `compatConfig` is the source. Applied under any
- * base URL: the Decisions API is OpenRouter's own, and relays forward the body to it.
- */
 function openRouterDecisionsBody(model: Model): Record<string, unknown> | undefined {
 	const config = model.compatConfig;
 	if (model.api !== "openrouter-decisions" || !config) return undefined;

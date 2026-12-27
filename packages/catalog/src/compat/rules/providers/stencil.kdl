@@ -359,8 +359,14 @@ provider "stencil" {
 			max-side 1568
 		}
 	}
+	models "jev-1.13.0" {
+		// Box questions require Jev 1.14+.
+		judgment-question-types "noul" "choice" "score"
+	}
 	models "gemini-decision-*" {
 		kind "judge"
+		judgment-question-types "noul" "choice" "score"
+		judgment-upload "none"
 		// Cloud's 16 MiB body cap, counted as base64 with room for the questions.
 		judgment-image-input {
 			mime-types "image/png,image/jpeg,image/webp,image/gif"

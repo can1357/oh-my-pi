@@ -14,11 +14,12 @@ await completion(prompt, { model?: "default"|"smol"|"slow"|"m<N>"|"@role", syste
 {% endif %}
 {% endif %}
 {% if py %}
-await judge(state, questions, *, images?=[path | ImageContent, …]) → `{id: answer}`
+await judge(state, questions, *, images?=..., audio?=..., videos?=..., documents?=..., media?=...) → `{id: answer}`
 {% else %}
-await judge(state, questions, { images?: [path | ImageContent, …] }) → `{id: answer}`
+await judge(state, questions, { images?, audio?, videos?, documents?, media? }) → `{id: answer}`
 {% endif %}
-    Typed judgment over one `state` (non-empty {% if py %}str{% else %}string{% endif %} | JSON object | JSON array).
+    Typed judgment over one `state` ({% if py %}str{% else %}string{% endif %} | JSON object | JSON array | {% if py %}None{% else %}null{% endif %} when evaluating media alone on a media-only backend).
+    - Pass split fields (`images`, `audio`, `videos`, `documents`) or an ordered `media` list (mutually exclusive) of local paths, HTTP(S) URIs, or structured attachment objects (`{ path | uri | data, mimeType?, resolution?, processing?, detail? }`).
     - Every question sees the same state and is answered independently: batch independent questions into one call.
     - Cheap and fast (TypeSafe when credentialed, else the tiny/smol chat model); prefer over `completion()` for classification, yes/no, ranking.
     - Two or more states → `{% if py %}judge_batch{% else %}judgeBatch{% endif %}`, never a loop of `judge()`.
@@ -31,15 +32,15 @@ await judge(state, questions, { images?: [path | ImageContent, …] }) → `{id:
       `{type: "box", instructions, image?: 0}` → `{box: {top, bottom, left, right}, confidence}`: where the target `instructions` names is in `images[image]`, edges as 0–1 fractions of its height and width
         (TypeSafe Jev 1.14+ only; ask a `bool` first when the target may be absent, since a box always comes back)
 {% if py and js %}
-    JS: ONE trailing object — `await judge(state, questions, { images })`.
+    JS: ONE trailing object — `await judge(state, questions, { images, audio, videos, documents, media })`.
 {% endif %}
 {% if py %}
-judge_batch(states, questions, *, concurrency?=32, retries?=1, min_ok?=1, intent?=None, images?={key: [path | ImageContent, …]}) → JudgmentBatch
+judge_batch(states, questions, *, concurrency?=32, retries?=1, min_ok?=1, intent?=None, images?=..., audio?=..., videos?=..., documents?=..., media?=...) → JudgmentBatch
 {% else %}
-await judgeBatch(states, questions, { intent?, concurrency?, retries?, minOk?, images?: {key: [path | ImageContent, …]} }) → JudgmentBatch
+await judgeBatch(states, questions, { intent?, concurrency?, retries?, minOk?, images?, audio?, videos?, documents?, media? }) → JudgmentBatch
 {% endif %}
-    Images accept local paths or embedded `ImageContent`; batch attachments map each state key to its list (array inputs use zero-based index keys).
-    Image requests skip candidates without image support, never silently drop images, and fail if no compatible judge remains.
+    Media attachments accept local paths, HTTP(S) URIs, or structured attachment objects; batch attachments map each state key to its list (array inputs use zero-based index keys).
+    Multimodal requests skip candidates without support for the requested modalities, never silently drop media, and fail if no compatible judge remains.
     Same `questions` over every state (`{key: state}` or a list keyed by index), run and owned by the host — it outlives the cell.
     - `concurrency` is capped at 32.
     - `intent` is an optional nonempty progress/job label (default `"Judging"`).
@@ -60,7 +61,7 @@ await judgeBatch(states, questions, { intent?, concurrency?, retries?, minOk?, i
 {% endif %}
     - `{% if py %}judge_batch.attach(id){% else %}await judgeBatch.attach(id){% endif %}` re-creates the ref after a reset.
 {% if py and js %}
-    JS: ONE trailing object — `b = await judgeBatch(states, questions, { intent, concurrency, retries, minOk, images })`.
+    JS: ONE trailing object — `b = await judgeBatch(states, questions, { intent, concurrency, retries, minOk, images, audio, videos, documents, media })`.
     - `await` every `b` method except `drainIter`, which you iterate with `for await (const [k, item] of b.drainIter({ timeout }))`.
     - `drain` yields `[key, item]` arrays.
     - `await judgeBatch.attach(id)`.

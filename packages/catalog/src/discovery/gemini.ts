@@ -98,7 +98,14 @@ export async function fetchGeminiModels(
 	const maxPages = normalizePositiveInt(options.maxPages, DEFAULT_MAX_PAGES);
 
 	const bundledById = new Map(
-		getBundledModels("google").map(model => [model.id, toModelSpec(model as Model<"google-generative-ai">)]),
+		getBundledModels("google")
+			.filter(model => model.api === "google-generative-ai")
+			.map(model => [model.id, toModelSpec(model as Model<"google-generative-ai">)]),
+	);
+	const nonGenerativeIds = new Set(
+		getBundledModels("google")
+			.filter(model => model.api !== "google-generative-ai")
+			.map(model => model.id),
 	);
 	const modelsById = new Map<string, ModelSpec<"google-generative-ai">>();
 	const seenTokens = new Set<string>();
@@ -133,7 +140,7 @@ export async function fetchGeminiModels(
 		}
 
 		for (const item of parsed.models) {
-			const model = normalizeModel(item, baseUrl, bundledById);
+			const model = normalizeModel(item, baseUrl, bundledById, nonGenerativeIds);
 			if (model) {
 				modelsById.set(model.id, model);
 			}
@@ -193,9 +200,10 @@ function normalizeModel(
 	item: GeminiModelListItem,
 	baseUrl: string,
 	bundledById: Map<string, ModelSpec<"google-generative-ai">>,
+	nonGenerativeIds: ReadonlySet<string>,
 ): ModelSpec<"google-generative-ai"> | null {
 	const id = normalizeModelId(item.name);
-	if (!id) {
+	if (!id || nonGenerativeIds.has(id)) {
 		return null;
 	}
 	if (!supportsTextGeneration(item.supportedGenerationMethods)) {

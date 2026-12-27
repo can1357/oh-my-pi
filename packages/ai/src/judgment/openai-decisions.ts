@@ -3,25 +3,13 @@
  *
  * The API asks the same three question kinds as System One under other
  * names, as an ordered list instead of an id map, so requests and answers are
- * translated both ways:
- *
- * | System One                                  | Decisions                                     |
- * | ------------------------------------------- | --------------------------------------------- |
- * | `state` (text or JSON)                      | `input` text (JSON serialized), or `input_text` for images |
- * | separate images                            | ordered `input_image` data URLs in user input |
- * | question id                                 | `name`, echoed on its answer                  |
- * | `noul` + optional yes/no `criteria`         | `predicate`; criteria fold into instructions  |
- * | `choice` `criteria` option → rubric         | `choices: [{ value, description? }]`          |
- * | `score` `criteria` level descriptions       | `levels: [{ label }]`, lowest first           |
- * | `noul` answer `noul`                        | `predicate` answer `probability`              |
- * | `probabilities` map by option / level index | `probabilities: [{ value, probability }]`     |
- *
- * A `refusal` answer marks a question the model declined. Billing is input
- * tokens only, so cost is priced from the catalog model.
+ * translated both ways. Supports inline image data URLs, remote HTTP(S) image
+ * URLs, optional `detail`, and image-only evaluation.
  */
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { embeddedImageDataUrl } from "../images/shared";
+import { hasJudgmentState } from "./media";
 import predicateTemplate from "./openai-decisions-predicate.md" with { type: "text" };
 import { type Answer, idMap, type Question, tokenUsage } from "./types";
 import { finiteNumber, type JudgmentWire } from "./wire";
@@ -105,27 +93,49 @@ function decodeAnswer(entry: Record<string, unknown>): Answer | undefined {
 /** OpenAI's `/v1/decisions` route. */
 export const openaiDecisionsWire: JudgmentWire = {
 	// https://developers.openai.com/api/reference/resources/decisions/methods/create/
-	images: { maxCount: 128 },
+	capabilities: {
+		modalities: {
+			image: {
+				maxCount: 128,
+				uriKinds: ["https"],
+				supportsDetail: true,
+			},
+		},
+		questionTypes: ["noul", "choice", "score"],
+		allowsMediaOnly: true,
+		upload: "none",
+	},
 	target: (baseUrl, _model, key) => ({ url: `${baseUrl}/decisions`, token: key }),
 	encode: (request, model) => {
-		const state = typeof request.state === "string" ? request.state : JSON.stringify(request.state);
+		const stateText = hasJudgmentState(request.state)
+			? typeof request.state === "string"
+				? request.state
+				: JSON.stringify(request.state)
+			: undefined;
+		let input: unknown;
+		if (request.media.length === 0) {
+			input = stateText ?? "";
+		} else {
+			const content: Record<string, unknown>[] = [];
+			if (stateText !== undefined) content.push({ type: "input_text", text: stateText });
+			for (const item of request.media) {
+				if (item.type !== "image") {
+					throw new AIError.ValidationError(`OpenAI Decisions does not support ${item.type} inputs`);
+				}
+				content.push({
+					type: "input_image",
+					image_url:
+						item.kind === "uri"
+							? item.uri
+							: embeddedImageDataUrl({ type: "image", data: item.data, mimeType: item.mimeType }),
+					...(item.detail !== undefined ? { detail: item.detail } : {}),
+				});
+			}
+			input = [{ role: "user", content }];
+		}
 		return {
 			model,
-			input: request.images?.length
-				? [
-						{
-							role: "user",
-							content: [
-								{ type: "input_text", text: state },
-								...request.images.map(image => ({
-									type: "input_image",
-									image_url: embeddedImageDataUrl(image),
-									...(image.detail !== undefined ? { detail: image.detail } : {}),
-								})),
-							],
-						},
-					]
-				: state,
+			input,
 			questions: Object.entries(request.questions).map(([name, question]) => encodeQuestion(name, question)),
 		};
 	},

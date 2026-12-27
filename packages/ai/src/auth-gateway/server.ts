@@ -851,7 +851,7 @@ interface ModelListRow {
 	display_name: string;
 	context_length?: number;
 	max_output_tokens?: number;
-	input_modalities: ("text" | "image" | "audio")[];
+	input_modalities: ("text" | "image" | "audio" | "video" | "document")[];
 	supports_tools?: boolean;
 }
 
@@ -875,8 +875,11 @@ function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 			owned_by: model.provider,
 			api: model.api,
 			display_name: model.name,
-			// The gateway's chat parsers take no video.
-			input_modalities: model.input.filter(modality => modality !== "video"),
+			// The gateway's chat parsers take no video or document; judge models preserve their supported modalities.
+			input_modalities:
+				modelKind(model) === "judge"
+					? [...model.input]
+					: model.input.filter(modality => modality !== "video" && modality !== "document"),
 		};
 		if (modelKind(model) !== "chat") row.kind = modelKind(model);
 		if (model.contextWindow != null) row.context_length = model.contextWindow;

@@ -920,16 +920,24 @@ if "__omp_prelude_loaded__" not in globals():
         if not isinstance(questions, dict):
             raise TypeError("judge(state, questions) expects questions as a dict keyed by id")
 
-    async def judge(state, questions, *, images=None):
-        """Answer typed questions over one ``state``; returns ``{id: answer}`` (choice/bool/score/box).
+    async def judge(state, questions, *, images=None, audio=None, videos=None, documents=None, media=None):
+        """Answer typed questions over ``state`` and/or multimodal attachments; returns ``{id: answer}``.
 
-        ``images`` is a list of local-path strings or embedded
-        ``{"type": "image", "data": ..., "mimeType": ...}`` attachments.
+        Pass split fields (``images``, ``audio``, ``videos``, ``documents``) or ordered ``media``
+        as lists of local-path strings, HTTP(S) URIs, or structured attachment dicts. ``state`` may
+        be ``None`` when evaluating media alone on a media-only capable backend.
         """
         _check_questions(questions)
         args = {"state": state, "questions": questions}
-        if images is not None:
-            args["images"] = images
+        for field, value in (
+            ("images", images),
+            ("audio", audio),
+            ("videos", videos),
+            ("documents", documents),
+            ("media", media),
+        ):
+            if value is not None:
+                args[field] = value
         result = await _omp_asyncio.to_thread(_bridge_call, "__judge__", args)
         if not isinstance(result, dict) or not isinstance(result.get("answers"), dict):
             raise RuntimeError("judge() did not return answers")
@@ -994,13 +1002,23 @@ if "__omp_prelude_loaded__" not in globals():
 
         def results(self):
             """``{key: answers}`` for every item judged so far."""
-            result = self._call("results")
-            return result.get("results", {}) if isinstance(result, dict) else {}
+            result = self._call("results", typedKeys=True)
+            if not isinstance(result, dict):
+                return {}
+            entries = result.get("entries")
+            if isinstance(entries, list):
+                return {entry[0]: entry[1] for entry in entries if isinstance(entry, list) and len(entry) == 2}
+            return result.get("results", {})
 
         def failed(self):
             """``{key: error}`` for every item that failed so far."""
-            result = self._call("failed")
-            return result.get("failed", {}) if isinstance(result, dict) else {}
+            result = self._call("failed", typedKeys=True)
+            if not isinstance(result, dict):
+                return {}
+            entries = result.get("entries")
+            if isinstance(entries, list):
+                return {entry[0]: entry[1] for entry in entries if isinstance(entry, list) and len(entry) == 2}
+            return result.get("failed", {})
 
         def cancel(self):
             result = self._call("cancel")
@@ -1028,6 +1046,10 @@ if "__omp_prelude_loaded__" not in globals():
         questions,
         *,
         images=None,
+        audio=None,
+        videos=None,
+        documents=None,
+        media=None,
         concurrency=None,
         retries=None,
         min_ok=None,
@@ -1035,12 +1057,9 @@ if "__omp_prelude_loaded__" not in globals():
     ):
         """Judge every state with the same ``questions`` on the host; returns a ``JudgmentBatch`` to drain across cells.
 
-        ``states`` is ``{key: state}`` or a list (keys are indices). ``intent`` is an
-        optional nonempty progress/job label. Item failures land in ``JudgmentItem.error``;
-        only a run that dies wholesale raises from ``drain()``.
-
-        ``images`` optionally maps state keys to lists of local-path strings or embedded
-        ``{"type": "image", "data": ..., "mimeType": ...}`` attachments.
+        ``states`` is ``{key: state}`` or a list (keys are indices; ``None`` allowed when media is provided).
+        ``images``, ``audio``, ``videos``, ``documents``, or ordered ``media`` optionally map state keys to
+        lists of local paths, HTTP(S) URIs, or structured attachment dicts.
         """
         _check_questions(questions)
         if intent is not None and (
@@ -1053,16 +1072,24 @@ if "__omp_prelude_loaded__" not in globals():
             items = [{"key": index, "state": state} for index, state in enumerate(states)]
         else:
             raise TypeError("judge_batch(states, questions) expects states as a dict or list")
-        if images is not None:
-            if not isinstance(images, dict):
-                raise TypeError("judge_batch() images must be a dict keyed by input key")
-            item_keys = {item["key"] for item in items}
-            for key in images:
+        item_keys = {item["key"] for item in items}
+        for field, mapping in (
+            ("images", images),
+            ("audio", audio),
+            ("videos", videos),
+            ("documents", documents),
+            ("media", media),
+        ):
+            if mapping is None:
+                continue
+            if not isinstance(mapping, dict):
+                raise TypeError(f"judge_batch() {field} must be a dict keyed by input key")
+            for key in mapping:
                 if key not in item_keys:
-                    raise ValueError(f"images contains unknown input key {json.dumps(key)}")
+                    raise ValueError(f"{field} contains unknown input key {json.dumps(key)}")
             for item in items:
-                if item["key"] in images:
-                    item["images"] = images[item["key"]]
+                if item["key"] in mapping:
+                    item[field] = mapping[item["key"]]
         args = {"op": "create", "items": items, "questions": questions}
         if concurrency is not None:
             args["concurrency"] = int(concurrency)

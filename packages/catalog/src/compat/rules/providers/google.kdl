@@ -12,12 +12,20 @@ provider "google" {
 
 	seed api="google-decisions" base-url="https://generativelanguage.googleapis.com/v1beta" bundle="always" {
 		// Decisions API (`POST /v1beta/decisions`, Gemini Developer API only,
-		// aistudio.google.com/docs/decisions-api) answers typed questions with
-		// Gemini Decision 1 over text and image input. Billed $0.10 per 1M input
-		// tokens, no output charge; 262,144-token window across input and questions.
+		// aistudio.google.com/docs/decisions-api) answers typed questions over
+		// text, image, audio, video, and PDF document input. Billed $0.10 per 1M
+		// input tokens, no output charge; 262,144-token window across input and
+		// questions.
 		model "gemini-decision-1" name="Gemini Decision 1" {
 			reasoning #false
-			input "text" "image"
+			input "text" "image" "audio" "video" "document"
+			cost input=0.1 output=0 cache-read=0 cache-write=0
+			limits context=262144
+			supports-tools #false
+		}
+		model "gemini-decision-2" name="Gemini Decision 2" {
+			reasoning #false
+			input "text" "image" "audio" "video" "document"
 			cost input=0.1 output=0 cache-read=0 cache-write=0
 			limits context=262144
 			supports-tools #false
@@ -63,7 +71,10 @@ provider "google" {
 	models "gemini-3.1-flash-lite-image" "gemini-nano-banana-3" {
 		kind "image"
 	}
-	models "gemini-decision-1" {
+	models "gemini-decision-1" "gemini-decision-2" {
 		kind "judge"
+		judgment-question-types "noul" "choice" "score"
+		judgment-media-only #true
+		judgment-upload "google-files"
 	}
 }
