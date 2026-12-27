@@ -261,7 +261,7 @@ async function bindFactory(
  * Action methods delegate to the shared runtime.
  */
 class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
-	readonly supportsFinalToolCall = true as const;
+	readonly supportsFinalToolCall = true;
 	readonly logger = logger;
 	readonly typebox = TypeBox;
 	readonly arktype = type;

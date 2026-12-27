@@ -696,33 +696,23 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 
 		if (this.runner.hasHandlers("tool_call_final")) {
 			try {
-				const session = this.runner.sessionId;
-				const cwd = this.runner.cwd;
-				const snapshot = JSON.stringify(approvalArgs(privateParams, context));
-				const veto = await this.runner.emitToolCall(
+				const veto = await this.runner.emitFinalToolCall(
 					{
 						type: "tool_call_final",
 						toolName,
 						toolCallId,
-						parentToolCallId: context?.parentToolCallId,
+						...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 						input: normalizeToolEventInput(
 							toolName,
-							resolveToolEventInput(this.tool, this.#observableArgs(privateParams, context)),
+							resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context)),
 						),
-						approvalMode,
 						masked: privateApproval,
 					},
 					signal,
 					this.#agent,
 				);
 				if (veto?.block) throw new Error(veto.reason || "Final tool check refused execution");
-				if (
-					!this.runner.continuesSession(session) ||
-					cwd !== this.runner.cwd ||
-					snapshot !== JSON.stringify(approvalArgs(privateParams, context))
-				) {
-					throw new Error("Tool input, session or working directory changed during the final tool check");
-				}
+				checkApprovalContext();
 			} catch (error) {
 				cancelPreflight();
 				throw error;

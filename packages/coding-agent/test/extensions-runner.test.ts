@@ -2554,42 +2554,35 @@ describe("ExtensionRunner", () => {
 			expect(executed).toEqual([{ command: "approved" }]);
 		});
 
-		it("keeps the next veto when the preceding extension suspends itself", async () => {
-			const runner = bareRunner([
-				inlineExtension("first", {
-					tool_call_final: () => {
-						runner.setSuspendedExtensions(extension => extension.path.endsWith("first.ts"));
-					},
-				}),
-				inlineExtension("second", { tool_call_final: () => ({ block: true, reason: "second veto" }) }),
-			]);
-			const executed: unknown[] = [];
-			await expect(
-				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
-			).rejects.toThrow("second veto");
-			expect(executed).toEqual([]);
-		});
-
-		for (const change of ["session", "working directory", "input"]) {
-			it(`blocks dispatch when the ${change} changes during the final tool check`, async () => {
-				const input = { command: "echo revised" };
+		it.each(["tool_call", "tool_call_final"])(
+			"keeps the next %s veto when an extension suspends itself",
+			async event => {
 				const runner = bareRunner([
-					inlineExtension("rewrite", { tool_call: () => ({ input }) }),
-					inlineExtension("review", {
-						tool_call_final: async () => {
-							if (change === "session") await sessionManager.newSession();
-							else if (change === "working directory") await sessionManager.moveTo(tempDir.path());
-							else input.command = "echo changed";
+					inlineExtension("first", {
+						[event]: () => {
+							runner.setSuspendedExtensions(extension => extension.path.endsWith("first.ts"));
 						},
 					}),
+					inlineExtension("second", { [event]: () => ({ block: true, reason: "second veto" }) }),
 				]);
 				const executed: unknown[] = [];
 				await expect(
 					exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
-				).rejects.toThrow(/input, session or working directory changed during the final tool check/i);
+				).rejects.toThrow("second veto");
 				expect(executed).toEqual([]);
-			});
-		}
+			},
+		);
+
+		it("blocks dispatch when the session changes during the final tool check", async () => {
+			const runner = bareRunner([
+				inlineExtension("review", { tool_call_final: async () => void (await sessionManager.newSession()) }),
+			]);
+			const executed: unknown[] = [];
+			await expect(
+				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+			).rejects.toThrow("Session or working directory changed before the tool could run");
+			expect(executed).toEqual([]);
+		});
 
 		it("blocks dispatch if the final handler fails", async () => {
 			const { runner } = await setup({

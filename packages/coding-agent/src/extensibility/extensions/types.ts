@@ -1890,8 +1890,7 @@ export interface FinalToolCallEvent extends ToolEventIdentity {
 	type: "tool_call_final";
 	toolName: string;
 	input: Record<string, unknown>;
-	approvalMode: ApprovalMode;
-	/** The approval input differs from the observable input due to secret handling. */
+	/** The tool runs with named secrets that `input` shows as placeholders. */
 	masked: boolean;
 }
 

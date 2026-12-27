@@ -2870,9 +2870,7 @@ export class ExtensionRunner {
 	}
 
 	/**
-	 * `tool_call` handlers can revise the input and contribute passive context before approval.
-	 * `tool_call_final` handlers can only veto dispatch after approval. Each sees its own copy
-	 * of the final event; the runner ignores all non-blocking results.
+	 * Run one pre-execution handler (`tool_call`, `tool_call_final`).
 	 *
 	 * Each handler is bounded by `extensionHandlers.toolCallTimeoutMs` (default
 	 * 30s). This matches the timeout policy already applied to `emitToolResult` and every
@@ -2885,50 +2883,82 @@ export class ExtensionRunner {
 	 * symmetric with the existing error path below and safer for a
 	 * pre-execution gate — an unresponsive extension MUST NOT be treated as
 	 * silent consent to run the tool.
-	 *
-	 * `agent` overrides `ctx.agent` when the tool runs for another agent sharing this runner.
 	 */
-	async emitToolCall(
+	#runToolCallHandler(
+		handler: (event: ToolCallEvent | FinalToolCallEvent, ctx: ExtensionContext) => Promise<unknown>,
 		event: ToolCallEvent | FinalToolCallEvent,
-		signal?: AbortSignal,
-		agent?: ExtensionAgentIdentity,
+		ctx: ExtensionContext,
+		ext: Extension,
+		signal: AbortSignal | undefined,
 	): Promise<ToolCallEventResult | undefined> {
-		const ctx = this.createContext(undefined, undefined, agent);
 		const timeoutMs = normalizeHandlerTimeout(
 			(this.settings ? cfgExtensionHandlersToolCallTimeoutMs.get(this.settings) : undefined) ??
 				extensionHandlerTimeoutMs,
 		);
+		return this.#runHandlerWithTimeout(
+			handler,
+			event,
+			ctx,
+			ext,
+			timeoutMs,
+			(kind, message) => ({
+				block: true,
+				reason:
+					kind === "timeout"
+						? `Extension ${ext.path} timed out after ${timeoutMs}ms`
+						: `Extension ${ext.path} failed: ${message}`,
+			}),
+			signal,
+		) as Promise<ToolCallEventResult | undefined>;
+	}
+
+	/**
+	 * Emit `tool_call_final` after rewrites and approval; returns the first veto. Each handler gets its own
+	 * copy of the event, and every other result is ignored.
+	 */
+	async emitFinalToolCall(
+		event: FinalToolCallEvent,
+		signal?: AbortSignal,
+		agent?: ExtensionAgentIdentity,
+	): Promise<ToolCallEventResult | undefined> {
+		const ctx = this.createContext(undefined, undefined, agent);
+		// Copied: a handler that suspends an extension splices the live list.
+		for (const ext of this.extensions.slice()) {
+			if (this.#suspendedExtensions.has(ext)) continue;
+			for (const handler of ext.handlers.get("tool_call_final") ?? []) {
+				const result = await this.#runToolCallHandler(handler, structuredClone(event), ctx, ext, signal);
+				if (result?.block) return result;
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * Emit a `tool_call` event to every subscribed extension before the tool executes.
+	 *
+	 * `agent` overrides `ctx.agent` when the tool runs for another agent sharing this runner.
+	 */
+	async emitToolCall(
+		event: ToolCallEvent,
+		signal?: AbortSignal,
+		agent?: ExtensionAgentIdentity,
+	): Promise<ToolCallEventResult | undefined> {
+		const ctx = this.createContext(undefined, undefined, agent);
 		let result: ToolCallEventResult | undefined;
 		const aggregated = { input: undefined as ToolCallEventResult["input"], additionalContext: [] as string[] };
 
-		// A suspension during an asynchronous final check must not skip the next veto.
-		const extensions = event.type === "tool_call_final" ? this.extensions.slice() : this.extensions;
-		for (const ext of extensions) {
-			const handlers = ext.handlers.get(event.type);
+		// Copied: a handler that suspends an extension splices the live list.
+		for (const ext of this.extensions.slice()) {
+			if (this.#suspendedExtensions.has(ext)) continue;
+			const handlers = ext.handlers.get("tool_call");
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
-				const handlerResult = (await this.#runHandlerWithTimeout(
-					handler,
-					event.type === "tool_call_final" ? structuredClone(event) : event,
-					ctx,
-					ext,
-					timeoutMs,
-					(kind, message) => ({
-						block: true,
-						reason:
-							kind === "timeout"
-								? `Extension ${ext.path} timed out after ${timeoutMs}ms`
-								: `Extension ${ext.path} failed: ${message}`,
-					}),
-					signal,
-				)) as ToolCallEventResult | undefined;
-
+				const handlerResult = await this.#runToolCallHandler(handler, event, ctx, ext, signal);
 				if (!handlerResult) continue;
 				if (handlerResult.block) {
 					return handlerResult;
 				}
-				if (event.type === "tool_call_final") continue;
 				const { additionalContext: _context, input: _input, ...controlResult } = handlerResult;
 				accumulateToolCallResult(aggregated, handlerResult);
 				result = controlResult;
