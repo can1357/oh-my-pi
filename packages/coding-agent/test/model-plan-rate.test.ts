@@ -11,6 +11,7 @@ import {
 	pickerPrice,
 	previewPrice,
 } from "../src/modes/view-model/overlays/model-browser";
+import { plainText } from "../src/ui/styles/panels/common";
 
 const NOW = Date.UTC(2027, 0, 1);
 const CHANGE = Date.UTC(2027, 0, 15);
@@ -74,17 +75,17 @@ test("the model picker shows an extension model's plan rate and its next dated c
 	setSystemTime(NOW);
 	const { storage, priced, planOnly } = await registeredModels();
 	try {
-		expect(pickerPrice(priced)).toBe("$3·15 2×");
-		expect(previewPrice(priced)).toBe("$3 in · $15 out per M 2× (1× from 2027-01-15)");
+		expect(plainText(pickerPrice(priced))).toBe("$3·15 2×");
+		expect(plainText(previewPrice(priced))).toBe("$3 in · $15 out per M 2× (1× from 2027-01-15)");
 		expect(nextPriceChange(priced)).toBe(CHANGE);
 		// No dollar price, but the plan still meters it: not free, and the multiplier carries no token unit.
-		expect(pickerPrice(planOnly)).toBe("0.5×");
-		expect(formatCostDetail(planOnly)).toBe("0.5×");
-		expect(previewPrice(planOnly)).toBe("0.5×");
+		expect(plainText(pickerPrice(planOnly))).toBe("0.5×");
+		expect(plainText(formatCostDetail(planOnly))).toBe("0.5×");
+		expect(plainText(previewPrice(planOnly))).toBe("0.5×");
 		expect(isFreeModel(planOnly)).toBe(false);
 
 		setSystemTime(CHANGE);
-		expect(pickerPrice(priced)).toBe("$3·15 1×");
+		expect(plainText(pickerPrice(priced))).toBe("$3·15 1×");
 	} finally {
 		storage.close();
 	}
@@ -112,7 +113,7 @@ test("a registered row replacing a bundled model keeps its plan rate", async () 
 			],
 		});
 		const row = registry.getAll().find(model => model.provider === "openai" && model.id === bundled.id)!;
-		expect(pickerPrice(row)).toBe("$3·15 2×");
+		expect(plainText(pickerPrice(row))).toBe("$3·15 2×");
 	} finally {
 		storage.close();
 	}
@@ -120,23 +121,25 @@ test("a registered row replacing a bundled model keeps its plan rate", async () 
 
 test("a declared pricing state shows the plan rate beside it and is not free while the plan meters it", () => {
 	const included = planModel("included", { pricingStatus: "included", planRate: { rate: 2 } });
-	expect(pickerPrice(included)).toBe("included 2×");
-	expect(formatCostDetail(included)).toBe("included 2×");
+	expect(plainText(pickerPrice(included))).toBe("included 2×");
+	expect(plainText(formatCostDetail(included))).toBe("included 2×");
+	const listed = planModel("listed", { cost: PRICED, pricingStatus: "included", planRate: { rate: 2 } });
+	expect(pickerPrice(listed)).toEqual([{ s: "strike", t: "$3·15" }, { t: " 2×" }]);
 	const declaredFree = planModel("declared-free", { pricingStatus: "free", planRate: { rate: 2 } });
-	expect(pickerPrice(declaredFree)).toBe("2×");
+	expect(plainText(pickerPrice(declaredFree))).toBe("2×");
 	expect(isFreeModel(declaredFree)).toBe(false);
 });
 
 test("the preview names a plan draw that starts on a model free until then", () => {
 	setSystemTime(NOW);
 	const later = planModel("metered-later", { planRate: { rate: 0, changes: [{ effectiveFrom: CHANGE, rate: 2 }] } });
-	expect(pickerPrice(later)).toBe("free");
-	expect(previewPrice(later)).toBe("free (2× from 2027-01-15)");
+	expect(plainText(pickerPrice(later))).toBe("free");
+	expect(plainText(previewPrice(later))).toBe("free (2× from 2027-01-15)");
 });
 
 test("a plan-rate change dated past the Date range is neither shown nor awaited", () => {
 	setSystemTime(NOW);
 	const far = planModel("far", { cost: PRICED, planRate: { rate: 1, changes: [{ effectiveFrom: 9e15, rate: 3 }] } });
-	expect(previewPrice(far)).toBe("$3 in · $15 out per M 1×");
+	expect(plainText(previewPrice(far))).toBe("$3 in · $15 out per M 1×");
 	expect(nextPriceChange(far)).toBe(Number.POSITIVE_INFINITY);
 });
