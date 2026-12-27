@@ -3,6 +3,7 @@ import type { SummaryResult } from "@oh-my-pi/pi-natives";
 import type { ShapeInput } from "../../spotlight/types";
 import { formatNumberedLine } from "../hashline-format";
 import { parseLineRanges } from "../line-ranges";
+import type { OutputRows } from "../../edit/store";
 import type { OutputMeta } from "../output-meta-format";
 import type { TruncationResult } from "../streaming-output";
 import type { CfgReadDetails } from "./cfg-render";
@@ -13,6 +14,8 @@ export type ReadTruncationStats = Omit<TruncationResult, "content">;
 
 /** The source window a text read showed, on the result's details (never serialized), for Spotlight shaping. */
 export const kSpotlightWindow = Symbol("read.spotlightWindow");
+/** The rows a text read returned from editable files, until `read` credits them. Never serialized. */
+export const kReadRows = Symbol("read.rows");
 
 /** Display metadata for file and URL reads. */
 export interface ReadToolDetails extends Pick<ToolFileTargets, "readTarget"> {
@@ -35,6 +38,7 @@ export interface ReadToolDetails extends Pick<ToolFileTargets, "readTarget"> {
 	raw?: boolean;
 	/** Internal Spotlight source window; symbol-keyed so it is not serialized with the tool result. */
 	[kSpotlightWindow]?: ShapeInput["read"];
+	[kReadRows]?: OutputRows[];
 	url?: string;
 	finalUrl?: string;
 	contentType?: string;
