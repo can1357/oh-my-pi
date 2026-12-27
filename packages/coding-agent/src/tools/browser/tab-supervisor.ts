@@ -16,6 +16,7 @@ import type { CDPSession, Target, Viewport } from "puppeteer-core";
 import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-client";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { webpExclusionForModel } from "../../utils/image-input";
+import { redactUrlForLog } from "../../utils/redact-url";
 import hiddenFramesNotice from "../../prompts/tools/browser-hidden-frames.md" with { type: "text" };
 import type { ToolSession } from "../index";
 import { expandPath } from "../path-utils";
@@ -75,7 +76,7 @@ import { cfgBrowserScreenshotDir } from "./settings";
 import { renderTabCall, type TabCallStep } from "./tab-call";
 import { listTernBlocks, noTernBlockError, pickTernBlock } from "./tern/blocks";
 import type * as Tern from "./tern/tern-tab";
-import { TernError } from "./tern/wire";
+import { TernError, TernPageUnfinishedError } from "./tern/wire";
 import { newUploadStagingDir, removeUploadStaging, sweepUploadStaging } from "./upload-files";
 import { WebKitUnavailableError } from "./webkit/host";
 
@@ -300,7 +301,11 @@ export type RunInTabOptions = {
 	 * once rather than with the run's result, so a run that later fails or hangs still shows it.
 	 */
 	onNotice?: (text: string) => void;
-} & ({ code: string; callChain?: undefined } | { callChain: readonly TabCallStep[]; code?: undefined });
+} & (
+	| { code: string; callChain?: undefined; settle?: undefined }
+	/** `settle`: on a Chromium tab, let the actions before the call land first, as `tab.observe()` does. */
+	| { callChain: readonly TabCallStep[]; code?: undefined; settle?: boolean }
+);
 
 export interface ReleaseTabOptions {
 	kill?: boolean;
@@ -986,6 +991,19 @@ async function acquireTabImpl(
 	return { tab, created: true, note };
 }
 
+/** What is left of an open's budget for its navigation, less the share that reports the navigation's own timeout. */
+function openNavigationMs(opts: AcquireTabOptions, startedAt: number): number {
+	const remainingMs = opts.timeoutMs - (performance.now() - startedAt);
+	return Math.max(1, Math.round(remainingMs - Math.min(OPEN_NAVIGATION_REPORT_MS, remainingMs / 2)));
+}
+
+/** The error of an open that failed for `reason` while its tab stays usable. */
+function tabStaysOpenError(name: string, reason: string): ToolError {
+	return new ToolError(
+		`${reason}\nTab ${JSON.stringify(name)} stays open on what loaded; reach it with browser.tab(${JSON.stringify(name)}).`,
+	);
+}
+
 /**
  * Navigate a tab for an open, within what is left of the open's budget. A
  * page that outlasts it fails with goto's own report while the tab stays on
@@ -1002,8 +1020,7 @@ async function navigateOpenedTab(
 	startedAt: number,
 	created?: WorkerTabSession,
 ): Promise<string | undefined> {
-	const remainingMs = opts.timeoutMs - (performance.now() - startedAt);
-	const gotoMs = Math.max(1, Math.round(remainingMs - Math.min(OPEN_NAVIGATION_REPORT_MS, remainingMs / 2)));
+	const gotoMs = openNavigationMs(opts, startedAt);
 	try {
 		await runInTabWithSnapshot(
 			name,
@@ -1011,6 +1028,7 @@ async function navigateOpenedTab(
 				callChain: [{ method: "goto", args: [url, { waitUntil: opts.waitUntil ?? "load" }] }],
 				// tab.goto bounds itself to the cell budget less CELL_BUDGET_SLACK_MS.
 				timeoutMs: gotoMs + CELL_BUDGET_SLACK_MS,
+				replyBy: Date.now() + opts.timeoutMs - (performance.now() - startedAt),
 				signal: opts.signal,
 			},
 			{ cwd: getProjectDir() },
@@ -1039,9 +1057,7 @@ async function navigateOpenedTab(
 			tabs.get(name)?.state !== "alive"
 		)
 			throw error;
-		throw new ToolError(
-			`${error.message}\nTab ${JSON.stringify(name)} stays open on what loaded; reach it with browser.tab(${JSON.stringify(name)}).`,
-		);
+		throw tabStaysOpenError(name, error.message);
 	}
 	// An abort that lands as the navigation completes still cancels the open.
 	if (created && opts.signal?.aborted) {
@@ -1176,12 +1192,6 @@ async function adoptsSameBlock(existing: TernTabSession, opts: AcquireTabOptions
 	return pickTernBlock(blocks, opts.target, ternBlocksTaken(existing.name))?.block === existing.ternTab.block;
 }
 
-/**
- * Open a Tern browser PiP over omp's pane and configure it before its first
- * real navigation (the PiP closes again when anything after `open` fails), or
- * with `opts.target` adopt the user's browser block it names (released again,
- * never closed, on failure and on close).
- */
 /** Session fields of a freshly opened Tern-driver block (a Tern PiP or an omp WebKit block). */
 function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserHandle>(
 	name: string,
@@ -1210,18 +1220,46 @@ function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserH
 	};
 }
 
+/**
+ * The first navigation of a Tern-driver tab opened at `startedAt`. A page that
+ * arrived but never finished loading is usable: returns what to say about it
+ * instead of throwing, so its tab can stay.
+ */
+async function openTernPage(
+	ternTab: Tern.TernTab,
+	url: string,
+	opts: AcquireTabOptions,
+	startedAt: number,
+): Promise<string | undefined> {
+	const waitUntil = opts.waitUntil ?? "load";
+	try {
+		await ternTab.goto(url, { waitUntil, timeoutMs: openNavigationMs(opts, startedAt) });
+		return undefined;
+	} catch (error) {
+		if (!(error instanceof TernPageUnfinishedError)) throw error;
+		// A redirect may have added a signed query the caller never saw: name the page as a successful open does.
+		return `Browser open timed out: ${redactUrlForLog(error.url, "omit")} arrived, but the wait for "${waitUntil}" did not finish.`;
+	}
+}
+
+/**
+ * Open a Tern browser PiP over omp's pane and configure it before its first
+ * real navigation, or with `opts.target` adopt the user's browser block it
+ * names. When anything after that fails, the PiP closes again and an adopted
+ * block is released (never closed), except for a page that arrived but never
+ * finished loading: its tab stays.
+ */
 async function acquireTernTab(
 	name: string,
 	browser: TernBrowserHandle,
 	opts: AcquireTabOptions,
 ): Promise<AcquireTabResult> {
 	assertNoMobileViewport(opts.viewport);
+	const startedAt = opts.deadlineStartMs ?? performance.now();
 	// Tern's driver stays out of sessions that never open a Tern tab.
 	const { TernTab } = await import("./tern/tern-tab");
 	const settings = {
 		name,
-		url: opts.url,
-		waitUntil: opts.waitUntil,
 		timeoutMs: opts.timeoutMs,
 		signal: opts.signal,
 		dialogs: opts.dialogs,
@@ -1245,24 +1283,32 @@ async function acquireTernTab(
 		if (!block) throw noTernBlockError(blocks, opts.target, taken);
 		ternTab = await TernTab.adopt(browser.tern, { ...settings, block, viewport: opts.viewport });
 	}
+	let tab: TernTabSession;
+	let unfinished: string | undefined;
 	try {
+		// A new PiP already shows about:blank, and a Tern web view never reloads an unchanged address.
+		if (opts.url && (ternTab.adopted || opts.url !== "about:blank")) {
+			unfinished = await openTernPage(ternTab, opts.url, opts, startedAt);
+		}
 		const info = await ternTab.readyInfo();
 		if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
 		holdBrowser(browser);
-		const tab: TernTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "tern" };
+		tab = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "tern" };
 		tabs.set(name, tab);
-		return { tab, created: true };
 	} catch (error) {
 		await ternTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
 		throw error;
 	}
+	if (unfinished) throw tabStaysOpenError(name, unfinished);
+	return { tab, created: true };
 }
 
 /**
  * Open a block of omp's WebKit host through the Tern tab driver: a blank
  * block configured like a Tern PiP (plus the host's `identity` noise seed,
  * one per session), then the first real navigation. The block closes again
- * when anything after its open fails. A host that cannot open and configure
+ * when anything after its open fails, except a page that arrived but never
+ * finished loading: its tab stays. A host that cannot open and configure
  * even its first blank block is unusable here ({@link WebKitUnavailableError},
  * so the open falls back to Chromium); a failed navigation is the page's
  * failure and stays one. `opts.target` names nothing: the host has no pages
@@ -1276,7 +1322,7 @@ async function acquireWebKitTab(
 	assertNoMobileViewport(opts.viewport);
 	// Loaded on first use, like `acquireTernTab`: the driver stays out of sessions that never open such a tab.
 	const { TernTab } = await import("./tern/tern-tab");
-	const startedAt = performance.now();
+	const startedAt = opts.deadlineStartMs ?? performance.now();
 	let firstTab = true;
 	for (const tab of tabs.values()) {
 		if (tab.browser === browser && tab.state === "alive") firstTab = false;
@@ -1305,15 +1351,14 @@ async function acquireWebKitTab(
 		}
 		throw error;
 	}
+	let tab: WebKitTabSession;
+	let unfinished: string | undefined;
 	try {
 		// Before the navigation below: documents loaded afterwards see it.
 		await ternTab.setFileAccess(true);
 		if (opts.url && opts.url !== "about:blank") {
 			try {
-				await ternTab.goto(opts.url, {
-					waitUntil: opts.waitUntil ?? "load",
-					timeoutMs: Math.max(1, opts.timeoutMs - (performance.now() - startedAt)),
-				});
+				unfinished = await openTernPage(ternTab, opts.url, opts, startedAt);
 			} catch (error) {
 				// An engine built without TLS (ABKit on Windows) cannot load any https page: the open goes to Chromium.
 				const message = error instanceof Error ? error.message : String(error);
@@ -1326,15 +1371,17 @@ async function acquireWebKitTab(
 		if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
 		if (opts.visible) {
 			await browser.webkit.show(ternTab.block, webKitWindowTitle(name));
+			if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
 		}
 		holdBrowser(browser);
-		const tab: WebKitTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "webkit" };
+		tab = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "webkit" };
 		tabs.set(name, tab);
-		return { tab, created: true };
 	} catch (error) {
 		await ternTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
 		throw error;
 	}
+	if (unfinished) throw tabStaysOpenError(name, unfinished);
+	return { tab, created: true };
 }
 
 /** Tern, WebKit and cmux pages take a size only: a mobile or touch viewport needs Chromium. */
@@ -1395,6 +1442,7 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 				signal: opts.signal,
 				session: opts.session,
 				waitsForDownload: opts.waitsForDownload,
+				settle: opts.settle,
 				onNotice: opts.onNotice,
 			}
 		: {
@@ -1438,11 +1486,14 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 
 type RunTabOptions = {
 	timeoutMs: number;
+	/** When the caller stops waiting for the result (`Date.now()`), if that is not the end of `timeoutMs`. */
+	replyBy?: number;
 	signal?: AbortSignal;
 	session?: ToolSession;
 	/** This run follows a re-adoption that a detach before the previous attempt caused; it is not retried again. */
 	readopted?: boolean;
 	waitsForDownload?: boolean;
+	settle?: boolean;
 	onNotice?: (text: string) => void;
 } & ({ code: string; callChain?: undefined } | { callChain: readonly TabCallStep[]; code?: undefined });
 
@@ -1680,7 +1731,9 @@ async function dispatchRun(
 				name,
 				code,
 				timeoutMs: opts.timeoutMs,
+				replyBy: opts.replyBy,
 				session: snapshot,
+				settle: opts.settle,
 			});
 		} catch (error) {
 			// Bun throws `InvalidStateError` once the worker is gone, which can precede its exit event.
