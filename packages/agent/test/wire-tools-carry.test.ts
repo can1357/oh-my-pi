@@ -84,6 +84,28 @@ describe("Agent.carryWireTools", () => {
 		expect(reenabled?.standby.map(spec => spec.name)).toEqual(["find"]);
 	});
 
+	it("redefines a declared tool where the provider can, keeping the declared spec until a full commit", () => {
+		let wording = "read v1";
+		const read = tool("read", () => wording);
+		const agent = new Agent({
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [read],
+				messages: [],
+			},
+		});
+		agent.commitWireTools();
+		expect(agent.carryWireTools(() => true)?.superseded).toBeUndefined();
+
+		for (wording of ["read v2", "read v3"]) {
+			const carried = agent.carryWireTools(() => true);
+			expect(carried?.tools.map(spec => spec.description)).toEqual([wording]);
+			expect(carried?.superseded?.map(spec => spec.description)).toEqual(["read v1"]);
+		}
+		expect(agent.commitWireTools()?.superseded).toBeUndefined();
+	});
+
 	it("commits a fresh head when none is pinned for the model", () => {
 		const agent = new Agent({
 			initialState: { model, systemPrompt: ["Test"], tools: [tool("read", () => "read v1")], messages: [] },

@@ -218,6 +218,22 @@ describe("compaction.numberCheck", () => {
 		expect(mock.calls[1].context.messages.slice(0, 1)).toEqual(context.messages);
 	});
 
+	test("blanks a live-session handoff's unseen numbers without a second request", async () => {
+		const mock = writer("## Goal\n4871 tests pass", reply("OLD: 4871 tests pass\nNEW: 12 tests pass"));
+		const check = new SummaryNumberCheck();
+		const context: Context = { messages: [{ role: "user", content: "12 tests pass", timestamp: 1 }] };
+
+		const document = await generateHandoffFromContext(context, getModel(), {
+			streamOptions: { apiKey: "test-key" },
+			completeImpl: mock.completeImpl,
+			numberCheck: check,
+			liveSession: true,
+		});
+
+		expect(document).toBe("## Goal\n? tests pass");
+		expect(mock.calls).toHaveLength(1);
+	});
+
 	test("records unseen and blanked numbers on the compaction details only when enabled", async () => {
 		const preparation = (numberCheck: boolean): CompactionPreparation => ({
 			firstKeptEntryId: "kept",

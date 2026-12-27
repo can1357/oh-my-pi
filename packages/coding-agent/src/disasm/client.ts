@@ -43,7 +43,8 @@ import { lineReader } from "../utils/line-reader";
 const FLUSH_WAIT_MS = 8_000;
 /**
  * How long one caller waits for a database to open. Initial auto-analysis of a large binary
- * can run for hours; it keeps going in the daemon past this, and a later call picks up the result.
+ * can run for hours; it keeps going in the daemon past this while a session that asked for it
+ * lives, and a later call picks up the result.
  */
 const OPEN_WAIT_MS = 120_000;
 /** Find-or-start rounds before giving up on a unit that keeps closing under us. */
@@ -164,9 +165,10 @@ export class DisasmDatabase {
 
 	/**
 	 * Attach a tunnel to the unit `key` and fetch its status (`open` waits for the database to open).
-	 * Undefined when no such unit runs; throws the unit's open failure.
+	 * Undefined when no such unit runs; throws the unit's open failure. Aborting `signal` drops the
+	 * tunnel, so the unit stops counting this process as waiting.
 	 */
-	static async attach(key: string, op: "open" | "status"): Promise<DisasmDatabase | undefined> {
+	static async attach(key: string, op: "open" | "status", signal?: AbortSignal): Promise<DisasmDatabase | undefined> {
 		const daemon = await daemonClient();
 		let tunnel: DaemonTunnel;
 		try {
@@ -180,7 +182,7 @@ export class DisasmDatabase {
 			if (db && handles.get(key) === db) handles.delete(key);
 		});
 		try {
-			const status = parseHostStatus(await conn.call({ id: conn.nextId(), op }));
+			const status = parseHostStatus(await untilAborted(signal, conn.call({ id: conn.nextId(), op })));
 			db = new DisasmDatabase(key, tunnel.unit.id, conn, status);
 			return db;
 		} catch (error) {
@@ -229,9 +231,17 @@ export class DisasmDatabase {
 		return this.#conn.open;
 	}
 
-	/** Refetch the unit's status; `open` first waits for the database to finish opening. */
-	async refresh(op: "open" | "status" = "status"): Promise<HostStatus> {
-		this.#status = parseHostStatus(await this.#conn.call({ id: this.#conn.nextId(), op }));
+	/**
+	 * Refetch the unit's status; `open` first waits for the database to finish opening. Aborting
+	 * `signal` drops the tunnel, so the unit stops counting this process as waiting.
+	 */
+	async refresh(op: "open" | "status" = "status", signal?: AbortSignal): Promise<HostStatus> {
+		try {
+			this.#status = parseHostStatus(await untilAborted(signal, this.#conn.call({ id: this.#conn.nextId(), op })));
+		} catch (error) {
+			if (signal?.aborted) this.#conn.close();
+			throw error;
+		}
 		return this.#status;
 	}
 
@@ -286,18 +296,53 @@ export class DisasmDatabase {
 
 /** Attached units by key. */
 const handles = new Map<string, DisasmDatabase>();
-/** In-flight opens by key, shared by concurrent callers in this process. */
-const pending = new Map<string, Promise<DisasmDatabase>>();
+/** One in-flight open, shared by concurrent callers in this process. */
+interface PendingOpen {
+	promise: Promise<DisasmDatabase>;
+	/** Abandons the open: drops this process's tunnel so the daemon stops an unattended analysis. */
+	abandon: AbortController;
+	/** Sessions that asked for the database, each with the unregister of its dispose hook. */
+	waiters: Map<ToolSession, () => void>;
+}
+
+/** In-flight opens by key. */
+const pending = new Map<string, PendingOpen>();
 let cleanupRegistered = false;
 
+/** Abandon `entry` and let the next caller start a fresh open. */
+function abandonOpen(key: string, entry: PendingOpen): void {
+	if (pending.get(key) === entry) pending.delete(key);
+	for (const unregister of entry.waiters.values()) unregister();
+	entry.waiters.clear();
+	entry.abandon.abort(new ToolError(`${unitLabel(key)} ${key} open abandoned: every session waiting for it ended`));
+}
+
+/**
+ * Keep `entry` going while `session` lives. Once every waiting session is disposed (a subagent or
+ * the session ended) nobody will read the result, so the open is abandoned.
+ */
+function addWaiter(key: string, entry: PendingOpen, session: ToolSession): void {
+	if (entry.waiters.has(session)) return;
+	const unregister = session.registerDisposeCallback?.(() => {
+		entry.waiters.delete(session);
+		if (entry.waiters.size === 0) abandonOpen(key, entry);
+	});
+	// A session without a dispose hook pins the open for the process lifetime.
+	entry.waiters.set(session, typeof unregister === "function" ? unregister : () => {});
+}
+
 /** Attach to the unit `key`, reusing this process's live tunnel; undefined when none runs. */
-async function attachUnit(key: string, op: "open" | "status"): Promise<DisasmDatabase | undefined> {
+async function attachUnit(
+	key: string,
+	op: "open" | "status",
+	signal?: AbortSignal,
+): Promise<DisasmDatabase | undefined> {
 	const cached = handles.get(key);
 	if (cached?.connected) {
-		await cached.refresh(op);
+		await cached.refresh(op, signal);
 		return cached;
 	}
-	const db = await DisasmDatabase.attach(key, op);
+	const db = await DisasmDatabase.attach(key, op, signal);
 	if (!db) return undefined;
 	// A concurrent attach won; keep one tunnel per unit.
 	const winner = handles.get(key);
@@ -313,19 +358,27 @@ async function attachUnit(key: string, op: "open" | "status"): Promise<DisasmDat
 	return db;
 }
 
-/** Attach to the unit for `loc`, asking the daemon to start it (and waiting for the open) when none runs. */
+/**
+ * Attach to the unit for `loc`, asking the daemon to start it (and waiting for the open) when none runs.
+ * Aborting `signal` drops the tunnel; the daemon stops an opening unit no tunnel waits for.
+ */
 async function openDatabase(
 	session: ToolSession,
 	backend: DisasmBackendId,
 	loc: DatabaseLocation,
 	key: string,
+	signal: AbortSignal,
 ): Promise<DisasmDatabase> {
 	// A unit closing right now answers `gone` once it exited, and is replaced below; open failures surface.
-	const attachOpen = () =>
-		attachUnit(key, "open").catch(error => {
+	const attachOpen = async () => {
+		const db = await attachUnit(key, "open", signal).catch(error => {
 			if (error instanceof HostGoneError) return undefined;
 			throw error;
 		});
+		// Abandoned: the attach above dropped its tunnel; `gone` must not start another unit.
+		signal.throwIfAborted();
+		return db;
+	};
 	const existing = await attachOpen();
 	if (existing) return existing;
 	const params: DisasmUnitParams = {
@@ -337,6 +390,7 @@ async function openDatabase(
 	};
 	const daemon = await daemonClient();
 	for (let attempt = 0; attempt < OPEN_ATTEMPTS; attempt++) {
+		signal.throwIfAborted();
 		// Retain references (tunnel-owned) pin the unit; a daemon lease would keep it from ever idling.
 		// The daemon may hand back a unit that started closing meanwhile; its tunnel answers `gone`.
 		await daemon.open({
@@ -359,8 +413,9 @@ export interface AcquireDatabaseOptions extends LocateDatabaseOptions {
 /**
  * Return the open database for a binary (or one slice of a universal binary) or `.i64`/`.idb`,
  * starting its unit and opening (or creating) it on first use. Concurrent callers share one open;
- * aborting `signal` or exceeding {@link OPEN_WAIT_MS} stops only this caller's wait, the open itself
- * always runs to completion.
+ * aborting `signal` or exceeding {@link OPEN_WAIT_MS} stops only this caller's wait. The open runs
+ * to completion while any session that asked for it lives; once all are disposed it is abandoned
+ * and the daemon kills the analysis.
  *
  * Throws a ToolError when the database is still opening after {@link OPEN_WAIT_MS}.
  */
@@ -375,21 +430,31 @@ export async function acquireDatabase(
 	const key = disasmUnitKey(backend, loc.id);
 	const cached = handles.get(key);
 	if (cached?.connected && cached.status.state === "open") return cached;
-	let opening = pending.get(key);
-	if (!opening) {
-		opening = openDatabase(session, backend, loc, key).finally(() => pending.delete(key));
-		// Every caller may have stopped waiting; remaining ones still receive the failure.
-		opening.catch(error =>
-			logger.debug(`${DISASM_BACKENDS[backend].label} database open failed`, {
-				id: loc.id,
-				error: errorMessage(error),
-			}),
-		);
-		pending.set(key, opening);
+	let entry = pending.get(key);
+	if (!entry) {
+		const abandon = new AbortController();
+		const promise = openDatabase(session, backend, loc, key, abandon.signal);
+		const created: PendingOpen = { promise, abandon, waiters: new Map() };
+		void promise
+			.finally(() => {
+				if (pending.get(key) === created) pending.delete(key);
+				for (const unregister of created.waiters.values()) unregister();
+				created.waiters.clear();
+			})
+			// Every caller may have stopped waiting; remaining ones still receive the failure.
+			.catch(error =>
+				logger.debug(`${DISASM_BACKENDS[backend].label} database open failed`, {
+					id: loc.id,
+					error: errorMessage(error),
+				}),
+			);
+		pending.set(key, created);
+		entry = created;
 	}
+	addWaiter(key, entry, session);
 	const deadline = AbortSignal.timeout(OPEN_WAIT_MS);
 	try {
-		return await untilAborted(signal ? AbortSignal.any([signal, deadline]) : deadline, opening);
+		return await untilAborted(signal ? AbortSignal.any([signal, deadline]) : deadline, entry.promise);
 	} catch (error) {
 		if (signal?.aborted || !deadline.aborted) throw error;
 		const label = DISASM_BACKENDS[backend].label;
@@ -454,6 +519,7 @@ export async function listDatabases(backend: DisasmBackendId): Promise<DisasmDat
  * keep running for other omp processes until the daemon's idle policy closes them. Failures are logged.
  */
 export async function releaseDatabases(): Promise<void> {
+	for (const [key, entry] of pending) abandonOpen(key, entry);
 	const dbs = [...handles.values()];
 	handles.clear();
 	await Promise.all(

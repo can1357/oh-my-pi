@@ -483,3 +483,30 @@ describe("gateway read-body-failed classification (#22302)", () => {
 		}
 	});
 });
+
+describe("websocket tunnel close classification", () => {
+	it.each([
+		"websocket closed (1001)",
+		"websocket closed (1006)",
+		"websocket closed (1012)",
+		"websocket closed (1013)",
+		"tunnel closed before the response ended",
+		"tunnel response was cut short",
+	])("classifies %j as a retriable transient stream drop", errorMessage => {
+		for (const id of [
+			AIError.classify(new Error(errorMessage), "openai-codex-responses"),
+			AIError.classifyMessage(message({ errorMessage })),
+		]) {
+			expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
+			expect(AIError.retriable(id)).toBe(true);
+		}
+	});
+
+	it.each(["websocket closed (released)", "websocket closed (1000)", "websocket closed (4001)"])(
+		"keeps non-transient close %j non-retriable",
+		errorMessage => {
+			const id = AIError.classify(new Error(errorMessage), "openai-codex-responses");
+			expect(AIError.retriable(id)).toBe(false);
+		},
+	);
+});

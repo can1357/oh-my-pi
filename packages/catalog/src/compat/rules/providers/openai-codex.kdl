@@ -1,12 +1,18 @@
 // Provider-wire compat for "openai-codex"; regenerated from the frozen census using deployment contract selectors.
 
 provider "openai-codex" {
-	default-model "gpt-5.5"
+	// The newest Sol every plan can use: GPT-6.2 Sol needs a paid plan
+	// (`plan-requirement` in runtime/behavior.kdl).
+	default-model "gpt-6.1-sol"
+	native-tool-calls #true
 	env "OPENAI_CODEX_OAUTH_TOKEN"
 	dynamic-models-authoritative #true
 	// Desktop voice draws down the included budget; the credit rate applies only to paid credit usage.
 	// https://developers.openai.com/codex/pricing#how-much-does-voice-cost
 	models "gpt-live-1.1-codex" {
+		// Additional RealtimeVoicesList.v3 IDs that the ChatGPT account picker can omit.
+		voice-fallback-ids "bubbie" "aube" "rivage" "miko" "sonna" "leher" "neer" \
+			"himari" "rindo" "hanul" "haetsal" "viola" "rio" "tinta"
 		voice-duration-rates {
 			usd-per-minute 0.05
 			credits-per-minute 1.25

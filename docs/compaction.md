@@ -224,7 +224,7 @@ store.[^experimental-context-history]
 
 ### Shake method
 
-Including `shake` in `compaction.methodOrder` performs an inline, local reduction instead of calling a summarization model. It replaces eligible tool results and large fenced/XML blocks with recoverable `local://N.log` spill references and drops older reasoning blocks (their text goes to the same spill), using a protected recent-token window and minimum-savings threshold. Reasoning the current provider still replays natively is kept, as with `/shake thinking`. Automatic shake emits the normal auto-compaction events with `action: "shake"`.
+Including `shake` in `compaction.methodOrder` performs an inline, local reduction instead of calling a summarization model. It replaces eligible tool results and large fenced/XML blocks with recoverable `local://N.log` spill references and drops older reasoning blocks (their text goes to the same spill), using a protected recent-token window and minimum-savings threshold. Loaded skills and answered `ask` forms are never replaced. Reasoning the current provider still replays natively is kept, as with `/shake thinking`. Automatic shake emits the normal auto-compaction events with `action: "shake"`.
 
 Threshold, incomplete-output, and overflow recovery advance to the next configured method when shake cannot reclaim enough context to get below the recovery band; this prevents repeated no-op shake loops. Idle shake does not use that fallback because the idle timer rechecks usage before running again. Manual `/shake` is a separate, more aggressive command that can target all eligible history.
 
@@ -268,7 +268,7 @@ Default prune policy:
 - Protect newest `40_000` tool-output tokens.
 - Require at least `20_000` total estimated savings.
 - Never blank a result below `50` tokens (`MIN_PRUNE_TOKENS`): the `[Output truncated - N tokens]` placeholder costs ~8 tokens, so pruning a sub-floor result would grow the context and churn the prompt cache for nothing. (Superseded and useless results keep their own rules — the useless collector already drops no-savings candidates; superseded reads prune for correctness regardless of size.)
-- Never prune `skill` tool results, `read` results of `skill://` paths, or reads of the active plan reference file (added via `AgentSession`'s plan protection).
+- Never prune `skill` tool results, `ask` answers, `read` results of `skill://` paths, or reads of the active plan reference file (added via `AgentSession`'s plan protection).
 
 Pruned tool results are replaced with:
 
@@ -404,15 +404,15 @@ With `compaction.numberCheck` enabled (default `false`), every locally generated
 3. When numbers are unseen, they are named back to the writer once, each with the summary line that holds it, as the next user turn after its own reply with the same request options, so the fix request extends the summary request's prefix and a provider with prompt caching can serve that prefix from cache. The writer replies with `OLD:`/`NEW:` line pairs. A pair applies only when its `OLD` line matches exactly one summary line on which the check found an unseen number (never a line inside a fenced block) and its `NEW` line opens no fence, so the fix round can only rewrite or drop lines that hold an unseen number. If the applied fixes would take the summary past the request's output budget, they are dropped.
 4. Numbers still unseen after that round are replaced with `?`.
 
-The check never blocks compaction: a failed or empty fix reply skips straight to blanking, and only an abort propagates. Findings are stored on the entry as `details.numberCheck = { unseenNumbers, blanked }` (absent when every number was seen). Remote summarizer endpoints (`compaction.remoteEndpoint`) and provider-native compaction are not checked, since they offer no request fork to send the fix through.
+A handoff on the conversation's own provider session (`handoff-session "live"`) gets no fix request, only blanking. The check never blocks compaction: a failed or empty fix reply skips straight to blanking, and only an abort propagates. Findings are stored on the entry as `details.numberCheck = { unseenNumbers, blanked }` (absent when every number was seen). Remote summarizer endpoints (`compaction.remoteEndpoint`) and provider-native compaction are not checked, since they offer no request fork to send the fix through.
 
 ### File-operation context in summaries
 
-Compaction tracks cumulative file activity using assistant tool calls:
+Compaction tracks cumulative file activity using tool calls, resolved through the file targets (`ToolFileTargets`) their results record:
 
 - `read(path)` → read set
 - `write(path)` → modified set
-- `edit(path)` → modified set
+- `edit` → `details.editedPaths` enters the modified set: the files the edit changed, including deleted files and both ends of a move, even when other operations in the same call failed. A result without it falls back to `path`
 
 Cumulative behavior:
 

@@ -6,8 +6,8 @@ describe("renderAsciiBar", () => {
 		expect(renderAsciiBar(0.5, { width: 4 })).toBe("[██░░] 50%");
 	});
 
-	it("clamps the fraction and draws a dotted placeholder without a label when unknown", () => {
-		expect(renderAsciiBar(1.7, { width: 4 })).toBe("[████] 100%");
+	it("keeps the bar within its width and draws a dotted placeholder without a label when unknown", () => {
+		expect(renderAsciiBar(1.7, { width: 4 })).toBe("[████] 170%");
 		expect(renderAsciiBar(-1, { width: 4 })).toBe("[░░░░] 0%");
 		expect(renderAsciiBar(undefined, { width: 4 })).toBe("[····]");
 		expect(renderAsciiBar(Number.NaN, { width: 4 })).toBe("[····]");

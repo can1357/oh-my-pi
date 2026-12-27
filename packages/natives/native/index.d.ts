@@ -225,6 +225,11 @@ export declare class DesktopSession {
    * lock gives up shortly before it.
    */
   setRunDeadline(remainingMs: number): void
+  /**
+   * Draw the agent cursor in the dark or light face and palette `palette`
+   * (0 is Main's Pass; see `agentCursorArt`) from the next frame on.
+   */
+  setAgentCursorAppearance(dark: boolean, palette: number): void
   capture(target: string, caps?: CaptureCaps | undefined | null): Promise<DesktopCapture>
   /**
    * Capture a fresh native-detail region without replacing the full input
@@ -628,6 +633,55 @@ export declare class LineMatcher {
    * per line per pattern; ordered by line then pattern index.
    */
   matchLines(text: string): LineMatches
+}
+
+/**
+ * Microphone and speaker of a live call whose Opus packets travel over the
+ * host's own socket.
+ *
+ * The microphone is processed as in `LiveWebRtcPeer` (echo cancellation,
+ * noise suppression, auto gain); received packets may arrive faster than
+ * real time and queue ahead of the speaker.
+ */
+export declare class LiveSocketAudio {
+  /**
+   * Create idle call audio and register its callbacks, plus devices and
+   * microphone processing. `onPacket` receives one 20 ms Opus packet
+   * (48 kHz mono) of the processed microphone at a time, silence while
+   * muted; `onLevels` reports as in `LiveWebRtcPeer`; `onFailure` fires at
+   * most once, when the audio broke and only `close` is left to do.
+   */
+  constructor(onPacket: (error: Error | null, packet: Buffer) => void, onLevels: (error: Error | null, levels: LiveLevels) => void, onFailure: (error: Error | null, message: string) => void, options?: LiveSocketAudioOptions | undefined | null)
+  /**
+   * Open the microphone, then the speaker. Waits while the OS asks for
+   * microphone permission; `close` cancels that wait. Rejects when a
+   * device cannot be opened, when already open, and after `close`.
+   */
+  open(): Promise<void>
+  /**
+   * Decode one mono Opus packet of any duration and queue it for the
+   * speaker. A malformed packet is skipped; packets before `open` resolves
+   * and after `close` are ignored.
+   */
+  play(packet: Uint8Array): void
+  /**
+   * Drop everything queued and not yet played, so the speaker goes quiet,
+   * and return how many ms were dropped. The next packet starts a new
+   * stream with a fresh decoder.
+   */
+  clear(): number
+  /** Audio queued and not yet played, in ms. */
+  get queuedMs(): number
+  /**
+   * Send silence instead of the microphone while `muted`; capture and
+   * echo cancellation keep running.
+   */
+  setMuted(muted: boolean): void
+  /**
+   * Stop and release the microphone and the speaker. Idempotent, and safe
+   * before and during `open`, which then rejects.
+   */
+  close(): Promise<void>
 }
 
 /**
@@ -1521,6 +1575,31 @@ export declare function __ompSetGrammarDir(dir: string): void
  * with an actionable error instead of a later `<sym> is not a function` crash.
  */
 export declare function __piNativesBuildVersion(): string | null
+
+/**
+ * The agent cursor's art for the generated files. Written by
+ * `bun run gen:cursor-art`.
+ */
+export declare function agentCursorArt(): AgentCursorArt
+
+/** The agent cursor's art, one JSON document per generated file. */
+export interface AgentCursorArt {
+  /**
+   * The page overlay's sheets, ramps and constants:
+   * `packages/browser-relay/extension/overlay/cursor-art.generated.json`.
+   */
+  relay: string
+  /**
+   * Scripted drags and the comet each shows, for the relay's trail port:
+   * `packages/browser-relay/test/fixtures/cursor-trail.generated.json`.
+   */
+  trail: string
+  /**
+   * Each palette's three stops, for matching subagents to theme colors:
+   * `packages/coding-agent/src/tools/cursor-palettes.generated.json`.
+   */
+  palettes: string
+}
 
 /** Parses and classifies a bash or zsh command for `bash` tool approval. */
 export declare function analyzeBashApproval(command: string, dialect?: 'bash' | 'zsh'): BashApprovalAnalysis
@@ -3525,6 +3604,8 @@ export interface GrepResult {
    * their content matches; search one as an explicit path to read it as text.
    */
   binaryMatches?: Array<string>
+  /** Why the pattern is no valid regex, when it was searched as literal text. */
+  literalFallback?: string
 }
 
 /**
@@ -4136,6 +4217,29 @@ export interface LiveOpusModeHistogram {
   celt: number
 }
 
+/** Optional `LiveSocketAudio` behavior. */
+export interface LiveSocketAudioOptions {
+  /**
+   * Speaker id from `listAudioDevices().outputs`; unset plays to the
+   * system default. An unknown id fails `open` with an error naming it.
+   */
+  outputDeviceId?: string
+  /**
+   * Microphone id from `listAudioDevices().inputs`; unset captures from
+   * the system default. An unknown id fails `open` with an error naming it.
+   */
+  inputDeviceId?: string
+  /** Cancel the speaker's echo in the microphone (AEC3). Default true. */
+  echoCancellation?: boolean
+  /** Suppress stationary background noise. Default true. */
+  noiseSuppression?: boolean
+  /**
+   * Adapt the microphone's digital gain toward a speech target (AGC2).
+   * Default true.
+   */
+  autoGain?: boolean
+}
+
 /** Optional `LiveWebRtcPeer` behavior. */
 export interface LiveWebRtcPeerOptions {
   /**
@@ -4407,6 +4511,12 @@ export interface MinimizerResult {
  * unless a text mixes U+FFFD words with lone-surrogate words.
  */
 export declare function mmrRerankIndices(contents: Array<string>, scores: Float64Array, lambdaParam: number, topK: number): Uint32Array
+
+/**
+ * The path under the system temp directory that the POSIX alias `/tmp/x`
+ * names, as the shell resolves it; `null` for any other path or off Windows.
+ */
+export declare function msysTmpAlias(path: string): string | null
 
 /** Construction options for [`NativeOAuthCallback`]. */
 export interface NativeOAuthCallbackOptions {

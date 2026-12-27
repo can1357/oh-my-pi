@@ -60,15 +60,13 @@ const InitListEntry = type({
 
 const todoSchema = type({
 	op: TodoOp,
-	"list?": InitListEntry.array().describe("phases for init"),
-	"task?": type("string | string[]").describe(
-		"exact task text, never an index or ID; array targets several (not start)",
-	),
+	"list?": InitListEntry.array(),
+	"task?": type("string | string[]"),
 	"phase?": type("string"),
 	// No `atLeastLength(1)` here: `items` is only meaningful for `init`/`append`,
 	// and both enforce non-empty with op-specific errors. A stray `items: []` on
 	// an op that ignores it (e.g. `view`) must not be a hard schema rejection.
-	"items?": type("string").array().describe("tasks for flat init or append"),
+	"items?": type("string").array(),
 });
 
 type TodoParams = TodoSchema;
@@ -372,15 +370,13 @@ function isEncodedContainer(content: string): boolean {
 	}
 }
 
-/** Reject task entries that are not plain text; returns whether any were found. */
-function rejectNonTextTasks(items: readonly string[], errors: string[]): boolean {
+/** Reject task entries that are not plain text, naming the op's accepted shape; returns whether any were found. */
+function rejectNonTextTasks(items: readonly string[], shapeHint: string, errors: string[]): boolean {
 	let rejected = false;
 	for (const content of items) {
 		if (!isEncodedContainer(content)) continue;
 		const preview = content.length > 80 ? `${content.slice(0, 80)}…` : content;
-		errors.push(
-			`Task entries must be plain strings, got ${preview}; group tasks into phases with list: [{phase, items: [...]}]`,
-		);
+		errors.push(`Task entries must be plain strings, got ${preview}; ${shapeHint}`);
 		rejected = true;
 	}
 	return rejected;
@@ -388,6 +384,8 @@ function rejectNonTextTasks(items: readonly string[], errors: string[]): boolean
 
 const INIT_SHAPE_HINT =
 	'init wants list: [{"phase": "Name", "items": ["task", ...]}] or flat items: ["task", ...] (JSON arrays, not strings)';
+
+const APPEND_SHAPE_HINT = 'append wants items: ["task", ...] and optional phase: "Name" (one phase per call)';
 
 const TODO_FIELDS = new Set(["op", "list", "task", "phase", "items"]);
 
@@ -413,7 +411,7 @@ function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 	const seenPhases = new Set<string>();
 	const seenTasks = new Set<string>();
 	for (const listEntry of list) {
-		if (rejectNonTextTasks(listEntry.items, errors)) continue;
+		if (rejectNonTextTasks(listEntry.items, INIT_SHAPE_HINT, errors)) continue;
 		const name = listEntry.phase || DEFAULT_INIT_PHASE;
 		if (seenPhases.has(name)) {
 			errors.push(`Duplicate phase "${name}" in init list`);
@@ -437,7 +435,7 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 		errors.push("Missing items for append operation");
 		return phases;
 	}
-	if (rejectNonTextTasks(entry.items, errors)) return phases;
+	if (rejectNonTextTasks(entry.items, APPEND_SHAPE_HINT, errors)) return phases;
 
 	// Validate the whole batch before mutating so a failing op reports every
 	// duplicate and leaves nothing half-applied.
@@ -591,7 +589,11 @@ function resolveTodoParams(raw: unknown, hasExistingPhases: boolean): TodoOpEntr
 		const unknown = Object.keys(args).filter(key => !TODO_FIELDS.has(key));
 		if (unknown.length > 0) {
 			const names = unknown.map(key => `"${key}"`).join(", ");
-			return `Invalid todo arguments: unknown field ${names}; ${args.op === "init" ? INIT_SHAPE_HINT : 'append wants items: ["task", ...] and optional phase'}`;
+			return `Invalid todo arguments: unknown field ${names}; ${args.op === "init" ? INIT_SHAPE_HINT : APPEND_SHAPE_HINT}`;
+		}
+		// `list` is init-only: ignoring it would drop its tasks. An empty one is a filled-in unused param.
+		if (args.op === "append" && Array.isArray(args.list) && args.list.length > 0) {
+			return `Invalid todo arguments: list is only for init; ${APPEND_SHAPE_HINT}`;
 		}
 	}
 	const direct = todoSchema(args);

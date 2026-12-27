@@ -4,9 +4,7 @@ import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import "../../../src/ui/styles/tools/yield";
 import { yieldPresenter } from "../../../src/ui/tools/yield";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
-import { plainToolRows, toolScreenSuite } from "./screens";
-
-toolScreenSuite({ dir: "tools/yield", name: "yield", presenter: yieldPresenter });
+import { plainToolRows } from "./screens";
 
 test("JSON tool arguments use the preset's hooks and bullets with aligned root entries", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));

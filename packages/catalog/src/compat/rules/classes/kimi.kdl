@@ -32,6 +32,11 @@ class "kimi" {
 	}
 	family "k3" {
 		thinking-default-level "max"
+		// K3.2 Flash overthinks at `max`; Moonshot recommends low/high for everyday use.
+		// https://www.kimi.ai/blog/kimi-k3-2-flash
+		revision ">=3.2" {
+			thinking-default-level "high"
+		}
 		thinking-efforts "low" "high" "max"
 		thinking-requires-effort #true
 		// K3 drives reasoning through OpenAI-style reasoning_effort with a
