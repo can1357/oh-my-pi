@@ -955,6 +955,53 @@ describe("lsp regressions", () => {
 			expect(await runLsp({ action: "capabilities", file: external }, web)).not.toContain("failed to start");
 		});
 
+		it("keeps another checkout's server through a file reload from a shared cwd until its own config changes", async () => {
+			const gitDir = path.join(project, ".git");
+			const feature = path.join(fs.realpathSync(fixture.path()), "feature");
+			await Bun.write(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+			fs.mkdirSync(path.join(gitDir, "objects"));
+			fs.mkdirSync(path.join(gitDir, "refs"));
+			await Bun.write(path.join(gitDir, "worktrees", "feature", "HEAD"), "ref: refs/heads/feature\n");
+			await Bun.write(path.join(gitDir, "worktrees", "feature", "commondir"), "../..\n");
+			await Bun.write(path.join(feature, ".git"), `gitdir: ${path.join(gitDir, "worktrees", "feature")}\n`);
+			const file = path.join(feature, "file.omp-root-probe");
+			await Bun.write(file, "probe\n");
+			const configure = (version: number) =>
+				Bun.write(
+					path.join(project, ".omp", "lsp.json"),
+					JSON.stringify({ servers: { probe: { initOptions: { version } } } }),
+				);
+			const query = () => runLsp({ action: "request", file, query: "test/state" }, project);
+			const reloadFromShared = () => runLsp({ action: "reload", file }, os.tmpdir());
+			// The session's own server at the other checkout, whichever config object started it.
+			const checkoutPid = async () => {
+				const config = lspConfig.getConfig(project).servers.probe!;
+				return (await lspClient.getActiveOrPendingClient(config, feature))?.proc.pid;
+			};
+
+			await configure(1);
+			expect(await query()).toContain(`"rootPath": "${feature}"`);
+			const pid = await checkoutPid();
+			expect(pid).toBeGreaterThan(0);
+			await reloadFromShared();
+			expect(await checkoutPid()).toBe(pid);
+			expect(await query()).toContain('"version": 1');
+
+			// Rereading an unchanged config leaves the same server current.
+			await runLsp({ action: "reload" }, project);
+			await reloadFromShared();
+			expect(await checkoutPid()).toBe(pid);
+
+			// Once the session's config defines another server, the old one is stale.
+			await configure(2);
+			await runLsp({ action: "reload" }, project);
+			await reloadFromShared();
+			await configure(1);
+			await runLsp({ action: "reload" }, project);
+			expect(await checkoutPid()).toBeUndefined();
+			expect(await query()).toContain('"version": 1');
+		});
+
 		/** A server that renames the leading `from` in `importer` to `to`. Like a real one, it only knows files below its root. */
 		function importRewriter(importer: string, from: string, to: string): FakeLspServer {
 			let root = "";

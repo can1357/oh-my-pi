@@ -41,6 +41,7 @@ import {
 	reopenFile,
 	sendNotification,
 	sendRequest,
+	serversOfOtherCheckouts,
 	shutdownStaleClients,
 	supportsDocumentDiagnostics,
 	supportsMethod,
@@ -505,10 +506,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			lspRoot = { root: this.session.cwd, policy: sessionPolicy };
 		}
 		const { root: workspaceRoot, policy: sourcePolicy } = lspRoot;
+		// From an unsafe cwd the project is one the session merely touches, maybe another session's own.
+		const keepOtherConfigs = action === "reload" && isUnsafeLspRoot(this.session.cwd);
 		const config =
 			action === "reload"
-				? // From an unsafe cwd the project is one the session merely touches, maybe another session's own.
-					refreshConfig(workspaceRoot, sourcePolicy, isUnsafeLspRoot(this.session.cwd))
+				? refreshConfig(workspaceRoot, sourcePolicy, keepOtherConfigs)
 				: getConfig(workspaceRoot, sourcePolicy);
 
 		// Status action doesn't need a file
@@ -1512,7 +1514,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		let stopped: string[] | undefined;
 		if (action === "reload") {
 			reconcileIdleChecker();
-			stopped = await shutdownStaleClients(workspaceRoot, cachedServers(workspaceRoot), signal);
+			const current = cachedServers(workspaceRoot);
+			if (keepOtherConfigs) current.push(...serversOfOtherCheckouts(workspaceRoot));
+			stopped = await shutdownStaleClients(workspaceRoot, current, signal);
 		}
 		if (stopped && !resolvedFile) {
 			const servers = getLspServers(config);

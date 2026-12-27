@@ -20,6 +20,7 @@ import { findRepoRoot } from "../capability/fs";
 import {
 	assertSafeLspRoot,
 	assertSafeLspWorkspaceMessage,
+	cachedServers,
 	getIdleTimeoutMs,
 	isCurrentServer,
 	isUnsafeLspRoot,
@@ -111,6 +112,11 @@ interface PendingClient {
 }
 const clientLocks = new Map<string, PendingClient>();
 const invalidatedClientKeys = new Set<string>();
+/**
+ * For a client rooted at another checkout ({@link getClientForFile}), the roots of the sessions using
+ * it: their configs define its server, not one cached for the checkout.
+ */
+const checkoutClientOwners = new Map<string, Set<string>>();
 const clientReloadBarriers = new Map<string, Promise<unknown>>();
 const fileOperationLocks = new Map<string, Promise<void>>();
 /**
@@ -1068,7 +1074,12 @@ export async function getClientForFile(
 ): Promise<LspClient> {
 	const client = await getOrCreateClient(config, cwd, undefined, signal);
 	const root = await siblingCheckoutRoot(client, filePath);
-	return root ? getOrCreateClient(config, root, undefined, signal) : client;
+	if (!root) return client;
+	const key = clientKey(config, root);
+	const owners = checkoutClientOwners.get(key);
+	if (owners) owners.add(cwd);
+	else checkoutClientOwners.set(key, new Set([cwd]));
+	return getOrCreateClient(config, root, undefined, signal);
 }
 
 /** Use the resolved spelling for foreign documents, with or without workspace-folder support. Leave other paths as supplied. */
@@ -1784,6 +1795,28 @@ export function shutdownStaleClients(
 	return cleanup;
 }
 
+/** The servers that sessions in other checkouts run at `cwd` from the configs now cached for those sessions. */
+export function serversOfOtherCheckouts(cwd: string): ServerConfig[] {
+	const servers: ServerConfig[] = [];
+	for (const [key, owners] of checkoutClientOwners) {
+		for (const owner of owners) {
+			const server = cachedServers(owner).find(config => clientKey(config, cwd) === key);
+			if (server) servers.push(server);
+		}
+	}
+	return servers;
+}
+
+/**
+ * Whether a reload stopped the client `key` and `config` is one it replaced. A reload also stops a
+ * server that no known file activates; when a later lookup activates it from the reread config, it
+ * may start again.
+ */
+function isSuperseded(key: string, config: ServerConfig, cwd: string): boolean {
+	if (!invalidatedClientKeys.has(key) || isCurrentServer(cwd, config)) return false;
+	return ![...(checkoutClientOwners.get(key) ?? [])].some(owner => isCurrentServer(owner, config));
+}
+
 /** Allow an explicit user reload to retry a matching initialization failure immediately. */
 export function clearInitializationFailure(config: ServerConfig, cwd: string): void {
 	initFailures.delete(clientKey(config, cwd));
@@ -1831,9 +1864,7 @@ export async function getOrCreateClient(
 	if (existingLock) {
 		return existingLock.promise;
 	}
-	// A reload stops a server that no known file activates. When a later lookup activates it from
-	// the reread config, it starts again; callers still holding the replaced config stay refused.
-	if (invalidatedClientKeys.has(key) && !isCurrentServer(cwd, config)) {
+	if (isSuperseded(key, config, cwd)) {
 		throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 	}
 
@@ -1854,7 +1885,7 @@ export async function getOrCreateClient(
 		}
 		const lockAfterReload = clientLocks.get(key);
 		if (lockAfterReload) return lockAfterReload.promise;
-		if (invalidatedClientKeys.has(key) && !isCurrentServer(cwd, config)) {
+		if (isSuperseded(key, config, cwd)) {
 			throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 		}
 	}
@@ -3084,6 +3115,7 @@ function writeNotification(client: LspClient, method: string, params: unknown, s
 export async function shutdownAll(): Promise<void> {
 	stopIdleChecker();
 	invalidatedClientKeys.clear();
+	checkoutClientOwners.clear();
 	clientReloadBarriers.clear();
 	const clientsToShutdown = Array.from(clients.values());
 	clients.clear();
