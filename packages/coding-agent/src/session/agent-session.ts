@@ -16231,6 +16231,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#passResetPoint();
 				resetPointPassed = true;
 				this.agent.reset();
+				// A failed manager switch still leaves the live transcript without its delivered plan reference.
+				this.#planReferenceSent = false;
 				// The reset drops the old conversation, so its queued next-turn messages and every pending IRC record go
 				// with it now, as at the session-boundary clears below; a throw before those clears cannot carry them into
 				// the reset or the new session. What a refused start took waits in the window's stash.
@@ -16257,7 +16259,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// The session manager switches before its disk write: a throw after the switch still leaves `local://`
 					// in the new session.
 					if (this.sessionManager.getHeader() !== header) {
-						this.#planReferenceSent = false;
 						this.#planReferencePath = "local://PLAN.md";
 						this.#planReferenceApproved = false;
 					}

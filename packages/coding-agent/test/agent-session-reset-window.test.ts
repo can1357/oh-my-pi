@@ -1326,12 +1326,24 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(occurrences(sent, LATE_DESCRIPTION)).toBe(0);
 	});
 
-	it("keeps the plan marked sent by a setup /new refused when /new fails after its reset", async () => {
-		const { session, mock, client } = await promptParkedBehindContinue();
+	it("records no plan reference for refused setup and injects exactly one on the next accepted request", async () => {
+		const { session, sessionManager, mock, client } = await promptParkedBehindContinue();
 		failNewSessionAfterReset();
+		const entriesBeforeRefusal = sessionManager.getEntries().length;
 		await expect(session.newSession()).rejects.toThrow("session file write failed");
 		await client;
-		expect(await planInjectedByNextPrompt(session, mock)).toBe(0);
+		await session.waitForIdle();
+		expect(planReferences(convertToLlm([...session.agent.state.messages]))).toBe(0);
+		expect(
+			sessionManager
+				.getEntries()
+				.slice(entriesBeforeRefusal)
+				.filter(entry => JSON.stringify(entry).includes("plan-mode-reference")),
+		).toHaveLength(0);
+		const from = mock.calls.length;
+		await session.prompt("next task");
+		expect(mock.calls.slice(from)).toHaveLength(1);
+		expect(planReferences(mock.calls[from].context.messages)).toBe(1);
 	});
 
 	it("does not approve a plan the new session drafts when /new fails after the session manager's switch", async () => {
