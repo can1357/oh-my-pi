@@ -44,9 +44,10 @@ provider "devin" {
 	// (`resource_exhausted`). It relays its upstream's image rules: Claude 600
 	// images, 10 MiB base64 each, 8,000 px edges (3,000 px past 20 images); GPT
 	// 1,500 images; Gemini counts images only against context. On Devin's own
-	// host the byte budget bounds 60 images; a custom baseUrl gets no byte
-	// clamp, so 40 images at the 500 KiB resize target (682,667 B base64 each,
-	// 27.3 MB in all) stay under the limit.
+	// host the byte budget bounds the official count (60; more for the Gemini 4
+	// lines below); a custom baseUrl gets no byte clamp, so 40 images at the
+	// 500 KiB resize target (682,667 B base64 each, 27.3 MB in all) stay under
+	// the limit.
 	image-count-budget 40
 	official-image-count-budget 60
 	inline-image-byte-budget 24000000
@@ -114,25 +115,15 @@ provider "devin" {
 		}
 	}
 
-	// SWE-2 Flash: enterprise promo is 25% off until 2026-11-18 18:00 UTC.
-	// All three variants then use the same list price. Discovery exposes the
-	// family as `swe-2-flash`, distinct from SWE-2.
+	// SWE-2 Flash: all three variants use the same list price. Discovery
+	// exposes the family as `swe-2-flash`, distinct from SWE-2.
 	// residue: the logical id plus its raw effort uids, as for SWE-2 above.
 	models "swe-2-flash" "swe-2-flash-medium" "swe-2-flash-high" "swe-2-flash-max" {
 		cost-fallback {
-			input 0.075
-			output 0.375
-			cache-read 0.0075
-			cache-write 0.09375
-			effective-rates {
-				list-price {
-					effective-from "2026-11-18T18:00:00Z"
-					input 0.1
-					output 0.5
-					cache-read 0.01
-					cache-write 0.125
-				}
-			}
+			input 0.1
+			output 0.5
+			cache-read 0.01
+			cache-write 0.125
 		}
 	}
 
@@ -359,6 +350,19 @@ provider "devin" {
 			verified #true
 			tokens 1089
 		}
+	}
+	// Devin's own host took 80 snapcompact frames of Gemini 4 Hydrogen and Neon
+	// (snapcompact's own frame ceiling) and 72 of Carbon in one request; other
+	// Gemini lines were not tried past 60. The inline image byte budget still
+	// bounds the bytes, and a custom baseUrl keeps the provider's 40.
+	// residue: same ids as above, without Argon, which was not measured.
+	models "gemini-4-carbon" "gemini-4-carbon-low" "gemini-4-carbon-medium" "gemini-4-carbon-high" {
+		official-image-count-budget 72
+	}
+	models "gemini-4-neon" "gemini-4-neon-low" "gemini-4-neon-medium" "gemini-4-neon-high" "gemini-4-neon-xhigh" \
+		"gemini-4-hydrogen" "gemini-4-hydrogen-low" "gemini-4-hydrogen-medium" "gemini-4-hydrogen-high" \
+		"gemini-4-hydrogen-xhigh" {
+		official-image-count-budget 80
 	}
 	// residue: Gemini 2.5 Pro's legacy uid carries no model identity.
 	models "MODEL_GOOGLE_GEMINI_2_5_PRO" {
