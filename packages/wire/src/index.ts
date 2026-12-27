@@ -440,6 +440,8 @@ export type HostFrame =
 	| {
 			t: "welcome";
 			proto: number;
+			/** Epoch ms on the host's clock when it sent the frame, for reading the state's times; absent from an older host. */
+			sentAt?: number;
 			header: SessionHeader;
 			state: SessionState;
 			agents: AgentSnapshot[];
@@ -462,7 +464,8 @@ export type HostFrame =
 	| { t: "snapshot-chunk"; entries: SessionEntry[]; final: boolean }
 	| { t: "entry"; entry: SessionEntry }
 	| { t: "event"; event: AgentEvent }
-	| { t: "state"; state: SessionState }
+	/** `sentAt`: as in `welcome`. */
+	| { t: "state"; state: SessionState; sentAt?: number }
 	/** Mirrored EventBus traffic (task subagent lifecycle/progress channels only). */
 	| { t: "bus"; channel: BusChannel; data: unknown }
 	| { t: "agents"; agents: AgentSnapshot[] }

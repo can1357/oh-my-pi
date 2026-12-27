@@ -305,7 +305,7 @@ class Usage(TypedDict):
     """The provider reported no token counts: they and `cost` are unknown, not zero."""
 
 
-ParentIrc = TypedDict("ParentIrc", {"from": "str", "body": "str"})
+ParentIrc = TypedDict("ParentIrc", {"from": "str", "body": "str", "informative": "NotRequired[bool]"})
 """Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope."""
 
 

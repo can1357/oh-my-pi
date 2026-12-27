@@ -127,6 +127,7 @@ import {
 import {
 	type AgentSessionHandle,
 	type AgentViewSession,
+	hasOpenRun,
 	isAgentViewSession,
 	isLocalAgentSession,
 	localObfuscator,
@@ -142,6 +143,8 @@ import {
 import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
+import { claimLoginExpiryNotices } from "../session/login-expiry";
+import { collectStoredAccounts } from "../slash-commands/helpers/usage-accounts";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
 import { isUserAuthoredMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
@@ -253,7 +256,7 @@ import {
 import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
-import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
+import { type BtwAsideStage, BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
@@ -317,6 +320,7 @@ import type {
 } from "./types";
 import type { ConversationPosition } from "./utils/conversation-position";
 import { feedback, type ShowStatusOptions } from "./view-model/chrome/status-notice";
+import type { FigureDisplay } from "../ui/overlays/panels/btw-figures";
 import { DEFAULT_FIGURE_CELL, type FigureCell, figureMaxRows } from "../ui/transcript/figures/svg";
 import { setImageBlobWriter } from "../ui/transcript/image-links";
 import { followInlineImageLimits } from "../ui/transcript/messages/image";
@@ -757,6 +761,8 @@ const CTRL_L_APPEARANCE_RESPONSE_DEADLINE_MS = 2000;
 
 /** Repaint cadence of the open jobs sheet: output tails, pids and list ages are polled, not pushed. */
 const JOBS_SHEET_REFRESH_MS = 250;
+/** How often an open session checks whether a login entered its final days. */
+const LOGIN_EXPIRY_CHECK_MS = 3_600_000;
 interface IdleMaintenanceActivity {
 	target: AgentViewSession | undefined;
 	ready: boolean;
@@ -1001,13 +1007,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (rate && title) return `${rate}  ${title}`;
 		return rate ?? title;
 	}
-	/** The interrupt key id, or undefined while Esc would not cancel a maintenance run (a focused subagent). */
-	maintenanceInterruptKey(): KeyId | undefined {
+	/** The interrupt key id, or undefined while Esc would not cancel the run shown (a focused subagent's: Esc leaves the view). */
+	viewInterruptKey(): KeyId | undefined {
 		if (this.focusedAgentId) return undefined;
 		return appInterruptKeys(this.keybindings)[0] ?? "escape";
 	}
 	interruptFromPointer(): void {
-		this.#inputController.handleInterrupt({ confirmed: true });
+		this.#inputController.handleStop();
 	}
 
 	/** Feed the native HUD pills: running agents and background jobs (the jobs a running agent owns count as its). */
@@ -1271,16 +1277,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		const ref = AgentRegistry.global().get(id);
-		// An agent run elsewhere has no turn to stop apart from its job, and cancelling that ends it: a kill.
+		// An agent run elsewhere has no turn to stop apart from its job, and cancelling that ends the agent. omp
+		// offers only Kill for it; a host that still draws Stop turn must not end the agent with it.
 		if (ref?.runsElsewhere) {
-			this.#killTrayAgent(id);
+			this.showWarning(`Agent ${id} runs outside this session, so its turn cannot be stopped. Use Kill to end it.`);
 			return;
 		}
 		const handle = ref?.session;
-		if (!handle) return;
-		handle
-			.abort({ reason: USER_INTERRUPT_LABEL })
-			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
+		if (handle && isAgentViewSession(handle)) void this.#inputController.stopAgent(id, handle);
 	}
 
 	/** Run failed agent `id` again from the tray (`tray.retry`): revive it and ask for a new run of its assignment. */
@@ -1503,6 +1507,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#spotlightSheetHandle: OverlayHandle | undefined;
 	#jobsSheetHandle: OverlayHandle | undefined;
 	#jobsSheetTimer: NodeJS.Timeout | undefined;
+	#loginExpiryTimer: NodeJS.Timeout | undefined;
 	/** The last frame presented (seeds a new recorder or stream viewer). */
 	#lastFrame: PresentedFrame | undefined;
 	#editorAreaDialog: OverlayHandle | undefined;
@@ -1586,8 +1591,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.showWarning("That command is unavailable for a subagent running on a worker thread");
 		return undefined;
 	}
-	get assistantImagesVisible(): boolean {
-		return this.#display.showImages();
+	get figureDisplay(): FigureDisplay {
+		return this.#display;
 	}
 	get tableChartsVisible(): boolean {
 		return this.#focusController.target === undefined;
@@ -1879,7 +1884,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.#working = new WorkingRows({
 			status: this.hud.status,
-			interruptKey: () => appInterruptKeys(this.keybindings)[0] ?? "escape",
+			interruptKey: () => this.viewInterruptKey(),
 			// Read through the status facts so a rename or accent toggle recolors a running row.
 			accentTitle: () => {
 				this.statusLine.facts();
@@ -2097,6 +2102,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			openableMentions: (refs, canOpenThread) => this.#tray.openableMentions(refs, canOpenThread),
 			act: (act, ref) => this.#tray.act(act, ref),
 			isTangent: id => this.#tangents.knows(id),
+			runsElsewhere: id => AgentRegistry.global().get(id)?.runsElsewhere === true,
 			now: () => Date.now(),
 		});
 		this.#eventBusUnsubscribers.push(() => this.#fleet.dispose());
@@ -2710,6 +2716,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#eventBusUnsubscribers.push(
 				extensionRunner.onSuspensionChange(() => {
 					syncWidgets();
+					this.registerExtensionShortcuts();
 					this.#applyExtensionLinks();
 					this.#redrawExtensionLinks();
 					this.#syncTranscriptPresenters();
@@ -2947,6 +2954,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			? [...preloaded]
 			: await loadSlashCommands({ cwd: basePath, extensionRoots: this.session.effectiveExtensionRoots });
 		this.session.setSlashCommands(fileCommands);
+		this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 		this.#rebuildSlashCommandAutocomplete(basePath);
 	}
 
@@ -3628,7 +3636,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.optimisticSkillMessagePending = true;
 		// Held live so it stays removable until reconcile instead of retiring mid-preflight (#11217).
 		this.#optimisticSkillMessageBlocks = this.#uiHelpers.addMessageToChat(message, { ...options, live: true });
-		this.ensureWorkingRow();
+		this.#showSubmissionRow();
 	}
 
 	/**
@@ -3657,12 +3665,26 @@ export class InteractiveMode implements InteractiveModeContext {
 	clearOptimisticSkillMessage(): void {
 		const wasPending = this.optimisticSkillMessagePending;
 		this.optimisticSkillMessagePending = false;
-		if (wasPending && !this.viewSession.isStreaming && this.viewSession.runStartedAt === undefined) {
-			this.clearWorking("turn");
-		}
+		if (wasPending && !hasOpenRun(this.viewSession)) this.clearWorking("turn");
 		if (this.#optimisticSkillMessageBlocks.length === 0) return;
 		for (const block of this.#optimisticSkillMessageBlocks) this.shell.transcript.remove(block);
 		this.#optimisticSkillMessageBlocks = [];
+	}
+
+	/** Show main's submission row, in main's own view only: over a subagent the row and its Stop are that agent's. */
+	#showSubmissionRow(): void {
+		if (!this.focusedAgentId) this.ensureWorkingRow();
+	}
+
+	/** Take main's submission row down; a viewed subagent's row stays while that agent works: its `agent_end` clears it. */
+	#clearSubmissionRow(): void {
+		if (this.focusedAgentId && hasOpenRun(this.viewSession)) return;
+		this.#working.setMessage(undefined);
+		this.clearWorking("turn");
+	}
+
+	clearIdleAgentRow(): void {
+		if (this.focusedAgentId) this.#clearSubmissionRow();
 	}
 
 	startPendingSubmission(
@@ -3713,7 +3735,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.clearOptimisticUserMessage();
 		}
 		if (!options?.preserveDraft && options?.clearEditor !== false) this.composer.setDraft("");
-		this.ensureWorkingRow();
+		this.#showSubmissionRow();
 		return submission;
 	}
 
@@ -3725,9 +3747,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		submission.cancelled = true;
 		this.#pendingSubmittedInput = undefined;
 		this.clearOptimisticUserMessage();
-		this.#working.setMessage(undefined);
 		if (submission.customType === "goal-continuation") this.#releaseGoalContinuationTurn();
-		this.clearWorking("turn");
+		this.#clearSubmissionRow();
 		if (!submission.customType && !preserveDraft) {
 			// Keep anything typed or attached since Enter cleared the draft, after the recovered input.
 			const composer = this.composer;
@@ -3798,8 +3819,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Hand a prompt the session dropped before dispatch (never persisted) back to the editor. */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void {
 		this.clearOptimisticUserMessage();
-		this.#working.setMessage(undefined);
-		this.clearWorking("turn");
+		this.#clearSubmissionRow();
 		this.rebuildChatFromMessages();
 		// A /btw inject keeps its own retry.
 		if (this.#btwController.reclaimDroppedPrompt(prompt)) return;
@@ -3836,8 +3856,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		this.clearOptimisticUserMessage();
-		this.#working.setMessage(undefined);
-		this.clearWorking("turn");
+		this.#clearSubmissionRow();
 	}
 
 	#releaseGoalContinuationTurn(): void {
@@ -4236,6 +4255,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const draft = untrack(this.composer.text).trimStart();
 		const viewing = this.#viewingLineage();
 		const tangent = untrack(this.#tangents.focused);
+		const working = this.#working.kind;
 		const pendingCompaction = this.viewSession.getPendingColdCompaction?.();
 		// The preview may have started a Spotlight access probe; its answer can change the chip's method.
 		const probe = this.viewSession.spotlightAccessProbe?.();
@@ -4244,7 +4264,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			void probe.then(() => this.syncComposerState());
 		}
 		this.composer.setState({
-			running: this.#working.kind !== undefined || this.session.isStreaming,
+			// Stop acts on the viewed session, so main's work shows none over an idle subagent: neither its
+			// turn nor a maintenance row, which is always main's.
+			running:
+				this.focusedAgentId === undefined
+					? working !== undefined || this.session.isStreaming
+					: working === "maintenance"
+						? hasOpenRun(this.viewSession)
+						: working !== undefined,
 			...(this.isBashMode
 				? { shell: { kind: "bash", excluded: draft.startsWith("!!") } }
 				: this.isPythonMode
@@ -6806,6 +6833,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.cancelGoalContinuation();
 		clearInterval(this.#jobsSheetTimer);
 		this.#jobsSheetTimer = undefined;
+		clearInterval(this.#loginExpiryTimer);
+		this.#loginExpiryTimer = undefined;
 		this.#sttController?.dispose();
 		this.#sttController = undefined;
 		this.#extensionUiController.disposeSessionSwitchSubscription();
@@ -7194,12 +7223,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	clearWorking(kind?: WorkingKind): boolean {
 		const cleared = this.#working.clear(kind);
-		if (
-			cleared &&
-			kind === "maintenance" &&
-			this.#working.kind === undefined &&
-			(this.viewSession.isStreaming || this.viewSession.runStartedAt !== undefined)
-		) {
+		if (cleared && kind === "maintenance" && this.#working.kind === undefined && hasOpenRun(this.viewSession)) {
 			this.ensureWorkingRow();
 		}
 		// A run still waiting on outside work or its advisors gets its row back naming the wait.
@@ -7493,8 +7517,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	showError(message: string): void {
 		this.#pendingSubmittedInput = undefined;
 		this.clearOptimisticUserMessage();
-		this.#working.setMessage();
-		this.clearWorking("turn");
+		this.#clearSubmissionRow();
 		this.#uiHelpers.showError(message);
 	}
 
@@ -7570,6 +7593,32 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	applyPendingWorkingMessage(): void {
 		this.#working.applyPending();
+	}
+
+	/** Warn daily about logins about to end, now and while the session stays open. */
+	watchLoginExpiry(): void {
+		this.#loginExpiryTimer = setInterval(() => void this.#warnLoginExpiry(), LOGIN_EXPIRY_CHECK_MS);
+		this.#loginExpiryTimer.unref();
+		void this.#warnLoginExpiry();
+	}
+
+	async #warnLoginExpiry(): Promise<void> {
+		// agent.db records which days were warned about across omp processes; without it, stay quiet.
+		const storage = settings.getStorage();
+		if (!storage) return;
+		const { authStorage } = this.session.modelRegistry;
+		try {
+			// Another process may have renewed the login since this one last read it.
+			await authStorage.credentials.poll();
+		} catch (error) {
+			logger.debug("Login expiry check could not reload credentials", { error: errorMessage(error) });
+			return;
+		}
+		if (!this.#loginExpiryTimer) return;
+		const notices = claimLoginExpiryNotices(collectStoredAccounts(authStorage), Date.now(), (key, expiresAtMs) =>
+			storage.claimNotice(key, expiresAtMs),
+		);
+		for (const notice of notices) this.showWarning(notice);
 	}
 
 	showNewVersionNotification(newVersion: string): void {
@@ -8280,6 +8329,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.submitFollowUp(question, images);
 	}
 
+	stageBtwAside(message: BtwSpanMessage): BtwAsideStage | undefined {
+		return this.#btwController.stageAside(message);
+	}
+
 	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean> {
 		return this.#btwController.askWhileWorking(message);
 	}
@@ -8329,8 +8382,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.handleFoldKey();
 	}
 
-	retireHeldAside(): void {
-		this.#btwController.retireHeldAside();
+	foldAnsweredAside(): void {
+		this.#btwController.foldAnsweredAside();
 	}
 
 	async handleBtwBranch(

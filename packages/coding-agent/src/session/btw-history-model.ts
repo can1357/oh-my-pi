@@ -34,15 +34,11 @@ export function getBtwTurnKey(record: BtwHistoryRecord, turnIndex = record.follo
 	return `${record.id}:${turnIndex}`;
 }
 
-/** Copy the most recent nonblank answer, preserving its original whitespace. */
-export function getBtwCopyText(record: BtwHistoryRecord): string | undefined {
-	if (record.followUps) {
-		for (let index = record.followUps.length - 1; index >= 0; index--) {
-			const answer = record.followUps[index]!.answer;
-			if (answer.trim()) return answer;
-		}
-	}
-	return record.answer.trim() ? record.answer : undefined;
+/** Copy the most recent nonblank answer from turn `firstTurn` on, preserving its original whitespace. */
+export function getBtwCopyText(record: BtwHistoryRecord, firstTurn = 0): string | undefined {
+	return getBtwTurns(record)
+		.slice(firstTurn)
+		.findLast(turn => turn.answer.trim())?.answer;
 }
 
 /**
@@ -68,15 +64,37 @@ export function formatBtwInjectText(inject: string): string {
 	return sanitizeDisplayText(inject).trim();
 }
 
-/** The steering prompt to send, exactly as the block shows it; undefined while unclosed or blank. */
-export function getBtwInject(answer: string): string | undefined {
+/** A resolved steering prompt and whether it passes the user's message through verbatim. */
+export interface BtwInjectResolution {
+	readonly text: string;
+	readonly verbatim: boolean;
+}
+
+/**
+ * Resolve a closed `<inject>` block to the steering text to send.
+ * A verbatim `<inject/>` (or empty `<inject></inject>`) resolves to `question` when provided;
+ * a populated block that matches `question` verbatim is also flagged `verbatim: true`.
+ */
+export function resolveBtwInject(answer: string, question?: string): BtwInjectResolution | undefined {
 	const parts = splitBtwInject(answer);
-	const text = parts?.closed ? formatBtwInjectText(parts.inject) : "";
-	return text || undefined;
+	if (!parts?.closed) return undefined;
+	if (parts.verbatim) {
+		const fallback = question !== undefined ? formatBtwInjectText(question) : "";
+		return fallback ? { text: fallback, verbatim: true } : undefined;
+	}
+	const text = formatBtwInjectText(parts.inject);
+	if (!text) return undefined;
+	const normalizedQuestion = question !== undefined ? formatBtwInjectText(question) : undefined;
+	return { text, verbatim: normalizedQuestion !== undefined && text === normalizedQuestion };
+}
+
+/** The steering prompt to send, resolving verbatim `<inject/>` against `question`; undefined while unclosed or blank. */
+export function getBtwInject(answer: string, question?: string): string | undefined {
+	return resolveBtwInject(answer, question)?.text;
 }
 
 /** A topic's steering prompt: only its latest turn's, once that turn completed. */
 export function getBtwRecordInject(record: BtwHistoryRecord): string | undefined {
 	const latest = getBtwLatestTurn(record);
-	return latest.status === "complete" ? getBtwInject(latest.answer) : undefined;
+	return latest.status === "complete" ? getBtwInject(latest.answer, latest.question) : undefined;
 }

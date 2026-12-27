@@ -69,6 +69,8 @@ export type CollabFrame =
 	| {
 			t: "welcome";
 			proto: number;
+			/** Epoch ms on the host's clock when it sent the frame, for reading the state's times; absent from an older host. */
+			sentAt?: number;
 			header: SessionHeader;
 			state: CollabSessionState;
 			agents: AgentSnapshot[];
@@ -93,7 +95,8 @@ export type CollabFrame =
 	| { t: "snapshot-chunk"; entries: SessionEntry[]; final: boolean }
 	| { t: "entry"; entry: SessionEntry }
 	| { t: "event"; event: AgentSessionEvent }
-	| { t: "state"; state: CollabSessionState }
+	/** `sentAt`: as in `welcome`. */
+	| { t: "state"; state: CollabSessionState; sentAt?: number }
 	/** Mirrored EventBus traffic (task subagent lifecycle/progress channels only). */
 	| { t: "bus"; channel: BusChannel; data: unknown }
 	/** Full agent-registry snapshot (debounced on registry change). */

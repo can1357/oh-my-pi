@@ -375,7 +375,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		ensureWorkingRow: vi.fn(() => {
 			working ??= "turn";
 		}),
-		maintenanceInterruptKey: () => "escape",
+		viewInterruptKey: () => "escape",
 		session,
 		get viewSession() {
 			return viewSession ?? this.session;
@@ -421,8 +421,12 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		get effectiveHideThinkingBlock() {
 			return this.hideThinkingBlock;
 		},
-		get assistantImagesVisible() {
-			return cfgTerminalShowImages.get(contextSettings);
+		figureDisplay: {
+			showImages: () => cfgTerminalShowImages.get(contextSettings),
+			renderSvg: () => false,
+			renderEmbeds: () => false,
+			figureCell: () => undefined,
+			figureRows: () => undefined,
 		},
 		tableChartsVisible: true,
 		hasDisplayableThinkingContent: false,

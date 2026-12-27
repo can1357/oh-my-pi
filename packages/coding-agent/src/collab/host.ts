@@ -1049,6 +1049,7 @@ export class CollabHost {
 		const welcome = encodeFrame({
 			t: "welcome",
 			proto: COLLAB_PROTO,
+			sentAt: Date.now(),
 			header: snapshot.header,
 			state,
 			agents: this.#snapshotAgents(),
@@ -1684,7 +1685,7 @@ export class CollabHost {
 			const json = JSON.stringify(state);
 			if (json !== this.#lastStateJson || compactionSettled || retrySettled) {
 				// A dropped `state` is retried and never becomes the dedupe baseline.
-				if (!this.#broadcast({ t: "state", state }, true)) {
+				if (!this.#broadcast({ t: "state", state, sentAt: Date.now() }, true)) {
 					this.#scheduleStateBroadcast();
 					return;
 				}

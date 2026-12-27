@@ -21,6 +21,8 @@ import {
 	type SkillPromptDetails,
 	BTW_INJECT_MESSAGE_TYPE,
 } from "./transcript/messages";
+import { modelSupportsVideoRead } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 export {
 	SKILL_PROMPT_MESSAGE_TYPE,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
@@ -996,9 +998,13 @@ export function replaceLlmImagesWithText(messages: Message[], placeholder: strin
 		const msg = messages[i];
 		if (msg.role !== "user" && msg.role !== "developer" && msg.role !== "toolResult") continue;
 		const content = msg.content;
-		if (!Array.isArray(content) || !content.some(part => part.type === "image")) continue;
+		if (!Array.isArray(content) || !content.some(part => part.type === "image" || part.type === "video")) continue;
 		const replaced: UserContentBlock[] = [];
 		for (const part of content) {
+			if (part.type === "video") {
+				replaced.push({ ...part, preview: undefined });
+				continue;
+			}
 			if (part.type !== "image") {
 				replaced.push(part);
 				continue;
@@ -1188,7 +1194,7 @@ interface ConvertArrayMemo {
 	generation: number;
 	projection?: object;
 	includeInterruptedThinking: boolean;
-	supportsVideoRead: boolean;
+	takesVideo: boolean;
 	length: number;
 	output: Message[];
 	tail: AgentMessage | undefined;
@@ -1509,7 +1515,12 @@ function precedingVideoAttachments(
 	return byImageIndex;
 }
 
-/** Project contact-sheet preview images into native `VideoContent` blocks when the model supports `video_read`. */
+/** Whether a video reaches `model` as itself, through `video_read` or inline, and not only as its contact sheet. */
+export function takesVideoReferences(model: Model): boolean {
+	return modelSupportsVideoRead(model) || sendsVideoInputOnWire(model);
+}
+
+/** Replace the contact sheets of attached videos with references to the videos. */
 function projectUserVideoReferences(
 	fragment: Message[],
 	attachments: ReadonlyMap<number, VideoAttachmentMeta>,
@@ -1543,7 +1554,7 @@ function convertMessageAt(
 	includeInterruptedThinking: boolean,
 	voice: VoiceScope,
 	convert: (m: AgentMessage, interruptedNext: boolean) => Message[],
-	supportsVideoRead = false,
+	takesVideo = false,
 ): readonly Message[] {
 	const m = messages[index];
 	// Check the assistant's original neighbor even when the reader cannot see
@@ -1562,7 +1573,7 @@ function convertMessageAt(
 		}
 		return fragment;
 	}
-	if (supportsVideoRead && m.role === "user") {
+	if (takesVideo && m.role === "user") {
 		const attachments = precedingVideoAttachments(messages, index);
 		if (attachments && attachments.size > 0) {
 			return projectUserVideoReferences(convert(m, false), attachments);
@@ -1610,8 +1621,7 @@ export interface ContextViewMessage {
 export function convertMessagesForContextView(messages: AgentMessage[], model?: Model): ContextViewMessage[] {
 	const modelMessages = wrapSteeringForModel(messages);
 	const includeInterruptedThinking = model !== undefined && readerIncludesThinking(model);
-	const supportsVideoRead =
-		model?.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
+	const takesVideo = model !== undefined && takesVideoReferences(model);
 	const result: ContextViewMessage[] = [];
 	const voice: VoiceScope = { open: false };
 	for (let sourceIndex = 0; sourceIndex < modelMessages.length; sourceIndex++) {
@@ -1621,7 +1631,7 @@ export function convertMessagesForContextView(messages: AgentMessage[], model?: 
 			includeInterruptedThinking,
 			voice,
 			convertOne,
-			supportsVideoRead,
+			takesVideo,
 		)) {
 			const replay = toProviderReplayMessage(message);
 			if (replay) result.push({ message: replay, sourceIndex, convertedIndex: result.length });
@@ -1669,7 +1679,7 @@ export function isUserAuthoredMessage(message: AgentMessage): boolean {
  * A message that gives a session new work, which the working row's time counts from: the user's
  * prompt, steer, continue, typed command with a hidden kickoff (`/guided-goal`, `/ratchet`) or spoken
  * `/live` request (sent as the agent's) and, for a subagent, its assignment or a message from its parent.
- * Results, notices, reminders, an approved plan's directive (the user answered a review, they sent no
+ * A parent's progress note or relayed result, other results, notices, reminders, an approved plan's directive (the user answered a review, they sent no
  * prompt) and an executor's own steers (`steering` without `parentIrc`) are not.
  */
 export function isRunPrompt(message: AgentMessage, subagent: boolean): boolean {
@@ -1677,11 +1687,13 @@ export function isRunPrompt(message: AgentMessage, subagent: boolean): boolean {
 	if (message.role === "custom") {
 		if (isUserTurnInitiator(message) || message.customType === LIVE_DELEGATION_MESSAGE_TYPE) return true;
 		if (!subagent || message.customType !== "irc:incoming") return false;
-		const details = message.details as { fromParent?: boolean; progress?: boolean } | undefined;
-		return details?.fromParent === true && details.progress !== true;
+		const details = message.details as { fromParent?: boolean; progress?: boolean; wakeRelay?: boolean } | undefined;
+		return details?.fromParent === true && details.progress !== true && details.wakeRelay !== true;
 	}
 	if (message.role !== "user" || message.synthetic) return false;
-	return message.attribution !== "agent" || (subagent && (message.parentIrc !== undefined || !message.steering));
+	if (message.attribution !== "agent") return true;
+	if (!subagent) return false;
+	return message.parentIrc ? message.parentIrc.informative !== true : !message.steering;
 }
 
 /**
@@ -1707,15 +1719,14 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 	const projection = obfuscator?.projectionKey;
 	const len = messages.length;
 	const includeInterruptedThinking = model !== undefined && readerIncludesThinking(model);
-	const supportsVideoRead =
-		model?.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
+	const takesVideo = model !== undefined && takesVideoReferences(model);
 	const memo = convertArrayCache.get(messages);
 	const reusable =
 		memo !== undefined &&
 		memo.generation === convertGeneration &&
 		memo.projection === projection &&
 		memo.includeInterruptedThinking === includeInterruptedThinking &&
-		memo.supportsVideoRead === supportsVideoRead;
+		memo.takesVideo === takesVideo;
 	const tail = len > 0 ? messages[len - 1] : undefined;
 
 	// Exact-repeat: same array, same length, same trailing identity → reuse the
@@ -1762,7 +1773,7 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 			prefixOutputLen = out.length;
 			prefixVoiceOpen = voice.open;
 		}
-		const fragment = convertMessageAt(messages, i, includeInterruptedThinking, voice, convert, supportsVideoRead);
+		const fragment = convertMessageAt(messages, i, includeInterruptedThinking, voice, convert, takesVideo);
 		for (const msg of fragment) out.push(msg);
 	}
 	if (len === 0) prefixOutputLen = 0;
@@ -1773,7 +1784,7 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 		generation: convertGeneration,
 		projection,
 		includeInterruptedThinking,
-		supportsVideoRead,
+		takesVideo,
 		length: len,
 		output: out,
 		tail,
