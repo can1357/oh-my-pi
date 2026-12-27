@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { noStoreErrorResponse } from "@oh-my-pi/pi-ai/auth-gateway/http";
+import { PI_NATIVE_COMPACT_HEADER, PI_NATIVE_COMPACT_HEADER_VALUE } from "@oh-my-pi/pi-ai/auth-gateway/types";
 import { TUNNEL_MIN_BUN_VERSION } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
 import { encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/pi-native-server";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -373,5 +374,63 @@ describe("pi-native encodeStream", () => {
 		expect(res.status).toBe(401);
 		expect(res.headers.get("Content-Type")).toBe("application/json; charset=utf-8");
 		expect(await res.json()).toEqual({ error: { type: "authentication_error", message: "no credential" } });
+	});
+});
+
+describe("pi-native compact framing", () => {
+	it("drops the cumulative partial only from delta frames", async () => {
+		const message = assistant([
+			{ type: "thinking", thinking: "ponder" },
+			{ type: "text", text: "hi there" },
+		]);
+		const events = eventsFor(message);
+		const frames = await readSse(encodeStream(replay(events, message), undefined, undefined, { compact: true }));
+		const payloads = frames.filter(frame => frame.raw !== "[DONE]").map(frame => frame.data);
+		expect(payloads).toHaveLength(events.length);
+		for (const [index, event] of events.entries()) {
+			if (event.type === "text_delta" || event.type === "thinking_delta") {
+				// The cumulative snapshot is what makes full framing O(N²); delta frames
+				// carry the delta alone so the client can rebuild it locally.
+				expect(payloads[index]).toEqual({
+					type: event.type,
+					contentIndex: event.contentIndex,
+					delta: event.delta,
+				});
+				expect(payloads[index]).not.toHaveProperty("partial");
+			} else {
+				expect(payloads[index]).toEqual(JSON.parse(JSON.stringify(event)));
+			}
+		}
+	});
+
+	it("keeps full framing by default", async () => {
+		const message = assistant([{ type: "text", text: "hi" }]);
+		const events = eventsFor(message);
+		expect(await wire(replay(events, message))).toEqual([...JSON.parse(JSON.stringify(events)), "[DONE]"]);
+	});
+
+	it("opts a /v1/pi/stream turn into compact framing only when the client asks", async () => {
+		await using gw = await startMockGateway({
+			provider: "openrouter",
+			id: "pi-native",
+			responses: [{ content: ["ok"] }, { content: ["ok"] }],
+		});
+		const body = { modelId: "pi-native", context, options: { maxTokens: 16 }, stream: true };
+		const compact = await gw.post("/v1/pi/stream", body, {
+			[PI_NATIVE_COMPACT_HEADER]: PI_NATIVE_COMPACT_HEADER_VALUE,
+		});
+		expect(compact.status).toBe(200);
+		expect(compact.headers.get(PI_NATIVE_COMPACT_HEADER)).toBe(PI_NATIVE_COMPACT_HEADER_VALUE);
+		const compactFrames = await readSse(compact.body!);
+		const compactDelta = compactFrames.find(frame => frame.data.type === "text_delta");
+		expect(compactDelta?.data).toBeDefined();
+		expect(compactDelta?.data).not.toHaveProperty("partial");
+
+		const full = await gw.post("/v1/pi/stream", body);
+		expect(full.status).toBe(200);
+		expect(full.headers.get(PI_NATIVE_COMPACT_HEADER)).toBeNull();
+		const fullFrames = await readSse(full.body!);
+		const fullDelta = fullFrames.find(frame => frame.data.type === "text_delta");
+		expect(fullDelta?.data).toHaveProperty("partial");
 	});
 });

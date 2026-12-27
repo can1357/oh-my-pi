@@ -19,9 +19,11 @@ import * as os from "node:os";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { getAppName, getInstallId, readSseJson } from "@oh-my-pi/pi-utils";
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
+import { PI_NATIVE_COMPACT_HEADER, PI_NATIVE_COMPACT_HEADER_VALUE } from "../auth-gateway/types";
 import * as AIError from "../error";
 import type {
 	Api,
+	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream as AssistantMessageEventStreamType,
 	Context,
@@ -130,6 +132,10 @@ function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<str
 		"x-omp-install-id": getInstallId(),
 		"x-omp-hostname": os.hostname().replace(/[^\x20-\x7e]/g, "?"),
 		"x-omp-app": getAppName(),
+		// Ask the gateway for compact delta framing (no cumulative `partial` on
+		// text/thinking deltas). Old gateways ignore it and answer without the
+		// confirmation header, in which case every frame stays verbatim.
+		[PI_NATIVE_COMPACT_HEADER]: PI_NATIVE_COMPACT_HEADER_VALUE,
 		...model.headers,
 	};
 	if (apiKey) {
@@ -255,9 +261,47 @@ export function streamPiNative<TApi extends Api>(
 					abortTracker.abortLocally(new AIError.StreamTimeoutError(PI_NATIVE_STREAM_FIRST_EVENT_TIMEOUT_ERROR)),
 				isProgressItem: isPiNativeProgressEvent,
 			});
+			// Compact framing is only active when the gateway confirms it in the
+			// response: a pre-compact gateway ignores the request header and sends
+			// full `partial` snapshots, which pass through untouched.
+			const compactWire = response.headers.get(PI_NATIVE_COMPACT_HEADER) === PI_NATIVE_COMPACT_HEADER_VALUE;
+			let compactPartial: AssistantMessage | undefined;
 			let sawTerminal = false;
 			for await (const frame of watchedSource) {
-				const event = isGatewayFailureFrame(frame) ? gatewayFailureEvent(model as Model<Api>, frame) : frame;
+				let event: AssistantMessageEvent | GatewayFailureFrame;
+				if (compactWire && !isGatewayFailureFrame(frame)) {
+					const wireEvent = frame as AssistantMessageEvent | PiNativeCompactDeltaFrame;
+					if (wireEvent.type === "text_delta" || wireEvent.type === "thinking_delta") {
+						if (wireEvent.partial === undefined) {
+							// Delta frame without `partial`: append `delta` to our local snapshot.
+							const next = compactPartial
+								? applyCompactPiNativeDelta(compactPartial, wireEvent as PiNativeCompactDeltaFrame)
+								: undefined;
+							if (!next) {
+								stream.fail(
+									new AIError.ProviderResponseError(
+										"pi-native compact delta arrived without a base partial",
+										{ provider: model.provider, kind: "envelope" },
+									),
+								);
+								return;
+							}
+							compactPartial = next;
+							event = { ...(wireEvent as PiNativeCompactDeltaFrame), partial: next } as AssistantMessageEvent;
+						} else {
+							compactPartial = wireEvent.partial;
+							event = wireEvent as AssistantMessageEvent;
+						}
+					} else {
+						event = wireEvent as AssistantMessageEvent;
+						// Structural frames carry the authoritative snapshot; adopt it.
+						if (event.type !== "done" && event.type !== "error" && event.partial !== undefined) {
+							compactPartial = event.partial;
+						}
+					}
+				} else {
+					event = isGatewayFailureFrame(frame) ? gatewayFailureEvent(model as Model<Api>, frame) : frame;
+				}
 				if (event.type === "done" || event.type === "error") sawTerminal = true;
 				stream.push(event);
 				// `stream.push` resolves `.result()` on `done`/`error`; subsequent
@@ -311,6 +355,40 @@ interface GatewayFailureFrame {
 
 /** Frames a gateway can put on the `/v1/pi/stream` wire. */
 type PiNativeWireEvent = AssistantMessageEvent | GatewayFailureFrame;
+
+/**
+ * Compact delta frame: `encodeStream` with `compact: true` omits the
+ * cumulative `partial` on `text_delta` / `thinking_delta` frames.
+ */
+type PiNativeCompactDeltaFrame = {
+	type: "text_delta" | "thinking_delta";
+	contentIndex: number;
+	delta: string;
+	partial?: AssistantMessage;
+};
+
+/**
+ * Rebuild the message snapshot a compact delta frame refers to by appending
+ * `delta` to a fresh copy of the growing text/thinking block. The previous
+ * snapshot is never mutated, so every delivered event keeps the immutable
+ * `partial` view that full framing gives it.
+ */
+function applyCompactPiNativeDelta(
+	previous: AssistantMessage,
+	frame: PiNativeCompactDeltaFrame,
+): AssistantMessage | undefined {
+	const block = previous.content[frame.contentIndex];
+	if (frame.type === "text_delta") {
+		if (block?.type !== "text") return undefined;
+		const content = previous.content.slice();
+		content[frame.contentIndex] = { ...block, text: block.text + frame.delta };
+		return { ...previous, content };
+	}
+	if (block?.type !== "thinking") return undefined;
+	const content = previous.content.slice();
+	content[frame.contentIndex] = { ...block, thinking: block.thinking + frame.delta };
+	return { ...previous, content };
+}
 
 function isGatewayFailureFrame(frame: PiNativeWireEvent): frame is GatewayFailureFrame {
 	return frame.type === "error" && frame.error === undefined;

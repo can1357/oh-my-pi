@@ -26,6 +26,24 @@ import type {
 /** Default bind. Loopback-only — front with reverse proxy for remote access. */
 export const DEFAULT_AUTH_GATEWAY_BIND = "127.0.0.1:4000";
 
+/**
+ * Default in-flight request ceiling for the HTTP server (see
+ * {@link AuthGatewayServerOptions.maxConcurrentRequests}). High enough that
+ * hundreds of concurrent streams run unthrottled, low enough that an
+ * unbounded flood is rejected with 503 before it can exhaust memory.
+ */
+export const DEFAULT_AUTH_GATEWAY_MAX_CONCURRENT_REQUESTS = 2048;
+
+/**
+ * Request/response header opting a `POST /v1/pi/stream` turn into compact SSE
+ * framing: delta frames omit the cumulative `partial: AssistantMessage` and
+ * the client rebuilds it from `delta`. The gateway only switches when the
+ * request carries this header (`1`) and answers with the same header so an
+ * older gateway that ignored the request keeps the full framing.
+ */
+export const PI_NATIVE_COMPACT_HEADER = "x-omp-pi-native-compact";
+export const PI_NATIVE_COMPACT_HEADER_VALUE = "1";
+
 export type AuthGatewayToolChoice = "auto" | "none" | "required" | { name: string } | { type: "computer" };
 
 export interface AuthGatewayParsedRequestOptions {
@@ -131,6 +149,12 @@ export interface AuthGatewayStreamControl {
 	signal?: AbortSignal;
 	/** Called when the HTTP response body is cancelled by the client. */
 	onCancel?: (reason?: unknown) => void;
+	/**
+	 * `pi-native`: omit the cumulative `partial` from `text_delta` /
+	 * `thinking_delta` frames (see {@link PI_NATIVE_COMPACT_HEADER}). The
+	 * client rebuilds it by appending `delta` to its local snapshot.
+	 */
+	compact?: boolean;
 }
 
 export interface AuthGatewayFormatModule {
@@ -167,6 +191,15 @@ export interface AuthGatewayServerOptions {
 	version?: string;
 	/** Overrides for the `GET /v1/tunnel` WebSocket tunnel's limits. */
 	tunnel?: Partial<AuthGatewayTunnelLimits>;
+	/**
+	 * Maximum in-flight requests admitted by the HTTP server. A request holds a
+	 * slot from the moment it is routed until its response body finishes
+	 * streaming (or is cancelled). Requests arriving at the ceiling are
+	 * answered immediately with `503 overloaded_error` + `Retry-After` instead
+	 * of queueing, so overload stays bounded and observable. `0` disables the
+	 * cap. Defaults to {@link DEFAULT_AUTH_GATEWAY_MAX_CONCURRENT_REQUESTS}.
+	 */
+	maxConcurrentRequests?: number;
 }
 
 export interface AuthGatewayServerHandle {

@@ -90,7 +90,12 @@ import type {
 	AuthGatewayParsedRequest as ParsedFormatRequest,
 	AuthGatewayStreamControl,
 } from "./types";
-import { DEFAULT_AUTH_GATEWAY_BIND } from "./types";
+import {
+	DEFAULT_AUTH_GATEWAY_BIND,
+	DEFAULT_AUTH_GATEWAY_MAX_CONCURRENT_REQUESTS,
+	PI_NATIVE_COMPACT_HEADER,
+	PI_NATIVE_COMPACT_HEADER_VALUE,
+} from "./types";
 
 // `parseBind` lives in ../utils/parse-bind so the gateway and broker can't
 // drift on accepted inputs (e.g. empty hostname, IPv6 brackets).
@@ -333,6 +338,8 @@ interface GatewayTurnWire {
 	errorResponse: (status: number, type: string, message: string) => Response;
 	encodeResponse: (message: AssistantMessage) => unknown;
 	encodeStream: (events: AssistantMessageEventStream, control: AuthGatewayStreamControl) => ReadableStream<Uint8Array>;
+	/** Extra SSE response headers (e.g. the compact-framing confirmation). */
+	streamHeaders?: Record<string, string>;
 }
 
 /** A resolved chat turn: credential, provider-state lease and stream options already in place. */
@@ -460,6 +467,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 				// Without it the SSE stream gets held until the buffer flushes, which
 				// stalls the long-thinking-budget calls we exist to support.
 				"X-Accel-Buffering": "no",
+				...wire.streamHeaders,
 			},
 		});
 	} finally {
@@ -654,6 +662,10 @@ async function handlePiNative(
 	const begun = await beginGatewayJsonRequest(req, noStoreErrorResponse);
 	if (begun instanceof Response) return begun;
 	const { startedAt, requestId, controller, aborted } = begun;
+	// Compact framing is opt-in per request: only a client that sent the header
+	// gets delta frames without `partial`, and the response echoes the header
+	// so it knows to rebuild them.
+	const compactWire = req.headers.get(PI_NATIVE_COMPACT_HEADER) === PI_NATIVE_COMPACT_HEADER_VALUE;
 
 	let parsed: piNative.PiNativeParsedRequest;
 	try {
@@ -757,7 +769,9 @@ async function handlePiNative(
 			label: "pi-native",
 			errorResponse: noStoreErrorResponse,
 			encodeResponse: message => ({ message }),
-			encodeStream: (events, control) => piNative.encodeStream(events, parsed.modelId, parsed.options, control),
+			encodeStream: (events, control) =>
+				piNative.encodeStream(events, parsed.modelId, parsed.options, { ...control, compact: compactWire }),
+			...(compactWire ? { streamHeaders: { [PI_NATIVE_COMPACT_HEADER]: PI_NATIVE_COMPACT_HEADER_VALUE } } : {}),
 		},
 	});
 }
@@ -1066,6 +1080,103 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 	const version = opts.version;
 	const router = createAuthGatewayRouter(opts);
 	const tunnel = new AuthGatewayTunnel(router.route, [...Object.keys(FORMAT_ROUTES), "/v1/pi/stream"], opts.tunnel);
+	const maxConcurrentRequests = opts.maxConcurrentRequests ?? DEFAULT_AUTH_GATEWAY_MAX_CONCURRENT_REQUESTS;
+	if (!Number.isInteger(maxConcurrentRequests) || maxConcurrentRequests < 0) {
+		throw new Error("maxConcurrentRequests must be a non-negative integer");
+	}
+	const startedAt = Date.now();
+	const stats = { activeRequests: 0, activeStreams: 0, totalRequests: 0, rejectedRequests: 0 };
+
+	/**
+	 * Take an in-flight slot, or `undefined` at the ceiling. Overload answers
+	 * immediately with 503 + Retry-After: queueing inside the gateway would
+	 * hold request bodies and streams in memory without adding throughput.
+	 */
+	const admitRequest = (): (() => void) | undefined => {
+		if (maxConcurrentRequests > 0 && stats.activeRequests >= maxConcurrentRequests) return undefined;
+		stats.activeRequests++;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			stats.activeRequests--;
+		};
+	};
+
+	/**
+	 * Hold an admission slot for the lifetime of the response body, not just
+	 * until its headers: a streaming turn keeps its slot until the last chunk,
+	 * error or cancel. Reading stays pull-driven, so the wrapper never buffers
+	 * ahead of the consumer (healthy SSE passthrough is unchanged).
+	 */
+	const holdResponseSlot = (response: Response, isStream: boolean, releaseSlot: () => void): Response => {
+		const body = response.body;
+		if (!body) {
+			releaseSlot();
+			return response;
+		}
+		if (isStream) stats.activeStreams++;
+		const reader = body.getReader();
+		let finished = false;
+		const finish = (): void => {
+			if (finished) return;
+			finished = true;
+			if (isStream) stats.activeStreams--;
+			releaseSlot();
+		};
+		const held = new ReadableStream<Uint8Array>({
+			async pull(controller) {
+				try {
+					const chunk = await reader.read();
+					if (chunk.done) {
+						finish();
+						controller.close();
+					} else {
+						controller.enqueue(chunk.value);
+					}
+				} catch (error) {
+					finish();
+					controller.error(error);
+				}
+			},
+			cancel(reason) {
+				finish();
+				return reader.cancel(reason).catch(() => {});
+			},
+		});
+		return new Response(held, { status: response.status, statusText: response.statusText, headers: response.headers });
+	};
+
+	const routeWithAdmission = async (
+		req: Request,
+		peer: string,
+		client?: AuthGatewayClientScope,
+	): Promise<Response> => {
+		stats.totalRequests++;
+		const releaseSlot = admitRequest();
+		if (!releaseSlot) {
+			stats.rejectedRequests++;
+			logger.warn("auth-gateway concurrency limit reached", {
+				limit: maxConcurrentRequests,
+				activeRequests: stats.activeRequests,
+				path: loggablePath(new URL(req.url).pathname),
+			});
+			return json(
+				503,
+				{ error: { type: "overloaded_error", message: "auth-gateway concurrency limit reached" } },
+				{ "Retry-After": "1" },
+			);
+		}
+		let response: Response;
+		try {
+			response = client ? await router.route(req, peer, client) : await router.route(req, peer);
+		} catch (error) {
+			releaseSlot();
+			throw error;
+		}
+		const isStream = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") === true;
+		return holdResponseSlot(response, isStream, releaseSlot);
+	};
 
 	const server = Bun.serve<AuthGatewayTunnelSocket>({
 		hostname: bind.hostname,
@@ -1083,6 +1194,23 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 			}
 			if (req.method === "GET" && pathname === "/healthz") {
 				return withCors(json(200, { ok: true, version }), req);
+			}
+			// Unauthenticated operational counters (no secrets, no peer data):
+			// active/total/rejected requests and active SSE streams.
+			if (req.method === "GET" && pathname === "/metrics") {
+				return withCors(
+					json(200, {
+						ok: true,
+						version,
+						uptimeMs: Date.now() - startedAt,
+						activeRequests: stats.activeRequests,
+						activeStreams: stats.activeStreams,
+						totalRequests: stats.totalRequests,
+						rejectedRequests: stats.rejectedRequests,
+						maxConcurrentRequests,
+					}),
+					req,
+				);
 			}
 			let client: AuthGatewayClientScope | undefined;
 			let misplaceable: ReadonlySet<string> = tokens;
@@ -1133,11 +1261,11 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 				});
 				return upgraded ? undefined : withCors(json(400, { error: "WebSocket upgrade failed" }), req);
 			}
-			if (!client) return withCors(await router.route(req, peer), req);
+			if (!client) return withCors(await routeWithAdmission(req, peer), req);
 			// Taken in the tick `authenticate` ran, so a reload cannot lift the restriction first.
 			const release = client.retain();
 			try {
-				return withCors(await router.route(req, peer, client), req);
+				return withCors(await routeWithAdmission(req, peer, client), req);
 			} finally {
 				release();
 			}

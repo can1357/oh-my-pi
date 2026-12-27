@@ -37,6 +37,10 @@ export default class AuthGateway extends Command {
 			description:
 				"JSON file of scoped client tokens (serve), each limited to its own models and broker accounts; re-read while serving",
 		}),
+		"max-concurrency": Flags.integer({
+			description:
+				"Maximum concurrent requests before answering 503 + Retry-After (serve; 0 disables the cap, default 2048)",
+		}),
 		strict: Flags.boolean({
 			description:
 				"For `check`: additionally probe each credential against its provider's chat-completion endpoint. Slower; consumes a tiny amount of quota per credential.",
@@ -84,6 +88,7 @@ export default class AuthGateway extends Command {
 				trustProxyHeaders: flags["trust-proxy-headers"],
 				strict: flags.strict,
 				clients: flags.clients,
+				maxConcurrency: flags["max-concurrency"],
 				extensions: flags.extension,
 				noExtensions: flags["no-extensions"],
 			},

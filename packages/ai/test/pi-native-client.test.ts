@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, mock } from "bun:test";
 import type { BodyInit } from "bun";
+import { PI_NATIVE_COMPACT_HEADER, PI_NATIVE_COMPACT_HEADER_VALUE } from "@oh-my-pi/pi-ai/auth-gateway/types";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import { encodeStream } from "@oh-my-pi/pi-ai/providers/pi-native-server";
@@ -74,6 +75,20 @@ function delayedBody(chunks: Array<{ atMs: number; bytes: Uint8Array }>): Readab
 
 function fakeResponse(events: AssistantMessageEvent[], headers?: Record<string, string>): Response {
 	return sse(`${events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`, headers);
+}
+
+/** The same events as `fakeResponse`, encoded the way a compact gateway sends them. */
+function compactResponse(events: AssistantMessageEvent[]): Response {
+	const frames = events.map(event => {
+		if (event.type === "text_delta" || event.type === "thinking_delta") {
+			const { partial: _partial, ...deltaOnly } = event;
+			return `data: ${JSON.stringify(deltaOnly)}\n\n`;
+		}
+		return `data: ${JSON.stringify(event)}\n\n`;
+	});
+	return sse(`${frames.join("")}data: [DONE]\n\n`, {
+		[PI_NATIVE_COMPACT_HEADER]: PI_NATIVE_COMPACT_HEADER_VALUE,
+	});
 }
 
 function baseAssistant(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
@@ -276,6 +291,72 @@ describe("streamPiNative request shape", () => {
 
 	it("rejects a missing gateway base URL", async () => {
 		await expect(streamPiNative(fakeModel({ baseUrl: "" }), baseContext, key).result()).rejects.toThrow(/baseUrl/);
+	});
+
+	it("advertises compact pi-native framing on the request", async () => {
+		const { fetch, requests } = capture();
+		await streamPiNative(fakeModel(), baseContext, { ...key, fetch }).result();
+		expect(new Headers(requests[0].init?.headers).get(PI_NATIVE_COMPACT_HEADER)).toBe(PI_NATIVE_COMPACT_HEADER_VALUE);
+	});
+
+	it("rebuilds compact delta frames into the same partial snapshots as full framing", async () => {
+		const thinkingStart = baseAssistant({ content: [{ type: "thinking", thinking: "" }] });
+		const thinkingPon = baseAssistant({ content: [{ type: "thinking", thinking: "pon" }] });
+		const thinkingDone = baseAssistant({ content: [{ type: "thinking", thinking: "ponder" }] });
+		const textStart = baseAssistant({
+			content: [
+				{ type: "thinking", thinking: "ponder" },
+				{ type: "text", text: "" },
+			],
+		});
+		const textHi = baseAssistant({
+			content: [
+				{ type: "thinking", thinking: "ponder" },
+				{ type: "text", text: "hi" },
+			],
+		});
+		const textDone = baseAssistant({
+			content: [
+				{ type: "thinking", thinking: "ponder" },
+				{ type: "text", text: "hi!" },
+			],
+		});
+		const events: AssistantMessageEvent[] = [
+			{ type: "start", partial: baseAssistant() },
+			{ type: "thinking_start", contentIndex: 0, partial: thinkingStart },
+			{ type: "thinking_delta", contentIndex: 0, delta: "pon", partial: thinkingPon },
+			{ type: "thinking_delta", contentIndex: 0, delta: "der", partial: thinkingDone },
+			{ type: "thinking_end", contentIndex: 0, content: "ponder", partial: thinkingDone },
+			{ type: "text_start", contentIndex: 1, partial: textStart },
+			{ type: "text_delta", contentIndex: 1, delta: "hi", partial: textHi },
+			{ type: "text_delta", contentIndex: 1, delta: "!", partial: textDone },
+			{ type: "text_end", contentIndex: 1, content: "hi!", partial: textDone },
+			{ type: "done", reason: "stop", message: textDone },
+		];
+
+		const full = native(async () => fakeResponse(events));
+		const compact = native(async () => compactResponse(events));
+		const seenFull = await collectEvents(full);
+		const seenCompact = await collectEvents(compact);
+
+		expect(seenCompact).toEqual(seenFull);
+		const result = await compact.result();
+		expect(result.stopReason).toBe("stop");
+		expect(result.content[0]).toMatchObject({ type: "thinking", thinking: "ponder" });
+		expect(result.content[1]).toEqual({ type: "text", text: "hi!" });
+		// Each delivered delta keeps its own immutable snapshot: the first text
+		// delta must still read "hi" after the second appended "!".
+		const firstTextDelta = seenCompact.find(event => event.type === "text_delta");
+		expect(firstTextDelta?.partial.content[1]).toEqual({ type: "text", text: "hi" });
+	});
+
+	it("fails a compact delta that arrives before any base partial", async () => {
+		const stream = native(async () =>
+			sse(`data: ${JSON.stringify({ type: "text_delta", contentIndex: 0, delta: "x" })}\n\n`, {
+				[PI_NATIVE_COMPACT_HEADER]: PI_NATIVE_COMPACT_HEADER_VALUE,
+			}),
+		);
+		await expect(stream.result()).rejects.toThrow(/compact delta/);
 	});
 });
 

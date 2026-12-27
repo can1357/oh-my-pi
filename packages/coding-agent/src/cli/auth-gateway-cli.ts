@@ -90,6 +90,11 @@ export interface AuthGatewayCommandArgs {
 		 * models and broker OAuth accounts. Re-read while serving.
 		 */
 		clients?: string;
+		/**
+		 * `serve`: maximum in-flight requests before answering 503 + Retry-After.
+		 * `0` disables the cap; undefined uses the server default (2048).
+		 */
+		maxConcurrency?: number;
 	};
 }
 
@@ -473,6 +478,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		bearerTokens: gatewayToken ? [gatewayToken] : [],
 		trustProxyHeaders: flags.trustProxyHeaders,
 		version: VERSION,
+		maxConcurrentRequests: flags.maxConcurrency,
 		// `@role` ids read `modelRoles` / `retry.fallbackChains` from `settings` per request.
 		resolveModel: (id, options) => resolveGatewayModel(id, index, options, settings),
 		listModels: () => index.qualified.values(),

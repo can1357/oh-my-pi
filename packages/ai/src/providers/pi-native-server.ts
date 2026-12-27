@@ -14,9 +14,13 @@
  * SSE-framed. Same type pi-ai already produces internally; the client feeds
  * each parsed event straight into `AssistantMessageEventStream.push()` with
  * no translation. Including `partial: AssistantMessage` on every delta is
- * O(N²) in turn length on the wire — acceptable for the loopback / sidecar
- * topology this transport is designed for; provider latency dominates the
- * actual cost.
+ * O(N²) in turn length on the wire, which turns a long turn into megabytes
+ * over a lossy WAN link; clients that opt in (compact framing, see
+ * {@link AuthGatewayStreamControl.compact}) receive `text_delta` and
+ * `thinking_delta` frames without `partial` and rebuild it locally by
+ * appending `delta`. Structural events (`start`, `*_start`, `*_end`,
+ * `toolcall_*`, `done`, `error`) keep the full payload, so the compact wire
+ * stays byte-identical after reconstruction.
  *
  * Endpoint contract:
  *   POST /v1/pi/stream
@@ -154,6 +158,7 @@ export function encodeStream(
 		cancelled = true;
 		stopKeepalive();
 	};
+	const compact = control?.compact === true;
 	control?.signal?.addEventListener("abort", markCancelled, { once: true });
 	return new ReadableStream<Uint8Array>({
 		async start(controller) {
@@ -177,7 +182,17 @@ export function encodeStream(
 				}, STREAM_KEEPALIVE_INTERVAL_MS);
 				for await (const event of events) {
 					if (cancelled) return;
-					controller.enqueue(SSE_ENCODER.encode(`data: ${JSON.stringify(event)}\n\n`));
+					// Compact framing: the two high-frequency delta frames only grow one
+					// string inside `partial`, so drop the whole cumulative snapshot and
+					// let the client append `delta` to its local copy. Everything else
+					// (including toolcall_* whose partial carries streaming argument state)
+					// stays verbatim.
+					let frame: unknown = event;
+					if (compact && (event.type === "text_delta" || event.type === "thinking_delta")) {
+						const { partial: _partial, ...deltaOnly } = event;
+						frame = deltaOnly;
+					}
+					controller.enqueue(SSE_ENCODER.encode(`data: ${JSON.stringify(frame)}\n\n`));
 					if (event.type === "done" || event.type === "error") break;
 				}
 				if (!cancelled) {
