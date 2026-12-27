@@ -66,6 +66,7 @@ import {
 	sessionFilesFromDisk,
 	transcriptFiles,
 } from "./registry-helpers";
+import { parseTurns } from "./transcript-turns";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -119,7 +120,7 @@ const HISTORY_QUERY_OPTIONS = ["detail", "budget", "turns"];
  * {@link COMPLETE_DETAIL} without a budget, so `grep` and line selectors see
  * every turn. `?detail=` (`brief`, `user:full,call:brief`, or `brief,user:full`), `?budget=`
  * (characters; kinds left to `auto` compact until it fits), and `?turns=`
- * (`-1`, `3,5`) work as in `archive.transcript`.
+ * (`-1`, `3-5`, `3,5`) work as in `archive.transcript`.
  * @throws {Error} when a parameter is malformed.
  */
 function historyViewOptions(
@@ -138,7 +139,7 @@ function historyViewOptions(
 			requested.thinking !== "omit" && reader !== undefined && (!reader || !readerIncludesThinking(reader))
 				? { ...requested, thinking: "omit" }
 				: requested,
-		turns: turns === null ? undefined : parseTurns(turns),
+		turns: turns === null ? undefined : parseTurns("history", turns),
 		window: undefined,
 		title,
 	};
@@ -184,13 +185,6 @@ function parseBudget(text: string): number {
 		throw new Error(`history:// budget must be a whole number of characters, at least ${MIN_BUDGET}; got "${text}"`);
 	}
 	return budget;
-}
-
-/** `3` (one turn), `3,5` (inclusive); negatives count back from the last turn. */
-function parseTurns(text: string): number | [number, number] {
-	const match = /^(-?\d+)(?:,(-?\d+))?$/.exec(text);
-	if (!match) throw new Error(`history:// turns takes a turn or a range like 3,5 or -3,-1; got "${text}"`);
-	return match[2] === undefined ? Number(match[1]) : [Number(match[1]), Number(match[2])];
 }
 
 /** Registry lookup for a `history://<id>` URL, bound to the caller's root. */

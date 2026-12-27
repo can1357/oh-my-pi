@@ -44,6 +44,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgCompactionExperimentalContextManagement } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { stubTool, useSessionHarness } from "../helpers/agent-session-9";
+import { rejectionOf } from "../helpers/rejection";
 import { resourceText } from "../helpers/resource-text";
 import { journalEntries, readText, sessionJsonl, userMessage } from "../helpers/ucodingagen8";
 
@@ -344,6 +345,15 @@ describe("history:// protocol", () => {
 			expect(last).toContain("second ask");
 			expect(last).toContain("reply after compaction");
 			expect(last).not.toContain("first ask");
+			const both = await read("turns=1,2");
+			expect(both).toContain("first ask");
+			expect(both).toContain("second ask");
+			for (const range of ["1-2", "-2--1"]) expect(await read(`turns=${range}`)).toBe(both);
+			expect(await read("turns=2-2")).not.toContain("first ask");
+			expect(String(await rejectionOf(read("turns=1,3,5")))).toMatch(/turns=1,3 includes turn 2.*separate reads/);
+			for (const malformed of ["1-", "1-2-3"]) {
+				expect(String(await rejectionOf(read(`turns=${malformed}`)))).toContain("a turn or a range like 3-5");
+			}
 		}
 	});
 
