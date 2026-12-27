@@ -601,8 +601,115 @@ describe("AgyHost managed binary resolution", () => {
 			expect(binary).toBe("agy-downloaded");
 			expect(stream.hasPendingLocalWork).toBe(false);
 			expect(writer.output.stopReason).toBe("stop");
-			// It is still armed for spawning and initializing the CLI.
-			expect(harness.timers.some(timer => timer.delayMs === startupTimeoutMs)).toBe(true);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("times out when transport startup hangs after the binary resolves", async () => {
+		const harness = new Harness();
+		const startupTimeoutMs = 20;
+		const starting = Promise.withResolvers<AgyTransport>();
+		const started = Promise.withResolvers<void>();
+		const host = new AgyHost({
+			startupTimeoutMs,
+			schedule: harness.schedule,
+			resolveBinary: async () => "agy-downloaded",
+			startTransport: () => {
+				started.resolve();
+				return starting.promise;
+			},
+		});
+		try {
+			const writer = new StepWriter(model, new AssistantMessageEventStream());
+			const step = host.step(model, { messages: [user("hi")] }, { geminiDir: harness.geminiDir }, writer);
+			void step.catch(() => undefined);
+			await started.promise;
+			const active = harness.timers.filter(timer => timer.delayMs === startupTimeoutMs && !timer.cancelled);
+			expect(active).toHaveLength(1);
+			active[0]!.callback();
+			await expect(step).rejects.toThrow("Antigravity CLI setup timed out");
+			// A transport that finishes spawning after timeout must be closed immediately.
+			const late = new FakeTransport({ signal: new AbortController().signal } as AgyConnection);
+			starting.resolve(late);
+			await Bun.sleep(0);
+			expect(late.closed).toBe(true);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("times out when ACP initialize hangs after transport startup", async () => {
+		const harness = new Harness();
+		const startupTimeoutMs = 20;
+		const init = Promise.withResolvers<never>();
+		const initializing = Promise.withResolvers<void>();
+		const host = new AgyHost({
+			startupTimeoutMs,
+			schedule: harness.schedule,
+			resolveBinary: async () => "agy-downloaded",
+			startTransport: async options => {
+				const transport = await harness.startTransport(options);
+				transport.connection.initialize = () => {
+					initializing.resolve();
+					return init.promise;
+				};
+				return transport;
+			},
+		});
+		try {
+			const writer = new StepWriter(model, new AssistantMessageEventStream());
+			const step = host.step(model, { messages: [user("hi")] }, { geminiDir: harness.geminiDir }, writer);
+			void step.catch(() => undefined);
+			await initializing.promise;
+			const active = harness.timers.filter(timer => timer.delayMs === startupTimeoutMs && !timer.cancelled);
+			expect(active).toHaveLength(1);
+			active[0]!.callback();
+			await expect(step).rejects.toThrow("Antigravity CLI setup timed out");
+			expect(harness.transports[0]!.closed).toBe(true);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("aborts promptly while the managed binary is still resolving", async () => {
+		const harness = new Harness();
+		const controller = new AbortController();
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<string>();
+		const host = new AgyHost({
+			startupTimeoutMs: 20,
+			schedule: harness.schedule,
+			resolveBinary: () => {
+				started.resolve();
+				return release.promise;
+			},
+			startTransport: harness.startTransport,
+		});
+		try {
+			const stream = new AssistantMessageEventStream();
+			const writer = new StepWriter(model, stream);
+			const step = host.step(
+				model,
+				{ messages: [user("hi")] },
+				{ geminiDir: harness.geminiDir, signal: controller.signal },
+				writer,
+			);
+			void step.catch(() => undefined);
+			await started.promise;
+			expect(stream.hasPendingLocalWork).toBe(true);
+			controller.abort();
+			await expect(step).rejects.toThrow("Request was aborted");
+			expect(stream.hasPendingLocalWork).toBe(false);
+			expect(harness.transports).toHaveLength(0);
+			// Even if the background install finishes later, no transport starts for the cancelled step.
+			release.resolve("agy-downloaded");
+			await Bun.sleep(0);
+			expect(harness.transports).toHaveLength(0);
+			expect(stream.hasPendingLocalWork).toBe(false);
 		} finally {
 			host.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
