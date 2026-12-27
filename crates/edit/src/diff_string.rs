@@ -810,8 +810,21 @@ pub struct DiffHunk {
 	pub old_lines:         Vec<String>,
 	/// Replacement new-file lines.
 	pub new_lines:         Vec<String>,
+	/// Each unchanged row's index in `old_lines` and in `new_lines`.
+	pub context_rows:      Vec<(usize, usize)>,
 	/// Whether the hunk carries an end-of-file marker.
 	pub is_end_of_file:    bool,
+}
+
+impl DiffHunk {
+	fn push_context(&mut self, line: &str) {
+		self.has_context_lines = true;
+		self
+			.context_rows
+			.push((self.old_lines.len(), self.new_lines.len()));
+		self.old_lines.push(line.to_owned());
+		self.new_lines.push(line.to_owned());
+	}
 }
 
 fn is_diff_content_line(line: &str) -> bool {
@@ -1205,23 +1218,11 @@ fn parse_one_hunk(
 			continue;
 		}
 		match line.as_bytes().first().copied() {
-			None => {
-				hunk.has_context_lines = true;
-				hunk.old_lines.push(String::new());
-				hunk.new_lines.push(String::new());
-			},
-			Some(b' ') => {
-				hunk.has_context_lines = true;
-				hunk.old_lines.push(line[1..].to_owned());
-				hunk.new_lines.push(line[1..].to_owned());
-			},
+			None => hunk.push_context(""),
+			Some(b' ') => hunk.push_context(&line[1..]),
 			Some(b'+') => hunk.new_lines.push(line[1..].to_owned()),
 			Some(b'-') => hunk.old_lines.push(line[1..].to_owned()),
-			_ if !line.starts_with("@@") => {
-				hunk.has_context_lines = true;
-				hunk.old_lines.push(line.to_owned());
-				hunk.new_lines.push(line.to_owned());
-			},
+			_ if !line.starts_with("@@") => hunk.push_context(line),
 			_ if parsed_lines == 0 => {
 				return Err(parse_error(
 					format!(
