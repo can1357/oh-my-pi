@@ -2189,6 +2189,7 @@ function resolveWaferServerlessThinkingFormat(modelId: string, upstreamProvider:
 	return isGlmReasoningIdentity("wafer-serverless", modelId, "4.5") || identity.class === "kimi" ? "zai" : undefined;
 }
 
+/** Wafer's public `/models` catalog replaces the bundled roster on a successful refresh. */
 export function waferServerlessModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	// Rows keep the configured base URL verbatim (discovery normalizes its own copy).
 	const baseUrl = config?.baseUrl ?? "https://pass.wafer.ai/v1";
@@ -2198,7 +2199,7 @@ export function waferServerlessModelManagerOptions(config?: ProviderConfig): Mod
 		baseUrl,
 		apiKey: config?.apiKey,
 		config,
-		requireApiKey: true,
+		dynamicModelsAuthoritative: providerEntry("wafer-serverless")?.dynamicModelsAuthoritative === true,
 		skipPublishedEffortLadders: true,
 		withoutBundledReferences: true,
 		mapModel: (entry, defaults) => {

@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Wafer Serverless now defaults to `GLM-5.2`, and model refreshes remove retired IDs from the model picker ([#24678](https://github.com/can1357/oh-my-pi/issues/24678)).
 - Codex consumers can distinguish a missing cache-read count from a cache miss with `Usage.cacheReadMissing` ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz))
 - Custom chat endpoints named `local`, `web`, `cloudflare-workers-ai`, `liquid`, `nace`, or `typesafe` in `models.yml` now appear in chat model listings instead of being classified as non-chat runners ([#23825](https://github.com/can1357/oh-my-pi/issues/23825), [#24484](https://github.com/can1357/oh-my-pi/pull/24484) by [@baisiqi6](https://github.com/baisiqi6)).
 - Fixed Claude turns on Stencil being rejected and resent when the tools, system prompt, or earlier messages had changed since Claude's last thinking.

@@ -1,9 +1,11 @@
 // Provider-wire compat for "wafer-serverless"; regenerated from the frozen census using deployment contract selectors.
 
 provider "wafer-serverless" {
-	default-model "GLM-5.1"
+	default-model "GLM-5.2"
 	env "WAFER_SERVERLESS_API_KEY"
-	discovery label="Wafer Serverless" oauth-provider="wafer-serverless"
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="Wafer Serverless" oauth-provider="wafer-serverless" allow-unauthenticated=#true
 
 	thinking-mode "effort"
 	class "glm" {
