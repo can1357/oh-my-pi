@@ -44,9 +44,63 @@ async function start(
 }
 
 /** Gives `ast_grep` other parameters, as an MCP server that changed its tool's schema does. */
-function reshapeAstGrep(session: AgentSession): void {
-	Object.defineProperty(session.getToolByName("ast_grep")!, "parameters", { value: type({ query: "string" }) });
+function reshapeAstGrep(session: AgentSession, parameters: object = type({ query: "string" })): void {
+	Object.defineProperty(session.getToolByName("ast_grep")!, "parameters", { value: parameters, configurable: true });
 }
+
+it("a live Cursor session says so when a mounted command's parameters change, and when they change back", async () => {
+	await using kit = new LeanSessionKit("pi-cursor-head-", { keys: ["cursor"] });
+	const { session, mock } = await start(kit, SessionManager.inMemory(kit.dir.path()));
+	expect(session.getMountedToolCommandNames()).toContain("ast_grep");
+	const declared = session.getToolByName("ast_grep")!.parameters as object;
+	await session.prompt("first");
+	expect(rosterNotices(session)).toEqual([]);
+
+	reshapeAstGrep(session);
+	await session.prompt("second");
+	// The held head still declares the old parameters, which calls are no longer checked against.
+	expect(mock.calls[1]!.context.tools).toEqual(mock.calls[0]!.context.tools);
+	const changed = { added: [], removed: [], changed: ["ast_grep"] };
+	expect(rosterNotices(session)).toEqual([changed]);
+	await session.prompt("third");
+	expect(rosterNotices(session)).toEqual([changed]);
+
+	reshapeAstGrep(session, declared);
+	await session.prompt("fourth");
+	expect(rosterNotices(session)).toEqual([changed, { added: [], removed: [], changed: [], restored: ["ast_grep"] }]);
+});
+
+it("a live Cursor session says nothing when a mounted command's parameters change before its first request", async () => {
+	await using kit = new LeanSessionKit("pi-cursor-head-", { keys: ["cursor"] });
+	const { session, mock } = await start(kit, SessionManager.inMemory(kit.dir.path()));
+	reshapeAstGrep(session);
+	await session.prompt("first");
+
+	const declared = mock.calls[0]!.context.tools?.find(tool => tool.name === "ast_grep");
+	expect(JSON.stringify(declared?.parameters)).toContain('"query"');
+	expect(rosterNotices(session)).toEqual([]);
+});
+
+it("a live Cursor session tells what became of a declared command that is switched off, then made top-level", async () => {
+	await using kit = new LeanSessionKit("pi-cursor-head-", { keys: ["cursor"] });
+	const { session, settings } = await start(kit, SessionManager.inMemory(kit.dir.path()));
+	await session.prompt("first");
+
+	cfgAstGrepEnabled.override(settings, false);
+	await session.reconcileBuiltinTools();
+	await session.prompt("second");
+	expect(rosterNotices(session)).toEqual([{ added: [], removed: ["ast_grep"], changed: [] }]);
+
+	cfgAstGrepEnabled.override(settings, true);
+	cfgToolsCommands.override(settings, false);
+	await session.reconcileBuiltinTools();
+	expect(session.getActiveToolNames()).toContain("ast_grep");
+	await session.prompt("third");
+	const notice = rosterNotices(session).at(-1);
+	expect(notice).toMatchObject({ removed: [], changed: [], restored: ["ast_grep"] });
+	// The head already declares it, so it does not wait for a refresh to be callable.
+	expect(notice?.added).not.toContain("ast_grep");
+});
 
 describe("a Cursor session resumed with a warm cache", () => {
 	/** Sends a turn with `ast_grep` mounted, then resumes its transcript under `overrides` and sends another. */

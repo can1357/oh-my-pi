@@ -531,7 +531,7 @@ interface CommittedHead {
 	readonly signature: string | undefined;
 	readonly toolCommandNames: ReadonlySet<string>;
 	readonly routedToolCommandNames: ReadonlySet<string>;
-	/** Active tool names the head declares. */
+	/** Tool names the head declares as callable: the active tools, and on Cursor the commands mounted beside them. */
 	readonly activeToolNames: readonly string[];
 	/** {@link parameterHash} of each declared tool's live schema when it was declared. */
 	readonly parameterHashes: ReadonlyMap<string, string>;
@@ -2230,7 +2230,7 @@ export class SessionTools {
 			signature: this.#headSignature,
 			toolCommandNames: this.#basePromptToolCommandNames,
 			routedToolCommandNames: this.#basePromptRoutedToolCommandNames,
-			activeToolNames: [...activeToolNames],
+			activeToolNames: [...new Set([...activeToolNames, ...(wire?.tools.map(tool => tool.name) ?? [])])],
 			// Older entries did not persist the declared schemas: the live ones are the best guess.
 			parameterHashes: restored?.parameterHashes
 				? new Map(Object.entries(restored.parameterHashes))
@@ -2526,9 +2526,9 @@ export class SessionTools {
 	takePendingToolRosterNotice(): CustomMessage<ToolRosterNoticeDetails> | undefined {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		if (!head) return undefined;
-		// Held drift a fold may now absorb (a forced event since, a cold cache) folds before this
-		// request's model call: it declares the live roster itself, so there is nothing to tell.
-		if (this.#headDrift && this.#headFoldAllowed(false)) return undefined;
+		// A head no request has sent, or held drift a fold may now absorb (a forced event since, a cold cache),
+		// is renewed before this request's model call: it declares the live roster itself, so there is nothing to tell.
+		if (!this.#headSent(head) || (this.#headDrift && this.#headFoldAllowed(false))) return undefined;
 		const declared = new Set(head.activeToolNames);
 		const live = new Map(this.#host.agent.state.tools.map(tool => [tool.name, tool]));
 		const commands = this.#toolCommands;
