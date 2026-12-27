@@ -2,14 +2,21 @@
 
 ## [Unreleased]
 
-
-### Added
-
-- Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
-
 ### Fixed
 
 - Parsing HTML with a nested `<constructor>` tag no longer throws or closes the surrounding paragraph ([#24297](https://github.com/can1357/oh-my-pi/pull/24297) by [@jorgoose](https://github.com/jorgoose)).
+
+## [19.8.15] - 2026-12-27
+
+### Added
+
+- Added `isProjectTrusted()` to check whether a project is trusted and `distrustProject()` to revoke that trust.
+- Added `configBaseDir()` to get the base configuration directory.
+- Added `LRUCache.entries()` to iterate over cached key-value pairs ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix)).
+
+### Fixed
+
+- Fixed login retries that occurred too early when a provider reported a rate-limit wait time in multiple units, such as minutes and seconds or days and hours ([#24423](https://github.com/can1357/oh-my-pi/pull/24423) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.13] - 2026-12-24
 
