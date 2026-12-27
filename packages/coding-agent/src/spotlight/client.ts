@@ -168,6 +168,12 @@ export function spotlightAccess(url: string, token: string, storage?: AgentStora
 	return verdict.access;
 }
 
+/** Drops a standing denial of `token`'s account at `url`, so its next request is sent. */
+export function clearSpotlightDenial(url: string, token: string, storage?: AgentStorageApi | null): void {
+	const key = accountKey(url, token);
+	if (standingVerdict(key, storage)?.access === "denied") recordVerdict(key, { access: "unknown", until: 0 }, storage);
+}
+
 /**
  * What a non-200 answer says: Cloud's `{ error, message }`, else the text of whatever answered in Cloud's place. A
  * Cloudflare challenge or an HTML page (a firewall block, a proxy's error page) reduces to one line, tagged with its

@@ -92,4 +92,13 @@ provider "stepfun" {
 			thinking-efforts "low" "medium" "high"
 		}
 	}
+	// StepFun also serves DeepSeek V4.1 Flash with the same three-tier
+	// `reasoning_effort` ladder; the upstream catalog row carries no reasoning
+	// fact, and the deepseek class rules describe DeepSeek's first-party
+	// low/high/max scale, so the host pins its reviewed ladder here.
+	models "deepseek-v4.1-flash" {
+		thinking-upgrade-neutral #true
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high"
+	}
 }
