@@ -4,7 +4,7 @@
 
 ### Added
 
-- The `generate_image` view shows the requested background and quality.
+- The `generate_image` view shows the requested background and quality. ([#24622](https://github.com/can1357/oh-my-pi/pull/24622) by [@camjac251](https://github.com/camjac251))
 
 ## [19.5.1] - 2026-12-11
 
