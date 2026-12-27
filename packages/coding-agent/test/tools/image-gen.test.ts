@@ -341,9 +341,7 @@ describe("imageGenTool catalog routing", () => {
 		for (let i = 0; i < pixels.length; i += 4) pixels.set((i / 4) % 4 < 2 ? [255, 0, 0, 255] : [0, 255, 0, 0], i);
 		const cutout = encodeRawPng(pixels, 4, 2, 4).toBase64();
 		const { run, requests } = codexClient(() =>
-			codexResponse(
-				completed([{ ...imageItem(cutout), size: "4x2", background: "transparent", quality: "medium" }]),
-			),
+			codexResponse(completed([{ ...imageItem(cutout), size: "4x2", quality: "medium" }])),
 		);
 		const result = await run({ background: "transparent", quality: "high", image_size: "1536x1024" });
 		expect(requests[0]?.body).toMatchObject({ tools: [{ background: "transparent", quality: "high" }] });
@@ -366,15 +364,22 @@ describe("imageGenTool catalog routing", () => {
 
 		const preview = result.content[1];
 		if (preview?.type !== "image") throw new Error("Expected an image");
-		const [r, g, b, a] = (await middleRow(Buffer.from(preview.data, "base64")))(1400) as [
-			number,
-			number,
-			number,
-			number,
-		];
+		const [r, g, b, a] = (await middleRow(Buffer.from(preview.data, "base64")))(1400);
 		expect(a).toBe(255);
-		// Gray, not the leftover green.
-		expect(Math.max(r, g, b) - Math.min(r, g, b)).toBeLessThan(16);
+		// The gray it is composited on, not the leftover green.
+		for (const channel of [r, g, b]) expect(Math.abs(channel! - 0xc0)).toBeLessThan(8);
+	});
+
+	it("says so when a requested cutout comes back opaque, whatever the provider reports", async () => {
+		const opaque = encodeRawPng(new Uint8Array(4 * 2 * 4).fill(255), 4, 2, 4).toBase64();
+		const { run } = codexClient(() =>
+			codexResponse(completed([{ ...imageItem(opaque), background: "transparent" }])),
+		);
+		const result = await run({ background: "transparent" });
+		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		expect(text).toContain("The cutout failed");
+		expect(text).not.toContain("transparent background");
+		expect(result.content[1]).toEqual({ type: "image", data: opaque, mimeType: "image/png" });
 	});
 
 	it("skips image models that would silently return an opaque picture", async () => {

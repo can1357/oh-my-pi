@@ -7,7 +7,7 @@ export interface ImageInput {
 }
 
 export type ImageBackground = "auto" | "opaque" | "transparent";
-export type ImageQuality = "auto" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ImageQuality = "auto" | "low" | "medium" | "high";
 
 export interface ImageGenerationRequest {
 	prompt: string;
@@ -28,8 +28,6 @@ export interface GeneratedImage {
 	size?: string;
 	/** Rendering quality the provider reports for this image. */
 	quality?: string;
-	/** Background the provider reports for this image, e.g. `transparent` or `opaque`. */
-	background?: string;
 }
 
 export interface ImageGenerationResult {

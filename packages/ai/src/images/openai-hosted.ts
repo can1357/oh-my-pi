@@ -32,7 +32,6 @@ interface HostedOutput {
 	result?: string;
 	size?: string;
 	quality?: string;
-	background?: string;
 	content?: Array<{ type?: string; text?: string; refusal?: string }>;
 }
 
@@ -99,7 +98,6 @@ function collectResponse(response: HostedResponse): ImageGenerationResult {
 				mimeType: sniffBase64ImageMimeType(output.result) ?? "image/webp",
 				...(output.size ? { size: output.size } : {}),
 				...(output.quality ? { quality: output.quality } : {}),
-				...(output.background ? { background: output.background } : {}),
 			});
 		}
 		if (output.type === "message") {

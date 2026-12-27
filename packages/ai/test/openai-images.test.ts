@@ -59,25 +59,20 @@ test.each([0, 1])(
 	async count => {
 		const result = await generate(
 			"openai",
-			"gpt-image-2.6-sunburst",
+			"gpt-image-2",
 			async (_input, init) => {
 				const body = init?.body;
 				const sent =
 					body instanceof FormData
 						? { background: body.get("background"), quality: body.get("quality") }
 						: JSON.parse(String(body));
-				expect(sent).toMatchObject({ background: "transparent", quality: "max" });
-				return Response.json({
-					data: [{ b64_json: data }],
-					size: "1536x1024",
-					quality: "high",
-					background: "transparent",
-				});
+				expect(sent).toMatchObject({ background: "transparent", quality: "high" });
+				return Response.json({ data: [{ b64_json: data }], size: "1536x1024", quality: "medium" });
 			},
 			count,
-			{ background: "transparent", quality: "max" },
+			{ background: "transparent", quality: "high" },
 		);
-		expect(result.images).toMatchObject([{ size: "1536x1024", quality: "high", background: "transparent" }]);
+		expect(result.images).toMatchObject([{ size: "1536x1024", quality: "medium" }]);
 	},
 );
 

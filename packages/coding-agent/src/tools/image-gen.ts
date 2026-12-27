@@ -36,7 +36,7 @@ const MAX_FAILURE_REASON_CHARS = 300;
 const aspectRatioSchema = type('"1:1" | "3:4" | "4:3" | "9:16" | "16:9" | "3:2" | "2:3"').describe("aspect ratio");
 const imageSizeSchema = type('"1024x1024" | "1536x1024" | "1024x1536"').describe("image size");
 const backgroundSchema = type('"auto" | "opaque" | "transparent"').describe("transparent makes a cutout");
-const qualitySchema = type('"auto" | "low" | "medium" | "high" | "xhigh" | "max"').describe("rendering quality");
+const qualitySchema = type('"auto" | "low" | "medium" | "high"').describe("rendering quality");
 const inputImageSchema = type({
 	"path?": type("string").describe("input image path"),
 	"data?": type("string").describe("base64 image data"),
@@ -191,21 +191,19 @@ async function atRequestedSize(image: GeneratedImage, requested: string | undefi
 }
 
 /**
- * What the model and the transcript show for `image`: a transparent one on flat gray, because models ignore
- * alpha and would judge the leftover color hidden behind the cutout.
+ * `image` on flat gray for the model and the transcript when some pixel is translucent, because models ignore
+ * alpha and would judge the leftover color hidden behind the cutout. `undefined` when it is opaque or in a
+ * format that does not decode here, such as SVG.
  */
-async function previewOf(image: GeneratedImage): Promise<ImageContent> {
-	const flat =
-		image.background === "transparent" ? await flattenTranslucentPng(Buffer.from(image.data, "base64")) : undefined;
-	return flat
-		? { type: "image", data: flat.toBase64(), mimeType: "image/png" }
-		: { type: "image", data: image.data, mimeType: image.mimeType };
+async function cutoutPreview(image: GeneratedImage): Promise<ImageContent | undefined> {
+	const flat = await flattenTranslucentPng(Buffer.from(image.data, "base64")).catch(() => undefined);
+	return flat && { type: "image", data: flat.toBase64(), mimeType: "image/png" };
 }
 
 async function buildToolResult(
 	model: Model,
 	generated: ImageGenerationResult,
-	requestedSize: string | undefined,
+	params: ImageGenParams,
 ): Promise<AgentToolResult<ImageGenToolDetails, ImageGenParams>> {
 	// Hosted backends may run a different model than the selected catalog entry; report what actually ran.
 	const ranModel = generated.model ?? model.id;
@@ -216,24 +214,30 @@ async function buildToolResult(
 	}
 	const result = {
 		...generated,
-		images: await Promise.all(generated.images.map(i => atRequestedSize(i, requestedSize))),
+		images: await Promise.all(generated.images.map(i => atRequestedSize(i, params.image_size))),
 	};
 	const imagePaths = await saveImagesToTemp(result.images);
+	const previews = await Promise.all(result.images.map(cutoutPreview));
 	const modelLine =
 		ranModel === model.id ? `Model: ${ranModel}` : `Model: ${ranModel} (catalog entry ${model.provider}/${model.id})`;
 	const lines = [`Provider: ${model.provider}`, modelLine, `Generated ${imagePaths.length} image(s):`];
 	for (const [index, imagePath] of imagePaths.entries()) {
-		const { size, quality, background } = result.images[index] ?? {};
-		const meta = [size, quality && `quality ${quality}`, background && `${background} background`]
+		const { size, quality } = result.images[index] ?? {};
+		const meta = [size, quality && `quality ${quality}`, previews[index] && "transparent background"]
 			.filter(Boolean)
 			.join(", ");
 		lines.push(meta ? `  ${imagePath} (${meta})` : `  ${imagePath}`);
 	}
-	if (result.images.some(image => image.background === "transparent")) {
+	if (previews.some(Boolean)) {
 		lines.push("Transparent areas are shown on gray here; the saved file is transparent.");
 	}
+	if (params.background === "transparent" && !previews.every(Boolean)) {
+		lines.push("The cutout failed: the provider returned a picture without any transparency.");
+	}
 	if (result.text) lines.push("", result.text.trim());
-	const images = await Promise.all(result.images.map(previewOf));
+	const images = result.images.map(
+		({ data, mimeType }, index): ImageContent => previews[index] ?? { type: "image", data, mimeType },
+	);
 	return {
 		content: [{ type: "text", text: lines.join("\n") }, ...images],
 		details: {
@@ -367,7 +371,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						timestamp: Date.now(),
 						duration: Math.round(performance.now() - started),
 					});
-					return buildToolResult(model, result, params.image_size);
+					return buildToolResult(model, result, params);
 				} catch (error) {
 					if (!(error instanceof ProviderHttpError) || requestSignal?.aborted) throw error;
 					failures.push(error);
