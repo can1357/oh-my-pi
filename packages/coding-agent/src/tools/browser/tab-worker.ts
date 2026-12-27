@@ -78,6 +78,7 @@ import {
 	isPuppeteerTargetClose,
 	isPuppeteerTimeout,
 	loadPuppeteerInWorker,
+	restoreTimeoutErrorName,
 	loadedKnownDevices,
 	loadedNetworkConditions,
 	privateTargetId,
@@ -1612,7 +1613,18 @@ function createRunPageScope(page: Page, restoreInterception: () => Promise<void>
 	};
 }
 
+/** `name`/`stack` of `error` as they should cross the worker boundary: a Puppeteer timeout is
+ * always `TimeoutError`, even when a release build renamed its class before the error was created. */
+function timeoutNormalized(error: Error): { name: string; stack: string | undefined } {
+	if (!isPuppeteerTimeout(error)) return { name: error.name, stack: error.stack };
+	return {
+		name: "TimeoutError",
+		stack: error.stack?.replace(new RegExp(`^${error.name}:`, "u"), "TimeoutError:"),
+	};
+}
+
 function errorPayload(error: unknown): RunErrorPayload {
+	const { name, stack } = error instanceof Error ? timeoutNormalized(error) : { name: "", stack: undefined };
 	const navigationTimeout = error instanceof NavigationTimeoutError || undefined;
 	const rendererCrashed = error instanceof RendererCrashedError || undefined;
 	const debuggerDetached =
@@ -1622,13 +1634,13 @@ function errorPayload(error: unknown): RunErrorPayload {
 	const withheld = error instanceof TabWithheldError ? error.page : undefined;
 	const pageLost = error instanceof PageSessionLostError ? { when: error.when, closed: error.closed } : undefined;
 	if (error instanceof ToolAbortError) {
-		return { name: error.name, message: error.message, stack: error.stack, isToolError: false, isAbort: true };
+		return { name, message: error.message, stack, isToolError: false, isAbort: true };
 	}
 	if (error instanceof ToolError) {
 		return {
-			name: error.name,
+			name,
 			message: error.message,
-			stack: error.stack,
+			stack,
 			isToolError: true,
 			isAbort: false,
 			navigationTimeout,
@@ -1640,9 +1652,9 @@ function errorPayload(error: unknown): RunErrorPayload {
 	}
 	if (error instanceof Error) {
 		return {
-			name: error.name,
+			name,
 			message: error.message,
-			stack: error.stack,
+			stack,
 			isToolError: false,
 			isAbort: false,
 			missingPageGlobal: isMissingPageGlobal(error) || undefined,
@@ -2250,7 +2262,7 @@ export class WorkerCore {
 
 	#floatingRejectionError(reason: unknown): Error {
 		const error = new Error(`Unhandled rejection (missing await?): ${describeThrown(reason)}`, { cause: reason });
-		if (reason instanceof Error) error.name = reason.name;
+		if (reason instanceof Error) error.name = timeoutNormalized(reason).name;
 		return error;
 	}
 
@@ -2712,6 +2724,11 @@ export class WorkerCore {
 		let runPage: RunPageScope | undefined;
 		try {
 			throwIfAborted(signal);
+			// A release build may have renamed Puppeteer's `TimeoutError` class, and Puppeteer
+			// names each timeout after its class; repair it before the run so waits Puppeteer
+			// itself times out keep `name === "TimeoutError"` inside the run as well as across
+			// the boundary. Cheap when already correct.
+			restoreTimeoutErrorName();
 			await untilAborted(signal, () => this.#emulation?.reapply() ?? Promise.resolve());
 			runPage = createRunPageScope(this.#requirePage(), () => this.#requireNetwork().restoreInterception());
 			const browser = this.#requireBrowser();

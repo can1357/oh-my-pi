@@ -175,8 +175,17 @@ export function isPuppeteerHandle(value: unknown): value is JSHandle {
 	return jsHandleConstructor !== undefined && value instanceof jsHandleConstructor;
 }
 
-/**
- * Recognize Puppeteer's `TimeoutError` by class identity: release builds minify class names,
+/** Restore Puppeteer's `TimeoutError` class `name` when a release build renamed or minified it,
+ * so timeouts Puppeteer creates from then on carry `name === "TimeoutError"` and a `TimeoutError:`
+ * stack header. Re-checked on each load: a module already imported before a rename can still be
+ * repaired here. */
+export function restoreTimeoutErrorName(): void {
+	if (!timeoutErrorConstructor || timeoutErrorConstructor.name === "TimeoutError") return;
+	const nameDescriptor = Object.getOwnPropertyDescriptor(timeoutErrorConstructor, "name");
+	if (nameDescriptor) Object.defineProperty(timeoutErrorConstructor, "name", { ...nameDescriptor, value: "TimeoutError" });
+}
+
+/** Recognize Puppeteer's `TimeoutError` by class identity: release builds minify class names,
  * so its `name` reads like `Og` there and never equals "TimeoutError".
  */
 export function isPuppeteerTimeout(error: unknown): boolean {
@@ -223,6 +232,11 @@ async function importPuppeteerWithSafeCwd(safeDir: string): Promise<typeof Puppe
 			loaded = module.default;
 			jsHandleConstructor = module.JSHandle;
 			timeoutErrorConstructor = module.TimeoutError;
+			// Release builds may rename or minify Puppeteer's `TimeoutError` class, and Puppeteer
+			// names each timeout error after its class, so restore the class name here: every
+			// timeout Puppeteer then creates keeps `name === "TimeoutError"` and a `TimeoutError:`
+			// stack header, as `puppeteerTimeoutError` already guarantees for omp's own timeouts.
+			restoreTimeoutErrorName();
 			targetCloseErrorConstructor = Reflect.get(module, "TargetCloseError");
 			knownDevices = module.KnownDevices;
 			predefinedNetworkConditions = module.PredefinedNetworkConditions;
@@ -270,7 +284,10 @@ async function loadPuppeteerImport(safeDir: string, prepareSafeDir: boolean): Pr
 }
 
 export async function loadPuppeteer(): Promise<typeof Puppeteer> {
-	if (puppeteerModule) return puppeteerModule;
+	if (puppeteerModule) {
+		restoreTimeoutErrorName();
+		return puppeteerModule;
+	}
 	const loaded = await loadPuppeteerImport(getPuppeteerDir(), true);
 	puppeteerModule = loaded;
 	return loaded;
@@ -278,7 +295,10 @@ export async function loadPuppeteer(): Promise<typeof Puppeteer> {
 
 let puppeteerModuleWorker: typeof Puppeteer | undefined;
 export async function loadPuppeteerInWorker(safeDir: string): Promise<typeof Puppeteer> {
-	if (puppeteerModuleWorker) return puppeteerModuleWorker;
+	if (puppeteerModuleWorker) {
+		restoreTimeoutErrorName();
+		return puppeteerModuleWorker;
+	}
 	const loaded = await loadPuppeteerImport(safeDir, false);
 	puppeteerModuleWorker = loaded;
 	return loaded;
