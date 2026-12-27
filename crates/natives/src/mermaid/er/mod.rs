@@ -1,6 +1,8 @@
 //! Entity-relationship diagram parser and terminal renderer.
 
+mod layout;
 pub mod parser;
+mod route;
 
 use crate::mermaid::{
 	ansi::{CharRole, ColorMode, Theme},
@@ -105,87 +107,225 @@ pub struct ErRelationship {
 	pub identifying:  bool,
 }
 
-#[derive(Clone, Debug)]
-struct PlacedEntity {
-	entity_index: usize,
-	x:            i32,
-	y:            i32,
-	width:        i32,
-	height:       i32,
-}
-
 /// Render Mermaid `erDiagram` source as ASCII or Unicode terminal art.
 pub fn render(text: &str, config: &AsciiConfig, mode: ColorMode, theme: &Theme) -> String {
-	let diagram = parser::parse_er_diagram(text);
-	if diagram.entities.is_empty() {
-		return String::new();
-	}
-
-	let entity_sections: Vec<Vec<Vec<String>>> =
-		diagram.entities.iter().map(build_entity_sections).collect();
-	let dimensions: Vec<(i32, i32)> = entity_sections
-		.iter()
-		.map(|sections| multi_box_size(sections))
-		.collect();
-
-	let components = connected_components(&diagram);
-	let mut placed = Vec::with_capacity(diagram.entities.len());
-	let mut current_y = 0;
-	for component in components {
-		let entity_count = component.iter().filter(|&&member| member).count();
-		let root = entity_count.isqrt();
-		let max_per_row = (root + usize::from(root * root < entity_count)).max(2);
-		let mut current_x = 0;
-		let mut max_row_height = 0;
-		let mut column_count = 0;
-
-		for (entity_index, is_member) in component.into_iter().enumerate() {
-			if !is_member {
-				continue;
-			}
-			let (width, height) = dimensions[entity_index];
-			if column_count >= max_per_row {
-				current_y += max_row_height + 4;
-				current_x = 0;
-				max_row_height = 0;
-				column_count = 0;
-			}
-			placed.push(PlacedEntity { entity_index, x: current_x, y: current_y, width, height });
-			current_x += width + 6;
-			max_row_height = max_row_height.max(height);
-			column_count += 1;
+	// Bound work on streamed input. Show the source rather than lose a
+	// relationship.
+	if text.len() <= 64 * 1024 {
+		let diagram = parser::parse_er_diagram(text);
+		if diagram.entities.is_empty() {
+			return String::new();
 		}
-		current_y += max_row_height + 6;
+		if diagram.entities.len() + diagram.relationships.len() <= 128
+			&& let Some(art) = render_components(&diagram, config.use_ascii, mode, theme)
+		{
+			return art;
+		}
 	}
+	let mut source = String::new();
+	crate::mermaid::ansi::push_colorized(&mut source, text, &theme.fg, mode);
+	source
+}
 
-	let total_width = placed
-		.iter()
-		.map(|entity| entity.x + entity.width)
-		.max()
-		.unwrap_or(0)
-		+ 4;
-	let total_height = placed
-		.iter()
-		.map(|entity| entity.y + entity.height)
-		.max()
-		.unwrap_or(0)
-		+ 2;
-	let mut canvas = Canvas::new(total_width, total_height);
-	let mut roles = RoleCanvas::new(total_width, total_height);
-
-	for entity in &placed {
-		stamp_multi_box(
-			&mut canvas,
-			&mut roles,
-			&entity_sections[entity.entity_index],
-			entity.x,
-			entity.y,
-			config.use_ascii,
-		);
+fn render_components(
+	diagram: &ErDiagram,
+	ascii: bool,
+	mode: ColorMode,
+	theme: &Theme,
+) -> Option<String> {
+	let components = connected_components(diagram);
+	if components.len() == 1 {
+		return render_component(diagram, ascii, mode, theme);
 	}
+	let mut art = Vec::new();
+	for members in components {
+		let part = ErDiagram {
+			entities:      diagram
+				.entities
+				.iter()
+				.enumerate()
+				.filter(|(i, _)| members[*i])
+				.map(|(_, e)| e.clone())
+				.collect(),
+			relationships: diagram
+				.relationships
+				.iter()
+				.filter(|r| entity_index(diagram, &r.entity1).is_some_and(|i| members[i]))
+				.cloned()
+				.collect(),
+		};
+		art.push(render_component(&part, ascii, mode, theme)?);
+	}
+	Some(art.join("\n\n"))
+}
 
-	draw_relationships(&diagram, &placed, config.use_ascii, &mut canvas, &mut roles);
-	canvas.render(Some(&roles), mode, theme)
+fn render_component(
+	diagram: &ErDiagram,
+	ascii: bool,
+	mode: ColorMode,
+	theme: &Theme,
+) -> Option<String> {
+	if diagram.relationships.is_empty()
+		|| (diagram.entities.len() == 2 && diagram.relationships.len() == 1)
+	{
+		return render_row(diagram, ascii, mode, theme);
+	}
+	let root = (diagram.entities.len() + diagram.relationships.len()).isqrt();
+	let (layout, routes) = (root.max(2)..=root + 1)
+		.filter_map(|columns| {
+			let layout = layout::plan(diagram, columns)?;
+			let routes = route::route(&layout)?;
+			Some((layout, routes))
+		})
+		.min_by_key(|(layout, routes)| {
+			(routes.crossings, routes.bends, routes.lines.len(), layout.size.0)
+		})?;
+	// The outer routing lanes are scratch space, not diagram padding.
+	let mut left = layout.size.0;
+	let mut top = layout.size.1;
+	let mut right = 0;
+	let mut bottom = 0;
+	for ((x, y), (w, h)) in layout
+		.nodes
+		.iter()
+		.map(|node| (node.origin, node.size))
+		.chain(routes.lines.iter().map(|&(point, ..)| (point, (1, 1))))
+	{
+		left = left.min(x);
+		top = top.min(y);
+		right = right.max(x + w);
+		bottom = bottom.max(y + h);
+	}
+	let (width, height) = (right - left, bottom - top);
+	let mut canvas = Canvas::new(width, height);
+	let mut roles = RoleCanvas::new(width, height);
+	let n = diagram.entities.len();
+	for (i, node) in layout.nodes.iter().enumerate() {
+		let (x, y) = (node.origin.0 - left, node.origin.1 - top);
+		if i < n {
+			stamp_multi_box(&mut canvas, &mut roles, &node.sections, x, y, ascii);
+		} else {
+			for (row, line) in node.sections[0].iter().enumerate() {
+				for (col, cell) in to_cells(line).into_iter().enumerate() {
+					set_cell(
+						&mut canvas,
+						&mut roles,
+						x + col as i32,
+						y + row as i32,
+						cell,
+						CharRole::Text,
+					);
+				}
+			}
+		}
+	}
+	for ((x, y), mask, i) in routes.lines {
+		let solid = diagram.relationships[i].identifying;
+		let ch = match (mask, ascii, solid) {
+			(3, true, true) => '-',
+			(3, false, true) => '─',
+			(3, true, false) => '.',
+			(3, false, false) => '╌',
+			(12, true, true) => '|',
+			(12, false, true) => '│',
+			(12, true, false) => ':',
+			(12, false, false) => '┊',
+			(_, true, _) => '+',
+			(5, ..) => '┌',
+			(6, ..) => '┐',
+			(9, ..) => '└',
+			(10, ..) => '┘',
+			_ => '┼',
+		};
+		set_cell(&mut canvas, &mut roles, x - left, y - top, Cell::from(ch), CharRole::Line);
+	}
+	for (i, r) in diagram.relationships.iter().enumerate() {
+		for (port, card) in
+			[(layout.links[2 * i][0], r.cardinality1), (layout.links[2 * i + 1][1], r.cardinality2)]
+		{
+			let (dx, dy) = port.direction;
+			let mark = if dx == 0 {
+				vertical_marker(card, ascii, dy < 0)
+			} else {
+				crows_foot(card, ascii, dx < 0)
+			};
+			let (x, y) = (port.marker.0 - left, port.marker.1 - top);
+			draw_marker(
+				&mut canvas,
+				&mut roles,
+				x - if dx > 0 {
+					0
+				} else {
+					mark.chars().count() as i32 - 1
+				},
+				y,
+				mark,
+			);
+		}
+	}
+	Some(canvas.render(Some(&roles), mode, theme))
+}
+
+// A single entity or pair needs no routing. Leave room for the whole label,
+// measured in terminal cells rather than bytes or scalar values.
+fn render_row(diagram: &ErDiagram, ascii: bool, mode: ColorMode, theme: &Theme) -> Option<String> {
+	let sections: Vec<_> = diagram.entities.iter().map(build_entity_sections).collect();
+	let (w, h) = multi_box_size(&sections[0]);
+	let (w2, h2) = sections.get(1).map_or((0, 0), |s| multi_box_size(s));
+	let rel = diagram.relationships.first();
+	let labels: Vec<_> = rel
+		.into_iter()
+		.flat_map(|r| split_lines(&r.label))
+		.map(to_cells)
+		.collect();
+	let gap = if rel.is_some() {
+		labels.iter().map(Vec::len).max().unwrap_or(0).max(6) as i32
+	} else {
+		0
+	};
+	let width = w + gap + w2 + 4;
+	let y = (h / 2).min(h2.saturating_sub(2));
+	let height = (h.max(h2) + 2).max(y + labels.len() as i32 + 2);
+	if i64::from(width) * i64::from(height) > 256 * 1024 {
+		return None;
+	}
+	let mut canvas = Canvas::new(width, height);
+	let mut roles = RoleCanvas::new(width, height);
+	stamp_multi_box(&mut canvas, &mut roles, &sections[0], 0, 0, ascii);
+	if let Some(r) = rel {
+		stamp_multi_box(&mut canvas, &mut roles, &sections[1], w + gap, 0, ascii);
+		let (left, right) = if diagram.entities[0].id == r.entity1 {
+			(r.cardinality1, r.cardinality2)
+		} else {
+			(r.cardinality2, r.cardinality1)
+		};
+		let line = match (ascii, r.identifying) {
+			(true, true) => '-',
+			(true, false) => '.',
+			(false, true) => '─',
+			(false, false) => '╌',
+		};
+		for x in w..w + gap {
+			set_cell(&mut canvas, &mut roles, x, y, Cell::from(line), CharRole::Line);
+		}
+		draw_marker(&mut canvas, &mut roles, w, y, crows_foot(left, ascii, false));
+		let marker = crows_foot(right, ascii, true);
+		draw_marker(&mut canvas, &mut roles, w + gap - marker.chars().count() as i32, y, marker);
+		for (row, cells) in labels.into_iter().enumerate() {
+			let start = w + ((gap - 1) / 2 - cells.len() as i32 / 2).max(0);
+			for (col, cell) in cells.into_iter().enumerate() {
+				set_cell(
+					&mut canvas,
+					&mut roles,
+					start + col as i32,
+					y + 1 + row as i32,
+					cell,
+					CharRole::Text,
+				);
+			}
+		}
+	}
+	Some(canvas.render(Some(&roles), mode, theme))
 }
 
 fn format_attribute(attribute: &ErAttribute) -> String {
@@ -214,16 +354,36 @@ fn build_entity_sections(entity: &ErEntity) -> Vec<Vec<String>> {
 	}
 }
 
+// A one-marker must be transverse to the route, not indistinguishable from it.
+const fn vertical_marker(card: Cardinality, ascii: bool, above: bool) -> &'static str {
+	match (card, ascii, above) {
+		(Cardinality::One, true, _) => "-",
+		(Cardinality::One, false, _) => "─",
+		(Cardinality::ZeroOne, true, _) => "o-",
+		(Cardinality::ZeroOne, false, _) => "○─",
+		(Cardinality::Many, true, true) => "^",
+		(Cardinality::Many, true, false) => "v",
+		(Cardinality::Many, false, true) => "╧",
+		(Cardinality::Many, false, false) => "╤",
+		(Cardinality::ZeroMany, true, true) => "o^",
+		(Cardinality::ZeroMany, true, false) => "ov",
+		(Cardinality::ZeroMany, false, true) => "○╧",
+		(Cardinality::ZeroMany, false, false) => "○╤",
+	}
+}
+
 const fn crows_foot(cardinality: Cardinality, use_ascii: bool, is_right: bool) -> &'static str {
 	match (use_ascii, cardinality, is_right) {
 		(true, Cardinality::One, _) => "|",
-		(true, Cardinality::ZeroOne, _) => "o|",
+		(true, Cardinality::ZeroOne, false) => "|o",
+		(true, Cardinality::ZeroOne, true) => "o|",
 		(true, Cardinality::Many, true) => "<",
 		(true, Cardinality::Many, false) => ">",
 		(true, Cardinality::ZeroMany, true) => "o<",
 		(true, Cardinality::ZeroMany, false) => ">o",
 		(false, Cardinality::One, _) => "│",
-		(false, Cardinality::ZeroOne, _) => "○│",
+		(false, Cardinality::ZeroOne, false) => "│○",
+		(false, Cardinality::ZeroOne, true) => "○│",
 		(false, Cardinality::Many, true) => "╟",
 		(false, Cardinality::Many, false) => "╢",
 		(false, Cardinality::ZeroMany, true) => "○╟",
@@ -276,184 +436,6 @@ fn connected_components(diagram: &ErDiagram) -> Vec<Vec<bool>> {
 
 fn entity_index(diagram: &ErDiagram, id: &str) -> Option<usize> {
 	diagram.entities.iter().position(|entity| entity.id == id)
-}
-
-fn placed_entity<'a>(
-	diagram: &ErDiagram,
-	placed: &'a [PlacedEntity],
-	id: &str,
-) -> Option<&'a PlacedEntity> {
-	let index = entity_index(diagram, id)?;
-	placed.iter().find(|entity| entity.entity_index == index)
-}
-
-fn draw_relationships(
-	diagram: &ErDiagram,
-	placed: &[PlacedEntity],
-	use_ascii: bool,
-	canvas: &mut Canvas,
-	roles: &mut RoleCanvas,
-) {
-	let horizontal = if use_ascii { '-' } else { '─' };
-	let vertical = if use_ascii { '|' } else { '│' };
-	let dashed_horizontal = if use_ascii { '.' } else { '╌' };
-	let dashed_vertical = if use_ascii { ':' } else { '┊' };
-
-	for relationship in &diagram.relationships {
-		let Some(first) = placed_entity(diagram, placed, &relationship.entity1) else {
-			continue;
-		};
-		let Some(second) = placed_entity(diagram, placed, &relationship.entity2) else {
-			continue;
-		};
-		let line_horizontal = if relationship.identifying {
-			horizontal
-		} else {
-			dashed_horizontal
-		};
-		let line_vertical = if relationship.identifying {
-			vertical
-		} else {
-			dashed_vertical
-		};
-		let first_center_x = first.x + first.width / 2;
-		let first_center_y = first.y + first.height / 2;
-		let second_center_x = second.x + second.width / 2;
-		let second_center_y = second.y + second.height / 2;
-		let same_row = (first_center_y - second_center_y).abs() < first.height.max(second.height);
-
-		if same_row {
-			let (left, right, left_cardinality, right_cardinality) =
-				if first_center_x < second_center_x {
-					(first, second, relationship.cardinality1, relationship.cardinality2)
-				} else {
-					(second, first, relationship.cardinality2, relationship.cardinality1)
-				};
-			let start_x = left.x + left.width;
-			let end_x = right.x - 1;
-			let line_y = left.y + left.height / 2;
-			for x in start_x..=end_x {
-				set_cell(canvas, roles, x, line_y, Cell::from(line_horizontal), CharRole::Line);
-			}
-
-			draw_marker(
-				canvas,
-				roles,
-				start_x,
-				line_y,
-				crows_foot(left_cardinality, use_ascii, false),
-			);
-			let right_marker = crows_foot(right_cardinality, use_ascii, true);
-			draw_marker(
-				canvas,
-				roles,
-				end_x - right_marker.chars().count() as i32 + 1,
-				line_y,
-				right_marker,
-			);
-
-			if !relationship.label.is_empty() {
-				let lines: Vec<&str> = split_lines(&relationship.label).collect();
-				let gap_middle = (start_x + end_x).div_euclid(2);
-				for (line_index, line) in lines.iter().enumerate() {
-					let cells = to_cells(line);
-					let label_start = start_x.max(gap_middle - (cells.len() as i32).div_euclid(2));
-					let label_y = line_y + 1 + line_index as i32;
-					canvas.ensure_size(label_start + cells.len() as i32 + 1, label_y + 2);
-					roles.ensure_size(label_start + cells.len() as i32 + 1, label_y + 2);
-					for (index, cell) in cells.iter().enumerate() {
-						if cell.is_wide_pad() {
-							continue;
-						}
-						let x = label_start + index as i32;
-						let wide = cells.get(index + 1).is_some_and(Cell::is_wide_pad);
-						if x < start_x || x + i32::from(wide) > end_x {
-							continue;
-						}
-						set_cell(canvas, roles, x, label_y, cell.clone(), CharRole::Text);
-						if wide {
-							set_cell(canvas, roles, x + 1, label_y, Cell::WIDE_PAD, CharRole::Text);
-						}
-					}
-				}
-			}
-		} else {
-			let (upper, lower, upper_cardinality, lower_cardinality) =
-				if first_center_y < second_center_y {
-					(first, second, relationship.cardinality1, relationship.cardinality2)
-				} else {
-					(second, first, relationship.cardinality2, relationship.cardinality1)
-				};
-			let start_y = upper.y + upper.height;
-			let end_y = lower.y - 1;
-			let line_x = upper.x + upper.width / 2;
-			for y in start_y..=end_y {
-				set_cell(canvas, roles, line_x, y, Cell::from(line_vertical), CharRole::Line);
-			}
-
-			let lower_center_x = lower.x + lower.width / 2;
-			if line_x != lower_center_x {
-				let middle_y = (start_y + end_y).div_euclid(2);
-				for x in line_x.min(lower_center_x)..=line_x.max(lower_center_x) {
-					set_cell(canvas, roles, x, middle_y, Cell::from(line_horizontal), CharRole::Line);
-				}
-				for y in middle_y + 1..=end_y {
-					set_cell(
-						canvas,
-						roles,
-						lower_center_x,
-						y,
-						Cell::from(line_vertical),
-						CharRole::Line,
-					);
-				}
-			}
-
-			let upper_marker = crows_foot(upper_cardinality, use_ascii, false);
-			draw_marker(
-				canvas,
-				roles,
-				line_x - (upper_marker.chars().count() as i32).div_euclid(2),
-				start_y,
-				upper_marker,
-			);
-			let target_x = lower_center_x;
-			let lower_marker = crows_foot(lower_cardinality, use_ascii, true);
-			draw_marker(
-				canvas,
-				roles,
-				target_x - (lower_marker.chars().count() as i32).div_euclid(2),
-				end_y,
-				lower_marker,
-			);
-
-			let lines: Vec<&str> = split_lines(&relationship.label).collect();
-			let middle_y = (start_y + end_y).div_euclid(2);
-			let label_start_y = middle_y - (lines.len() as i32 - 1).div_euclid(2);
-			for (line_index, line) in lines.iter().enumerate() {
-				let cells = to_cells(line);
-				let label_x = line_x + 2;
-				let y = label_start_y + line_index as i32;
-				if y < 0 {
-					continue;
-				}
-				// Every cell at x >= 0 needs columns through x + 1 and rows
-				// through y + 1; the last cell sets the extent.
-				let last_x = label_x + cells.len() as i32 - 1;
-				if !cells.is_empty() && last_x >= 0 {
-					canvas.ensure_size(last_x + 2, y + 2);
-					roles.ensure_size(last_x + 2, y + 2);
-				}
-				for (index, cell) in cells.into_iter().enumerate() {
-					let x = label_x + index as i32;
-					if x < 0 {
-						continue;
-					}
-					set_cell(canvas, roles, x, y, cell, CharRole::Text);
-				}
-			}
-		}
-	}
 }
 
 fn draw_marker(canvas: &mut Canvas, roles: &mut RoleCanvas, start_x: i32, y: i32, marker: &str) {

@@ -246,6 +246,97 @@ mod tests {
 
 	use super::*;
 
+	#[test]
+	fn er_relationships_keep_boxes_labels_and_cardinalities_intact() {
+		let source = "erDiagram\nOBJECT ||--o{ REVISION : has\nOBJECT ||--o{ ALIAS : \
+		              known_as\nOBJECT ||--o{ RELATION : subject\nOBJECT ||--o{ RELATION : \
+		              target\nOBJECT ||--o{ PLACEMENT : represented_by";
+		for use_ascii in [false, true] {
+			let options =
+				RenderOptions { use_ascii, color_mode: Some(ColorMode::None), ..Default::default() };
+			let art = render(source, &options).unwrap();
+			for word in [
+				"OBJECT",
+				"REVISION",
+				"ALIAS",
+				"RELATION",
+				"PLACEMENT",
+				"has",
+				"known_as",
+				"subject",
+				"target",
+				"represented_by",
+			] {
+				assert!(art.contains(word), "{word} overwritten\n{art}");
+			}
+			let markers = if use_ascii {
+				["o<", ">o", "o^", "ov"]
+			} else {
+				["○╟", "╢○", "○╤", "○╧"]
+			};
+			assert_eq!(
+				markers
+					.iter()
+					.map(|m| art.matches(m).count())
+					.sum::<usize>(),
+				5,
+				"{art}"
+			);
+			assert_eq!(render(source, &options).unwrap(), art);
+		}
+	}
+
+	#[test]
+	fn er_self_link_and_disconnected_pair_keep_their_labels() {
+		let source = "erDiagram\nNODE ||--o{ NODE : parent\nPERSON ||--o{ CITY : 居住する場所";
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..Default::default() };
+		let art = render(source, &options).unwrap();
+		for word in ["NODE", "parent", "PERSON", "CITY", "居住する場所"] {
+			assert!(art.contains(word), "{word} overwritten\n{art}");
+		}
+		assert!(!art.contains("erDiagram"), "{art}");
+	}
+
+	#[test]
+	fn er_unlabeled_vertical_link_connects_both_markers() {
+		let source = "erDiagram\nA ||--o{ B : \"\"\nA ||--o{ C : \"\"";
+		for (use_ascii, one, line, many) in [(false, '─', '│', '╧'), (true, '-', '|', '^')] {
+			let options =
+				RenderOptions { use_ascii, color_mode: Some(ColorMode::None), ..Default::default() };
+			let art = render(source, &options).unwrap();
+			let rows: Vec<_> = art.lines().collect();
+			let (row, header) = rows
+				.iter()
+				.enumerate()
+				.find(|(_, s)| s.contains(" A "))
+				.unwrap();
+			let column = header.chars().position(|c| c == 'A').unwrap();
+			let mut path = rows[row + 2..].iter().map(|s| s.chars().nth(column));
+			assert_eq!(path.next(), Some(Some(one)), "{art}");
+			assert_eq!(path.find(|c| *c != Some(line)), Some(Some(many)), "{art}");
+		}
+	}
+
+	#[test]
+	fn er_optional_markers_face_their_entities() {
+		for (use_ascii, markers) in [(false, "│○──○│"), (true, "|o--o|")] {
+			let options =
+				RenderOptions { use_ascii, color_mode: Some(ColorMode::None), ..Default::default() };
+			let art = render("erDiagram\nA |o--o| B : link", &options).unwrap();
+			assert!(art.contains(markers), "{art}");
+		}
+	}
+
+	#[test]
+	fn er_over_budget_returns_the_source_instead_of_a_partial_diagram() {
+		let mut source = String::from("erDiagram\n");
+		for i in 0..70 {
+			writeln!(source, "ROOT ||--o{{ N{i} : link{i}").unwrap();
+		}
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..Default::default() };
+		assert_eq!(render(&source, &options).unwrap(), source);
+	}
+
 	/// Render `source` and check that every edge label in it shows whole.
 	fn assert_edge_labels_intact(source: &str) -> String {
 		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };

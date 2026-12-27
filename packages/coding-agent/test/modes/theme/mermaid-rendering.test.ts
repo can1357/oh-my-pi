@@ -33,6 +33,18 @@ describe("Mermaid rendering setting", () => {
 		for (const text of ["```mermaid", "graph TD", "-->"]) expect(lines).toContain(text);
 	});
 
+	it("shows ER source instead of clipping boxes and restores the diagram when widened", () => {
+		const source = "```mermaid\nerDiagram\nPERSON ||--o{ ADDRESS : lives_at\n```";
+		const theme = loadThemeSync("dark");
+		const render = (width: number) => plainRows(renderMarkdown(source, width, { theme })).join("\n");
+		const wide = render(80);
+		expect(wide).toContain("┌");
+		expect(wide).not.toContain("erDiagram");
+		const narrow = render(20);
+		for (const text of ["erDiagram", "PERSON", "ADDRESS", "lives_at"]) expect(narrow).toContain(text);
+		expect(render(80)).toBe(wide);
+	});
+
 	it("draws Mermaid structure with the muted token and labels with the text token", () => {
 		// Titanium's border tokens are near-background, so it exposes a regression to UI-chrome strokes.
 		const titanium = loadThemeSync("titanium", { depth: "truecolor" });

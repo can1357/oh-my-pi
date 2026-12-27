@@ -32,7 +32,7 @@ function render(source: string, options: MermaidRenderOptions): string | null {
 function forcedDirections(source: string): readonly ("TD" | "LR")[] {
 	const header = (source.split("\n", 1)[0] ?? "").trim().toLowerCase();
 	if (/^xychart(?:-beta)?(?![a-z0-9_])/.test(header)) return [];
-	if (header === "sequencediagram" || header === "classdiagram" || header === "erdiagram") return [];
+	if (header === "sequencediagram" || header === "classdiagram") return [];
 	const authored = /^(?:graph|flowchart)\s+(td|tb|lr|rl)$/.exec(header)?.[1];
 	if (authored === "td" || authored === "tb") return ["LR"];
 	if (authored === "lr" || authored === "rl") return ["TD"];
@@ -75,7 +75,10 @@ export function mermaidRows(source: string, width: number, theme: Theme): string
 	const options = themedOptions(theme);
 	const authored = render(normalized, options);
 	if (authored === null) return undefined;
-	const candidates = [layoutOf(authored, true)];
+	const layout = layoutOf(authored, true);
+	// ER diagrams have no alternate orientation. Keep the source readable rather than clipping entities.
+	if (/^erDiagram\b/i.test(normalized)) return layout.width <= width ? layout.rows : undefined;
+	const candidates = [layout];
 	for (const direction of forcedDirections(normalized)) {
 		const art = render(normalized, { ...options, direction });
 		if (art !== null) candidates.push(layoutOf(art, false));
