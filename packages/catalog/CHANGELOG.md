@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added the Xiaomi MiMo ASR model `mimo-v2.5-asr` on the new `xiaomi-asr` runner API ([#23234](https://github.com/can1357/oh-my-pi/pull/23234) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - Added `tool-redefinition`, which tools a model lets a mid-conversation change define again (`any`, or only ones `added` that way)
 - GPT models on Stencil Cloud take tools added mid-conversation, so enabling one keeps the prompt cache
 - Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))

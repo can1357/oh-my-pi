@@ -61,23 +61,36 @@ function form(
 describe("auth-gateway POST /v1/audio/transcriptions", () => {
 	let gw: Gateway | undefined;
 	let upstream: UpstreamForm[] = [];
+	let chatUpstream: { url: string; authorization: string | null; body: Record<string, unknown> }[] = [];
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		await gw?.close();
 		gw = undefined;
 		upstream = [];
+		chatUpstream = [];
 	});
 	const boot = async () => {
 		gw = await startGateway({
-			keys: { openai: "openai-secret", openrouter: "openrouter-secret", xai: "xai-secret" },
+			keys: { openai: "openai-secret", openrouter: "openrouter-secret", xai: "xai-secret", xiaomi: "xiaomi-secret" },
 			models: [
 				transcriptionModel("openai", "whisper-1"),
 				transcriptionModel("openrouter", "openai/whisper-large-v3"),
 				transcriptionModel("local", "whisper-small", "local-inference", "local://inference"),
 				transcriptionModel("xai", "grok-voice-transcribe-2.0", "xai-stt", "https://api.x.ai/v1"),
+				transcriptionModel("xiaomi", "mimo-v2.5-asr", "xiaomi-asr", "https://api.xiaomimimo.com/v1"),
 			],
 			upstream: async ({ url, auth, init }) => {
-				if (!(init?.body instanceof FormData)) throw new Error("Expected upstream multipart body");
+				if (!(init?.body instanceof FormData)) {
+					chatUpstream.push({
+						url,
+						authorization: auth,
+						body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+					});
+					return Response.json({
+						choices: [{ message: { role: "assistant", content: "Hello from MiMo." } }],
+						usage: { prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 },
+					});
+				}
 				const file = init.body.get("file");
 				if (!(file instanceof File)) throw new Error("Expected upstream audio file");
 				upstream.push({
@@ -204,6 +217,41 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 				...(message && { message: expect.stringContaining(message) }),
 			},
 		});
+		expect(upstream).toHaveLength(0);
+	});
+
+	it("routes MiMo ASR through its chat-completions audio wire", async () => {
+		const harness = await boot();
+		const body = form(
+			"xiaomi/mimo-v2.5-asr",
+			{ language: "zh" },
+			new File([AUDIO], "sample.wav", { type: "audio/wav" }),
+		);
+		const response = await send(harness, body);
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({ text: "Hello from MiMo." });
+		expect(chatUpstream).toMatchObject([
+			{
+				url: "https://api.xiaomimimo.com/v1/chat/completions",
+				authorization: "Bearer xiaomi-secret",
+				body: {
+					model: "mimo-v2.5-asr",
+					messages: [
+						{
+							role: "user",
+							content: [
+								{
+									type: "input_audio",
+									input_audio: { data: `data:audio/wav;base64,${AUDIO.toBase64()}` },
+								},
+							],
+						},
+					],
+					asr_options: { language: "zh" },
+				},
+			},
+		]);
 		expect(upstream).toHaveLength(0);
 	});
 
