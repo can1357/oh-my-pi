@@ -240,8 +240,8 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 
 	it("leaves half of Devin's 80 Gemini images for live turns", async () => {
 		const model = buildModel({
-			id: "gemini-4-carbon",
-			name: "Gemini 4 Carbon",
+			id: "gemini-4-hydrogen",
+			name: "Gemini 4 Hydrogen",
 			api: "devin-agent",
 			provider: "devin",
 			baseUrl: DEVIN_DEFAULT_BASE_URL,
