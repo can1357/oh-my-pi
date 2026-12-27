@@ -17,7 +17,8 @@ import type { BtwHistoryRecord, BtwHistoryTurn } from "../../../session/btw-hist
 import { getBtwLatestTurn } from "../../../session/btw-history-model";
 import { BtwImages, btwQuestionText } from "./btw-question";
 import "../../styles/panels/btw-history-panel";
-import { BtwInjectAnswer, sideMarkdown, type SideAnswerSecrets } from "./btw-answer";
+import { BtwInjectAnswer, sideMarkdown, type SideAnswerSecrets, SideText } from "./btw-answer";
+import { SideFigures } from "./btw-figures";
 import {
 	type BtwHistoryModel,
 	DATE_FORMAT,
@@ -125,6 +126,8 @@ function Turn(props: {
 	readonly sendKey?: string;
 	readonly topicCreatedAt: number;
 	readonly obfuscator?: SideAnswerSecrets;
+	readonly figures?: SideFigures;
+	readonly scope: string;
 }): JSXNode {
 	const { turn, index, block } = props;
 	// A follow-up asked on the topic's day needs only its time.
@@ -150,12 +153,21 @@ function Turn(props: {
 				parts={block.parts}
 				state={block.state}
 				stream={stream}
+				fallbackText={btwQuestionText(turn)}
 				sendAction={props.sendAction}
 				sendKey={props.sendKey}
 				obfuscator={props.obfuscator}
+				figures={props.figures}
+				scope={props.scope}
 			/>
 		) : turn.answer.trim() ? (
-			<md {...sideMarkdown(turn.answer, props.obfuscator, stream)} stream={stream} />
+			<SideText
+				text={turn.answer}
+				stream={stream}
+				obfuscator={props.obfuscator}
+				figures={props.figures}
+				scope={props.scope}
+			/>
 		) : (
 			<text role="omp.btw.pending" spans={[{ s: "dim", t: stream ? "Thinking…" : "No answer text." }]} />
 		);
@@ -211,7 +223,11 @@ function Composer(props: { readonly model: BtwHistoryModel; readonly composer: F
 	);
 }
 
-function Thread(props: { readonly model: BtwHistoryModel; readonly record: BtwHistoryRecord }): JSXNode {
+function Thread(props: {
+	readonly model: BtwHistoryModel;
+	readonly record: BtwHistoryRecord;
+	readonly figures?: SideFigures;
+}): JSXNode {
 	const { model, record } = props;
 	const turns = displayTurns(record);
 	const canInject = model.canInject(record);
@@ -229,6 +245,8 @@ function Thread(props: { readonly model: BtwHistoryModel; readonly record: BtwHi
 						sendKey={isLatest && canInject ? model.injectKey : undefined}
 						topicCreatedAt={record.createdAt}
 						obfuscator={model.options.obfuscator}
+						figures={props.figures}
+						scope={`${record.id}/${index}`}
 					/>
 				);
 			})}
@@ -276,8 +294,10 @@ function Actions(props: { readonly model: BtwHistoryModel; readonly record: BtwH
 
 export function BtwHistoryPanel(props: { readonly model: BtwHistoryModel }): JSXNode {
 	const { model } = props;
+	const figures = model.options.figures && new SideFigures(model.options.figures);
 	return () => {
 		model.rev();
+		figures?.track();
 		return untrack(() => {
 			const record = model.selected();
 			return (
@@ -307,7 +327,7 @@ export function BtwHistoryPanel(props: { readonly model: BtwHistoryModel }): JSX
 								min={{ w: 0 }}
 								scroll={model.nativeScroll}
 							>
-								<Thread model={model} record={record} />
+								<Thread model={model} record={record} figures={figures} />
 							</col>
 						</row>
 					) : (

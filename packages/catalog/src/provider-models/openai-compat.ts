@@ -29,11 +29,12 @@ import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-mo
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
 import { SNAPSHOT_SUFFIX_PATTERN } from "../identity/metrics";
-import { costReference, resolveModelReference } from "../identity/reference";
+import { costReference, inheritReferenceInput, resolveModelReference } from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
 import { datedCost } from "../pricing";
 import {
+	type InputModality,
 	KIND_API_KINDS,
 	MODEL_KINDS,
 	SAMPLING_PARAMETER_NAMES,
@@ -478,6 +479,7 @@ function mapWithBundledReference<TApi extends Api>(
 		api: defaults.api,
 		provider: defaults.provider,
 		baseUrl: defaults.baseUrl,
+		input: inheritReferenceInput(reference, defaults.provider),
 		contextWindow: toPositiveNumber(entry.context_length, reference.contextWindow),
 		maxTokens: toPositiveNumber(entry.max_completion_tokens, reference.maxTokens),
 	};
@@ -1347,7 +1349,7 @@ function mapCoralbricksModel(
 			compat = { ...compat, reasoningDisableMode: "none-effort" };
 		}
 	}
-	const input: ("text" | "image" | "audio")[] =
+	const input: InputModality[] =
 		entry.supports_image_input === true
 			? ["text", "image"]
 			: entry.supports_image_input === false
@@ -2819,7 +2821,17 @@ export function kiloModelManagerOptions(config?: ProviderConfig): ModelManagerOp
 		withoutBundledReferences: true,
 		config,
 		skipPublishedEffortLadders: true,
-		mapModel: (entry, defaults) => ({ ...defaults, cost: perTokenPricingCost(entry.pricing) }),
+		mapModel: (entry, defaults) => {
+			const model = { ...defaults, cost: perTokenPricingCost(entry.pricing) };
+			// The list describes only models omp has no window for; bundled rows keep their request budgets.
+			if (getBundledModel("kilo", defaults.id)?.contextWindow) return model;
+			return {
+				...model,
+				input: toInputCapabilities(isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined),
+				contextWindow: toPositiveNumber(entry.context_length, null),
+				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), null),
+			};
+		},
 	});
 }
 
@@ -4245,7 +4257,9 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 					? supportsVision
 						? ["text", "image"]
 						: ["text"]
-					: (reference?.input ?? ["text"]),
+					: reference
+						? inheritReferenceInput(reference, options.provider)
+						: ["text"],
 			reasoning: typeof supportsReasoning === "boolean" ? supportsReasoning : reference?.reasoning,
 			thinking: reference?.thinking,
 			cost:
@@ -4694,7 +4708,17 @@ export function nanoGptModelManagerOptions(config?: ProviderConfig): ModelManage
 							defaults,
 							resolveReference(defaults.id),
 						);
-						return { ...mapped, cost: { ...mapped.cost, ...perMillionPricingCost(entry.pricing, mapped.cost) } };
+						// `vision` adds images to a model omp does not bundle; a bundled row keeps its own modalities.
+						const addsImages =
+							isRecord(entry.capabilities) &&
+							entry.capabilities.vision === true &&
+							!mapped.input.includes("image") &&
+							!getBundledModel("nanogpt", defaults.id);
+						return {
+							...mapped,
+							input: addsImages ? [...mapped.input, "image"] : mapped.input,
+							cost: { ...mapped.cost, ...perMillionPricingCost(entry.pricing, mapped.cost) },
+						};
 					},
 					filterModel: (_entry, model) => {
 						const match = NANO_GPT_THINKING_SUFFIX_RE.exec(model.id);
@@ -4955,7 +4979,9 @@ function mapCopilotModel(
 			? ["text", "image"]
 			: supportsVision === false || !isPersonalGitHubCopilotBaseUrl(requestBaseUrl)
 				? ["text"]
-				: (reference?.input ?? defaults.input);
+				: reference
+					? inheritReferenceInput(reference, "github-copilot")
+					: defaults.input;
 	const adaptiveThinking = toBoolean(supports.adaptive_thinking);
 	const maxThinkingBudget = toNumber(supports.max_thinking_budget);
 	const discoveredEfforts = parseWireEfforts(supports.reasoning_effort);

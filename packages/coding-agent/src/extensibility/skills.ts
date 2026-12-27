@@ -8,6 +8,7 @@ import {
 	parseFrontmatter,
 	prompt,
 	relativePathWithinNormalizedRoot,
+	configBaseDir,
 } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { richTextToPlainCopy } from "../atoms/format";
@@ -90,6 +91,11 @@ export function filterSkillsByAllowlist<T extends readonly Skill[]>(
 	if (allowlist === undefined) return skills;
 	const patterns = allowlist.map(pattern => new Bun.Glob(pattern));
 	return skills.filter(skill => patterns.some(pattern => pattern.match(skill.name)));
+}
+
+/** `skills` as a session hands them to its subagents: those an extension hid from its listing stay hidden (still loadable). */
+export function inheritableSkills(skills: readonly Skill[], hidden: ReadonlySet<string> | undefined): Skill[] {
+	return skills.map(skill => (hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill));
 }
 
 /**
@@ -537,7 +543,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 
 	const customDirectoryResults = await Promise.all(
 		customDirectories.map(async dir => {
-			const expandedDir = expandTilde(dir);
+			const expandedDir = path.resolve(configBaseDir(cwd), expandTilde(dir));
 			const scanResult = await scanSkillsFromDir(
 				{ cwd, home: os.homedir(), repoRoot: null },
 				{

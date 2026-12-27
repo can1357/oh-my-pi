@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { completeSimple } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
@@ -33,12 +34,13 @@ import type {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type {
-	ContentBlock,
-	PromptRequest,
-	PromptResponse,
-	SessionConfigOption,
-	Usage as AgyUsage,
+import {
+	type ContentBlock,
+	type PromptRequest,
+	type PromptResponse,
+	RequestError,
+	type SessionConfigOption,
+	type Usage as AgyUsage,
 } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
@@ -540,6 +542,201 @@ it("prices a turn's reported usage at the model's list rates", () => {
 	expect(cost.total).toBeCloseTo(0.071508, 9);
 });
 
+it("reports a rejected agy sign-in as a retryable 401", async () => {
+	const state = await fixture({
+		startTransport: async input => {
+			const fake = new FakeAgy(input);
+			fake.connection.newSession = async () => {
+				throw RequestError.internalError(undefined, "Authentication required");
+			};
+			return fake;
+		},
+	});
+	const error = await state.host
+		.step(
+			model,
+			{ messages: [user("hello")] },
+			{ geminiDir: state.dir, credentialVersion: "v1" },
+			new StepWriter(model, new AssistantMessageEventStream()),
+		)
+		.catch((caught: unknown) => caught);
+	expect(AIError.status(error)).toBe(401);
+	expect(AIError.isAuthRetryableError(error)).toBe(true);
+});
+
+describe("AgyHost managed binary resolution", () => {
+	it("keeps a slow managed install outside the ACP setup deadline", async () => {
+		const harness = new Harness();
+		const startupTimeoutMs = 20;
+		const release = Promise.withResolvers<string>();
+		let resolving = false;
+		let binary: string | undefined;
+		const host = new AgyHost({
+			startupTimeoutMs,
+			schedule: harness.schedule,
+			resolveBinary: () => {
+				resolving = true;
+				return release.promise;
+			},
+			startTransport: options => {
+				binary = options.binary;
+				return harness.startTransport(options);
+			},
+		});
+		try {
+			const stream = new AssistantMessageEventStream();
+			const writer = new StepWriter(model, stream);
+			const step = host.step(model, { messages: [user("hi")] }, { geminiDir: harness.geminiDir }, writer);
+			// An assertion below can fail while the step is still pending; keep its rejection observed.
+			void step.catch(() => undefined);
+			for (let round = 0; round < 20 && !resolving && harness.transports.length === 0; round++) await Bun.sleep(0);
+			expect(resolving).toBe(true);
+			expect(harness.transports).toHaveLength(0);
+			// The setup deadline must not be running while the download is pending: a host
+			// that armed it around the install would reject the step before spawning agy.
+			expect(harness.timers.filter(timer => timer.delayMs === startupTimeoutMs && !timer.cancelled)).toEqual([]);
+			expect(stream.hasPendingLocalWork).toBe(true);
+			release.resolve("agy-downloaded");
+			await step;
+			expect(binary).toBe("agy-downloaded");
+			expect(stream.hasPendingLocalWork).toBe(false);
+			expect(writer.output.stopReason).toBe("stop");
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("times out when transport startup hangs after the binary resolves", async () => {
+		const harness = new Harness();
+		const startupTimeoutMs = 20;
+		const starting = Promise.withResolvers<AgyTransport>();
+		const started = Promise.withResolvers<void>();
+		const host = new AgyHost({
+			startupTimeoutMs,
+			schedule: harness.schedule,
+			resolveBinary: async () => "agy-downloaded",
+			startTransport: () => {
+				started.resolve();
+				return starting.promise;
+			},
+		});
+		try {
+			const writer = new StepWriter(model, new AssistantMessageEventStream());
+			const step = host.step(model, { messages: [user("hi")] }, { geminiDir: harness.geminiDir }, writer);
+			void step.catch(() => undefined);
+			await started.promise;
+			const active = harness.timers.filter(timer => timer.delayMs === startupTimeoutMs && !timer.cancelled);
+			expect(active).toHaveLength(1);
+			active[0]!.callback();
+			await expect(step).rejects.toThrow("Antigravity CLI setup timed out");
+			// A transport that finishes spawning after timeout must be closed immediately.
+			const late = new FakeTransport({ signal: new AbortController().signal } as AgyConnection);
+			starting.resolve(late);
+			await Bun.sleep(0);
+			expect(late.closed).toBe(true);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("times out when ACP initialize hangs after transport startup", async () => {
+		const harness = new Harness();
+		const startupTimeoutMs = 20;
+		const init = Promise.withResolvers<never>();
+		const initializing = Promise.withResolvers<void>();
+		const host = new AgyHost({
+			startupTimeoutMs,
+			schedule: harness.schedule,
+			resolveBinary: async () => "agy-downloaded",
+			startTransport: async options => {
+				const transport = await harness.startTransport(options);
+				transport.connection.initialize = () => {
+					initializing.resolve();
+					return init.promise;
+				};
+				return transport;
+			},
+		});
+		try {
+			const writer = new StepWriter(model, new AssistantMessageEventStream());
+			const step = host.step(model, { messages: [user("hi")] }, { geminiDir: harness.geminiDir }, writer);
+			void step.catch(() => undefined);
+			await initializing.promise;
+			const active = harness.timers.filter(timer => timer.delayMs === startupTimeoutMs && !timer.cancelled);
+			expect(active).toHaveLength(1);
+			active[0]!.callback();
+			await expect(step).rejects.toThrow("Antigravity CLI setup timed out");
+			expect(harness.transports[0]!.closed).toBe(true);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("aborts promptly while the managed binary is still resolving", async () => {
+		const harness = new Harness();
+		const controller = new AbortController();
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<string>();
+		const host = new AgyHost({
+			startupTimeoutMs: 20,
+			schedule: harness.schedule,
+			resolveBinary: () => {
+				started.resolve();
+				return release.promise;
+			},
+			startTransport: harness.startTransport,
+		});
+		try {
+			const stream = new AssistantMessageEventStream();
+			const writer = new StepWriter(model, stream);
+			const step = host.step(
+				model,
+				{ messages: [user("hi")] },
+				{ geminiDir: harness.geminiDir, signal: controller.signal },
+				writer,
+			);
+			void step.catch(() => undefined);
+			await started.promise;
+			expect(stream.hasPendingLocalWork).toBe(true);
+			controller.abort();
+			await expect(step).rejects.toThrow("Request was aborted");
+			expect(stream.hasPendingLocalWork).toBe(false);
+			expect(harness.transports).toHaveLength(0);
+			// Even if the background install finishes later, no transport starts for the cancelled step.
+			release.resolve("agy-downloaded");
+			await Bun.sleep(0);
+			expect(harness.transports).toHaveLength(0);
+			expect(stream.hasPendingLocalWork).toBe(false);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("fails the step when resolving the managed binary fails", async () => {
+		const harness = new Harness();
+		const host = new AgyHost({
+			startupTimeoutMs: 20,
+			schedule: harness.schedule,
+			resolveBinary: () => Promise.reject(new Error("manifest unreachable")),
+			startTransport: harness.startTransport,
+		});
+		try {
+			const writer = new StepWriter(model, new AssistantMessageEventStream());
+			await expect(
+				host.step(model, { messages: [user("hi")] }, { geminiDir: harness.geminiDir }, writer),
+			).rejects.toThrow(/manifest unreachable/);
+			expect(harness.transports).toHaveLength(0);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("AgyHost idle stop", () => {
 	it("stops the transport on the idle timer and reloads the same conversation on the next turn", async () => {
 		const harness = new Harness();
@@ -996,7 +1193,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			// Let the steer prompt start, then fire the cancel cliff before agy settles the previous prompt.
 			for (let round = 0; round < 10; round++) {
 				await Bun.sleep(0);
-				for (const timer of [...harness.timers]) {
+				for (const timer of harness.timers) {
 					if (timer.delayMs === cancelTimeoutMs && !timer.cancelled) timer.callback();
 				}
 			}
@@ -1052,7 +1249,7 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			// Let the steer prompt start, then fire the startup cap before agy settles the previous prompt.
 			for (let round = 0; round < 10; round++) {
 				await Bun.sleep(0);
-				for (const timer of [...harness.timers]) {
+				for (const timer of harness.timers) {
 					if (timer.delayMs === startupTimeoutMs && !timer.cancelled) timer.callback();
 				}
 			}
@@ -1282,7 +1479,7 @@ describe("AgyHost on-disk conversations", () => {
 	});
 
 	/** Turn-end loop whose SQLite store carries all four tables `readConversationCheckpoint` hashes. */
-	function checkpointedLoop(harness: Harness, prompts: ContentBlock[][]) {
+	function checkpointedLoop(harness: Harness, prompts: ContentBlock[][], replyText?: (turn: number) => string) {
 		const createCheckpointedStore = (geminiDir: string, id: string): void => {
 			const file = conversationStorePath(geminiDir, id);
 			fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1326,7 +1523,11 @@ describe("AgyHost on-disk conversations", () => {
 					} finally {
 						db.close();
 					}
-					harness.emitText(options, params.sessionId, `reply ${prompts.length}`);
+					harness.emitText(
+						options,
+						params.sessionId,
+						replyText ? replyText(prompts.length) : `reply ${prompts.length}`,
+					);
 					return { stopReason: "end_turn" };
 				},
 				cancel: async () => undefined,
@@ -1430,8 +1631,13 @@ describe("AgyHost on-disk conversations", () => {
 				rotated.close();
 			}
 
-			// Dirty trailing rows after a tip checkpoint still force a rewind fork for the same ownerId.
-			const dirtyMessages: Message[] = [user("clean 1")];
+			// Dirty trailing rows after a tip checkpoint still force a rewind fork for the same ownerId,
+			// even when an earlier message was locally elided before reopening.
+			const dirtyMessages: Message[] = [
+				user("clean 1"),
+				assistantMessage([{ type: "toolCall", id: "t-dirty", name: "read", arguments: { path: "note" } }]),
+				toolResultMessage("t-dirty", "original dirty tool body", { toolName: "read" }),
+			];
 			const dirtyTurn = await run(dirtyFirst, harness, dirtyMessages, accountA, "a");
 			dirtyFirst.close();
 			const dirtyId = harness.sessions[1]!;
@@ -1441,16 +1647,136 @@ describe("AgyHost on-disk conversations", () => {
 			} finally {
 				db.close();
 			}
+			dirtyMessages[2] = toolResultMessage("t-dirty", "[Uneventful result elided]", {
+				toolName: "read",
+				prunedAt: 1,
+			});
 			dirtyMessages.push(dirtyTurn.output, user("clean 2"));
-			await run(dirtyResumed, harness, dirtyMessages, accountA, "a");
-			expect(harness.loadSessions[3]).not.toBe(dirtyId);
-			expect(storedSteps(accountA, harness.loadSessions[3]!)).toEqual(["clean 1", "clean 2"]);
+			const dirtyAnswer = await run(dirtyResumed, harness, dirtyMessages, accountA, "a");
+			expect(dirtyAnswer.output.stopReason).toBe("stop");
+			const dirtyForkId = harness.loadSessions[3]!;
+			expect(dirtyForkId).not.toBe(dirtyId);
+			const dirtySteps = storedSteps(accountA, dirtyForkId);
+			expect(dirtySteps).toHaveLength(2);
+			expect(dirtySteps[0]).toContain("original dirty tool body");
+			expect(dirtySteps[1]).toBe("clean 2");
 			expect(branched.output.stopReason).toBe("stop");
 		} finally {
 			first.close();
 			resumed.close();
 			dirtyFirst.close();
 			dirtyResumed.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("restores a checkpoint across local tool-result pruning after a fallback turn instead of a full replay", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const filler = "z".repeat(24_000);
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: checkpointedLoop(harness, prompts, turn => `${filler}-${turn}`),
+		});
+		try {
+			// A 30 KB tool result and eight 24 KB replies: too long to replay whole.
+			const toolBody = "x".repeat(30_000);
+			const messages: Message[] = [
+				user("read the file"),
+				assistantMessage([{ type: "toolCall", id: "t0", name: "read", arguments: { path: "big" } }]),
+				toolResultMessage("t0", toolBody, { toolName: "read" }),
+			];
+			for (let turn = 0; turn < 8; turn++) {
+				const step = await run(host, harness, messages, harness.geminiDir, "v1");
+				messages.push(step.output);
+				if (turn < 7) messages.push(user(`continue ${turn}`));
+			}
+			const originalConversation = harness.sessions[0]!;
+			expect(harness.sessions).toHaveLength(1);
+
+			messages[2] = toolResultMessage("t0", "[Uneventful result elided]", { toolName: "read", prunedAt: 1 });
+			messages.push(
+				assistantMessage([{ type: "text", text: "answer from a fallback model" }], { stopReason: "stop" }),
+				user("short follow-up"),
+			);
+
+			const answer = await run(host, harness, messages, harness.geminiDir, "v1");
+
+			expect(answer.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(1);
+			const forkId = harness.loadSessions[0]!;
+			expect(forkId).not.toBe(originalConversation);
+			const steps = storedSteps(harness.geminiDir, forkId);
+			expect(steps).toHaveLength(9);
+			// The forked checkpoint still holds agy's original tool result; only the suffix was replayed.
+			expect(steps[0]).toContain(toolBody);
+			expect(steps[8]).toContain("answer from a fallback model");
+			expect(steps[8]).toContain("short follow-up");
+			expect(steps[8]!.length).toBeLessThan(1_000);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("skips a deleted side conversation and restores the main checkpoint for a follow-up over the replay limit", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const filler = "z".repeat(24_000);
+		const options = {
+			schedule: harness.schedule,
+			startTransport: checkpointedLoop(harness, prompts, turn =>
+				turn === 8 ? "first side answer" : `${filler}-${turn}`,
+			),
+		};
+		const states = new Map<string, ProviderSessionState>();
+		const main = new AgyHost(options, { id: "main", ownerId: "main", key: "main-key", states });
+		const sideFirst = new AgyHost(options, { id: "main:side-first", key: "side-first", states });
+		const sideFollowUp = new AgyHost(options, { id: "main:side-followup", key: "side-followup", states });
+		states.set("main-key", main).set("side-first", sideFirst).set("side-followup", sideFollowUp);
+		try {
+			const messages: Message[] = [user("turn 0")];
+			for (let turn = 0; turn < 7; turn++) {
+				const step = await run(main, harness, messages, harness.geminiDir, "v1");
+				messages.push(step.output);
+				if (turn < 6) messages.push(user(`continue ${turn}`));
+			}
+			const reminder: Message = { role: "developer", content: "side reminder", timestamp: 0 };
+
+			const firstSideReply = await run(
+				sideFirst,
+				harness,
+				[...messages, reminder, user("first side question")],
+				harness.geminiDir,
+				"v1",
+			);
+			expect(firstSideReply.output.stopReason).toBe("stop");
+			await sideFirst.releaseSession("main:side-first");
+
+			const followUpReply = await run(
+				sideFollowUp,
+				harness,
+				[...messages, reminder, user("first side question"), firstSideReply.output, user("follow up?")],
+				harness.geminiDir,
+				"v1",
+			);
+			expect(followUpReply.output.stopReason).toBe("stop");
+			const followUpPrompt = promptText(prompts[8]!);
+			expect(followUpPrompt).toContain("first side answer");
+			expect(followUpPrompt).toContain("follow up?");
+			expect(followUpPrompt).not.toContain("z".repeat(1_000));
+
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(2);
+			expect(harness.loadSessions).not.toContain(harness.sessions[0]);
+
+			const mainReply = await run(main, harness, [...messages, user("main next")], harness.geminiDir, "v1");
+			expect(mainReply.output.stopReason).toBe("stop");
+		} finally {
+			main.close();
+			sideFirst.close();
+			sideFollowUp.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 		}
 	});
