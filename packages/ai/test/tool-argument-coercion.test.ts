@@ -910,6 +910,11 @@ describe("property names shadowing Object.prototype", () => {
 
 describe("onArgSpillHealed", () => {
 	const spill = "</arg_key>\n<arg_key>dryRun</arg_key>\n<arg_value>true</arg_value>";
+	const inUnion = (opts: Props, required: string[]) => ({
+		type: "object",
+		properties: { opts, n: { type: "number" }, kind: { type: "string" } },
+		required,
+	});
 	const schema = {
 		type: "object",
 		properties: {
@@ -917,6 +922,10 @@ describe("onArgSpillHealed", () => {
 			record: { type: "object", properties: { note: { type: "string" } } },
 			either: { type: ["string", "array"], items: { type: "string" } },
 			count: { type: "number" },
+			edits: { type: "array", items: { type: "object", properties: { old: { type: "string" } } } },
+			parsed: { anyOf: [inUnion({ type: "object" }, []), { type: "number" }] },
+			// Repair tries the first branch, which stays invalid, and then takes the second.
+			kept: { anyOf: [inUnion({ type: "object" }, ["kind"]), inUnion({ type: "string" }, [])] },
 		},
 		additionalProperties: false,
 	};
@@ -933,11 +942,22 @@ describe("onArgSpillHealed", () => {
 		["an array", { list: `["a"]${spill}` }, { list: ["a"] }],
 		["an object", { record: `{"note":"b"}${spill}` }, { record: { note: "b" } }],
 		["an array, without its opener", { list: '["a"]\n\ndryRun</arg_key><arg_value>true' }, { list: ["a"] }],
+		["an array that holds a closing tag", { list: `["</arg_key>"]${spill}` }, { list: ["</arg_key>"] }],
+		[
+			"an object that holds a whole pair",
+			{ record: `{"note":"<arg_key>a</arg_key><arg_value>1"}${spill}` },
+			{ record: { note: "<arg_key>a</arg_key><arg_value>1" } },
+		],
 		[
 			"an array beside an argument recovered later",
 			{ list: `["a"]${spill}`, count: "3</arg_key>" },
 			{ list: ["a"], count: 3 },
 		],
+		["an item under a flattened key", { "edits[0]": `{"old":"a"}${spill}` }, { edits: [{ old: "a" }] }],
+		["a later item", { edits: [{ old: "b" }, `{"old":"a"}${spill}`] }, { edits: [{ old: "b" }, { old: "a" }] }],
+		["a lone item sent for an array", { edits: `{"old":"a"}${spill}` }, { edits: [{ old: "a" }] }],
+		["an array encoded twice", { list: JSON.stringify(`["a"]${spill}`) }, { list: ["a"] }],
+		["an object in a union", { parsed: { opts: `{"x":1}${spill}`, n: null } }, { parsed: { opts: { x: 1 } } }],
 	])("reports pairs that JSON repair cuts off after %s", (_name, args, value) => {
 		const result = validated(args);
 		expect(result.value).toEqual(value);
@@ -952,6 +972,7 @@ describe("onArgSpillHealed", () => {
 		],
 		["in an argument that stays text", { either: `["a"]${spill}` }],
 		["in text kept as the only item", { list: `[a]${spill}` }],
+		["cut only in a union branch that was not taken", { kept: { opts: `{"x":1}${spill}`, n: null } }],
 	])("reports nothing for pairs %s", (_name, args) => {
 		expect(validated(args).healed).toEqual([]);
 	});

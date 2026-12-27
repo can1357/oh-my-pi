@@ -117,6 +117,13 @@ describe("fields an MCP tool no longer has", () => {
 		["a lone item sent for a list that may be null", at(orNull(list(point))), at(orNull(list(pointX))), sent, "at.y"],
 		["pairs spilled into another argument", spillable({ b: text }), spillable({}), spill("b", "true"), "b"],
 		[
+			"pairs spilled into an argument under a flattened key",
+			object({ at: list(point), b: { type: "boolean" } }),
+			object({ at: list(point) }),
+			{ "at[0]": `${JSON.stringify(sent.at)}</arg_key>\n<arg_key>b</arg_key>\n<arg_value>true` },
+			"b",
+		],
+		[
 			"an object spilled into another argument",
 			spillable({ at: point }),
 			spillable({ at: pointX }),

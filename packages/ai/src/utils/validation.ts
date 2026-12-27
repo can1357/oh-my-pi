@@ -153,9 +153,10 @@ function tryCoerceForExpectedTypes(
 	value: unknown,
 	expectedTypes: string[],
 	allowLossy: boolean,
+	cut: CutPairs,
 ): { value: unknown; changed: boolean } {
 	if (typeof value === "string") {
-		const parsed = tryParseJsonForTypes(value, expectedTypes);
+		const parsed = tryParseJsonForTypes(value, expectedTypes, cut);
 		if (parsed.changed) return parsed;
 		return tryCoerceBoolean(value, expectedTypes);
 	}
@@ -169,10 +170,11 @@ function tryCoerceForExpectedTypes(
 	return tryCoerceString(value, expectedTypes, allowLossy);
 }
 
-function tryParseLeadingJsonContainer(value: string): unknown | undefined {
+/** End of the bracket-balanced object or array that `value` starts with; -1 when it starts with none. */
+function leadingJsonContainerEnd(value: string): number {
 	const firstChar = value[0];
 	const closingChar = firstChar === "{" ? "}" : firstChar === "[" ? "]" : undefined;
-	if (!closingChar) return undefined;
+	if (!closingChar) return -1;
 
 	let depth = 0;
 	let inString = false;
@@ -206,33 +208,34 @@ function tryParseLeadingJsonContainer(value: string): unknown | undefined {
 
 		if (char !== closingChar) continue;
 		depth -= 1;
-		if (depth !== 0) continue;
-
-		const prefix = value.slice(0, index + 1);
-		try {
-			return JSON.parse(prefix) as unknown;
-		} catch {
-			// LLMs sometimes emit literal `\n` or `\t` between JSON tokens
-			// (e.g. `[{...}\n]`). Convert these to real whitespace and retry.
-			const cleaned = cleanLiteralEscapes(prefix);
-			if (cleaned !== prefix) {
-				try {
-					return JSON.parse(cleaned) as unknown;
-				} catch {}
-			}
-			// Try escaping raw control chars that appear inside string literals.
-			const escapedControls = escapeRawControlsInJsonStrings(prefix);
-			if (escapedControls !== prefix) {
-				try {
-					return JSON.parse(escapedControls) as unknown;
-				} catch {}
-			}
-			// Also try single-char healing on the extracted prefix.
-			return tryHealMalformedJson(prefix);
-		}
+		if (depth === 0) return index + 1;
 	}
 
-	return undefined;
+	return -1;
+}
+
+function tryParseJsonContainer(prefix: string): unknown | undefined {
+	try {
+		return JSON.parse(prefix) as unknown;
+	} catch {
+		// LLMs sometimes emit literal `\n` or `\t` between JSON tokens
+		// (e.g. `[{...}\n]`). Convert these to real whitespace and retry.
+		const cleaned = cleanLiteralEscapes(prefix);
+		if (cleaned !== prefix) {
+			try {
+				return JSON.parse(cleaned) as unknown;
+			} catch {}
+		}
+		// Try escaping raw control chars that appear inside string literals.
+		const escapedControls = escapeRawControlsInJsonStrings(prefix);
+		if (escapedControls !== prefix) {
+			try {
+				return JSON.parse(escapedControls) as unknown;
+			} catch {}
+		}
+		// Also try single-char healing on the extracted prefix.
+		return tryHealMalformedJson(prefix);
+	}
 }
 
 /**
@@ -394,10 +397,14 @@ function tryHealMalformedJson(value: string): unknown | undefined {
 
 const MAX_NESTED_JSON_STRING_PARSE_DEPTH = 3;
 
+/** Collects the arguments that repair cuts off the value they ran into; undefined when no one asked for them. */
+type CutPairs = [string, string][] | undefined;
+
 function acceptParsedJsonForTypes(
 	parsed: unknown,
 	source: string,
 	expectedTypes: string[],
+	cut: CutPairs,
 	depth: number,
 ): { value: unknown; changed: boolean } {
 	if (parsed === null && source.trim() === "null") {
@@ -407,7 +414,7 @@ function acceptParsedJsonForTypes(
 		return { value: parsed, changed: true };
 	}
 	if (typeof parsed === "string" && !expectedTypes.includes("string") && depth < MAX_NESTED_JSON_STRING_PARSE_DEPTH) {
-		return tryParseJsonForTypes(parsed, expectedTypes, depth + 1);
+		return tryParseJsonForTypes(parsed, expectedTypes, cut, depth + 1);
 	}
 	return { value: source, changed: false };
 }
@@ -445,8 +452,16 @@ function looksLikeJsonContainerString(value: unknown): boolean {
  * Returns `{ changed: true }` only if parsing succeeded AND the result
  * matches an expected type. This prevents false positives like parsing
  * the string `"123"` when the schema actually wants a string.
+ *
+ * Text after a leading container is discarded; `cut` receives the in-band
+ * `<arg_key>` pairs that were in it.
  */
-function tryParseJsonForTypes(value: string, expectedTypes: string[], depth = 0): { value: unknown; changed: boolean } {
+function tryParseJsonForTypes(
+	value: string,
+	expectedTypes: string[],
+	cut: CutPairs,
+	depth = 0,
+): { value: unknown; changed: boolean } {
 	const trimmed = value.trim();
 	if (!trimmed) return { value, changed: false };
 
@@ -468,7 +483,7 @@ function tryParseJsonForTypes(value: string, expectedTypes: string[], depth = 0)
 
 	try {
 		const parsed = JSON.parse(trimmed) as unknown;
-		const accepted = acceptParsedJsonForTypes(parsed, trimmed, expectedTypes, depth);
+		const accepted = acceptParsedJsonForTypes(parsed, trimmed, expectedTypes, cut, depth);
 		if (accepted.changed) return accepted;
 	} catch {
 		if (looksJsonObject || looksJsonArray) {
@@ -478,20 +493,25 @@ function tryParseJsonForTypes(value: string, expectedTypes: string[], depth = 0)
 			if (escapedControls !== trimmed) {
 				try {
 					const parsed = JSON.parse(escapedControls) as unknown;
-					const accepted = acceptParsedJsonForTypes(parsed, escapedControls, expectedTypes, depth);
+					const accepted = acceptParsedJsonForTypes(parsed, escapedControls, expectedTypes, cut, depth);
 					if (accepted.changed) return accepted;
 				} catch {}
 			}
 			// Try extracting a valid JSON prefix (handles trailing junk after balanced container)
-			const leading = tryParseLeadingJsonContainer(trimmed);
+			const end = leadingJsonContainerEnd(trimmed);
+			const leading = end === -1 ? undefined : tryParseJsonContainer(trimmed.slice(0, end));
 			if (leading !== undefined) {
-				const accepted = acceptParsedJsonForTypes(leading, trimmed, expectedTypes, depth);
-				if (accepted.changed) return accepted;
+				const accepted = acceptParsedJsonForTypes(leading, trimmed, expectedTypes, cut, depth);
+				if (accepted.changed) {
+					// The only place where repair discards text: note the arguments that were in it.
+					if (cut) cut.push(...(splitSpilledValue(trimmed, end)?.pairs ?? []));
+					return accepted;
+				}
 			}
 			// Try healing single-character bracket errors near the end of the string
 			const healed = tryHealMalformedJson(trimmed);
 			if (healed !== undefined) {
-				const accepted = acceptParsedJsonForTypes(healed, trimmed, expectedTypes, depth);
+				const accepted = acceptParsedJsonForTypes(healed, trimmed, expectedTypes, cut, depth);
 				if (accepted.changed) return accepted;
 			}
 		}
@@ -712,6 +732,7 @@ function normalizeOptionalNullsForSchema(
 	root: unknown = schema,
 	insideContent = false,
 	speculativeUnion = false,
+	cut?: CutPairs,
 ): { value: unknown; changed: boolean } {
 	if (value === null || value === undefined) return { value, changed: false };
 	if (schema === null || typeof schema !== "object") return { value, changed: false };
@@ -721,6 +742,12 @@ function normalizeOptionalNullsForSchema(
 	const normalizeAnyOfLike = (keyword: "anyOf" | "oneOf"): { value: unknown; changed: boolean } => {
 		const branches = schemaObject[keyword];
 		if (!Array.isArray(branches)) return { value, changed: false };
+
+		// A branch that is not taken cuts nothing off.
+		const cutBefore = cut?.length ?? 0;
+		const forgetCut = () => {
+			if (cut) cut.length = cutBefore;
+		};
 
 		// Prefer an already matching branch before trying repairs against other
 		// alternatives. Normalize each match independently: a closed sibling can
@@ -735,6 +762,7 @@ function normalizeOptionalNullsForSchema(
 				root,
 				insideContent,
 				speculativeUnion,
+				cut,
 			);
 			if (
 				branchMatchesSchema(branch, normalized.value, root) &&
@@ -742,6 +770,7 @@ function normalizeOptionalNullsForSchema(
 			) {
 				return normalized;
 			}
+			forgetCut();
 		}
 
 		const selectedBranch = getTagSelectedUnionBranch(branches, value);
@@ -755,6 +784,7 @@ function normalizeOptionalNullsForSchema(
 				root,
 				insideContent,
 				speculativeUnion || selectedBranch !== branch,
+				cut,
 			);
 			if (!normalized.changed) continue;
 
@@ -772,10 +802,19 @@ function normalizeOptionalNullsForSchema(
 			// Diagnose against the enclosing union to retain authoritative vs.
 			// speculative issue provenance, but normalize only this candidate's
 			// branch. Failed candidates never escape to a sibling.
-			const repaired = runCoercionPasses(branchContext, normalized.value, result, isRoot, insideContent);
+			const repaired = runCoercionPasses(
+				branchContext,
+				normalized.value,
+				result,
+				isRoot,
+				insideContent,
+				undefined,
+				cut,
+			);
 			if (repaired.result.success && branchMatchesSchema(branch, repaired.args, root)) {
 				return { value: repaired.args, changed: true };
 			}
+			forgetCut();
 		}
 
 		// Never adopt a destructive repair from a branch that still rejects it.
@@ -790,7 +829,7 @@ function normalizeOptionalNullsForSchema(
 
 	if (Array.isArray(schemaObject.allOf)) {
 		const allOf = normalizeAllOf(schemaObject.allOf, value, (branch, current) =>
-			normalizeOptionalNullsForSchema(branch, current, isRoot, root, insideContent, speculativeUnion),
+			normalizeOptionalNullsForSchema(branch, current, isRoot, root, insideContent, speculativeUnion, cut),
 		);
 		if (allOf.changed) return allOf;
 	}
@@ -801,7 +840,7 @@ function normalizeOptionalNullsForSchema(
 			return { value, changed: false };
 		}
 		return normalizeArrayItems(value, item =>
-			normalizeOptionalNullsForSchema(itemSchema, item, false, root, insideContent, speculativeUnion),
+			normalizeOptionalNullsForSchema(itemSchema, item, false, root, insideContent, speculativeUnion, cut),
 		);
 	}
 
@@ -873,6 +912,7 @@ function normalizeOptionalNullsForSchema(
 			root,
 			insideContent || Object.hasOwn(CONTENT_CARRYING_KEYS, key),
 			speculativeUnion,
+			cut,
 		);
 		if (!normalized.changed) continue;
 
@@ -1594,7 +1634,8 @@ interface FlatIssue {
 function coerceArgsFromIssues(
 	args: unknown,
 	issues: FlatIssue[],
-	droppedRootKeys?: Map<string, unknown>,
+	droppedRootKeys: Map<string, unknown> | undefined,
+	cut: CutPairs,
 ): { value: unknown; changed: boolean } {
 	if (issues.length === 0) return { value: args, changed: false };
 
@@ -1624,7 +1665,7 @@ function coerceArgsFromIssues(
 		if (issue.expectedTypes.length === 0) continue;
 
 		const currentValue = getValueAtPointer(nextArgs, issue.instancePath);
-		const result = tryCoerceForExpectedTypes(currentValue, issue.expectedTypes, true);
+		const result = tryCoerceForExpectedTypes(currentValue, issue.expectedTypes, true, cut);
 		let coercedValue = result.changed ? result.value : undefined;
 		if (
 			coercedValue === undefined &&
@@ -1635,7 +1676,7 @@ function coerceArgsFromIssues(
 		) {
 			const objectCoercion =
 				typeof currentValue === "string"
-					? tryParseJsonForTypes(currentValue, ["object"])
+					? tryParseJsonForTypes(currentValue, ["object"], cut)
 					: { value: currentValue, changed: false };
 			if (objectCoercion.changed || !looksLikeJsonContainerString(currentValue)) {
 				coercedValue = [objectCoercion.changed ? objectCoercion.value : currentValue];
@@ -1897,12 +1938,12 @@ function parseSpilledPairs(text: string, bare = false): [string, string][] | nul
 /**
  * Splits a contaminated string value at the earliest spill boundary: a
  * mistyped `</arg_key>` closer, an inlined next pair, or a next pair missing
- * its `<arg_key>` opener. Returns null when no boundary yields a cleanly
- * parseable tail.
+ * its `<arg_key>` opener. Tags before `from` are content. Returns null when no
+ * boundary yields a cleanly parseable tail.
  */
-function splitSpilledValue(text: string): SpillSplit | null {
-	let wrong = text.indexOf(SPILL_KEY_CLOSE);
-	let open = text.indexOf(SPILL_KEY_OPEN);
+function splitSpilledValue(text: string, from = 0): SpillSplit | null {
+	let wrong = text.indexOf(SPILL_KEY_CLOSE, from);
+	let open = text.indexOf(SPILL_KEY_OPEN, from);
 	while (wrong !== -1 || open !== -1) {
 		if (wrong !== -1 && (open === -1 || wrong < open)) {
 			const pairs = parseSpilledPairs(text.slice(wrong + SPILL_KEY_CLOSE.length));
@@ -1958,24 +1999,6 @@ function healInbandArgSpill(value: unknown): { value: unknown; changed: boolean 
 		if (!(key in out)) out[key] = entry;
 	}
 	return { value: out, changed: true };
-}
-
-/**
- * The pairs JSON repair cut off after a leading array or object (`targets: '["a"]</arg_key>\n<arg_key>dryRun…'`), restored
- * beside the `repaired` arguments; undefined when it cut none. Text that repair kept is not a cut pair.
- */
-function restoreCutArgSpill(sent: unknown, repaired: unknown): Record<string, unknown> | undefined {
-	if (!isRecord(sent) || !isRecord(repaired)) return undefined;
-	const cut: Record<string, unknown> = {};
-	for (const key in sent) {
-		const text = sent[key];
-		const value = repaired[key];
-		if (typeof text !== "string" || typeof value !== "object" || value === null) continue;
-		const split = text.includes(SPILL_KEY_CLOSE) ? splitSpilledValue(text) : null;
-		if (!split || tryParseLeadingJsonContainer(split.head.trim()) === undefined) continue;
-		if (!JSON.stringify(value).includes(SPILL_KEY_CLOSE)) Object.assign(cut, Object.fromEntries(split.pairs));
-	}
-	return Object.keys(cut).length > 0 ? { ...cut, ...repaired } : undefined;
 }
 
 const MAX_COERCION_PASSES = 5;
@@ -2092,7 +2115,8 @@ export function validateToolArguments(
 		changed = true;
 	}
 
-	const initialNormalization = normalizeOptionalNullsForSchema(json, normalizedArgs);
+	const cut: CutPairs = options.onArgSpillHealed && [];
+	const initialNormalization = normalizeOptionalNullsForSchema(json, normalizedArgs, true, json, false, false, cut);
 	if (initialNormalization.changed) {
 		normalizedArgs = initialNormalization.value;
 		changed = true;
@@ -2139,16 +2163,20 @@ export function validateToolArguments(
 		changed = true;
 	}
 
+	const reportCut = () => {
+		if (!cut?.length || !isRecord(normalizedArgs)) return;
+		options.onArgSpillHealed?.({ ...Object.fromEntries(cut), ...normalizedArgs });
+	};
 	let result = validateContext(ctx, normalizedArgs);
-	if (result.success) return result.value as ToolCall["arguments"];
+	if (result.success) {
+		reportCut();
+		return result.value as ToolCall["arguments"];
+	}
 
 	const droppedRootKeys = options.keepUnknownRootKeys ? new Map<string, unknown>() : undefined;
-	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys);
-	if (options.onArgSpillHealed) {
-		const restored = restoreCutArgSpill(normalizedArgs, coercionOutcome.args);
-		if (restored) options.onArgSpillHealed(restored);
-	}
+	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys, cut);
 	normalizedArgs = coercionOutcome.args;
+	reportCut();
 	changed ||= coercionOutcome.changed;
 	result = coercionOutcome.result;
 	if (result.success) return restoreDroppedRootKeys(result.value, droppedRootKeys) as ToolCall["arguments"];
@@ -2242,6 +2270,7 @@ function runCoercionPasses(
 	isRoot = true,
 	insideContent = false,
 	droppedRootKeys?: Map<string, unknown>,
+	cut?: CutPairs,
 ): { args: unknown; result: ContextValidationResult; changed: boolean } {
 	const { json } = ctx;
 	const root = ctx.kind === "json" ? (ctx.root ?? json) : json;
@@ -2250,7 +2279,7 @@ function runCoercionPasses(
 	let changed = false;
 	for (let pass = 0; pass < MAX_COERCION_PASSES; pass += 1) {
 		if (result.success) break;
-		const coercion = coerceArgsFromIssues(normalizedArgs, result.flatIssues, droppedRootKeys);
+		const coercion = coerceArgsFromIssues(normalizedArgs, result.flatIssues, droppedRootKeys, cut);
 		let passChanged = coercion.changed;
 		normalizedArgs = coercion.value;
 
@@ -2275,6 +2304,7 @@ function runCoercionPasses(
 			root,
 			insideContent,
 			speculativeUnion,
+			cut,
 		);
 		if (nullNormalization.changed) {
 			normalizedArgs = nullNormalization.value;
