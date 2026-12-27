@@ -59,6 +59,7 @@ import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
+import { LiveFrames } from "../exec/live-frames";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -824,6 +825,23 @@ class VerdictHold {
 	}
 }
 
+/** Tool command calls a card update carries: a loop can make thousands, and each update lays out all it has. */
+const CARD_TOOL_COMMANDS = 10;
+/** Least time between two card updates its tool commands ask for. */
+const TOOL_COMMAND_FRAME_MS = 250;
+
+/** The part of `dispatches` a card update shows: the latest {@link CARD_TOOL_COMMANDS}, the older ones counted. */
+function cardToolCommands(
+	dispatches: readonly ToolCommandDispatch[],
+): Pick<BashToolDetails, "toolCommands" | "toolCommandsOmitted"> {
+	if (dispatches.length === 0) return {};
+	const omitted = Math.max(0, dispatches.length - CARD_TOOL_COMMANDS);
+	return {
+		toolCommands: dispatches.slice(omitted),
+		...(omitted > 0 ? { toolCommandsOmitted: omitted } : {}),
+	};
+}
+
 /** Tool command dispatches of one bash run, in invocation order. */
 class ToolCommandRecorder {
 	#records: Array<ToolCommandDispatch | undefined> = [];
@@ -845,12 +863,6 @@ class ToolCommandRecorder {
 	/** Records so far, in invocation order. */
 	list(): ToolCommandDispatch[] {
 		return this.#records.filter((record): record is ToolCommandDispatch => record !== undefined);
-	}
-
-	/** `details.toolCommands` for a frame or result; empty when nothing was dispatched. */
-	details(): { toolCommands?: ToolCommandDispatch[] } {
-		const toolCommands = this.list();
-		return toolCommands.length > 0 ? { toolCommands } : {};
 	}
 }
 
@@ -1721,13 +1733,15 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const access = new BashRunAccess();
 		// The run's live trace; cleared once the result carries the final bounded snapshot.
 		let liveTrace: ShellTrace | undefined;
-		// Every frame of a live run carries its latest trace and its tool command dispatches so far.
+		// Every card update carries the run's latest trace and tool command dispatches; the settled one too,
+		// as only the call's result needs them all.
 		const withLiveDetails = (details: BashProgressDetails): BashProgressDetails => {
 			const withTrace = liveTrace && details.trace === undefined ? { ...details, trace: liveTrace } : details;
+			const dispatches = toolCommandRecorder.list();
 			return {
 				...withTrace,
-				...toolCommandRecorder.details(),
-				...(withTrace.access === undefined ? access.access(toolCommandRecorder.list()) : {}),
+				...cardToolCommands(dispatches),
+				...(withTrace.access === undefined ? access.access(dispatches) : {}),
 			};
 		};
 		// A verdict wait pauses the run's deadline. A prompt only promotes, and a verdict wait only holds, the
@@ -1766,6 +1780,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 					await reported;
 				};
+				const toolCommandFrames = new LiveFrames(() => {
+					void report(latestText, {
+						output: latestText,
+						async: { state: "running", jobId, type: "bash" },
+					});
+				}, TOOL_COMMAND_FRAME_MS);
 				// `#execute` refused the call when this session has no notify channel.
 				const notify = options.notify;
 				const emitNotify =
@@ -1835,12 +1855,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							lifetime: commandSignal,
 							context: toolContext,
 							recorder: toolCommandRecorder,
-							onChange: () => {
-								void report(latestText, {
-									output: latestText,
-									async: { state: "running", jobId, type: "bash" },
-								});
-							},
+							onChange: () => toolCommandFrames.request(),
 						}),
 						allocateArtifact: this.session.allocateOutputArtifact,
 						sanitizeOutput,
@@ -1875,6 +1890,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					})
 						.then(commandSignal.settle, commandSignal.fail)
 						.finally(() => {
+							toolCommandFrames.stop();
 							pids = NO_PIDS;
 							liveTrace = undefined;
 							journal.end();
@@ -2382,16 +2398,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let preview = "";
 		let trace: ShellTrace | undefined;
 		const emitFrame = onUpdate
-			? () =>
+			? () => {
+					const dispatches = toolCommandRecorder.list();
 					onUpdate({
 						content: [{ type: "text", text: preview }],
 						details: {
 							...(trace ? { trace } : {}),
-							...toolCommandRecorder.details(),
-							...access.access(toolCommandRecorder.list()),
+							...cardToolCommands(dispatches),
+							...access.access(dispatches),
 						},
-					})
+					});
+				}
 			: undefined;
+		const toolCommandFrames = emitFrame && new LiveFrames(emitFrame, TOOL_COMMAND_FRAME_MS);
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await this.#runOnTerminal(interactiveUi, {
 					command,
@@ -2448,7 +2467,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							awaitingApproval: () => verdictWait(deadline),
 						},
 						recorder: toolCommandRecorder,
-						onChange: emitFrame,
+						onChange: () => toolCommandFrames?.request(),
 					}),
 					allocateArtifact: this.session.allocateOutputArtifact,
 					sanitizeOutput,
@@ -2469,7 +2488,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							: undefined,
 					onMinimizedSave: originalText =>
 						saveOutputArtifact(this.session, sanitizeOutput?.(originalText) ?? originalText),
-				}).then(commandSignal.settle, commandSignal.fail);
+				})
+					.then(commandSignal.settle, commandSignal.fail)
+					.finally(() => toolCommandFrames?.stop());
 		const wallTimeMs = performance.now() - wallTimeStart;
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)

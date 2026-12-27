@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use super::{
 	CallOutcome, Cx, Kernel, Shell, host_stdio,
 	proc::{
-		Atom, Awaited, ExecState, Frame, FrameKind, JobState, Live, LoopRec, PendingSub,
+		Atom, Awaited, ExecState, Frame, FrameKind, JobOrigin, JobState, Live, LoopRec, PendingSub,
 		PendingWrite, Probe, ProbeResult, RedirProgress, Run, Saved, Scratch, ScratchIo, ScratchZsh,
 		ScriptKind, Stage, Target, Vproc,
 	},
@@ -759,7 +759,7 @@ impl Shell {
 			cx.store.del_blob(BlobSlot::Frames)?;
 		}
 		if !restored {
-			shell.lose_running(cx, &mut report)?;
+			shell.lose_running(cx, &mut report, opts.fork)?;
 		}
 		shell.k.sync_root(cx.store, &shell.procs[0]);
 		if let Some(err) = shell.k.root.take_fault() {
@@ -1075,13 +1075,15 @@ impl Shell {
 
 	/// Restored without frames: a child vproc the store lists as running has
 	/// no execution position; it is lost (status 137, its job done, a
-	/// [`Lost::Vproc`] entry). Records of children of vprocs that are gone
+	/// [`Lost::Vproc`] entry). In a `fork` its job runs on in the source
+	/// shell and stays listed. Records of children of vprocs that are gone
 	/// (subshells' children) are dropped, and so are the root's function
 	/// scopes (the calls they belonged to are gone).
 	fn lose_running(
 		&mut self,
 		cx: &mut Cx<'_>,
 		report: &mut RestoreReport,
+		fork: bool,
 	) -> Result<(), StoreError> {
 		self.k.root.drop_scopes(cx.store);
 		let root = self.procs[0].vpid;
@@ -1096,9 +1098,15 @@ impl Shell {
 			if parent != Some(root) {
 				self.k.root.write(cx.store, Change::Del(Key::Proc(vpid)));
 			} else if status.is_none() {
+				let job = self.procs[0].jobs.by_vpid_mut(vpid);
+				if fork && let Some(job) = job {
+					job.origin = JobOrigin::Sibling;
+					self.k.root.write(cx.store, Change::Del(Key::Proc(vpid)));
+					continue;
+				}
 				report.lost.push(Lost::Vproc { vpid });
 				self.k.proc_exited(cx.store, vpid, parent, 137);
-				if let Some(job) = self.procs[0].jobs.by_vpid_mut(vpid) {
+				if let Some(job) = job {
 					job.state = JobState::Done(137);
 					job.notified = false;
 				}
