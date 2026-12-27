@@ -336,6 +336,13 @@ than a byte-for-byte native provider transcript.
 - Completed, cancelled, and failed panels close with `Esc`; their history stays
   saved. There is no hide-and-continue action or separate `x` cancellation key.
 - `c` copies the completed inline answer, or the selected topic's latest nonempty answer.
+- `/btw` and mid-turn asides may look things up with `read`, `grep`, `glob`, `find`, `ast_grep`,
+  `web_search` and read-only `lsp` where the session has them, and inside Tern with `tern ls`,
+  `capture` and `docs`. Calls above the `read` approval tier are refused.
+- With `btw.ternActions` on (`/settings` → Interaction → "/btw and Aside Tern Actions", on by
+  default), they may also open blocks, tabs, sessions and files with `tern split`, `new` and
+  `open`. New blocks only start the default shell: a side turn never launches a program in one,
+  and never types into, moves or closes a block.
 - With `btw.inject` on (`/settings` → Interaction → "/btw Steering Inject"), a side
   question that asks for a steering, correction, or instruction prompt for the main session
   gets one in a single `<inject>…</inject>` block (the prompt shows the exact form). The
