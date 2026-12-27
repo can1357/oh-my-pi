@@ -407,9 +407,8 @@ function describe(
 	// masked, so it never stands in for a stream, not even for one that could not be read.
 	const output = job.outputs ? streams?.tail : job.progressText ? { text: job.progressText, cut: false } : undefined;
 	const lastOutput = output && lastLines(output, mask);
-	// A job can write to a file or pipe long after its last progress, and the other way round.
-	const lastOutputAt =
-		streams?.modified === undefined ? job.lastProgressAt : Math.max(streams.modified, job.lastProgressAt ?? 0);
+	// Nor does its time: a command or cell reports its still empty output as progress when it starts.
+	const lastOutputAt = job.outputs ? streams?.modified : job.lastProgressAt;
 	return {
 		job,
 		id: mask(job.id),

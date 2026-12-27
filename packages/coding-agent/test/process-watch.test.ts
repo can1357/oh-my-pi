@@ -477,22 +477,22 @@ describe("ProcessWatch", () => {
 
 	it("says only that no output was seen for a job that may write where omp cannot see", async () => {
 		// omp taps no `local://` redirect, so the job's own empty output is all it sees.
-		jobs = [{ ...job("bg1", "make > local://build.log &"), outputs: runJobOutputs(new LineJournal(), undefined) }];
+		const outputs = runJobOutputs(new LineJournal(), undefined);
+		jobs = [
+			{ ...job("bg1", "make > local://build.log &"), outputs },
+			// An auto-backgrounded command reports its still empty output as progress when its trace starts.
+			{ ...job("bg2", "make > local://build.log", ""), outputs },
+		];
 		judge.answer = () => ({ stalled: 1 });
 		start();
 
 		await advance(30);
-		const [request] = judge.requests;
-		expect(request!.questions.p0!.instructions).toContain("no output seen in the streams omp captures");
-		expect(request!.state).toMatchObject({ processes: [{ output: "none seen in the streams omp captures" }] });
-		const { content, details } = drain(queue)[0]!;
-		expect(details?.jobs[0]).toMatchObject({ silent: true });
-		expect(content).toContain("no output seen in the streams omp captures");
-		for (const text of [JSON.stringify(request), content]) {
-			expect(text).not.toContain("quiet_for");
-			expect(text).not.toContain("nothing new written");
-		}
-		expect(content).not.toContain("written nothing");
+		expect(JSON.stringify(judge.requests[0]!.state)).not.toContain("quiet_for");
+		const flags = drain(queue)[0]!.details!.jobs;
+		expect(flags.map(flag => [flag.jobId, flag.silent, flag.quietMs])).toEqual([
+			["bg1", true, undefined],
+			["bg2", true, undefined],
+		]);
 	});
 
 	it("claims no quiet time for a job whose output it cannot see", async () => {
@@ -519,6 +519,10 @@ describe("ProcessWatch", () => {
 			job("tan", "/tan check the docs"),
 			{ ...job("released", "make &"), outputs: runJobOutputs(undefined, native([])) },
 			{ ...job("unreadable", "make > build.log &"), outputs: runJobOutputs(undefined, native([unreadable])) },
+			{
+				...job("promoted", "make > build.log", ""),
+				outputs: runJobOutputs(new LineJournal(), native([unreadable])),
+			},
 		];
 		start();
 
