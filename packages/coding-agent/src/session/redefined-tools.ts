@@ -46,12 +46,12 @@ function containerOf(schema: Schema, isRoot = false): "object" | "array" | undef
 const declaredBy = ({ properties, additionalProperties }: Schema): unknown =>
 	properties ?? (additionalProperties === false ? {} : undefined);
 
-/** Text for an empty value, written as JSON or not. */
-const EMPTY_TEXT = /^(?:null|"null"|""|\[\s*\]|\{\s*\})?$/;
+/** Text for an empty value, written as JSON or not. Whitespace alone is a value, such as a delimiter. */
+const EMPTY_TEXT = /^(?:\s*(?:null|"null"|""|\[\s*\]|\{\s*\})\s*)?$/;
 
 /** Whether `value` stands for "not sent", which models also write as an empty object or array, or as text for one. */
 function isPlaceholder(value: unknown): boolean {
-	if (typeof value === "string") return EMPTY_TEXT.test(value.trim());
+	if (typeof value === "string") return EMPTY_TEXT.test(value);
 	if (typeof value === "object") return value === null || Object.keys(value).length === 0;
 	return value === undefined;
 }
@@ -162,30 +162,85 @@ function findRemoved(value: unknown, removed: Removed, found: Set<string>, path 
 	}
 }
 
-const ANY_OBJECT: Schema = { type: "object" };
+/** Adds to `found` the path of every field in `removed`. */
+function addPaths(removed: Removed, found: Set<string>, path: string): void {
+	if (Array.isArray(removed)) return addPaths(removed[0], found, path);
+	for (const [name, inside] of removed) {
+		if (inside) addPaths(inside, found, `${path}${name}.`);
+		else found.add(path + name);
+	}
+}
+
+/** A name that argument repair reads as a path if it has an index, such as `edits[0].old`. */
+const NAME_PATH = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\d+\])*$/;
+
+/**
+ * The field in `removed` that the name of a spilled argument leads to, with what it lost inside and the schema to repair
+ * it by; undefined when it leads to none. The name is read as argument repair reads it, but without building the arrays
+ * it goes through, which can be as long as its indexes say.
+ */
+function lostAt(
+	name: string,
+	removed: Removed,
+	containers: Schema,
+): { path: string; inside?: Removed; schema: Schema } | undefined {
+	let key = name;
+	try {
+		while (key.startsWith('"')) key = String(JSON.parse(key));
+	} catch {
+		// What is left is not quoted.
+	}
+	const steps = key.includes("[") && NAME_PATH.test(key) ? key.match(/\[|[A-Za-z_$][\w$]*/g)! : [key];
+	const path: string[] = [];
+	let inside: Removed | undefined = removed;
+	let schema = containers;
+	for (const step of steps) {
+		if (step === "[" && !Array.isArray(inside)) return undefined;
+		// A name in place of an index is that of a lone item.
+		if (Array.isArray(inside)) {
+			inside = inside[0];
+			schema = schema.items as Schema;
+			if (step === "[") continue;
+		}
+		if (!(inside instanceof Map) || !inside.has(step)) return undefined;
+		path.push(step);
+		inside = inside.get(step);
+		if (!inside) break;
+		schema = (schema.properties as Record<string, Schema>)[step]!;
+	}
+	return { path: path.join("."), inside, schema };
+}
+
+/**
+ * How much text of spilled arguments is read for what a field lost inside, and what each counts beyond its own length.
+ * Repair of broken JSON is slow, and text with more than this is hostile or broken.
+ */
+const MAX_SPILLED_TEXT = 200_000;
+const SPILLED_READ_COST = 400;
 
 /** The path of each field in `removed`, which `now` lost, that a call sends. */
 function removedFrom({ args, spilled }: Sent, now: Schema, removed: Removed): Set<string> {
 	const found = new Set<string>();
 	const containers = containersOf(now, removed);
 	findRemoved(repaired(containers, args), removed, found);
-	// Each spilled argument is checked on its own, as a name can occur twice, once empty. There can be thousands, so
-	// each is repaired by the schema of its own field only, built once.
-	const fields = isRecord(containers.properties) ? containers.properties : {};
-	const ownContainers = new Map<string, Schema>();
+	// Each spilled argument is checked on its own, as a name can occur twice, once empty.
+	let budget = MAX_SPILLED_TEXT;
 	for (const [name, value] of spilled) {
-		// Repair can also rename a field, so its name is known only after that.
-		let form = repaired(ANY_OBJECT, { [name]: value });
-		const [field] = Object.keys(form as Schema);
-		if (field !== undefined && Object.hasOwn(fields, field)) {
-			let own = ownContainers.get(field);
-			if (!own) {
-				own = { type: "object", properties: { [field]: fields[field] } };
-				ownContainers.set(field, own);
-			}
-			form = repaired(own, form);
+		const lost = lostAt(name, removed, containers);
+		if (!lost) continue;
+		const { path, inside, schema } = lost;
+		if (!inside) {
+			found.add(path);
+			continue;
 		}
-		findRemoved(form, removed, found);
+		budget -= value.length + SPILLED_READ_COST;
+		if (budget < 0) {
+			// What is not read may hold any of them.
+			addPaths(inside, found, `${path}.`);
+		} else {
+			const form = repaired({ type: "object", properties: { value: schema } }, { value });
+			findRemoved((form as Schema).value, inside, found, `${path}.`);
+		}
 	}
 	return found;
 }

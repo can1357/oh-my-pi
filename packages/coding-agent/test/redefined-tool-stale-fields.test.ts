@@ -263,6 +263,23 @@ describe("calls to a tool redefined during the session", () => {
 	});
 
 	// Strict providers make the model send every key the request declared, with null for "no value".
+	it("refuses a call that sends a removed field as whitespace", async () => {
+		const closed = { additionalProperties: false };
+		const { call, runs } = await redefined(
+			object({ rows: text, delimiter: text }, ["rows"], closed),
+			object({ rows: text }, ["rows"], closed),
+		);
+
+		const results = await call(
+			{ rows: "a", delimiter: "\t" },
+			{ rows: "a", delimiter: "\n" },
+			{ rows: "a", delimiter: " " },
+		);
+
+		expect(results.map(result => result.refused)).toEqual([true, true, true]);
+		expect(runs).toEqual([]);
+	});
+
 	it("runs a call that sends a removed field only as a null placeholder", async () => {
 		const closed = { additionalProperties: false };
 		const { call, runs } = await redefined(
@@ -729,6 +746,17 @@ describe("calls to a tool redefined during the session", () => {
 				expect(await call(now, after, STALE)).toContain("no longer has");
 				expect(await call(now, after, CURRENT)).toContain("deployed");
 			}
+		});
+
+		it.each([
+			["eval", fromEval],
+			["Cursor", underAlias],
+		])("is refused from %s when it sends a removed field as whitespace", async (_name, call) => {
+			const harness = await declared();
+			for (const force of ["\t", "\n", " "]) {
+				expect(await call(harness, after, { target: "a", force })).toMatch(/no longer has \\?"force/);
+			}
+			expect(await call(harness, after, { target: "a", force: "" })).toContain("deployed");
 		});
 
 		it("records the same listed parameters once", async () => {

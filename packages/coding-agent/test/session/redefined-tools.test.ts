@@ -257,7 +257,64 @@ describe("fields an MCP tool no longer has", () => {
 		expect(await refusal(at(list(point)), at(list(pointX)), { at: [{ y: empty }] })).toBeUndefined();
 	});
 
-	it.each(["", "\n", "null", "[]", " [ ]\n", "{}"])("counts the text %j as not sent", async empty => {
+	it.each(["\t", "\n", " "])(
+		"counts %j as sent, except as the text of an argument that ran into another one",
+		async blank => {
+			expect(await refusal(ab, a, { a: "1", b: blank })).toEqual(naming("b"));
+			expect(await refusal(at(point), at(pointX), { at: { x: "1", y: blank } })).toEqual(naming("at.y"));
+			expect(await refusal(at(list(point)), at(list(pointX)), { at: [{ y: blank }] })).toEqual(naming("at.y"));
+			expect(await refusal(at(point), at(pointX), { at: JSON.stringify({ y: blank }) })).toEqual(naming("at.y"));
+
+			const before = object({ l: list(text), at: point, b: text });
+			const now = object({ l: list(text), at: pointX });
+			expect(await refusal(before, now, { l: `["1"]${pair("b", blank)}` })).toBeUndefined();
+			const recovered = { a: `1${pair("b", blank)}${pair("n", "3")}` };
+			expect(await refusal(spillable({ b: text }), spillable({}), recovered)).toEqual(naming("b"));
+			const inside = pair("at", JSON.stringify({ y: blank }));
+			expect(await refusal(before, now, { l: `["1"]${inside}` })).toEqual(naming("at.y"));
+		},
+	);
+
+	it.each([
+		["a removed field", "b[0].x", "1", "b"],
+		["a removed field, over the index limit of repair", "b[99999999]", "1", "b"],
+		["a removed field, quoted", '"b"', "1", "b"],
+		["a removed field, quoted twice", JSON.stringify('"b"'), "1", "b"],
+		["a removed field of an item", "at[99999].y", "1", "at.y"],
+		["an item", "at[99999]", '{"y":"1"}', "at.y"],
+		["an item deeper down", "deep.in[3].at[0]", '{"y":"1"}', "deep.in.at.y"],
+		["a lone item", "at.y[0]", "1", "at.y"],
+	])("finds %s in discarded text by the path in its name", async (_name, name, value, field) => {
+		const fields = (item: Json) => ({ l: list(text), at: list(item), deep: object({ in: list(at(list(item))) }) });
+		const args = { l: `["1"]${pair(name, value)}` };
+		expect(await refusal(object({ ...fields(point), b: text }), object(fields(pointX)), args)).toEqual(naming(field));
+	});
+
+	it.each([
+		["a[99999].b", "1"],
+		["at[99999].x", "1"],
+		["at[99999]", '{"x":"1"}'],
+		["at.y", "1"],
+	])("runs a call with %j and %j in discarded text", async (name, value) => {
+		const fields = (item: Json) => ({ l: list(text), at: list(item) });
+		const args = { l: `["1"]${pair(name, value)}` };
+		expect(await refusal(object({ ...fields(point), b: text }), object(fields(pointX)), args)).toBeUndefined();
+	});
+
+	it("refuses a call with more discarded text than it reads", async () => {
+		const values = Array.from({ length: 5000 }, (_, i) => pair("at", `{"x":"${i}"}`));
+		const args = { l: `["1"]${values.join("")}` };
+		const fields = (item: Json) => object({ l: list(text), at: list(item) });
+		expect(await refusal(fields(point), fields(pointX), args)).toEqual(naming("at.y"));
+		const long = (length: number) => ({ l: `["1"]${pair("at", JSON.stringify({ x: "1".repeat(length) }))}` });
+		expect(await refusal(fields(point), fields(pointX), long(300_000))).toEqual(naming("at.y"));
+		expect(await refusal(fields(point), fields(pointX), long(100_000))).toBeUndefined();
+		// The same text again is not read again, and a field that lost nothing is not read.
+		expect(await refusal(fields(point), fields(pointX), { l: `["1"]${values[0]!.repeat(5000)}` })).toBeUndefined();
+		expect(await refusal(ab, object({ a: list(text) }), { a: `["1"]${values.join("")}` })).toBeUndefined();
+	});
+
+	it.each(["", "null", "[]", " [ ]\n", "{}"])("counts the text %j as not sent", async empty => {
 		const before = object({ at: list(text), b: text });
 		const now = object({ at: list(text) });
 		expect(await refusal(before, now, { at: `["1"]${pair("b", empty)}` })).toBeUndefined();

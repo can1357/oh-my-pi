@@ -2003,6 +2003,8 @@ function noteDiscardedArgs(discarded: unknown, cut: CutPairs): void {
 			SPILL_TAG.lastIndex = length === -1 ? from : start + length;
 			const tag = SPILL_TAG.exec(discarded);
 			value = discarded.slice(from, tag?.index);
+			// Whitespace alone is the layout of the tags.
+			if (value.trim() === "") value = "";
 			// Nothing before the end or the next opener is a value cut short, not an empty one.
 			if (value === "" && !tag?.[0].startsWith("</arg_")) value = undefined;
 		}

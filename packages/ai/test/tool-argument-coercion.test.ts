@@ -991,6 +991,8 @@ describe("spilledArgs", () => {
 		["without a value", `${key}\n<arg_key>x</arg_key>`, undefined],
 		["cut short in its closing tag", "\n<arg_key>dryRun</arg_k", undefined],
 		["cut short before its value", `${key}<arg_value>`, undefined],
+		["sent as whitespace", `${key}<arg_value>\n</arg_value>`, ""],
+		["cut short after whitespace", `${key}<arg_value>\n`, undefined],
 		["sent empty", `${key}<arg_value></arg_value>`, ""],
 		["with a value that holds tags", `${key}<arg_value>{"a":"</arg_value>"}</arg_value>`, '{"a":"</arg_value>"}'],
 		["with an array before other text", `${key}<arg_value>[] x</arg_value>`, "[] x"],
