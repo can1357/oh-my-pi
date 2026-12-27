@@ -15,6 +15,12 @@
 # preload shim alongside this file.
 set -e
 
+# /restart passes the terminal's resume token to the replacement CLI alone.
+# Keep it out of the environment of readlink, dirname and other helpers.
+unset omp_resume_token
+omp_resume_token=${OSC7577_TOKEN-}
+unset OSC7577_TOKEN
+
 # Name this launcher as invoked, before resolving symlinks, so `/restart` and a
 # terminal's session restore follow a repointed symlink to its current build
 # (`resolveRestartCmd`). A terminal may restore with a minimal PATH that has no
@@ -73,10 +79,14 @@ cd "$launch_dir"
 # Herdr 0.7.5 validates the foreground process name. The macOS shell can
 # preserve OMP's identity while still running the development CLI through Bun.
 run_bun() {
+	set -- "$bun" "$@"
 	if [ "${HERDR_ENV:-}" = 1 ] && [ "$(uname -s)" = Darwin ]; then
-		exec -a omp "$bun" "$@"
+		set -- -a omp "$@"
 	fi
-	exec "$bun" "$@"
+	if [ -n "$omp_resume_token" ]; then
+		export OSC7577_TOKEN="$omp_resume_token"
+	fi
+	exec "$@"
 }
 
 # Plain timing measures startup without source instrumentation. Match whole

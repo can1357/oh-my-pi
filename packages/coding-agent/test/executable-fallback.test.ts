@@ -140,9 +140,16 @@ process.stdout.write(Bun.spawnSync([exe, "-e", "console.log('running build')"]).
 			const bun = path.join(home, ".bun", "bin", "bun");
 			for (const parent of [path.dirname(devLauncher), path.dirname(bun)]) fs.mkdirSync(parent, { recursive: true });
 			fs.symlinkSync(process.execPath, bun);
+			// The launcher must forward the terminal token to the CLI, but not to its shell helpers.
+			fs.writeFileSync(
+				path.join(path.dirname(bun), "readlink"),
+				'#!/bin/sh\n[ -z "$OSC7577_TOKEN" ] || exit 1\nexec /usr/bin/readlink "$@"\n',
+				{ mode: 0o755 },
+			);
 			// Stands in for the CLI: reports what /restart would run and what a program omp starts inherits.
 			const probe = `import * as fs from "node:fs";
 import { resolveCliEntryCmd, resolveRestartCmd } from ${JSON.stringify(path.join(import.meta.dir, "../src/subprocess/worker-client"))};
+if (process.env.OSC7577_TOKEN !== "test-resume") throw Error("missing resume token");
 const restart = resolveRestartCmd();
 const printEnv = "process.stdout.write(JSON.stringify([process.env.OMP_DEV_LAUNCHER ?? null, process.env.PATH]))";
 const child = JSON.parse(Bun.spawnSync([process.execPath, "-e", printEnv], { env: Bun.env }).stdout.toString());
@@ -164,7 +171,8 @@ console.log(JSON.stringify({ build: import.meta.path.split("/").at(-3), restart,
 			}
 			const launch = (build: string, cmd: string[], PATH: string) => {
 				fs.symlinkSync(path.join(dir.path(), build, "scripts", "omp"), devLauncher);
-				const run = Bun.spawnSync(cmd, { cwd: home, env: { HOME: home, PATH } });
+				const run = Bun.spawnSync(cmd, { cwd: home, env: { HOME: home, PATH, OSC7577_TOKEN: "test-resume" } });
+				expect(run.exitCode).toBe(0);
 				expect(run.stderr.toString()).toBe("");
 				return JSON.parse(run.stdout.toString());
 			};
