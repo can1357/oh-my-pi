@@ -136,6 +136,8 @@ export interface ToolCallOptions {
 	readonly now?: () => number;
 	/** Host lookup of mounted tools behind a bash run's tool commands. */
 	readonly resolveToolCommand?: ToolCommandResolver;
+	/** Whether the host draws the card natively. */
+	readonly native?: Accessor<boolean>;
 	/** Show bash commands through the shell engine's presentation (default on). */
 	readonly shellVisualization?: boolean;
 	/** Opens the focused inspector of a bash call's presentation (its `shell` node's `inspect`); the handle closes it. */
@@ -211,6 +213,7 @@ export class ToolCall {
 	readonly name: string;
 	readonly label: string;
 	readonly presenter: ToolPresenter;
+	readonly native: Accessor<boolean>;
 	/** Wall-clock ms the model made the call (the concise row's clock). */
 	readonly #calledAt: Signal<number>;
 	readonly #now: () => number;
@@ -245,7 +248,6 @@ export class ToolCall {
 	readonly #shellFrame: Accessor<ShellFrame>;
 	readonly #shellPresentation: Accessor<ShellVizPresentation | undefined>;
 	readonly #inspectShell: ToolCallOptions["inspectShell"];
-	#shellInspector: { close(): void } | undefined;
 	/** Counts the user's changes to the card's shell view made by hand: a view action on the card, its inspector closing. */
 	readonly #shellTouched = signal(0);
 	/** The last trace a result carried: a later result without one (an abort) keeps presenting it. */
@@ -261,7 +263,7 @@ export class ToolCall {
 	 */
 	readonly #scope = new Owner(getOwner());
 
-	readonly #shellPending = (): boolean => this.#shellFrame() === null;
+	readonly #shellPending = (): boolean => this.#shellOnCard() && this.#shellFrame() === null;
 
 	/** What presenters see. */
 	readonly state: Accessor<ToolViewState>;
@@ -271,6 +273,7 @@ export class ToolCall {
 	constructor(options: ToolCallOptions) {
 		this.#id = signal(options.id);
 		this.name = options.name;
+		this.native = options.native ?? (() => false);
 		this.label = options.label ?? options.name;
 		this.presenter =
 			options.presenter ??
@@ -350,6 +353,12 @@ export class ToolCall {
 		return startedAt === undefined ? undefined : startedAt - (this.#run()?.earlierMs ?? 0);
 	};
 
+	/** A native fold wins over the transcript's expand state until it changes. */
+	#isExpanded(): boolean {
+		const fold = this.#fold();
+		return fold === undefined ? this.#expanded() : !fold;
+	}
+
 	#stateOf(renderContext: Readonly<Record<string, unknown>>): ToolViewState {
 		const startedAt = this.#clockStart();
 		const result = this.#result();
@@ -357,8 +366,7 @@ export class ToolCall {
 			startedAt === undefined ? undefined : (this.#settledAt() ?? untrack(() => this.#now())) - startedAt;
 		const cancelled = this.#sealed() && (result === undefined || this.#partial());
 		return {
-			// A native fold wins over the transcript's expand state until it changes.
-			expanded: this.#fold() === undefined ? this.#expanded() : !this.#fold(),
+			expanded: this.#isExpanded(),
 			isPartial: result === undefined || this.#partial(),
 			argsComplete: this.#argsComplete(),
 			executionStarted: startedAt !== undefined,
@@ -534,6 +542,10 @@ export class ToolCall {
 		this.#streamPreview.set(providerDisplayData(preview, this.#obfuscator?.(), true));
 	}
 
+	#shellOnCard(): boolean {
+		return !this.native() || this.#isExpanded();
+	}
+
 	/**
 	 * The command as the shell engine presents it under the call's view
 	 * preferences: what of a traced run ran (loop iterations, bound values),
@@ -541,7 +553,8 @@ export class ToolCall {
 	 */
 	#presentShell(): ShellFrame {
 		const shell = this.#shell;
-		if (!shell) return undefined;
+		// An absent frame also clears the last presentation held while a newer trace renders.
+		if (!shell || (!this.#shellOnCard() && !shell.inspector())) return undefined;
 		const args = this.#displayArgs();
 		const raw = this.#args();
 		// A provider token isn't shell syntax, and the chip isn't a command to parse or replay.
@@ -581,8 +594,8 @@ export class ToolCall {
 
 	#openShellInspector(): void {
 		const shell = this.#shell;
-		if (!shell || !this.#inspectShell || this.#shellInspector) return;
-		this.#shellInspector = this.#inspectShell({
+		if (!shell || !this.#inspectShell || shell.inspector.peek()) return;
+		const inspector = this.#inspectShell({
 			presentation: this.#shellPresentation,
 			preferences: shell.preferences,
 			replayEpoch: shell.replayEpoch,
@@ -590,14 +603,17 @@ export class ToolCall {
 			action: action => this.shellVizAction(action),
 			close: () => this.closeShellInspector(),
 		});
+		shell.inspector.set(inspector);
 	}
 
 	/** Stop a playing replay and take the inspector down (its Escape or close action; the block going away). */
 	closeShellInspector(): void {
-		this.#shell?.stop();
-		const inspector = this.#shellInspector;
+		const shell = this.#shell;
+		if (!shell) return;
+		shell.stop();
+		const inspector = shell.inspector.peek();
 		if (!inspector) return;
-		this.#shellInspector = undefined;
+		shell.inspector.set(undefined);
 		inspector.close();
 		this.#shellTouched.update(n => n + 1);
 	}
@@ -625,7 +641,7 @@ export class ToolCall {
 				context.timeout = Math.max(1, Math.min(MAX_TIMEOUT_SECONDS, timeout));
 			if (this.#resolveToolCommand) context.resolveToolCommandMounted = this.#resolveToolCommand;
 			const presentation = this.#shellPresentation();
-			if (presentation && this.#shell) {
+			if (presentation && this.#shell && this.#shellOnCard()) {
 				context.shellPresentation = presentation;
 				// Mirrors #presentShell: a traced presentation shows the script after any hoisted `cd`.
 				if (result && this.#shellTrace()) context.shellRanIn = this.#shellRanIn ?? {};
@@ -1088,29 +1104,13 @@ function hasTextHead(view: ToolView): boolean {
 export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 	const call = props.call;
 	const facts = call.facts;
-	const body = structural((): JSXNode => {
-		const presentation = facts.presentation();
-		if (typeof presentation === "object") return compactBody(presentation);
-		// A concise row carries no body: unfolding it presents the full card, which builds its own.
-		if (presentation === "concise") return undefined;
-		const view = call.view();
-		// Result images show under the body unless the view draws them itself.
-		const drawsImages = flattenNodes(view?.body).some(node => {
-			if (!isUiNode(node)) return false;
-			if (node.kind === "image") return true;
-			if (node.kind !== "media") return false;
-			const props = untrack(node.props);
-			return "path" in props && props.path === readMediaPath(facts.result()?.details);
-		});
-		const images = facts.showImages() && !drawsImages ? imageNodes(facts.result()) : undefined;
-		return [view?.body, images];
-	});
-	const bodyNodes = structural(() => flattenNodes(body()));
+	const viewNodes = structural(() => flattenNodes(call.view()?.body));
 	const imageLinks = computed(() => imagePlaceholderLinks(facts.result()));
 	const activityLine = computed(() => (facts.presentation() === "concise" ? conciseLine(call) : undefined));
 	const nodeProps = computed(() => {
 		const state = call.state();
 		const result = facts.result();
+		const presentation = facts.presentation();
 		return toolNodeProps({
 			id: call.id,
 			name: call.name,
@@ -1127,16 +1127,45 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			hidden:
 				!facts.activityVisible() ||
 				(call.name === "wait" && result !== undefined && !facts.partial() && isInterruptSkip(result)),
-			presentation: facts.presentation(),
+			presentation,
 			activity: facts.activity(),
 			activityLine: activityLine(),
 			running: facts.running(),
-			hasBody: bodyNodes().length > 0,
+			hasBody:
+				(presentation === "full" || presentation === "hidden") &&
+				(viewNodes().length > 0 || (facts.showImages() && resultImages(result).length > 0)),
 			streamsBody: call.presenter.streamsBody,
 			args: facts.args(),
 			showImages: facts.showImages(),
-			imageLinks: imageLinks(),
+			imageLinks: call.native() ? undefined : imageLinks(),
 		});
+	});
+	// Keep the disclosure available without mounting the children it hides. A positive clamp
+	// belongs to Tern: only the renderer knows how many rows the preview wraps to.
+	const showBody = computed(() => {
+		if (!call.native()) return true;
+		const { hidden, collapsed, preview } = nodeProps();
+		if (hidden) return false;
+		if (!collapsed) return true;
+		if (typeof preview === "object") return ("lines" in preview ? preview.lines : preview.tail) > 0;
+		return preview !== "none";
+	});
+	const body = structural((): JSXNode => {
+		if (!showBody()) return undefined;
+		const presentation = facts.presentation();
+		if (typeof presentation === "object") return compactBody(presentation);
+		// A concise row carries no body: unfolding it presents the full card, which builds its own.
+		if (presentation === "concise") return undefined;
+		// Result images show under the body unless the view draws them itself.
+		const drawsImages = viewNodes().some(node => {
+			if (!isUiNode(node)) return false;
+			if (node.kind === "image") return true;
+			if (node.kind !== "media") return false;
+			const props = untrack(node.props);
+			return "path" in props && props.path === readMediaPath(facts.result()?.details);
+		});
+		const images = facts.showImages() && !drawsImages ? imageNodes(facts.result()) : undefined;
+		return [call.view()?.body, images];
 	});
 	// The block going away takes its inspector with it and ends a playing replay.
 	onCleanup(() => call.closeShellInspector());
