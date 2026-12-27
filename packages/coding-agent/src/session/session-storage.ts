@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { type FsError, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -8,6 +9,7 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/l
 import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { WORK_SLICE_MS } from "../utils/sliced-work";
 import { claimLease, type LeaseHandle, localLeaseHeld, probeSessionLeases, updateSessionOwner } from "./lease-client";
 export {
 	isSessionLeaseHeld,
@@ -661,35 +663,40 @@ function writeLinesToFileSync(target: string, lines: readonly SessionLine[]): vo
  * `target` must be a fresh path: a sink does not truncate an existing file.
  * Short lines are joined into {@link LINE_STREAM_CHUNK}-sized strings first: a
  * sink write per line costs several times the bytes it moves.
- * A file sink flushes synchronously once its buffer fills, so each run of
- * writes between backpressure waits is a `session.rewrite` loop phase.
+ * The sink can flush synchronously, so bound each `session.rewrite` slice
+ * even if no write reports backpressure.
  */
 async function writeLinesToFile(target: string, lines: readonly SessionLine[]): Promise<void> {
 	const sink = Bun.file(target).writer({ highWaterMark: LINE_STREAM_CHUNK });
 	try {
 		let next = 0;
+		let deadline = performance.now() + WORK_SLICE_MS;
 		while (next < lines.length) {
 			let written: number | Promise<number> = 0;
 			pushLoopPhase("session.rewrite");
 			try {
-				while (next < lines.length && typeof written === "number") {
+				do {
 					const line = lines[next++];
 					if (typeof line !== "string" || line.length >= LINE_STREAM_CHUNK) {
 						written = sink.write(line);
-						continue;
+					} else {
+						let chunk = line;
+						while (next < lines.length && chunk.length < LINE_STREAM_CHUNK && !writesAlone(lines[next])) {
+							chunk += lines[next++];
+						}
+						written = sink.write(chunk);
 					}
-					let chunk = line;
-					while (next < lines.length && chunk.length < LINE_STREAM_CHUNK && !writesAlone(lines[next])) {
-						chunk += lines[next++];
-					}
-					written = sink.write(chunk);
-				}
+				} while (next < lines.length && typeof written === "number" && performance.now() < deadline);
 			} finally {
 				popLoopPhase();
 			}
 			// Backpressured writes can reject after end() has otherwise completed.
 			// Do not publish a partial transcript before every write is confirmed.
 			if (typeof written !== "number") await written;
+			if (next < lines.length && performance.now() >= deadline) {
+				await setImmediate();
+				deadline = performance.now() + WORK_SLICE_MS;
+			}
 		}
 	} catch (err) {
 		try {
