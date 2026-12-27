@@ -23,6 +23,7 @@ import {
 	heldRoles,
 	isFreeModel,
 	type ModelBrowserItem,
+	nextPlanRateNote,
 	previewPrice,
 	type RoleAssignment,
 	roleChipLabel,
@@ -229,6 +230,8 @@ export function modelPreview(
 		if (ctx > 0) facts.push({ k: "ctx", v: tokenCount(ctx) });
 		if (out > 0) facts.push({ k: "out", v: tokenCount(out) });
 		facts.push({ k: "price", v: isFreeModel(model) ? "free" : formatCostDetail(model) });
+		const planRateNote = nextPlanRateNote(model);
+		if (planRateNote) facts.push({ k: "then", v: planRateNote });
 		facts.push({ k: "reasoning", v: model.reasoning ? "yes" : "no" });
 		const chips: JSXNode[] = [];
 		if (item.selector === current) chips.push(<badge text="current" tone="success" />);

@@ -2733,6 +2733,11 @@ export interface ProviderModelConfig {
 	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	/** Premium Copilot requests charged per user-initiated request. */
 	premiumMultiplier?: number;
+	/**
+	 * How fast the model draws the plan's allowance relative to its base rate (`{ rate: 2 }` draws twice as
+	 * fast), with optional dated `changes`. The model picker shows it beside the price as `2×`.
+	 */
+	planRate?: Model["planRate"];
 	/** Maximum context window size in tokens. */
 	contextWindow: number;
 	/** Optional larger window selected by the extended-context policy. */
