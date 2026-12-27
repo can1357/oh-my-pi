@@ -13,6 +13,7 @@
 ### Fixed
 
 - Background jobs offered to stop jobs a subagent started, which did nothing ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
+- Cancel job in a job line's menu could cancel a later job that had taken the same id ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.14] - 2026-12-24
 
