@@ -31,32 +31,24 @@ provider "stepfun-plan" {
 			input "text" "image" "video"
 			cost input=2.0 output=5.4 cache-read=0.2 cache-write=0
 			limits context=1000000 max-tokens=64000
-			thinking-mode "effort"
-			thinking-efforts "low" "medium" "high" "xhigh" "max"
 		}
 		model "step-3.7-flash" name="Step 3.7 Flash" {
 			reasoning #true
 			input "text" "image" "video"
 			cost input=0.2 output=1.15 cache-read=0.04 cache-write=0
 			limits context=256000 max-tokens=256000
-			thinking-mode "effort"
-			thinking-efforts "low" "medium" "high"
 		}
 		model "step-3.5-flash" name="Step 3.5 Flash" {
 			reasoning #true
 			input "text"
 			cost input=0.1 output=0.3 cache-read=0.02 cache-write=0
 			limits context=256000 max-tokens=256000
-			thinking-mode "effort"
-			thinking-efforts "low" "medium" "high"
 		}
 		model "step-3.5-flash-2603" name="Step 3.5 Flash 2603" {
 			reasoning #true
 			input "text"
 			cost input=0.1 output=0.3 cache-read=0.02 cache-write=0
 			limits context=256000 max-tokens=256000
-			thinking-mode "effort"
-			thinking-efforts "low" "medium" "high"
 		}
 		// DeepSeek V4.1 Flash uses up to 10% of the monthly Step Plan Credit
 		// allowance; the card below is the peak rate and off-peak hour accounting
@@ -71,10 +63,6 @@ provider "stepfun-plan" {
 			input "text" "image"
 			cost input=0.3 output=1.2 cache-read=0.006 cache-write=0
 			limits context=1000000 max-tokens=384000
-			thinking-mode "effort"
-			thinking-efforts "low" "high" "max"
-			thinking-default-level "high"
-			reasoning-disable-mode "none-effort"
 		}
 	}
 

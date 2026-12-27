@@ -30,15 +30,13 @@ provider "stepfun" {
 	// A cache miss already covers writing the prefix into the cache, so there is
 	// no separate cache-write tariff.
 	seed api="openai-completions" base-url="https://api.stepfun.ai/v1" bundle="always" precedence="seed" {
-		// 1M context, input, and output. Input is text/image/video; video maps to
+		// 1M context, 64K output. Input is text/image/video; video maps to
 		// the catalog's video modality and is sent as a video_url content part.
 		model "step-5" name="Step 5" {
 			reasoning #true
 			input "text" "image" "video"
 			cost input=1.0 output=2.7 cache-read=0.1 cache-write=0
 			limits context=1000000 max-tokens=64000
-			thinking-mode "effort"
-			thinking-efforts "low" "medium" "high" "xhigh" "max"
 		}
 		// Pay-as-you-go still serves Step 5 Preview; Step Plan retired it on
 		// 2026-12-18, so only the pay-as-you-go providers keep this row.
@@ -47,8 +45,6 @@ provider "stepfun" {
 			input "text" "image" "video"
 			cost input=1.0 output=2.7 cache-read=0.1 cache-write=0
 			limits context=1000000 max-tokens=64000
-			thinking-mode "effort"
-			thinking-efforts "low" "medium" "high"
 		}
 		// Multimodal agent/coding SKU.
 		model "step-3.7-flash" name="Step 3.7 Flash" {
@@ -56,24 +52,18 @@ provider "stepfun" {
 			input "text" "image" "video"
 			cost input=0.2 output=1.15 cache-read=0.04 cache-write=0
 			limits context=256000 max-tokens=256000
-			thinking-mode "effort"
-			thinking-efforts "low" "medium" "high"
 		}
 		model "step-3.5-flash" name="Step 3.5 Flash" {
 			reasoning #true
 			input "text"
 			cost input=0.1 output=0.3 cache-read=0.02 cache-write=0
 			limits context=256000 max-tokens=256000
-			thinking-mode "effort"
-			thinking-efforts "low" "medium" "high"
 		}
 		model "step-3.5-flash-2603" name="Step 3.5 Flash 2603" {
 			reasoning #true
 			input "text"
 			cost input=0.1 output=0.3 cache-read=0.02 cache-write=0
 			limits context=256000 max-tokens=256000
-			thinking-mode "effort"
-			thinking-efforts "low" "medium" "high"
 		}
 		// DeepSeek V4.1 Flash: 1M context, 384K output, thinking by default
 		// (high); `none` turns thinking off. The live roster reports
@@ -87,10 +77,6 @@ provider "stepfun" {
 			input "text" "image"
 			cost input=0.3 output=1.2 cache-read=0.006 cache-write=0
 			limits context=1000000 max-tokens=384000
-			thinking-mode "effort"
-			thinking-efforts "low" "high" "max"
-			thinking-default-level "high"
-			reasoning-disable-mode "none-effort"
 		}
 	}
 
@@ -108,6 +94,10 @@ provider "stepfun" {
 	// owns the exact set for models discovered at runtime, where no seed row
 	// declares thinking explicitly. Only reasoning models resolve a ladder, so a
 	// future non-reasoning StepFun SKU stays unaffected.
+	// Verified 2026-09-23 against `POST https://api.stepfun.ai/v1/chat/completions`:
+	// low/medium/high all return 200, and `/v1/models` reports
+	// `reasoning_effort_support_list: ["low","medium","high"]`; the docs page
+	// still claims `step-3.5-flash-2603` accepts low/high only.
 	class "stepfun" {
 		family "step" {
 			thinking-mode "effort"

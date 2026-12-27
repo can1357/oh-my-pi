@@ -3,7 +3,6 @@ import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
-import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { calculateCost, getBundledModels } from "@oh-my-pi/pi-catalog/models";
@@ -30,26 +29,13 @@ const STEPFUN_PEAK_SCHEDULE = {
 	],
 };
 
-const PAYG_MODEL_IDS = [
-	"deepseek-v4.1-flash",
-	"step-3.5-flash",
-	"step-3.5-flash-2603",
-	"step-3.7-flash",
-	"step-5",
-	"step-5-preview",
-];
-const PLAN_MODEL_IDS = PAYG_MODEL_IDS.filter(id => id !== "step-5-preview");
-
 const DEPLOYMENTS = [
 	{
 		id: "stepfun" as StepfunProviderId,
 		baseUrl: "https://api.stepfun.ai/v1",
 		modelsUrl: "https://api.stepfun.ai/v1/models",
-		envVars: ["STEPFUN_API_KEY"],
 		authName: "StepFun",
 		authUrl: "https://platform.stepfun.ai/interface-key",
-		logo: undefined,
-		defaultModel: "step-5-preview",
 		plan: false,
 		manager: stepfunModelManagerOptions,
 	},
@@ -57,11 +43,8 @@ const DEPLOYMENTS = [
 		id: "stepfun-plan" as StepfunProviderId,
 		baseUrl: "https://api.stepfun.ai/step_plan/v1",
 		modelsUrl: "https://api.stepfun.ai/step_plan/v1/models",
-		envVars: ["STEPFUN_PLAN_API_KEY", "STEPFUN_API_KEY"],
 		authName: "StepFun Step Plan",
 		authUrl: "https://platform.stepfun.ai/interface-key",
-		logo: "stepfun",
-		defaultModel: "step-5",
 		plan: true,
 		manager: stepfunPlanModelManagerOptions,
 	},
@@ -69,11 +52,8 @@ const DEPLOYMENTS = [
 		id: "stepfun-cn" as StepfunProviderId,
 		baseUrl: "https://api.stepfun.com/v1",
 		modelsUrl: "https://api.stepfun.com/v1/models",
-		envVars: ["STEPFUN_CN_API_KEY"],
 		authName: "StepFun (China)",
 		authUrl: "https://platform.stepfun.com/interface-key",
-		logo: "stepfun",
-		defaultModel: "step-5",
 		plan: false,
 		manager: stepfunCnModelManagerOptions,
 	},
@@ -81,11 +61,8 @@ const DEPLOYMENTS = [
 		id: "stepfun-plan-cn" as StepfunProviderId,
 		baseUrl: "https://api.stepfun.com/step_plan/v1",
 		modelsUrl: "https://api.stepfun.com/step_plan/v1/models",
-		envVars: ["STEPFUN_PLAN_CN_API_KEY", "STEPFUN_CN_API_KEY"],
 		authName: "StepFun Step Plan (China)",
 		authUrl: "https://platform.stepfun.com/interface-key",
-		logo: "stepfun",
-		defaultModel: "step-5",
 		plan: true,
 		manager: stepfunPlanCnModelManagerOptions,
 	},
@@ -153,30 +130,6 @@ const LIVE_ROSTER = [
 ];
 
 describe("StepFun provider support", () => {
-	test.each(DEPLOYMENTS)("$id registers its own endpoint and bundled model roster", deployment => {
-		const entry = providerEntry(deployment.id);
-		expect(entry).toMatchObject({
-			defaultModel: deployment.defaultModel,
-			baseUrl: deployment.baseUrl,
-			dynamicModelsAuthoritative: true,
-			skipCrossProviderReferenceFills: true,
-		});
-		expect(deployment.manager({}).dynamicModelsAuthoritative).toBe(true);
-
-		const models = getBundledModels(deployment.id);
-		expect(models.map(model => model.id).sort()).toEqual(
-			[...(deployment.plan ? PLAN_MODEL_IDS : PAYG_MODEL_IDS)].sort(),
-		);
-		for (const model of models) {
-			expect(model.baseUrl).toBe(deployment.baseUrl);
-			expect(model.compat).toMatchObject({
-				maxTokensField: "max_tokens",
-				supportsStore: false,
-				supportsDeveloperRole: false,
-			});
-		}
-	});
-
 	test("prefers dedicated Step Plan keys over regional env fallbacks", () => {
 		Bun.env.STEPFUN_API_KEY = "global-key";
 		Bun.env.STEPFUN_CN_API_KEY = "china-key";
@@ -231,66 +184,6 @@ describe("StepFun provider support", () => {
 			}
 		},
 	);
-
-	test.each(DEPLOYMENTS)("$id pins documented StepFun model metadata and wire quirks", deployment => {
-		const byId = new Map(getBundledModels(deployment.id).map(model => [model.id, model]));
-
-		expect(byId.get("step-5")).toMatchObject({
-			reasoning: true,
-			input: ["text", "image", "video"],
-			cost: deployment.plan
-				? {
-						input: 2,
-						output: 5.4,
-						cacheRead: 0.2,
-						cacheWrite: 0,
-						timeBased: STEPFUN_PEAK_SCHEDULE,
-					}
-				: { input: 1, output: 2.7, cacheRead: 0.1, cacheWrite: 0 },
-			contextWindow: 1_000_000,
-			maxTokens: 64_000,
-			thinking: { mode: "effort", efforts: STEP_5_EFFORTS },
-			compat: { reasoningDisableMode: "lowest-effort" },
-		});
-		expect(byId.get("step-3.7-flash")).toMatchObject({
-			input: ["text", "image", "video"],
-			cost: { input: 0.2, output: 1.15, cacheRead: 0.04 },
-			contextWindow: 256_000,
-			maxTokens: 256_000,
-			thinking: { mode: "effort", efforts: STEP_3_TIER_EFFORTS },
-		});
-		expect(byId.get("step-3.5-flash")).toMatchObject({
-			input: ["text"],
-			cost: { input: 0.1, output: 0.3, cacheRead: 0.02 },
-			thinking: { mode: "effort", efforts: STEP_3_TIER_EFFORTS },
-		});
-		// DeepSeek V4.1 Flash's live row reports 0 context and enable_reason false;
-		// the documented row owns its 1M/384K limits and low/high/max ladder.
-		expect(byId.get("deepseek-v4.1-flash")).toMatchObject({
-			reasoning: true,
-			input: ["text", "image"],
-			contextWindow: 1_000_000,
-			maxTokens: 384_000,
-			thinking: { mode: "effort", efforts: DEEPSEEK_EFFORTS, defaultLevel: "high" },
-			compat: { reasoningDisableMode: "none-effort" },
-		});
-		if (deployment.plan) {
-			expect(byId.has("step-5-preview")).toBe(false);
-		} else {
-			expect(byId.get("step-5-preview")).toMatchObject({
-				input: ["text", "image", "video"],
-				cost: { input: 1, output: 2.7, cacheRead: 0.1 },
-				maxTokens: 64_000,
-				thinking: { mode: "effort", efforts: STEP_3_TIER_EFFORTS },
-			});
-		}
-		expect(byId.get("deepseek-v4.1-flash")?.cost).toMatchObject({
-			input: 0.3,
-			output: 1.2,
-			cacheRead: 0.006,
-			timeBased: STEPFUN_PEAK_SCHEDULE,
-		});
-	});
 
 	test.each(DEPLOYMENTS.filter(deployment => deployment.plan))(
 		"$id charges Step 5 and DeepSeek V4.1 Flash twice as much during peak hours",

@@ -3842,11 +3842,6 @@ function isStepfunChatModelRecord(entry: OpenAICompatibleModelRecord, providerId
 	return modelType.length === 0 || STEPFUN_CHAT_MODEL_TYPES[modelType] === true;
 }
 
-function mapStepfunEfforts(value: unknown): Effort[] | undefined {
-	if (!Array.isArray(value)) return undefined;
-	return knownEffortLadder(value.map(effort => (typeof effort === "string" ? effort.trim().toLowerCase() : effort)));
-}
-
 /**
  * StepFun's `enable_vision_input` is the authoritative image flag, while a
  * known row's seed may also declare video input that the flag does not carry.
@@ -3875,24 +3870,15 @@ function mapStepfunModel(
 ): ModelSpec<"openai-completions"> {
 	const model = mapWithBundledReference(entry, defaults, reference);
 	const apiReasoning = typeof entry.enable_reason === "boolean" ? entry.enable_reason : undefined;
-	const liveEfforts = mapStepfunEfforts(entry.reasoning_effort_support_list);
+	const liveThinking = toAdvertisedEffortThinking(
+		entry.reasoning_effort_support_list,
+		model.thinking?.defaultLevel,
+		false,
+	);
 	// A live effort ladder or capability flag is authoritative, including an
 	// explicit false; the bundled reference only fills an omitted field.
-	const reasoning = liveEfforts !== undefined ? true : (apiReasoning ?? model.reasoning);
-	let thinking: ThinkingConfig | undefined = model.thinking;
-	if (liveEfforts !== undefined) {
-		const referenceThinking = model.thinking;
-		const base = referenceThinking ? { ...referenceThinking } : {};
-		if ("defaultLevel" in base) delete base.defaultLevel;
-		thinking = {
-			...base,
-			mode: referenceThinking?.mode ?? "effort",
-			efforts: liveEfforts,
-			...(referenceThinking?.defaultLevel !== undefined && liveEfforts.includes(referenceThinking.defaultLevel)
-				? { defaultLevel: referenceThinking.defaultLevel }
-				: {}),
-		};
-	}
+	const reasoning = liveThinking !== undefined ? true : (apiReasoning ?? model.reasoning);
+	const thinking = liveThinking ?? model.thinking;
 	const { thinking: _referenceThinking, ...base } = model;
 	return {
 		...base,
