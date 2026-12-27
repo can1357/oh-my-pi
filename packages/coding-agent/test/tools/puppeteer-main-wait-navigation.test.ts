@@ -1,10 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import {
-	closeLaunchedBrowser,
-	launchHeadlessBrowser,
-	removeUserDataDir,
-} from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import { closeLaunchedBrowser, launchHeadlessBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { CmuxTab } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
 import type { Browser, Page } from "puppeteer-core";
 import { IsolatedWorld } from "puppeteer-core/lib/puppeteer/cdp/IsolatedWorld.js";
@@ -38,7 +34,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("main-world Puppeteer waits", () => {
 	});
 	afterAll(async () => {
 		await closeLaunchedBrowser({ browser, userDataDir });
-		if (userDataDir) await removeUserDataDir(userDataDir);
 	});
 
 	it("keeps internal ARIA bindings out of the page without breaking selectors", async () => {
@@ -94,7 +89,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("main-world Puppeteer waits", () => {
 		expect(String((error as Error).cause)).toContain("Argument should belong to the same JavaScript world");
 	});
 
-	it("reads a cmux page body without a selector, and keeps empty rendered text empty", async () => {
+	it("reads and waits on cmux page text, and keeps empty rendered text empty", async () => {
 		// cmux evaluates its scripts in the page; Chromium stands in for the surface.
 		const request = async (_method: string, params?: { script?: string }) => ({
 			value: await page.evaluate(String(params?.script)),
@@ -103,6 +98,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("main-world Puppeteer waits", () => {
 		await page.setContent("<p>Hello <b>page</b></p>");
 		expect(await tab.text()).toBe("Hello page");
 		expect(await tab.html()).toBe("<p>Hello <b>page</b></p>");
+		await tab.waitForText(/^hello page$/i, { timeout: 10_000 });
+		await tab.waitForText("hello PAGE", { selector: "p", timeout: 10_000 });
 		await page.setContent('<script>var source = "inline";</script><div hidden>secret</div>');
 		expect(await tab.text()).toBe("");
 	});

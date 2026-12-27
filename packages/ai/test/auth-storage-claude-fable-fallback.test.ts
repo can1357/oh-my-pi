@@ -210,22 +210,9 @@ describe("AuthStorage Claude Fable tier fallback", () => {
 		});
 		await usageStarted.promise;
 		controller.abort();
-		let rejection: unknown;
-		const rejectedQuickly = await Promise.race([
-			marking.then(
-				() => false,
-				error => {
-					rejection = error;
-					return true;
-				},
-			),
-			Bun.sleep(50).then(() => false),
-		]);
+		// The lookup is still unanswered, so only the abort can settle this.
+		await expect(marking).rejects.toThrow("usage fetch aborted");
 		releaseUsage.resolve(baseReport("a@example.com"));
-		await marking.catch(() => {});
-
-		expect(rejectedQuickly).toBe(true);
-		expect(String(rejection)).toContain("usage fetch aborted");
 		expect(await storage.keys.get("anthropic", session, model)).toBe(firstKey);
 	});
 

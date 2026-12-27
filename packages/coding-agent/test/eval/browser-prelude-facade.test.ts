@@ -186,6 +186,18 @@ describe("browser JavaScript facade", () => {
 		});
 	});
 
+	it("answers tab.snapshot() as ariaSnapshot", async () => {
+		const { calls, context } = recordingFacade();
+		await runInContext('browser.tab("docs").snapshot("main", { interactive: true })', context);
+		expect(calls).toEqual([
+			{
+				action: "call",
+				name: "docs",
+				chain: [{ method: "ariaSnapshot", args: ["main", { interactive: true }] }],
+			},
+		]);
+	});
+
 	it.each([
 		["browser.open(null)", "browser.open() expects an options object"],
 		[
@@ -465,6 +477,7 @@ describe("browser facade in real Eval runtimes", () => {
 				"await tab.ariaSnapshot(None, interactive=True)",
 				'await tab.extract(None, selector="main")',
 				"await tab.ariaSnapshot(None)",
+				"await tab.snapshot()",
 				"await tab.close()",
 				// #8246: open timeout and persist travel side by side.
 				'opts = await browser.open(name="py-opts", timeout=7, persist=True)',
@@ -496,6 +509,7 @@ describe("browser facade in real Eval runtimes", () => {
 			[{ method: "evaluate", args: ["abc", { matcher: { __omp_re: { source: "a", flags: "i" } } }] }],
 			[{ method: "ariaSnapshot", args: [null, { interactive: true }] }],
 			[{ method: "extract", args: [null, { selector: "main" }] }],
+			[{ method: "ariaSnapshot", args: [] }],
 			[{ method: "ariaSnapshot", args: [] }],
 		]);
 		expect(calls).toContainEqual({ action: "run", name: "real-py", code: "return 42;", timeout: 2 });

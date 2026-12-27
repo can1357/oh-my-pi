@@ -39,6 +39,18 @@ provider "stencil" {
 	inline-image-byte-budget 58720256
 	request-body-byte-limit 67108864
 
+	// The Messages route serves Claude's 5-minute cache and takes the
+	// `max_tokens: 0` pre-warm, which reads the entry and bills no output. The
+	// OpenAI wires have no such request: a refresh there is a full generation.
+	on-api "anthropic-messages" {
+		models "anthropic/claude-*" {
+			prompt-cache {
+				short 300
+			}
+			prompt-cache-refresh "prewarm"
+		}
+	}
+
 	// Public fallback for cold starts; costs mirror Cloud's primary-route list
 	// prices. Live /v1/models replaces the chat roster.
 	seed api="openai-responses" base-url="https://cloud.stencil.so/v1" {
