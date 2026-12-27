@@ -282,7 +282,7 @@ describe("process watch secrets", () => {
 		bash: { command: "cat key.txt; echo tail $((1 + 1)); sleep 30", timeout: 60 },
 		eval: {
 			language: "js",
-			code: 'console.log(await Bun.file("key.txt").text() + "tail " + (1 + 1)); await new Promise(() => {});',
+			code: 'console.log(await Bun.file("key.txt").text() + "tail " + (1 + 1)); await Promise.withResolvers().promise;',
 			timeout: 60,
 		},
 	};
