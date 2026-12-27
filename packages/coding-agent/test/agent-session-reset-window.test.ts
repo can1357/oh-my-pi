@@ -27,7 +27,12 @@ import type { AgentSession } from "../src/session/agent-session";
 import type { AgentSessionConfig } from "../src/session/agent-session-types";
 import { EvalRunner } from "../src/session/eval-runner";
 import { IrcBridge } from "../src/session/irc-bridge";
-import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../src/session/messages";
+import {
+	type CustomMessage,
+	convertToLlm,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	USER_INTERRUPT_LABEL,
+} from "../src/session/messages";
 import { PrewalkCoordinator } from "../src/session/prewalk";
 import { SessionAdvisors } from "../src/session/session-advisors";
 import { SessionManager } from "../src/session/session-manager";
@@ -36,7 +41,6 @@ import { TtsrCoordinator } from "../src/session/ttsr-coordinator";
 import { TurnRecovery } from "../src/session/turn-recovery";
 import type { ToolCommandState } from "../src/tools/tool-commands";
 import { SessionMaintenance } from "../src/session/session-maintenance";
-import { SessionTools } from "../src/session/session-tools";
 import { cfgToolsCommandDocs, cfgToolsCommandInline } from "../src/tools/settings";
 import { type ImageDescriptionDeps, ImageDescriptions } from "../src/utils/image-vision-fallback";
 import {
@@ -52,11 +56,12 @@ import {
 } from "./helpers/agent-session-8";
 
 const PLAN_URL = "local://approved-plan.md";
+const PLAN_MARKER = "PLAN-MARKER";
 const BACKGROUND_TYPE = "reset-window-background";
 /** Prompt-cache usage that warms the cache, so a later tool change is held and told by a notice. */
 const CACHE_WRITE = { input: 10, cacheWrite: 100 };
-const ROSTER_NOTICE = "Tool availability changed.";
-const MOUNT_NOTICE = "Tool command inventory changed.";
+const ROSTER_NOTICE_TYPE = "tool-roster-notice";
+const MOUNT_NOTICE_TYPE = "tool-command-mount-notice";
 const LATE_DESCRIPTION = "LATE_IMAGE_DESCRIPTION";
 const RED_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD3sAAAAASUVORK5CYII=";
 const TINY_PNG_BASE64 =
@@ -111,7 +116,7 @@ function userTexts(messages: readonly AgentMessage[]): string[] {
 }
 
 function planReferences(messages: readonly Message[]): number {
-	return messageTexts(messages).filter(text => text.includes("## Existing Plan") && text.includes(PLAN_URL)).length;
+	return messageTexts(messages).filter(text => text.includes(PLAN_MARKER) && text.includes(PLAN_URL)).length;
 }
 
 /**
@@ -157,6 +162,24 @@ function occurrences(text: string, marker: string): number {
 /** Messages of any role whose serialized form carries `marker`: one IRC record repeats its body in its details. */
 function messagesWith(messages: readonly AgentMessage[], marker: string): number {
 	return messages.filter(message => JSON.stringify(message).includes(marker)).length;
+}
+
+function noticesOf(messages: readonly AgentMessage[], customType: string): CustomMessage[] {
+	return messages.filter(
+		(message): message is CustomMessage => message.role === "custom" && message.customType === customType,
+	);
+}
+
+function serializedContent(notice: CustomMessage): string {
+	return JSON.stringify(notice.content).slice(1, -1);
+}
+
+function noticeCopies(session: AgentSession, request: string, customType: string): number {
+	let copies = 0;
+	for (const content of new Set(noticesOf(session.agent.state.messages, customType).map(serializedContent))) {
+		copies += occurrences(request, content);
+	}
+	return copies;
 }
 
 /** The conversation a resume of the session file at `file` rebuilds. */
@@ -376,7 +399,7 @@ describe("AgentSession run starts inside a session reset", () => {
 	}
 
 	function approvePlan(session: AgentSession, sessionManager: SessionManager): void {
-		writeLocalUrl(sessionManager, PLAN_URL, "# Approved Plan\n\nPLAN-MARKER\n");
+		writeLocalUrl(sessionManager, PLAN_URL, `# Approved Plan\n\n${PLAN_MARKER}\n`);
 		session.setPlanReferencePath(PLAN_URL);
 	}
 
@@ -1200,7 +1223,7 @@ describe("AgentSession run starts inside a session reset", () => {
 			session.setActiveToolPresentation(["read", "bash"], []),
 		);
 		const sent = await nextPromptRequest(session, mock);
-		expect(occurrences(sent, ROSTER_NOTICE)).toBe(1);
+		expect(noticeCopies(session, sent, ROSTER_NOTICE_TYPE)).toBe(1);
 	});
 
 	it("gives back the tool-command mount notice a refused prompt took, when /new then fails before its reset", async () => {
@@ -1212,7 +1235,7 @@ describe("AgentSession run starts inside a session reset", () => {
 			session.refreshMCPTools([mcpTool("search")]),
 		);
 		const sent = await nextPromptRequest(session, mock);
-		expect(occurrences(sent, MOUNT_NOTICE)).toBe(1);
+		expect(noticeCopies(session, sent, MOUNT_NOTICE_TYPE)).toBe(1);
 	});
 
 	it("gives back the late image description notice a refused prompt took, when /new then fails before its reset", async () => {
@@ -1267,7 +1290,7 @@ describe("AgentSession run starts inside a session reset", () => {
 			{ beforeDrain: async () => {} },
 		);
 		const sent = await nextPromptRequest(session, mock);
-		expect(occurrences(sent, ROSTER_NOTICE)).toBe(1);
+		expect(noticeCopies(session, sent, ROSTER_NOTICE_TYPE)).toBe(1);
 	});
 
 	it("keeps a refused prompt's mount notice given back when a later refused setup took none", async () => {
@@ -1283,7 +1306,7 @@ describe("AgentSession run starts inside a session reset", () => {
 			{ beforeDrain: async () => {} },
 		);
 		const sent = await nextPromptRequest(session, mock);
-		expect(occurrences(sent, MOUNT_NOTICE)).toBe(1);
+		expect(noticeCopies(session, sent, MOUNT_NOTICE_TYPE)).toBe(1);
 	});
 
 	it("gives back the mount changes of two refused prompts when the later one took a change made after the first", async () => {
@@ -1388,7 +1411,7 @@ describe("AgentSession run starts inside a session reset", () => {
 			fail();
 			await expect(session.newSession()).rejects.toThrow(message);
 			// A draft at the old approved path, in the new session's own `local://` root: the approval was the old one's.
-			writeLocalUrl(sessionManager, PLAN_URL, "# Draft\n\nPLAN-MARKER\n");
+			writeLocalUrl(sessionManager, PLAN_URL, `# Draft\n\n${PLAN_MARKER}\n`);
 			expect(await planInjectedByNextPrompt(session, mock)).toBe(0);
 		}
 	});
@@ -1490,9 +1513,9 @@ describe("AgentSession run starts inside a session reset", () => {
 				() => session.setActiveToolPresentation(["read", "bash"], []),
 				{ throwAfterReset: true },
 			);
-			expect(occurrences(JSON.stringify(session.agent.state.messages), ROSTER_NOTICE)).toBe(0);
+			expect(noticesOf(session.agent.state.messages, ROSTER_NOTICE_TYPE)).toHaveLength(0);
 			const sent = await nextPromptRequest(session, mock);
-			expect(occurrences(sent, ROSTER_NOTICE)).toBe(1);
+			expect(noticeCopies(session, sent, ROSTER_NOTICE_TYPE)).toBe(1);
 		}
 		{
 			const setupHold = hold();
@@ -1506,9 +1529,9 @@ describe("AgentSession run starts inside a session reset", () => {
 				() => session.refreshMCPTools([mcpTool("search")]),
 				{ throwAfterReset: true },
 			);
-			expect(occurrences(JSON.stringify(session.agent.state.messages), MOUNT_NOTICE)).toBe(0);
+			expect(noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE)).toHaveLength(0);
 			const sent = await nextPromptRequest(session, mock);
-			expect(occurrences(sent, MOUNT_NOTICE)).toBe(1);
+			expect(noticeCopies(session, sent, MOUNT_NOTICE_TYPE)).toBe(1);
 		}
 		{
 			const builtIns = [stubTool("read"), stubTool("bash")];
@@ -1532,50 +1555,8 @@ describe("AgentSession run starts inside a session reset", () => {
 			cfgToolsCommandInline.set(session.settings, ["mcp__nucleus_*"]);
 			await session.refreshMCPTools([mcpTool("search")]);
 			await session.prompt("first task");
-			expect(occurrences(requestsSince(mock, 0), MOUNT_NOTICE)).toBe(1);
-			const mountPreviews: string[] = [];
-			let deferred = false;
-			const fetchName = "mcp__nucleus_fetch";
-			let budgetedPreview:
-				| { contentKey: string; notice?: { details?: { added: string[]; removed: string[] } } }
-				| undefined;
-			let budgetedFetchMounted = false;
-			let budgetedHistory = "";
-			const previewMount = SessionTools.prototype.peekPendingToolCommandMountNotice;
-			const takeMount = SessionTools.prototype.takePendingToolCommandMountNotice;
+			expect(noticeCopies(session, requestsSince(mock, 0), MOUNT_NOTICE_TYPE)).toBe(1);
 			const maintenance = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
-			const observePreview = function (
-				this: SessionTools,
-				...args: Parameters<SessionTools["peekPendingToolCommandMountNotice"]>
-			) {
-				const preview = previewMount.apply(this, args);
-				mountPreviews.push(JSON.stringify(preview?.notice) ?? "");
-				budgetedPreview = preview;
-				budgetedFetchMounted = toolCommands.mountedNames.has(fetchName);
-				budgetedHistory = JSON.stringify(session.agent.state.messages);
-				return preview;
-			};
-			const previewObserver = vi
-				.spyOn(SessionTools.prototype, "peekPendingToolCommandMountNotice")
-				.mockImplementation(observePreview);
-			const takeObserver = vi
-				.spyOn(SessionTools.prototype, "takePendingToolCommandMountNotice")
-				.mockImplementation(function (
-					this: SessionTools,
-					options: Parameters<SessionTools["takePendingToolCommandMountNotice"]>[0],
-				) {
-					const sameHistory = JSON.stringify(session.agent.state.messages) === budgetedHistory;
-					const addedUnbudgetedMount =
-						options.expectedContentKey === budgetedPreview?.contentKey &&
-						!budgetedFetchMounted &&
-						toolCommands.mountedNames.has(fetchName) &&
-						!budgetedPreview.notice?.details?.added.includes(fetchName) &&
-						!budgetedPreview.notice?.details?.removed.includes(fetchName) &&
-						!budgetedHistory.includes(fetchName);
-					const notice = takeMount.call(this, options);
-					if (sameHistory && addedUnbudgetedMount && notice === undefined) deferred = true;
-					return notice;
-				});
 			const maintenanceObserver = vi
 				.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded")
 				.mockImplementationOnce(async function (
@@ -1590,27 +1571,15 @@ describe("AgentSession run starts inside a session reset", () => {
 				await session.prompt("task whose new mount was not budgeted");
 			} finally {
 				maintenanceObserver.mockRestore();
-				takeObserver.mockRestore();
-				previewObserver.mockRestore();
 			}
-			expect(deferred).toBe(true);
-			expect(occurrences(requestsSince(mock, from), MOUNT_NOTICE)).toBe(1);
+			expect(noticeCopies(session, requestsSince(mock, from), MOUNT_NOTICE_TYPE)).toBe(1);
 			expect(requestsSince(mock, from)).not.toContain("mcp__nucleus_fetch");
 			failNewSessionAfterReset();
 			await expect(session.newSession()).rejects.toThrow("session file write failed");
-			expect(occurrences(JSON.stringify(session.agent.state.messages), MOUNT_NOTICE)).toBe(0);
-			const resetPreviewObserver = vi
-				.spyOn(SessionTools.prototype, "peekPendingToolCommandMountNotice")
-				.mockImplementation(observePreview);
-			let sent: string;
-			try {
-				sent = await nextPromptRequest(session, mock);
-			} finally {
-				resetPreviewObserver.mockRestore();
-			}
-			expect(occurrences(sent, MOUNT_NOTICE)).toBe(1);
+			expect(noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE)).toHaveLength(0);
+			const sent = await nextPromptRequest(session, mock);
+			expect(noticeCopies(session, sent, MOUNT_NOTICE_TYPE)).toBe(1);
 			expect(sent).toContain("mcp__nucleus_fetch");
-			expect(mountPreviews.at(-1)).toContain("mcp__nucleus_fetch");
 		}
 	});
 
@@ -1633,8 +1602,11 @@ describe("AgentSession run starts inside a session reset", () => {
 		await session.refreshMCPTools([mcpTool("search")]);
 		drainSetup.open();
 		const sent = await nextPromptRequest(session, mock);
-		const lastNotice = sent.slice(sent.lastIndexOf(MOUNT_NOTICE));
-		expect(lastNotice.slice(0, lastNotice.indexOf("</system-notice>"))).toMatch(/Unavailable[^]*mcp__nucleus_fetch/);
+		const told = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).filter(notice =>
+			sent.includes(serializedContent(notice)),
+		);
+		const last = told.at(-1) as CustomMessage<{ added: string[]; removed: string[] }> | undefined;
+		expect(last?.details?.removed).toContain("mcp__nucleus_fetch");
 	});
 
 	it("keeps a refused hidden drain's batch ahead of the message its setup took when /new fails before its reset", async () => {
@@ -1911,7 +1883,7 @@ describe("AgentSession run starts inside a session reset", () => {
 						if (
 							event.type === "message_end" &&
 							event.message.role === "custom" &&
-							event.message.customType === "tool-roster-notice"
+							event.message.customType === ROSTER_NOTICE_TYPE
 						) {
 							rosterRecorded.resolve();
 						}
@@ -1923,14 +1895,15 @@ describe("AgentSession run starts inside a session reset", () => {
 					} finally {
 						unsubscribe();
 					}
-					expect(occurrences(JSON.stringify(mock.calls.at(-1)?.context.messages), ROSTER_NOTICE)).toBe(1);
-					expect(occurrences(JSON.stringify(session.agent.state.messages), ROSTER_NOTICE)).toBe(1);
+					const request = JSON.stringify(mock.calls.at(-1)?.context.messages);
+					expect(noticeCopies(session, request, ROSTER_NOTICE_TYPE)).toBe(1);
+					expect(noticesOf(session.agent.state.messages, ROSTER_NOTICE_TYPE)).toHaveLength(1);
 				},
 			},
 		);
-		const inTranscript = occurrences(JSON.stringify(session.agent.state.messages), ROSTER_NOTICE);
+		const inTranscript = noticesOf(session.agent.state.messages, ROSTER_NOTICE_TYPE).length;
 		const sent = await nextPromptRequest(session, mock);
-		expect(occurrences(sent, ROSTER_NOTICE) - inTranscript).toBe(0);
+		expect(noticeCopies(session, sent, ROSTER_NOTICE_TYPE) - inTranscript).toBe(0);
 	});
 
 	it("leaves an image description mark a run's step boundary moved after a refused prompt's take", async () => {

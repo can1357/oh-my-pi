@@ -2881,14 +2881,15 @@ export class SessionTools {
 	peekPendingToolCommandMountNotice(options: {
 		baseCatalogDelivered: boolean;
 		baseRoutesDelivered: boolean;
-	}): PendingNoticePreview<ToolCommandMountNoticeDetails> {
+	}): PendingNoticePreview<ToolCommandMountNoticeDetails> | undefined {
 		const projection = this.#projectPendingToolCommandMountNotice(
 			options.baseCatalogDelivered,
 			options.baseRoutesDelivered,
 		);
+		if (!projection) return undefined;
 		return {
-			notice: projection?.notice,
-			contentKey: this.#toolCommandNoticeContentKey(projection?.notice),
+			notice: projection.notice,
+			contentKey: this.#toolCommandNoticeContentKey(projection.notice),
 		};
 	}
 
