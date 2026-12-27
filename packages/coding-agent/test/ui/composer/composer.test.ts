@@ -86,6 +86,7 @@ describe("editing chords", () => {
 		const { composer, type, sent } = make({ text: "speaking", dictating: busy });
 		type("\r");
 		composer.field.handlers.onSend?.("other", { type: "send", key: "input", text: "other" });
+		composer.submit("steer");
 		expect(composer.text()).toBe("speaking");
 		expect(sent).toEqual([]);
 		composer.submit();

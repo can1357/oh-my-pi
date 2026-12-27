@@ -25,6 +25,7 @@ interface AppKeybindings {
 	"app.editor.external": true;
 	"app.local.open": true;
 	"app.message.followUp": true;
+	"app.message.hardSteer": true;
 	"app.retry": true;
 	"app.message.dequeue": true;
 	"app.btw.inject": true;
@@ -175,6 +176,10 @@ export const KEYBINDINGS = {
 		// first so the default binding works there without remapping (#1903).
 		defaultKeys: ["ctrl+q", "ctrl+enter"],
 		description: "Send follow-up message",
+	},
+	"app.message.hardSteer": {
+		defaultKeys: "f8",
+		description: "Steer the running agent directly instead of sending an aside",
 	},
 	"app.retry": {
 		// F5 leads: it is delivered verbatim by every terminal, unlike modified
