@@ -1,7 +1,7 @@
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
-import { withAuth } from "../auth-retry";
+import { NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { SPEECH_FORMAT_MIME_TYPES, type SpeechFormat, type SpeechOptions, type SpeechResult } from "./types";
 
@@ -59,7 +59,7 @@ export async function postSpeechRequest(
 				method: "POST",
 				headers: {
 					...configuredHeaders,
-					Authorization: `Bearer ${key}`,
+					...(key === NO_AUTH_SENTINEL ? {} : { Authorization: `Bearer ${key}` }),
 					"Content-Type": "application/json",
 					"User-Agent": USER_AGENT,
 				},
