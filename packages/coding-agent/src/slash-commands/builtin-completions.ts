@@ -8,6 +8,7 @@ import { cfgCycleOrder } from "../config/model-settings";
 import { readMCPConfigFile } from "../mcp/config-writer";
 import { collectMcpServerNames } from "../modes/controllers/mcp-command-controller";
 import { InternalUrlRouter } from "../internal-urls";
+import { dosePresets } from "./helpers/dose";
 import { reloadTargetHoldsChange } from "./helpers/reload-state";
 import { replaceTabs } from "../utils/text-width";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
@@ -79,6 +80,25 @@ export function buildEffortArgumentCompletions(
 	};
 }
 
+/** getArgumentCompletions for `/dose`: the current model's presets, completing the last word typed, and `off`. */
+export function buildDoseArgumentCompletions(
+	runtime: TuiSlashCommandRuntime,
+): (argumentPrefix: string) => AutocompleteItem[] | null {
+	return argumentPrefix => {
+		const start = Math.max(argumentPrefix.lastIndexOf(" "), argumentPrefix.lastIndexOf(",")) + 1;
+		const typed = argumentPrefix.slice(start).toLowerCase();
+		const matches: AutocompleteItem[] = [];
+		const offer = (name: string, description: string) => {
+			if (!name.startsWith(typed)) return;
+			matches.push({ value: `${argumentPrefix.slice(0, start)}${name} `, label: name, description });
+		};
+		const presets = dosePresets(runtime.ctx.viewSession.model);
+		for (const name in presets) offer(name, presets[name]!);
+		if (start === 0) offer("off", "Stop dosing neurons");
+		return matches.length > 0 ? matches : null;
+	};
+}
+
 /** getInlineHint for `/effort <level>` from the same live list as the dropdown. */
 export function buildEffortInlineHint(runtime: TuiSlashCommandRuntime): (argumentText: string) => string | null {
 	return argumentText =>
@@ -127,7 +147,7 @@ export function buildReloadArgumentCompletions(
 /**
  * /mcp subcommands whose argument is a server name, and which disabled servers they accept:
  * `disabledOnly` names found only in `userConfig.disabledServers`, `disabledConfig` configured
- * servers whose `enabled` flag is false (`unauth` clears credentials without connecting; test,
+ * servers that are off (`unauth` clears credentials without connecting; test,
  * reconnect, and reauth require an enabled server).
  */
 const MCP_SERVER_NAME_SUBCOMMANDS: Readonly<Record<string, { disabledOnly: boolean; disabledConfig: boolean }>> = {

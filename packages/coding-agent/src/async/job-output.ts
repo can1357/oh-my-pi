@@ -93,7 +93,10 @@ export async function jobOutputSources(
 	}));
 }
 
-/** The source with complete lines past `after` that shows the job best. */
+/**
+ * The stream a job result or `wait` tail shows unasked: the job's own output, else the oldest
+ * redirected file with unread lines.
+ */
 export function primaryOutputSource(
 	sources: readonly JobOutputSource[],
 	after: (streamId: number) => number,
@@ -106,21 +109,20 @@ export function tailOutputSource(sources: readonly JobOutputSource[]): JobOutput
 	return bestSource(sources, source => source.bytes > 0 && source.replacedBy === undefined);
 }
 
-/** The job's own output first, then files, then pipes, the oldest first. */
+/**
+ * The job's own output, else its oldest redirected file. Never a pipe: its bytes are one stage's
+ * input to the next, which the job may filter precisely to keep out of its output. Pipes are read
+ * by URI only.
+ */
 function bestSource(
 	sources: readonly JobOutputSource[],
 	readable: (source: JobOutputSource) => boolean,
 ): JobOutputSource | undefined {
 	let best: JobOutputSource | undefined;
 	for (const source of sources) {
-		if (source.binary || !readable(source)) continue;
+		if (source.kind === "pipe" || source.binary || !readable(source)) continue;
 		if (source.id === 0) return source;
-		if (
-			!best ||
-			(source.kind === "file" && best.kind !== "file") ||
-			(source.kind === best.kind && source.id < best.id)
-		)
-			best = source;
+		if (!best || source.id < best.id) best = source;
 	}
 	return best;
 }

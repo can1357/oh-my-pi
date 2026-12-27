@@ -28,6 +28,15 @@ function row(outputs: JobOutputSet, id = "run", generation = 1): AsyncJob {
 }
 
 describe("absolute job output", () => {
+	it("reports silence for a quiet shell, not for jobs with no output stream", async () => {
+		const shell = row(runJobOutputs(new LineJournal(), undefined));
+		const task: AsyncJob = { ...shell, id: "review", type: "task", outputs: undefined };
+		const elapsed = await collectElapsedTails(new TailCursorStore(), "main", [task, shell], 100);
+		elapsed.session.release();
+		expect(elapsed.jobs.map(job => job.jobId)).toEqual([shell.id]);
+		expect(elapsed.jobs[0]?.quietText).toContain("no output");
+	});
+
 	it("holds partial frames until LF, normalizes CRLF, OSC/ANSI, tabs and secrets before presentation", async () => {
 		const journal = new LineJournal();
 		const job = row(runJobOutputs(journal, undefined, text => text.replaceAll("SECRET", "masked")));
@@ -108,7 +117,7 @@ describe("absolute job output", () => {
 		}
 	});
 
-	it("prefers redirected output to an interior pipe, names both, and reads only the prefix not yet committed by this reader", async () => {
+	it("shows redirected output but only names an interior pipe, and reads only the prefix not yet committed by this reader", async () => {
 		const lines = ["\x1b[32mold\rnew\x1b[0m", "second", "third"];
 		const file: PipeStreamInfo = {
 			id: 2,
@@ -145,6 +154,9 @@ describe("absolute job output", () => {
 			},
 		};
 		const job = row(runJobOutputs(new LineJournal(), native));
+		const sources = await jobOutputSources(job);
+		expect(tailOutputSource(sources)?.id).toBe(file.id);
+		expect(tailOutputSource(sources.filter(source => source.kind !== "file"))).toBeUndefined();
 		const store = new TailCursorStore();
 		const first = await collectElapsedTails(store, "child", [job], 100);
 		expect(first.jobs[0]).toMatchObject({
@@ -153,7 +165,9 @@ describe("absolute job output", () => {
 		});
 		first.session.commit(first.picks);
 		const childAgain = await collectElapsedTails(store, "child", [job], 200);
-		expect(childAgain.jobs[0]?.block).toContain('src="proc://run/streams/1"');
+		expect(childAgain.jobs[0]?.block).toBeUndefined();
+		expect(childAgain.picks).toEqual([]);
+		expect(childAgain.jobs[0]?.alsoNew).toBe("also new: proc://run/streams/1 (+1 lines)");
 		childAgain.session.release();
 		const parent = await collectElapsedTails(store, "parent", [job], 200);
 		expect(parent.jobs[0]?.block).toBe(first.jobs[0]?.block);
