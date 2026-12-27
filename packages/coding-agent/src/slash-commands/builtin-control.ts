@@ -4,7 +4,7 @@ import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { clearApprovalGrants } from "../tools/approval-cache";
 import { VibeSessionRegistry } from "../vibe/runtime";
-import { clearSubmittedText } from "./helpers/draft";
+import { clearSubmittedText, restoreDetachedDraft } from "./helpers/draft";
 import { shutdownHandlerTui } from "./builtin-lifecycle";
 import { commandConsumed, usage } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
@@ -91,6 +91,24 @@ async function runPauseScreen(ctx: InteractiveModeContext): Promise<void> {
 }
 
 export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
+	{
+		name: "steer",
+		description: "Steer the running main turn directly",
+		inlineHint: "<message>",
+		allowArgs: true,
+		// The returned message continues through Enter's own path; only aside routing is skipped.
+		handleTui: (command, { ctx, input }) => {
+			if (command.args && (ctx.session.isStreaming || ctx.session.isCompacting)) return { prompt: command.args };
+			restoreDetachedDraft(
+				ctx.composer,
+				input?.richText ?? command.text,
+				input?.images,
+				input?.imageLinks,
+				input?.audios,
+			);
+			ctx.showStatus(command.args ? "No active turn to steer" : "Usage: /steer <message>");
+		},
+	},
 	{
 		name: "force",
 		icon: "hammer",

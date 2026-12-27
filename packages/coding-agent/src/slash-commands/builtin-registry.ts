@@ -241,13 +241,14 @@ async function dispatchBuiltinSlashCommand(
 	// host-only; the allowlist covers purely local/read-only commands.
 	if (runtime.ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[command.name]) {
 		runtime.ctx.showStatus(`/${command.name} is host-only during a collab session`);
-		// A detached draft already left the editor: give it back, images included.
+		// A detached draft already left the editor: give it back, attachments included.
 		if (runtime.draftDetached) {
 			restoreDetachedDraft(
 				runtime.ctx.composer,
 				runtime.input?.richText ?? parsed.text,
 				runtime.input?.images,
 				runtime.input?.imageLinks,
+				runtime.input?.audios,
 			);
 		} else {
 			clearSubmittedText(runtime);
