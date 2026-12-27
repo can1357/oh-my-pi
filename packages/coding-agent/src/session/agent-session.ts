@@ -1479,6 +1479,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastPromptAt: number | undefined;
 	/** Waits for the user's answers since {@link #lastPromptAt}, or since the run started. */
 	readonly #userWaitClock = new UserWaitClock();
+	/** Session switches between stopping the active time and closing the old run, or rolling back to it. */
+	readonly #activeTimeHolds = new Set<symbol>();
 	/** Bumped at every `agent_start`; lets a late loop end tell it was overtaken by a newer loop. */
 	#runEpoch = 0;
 	/** The last core `agent_end` handed to {@link #endLoop}; a failed maintenance pass ends any other. */
@@ -5411,9 +5413,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** The session's active time counts while a run is open, except while that waits for the user's answer. */
+	/**
+	 * The session's active time counts while a run is open, except while that waits for the user's answer, or while a
+	 * switch has another session loaded than the run belongs to.
+	 */
 	#syncActiveTime(): void {
-		this.sessionManager.setActive(this.#runStartedAt !== undefined && this.#userWaitClock.waits?.since === undefined);
+		this.sessionManager.setActive(
+			this.#runStartedAt !== undefined &&
+				this.#userWaitClock.waits?.since === undefined &&
+				this.#activeTimeHolds.size === 0,
+		);
 	}
 
 	#emitSpeculationChange(): void {
@@ -18443,12 +18452,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let claimTaken = false;
 		let uiTeardown: SessionUiTeardown | undefined;
 		let undoModelSettings: (() => Promise<void>) | undefined;
+		const activeTimeHold = Symbol();
 		try {
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
 				// still observe message_end, then mute before swapping files.
 				await this.#advisors.drainAndDetachRecorders();
-				this.sessionManager.setActive(false);
+				this.#activeTimeHolds.add(activeTimeHold);
+				this.#syncActiveTime();
 			}
 			// A run still open is closed only once the target is loaded; its time so far belongs to this session,
 			// also after a rollback.
@@ -18551,6 +18562,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// model checks, so a rejected switch keeps them, and before hooks hear of the switch,
 			// so jobs they start belong to the resumed session. Deliveries are held until now.
 			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
+			// The old run is closed: the next one is the target's.
+			this.#activeTimeHolds.delete(activeTimeHold);
 			this.#maintenance.cancelSpeculation();
 			this.#maintenance.resetColdCompactionState();
 
@@ -18718,6 +18731,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#finishBashTransition(bashTransition, true);
 			return true;
 		} catch (error) {
+			this.#activeTimeHolds.delete(activeTimeHold);
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
 			// only while the file the rollback returns to still holds the outgoing session.
 			if (claimTaken) {

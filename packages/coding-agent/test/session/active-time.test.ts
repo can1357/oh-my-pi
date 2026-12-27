@@ -1,5 +1,6 @@
 /** Time spent (`time_spent`): the time omp worked in a session, added up over its runs and omp restarts. */
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../../src/async/job-manager";
@@ -376,6 +377,69 @@ describe("time spent", () => {
 		await saved.close();
 		await jobs.dispose();
 	});
+
+	it.each<[string, { fails?: true; nested?: true }]>([
+		["commits", {}],
+		["fails after the old run ended", { fails: true }],
+		["first refuses a switch started inside it", { nested: true }],
+	])(
+		"counts nothing in the opened session for a question answered while the switch changes directory, when it %s",
+		async (_what, { fails, nested }) => {
+			const store = async (name: string) => {
+				const cwd = path.join(dir.path(), name);
+				await fs.mkdir(cwd);
+				const stored = start(SessionManager.create(cwd, dir.path()));
+				await stored.run(() => pass(1));
+				await stored.session.dispose();
+				return stored.file;
+			};
+			const target = await store("target");
+			const refused = await store("refused");
+			const saved = await Bun.file(target).text();
+
+			const jobs = new AsyncJobManager({ onJobComplete: async () => {} });
+			const omp = start(create(), jobs);
+			const { session } = omp;
+			const done = Promise.withResolvers<string>();
+			steps.push(() => {
+				jobs.register("bash", "build", () => done.promise, { ownerId: "Main" });
+				pass(1);
+			});
+			await session.prompt("go");
+			pass(4);
+			let asked = false;
+			const onCwdChange = async () => {
+				// A failed switch changes the directory back.
+				if (asked) return true;
+				asked = true;
+				if (nested) expect(await session.switchSession(refused, { onCwdChange: async () => false })).toBe(false);
+				const answer = open(session);
+				pass(3);
+				await answer();
+				pass(5);
+				return true;
+			};
+			if (fails) {
+				spyOn(SessionAdvisors.prototype, "resetSessionState").mockImplementationOnce(() => {
+					throw new Error("no advisors");
+				});
+				await expect(session.switchSession(target, { onCwdChange })).rejects.toThrow("no advisors");
+				expect(await Bun.file(target).text()).toBe(saved);
+				expect(omp.minutes()).toBe(5);
+			} else {
+				expect(await session.switchSession(target, { onCwdChange })).toBe(true);
+				expect(omp.minutes()).toBe(1);
+				await omp.run(() => pass(2));
+				expect(omp.minutes()).toBe(3);
+			}
+			expect(asked).toBe(true);
+			done.resolve("built");
+			await session.dispose();
+			expect(start(await reopen(target)).minutes()).toBe(fails ? 1 : 3);
+			expect(start(await reopen(omp.file)).minutes()).toBe(5);
+			await jobs.dispose();
+		},
+	);
 
 	it("goes on in the copy a transferred session continues in", async () => {
 		const omp = start(create());
