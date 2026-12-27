@@ -10,11 +10,7 @@ import * as nativeWindows from "@oh-my-pi/pi-coding-agent/tools/browser/native-w
 import { WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import type { WorkerInbound, WorkerOutbound } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
-import {
-	closeLaunchedBrowser,
-	launchHeadlessBrowser,
-	removeUserDataDir,
-} from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import { closeLaunchedBrowser, launchHeadlessBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { frontTabSource } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { chromiumAvailable } from "./chromium-probe";
@@ -129,7 +125,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("native-window frame isolation", () => {
 			expect(await readTabFrame(page)).toEqual(frame);
 		} finally {
 			await closeLaunchedBrowser({ browser, userDataDir });
-			if (userDataDir) await removeUserDataDir(userDataDir);
 		}
 	});
 });
@@ -166,7 +161,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("page-backed native-window candidates", () 
 			expect(await call(watch)).toEqual([]);
 		} finally {
 			await closeLaunchedBrowser({ browser, userDataDir });
-			if (userDataDir) await removeUserDataDir(userDataDir);
 		}
 	});
 });
@@ -255,7 +249,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE || process.platform !== "darwin")("native no
 				end.mockRestore();
 				timeoutSpy.mockRestore();
 				await closeLaunchedBrowser({ browser, userDataDir });
-				if (userDataDir) await removeUserDataDir(userDataDir);
 			}
 		},
 	);

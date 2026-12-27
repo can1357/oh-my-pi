@@ -132,23 +132,33 @@ function open(sessionFile: string): Promise<SessionManager> {
 const turn = (content: string) => (manager: SessionManager) =>
 	manager.appendMessage({ role: "user", content, timestamp: Date.now() });
 
-// Entries are stamped by two processes' wall clocks at millisecond resolution; fake timers cannot reach the holder,
-// so short real sleeps keep "which copy is newer" from being a same-millisecond tie.
-const tick = () => Bun.sleep(5);
+/** Leave the current millisecond: this process and the holder stamp entries from one clock, and a tie has no newer copy. */
+function nextMillisecond(): void {
+	const now = Date.now();
+	while (Date.now() <= now);
+}
+
+let lastWrite = 0;
+/** Make `file` the most recently written one; file times can be too coarse to order two real writes. */
+async function markWrittenLast(file: string): Promise<void> {
+	lastWrite = Math.max(lastWrite, Date.now()) + 1_000;
+	await fs.utimes(file, new Date(lastWrite), new Date(lastWrite));
+}
 
 /**
  * Open `sessionFile` in this process, make one `write` and close; returns the file it saved to. A write to a file
  * another live process owns moves the session to a sibling and says so.
  */
 async function writeOnce(sessionFile: string, write: (manager: SessionManager) => void): Promise<string> {
-	await tick();
+	nextMillisecond();
 	const manager = await open(sessionFile);
 	const notices: SessionPersistenceNotice[] = [];
 	manager.onPersistenceNotice(notice => notices.push(notice));
 	write(manager);
 	await manager.close();
-	await tick();
+	nextMillisecond();
 	const savedTo = manager.getSessionFile() ?? "";
+	await markWrittenLast(savedTo);
 	const moved = savedTo !== sessionFile;
 	expect(notices).toEqual(moved ? [{ reason: "open-elsewhere", from: sessionFile, to: savedTo }] : []);
 	return savedTo;
@@ -191,15 +201,17 @@ async function moveOff({
 } = {}): Promise<Files> {
 	const file = original ?? (await createSession());
 	const holder = await holdElsewhere(file);
+	let files: Files;
 	try {
 		await holder.send("append holder turn");
-		const files = { original: file, continuation: await writeOnce(file, write) };
+		files = { original: file, continuation: await writeOnce(file, write) };
 		expect(files.continuation).not.toBe(file);
 		await afterMove?.(holder, files);
-		return files;
 	} finally {
 		await holder.exit();
 	}
+	await markWrittenLast(file);
+	return files;
 }
 
 const holderKeptGoing = (holder: Holder) => holder.send("append holder kept going");
