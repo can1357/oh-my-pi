@@ -18,8 +18,6 @@ export type DockSlot =
 	/** `!`/`$` runs started while the agent streams, until they move into the transcript. */
 	| "pendingShell"
 	| "pendingMessages"
-	/** The latest open side card (`aside` or `/btw`) while `aside.holdLatest` keeps it at the transcript's end. */
-	| "btwAside"
 	| "todo"
 	| "subagents"
 	| "btw"
@@ -56,7 +54,6 @@ export type DockSlot =
 /** Terminal order, top to bottom. */
 export const TERMINAL_DOCK: readonly DockSlot[] = [
 	"pendingShell",
-	"btwAside",
 	"pendingMessages",
 	"todo",
 	"subagents",
@@ -98,7 +95,7 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 ];
 
 /** Slots Tern shows at the transcript's end rather than in the dock. */
-export const NATIVE_TAIL: readonly DockSlot[] = ["pendingShell", "btwAside", "tangents", "ask"];
+export const NATIVE_TAIL: readonly DockSlot[] = ["pendingShell", "tangents", "ask"];
 
 /**
  * Slots drawn over the live transcript in a plain terminal. The live rows they
