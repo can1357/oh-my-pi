@@ -830,6 +830,71 @@ describe("AgentSession retry delay cap", () => {
 		expect(session.isRetrying).toBe(false);
 	});
 
+	it.each([
+		{ name: "resumes an hours-long usage wait on", exhausted: false },
+		{ name: "keeps waiting out a usage limit past an already exhausted", exhausted: true },
+	])("$name account another process signs in", async ({ exhausted }) => {
+		const provider = "openai-codex";
+		const sessionId = "codex-cross-process-login";
+		const resetInMs = 4 * 3_600_000;
+		const dbPath = path.join(tempDir.path(), `cross-process-login-${exhausted}.db`);
+		const oauth = (name: string) => ({
+			type: "oauth" as const,
+			access: `access-${name}`,
+			refresh: `refresh-${name}`,
+			expires: Date.now() + 30 * DAY,
+			accountId: name,
+		});
+		const options: AuthStorageOptions = { usageProviderResolver: () => undefined };
+		const storage = await isolatedStorage(options, new SqliteAuthCredentialStore(new Database(dbPath)));
+		await storage.credentials.set(provider, [oauth("spent")]);
+		// A second connection to the same database, as another omp process holds.
+		const otherProcess = await isolatedStorage(options, new SqliteAuthCredentialStore(new Database(dbPath)));
+
+		const keys: string[] = [];
+		const { session, times, events } = retrySession({
+			model: CODEX,
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+			pool: sessionId,
+			settings: WAIT_FOR_RESET,
+			clock: false,
+			replies: ({ options: request }) => {
+				keys.push(keyOf(request));
+				return keys.at(-1) === "access-spent"
+					? { throw: `429 Usage limit reached. retry-after-ms=${resetInMs}` }
+					: { content: ["continued"] };
+			},
+		});
+		const waitSpy = mockSchedulerWaitWithClock();
+		const advanceClock = waitSpy.getMockImplementation()!;
+		let loginAtMs: number | undefined;
+		const waitStartMs = Date.now();
+		waitSpy.mockImplementation(async (delayMs, waitOptions) => {
+			await advanceClock(delayMs, waitOptions);
+			if (loginAtMs === undefined && session.isRetrying && Date.now() - waitStartMs > 60_000) {
+				loginAtMs = Date.now();
+				await otherProcess.credentials.set(provider, [oauth("spent"), oauth("fresh")]);
+				if (exhausted) {
+					await otherProcess.limits.markReached(provider, undefined, {
+						apiKey: "access-fresh",
+						retryAfterMs: 2 * resetInMs,
+						providerTimed: true,
+					});
+				}
+			}
+		});
+
+		await turn(session, "Go");
+		if (exhausted) {
+			expect(times[1] - times[0]).toBeGreaterThanOrEqual(resetInMs);
+			return;
+		}
+		expect(events("auto_retry_start")).toHaveLength(1);
+		expect(keys).toEqual(["access-spent", "access-fresh"]);
+		expect(times[1] - loginAtMs!).toBeLessThan(60_000);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "continued" }]);
+	});
+
 	it("keeps a fallback chain off its primary until the reported usage reset", async () => {
 		// Returning on the 30-minute heuristic would hit a still-exhausted primary and switch models twice.
 		const startMs = Date.now();
@@ -959,6 +1024,32 @@ describe("AgentSession retry delay cap", () => {
 			type: "text",
 			text: "recovered on cross-provider fallback",
 		});
+	});
+
+	it("keeps a free OpenCode Go chain entry under a long Go usage limit", async () => {
+		// Go's usage limit caps the subscription models only; its free models keep answering (issue #23359).
+		const goFree = "opencode-go/subq-savant-1.4-free";
+		await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key"]));
+		const { session, requested, events } = await run({
+			model: GO_FLASH,
+			pool: true,
+			replies: [
+				{ throw: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=197039000" },
+				{ content: ["recovered on free Go model"] },
+			],
+			settings: {
+				"retry.maxDelayMs": 300_000,
+				"retry.maxRetries": 3,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: [GO_PRO, goFree] },
+			},
+		});
+
+		expect(requested).toEqual([GO_FLASH, goFree]);
+		expect(events("retry_fallback_applied")).toEqual([
+			applied(GO_FLASH, goFree, "default", "429 Weekly usage limit reached"),
+		]);
+		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered on free Go model" });
 	});
 
 	it.each([
@@ -1411,6 +1502,65 @@ describe("AgentSession retry delay cap", () => {
 		}
 	});
 
+	it("attributes a failover org-policy 403 to message.credentialId instead of the quota-limited pin", async () => {
+		const providerSessionId = "failover-org-policy-credential-id";
+		const now = Date.now();
+		authStorage.keys.removeRuntime("anthropic");
+		await authStorage.credentials.set("anthropic", [
+			{
+				type: "oauth",
+				access: "healthy-access",
+				refresh: "healthy-refresh",
+				expires: now + 8 * 24 * 60 * 60_000,
+				email: "healthy@example.test",
+				orgId: "healthy-org",
+			},
+			{
+				type: "oauth",
+				access: "denied-access",
+				refresh: "denied-refresh",
+				expires: now + 8 * 24 * 60 * 60_000,
+				email: "denied@example.test",
+				orgId: "denied-org",
+			},
+		]);
+		const rows = authStorage.credentials.list("anthropic");
+		const healthyRow = rows.find(
+			row => row.credential.type === "oauth" && row.credential.access === "healthy-access",
+		);
+		const deniedRow = rows.find(row => row.credential.type === "oauth" && row.credential.access === "denied-access");
+		if (!healthyRow || !deniedRow) throw new Error("Expected seeded Anthropic OAuth credentials");
+		// Pin the session to the healthy account, then put it on a temporary quota block.
+		expect(await modelRegistry.getApiKeyForProvider("anthropic", providerSessionId)).toBe("healthy-access");
+		authStorage.blocks.upsert({
+			credentialId: healthyRow.id,
+			providerKey: "anthropic:oauth",
+			blockScope: "",
+			blockedUntilMs: now + 6 * 60 * 60_000,
+		});
+		const providerError =
+			'403 {"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}},"request_id":"req_org_policy_failover"}';
+		const { session } = await run({
+			pool: providerSessionId,
+			simple: true,
+			agent: {
+				// Return a resolver with no request-layer rotation so only turn-recovery reports the 403.
+				getApiKey:
+					() =>
+					async ({ error }) =>
+						error === undefined ? { apiKey: "denied-access", credentialId: deniedRow.id } : undefined,
+			},
+			settings: { "retry.maxRetries": 0, "retry.modelFallback": false },
+			replies: () => ({ stopReason: "error", errorMessage: providerError }),
+		});
+
+		expect(session.isRetrying).toBe(false);
+		const blocksFor = (credentialId: number) =>
+			authStorage.blocks.list([credentialId]).filter(block => block.providerKey === "anthropic:oauth");
+		expect(blocksFor(deniedRow.id).some(block => block.blockScope === "oauth-org-policy")).toBe(true);
+		expect(blocksFor(healthyRow.id).some(block => block.blockScope === "oauth-org-policy")).toBe(false);
+	});
+
 	it("skips a short sibling wait after account-policy exhaustion", async () => {
 		const providerSessionId = "spent-policy-account-allowance";
 		const now = Date.now();
@@ -1608,6 +1758,43 @@ describe("AgentSession retry delay cap", () => {
 		expect(events("auto_retry_start")).toHaveLength(1);
 		expect(events("auto_retry_end")).toContainEqual(expect.objectContaining({ success: true, attempt: 1 }));
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "Recovered after transport error" });
+	});
+
+	it("discards a turn that failed schema enforcement and resends it at most three times", async () => {
+		const executedIds: string[] = [];
+		const contexts: string[] = [];
+		const { requested, events } = await run({
+			tools: [
+				{
+					name: "write",
+					label: "Count writes",
+					description: "Records invocations without writing files",
+					parameters: type({ "path?": "string" }),
+					execute: async id => {
+						executedIds.push(id);
+						return { content: [{ type: "text", text: "Counted write" }] };
+					},
+				},
+			],
+			settings: { "retry.baseDelayMs": 5, "retry.maxDelayMs": 5_000, "retry.maxRetries": 10 },
+			replies: ({ model, context }) => {
+				contexts.push(JSON.stringify(context.messages));
+				return scriptedStream(
+					model,
+					[{ type: "toolCall", id: "call-schema", name: "write", arguments: { path: "a.txt" } }],
+					{
+						errorMessage: "The model's output did not match a strict tool schema (schema_enforcement_failed)",
+						errorId: AIError.create(AIError.Flag.ProviderFinishError),
+						stopDetails: { type: "schema_enforcement_failed" },
+					},
+				);
+			},
+		});
+
+		expect(executedIds).toEqual([]);
+		expect(requested).toHaveLength(4);
+		expect(contexts.filter(context => context.includes("call-schema"))).toEqual([]);
+		expect(events("auto_retry_end")).toContainEqual(expect.objectContaining({ success: false }));
 	});
 
 	const STALL = "Provider stream stalled while waiting for the next event";

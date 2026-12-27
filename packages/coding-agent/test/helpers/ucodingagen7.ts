@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -20,7 +21,19 @@ export function toolSession(cwd: string, overrides: Partial<ToolSession> = {}): 
 	};
 }
 
-export function managedChromiumSession(cwd = process.cwd(), overrides: Partial<ToolSession> = {}): ToolSession {
+export function headlessToolSession(overrides: Partial<ToolSession> = {}): ToolSession {
+	return toolSession(os.tmpdir(), {
+		getSessionSpawns: () => "*",
+		skipPythonPreflight: true,
+		...overrides,
+	});
+}
+
+export function managedChromiumSession(
+	cwd = process.cwd(),
+	overrides: Partial<ToolSession> = {},
+	settings: Record<string, unknown> = {},
+): ToolSession {
 	return toolSession(cwd, {
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({
@@ -30,6 +43,7 @@ export function managedChromiumSession(cwd = process.cwd(), overrides: Partial<T
 			"browser.cmux": false,
 			"browser.tern": false,
 			"tools.maxTimeout": 0,
+			...settings,
 		}),
 		...overrides,
 	});

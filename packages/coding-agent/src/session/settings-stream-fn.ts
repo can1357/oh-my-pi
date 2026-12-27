@@ -32,6 +32,7 @@ import {
 	cfgThinkingBudgetsMinimal,
 	cfgThinkingBudgetsXhigh,
 	cfgThinkingProgressUpdates,
+	cfgThinkingTitles,
 	cfgProvidersAnthropicServerSideFallback,
 	cfgProvidersAnthropicCacheKeepalive,
 	cfgProvidersAnthropicDumpRefusals,
@@ -237,6 +238,7 @@ export function createSettingsAwareStreamFn(
 			},
 			hideThinkingSummary: streamOptions?.hideThinkingSummary ?? cfgOmitThinking.get(settings),
 			thinkingProgressUpdates: streamOptions?.thinkingProgressUpdates ?? cfgThinkingProgressUpdates.get(settings),
+			thinkingTitles: streamOptions?.thinkingTitles ?? cfgThinkingTitles.get(settings),
 			thinkingBudgets: streamOptions?.thinkingBudgets ?? configuredThinkingBudgets(settings),
 			kimiApiFormat: streamOptions?.kimiApiFormat ?? kimiApiFormat,
 			streamFunctionCallArguments:
