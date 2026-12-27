@@ -257,6 +257,8 @@ This is advisory/contextual: prompt text asks the model to read applicable rules
 setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
 ```
 
+A session created with `bindProcessState: false`, a nonempty `parentTaskPrefix` or a nonzero `taskDepth` installs only its session-local snapshot, never the process-global one.
+
 Implications:
 
 - `rule://<name>` resolves against **rulebookRules**, **alwaysApplyRules**, and **registered TTSR rules**.

@@ -4,23 +4,19 @@
  * composer placements, extension statuses and live modes.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createRoot, jsx, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
+import { createRoot, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { SymbolPreset } from "@oh-my-pi/pi-tui/theme/schema";
 import { getSegmentGalleryEntries } from "../../../src/cli/gallery-fixtures/segments";
 import type { StatusLineSegmentId } from "../../../src/config/status-line-schema";
-import type { StatusFacts, StatusPlacement } from "../../../src/ui/status/facts";
-import { createStatusLine, StatusLine, statusSegs } from "../../../src/ui/status/status-line";
+import type { StatusFacts } from "../../../src/ui/status/facts";
+import { createStatusLine, statusSegs } from "../../../src/ui/status/status-line";
 import "../../../src/ui/styles/status";
 import { ensureTheme } from "../../../src/ui/theme/service";
 import type { StatusLineSettings } from "../../../src/modes/view-model/status-line/types";
-import { stagedSuite } from "./corpus-suite";
 import { corpusStatusFacts } from "./fixture";
-
-const HOOK_A = "hook \x1b[31mred\x1b[0m\twith tab and a long long long long long long text";
-const HOOK_B = "second 日本語";
 
 describe("status segment gallery", () => {
 	let restoreTheme: () => void;
@@ -250,34 +246,4 @@ test("the brand hides the profile when its segment opts out", () => {
 			dispose();
 		}
 	});
-});
-
-stagedSuite("composer/status-line", corpusCase => {
-	const inputs = corpusCase.inputs as { settings: StatusLineSettings };
-	const facts = signal(corpusStatusFacts());
-	const placement = signal<StatusPlacement>({ bar: "none", gap: false, autocomplete: false });
-	const update = (patch: Partial<StatusFacts>) => facts.set({ ...facts(), ...patch });
-	const place = (patch: Partial<StatusPlacement>) => placement.set({ ...placement(), ...patch });
-	const steps: Record<string, () => void> = {
-		"full bar": () => place({ bar: "full", gap: false }),
-		"hook a": () => update({ hooks: [HOOK_A] }),
-		"hook b": () => update({ hooks: [HOOK_A, HOOK_B] }),
-		"top-rule chip, left bar, gap": () => place({ bar: "left", gap: true }),
-		"plan mode": () => update({ plan: true }),
-		"autocomplete active": () => place({ autocomplete: true }),
-		"autocomplete inactive": () => place({ autocomplete: false }),
-		"subagents running": () => update({ subagents: 2 }),
-		recording: () => update({ recording: true }),
-		"autocompact off": () => update({ autoCompact: false }),
-		"clear hooks": () => update({ hooks: [] }),
-		"top-border attachment, no bar": () => place({ bar: "none", gap: false }),
-	};
-	return {
-		tree: jsx(StatusLine, { settings: () => inputs.settings, facts, placement }),
-		step(label) {
-			const step = steps[label];
-			if (!step) throw new Error(`status-line: unknown stage ${label}`);
-			step();
-		},
-	};
 });

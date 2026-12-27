@@ -2,11 +2,12 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-root";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { removeWithRetries, spillFileName } from "@oh-my-pi/pi-utils";
 
-describe("RPC bash context exclusion", () => {
+describe("RPC bash", () => {
 	let client: RpcClient;
 	let directory: string;
 	let command: string[];
@@ -25,6 +26,30 @@ describe("RPC bash context exclusion", () => {
 		await client.stop();
 		await removeWithRetries(directory);
 	});
+
+	test("spills complete output only when it exceeds the inline budget", async () => {
+		await client.start();
+		const { sessionId } = await client.getState();
+		const localRoot = resolveLocalRoot({ getSessionId: () => sessionId });
+		const command = `awk 'BEGIN {for (i=1; i<=512; i++) printf "ROW%04d %091d\\n",i,0}'`;
+		const zeroes = "0".repeat(91);
+		const expected = Array.from({ length: 512 }, (_, i) => `ROW${String(i + 1).padStart(4, "0")} ${zeroes}\n`).join(
+			"",
+		);
+		try {
+			const inline = await client.bash(command);
+			expect(inline).toMatchObject({ exitCode: 0, truncated: false, output: expected });
+			expect(inline.artifactId).toBeUndefined();
+
+			const spilled = await client.bash(`${command}; printf x`);
+			expect(spilled).toMatchObject({ exitCode: 0, truncated: true, totalBytes: 51_201 });
+			const { artifactId } = spilled;
+			if (!artifactId) throw new Error("Truncated RPC bash result has no artifact ID");
+			expect(await Bun.file(path.join(localRoot, spillFileName(artifactId))).text()).toBe(`${expected}x`);
+		} finally {
+			await removeWithRetries(localRoot);
+		}
+	}, 30_000);
 
 	test("returns and records excluded output but keeps it out of model context", async () => {
 		await client.start();

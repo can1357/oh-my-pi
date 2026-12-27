@@ -12,7 +12,7 @@ import { appendImageLinks } from "../utils/image-temp";
 import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkWindows } from "./output-meta";
 import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
-import { type ConsoleLine, minimizedConsoles } from "../ui/dock/jobs";
+import { type ConsoleLine, minimizedConsoles } from "./minimized-consoles";
 import { CONSOLE_SHEET, PtyConsole, PtyConsoleModel } from "../ui/overlays/panels/pty-console";
 import { consoleStateLabel } from "../ui/styles/panels/pty-console";
 import { sheetView } from "../ui/overlays/sheet";

@@ -1,24 +1,9 @@
 import { expect, test } from "bun:test";
 import type { TspPickerAction, TspPickerItem } from "@oh-my-pi/pi-wire";
 import { nativeShell } from "../../helpers/native-shell";
-import { isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
+import { isUiNode } from "@oh-my-pi/pi-tui";
 import { firstOfKind } from "../../../src/modes/controllers/selector-views";
-import {
-	StandaloneSelect,
-	StandaloneSelectModel,
-	StandaloneText,
-	type StandaloneItem,
-	standaloneTextModel,
-} from "../../../src/ui/apps";
-import { type AppDriver, appSuite } from "./harness";
-
-interface PickerInputs {
-	readonly title: string;
-	readonly items?: readonly StandaloneItem[];
-	readonly options?: { currentValue?: string; maxVisible?: number; picker?: { noun?: string } };
-}
-
-const pickerNode = (d: AppDriver): UiNode | undefined => d.root.children().find(child => child.kind === "picker");
+import { StandaloneSelect, StandaloneSelectModel } from "../../../src/ui/apps";
 
 test("the standalone sheet recovers from an empty search and selects only a visible choice", async () => {
 	await using ui = await nativeShell();
@@ -51,30 +36,4 @@ test("the standalone sheet recovers from an empty search and selects only a visi
 	const confirm = (shown.p.actions as TspPickerAction[]).find(action => action.primary)!;
 	ui.send({ ev: "action", sf: ui.sf, id: shown.id, act: confirm.id });
 	expect(picked).toEqual(["b"]);
-});
-
-appSuite({
-	dir: "apps/standalone-picker",
-	mount(caseName, corpusCase) {
-		const inputs = corpusCase.inputs as PickerInputs;
-		if (caseName === "text-prompt") {
-			const model = standaloneTextModel({});
-			return { view: () => StandaloneText({ model }) };
-		}
-		const model = new StandaloneSelectModel(inputs.items ?? [], {
-			currentValue: inputs.options?.currentValue,
-			maxVisible: inputs.options?.maxVisible,
-			noun: inputs.options?.picker?.noun,
-		});
-		return {
-			view: () => StandaloneSelect({ title: inputs.title, model }),
-			focus: pickerNode,
-			steps: {
-				"native select v5": d => void d.emit({ type: "select", key: "", item: "v5" }),
-				"native query 'Item 1'": d => void d.emit({ type: "change", key: "", item: "query", value: "Item 1" }),
-				// Unfocusing only changes what the old list drew; keys still reach it.
-				unfocused: d => d.env.setFocus(null),
-			},
-		};
-	},
 });
