@@ -20,7 +20,7 @@ import { refreshBunGitCache } from "./bun-git-cache";
 import { linkPluginDirectory } from "./directory-link";
 import { type GitSource, parseGitUrl } from "./git-url";
 import { resolvePluginManifestEntries } from "./loader";
-import { DEPENDENCY_INSTALL_ARGS, readDeclaredDependencies } from "./marketplace/cache";
+import { DEPENDENCY_INSTALL_ARGS, logicalCachePath, readDeclaredDependencies } from "./marketplace/cache";
 import { assertRuntimePackageName } from "./marketplace/manager";
 import { getInstalledPluginsRegistryPath, readInstalledPluginsRegistry } from "./marketplace/registry";
 import { parsePluginId } from "./marketplace/types";
@@ -150,7 +150,8 @@ interface MarketplaceTarget {
 	pluginId: string;
 	installPath: string;
 	version: string;
-	realpath?: string;
+	/** Real path of the registered copy without a generation suffix, shared by every published copy of its key. */
+	cacheKey?: string;
 }
 
 interface RuntimePackageJson {
@@ -370,7 +371,7 @@ export class PluginManager {
 					if (targets) targets.push(target);
 					else byName.set(packageName, [target]);
 					try {
-						target.realpath = await fs.promises.realpath(entry.installPath);
+						target.cacheKey = logicalCachePath(await fs.promises.realpath(entry.installPath));
 					} catch (err) {
 						if (!isEnoent(err)) throw err;
 						unresolved.add(pluginId);
@@ -391,8 +392,10 @@ export class PluginManager {
 		const targets = byName.get(name);
 		if (!targets) return false;
 		try {
-			const realpath = await fs.promises.realpath(pluginPath);
-			return targets.some(target => target.realpath === realpath);
+			// A reinstall swaps the link to a new copy of the same key before it rewrites the registry,
+			// so after a kill between the two the link names a different copy than the registry.
+			const linkedKey = logicalCachePath(await fs.promises.realpath(pluginPath));
+			return targets.some(target => target.cacheKey === linkedKey);
 		} catch (err) {
 			if (isEnoent(err)) return false;
 			throw err;
