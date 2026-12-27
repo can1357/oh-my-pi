@@ -1864,15 +1864,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				.sourcePath(absolutePath)
 				.done();
 		}
-		const kept = range ? undefined : await this.session.keepMediaFile?.(absolutePath, "audio");
 		try {
 			const prepared = await prepareAudioContent(absolutePath, {
 				signal,
-				sourcePath: kept?.url ?? url ?? absolutePath,
 				meta,
 				mimeType,
 				range,
 			});
+			// Only now: a refused recording must not leave a copy behind.
+			const kept = range ? undefined : await this.session.keepMediaFile?.(absolutePath, "audio");
+			const audio = { ...prepared.audio, sourcePath: kept?.url ?? url ?? absolutePath };
 			const clip = range ? `\nClip: ${range.start}s to ${range.end}s` : "";
 			const note = `${clip}${prepared.transcoded ? "\n(converted to MP3)" : ""}`;
 			return toolResult<ReadToolDetails>({
@@ -1881,7 +1882,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				fileSize,
 				suffixResolution,
 			})
-				.content([{ type: "text", text: applySuffix(`${detailsLine}${note}`) }, prepared.audio])
+				.content([{ type: "text", text: applySuffix(`${detailsLine}${note}`) }, audio])
 				.sourcePath(absolutePath)
 				.done();
 		} catch (error) {
