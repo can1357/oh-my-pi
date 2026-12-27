@@ -454,25 +454,62 @@ describe("Anthropic request fingerprint alignment", () => {
 	])(
 		"places the %s OAuth breakpoint on the trailing message of a one-message request",
 		async (_, retention, cache) => {
-			const payload = await capture(ANTHROPIC_MODEL, ctx(), { cacheRetention: retention });
+			const prev = process.env.PI_CACHE_RETENTION;
+			if (retention === undefined) delete process.env.PI_CACHE_RETENTION;
+			try {
+				const payload = await capture(ANTHROPIC_MODEL, ctx(), { cacheRetention: retention });
 
-			expect(payload.system?.[0]?.text).toStartWith("x-anthropic-billing-header:");
-			expect(payload.system?.[0]?.cache_control).toBeUndefined();
-			expect(claudeCodeSystemInstruction).toBe("You are Claude Code, Anthropic's official CLI for Claude.");
-			expect(payload.system?.[1]).toEqual({ type: "text", text: claudeCodeSystemInstruction });
-			expect(payload.system?.[2]?.cache_control).toEqual(cache);
-			expect(cacheAt(payload.messages?.[0]?.content)).toEqual(cache);
+				expect(payload.system?.[0]?.text).toStartWith("x-anthropic-billing-header:");
+				expect(payload.system?.[0]?.cache_control).toBeUndefined();
+				expect(claudeCodeSystemInstruction).toBe("You are Claude Code, Anthropic's official CLI for Claude.");
+				expect(payload.system?.[1]).toEqual({ type: "text", text: claudeCodeSystemInstruction });
+				expect(payload.system?.[2]?.cache_control).toEqual(cache);
+				expect(cacheAt(payload.messages?.[0]?.content)).toEqual(cache);
+			} finally {
+				if (prev === undefined) delete process.env.PI_CACHE_RETENTION;
+				else process.env.PI_CACHE_RETENTION = prev;
+			}
 		},
 	);
 
 	it("caches the Claude Code identity when no caller system prompt exists", async () => {
-		const payload = await capture(ANTHROPIC_MODEL, { messages: [user("Hi")] });
+		const payload = await capture(ANTHROPIC_MODEL, { messages: [user("Hi")] }, { cacheRetention: "long" });
 
 		expect(payload.system).toHaveLength(2);
 		expect(payload.system?.[0]?.text).toStartWith("x-anthropic-billing-header:");
 		expect(payload.system?.[0]?.cache_control).toBeUndefined();
 		expect(payload.system?.[1]).toEqual({ type: "text", text: claudeCodeSystemInstruction, cache_control: H1 });
 		expect(cacheAt(payload.messages?.[0]?.content)).toEqual(H1);
+	});
+
+	it("preserves OAuth billing and identity without cache markers when caching is disabled", async () => {
+		const payload = await capture(ANTHROPIC_MODEL, { messages: [user("Hi")] }, { cacheRetention: "none" });
+		expect(payload.system).toHaveLength(2);
+		expect(payload.system?.[0]?.text).toStartWith("x-anthropic-billing-header:");
+		expect(payload.system?.[0]?.cache_control).toBeUndefined();
+		expect(payload.system?.[1]).toEqual({ type: "text", text: claudeCodeSystemInstruction });
+		expect(JSON.stringify(payload.messages)).not.toContain('"cache_control":');
+	});
+
+	it("omits OAuth cache markers across caller instructions, tools and messages when disabled", async () => {
+		const payload = await capture(ANTHROPIC_MODEL, ctx({ tools: [LOOKUP] }, "Use the tool"), {
+			cacheRetention: "none",
+		});
+		expect(JSON.stringify(payload)).not.toContain('"cache_control":');
+	});
+
+	it("omits OAuth cache markers when PI_CACHE_RETENTION=none", async () => {
+		const prev = process.env.PI_CACHE_RETENTION;
+		process.env.PI_CACHE_RETENTION = "none";
+		try {
+			const payload = await capture(ANTHROPIC_MODEL, { messages: [user("Hi")] });
+			expect(payload.system?.[0]?.text).toStartWith("x-anthropic-billing-header:");
+			expect(payload.system?.[1]).toEqual({ type: "text", text: claudeCodeSystemInstruction });
+			expect(JSON.stringify(payload)).not.toContain('"cache_control":');
+		} finally {
+			if (prev === undefined) delete process.env.PI_CACHE_RETENTION;
+			else process.env.PI_CACHE_RETENTION = prev;
+		}
 	});
 
 	it("caches tool-result-only user messages in OAuth request payloads", async () => {
@@ -493,6 +530,7 @@ describe("Anthropic request fingerprint alignment", () => {
 					},
 				],
 			}),
+			{ cacheRetention: "long" },
 		);
 
 		expect(payload.system?.filter(block => block.cache_control != null)).toHaveLength(1);
@@ -516,6 +554,7 @@ describe("Anthropic request fingerprint alignment", () => {
 		const thinkingOnly = assistant([{ type: "thinking", thinking: "long deliberation", thinkingSignature: "sig-1" }]);
 		const payload = await capture(ANTHROPIC_MODEL, ctx({ messages: [user("Think about it"), thinkingOnly] }), {
 			isOAuth: false,
+			cacheRetention: "short",
 		});
 
 		// The thinking-only assistant cannot take cache_control, so the preceding real user turn gets
@@ -536,7 +575,7 @@ describe("Anthropic request fingerprint alignment", () => {
 				systemPrompt: ["stable system", "volatile project footer", "active repo context"],
 				messages: [user("question"), assistant([{ type: "text", text: "real assistant answer" }])],
 			},
-			{ isOAuth: false },
+			{ isOAuth: false, cacheRetention: "short" },
 		);
 
 		expect(payload.system?.[0]).toEqual({ type: "text", text: "stable system" });
@@ -600,7 +639,7 @@ describe("Anthropic request fingerprint alignment", () => {
 		// OAuth defaults to 1h retention and, like Claude Code 2.1.336, advertises the beta for it.
 		["API-key default", ANTHROPIC_MODEL, "sk-ant-api-test", undefined, false],
 		["API-key long", ANTHROPIC_MODEL, "sk-ant-api-test", "long" as const, true],
-		["OAuth default", ANTHROPIC_MODEL, "sk-ant-oat-test", undefined, true],
+		["OAuth default", ANTHROPIC_MODEL, "sk-ant-oat-test", "long" as const, true],
 		["OAuth short", ANTHROPIC_MODEL, "sk-ant-oat-test", "short" as const, false],
 		["proxy long", UMANS_ANTHROPIC_MODEL, "sk-umans-test", "long" as const, false],
 	])("sends the extended-cache-ttl beta only with 1h caching (%s)", async (_, m, apiKey, cacheRetention, on) => {
@@ -1041,7 +1080,9 @@ describe("Anthropic request fingerprint alignment", () => {
 	});
 
 	it("keeps OAuth tool names behind the proxy prefix with eager streaming and strict flags", async () => {
-		const payload = await capture(ANTHROPIC_MODEL, ctx({ tools: [tool("edit", { strict: true })] }));
+		const payload = await capture(ANTHROPIC_MODEL, ctx({ tools: [tool("edit", { strict: true })] }), {
+			cacheRetention: "long",
+		});
 		// Sole tool is also the last tool, so it carries the head breakpoint.
 		expect(payload.tools?.[0]).toMatchObject({
 			name: `${claudeToolPrefix}edit`,
@@ -1055,6 +1096,7 @@ describe("Anthropic request fingerprint alignment", () => {
 		const payload = await capture(
 			ANTHROPIC_MODEL,
 			ctx({ tools: ["search", "fetch", "run"].map(name => tool(name)) }),
+			{ cacheRetention: "long" },
 		);
 
 		// Only the last tool is marked: it caches every definition before it as one prefix.

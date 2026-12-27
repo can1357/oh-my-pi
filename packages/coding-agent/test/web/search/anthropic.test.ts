@@ -3,6 +3,9 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
 import { COPILOT_API_HEADERS } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import { webSearchCustomTool } from "@oh-my-pi/pi-coding-agent/web/search";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { searchAnthropic } from "@oh-my-pi/pi-coding-agent/web/search/providers/anthropic";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
@@ -116,6 +119,84 @@ function respond(body: Record<string, unknown>, id = "claude-haiku-4-5") {
 }
 
 describe("Anthropic search session headers", () => {
+	it("keeps the OAuth fingerprint without cache markers when caching is disabled", async () => {
+		const fx = fixture({ key: "sk-ant-oat-fake-oauth-token" });
+		const { body } = await request(fx, { cacheRetention: "none" });
+		expect(JSON.stringify(body?.system)).toContain("x-anthropic-billing-header:");
+		expect(JSON.stringify(body)).not.toContain('"cache_control":');
+	});
+
+	it("forwards session settings from webSearchCustomTool.execute so providers.cacheRetention=none drops cache_control", async () => {
+		await Settings.init({ inMemory: true });
+		const fx = fixture({ key: "sk-ant-oat-fake-oauth-token", baseUrl: OFFICIAL_BASE_URL });
+		const captured: Array<{ retention: string; body: Record<string, unknown> }> = [];
+		let activeRetention = "short";
+		const prevEnv = process.env.PI_CACHE_RETENTION;
+		process.env.PI_CACHE_RETENTION = "short";
+		const origFetch = globalThis.fetch;
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url.includes("/messages")) {
+				const raw = init?.body;
+				const body = JSON.parse(
+					raw instanceof Uint8Array ? new TextDecoder().decode(raw) : String(raw ?? "{}"),
+				) as Record<string, unknown>;
+				captured.push({
+					retention: activeRetention,
+					body,
+				});
+			}
+			return Response.json({
+				id: "msg_tool_test",
+				model: "claude-haiku-4-5",
+				content: [
+					{
+						type: "web_search_tool_result",
+						tool_use_id: "srvtoolu_1",
+						content: [{ type: "web_search_result", title: "Cache", url: "https://example.com", page_age: null }],
+					},
+					{ type: "text", text: "ok" },
+				],
+				usage: { input_tokens: 1, output_tokens: 2 },
+			});
+		}) as typeof globalThis.fetch;
+		const results: Array<{ retention: string; text: string }> = [];
+		const runWith = async (retention: "short" | "none") => {
+			activeRetention = retention;
+			const settings = Settings.isolated({
+				"providers.cacheRetention": retention,
+				"modelRoles.web": `${fx.model.provider}/${fx.model.id}`,
+			});
+			const ctx = {
+				model: fx.model,
+				modelRegistry: fx.modelRegistry,
+				settings,
+				sessionManager: { getSessionId: () => "sdk-session-test" },
+			} as unknown as CustomToolContext;
+			const res = await webSearchCustomTool.execute("tc-1", { query: "cache test" }, undefined, ctx);
+			const text = res.content.map(c => (c.type === "text" ? c.text : "")).join("");
+			results.push({ retention, text });
+		};
+		try {
+			await runWith("short");
+			await runWith("none");
+		} finally {
+			globalThis.fetch = origFetch;
+			if (prevEnv === undefined) delete process.env.PI_CACHE_RETENTION;
+			else process.env.PI_CACHE_RETENTION = prevEnv;
+		}
+		for (const r of results) {
+			expect(r.text).not.toStartWith("Error:");
+		}
+		const shortReq = captured.find(c => c.retention === "short")?.body;
+		const noneReq = captured.find(c => c.retention === "none")?.body;
+		expect(shortReq).toBeDefined();
+		expect(noneReq).toBeDefined();
+		expect(JSON.stringify(shortReq?.system)).toContain("x-anthropic-billing-header:");
+		expect(JSON.stringify(shortReq)).toContain('"cache_control":');
+		expect(JSON.stringify(noneReq?.system)).toContain("x-anthropic-billing-header:");
+		expect(JSON.stringify(noneReq)).not.toContain('"cache_control":');
+	});
 	// Copilot's `/v1/messages` proxy answers with a `msg_blocked` placeholder
 	// unless the Copilot CLI's session header is present (#20678).
 	it("reaches GitHub Copilot-hosted Claude like streaming Messages does", async () => {
