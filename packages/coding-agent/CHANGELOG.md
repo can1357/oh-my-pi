@@ -17,6 +17,7 @@
 - Changing or resetting a setting in `/settings` now takes effect even when a command or launch flag had overridden it for the session
 - `/reload` during a reply waits until the agent yields instead of interrupting running extension tools
 - On Claude models that accept tool changes mid-conversation, tools changed by a reload, setting or MCP server reach the model at once without a prompt cache break, also with `/reload keep`; on GPT-5.4 and later (OpenAI API, Stencil Cloud, OpenCode Go) this works for tools added mid-conversation
+- Bash shell visualization traces are stored compressed in the blob store instead of the session file and loaded when their card is drawn, so session files are smaller and sessions resume faster ([#22734](https://github.com/can1357/oh-my-pi/pull/22734) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
 

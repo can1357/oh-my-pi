@@ -6,7 +6,8 @@
  * - `manifest.json` — {@link SessionArchiveManifest}
  * - `session.jsonl` — the journal, byte for byte
  * - `artifacts/<path>` — the session's artifacts directory (subagent transcripts included)
- * - `blobs/<sha256>` — every blob the journal or an artifact transcript references
+ * - `blobs/<sha256>`: every blob the journal or an artifact transcript references, and the stored frame of
+ *   every blob pack record they reference (named by the frame's sha256; `manifest.blobPackFrames` maps refs to them)
  *
  * Moves are recorded in the transcript as `custom_message` entries of type
  * {@link SESSION_TRANSFER_MESSAGE_TYPE}: the model sees where the session came
@@ -31,15 +32,26 @@ import transferArrivedTemplate from "../prompts/session/transfer-arrived.md" wit
 import transferDepartedTemplate from "../prompts/session/transfer-departed.md" with { type: "text" };
 import transferStaleForkTemplate from "../prompts/session/transfer-stale-fork.md" with { type: "text" };
 import { replaceFileAtomically } from "../utils/atomic-file";
-import { BLOB_HASH_RE, BlobStore } from "./blob-store";
+import {
+	BLOB_HASH_RE,
+	BLOB_PACK_PREFIX,
+	BLOB_PACK_REF_RE,
+	BlobStore,
+	decodeBlobPackFrame,
+	parseBlobPackRef,
+} from "./blob-store";
 import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { findSessionFiles } from "./session-listing";
 import { loadEntriesFromFile, parseSessionContent, readSessionHeaderId } from "./session-loader";
 import { SessionManager } from "./session-manager";
 import { FileSessionStorage } from "./session-storage";
 
-/** Archive format version written by {@link packSession} and the only one {@link unpackSession} reads. */
-export const SESSION_ARCHIVE_VERSION = 1;
+/**
+ * Newest archive format version {@link packSession} writes. 2 adds {@link SessionArchiveManifest.blobPackFrames}
+ * and is written only when the session references blob pack records, so other archives stay readable by an omp
+ * that reads only 1; {@link unpackSession} reads both.
+ */
+export const SESSION_ARCHIVE_VERSION = 2;
 
 /** `customType` of the transcript entries that record a session moving between machines. */
 export const SESSION_TRANSFER_MESSAGE_TYPE = "session-transfer";
@@ -54,6 +66,8 @@ export interface SessionArchiveManifest {
 	cwd: string;
 	/** omp version that wrote the archive. */
 	omp: string;
+	/** Blob pack records the transcripts reference: each `blobpack:` ref to the sha256 of its frame's `blobs/` member. */
+	blobPackFrames?: Record<string, string>;
 }
 
 /**
@@ -217,8 +231,16 @@ function claimSessionOrRefuse(id: string, file: string, action: string): () => v
 	return release;
 }
 
-function collectBlobHashes(text: string, into: Set<string>): void {
-	for (const match of text.matchAll(BLOB_REF_RE)) into.add(match[1]);
+interface BlobRefs {
+	hashes: Set<string>;
+	/** `blobpack:` refs. */
+	packs: Set<string>;
+}
+
+function collectBlobRefs(text: string, into: BlobRefs): void {
+	for (const match of text.matchAll(BLOB_REF_RE)) into.hashes.add(match[1]);
+	if (!text.includes(BLOB_PACK_PREFIX)) return;
+	for (const match of text.matchAll(BLOB_PACK_REF_RE)) into.packs.add(match[0]);
 }
 
 /** Files under `dir` as `/`-separated relative paths, sorted; empty when `dir` does not exist. Symlinks are skipped. */
@@ -284,18 +306,9 @@ export async function packSession(sessionFile: string, outPath: string): Promise
 		if (header?.type !== "session") {
 			throw new SessionTransferError(`Not an omp session file (no session header): ${source}`);
 		}
-		const manifest: SessionArchiveManifest = {
-			version: SESSION_ARCHIVE_VERSION,
-			id,
-			cwd: header.cwd,
-			omp: VERSION,
-		};
-		const members: (readonly [string, Archive.ArchiveMemberContent])[] = [
-			[MANIFEST_MEMBER, `${JSON.stringify(manifest, null, 2)}\n`],
-			[SESSION_MEMBER, journal],
-		];
-		const hashes = new Set<string>();
-		collectBlobHashes(journalText, hashes);
+		const members: (readonly [string, Archive.ArchiveMemberContent])[] = [[SESSION_MEMBER, journal]];
+		const refs: BlobRefs = { hashes: new Set(), packs: new Set() };
+		collectBlobRefs(journalText, refs);
 
 		// Artifacts sit beside the journal's real name (see copySessionArtifacts).
 		let realSource = source;
@@ -307,20 +320,56 @@ export async function packSession(sessionFile: string, outPath: string): Promise
 			for (const relative of await listFilesRecursive(artifactsDir)) {
 				const bytes = await fs.promises.readFile(path.join(artifactsDir, ...relative.split("/")));
 				members.push([`${ARTIFACTS_PREFIX}${relative}`, bytes]);
-				if (relative.endsWith(".jsonl")) collectBlobHashes(bytes.toString("utf8"), hashes);
+				if (relative.endsWith(".jsonl")) collectBlobRefs(bytes.toString("utf8"), refs);
+				else if (relative.endsWith(".jsonl.gz")) {
+					// A compressed child transcript travels as is; its refs still need their blobs and frames.
+					try {
+						collectBlobRefs(TEXT_DECODER.decode(Bun.gunzipSync(bytes)), refs);
+					} catch (error) {
+						logger.warn("Packing a child transcript that does not decompress", {
+							relative,
+							error: String(error),
+						});
+					}
+				}
 			}
 		}
 
 		const blobs = new BlobStore(getBlobsDir());
 		const missingBlobs: string[] = [];
-		for (const hash of [...hashes].sort()) {
+		for (const hash of [...refs.hashes].sort()) {
 			const data = await blobs.get(hash);
 			if (data) members.push([`${BLOBS_PREFIX}${hash}`, data]);
 			else missingBlobs.push(hash);
 		}
+		// Pack frames travel as ordinary blob members named by the frame's own sha256; the manifest
+		// maps each ref to its frame. An omp that predates packs accepts the members and then stops
+		// at the manifest version with "update omp", not at an unknown member.
+		const blobPackFrames: Record<string, string> = {};
+		const packed = new Set(refs.hashes);
+		for (const ref of [...refs.packs].sort()) {
+			// A frame that does not decode to its hash would make unpack refuse the whole archive:
+			// leave it out and report it as missing, like a record whose pack is gone.
+			const parsed = parseBlobPackRef(ref);
+			const frame = parsed && blobs.getPackFrameSync(ref);
+			if (!parsed || !frame || !decodeBlobPackFrame(parsed, frame)) {
+				missingBlobs.push(ref);
+				continue;
+			}
+			const frameHash = new Bun.SHA256().update(frame).digest("hex");
+			blobPackFrames[ref] = frameHash;
+			if (packed.has(frameHash)) continue;
+			packed.add(frameHash);
+			members.push([`${BLOBS_PREFIX}${frameHash}`, frame]);
+		}
 		if (missingBlobs.length > 0) {
 			logger.warn("Packing session without blobs missing from the local store", { id, missingBlobs });
 		}
+		const manifest: SessionArchiveManifest =
+			refs.packs.size > 0
+				? { version: SESSION_ARCHIVE_VERSION, id, cwd: header.cwd, omp: VERSION, blobPackFrames }
+				: { version: 1, id, cwd: header.cwd, omp: VERSION };
+		members.unshift([MANIFEST_MEMBER, `${JSON.stringify(manifest, null, 2)}\n`]);
 
 		await writeArchiveAtomically(archivePath, members);
 		return { archivePath, id, missingBlobs };
@@ -337,6 +386,8 @@ interface SessionArchiveContents {
 	entries: SessionEntry[];
 	artifacts: [relative: string, bytes: Uint8Array][];
 	blobs: [hash: string, bytes: Uint8Array][];
+	/** Blob pack frames by their `blobpack:` ref. */
+	packFrames: [ref: string, frame: Uint8Array][];
 }
 
 function isSafeRelativePath(relative: string): boolean {
@@ -354,20 +405,32 @@ function parseManifest(bytes: Uint8Array, archive: string): SessionArchiveManife
 	if (!isRecord(value)) {
 		throw new SessionTransferError(`Bad session archive ${archive}: manifest.json is not an object.`);
 	}
-	const { version, id, cwd, omp } = value;
+	const { version, id, cwd, omp, blobPackFrames } = value;
 	if (typeof version !== "number") {
 		throw new SessionTransferError(`Bad session archive ${archive}: manifest.json has no version.`);
 	}
-	if (version !== SESSION_ARCHIVE_VERSION) {
+	if (version !== 1 && version !== SESSION_ARCHIVE_VERSION) {
 		const hint = version > SESSION_ARCHIVE_VERSION ? " Update omp on this machine." : "";
 		throw new SessionTransferError(
-			`Unsupported session archive version ${version} in ${archive}: omp ${VERSION} reads version ${SESSION_ARCHIVE_VERSION}.${hint}`,
+			`Unsupported session archive version ${version} in ${archive}: omp ${VERSION} reads versions 1 to ${SESSION_ARCHIVE_VERSION}.${hint}`,
 		);
 	}
 	if (typeof id !== "string" || typeof cwd !== "string" || typeof omp !== "string") {
 		throw new SessionTransferError(`Bad session archive ${archive}: manifest.json needs string id, cwd, and omp.`);
 	}
-	return { version, id, cwd, omp };
+	if (blobPackFrames === undefined) return { version, id, cwd, omp };
+	if (
+		version < 2 ||
+		!isRecord(blobPackFrames) ||
+		!Object.entries(blobPackFrames).every(
+			([ref, hash]) => parseBlobPackRef(ref) !== null && typeof hash === "string" && BLOB_HASH_RE.test(hash),
+		)
+	) {
+		throw new SessionTransferError(
+			`Bad session archive ${archive}: manifest.json has an invalid blobPackFrames map.`,
+		);
+	}
+	return { version, id, cwd, omp, blobPackFrames: blobPackFrames as Record<string, string> };
 }
 
 /**
@@ -398,6 +461,8 @@ async function readSessionArchive(archive: string): Promise<SessionArchiveConten
 	let journal: Uint8Array | undefined;
 	const artifacts: [string, Uint8Array][] = [];
 	const blobs: [string, Uint8Array][] = [];
+	const packFrames: [string, Uint8Array][] = [];
+	const byHash = new Map<string, Uint8Array>();
 	for (const [name, bytes] of members) {
 		if (name === MANIFEST_MEMBER) {
 			manifestBytes = bytes;
@@ -438,7 +503,30 @@ async function readSessionArchive(archive: string): Promise<SessionArchiveConten
 			);
 		}
 	}
-	return { manifest, journal, header, entries: parsed.entries.filter(isBodyEntry), artifacts, blobs };
+	for (const [hash, bytes] of blobs) byHash.set(hash, bytes);
+	const frameHashes = new Set<string>();
+	for (const [ref, frameHash] of Object.entries(manifest.blobPackFrames ?? {})) {
+		const parsed = parseBlobPackRef(ref)!;
+		const frame = byHash.get(frameHash);
+		if (!frame || frame.length !== parsed.length || !decodeBlobPackFrame(parsed, frame)) {
+			throw new SessionTransferError(
+				`Bad session archive ${archive}: blob pack record ${ref} is missing or fails its sha256 check. Nothing was unpacked.`,
+			);
+		}
+		packFrames.push([ref, frame]);
+		frameHashes.add(frameHash);
+	}
+	// Frames go back into packs, not into the blob store as loose files.
+	const looseBlobs = blobs.filter(([hash]) => !frameHashes.has(hash));
+	return {
+		manifest,
+		journal,
+		header,
+		entries: parsed.entries.filter(isBodyEntry),
+		artifacts,
+		blobs: looseBlobs,
+		packFrames,
+	};
 }
 
 /**
@@ -584,12 +672,30 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 	const sessionDir = options.sessionDir ? path.resolve(options.sessionDir) : SessionManager.getDefaultSessionDir(cwd);
 	const arrival: SessionTransferDetails = { kind: "arrived", fromCwd: recordedCwd, cwd };
 
+	// A pack record goes back at the offset its ref names; one whose local pack holds other bytes
+	// there would destroy other sessions' records, so the archive is refused before anything is written.
+	// Records of one pack go back in offset order, each past the end the previous one left, and never
+	// overlap: a write never lands inside bytes already in the file.
+	const blobStore = new BlobStore(getBlobsDir());
+	const packFrames = contents.packFrames
+		.map(([ref, frame]) => ({ ref, frame, at: parseBlobPackRef(ref)! }))
+		.sort((a, b) => a.at.pack.localeCompare(b.at.pack) || a.at.offset - b.at.offset);
+	for (const [index, { ref, frame, at }] of packFrames.entries()) {
+		const previous = packFrames[index - 1]?.at;
+		const overlaps = previous?.pack === at.pack && previous.offset + previous.length > at.offset;
+		if (overlaps || !blobStore.canRestorePackFrameSync(ref, frame)) {
+			throw new SessionTransferError(
+				`Cannot unpack ${archive}: blob pack record ${ref} would overwrite different local data. Nothing was unpacked.`,
+			);
+		}
+	}
+
 	// Blobs first: the loader hydrates image refs while the journal is opened.
 	// Content-addressed and verified, so an aborted unpack leaves nothing wrong.
-	const blobStore = new BlobStore(getBlobsDir());
 	for (const [hash, bytes] of contents.blobs) {
 		await blobStore.put(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), { hash });
 	}
+	for (const { ref, frame } of packFrames) blobStore.restorePackFrameSync(ref, frame);
 
 	const staging = await TempDir.create("omp-session-unpack-");
 	try {

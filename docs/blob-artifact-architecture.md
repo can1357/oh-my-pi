@@ -32,6 +32,18 @@ Implications:
 - writes are idempotent at the content level,
 - blobs can outlive any individual session file.
 
+### Blob packs
+
+Small records that would otherwise become thousands of files (persisted bash shell traces) go to append-only packs under the same directory instead:
+
+- file path: `<blobsDir>/packs/<snowflake>.zpack`, an 8-byte `OMPPACK1` header followed by one zstd frame per record; a writer starts a new pack past 64 MiB
+- reference string stored in entries: `blobpack:<pack>:<offset>:<length>:<sha256>`, where the hash is of the decompressed record; a frame that does not decompress to it reads as missing
+- a record identical to one already in the writer's current pack reuses its ref
+- `omp gc --blobs` deletes a pack only when no transcript references any record in it (the managed session roots, every registered session file outside them and that session's artifact directory of subagent transcripts) and it is older than the write grace; it first moves the pack to a staging name and puts it back when a writer appended to it or reused one of its records in the meantime (writers never recreate a missing pack)
+- `omp session pack` carries each referenced frame as a `blobs/<sha256-of-frame>` member mapped by `manifest.blobPackFrames` (archive version 2, written only when the session has pack refs; gzip-compressed child transcripts are scanned too); `omp session unpack` writes each frame back at its ref's offset, in offset order, under the pack's file lock (appending writers take it too and move to a new pack while a restore holds it). It refuses the whole archive before writing anything when two of its records overlap, or when a local pack holds anything but that exact frame inside the range. A pack that restores created lists its restored ranges in `<pack>.zpack.restored`, so a later unpack may fill the holes between them; inside a pack a writer filled only the part past the file's end may be new. A restore that finds its frame already there refreshes the pack's mtime
+- a ref whose offset is at or past the rotation size, or whose frame is longer than 4 MiB, is rejected as malformed; a frame is decompressed only up to 8 MiB, and a record larger than that, or whose frame would exceed 4 MiB, is not packed (a shell trace then stays inline)
+- a tool result whose `details.trace` still loads from a pack is not moved to the session's cold store, so the trace is neither read back nor packed again
+
 ## Artifact boundary (session-local)
 
 `ArtifactManager` derives artifact directory from session file path:

@@ -46,6 +46,7 @@ import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { isUnreadShellTrace } from "../../session/session-persistence";
 import { type AgentActivityStatus, toolCallSummary } from "../../modes/view-model/overlays/agent-activity";
 import { readImageHeaderDimensions } from "../../utils/image-resize";
 import { readMediaPath } from "../../session/transcript/tool-execution";
@@ -250,6 +251,13 @@ export class ToolCall {
 	readonly #shellTouched = signal(0);
 	/** The last trace a result carried: a later result without one (an abort) keeps presenting it. */
 	readonly #shellTrace = signal<ShellTrace | undefined>(undefined);
+	/**
+	 * The details of a replayed result whose packed trace is not read yet: the trace is read when the
+	 * card presents it, so replaying a session does not read every trace it holds.
+	 */
+	readonly #unreadTrace = signal<Record<string, unknown> | undefined>(undefined);
+	/** The trace the card presents: {@link #shellTrace}, or the unread one once something draws the card. */
+	readonly #presentedTrace: Accessor<ShellTrace | undefined>;
 	/** The run {@link #shellTrace} is bound to, kept for the card's life: the trace's own binding is weak. */
 	#shellRun: RunTrace | undefined;
 	/** The last directory a result said the run ran in, held as the trace is. */
@@ -292,9 +300,17 @@ export class ToolCall {
 		);
 		this.#resolveToolCommand = options.resolveToolCommand;
 		this.#inspectShell = options.inspectShell;
+		this.#presentedTrace = scoped(() =>
+			computed(() => {
+				const unread = this.#unreadTrace();
+				if (!unread) return this.#shellTrace();
+				const trace = providerDisplayData(unread.trace, this.#obfuscator?.());
+				return isShellTrace(trace) ? trace : undefined;
+			}),
+		);
 		this.#shell =
 			options.name === "bash" && (options.shellVisualization ?? true)
-				? new ShellVizState(this.#shellTrace.peek)
+				? new ShellVizState(() => untrack(this.#presentedTrace))
 				: undefined;
 		this.#shellFrame = scoped(() => computed(() => this.#presentShell()));
 		// While a frame renders (a newer trace of the run, a replay seek, a view toggle), keep the
@@ -473,9 +489,14 @@ export class ToolCall {
 		const shown = providerDisplayData(result, this.#obfuscator?.(), partial);
 		this.#rawResult = result;
 		batch(() => {
-			const old = this.#shellTrace.peek();
+			const held = this.#shellTrace.peek();
 			if (this.#shell) {
-				const trace = resultTrace(shown, old);
+				const details = shown.details;
+				// A card that already presents a trace takes the next one now, to keep its replay position.
+				const unread = !held && isRecord(details) && isUnreadShellTrace(details, "trace") ? details : undefined;
+				const old = held ?? (unread || !this.#unreadTrace.peek() ? undefined : untrack(this.#presentedTrace));
+				const trace = unread ? undefined : resultTrace(shown, old);
+				this.#unreadTrace.set(unread);
 				this.#shellTrace.set(trace);
 				this.#shellRun = trace && attachedShellVisualization(trace);
 				this.#shellRanIn = resultRanIn(shown, this.#shellRanIn);
@@ -546,7 +567,7 @@ export class ToolCall {
 		const raw = this.#args();
 		// A provider token isn't shell syntax, and the chip isn't a command to parse or replay.
 		if (isRecord(raw) && isRecord(args) && raw.command !== args.command) return undefined;
-		const trace = this.#shellTrace();
+		const trace = this.#presentedTrace();
 		const preferences = shell.preferences();
 		if (trace) {
 			// A backgrounded job's frames can arrive settled (a plain terminal) while its executor still polls the run.
@@ -628,7 +649,7 @@ export class ToolCall {
 			if (presentation && this.#shell) {
 				context.shellPresentation = presentation;
 				// Mirrors #presentShell: a traced presentation shows the script after any hoisted `cd`.
-				if (result && this.#shellTrace()) context.shellRanIn = this.#shellRanIn ?? {};
+				if (result && this.#presentedTrace()) context.shellRanIn = this.#shellRanIn ?? {};
 				context.shellReplayEpoch = this.#shell.replayEpoch();
 				context.shellStep = { focus: [] };
 				context.shellEvent = this.#shellEvent;

@@ -1,7 +1,10 @@
 /** A bash call's shell presentation across its result frames. */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { installLazyShellTracesInMessages } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { isShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
@@ -107,6 +110,34 @@ describe("a bash call's shell presentation", () => {
 		}
 		// The finished run's frame lands.
 		await nextPresentation(call, frame => !frame.executing);
+	});
+
+	it("reads a replayed result's packed trace when the card is drawn, not when the result arrives", async () => {
+		const command = "printf 'packed\\n'";
+		const run = await executeBash(command, { cwd: tempDir.path(), timeout: 5000, onTrace: () => {} });
+		if (!run.trace) throw new Error("Expected a run trace");
+		const store = new BlobStore(path.join(tempDir.path(), "blobs"));
+		const ref = store.putPackedSync(Buffer.from(JSON.stringify(persistedShellTrace(run.trace))))!;
+		const message = {
+			role: "toolResult",
+			content: [{ type: "text", text: "packed\n" }],
+			details: { trace: ref, exitCode: 0 },
+		};
+		installLazyShellTracesInMessages([message], store);
+		const reads = vi.spyOn(BlobStore.prototype, "getPackedSync");
+		try {
+			const call = new ToolCall({ id: "packed", name: "bash", args: { command } });
+			call.setArgsComplete();
+			call.updateResult(message, false);
+			expect(reads).not.toHaveBeenCalled();
+
+			const drawn = await nextPresentation(call, frame => frame.timeline.length > 0);
+			expect(reads).toHaveBeenCalledTimes(1);
+			expect(drawn.output).toBe("packed\n");
+			call.dispose();
+		} finally {
+			reads.mockRestore();
+		}
 	});
 
 	it("paints a reconstructed command before its archived frame is ready and replays journal output", async () => {

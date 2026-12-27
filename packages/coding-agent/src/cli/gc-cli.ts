@@ -24,11 +24,20 @@ import {
 	normalizePathForComparison,
 	pathExists,
 	readLines,
+	tryAcquireFileLock,
 } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
 
-import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath } from "../session/blob-store";
+import {
+	BLOB_HASH_RE,
+	BLOB_PACK_FILE_RE,
+	BLOB_PACK_PREFIX,
+	BLOB_PACK_REF_RE,
+	BLOB_PACKS_DIR,
+	BLOB_STAGING_RE,
+	blobStagingPath,
+} from "../session/blob-store";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
 import {
@@ -469,10 +478,14 @@ async function collectReferencedBlobHashes(
 	sessionRoots: string[],
 	exactSessionFiles: string[],
 	track: ProgressTracker,
-): Promise<Set<string>> {
+): Promise<{ hashes: Set<string>; packs: Set<string> }> {
 	const files = new Map<string, string>();
 	const decoder = new TextDecoder();
-	for (const root of sessionRoots) {
+	// A session outside the scanned roots keeps its subagent transcripts in its artifact directory.
+	const artifactRoots = exactSessionFiles
+		.filter(file => file.endsWith(".jsonl") || file.endsWith(".jsonl.gz"))
+		.map(sessionArtifactsPath);
+	for (const root of [...sessionRoots, ...artifactRoots]) {
 		for (const file of [
 			...(await collectGlobFiles(JSONL_GLOB, root)),
 			...(await collectGlobFiles(JSONL_GZ_GLOB, root)),
@@ -486,16 +499,20 @@ async function collectReferencedBlobHashes(
 	}
 
 	const hashes = new Set<string>();
+	const packs = new Set<string>();
 	for (const file of track.each("Scanning transcripts for blob refs", [...files.values()])) {
 		// Keep raw-text matching: recoverable malformed records can still own blobs.
 		await scanSessionLinesIfPresent(file, line => {
-			for (const match of decoder.decode(line).matchAll(BLOB_REF_RE)) {
+			const text = decoder.decode(line);
+			for (const match of text.matchAll(BLOB_REF_RE)) {
 				const hash = match[1]?.toLowerCase();
 				if (hash && BLOB_HASH_RE.test(hash)) hashes.add(hash);
 			}
+			if (!text.includes(BLOB_PACK_PREFIX)) return;
+			for (const match of text.matchAll(BLOB_PACK_REF_RE)) packs.add(match[1]!);
 		});
 	}
-	return hashes;
+	return { hashes, packs };
 }
 
 /**
@@ -548,6 +565,68 @@ async function collectBreadcrumbSessionFiles(breadcrumbDir: string): Promise<str
 	return [...files.values()];
 }
 
+interface PackCandidate {
+	name: string;
+	path: string;
+	bytes: number;
+	mtimeMs: number;
+}
+
+/** Matches the staging name {@link deletePackCandidate} moves a pack to. */
+const PACK_STAGING_RE = /^\.[0-9a-f]{16}\.zpack\.[0-9a-f]{16}\.tmp$/;
+
+/**
+ * Blob packs (`<blobDir>/packs/<name>.zpack`), each referenced as a whole, and staging copies a
+ * killed sweep left behind.
+ */
+async function collectPackCandidates(blobDir: string): Promise<{ packs: PackCandidate[]; staging: BlobStagingFile[] }> {
+	const packsDir = path.join(blobDir, BLOB_PACKS_DIR);
+	let entries: string[];
+	try {
+		entries = await fs.readdir(packsDir);
+	} catch (error) {
+		if (codeOf(error) === "ENOENT") return { packs: [], staging: [] };
+		throw error;
+	}
+	const packs: PackCandidate[] = [];
+	const staging: BlobStagingFile[] = [];
+	for (const entry of entries) {
+		const name = entry.match(BLOB_PACK_FILE_RE)?.[1];
+		if (!name && !PACK_STAGING_RE.test(entry)) continue;
+		const file = path.join(packsDir, entry);
+		const stat = await statIfPresent(file);
+		if (!stat?.isFile()) continue;
+		if (name) packs.push({ name, path: file, bytes: stat.size, mtimeMs: stat.mtimeMs });
+		else staging.push({ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs });
+	}
+	return { packs, staging };
+}
+
+/**
+ * Delete an unreferenced pack unless a writer used it after the scan ({@link reclaimStaged}: a writer
+ * appends without creating the file, and refreshes the mtime of a pack whose record it reuses). The
+ * sweep holds the pack's lock, the one appends and restores take, so no restore checks or writes the
+ * pack (or its restored-ranges sidecar) meanwhile; a pack whose lock is held is left for a later
+ * sweep. The lock file itself stays, since a waiting process may already hold it open. Returns
+ * whether the pack was deleted.
+ */
+async function deletePackCandidate(
+	pack: PackCandidate,
+	deleteBeforeMs: number,
+	result: BlobGcResult,
+): Promise<boolean> {
+	const lock = tryAcquireFileLock(pack.path);
+	if (!lock) return false;
+	try {
+		if (!(await reclaimStaged(pack.path, deleteBeforeMs, result))) return false;
+		// The restored-ranges sidecar describes this pack only; a restore recreating it starts a new one.
+		await fs.rm(`${pack.path}.restored`, { force: true });
+		return true;
+	} finally {
+		lock.release();
+	}
+}
+
 async function collectBlobCandidates(blobDir: string, track: ProgressTracker): Promise<BlobScan> {
 	let entries: string[];
 	try {
@@ -591,13 +670,34 @@ async function unlinkBlobFile(file: string, result: BlobGcResult): Promise<void>
 }
 
 /**
- * Delete an unreferenced candidate unless a put reused its blob after the
- * candidate scan. `BlobStore.put` refreshes an old reused blob's mtime before
- * its new reference reaches a session file, and rewrites the blob when that
- * touch finds the path gone. The canonical file is therefore moved to a
- * staging name first: a touch that landed before the move shows on the moved
- * file, which goes back; one that lands after misses the path, so the put
- * writes the blob again. Returns whether the candidate was deleted.
+ * Delete `file` unless a writer used it after the candidate scan. Writers refresh an old reused
+ * file's mtime before their new reference reaches a session file, and write the file again (a blob)
+ * or move on (a pack) when that touch finds the path gone. The file is therefore moved to a staging
+ * name first: a touch that landed before the move shows on the moved file, which goes back; one that
+ * lands after misses the path. Returns false when the file was kept or could not be moved.
+ */
+async function reclaimStaged(file: string, deleteBeforeMs: number, result: BlobGcResult): Promise<boolean> {
+	const moved = blobStagingPath(file);
+	try {
+		await fs.rename(file, moved);
+	} catch (error) {
+		if (codeOf(error) === "ENOENT") return true;
+		result.errors.push(`${file}: ${errorMessage(error)}`);
+		return false;
+	}
+	const stat = await statIfPresent(moved);
+	if (stat && stat.mtimeMs > deleteBeforeMs) {
+		await restoreReusedBlob(moved, file, result);
+		return false;
+	}
+	if (stat) await unlinkBlobFile(moved, result);
+	return true;
+}
+
+/**
+ * Delete an unreferenced candidate unless a put reused its blob after the candidate scan: the
+ * canonical file goes through {@link reclaimStaged}, then its typed sidecars. Returns whether the
+ * candidate was deleted.
  */
 async function deleteBlobCandidate(
 	candidate: BlobCandidate,
@@ -605,25 +705,10 @@ async function deleteBlobCandidate(
 	result: BlobGcResult,
 ): Promise<boolean> {
 	const canonical = candidate.paths.find(file => path.basename(file) === candidate.hash);
-	const files = candidate.paths.filter(file => file !== canonical);
-	if (canonical) {
-		const moved = blobStagingPath(canonical);
-		try {
-			await fs.rename(canonical, moved);
-		} catch (error) {
-			if (codeOf(error) !== "ENOENT") {
-				result.errors.push(`${canonical}: ${errorMessage(error)}`);
-				return false;
-			}
-		}
-		const stat = await statIfPresent(moved);
-		if (stat && stat.mtimeMs > deleteBeforeMs) {
-			await restoreReusedBlob(moved, canonical, result);
-			return false;
-		}
-		if (stat) files.unshift(moved);
+	if (canonical && !(await reclaimStaged(canonical, deleteBeforeMs, result))) return false;
+	for (const file of candidate.paths) {
+		if (file !== canonical) await unlinkBlobFile(file, result);
 	}
-	for (const file of files) await unlinkBlobFile(file, result);
 	return true;
 }
 
@@ -659,9 +744,10 @@ async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string
 	}
 	const referenced = await collectReferencedBlobHashes(defaultRoots, [...exactSessionFiles.values()], options.track);
 	const { candidates, staging } = await collectBlobCandidates(blobDir, options.track);
+	const { packs, staging: packStaging } = await collectPackCandidates(blobDir);
 	const result: BlobGcResult = {
-		referenced: referenced.size,
-		candidates: candidates.length,
+		referenced: referenced.hashes.size + referenced.packs.size,
+		candidates: candidates.length + packs.length,
 		wouldDelete: 0,
 		deleted: 0,
 		bytes: 0,
@@ -670,15 +756,23 @@ async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string
 
 	const deleteBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
 	for (const candidate of options.track.each("Scanning blobs", candidates)) {
-		if (referenced.has(candidate.hash)) continue;
+		if (referenced.hashes.has(candidate.hash)) continue;
 		if (candidate.mtimeMs > deleteBeforeMs) continue;
 		if (options.apply && !(await deleteBlobCandidate(candidate, deleteBeforeMs, result))) continue;
 		result.wouldDelete += candidate.paths.length;
 		result.bytes += candidate.bytes;
 	}
-	// A live write renames its staging file away within milliseconds; one past
-	// the grace was left by a killed or crashed writer and nothing will claim it.
-	for (const file of staging) {
+	// A pack is whole-file: any reference keeps every record in it.
+	for (const pack of packs) {
+		if (referenced.packs.has(pack.name)) continue;
+		if (pack.mtimeMs > deleteBeforeMs) continue;
+		if (options.apply && !(await deletePackCandidate(pack, deleteBeforeMs, result))) continue;
+		result.wouldDelete += 1;
+		result.bytes += pack.bytes;
+	}
+	// A live write renames its staging file away within milliseconds, and a sweep restores or deletes a
+	// staged pack at once; one past the grace was left by a killed process and nothing will claim it.
+	for (const file of [...staging, ...packStaging]) {
 		if (file.mtimeMs > deleteBeforeMs) continue;
 		result.wouldDelete += 1;
 		result.bytes += file.bytes;
