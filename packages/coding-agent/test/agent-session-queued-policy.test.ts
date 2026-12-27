@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { setImmediate } from "node:timers/promises";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Context, ImageContent } from "@oh-my-pi/pi-ai";
@@ -389,6 +388,7 @@ describe("queued user delivery policy", () => {
 
 	it("discards older real mnemopi background recall when a tool-tail user preparation takes ownership", async () => {
 		const background = gate();
+		const backgroundRecall = vi.spyOn(MnemopiSessionState.prototype, "maybeRecallOnAgentStart");
 		const fx = await setupMemory("mnemopi", async attempt => {
 			if (attempt === 1) await background.pause();
 			return `overlap-recall-${attempt}`;
@@ -408,8 +408,8 @@ describe("queued user delivery policy", () => {
 		await policy.started.promise;
 		expect(fx.recalls()).toBe(2);
 		background.release.resolve();
-		// Drain the fulfilled lookup's promise chain without waiting for elapsed wall-clock time.
-		await setImmediate();
+		// Settles once the older recall has been adopted or discarded.
+		await backgroundRecall.mock.results[0]!.value;
 		session.clearQueue({ forInterrupt: true });
 		const abort = session.abort();
 		policy.release.resolve();
