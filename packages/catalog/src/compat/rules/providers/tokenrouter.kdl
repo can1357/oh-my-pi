@@ -22,4 +22,12 @@ provider "tokenrouter" {
 			limits context=1050000 max-tokens=128000
 		}
 	}
+
+	models "openai/gpt-6-sol" {
+		long-context-cost {
+			input-threshold 272000
+			multiplier 2
+			output-multiplier 1.5
+		}
+	}
 }

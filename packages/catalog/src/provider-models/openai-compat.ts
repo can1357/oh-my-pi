@@ -40,7 +40,9 @@ import {
 	SAMPLING_PARAMETER_NAMES,
 	type Api,
 	type FetchImpl,
+	type LongContextTokenCost,
 	type Model,
+	type ModelCost,
 	type ModelKind,
 	type ModelSpec,
 	type OpenAICompat,
@@ -6447,6 +6449,9 @@ export function sarvamModelManagerOptions(config?: SimpleProviderConfig): ModelM
 // ---------------------------------------------------------------------------
 
 const TOKENROUTER_USD_PER_MILLION_RATIO = 2;
+const TOKENROUTER_PRICING_TIMEOUT_MS = 5_000;
+const TOKENROUTER_DEFAULT_CACHE_READ_RATIO = 1;
+const TOKENROUTER_DEFAULT_CACHE_WRITE_RATIO = 1.25;
 
 function roundTokenRouterRate(value: number): number {
 	return Number(value.toFixed(8));
@@ -6487,7 +6492,53 @@ function resolveTokenRouterGroupRatio(row: Record<string, unknown>, groupRatios:
 	return 1;
 }
 
-function parseTokenRouterPricingRow(row: unknown, groupRatios: Record<string, number>): TokenCost | undefined {
+function parseTokenRouterLongContextLeg(raw: unknown): { minTokens?: number; pricePerUnit: number } | undefined {
+	if (!Array.isArray(raw) || raw.length < 2) return undefined;
+	const second = raw[1];
+	if (!isRecord(second)) return undefined;
+	const pricePerUnit = toNumber(second.pricePerUnit);
+	if (pricePerUnit === undefined || pricePerUnit < 0) return undefined;
+	const minTokens = toPositiveNumber(second.minTokens, null) ?? undefined;
+	return { minTokens, pricePerUnit };
+}
+
+function parseTokenRouterLongContext(
+	tieredRow: unknown,
+	groupRatio: number,
+	completionRatio: number,
+	cacheRatio: number,
+	createCacheRatio: number,
+): LongContextTokenCost | undefined {
+	if (!isRecord(tieredRow)) return undefined;
+	const inputLeg = parseTokenRouterLongContextLeg(tieredRow.input);
+	if (!inputLeg || inputLeg.minTokens === undefined) return undefined;
+	const input = roundTokenRouterRate(inputLeg.pricePerUnit * groupRatio);
+	const outputLeg = parseTokenRouterLongContextLeg(tieredRow.output);
+	const cacheReadLeg = parseTokenRouterLongContextLeg(tieredRow.cache_read);
+	const cacheWriteLeg = parseTokenRouterLongContextLeg(tieredRow.cache_write);
+	return {
+		inputThreshold: inputLeg.minTokens,
+		input,
+		output:
+			outputLeg !== undefined
+				? roundTokenRouterRate(outputLeg.pricePerUnit * groupRatio)
+				: roundTokenRouterRate(input * completionRatio),
+		cacheRead:
+			cacheReadLeg !== undefined
+				? roundTokenRouterRate(cacheReadLeg.pricePerUnit * groupRatio)
+				: roundTokenRouterRate(input * cacheRatio),
+		cacheWrite:
+			cacheWriteLeg !== undefined
+				? roundTokenRouterRate(cacheWriteLeg.pricePerUnit * groupRatio)
+				: roundTokenRouterRate(input * createCacheRatio),
+	};
+}
+
+function parseTokenRouterPricingRow(
+	row: unknown,
+	groupRatios: Record<string, number>,
+	tieredRow?: unknown,
+): ModelCost | undefined {
 	if (!isRecord(row) || row.quota_type !== 0) return undefined;
 	const modelRatio = toNumber(row.model_ratio);
 	if (modelRatio === undefined || modelRatio < 0) return undefined;
@@ -6497,14 +6548,23 @@ function parseTokenRouterPricingRow(row: unknown, groupRatios: Record<string, nu
 	const completionRatio = rawCompletionRatio !== undefined && rawCompletionRatio >= 0 ? rawCompletionRatio : 1;
 	const output = roundTokenRouterRate(input * completionRatio);
 	const rawCacheRatio = toNumber(row.cache_ratio);
-	const cacheRatio = rawCacheRatio !== undefined && rawCacheRatio >= 0 ? rawCacheRatio : 0;
+	const cacheRatio =
+		rawCacheRatio !== undefined && rawCacheRatio >= 0 ? rawCacheRatio : TOKENROUTER_DEFAULT_CACHE_READ_RATIO;
 	const rawCreateCacheRatio = toNumber(row.create_cache_ratio);
-	const createCacheRatio = rawCreateCacheRatio !== undefined && rawCreateCacheRatio >= 0 ? rawCreateCacheRatio : 0;
+	const createCacheRatio =
+		rawCreateCacheRatio !== undefined && rawCreateCacheRatio >= 0
+			? rawCreateCacheRatio
+			: TOKENROUTER_DEFAULT_CACHE_WRITE_RATIO;
+	const longContext =
+		modelRatio > 0
+			? parseTokenRouterLongContext(tieredRow, groupRatio, completionRatio, cacheRatio, createCacheRatio)
+			: undefined;
 	return {
 		input,
 		output,
 		cacheRead: roundTokenRouterRate(input * cacheRatio),
 		cacheWrite: roundTokenRouterRate(input * createCacheRatio),
+		...(longContext && { longContext }),
 	};
 }
 
@@ -6518,19 +6578,26 @@ function parseTokenRouterGroupRatios(raw: unknown): Record<string, number> {
 	return ratios;
 }
 
-async function fetchTokenRouterPricing(baseUrl: string, fetchImpl?: FetchImpl): Promise<Map<string, TokenCost>> {
-	const prices = new Map<string, TokenCost>();
+async function fetchTokenRouterPricing(baseUrl: string, fetchImpl?: FetchImpl): Promise<Map<string, ModelCost>> {
+	const prices = new Map<string, ModelCost>();
+	const url = `${withoutV1Suffix(baseUrl)}/api/pricing`;
 	try {
-		const response = await discoveryFetch(fetchImpl)(`${withoutV1Suffix(baseUrl)}/api/pricing`, {
-			headers: { Accept: "application/json" },
-		});
-		if (!response.ok) return prices;
-		const payload: unknown = await response.json();
+		const payload: unknown = await withOpenAICompatibleDiscoveryTimeout(
+			TOKENROUTER_PRICING_TIMEOUT_MS,
+			async signal => {
+				const response = await discoveryFetch(fetchImpl)(url, {
+					headers: { Accept: "application/json" },
+					signal,
+				});
+				return response.ok ? response.json() : undefined;
+			},
+		);
 		if (!isRecord(payload) || !Array.isArray(payload.data)) return prices;
 		const groupRatios = parseTokenRouterGroupRatios(payload.group_ratio);
+		const tieredPricing = isRecord(payload.tiered_pricing) ? payload.tiered_pricing : undefined;
 		for (const row of payload.data) {
 			if (!isRecord(row) || typeof row.model_name !== "string") continue;
-			const cost = parseTokenRouterPricingRow(row, groupRatios);
+			const cost = parseTokenRouterPricingRow(row, groupRatios, tieredPricing?.[row.model_name]);
 			if (cost) prices.set(row.model_name, cost);
 		}
 	} catch {
@@ -6565,7 +6632,21 @@ export function tokenRouterModelManagerOptions(
 		dynamicModelsAuthoritative: true,
 		requireApiKey: true,
 		filterModel: (entry, model) => isTokenRouterOpenAIChatEntry(entry) && !isExcludedModel("tokenrouter", model.id),
-		mapModel: mapWithBundledReference,
+		mapModel: (entry, defaults, reference) => {
+			const mapped = reference
+				? mapWithBundledReference(entry, defaults, reference)
+				: (mapWithCanonicalReference(entry, defaults, false) ??
+					mapWithBundledReference(entry, defaults, undefined));
+			const contextWindow = toPositiveNumber(entry.context_length, mapped.contextWindow);
+			return {
+				...mapped,
+				contextWindow,
+				maxTokens:
+					mapped.maxTokens != null && contextWindow != null
+						? Math.min(mapped.maxTokens, contextWindow)
+						: mapped.maxTokens,
+			};
+		},
 	});
 	const fetchBaseModels = base.fetchDynamicModels;
 	if (!fetchBaseModels) return base;
