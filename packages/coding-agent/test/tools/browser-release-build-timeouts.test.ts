@@ -1,5 +1,7 @@
 import { scheduler } from "node:timers/promises";
 import { afterAll, describe, expect, test, vi } from "bun:test";
+import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
+import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { isPuppeteerTimeout, loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { navigateMainFrame } from "@oh-my-pi/pi-coding-agent/tools/browser/navigation";
 import { getTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
@@ -106,4 +108,112 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser timeouts with release-build class 
 		});
 		expect(details).toMatchObject({ value: `${baseUrl}/start` });
 	}, 60_000);
+
+	test("Puppeteer's own selector timeout is TimeoutError in tab.run and in Eval without renaming the class", async () => {
+		const invoke = createHost();
+		const name = "minified-selector-timeout";
+		// Force an inline worker so this process and the tab worker share one TimeoutError class.
+		const workerDescriptor = Object.getOwnPropertyDescriptor(globalThis, "Worker")!;
+		Object.defineProperty(globalThis, "Worker", {
+			...workerDescriptor,
+			value: function UnavailableWorker(): never {
+				throw new Error("Worker threads unavailable");
+			},
+		});
+		try {
+			await invoke({ action: "open", name, url: `${baseUrl}/start` });
+		} finally {
+			Object.defineProperty(globalThis, "Worker", workerDescriptor);
+		}
+		expect(getTab(name)).toMatchObject({ worker: { mode: "inline" } });
+
+		const innerWaitCode = [
+			"try {",
+			'\tawait page.waitForSelector(".missing", { timeout: 50 });',
+			'\treturn { name: "NO_TIMEOUT", headerOk: false };',
+			"} catch (error) {",
+			'\treturn { name: error.name, headerOk: String(error.stack).split("\\n")[0] === "TimeoutError: " + error.message };',
+			"}",
+		].join("\n");
+		const outerWaitCode = 'await page.waitForSelector(".missing", { timeout: 50 });';
+
+		const nameDescriptor = Object.getOwnPropertyDescriptor(TimeoutError, "name")!;
+		Object.defineProperty(TimeoutError, "name", { ...nameDescriptor, value: "Og" });
+		try {
+			const session = managedChromiumSession();
+			const prelude = createBrowserPrelude(session);
+			session.getEvalPreludes = () => [prelude];
+			const result = await executeJs(
+				[
+					`const tab = browser.tab(${JSON.stringify(name)});`,
+					`const inner = await tab.run(${JSON.stringify(innerWaitCode)}, { timeout: 5 });`,
+					'let outer = { name: "NO_TIMEOUT", headerOk: false };',
+					"try {",
+					`\tawait tab.run(${JSON.stringify(outerWaitCode)}, { timeout: 5 });`,
+					"} catch (error) {",
+					'\touter = { name: error.name, headerOk: String(error.stack).split("\\n")[0] === "TimeoutError: " + error.message };',
+					"}",
+					'print("INNER_NAME " + inner.name);',
+					'print("INNER_HEADER_OK " + inner.headerOk);',
+					'print("OUTER_NAME " + outer.name);',
+					'print("OUTER_HEADER_OK " + outer.headerOk);',
+				].join("\n"),
+				{ cwd: session.cwd, sessionId: `browser-timeout-${crypto.randomUUID()}`, session, timeoutMs: 30_000 },
+			);
+			expect(result.exitCode).toBe(0);
+			expect(reportedField(result.output, "INNER_NAME")).toBe("TimeoutError");
+			expect(reportedField(result.output, "INNER_HEADER_OK")).toBe("true");
+			expect(reportedField(result.output, "OUTER_NAME")).toBe("TimeoutError");
+			expect(reportedField(result.output, "OUTER_HEADER_OK")).toBe("true");
+			// The shared class keeps its own name: each timeout gets its name at construction.
+			expect(TimeoutError.name).toBe("Og");
+		} finally {
+			Object.defineProperty(TimeoutError, "name", nameDescriptor);
+		}
+	}, 60_000);
+
+	test("a Puppeteer timeout tagged with a regex-like name still reaches Eval as TimeoutError", async () => {
+		const invoke = createHost();
+		const name = "tagged-selector-timeout";
+		// A real worker thread isolates a worker failure from the test runner.
+		await invoke({ action: "open", name, url: `${baseUrl}/start` });
+		expect(getTab(name)).toMatchObject({ worker: { mode: "worker" } });
+
+		const taggedRethrowCode = [
+			"try {",
+			'\tawait page.waitForSelector(".missing", { timeout: 50 });',
+			"} catch (error) {",
+			'\terror.name = "TimeoutError [checkout";',
+			"\tthrow error;",
+			"}",
+		].join("\n");
+		const session = managedChromiumSession();
+		const prelude = createBrowserPrelude(session);
+		session.getEvalPreludes = () => [prelude];
+		const result = await executeJs(
+			[
+				`const tab = browser.tab(${JSON.stringify(name)});`,
+				'let outer = { name: "NO_TIMEOUT", messageOk: false, headerOk: false };',
+				"try {",
+				`\tawait tab.run(${JSON.stringify(taggedRethrowCode)}, { timeout: 5 });`,
+				"} catch (error) {",
+				'\touter = { name: error.name, messageOk: error.message.includes("Waiting for selector"), headerOk: String(error.stack).split("\\n")[0] === "TimeoutError: " + error.message };',
+				"}",
+				'print("OUTER_NAME " + outer.name);',
+				'print("OUTER_MESSAGE_OK " + outer.messageOk);',
+				'print("OUTER_HEADER_OK " + outer.headerOk);',
+			].join("\n"),
+			{ cwd: session.cwd, sessionId: `browser-timeout-${crypto.randomUUID()}`, session, timeoutMs: 30_000 },
+		);
+		expect(result.exitCode).toBe(0);
+		expect(reportedField(result.output, "OUTER_NAME")).toBe("TimeoutError");
+		expect(reportedField(result.output, "OUTER_MESSAGE_OK")).toBe("true");
+		expect(reportedField(result.output, "OUTER_HEADER_OK")).toBe("true");
+	}, 60_000);
 });
+
+function reportedField(output: string, key: string): string {
+	const line = output.split("\n").find(entry => entry.startsWith(`${key} `));
+	if (line === undefined) throw new Error(`Eval cell did not report ${key}:\n${output}`);
+	return line.slice(key.length + 1).trim();
+}

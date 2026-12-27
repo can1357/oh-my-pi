@@ -685,6 +685,22 @@ index 38bb499dcd2e811ca2e8ae98c2ac4ed33f6fa0e9..23710433f0419ceaf58443d62ae719c3
      }
      /**
       * Network manager for workers that are not owned by a page (service and
+diff --git a/lib/puppeteer/common/Errors.js b/lib/puppeteer/common/Errors.js
+index 6fe8bc85721854d43b5179024208753a74fa625b..2e0277814780a5e98857a54dd4bf98545d8dba70 100644
+--- a/lib/puppeteer/common/Errors.js
++++ b/lib/puppeteer/common/Errors.js
+@@ -34,6 +34,11 @@
+  * @public
+  */
+ export class TimeoutError extends PuppeteerError {
++    constructor(message, options) {
++        super(message, options);
++        // Keep TimeoutError's reported name stable even when a bundler minifies the class name.
++        this.name = 'TimeoutError';
++    }
+ }
+ /**
+  * TouchError is thrown when an attempt is made to move or end a touch that does
 diff --git a/lib/puppeteer/common/QueryHandler.js b/lib/puppeteer/common/QueryHandler.js
 index 8c406cf90e0f9d899efaa5acb6a636a86f32e37e..185ef5954b2b95b708855ed68e8327a8c51f9e70 100644
 --- a/lib/puppeteer/common/QueryHandler.js

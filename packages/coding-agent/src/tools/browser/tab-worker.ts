@@ -79,7 +79,6 @@ import {
 	isPuppeteerTargetClose,
 	isPuppeteerTimeout,
 	loadPuppeteerInWorker,
-	restoreTimeoutErrorName,
 	loadedKnownDevices,
 	loadedNetworkConditions,
 	privateTargetId,
@@ -1618,13 +1617,15 @@ function createRunPageScope(page: Page, restoreInterception: () => Promise<void>
 }
 
 /** `name`/`stack` of `error` as they should cross the worker boundary: a Puppeteer timeout is
- * always `TimeoutError`, even when a release build renamed its class before the error was created. */
+ * always `TimeoutError`, even if a script rewrote its `name` before rethrowing it. */
 function timeoutNormalized(error: Error): { name: string; stack: string | undefined } {
 	if (!isPuppeteerTimeout(error)) return { name: error.name, stack: error.stack };
-	return {
-		name: "TimeoutError",
-		stack: error.stack?.replace(new RegExp(`^${error.name}:`, "u"), "TimeoutError:"),
-	};
+	let stack = error.stack;
+	if (stack !== undefined && error.name !== "") {
+		const prefix = `${error.name}:`;
+		if (stack.startsWith(prefix)) stack = `TimeoutError:${stack.slice(prefix.length)}`;
+	}
+	return { name: "TimeoutError", stack };
 }
 
 function errorPayload(error: unknown): RunErrorPayload {
@@ -2821,11 +2822,6 @@ export class WorkerCore {
 		let runPage: RunPageScope | undefined;
 		try {
 			throwIfAborted(signal);
-			// A release build may have renamed Puppeteer's `TimeoutError` class, and Puppeteer
-			// names each timeout after its class; repair it before the run so waits Puppeteer
-			// itself times out keep `name === "TimeoutError"` inside the run as well as across
-			// the boundary. Cheap when already correct.
-			restoreTimeoutErrorName();
 			await untilAborted(signal, () => this.#emulation?.reapply() ?? Promise.resolve());
 			this.#nativeWindows?.beginCall(this.#dialogs?.state().open === true, {
 				computer: msg.session.computerWindows === true,
