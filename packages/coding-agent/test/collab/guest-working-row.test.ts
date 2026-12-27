@@ -118,6 +118,15 @@ it.each([7 * MINUTE, -7 * MINUTE])("counts from the host's times when its clock 
 	expect(guest.ages()).toEqual([0, 20 * 60]);
 });
 
+it.each([7 * MINUTE, -7 * MINUTE])("times the host's open wait when its clock is %p ms ahead", async ahead => {
+	const run = { isStreaming: true, runStartedAt: hostAgo(20, ahead), lastPromptAt: hostAgo(5, ahead) };
+	const guest = await guestRow({ ...run, userWaits: { ms: MINUTE, since: hostAgo(2, ahead) } }, ahead);
+	expect(guest.ages()).toEqual([2 * 60, 20 * 60]);
+
+	await guest.report({ ...run, userWaits: { ms: 3 * MINUTE } });
+	expect(guest.ages()).toEqual([2 * 60, 20 * 60]);
+});
+
 it("takes an older host's times as they are", async () => {
 	const guest = await guestRow({ isStreaming: true, runStartedAt: hostAgo(20), lastPromptAt: hostAgo(5) });
 	expect(guest.ages()).toEqual([5 * 60, 20 * 60]);

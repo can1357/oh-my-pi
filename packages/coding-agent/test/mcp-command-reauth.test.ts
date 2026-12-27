@@ -232,9 +232,11 @@ describe("/mcp auth commands", () => {
 			const authUrls = loginViaAuthUrl();
 			const { controller, showError } = createController();
 
-			const updated = await controller.handleMCPAuthChallenge("envserver", {
-				wwwAuthenticate: [`Bearer resource_metadata="${resourceMetadataUrl}" scope="orders.read"`],
-			});
+			const updated = await controller.handleMCPAuthChallenge(
+				"envserver",
+				{ wwwAuthenticate: [`Bearer resource_metadata="${resourceMetadataUrl}" scope="orders.read"`] },
+				dialog => dialog(),
+			);
 
 			expect(updated).toEqual(expect.objectContaining({ type: "http", url: RAW_SERVER_URL }));
 			expect(showError).not.toHaveBeenCalled();

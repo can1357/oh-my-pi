@@ -165,11 +165,6 @@ function ownKeys(node: UiNode): UiNode {
 	return node;
 }
 
-/** Reports a dialog's view gone however it closed, after a queued dialog that follows it is up: no gap between their waits. */
-function leftScreen(options: Pick<ExtensionUIDialogOptions, "onScreen"> | undefined): () => void {
-	return () => queueMicrotask(() => options?.onScreen?.(false));
-}
-
 /** Overlay focus on the first node of `kinds` (in order of preference) inside the view, else its root. */
 function focusKind(...kinds: string[]): OverlayOptions {
 	return {
@@ -276,6 +271,7 @@ export class ExtensionUiController {
 	async initHooksAndCustomTools(): Promise<void> {
 		const uiContext: ExtensionHostUIContext = {
 			timeoutStartsOnPresentation: true,
+			reportsOnScreen: true,
 			supportsEditor: true,
 			select: (title, options, dialogOptions) => this.showCollabAwareSelector(title, options, dialogOptions),
 			searchSelect: (title, source, dialogOptions) => this.showSearchSelector(title, source, dialogOptions),
@@ -386,7 +382,7 @@ export class ExtensionUiController {
 				`${confirmation.from} has ${reserve}. Switch to ${confirmation.to}? Choose No to keep using the current plan.`,
 				{ signal, onScreen },
 			);
-		});
+		}, uiContext);
 		this.#unsubscribeBeforeSessionSwitch?.();
 		this.#unsubscribeBeforeSessionSwitch = this.ctx.session.onBeforeSessionSwitchHooks(() =>
 			this.#stageSessionSwitchTeardown(),
@@ -822,8 +818,7 @@ export class ExtensionUiController {
 		const signal = options?.signal;
 		const host = this.ctx.collabHost;
 		const remoteAbort = new AbortController();
-		// The local dialog starts right after the guests' copies go out, and says so itself if it has to queue.
-		const shown = { local: true, guest: false };
+		const shown = { local: false, guest: false };
 		const report = (side: "local" | "guest", onScreen: boolean): void => {
 			shown[side] = onScreen;
 			options?.onScreen?.(shown.local || shown.guest);
@@ -1588,7 +1583,7 @@ export class ExtensionUiController {
 		dialogOptions?: InteractiveSelectorDialogOptions,
 		extra?: { slider?: HookSelectorSlider; kind?: DialogKind; confirm?: boolean },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions, settle => {
+		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions, (settle, closed) => {
 			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
 			// Left/Right report the key, then dismiss the selector.
 			const thenCancel = (key: "onLeft" | "onRight") =>
@@ -1613,7 +1608,7 @@ export class ExtensionUiController {
 						maxVisible,
 						slider: extra?.slider,
 					}),
-				{ ...focusKind("picker", "list"), onClose: leftScreen(dialogOptions) },
+				{ ...focusKind("picker", "list"), onClose: closed },
 			);
 			return () => this.hideHookSelector();
 		});
@@ -1628,7 +1623,7 @@ export class ExtensionUiController {
 		source: ExtensionUISearchSource<T>,
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<T | undefined> {
-		return this.#presentDialog<T>({ kind: "question", msg: title }, dialogOptions, settle => {
+		return this.#presentDialog<T>({ kind: "question", msg: title }, dialogOptions, (settle, closed) => {
 			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
 			this.ctx.hookSelector = this.#showEditorAreaDialog(
 				() =>
@@ -1642,7 +1637,7 @@ export class ExtensionUiController {
 						anchor: this.ctx.shell.native() ? "composer" : undefined,
 						windowed: () => this.ctx.shell.native() && this.ctx.shell.host?.feature("window") === true,
 					}),
-				{ ...focusKind("picker", "list"), onClose: leftScreen(dialogOptions) },
+				{ ...focusKind("picker", "list"), onClose: closed },
 			);
 			return () => this.hideHookSelector();
 		});
@@ -1674,7 +1669,7 @@ export class ExtensionUiController {
 		dialogOptions?: ExtensionUIDialogOptions,
 		extra?: { kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions, settle => {
+		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions, (settle, closed) => {
 			this.ctx.hookInput = this.#showEditorAreaDialog(
 				() =>
 					HookInput({
@@ -1688,7 +1683,7 @@ export class ExtensionUiController {
 						onSubmit: value => settle(value),
 						onCancel: () => settle(undefined),
 					}),
-				{ ...focusKind("input"), onClose: leftScreen(dialogOptions) },
+				{ ...focusKind("input"), onClose: closed },
 			);
 			return () => this.hideHookInput();
 		});
@@ -1729,7 +1724,7 @@ export class ExtensionUiController {
 		dialogOptions?: ExtensionUIDialogOptions,
 		extra?: { promptStyle?: boolean; kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions, settle => {
+		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions, (settle, closed) => {
 			this.ctx.hookEditor = this.#showEditorAreaDialog(
 				() =>
 					HookEditor({
@@ -1745,7 +1740,7 @@ export class ExtensionUiController {
 						onSubmit: value => settle(value),
 						onCancel: () => settle(undefined),
 					}),
-				{ ...focusKind("editor"), onClose: leftScreen(dialogOptions) },
+				{ ...focusKind("editor"), onClose: closed },
 			);
 			return () => this.hideHookEditor();
 		});
@@ -1813,9 +1808,11 @@ export class ExtensionUiController {
 							onError: error => this.#reportRenderError("custom view", error),
 						}) ?? [],
 					);
-				options?.onScreen?.(true);
+				let gone: (() => void) | undefined;
+				const onClose = () => gone?.();
 				if (!options?.overlay) {
-					handle = this.#showEditorAreaDialog(view, { focus: ownKeys, onClose: leftScreen(options) });
+					handle = this.#showEditorAreaDialog(view, { focus: ownKeys, onClose });
+					gone = this.#reportShown(options);
 					return;
 				}
 				const fullscreen = options.fullscreen === true;
@@ -1826,8 +1823,9 @@ export class ExtensionUiController {
 					focus: root => ownKeys(node && node !== root ? node : (root.children()[0] ?? root)),
 					blockUnderlyingFocus: fullscreen && !native,
 					mouse: options.mouse,
-					onClose: leftScreen(options),
+					onClose,
 				});
+				gone = this.#reportShown(options, handle.node);
 				options.onHandle?.({
 					get closed() {
 						return handle?.closed ?? true;
@@ -2021,14 +2019,15 @@ export class ExtensionUiController {
 
 	/**
 	 * Present a modal dialog in the composer's place: `present` shows it, given the `settle` its view
-	 * fires, and returns its hide. A second dialog would orphan the first, so they queue (FIFO); a
-	 * request aborted before its turn resolves `undefined` unshown. While presented, the run reports
-	 * `blocked` on `prompt` (OSC 7501 and the title), unless the user opened it (`user`).
+	 * fires and the `closed` it calls when it is gone, and returns its hide. A second dialog would orphan
+	 * the first, so they queue (FIFO); a request aborted before its turn resolves `undefined` unshown.
+	 * While presented, the run reports `blocked` on `prompt` (OSC 7501 and the title), unless the user
+	 * opened it (`user`).
 	 */
 	#presentDialog<T = string>(
 		prompt: { readonly kind: DialogKind; readonly msg?: string },
 		options: Pick<ExtensionUIDialogOptions, "signal" | "onScreen"> | undefined,
-		present: (settle: (value: T | undefined) => void) => () => void,
+		present: (settle: (value: T | undefined) => void, closed: () => void) => () => void,
 	): Promise<T | undefined> {
 		const signal = options?.signal;
 		const { promise, resolve, reject } = Promise.withResolvers<T | undefined>();
@@ -2036,6 +2035,7 @@ export class ExtensionUiController {
 		let started = false;
 		let hide: (() => void) | undefined;
 		let release: (() => void) | undefined;
+		let gone: (() => void) | undefined;
 
 		const onAbort = (): void => settle(undefined);
 		// Present the next dialog before releasing this one, so no `working`/`done` report slips out between.
@@ -2050,6 +2050,7 @@ export class ExtensionUiController {
 			signal?.removeEventListener("abort", onAbort);
 			if (started) {
 				hide?.();
+				gone?.();
 				handOff();
 			}
 			resolve(value);
@@ -2060,15 +2061,16 @@ export class ExtensionUiController {
 			if (settled) return this.#advanceDialogQueue();
 			started = true;
 			this.#dialogActive = true;
-			options?.onScreen?.(true);
+			gone = this.#reportShown(options);
 			// Held before `present` so a synchronous settle still releases it.
 			const { kind, msg } = prompt;
 			if (kind !== "user") release = holdBlockedStatus({ state: "blocked", kind, msg });
 			try {
-				hide = present(settle);
+				hide = present(settle, gone);
 			} catch (error) {
 				settled = true;
 				signal?.removeEventListener("abort", onAbort);
+				gone();
 				handOff();
 				reject(error);
 			}
@@ -2084,6 +2086,24 @@ export class ExtensionUiController {
 			this.#dialogQueue.push(startPresentation);
 		} else startPresentation();
 		return promise;
+	}
+
+	/**
+	 * Report a mounted dialog on screen while no full-screen layer hides it: `layer` for one that is a layer itself, else
+	 * it is under all of them. The returned function reports it gone, once a queued dialog that follows it is up: no gap
+	 * between their waits.
+	 */
+	#reportShown(options: Pick<ExtensionUIDialogOptions, "onScreen"> | undefined, layer?: UiNode): () => void {
+		const onScreen = options?.onScreen;
+		if (!onScreen) return () => {};
+		const stop = this.ctx.shell.watchShown(layer, onScreen);
+		let gone = false;
+		return () => {
+			if (gone) return;
+			gone = true;
+			stop();
+			queueMicrotask(() => onScreen(false));
+		};
 	}
 
 	#advanceDialogQueue(): void {

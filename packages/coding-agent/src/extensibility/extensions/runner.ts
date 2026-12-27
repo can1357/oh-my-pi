@@ -2368,6 +2368,7 @@ export class ExtensionRunner {
 				ui: delegation.context.ui,
 				hasUI: delegation.context.hasUI,
 				toolCall: delegation.context.toolCall,
+				waitForUser: delegation.context.waitForUser,
 			},
 			invokeTool:
 				delegation !== undefined && this.hasNativeTool(delegation.toolName)

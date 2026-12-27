@@ -18,6 +18,7 @@
  */
 import {
 	type Accessor,
+	computed,
 	createRoot,
 	createSurface,
 	effect,
@@ -35,7 +36,8 @@ import {
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
-import type { TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
+import { pageLayer } from "@oh-my-pi/pi-tui/native/screens";
+import { fullscreenLayer, type TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 
@@ -149,6 +151,26 @@ export class Shell {
 
 	/** Whether Tern renders the UI natively (reactive; false until started). */
 	readonly native: Accessor<boolean> = () => this.#native();
+
+	/**
+	 * Tell `report`, at once and on every change, whether `node` can be seen: a layer, or (undefined) what lies under all
+	 * of them. A layer above it that fills the screen hides it. Returns the stop.
+	 */
+	watchShown(node: UiNode | undefined, report: (shown: boolean) => void): () => void {
+		return createRoot(dispose => {
+			const shown = computed(() => {
+				const layer = this.overlays.nodes();
+				const cover = this.#native() ? pageLayer(layer) : fullscreenLayer(layer);
+				const at = node ? layer.indexOf(node) : -1;
+				return node && at < 0 ? false : cover <= at;
+			});
+			effect(() => {
+				const now = shown();
+				untrack(() => report(now));
+			});
+			return dispose;
+		});
+	}
 
 	/** The terminal's clock (`hour12` from Tern's hello; undefined in a plain terminal or before start). */
 	readonly hour12: Accessor<boolean | undefined> = () => this.#hour12();

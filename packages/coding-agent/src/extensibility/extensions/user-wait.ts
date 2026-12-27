@@ -62,8 +62,9 @@ export function userOpenedUI(ui: ExtensionUIContext, userOpened: UserOpened): Ex
 }
 
 /**
- * `ui` with each dialog run through `track`, as `timed` when its options give it a deadline (`ask.timeout`), and told
- * when the host takes it off the screen. Every other member passes through. Members are read from `ui` on every
+ * `ui` with each dialog run through `track`, as `timed` when its options give it a deadline (`ask.timeout`). Where the
+ * host reports what is on screen ({@link ExtensionUIContext.reportsOnScreen}), a dialog is a wait only while it is;
+ * elsewhere it is one until it settles. Every other member passes through. Members are read from `ui` on every
  * access, so one it replaces later is the one called.
  */
 export function trackUserWaits(ui: ExtensionUIContext, track: UserWaitTracker): ExtensionUIContext {
@@ -81,16 +82,14 @@ export function trackUserWaits(ui: ExtensionUIContext, track: UserWaitTracker): 
 					? value.bind(target)
 					: (...args) => {
 							const options = isRecord(args[at]) ? args[at] : undefined;
+							const timed = typeof options?.timeout === "number" && options.timeout > 0;
+							if (target.reportsOnScreen !== true) return track(() => value.apply(target, args), { timed });
 							const call = (onScreen: OnScreen) => {
 								const passed = [...args];
 								passed[at] = { ...options, onScreen };
 								return value.apply(target, passed);
 							};
-							return track(call, {
-								timed: typeof options?.timeout === "number" && options.timeout > 0,
-								// An extension builds its view first.
-								shownLater: property === "custom",
-							});
+							return track(call, { timed, shownLater: true });
 						};
 			methods.set(property, { value: value as Method, method });
 			return method;

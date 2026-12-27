@@ -306,6 +306,11 @@ function isFullscreen(node: UiNode): boolean {
 	return node.kind === "overlay" && "size" in props && props.size === "full";
 }
 
+/** Index of the layer that fills the screen, hiding what is under it; -1 without one. */
+export function fullscreenLayer(layer: readonly UiNode[]): number {
+	return layer.findLastIndex(isFullscreen);
+}
+
 /**
  * Columns a non-fullscreen overlay takes: its `size` fraction of the screen,
  * or the terminal-only `term.width` (`"full"`, or a cell count) for sheets
@@ -1147,7 +1152,7 @@ export class TermBackend {
 			if (block.cursor) cursor = { row: top + block.cursor.row, col: left + block.cursor.col };
 			for (const hit of block.hits ?? []) hits.push({ hit, top, left });
 		};
-		const fullscreenAt = layer.findLastIndex(isFullscreen);
+		const fullscreenAt = fullscreenLayer(layer);
 		const screen = this.#options.screen?.() ?? "inline";
 		if (this.#search && (flush || !this.#searchable())) this.#closeSearch();
 		if (fullscreenAt !== -1) {

@@ -146,6 +146,19 @@ describe("InteractiveMode live working label", () => {
 		} as typeof h.mode.collabGuest);
 		expect(times()).toEqual([start + 2_500_000, start + 1_000_000]);
 		expect(statusRows().join()).toContain("Waiting for you");
+		// The wait covers a retry or compaction row; its times follow the setting like the turn's.
+		for (const kind of ["retry", "compaction"] as const) {
+			h.mode.showWorking(kind, { label: "A step of the run", startedAt: start });
+			for (const [origin, runStartedAt] of [
+				["prompt", undefined],
+				["both", start + 1_000_000],
+			] as const) {
+				cfgDisplayWorkingTime.set(h.session.settings, origin);
+				await Bun.sleep(0);
+				expect(shownTimes()).toEqual([start + 2_500_000, runStartedAt]);
+			}
+			h.mode.clearWorking(kind);
+		}
 		guest.mockRestore();
 	});
 

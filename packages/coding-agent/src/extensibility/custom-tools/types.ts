@@ -81,6 +81,9 @@ export interface CustomToolAPI {
 	pushPendingAction(action: CustomToolPendingAction): void;
 }
 
+/** Runs `dialog`, which settles once the user is done with it, as a wait of one session for the user. */
+export type WaitForUser = (dialog: () => Promise<void>) => Promise<void>;
+
 /**
  * Context passed to tool execute and onSession callbacks.
  * Provides access to session state and model information.
@@ -110,6 +113,8 @@ export interface CustomToolContext {
 	ui?: AgentToolContext["ui"];
 	/** Whether {@link ui} can reach the user for this call. */
 	hasUI?: boolean;
+	/** Run a wait for the user that omp shows for this call (an MCP sign-in) as the calling session's. */
+	waitForUser?: WaitForUser;
 	/** The calling tool call, for its steering signal. */
 	toolCall?: AgentToolContext["toolCall"];
 }

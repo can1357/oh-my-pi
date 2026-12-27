@@ -98,6 +98,11 @@ function topPage(layer: readonly UiNode[]): Page | undefined {
 	return undefined;
 }
 
+/** Index of the layer Tern draws as a page, hiding what is under it; -1 without one. */
+export function pageLayer(layer: readonly UiNode[]): number {
+	return topPage(layer)?.index ?? -1;
+}
+
 function samePage(a: Page | undefined, b: Page | undefined): boolean {
 	return a?.node === b?.node && a?.index === b?.index && a?.role === b?.role && a?.dock === b?.dock;
 }

@@ -325,6 +325,21 @@ describe("InteractiveMode plan review rendering", () => {
 		await vi.waitFor(() => expect(counted).toEqual([counts]));
 	});
 
+	it("reports a review off the screen while Settings hides it", async () => {
+		await planReady();
+		const shown: boolean[] = [];
+		vi.spyOn(session, "waitForUser").mockImplementation(dialog => dialog(onScreen => void shown.push(onScreen)));
+		const review = approve();
+		await vi.waitFor(() => expect(shown).toEqual([true]));
+		mode.showSettingsSelector();
+		await vi.waitFor(() => expect(shown).toEqual([true, false]));
+		mode.shell.overlays.top()!.close();
+		expect(shown).toEqual([true, false, true]);
+		mode.shell.overlays.closeAll();
+		mode.stop();
+		await review;
+	});
+
 	/** Context usage of `tokens` against `fixedWindow`, or against whatever window the caller measures. */
 	function contextUsage(tokens: number | undefined, fixedWindow?: number) {
 		return vi.spyOn(session, "getContextUsage").mockImplementation(options => {

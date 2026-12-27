@@ -1572,6 +1572,7 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 		ui: ctx.toolContext?.ui,
 		hasUI: ctx.toolContext?.hasUI,
 		toolCall: ctx.toolContext?.toolCall,
+		waitForUser: ctx.toolContext?.waitForUser,
 	};
 }
 
@@ -4535,6 +4536,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			autoApprove: options.autoApprove ?? false,
 			toolSecrets: toolSecretBoundary(),
 			spotlightShape,
+			waitForUser: (dialog: () => Promise<void>) => session.waitForUser(dialog),
 			approvalBroker: extensionRunner.approvalBroker,
 		});
 		const toolContextStore = new ToolContextStore(getSessionContext, trackUserWait);

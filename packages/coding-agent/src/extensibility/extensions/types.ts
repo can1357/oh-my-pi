@@ -253,9 +253,9 @@ export function timedOutAskDialogResult(questions: ExtensionAskDialogQuestion[])
  */
 export interface ExtensionUIDialogOptions {
 	/**
-	 * Set by omp; an extension's own is ignored. The host reports whether the dialog is on screen: `false` when it
-	 * waits behind another one or its view closed unanswered, and no collab guest can answer it. A host that never
-	 * calls it shows the dialog throughout.
+	 * Set by omp for a host with {@link ExtensionUIContext.reportsOnScreen}; an extension's own is ignored. The host
+	 * reports whether the dialog is on screen: `false` when it waits behind another one, a full-screen view hides it
+	 * or its view closed unanswered, and no collab guest can answer it.
 	 */
 	onScreen?: (shown: boolean) => void;
 	signal?: AbortSignal;
@@ -445,6 +445,11 @@ export type ExtensionApprovalAnswer =
 // and may be invoked from event handlers that have already taken the agent
 // loop's lock — hooks intentionally cannot.
 export interface ExtensionUIContext {
+	/**
+	 * True when the host calls `onScreen` for every dialog it shows, so a wait for the user starts at the first
+	 * `onScreen(true)`. Without it, the wait lasts from the call of the dialog until it settles.
+	 */
+	reportsOnScreen?: boolean;
 	/** True when selector timeouts start only after the dialog is presented. */
 	timeoutStartsOnPresentation?: boolean;
 	/** True when pasteToEditor updates a local or remote composer; absent means unsupported. */
@@ -1217,7 +1222,7 @@ export interface ExtensionContext {
 	 * a registered tool is executing. It can differ from {@link ui}/{@link hasUI}:
 	 * plain RPC mode gives extensions a UI but tools none.
 	 */
-	toolContext?: Pick<AgentToolContext, "ui" | "hasUI" | "toolCall">;
+	toolContext?: Pick<AgentToolContext, "ui" | "hasUI" | "toolCall" | "waitForUser">;
 	/**
 	 * Run the NATIVE built-in implementation of the tool this handler re-registered, with `params`,
 	 * and return its result. Lets a tool that re-registers a built-in (e.g. wrapping `write` to add

@@ -56,6 +56,7 @@ import type { McpConnectionStatusEvent } from "./startup-events";
 import { resolveMCPStartupTimeoutMs } from "./timeout";
 
 import type { MCPToolDetails } from "../tools/details/mcp";
+import type { WaitForUser } from "../extensibility/custom-tools/types";
 import { type MCPReconnect, type MCPReconnectOptions, MCPTool, type MCPToolCallObserver } from "./tool-bridge";
 import type { MCPDroppedServer, MCPTransformContext } from "./transforms";
 import type {
@@ -269,7 +270,39 @@ export interface MCPDiscoverOptions {
 }
 
 /** Handles an MCP `WWW-Authenticate` challenge and returns refreshed config. */
-export type MCPAuthHandler = (serverName: string, challenge: MCPAuthChallenge) => Promise<MCPServerConfig | undefined>;
+/** Signs in to a server; the sign-in it shows runs as `waitForUser`, the wait of the sessions whose calls need it. */
+export type MCPAuthHandler = (
+	serverName: string,
+	challenge: MCPAuthChallenge,
+	waitForUser: WaitForUser,
+) => Promise<MCPServerConfig | undefined>;
+
+/** The sessions whose calls share one reconnect: each waits for the user while its sign-in is shown. */
+class SignInWait {
+	readonly #sessions: WaitForUser[] = [];
+	#shown: Promise<void> | undefined;
+
+	/** Add the session of a call that needs the reconnect, also once the sign-in shows. */
+	add(session: WaitForUser | undefined): void {
+		if (!session) return;
+		if (this.#shown) this.#wait(session, this.#shown);
+		else this.#sessions.push(session);
+	}
+
+	readonly run: WaitForUser = dialog => {
+		const shown = dialog();
+		this.#shown = shown;
+		for (const session of this.#sessions.splice(0)) this.#wait(session, shown);
+		return shown;
+	};
+
+	#wait(session: WaitForUser, shown: Promise<void>): void {
+		// A session on a worker thread can be gone before the user is done.
+		session(() => shown).catch((error: unknown) =>
+			logger.debug("A session's wait for an MCP sign-in failed", { error: String(error) }),
+		);
+	}
+}
 
 /** Whether a handshake rejection is the teardown abort of `signal`, not a failure that preceded it. */
 function isAbortedHandshake(signal: AbortSignal, error: unknown): boolean {
@@ -532,6 +565,8 @@ export class MCPManager implements MCPManagerApi {
 	#subscribedResources = new Map<string, Set<string>>();
 	#pendingResourceRefresh = new Map<string, { connection: MCPServerConnection; promise: Promise<void> }>();
 	#pendingReconnections = new Map<string, Promise<MCPServerConnection | null>>();
+	/** Who waits for the user while a pending reconnect signs in. */
+	readonly #signInWaits = new WeakMap<Promise<MCPServerConnection | null>, SignInWait>();
 	/** Preserved configs for reconnection after connection loss. */
 	#serverConfigs = new Map<string, MCPServerConfig>();
 	/** Servers mounted at runtime ({@link mountServer}), by name; kept across {@link disconnectAll}, never written to config. */
@@ -2143,8 +2178,14 @@ export class MCPManager implements MCPManagerApi {
 		options?: MCPReconnectOptions & { manual?: boolean },
 	): Promise<MCPServerConnection | null> {
 		const pending = this.#pendingReconnections.get(name);
-		if (pending) return pending;
-		const attempt = this.#doReconnect(name, options ?? {});
+		if (pending) {
+			this.#signInWaits.get(pending)?.add(options?.waitForUser);
+			return pending;
+		}
+		const signIn = new SignInWait();
+		signIn.add(options?.waitForUser);
+		const attempt = this.#doReconnect(name, options ?? {}, signIn);
+		this.#signInWaits.set(attempt, signIn);
 		this.#pendingReconnections.set(name, attempt);
 		try {
 			return await attempt;
@@ -2156,6 +2197,7 @@ export class MCPManager implements MCPManagerApi {
 	async #doReconnect(
 		name: string,
 		options: MCPReconnectOptions & { manual?: boolean },
+		signIn: SignInWait,
 	): Promise<MCPServerConnection | null> {
 		const connection = this.#connections.get(name);
 		let config = connection?.config ?? this.#serverConfigs.get(name);
@@ -2181,7 +2223,7 @@ export class MCPManager implements MCPManagerApi {
 			let refreshedConfig: MCPServerConfig | null | undefined;
 			let authError: unknown;
 			try {
-				refreshedConfig = await this.#authHandler(name, options.authChallenge);
+				refreshedConfig = await this.#authHandler(name, options.authChallenge, signIn.run);
 			} catch (error) {
 				authError = error;
 			}

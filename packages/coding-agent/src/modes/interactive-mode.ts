@@ -1804,8 +1804,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#toolUiContextSetter = setToolUIContext;
 		this.lspServers = lspServers;
 		this.mcpManager = mcpManager;
-		this.mcpManager?.setAuthHandler((serverName, challenge) =>
-			new MCPCommandController(this).handleMCPAuthChallenge(serverName, challenge),
+		this.mcpManager?.setAuthHandler((serverName, challenge, waitForUser) =>
+			new MCPCommandController(this).handleMCPAuthChallenge(serverName, challenge, waitForUser),
 		);
 		if (this.mcpManager) {
 			// Every connect reports here, startup or not; a skipped login needs the user's action even under quiet
@@ -2570,7 +2570,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Process-global consent gate (subagents resolve through it); `Settings.instance` persists the decision to disk.
 		setAutoQaConsentHandler(
-			grievance => this.session.waitForUser(onScreen => this.#promptAutoQaConsent(grievance, onScreen)),
+			grievance =>
+				this.session.waitForUser(onScreen => this.#promptAutoQaConsent(grievance, onScreen), { shownLater: true }),
 			Settings.instance,
 		);
 		// cfg:// writes are confirmed here; this session's changes get the settings panel's side effects.
@@ -2578,6 +2579,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			approve: (request, options) =>
 				this.session.waitForUser(onScreen => this.#promptCfgChange(request, onScreen, options?.signal), {
 					timed: askTimeoutMs(this.session.settings) !== undefined,
+					shownLater: true,
 				}),
 			applied: change => {
 				if (change.settings !== this.session.settings) return;
@@ -3925,7 +3927,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (any("composer.shape")) this.syncComposerShape();
 		if (any("spelling.autocomplete")) this.#wordCompletion.setMethod(cfgSpellingAutocomplete.get(this.settings));
 		if (anyPrefixed("tui.vim")) this.#applyVimModeSetting();
-		if (any("display.workingTime") && this.#working.kind === "turn") this.#working.ensureTurn();
+		if (any("display.workingTime") && this.#working.kind !== undefined) this.#working.ensureTurn();
 		if (any("display.pinnedAgents")) this.applyPinnedAgentsSetting();
 		else if (any("display.subagentLivePreview", "task.showResolvedModelBadge")) this.#renderSubagentList();
 		const composerPrediction = this.#eventController.composerPrediction;
@@ -6507,6 +6509,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		const host = this.collabHost;
 		let guestReview: AbortController | undefined;
 		let guestApprovedContent: string | undefined;
+		// The review is a wait while it is on screen here or a guest who can answer has it.
+		const shown = { local: false, guest: false };
+		let reportShown: OnScreen = () => {};
+		const report = (side: "local" | "guest", onScreen: boolean): void => {
+			shown[side] = onScreen;
+			reportShown(shown.local || shown.guest);
+		};
 		const refreshGuestReview = (): void => {
 			guestReview?.abort();
 			const model = this.#planReview;
@@ -6531,11 +6540,16 @@ export class InteractiveMode implements InteractiveModeContext {
 					approval: true,
 				},
 				signal,
-				{ retainOnReconnect: true },
+				{ retainOnReconnect: true, onHeld: held => report("guest", held) },
 			);
+			if (!result) report("guest", false);
 			const current = (): boolean => !signal.aborted && this.#pendingPlanReview === pending;
 			void result?.then(async answer => {
-				if (!current() || answer.kind === "unavailable") return;
+				if (!current()) return;
+				if (answer.kind === "unavailable") {
+					report("guest", false);
+					return;
+				}
 				if (answer.value === undefined) {
 					this.#hidePlanReview(pending);
 					return;
@@ -6621,8 +6635,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 		const release = holdBlockedStatus({ state: "blocked", kind: "permission", msg: `Review plan: ${details.title}` });
 		// The aborted turn's run is still open when jobs or agents hold it.
-		const answered = this.session.waitForUser(() => choicePromise, { userOpened: options?.userOpened });
+		const review = this.#planReviewOverlayHandle;
+		let stopWatching: (() => void) | undefined;
+		const answered = this.session.waitForUser(
+			onScreen => {
+				reportShown = onScreen;
+				stopWatching = this.shell.watchShown(review?.node, visible => report("local", visible));
+				return choicePromise;
+			},
+			{ userOpened: options?.userOpened, shownLater: true },
+		);
 		const choice = await answered.finally(() => {
+			stopWatching?.();
 			guestReview?.abort();
 			release();
 		});

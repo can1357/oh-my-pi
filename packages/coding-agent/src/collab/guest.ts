@@ -834,11 +834,12 @@ export class CollabGuestLink {
 	#onGuestClock(state: CollabSessionState): CollabSessionState {
 		const offset = this.#clockOffset;
 		if (offset === 0) return state;
-		const { runStartedAt, lastPromptAt } = state;
+		const { runStartedAt, lastPromptAt, userWaits } = state;
 		return {
 			...state,
 			...(runStartedAt !== undefined && { runStartedAt: runStartedAt + offset }),
 			...(lastPromptAt !== undefined && { lastPromptAt: lastPromptAt + offset }),
+			...(userWaits?.since !== undefined && { userWaits: { ...userWaits, since: userWaits.since + offset } }),
 		};
 	}
 

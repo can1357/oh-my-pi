@@ -18,10 +18,13 @@ import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { resolveAutoQaConsent } from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
 import { createMCPProxyTools } from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as openUtil from "@oh-my-pi/pi-coding-agent/utils/open";
+import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
+import { presentFullscreen } from "../src/ui/apps/fullscreen";
 import { HookInput } from "../src/ui/overlays/panels/hook-dialogs";
 import { initTheme } from "../src/ui/theme/service";
 import {
@@ -98,7 +101,6 @@ describe("a dialog opened while a run is open", () => {
 				return open(typeof label === "object" ? label.label : label);
 			},
 			custom: async (factory, customOptions) => {
-				customOptions?.onScreen?.(true);
 				await open(undefined);
 				return await (options.custom ?? noOp.custom)(factory, customOptions);
 			},
@@ -220,6 +222,25 @@ describe("a dialog opened while a run is open", () => {
 		await session.waitForIdle();
 	});
 
+	it("counts for a custom view of a host that does not report what is on screen", async () => {
+		const { session, counted } = await start({
+			extension: pi => {
+				let asked = false;
+				pi.on("tool_call", async (_event, ctx) => {
+					if (asked) return;
+					asked = true;
+					await ctx.ui.custom(() => ({ render: () => ["custom view"] }));
+				});
+			},
+			custom: async () => undefined as never,
+		});
+		session.agent.streamFn = createMockModel({ responses: [call("read", { path: "note.txt" }), DONE] }).stream;
+		await session.prompt("go");
+		expect(await counted).toBe(true);
+		await session.waitForIdle();
+		expect(session.userWaits?.since).toBeUndefined();
+	});
+
 	it("does not count for a link the user clicked", async () => {
 		const { session, counted } = await start({
 			settings: { "extensionRenderers.assistantText": true },
@@ -271,7 +292,7 @@ describe("a dialog of the app opened while a run is open", () => {
 		[
 			"the consent to send a tool report",
 			true,
-			(open: () => Promise<undefined>) => {
+			(open: ExtensionUiController["showCollabAwareSelector"]) => {
 				vi.spyOn(ExtensionUiController.prototype, "showCollabAwareSelector").mockImplementation(open);
 				return resolveAutoQaConsent(undefined, {
 					tool: "read",
@@ -285,7 +306,7 @@ describe("a dialog of the app opened while a run is open", () => {
 		[
 			"a picker of the user's",
 			false,
-			(open: () => Promise<undefined>) => {
+			(open: ExtensionUiController["showCollabAwareSelector"]) => {
 				vi.spyOn(ExtensionUiController.prototype, "showHookSelector").mockImplementation(open);
 				return h.mode.showHookSelector("Pick", ["a"]);
 			},
@@ -293,7 +314,8 @@ describe("a dialog of the app opened while a run is open", () => {
 	] as const)("for %s counts: %s", async (_what, counts, show) => {
 		await h.mode.init({ suppressWelcomeIntro: true });
 		const counted: boolean[] = [];
-		const open = async () => {
+		const open: ExtensionUiController["showCollabAwareSelector"] = async (_title, _options, dialogOptions) => {
+			dialogOptions?.onScreen?.(true);
 			counted.push(h.session.userWaits?.since !== undefined);
 			return undefined;
 		};
@@ -317,7 +339,9 @@ describe("a question whose view leaves the screen before it is answered", () => 
 	const h = useModeHarness({
 		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
 		agent: { getApiKey: () => "test-key", streamFn: (...args) => mock.stream(...args) },
+		session: () => ({ agentId: "Main", agentRegistry: registry }),
 	});
+	const registry = new AgentRegistry();
 	const VIEW = { render: () => ["custom view"] };
 
 	/** Runs `step` during a run's model call, with the app's own UI as an extension or tool sees it. */
@@ -460,6 +484,122 @@ describe("a question whose view leaves the screen before it is answered", () => 
 			expect(await answer).toBe("Yes");
 			await reported();
 			expect(waiting()).toBe(false);
+		});
+	});
+
+	it("never counts as blocked on the user for a question that only queues", async () => {
+		await duringRun(async () => {
+			const changes: string[] = [];
+			const stops = [
+				h.session.subscribeUserWaits(() => changes.push("wait")),
+				// What ends another agent's wait for this one's reply.
+				registry.awaits.onChange(() => changes.push("blocked")),
+			];
+			void h.mode.showHookSelector("Mine", ["a"]);
+			for (const [, , ask] of DIALOGS.slice(0, -1)) void ask();
+			void ui.approve!({ compact: "Run it?", full: "Run it?" });
+			await onScreen("Mine");
+			await reported();
+			expect(changes).toEqual([]);
+			for (const stop of stops) stop();
+		});
+	});
+
+	it("stops an interrupted run although a listener of its waits throws", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		ui = trackUserWaits(h.mode.getToolUIContext()!, (dialog, options) => h.session.waitForUser(dialog, options));
+		mock = createMockModel({
+			responses: [
+				async () => {
+					await ui.select("Go on?", ["Yes"]);
+					return DONE;
+				},
+			],
+		});
+		const run = h.session.prompt("go").catch(() => {});
+		await onScreen("Go on?");
+		h.session.subscribeUserWaits(() => {
+			throw new Error("broken listener");
+		});
+		const heard: boolean[] = [];
+		h.session.subscribeUserWaits(() => heard.push(waiting()));
+		await h.session.abort();
+		await run;
+		expect(h.session.isStreaming).toBe(false);
+		expect(heard).toEqual([false]);
+	});
+
+	describe("under a layer that fills the terminal", () => {
+		const settings = async () => {
+			h.mode.showSettingsSelector();
+			await onScreen("Settings");
+		};
+		const app = async () => {
+			const done = Promise.withResolvers<void>();
+			void presentFullscreen(h.mode.shell, () => ({
+				view: () => jsx("text", { children: "The app" }),
+				done: done.promise,
+			}));
+			await onScreen("The app");
+		};
+		const closeLayer = async () => {
+			h.mode.shell.overlays.top()!.close();
+			await reported();
+		};
+
+		it.each(DIALOGS)("a %s waits only while Settings does not hide it", async (_kind, text, ask) => {
+			await duringRun(async () => {
+				void ask().catch(() => {});
+				await onScreen(text);
+				expect(waiting()).toBe(true);
+				await settings();
+				expect(h.term.screen().join("\n")).not.toContain(text);
+				expect(waiting()).toBe(false);
+				await closeLayer();
+				await onScreen(text);
+				expect(waiting()).toBe(true);
+			});
+		});
+
+		it.each([
+			["Settings", settings],
+			["a fullscreen app", app],
+		] as const)("a question that opens under %s waits from when that closes", async (_layer, open) => {
+			await duringRun(async () => {
+				await open();
+				void ui.select("Go on?", ["Yes"]);
+				void ui.custom(() => VIEW, { overlay: true, fullscreen: true });
+				await onScreen("custom view");
+				// The view is a layer of its own on top; the question lies under both.
+				expect(waiting()).toBe(true);
+				await closeLayer();
+				expect(waiting()).toBe(false);
+				await closeLayer();
+				await onScreen("Go on?");
+				expect(waiting()).toBe(true);
+			});
+		});
+
+		it("a question waits on under Settings while a guest who can answer has it", async () => {
+			try {
+				await duringRun(async () => {
+					installInMemoryRelay();
+					const room = await startHost(h.mode);
+					h.mode.collabHost = room.host;
+					const guest = room.join("guest", true);
+					await waitFor(() => room.host.participants.length > 1, "the guest never joined");
+					void ui.select("Go on?", ["Yes"]);
+					await onScreen("Go on?");
+					await settings();
+					expect(waiting()).toBe(true);
+					guest.socket.close();
+					await waitFor(() => room.host.participants.length === 1, "the guest never left");
+					await reported();
+					expect(waiting()).toBe(false);
+				});
+			} finally {
+				await cleanupCollab();
+			}
 		});
 	});
 
@@ -845,10 +985,11 @@ describe("an MCP server's sign-in while a run is open", () => {
 		return after;
 	}
 
-	/** A subagent's call of the tool the server refuses. */
-	const subagentCall = async () => {
+	/** The run's own call of the tool the server refuses. */
+	const callTool = async () => {
 		const [tool] = createMCPProxyTools(manager, "child");
-		await tool!.execute!("call", {}, undefined, {} as never, undefined);
+		const context = { waitForUser: (dialog: () => Promise<void>) => h.session.waitForUser(dialog) };
+		await tool!.execute!("call", {}, undefined, context as never, undefined);
 	};
 
 	/** Answers the sign-in page the app opens; `shown` tells whether the run waited for the user while it was open. */
@@ -873,7 +1014,7 @@ describe("an MCP server's sign-in while a run is open", () => {
 	it("is no wait when no sign-in page is found", async () => {
 		await connect(false);
 		const waits = vi.spyOn(h.session, "waitForUser");
-		expect(await duringRun(subagentCall)).toBe(false);
+		expect(await duringRun(callTool)).toBe(false);
 		expect(probed).toContain(false);
 		expect(waits).not.toHaveBeenCalled();
 	});
@@ -891,9 +1032,74 @@ describe("an MCP server's sign-in while a run is open", () => {
 	] as const)("is a wait from when it is shown until the user %s", async (_how, answer) => {
 		await connect(true);
 		const { shown } = answerSignIn(answer);
-		expect(await duringRun(subagentCall)).toBe(false);
+		expect(await duringRun(callTool)).toBe(false);
 		expect(probed[0]).toBe(false);
 		expect(shown).toEqual([true]);
+	});
+
+	describe("that a subagent's tool call needs", () => {
+		const kit = new LeanSessionKit("pi-sign-in-child-", { keys: ["openai"] });
+		beforeAll(() => registerMockApi());
+		afterEach(async () => {
+			await kit.disposeSessions();
+			AgentRegistry.resetGlobalForTests();
+		});
+		afterAll(() => kit[Symbol.asyncDispose]());
+
+		/** A subagent whose first model call calls the tool the server refuses. */
+		async function subagent(id: string): Promise<AgentSession> {
+			const tools = createMCPProxyTools(manager, id);
+			const { session } = await kit.create({
+				settings: Settings.isolated({ "tools.approvalMode": "yolo", "compaction.enabled": false }),
+				customTools: tools,
+				toolNames: tools.map(tool => tool.name),
+			});
+			session.agent.streamFn = createMockModel({ responses: [call(tools[0]!.name, {}), DONE] }).stream;
+			AgentRegistry.global().register({ id, displayName: id, kind: "sub", session, status: "running" });
+			return session;
+		}
+		const waits = (session: AgentSession) => session.userWaits?.since !== undefined;
+		const row = () => {
+			const shown = h.mode.hud.status.row.peek();
+			return shown?.kind === "working" ? shown.spec.label : undefined;
+		};
+
+		it.each([
+			["main idle", false],
+			["main idle and the subagent in view", true],
+		])("pauses the subagent's run, with %s", async (_state, focused) => {
+			await connect(true);
+			const child = await subagent("W1");
+			if (focused) await h.mode.focusAgentSession("W1");
+			const seen: unknown[] = [];
+			answerSignIn(redirect => {
+				seen.push([waits(child), waiting(), row() === "Waiting for you"]);
+				return finish(redirect);
+			});
+			await child.prompt("go");
+			await child.waitForIdle();
+			expect(seen).toEqual([[true, false, focused]]);
+			expect(waits(child)).toBe(false);
+		});
+
+		it("pauses each subagent whose call needs the same sign-in, and not main's open run", async () => {
+			await connect(true);
+			const [first, second] = [await subagent("W1"), await subagent("W2")];
+			const seen: unknown[] = [];
+			answerSignIn(async redirect => {
+				const joined = second.prompt("go");
+				await waitFor(() => waits(second), "the second subagent never waited");
+				seen.push([waits(first), waits(second), waiting()]);
+				await finish(redirect);
+				await joined;
+			});
+			await duringRun(async () => {
+				await first.prompt("go");
+				await Promise.all([first.waitForIdle(), second.waitForIdle()]);
+			});
+			expect(seen).toEqual([[true, true, false]]);
+			expect([waits(first), waits(second)]).toEqual([false, false]);
+		});
 	});
 
 	it("is no wait when the user runs /mcp reauth himself", async () => {

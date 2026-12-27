@@ -1038,7 +1038,17 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (this.#closed !== undefined) return;
 		this.#state = { ...this.#state, ...patch };
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
-		if ("userWaits" in patch) for (const listener of this.#userWaitListeners) listener();
+		if ("userWaits" in patch) this.#emitUserWaits();
+	}
+
+	#emitUserWaits(): void {
+		for (const listener of this.#userWaitListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("User wait listener threw", { error: error instanceof Error ? error.message : String(error) });
+			}
+		}
 	}
 
 	#emitSpeculationChange(): void {

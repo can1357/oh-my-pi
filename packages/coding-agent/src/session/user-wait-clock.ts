@@ -1,3 +1,5 @@
+import { logger } from "@oh-my-pi/pi-utils";
+
 /** How long the open run's last prompt has waited for the user's answers; replaced on every change. */
 export interface UserWaits {
 	/** Milliseconds of the waits that ended. */
@@ -62,6 +64,13 @@ export class UserWaitClock {
 
 	#change(waits: UserWaits): void {
 		this.#waits = waits;
-		for (const listener of this.#listeners) listener();
+		for (const listener of this.#listeners) {
+			try {
+				listener();
+			} catch (error) {
+				// A wait ends as a run is interrupted: a broken listener must not stop that.
+				logger.warn("User wait listener threw", { error: error instanceof Error ? error.message : String(error) });
+			}
+		}
 	}
 }

@@ -6,6 +6,7 @@ import { sanitizeMcpStatusText } from "../../mcp/startup-events";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import type { SourceMeta } from "../../capability/types";
+import type { WaitForUser } from "../../extensibility/custom-tools/types";
 import {
 	analyzeAuthError,
 	applyExaApiKeyEnv,
@@ -460,10 +461,10 @@ export class MCPCommandController {
 	 * superseded while queued holds nothing. Claims stack newest first, so overlapping flows unwind in any order
 	 * and the key returns to its default once the last settles. A wizard holding the keys absorbs Esc itself.
 	 *
-	 * `asksUser`: a tool call needs this sign-in, not a command of the user's, so the session waits for the user from
-	 * when it is shown until it completes, is cancelled or fails.
+	 * `waitForUser`: a tool call needs this sign-in, not a command of the user's, so the sessions that call wait for the
+	 * user from when it is shown until it completes, is cancelled or fails.
 	 */
-	async #runOAuth<T>(run: (host: OAuthHostOptions) => Promise<T>, asksUser = false): Promise<T> {
+	async #runOAuth<T>(run: (host: OAuthHostOptions) => Promise<T>, waitForUser?: WaitForUser): Promise<T> {
 		const ctx = this.#ctx;
 		const manualInput = ctx.oauthManualInput;
 		const escape = new AbortController();
@@ -501,10 +502,10 @@ export class MCPCommandController {
 					void copyToClipboard(info.url).catch(() => {});
 					const interruptKey = actionKey("app.interrupt", ctx.keybindings);
 					ctx.present(() => mcpOAuthBlock({ url: info.url, launchUrl: info.launchUrl, interruptKey }));
-					if (!asksUser) return;
+					if (!waitForUser) return;
 					const signIn = Promise.withResolvers<void>();
 					shownSignIn = signIn;
-					void ctx.session.waitForUser(() => signIn.promise);
+					void waitForUser(() => signIn.promise);
 				},
 				onProgress: message => {
 					ctx.present(() => mcpNoteBlock("muted", message));
@@ -1000,13 +1001,22 @@ export class MCPCommandController {
 	}
 
 	/** Reauthorize a server after a tool-level OAuth challenge. */
-	async handleMCPAuthChallenge(name: string, challenge: MCPAuthChallenge): Promise<MCPServerConfig | undefined> {
-		return this.#handleReauth(name, { silent: true, reload: false, authChallenge: challenge });
+	async handleMCPAuthChallenge(
+		name: string,
+		challenge: MCPAuthChallenge,
+		waitForUser: WaitForUser,
+	): Promise<MCPServerConfig | undefined> {
+		return this.#handleReauth(name, { silent: true, reload: false, authChallenge: challenge, waitForUser });
 	}
 
 	async #handleReauth(
 		name: string,
-		options: { silent?: boolean; reload?: boolean; authChallenge?: MCPAuthChallenge } = {},
+		options: {
+			silent?: boolean;
+			reload?: boolean;
+			authChallenge?: MCPAuthChallenge;
+			waitForUser?: WaitForUser;
+		} = {},
 	): Promise<MCPServerConfig | undefined> {
 		try {
 			const found = await this.#findServer(name);
@@ -1028,7 +1038,7 @@ export class MCPCommandController {
 						silent: options.silent,
 						onReauthorizing: () => this.#note("muted", `Reauthorizing "${name}"...`),
 					}),
-				options.authChallenge !== undefined,
+				options.waitForUser,
 			);
 
 			if (options.reload !== false) {

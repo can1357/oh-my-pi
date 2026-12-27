@@ -16,13 +16,14 @@
  * - `abort()` aborts the sender's run (fire-and-forget).
  * - `settings`: a worker sends the nearest main-backed mirror of its settings (child-local overlay
  *   values are not visible to main-side tool code); main sends its instance, which the worker mirrors.
+ * - `waitForUser` runs the wait on the sender's session.
  * - `modelRegistry`, `model`, `localProtocolOptions`, `autoApprove` cross as values/proxies.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
 import { Settings } from "../../config/settings";
-import type { CustomToolContext } from "../../extensibility/custom-tools/types";
+import type { CustomToolContext, WaitForUser } from "../../extensibility/custom-tools/types";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { ArtifactManagerApi } from "../../session/artifacts";
 import type { BlobPutOptions, BlobPutResult } from "../../session/blob-store";
@@ -63,6 +64,7 @@ export interface WireToolContext {
 	readonly settings: Settings | undefined;
 	readonly localProtocolOptions: LocalProtocolOptions | undefined;
 	readonly autoApprove: boolean | undefined;
+	readonly waitForUser: WaitForUser | undefined;
 }
 
 /** Thrown by {@link ToolContextSessionView} operations that would need a synchronous cross-thread read. */
@@ -226,6 +228,7 @@ function encodeToolContext(ctx: CustomToolContext): WireToolContext {
 		settings: sendableSettings(ctx.settings),
 		localProtocolOptions: ctx.localProtocolOptions,
 		autoApprove: ctx.autoApprove,
+		waitForUser: ctx.waitForUser,
 	};
 }
 
@@ -258,6 +261,7 @@ function decodeToolContext(data: unknown): CustomToolContext {
 		settings,
 		localProtocolOptions: data.localProtocolOptions,
 		autoApprove: data.autoApprove,
+		waitForUser: data.waitForUser,
 	};
 }
 

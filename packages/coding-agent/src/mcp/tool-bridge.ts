@@ -12,7 +12,7 @@ import type { ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { isJsonSchemaValueValid, normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
-import type { CustomTool, CustomToolContext, CustomToolResult } from "../extensibility/custom-tools/types";
+import type { CustomTool, CustomToolContext, CustomToolResult, WaitForUser } from "../extensibility/custom-tools/types";
 import { extractUriScheme } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { formatApprovalArguments } from "../tools/approval";
@@ -44,6 +44,8 @@ export interface MCPReconnectOptions {
 	 * handshake-era upstream has to be started anew before the retry.
 	 */
 	staleSession?: boolean;
+	/** The calling session's wait for the user, which a sign-in the reconnect shows is. */
+	waitForUser?: WaitForUser;
 }
 
 /** Reconnect callback: brings a failed connection back, optionally authorizing first. */
@@ -579,6 +581,7 @@ async function callToolWithAuthRetry(
 	args: MCPToolArgs,
 	reconnect: MCPReconnect | undefined,
 	options: MCPInputRequestOptions,
+	waitForUser: WaitForUser | undefined,
 ): Promise<MCPToolCallAttempt> {
 	const signal = options.signal;
 	let refused: MCPToolCallAttempt;
@@ -598,7 +601,7 @@ async function callToolWithAuthRetry(
 
 	let newConnection: MCPServerConnection | null;
 	try {
-		newConnection = await reconnectWithAbort(reconnect, signal, { authChallenge });
+		newConnection = await reconnectWithAbort(reconnect, signal, { authChallenge, waitForUser });
 	} catch (error) {
 		rethrowIfAborted(error, signal);
 		return { connection, error };
@@ -961,7 +964,14 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		};
 
 		try {
-			const attempt = await callToolWithAuthRetry(this.connection, this.tool.name, args, this.reconnect, options);
+			const attempt = await callToolWithAuthRetry(
+				this.connection,
+				this.tool.name,
+				args,
+				this.reconnect,
+				options,
+				ctx.waitForUser,
+			);
 			if (attempt.error !== undefined) {
 				return buildErrorResult(attempt.error, this.connection.name, this.tool.name, provider, providerName);
 			}
@@ -987,7 +997,10 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 			rethrowIfAborted(error, signal);
 			if (this.reconnect && isRetriableConnectionError(error)) {
 				const staleSession = isStaleSessionError(error) && !error.retryable;
-				const newConn = await reconnectWithAbort(this.reconnect, signal, { staleSession });
+				const newConn = await reconnectWithAbort(this.reconnect, signal, {
+					staleSession,
+					waitForUser: ctx.waitForUser,
+				});
 				if (newConn) {
 					// Rebind so subsequent calls on this instance use the fresh connection
 					this.connection = newConn;

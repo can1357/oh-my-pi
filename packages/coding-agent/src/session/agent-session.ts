@@ -2146,7 +2146,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the user opened it himself ({@link UserWaitOptions.userOpened}).
 	 *
 	 * All of this lasts only while the dialog is on screen, here or for a collab guest who can answer it, as it reports
-	 * through `onScreen`: one that waits behind another, or whose view closed unanswered, holds nothing, whenever it
+	 * through `onScreen`: one that waits behind another or under a full-screen view, or whose view closed unanswered, holds nothing, whenever it
 	 * settles.
 	 */
 	async waitForUser<T>(dialog: (onScreen: OnScreen) => Promise<T>, options?: UserWaitOptions): Promise<T> {
@@ -9678,9 +9678,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.preferredModel;
 	}
 	/** Install the interactive decision surface for reserve-triggered model changes; it waits for the user mid-turn. */
-	setUsageFallbackConfirmer(confirmer: UsageFallbackConfirmer | undefined): void {
+	setUsageFallbackConfirmer(
+		confirmer: UsageFallbackConfirmer | undefined,
+		options?: Pick<ExtensionUIContext, "reportsOnScreen">,
+	): void {
 		this.#usageFallbackConfirmer = confirmer
-			? (confirmation, signal) => this.waitForUser(onScreen => confirmer(confirmation, signal, onScreen))
+			? (confirmation, signal) =>
+					this.waitForUser(onScreen => confirmer(confirmation, signal, onScreen), {
+						shownLater: options?.reportsOnScreen,
+					})
 			: undefined;
 	}
 
