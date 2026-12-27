@@ -15,6 +15,7 @@
 - Fixed macOS computer use reporting a press as failed after the app had carried it out, as on a Contacts card's Company box: `press()`, `perform()` and `raise()` now throw `AxUnconfirmed` ([#24510](https://github.com/can1357/oh-my-pi/pull/24510) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed slow macOS `computer` screenshots, zooms and window lookups, which repeated a Screen Recording permission check that takes longer than listing every window ([#24511](https://github.com/can1357/oh-my-pi/pull/24511) by [@will-bogusz](https://github.com/will-bogusz)).
 - Fixed `computer` shortcuts on Windows under other keyboard layouts: `ctrl+c` no longer fails on Russian, Greek, Hebrew or Arabic, and `ctrl+/` on Hebrew no longer arrives as Ctrl+Q ([#24475](https://github.com/can1357/oh-my-pi/pull/24475) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed background typing into a Windows app that no longer answers messages looking delivered while the text could still be waiting in its queue, so typing it again doubled it; the output now says so ([#24518](https://github.com/can1357/oh-my-pi/pull/24518) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.13] - 2026-12-24
 
