@@ -27,6 +27,9 @@ interface Mark {
 	readonly match: number;
 }
 
+/** What wrapping adds between a block's words: spaces, row breaks, and box-drawing borders and rules. */
+const LAYOUT = /[\s\u2500-\u259f]+/gu;
+
 /** One modal search session. Only rendered main rows enter the corpus, never the dock or a layer. */
 export class TranscriptSearch {
 	readonly #text = signal("");
@@ -202,16 +205,29 @@ export class TranscriptSearch {
 		return base === undefined ? undefined : base + anchor.row;
 	}
 
-	/** How many results in the selected one's node come before it. `source` holds the rows they were found in. */
-	#rank(source: readonly SourceRow[], node: UiNode): number {
+	/** Where the selected result sits in its node, in terms a rewrap keeps: the text before it, and the results before it. */
+	#place(): { node: UiNode; before: string; rank: number } | undefined {
+		const hit = this.#matches[this.#selected];
+		if (!hit) return undefined;
+		const { node, row, start } = this.#source[hit.first]!;
+		const before = this.#corpus.slice(this.#source[hit.first - row]!.start, start + hit.col).replace(LAYOUT, "");
 		let rank = 0;
-		while (source[this.#matches[this.#selected - rank - 1]?.first ?? -1]?.node === node) rank++;
-		return rank;
+		while (this.#source[this.#matches[this.#selected - rank - 1]?.first ?? -1]?.node === node) rank++;
+		return { node, before, rank };
 	}
 
-	/** The result `rank` places into `node`, its last one if it has fewer, or the next one after it if it has none. */
-	#ranked(node: UiNode, rank: number): number {
-		const base = this.#base.get(node) ?? 0;
+	/** The result now at `place`, or the next one if a row break split it. */
+	#placed({ node, before, rank }: { node: UiNode; before: string; rank: number }): number {
+		const base = this.#base.get(node)!;
+		let at = this.#source[base]!.start;
+		let seen = 0;
+		for (; seen < before.length; at++) {
+			const char = this.#corpus.charAt(at);
+			if (char === before[seen]) seen++;
+			else if (!char || char.search(LAYOUT) < 0) break;
+		}
+		if (seen === before.length) return this.#matches.findIndex(hit => this.#source[hit.first]!.start + hit.col >= at);
+		// The node draws other text at this width (a table, cut-off rows): count its results instead.
 		let index = this.#matches.findIndex(hit => hit.first >= base);
 		while (rank-- > 0 && this.#source[this.#matches[index + 1]?.first ?? -1]?.node === node) index++;
 		return index;
@@ -227,21 +243,18 @@ export class TranscriptSearch {
 		width: number,
 	): Anchor | undefined {
 		const query = flattenLine(this.#text());
-		const source = this.#source;
+		// A rewrap moves every row, while an edit keeps the ones above it.
+		const place = width !== this.#width && query === this.#query ? this.#place() : undefined;
+		this.#width = width;
 		const previous = this.selectedAnchor;
 		const col = this.#matches[this.#selected]?.col ?? 0;
 		const changed = query !== "" && this.#index(nodes, rowsAt, sizeAt);
 		const edited = query !== this.#query;
-		const rewrapped = width !== this.#width;
-		this.#width = width;
 		if (edited || changed) {
-			// A rewrap moves every row but keeps the results' order, while an edit keeps the rows above it.
-			const node = rewrapped && !edited ? previous?.node : undefined;
-			const rank = node ? this.#rank(source, node) : 0;
 			this.#query = query;
 			this.#find(query);
 			let index: number;
-			if (node && this.#base.has(node)) index = this.#ranked(node, rank);
+			if (place && this.#base.has(place.node)) index = this.#placed(place);
 			else {
 				const origin = this.#absolute(previous) ?? this.#absolute(top) ?? Math.max(0, this.#source.length - room);
 				index = this.#matches.findIndex(hit => hit.first > origin || (hit.first === origin && hit.col >= col));

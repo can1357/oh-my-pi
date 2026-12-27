@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { afterEach, expect, it } from "bun:test";
-import { signal } from "@oh-my-pi/pi-tui";
+import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import type { ScreenMode } from "@oh-my-pi/pi-tui/term/backend";
 import { cellGrid } from "@oh-my-pi/pi-tui/testing/cells";
 import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
@@ -108,6 +108,50 @@ it("keeps the selected result, on screen, when the width changes", () => {
 		}
 		t.press("enter");
 	}
+});
+
+/** Searches `main` for "needle", whose results end in a letter each, and steps to one of them by letter. */
+function lettered(main: () => JSXNode) {
+	const t = (term = createTestTerminal(() => ({ main: main(), dock: <text text="draft" /> }), {
+		screen: () => "fullscreen",
+		columns: 80,
+		rows: 20,
+	}));
+	const selected = () =>
+		t
+			.screen()
+			.filter((_, row) => cellGrid([t.rows()[row]!])[0]!.some(cell => cell.inverse))
+			.find(row => row.includes("needle"))
+			?.match(/needle[A-E]/)?.[0];
+	expect(t.backend.openSearch()).toBe(true);
+	t.type("needle");
+	return {
+		select(result: string) {
+			for (let i = 0; i < 5 && selected() !== result; i++) t.press("enter");
+			expect(selected()).toBe(result);
+		},
+		at(columns: number) {
+			t.resize(columns, 20);
+			return `${/\d+\/\d+/.exec(searchStatus(t)!)?.[0]} ${selected()}`;
+		},
+	};
+}
+
+it("keeps the selected result when an earlier one splits across rows", () => {
+	const pad = "x".repeat(27);
+	const { select, at } = lettered(() => <text text={`${pad}needleA\n${pad}needleB\nneedleC\nneedleD\nneedleE`} />);
+	select("needleD");
+	expect([80, 30, 80].map(at)).toEqual(["4/5 needleD", "2/3 needleD", "4/5 needleD"]);
+	// When the selected one splits as well, the next whole one takes over.
+	select("needleB");
+	expect(at(30)).toBe("1/3 needleC");
+});
+
+it("keeps the selected result after a table whose cells wrap differently", () => {
+	const table = "| Step | What happens |\n|---|---|\n| build the needleA app | then run needleB and wait |";
+	const { select, at } = lettered(() => <md text={`${table}\n\nThen check needleC and needleD.`} />);
+	select("needleC");
+	expect([34, 80].map(at)).toEqual(["3/4 needleC", "3/4 needleC"]);
 });
 
 it("keeps the reading position on resize while the selected result is still in view", () => {
