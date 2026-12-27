@@ -22,6 +22,7 @@ import { $which, removeSyncWithRetries, Snowflake, spillFileName, spillUrl } fro
 import { encodeArchive, openArchive, readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { GlobTool } from "../src/tools/glob";
 import { DEFAULT_FILE_LIMIT, GrepTool, MULTI_FILE_PER_FILE_MATCHES } from "../src/tools/grep";
+import { until } from "./helpers/fake-clock";
 
 import { cfgEditFuzzyMatch, cfgEditFuzzyThreshold } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgReadDefaultLimit } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -1382,25 +1383,40 @@ describe("Coding Agent Tools", () => {
 		it("exposes the running command once its foreground window elapses", async () => {
 			const { tool, asyncJobManager, deliveries } = managedBash();
 			const updates: Array<{ text: string; state?: string }> = [];
+			const release = path.join(testDir, "background-release");
 
-			const result = await tool.execute(
+			// The command is real and ends only on `release`; the foreground window (the timeout less 1s) is a time rule.
+			vi.useFakeTimers();
+			const pending = tool.execute(
 				"bash",
-				{ command: "printf 'start\\n'; sleep 0.15; printf 'done\\n'", timeout: 1.05 },
+				{
+					command: `printf 'start\\n'; while [ ! -e '${release.replaceAll("\\", "/")}' ]; do sleep 0.01; done; printf 'done\\n'`,
+					timeout: 30,
+				},
 				undefined,
 				update => {
 					const text = update.content?.find(block => block.type === "text")?.text ?? "";
 					updates.push({ text, state: update.details?.async?.state });
 				},
 			);
+			try {
+				await until(() => updates.some(update => update.text.includes("start")), "the command's first output");
+				vi.advanceTimersByTime(29_000);
+				await pending;
+			} finally {
+				vi.useRealTimers();
+			}
+			const result = await pending;
 			expect(result.details?.async?.state).toBe("running");
 			expect(result.details?.async?.type).toBe("bash");
 			// Auto-backgrounded after its foreground wait: the deadline counts the job's whole run, not time left.
 			expect(getTextOutput(result)).toContain("[backgrounded as ");
 			// The job is still running here, so the notice states its deadline, never a kill that already happened (#21227).
-			expect(getTextOutput(result)).toContain("deadline 1.05s total");
-			expect(getTextOutput(result)).not.toContain("killed at 1.05s total");
+			expect(getTextOutput(result)).toContain("deadline 30s total");
+			expect(getTextOutput(result)).not.toContain("killed at 30s total");
 
 			const updatesAtBackground = updates.length;
+			fs.writeFileSync(release, "");
 			const jobId = await settleBackgroundJob(asyncJobManager, result.details?.async?.jobId);
 			expect(asyncJobManager.getJob(jobId)?.foregroundWindowSpent).toBe(true);
 			expect(deliveries).toEqual([{ jobId, text: expect.stringMatching(/start[\s\S]*done/) }]);
@@ -1454,7 +1470,8 @@ describe("Coding Agent Tools", () => {
 			vi.spyOn(toolTimeouts, "clampTimeout").mockReturnValue(0.05);
 
 			const result = await tool.execute("bash", {
-				command: "printf 'start\\n'; sleep 0.5; printf 'done\\n'",
+				// Outlasts its 0.05s deadline by far, so only that deadline can end it.
+				command: "printf 'start\\n'; sleep 30; printf 'done\\n'",
 				timeout: 1,
 			});
 			expect(result.details?.timeoutSeconds).toBe(0.05);

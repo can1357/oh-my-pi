@@ -368,7 +368,6 @@ import {
 	cfgTerminalProgramStatus,
 	cfgTerminalShowImages,
 	cfgTuiHyperlinks,
-	cfgAsideHoldLatest,
 	cfgTuiMaxFps,
 	cfgTuiImeSafeCursor,
 	cfgTuiMaxInlineImages,
@@ -2282,11 +2281,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Follow the started host: terminal appearance, mouse, link routing, the tray, frame settings. */
 	#bindShellHost(): void {
 		this.#eventBusUnsubscribers.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
-		this.#eventBusUnsubscribers.push(
-			cfgAsideHoldLatest.listen(this.settings, hold => {
-				if (!hold) this.#btwController.placeHeldAside();
-			}),
-		);
 		this.shell.transcript.onSelect = href => this.#onTranscriptSelect(href);
 		// Fleet buttons (an unfolded agent's, a job thread's, a receipt's, a wait tile) act on their item.
 		this.shell.transcript.onAction = (act, value) => {
@@ -2699,6 +2693,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#eventBusUnsubscribers.push(
 				extensionRunner.onSuspensionChange(() => {
 					syncWidgets();
+					this.registerExtensionShortcuts();
 					this.#applyExtensionLinks();
 					this.#redrawExtensionLinks();
 					this.#syncTranscriptPresenters();
@@ -2936,6 +2931,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			? [...preloaded]
 			: await loadSlashCommands({ cwd: basePath, extensionRoots: this.session.effectiveExtensionRoots });
 		this.session.setSlashCommands(fileCommands);
+		this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 		this.#rebuildSlashCommandAutocomplete(basePath);
 	}
 

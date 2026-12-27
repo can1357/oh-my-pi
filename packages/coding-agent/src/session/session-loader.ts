@@ -54,10 +54,18 @@ const STREAM_READ_BYTES = 1 * 1024 * 1024;
 const BLOB_READ_CONCURRENCY = 8;
 
 /**
- * Complete optional accounting fields from persisted/imported assistant turns.
- * Complete provider usage is left untouched; missing prices never discard reported tokens.
+ * Fill in the model id and accounting fields a persisted or imported assistant turn left out,
+ * so every later reader can rely on them. Returns whether anything was missing.
  */
-export function normalizeAssistantUsage(message: Extract<AgentMessage, { role: "assistant" }>): boolean {
+export function normalizeAssistantMessage(message: Extract<AgentMessage, { role: "assistant" }>): boolean {
+	const missingModel = message.model === undefined;
+	// The id the foreign-session importers record for a turn whose model is not known.
+	if (missingModel) message.model = "unknown";
+	return normalizeAssistantUsage(message) || missingModel;
+}
+
+/** Complete provider usage is left untouched; missing prices never discard reported tokens. */
+function normalizeAssistantUsage(message: Extract<AgentMessage, { role: "assistant" }>): boolean {
 	const usage = message.usage;
 	if (
 		usage &&
