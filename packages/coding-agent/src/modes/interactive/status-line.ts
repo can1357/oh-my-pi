@@ -30,7 +30,7 @@ import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import { formatModelStringWithRouting } from "../../config/model-resolver";
 import { MAX_THINKING_SUFFIX_OPTIONS, parseThinkingSuffix } from "../../config/model-selector";
-import type { AgentViewSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, hasOpenRun } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
 import {
@@ -518,7 +518,7 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#session = session;
 			this.#startupContext = undefined;
 			const existing = this.#meters.get(session);
-			if (existing?.since !== undefined && session.runStartedAt === undefined && !session.isStreaming) {
+			if (existing?.since !== undefined && !hasOpenRun(session)) {
 				this.#clearOpenMeterWatcher(session);
 				existing.activeMs += Math.max(0, Date.now() - existing.since);
 				existing.since = undefined;
@@ -544,6 +544,7 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Merge mode and badge facts the app owns. */
 	setModes(update: Partial<StatusModes>): void {
 		this.#modes.set({ ...this.#modes.peek(), ...update });
+		this.#syncClock();
 	}
 
 	setAutoCompactEnabled(enabled: boolean): void {
@@ -848,7 +849,9 @@ export class SessionStatusLine implements StatusLineModel {
 			...(turnStartedAt !== undefined ? { turnStartedAt } : {}),
 			...(this.#brandEdgeAt !== undefined ? { brandEdgeAt: this.#brandEdgeAt } : {}),
 			...(this.#awaiting() ? { awaitingAnswer: true } : {}),
-			...(this.#focusedAgentId === undefined ? { treePosition: this.#treePosition() } : {}),
+			...(this.#focusedAgentId === undefined && segments.includes("tree")
+				? { treePosition: this.#treePosition() }
+				: {}),
 			...(this.#quota() ? { quota: this.#quota() } : {}),
 			hooks: [...this.#hooks()].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
 		};

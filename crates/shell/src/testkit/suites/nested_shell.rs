@@ -4,6 +4,7 @@
 //! Goldens from bash 5.3.20 (`bash -c SRC` with `$0` = `bash`, the nested
 //! `bash`/`sh` being 5.3.20 too).
 
+use super::run;
 use crate::{
 	bash::SpawnSpec,
 	testkit::{FakeHost, Fault, MemFs, run_script},
@@ -11,15 +12,6 @@ use crate::{
 
 /// The OS's "exec format error".
 const ENOEXEC: i32 = if cfg!(windows) { 193 } else { 8 };
-
-fn run(src: &str) -> (String, String, i32) {
-	let out = run_script(FakeHost::new(), src.as_bytes(), &[], Fault::None);
-	(
-		String::from_utf8_lossy(&out.stdout).into_owned(),
-		String::from_utf8_lossy(&out.stderr).into_owned(),
-		out.status,
-	)
-}
 
 /// Only exported variables and functions reach the new shell; aliases,
 /// other functions and shell variables do not, `SHLVL` grows and
@@ -69,6 +61,29 @@ fn nested_script_resolves_its_own_directory() {
 	assert_eq!(
 		(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr), out.status),
 		("loaded\n".into(), "".into(), 0)
+	);
+}
+
+/// A bare script operand missing from the cwd is looked up in the command's
+/// `PATH`, keeping `$0`; zsh does so only under `pathscript`.
+#[test]
+fn nested_script_is_found_on_the_command_path() {
+	let fs = MemFs::new();
+	fs.add_file("/tools/probe.sh", b"echo \"$0 ${BASH_SOURCE[0]}\"\n", 0o644);
+	fs.add_file("/tools/hi.sh", b"echo hi\n", 0o644);
+	fs.add_file("/tools/local.sh", b"echo wrong\n", 0o644);
+	fs.add_file("/local.sh", b"echo local\n", 0o644);
+	let script = b"PATH=/tools bash probe.sh; PATH=/tools sh probe.sh; PATH=/tools bash local.sh
+		PATH=/tools zsh -o pathscript hi.sh; PATH=/tools zsh hi.sh 2>/dev/null; echo $?
+		PATH=/tools bash ./hi.sh";
+	let out = run_script(FakeHost::new().with_fs(fs), script, &[], Fault::None);
+	assert_eq!(
+		(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr), out.status),
+		(
+			"probe.sh /tools/probe.sh\nprobe.sh /tools/probe.sh\nlocal\nhi\n127\n".into(),
+			"bash: ./hi.sh: No such file or directory\n".into(),
+			127
+		)
 	);
 }
 

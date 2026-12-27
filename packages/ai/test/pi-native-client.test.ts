@@ -266,6 +266,14 @@ describe("streamPiNative request shape", () => {
 		expect(metadata).toMatchObject({ status: 200, requestId: "gateway-request-id", headers });
 	});
 
+	it("keeps maxTokens off the wire for a model that cannot take an output cap", async () => {
+		const { fetch, body } = capture();
+		const model = fakeModel({ omitMaxOutputTokens: true });
+		await streamPiNative(model, baseContext, { ...key, fetch, maxTokens: 1024, temperature: 0 }).result();
+		expect(body().options).toMatchObject({ temperature: 0 });
+		expect(body().options).not.toHaveProperty("maxTokens");
+	});
+
 	it("rejects a missing gateway base URL", async () => {
 		await expect(streamPiNative(fakeModel({ baseUrl: "" }), baseContext, key).result()).rejects.toThrow(/baseUrl/);
 	});

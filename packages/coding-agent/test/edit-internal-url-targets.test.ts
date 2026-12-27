@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { extractFileOpsFromMessage } from "@oh-my-pi/pi-agent-core/compaction";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { type EditMode, EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { type EditMode, EditTool, getEditStore } from "@oh-my-pi/pi-coding-agent/edit";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
-import type { ProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createFileOps } from "@oh-my-pi/snapcompact";
+import { assistantMessage } from "./helpers/agent-session-setup";
 
 let tmp: TempDir;
 let tmpDir: string;
@@ -33,6 +36,47 @@ function localFile(url: string): string {
 	return resolveLocalUrlToPath(url, { getArtifactsDir: () => artifactsDir, getSessionId: () => "session-a" });
 }
 
+async function registerDemoFile(singleSlashAlias?: true) {
+	const backing = path.join(tmpDir, "demo-root", "n.md");
+	await Bun.write(backing, "old\n");
+	const router = InternalUrlRouter.instance();
+	router.register({
+		scheme: "demo",
+		spec: {
+			backing: "file",
+			selectors: "lines",
+			immutable: false,
+			singleSlashAlias,
+			write: { via: "file", payload: "text", scope: "workspace", tier: () => "write" },
+		},
+		resolve: async url => ({ url: url.href, content: await Bun.file(backing).text(), contentType: "text/plain" }),
+		locate: async url => path.join(tmpDir, "demo-root", url.rawHost),
+	});
+	return { backing, [Symbol.dispose]: () => router.unregister("demo") };
+}
+
+function editedPaths(result: AgentToolResult<unknown>, args: Record<string, unknown> = { input: "" }): string[] {
+	const files = createFileOps();
+	extractFileOpsFromMessage(
+		assistantMessage([{ type: "toolCall", id: "edit", name: "edit", arguments: args }]),
+		files,
+		new Map([
+			[
+				"edit",
+				{
+					...result,
+					role: "toolResult",
+					toolName: "edit",
+					toolCallId: "edit",
+					isError: result.isError ?? false,
+					timestamp: 0,
+				},
+			],
+		]),
+	);
+	return [...files.edited];
+}
+
 beforeEach(async () => {
 	resetSettingsForTest();
 	tmp = TempDir.createSync("omp-edit-urls-");
@@ -47,6 +91,62 @@ afterEach(async () => {
 });
 
 describe("EditTool internal URL targets", () => {
+	it("keeps a sandbox file recovered by snapshot tag out of the file ledger", async () => {
+		const target = localFile("local://notes.md");
+		await Bun.write(target, "old\n");
+		const session = createSession();
+		const tag = getEditStore(session).recordSnapshot(target, "old\n");
+		const result = await new EditTool(session, "hashline").execute("recover", {
+			input: `[notes.md#${tag}]\nPUT 1-1:\n+new`,
+		});
+		expect(await Bun.file(target).text()).toBe("new\n");
+		expect(editedPaths(result)).toEqual([]);
+	});
+
+	it("keeps a wrapped URL backed by a workspace file out of the file ledger", async () => {
+		using demo = await registerDemoFile(true);
+		const session = createSession();
+		const tag = getEditStore(session).recordSnapshot(demo.backing, "old\n");
+		const result = await new EditTool(session, "hashline").execute("wrapped", {
+			input: `[[@demo:/n.md]#${tag}]\nPUT 1-1:\n+new`,
+		});
+		expect(await Bun.file(demo.backing).text()).toBe("new\n");
+		expect(editedPaths(result)).toEqual([]);
+	});
+
+	it("keeps a deleted file under a symlinked sandbox out of the file ledger", async () => {
+		const real = path.join(tmpDir, "real");
+		await fs.mkdir(real);
+		await fs.symlink(real, artifactsDir, process.platform === "win32" ? "junction" : "dir");
+		const target = localFile("local://notes.md");
+		await Bun.write(target, "old\n");
+		const result = await new EditTool(createSession(), "apply_patch").execute("delete", {
+			input: `*** Begin Patch\n*** Delete File: ${target}\n*** End Patch`,
+		});
+		expect(await fs.exists(target)).toBe(false);
+		expect(editedPaths(result)).toEqual([]);
+	});
+
+	it("lists only the workspace end of a move whose other end an internal URL names", async () => {
+		using demo = await registerDemoFile();
+		await fs.rm(demo.backing);
+		await Bun.write(path.join(tmpDir, "old.md"), "old\n");
+		const result = await new EditTool(createSession(), "apply_patch").execute("move", {
+			input: "*** Begin Patch\n*** Update File: old.md\n*** Move to: demo://n.md\n@@\n-old\n+new\n*** End Patch",
+		});
+		expect(await Bun.file(demo.backing).text()).toBe("new\n");
+		expect(editedPaths(result)).toEqual(["old.md"]);
+	});
+
+	it("keeps a sandbox file edited through a path argument out of the file ledger", async () => {
+		const target = localFile("local://notes.md");
+		await Bun.write(target, "old\n");
+		const args = { path: target, old_string: "old", new_string: "new" };
+		const result = await new EditTool(createSession(), "replace").execute("absolute", args);
+		expect(await Bun.file(target).text()).toBe("new\n");
+		expect(editedPaths(result, args)).toEqual([]);
+	});
+
 	it("edits the single-slash local:/ spelling in the sandbox its read-tier approval describes", async () => {
 		const target = localFile("local://notes.md");
 		await Bun.write(target, "old\n");
@@ -76,42 +176,37 @@ describe("EditTool internal URL targets", () => {
 
 	it("refuses URI-shaped targets write refuses instead of editing a working-tree path", async () => {
 		// Same shape as vault://: a file-written scheme without the single-slash alias.
-		const backing = path.join(tmpDir, "demo-root", "n.md");
-		await Bun.write(backing, "old\n");
-		const handler: ProtocolHandler = {
-			scheme: "demo",
-			spec: {
-				backing: "file",
-				selectors: "lines",
-				immutable: false,
-				write: { via: "file", payload: "text", scope: "workspace", tier: () => "write" },
-			},
-			resolve: async url => ({ url: url.href, content: await Bun.file(backing).text(), contentType: "text/plain" }),
-			locate: async url => path.join(tmpDir, "demo-root", url.rawHost),
-		};
-		const router = InternalUrlRouter.instance();
-		router.register(handler);
-		try {
-			const tool = new EditTool(createSession(), "apply_patch");
-			for (const target of ["demo:/n.md", "bogus://n.md"]) {
-				const result = await tool.execute(target, {
-					input: `*** Begin Patch\n*** Add File: ${target}\n+pwned\n*** End Patch`,
-				});
-				expect(result.isError).toBe(true);
-			}
-			const replaced = await new EditTool(createSession(), "replace").execute("demo-replace", {
-				path: "demo:/n.md",
-				old_string: "old",
-				new_string: "pwned",
+		using demo = await registerDemoFile();
+		const tool = new EditTool(createSession(), "apply_patch");
+		for (const target of ["demo:/n.md", "bogus://n.md"]) {
+			const result = await tool.execute(target, {
+				input: `*** Begin Patch\n*** Add File: ${target}\n+pwned\n*** End Patch`,
 			});
-			expect(replaced.isError).toBe(true);
-		} finally {
-			router.unregister("demo");
+			expect(result.isError).toBe(true);
 		}
-
-		expect(await Bun.file(backing).text()).toBe("old\n");
+		const replaced = await new EditTool(createSession(), "replace").execute("demo-replace", {
+			path: "demo:/n.md",
+			old_string: "old",
+			new_string: "pwned",
+		});
+		expect(replaced.isError).toBe(true);
+		expect(await Bun.file(demo.backing).text()).toBe("old\n");
 		expect(await fs.exists(path.join(tmpDir, "demo:"))).toBe(false);
 		expect(await fs.exists(path.join(tmpDir, "bogus:"))).toBe(false);
+	});
+
+	it("keeps an absolute edit in the current sandbox out of the ledger when the root moves during streaming", async () => {
+		const tool = new EditTool(createSession(), "sloppy");
+		const stream = tool.openArgStream({ toolCallId: "streamed", toolName: "edit", emit() {} });
+		artifactsDir = path.join(tmpDir, "moved-artifacts");
+		const target = localFile("local://notes.md");
+		await Bun.write(target, "old\n");
+		const args = { input: `@@:open ${target}\n@@:find\nold\n@@:rep\nnew` };
+		stream.push(JSON.stringify(args));
+		stream.end(args);
+		const result = await tool.execute("streamed", args);
+		expect(await Bun.file(target).text()).toBe("new\n");
+		expect(editedPaths(result)).toEqual([]);
 	});
 
 	it("re-resolves streamed URL targets at execute instead of reusing the preview's answer", async () => {
