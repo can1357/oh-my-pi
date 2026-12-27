@@ -47,6 +47,7 @@ export class TranscriptSearch {
 	#selected = -1;
 	#step = 0;
 	#room = 0;
+	#width = 0;
 	#browsing = false;
 	#barRow = -1;
 	#previousCol = -1;
@@ -201,24 +202,50 @@ export class TranscriptSearch {
 		return base === undefined ? undefined : base + anchor.row;
 	}
 
-	/** Refresh counts and reveal the current result in this frame, retaining a result across streamed edits. */
+	/** How many results in the selected one's node come before it. `source` holds the rows they were found in. */
+	#rank(source: readonly SourceRow[], node: UiNode): number {
+		let rank = 0;
+		while (source[this.#matches[this.#selected - rank - 1]?.first ?? -1]?.node === node) rank++;
+		return rank;
+	}
+
+	/** The result `rank` places into `node`, its last one if it has fewer, or the next one after it if it has none. */
+	#ranked(node: UiNode, rank: number): number {
+		const base = this.#base.get(node) ?? 0;
+		let index = this.#matches.findIndex(hit => hit.first >= base);
+		while (rank-- > 0 && this.#source[this.#matches[index + 1]?.first ?? -1]?.node === node) index++;
+		return index;
+	}
+
+	/** Refresh counts and reveal the current result in this frame, retaining a result across streamed edits and resizes. */
 	reveal(
 		nodes: readonly UiNode[],
 		rowsAt: (i: number) => readonly string[],
 		sizeAt: (i: number) => number,
 		top: Anchor | undefined,
 		room: number,
+		width: number,
 	): Anchor | undefined {
 		const query = flattenLine(this.#text());
+		const source = this.#source;
 		const previous = this.selectedAnchor;
 		const col = this.#matches[this.#selected]?.col ?? 0;
 		const changed = query !== "" && this.#index(nodes, rowsAt, sizeAt);
 		const edited = query !== this.#query;
+		const rewrapped = width !== this.#width;
+		this.#width = width;
 		if (edited || changed) {
+			// A rewrap moves every row but keeps the results' order, while an edit keeps the rows above it.
+			const node = rewrapped && !edited ? previous?.node : undefined;
+			const rank = node ? this.#rank(source, node) : 0;
 			this.#query = query;
 			this.#find(query);
-			const origin = this.#absolute(previous) ?? this.#absolute(top) ?? Math.max(0, this.#source.length - room);
-			const index = this.#matches.findIndex(hit => hit.first > origin || (hit.first === origin && hit.col >= col));
+			let index: number;
+			if (node && this.#base.has(node)) index = this.#ranked(node, rank);
+			else {
+				const origin = this.#absolute(previous) ?? this.#absolute(top) ?? Math.max(0, this.#source.length - room);
+				index = this.#matches.findIndex(hit => hit.first > origin || (hit.first === origin && hit.col >= col));
+			}
 			this.#selected = this.#matches.length === 0 ? -1 : Math.max(0, index);
 		}
 		const step = this.#step;

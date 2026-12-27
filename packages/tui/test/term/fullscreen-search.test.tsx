@@ -78,6 +78,66 @@ it("finds rendered phrases across rows, cycles and rescans as output arrives, th
 	expect(draft()).toBe("query! stays here");
 });
 
+function longSearch(columns: number) {
+	const paragraphs = Array.from({ length: 12 }, (_, i) => {
+		const id = String(i + 1).padStart(2, "0");
+		return `Paragraph ${id} runs on long enough to wrap, then says needle${id} and carries on a while before it stops.`;
+	});
+	const t = (term = createTestTerminal(
+		() => ({ main: <text text={paragraphs.join("\n\n")} />, dock: <text text="draft" /> }),
+		{ screen: () => "fullscreen", columns, rows: 10 },
+	));
+	t.backend.scroll("start");
+	t.render();
+	return t;
+}
+
+it("keeps the selected result, on screen, when the width changes", () => {
+	const t = longSearch(80);
+	expect(t.backend.openSearch()).toBe(true);
+	t.type("needle");
+	for (let result = 1; result <= 12; result++) {
+		const id = `needle${String(result).padStart(2, "0")}`;
+		for (const columns of [80, 40, 80]) {
+			t.resize(columns, 10);
+			expect({ columns, status: searchStatus(t) }).toEqual({
+				columns,
+				status: expect.stringContaining(`${result}/12`),
+			});
+			expect({ columns, id, shown: t.screen().some(row => row.includes(id)) }).toEqual({ columns, id, shown: true });
+		}
+		t.press("enter");
+	}
+});
+
+it("keeps the reading position on resize while the selected result is still in view", () => {
+	const t = longSearch(40);
+	expect(t.backend.openSearch()).toBe(true);
+	t.type("needle");
+	for (let i = 1; i < 8; i++) t.press("enter");
+	expect(searchStatus(t)).toContain("8/12");
+	expect(t.screen()[0]).toStartWith("a while before it stops."); // the end of paragraph 6
+	t.resize(80, 10);
+	expect(searchStatus(t)).toContain("8/12");
+	expect(t.screen()[0]).toStartWith("Paragraph 06");
+	expect(t.screen().some(row => row.includes("needle08"))).toBe(true);
+});
+
+it("does not pull a reader who paged away back to the selected result on resize", () => {
+	const t = longSearch(80);
+	expect(t.backend.openSearch()).toBe(true);
+	t.type("needle");
+	t.press("shift+enter");
+	expect(searchStatus(t)).toContain("12/12");
+	for (let i = 0; i < 6; i++) t.press("pageUp");
+	expect(t.screen()[0]).toStartWith("Paragraph 01");
+	t.resize(40, 10);
+	expect(searchStatus(t)).toContain("12/12");
+	expect(t.screen()[0]).toStartWith("Paragraph 01");
+	t.press("escape");
+	expect(t.screen()[0]).toStartWith("Paragraph 01");
+});
+
 it("accepts an offscreen match without leaking its shortcut, but never captures inline or a modal sheet's input", () => {
 	const modal = signal(false);
 	const mode = signal<ScreenMode>("inline");

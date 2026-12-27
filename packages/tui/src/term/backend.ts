@@ -1687,14 +1687,17 @@ export class TermBackend {
 		const doc = this.#document(width);
 		const size = (i: number): number => doc.entry(main[i]!)?.size ?? 0;
 
-		if (search) {
-			this.#anchor = search.reveal(main, i => this.#paint(main[i]!, width).rows, size, this.#anchor, room);
-		}
+		const place = (anchor: ScrollAnchor | undefined): ScrollAnchor | undefined => {
+			const entry = anchor && doc.entry(anchor.node);
+			return entry && placeReadingAnchor(anchor, entry, doc, width);
+		};
+		let placed = place(this.#anchor);
+		// Search compares results with the window's top, so it needs the top at this width.
+		if (search)
+			placed = place(search.reveal(main, i => this.#paint(main[i]!, width).rows, size, placed, room, width));
 
 		const maxTop = Math.max(0, doc.rows - room);
-		const anchor = this.#anchor;
-		const anchored = anchor && doc.entry(anchor.node);
-		const placed = anchored && placeReadingAnchor(anchor, anchored, doc, width);
+		const anchored = placed && doc.entry(placed.node);
 		const offset =
 			room && anchored && placed ? Math.min(maxTop, anchored.top + Math.min(placed.row, anchored.size - 1)) : maxTop;
 		const first = doc.at(offset);
