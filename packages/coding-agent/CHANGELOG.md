@@ -69,6 +69,7 @@
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 - The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Added a Task models entry to the `/models` sidebar: the `task` role with its fallback chain, then the `task.perCallModelAllow` models, where you can add or remove a model, make it the task role's model, set its `task.maxEffortByModel` cap, and see when no chat role grants it ([#21686](https://github.com/can1357/oh-my-pi/pull/21686) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
@@ -76,6 +77,7 @@
 - A usage-aware fallback returns to the model it left once that model's usage recovers; while it stands in, the `/switch` picker and bare `/switch` or `/model` name that model ([#23395](https://github.com/can1357/oh-my-pi/pull/23395) by [@will-bogusz](https://github.com/will-bogusz))
 - A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 - Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- Moved the per-call model allowlist (`task.perCallModelAllow`) from the Settings panel to the Task models entry of `/models` ([#21686](https://github.com/can1357/oh-my-pi/pull/21686) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
