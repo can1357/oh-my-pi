@@ -397,14 +397,29 @@ When `compaction.handoffSaveToDisk` is enabled, an **automatically triggered** h
 
 ### Number check
 
-With `compaction.numberCheck` enabled (default `false`), every locally generated summary (each folded window and the split-turn prefix) and every handoff document is checked for numbers its writer was never shown. The check is based on the approach in nace-ai/intern.
+With `compaction.numberCheck` enabled (default `false`), locally generated compaction summaries (each folded window and the split-turn prefix) and handoff documents are checked for numbers their writer was never shown. Branch summaries, the short display summary and smolscan notes are not checked. Neither are remote summarizer endpoints (`compaction.remoteEndpoint`) and provider-native compaction, since they offer no request fork to send a fix through. The check is based on the approach in nace-ai/intern.
 
-1. Numbers are extracted from the summary as standalone tokens: integers, decimals, negative values (`-12`), thousands-grouped values (`1,234.5`), packed lists (`12,13`), dotted versions (`18.20.2`), and numbers with one unit suffix (`88.4%`, `73.25s`, `4KB`, `3x`). Digits inside an identifier are not numbers the summary states and are never checked: `base64url`, `IPv6`, `HTTP/2`, `claude-sonnet-4-5`, `oauth2.ts` and commit hashes stay as written, and a hyphen inside a word or range (`7-9`) is not a sign. Fenced code blocks and inline code spans are skipped, and so are a list item's own number at the start of a line (`2. step`, `3) step`) and a heading's section number (`## 2. Next`, `### 1.2 Scope`).
-2. Each number is compared by value (`1,234.50` equals `1234.5`) with every number in the request the writer received: system prompt, tool descriptions and parameter schemas, message text, reasoning, tool-call arguments and tool results. A summary's minus sign must be in the input too (`-12` is unseen when the input shows only `12`), but a plain number counts as seen when the input shows it after a minus, since that minus is often a flag or offset (`tail -50`, `@@ -40,3`). A packed list such as `12,13` counts as seen only when one list in the input holds every item.
-3. When numbers are unseen, they are named back to the writer once, each with the summary line that holds it, as the next user turn after its own reply with the same request options, so the fix request extends the summary request's prefix and a provider with prompt caching can serve that prefix from cache. The writer replies with `OLD:`/`NEW:` line pairs. A pair applies only when its `OLD` line matches exactly one summary line on which the check found an unseen number (never a line inside a fenced block) and its `NEW` line opens no fence, so the fix round can only rewrite or drop lines that hold an unseen number. If the applied fixes would take the summary past the request's output budget, they are dropped.
+Replacing a correct number is worse than missing a wrong one, so the check leaves a number as written whenever it cannot tell clearly.
+
+1. Numbers are read from the summary as standalone tokens: integers, decimals, thousands-grouped values (`1,234.5`), packed lists (`120,126`) and dotted versions (`18.20.2`), with at most one unit suffix (`88.4%`, `73.25s`, `4KB`, `3x`).
+2. Each is compared by value (`1,234.50` equals `1234.5`) with every number in the request the writer received: system prompt, tool descriptions and parameter schemas, message text, reasoning, tool-call arguments and tool results. The input is read loosely: digits inside identifiers count, and so does the leading part of a version (`22` or `22.11` for `22.11.0`) or of a commit hash (at least 7 digits).
+3. When numbers are unseen, they are named back to the writer once, each with the summary line that holds it, as the next user turn after its own reply with the same request options, so the fix request extends the summary request's prefix and a provider with prompt caching can serve it from cache. The writer answers with `OLD:`/`NEW:` line pairs. A pair applies only to a line that holds an unseen number, never to a line inside a fenced block, and it cannot open a fence. Fixes that empty the document or take it past the request's output budget are dropped.
 4. Numbers still unseen after that round are replaced with `?`.
 
-A handoff on the conversation's own provider session (`handoff-session "live"`) gets no fix request, only blanking. The check never blocks compaction: a failed or empty fix reply skips straight to blanking, and only an abort propagates. Findings are stored on the entry as `details.numberCheck = { unseenNumbers, blanked }` (absent when every number was seen). Remote summarizer endpoints (`compaction.remoteEndpoint`) and provider-native compaction are not checked, since they offer no request fork to send the fix through.
+What the check does not catch:
+
+- A wrong sign: `-45` is checked as `45`, since the input may write it as `45 deletions(-)`.
+- A wrong single digit, since the input may spell it out or show that many things.
+- Numbers in or joined to a word (`IPv6`, `v22.1`, `HTTP/2`, `3.13rc1`, commit hashes), and everything after the first number of a ratio, range or date (`912/917`, `120-126`, `2026-12-27`).
+- Numbers in fenced code blocks and inline code, and a line's own number (`2. step`, `- [ ] 3. step`, `### 1.2 Scope`).
+- A packed list made of numbers the input shows apart.
+- A number that is wrong where it stands but appears anywhere else in the input.
+
+A number the writer worked out itself is still replaced when the input does not show the result, for example a sum, a rounded value (`73.3s` for `73.25s`) or `1000000` for `1e6`.
+
+A request that also shows its writer content the check cannot read as text is not checked, and its summary stays as written, since any number may come from there: images (including tool results or the system prompt that `snapcompact.*` settings send as images), audio, video, a provider's own tool blocks, or a native compaction item.
+
+A handoff on the conversation's own provider session (`handoff-session "live"`) gets no fix request, only blanking. The check never blocks compaction: a failed or empty fix reply skips straight to blanking, as does a `compaction.handoffTimeoutSeconds` deadline that passes once the document is written, and only an abort propagates. Findings are stored on the entry as `details.numberCheck = { unseenNumbers, blanked }` (absent when every number was seen).
 
 ### File-operation context in summaries
 

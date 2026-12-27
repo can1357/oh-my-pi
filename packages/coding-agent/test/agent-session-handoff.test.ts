@@ -950,6 +950,70 @@ describe("AgentSession handoff", () => {
 		expect(compaction.summary).not.toContain("Let me find");
 	});
 
+	describe("when the number check's fix request hangs", () => {
+		const TIMEOUT_SECONDS = 1234;
+		let requests: number;
+		let deadline: AbortController;
+
+		/** Writes a document with an unseen number, or hangs from request `hangsFrom` on; `onHang` runs once it does. */
+		async function rebuildHanging(hangsFrom: number, onHang: () => void) {
+			requests = 0;
+			deadline = new AbortController();
+			const timeout = AbortSignal.timeout.bind(AbortSignal);
+			vi.spyOn(AbortSignal, "timeout").mockImplementation(ms =>
+				ms === TIMEOUT_SECONDS * 1000 ? deadline.signal : timeout(ms),
+			);
+			const sideStreamFn: StreamFn = (requestModel, _context, options) => {
+				const stream = new AssistantMessageEventStream();
+				const message = assistantMessage(requestModel, [{ type: "text", text: "## Goal\n- 9731 files left" }]);
+				if (++requests < hangsFrom) {
+					stream.push({ type: "done", reason: "stop", message });
+					return stream;
+				}
+				options?.signal?.addEventListener(
+					"abort",
+					() => stream.push({ type: "error", reason: "aborted", error: { ...message, stopReason: "aborted" } }),
+					{ once: true },
+				);
+				queueMicrotask(onHang);
+				return stream;
+			};
+			await rebuild({
+				settings: { "compaction.numberCheck": true, "compaction.handoffTimeoutSeconds": TIMEOUT_SECONDS },
+				config: { sideStreamFn },
+			});
+		}
+
+		it("keeps the finished document, blanked, when the deadline passes", async () => {
+			await rebuildHanging(2, () => deadline.abort());
+
+			const result = await session.compact(undefined, { mode: "handoff" });
+
+			expect(requests).toBe(2);
+			expect(result.summary).toContain("## Goal\n- ? files left");
+			expect(result.details).toMatchObject({ numberCheck: { unseenNumbers: ["9731"], blanked: ["9731"] } });
+		});
+
+		it("still cancels the handoff on the caller's abort", async () => {
+			const cancel = new AbortController();
+			await rebuildHanging(2, () => cancel.abort());
+
+			await expect(session.compact(undefined, { mode: "handoff", signal: cancel.signal })).rejects.toThrow(
+				"Compaction cancelled",
+			);
+			expect(requests).toBe(2);
+			expect(hasCompaction()).toBe(false);
+		});
+
+		it("times out without a fix request when the document itself is unfinished", async () => {
+			await rebuildHanging(1, () => deadline.abort());
+
+			await expect(session.compact(undefined, { mode: "handoff" })).rejects.toThrow("Handoff timed out after 1234s");
+			expect(requests).toBe(1);
+			expect(hasCompaction()).toBe(false);
+		});
+	});
+
 	describe("with a handoff model that never stops streaming", () => {
 		let requests: { maxTokens?: number; sessionId?: string }[];
 

@@ -87,7 +87,7 @@ Capture is direct from the oneshot response; no agent-loop events or latest-assi
 
 ### 3) Cancellation and validation
 
-`abortCompaction()` or a caller's abort signal cancels generation or a prepared result waiting for its commit boundary. Cancellation raises `CompactionCancelledError` with the signal reason as `cause`; a provider failure without cancellation is reported as a failure. A positive `compaction.handoffTimeoutSeconds` (default `0`, off) aborts generation at that deadline as a failure (`Handoff timed out after Ns`), never a cancel, and discards any partial text. Missing content or a missing `## Goal` section rejects a manual compaction. Automatic maintenance can try the next configured method instead.
+`abortCompaction()` or a caller's abort signal cancels generation or a prepared result waiting for its commit boundary. Cancellation raises `CompactionCancelledError` with the signal reason as `cause`; a provider failure without cancellation is reported as a failure. A positive `compaction.handoffTimeoutSeconds` (default `0`, off) aborts generation at that deadline as a failure (`Handoff timed out after Ns`), never a cancel, and discards any partial text. A document finished in time is kept if the deadline then passes during the [number check](./compaction.md#number-check)'s fix request; that request ends and the unseen numbers are blanked. Missing content or a missing `## Goal` section rejects a manual compaction. Automatic maintenance can try the next configured method instead.
 
 ### 4) Commit as a compaction entry
 

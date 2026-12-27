@@ -137,6 +137,9 @@ export class SessionHandoff {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
 		const signal = ptree.combineSignals(cancelSignal, deadline) ?? cancelSignal;
+		// The deadline bounds writing the document. Once that is done in time, it only cuts the number
+		// check's optional fix request short.
+		let writtenInTime = false;
 		try {
 			throwIfHandoffAborted(cancelSignal);
 
@@ -191,6 +194,7 @@ export class SessionHandoff {
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
 							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
 							const message = await stream.result();
+							if (message.stopReason !== "error" && !signal.aborted) writtenInTime = true;
 							journal?.(message);
 							onAttempt?.(message);
 							return message;
@@ -201,6 +205,7 @@ export class SessionHandoff {
 						conversationShaped: onActiveModel,
 						liveSession: liveSessionId !== undefined,
 						numberCheck,
+						cancelSignal,
 					},
 				);
 			} finally {
@@ -209,7 +214,7 @@ export class SessionHandoff {
 			}
 
 			throwIfHandoffAborted(cancelSignal);
-			throwIfHandoffTimedOut(deadline, timeoutSeconds);
+			if (!writtenInTime) throwIfHandoffTimedOut(deadline, timeoutSeconds);
 			const failure = !handoffText?.trim()
 				? "no content"
 				: !/^## Goal[ \t]*\r?$/m.test(handoffText)
@@ -247,7 +252,7 @@ export class SessionHandoff {
 			return { text: handoffText, ...(numberCheck?.report ? { numberCheck: numberCheck.report } : {}) };
 		} catch (error) {
 			throwIfHandoffAborted(cancelSignal);
-			throwIfHandoffTimedOut(deadline, timeoutSeconds);
+			if (!writtenInTime) throwIfHandoffTimedOut(deadline, timeoutSeconds);
 			throw error;
 		}
 	}

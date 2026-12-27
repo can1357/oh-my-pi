@@ -8,9 +8,12 @@
  * the input the summarizer was sent, names the unseen ones back to the writer
  * once in the same request fork, and blanks any still unseen to `?`.
  *
+ * Blanking a correct number is worse than missing a wrong one: whatever the
+ * check cannot read clearly stays as written.
+ *
  * Based on the approach in nace-ai/intern.
  */
-import type { Context, Message } from "@oh-my-pi/pi-ai";
+import { type Context, type Message, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import summaryNumberFixPrompt from "./prompts/summary-number-fix.md" with { type: "text" };
 
@@ -22,46 +25,28 @@ export interface NumberCheckReport {
 	blanked: string[];
 }
 
-/**
- * A minus that is a sign: right before a digit and not after a letter, digit, `_`, `.`, `/` or
- * another `-`, so `-12` and `x=-12` are negative while `claude-sonnet-4-5`, `7-9` and `--12` are not.
- */
-const SIGN = String.raw`(?:(?<![\p{L}\p{N}_./\-])-(?=\d))`;
-/**
- * A number as the input may show it, anywhere: `1,234,567.8`, `1234.5` or `-12`. A comma only groups
- * thousands, so `538791,481979` is two numbers. Deliberately loose (digits inside identifiers
- * count too): a wider seen set can only make the check keep more. A signed number is seen with
- * and without its sign, as an input minus is often a flag or offset (`tail -50`, `@@ -40,3`) whose
- * number a summary states plainly; the summary keeps its sign, so a made-up `-13` is still caught.
- */
-const NUMBER = new RegExp(String.raw`${SIGN}?(?:\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d+(?:\.\d+)?)`, "gu");
-/**
- * A dotted version as the input shows it (`18.20.2`), so a summary's version token can match it whole.
- * This and `NUMBER_LIST` start only where a digit run starts: a match inside a run extends back to
- * the run's start anyway, and retrying from every digit of a long run is quadratic.
- */
-const VERSION = /(?<!\d)\d+(?:\.\d+){2,}/g;
-/** A list of numbers as written (`120, 126, 131` or `538791,481979`); packed into a summary it may read `120,126`. */
-const NUMBER_LIST = new RegExp(String.raw`(?<!\d)${SIGN}?\d+(?:\.\d+)?(?:,\s*${SIGN}?\d+(?:\.\d+)?)+`, "gu");
-/**
- * A number the summary states: a standalone token, never digits inside an identifier
- * (`base64url`, `IPv6`, `claude-sonnet-4-5`, `HTTP/2`, `oauth2.ts`, a commit hash). It may carry
- * a sign (`-12`) and one unit suffix (`88.4%`, `73.25s`, `4KB`, `3x`); any other letter or digit
- * right after it makes it part of a word. Comma-joined digits (`1,234` or a packed list `12,13`)
- * are one token: {@link SeenNumbers.has} reads it as a grouped value or as a list.
- */
+/** Numbers as the input shows them, anywhere: `1234.5`, `.5`, `60_000`, `18.20.2`, digits inside identifiers. */
+const SHOWN = /\.?\d+(?:[._]\d+)*/g;
+/** Digits grouped by thousands, which {@link SHOWN} reads in pieces. */
+const SHOWN_GROUPED = /\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?/g;
 const UNIT = String.raw`(?:KiB|MiB|GiB|TiB|KB|MB|GB|TB|ms|us|ns|px|[%smhdBkKMGx])`;
-const STANDALONE_NUMBER = String.raw`(?<![\p{L}\p{N}_./\-])-?(?:\d+(?:\.\d+)?(?:,\d+(?:\.\d+)?)+(?!\d)|\d+(?:\.\d+)*)(?=${UNIT}?(?![\p{L}\p{N}_]))`;
 /**
- * Structure, not values: a list item's own number at the start of a line (`2. report`) and a
- * heading's section number (`## 3. Next`, `### 1.2 Scope`). Without this a plan's `2.` would be
- * blanked to `?.` whenever no `2` stood alone in the input.
+ * A number the summary states: a standalone one, with at most one unit suffix (`88.4%`, `4KB`, `3x`). Digits in or
+ * joined to a word are not (`IPv6`, `v22.1`, `HTTP/2`, `3.13rc1`, a hash), nor is what follows the first number of a
+ * ratio, range or date. Comma-joined digits are one token, read by {@link SeenNumbers.has}. A sign is not part of it:
+ * the input shows `45 deletions(-)` for `-45`, and `tail -50` for 50 lines.
  */
-const LIST_MARK = String.raw`^[ \t]*\d{1,3}[.)](?=[ \t])`;
-const HEADING_MARK = String.raw`^[ \t]*#{1,6}[ \t]+\d{1,3}(?:\.\d{1,3})*[.)]?(?=[ \t])`;
-const MARK_OR_NUMBER = new RegExp(`(?<mark>${HEADING_MARK}|${LIST_MARK})|${STANDALONE_NUMBER}`, "gu");
-/** A fenced code block's opening or closing line. */
-const FENCE = /^[ \t]*(`{3,}|~{3,})/;
+const STATED = new RegExp(
+	String.raw`(?<![\p{L}\p{N}_./]|[\p{L}\p{N}_./\-]-)\d+(?:[.,]\d+)*(?=${UNIT}(?![\p{L}\p{N}_])|(?![\p{L}\p{N}_]|[.,]\d))`,
+	"gu",
+);
+/**
+ * Where a line's content starts: after list, quote, checkbox, heading and emphasis markers, and after the line's own
+ * number (`2.`, `- [ ] 3)`, `**4.**`, `### 1.2 Scope`), which is structure, not a value.
+ */
+const LEAD = /^(?:[\s>*_#+-]|\[[ xX]\]|\d{1,3}(?:\.\d{1,3})*[.)](?=[\s*_])|(?<=#\s+)\d{1,3}(?:\.\d{1,3})*(?=\s))*/;
+/** A fenced code block's opening or closing line, from its content. With a later backtick it is a code span. */
+const FENCE = /^(`{3,}(?!.*`)|~{3,})/;
 /** An inline code span. */
 const CODE_SPAN = /(`+)[^`].*?\1/g;
 
@@ -89,9 +74,12 @@ function numberTokens(text: string): NumberToken[] {
 		lineIndex++;
 		const lineStart = offset;
 		offset += line.length + 1;
-		const marker = FENCE.exec(line)?.[1];
+		const lead = LEAD.exec(line)![0].length;
+		const content = line.slice(lead);
+		const marker = FENCE.exec(content)?.[1];
 		if (fence !== undefined) {
-			if (marker && marker[0] === fence[0] && marker.length >= fence.length) fence = undefined;
+			// Only a bare marker closes: "```sh" inside a block is part of its code.
+			if (marker?.startsWith(fence) && content.trim() === marker) fence = undefined;
 			continue;
 		}
 		if (marker) {
@@ -99,56 +87,49 @@ function numberTokens(text: string): NumberToken[] {
 			continue;
 		}
 		const code = [...line.matchAll(CODE_SPAN)].map(span => [span.index, span.index + span[0].length]);
-		for (const match of line.matchAll(MARK_OR_NUMBER)) {
-			if (match.groups?.mark !== undefined) continue;
-			if (code.some(([start, end]) => match.index >= start && match.index < end)) continue;
-			tokens.push({ index: lineStart + match.index, text: match[0], line, lineIndex });
+		for (const { index, 0: number } of line.matchAll(STATED)) {
+			if (index < lead || code.some(([start, end]) => index >= start && index < end)) continue;
+			tokens.push({ index: lineStart + index, text: number, line, lineIndex });
 		}
 	}
 	return tokens;
 }
 
-/** Digits grouped by thousands (`1,234,567.8`), as opposed to a packed list (`12,13`). */
-const GROUPED = /^-?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/;
-
-/** `1,234.50` and `1234.5` are one number; a dotted version (`1.10.0`) is kept as written; the sign stays. */
+/** `1,234.50`, `1_234.5` and `1234.5` are one number; a dotted version (`1.10.0`) is kept as written. */
 function numberValue(number: string): string {
-	const negative = number.startsWith("-");
-	let plain = (negative ? number.slice(1) : number).replaceAll(",", "");
+	let plain = number.replace(/[,_]/g, "");
 	if (plain.split(".").length === 2) plain = plain.replace(/0+$/, "").replace(/\.$/, "");
-	plain = plain.replace(/^0+(?=\d)/, "") || "0";
-	return negative && plain !== "0" ? `-${plain}` : plain;
+	plain = plain.replace(/^0+(?=\d)/, "");
+	return plain === "" || plain.startsWith(".") ? `0${plain}` : plain;
 }
 
-/** Adds `value` and, when it is negative, the same number without its sign (see {@link NUMBER}). */
-function addValue(values: Set<string>, value: string): void {
-	values.add(value);
-	if (value.startsWith("-")) values.add(value.slice(1));
-}
-
-/** The numbers an input shows, and its lists of numbers, to tell whether a number in a summary was shown. */
+/** The numbers an input shows, read as loosely as possible: a wider set can only make the check keep more. */
 export class SeenNumbers {
 	readonly #values = new Set<string>();
-	readonly #lists: Set<string>[] = [];
 
 	add(text: string): void {
-		for (const match of text.matchAll(NUMBER)) addValue(this.#values, numberValue(match[0]));
-		for (const match of text.matchAll(VERSION)) this.#values.add(numberValue(match[0]));
-		for (const match of text.matchAll(NUMBER_LIST)) {
-			const list = new Set<string>();
-			for (const item of match[0].split(",")) addValue(list, numberValue(item.trim()));
-			this.#lists.push(list);
+		for (const [number] of text.matchAll(SHOWN)) {
+			this.#values.add(numberValue(number));
+			for (const digits of number.split(/[._]/)) this.#values.add(numberValue(digits));
+			// `22.11` is short for `22.11.0`.
+			const parts = number.split(".", 4);
+			for (let end = 2; end < parts.length; end++) this.#values.add(numberValue(parts.slice(0, end).join(".")));
 		}
+		for (const [number] of text.matchAll(SHOWN_GROUPED)) this.#values.add(numberValue(number));
 	}
 
+	/** Whether the input showed `number`, or the check cannot tell that it did not. */
 	has(number: string): boolean {
-		const packed = number.includes(",");
-		if ((!packed || GROUPED.test(number)) && this.#values.has(numberValue(number))) return true;
-		if (!packed) return false;
-		// `120,126` or `12,13` is a list packed together when every item is in ONE list the input
-		// showed; items scattered over the input do not count, or a made-up `125,135` would pass.
-		const items = number.split(",").map(numberValue);
-		return this.#lists.some(list => items.every(item => list.has(item)));
+		// One digit is too little to go by: the input spells such counts out, or shows that many things.
+		const value = numberValue(number);
+		if (number.length === 1 || this.#values.has(value)) return true;
+		// `120,126` may be a packed list of numbers the input shows apart; no list item starts like the `000` of `5,000`.
+		if (number.includes(",")) return !/,0\d/.test(number) && number.split(",").every(item => this.has(item));
+		// A commit hash may be cut to its leading digits.
+		if (number.length >= 7 && !number.includes(".")) {
+			for (const shown of this.#values) if (shown.startsWith(value)) return true;
+		}
+		return false;
 	}
 }
 
@@ -184,14 +165,46 @@ function* contextTexts(context: Context): Generator<string> {
 	// The provider sends each tool's description and its parameter schema (descriptions, enums, bounds).
 	for (const tool of context.tools ?? []) {
 		yield tool.description;
-		yield JSON.stringify(tool.parameters);
+		yield JSON.stringify(toolWireSchema(tool));
 	}
 	for (const message of context.messages) yield* messageTexts(message);
 }
 
-/** Every number a provider request shows: system prompt, tools with their parameter schemas, text, reasoning, tool arguments and results. */
-export function numbersSeenInContext(context: Context): SeenNumbers {
-	return numbersSeenIn(contextTexts(context));
+/**
+ * Whether `message` shows its reader something the check cannot: images (tool results rendered to
+ * frames among them), audio, video, a provider's own tool blocks, or a native compaction item that
+ * replaces the text it is sent with.
+ */
+function showsUnreadableContent(message: Message): boolean {
+	if (message.role === "toolResult" && message.providerMetadata) {
+		const metadata = message.providerMetadata;
+		if (metadata.type === "computer") return true;
+		if (metadata.type === "video_read" && typeof metadata.output !== "string") return true;
+	}
+	if (
+		message.role !== "toolResult" &&
+		message.providerPayload?.type === "openaiResponsesHistory" &&
+		message.providerPayload.items.some(item => item.type === "compaction" || item.type === "compaction_summary")
+	) {
+		return true;
+	}
+	if (typeof message.content === "string") return false;
+	return message.content.some(
+		block =>
+			block.type === "image" ||
+			block.type === "audio" ||
+			block.type === "video" ||
+			block.type === "anthropicServerTool",
+	);
+}
+
+/**
+ * Every number a provider request shows: system prompt, tools with their parameter schemas, text,
+ * reasoning, tool arguments and results. `undefined` when the request also shows content the check
+ * cannot read: any number may come from there, so none can be called unseen.
+ */
+export function numbersSeenInContext(context: Context): SeenNumbers | undefined {
+	return context.messages.some(showsUnreadableContent) ? undefined : numbersSeenIn(contextTexts(context));
 }
 
 /** The numbers `text` states that `seen` lacks, as `text` writes them, sorted and unique. */
@@ -231,7 +244,7 @@ export function applyNumberFixes(text: string, reply: string, flaggedLines: Read
 		const at = lines.flatMap((line, index) => (line?.trim() === target ? [index] : []));
 		if (at.length !== 1 || !flaggedLines.has(at[0])) continue;
 		const replacement = newMatch[1].trim();
-		if (FENCE.test(replacement)) continue;
+		if (FENCE.test(replacement.replace(LEAD, ""))) continue;
 		const line = lines[at[0]] as string;
 		lines[at[0]] = replacement ? (/^\s*/.exec(line)?.[0] ?? "") + replacement : null;
 	}
@@ -256,9 +269,10 @@ export class SummaryNumberCheck {
 	/**
 	 * `summary` with numbers its input never showed fixed by one `requestFix` round, and those
 	 * still unseen blanked. `requestFix` sends the fix prompt in the summary request's own fork
-	 * and returns the reply text; a failed or empty reply skips straight to blanking. `fits`
+	 * and returns the reply text; a failed or empty reply skips straight to blanking, unless
+	 * `signal`, the caller's cancel, is aborted: that alone propagates. `fits`
 	 * bounds the fixed summary to the original request's output budget: fixes that overrun it
-	 * are dropped and the original summary is blanked instead.
+	 * or empty it are dropped and the original summary is blanked instead.
 	 */
 	async verify(
 		summary: string,
@@ -280,7 +294,7 @@ export class SummaryNumberCheck {
 			const reply = await requestFix(prompt.render(summaryNumberFixPrompt, { items }));
 			if (reply) {
 				const fixed = applyNumberFixes(summary, reply, new Set(tokens.map(token => token.lineIndex)));
-				if (!fits || fits(fixed)) text = fixed;
+				if (fixed.trim() && (!fits || fits(fixed))) text = fixed;
 			}
 		} catch (error) {
 			if (signal?.aborted) throw error;

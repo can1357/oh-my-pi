@@ -1220,8 +1220,10 @@ async function summarizeConversationWindow(
  * out as the next user turn after `response`, with the same request options, so
  * the fix request extends the summary request's prefix (cacheable where the
  * provider caches prompts). Fixes must keep the summary within the request's
- * `maxTokens`. A live session takes no second request, so its unseen numbers are
- * blanked unasked. Without a check, the summary is returned as written.
+ * `maxTokens`. A live session takes no second request, and neither does a request
+ * whose deadline has passed, so unseen numbers are blanked unasked. Without a check,
+ * or when `context` shows content the check cannot read, the summary is returned as
+ * written.
  */
 function verifySummaryNumbers(
 	check: SummaryNumberCheck | undefined,
@@ -1230,15 +1232,16 @@ function verifySummaryNumbers(
 	response: AssistantMessage,
 	model: Model,
 	requestOptions: SimpleStreamOptions,
-	span: Pick<HandoffFromContextOptions, "telemetry" | "completeImpl" | "liveSession">,
+	span: Pick<HandoffFromContextOptions, "telemetry" | "completeImpl" | "liveSession" | "cancelSignal">,
 ): Promise<string> {
-	if (!check) return Promise.resolve(summary);
+	const seen = check && numbersSeenInContext(context);
+	if (!seen) return Promise.resolve(summary);
 	const { maxTokens } = requestOptions;
 	return check.verify(
 		summary,
-		numbersSeenInContext(context),
+		seen,
 		async fixPrompt => {
-			if (span.liveSession) return undefined;
+			if (span.liveSession || requestOptions.signal?.aborted) return undefined;
 			const fork: Context = {
 				...context,
 				messages: [
@@ -1259,7 +1262,7 @@ function verifySummaryNumbers(
 			});
 			return fix.stopReason === "stop" ? joinTextContent(fix.content) : undefined;
 		},
-		requestOptions.signal,
+		span.cancelSignal ?? requestOptions.signal,
 		maxTokens ? text => new Tokenizer(model).checkTokenBudget(text, maxTokens).fits : undefined,
 	);
 }
@@ -1321,6 +1324,11 @@ export interface HandoffFromContextOptions {
 	thinkingLevel?: ThinkingLevel;
 	/** Enables the numeric faithfulness check on the document and accumulates its findings. */
 	numberCheck?: SummaryNumberCheck;
+	/**
+	 * The caller's cancel alone, when `streamOptions.signal` also carries a deadline: a deadline that
+	 * passes during the number check's fix request ends that request, not the finished document.
+	 */
+	cancelSignal?: AbortSignal;
 	/**
 	 * `streamOptions` carry the live conversation's reasoning for this model (the host shaped the
 	 * request as one more turn over it): keep them, so the request matches the cached prefix,
@@ -1400,7 +1408,12 @@ export async function generateHandoffFromContext(
 		response,
 		model,
 		requestOptions,
-		{ telemetry: options.telemetry, completeImpl: options.completeImpl, liveSession: options.liveSession },
+		{
+			telemetry: options.telemetry,
+			completeImpl: options.completeImpl,
+			liveSession: options.liveSession,
+			cancelSignal: options.cancelSignal,
+		},
 	);
 }
 
