@@ -1,4 +1,7 @@
-/** Uses only helpers and modules older than the append worker, so it also loads, and fails, without it. */
+/**
+ * Uses only helpers and modules older than the append worker, so it also loads without it, and fails because the
+ * entry is written on the main thread. `pendingSaves` is as new as the worker, so its calls are optional.
+ */
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -23,7 +26,7 @@ describe("InteractiveMode session writes", () => {
 		manager.appendMessage(createAssistantMessage("yo"));
 		await manager.ensureOnDisk();
 		await h.mode.init();
-		await manager.pendingSaves();
+		await manager.pendingSaves?.();
 
 		const { writeSync } = fs;
 		const writtenHere: string[] = [];
@@ -33,7 +36,7 @@ describe("InteractiveMode session writes", () => {
 			return (writeSync as (...args: unknown[]) => number)(fd, data, ...rest);
 		}) as typeof fs.writeSync);
 		manager.appendCustomEntry("typing-probe", "line");
-		await manager.pendingSaves();
+		await manager.pendingSaves?.();
 
 		expect(writtenHere).toEqual([]);
 		expect(fs.readFileSync(manager.getSessionFile()!, "utf8")).toContain("typing-probe");
