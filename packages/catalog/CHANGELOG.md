@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Custom chat endpoints named `local`, `web`, `cloudflare-workers-ai`, `liquid`, `nace`, or `typesafe` in `models.yml` now appear in chat model listings instead of being classified as non-chat runners ([#23825](https://github.com/can1357/oh-my-pi/issues/23825), [#24484](https://github.com/can1357/oh-my-pi/pull/24484) by [@baisiqi6](https://github.com/baisiqi6)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Added
