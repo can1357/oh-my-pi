@@ -2,35 +2,53 @@
 
 ## [Unreleased]
 
-### Breaking Changes
-
-- Removed the `ANTHROPIC_OAUTH_GRANT_TTL_MS` export; read `authPolicyFor("anthropic")?.grantTtlMs` from `@oh-my-pi/pi-catalog/compat/auth` instead
-
-### Added
-
-- A tool whose schema or description changes mid-conversation reaches Claude on the Anthropic API without breaking the prompt cache, as does one added mid-conversation on GPT-5.4 and later
-- Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
-
 ### Fixed
 
 - Anthropic's model-specific `credits_required` wall (with `exhausted_included_allowance: false`) no longer prompts to spend a saved rate-limit reset or shows the account-limit banner: only the named model is blocked, while the session and the weekly windows keep serving ([#24295](https://github.com/can1357/oh-my-pi/issues/24295)) ([#24303](https://github.com/can1357/oh-my-pi/pull/24303) by [@koeria](https://github.com/koeria))
-- Switching from Fireworks Nexus Auto to a pinned model keeps the reasoning of turns that same model served, and Auto reports the served model under its public name (`kimi-k3.1-pro`, not `kimi-k3p1-pro`) ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).
-- The auth gateway's `/v1/responses` now honors structured `text.format` (`json_schema`/`json_object`) on OpenAI Responses, Azure, Codex and Chat Completions upstreams, and returns 400 for upstreams that cannot, instead of silently returning free text. `/v1/chat/completions` `response_format` now also reaches Responses, Azure and Codex upstreams ([#24499](https://github.com/can1357/oh-my-pi/issues/24499))
-- Scoped auth-gateway clients can no longer use a caller-supplied service tier to select a different credential ([#24196](https://github.com/can1357/oh-my-pi/pull/24196) by [@eggpeat](https://github.com/eggpeat)).
-- Claude models behind OpenAI-compatible gateways no longer get stuck on `Invalid signature in thinking block` after the system prompt, tools or earlier messages change: thinking from the refused message on is dropped and the request is retried, as on direct Anthropic and Bedrock connections ([#24119](https://github.com/can1357/oh-my-pi/pull/24119) by [@nopnoppwn](https://github.com/nopnoppwn)).
-- Fixed a reply that repeats one tool call until the output limit. The loop guard now cuts it after 16 identical calls in a row and continues the turn ([#24320](https://github.com/can1357/oh-my-pi/pull/24320) by [@nick-maderight](https://github.com/nick-maderight))
-- Antigravity CLI now continues the live conversation after shake shortens a long earlier message, instead of replaying the whole chat and possibly failing on the replay size limit ([#24174](https://github.com/can1357/oh-my-pi/pull/24174) by [@eggpeat](https://github.com/eggpeat)).
-- Fixed Antigravity CLI failing with an oversized-replay error after local history elisions instead of restoring a recorded checkpoint ([#24220](https://github.com/can1357/oh-my-pi/pull/24220) by [@eggpeat](https://github.com/eggpeat))
-- Fixed Antigravity CLI sign-in errors so expired credentials are refreshed or rotated instead of failing immediately ([#24172](https://github.com/can1357/oh-my-pi/pull/24172) by [@eggpeat](https://github.com/eggpeat)).
-- Fixed the 21st image in a Claude conversation shrinking earlier images over 2,000 px, which re-billed the conversation at uncached rates ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
-- One tool with a parameter name Claude refuses, such as `$filter` from an OData MCP server, no longer fails every Claude request; that tool is left out and logged ([#24290](https://github.com/can1357/oh-my-pi/issues/24290))
-- Fixed Claude progress updates being treated as reasoning and thinking titles not appearing as live status on custom Anthropic endpoints ([#24227](https://github.com/can1357/oh-my-pi/issues/24227)).
-- Fixed Devin usage reporting for ACU-billed enterprise accounts showing no limits and missing the organization name ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
-- A briefly locked local `agent.db` no longer blocks a signed-in account for five minutes in every running omp session ([#23751](https://github.com/can1357/oh-my-pi/issues/23751)) ([#24068](https://github.com/can1357/oh-my-pi/pull/24068) by [@wolfiesch](https://github.com/wolfiesch))
-- A login that another process was still refreshing when its lease lapsed now retries instead of reporting a missing API key ([#24358](https://github.com/can1357/oh-my-pi/pull/24358) by [@eggpeat](https://github.com/eggpeat))
-- A session started while the login keychain was locked no longer loses its logins when another session refreshes them: once the keychain is unlocked, its next request picks them up without a restart ([#24328](https://github.com/can1357/oh-my-pi/issues/24328))
-- Fixed composer predictions on Claude models with per-message effort re-billing much of the conversation as uncached input in sessions of 30 or more user turns ([#24491](https://github.com/can1357/oh-my-pi/issues/24491))
-- Fixed DeepSeek models on Stencil rejecting every request with HTTP 400 when an extension or MCP tool's parameters are a root `anyOf`/`oneOf` of objects ([#24278](https://github.com/can1357/oh-my-pi/issues/24278))
+- Codex usage now distinguishes a missing cache-read count from a reported zero ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz))
+- Codex now retries gateway `upstream_stream_break` failures before output is delivered instead of stopping the turn ([#24654](https://github.com/can1357/oh-my-pi/pull/24654) by [@nakayama-shizuno](https://github.com/nakayama-shizuno)).
+- Streaming large tool calls with the Google Interactions provider no longer re-parses the growing arguments on every chunk, so long `write` and `edit` calls stay responsive ([#24639](https://github.com/can1357/oh-my-pi/pull/24639) by [@eggpeat](https://github.com/eggpeat))
+- A first Antigravity CLI request no longer fails with a setup timeout while a slow managed download is still progressing; the download now runs outside the ACP setup deadline and the deadline still applies to spawning and initializing the CLI ([#24637](https://github.com/can1357/oh-my-pi/pull/24637) by [@eggpeat](https://github.com/eggpeat)).
+- HTTP error messages keep the correct `type=`, `param=`, and `code=` labels when some fields are missing ([#24521](https://github.com/can1357/oh-my-pi/pull/24521) by [@eggpeat](https://github.com/eggpeat))
+- Fixed Antigravity CLI follow-up side requests failing on the 150,000-byte replay limit when an earlier side chat was deleted ([#24455](https://github.com/can1357/oh-my-pi/pull/24455) by [@eggpeat](https://github.com/eggpeat))
+
+### Added
+
+- The omp log now records when a session moves to another OAuth account, with both accounts' credential ids and the rule that moved it ([#24498](https://github.com/can1357/oh-my-pi/pull/24498) by [@will-bogusz](https://github.com/will-bogusz))
+- Added `ContextSnapshot.archiveFrames`, how many snapcompact archive frames a reply's request carried ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz))
+- Codex usage reports carry the purchased credit balance, whether credits can still pay, and the plan's own included-usage verdict (`UsageReport.credits`), through the usage cache, auth broker/gateway `/v1/usage` and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.8.15] - 2026-12-27
+
+### Breaking Changes
+
+- Removed the `ANTHROPIC_OAUTH_GRANT_TTL_MS` export. Use `authPolicyFor("anthropic")?.grantTtlMs` from `@oh-my-pi/pi-catalog/compat/auth` instead.
+
+### Added
+
+- Preserved prompt caching when a tool’s schema or description changes mid-conversation on the Anthropic API, or when a tool is added mid-conversation on GPT-5.4 and later.
+- Added native audio and video input for Gemini via Generative AI, Vertex, and Interactions, and native video input for Chat Completions models that support it ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715)).
+
+### Fixed
+
+- Fireworks Nexus Auto now reports the public name of the model that served each turn and preserves that turn’s reasoning when you switch to the same pinned model ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).
+- The auth gateway now honors structured output formats across compatible upstreams. `/v1/responses` forwards `text.format` (`json_schema` or `json_object`) to OpenAI Responses, Azure, Codex, and Chat Completions upstreams, and returns HTTP 400 when the upstream cannot honor it instead of silently returning free text. `/v1/chat/completions` now also forwards `response_format` to Responses, Azure, and Codex upstreams ([#24499](https://github.com/can1357/oh-my-pi/issues/24499)).
+- Fixed credential isolation for scoped auth-gateway clients: requesting a service tier no longer changes which credential the gateway uses ([#24196](https://github.com/can1357/oh-my-pi/pull/24196) by [@eggpeat](https://github.com/eggpeat)).
+- Claude conversations through OpenAI-compatible gateways now recover from thinking-block signature errors after changes to the system prompt, tools, or earlier messages, matching direct Anthropic and Bedrock connections ([#24119](https://github.com/can1357/oh-my-pi/pull/24119) by [@nopnoppwn](https://github.com/nopnoppwn)).
+- The tool loop guard now stops a run of 16 identical consecutive tool calls so the turn can continue instead of exhausting the output limit ([#24320](https://github.com/can1357/oh-my-pi/pull/24320) by [@nick-maderight](https://github.com/nick-maderight)).
+- Antigravity CLI now resumes conversations after local history is shortened, avoiding full replays that can exceed the replay size limit ([#24174](https://github.com/can1357/oh-my-pi/pull/24174) by [@eggpeat](https://github.com/eggpeat), [#24220](https://github.com/can1357/oh-my-pi/pull/24220) by [@eggpeat](https://github.com/eggpeat)).
+- Antigravity CLI now refreshes or rotates expired credentials instead of failing sign-in immediately ([#24172](https://github.com/can1357/oh-my-pi/pull/24172) by [@eggpeat](https://github.com/eggpeat)).
+- Adding a 21st image to a Claude conversation no longer resizes earlier images over 2,000 pixels and causes cached input to be billed at uncached rates ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix)).
+- Claude requests now skip and report tools with unsupported parameter names, such as `$filter`, instead of failing the entire request ([#24290](https://github.com/can1357/oh-my-pi/issues/24290)).
+- Custom Anthropic endpoints now show Claude progress updates and thinking titles as live status instead of treating progress updates as reasoning or omitting the titles ([#24227](https://github.com/can1357/oh-my-pi/issues/24227)).
+- Devin usage reporting now shows limits for enterprise accounts billed by plan-period spend or ACUs, and includes the organization name for ACU-billed enterprise accounts ([#24244](https://github.com/can1357/oh-my-pi/pull/24244) by [@DusKing1](https://github.com/DusKing1), [#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
+- A brief lock on the local account database no longer makes a signed-in account unavailable for five minutes across running `omp` sessions ([#23751](https://github.com/can1357/oh-my-pi/issues/23751), [#24068](https://github.com/can1357/oh-my-pi/pull/24068) by [@wolfiesch](https://github.com/wolfiesch)).
+- Requests now retry when a concurrent login refresh outlasts its lease, rather than incorrectly reporting a missing API key. Sessions started with a locked keychain also pick up credentials refreshed by another session on the next request after unlocking, without a restart ([#24358](https://github.com/can1357/oh-my-pi/pull/24358) by [@eggpeat](https://github.com/eggpeat), [#24328](https://github.com/can1357/oh-my-pi/issues/24328)).
+- Composer predictions on Claude models with per-message effort no longer cause cached conversation history to be billed as uncached input in sessions with 30 or more user turns ([#24491](https://github.com/can1357/oh-my-pi/issues/24491)).
+- DeepSeek requests on Stencil no longer fail with HTTP 400 when an extension or MCP tool uses a top-level `anyOf` or `oneOf` to specify alternative parameter objects ([#24278](https://github.com/can1357/oh-my-pi/issues/24278)).
+- The request that detects a revoked stored login no longer reports a missing API key or switches to another account or key when the intended account remains usable ([#24507](https://github.com/can1357/oh-my-pi/pull/24507) by [@will-bogusz](https://github.com/will-bogusz)).
+- `omp usage clients` now excludes requests outside the selected time window, even for continuously active clients ([#24367](https://github.com/can1357/oh-my-pi/pull/24367) by [@will-bogusz](https://github.com/will-bogusz)).
+- The auth gateway now preserves the provider’s `Retry-After` header on HTTP 429 responses to non-streaming chat requests ([#24366](https://github.com/can1357/oh-my-pi/pull/24366) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.13] - 2026-12-24
 
@@ -2246,46 +2264,4 @@
 
 - Fixed auth-broker background activity keeping processes alive unnecessarily, so unused broker-backed auth storage now parks automatically and no longer prevents CLI exit.
 
-## [18.0.5] - 2026-08-25
-
-### Breaking Changes
-
-- Renamed the exported stream-retry helper from `withEmptyCompletionRetry` to `withReplaySafeStreamRetry` and added retry policy options for empty completions and provider errors. Consumers using the old helper must migrate.
-
-### Added
-
-- Added browser-based Sign in with OpenRouter using OAuth PKCE, while retaining support for pasted OpenRouter API keys and redirect URLs for remote sessions.
-- Added `/login` API-key authentication for DeepInfra and Yolo-Auto, including validation against each provider before the credentials are accepted.
-
-### Fixed
-
-- Fixed DeepSeek vision models from losing image input while keeping image parts stripped for text-only DeepSeek endpoints.
-- Fixed OpenAI-compatible gateways that report uppercase completion reasons such as `STOP` or `MAX_TOKENS`; these are now classified correctly, including mapping `MAX_TOKENS` to a length limit.
-- Fixed provider message-count limit errors being treated as unrecoverable payload errors instead of recoverable context overflows.
-- Improved Codex WebSocket continuations so rate limits, throttling, and compatible mode changes preserve valid response continuations instead of unnecessarily replaying the full context.
-- Fixed Codex WebSocket cleanup failures caused by already-closed sockets.
-- Added safe retries for transient mid-stream socket closures across OpenAI Responses, Chat Completions, Azure OpenAI Responses, and Codex SSE when no replay-unsafe output has been emitted.
-- Fixed usage and cost reporting for OpenAI-compatible gateways backed by Vertex AI or Gemini by recognizing cached prompt tokens reported through `cachedContentTokenCount`.
-
-## [18.0.4] - 2026-08-24
-
-### Fixed
-
-- Fixed Cursor tool calls through OpenAI-compatible authentication gateways losing arguments when complete argument maps are sent without streaming deltas ([#9479](https://github.com/can1357/oh-my-pi/issues/9479)).
-- Fixed Cursor plan entitlement refusals repeatedly selecting ineligible accounts by scoping credential blocks to the requested model during rotation ([#9488](https://github.com/can1357/oh-my-pi/issues/9488)).
-- Improved HTTP 413 error classification to accurately distinguish between payload/media size limits and token context window overflows, preventing inappropriate token compaction attempts and routing to correct recovery/fallback strategies ([#9235](https://github.com/can1357/oh-my-pi/issues/9235)).
-- Fixed Cursor conversation rotation after aborts or mid-turn restarts to properly replay the last user message on a fresh conversation.
-
-## [18.0.3] - 2026-08-23
-
-### Fixed
-
-- Fixed a Fireworks-hosted model aborting mid-generation with an HTTP 400 `Floating point NaN (not-a-number) is detected in generation` killing the turn instead of retrying; this model-side numerical fault is now classified transient and retried, matching the existing treatment of Copilot fleet-skew 400s ([#9458](https://github.com/can1357/oh-my-pi/issues/9458)).
-
-## [18.0.2] - 2026-08-23
-
-### Fixed
-
-- Fixed OpenAI-compatible completions hosts that stream content then terminate with the `[DONE]` sentinel while omitting (or `null`ing) `finish_reason` failing every turn with `OpenAI completions stream closed before a finish_reason was received`; a `[DONE]`-terminated stream now finalizes as a clean stop and only a genuine transport EOF (no `[DONE]`, no finish reason) surfaces the incomplete-stream error ([#9433](https://github.com/can1357/oh-my-pi/issues/9433)).
-
-Older entries are archived in [packages/ai/CHANGELOG.md@91b24ee6f394](https://github.com/can1357/oh-my-pi/blob/91b24ee6f394676c2333933404f0638949773c22/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@07e803d02b1e](https://github.com/can1357/oh-my-pi/blob/07e803d02b1e022f69794096f379b1c23bd60826/packages/ai/CHANGELOG.md).
