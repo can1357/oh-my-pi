@@ -130,21 +130,23 @@ const LIVE_ROSTER = [
 ];
 
 describe("StepFun provider support", () => {
-	test("prefers dedicated Step Plan keys over regional env fallbacks", () => {
+	test("each StepFun provider reads only its own API key variable", () => {
 		Bun.env.STEPFUN_API_KEY = "global-key";
 		Bun.env.STEPFUN_CN_API_KEY = "china-key";
-		Bun.env.STEPFUN_PLAN_API_KEY = "plan-key";
-		Bun.env.STEPFUN_PLAN_CN_API_KEY = "plan-cn-key";
 
 		expect(getEnvApiKey("stepfun")).toBe("global-key");
 		expect(getEnvApiKey("stepfun-cn")).toBe("china-key");
+		// Pay-as-you-go keys must not enable Step Plan providers: the channels
+		// bill differently even though a region key authenticates both.
+		expect(getEnvApiKey("stepfun-plan")).toBeUndefined();
+		expect(getEnvApiKey("stepfun-plan-cn")).toBeUndefined();
+
+		Bun.env.STEPFUN_PLAN_API_KEY = "plan-key";
+		Bun.env.STEPFUN_PLAN_CN_API_KEY = "plan-cn-key";
 		expect(getEnvApiKey("stepfun-plan")).toBe("plan-key");
 		expect(getEnvApiKey("stepfun-plan-cn")).toBe("plan-cn-key");
-
-		delete Bun.env.STEPFUN_PLAN_API_KEY;
-		delete Bun.env.STEPFUN_PLAN_CN_API_KEY;
-		expect(getEnvApiKey("stepfun-plan")).toBe("global-key");
-		expect(getEnvApiKey("stepfun-plan-cn")).toBe("china-key");
+		expect(getEnvApiKey("stepfun")).toBe("global-key");
+		expect(getEnvApiKey("stepfun-cn")).toBe("china-key");
 	});
 
 	test.each(DEPLOYMENTS)(
@@ -235,6 +237,8 @@ describe("StepFun provider support", () => {
 
 		// Live positive limits and effort tiers win over the bundled seed; the
 		// seed still supplies the display name, pricing, and video capability.
+		// This is raw discovery: the KDL max-tokens-ceiling caps the live 128K
+		// output report to 64K when the model is resolved (next test).
 		expect(models.get("step-5")).toMatchObject({
 			id: "step-5",
 			name: "Step 5",
@@ -295,6 +299,7 @@ describe("StepFun provider support", () => {
 				{
 					id: "step-5",
 					model_type: "大语言模型",
+					max_output_tokens: 128000,
 					enable_vision_input: false,
 					enable_reason: true,
 					supported_protocols: ["chat"],
@@ -330,6 +335,9 @@ describe("StepFun provider support", () => {
 					// video modality is not described by that flag and survives merge.
 					expect(byId.get("step-5")?.input).toEqual(["text", "video"]);
 					expect(byId.get("step-5")?.reasoning).toBe(true);
+					// The live roster reports 128K output; KDL caps it to the
+					// model card's documented 64K ceiling.
+					expect(byId.get("step-5")?.maxTokens).toBe(64_000);
 					// A seeded reasoning row that reports live `enable_reason: false`
 					// loses its bundled effort selector instead of being sent efforts.
 					expect(byId.get("step-3.7-flash")).toMatchObject({ reasoning: false });

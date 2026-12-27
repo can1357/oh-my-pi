@@ -77,6 +77,9 @@ provider "stepfun-cn" {
 	models "step-5" {
 		thinking-mode "effort"
 		thinking-efforts "low" "medium" "high" "xhigh" "max"
+		// The live `/v1/models` roster reports 128K output for Step 5; its model
+		// card documents a 64K ceiling, so cap the live value.
+		max-tokens-ceiling 64000
 	}
 
 	class "deepseek" {

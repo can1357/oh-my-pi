@@ -5,7 +5,7 @@
 
 provider "stepfun-plan" {
 	default-model "step-5"
-	env "STEPFUN_PLAN_API_KEY" "STEPFUN_API_KEY"
+	env "STEPFUN_PLAN_API_KEY"
 	base-url "https://api.stepfun.ai/step_plan/v1"
 	// A successful `/step_plan/v1/models` snapshot is the deployment truth, so
 	// it replaces the bundled seed rather than merging.
@@ -81,6 +81,9 @@ provider "stepfun-plan" {
 	models "step-5" {
 		thinking-mode "effort"
 		thinking-efforts "low" "medium" "high" "xhigh" "max"
+		// The live `/step_plan/v1/models` roster reports 128K output for Step 5;
+		// its model card documents a 64K ceiling, so cap the live value.
+		max-tokens-ceiling 64000
 		// Step Plan charges 2x Credits for Step 5 during peak hours
 		// (UTC+8 Mon–Fri 09:00–12:00 and 14:00–18:00 = UTC 01:00–04:00 and
 		// 06:00–10:00); the scalar card is the peak rate.

@@ -64,7 +64,7 @@
 ### Added
 
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
-- Connect StepFun China pay-as-you-go and global/China Step Plan models with `/login` or `STEPFUN_CN_API_KEY` / `STEPFUN_PLAN_API_KEY`, including live model discovery and video input ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332))
+- Connect StepFun China pay-as-you-go and global/China Step Plan models with `/login` or their own API-key environment variables, including live model discovery, video input, and the `deepseek-v4.1-flash` model on `stepfun` ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332))
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
@@ -73,6 +73,7 @@
 
 ### Changed
 
+- Step 5 Preview on `stepfun` now reports its documented 64K output limit and 0.1 cache-read price ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332))
 - Claude on NanoGPT now keeps up to 90 images per request and on Snowflake up to 20, instead of 5, within each host's request size limit ([#24243](https://github.com/can1357/oh-my-pi/pull/24243) by [@Xytronix](https://github.com/Xytronix))
 - A usage-aware fallback returns to the model it left once that model's usage recovers; while it stands in, the `/switch` picker and bare `/switch` or `/model` name that model ([#23395](https://github.com/can1357/oh-my-pi/pull/23395) by [@will-bogusz](https://github.com/will-bogusz))
 - A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
