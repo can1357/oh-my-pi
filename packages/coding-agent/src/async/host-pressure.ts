@@ -49,12 +49,18 @@ const GIB = 1024 ** 3;
 
 /** `memory.full` avg10 (%) at or above which tasks are starved for memory. */
 const MEMORY_FULL_STRAIN = 5;
-/** Share of memory still available below which the host is short of memory. */
+/** Share of memory still available below which the host is short of memory, if that is also under the byte limit. */
 const MEMORY_AVAILABLE_STRAIN = 0.1;
-/** Share of swap in use at or above which the host is swapping heavily. */
+/** Available memory at or above which the host is not short of it, however small the share. */
+const MEMORY_AVAILABLE_ENOUGH_BYTES = 4 * GIB;
+/** Share of swap in use at or above which a host under memory pressure is swapping heavily. */
 const SWAP_USED_STRAIN = 0.5;
-/** Share of disk free below which the disk is nearly full. */
+/** `memory.some` avg10 (%) at or above which used swap is in active use, not idle pages left behind. */
+const SWAP_MEMORY_SOME_STRAIN = 5;
+/** Share of disk free below which the disk is nearly full, if that is also under the byte limit. */
 const DISK_FREE_STRAIN = 0.05;
+/** Free disk bytes at or above which the disk is not nearly full, however small the share. */
+const DISK_FREE_ENOUGH_BYTES = 10 * GIB;
 /** Free disk bytes below which the disk is nearly full, whatever its size. */
 const DISK_FREE_MIN_BYTES = GIB;
 /** `cpu.some` avg10 (%) at or above which the CPU is saturated. */
@@ -162,17 +168,18 @@ export function summarizeHostPressure(pressure: HostPressure): HostPressureSumma
 /**
  * The kinds of strain the snapshot shows, as short phrases (`memory pressure`,
  * `heavy swapping`, `a nearly full disk`, `CPU saturation`, `I/O stalls`);
- * empty when the host looks unstrained.
+ * empty when the host looks unstrained. Used swap alone is no strain: Linux
+ * leaves idle pages there long after the pressure that moved them ended.
  */
 export function hostStrain(pressure: HostPressure): string[] {
 	const strain: string[] = [];
-	if (
+	const memoryPressure =
 		(pressure.memory.full?.avg10 ?? 0) >= MEMORY_FULL_STRAIN ||
-		(pressure.memTotalBytes > 0 && pressure.memAvailableBytes / pressure.memTotalBytes < MEMORY_AVAILABLE_STRAIN)
-	) {
-		strain.push("memory pressure");
-	}
+		(pressure.memAvailableBytes < MEMORY_AVAILABLE_ENOUGH_BYTES &&
+			pressure.memAvailableBytes < pressure.memTotalBytes * MEMORY_AVAILABLE_STRAIN);
+	if (memoryPressure) strain.push("memory pressure");
 	if (
+		(memoryPressure || pressure.memory.some.avg10 >= SWAP_MEMORY_SOME_STRAIN) &&
 		pressure.swapTotalBytes > 0 &&
 		(pressure.swapTotalBytes - pressure.swapFreeBytes) / pressure.swapTotalBytes >= SWAP_USED_STRAIN
 	) {
@@ -180,8 +187,9 @@ export function hostStrain(pressure: HostPressure): string[] {
 	}
 	if (
 		pressure.diskTotalBytes > 0 &&
-		(pressure.diskFreeBytes / pressure.diskTotalBytes < DISK_FREE_STRAIN ||
-			pressure.diskFreeBytes < DISK_FREE_MIN_BYTES)
+		(pressure.diskFreeBytes < DISK_FREE_MIN_BYTES ||
+			(pressure.diskFreeBytes < DISK_FREE_ENOUGH_BYTES &&
+				pressure.diskFreeBytes < pressure.diskTotalBytes * DISK_FREE_STRAIN))
 	) {
 		strain.push("a nearly full disk");
 	}

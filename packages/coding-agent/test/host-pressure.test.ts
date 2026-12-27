@@ -66,6 +66,48 @@ describe("host pressure", () => {
 		expect(await readHostPressure(dir.path(), dir.path())).toBeUndefined();
 	});
 
+	const GIB = 1024 ** 3;
+	const calm = { some: { avg10: 0, avg60: 0 }, full: { avg10: 0, avg60: 0 } };
+	const healthy: HostPressure = {
+		cpu: calm,
+		memory: calm,
+		io: calm,
+		memTotalBytes: 32 * GIB,
+		memAvailableBytes: 20 * GIB,
+		swapTotalBytes: 2 * GIB,
+		swapFreeBytes: 2 * GIB,
+		diskTotalBytes: 100 * GIB,
+		diskFreeBytes: 60 * GIB,
+	};
+	const swapped = { swapFreeBytes: 0.8 * GIB };
+	it.each<[string, Partial<HostPressure>, string[]]>([
+		["idle pages left in swap on a host with free memory", swapped, []],
+		[
+			"swap in use while tasks stall on memory",
+			{ ...swapped, memory: { some: { avg10: 8, avg60: 3 }, full: { avg10: 1, avg60: 0 } } },
+			["heavy swapping"],
+		],
+		[
+			"swap in use with little memory left",
+			{ ...swapped, memAvailableBytes: 1 * GIB },
+			["memory pressure", "heavy swapping"],
+		],
+		[
+			"a small share of a large memory still available",
+			{ memTotalBytes: 1024 * GIB, memAvailableBytes: 90 * GIB },
+			[],
+		],
+		["a small share of a large disk still free", { diskTotalBytes: 10_240 * GIB, diskFreeBytes: 400 * GIB }, []],
+		["a small share of a small disk still free", { diskFreeBytes: 4 * GIB }, ["a nearly full disk"]],
+		[
+			"almost nothing free, though a larger share",
+			{ diskTotalBytes: 8 * GIB, diskFreeBytes: 0.5 * GIB },
+			["a nearly full disk"],
+		],
+	])("names strain only when the host is short of the resource: %s", (_state, change, strain) => {
+		expect(hostStrain({ ...healthy, ...change })).toEqual(strain);
+	});
+
 	it("summarizes rounded GiB and names memory, swap and disk strain", () => {
 		const gib = 1024 ** 3;
 		const strained: HostPressure = {
