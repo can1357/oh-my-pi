@@ -3037,7 +3037,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				activeToolNames.add(name);
 			}
 		};
+		// A dialog waits for the user, not the agent: the session lets the display sleep and stops the prompt's time.
+		const trackUserWait: UserWaitTracker = (dialog, options) =>
+			hasSession ? session.waitForUser(dialog, options) : dialog(() => {});
 		const toolSession: ToolSession = {
+			waitForUser: trackUserWait,
 			get cwd() {
 				return sessionManager.getCwd();
 			},
@@ -4459,9 +4463,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}),
 			createAnnotationsAPI,
 		);
-		// A dialog waits for the user, not the agent: the session lets the display sleep and stops the prompt's time.
-		const trackUserWait: UserWaitTracker = (dialog, options) =>
-			hasSession ? session.waitForUser(dialog, options) : dialog(() => {});
 		extensionRunner.setUserWaitTracker(trackUserWait);
 
 		credentialDisabledTarget = extensionRunner;

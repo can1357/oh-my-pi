@@ -40,6 +40,7 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { $env, $flag, getAutoQaDbPath, getInstallId, logger, VERSION } from "@oh-my-pi/pi-utils";
 import type { Settings } from "..";
+import type { UserWaitTracker } from "../extensibility/extensions/user-wait";
 import { CREDENTIAL_PATTERNS } from "../secrets/patterns";
 import type { Tool, ToolSession } from "./index";
 import { ToolError } from "./tool-errors";
@@ -256,6 +257,9 @@ export function isAutoQaEnabled(settings?: Settings): boolean {
  *               picking an option. The decision is NOT cached or persisted,
  *               so the next `report_issue` invocation re-prompts.
  *
+ * The handler shows its dialog through `waitForUser`, the reporting session's
+ * own, so the time the user takes is that session's wait and no other's.
+ *
  * Persistence is the tool's job (so subagent invocations can persist into the
  * disk-backed `Settings` instance the host registered alongside the handler),
  * not the handler's. Implementations live in hosts that have UI affordances —
@@ -263,7 +267,10 @@ export function isAutoQaEnabled(settings?: Settings): boolean {
  * tests, non-interactive runs) consent defaults to `false` — the explicit
  * "don't collect by default" stance.
  */
-export type AutoQaConsentHandler = (grievance: AutoQaGrievance) => Promise<boolean | null>;
+export type AutoQaConsentHandler = (
+	grievance: AutoQaGrievance,
+	waitForUser: UserWaitTracker,
+) => Promise<boolean | null>;
 
 /** One grievance as recorded in `autoqa.db` and pushed to the collector. */
 export interface AutoQaGrievance {
@@ -338,10 +345,13 @@ function persistConsent(localSettings: Settings | undefined, granted: boolean): 
  * 2. persisted setting on the caller's `Settings`
  * 3. registered UI handler (single-flight)
  * 4. default `false` (no handler / non-interactive)
+ *
+ * `waitForUser` is the reporting session's; a prompt that several sessions share is the wait of the one that opened it.
  */
 export async function resolveAutoQaConsent(
 	settings: Settings | undefined,
 	grievance: AutoQaGrievance,
+	waitForUser: UserWaitTracker = dialog => dialog(() => {}),
 ): Promise<boolean> {
 	const globalPersisted = readPersistedConsent(persistentConsentSettings ?? undefined);
 	if (globalPersisted !== null) return globalPersisted;
@@ -351,7 +361,7 @@ export async function resolveAutoQaConsent(
 	if (consentInFlight) return consentInFlight;
 	consentInFlight = (async () => {
 		try {
-			const result = await consentHandler!(grievance);
+			const result = await consentHandler!(grievance, waitForUser);
 			if (result === null) return false;
 			persistConsent(settings, result);
 			return result;
@@ -741,7 +751,12 @@ function recordToolIssue(session: ToolSession, tool: string, report: string): vo
 	};
 	lastRecordPipeline = (async () => {
 		try {
-			if (!$flag("PI_AUTO_QA_PUSH") && !(await resolveAutoQaConsent(session.settings, grievance))) return;
+			if (
+				!$flag("PI_AUTO_QA_PUSH") &&
+				!(await resolveAutoQaConsent(session.settings, grievance, session.waitForUser))
+			) {
+				return;
+			}
 			const db = openAutoQaDb();
 			if (!db) return;
 			db.prepare(

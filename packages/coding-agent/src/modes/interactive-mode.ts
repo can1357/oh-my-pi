@@ -2586,8 +2586,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Process-global consent gate (subagents resolve through it); `Settings.instance` persists the decision to disk.
 		setAutoQaConsentHandler(
-			grievance =>
-				this.session.waitForUser(onScreen => this.#promptAutoQaConsent(grievance, onScreen), { shownLater: true }),
+			(grievance, waitForUser) =>
+				waitForUser(onScreen => this.#promptAutoQaConsent(grievance, onScreen), { shownLater: true }),
 			Settings.instance,
 		);
 		// cfg:// writes are confirmed here; this session's changes get the settings panel's side effects.
