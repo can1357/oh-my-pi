@@ -20,20 +20,25 @@ const reply = (text: string): AssistantMessage => ({ ...assistantMessage(text), 
 /** What the provider reads of each message. */
 const sent = (messages: readonly Message[]) => JSON.stringify(messages.map(({ role, content }) => ({ role, content })));
 
-/** Answers "ok", except the first `overflows` requests, which the provider refuses as too long. */
-function provider(overflows = 0) {
+/**
+ * Answers "ok", except requests refused as too long: the first `overflows` and any over `maxTokens`.
+ * `partial` is streamed before each refusal.
+ */
+function provider({ overflows = 0, maxTokens = Infinity, partial = "" } = {}) {
 	const contexts: Context[] = [];
 	const sideStreamFn: StreamFn = (_model, context) => {
 		contexts.push(context);
-		const refused = contexts.length <= overflows;
+		const refused = contexts.length <= overflows || requestTokens(context) > maxTokens;
 		const message: AssistantMessage = {
 			...reply(refused ? "" : "ok"),
 			...(refused ? { stopReason: "error", errorMessage: OVERFLOW } : {}),
 		};
 		const stream = new AssistantMessageEventStream();
 		queueMicrotask(() => {
-			if (refused) stream.push({ type: "error", reason: "error", error: message });
-			else {
+			if (refused) {
+				if (partial) stream.push({ type: "text_delta", contentIndex: 0, delta: partial, partial: message });
+				stream.push({ type: "error", reason: "error", error: message });
+			} else {
 				stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
 				stream.push({ type: "done", reason: "stop", message });
 			}
@@ -123,6 +128,32 @@ describe("side request size", () => {
 		expect(texts.at(-1)).toBe("newest question");
 	});
 
+	it("drops the oldest of the newest side turns before main's history when their text alone passes the window", async () => {
+		const main = [userMessage("main task"), reply(filler(10_000))];
+		const small = buildModel({ ...sonnet(), contextWindow: 100_000 });
+		const ask = async (turnTokens: number, maxTokens: number) => {
+			const history = [0, 1, 2, 3].flatMap(index => [userMessage(`question ${index}`), reply(filler(turnTokens))]);
+			const { contexts, sideStreamFn } = provider({ maxTokens });
+			const { session } = harness.create({ model: small, messages: main, config: { sideStreamFn } });
+			const { replyText } = await session.runEphemeralTurn({
+				promptText: "newest question",
+				history,
+				conversationKey: "topic",
+			});
+			expect(replyText).toBe("ok");
+			const texts = messageTexts(contexts.at(-1)!.messages);
+			expect(texts.slice(0, 2)).toEqual(["main task", filler(10_000)]);
+			expect(texts).not.toContain("question 0");
+			expect(texts).toContain("question 3");
+			expect(texts.at(-1)).toBe("newest question");
+			return contexts.length;
+		};
+
+		expect(await ask(30_000, 100_000)).toBe(1);
+		// A provider that counts more than the estimate: the harder cut reaches those turns too.
+		expect(await ask(20_000, 60_000)).toBe(2);
+	});
+
 	it("sends a conversation that fits unchanged, side lookups included", async () => {
 		const { contexts, sideStreamFn } = provider();
 		const main = [userMessage("main task"), reply("done")];
@@ -140,7 +171,7 @@ describe("side request size", () => {
 	it("trims harder and asks again once when the provider still refuses the size", async () => {
 		const history = Array.from({ length: 12 }, (_, index) => sideTurn(index, 8_000)).flat();
 		const ask = (overflows: number) => {
-			const { contexts, sideStreamFn } = provider(overflows);
+			const { contexts, sideStreamFn } = provider({ overflows });
 			const { session } = harness.create({ model, config: { sideStreamFn } });
 			const turn = session.runEphemeralTurn({ promptText: "newest question", history, conversationKey: "topic" });
 			return { contexts, turn };
@@ -158,5 +189,26 @@ describe("side request size", () => {
 		expect(error).toBeInstanceOf(Error);
 		expect(String(error)).not.toContain("400");
 		expect(String(error)).toContain("/compact");
+	});
+
+	it("never joins a refused attempt's text with the retry's answer", async () => {
+		const { contexts, sideStreamFn } = provider({ overflows: 1, partial: "half an ans" });
+		const { session } = harness.create({ model, config: { sideStreamFn } });
+		expect((await session.runEphemeralTurn({ promptText: "question" })).replyText).toBe("ok");
+		expect(contexts).toHaveLength(2);
+
+		// Text the caller already has cannot be taken back: the turn fails instead of answering twice.
+		const streamed = provider({ overflows: 1, partial: "half an ans" });
+		const { session: streaming } = harness.create({ model, config: { sideStreamFn: streamed.sideStreamFn } });
+		const deltas: string[] = [];
+		const turn = streaming.runEphemeralTurn({
+			promptText: "question",
+			onTextDelta: delta => {
+				deltas.push(delta);
+			},
+		});
+		await expect(turn).rejects.toThrow("/compact");
+		expect(streamed.contexts).toHaveLength(1);
+		expect(deltas).toEqual(["half an ans"]);
 	});
 });

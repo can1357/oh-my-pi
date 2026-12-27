@@ -7,19 +7,21 @@
  * main moved on, so side history is held to the compaction threshold, not just to the window.
  */
 import { countPromptTokens, MESSAGE_FRAMING_TOKENS, type Tokenizer, withEstimateMargin } from "@oh-my-pi/pi-agent-core";
+import { CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context, Message, TextContent } from "@oh-my-pi/pi-ai";
+import { PROVIDER_IMAGE_OMISSION_TEXT } from "@oh-my-pi/pi-ai/images/shared";
 import { isSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import droppedNote from "../prompts/system/side-context-dropped.md" with { type: "text" };
 import { steppedExcess } from "./provider-image-budget";
 
-/** Newest side turns that keep their text while anything older can go instead. */
+/** Newest side turns that keep their text past the threshold; only the window itself can drop them. */
 const KEPT_SIDE_TURNS = 4;
 
 /** Cut sizes as a share of the limit they serve, so the same prefix stays dropped across requests. */
 const HISTORY_STEP_PERCENT = 50;
 const WINDOW_STEP_PERCENT = 5;
 
-const NOTE: TextContent = { type: "text", text: droppedNote.trim() };
+const NOTE: TextContent = { type: "text", text: CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE.trim() };
+const IMAGE_NOTE: TextContent = { type: "text", text: PROVIDER_IMAGE_OMISSION_TEXT };
 
 export interface SideContextBudget {
 	/** Most prompt tokens the request may hold; main's history is cut too when side history is not enough. */
@@ -44,7 +46,7 @@ function withoutBulk(message: Message, rewrittenAt: number): Message {
 	if (!message.content.some(block => block.type === "image")) return message;
 	return {
 		...message,
-		content: message.content.map(block => (block.type === "image" ? NOTE : block)),
+		content: message.content.map(block => (block.type === "image" ? IMAGE_NOTE : block)),
 		historyRewriteAt: rewrittenAt,
 	};
 }
@@ -52,7 +54,7 @@ function withoutBulk(message: Message, rewrittenAt: number): Message {
 /**
  * Fits `context` into `budget`, oldest first: side history (tool output and images, then whole turns),
  * then this question's earlier lookups, then main's history after its compaction summary in the same
- * order. The question always stays.
+ * order. The newest side turns go only to meet the limit. The question always stays.
  */
 export function fitSideContext(context: Context, budget: SideContextBudget, tokenizer: Tokenizer): FittedSideContext {
 	const { messages } = context;
@@ -129,6 +131,7 @@ export function fitSideContext(context: Context, budget: SideContextBudget, toke
 	if (tokens > budget.limit) {
 		over = steppedExcess(tokens - budget.limit, budget.limit, WINDOW_STEP_PERCENT);
 		cutSideHistory();
+		drop(sideStart, question, message => message.role === "user");
 		const now = messages.at(-1)!.timestamp;
 		const lastRound = Math.max(
 			question + 1,

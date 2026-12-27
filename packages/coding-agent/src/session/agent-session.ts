@@ -18042,6 +18042,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (let round = 0; ; round++) {
 				// Rounds read as one reply: what the model wrote before its calls, then after them.
 				if (round > 0 && providerReplyText && !providerReplyText.endsWith("\n\n")) providerReplyText += "\n\n";
+				const replyBeforeRound = providerReplyText;
 				let roundMessage: AssistantMessage | undefined;
 				let overflowed = false;
 				const source = await this.#sideStreamFn(model, context, options);
@@ -18085,10 +18086,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				if (overflowed) {
 					// The provider counted more than the estimate: cut well below what it just refused, once.
-					if (trimmedHarder || !budget) {
+					// Text the caller already has cannot be taken back, so a second answer would follow it.
+					const delivered = emittedReplyText.length > replyBeforeRound.length;
+					if (trimmedHarder || delivered || !budget) {
 						throw new Error("The conversation is too long for a side question. Run /compact, then ask again.");
 					}
 					trimmedHarder = true;
+					providerReplyText = replyBeforeRound;
 					const limit = Math.floor(Math.min(sentTokens, budget.limit) * 0.6);
 					budget = { limit, threshold: Math.min(budget.threshold, limit) };
 					assertEphemeralTurnReady();
