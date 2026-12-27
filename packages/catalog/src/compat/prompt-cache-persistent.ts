@@ -3,9 +3,8 @@ import { isCatalogEndpointUrl } from "./catalog-endpoint";
 import { resolveCatalogPolicy } from "./catalog-policy";
 
 /**
- * Whether {@link model}'s prompt-cache entries never expire
- * (`prompt-cache-persistent` axis). Only the provider's own endpoint
- * qualifies: a gateway or proxy reusing the provider id makes no such promise.
+ * Whether to skip local expiry estimates for {@link model} on the provider's
+ * own endpoint. A gateway reusing the provider id may have different retention.
  */
 export function isPromptCachePersistent(model: Model): boolean {
 	return resolveCatalogPolicy(model).promptCachePersistent === true && isCatalogEndpointUrl(model, model.baseUrl);

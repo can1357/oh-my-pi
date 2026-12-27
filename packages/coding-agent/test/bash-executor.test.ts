@@ -138,19 +138,21 @@ const nativeResult = (over: Partial<ShellRunResult> = {}): ShellRunResult => ({
 	...over,
 });
 
-// Killed-vs-orphaned proof: the command blocks on a `release` file the test creates only
-// after the cancel landed. A killed process never writes `marker`; an orphan polling every
-// ~10ms would write it within the react window.
+/** Shell script that waits for the test to create the `release` file. */
 const awaitRelease = (release: string, started?: string) =>
 	`${started ? `touch ${shellQuote(started)}; ` : ""}while [ ! -f ${shellQuote(release)} ]; do sleep 0.01; done`;
-const releaseGuardedWrite = (marker: string, release: string, started?: string) =>
-	`${awaitRelease(release, started)}; echo done > ${shellQuote(marker)}`;
 
-async function expectMarkerNeverWritten(marker: string, release: string): Promise<void> {
-	await Bun.sleep(25);
-	fs.writeFileSync(release, "");
-	await Bun.sleep(50);
-	expect(fs.existsSync(marker)).toBe(false);
+/** Resolves once nothing holds the FIFO that `fd` reads (opened non-blocking) open for writing. */
+async function writersGone(fd: number): Promise<void> {
+	const byte = Buffer.alloc(1);
+	for (;;) {
+		try {
+			if (fs.readSync(fd, byte) === 0) return;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EAGAIN") throw error;
+		}
+		await Bun.sleep(2);
+	}
 }
 
 function savedImagePaths(output: string): string[] {
@@ -178,21 +180,23 @@ describe("executeBash", () => {
 	});
 
 	it("does not resend a snapshot newer than the polled revision", async () => {
-		const started = path.join(tempDir, "started");
 		const release = path.join(tempDir, "release");
 		const nativeVersion = piNatives.RunTrace.prototype.version;
-		let probes = 0;
+		let probed = -1;
+		let landed = false;
 		vi.spyOn(piNatives.RunTrace.prototype, "version").mockImplementation(function (this: piNatives.RunTrace) {
 			const seq = nativeVersion.call(this);
-			if (fs.existsSync(started)) {
-				// Simulate a native event landing after the first revision probe.
-				if (++probes === 1) return seq - 1;
-				if (probes === 2) queueMicrotask(() => fs.writeFileSync(release, ""));
+			if (landed) {
+				queueMicrotask(() => fs.writeFileSync(release, ""));
+				return seq;
 			}
-			return seq;
+			// Simulate a native event landing right after a probe. Revisions never go back, so it must be a new one.
+			landed = seq - 1 > probed;
+			probed = landed ? seq - 1 : seq;
+			return probed;
 		});
 		const frames: ShellTrace[] = [];
-		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release, started))}`, {
+		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release))}`, {
 			onTrace: trace => frames.push(trace),
 		});
 		expect(result.exitCode).toBe(0);
@@ -1050,32 +1054,54 @@ describe("executeBash", () => {
 		expect(raced).toMatchObject({ cancelled: false, exitCode: 0, output: expect.stringContaining("immediate") });
 	});
 
-	it.skipIf(!unix).each([
+	const endings = [
 		["timeout", "foreground"],
 		["timeout", "background"],
 		["abort", "foreground"],
 		["abort", "background"],
-	] as const)("kills (not orphans) the %s-ended %s process before follow-up output", async (ending, where) => {
-		const marker = path.join(tempDir, "marker.txt");
-		const release = path.join(tempDir, "marker.release");
-		const started = path.join(tempDir, "marker.started");
-		const guarded = releaseGuardedWrite(marker, release, ending === "abort" ? started : undefined);
-		// Backgrounded writers survive the foreground `sleep` unless the whole group is killed.
-		const command =
-			where === "background" ? `{ ${guarded}; } & sleep 10; echo follow-up` : `${guarded}; echo follow-up`;
-		const controller = new AbortController();
-		const promise = run(command, { timeout: ending === "timeout" ? 50 : 10_000, signal: controller.signal });
-		if (ending === "abort") {
-			await pollUntil(() => fs.existsSync(started));
-			expect(fs.existsSync(started)).toBe(true);
-			controller.abort();
-		}
-		const result = await promise;
-		expect(result.cancelled).toBe(true);
-		expect(result.output).toContain(ending === "timeout" ? "timed out" : "[cancelled]");
-		expect(result.output).not.toContain("follow-up");
-		await expectMarkerNeverWritten(marker, release);
-	});
+	] as const;
+	// Only an orphan needs the longer timeout: giving up on its cleanup takes 5s, and the marker is checked after that.
+	itUnix.each(endings)(
+		"kills (not orphans) the %s-ended %s process before follow-up output",
+		async (ending, where) => {
+			const marker = path.join(tempDir, "marker.txt");
+			const release = path.join(tempDir, "marker.release");
+			const started = path.join(tempDir, "marker.started");
+			// The writer holds this FIFO open for as long as it lives, so its end of file proves the writer gone.
+			const lifeline = path.join(tempDir, "marker.lifeline");
+			expect(Bun.spawnSync(["mkfifo", lifeline]).exitCode).toBe(0);
+			const lifelineFd = fs.openSync(lifeline, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+			const writer = `{ ${awaitRelease(release, started)}; echo done > ${shellQuote(marker)}; } 9> ${shellQuote(lifeline)}`;
+			// Backgrounded writers survive the foreground `sleep` unless the whole group is killed.
+			const command = where === "background" ? `${writer} & sleep 10; echo follow-up` : `${writer}; echo follow-up`;
+			const controller = new AbortController();
+			const sessionKey = crypto.randomUUID();
+			const timeout = ending === "timeout" ? 50 : 10_000;
+			// The clock starts once the writer runs; otherwise a slow start would time out with nothing to orphan.
+			const deadline = new piNatives.ShellDeadline(timeout);
+			deadline.pause();
+			try {
+				const promise = run(command, { timeout, deadline, signal: controller.signal, sessionKey });
+				while (!fs.existsSync(started)) await Bun.sleep(2);
+				if (ending === "abort") controller.abort();
+				else deadline.resume();
+				const result = await promise;
+				expect(result.cancelled).toBe(true);
+				expect(result.output).toContain(ending === "timeout" ? "timed out" : "[cancelled]");
+				expect(result.output).not.toContain("follow-up");
+				const gone = writersGone(lifelineFd);
+				// An aborted run returns before its kill has landed. An orphan outlives that cleanup, then writes the marker.
+				await Promise.race([gone, drainAbortedShells(sessionKey)]);
+				fs.writeFileSync(release, "");
+				await gone;
+				expect(fs.existsSync(marker)).toBe(false);
+			} finally {
+				fs.closeSync(lifelineFd);
+				releaseShellSessions(sessionKey);
+			}
+		},
+		15_000,
+	);
 
 	it.skipIf(!unix).each(["timeout", "abort"] as const)(
 		"keeps the session's variables and background jobs when a later command ends by %s, as Ctrl+C does",
