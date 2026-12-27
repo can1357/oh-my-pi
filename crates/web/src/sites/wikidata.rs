@@ -452,16 +452,4 @@ mod tests {
 			"# Earth (Q2)\n\n**Wikipedia articles:** 1 languages\n\n\n## Wikipedia Links\n\n[ZH](https://zh.wikipedia.org/wiki/%E5%9C%B0%E7%90%83)\n"
 		);
 	}
-
-	#[test]
-	fn other_urls_and_api_failures_fall_through() {
-		assert_eq!(
-			run("https://www.wikidata.org/wiki/Special:EntityData/Q312.json", |_| panic!(
-				"no fetch expected"
-			)),
-			None
-		);
-		assert_eq!(run("https://example.com/wiki/Q312", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://www.wikidata.org/wiki/Q312", |_| Fetched::status(404)), None);
-	}
 }

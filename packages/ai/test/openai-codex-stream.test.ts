@@ -982,11 +982,15 @@ describe("openai-codex streaming", () => {
 
 	it("waits for caller abort when SSE streams only no-progress status events", async () => {
 		const controller = new AbortController();
-		setTimeout(() => controller.abort(), 30);
-		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
+		const stream = streamOpenAICodexResponses(createSseTestModel(), createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
 			fetch: captureFetch(request => createNoProgressCodexSse(request.signal)),
 			signal: controller.signal,
 		});
+		for await (const event of stream) {
+			if (event.type === "toolcall_start") controller.abort();
+		}
+		const result = await stream.result();
 
 		expect(result.stopReason).toBe("aborted");
 		expect(result.errorMessage).not.toBe("OpenAI Codex SSE stream stalled while waiting for the next event");
@@ -1830,14 +1834,19 @@ describe("openai-codex streaming", () => {
 	/** Opens a websocket compaction stream and resolves the error its first read rejects with. */
 	async function compactionError(
 		model: Model<"openai-codex-responses">,
-		options: OpenAICodexCompactionStreamOptions,
+		options: Omit<OpenAICodexCompactionStreamOptions, "isolateCompactionTransport" | "responsesLite"> &
+			Partial<Pick<OpenAICodexCompactionStreamOptions, "isolateCompactionTransport" | "responsesLite">>,
 		beforeRead?: () => void,
 	): Promise<unknown> {
 		try {
 			const events = await openCodexCompactionEventStream(
 				model,
 				{ model: model.id, input: [{ type: "compaction_trigger" }] },
-				options,
+				{
+					...options,
+					isolateCompactionTransport: options.isolateCompactionTransport ?? false,
+					responsesLite: options.responsesLite ?? false,
+				},
 			);
 			beforeRead?.();
 			await events.next();
@@ -2543,16 +2552,19 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("waits for caller abort when a prewarmed websocket is silent before its first event", async () => {
-		const ws = installScriptedWebSocket(() => {});
-		const fetchMock = captureFetch();
 		const controller = new AbortController();
+		// Abort once the request is out and the client is waiting for its first event.
+		const ws = installScriptedWebSocket(() => {
+			setImmediate(() => controller.abort());
+		});
+		const fetchMock = captureFetch();
 		using options = wsSession("ws-idle-timeout-session", { fetch: fetchMock });
 		const model = createCodexTestModel(CHATGPT_BACKEND);
 		await prewarmOpenAICodexResponses(model, options);
-		setTimeout(() => controller.abort(), 30);
+		expect(ws.requests).toHaveLength(0);
 		const result = await runCodex(model, createCodexTestContext(), { ...options, signal: controller.signal });
 
-		expect(ws.requests.length).toBeGreaterThanOrEqual(1);
+		expect(ws.requests).toHaveLength(1);
 		expect(result.stopReason).toBe("aborted");
 		expect(fetchMock.requests).toHaveLength(0);
 	});
@@ -3279,6 +3291,51 @@ describe("openai-codex streaming", () => {
 			release: () => release(),
 		};
 	}
+
+	it("replaces a prewarmed child route when the request needs the parent's cache, keeping the child's identity", async () => {
+		const ws = installScriptedWebSocket();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("child", { promptCacheKey: "shared-prefix" });
+		await prewarmOpenAICodexResponses(model, options);
+		const context = createCodexTestContext();
+		const first = await runCodex(model, context, { ...options, parentSessionId: "parent" });
+		expect(first.stopReason).toBe("stop");
+		expect(ws.headers(0)?.["session-id"]).toBe("child");
+		expect(ws.headers(1)).toMatchObject({ "session-id": "parent", "x-client-request-id": "child" });
+		expect(ws.requests[0]).toMatchObject({
+			prompt_cache_key: "shared-prefix",
+			client_metadata: { session_id: "child" },
+		});
+
+		// Dropping affinity must also replace an appendable connection; its response belongs to the old route.
+		await runCodex(model, nextTurn(context, first, "Next"), {
+			...options,
+			parentSessionId: "parent",
+			cacheRetention: "none",
+		});
+		expect(ws.headers(2)?.["session-id"]).toBe("child");
+		expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+		expect(JSON.stringify(ws.requests[1]?.input)).toContain("Answer 1");
+	});
+
+	it("sends a competing turn over SSE when the reserved socket belongs to another cache route", async () => {
+		const ws = installScriptedWebSocket();
+		const fetch = captureFetch(() => sseResponse(createStatefulCodexSse("Independent", "resp_independent")));
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("child", { fetch, cacheAffinitySessionId: "parent" });
+		const first = await runCodex(model, createCodexTestContext("First"), {
+			...options,
+			onPayload: async () => {
+				await runCodex(model, createCodexTestContext("Independent"), { ...options, cacheRetention: "none" });
+				return undefined;
+			},
+		});
+		expect(first.stopReason).toBe("stop");
+		expect(fetch.requests[0]?.headers.get("session-id")).toBe("child");
+		expect(ws.headers(0)?.["session-id"]).toBe("parent");
+		expect(ws.requests).toHaveLength(1);
+		expect(JSON.stringify(ws.requests[0]?.input)).toContain("First");
+	});
 
 	it("replaces a prewarmed websocket when the first turn changes routing hint and skips late prewarm on a busy socket", async () => {
 		const ws = installClosingWebSocket({ holdReply: true });
