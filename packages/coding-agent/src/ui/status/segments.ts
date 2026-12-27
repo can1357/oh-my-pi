@@ -602,7 +602,11 @@ function usageSeg(input: SegInput): SegView | null {
 	const quota = input.facts.quota;
 	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
 	const limited = quota?.limitedAccounts;
-	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets)) {
+	const paid = quota?.paidCredits;
+	if (
+		!quota ||
+		(!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets && !paid)
+	) {
 		return null;
 	}
 	const groups: TspSpan[][] = [];
@@ -634,6 +638,7 @@ function usageSeg(input: SegInput): SegView | null {
 		if (limited.resetMinutes !== undefined) spans.push(span(` (${resetSpan(limited.resetMinutes, "m")})`, "muted"));
 		groups.push(spans);
 	}
+	if (paid) groups.push([span(sanitizeStatusText(paid.balance), "warning")]);
 	if (resets) {
 		let text = `✦ ${resets.bankedCount}`;
 		if (resets.redeemableCount !== resets.bankedCount) text += ` (${resets.redeemableCount} usable)`;
