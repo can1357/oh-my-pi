@@ -39,7 +39,7 @@ Run `/rewind` (or `/branch`), or press `Escape` twice with an empty composer. Th
 
 Selecting a **user prompt** rewinds to just before that prompt and restores the prompt (with its image attachments) into the composer so you can revise and resend it. Selecting an **assistant reply** lands right after that reply with an empty composer.
 
-Rewinding does not start a new session. The path you leave stays in this session as a branch; to return to it, run `/tree` and pick its last entry. If omp is still working when you rewind, it stops first.
+Rewinding does not start a new session. The path you leave stays in this session as a branch; use `/tree` to revisit it. If omp is still working when you rewind, it stops first.
 
 ## Navigate branches in place (`/tree`)
 
@@ -67,7 +67,7 @@ Rewinding does not start a new session. The path you leave stays in this session
 
 ### Carry context across a branch switch
 
-When `branchSummary.enabled` is `true` (default `false`), pressing `Enter` in `/tree` or in the rewind selector asks how to handle the path you are leaving:
+When `branchSummary.enabled` is `true` (default `false`), switching to another point with `Enter` in `/tree` or the rewind selector asks how to handle the path you are leaving:
 
 - **No summary**: continue with only the context on the selected path.
 - **Summarize**: attach a generated recap of the abandoned path to the new branch.
