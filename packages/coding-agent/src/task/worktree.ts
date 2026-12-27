@@ -336,12 +336,42 @@ export async function captureBaseline(
 		captureRepoBaseline(repoRoot, budgetBytes),
 		discoverNestedRepos(repoRoot, ownRepos),
 	]);
-	const nested = await Promise.all(
-		nestedPaths.map(async relativePath => ({
-			relativePath,
-			baseline: await captureRepoBaseline(path.join(repoRoot, relativePath), budgetBytes),
-		})),
+	// Skip nested repos that fail to open or inspect with a VCS error (e.g.
+	// "git open: Alternates form a cycle" or missing `.git/objects`) so one
+	// broken clone does not abort isolation for healthy repos. Size-limit,
+	// cancellation, and non-VCS errors still propagate.
+	const settled = await Promise.all(
+		nestedPaths.map(async relativePath => {
+			try {
+				return {
+					relativePath,
+					baseline: await captureRepoBaseline(path.join(repoRoot, relativePath), budgetBytes),
+				};
+			} catch (error) {
+				if (
+					error instanceof IsolationBaselineTooLargeError ||
+					!vcs.isVcsError(error) ||
+					error.code === "Canceled" ||
+					error.code === "OutputTooLarge"
+				) {
+					throw error;
+				}
+				logger.warn(
+					"Skipping nested repo baseline that failed to open or inspect; continuing isolation without it",
+					{
+						repoRoot,
+						relativePath,
+						error: errorMessage(error),
+					},
+				);
+				return undefined;
+			}
+		}),
 	);
+	const nested: WorktreeBaseline["nested"] = [];
+	for (const entry of settled) {
+		if (entry) nested.push(entry);
+	}
 	return { root, nested };
 }
 
