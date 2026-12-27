@@ -19,7 +19,7 @@ use crate::bash::{
 		exec::push_script,
 		expand::Stop,
 		jobctl,
-		proc::{Job, JobLookup, JobState, LastBg, ScriptKind},
+		proc::{Job, JobLookup, JobOrigin, JobState, LastBg, ScriptKind},
 		quote,
 	},
 };
@@ -223,7 +223,7 @@ pub fn jobs(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				Some(true) => matches!(j.state, JobState::Stopped(_)),
 				Some(false) => j.state == JobState::Running,
 			})
-			.filter(|j| !(waitable && ctx.k.runs_in_source(ctx.cx.store, j)))
+			.filter(|j| !(waitable && j.origin == JobOrigin::Source))
 			.map(|j| j.number)
 			.collect();
 		if matches!(form, Form::Long | Form::Pids) {
@@ -386,7 +386,7 @@ fn movable(ctx: &mut Ctx<'_, '_>, word: Option<&BString>) -> Result<u32, i32> {
 		ctx.usage(format!("job {number} started without job control"));
 		return Err(1);
 	}
-	if job.inherited {
+	if !job.own() {
 		ctx.usage("no current jobs");
 		return Err(1);
 	}

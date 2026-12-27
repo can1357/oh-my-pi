@@ -78,9 +78,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
 	bash::{
-		Budget, CallId, Cx, Engine, EngineConfig, EventMask, EventSink, Fs, ImageDiff, JobId,
-		JobToken, Lineage, MemStore, PipeTap, Profile, RestoreError, RestoreOpts, RunId, Script,
-		Shell, ShellError, ShellInit, Signal, StateStore, Step, ToolCall, UnitId, Vpid, VprocSel,
+		Budget, CallId, Cx, Engine, EngineConfig, EventMask, EventSink, Fs, ImageDiff, JobToken,
+		Lineage, LiveJob, MemStore, PipeTap, Profile, RestoreError, RestoreOpts, RunId, Script,
+		Shell, ShellError, ShellInit, Signal, StateStore, Step, ToolCall, UnitId, VprocSel,
 		store::{BlobSlot, Key, MiscKey, OptId, Record, Table},
 	},
 	commands::SessionCommands,
@@ -350,18 +350,22 @@ impl SpawnObserver for Children {
 /// the job table; [`Session::restore`] starts a new session from it. Cheap to
 /// clone; clones share the state.
 #[derive(Clone)]
-pub struct Image(Arc<MemStore>, Weak<Mutex<Latest>>);
+pub struct Image {
+	store: Arc<MemStore>,
+	/// The jobs that ran when `store` was taken, each reporting its end from
+	/// the session that runs it.
+	jobs:  Vec<LiveJob>,
+}
 
 impl Image {
 	/// The shell's working directory in this state.
 	pub fn cwd(&self) -> BString {
-		store_cwd(&self.0)
+		store_cwd(&self.store)
 	}
 }
 
 /// The [`Image`] a [`Session`] published at its last command boundary, with
-/// the fork changes adopted since ([`LatestImage::adopt`]) and the jobs that
-/// ended since.
+/// the fork changes adopted since ([`LatestImage::adopt`]).
 ///
 /// Boundaries are its creation and the end of each command. Readable while a
 /// command runs: pi forks a busy session from it. Cheap to clone; clones share
@@ -397,7 +401,7 @@ impl LatestImage {
 	/// changes too keeps the command's value: that command ends after the
 	/// fork, and the later write wins.
 	pub fn adopt(&self, base: &Image, state: &Image) {
-		let mut changes = state.0.image().diff(base.0.image());
+		let mut changes = state.store.image().diff(base.store.image());
 		changes.retain(carried);
 		if changes.is_empty() {
 			return;
@@ -406,47 +410,34 @@ impl LatestImage {
 			.records()
 			.filter_map(|record| match record {
 				Record::Func { unit, .. } => {
-					let blob = state.0.blob(BlobSlot::Unit(*unit))?;
+					let blob = state.store.blob(BlobSlot::Unit(*unit))?;
 					Some((*unit, blob.to_vec()))
 				},
 				_ => None,
 			})
 			.collect();
 		let mut latest = self.slot.lock();
-		let merge = Merge { changes, units, reference: latest.image.clone() };
-		let mut view = MemStore::clone(&merge.reference.0);
+		let merge = Merge { changes, units, reference: latest.image.store.clone() };
+		let mut view = MemStore::clone(&merge.reference);
 		merge.apply(&mut view);
-		latest.image.0 = Arc::new(view);
+		latest.image.store = Arc::new(view);
 		latest.merges.push(merge);
 		drop(latest);
 		self.waker.wake_by_ref();
 	}
 
-	fn new(store: &MemStore, waker: Waker) -> Self {
-		let slot = Arc::new_cyclic(|slot| {
-			let image = Image(Arc::new(store.clone()), slot.clone());
-			Mutex::new(Latest { image, merges: Vec::new() })
-		});
-		Self { slot, waker }
+	fn new(store: &MemStore, jobs: Vec<LiveJob>, waker: Waker) -> Self {
+		let image = Image { store: Arc::new(store.clone()), jobs };
+		let latest = Latest { image, merges: Vec::new() };
+		Self { slot: Arc::new(Mutex::new(latest)), waker }
 	}
 
-	/// Write the adopted changes into `store` and publish it: a command
-	/// boundary.
-	fn publish(&self, store: &mut MemStore) {
-		self.slot.lock().publish(store);
-	}
-
-	/// Bring job `id`, run by `vpid`, up to date while a command runs.
-	fn publish_job(&self, store: &MemStore, id: JobId, vpid: Vpid) {
+	/// Write the adopted changes into `store` and publish it with the `jobs`
+	/// that run: a command boundary.
+	fn publish(&self, store: &mut MemStore, jobs: Vec<LiveJob>) {
 		let mut latest = self.slot.lock();
-		let image = Arc::make_mut(&mut latest.image.0);
-		for key in [Key::Job(id), Key::Proc(vpid)] {
-			match store.record(key) {
-				// The record came from a store under this key, so it fits.
-				Some(record) => drop(image.put_out_of_band(key, record.clone())),
-				None => image.del_out_of_band(key),
-			}
-		}
+		latest.publish(store);
+		latest.image.jobs = jobs;
 	}
 
 	/// [`Self::publish`] when changes were adopted since the last boundary
@@ -464,7 +455,7 @@ impl Latest {
 		for merge in self.merges.drain(..) {
 			merge.apply(store);
 		}
-		self.image.0 = Arc::new(store.clone());
+		self.image.store = Arc::new(store.clone());
 	}
 }
 
@@ -476,7 +467,7 @@ struct Merge {
 	/// their line numbers.
 	units:     Vec<(UnitId, Vec<u8>)>,
 	/// The session's state ([`LatestImage::get`]) when the fork ended.
-	reference: Image,
+	reference: Arc<MemStore>,
 }
 
 impl Merge {
@@ -486,7 +477,7 @@ impl Merge {
 	fn apply(&self, store: &mut MemStore) {
 		let mut path_set = false;
 		for (key, record) in self.changes.changes() {
-			if store.record(key) != self.reference.0.record(key) {
+			if store.record(key) != self.reference.record(key) {
 				continue;
 			}
 			match record {
@@ -700,7 +691,7 @@ impl Session {
 				(shell, store)
 			},
 			Some(image) => {
-				let mut store = MemStore::clone(&image.0);
+				let mut store = MemStore::clone(&image.store);
 				let opts = RestoreOpts { reseed_random: true, fork: true, ..RestoreOpts::default() };
 				let (shell, _) =
 					Shell::restore(&engine, &mut Cx { host: &mut host, store: &mut store }, opts)
@@ -710,9 +701,8 @@ impl Session {
 		};
 		// Nothing observes events: skip building them.
 		shell.set_event_mask(EventMask::NONE);
-		let source = image.map_or_else(Weak::new, |image| image.1.clone());
-		let source_jobs = shell.live_jobs(true).map(|(_, vpid)| vpid).collect();
-		let image = LatestImage::new(&store, waker.clone());
+		let source_jobs = image.map_or_else(Vec::new, |image| image.jobs.clone());
+		let image = LatestImage::new(&store, source_jobs.clone(), waker.clone());
 		let driver = Driver {
 			shell,
 			store,
@@ -724,9 +714,7 @@ impl Session {
 			children: children.clone(),
 			tools,
 			image: image.clone(),
-			live_jobs: Vec::new(),
 			source_jobs,
-			source,
 		};
 		let driver = runtime.spawn(driver.serve()).abort_handle();
 		let jobs = Arc::new(jobs);
@@ -1030,12 +1018,8 @@ struct Driver {
 	tools:       ToolCalls,
 	/// Updated at the end of each command.
 	image:       LatestImage,
-	/// The jobs `image` lists as running.
-	live_jobs:   Vec<(JobId, Vpid)>,
-	/// The jobs listed here that run in the session this one was forked from.
-	source_jobs: Vec<Vpid>,
-	/// The latest image of that session; gone with it.
-	source:      Weak<Mutex<Latest>>,
+	/// The jobs listed here that run in a session this one descends from.
+	source_jobs: Vec<LiveJob>,
 }
 
 impl Drop for Driver {
@@ -1265,9 +1249,9 @@ impl Driver {
 		self.host.set_reported_error(None);
 		self.host.close_touch_routes();
 		self.restore_overlay(saved);
-		self.image.publish(&mut self.store);
-		self.live_jobs.clear();
-		self.live_jobs.extend(self.shell.live_jobs(false));
+		let mut jobs = self.source_jobs.clone();
+		jobs.extend(self.shell.live_jobs());
+		self.image.publish(&mut self.store, jobs);
 		let cwd = store_cwd(&self.store);
 		let errexit = self.shell.root_option(&mut self.store, OptId::Errexit);
 		// The caller may have stopped waiting (dropped future).
@@ -1331,43 +1315,19 @@ impl Driver {
 	}
 
 	fn step(&mut self, budget: Budget) -> Step {
-		self.follow_source_jobs();
-		let step = self
-			.shell
-			.step(&mut Cx { host: &mut self.host, store: &mut self.store }, budget);
-		// A fork taken during a command starts from the state before it, but
-		// must not list a job that ended meanwhile as running.
-		self.live_jobs.retain(|&(id, vpid)| {
-			let live =
-				matches!(self.store.record(Key::Proc(vpid)), Some(Record::Proc { status: None, .. }));
-			if !live {
-				self.image.publish_job(&self.store, id, vpid);
-			}
-			live
-		});
-		step
-	}
-
-	/// End the source session's jobs here as they ended there.
-	fn follow_source_jobs(&mut self) {
-		if self.source_jobs.is_empty() {
-			return;
-		}
-		let source = self
-			.source
-			.upgrade()
-			.map(|latest| latest.lock().image.0.clone());
-		self.source_jobs.retain(|&vpid| {
-			let status = match source.as_ref().map(|store| store.record(Key::Proc(vpid))) {
-				Some(Some(Record::Proc { status: None, .. })) => return true,
-				Some(Some(Record::Proc { status, .. })) => *status,
-				// That session has collected the status already.
-				Some(_) => None,
-				None => Some(137),
+		// The source sessions' jobs end here as they ended there.
+		self.source_jobs.retain(|job| {
+			let Some(&status) = job.end.get() else {
+				return true;
 			};
-			self.shell.source_job_ended(&mut self.store, vpid, status);
+			self
+				.shell
+				.source_job_ended(&mut self.store, job.vpid, status);
 			false
 		});
+		self
+			.shell
+			.step(&mut Cx { host: &mut self.host, store: &mut self.store }, budget)
 	}
 
 	/// Suspend until the shell may make progress, a job or cancel request

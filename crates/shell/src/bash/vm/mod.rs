@@ -36,7 +36,7 @@ mod zsh;
 
 use std::{
 	collections::{HashMap, HashSet, VecDeque},
-	sync::Arc,
+	sync::{Arc, OnceLock},
 	task::Waker,
 };
 
@@ -577,6 +577,27 @@ pub struct Kernel {
 	/// Job control of the interactive shell (process groups, the
 	/// terminal, stop events); not imaged.
 	pub jobctl:             jobctl::JobCtl,
+	/// The jobs forks may list ([`Shell::live_jobs`]); not imaged.
+	job_ends:               HashMap<Vpid, JobEnd>,
+}
+
+/// A job that runs in the shell a fork came from, for the fork to follow.
+#[derive(Clone)]
+pub(crate) struct LiveJob {
+	pub vpid: Vpid,
+	/// Its status, once it ended.
+	pub end:  Arc<OnceLock<i32>>,
+}
+
+/// The side of [`LiveJob::end`] the shell that runs the job holds. The job is
+/// lost (status 137) with it.
+#[derive(Default)]
+struct JobEnd(Arc<OnceLock<i32>>);
+
+impl Drop for JobEnd {
+	fn drop(&mut self) {
+		self.0.get_or_init(|| 137);
+	}
 }
 
 struct BackgroundUnit {
@@ -716,6 +737,7 @@ impl Kernel {
 			math_opts: None,
 			deferrals: Vec::new(),
 			jobctl: jobctl::JobCtl::default(),
+			job_ends: HashMap::new(),
 		}
 	}
 
@@ -878,6 +900,9 @@ impl Kernel {
 		status: i32,
 	) {
 		self.pid_owners.retain(|&(.., job)| job != vpid);
+		if let Some(end) = self.job_ends.remove(&vpid) {
+			end.0.get_or_init(|| status);
+		}
 		let rec = Record::Proc { parent, status: Some(status) };
 		self.root.write(store, Change::Put(Key::Proc(vpid), rec));
 	}
@@ -896,17 +921,6 @@ impl Kernel {
 				None
 			},
 		}
-	}
-
-	/// Whether `job` runs in the shell this one was forked from
-	/// ([`RestoreOpts::fork`](crate::bash::RestoreOpts::fork)): listed, with
-	/// no vproc here to wait for or to signal.
-	pub fn runs_in_source(
-		&mut self,
-		store: &mut dyn StateStore,
-		job: &crate::bash::store::Job,
-	) -> bool {
-		job.inherited && self.proc_state(store, job.vpid).is_none()
 	}
 
 	/// Whether `vp` started child vproc `vpid` (its record names `vp` as
@@ -1833,35 +1847,27 @@ impl Shell {
 		}
 	}
 
-	/// The root's jobs that have not ended: its own, or those `inherited` from
-	/// the shell it was forked from.
-	pub(crate) fn live_jobs(&self, inherited: bool) -> impl Iterator<Item = (JobId, Vpid)> {
+	/// The root's own jobs that have not ended.
+	pub(crate) fn live_jobs(&mut self) -> impl Iterator<Item = LiveJob> {
+		let ends = &mut self.k.job_ends;
 		self.procs[0]
 			.jobs
 			.iter()
-			.filter(move |j| j.inherited == inherited && !matches!(j.state, proc::JobState::Done(_)))
-			.map(|j| (j.id, j.vpid))
+			.filter(|j| j.own() && !matches!(j.state, proc::JobState::Done(_)))
+			.map(|j| LiveJob { vpid: j.vpid, end: ends.entry(j.vpid).or_default().0.clone() })
 	}
 
-	/// The job `vpid` runs in the shell this one was forked from ended there,
-	/// with `status` unless that shell has collected it: here it is a finished
-	/// job like any other.
-	pub(crate) fn source_job_ended(
-		&mut self,
-		store: &mut dyn StateStore,
-		vpid: Vpid,
-		status: Option<i32>,
-	) {
+	/// The job `vpid` ended with `status` in the shell this one was forked
+	/// from: here it is now a finished job of its own.
+	pub(crate) fn source_job_ended(&mut self, store: &mut dyn StateStore, vpid: Vpid, status: i32) {
 		let root = &mut self.procs[0];
-		let Some(status) = status else {
-			root.jobs.remove_where(|j| j.vpid == vpid);
-			return;
-		};
-		self.k.proc_exited(store, vpid, Some(root.vpid), status);
-		if let Some(job) = root.jobs.by_vpid_mut(vpid) {
-			job.inherited = false;
+		if let Some(job) = root.jobs.by_vpid_mut(vpid)
+			&& job.origin == proc::JobOrigin::Source
+		{
+			job.origin = proc::JobOrigin::Own;
 			job.state = proc::JobState::Done(status);
 			job.notified = false;
+			self.k.proc_exited(store, vpid, Some(root.vpid), status);
 		}
 	}
 
@@ -2304,7 +2310,7 @@ impl Shell {
 	fn job_changed(&mut self, cx: &mut Cx<'_>, vpid: Vpid, stop: Option<Signal>) {
 		for p in &mut self.procs {
 			// The owner's entry, not a subshell's copy of it.
-			if p.jobs.by_vpid(vpid).is_none_or(|j| j.inherited) {
+			if p.jobs.by_vpid(vpid).is_none_or(|j| !j.own()) {
 				continue;
 			}
 			if p.jobs.subshell

@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use super::{
 	CallOutcome, Cx, Kernel, Shell, host_stdio,
 	proc::{
-		Atom, Awaited, ExecState, Frame, FrameKind, JobState, Live, LoopRec, PendingSub,
+		Atom, Awaited, ExecState, Frame, FrameKind, JobOrigin, JobState, Live, LoopRec, PendingSub,
 		PendingWrite, Probe, ProbeResult, RedirProgress, Run, Saved, Scratch, ScratchIo, ScratchZsh,
 		ScriptKind, Stage, Target, Vproc,
 	},
@@ -1100,7 +1100,7 @@ impl Shell {
 			} else if status.is_none() {
 				let job = self.procs[0].jobs.by_vpid_mut(vpid);
 				if fork && let Some(job) = job {
-					job.inherited = true;
+					job.origin = JobOrigin::Source;
 					self.k.root.write(cx.store, Change::Del(Key::Proc(vpid)));
 					continue;
 				}

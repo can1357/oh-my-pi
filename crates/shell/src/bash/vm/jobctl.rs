@@ -1125,7 +1125,7 @@ pub fn zsh_prevjob(vp: &Vproc) -> Option<u32> {
 	let current = vp.jobs.current;
 	let mut other = None;
 	for j in vp.jobs.list.iter().rev() {
-		if Some(j.number) == current || j.inherited {
+		if Some(j.number) == current || !j.own() {
 			continue;
 		}
 		if matches!(j.state, JobState::Stopped(_)) {
@@ -1149,7 +1149,7 @@ pub fn notices_before_prompt(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	let changed: Vec<u32> = vp
 		.jobs
 		.iter()
-		.filter(|j| !j.notified && !j.inherited && j.state != JobState::Running)
+		.filter(|j| !j.notified && j.own() && j.state != JobState::Running)
 		.map(|j| j.number)
 		.collect();
 	let how = JobLine { pid: long_list(k, cx, vp), ..JobLine::default() };
@@ -1222,7 +1222,7 @@ pub fn lowest_free_fd(k: &Kernel, vp: &Vproc, from: i32) -> i32 {
 
 /// The number of jobs in `vp`'s table (prompt `%j`, `\j`).
 pub fn job_count(vp: &Vproc) -> usize {
-	vp.jobs.iter().filter(|j| !j.inherited).count()
+	vp.jobs.iter().filter(|j| j.own()).count()
 }
 
 /// zsh `zexit`'s check before an interactive shell leaves (`exit`,
@@ -1249,7 +1249,7 @@ pub fn check_before_exit(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> boo
 		return false;
 	}
 	let found = vp.jobs.iter().find(|j| {
-		!j.inherited
+		j.own()
 			&& match j.state {
 				JobState::Stopped(_) => true,
 				JobState::Running => running,
@@ -1429,7 +1429,7 @@ impl Shell {
 					let already = self.procs.iter().any(|p| {
 						p.jobs
 							.by_vpid(leader)
-							.is_some_and(|j| !j.inherited && matches!(j.state, JobState::Stopped(_)))
+							.is_some_and(|j| j.own() && matches!(j.state, JobState::Stopped(_)))
 					});
 					if already {
 						continue;
@@ -1442,7 +1442,7 @@ impl Shell {
 					let Some(owner) = self
 						.procs
 						.iter()
-						.position(|p| p.jobs.by_vpid(leader).is_some_and(|j| !j.inherited))
+						.position(|p| p.jobs.by_vpid(leader).is_some_and(|j| j.own()))
 					else {
 						continue;
 					};
@@ -1554,7 +1554,7 @@ impl Shell {
 			let targets: Vec<u32> = self.procs[i]
 				.jobs
 				.iter()
-				.filter(|j| !j.inherited && !j.nohup && j.state == JobState::Running)
+				.filter(|j| j.own() && !j.nohup && j.state == JobState::Running)
 				.filter_map(|j| group(&self.k, j.vpid))
 				.collect();
 			let mut killed = 0;

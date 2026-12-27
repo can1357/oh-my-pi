@@ -1352,7 +1352,6 @@ async fn pids_reports_in_flight_children_until_run_returns() {
 }
 
 /// Run `command` on `shell`, which must succeed; its output.
-#[cfg(unix)]
 async fn run_ok(shell: &Shell, command: &str) -> String {
 	let (tx, rx) = flume::unbounded();
 	let result = shell
@@ -1555,8 +1554,34 @@ async fn fork_sees_jobs_that_end_while_it_runs() {
 	assert_eq!(lost, "137\n");
 }
 
+/// A fork of a fork follows a job from the shell that runs it, not from the
+/// idle fork between them.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_fork_follows_the_shell_that_runs_the_job() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let shell = Shell::new(None);
+	let cwd = quote_arg(&dir.path().to_string_lossy());
+	run_ok(&shell, &format!("cd {cwd}; (while [ ! -e go ]; do sleep 0.01; done; exit 3) &")).await;
+	let fork = shell.fork();
+	assert_eq!(run_ok(&fork, "jobs | grep -c Running").await, "1\n");
+	let nested = fork.fork();
+	let seen = time::timeout(
+		Duration::from_secs(5),
+		run_ok(
+			&nested,
+			"jobs | grep -c Running; : > go; while jobs | grep -q Running; do sleep 0.01; done; wait \
+			 %1; echo $?",
+		),
+	)
+	.await
+	.expect("the job never ended for the nested fork");
+	assert_eq!(seen, "1\n3\n");
+	assert_eq!(run_ok(&shell, "wait %1; echo $?").await, "3\n");
+}
+
 /// A job that ends while the shell is busy has ended in the next fork too,
-/// with its status; one the running command waited for is gone.
+/// with its status, whether or not the running command waited for it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_sees_jobs_that_ended_during_the_running_command() {
@@ -1574,9 +1599,10 @@ async fn fork_sees_jobs_that_ended_during_the_running_command() {
 	)
 	.await;
 	let seen =
-		run_ok(&shell.fork(), r"jobs | grep -c '^\['; wait %1; echo $? ${set_by_owner-unset}").await;
+		run_ok(&shell.fork(), "jobs -r; wait %1; echo $?; wait %2; echo $? ${set_by_owner-unset}")
+			.await;
 	release_held(owner, &gate).await;
-	assert_eq!(seen, "1\n3 unset\n");
+	assert_eq!(seen, "3\n4 unset\n");
 	assert_eq!(run_ok(&shell, "wait %1; echo $?").await, "3\n");
 }
 

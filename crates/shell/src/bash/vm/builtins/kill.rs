@@ -9,7 +9,9 @@ use strum::IntoEnumIterator;
 
 use super::{Ctx, R, done};
 use crate::bash::{
-	ControlHandle, Platform, SigTarget, Signal, Vpid, diag::Diag, vm::proc::JobState,
+	ControlHandle, Platform, SigTarget, Signal, Vpid,
+	diag::Diag,
+	vm::proc::{JobOrigin, JobState},
 };
 
 /// What `kill` sends.
@@ -162,7 +164,7 @@ pub(super) fn target(
 			) {
 			return Err(TargetError::NoSuchJob);
 		}
-		if ctx.k.runs_in_source(ctx.cx.store, job) {
+		if job.origin == JobOrigin::Source {
 			let pid = job.pid().to_string();
 			return target(ctx, pid.as_bytes(), send, zsh);
 		}
@@ -188,8 +190,10 @@ pub(super) fn target(
 		.map(|p| ctx.k.pid_owner(p).unwrap_or_else(|| ctx.vp.vpid_of(p)))
 		// No vproc runs such a job here: the pid is its program's own.
 		.filter(|&v| {
-			let job = ctx.vp.jobs.by_vpid(v);
-			!job.is_some_and(|j| ctx.k.runs_in_source(ctx.cx.store, j))
+			ctx.vp
+				.jobs
+				.by_vpid(v)
+				.is_none_or(|j| j.origin != JobOrigin::Source)
 		});
 	let live = named.filter(|&v| {
 		let st = ctx.k.proc_state(ctx.cx.store, v);

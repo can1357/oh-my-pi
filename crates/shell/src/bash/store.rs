@@ -575,38 +575,35 @@ pub struct Var {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
 	/// Identity in the scheduler and the store key.
-	pub id:        JobId,
+	pub id:       JobId,
 	/// `%n`.
-	pub number:    u32,
+	pub number:   u32,
 	/// The job's root vproc (its process group leader for `jobs -p`, `$!`).
-	pub vpid:      Vpid,
+	pub vpid:     Vpid,
 	/// The command as bash prints it (`jobs`, `fg`, `bg`).
-	pub text:      BString,
+	pub text:     BString,
 	/// State.
-	pub state:     JobState,
+	pub state:    JobState,
 	/// Started while `set -m` was on (bash `J_JOBCONTROL`): only these can
 	/// be moved by `fg`/`bg`.
-	pub control:   bool,
+	pub control:  bool,
 	/// The current state was reported (bash `J_NOTIFIED`): `jobs -n` skips
 	/// the job until its state changes.
-	pub notified:  bool,
+	pub notified: bool,
 	/// `disown -h`: kept, but marked not to get a `SIGHUP` (bash
 	/// `J_NOHUP`).
-	pub nohup:     bool,
-	/// Copied from the parent shell into a command substitution (or a
-	/// `jobs` pipeline stage): listed, but not a child of this vproc. In the
-	/// root shell's table only for a job that runs in the shell this one was
-	/// forked from ([`RestoreOpts::fork`](crate::bash::RestoreOpts::fork)).
-	pub inherited: bool,
+	pub nohup:    bool,
+	/// Whose child it is.
+	pub origin:   JobOrigin,
 	/// Working directory it started in (`(wd: …)` when it differs).
-	pub wd:        BString,
+	pub wd:       BString,
 	/// The OS pid of the program the job runs, once it spawned it: bash's
 	/// subshell for an asynchronous simple command `exec`s the program, so
 	/// a job whose lone command is an external (or whose body `exec`s one)
 	/// is known by that program's pid (`$!`, `jobs -l`/`-p`; `kill`, `wait`
 	/// and `disown` accept it). `None` for a compound job, a builtin, a
 	/// function, a failed spawn, and while the job has not decided yet.
-	pub os_pid:    Option<u32>,
+	pub os_pid:   Option<u32>,
 }
 
 impl Job {
@@ -617,6 +614,11 @@ impl Job {
 			Some(pid) => pid,
 			None => self.vpid.0,
 		}
+	}
+
+	/// It is a child of the shell that lists it.
+	pub const fn own(&self) -> bool {
+		matches!(self.origin, JobOrigin::Own)
 	}
 
 	/// `pid` names this job: its virtual pid or its program's OS pid.
@@ -1078,6 +1080,20 @@ const _: () = assert!(size_of::<Var>() == 32, "Var stays 32 bytes (zero cost)");
 // boxed sticky emulation).
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Record>() <= 104, "Record grew (zero cost)");
+
+/// Whose child a listed job is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum JobOrigin {
+	/// The shell's own.
+	Own,
+	/// The parent's: copied into a command substitution (or a `jobs` pipeline
+	/// stage). Never in the root shell's table.
+	Parent,
+	/// The shell's this one was forked from
+	/// ([`RestoreOpts::fork`](crate::bash::RestoreOpts::fork)): no vproc runs
+	/// it here.
+	Source,
+}
 
 /// A job's state (bash `JOB_STATE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
