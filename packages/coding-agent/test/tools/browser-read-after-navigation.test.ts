@@ -11,10 +11,8 @@ const PAGES: Record<string, string> = {
 	"/unload": `<title>Unload</title><h1>Unload page</h1><a href="/next">Leave</a>
 		<script>addEventListener("beforeunload", event => { event.preventDefault(); event.returnValue = ""; });</script>`,
 	"/statements": `<title>Statements</title><a href="/held">Statement</a>`,
-	"/asked": "",
-	"/answer": "",
 	"/late": `<title>Late</title><h1>Late page</h1>`,
-	"/taker": `<script>fetch("/asked").then(() => { top.location = document.referrer + "late"; });</script>`,
+	"/taker": `<script>fetch("/asked").then(() => { top.location = document.referrer + "late"; parent.postMessage(0, "*"); });</script>`,
 	"/framed": `<title>Framed</title><h1>Outer page</h1><a href="/no-content">Export</a><iframe name="inner" src="/held"></iframe>`,
 };
 
@@ -37,9 +35,9 @@ function heldPage(): Response {
 	return new Response(body, { headers: { "content-type": "text/html" } });
 }
 
-/** `/unanswered` was asked for; `/answer` lets `/late` be sent. */
-const asked = Promise.withResolvers<void>();
-const answered = Promise.withResolvers<void>();
+/** `/asked` waits for a request for `/unanswered`; that one and `/late` wait for `/answer`. Fresh for each test. */
+const newGates = () => ({ asked: Promise.withResolvers<void>(), answered: Promise.withResolvers<void>() });
+let gates = newGates();
 
 const server = Bun.serve({
 	port: 0,
@@ -53,14 +51,10 @@ const server = Bun.serve({
 			return new Response("released");
 		}
 		if (pathname === "/no-content") return new Response(null, { status: 204 });
-		if (pathname === "/unanswered") {
-			asked.resolve();
-			await answered.promise;
-			return new Response(null, { status: 204 });
-		}
-		if (pathname === "/asked") await asked.promise;
-		if (pathname === "/answer") answered.resolve();
-		if (pathname === "/late") await answered.promise;
+		if (pathname === "/unanswered") gates.asked.resolve();
+		if (pathname === "/asked") await gates.asked.promise;
+		if (pathname === "/answer") gates.answered.resolve();
+		if (pathname === "/late" || pathname === "/unanswered") await gates.answered.promise;
 		if (pathname === "/drawing.svg") {
 			return new Response(`<svg xmlns="http://www.w3.org/2000/svg"/>`, {
 				headers: { "content-type": "image/svg+xml" },
@@ -139,26 +133,42 @@ describe("browser calls after a click that navigates", () => {
 	it.skipIf(!CHROMIUM_AVAILABLE)(
 		"wait for the page a cross-site frame brings in place of the clicked one",
 		async () => {
-			const urls = await runOnPage(`
-				await tab.evaluate(taker => {
-					document.body.innerHTML = '<a href="/unanswered">Export</a><iframe src="' + taker + '"></iframe>';
-				}, "http://localhost:${server.port}/taker");
-				const replaced = page.waitForRequest(request => request.url().endsWith("/late"));
-				const clicked = tab.click("text/Export");
-				await replaced;
-				const now = performance.now;
-				// Any time after the clicked navigation was aborted, its replacement is still on its way.
-				performance.now = () => now.call(performance) + 60_000;
-				try {
-					const frames = tab.frames();
-					await fetch("${origin}/answer");
-					await clicked;
-					return (await frames).map(frame => frame.url);
-				} finally {
-					performance.now = now;
-				}
-			`);
-			expect(urls).toEqual([`${origin}/late`]);
+			gates = newGates();
+			try {
+				const result = await runOnPage(`
+					await tab.evaluate(taker => {
+						document.body.innerHTML = '<a href="/unanswered">Export</a><iframe src="' + taker + '"></iframe>';
+						// tab.frames() asks the page about each child frame, which Chromium holds during a navigation.
+						onmessage = () => document.querySelector("iframe").remove();
+					}, "http://localhost:${server.port}/taker");
+					const aborted = Promise.withResolvers();
+					page.on("requestfailed", request => request.url().endsWith("/unanswered") && aborted.resolve());
+					const replaced = page.waitForRequest(request => request.url().endsWith("/late"));
+					const removed = Promise.withResolvers();
+					page.once("framedetached", removed.resolve);
+					const clicked = tab.click("text/Export");
+					await Promise.all([aborted.promise, replaced, removed.promise]);
+					const now = performance.now;
+					// Any time after the clicked navigation was aborted, its replacement is still on its way.
+					performance.now = () => now.call(performance) + 60_000;
+					try {
+						let returned = false;
+						const frames = tab.frames().finally(() => { returned = true; });
+						// The browser answers these even while the page is held, and a call that does not wait is back within two.
+						for (let trip = 0; trip < 10; trip++) await page.mainFrame().client.send("Target.getTargetInfo");
+						const returnedWhileHeld = returned;
+						await fetch("${origin}/answer");
+						await clicked;
+						return { returnedWhileHeld, urls: (await frames).map(frame => frame.url) };
+					} finally {
+						performance.now = now;
+					}
+				`);
+				expect(result).toEqual({ returnedWhileHeld: false, urls: [`${origin}/late`] });
+			} finally {
+				gates.asked.resolve();
+				gates.answered.resolve();
+			}
 		},
 		45_000,
 	);
