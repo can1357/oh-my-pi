@@ -5,6 +5,7 @@
  */
 
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type ElapsedJobTail, unseenTerminalOutput } from "./wait-output";
 
 import {
@@ -200,12 +201,19 @@ interface TrackedJobLike {
 	agentOutputPublished?: boolean;
 }
 
-export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live = false): JobSnapshot[] {
+/** `images` receives what a snapshot leaves out, as details are persisted: the images of each result not handed over yet. */
+export function snapshotJobs(
+	session: ToolSession,
+	jobs: TrackedJobLike[],
+	live = false,
+	images?: Map<string, ImageContent[]>,
+): JobSnapshot[] {
 	const now = Date.now();
 	return jobs.map(j => {
 		const current = session.asyncJobManager?.getJob(j.id);
 		const latest = current ?? j;
 		const resultConsumed = session.asyncJobManager?.isJobResultConsumed(latest.id) === true;
+		if (!resultConsumed && latest.latestDetails?.images) images?.set(latest.id, latest.latestDetails.images);
 		let resolvedModel: string | undefined;
 		const exitCode = typeof latest.latestDetails?.exitCode === "number" ? latest.latestDetails.exitCode : undefined;
 		let resolvedModelIdentity: string | undefined;
@@ -464,7 +472,8 @@ export function buildJobResult(
 		return true;
 	});
 	const now = Date.now();
-	const jobResults = snapshotJobs(session, uniqueJobs).filter(
+	const images = new Map<string, ImageContent[]>();
+	const jobResults = snapshotJobs(session, uniqueJobs, false, images).filter(
 		(snapshot, index) =>
 			snapshot.status === "running" ||
 			!options.holdOpenWaves ||
@@ -610,12 +619,12 @@ export function buildJobResult(
 		...(cancelOutcomes.length ? { cancelled: cancelOutcomes.map(({ id, status }) => ({ id, status })) } : {}),
 		...(agents.length ? { agents } : {}),
 	};
-	// This report replaces the jobs' own deliveries, so it carries their images too.
-	const images = completed
-		.filter(job => !alreadyConsumed.has(job.id))
-		.flatMap(job => manager.getJob(job.id)?.latestDetails?.images ?? []);
 	return {
-		content: [{ type: "text", text: lines.join("\n").trimEnd() }, ...images],
+		// This report replaces the jobs' own deliveries, so it carries their images too.
+		content: [
+			{ type: "text", text: lines.join("\n").trimEnd() },
+			...completed.flatMap(job => images.get(job.id) ?? []),
+		],
 		details,
 		// A wait where everything is still running carries no new information
 		// once a later wait exists — same predicate the TUI uses to displace
