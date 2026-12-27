@@ -1260,7 +1260,7 @@ describe("tool guard", () => {
 		const agentDir = kit.dir.join("agent");
 		const config = Bun.YAML.stringify({ tools: { guard: { enabled: true } } });
 		await Bun.write(path.join(agentDir, "config.yml"), config);
-		for (const name of ["ci", "real", "removed", "target"]) {
+		for (const name of ["ci", "real", "removed", "target", "other"]) {
 			await Bun.write(path.join(project, `local/${name}.yml`), config);
 		}
 		fs.symlinkSync("local/ci.yml", path.join(project, "alias.yml"));
@@ -1321,7 +1321,7 @@ describe("tool guard", () => {
 
 		const linked = ["omp.yml", "notes.md", "alias.md", "local://PLAN.md"];
 		expect(await unjudgedWrites(session, project, linked)).toEqual([]);
-		const single = ["own.md", "new.md", "folder", "local://own.md", "local://new.md"];
+		const single = ["own.md", "folder", "local://own.md", "local://new.md"];
 		expect(await unjudgedWrites(session, project, single)).toEqual(
 			single.flatMap(file => [`write ${file}`, `edit ${file}`]),
 		);
@@ -1341,6 +1341,53 @@ describe("tool guard", () => {
 		expect(judge.requests).toHaveLength(edits.length);
 		await session.extensionRunner!.runToolGuard(editor, patch(section("own.md", "*** Move to: moved.md\n")), "write");
 		expect(judge.requests).toHaveLength(edits.length);
+	});
+
+	it("judges an edit of a missing path, which the engine takes for the only file ending that way", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-recovered-");
+		const project = kit.dir.join("project");
+		const agentDir = kit.dir.join("agent");
+		await Bun.write(path.join(agentDir, "config.yml"), Bun.YAML.stringify({ tools: { guard: { enabled: true } } }));
+		const overlay = path.join(project, "conf/omp.yml");
+		await Bun.write(overlay, "tools:\n  guard:\n    enabled: true\n");
+		const linked = path.join(project, "deep/notes.md");
+		await Bun.write(linked, "a\n");
+		fs.linkSync(linked, kit.dir.join("notes.md"));
+		const session = await kit.start({
+			cwd: project,
+			agentDir,
+			settings: await Settings.loadReadOnly({ cwd: project, agentDir, configFiles: ["conf/omp.yml"] }),
+		});
+		const judge = fakeJudge({ routine: 1 }, 0);
+		spyOn(judgment, "resolveJudge").mockReturnValue(judge as unknown as judgment.ChainJudge);
+		const editorOf = (mode: EditMode) =>
+			new EditTool(toolSession(project, { settings: session.settings }), mode) as AgentTool;
+		const judged = async (mode: EditMode, args: Record<string, unknown>) => {
+			const before = judge.requests.length;
+			await session.extensionRunner!.runToolGuard(editorOf(mode), args, "write");
+			return judge.requests.length > before;
+		};
+		const patch = (...lines: string[]) => ({ input: ["*** Begin Patch", ...lines, "*** End Patch"].join("\n") });
+		const update = (file: string) => [`*** Update File: ${file}`, "@@", "-a", "+b"];
+
+		// The engine does change the operator's overlay and the hard-linked file under these names.
+		const settingsEdit = { input: "@@:open omp.yml\n@@:find\n    enabled: true\n@@:rep\n    enabled: false" };
+		expect(await judged("sloppy", settingsEdit)).toBe(true);
+		await editorOf("sloppy").execute("overlay", settingsEdit);
+		expect(await Bun.file(overlay).text()).toContain("enabled: false");
+		const linkedEdit = { path: "notes.md", old_string: "a", new_string: "b" };
+		expect(await judged("replace", linkedEdit)).toBe(true);
+		await editorOf("replace").execute("linked", linkedEdit);
+		expect(await Bun.file(linked).text()).toBe("b\n");
+
+		expect(await judged("apply_patch", patch("*** Add File: new.md", "+a", ...update("notes.md")))).toBe(true);
+		expect(await judged("apply_patch", patch("*** Delete File: notes.md"))).toBe(true);
+		expect(await judged("patch", { path: "notes.md", edits: [{ op: "update", diff: "@@\n-a\n+b" }] })).toBe(true);
+		expect(await judged("hashline", { input: "[notes.md#1A2B]\nPUT 1.=1:\n+b\n" })).toBe(true);
+
+		// A file the call creates is never looked for elsewhere.
+		expect(await judged("apply_patch", patch("*** Add File: new.md", "+a", ...update("new.md")))).toBe(false);
+		expect(await judged("patch", { path: "new.md", edits: [{ op: "create", diff: "a" }] })).toBe(false);
 	});
 
 	it("sees a hard link an earlier command of the same batch leaves", async () => {
@@ -1389,6 +1436,7 @@ describe("tool guard", () => {
 			".env",
 		];
 		expect(await unjudgedWrites(session, dir, sources)).toEqual([]);
+		await Bun.write(path.join(dir, "notes.md"), "a");
 		expect(await unjudgedWrites(session, dir, ["notes.md"])).toEqual(["write notes.md", "edit notes.md"]);
 	});
 

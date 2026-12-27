@@ -61,6 +61,7 @@ import {
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
 import { formatPathRelativeToCwd, lookupContactsHost } from "../tools/path-utils";
 import { toolGuardEnabled } from "../tools/settings";
+import type { PathRecoveringTool } from "../tools/tool-guard";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
 import { type EditMode, getPatchInputMode } from "../tools/details/edit";
@@ -578,7 +579,7 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	return Buffer.from(left.buffer, left.byteOffset, left.byteLength).equals(right);
 }
 
-export class EditTool implements AgentTool<TInput>, FileTouchingTool {
+export class EditTool implements AgentTool<TInput>, FileTouchingTool, PathRecoveringTool {
 	readonly name = "edit";
 	readonly label = "Edit";
 	readonly loadMode = "essential";
@@ -707,6 +708,29 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	/** The files the payload writes, keyed as {@link approvalCacheTargets} keys them. */
 	touchedFiles(args: unknown): readonly string[] | undefined {
 		return this.approvalCacheTargets(args);
+	}
+
+	/**
+	 * The section targets the engine reads first, so it searches the working directory (or, by a hashline tag, the
+	 * session's sandbox) for one that is missing. A target whose first section creates it is never searched for.
+	 */
+	recoverableTargets(args: unknown): readonly string[] {
+		if (isRecord(args)) {
+			if (this.mode === "patch" && Array.isArray(args.edits)) {
+				const first: unknown = args.edits[0];
+				if (isRecord(first) && first.op === "create") return [];
+			}
+			if (this.mode === "apply_patch" && typeof args.input === "string") {
+				const seen = new Set<string>();
+				const targets: string[] = [];
+				for (const { path: target, kind } of patchFileHeaders(args.input, this.mode)) {
+					if (!seen.has(target) && kind !== "Add") targets.push(target);
+					seen.add(target);
+				}
+				return targets;
+			}
+		}
+		return this.#inspect(args).paths;
 	}
 
 	/** Every path the payload writes: section targets plus move/rename destinations. */

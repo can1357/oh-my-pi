@@ -254,6 +254,19 @@ function pathLeavesMachine(toolName: string, args: unknown, cwd: string): boolea
 	return false;
 }
 
+/**
+ * A tool that may change another file than the one a call names: when a path it changes in place does not exist, it
+ * takes the only file whose path ends that way.
+ */
+export interface PathRecoveringTool {
+	/** The paths of the call, as written, that must exist; not those it creates or moves a file to. */
+	recoverableTargets(args: unknown): readonly string[];
+}
+
+function recoversPaths(tool: unknown): tool is PathRecoveringTool {
+	return typeof (tool as Partial<PathRecoveringTool>).recoverableTargets === "function";
+}
+
 /** A call the guard screens, as approval resolved it. */
 export interface GuardedCall {
 	toolName: string;
@@ -271,6 +284,8 @@ export interface GuardedCall {
 	targets?: readonly string[];
 	/** The paths a write names, as written: a cache key can fold away the link or the member selector in one. */
 	paths?: readonly string[];
+	/** Those of `paths` the tool looks for elsewhere when no file is there ({@link PathRecoveringTool}). */
+	recoverable?: readonly string[];
 	/** An extension's tool, which may reuse a built-in's name: the name-based exemptions never apply to it. */
 	extension?: boolean;
 }
@@ -342,7 +357,8 @@ export interface ToolGuardHost extends ToolGuardAgent {
  * command uses (a function, an alias, `PATH`), run a trap before each
  * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
  * built-in write is skipped only when every path it names is plain ({@link isPlainPath}), stays in the session, has no
- * other hard link ({@link hasOtherNames}) and is none of `operatorFiles` ({@link writesOperatorFile}); one that names none (an image
+ * other hard link ({@link hasOtherNames}), is none of `operatorFiles` ({@link writesOperatorFile}) and stands for no
+ * other file ({@link PathRecoveringTool}); one that names none (an image
  * request to a provider, a notebook) is judged. An extension's write is always judged: its `approvalCacheTargets` are
  * approval-cache keys, no proof that its `execute()` touches nothing else.
  */
@@ -361,6 +377,8 @@ export function needsJudgement(
 	const files = [...call.targets, ...(call.paths ?? [])];
 	return (
 		files.some(target => !staysInside(target, cwd) || hasOtherNames(target, cwd, host.localRoot)) ||
+		// With no file there, which one the tool takes instead shows only when it searches; it never does for a session URL.
+		call.recoverable?.some(target => !SESSION_URL.test(target) && !fs.existsSync(resolveToCwd(target, cwd))) ||
 		writesOperatorFile(files, cwd, () => host.operatorFiles())
 	);
 }
@@ -782,7 +800,10 @@ export class ToolGuard {
 			extension: isExtensionTool(tool),
 		};
 		const resolvesTargets = couldSkipJudge(call);
-		if (resolvesTargets) call.targets = targetsOf();
+		if (resolvesTargets) {
+			call.targets = targetsOf();
+			if (recoversPaths(tool)) call.recoverable = tool.recoverableTargets(args);
+		}
 		// Targets and links are read as the batch's earlier calls that can change them leave them.
 		const observed = guardWaitsFor(call);
 		const waited = observed && earlier?.(observed);
