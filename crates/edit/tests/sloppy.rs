@@ -630,3 +630,32 @@ async fn marker_glyphs_in_a_raw_pair_are_literal_file_text() {
 		.expect("garbled-looking marker glyphs are still literal content");
 	assert_eq!(workspace.read("a.txt").unwrap(), "戸\n");
 }
+
+#[tokio::test]
+async fn rejected_overlapping_edit_reports_overlap_note_once() {
+	let note = "Note: operation 2 overlaps operation 1, so it was located in the file as operation \
+	            1 left it.";
+	for (first_replacement, expected_error) in [
+		("const value = newValue;", "Operation 2 did not match a.ts"),
+		(
+			"const value = wrap(oldValue);",
+			"Operation 2 matches only text an earlier operation of this call wrote",
+		),
+	] {
+		let workspace = Workspace::new(EditMode::Sloppy);
+		workspace.write("a.ts", "const value = oldValue;\n");
+		let writer = DiskWriter::default();
+		let input = format!(
+			"@@:open a.ts\n@@:find\nconst value = \
+			 oldValue;\n@@:rep\n{first_replacement}\n@@:find\noldValue\n@@:rep\nnewerValue\n"
+		);
+		let outcome = workspace
+			.apply_json(&json!({ "input": input }), &writer)
+			.await
+			.expect("earlier operation still applies");
+		assert_eq!(outcome.text.matches(note).count(), 1, "{}", outcome.text);
+		assert!(outcome.text.contains(&format!("{note}\n{expected_error}")), "{}", outcome.text);
+		assert_eq!(workspace.read("a.ts").unwrap(), format!("{first_replacement}\n"));
+		assert_eq!(writer.requests.lock().len(), 1);
+	}
+}
