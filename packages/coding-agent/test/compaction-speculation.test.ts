@@ -8,7 +8,11 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
+import {
+	type CompactionMethod,
+	HandoffTimeoutError,
+	resolveSpeculationMethod,
+} from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -273,6 +277,40 @@ describe("async speculative compaction", () => {
 		expect(reminders()).toBe(3);
 		expect(network).not.toHaveBeenCalled();
 	});
+
+	it.each([
+		{ cache: "never", phase: "pre_turn", methods: ["handoff", "soft"], handoff: false },
+		{ cache: "never", phase: "mid_turn", methods: ["handoff", "soft"], handoff: false },
+		{ cache: "turn-end", phase: "mid_turn", methods: ["handoff", "soft"], handoff: false },
+		{ cache: "turn-end", phase: "pre_turn", methods: ["handoff", "soft"], handoff: true },
+		{ cache: "always", phase: "mid_turn", methods: ["handoff", "soft"], handoff: true },
+		// The live session is warm between turns only.
+		{ cache: "never", session: "live", phase: "pre_turn", methods: ["handoff", "soft"], handoff: true },
+		{ cache: "never", session: "live", phase: "mid_turn", methods: ["handoff", "soft"], handoff: false },
+		// Compacting cold beats not compacting at all.
+		{ cache: "never", phase: "pre_turn", methods: ["handoff"], handoff: true },
+	] as Array<{
+		cache: Model["sideTurnCache"];
+		session?: Model["handoffSession"];
+		phase: "pre_turn" | "mid_turn";
+		methods: CompactionMethod[];
+		handoff: boolean;
+	}>)(
+		"threshold compaction with side-turn-cache $cache, handoff-session $session at $phase over $methods runs handoff: $handoff",
+		async ({ cache, session, phase, methods, handoff }) => {
+			model = { ...defaultModel, sideTurnCache: cache, handoffSession: session };
+			const generateHandoffDocument = vi.fn<SessionMaintenanceHost["generateHandoffDocument"]>(
+				async () => "## Goal\nContinue",
+			);
+			const compactSpy = stubCompact();
+			maintenance = createMaintenance({ asyncEnabled: false, methodOrder: methods, generateHandoffDocument });
+			await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD, phase });
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(handoff ? 1 : 0);
+			if (handoff) expect(generateHandoffDocument.mock.calls[0]![1].betweenTurns).toBe(phase === "pre_turn");
+			expect(compactSpy).toHaveBeenCalledTimes(handoff ? 0 : 1);
+			expect(compactions()).toHaveLength(1);
+		},
+	);
 
 	it("keeps legacy speculation when experimental recovery tools are unavailable", async () => {
 		maintenance = createMaintenance({ experimental: true, recoveryTools: false });
@@ -656,18 +694,20 @@ describe("async speculative compaction", () => {
 
 	it("reports whether a failed bridge reached the provider, and offers none without a bridge-capable method", async () => {
 		const pending = appendPendingToolCall();
-		let billed = false;
-		maintenance = createMaintenance({
-			methodOrder: ["handoff"],
-			generateHandoffDocument: async (_instructions, options) => {
-				if (billed) options.onAttempt?.(assistantMessage("", model));
-				return undefined;
-			},
-		});
-		agent.replaceMessages([...sessionManager.buildSessionContext().messages, pending]);
-		expect(await maintenance.startBridgeCompaction()).toBe("failed-unaccepted");
-		billed = true;
-		expect(await maintenance.startBridgeCompaction()).toBe("failed-accepted");
+		for (const billed of [false, true]) {
+			maintenance = createMaintenance({
+				methodOrder: ["handoff"],
+				generateHandoffDocument: async (_instructions, options) => {
+					if (billed) options.onAttempt?.(assistantMessage("", model));
+					return undefined;
+				},
+			});
+			agent.replaceMessages([...sessionManager.buildSessionContext().messages, pending]);
+			expect(maintenance.bridgeCompactionEstimate(80_000)).toBeDefined();
+			expect(await maintenance.startBridgeCompaction()).toBe(billed ? "failed-accepted" : "failed-unaccepted");
+			// The unusable handoff is not offered to the next long tool call.
+			expect(maintenance.bridgeCompactionEstimate(80_000)).toBeUndefined();
+		}
 
 		// Soft summaries read nothing from the prompt cache; compaction hooks keep exact blocking semantics.
 		expect(createMaintenance({ methodOrder: ["soft"] }).bridgeCompactionEstimate(80_000)).toBeUndefined();
@@ -985,10 +1025,512 @@ describe("async speculative compaction", () => {
 			expect(lastCompaction()?.summary).toContain("handoff plan 2");
 			expect(generateHandoffDocument).toHaveBeenCalledTimes(2);
 		});
+
+		it("awaits an in-flight speculative handoff at the grace cap instead of restarting it", async () => {
+			const held = gate();
+			let call = 0;
+			generateHandoffDocument = vi.fn(async () => {
+				const n = ++call;
+				if (n === 1) await held.hold();
+				return `handoff plan ${n}`;
+			});
+			maintenance = createMaintenance({ methodOrder: ["handoff"], generateHandoffDocument });
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+			const added = userMessage("post-snapshot follow-up");
+			sessionManager.appendMessage(added);
+			expect(defer(THRESHOLD + 8_192)).toBe(false);
+
+			const pendingThreshold = runThreshold(THRESHOLD + 8_192);
+			for (let i = 0; i < 10 && !maintenance.isCompacting; i++) await Promise.resolve();
+			expect(maintenance.isCompacting).toBe(true);
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+
+			held.release();
+			await pendingThreshold;
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+			expect(lastCompaction()?.summary).toContain("handoff plan 1");
+			expect(agent.state.messages).toContainEqual(added);
+			expect(events).toEqual(["auto_compaction_start", "auto_compaction_end"]);
+		});
+
+		it.each([
+			["an unusable document", async () => undefined],
+			["a generation timeout", () => Promise.reject(new HandoffTimeoutError(60))],
+		])("falls back without re-sending the handoff after %s", async (_label, generate) => {
+			const failing = vi.fn<() => Promise<string | undefined>>(generate);
+			maintenance = createMaintenance({
+				methodOrder: ["handoff", "snapcompact"],
+				generateHandoffDocument: failing,
+			});
+			stubSnapcompact();
+
+			expect(defer(THRESHOLD + 1_000)).toBe(true);
+			await maintenance.speculationCompletion();
+			expect(defer(THRESHOLD + 2_000)).toBe(false);
+			await runThreshold(THRESHOLD + 2_000);
+			expect(lastCompaction()?.method).toBe("snapcompact");
+			expect(failing).toHaveBeenCalledTimes(1);
+
+			// The committed compaction starts a new cycle with a fresh handoff attempt.
+			appendSummarizableConversation();
+			expect(defer(THRESHOLD + 1_000)).toBe(true);
+			await maintenance.speculationCompletion();
+			expect(failing).toHaveBeenCalledTimes(2);
+		});
+
+		it.each([
+			["an unusable document", undefined, 1, "snapcompact"],
+			["a generation timeout", new HandoffTimeoutError(60), 1, "snapcompact"],
+			["a failure a retry can clear", new AIError.ProviderHttpError("Overloaded", 529), 2, "handoff"],
+		] as const)("settles an awaited handoff that ends in %s", async (_label, failure, requests, method) => {
+			const held = gate();
+			let call = 0;
+			generateHandoffDocument = vi.fn(async () => {
+				if (++call > 1) return `handoff plan ${call}`;
+				await held.hold();
+				if (failure) throw failure;
+				return "";
+			});
+			maintenance = createMaintenance({ methodOrder: ["handoff", "snapcompact"], generateHandoffDocument });
+			stubSnapcompact();
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+			const pendingThreshold = runThreshold(THRESHOLD + 8_192);
+			for (let i = 0; i < 10 && !maintenance.isCompacting; i++) await Promise.resolve();
+			expect(maintenance.isCompacting).toBe(true);
+
+			held.release();
+			await pendingThreshold;
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(requests);
+			expect(lastCompaction()?.method).toBe(method);
+		});
+
+		it("speculates the handoff again after a failure a retry can clear", async () => {
+			generateHandoffDocument.mockRejectedValueOnce(new AIError.ProviderHttpError("Overloaded", 529));
+			maintenance = createMaintenance({ methodOrder: ["handoff", "snapcompact"], generateHandoffDocument });
+
+			expect(defer(THRESHOLD + 1_000)).toBe(true);
+			await maintenance.speculationCompletion();
+			expect(defer(THRESHOLD + 2_000)).toBe(true);
+			await waitForState("armed");
+			await runThreshold(THRESHOLD + 2_000);
+			expect(lastCompaction()?.method).toBe("handoff");
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(2);
+		});
+	});
+
+	describe("awaiting in-flight speculation at the threshold wall", () => {
+		async function holdOrAbort(held: { hold: () => Promise<void> }, signal: AbortSignal | undefined): Promise<void> {
+			const settled = Promise.withResolvers<void>();
+			const onAbort = () => settled.resolve();
+			signal?.addEventListener("abort", onAbort, { once: true });
+			void held.hold().then(() => settled.resolve());
+			try {
+				await settled.promise;
+			} finally {
+				signal?.removeEventListener("abort", onAbort);
+			}
+			if (signal?.aborted) throw new Error("aborted");
+		}
+
+		it("awaits an in-flight soft speculation at the grace cap and commits it without restarting", async () => {
+			const held = gate();
+			const signals: Array<AbortSignal | undefined> = [];
+			let call = 0;
+			const compactSpy = vi
+				.spyOn(compactionModule, "compact")
+				.mockImplementation(async (preparation, _m, _k, _c, signal) => {
+					const n = ++call;
+					signals.push(signal);
+					if (n === 1) await held.hold();
+					return {
+						summary: `summary ${n}`,
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+					};
+				});
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+			const added = userMessage("post-snapshot request");
+			sessionManager.appendMessage(added);
+			expect(defer(THRESHOLD + 8_192)).toBe(false);
+
+			const pendingThreshold = runThreshold(THRESHOLD + 8_192);
+			for (let i = 0; i < 10 && !maintenance.isCompacting; i++) await Promise.resolve();
+			expect(maintenance.isCompacting).toBe(true);
+			expect(signals[0]?.aborted).toBe(false);
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			expect(events).toEqual(["auto_compaction_start"]);
+
+			held.release();
+			await pendingThreshold;
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			expect(lastCompaction()?.summary).toBe("summary 1");
+			expect(agent.state.messages).toContainEqual(added);
+			expect(maintenance.speculationState).toBe("idle");
+			expect(maintenance.isCompacting).toBe(false);
+			expect(events).toEqual(["auto_compaction_start", "auto_compaction_end"]);
+		});
+
+		it("awaits an in-flight native Codex remote speculation at the grace cap and replays post-snapshot turns", async () => {
+			useModel("openai-codex", "gpt-5.6-sol", ["remote"]);
+			const held = gate();
+			const signals: Array<AbortSignal | undefined> = [];
+			let call = 0;
+			const compactSpy = vi
+				.spyOn(compactionModule, "compact")
+				.mockImplementation(async (preparation, _m, _k, _c, signal) => {
+					const n = ++call;
+					signals.push(signal);
+					if (n === 1) await held.hold();
+					return {
+						summary: `native summary ${n}`,
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+						preserveData: {
+							openaiRemoteCompaction: {
+								version: "v2",
+								provider: model.provider,
+								replacementHistory: [{ type: "compaction_summary", summary: `snapshot ${n}` }],
+								usedTokens: 1_000,
+							},
+						},
+					};
+				});
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+			const snapshotLeafId = sessionManager.getBranch().at(-1)?.id;
+			const added = userMessage("post-snapshot codex turn");
+			sessionManager.appendMessage(added);
+			expect(defer(THRESHOLD + 8_192)).toBe(false);
+
+			const pendingThreshold = runThreshold(THRESHOLD + 8_192);
+			for (let i = 0; i < 10 && !maintenance.isCompacting; i++) await Promise.resolve();
+			expect(signals[0]?.aborted).toBe(false);
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+
+			held.release();
+			await pendingThreshold;
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			expect(lastCompaction()?.method).toBe("remote");
+			expect(lastCompaction()?.providerReplayThroughEntryId).toBe(snapshotLeafId);
+			expect(agent.state.messages.map(message => message.role)).toEqual(["compactionSummary", "user"]);
+			expect(agent.state.messages[1]).toEqual(added);
+		});
+
+		it("awaits an in-flight speculation at pre-prompt when the stored branch did not grow", async () => {
+			const held = gate();
+			let call = 0;
+			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+				const n = ++call;
+				if (n === 1) await held.hold();
+				return {
+					summary: `summary ${n}`,
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				};
+			});
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+
+			// Huge pending prompt jumps past grace cap while the branch itself is unchanged:
+			// a fresh blocking pass would summarize the identical branch.
+			const pendingThreshold = runThreshold(THRESHOLD + 45_000, 45_000);
+			for (let i = 0; i < 10 && !maintenance.isCompacting; i++) await Promise.resolve();
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+
+			held.release();
+			await pendingThreshold;
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			expect(lastCompaction()?.summary).toBe("summary 1");
+		});
+
+		it("aborts immediately instead of waiting when post-snapshot growth already exceeds recovery headroom", async () => {
+			const held = gate();
+			const signals: Array<AbortSignal | undefined> = [];
+			let call = 0;
+			const compactSpy = vi
+				.spyOn(compactionModule, "compact")
+				.mockImplementation(async (preparation, _m, _k, _c, signal) => {
+					const n = ++call;
+					signals.push(signal);
+					if (n === 1) await holdOrAbort(held, signal);
+					return {
+						summary: `summary ${n}`,
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+					};
+				});
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+			// Giant post-snapshot reply pushes even an empty-summary splice above the 40k recovery band.
+			sessionManager.appendMessage(assistantMessage("large-tail-token ".repeat(45_000), model));
+
+			// Completes without releasing `held`: the doomed speculation is aborted up front.
+			await runThreshold(THRESHOLD + 40_000);
+			expect(signals[0]?.aborted).toBe(true);
+			expect(compactSpy).toHaveBeenCalledTimes(2);
+			expect(lastCompaction()?.summary).toBe("summary 2");
+			held.release();
+		});
+
+		it.each([
+			[
+				"branch rewind",
+				() => {
+					rewindLastReply();
+					sessionManager.appendMessage(assistantMessage("rewritten branch", model));
+				},
+			],
+			[
+				"reset boundary",
+				() => {
+					sessionManager.appendResetBoundary();
+					appendSummarizableConversation();
+				},
+			],
+		] as const)("aborts immediately instead of waiting after %s", async (_label, mutateBranch) => {
+			const held = gate();
+			const signals: Array<AbortSignal | undefined> = [];
+			let call = 0;
+			const compactSpy = vi
+				.spyOn(compactionModule, "compact")
+				.mockImplementation(async (preparation, _m, _k, _c, signal) => {
+					const n = ++call;
+					signals.push(signal);
+					if (n === 1) await holdOrAbort(held, signal);
+					return {
+						summary: `summary ${n}`,
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+					};
+				});
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+			mutateBranch();
+
+			await runThreshold(THRESHOLD + 8_192);
+			expect(signals[0]?.aborted).toBe(true);
+			expect(compactSpy).toHaveBeenCalledTimes(2);
+			expect(lastCompaction()?.summary).toBe("summary 2");
+			held.release();
+		});
+
+		it("aborts immediately instead of waiting when method order switched to snapcompact", async () => {
+			const held = gate();
+			const signals: Array<AbortSignal | undefined> = [];
+			const compactSpy = vi
+				.spyOn(compactionModule, "compact")
+				.mockImplementation(async (preparation, _m, _k, _c, signal) => {
+					signals.push(signal);
+					await holdOrAbort(held, signal);
+					return {
+						summary: "summary 1",
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+					};
+				});
+			const snapSpy = stubSnapcompact();
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+			cfgCompactionMethodOrder.override(maintenanceSettings, ["snapcompact"]);
+
+			await runThreshold(THRESHOLD + 8_192);
+			expect(signals[0]?.aborted).toBe(true);
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			expect(snapSpy).toHaveBeenCalledTimes(1);
+			expect(lastCompaction()?.summary).toBe("snapcompact archive");
+			held.release();
+		});
+
+		it("advances directly to the next method when an awaited remote speculation fails permanently", async () => {
+			useModel("anthropic", "claude-sonnet-4-6", ["remote", "soft"]);
+			const held = gate();
+			let call = 0;
+			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+				const n = ++call;
+				if (n === 1) {
+					await held.hold();
+					throw LENGTH_FAILURE();
+				}
+				return {
+					summary: `soft fallback ${n}`,
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				};
+			});
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+
+			const pendingThreshold = runThreshold(THRESHOLD + 8_192);
+			for (let i = 0; i < 10 && !maintenance.isCompacting; i++) await Promise.resolve();
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+
+			held.release();
+			await pendingThreshold;
+			// Did not re-send the failed remote method; went straight to soft.
+			expect(compactSpy).toHaveBeenCalledTimes(2);
+			expect(lastCompaction()).toMatchObject({ method: "soft", summary: "soft fallback 2" });
+		});
+
+		it("falls back to blocking compaction when an awaited speculation fails transiently", async () => {
+			const held = gate();
+			let call = 0;
+			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+				const n = ++call;
+				if (n === 1) {
+					await held.hold();
+					throw new Error("transient network error");
+				}
+				return {
+					summary: `summary ${n}`,
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				};
+			});
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+
+			const pendingThreshold = runThreshold(THRESHOLD + 8_192);
+			for (let i = 0; i < 10 && !maintenance.isCompacting; i++) await Promise.resolve();
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+
+			held.release();
+			await pendingThreshold;
+			expect(compactSpy).toHaveBeenCalledTimes(2);
+			expect(lastCompaction()?.summary).toBe("summary 2");
+			expect(events).toEqual(["auto_compaction_start", "auto_compaction_end"]);
+		});
+
+		it("falls back to blocking compaction when an awaited speculation arms with an oversized summary", async () => {
+			const held = gate();
+			let call = 0;
+			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+				const n = ++call;
+				if (n === 1) {
+					await held.hold();
+					return {
+						summary: "oversized summary ".repeat(45_000),
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+					};
+				}
+				return {
+					summary: "compact fallback summary",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				};
+			});
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+			sessionManager.appendMessage(userMessage("small post-snapshot turn"));
+
+			const pendingThreshold = runThreshold(THRESHOLD + 8_192);
+			for (let i = 0; i < 10 && !maintenance.isCompacting; i++) await Promise.resolve();
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+
+			held.release();
+			await pendingThreshold;
+			expect(compactSpy).toHaveBeenCalledTimes(2);
+			expect(lastCompaction()?.summary).toBe("compact fallback summary");
+		});
+
+		it("stops waiting cleanly on abortCompaction and aborts the background speculation", async () => {
+			const held = gate();
+			const signals: Array<AbortSignal | undefined> = [];
+			vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, _m, _k, _c, signal) => {
+				signals.push(signal);
+				await holdOrAbort(held, signal);
+				return {
+					summary: "summary 1",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				};
+			});
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+
+			const pendingThreshold = runThreshold(THRESHOLD + 8_192);
+			for (let i = 0; i < 10 && !maintenance.isCompacting; i++) await Promise.resolve();
+			expect(maintenance.isCompacting).toBe(true);
+
+			maintenance.abortCompaction();
+			await pendingThreshold;
+			expect(signals[0]?.aborted).toBe(true);
+			expect(maintenance.isCompacting).toBe(false);
+			expect(maintenance.speculationState).toBe("idle");
+			expect(compactions()).toHaveLength(0);
+			expect(events).toEqual(["auto_compaction_start", "auto_compaction_end"]);
+			held.release();
+		});
+
+		it("stops waiting cleanly on abortAutomaticCompaction without killing the background speculation", async () => {
+			const held = gate();
+			const signals: Array<AbortSignal | undefined> = [];
+			vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, _m, _k, _c, signal) => {
+				signals.push(signal);
+				await held.hold();
+				return {
+					summary: "summary 1",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				};
+			});
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+
+			const pendingThreshold = runThreshold(THRESHOLD + 8_192);
+			for (let i = 0; i < 10 && !maintenance.isCompacting; i++) await Promise.resolve();
+			expect(maintenance.isCompacting).toBe(true);
+
+			maintenance.abortAutomaticCompaction();
+			await pendingThreshold;
+			expect(signals[0]?.aborted).toBe(false);
+			expect(maintenance.isCompacting).toBe(false);
+			expect(maintenance.speculationState).toBe("running");
+			expect(compactions()).toHaveLength(0);
+			expect(events).toEqual(["auto_compaction_start", "auto_compaction_end"]);
+
+			// Background speculation finishes arming on its own afterwards.
+			held.release();
+			await waitForState("armed");
+		});
 	});
 });
 
 describe("resolveSpeculationMethod", () => {
+	it("prepares a handoff in the background by default when a vision model has no server compaction", () => {
+		const settings = cfgCompaction.get(Settings.isolated({}));
+		expect(resolveSpeculationMethod(getBundledModel("anthropic", "claude-sonnet-4-6"), settings)).toBe("remote");
+		expect(resolveSpeculationMethod(getBundledModel("anthropic", "claude-sonnet-4-5"), settings)).toBe("handoff");
+	});
+
 	it("speculates past snapcompact when the model's wire strips image input", () => {
 		const settings = cfgCompaction.get(Settings.isolated({ "compaction.methodOrder": ["snapcompact", "soft"] }));
 		// Same declared input; only the second drops images on the wire.

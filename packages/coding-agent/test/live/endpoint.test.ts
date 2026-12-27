@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
+import * as natives from "@oh-my-pi/pi-natives";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
-import { buildLiveSessionUpdate } from "@oh-my-pi/pi-coding-agent/live/protocol";
+import { buildLiveSessionUpdate, buildSessionStateUpdate } from "@oh-my-pi/pi-coding-agent/live/protocol";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import {
 	buildLiveSidebandUrl,
@@ -31,7 +32,10 @@ const noCodexLogin = {
 const callbacks = { onEvent: () => {}, onLevels: () => {} };
 
 /** A local OpenAI Realtime WebRTC-shaped server recording what it receives. */
-function realtimeServer(onMessage?: (type: string, send: (event: object) => void, close: () => void) => void) {
+function realtimeServer(
+	onMessage?: (type: string, send: (event: object) => void, close: () => void) => void,
+	onUpgrade?: () => void,
+) {
 	const calls: Request[] = [];
 	const offers: string[] = [];
 	const upgrades: Request[] = [];
@@ -46,9 +50,12 @@ function realtimeServer(onMessage?: (type: string, send: (event: object) => void
 				offers.push(await request.text());
 				return new Response("v=0 answer", { status: 201, headers: { Location: "/v1/realtime/calls/rtc_local" } });
 			}
-			if (url.pathname === "/v1/realtime" && srv.upgrade(request)) {
-				upgrades.push(request);
-				return undefined;
+			if (url.pathname === "/v1/realtime") {
+				onUpgrade?.();
+				if (srv.upgrade(request)) {
+					upgrades.push(request);
+					return undefined;
+				}
 			}
 			return new Response("not found", { status: 404 });
 		},
@@ -251,6 +258,175 @@ describe("live transport on a custom endpoint", () => {
 			await transport.close();
 			redirecting.stop(true);
 			elsewhere.server.stop(true);
+		}
+	});
+
+	test("buffers early data-channel events until the sideband connects so listeners can send", async () => {
+		let onDataChannelEvent: ((error: Error | null, payload: string) => void) | undefined;
+		const peerSpy = vi.spyOn(natives, "LiveWebRtcPeer") as unknown as {
+			mockImplementation(implementation: (onEvent: (error: Error | null, payload: string) => void) => object): void;
+		};
+		peerSpy.mockImplementation(function (onEvent: (error: Error | null, payload: string) => void) {
+			onDataChannelEvent = onEvent;
+			return {
+				createOffer: async () => "v=0 offer",
+				acceptAnswer: async () => {},
+				waitForOpen: async () => {},
+				setMuted: () => {},
+				close: async () => {},
+				stats: () => ({}),
+			};
+		});
+		const receivedTypes: string[] = [];
+		const stateReceived = Promise.withResolvers<void>();
+		const local = realtimeServer(
+			type => {
+				receivedTypes.push(type);
+				if (type === "session.state.update") stateReceived.resolve();
+			},
+			// Simulate oai-events delivering `session.started` while the sideband upgrade is still in flight.
+			() => onDataChannelEvent?.(null, JSON.stringify({ type: "session.started", session: { id: "rtc_early" } })),
+		);
+		let sendError: Error | undefined;
+		const transport = new LiveTransport({
+			authStorage: noCodexLogin,
+			endpoint: { baseUrl: `http://127.0.0.1:${local.server.port}/v1` },
+			sessionId: "s1",
+			instructions: "Be brief.",
+			callbacks: {
+				onLevels: () => {},
+				onEvent: event => {
+					if (event.type === "session.started") {
+						void transport.send(buildSessionStateUpdate("agent: idle")).catch(err => {
+							sendError = err as Error;
+						});
+					}
+				},
+			},
+		});
+		try {
+			await transport.connect();
+			await stateReceived.promise;
+			expect(sendError).toBeUndefined();
+			expect(receivedTypes).toEqual(["session.update", "session.state.update"]);
+		} finally {
+			await transport.close();
+			local.server.stop(true);
+		}
+	});
+
+	test("delivers control.result and assistant updates queued while LiveSessionController is connecting", async () => {
+		let onDataChannelEvent: ((error: Error | null, payload: string) => void) | undefined;
+		let emitSessionEvent: ((event: unknown) => void) | undefined;
+		const peerSpy = vi.spyOn(natives, "LiveWebRtcPeer") as unknown as {
+			mockImplementation(implementation: (onEvent: (error: Error | null, payload: string) => void) => object): void;
+		};
+		peerSpy.mockImplementation(function (onEvent: (error: Error | null, payload: string) => void) {
+			onDataChannelEvent = onEvent;
+			return {
+				createOffer: async () => "v=0 offer",
+				acceptAnswer: async () => {},
+				waitForOpen: async () => {},
+				setMuted: () => {},
+				close: async () => {},
+				stats: () => ({}),
+			};
+		});
+		const received: Array<{ type: string; call_id?: string; content?: Array<{ text: string }> }> = [];
+		const allReceived = Promise.withResolvers<void>();
+		const customServer = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request, srv) {
+				const url = new URL(request.url);
+				if (request.method === "POST" && url.pathname === "/v1/realtime/calls") {
+					return new Response("v=0 answer", {
+						status: 201,
+						headers: { Location: "/v1/realtime/calls/rtc_local" },
+					});
+				}
+				if (url.pathname === "/v1/realtime") {
+					onDataChannelEvent?.(null, JSON.stringify({ type: "session.started", session: { id: "rtc_early" } }));
+					onDataChannelEvent?.(
+						null,
+						JSON.stringify({ type: "control.requested", call_id: "c_status", action: "status" }),
+					);
+					emitSessionEvent?.({
+						type: "message_end",
+						message: {
+							role: "assistant",
+							content: [{ type: "text", text: "Background check finished." }],
+							stopReason: "stop",
+							timestamp: 1,
+						},
+					});
+					if (srv.upgrade(request)) return undefined;
+				}
+				return new Response("not found", { status: 404 });
+			},
+			websocket: {
+				message(_socket, data) {
+					const parsed = JSON.parse(String(data)) as {
+						type: string;
+						call_id?: string;
+						content?: Array<{ text: string }>;
+					};
+					received.push(parsed);
+					if (
+						received.some(m => m.type === "control.result") &&
+						received.some(m => m.type === "session.context.append")
+					) {
+						allReceived.resolve();
+					}
+				},
+			},
+		});
+		const ended = Promise.withResolvers<Error | undefined>();
+		const controller = new LiveSessionController({
+			session: {
+				modelRegistry: { authStorage: noCodexLogin },
+				model: { provider: "anthropic" },
+				settings: Settings.isolated({ "live.endpoint": `http://127.0.0.1:${customServer.port}/v1` }),
+				sessionId: "s1",
+				messages: [],
+				isStreaming: false,
+				isRunActive: false,
+				sessionManager: { appendCustomEntry: () => "" },
+				subscribe: (listener: (event: unknown) => void) => {
+					emitSessionEvent = listener;
+					return () => {};
+				},
+				sendCustomMessage: async () => {},
+			} as unknown as LiveSessionControllerOptions["session"],
+			extractAssistantText: message =>
+				message.content
+					.filter((part): part is { type: "text"; text: string } => part.type === "text")
+					.map(part => part.text)
+					.join(""),
+			route: { kind: "host" },
+			hostDevices: () => ({ inputs: [], outputs: [] }),
+			callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: ended.resolve },
+		});
+		try {
+			await controller.start();
+			await allReceived.promise;
+			// The session config goes first; each queued message follows once.
+			expect(received[0]?.type).toBe("session.update");
+			expect(
+				received
+					.slice(1)
+					.map(m => m.type)
+					.sort(),
+			).toEqual(["control.result", "session.context.append", "session.state.update"]);
+			expect(received.find(m => m.type === "control.result")?.call_id).toBe("c_status");
+			expect(received.find(m => m.type === "session.context.append")?.content?.[0]?.text).toContain(
+				"Background check finished.",
+			);
+			await controller.stop();
+			expect(await ended.promise).toBeUndefined();
+		} finally {
+			await controller.stop();
+			customServer.stop(true);
 		}
 	});
 });
