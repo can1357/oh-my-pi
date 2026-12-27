@@ -1,9 +1,9 @@
-import { describe, expect, it } from "bun:test";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { afterEach, describe, expect, it } from "bun:test";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
-import { staleCallRefusal } from "@oh-my-pi/pi-coding-agent/session/redefined-tools";
-import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 type Json = Record<string, unknown>;
@@ -19,20 +19,40 @@ const text = { type: "string" };
 const closed = { additionalProperties: false };
 
 describe("fields an MCP tool no longer has", () => {
-	/** A transcript whose request declared the tool `name` with `parameters`. */
-	function declared(name: string, parameters: unknown): readonly SessionEntry[] {
+	const sessions: AgentSession[] = [];
+
+	afterEach(async () => {
+		for (const session of sessions.splice(0)) await session.dispose();
+	});
+
+	/** A session whose request declared the tool `name` with `parameters`. */
+	function declared(name: string, parameters: unknown): AgentSession {
 		const manager = SessionManager.inMemory();
 		const wire = { tools: [{ name, description: "", parameters }], standby: [] };
 		manager.appendCustomEntry("committed-head", { modelKey: "m", systemPrompt: [], wire });
-		return manager.getBranchView();
+		const session = new AgentSession({
+			agent: new Agent(),
+			sessionManager: manager,
+			settings: Settings.isolated(),
+			modelRegistry: {} as never,
+		});
+		sessions.push(session);
+		return session;
 	}
 	const offered = (inputSchema: Json) =>
 		MCPTool.fromTools({ name: "s" } as never, [{ name: "t", inputSchema }] as never)[0] as unknown as AgentTool;
+	/** Why the agent loop must not run a call to `tool` with `args`; undefined when the call runs. */
+	async function blocked(session: AgentSession, tool: AgentTool, args: Json): Promise<string | undefined> {
+		const toolCall = { type: "toolCall", id: "call", name: tool.name, arguments: args };
+		const result = await session.agent.beforeToolCall!({ toolCall, tool, args } as never);
+		return result?.block ? result.reason : undefined;
+	}
 	/** Refusal of a call to an MCP tool whose server offered `before` and now offers `now`. */
 	const refusal = (before: Json, now: Json, args: Json) => {
 		const tool = offered(now);
-		return staleCallRefusal(declared(tool.name, toolWireSchema(offered(before))), tool, args);
+		return blocked(declared(tool.name, toolWireSchema(offered(before))), tool, args);
 	};
+	const naming = (field: string) => expect.stringContaining(`no longer has ${JSON.stringify(field)}.`);
 
 	const ab = object({ a: text, b: text });
 	const a = object({ a: text });
@@ -60,8 +80,8 @@ describe("fields an MCP tool no longer has", () => {
 			sent,
 			"at.y",
 		],
-	])("refuses a field removed %s", (_name, before, now, args, field) => {
-		expect(refusal(before, now, args)).toContain(`no longer has ${JSON.stringify(field)}.`);
+	])("refuses a field removed %s", async (_name, before, now, args, field) => {
+		expect(await refusal(before, now, args)).toEqual(naming(field));
 	});
 
 	// Argument repair turns each of these into the declared shape, then drops the removed field if the schema is closed.
@@ -81,8 +101,8 @@ describe("fields an MCP tool no longer has", () => {
 			"at.y",
 		],
 		["a field over the size limit", { ...ab, maxProperties: 2 }, { ...a, ...closed, maxProperties: 1 }, quoted, "b"],
-	])("refuses a field removed from %s", (_name, before, now, args, field) => {
-		expect(refusal(before, now, args)).toContain(`no longer has ${JSON.stringify(field)}.`);
+	])("refuses a field removed from %s", async (_name, before, now, args, field) => {
+		expect(await refusal(before, now, args)).toEqual(naming(field));
 	});
 
 	// Shapes that say too little to refuse by, one for each way the check leaves a value alone.
@@ -100,8 +120,8 @@ describe("fields an MCP tool no longer has", () => {
 		["a nested object with empty properties", at(point), at(object({}, [], closed)), sent],
 		["a field that is only required", ab, { ...a, required: ["b"] }, sentAb],
 		["a field no definition had", ab, a, { a: "1", c: "2" }],
-	])("runs a call despite %s", (_name, before, now, args) => {
-		expect(refusal(before, now, args)).toBeUndefined();
+	])("runs a call despite %s", async (_name, before, now, args) => {
+		expect(await refusal(before, now, args)).toBeUndefined();
 	});
 
 	it.each<[string, (rest: Json) => Json, Json, Json]>([
@@ -109,27 +129,27 @@ describe("fields an MCP tool no longer has", () => {
 		["a nested object", rest => at({ ...pointX, ...rest }), at(point), sent],
 		["an array", rest => at({ ...list(pointX), ...rest }), at(list(point)), { at: [sent.at] }],
 		["the object around a nested one", rest => ({ ...at(pointX), ...rest }), at(point), sent],
-	])("runs a call when %s has a keyword the check does not know", (_name, now, before, args) => {
-		expect(refusal(before, now({}), args)).toBeDefined();
-		expect(refusal(before, now({ "x-unknown": 1 }), args)).toBeUndefined();
+	])("runs a call when %s has a keyword the check does not know", async (_name, now, before, args) => {
+		expect(await refusal(before, now({}), args)).toBeDefined();
+		expect(await refusal(before, now({ "x-unknown": 1 }), args)).toBeUndefined();
 	});
 
-	it.each([[null], ["null"], [""], [{}], [[]]])("counts %j as not sent at every level", empty => {
-		expect(refusal(ab, a, { a: "1", b: empty })).toBeUndefined();
-		expect(refusal(at(point), at(pointX), { at: { x: "1", y: empty } })).toBeUndefined();
-		expect(refusal(at(list(point)), at(list(pointX)), { at: [{ y: empty }] })).toBeUndefined();
+	it.each([[null], ["null"], [""], [{}], [[]]])("counts %j as not sent at every level", async empty => {
+		expect(await refusal(ab, a, { a: "1", b: empty })).toBeUndefined();
+		expect(await refusal(at(point), at(pointX), { at: { x: "1", y: empty } })).toBeUndefined();
+		expect(await refusal(at(list(point)), at(list(pointX)), { at: [{ y: empty }] })).toBeUndefined();
 	});
 
-	it("counts an earlier definition from another kind of tool", () => {
+	it("counts an earlier definition from another kind of tool", async () => {
 		const tool = offered(a);
-		const branch = declared(tool.name, ab);
-		expect(staleCallRefusal(branch, tool, sentAb)).toContain('no longer has "b"');
-		expect(staleCallRefusal(branch, tool, { a: "1" })).toBeUndefined();
+		const session = declared(tool.name, ab);
+		expect(await blocked(session, tool, sentAb)).toEqual(naming("b"));
+		expect(await blocked(session, tool, { a: "1" })).toBeUndefined();
 	});
 
-	it("lists the current parameters, or says that there are none", () => {
+	it("lists the current parameters, or says that there are none", async () => {
 		const now = object({ a: text, c: text }, ["a"]);
-		expect(refusal(ab, now, sentAb)).toEndWith("Expected parameters: a (required), c");
-		expect(refusal(ab, object({}, [], closed), sentAb)).toEndWith("It takes no parameters.");
+		expect(await refusal(ab, now, sentAb)).toEndWith("Expected parameters: a (required), c");
+		expect(await refusal(ab, object({}, [], closed), sentAb)).toEndWith("It takes no parameters.");
 	});
 });
