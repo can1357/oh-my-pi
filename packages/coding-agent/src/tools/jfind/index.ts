@@ -165,7 +165,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				judge,
 				verifyJudge,
 				spotlight:
-					experiment && cfgSpotlightExperimentFind.get(this.session.settings)
+					experiment?.client && cfgSpotlightExperimentFind.get(this.session.settings)
 						? { client: experiment.client, thinking: experiment.thinking }
 						: undefined,
 				slots: ((this.session as SessionWithJudgeSlots)[kJudgeSlots] ??= new Semaphore(PARALLEL)),

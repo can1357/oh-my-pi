@@ -3,28 +3,10 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { SpotlightClient } from "./client";
 import { SpotlightError } from "./client";
 import { shapeProbeFor } from "./shape";
-import type { CallContext, Scorer, SpotlightThinking } from "./types";
+import type { CallContext, Scorer, ScorerUsage, SpotlightThinking } from "./types";
 
 /** The score-free coin's scorer: answers null without asking Spotlight, so the no-score rules decide the cut. */
 export const SCORE_FREE_SCORER: Scorer = { scoreFree: true, score: async () => null };
-
-/** What a {@link RecordingScorer} spent, for the session journal. */
-export interface ScorerUsage {
-	/** Requests sent. */
-	calls: number;
-	/** Requests that failed (no credential, timeout, HTTP error); the caller fell back to unranked rules. */
-	failures: number;
-	/**
-	 * Failed requests by cause: the error code Spotlight or the client gave (`no_credential`, `timeout`, `transport`,
-	 * `bad_reply`, `rate_limited`, …), else `http_<status>`; absent while none failed.
-	 */
-	failureCauses?: Record<string, number>;
-	/** Wall time of the requests, summed. */
-	ms: number;
-	/** Prompt tokens Spotlight billed. */
-	tokens: number;
-	costUsd: number;
-}
 
 /** Ranks each set of items together so scores are comparable, and records usage for the tool result. */
 export class RecordingScorer implements Scorer {

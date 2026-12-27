@@ -594,6 +594,14 @@ export async function judgeNatively<Q extends Questions>(
 	}, options);
 }
 
+/** The `judge` role resolved no candidate at all, as opposed to candidates that were tried and failed. */
+export class NoJudgeError extends Error {
+	constructor() {
+		super("judgment: no judge model available");
+		this.name = "NoJudgeError";
+	}
+}
+
 /**
  * Judge facade that falls through the live `judge` role chain. `withCandidate`
  * lets a caller choose candidate-specific questions while retaining the exact
@@ -635,8 +643,11 @@ export class ChainJudge implements Judge {
 			}
 		}
 		checkBoxQuestions(request);
-		return this.#withCandidate(
+		// Candidates handed the request: one that failed before the one that answered may have reached its provider.
+		let attempts = 0;
+		const judged = await this.#withCandidate(
 			async (candidateJudge, _kind, _model, prepared) => {
+				attempts++;
 				if (!prepared) return candidateJudge.judge(request, options);
 				const result = await candidateJudge.judge({ ...request, images: prepared.images }, options);
 				return prepared.fitted ? sourceBoxes(request.questions, result, prepared.fitted) : result;
@@ -655,6 +666,9 @@ export class ChainJudge implements Judge {
 						return { images, fitted };
 					},
 		);
+		if (attempts === 1 || !judged.cached) return judged;
+		const { cached: _cached, ...sent } = judged;
+		return sent;
 	}
 
 	/**
@@ -774,7 +788,7 @@ export class ChainJudge implements Judge {
 				throw new Error("judgment: no judge candidate answers box questions");
 			}
 			if (requiresImages) throw new Error("judgment: no compatible judge candidate supports images");
-			throw new Error("judgment: no judge model available");
+			throw new NoJudgeError();
 		}
 		throw new Error(`judgment: every judge candidate failed: ${lastFailure ?? lastUnavailable ?? "unknown error"}`);
 	}
@@ -1152,6 +1166,7 @@ function nativeJudge(
 				// Every id was answered by the cache or by `fresh`, which NativeJudge validated per question type.
 				answers: answers as JudgmentResult<Q>["answers"],
 				usage,
+				...(fresh === undefined && questions > 0 ? { cached: true } : {}),
 				...(fresh?.gatewayRoute === undefined ? {} : { gatewayRoute: fresh.gatewayRoute }),
 			};
 		},
