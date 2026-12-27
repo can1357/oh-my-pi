@@ -357,6 +357,7 @@ export interface ToolSession {
 				| "getSessionId"
 				| "getLeafId"
 				| "appendModelUsage"
+				| "saveArtifact"
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
 				| "getStorage"
