@@ -1367,11 +1367,19 @@ describe("SecretObfuscator replace-mode sentinels", () => {
 	});
 
 	it("resolves a three-character match-everything regex with the bounded search", () => {
-		// The removed exhaustive `len <= 3` sweep burned 90**3 candidates (~70ms) per match.
+		// The removed exhaustive `len <= 3` sweep tried 90**3 candidates per match, each with a regex run.
 		const obf = new SecretObfuscator([rx("[\\s\\S]{3}", { mode: "replace" })], KEY);
-		const start = performance.now();
-		const out = obf.obfuscate("ZZc");
-		expect(performance.now() - start).toBeLessThan(30);
+		const exec = spyOn(RegExp.prototype, "exec");
+		let out: string;
+		let regexRuns: number;
+		try {
+			out = obf.obfuscate("ZZc");
+			regexRuns = exec.mock.calls.length;
+		} finally {
+			exec.mockRestore();
+		}
+		expect(regexRuns).toBeGreaterThan(0);
+		expect(regexRuns).toBeLessThan(5_000);
 		expect(out).toHaveLength(3);
 		expect(obf.obfuscate(out)).toBe(out);
 	});
