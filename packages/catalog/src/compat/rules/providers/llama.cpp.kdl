@@ -42,4 +42,17 @@ provider "llama.cpp" {
 			thinking-efforts "low" "high" "xhigh"
 		}
 	}
+
+	class "deepseek" {
+		family "flash" {
+			revision ">=4.1 <4.2" {
+				// DeepSeek-V4.1 templates accept top-level `reasoning_effort`.
+				// Do not set `mid-turn-effort-format "deepseek-system"` globally here:
+				// reference llama.cpp Jinja maps `minimal=50, medium=xhigh=75`, whereas
+				// Sushi's ladder (`minimal=25, low=50, medium=62, high=75, xhigh=87, max=100`)
+				// is gated in `resolve.ts` (and opt-in via models.yml for other engines).
+				supports-reasoning-effort #true
+			}
+		}
+	}
 }

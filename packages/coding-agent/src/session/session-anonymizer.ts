@@ -394,6 +394,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"supersededBy",
 		"stopDetails",
 		"requestControls",
+		"completionsEffortControls",
 		"providerPayload",
 		"items",
 		"compactionThreshold",
