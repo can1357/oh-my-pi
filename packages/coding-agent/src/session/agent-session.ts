@@ -1690,7 +1690,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #unsettledTurnObservations = new Set<Promise<void>>();
 	// Agent identity (registry id) used for IRC routing and job ownership.
 	#agentId: string | undefined;
-	/** Registry recording this agent blocked on the user while a {@link waitForUser} dialog is on screen. */
+	/** Registry recording this agent blocked on the user while a {@link waitForUser} dialog is unanswered. */
 	readonly #agentRegistry: AgentRegistryApi | undefined;
 	/** Names `agent://` and `session://` mention chips: this session's agents, mesh peers, indexed session titles. */
 	readonly mentionHost: MentionChipHost = {
@@ -2138,57 +2138,62 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Runs `dialog`, which waits for the user's answer (`ask`, a tool approval, an extension prompt), with the
 	 * computer turn ended, so an unattended Mac sleeps and locks on its own timer rather than showing the pending
 	 * question. Once no such dialog is on screen, if a prompt is still in flight, the turn goes on: the run still active
-	 * in it (a dialog can be that run's control confirmation) and later runs hold the display again. While it is open,
-	 * the agent counts as blocked on the user ({@link USER_AWAIT_ID}), so a peer's wait for its reply ends. A `timed`
-	 * dialog settles on its own and the agent goes on, so neither applies to it.
+	 * in it (a dialog can be that run's control confirmation) and later runs hold the display again. Until it settles, on
+	 * screen or not, the agent counts as blocked on the user ({@link USER_AWAIT_ID}), so a peer's wait for its reply ends.
+	 * A `timed` dialog settles on its own and the agent goes on, so neither applies to it.
 	 *
-	 * The time since the run's last prompt stops for every dialog opened while a run is open, until it closes, unless
-	 * the user opened it himself ({@link UserWaitOptions.userOpened}).
+	 * The time since the run's last prompt stops for every dialog opened while a run is open, until it closes or that run
+	 * is interrupted or ends, unless the user opened it himself ({@link UserWaitOptions.userOpened}).
 	 *
-	 * All of this lasts only while the dialog is on screen, here or for a collab guest who can answer it, as it reports
-	 * through `onScreen`: one that waits behind another or under a full-screen view, or whose view closed unanswered, holds nothing, whenever it
-	 * settles.
+	 * The display and that time follow the screen: they are affected only while the dialog shows, here or for a collab
+	 * guest who can answer it, as it reports through `onScreen`. One that waits behind another or under a full-screen
+	 * view, or whose view closed unanswered, affects neither, whenever it settles.
 	 */
 	async waitForUser<T>(dialog: (onScreen: OnScreen) => Promise<T>, options?: UserWaitOptions): Promise<T> {
+		const timed = options?.timed === true;
+		// Settled as it opens: showing it again later must not make it a question of another run.
+		const generation =
+			this.#runStartedAt === undefined || options?.userOpened ? undefined : this.#userWaitClock.generation;
+		const releaseUserHold =
+			this.#agentId && !timed
+				? this.#agentRegistry?.awaits.hold(this.#agentId, [USER_AWAIT_ID], { interruptible: false })
+				: undefined;
 		let endWait: (() => void) | undefined;
 		let settled = false;
 		const onScreen: OnScreen = shown => {
-			if (shown && !settled) endWait ??= this.#beginUserWait(options);
+			if (shown && !settled) endWait ??= this.#beginUserWait(timed, generation);
 			else {
 				endWait?.();
 				endWait = undefined;
 			}
 		};
-		if (!options?.shownLater) onScreen(true);
 		try {
+			if (!options?.shownLater) onScreen(true);
 			return await dialog(onScreen);
 		} finally {
 			settled = true;
+			releaseUserHold?.();
 			onScreen(false);
 		}
 	}
 
-	#beginUserWait(options: UserWaitOptions | undefined): () => void {
-		const stopClock =
-			this.#runStartedAt === undefined || options?.userOpened ? undefined : this.#userWaitClock.begin();
-		const holdAgain = options?.timed ? undefined : this.#releaseForUser();
+	/** A dialog came on screen; `generation` is the {@link UserWaitClock.generation} it opened in, if it counts. */
+	#beginUserWait(timed: boolean, generation: number | undefined): () => void {
+		const stopClock = generation === undefined ? undefined : this.#userWaitClock.begin(generation);
+		const holdAgain = timed ? undefined : this.#releaseDisplay();
 		return () => {
 			holdAgain?.();
 			stopClock?.();
 		};
 	}
 
-	/** Ends the computer turn and marks the agent blocked on the user until the returned function runs. */
-	#releaseForUser(): () => void {
+	/** Ends the computer turn until the returned function runs. */
+	#releaseDisplay(): () => void {
 		if (this.#userWaitCount++ === 0) {
 			this.#userWaitEndedTurn = this.#promptInFlightCount > 0;
 			this.#endComputerTurn();
 		}
-		const releaseUserHold = this.#agentId
-			? this.#agentRegistry?.awaits.hold(this.#agentId, [USER_AWAIT_ID], { interruptible: false })
-			: undefined;
 		return () => {
-			releaseUserHold?.();
 			if (--this.#userWaitCount === 0 && this.#promptInFlightCount > 0) {
 				if (!this.#userWaitEndedTurn) this.#beginComputerTurn();
 				else this.#resumeComputerTurn();

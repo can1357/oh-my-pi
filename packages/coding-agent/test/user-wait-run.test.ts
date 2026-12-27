@@ -18,8 +18,10 @@ import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { USER_AWAIT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { resolveAutoQaConsent } from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
 import { createMCPProxyTools } from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as openUtil from "@oh-my-pi/pi-coding-agent/utils/open";
@@ -340,9 +342,13 @@ describe("a question whose view leaves the screen before it is answered", () => 
 	const h = useModeHarness({
 		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
 		agent: { getApiKey: () => "test-key", streamFn: (...args) => mock.stream(...args) },
-		session: () => ({ agentId: "Main", agentRegistry: registry }),
+		session: () => {
+			// Its own for each test: a question one leaves unanswered blocks its agent for good.
+			registry = new AgentRegistry();
+			return { agentId: "Main", agentRegistry: registry };
+		},
 	});
-	const registry = new AgentRegistry();
+	let registry: AgentRegistry;
 	const VIEW = { render: () => ["custom view"] };
 
 	/** Runs `step` during a run's model call, with the app's own UI as an extension or tool sees it. */
@@ -366,6 +372,8 @@ describe("a question whose view leaves the screen before it is answered", () => 
 		if (failure) throw failure;
 	}
 	const waiting = () => h.session.userWaits?.since !== undefined;
+	/** Whether another agent's `wait` for this one's reply ends at once: only the user's answer lets it reply. */
+	const blocked = () => registry.awaits.blocksOn("Main", USER_AWAIT_ID, Date.now());
 	const onScreen = (text: string) => h.term.waitFor(rows => rows.join("\n").includes(text));
 	/** A dialog reports its wait inside the call that changes it or in a microtask after it: the next turn is past both. */
 	const reported = () => Bun.sleep(0);
@@ -488,21 +496,54 @@ describe("a question whose view leaves the screen before it is answered", () => 
 		});
 	});
 
-	it("never counts as blocked on the user for a question that only queues", async () => {
+	it("never waits for a question that only queues", async () => {
 		await duringRun(async () => {
 			const changes: string[] = [];
-			const stops = [
-				h.session.subscribeUserWaits(() => changes.push("wait")),
-				// What ends another agent's wait for this one's reply.
-				registry.awaits.onChange(() => changes.push("blocked")),
-			];
+			const stop = h.session.subscribeUserWaits(() => changes.push("wait"));
 			void h.mode.showHookSelector("Mine", ["a"]);
 			for (const [, , ask] of DIALOGS.slice(0, -1)) void ask();
 			void ui.approve!({ compact: "Run it?", full: "Run it?" });
 			await onScreen("Mine");
 			await reported();
 			expect(changes).toEqual([]);
-			for (const stop of stops) stop();
+			stop();
+		});
+	});
+
+	it("tells other agents it is blocked on the user while a question queues, until its answer", async () => {
+		await duringRun(async () => {
+			const own = h.mode.showHookSelector("Mine", ["a"]);
+			await onScreen("Mine");
+			// A deadline lets the agent go on without the user.
+			const timed = ui.select("Quick?", ["Yes"], { timeout: 60_000 });
+			expect(blocked()).toBe(false);
+			const answer = ui.select("Go on?", ["Yes"]);
+			expect(waiting()).toBe(false);
+			expect(blocked()).toBe(true);
+			h.term.press("enter");
+			await own;
+			await onScreen("Quick?");
+			h.term.press("enter");
+			await timed;
+			await onScreen("Go on?");
+			expect(blocked()).toBe(true);
+			h.term.press("enter");
+			expect(await answer).toBe("Yes");
+			expect(blocked()).toBe(false);
+		});
+	});
+
+	it("tells other agents it is blocked on the user after a picker took the question's place", async () => {
+		await duringRun(async () => {
+			const close = new AbortController();
+			const answer = ui.select("Go on?", ["Yes"], { signal: close.signal });
+			await onScreen("Go on?");
+			await takePlace();
+			expect(waiting()).toBe(false);
+			expect(blocked()).toBe(true);
+			close.abort();
+			await answer;
+			expect(blocked()).toBe(false);
 		});
 	});
 
@@ -560,6 +601,74 @@ describe("a question whose view leaves the screen before it is answered", () => 
 				await onScreen(text);
 				expect(waiting()).toBe(true);
 			});
+		});
+
+		it("a question Settings hides still blocks the agent for others", async () => {
+			await duringRun(async () => {
+				void ui.select("Go on?", ["Yes"]);
+				await onScreen("Go on?");
+				await settings();
+				expect(waiting()).toBe(false);
+				expect(blocked()).toBe(true);
+			});
+		});
+
+		it("a question that opened before the run is no wait once Settings over it closes", async () => {
+			await h.mode.init({ suppressWelcomeIntro: true });
+			ui = trackUserWaits(h.mode.getToolUIContext()!, (dialog, options) => h.session.waitForUser(dialog, options));
+			void ui.select("Go on?", ["Yes"]);
+			await onScreen("Go on?");
+			const seen: boolean[] = [];
+			mock = createMockModel({
+				responses: [
+					async () => {
+						seen.push(waiting());
+						await settings();
+						await closeLayer();
+						await onScreen("Go on?");
+						seen.push(waiting());
+						return DONE;
+					},
+				],
+			});
+			await h.session.prompt("go");
+			await h.session.waitForIdle();
+			expect(seen).toEqual([false, false]);
+		});
+
+		it.each([
+			["shown", false],
+			["hidden", true],
+		])("a question %s at an interrupt is no wait once Settings over it closes", async (_state, hidden) => {
+			await h.mode.init({ suppressWelcomeIntro: true });
+			ui = trackUserWaits(h.mode.getToolUIContext()!, (dialog, options) => h.session.waitForUser(dialog, options));
+			const seen: boolean[] = [];
+			mock = createMockModel({
+				responses: [
+					async () => {
+						await ui.select("Go on?", ["Yes"]);
+						return DONE;
+					},
+					async () => {
+						seen.push(waiting());
+						if (!hidden) await settings();
+						await closeLayer();
+						await onScreen("Go on?");
+						seen.push(waiting());
+						return DONE;
+					},
+				],
+			});
+			const run = h.session.prompt("go").catch(() => {});
+			await onScreen("Go on?");
+			expect(waiting()).toBe(true);
+			if (hidden) await settings();
+			await h.session.steer("and this");
+			await h.session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
+			await run;
+			await waitFor(() => seen.length === 2, "the queued prompt never ran");
+			await h.session.waitForIdle();
+			expect(seen).toEqual([false, false]);
 		});
 
 		it.each([

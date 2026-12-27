@@ -13,9 +13,15 @@ export class UserWaitClock {
 	readonly #open = new Set<symbol>();
 	readonly #listeners = new Set<() => void>();
 	#waits: UserWaits | undefined;
+	#generation = 0;
 
 	get waits(): UserWaits | undefined {
 		return this.#waits;
+	}
+
+	/** Names the questions opened until the next {@link drop} or {@link reset}; {@link begin} times no older one. */
+	get generation(): number {
+		return this.#generation;
 	}
 
 	/** Observe waits that begin or end; {@link restart} and {@link reset} are not reported. */
@@ -24,8 +30,12 @@ export class UserWaitClock {
 		return () => this.#listeners.delete(listener);
 	}
 
-	/** A question opened; the returned function closes it. */
-	begin(): () => void {
+	/**
+	 * A question opened in `generation` came on screen; the returned function takes it off. Undefined once its run was
+	 * interrupted or ended: it waits no more, however often it shows again.
+	 */
+	begin(generation: number): (() => void) | undefined {
+		if (generation !== this.#generation) return undefined;
 		const question = Symbol();
 		this.#open.add(question);
 		if (this.#open.size === 1) this.#change({ ms: this.#waits?.ms ?? 0, since: Date.now() });
@@ -34,8 +44,9 @@ export class UserWaitClock {
 		};
 	}
 
-	/** The run was interrupted: a question still open waits no more. */
+	/** The run was interrupted: a question still open waits no more, also one that is off screen now. */
 	drop(): void {
+		this.#generation++;
 		if (this.#open.size === 0) return;
 		this.#open.clear();
 		this.#settle();
@@ -48,6 +59,7 @@ export class UserWaitClock {
 
 	/** The run ended. */
 	reset(): void {
+		this.#generation++;
 		this.#open.clear();
 		this.#waits = undefined;
 	}
