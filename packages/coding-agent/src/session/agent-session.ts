@@ -8878,6 +8878,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// Held records go first: what the give-back and the hand-back return is sent by a later turn, after them.
 		this.#settleIdleRecords(kept.flatMap(entry => (entry.idleRecord ? [entry.idleRecord] : [])));
+		// Refused starts have no successor turn after terminal disposal.
+		if (this.#isDisposed) return;
 		this.#giveBackNextTurnMessages(kept.flatMap(entry => entry.nextTurnMessages));
 		// The drain starts its turn at the transition's end: a delay-0 task scheduled here would start inside `close()`,
 		// before the transition's hooks.
@@ -9594,6 +9596,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await Promise.all([drainAbortedShells(this.sessionManager.getSessionId()), this.#bash.drainCancelled()]);
 		// After the drain, so a turn the dispose cut off is retained with its last message.
 		await this.#retainHindsightRemainder(hindsightState, options.mnemopiConsolidateTimeoutMs);
+		// A held reset can resume after the seal, which drops its writes. Save its accepted records while the agent
+		// still persists their events; no boundary can interleave before the seal below.
+		if (this.#resetWindowDepth > 0) {
+			this.#resetWindowOpenStamp = this.#resetPointStamp;
+			this.#settleResetStash();
+		}
 		// Forwarding stays connected through the drain above so a tool that
 		// settles inside it still reaches subscribers (issue #18450); detach now
 		// so events past the deadline are neither forwarded nor persisted.

@@ -2828,6 +2828,84 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(python).not.toHaveBeenCalled();
 	});
 
+	it("persists an idle message held by /clear before full disposal and never replays it afterward", async () => {
+		const { session, sessionManager } = await createSession({ persisted: true });
+		await session.prompt("earlier task");
+		const file = sessionManager.getSessionFile();
+		const marker = "NOTE_HELD_AT_DISPOSAL";
+		const { clearing, held } = clearHeldAfterReset(session);
+		await held.reached;
+		try {
+			await session.sendCustomMessage({
+				customType: "reset-window-note",
+				content: marker,
+				display: false,
+				attribution: "agent",
+			});
+			await session.dispose();
+			expect(session.agent.state.messages).toEqual([]);
+		} finally {
+			held.open();
+			await clearing;
+		}
+		expect(messagesWith(await rebuiltFromFile(file), marker)).toBe(1);
+		expect(session.agent.state.messages).toEqual([]);
+	});
+
+	it("persists a plan-mode aside held by /clear when disposal finishes before the reset resumes", async () => {
+		const { session, sessionManager } = await createSession({ persisted: true });
+		await session.prompt("earlier task");
+		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+		const file = sessionManager.getSessionFile();
+		const marker = "ASIDE_HELD_AT_DISPOSAL";
+		const { clearing, held } = clearHeldAfterReset(session);
+		await held.reached;
+		try {
+			await session.sendCustomMessage(
+				{ customType: "reset-window-note", content: marker, display: false, attribution: "agent" },
+				{ deliverAs: "aside" },
+			);
+			await session.dispose();
+		} finally {
+			held.open();
+			await clearing;
+		}
+		expect(messagesWith(await rebuiltFromFile(file), marker)).toBe(1);
+		expect(session.agent.state.messages).toEqual([]);
+	});
+
+	it("keeps an idle record held by /clear visible to replay when the reset resumes during disposal", async () => {
+		const shutdown = hold();
+		const { session, sessionManager } = await createSession({
+			persisted: true,
+			on: pi => {
+				pi.on("session_shutdown", shutdown.pass);
+			},
+		});
+		await session.prompt("earlier task");
+		const file = sessionManager.getSessionFile();
+		const marker = "NOTE_SAVED_DURING_DISPOSAL";
+		const { clearing, held } = clearHeldAfterReset(session);
+		await held.reached;
+		await session.sendCustomMessage({
+			customType: "reset-window-note",
+			content: marker,
+			display: false,
+			attribution: "agent",
+		});
+		const disposing = session.dispose();
+		await shutdown.reached;
+		try {
+			held.open();
+			await clearing;
+		} finally {
+			shutdown.open();
+			await disposing;
+		}
+		expect(messagesWith(await rebuiltFromFile(file), marker)).toBe(1);
+		expect(session.agent.state.messages).toEqual([]);
+	});
+
 	it("admits commands without a cycle when session_switch and session_clear hooks await them", async () => {
 		const switchCell = Promise.withResolvers<pythonExecutor.PythonResult>();
 		const clearBash = Promise.withResolvers<bashExecutor.BashResult>();
