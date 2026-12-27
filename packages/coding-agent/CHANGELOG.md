@@ -53,6 +53,7 @@
 - On Chromium and cmux tabs, `tab.waitForText` now takes a `RegExp` instead of throwing, and finds a string in any case ([#24405](https://github.com/can1357/oh-my-pi/pull/24405) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `history://` and `session://` views with a `budget` returning no messages when one message at full detail was larger than the budget; only that message is dropped now ([#24421](https://github.com/can1357/oh-my-pi/pull/24421) by [@will-bogusz](https://github.com/will-bogusz))
 - Closing the terminal while a browser sign-in window is open no longer leaves that browser's temporary profile folder behind, nor does an SDK program that exits with a headless tab open ([#24506](https://github.com/can1357/oh-my-pi/pull/24506) by [@will-bogusz](https://github.com/will-bogusz))
+- With Auto-Learn on, the agent no longer refuses to edit one of your own skills when you ask it to; it still leaves them alone unless asked ([#11346](https://github.com/can1357/oh-my-pi/issues/11346)) ([#24490](https://github.com/can1357/oh-my-pi/pull/24490) by [@wolfiesch](https://github.com/wolfiesch))
 ### Added
 
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
