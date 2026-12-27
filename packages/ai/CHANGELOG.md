@@ -30,6 +30,8 @@
 - A session started while the login keychain was locked no longer loses its logins when another session refreshes them: once the keychain is unlocked, its next request picks them up without a restart ([#24328](https://github.com/can1357/oh-my-pi/issues/24328))
 - Fixed composer predictions on Claude models with per-message effort re-billing much of the conversation as uncached input in sessions of 30 or more user turns ([#24491](https://github.com/can1357/oh-my-pi/issues/24491))
 - Fixed DeepSeek models on Stencil rejecting every request with HTTP 400 when an extension or MCP tool's parameters are a root `anyOf`/`oneOf` of objects ([#24278](https://github.com/can1357/oh-my-pi/issues/24278))
+- Fixed the prompt that discovers a stored login was revoked failing with "No API key found", or running on another account or API key, while the account it should use still worked ([#24507](https://github.com/can1357/oh-my-pi/pull/24507) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `omp usage clients` counting a continuously active client's older requests in a recent window ([#24367](https://github.com/can1357/oh-my-pi/pull/24367) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.13] - 2026-12-24
 
