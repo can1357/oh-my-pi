@@ -4382,6 +4382,7 @@ function claudeServesTool(tool: Tool): boolean {
 /**
  * `context` without what Claude refuses ({@link claudeServesTool}). A refused definition in a caller's tool change
  * is ignored: the change refers to the tool as defined before, or goes too when nothing else defines it.
+ * A refused superseded definition was never declared, so the live one is.
  */
 function withoutRefusedTools(context: Context, model: Model<"anthropic-messages">): Context {
 	const served = new Set<string>();
@@ -4393,6 +4394,12 @@ function withoutRefusedTools(context: Context, model: Model<"anthropic-messages"
 	};
 	let tools = context.tools?.filter(serves);
 	const inactiveTools = context.inactiveTools?.filter(serves);
+	// Not `serves`: only some requests declare a superseded definition, so a change cannot rely on it.
+	const supersededTools = context.supersededTools?.filter(tool => {
+		const isServed = claudeServesTool(tool);
+		if (!isServed) refused.add(tool.name);
+		return isServed;
+	});
 	const messages = context.messages.map(message => {
 		if (message.role !== "developer" || message.providerPayload?.type !== "anthropicMessage") return message;
 		const payload = message.providerPayload;
@@ -4410,7 +4417,7 @@ function withoutRefusedTools(context: Context, model: Model<"anthropic-messages"
 	if (refused.size === 0) return context;
 	// The API rejects a declaration whose tools are all deferred.
 	if (tools?.every(tool => tool.deferLoading)) tools = tools.map(tool => ({ ...tool, deferLoading: undefined }));
-	return { ...context, tools: tools ?? [], inactiveTools, messages };
+	return { ...context, tools: tools ?? [], inactiveTools, supersededTools, messages };
 }
 
 function buildParams(

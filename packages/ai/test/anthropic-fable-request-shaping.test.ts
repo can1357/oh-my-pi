@@ -528,6 +528,35 @@ describe("Anthropic preserved-thinking request shaping", () => {
 			expect(last?.role).toBe("user");
 			expect(toolChoice).toBeUndefined();
 		});
+
+		it("declares a tool with its corrected definition, not the refused one it supersedes", async () => {
+			const model = makeAnthropicModel("claude-opus-5-6");
+			const options = { isOAuth: false };
+			const odata = { name: "odata", description: "Query.", parameters: refusedSchema };
+			const corrected = {
+				...odata,
+				parameters: { type: "object", properties: { filter: { type: "string" } } },
+			};
+			await withOfficialEndpoint(async () => {
+				const first = await captureTurn(model, options, { ...CONTEXT, tools: [READ_TOOL, odata] });
+				expect(first.payload.tools?.map(tool => tool.name)).toEqual(["read"]);
+
+				const payload = await capturePayload(
+					model,
+					options,
+					continuation(first, { tools: [READ_TOOL, corrected], supersededTools: [odata] }),
+				);
+
+				expect(payload.tools).toMatchObject([
+					{ name: "read" },
+					{ name: "odata", defer_loading: true, input_schema: { properties: { filter: { type: "string" } } } },
+				]);
+				expect(JSON.stringify(payload)).not.toContain("$filter");
+				expect(payload.messages?.at(-1)?.content).toMatchObject([
+					{ type: "tool_addition", tool: { type: "tool_reference", name: "odata" } },
+				]);
+			});
+		});
 	});
 
 	describe("an Anthropic Messages client's own tool changes through a custom endpoint", () => {
