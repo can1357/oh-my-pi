@@ -800,6 +800,17 @@ describe("lsp regressions", () => {
 			expect((await lspConfig.resolveLspRoot(os.tmpdir(), path.join(vendored, "x.foo"))).root).toBe(vendored);
 		});
 
+		it("keeps a server disabled by the nearest config when a config further up does not mention it", async () => {
+			const src = path.join(project, "src");
+			const other = { command: process.execPath, fileTypes: [".other"], rootMarkers: ["."] };
+			await Bun.write(
+				path.join(src, ".omp", "lsp.json"),
+				JSON.stringify({ servers: { probe: { disabled: true } } }),
+			);
+			await Bun.write(path.join(project, ".omp", "lsp.json"), JSON.stringify({ servers: { other } }));
+			expect((await lspConfig.resolveLspRoot(os.tmpdir(), path.join(src, "file.omp-root-probe"))).root).toBe(src);
+		});
+
 		it("preserves custom linter diagnostics and status at a shared root", async () => {
 			const shared = path.join(fixture.path(), "shared");
 			fs.mkdirSync(shared);
@@ -1104,11 +1115,11 @@ describe("lsp regressions", () => {
 			});
 		}
 
-		/** `project/lib` with the server's root marker and one file, plus `importer`, which names `lib`. */
-		function writeMarkedLib(importer: string): string {
+		/** `parent/lib` with the server's root marker and one file, plus `importer`, which names `lib`. */
+		function writeMarkedLib(importer: string, parent = project): string {
 			const probe = { command: process.execPath, fileTypes: [".dir-probe"], rootMarkers: ["package.json"] };
 			fs.writeFileSync(path.join(os.homedir(), "lsp.json"), JSON.stringify({ servers: { probe } }));
-			const lib = path.join(project, "lib");
+			const lib = path.join(parent, "lib");
 			fs.mkdirSync(lib, { recursive: true });
 			fs.writeFileSync(path.join(lib, "package.json"), "{}");
 			fs.writeFileSync(path.join(lib, "util.dir-probe"), "probe\n");
@@ -1118,17 +1129,30 @@ describe("lsp regressions", () => {
 		}
 
 		it.each([
-			{ layout: "the enclosing project has the server's marker", rootMarker: true },
-			{ layout: "only the moved directory has the server's marker", rootMarker: false },
-		])("updates importers outside a renamed directory with its own marker: $layout", async ({ rootMarker }) => {
+			{ layout: "the enclosing project has the server's marker", rootMarker: true, parent: "." },
+			{ layout: "only the moved directory has the server's marker", rootMarker: false, parent: "." },
+			{ layout: "an unrelated language's marker is nearer", rootMarker: true, parent: "api" },
+		])("updates importers outside a renamed directory with its own marker: $layout", async row => {
 			const importer = path.join(project, "main.dir-probe");
-			const lib = writeMarkedLib(importer);
-			if (rootMarker) fs.writeFileSync(path.join(project, "package.json"), "{}");
+			const parent = path.join(project, row.parent);
+			const lib = writeMarkedLib(importer, parent);
+			if (row.rootMarker) fs.writeFileSync(path.join(project, "package.json"), "{}");
+			if (parent !== project) fs.writeFileSync(path.join(parent, "Dockerfile"), "");
 			importRewriter(importer, "lib", "lib2");
 
 			await runLsp({ action: "rename_file", file: lib, new_name: "lib2" }, os.tmpdir());
-			expect(fs.existsSync(path.join(project, "lib2", "util.dir-probe"))).toBe(true);
+			expect(fs.existsSync(path.join(parent, "lib2", "util.dir-probe"))).toBe(true);
 			expect(fs.readFileSync(importer, "utf8")).toBe("lib2/util\n");
+		});
+
+		it("roots a renamed directory at an unrelated marker when its files' own markers are nowhere above", async () => {
+			fs.rmSync(path.join(project, ".git"), { recursive: true });
+			await Bun.write(path.join(project, "Makefile"), "");
+			const lib = path.join(project, "lib");
+			await Bun.write(path.join(lib, "file.omp-root-probe"), "probe\n");
+			await Bun.write(path.join(lib, "Cargo.toml"), "");
+			await Bun.write(path.join(lib, "main.rs"), "");
+			expect((await lspConfig.resolveLspRoot(os.tmpdir(), lib, undefined, true)).root).toBe(project);
 		});
 
 		it("updates imports inside a renamed directory with its own marker that no project encloses", async () => {

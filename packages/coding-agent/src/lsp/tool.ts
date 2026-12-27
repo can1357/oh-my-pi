@@ -59,6 +59,7 @@ import {
 	getServersForFile,
 	isUnsafeLspRoot,
 	type LspRoot,
+	MAX_RENAME_PAIRS,
 	refreshConfig,
 	resolveLspRoot,
 	UnsafeLspRootError,
@@ -145,7 +146,6 @@ import { cfgLspRequestTimeout, cfgOperatorLspSources, cfgOperatorLspWorkspaceDia
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { type Theme } from "@oh-my-pi/pi-tui/theme/contract";
 
-const MAX_RENAME_PAIRS = 1000;
 /** Minimum remaining call budget kept for `textDocument/codeAction` after an optional diagnostics wait. */
 const CODE_ACTION_REQUEST_RESERVE_MS = 1_000;
 

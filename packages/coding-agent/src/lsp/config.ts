@@ -351,9 +351,28 @@ function hasLspConfigFile(dir: string): boolean {
 	);
 }
 
-/** The enabled servers claiming `target` in the config a root at `dir` would load. */
-function serversClaiming(target: string, dir: string, policy: LspSourcePolicy): Array<[string, ServerConfig]> {
-	return getServersForFile(loadConfigCandidates(dir, policy), target).filter(([, config]) => !config.disabled);
+/** The enabled servers claiming any of `files` in the config a root at `dir` would load. */
+function serversClaiming(
+	files: readonly string[],
+	dir: string,
+	policy: LspSourcePolicy,
+): Array<[string, ServerConfig]> {
+	return Object.entries(loadConfigCandidates(dir, policy).servers).filter(
+		([, config]) => !config.disabled && files.some(file => serverHandlesFile(config, file)),
+	);
+}
+
+/** The most files `rename_file` moves in one call. */
+export const MAX_RENAME_PAIRS = 1000;
+
+/** Files below `dir`, no more than a rename accepts. */
+async function filesToMove(dir: string): Promise<string[]> {
+	const entries = await fs.promises.readdir(dir, { recursive: true, withFileTypes: true });
+	const files: string[] = [];
+	for (const entry of entries) {
+		if (entry.isFile() && files.push(path.join(entry.parentPath, entry.name)) === MAX_RENAME_PAIRS) break;
+	}
+	return files;
 }
 
 /**
@@ -375,25 +394,34 @@ export async function resolveLspRoot(
 	if (targetPath === undefined) throw new UnsafeLspRootError(cwd);
 	const target = path.resolve(cwd, targetPath);
 	const policy = isInside(target, cwd) ? sessionPolicy : OUTSIDE_PROJECT_SOURCE_POLICY;
-	// A target that is missing or cannot be inspected is treated as a file.
-	const stat = moved ? undefined : await fs.promises.stat(target).catch(() => undefined);
-	const start = stat?.isDirectory() ? target : path.dirname(target);
-	const known = serversClaiming(target, start, policy);
-	const targetMarkers = known.flatMap(([, config]) => config.rootMarkers.filter(marker => marker !== "."));
+	// A target that is missing or cannot be inspected is treated as a file. A move never follows a symlink.
+	const stat = await (moved ? fs.promises.lstat(target) : fs.promises.stat(target)).catch(() => undefined);
+	const directory = stat?.isDirectory() === true;
+	const start = directory && !moved ? target : path.dirname(target);
+	// No server claims a directory by its name: the files a move takes along decide whose markers count.
+	const movesDirectory = directory && moved;
+	const files = movesDirectory ? await filesToMove(target) : [target];
+	const targetMarkers = serversClaiming(files, start, policy).flatMap(([, config]) =>
+		config.rootMarkers.filter(marker => marker !== "."),
+	);
 	const markers = targetMarkers.length > 0 ? [".git", ...new Set(targetMarkers)] : PROJECT_ROOT_MARKERS;
-	// Without a marker of the target's own, the nearest one may be an unrelated language's. A config further
-	// up the repository that changes which servers claim the target wins: it only applies when rooted there.
-	const seekConfig =
-		policy.projectConfig && targetMarkers.length === 0 && !(known.length > 0 && hasLspConfigFile(start));
+	// Without a marker of the target's own, the nearest one may be an unrelated language's. The nearest config
+	// up to the repository root that changes which servers claim the target wins: it only applies when rooted there.
+	const seekConfig = policy.projectConfig && targetMarkers.length === 0;
+	let userServers: Array<[string, ServerConfig]> | undefined;
 	let nearest: string | undefined;
+	let unrelated: string | undefined;
 	for (const dir of lspProjectAncestors(start)) {
 		const configured = hasLspConfigFile(dir);
-		if (seekConfig && configured && !Bun.deepEquals(serversClaiming(target, dir, policy), known)) {
-			return { root: dir, policy };
+		if (seekConfig && configured) {
+			userServers ??= serversClaiming(files, start, { ...policy, projectConfig: false });
+			if (!Bun.deepEquals(serversClaiming(files, dir, policy), userServers)) return { root: dir, policy };
 		}
 		if (nearest === undefined && (configured || hasRootMarkers(dir, markers))) nearest = dir;
 		if (nearest !== undefined && (!seekConfig || hasRootMarkers(dir, [".git"]))) break;
+		if (movesDirectory && unrelated === undefined && hasRootMarkers(dir, PROJECT_ROOT_MARKERS)) unrelated = dir;
 	}
+	nearest ??= unrelated;
 	if (nearest !== undefined) return { root: nearest, policy };
 	if (moved) return resolveLspRoot(cwd, targetPath, sessionPolicy);
 	throw new UnsafeLspRootError(cwd);
