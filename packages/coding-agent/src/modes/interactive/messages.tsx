@@ -178,6 +178,7 @@ function customFace(
 					message={message}
 					{...(fold ?? { expanded: env.expanded })}
 					visible={env.activityVisible}
+					obfuscator={env.obfuscator}
 					{...(frameRenderer ? { renderer: frameRenderer } : {})}
 				/>
 			),

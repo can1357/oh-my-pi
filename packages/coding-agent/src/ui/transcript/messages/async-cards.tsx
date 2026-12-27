@@ -41,6 +41,7 @@ import { formatMinimized } from "../../tools/run";
 import { notifySourceLabel } from "../../tools/wait";
 import { type FramedMessage, type FrameRenderer, MessageFrame, messageText } from "./frame";
 import { Notice, StatusBlock, type StatusRow } from "./notices";
+import { providerDisplayText } from "../provider-text";
 import { ToolActivity } from "./panel";
 
 /** A native row's trailing facts: each after a dim ` · `, absent ones skipped. */
@@ -316,10 +317,13 @@ function AsyncResultBlock(props: {
 	indent?: number;
 	visible: Reactive<boolean>;
 	expanded: Reactive<boolean>;
+	obfuscator?: () => SecretObfuscator | undefined;
 }): JSXNode {
 	const { details, indent } = props;
 	const all = asyncResultJobs(details);
-	const outputs = asyncResultOutputs(props.text, all);
+	const outputs = asyncResultOutputs(props.text, all).map(
+		output => output && providerDisplayText(output, props.obfuscator?.()),
+	);
 	const note = deliveryNote(details, indent);
 	const empty = all.every(job => job.type === "task") && note === undefined;
 	const rows = asyncResultRows(details, indent);
@@ -355,6 +359,7 @@ export interface AsyncResultProps {
 	/** The extension renderer registered for `async-result`: it owns the card. */
 	readonly renderer?: FrameRenderer;
 	readonly onToggle?: (expanded: boolean) => void;
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 }
 
 /**
@@ -366,16 +371,22 @@ export function AsyncResult(props: AsyncResultProps): JSXNode {
 	const details = props.message.details as AsyncResultDetails | undefined;
 	const custom = props.renderer;
 	const text = messageText(props.message.content);
-	if (!custom)
-		return <AsyncResultBlock details={details} text={text} visible={props.visible} expanded={props.expanded} />;
-	const fallback = (): JSXNode => (
-		<AsyncResultBlock details={details} text={text} indent={0} visible={props.visible} expanded={props.expanded} />
+	const block = (indent?: number): JSXNode => (
+		<AsyncResultBlock
+			details={details}
+			text={text}
+			indent={indent}
+			visible={props.visible}
+			expanded={props.expanded}
+			obfuscator={props.obfuscator}
+		/>
 	);
+	if (!custom) return block();
 	const renderer: FrameRenderer = expanded => {
 		try {
-			return custom(expanded) ?? fallback();
+			return custom(expanded) ?? block(0);
 		} catch {
-			return fallback();
+			return block(0);
 		}
 	};
 	return (

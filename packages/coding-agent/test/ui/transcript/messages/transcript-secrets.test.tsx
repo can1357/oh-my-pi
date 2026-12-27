@@ -6,6 +6,7 @@ import { createRoot, type JSXNode, resolveChildren, type UiNode } from "@oh-my-p
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type MessageFaceEnv, messageFace } from "../../../../src/modes/interactive/messages";
 import { SecretObfuscator } from "../../../../src/secrets/obfuscator";
+import { type AsyncResultEntry, buildAsyncResultBatchMessage } from "../../../../src/session/async-job-delivery";
 import { SKILL_PROMPT_MESSAGE_TYPE, TAN_RESULT_MESSAGE_TYPE } from "../../../../src/session/messages";
 import { TurnViews } from "../../../../src/ui/overlays/pickers/transcript-turns";
 import { SharedContextBlock } from "../../../../src/ui/transcript/messages/summaries";
@@ -206,5 +207,13 @@ describe("secret placeholders in the transcript", () => {
 	it("copy a tangent's report as it was written", () => {
 		face(custom(TAN_RESULT_MESSAGE_TYPE, { details: { agentId: "Tan", report: TEXT } }), secrets, "tan.copy=Tan");
 		expect(copied).toHaveBeenCalledWith(TEXT);
+	});
+
+	it("show as named secrets in a finished job's recorded output", () => {
+		const job = { id: "bg_1", type: "bash", status: "completed", label: "login", startTime: 1, endTime: 2 };
+		const entry = { jobId: "bg_1", result: `Token: ${TOKEN}`, job } as unknown as AsyncResultEntry;
+		const { terminal } = face(buildAsyncResultBatchMessage([entry])!, secrets);
+		expect(terminal).toContain(LABEL);
+		expect(terminal).not.toContain("STAGING");
 	});
 });
