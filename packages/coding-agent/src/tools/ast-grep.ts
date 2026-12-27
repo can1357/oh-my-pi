@@ -307,7 +307,8 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 							.sort(([left], [right]) => left.localeCompare(right))
 							.map(([key, value]) => `${key}=${value}`)
 							.join(", ");
-						model.push(...`  meta: ${serializedMeta}`.split("\n"));
+						// Indented, so a captured line such as `404: "x"` never reads as the file's numbered row 404.
+						model.push(...`  meta: ${serializedMeta.replaceAll("\n", "\n    ")}`.split("\n"));
 						// A capture can span lines; its display row stays one row, so the
 						// renderer can tell it from the match's code frames and file headers.
 						display.push(`  meta: ${singleLine(serializedMeta)}`);

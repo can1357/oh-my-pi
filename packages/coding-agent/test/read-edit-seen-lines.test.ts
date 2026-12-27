@@ -219,6 +219,17 @@ it("ast_grep captures that span lines leave later files' rows in place", async (
 	expect(await Bun.file(path.join(cwd, "c.ts")).text()).toBe(source("c").replace(row("c", 330), "\tz: 0,"));
 });
 
+it("an ast_grep capture whose text looks like a numbered row leaves that line unseen", async () => {
+	const rows = Array.from({ length: 800 }, (_, i) => `\tkey${i + 5}: "${"x".repeat(80)}",`);
+	const source = `const codes = {\n404: "Not found",\n};\nconst rows = {\n${rows.join("\n")}\n};\n`;
+	const file = await write("a.ts", source);
+	const output = await wrapped(new AstGrepTool(session), { pat: "const $NAME = $VALUE", path: "a.ts" });
+	expect(output).toContain('404: "Not found",');
+	expect(output).not.toContain("key404:");
+	expect(await put(headerOf(await read("a.ts:1-1")), 404, "\tz: 0,")).toContain(NEVER_DISPLAYED);
+	expect(await Bun.file(file).text()).toBe(source);
+});
+
 it("a working-copy line hidden beside the same text from HEAD stays unseen", async () => {
 	const committed = Array.from({ length: 320 }, (_, i) => `use("${i + 1}${"x".repeat(80)}");`);
 	const file = await write("a.ts", `${committed.join("\n")}\n`);
