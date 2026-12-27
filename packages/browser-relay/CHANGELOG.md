@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [19.8.13] - 2026-12-24
+
+### Fixed
+
+- Sign-in and checkout popups no longer leave a saved “omp” tab group behind when closed ([#24065](https://github.com/can1357/oh-my-pi/pull/24065) by [@jorgoose](https://github.com/jorgoose)).
+- The side panel now focuses the message box when you open the panel, switch chats, or start a new chat. Pressing Esc to close a menu or sheet returns focus to the control that opened it ([#23528](https://github.com/can1357/oh-my-pi/pull/23528) by [@pike00](https://github.com/pike00)).
+
+## [19.8.7] - 2026-12-21
+
+### Changed
+
+- The Chrome relay keeps the pointer highlighted while the mouse button is held, fades drag trails and clears them when switching agents, and uses keycaps and arrows to show key presses and scroll directions ([#23503](https://github.com/can1357/oh-my-pi/pull/23503) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Fixed a conflict with download managers such as IDM. The Chrome relay now leaves filename selection to the download manager unless an agent explicitly specifies a filename ([#23116](https://github.com/can1357/oh-my-pi/issues/23116)).
+
 ## [19.8.0] - 2026-12-17
 
 ### Changed
