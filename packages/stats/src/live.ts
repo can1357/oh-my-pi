@@ -5,8 +5,9 @@
  * The dashboard never waits for ingest. {@link StatsLive.start} kicks a full
  * sync in the background and watches the sessions directory; changed
  * transcripts are re-synced (only those files) shortly after they are written.
- * macOS reports no watch event for appends through a descriptor the writer keeps
- * open, as a running session's, so recently written transcripts are polled too.
+ * macOS and Windows report no watch event for appends through a descriptor the
+ * writer keeps open, as a running session's, so recently written transcripts are
+ * polled too while a page is connected.
  * Every batch that changes stored rows bumps {@link LiveStatus.version}
  * (throttled), so open pages refetch and fill in while parsing is still
  * running; syncs that change nothing leave the version alone.
@@ -298,6 +299,8 @@ export class StatsLive {
 
 	/** Sync the polled transcripts written since their rows were stored, and stop polling gone and idle ones. */
 	async #poll(): Promise<void> {
+		// No page to keep current; the first poll after one connects catches up.
+		if (this.#listeners.size === 0) return;
 		// A poll's sync queued behind a failing full sync would replace its retry. Nothing is lost by waiting: what
 		// changed is still found on a later poll.
 		const busy = () => this.#syncing || this.#retryTimer !== null;
