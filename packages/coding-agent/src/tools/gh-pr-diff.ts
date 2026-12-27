@@ -442,7 +442,7 @@ export async function fetchPrDiffFresh(
 	appendRepoFlag(args, repo, String(number));
 	let text: string;
 	try {
-		text = await github.text(cwd, args, signal, { repoProvided: true, trimOutput: false });
+		text = await github.text(cwd, args, signal, { repoProvided: true, trimOutput: false, readOnly: true });
 	} catch (err) {
 		if (!isPrDiffTooLargeError(err)) throw err;
 		logger.debug("gh pr diff exceeded GitHub's aggregate line limit; falling back to per-file API", {
