@@ -196,7 +196,8 @@ export interface CollabPromptDetails {
 
 export type AgentEvent =
 	| { type: "agent_start" }
-	| { type: "agent_end" }
+	/** A stopped model loop. `isTerminal: false`: the run goes on, and later input or background work resumes it. */
+	| { type: "agent_end"; isTerminal?: boolean }
 	| { type: "turn_start" }
 	| { type: "turn_end" }
 	| { type: "message_start"; message: WireMessage }
@@ -263,6 +264,12 @@ export interface SessionState {
 	isCompacting?: boolean;
 	/** Whether the host currently has an auto-retry in progress (backoff or retried request); absent from hosts that predate it. */
 	isRetrying?: boolean;
+	/**
+	 * Epoch ms (host clock) the host's run started and took its last prompt; absent while idle or from an older host.
+	 * A run stays open while it waits for background work, with `isStreaming` false.
+	 */
+	runStartedAt?: number;
+	lastPromptAt?: number;
 }
 
 export interface AgentSnapshot {
