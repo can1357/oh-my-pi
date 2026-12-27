@@ -139,12 +139,13 @@ Two sessions share a stdio server when all of these are equal:
 
 - `command`, `args` and the working directory (`cwd`, or the session's project directory when unset),
 - every variable in the server's `env`, after resolution,
+- every inherited variable named in the server's `identityEnv`, including whether it is unset or empty,
 - every inherited environment variable whose name contains `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `PROFILE`, `ACCOUNT`, `TENANT`, `CONFIG`, `CCNAME` or `AUTH`.
 
 Every other inherited variable (`PATH`, terminal and shell state) comes from whichever session started the process. In practice:
 
 - A server without `cwd` is shared per project. Set `cwd` (for example to your home directory) on servers that do not depend on the project, and every project shares one process.
-- If a server must see a variable that differs between your sessions, declare it in `env` (`"env": { "AWS_REGION": "${AWS_REGION}" }`); sessions with different values then get separate processes.
+- If a server must see a variable that differs between your sessions, declare it in `env` (`"env": { "AWS_REGION": "${AWS_REGION}" }`) or name it in `identityEnv` (for example, `"identityEnv": ["DOKPLOY_ENABLED_TAGS"]`). The latter keeps the inherited value as-is, including an unset variable, and gives different values separate processes and cached tool catalogs. The selected values are hashed with the other connection inputs.
 
 Remote servers are shared between sessions that send the same URL and headers; a refreshed OAuth token is a different set of headers.
 
@@ -163,6 +164,7 @@ Optional:
 - `type?: "stdio"`
 - `args?: string[]`
 - `env?: Record<string, string>`
+- `identityEnv?: string[]` — names of inherited environment variables that affect process sharing and cached tool, prompt and resource catalogs. Supported in OMP-native files, standalone `mcp.json` / `.mcp.json`, and OMP extension packages.
 - `cwd?: string`
 
 Example:

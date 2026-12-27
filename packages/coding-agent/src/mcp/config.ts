@@ -11,6 +11,7 @@ import { isCommandConfigValue } from "../config/resolve-config-value";
 import { settings as globalSettings, type Settings } from "../config/settings";
 import type { MCPServer } from "../discovery";
 import { loadCapability } from "../discovery";
+import { parseMcpIdentityEnv } from "../discovery/helpers";
 import type { AuthStorage } from "../session/auth-storage";
 import { cfgProvidersWebKeyless } from "../session/settings";
 import { cfgExaEnabled } from "../web/settings";
@@ -114,6 +115,7 @@ function convertToLegacyConfig(server: MCPServer): MCPServerConfig {
 		};
 		if (server.args) config.args = server.args;
 		if (server.env) config.env = server.env;
+		if (server.identityEnv) config.identityEnv = server.identityEnv;
 		if (server.envPolicy) config.envPolicy = server.envPolicy;
 		if (server.envLiteralKeys) config.envLiteralKeys = server.envLiteralKeys;
 		if (server.cwd) config.cwd = server.cwd;
@@ -509,6 +511,9 @@ export function validateServerConfig(name: string, config: MCPServerConfig): str
 		const stdioConfig = config as { command?: string };
 		if (!stdioConfig.command) {
 			errors.push(`Server "${name}": stdio server requires "command" field`);
+		}
+		if ("identityEnv" in config && config.identityEnv !== undefined && !parseMcpIdentityEnv(config.identityEnv)) {
+			errors.push(`Server "${name}": identityEnv must be an array of environment variable names`);
 		}
 	} else if (serverType === "http" || serverType === "sse") {
 		const httpConfig = config as { url?: string };

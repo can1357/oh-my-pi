@@ -122,6 +122,8 @@ export interface MCPStdioServerConfig extends MCPServerConfigBase {
 	command: string;
 	args?: string[];
 	env?: Record<string, string>;
+	/** Inherited variable names whose values distinguish stdio processes and cached catalogs. */
+	identityEnv?: string[];
 	/**
 	 * `literal`: env values are opaque plugin package data (Agent Plugins
 	 * §§4.1/9.2) — no env-name lookup, no `!command` execution, no dropping of

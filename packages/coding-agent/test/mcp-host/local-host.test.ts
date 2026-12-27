@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { type McpAttachRequest, type McpEra, mcpIdentity } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import {
+	MCP_STALE_OK,
+	type McpAttachRequest,
+	type McpEra,
+	mcpIdentity,
+	OmpMeta,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { LocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCP_ERA_RECHECK_MS, McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { McpEraResolver } from "@oh-my-pi/pi-coding-agent/mcp/host/endpoint";
@@ -98,6 +104,39 @@ describe("LocalMcpHost", () => {
 		second.release();
 		await until(() => peer.gone, "upstream stopped");
 		expect(peer.closeReasons).toEqual(["released"]);
+	});
+
+	it("keeps cached stdio tools separate for selected inherited environment values", async () => {
+		const spec = stdioSpec("scripted");
+		const list = async (spawnEnv: Record<string, string>, identityEnv?: string[]) => {
+			const attachment = await host.attach({
+				...attachRequest("legacy", "manager"),
+				spec: { ...spec, spawnEnv, identityEnv },
+			});
+			try {
+				return await linkOver(attachment.tunnel).call(1, "tools/list", {}, { [OmpMeta.cache]: MCP_STALE_OK });
+			} finally {
+				attachment.release();
+			}
+		};
+		const names = ["MCP_FILTER", "MCP_SCOPE"];
+		upstreams.tools = ["ignored_filter"];
+		expect(await list({ MCP_FILTER: "other" })).toMatchObject({ result: { tools: [{ name: "ignored_filter" }] } });
+		upstreams.tools = ["all_tools"];
+		expect(await list({}, names)).toMatchObject({ result: { tools: [{ name: "all_tools" }] } });
+		upstreams.tools = ["filtered_tools"];
+		expect(await list({ MCP_FILTER: "application" }, names)).toMatchObject({
+			result: { tools: [{ name: "filtered_tools" }] },
+		});
+		upstreams.tools = ["empty_filter"];
+		expect(await list({ MCP_FILTER: "" }, names)).toMatchObject({ result: { tools: [{ name: "empty_filter" }] } });
+		// Unrelated shell variables and the order of the opt-in names do not split an existing catalog.
+		expect(await list({ TERM: "other" }, [...names].reverse())).toMatchObject({
+			result: { tools: [{ name: "all_tools" }] },
+		});
+		expect(await list({ MCP_FILTER: "application", TERM: "another" }, names)).toMatchObject({
+			result: { tools: [{ name: "filtered_tools" }] },
+		});
 	});
 
 	it("gives each manager of a handshake-era remote server its own unit", async () => {

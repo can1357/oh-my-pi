@@ -187,6 +187,15 @@
               "$ref": "#/$defs/stringMap",
               "description": "Environment variables passed to the stdio process."
             },
+            "identityEnv": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+              },
+              "uniqueItems": true,
+              "description": "Inherited environment variable names whose effective values distinguish the stdio process and cached catalog. An unset variable remains unset. OMP-specific."
+            },
             "cwd": {
               "type": "string",
               "description": "Working directory used when spawning the stdio process."

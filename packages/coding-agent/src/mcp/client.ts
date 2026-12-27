@@ -92,6 +92,7 @@ export function buildServerSpec(config: MCPServerConfig, cwd?: string): McpServe
 				cwd: path.resolve(configBaseDir(cwd ?? getProjectDir()), config.cwd ?? ""),
 				env,
 				spawnEnv: workerEnvFromParent(env),
+				...(config.identityEnv?.length && { identityEnv: config.identityEnv }),
 				requestIdFormat,
 				timeoutMs,
 			};

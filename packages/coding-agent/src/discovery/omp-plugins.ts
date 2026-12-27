@@ -37,6 +37,7 @@ import {
 	expandEnvVarsDeep,
 	loadFilesFromDir,
 	mergeLoadResults,
+	parseMcpIdentityEnv,
 	parseMcpPlatforms,
 	parseRequestIdFormat,
 	scanSkillsFromDir,
@@ -245,6 +246,7 @@ interface RawMcpServer {
 	command?: string;
 	args?: string[];
 	env?: Record<string, string>;
+	identityEnv?: unknown;
 	cwd?: string;
 	url?: string;
 	headers?: Record<string, string>;
@@ -314,8 +316,13 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 					`[omp-plugins] MCP server "${serverName}" in ${mcpPath}: invalid platforms ${JSON.stringify(cfg.platforms)}, ignoring`,
 				);
 			}
+			const identityEnv = parseMcpIdentityEnv(cfg.identityEnv);
+			if (identityEnv === undefined && cfg.identityEnv != null) {
+				logger.warn(`[omp-plugins] MCP server "${serverName}" in ${mcpPath}: invalid identityEnv, ignoring`);
+			}
 			items.push({
 				name: serverName,
+				...(identityEnv !== undefined && { identityEnv }),
 				...(cfg.enabled !== undefined && { enabled: cfg.enabled }),
 				...(cfg.timeout !== undefined && { timeout: cfg.timeout }),
 				...(requestIdFormat !== undefined && { requestIdFormat }),

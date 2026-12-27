@@ -12,7 +12,13 @@ import { registerProvider } from "../capability";
 import { readFile } from "../capability/fs";
 import { type MCPServer, mcpCapability } from "../capability/mcp";
 import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
-import { createSourceMeta, expandEnvVarsDeep, parseMcpPlatforms, parseRequestIdFormat } from "./helpers";
+import {
+	createSourceMeta,
+	expandEnvVarsDeep,
+	parseMcpIdentityEnv,
+	parseMcpPlatforms,
+	parseRequestIdFormat,
+} from "./helpers";
 
 const PROVIDER_ID = "mcp-json";
 const DISPLAY_NAME = "MCP Config";
@@ -32,6 +38,7 @@ interface MCPConfigFile {
 			command?: string;
 			args?: string[];
 			env?: Record<string, string>;
+			identityEnv?: unknown;
 			cwd?: string;
 			url?: string;
 			headers?: Record<string, string>;
@@ -107,8 +114,14 @@ function transformMCPConfig(config: MCPConfigFile, source: SourceMeta): MCPServe
 				logger.warn("MCP server has invalid 'platforms' value, ignoring", { name, value: serverConfig.platforms });
 			}
 
+			const identityEnv = parseMcpIdentityEnv(serverConfig.identityEnv);
+			if (identityEnv === undefined && serverConfig.identityEnv !== undefined) {
+				logger.warn("MCP server has invalid 'identityEnv' value, ignoring", { name });
+			}
+
 			const server: MCPServer = {
 				name,
+				...(identityEnv !== undefined && { identityEnv }),
 				enabled,
 				timeout,
 				requestIdFormat,

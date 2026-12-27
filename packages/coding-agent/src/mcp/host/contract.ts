@@ -30,8 +30,8 @@ import type { JsonRpcError, MCPRequestIdFormat } from "../types";
 
 /** Daemon unit kind and `call` module name. */
 export const MCP_MODULE_KIND = "mcp";
-/** `mcp` module protocol version advertised in the daemon's caps. */
-export const MCP_MODULE_VERSION = 1;
+/** `mcp` module protocol version advertised in the daemon's caps. Version 2 includes stdio `identityEnv`. */
+export const MCP_MODULE_VERSION = 2;
 
 /**
  * `call("mcp", MCP_RESOLVE_METHOD, McpServerSpec)`: the server's era, probing
@@ -60,6 +60,8 @@ export interface McpStdioSpec extends McpSpecBase {
 	env: Record<string, string>;
 	/** Complete environment of the process: the session's own plus {@link env}. */
 	spawnEnv: Record<string, string>;
+	/** Additional inherited variable names that participate in the identity. */
+	identityEnv?: string[];
 }
 
 /** A remote server with its request headers resolved, credentials included. */
@@ -124,7 +126,8 @@ function lowercaseKeys(headers: Record<string, string>): Record<string, string> 
  *
  * A subprocess is identified by what its configuration declares — command,
  * arguments, working directory, declared variables — plus every inherited
- * variable whose name looks like a credential or account selector. The rest of
+ * variable whose name looks like a credential or account selector, and the
+ * names explicitly selected in `identityEnv`. The rest of
  * the inherited environment (`PATH`, terminal and shell bookkeeping) differs
  * between any two shells and comes from whichever session starts the process.
  * A remote server is identified by its URL and every request header, so a
@@ -143,11 +146,24 @@ export function mcpIdentity(spec: McpServerSpec): string {
 			spec.requestIdFormat ?? "",
 		]);
 	}
-	const inherited: Record<string, string> = {};
+	const caseInsensitive = process.platform === "win32";
+	const selected = spec.identityEnv?.length
+		? new Set(caseInsensitive ? spec.identityEnv.map(name => name.toUpperCase()) : spec.identityEnv)
+		: undefined;
+	const inherited: Record<string, string> = Object.create(null);
 	for (const name in spec.spawnEnv) {
-		if (!Object.hasOwn(spec.env, name) && CREDENTIAL_ENV.test(name)) inherited[name] = spec.spawnEnv[name];
+		if (
+			!Object.hasOwn(spec.env, name) &&
+			(CREDENTIAL_ENV.test(name) || selected?.has(caseInsensitive ? name.toUpperCase() : name))
+		) {
+			inherited[name] = spec.spawnEnv[name];
+		}
 	}
-	return sha256(["stdio", spec.command, spec.args, spec.cwd, spec.env, inherited, spec.requestIdFormat ?? ""]);
+	const parts = ["stdio", spec.command, spec.args, spec.cwd, spec.env, inherited, spec.requestIdFormat ?? ""];
+	// Keep the old identity for configs that do not opt in. Selected-but-unset
+	// names still distinguish a config from one that ignores those variables.
+	if (selected) parts.push([...selected].sort());
+	return sha256(parts);
 }
 
 /**

@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { validateJsonSchemaValue } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { clearCache as clearFsCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
+import { buildServerSpec } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import { loadAllMCPConfigs } from "@oh-my-pi/pi-coding-agent/mcp/config";
 import { logger } from "@oh-my-pi/pi-utils";
 import mcpSchema from "../../src/config/mcp-schema.json" with { type: "json" };
@@ -93,6 +94,33 @@ it.each([
 	);
 	expect(warnings.filter(text => text.includes("quoted-bool") && text.includes("instructions"))).toHaveLength(1);
 	expect(warnings.filter(text => text.includes("integer-ids") && text.includes("requestIdFormat"))).toHaveLength(1);
+});
+
+it.each([
+	[".omp/mcp.json", false],
+	[".mcp.json", false],
+	["plugin/.mcp.json", true],
+] as const)("%s keeps connection aliases with different inherited identity inputs", async (file, plugin) => {
+	const configs = await loadFrom(
+		file,
+		{
+			configured: { ...xcrun, identityEnv: ["MCP_FILTER", "MCP_SCOPE"] },
+			alias: { ...xcrun, identityEnv: ["MCP_SCOPE", "MCP_FILTER"] },
+			plain: xcrun,
+		},
+		plugin,
+	);
+	expect(Object.keys(configs).sort()).toEqual(["configured", "plain"]);
+	expect(buildServerSpec(configs.configured!)).toMatchObject({ identityEnv: ["MCP_FILTER", "MCP_SCOPE"] });
+});
+
+it("accepts inherited identity names only on stdio servers", () => {
+	const valid = (server: Record<string, unknown>) =>
+		validateJsonSchemaValue(mcpSchema, { mcpServers: { fixture: server } }).success;
+	expect(valid({ command: "fixture", identityEnv: ["MCP_FILTER"] })).toBe(true);
+	expect(valid({ command: "fixture", identityEnv: ["MCP_FILTER=value"] })).toBe(false);
+	expect(valid({ command: "fixture", identityEnv: "MCP_FILTER" })).toBe(false);
+	expect(valid({ type: "http", url: "https://example.com/mcp", identityEnv: ["MCP_FILTER"] })).toBe(false);
 });
 
 it.each([
