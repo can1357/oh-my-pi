@@ -1159,6 +1159,15 @@ describe("frame data budget", () => {
 		}
 	});
 
+	it("raises Claude's image count only on the hosts that take it", () => {
+		const claude = (provider: string, baseUrl: string) =>
+			providerImageBudget(buildModel({ ...toModelSpec(opus), provider, baseUrl }));
+		expect(claude("nanogpt", "https://nano-gpt.com/api/v1")).toBe(90);
+		expect(claude("nanogpt", "https://api.nano-gpt.com/v1")).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
+		expect(claude("snowflake", "https://account.snowflakecomputing.com/api/v2/cortex/v1")).toBe(20);
+		expect(claude("ramp", "https://gateway.example.com")).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
+	});
+
 	it("applies the configured fallback only to hosts no rule budgets", () => {
 		const ramp = buildModel({ ...toModelSpec(opus), provider: "ramp" });
 		try {

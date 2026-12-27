@@ -177,7 +177,7 @@ export interface TernKitApi {
 	 * the frame element or an ancestor is scaled, rotated or skewed (points inside cannot be mapped).
 	 */
 	frameOrigin(index: number): { x: number; y: number } | null;
-	/** Whether body text (or `root`'s text) contains — or with `exact`, equals — `text` after trimming. */
+	/** Whether body text (or `root`'s text) contains (ignoring case) — or with `exact`, equals — `text` after trimming. */
 	hasText(text: string, root: TernSelector | null, exact: boolean): boolean;
 	/** Viewport and scroll metrics. */
 	geometry(): TernGeometry;
@@ -190,7 +190,7 @@ const SEMANTIC_SOURCE = Object.entries(SEMANTIC_QUERY_HANDLERS)
 	.join(",\n");
 
 // Page-side kit body. Plain JS (no eval/new Function/string timers: runs under page CSP) in the
-// scope set up by TERN_KIT_SOURCE, where `loadAria` (fresh ARIA bundle instance), `semantic`, `roleRules`,
+// scope set up by TERN_KIT_SOURCE, where `aria` (the ARIA bundle), `semantic`, `roleRules`,
 // `INTERACTIVE_ROLES` and `DEFAULT_STYLES` are bound. No backticks or `${` in here: this is a String.raw
 // template.
 const KIT_BODY = String.raw`
@@ -209,8 +209,6 @@ const HANDLE_ATTR = "data-omp-tern-handle";
 const OVERLAY_ATTR = "data-omp-tern-overlay";
 
 let registry = new Map();
-// Ref resolution is stateless (it scans _ariaRef expandos), so one instance serves every lookup.
-const ariaRefs = loadAria();
 
 const missing = sel => new Error("No element matches " + JSON.stringify(sel));
 const normalizeSpace = value => String(value == null ? "" : value).replace(/\s+/g, " ").trim();
@@ -384,7 +382,7 @@ const resolveAll = sel => {
 		case "role":
 			return roleRules().query(document, sel.query);
 		case "ariaRef": {
-			const el = ariaRefs.resolveAriaRef(sel.ref);
+			const el = aria.resolveAriaRef(sel.ref);
 			return el ? [el] : [];
 		}
 		case "id": {
@@ -1005,13 +1003,11 @@ const kit = {
 			rootEl = first(root);
 			if (!rootEl) throw new Error("tab.ariaSnapshot: selector " + JSON.stringify(root) + " matched no element");
 		}
-		// A fresh bundle instance per snapshot renumbers refs from e1, like the Chromium backend.
-		const fresh = loadAria();
-		const snapshot = fresh.ariaSnapshot(rootEl, request || {});
+		const snapshot = aria.ariaSnapshot(rootEl, request || {});
 		const hrefs = {};
 		if (urls) {
 			for (const match of snapshot.matchAll(/\[ref=(e\d+)\]/g)) {
-				const el = fresh.resolveAriaRef(match[1]);
+				const el = aria.resolveAriaRef(match[1]);
 				if (el && el.localName === "a" && typeof el.href === "string" && el.href) hrefs[match[1]] = el.href;
 			}
 		}
@@ -1106,7 +1102,10 @@ const kit = {
 			content = document.body ? document.body.innerText || "" : "";
 		}
 		const candidate = String(content).trim();
-		return exact ? candidate === text : candidate.includes(text);
+		if (exact) return candidate === text;
+		// Match with /iu so Unicode case equivalents (e.g. Σ/σ/ς and Μ/µ) fold alike.
+		const escaped = text.replace(/[.*+?^$()[\]{}|\\]/g, "\\$&");
+		return new RegExp(escaped, "iu").test(candidate);
 	},
 	geometry: () => ({
 		innerWidth,
@@ -1160,12 +1159,12 @@ export const TERN_KIT_SOURCE = [
 	"(function () {",
 	'"use strict";',
 	"if (globalThis.__ompTernKit) return;",
-	"const loadAria = function () {",
+	"const aria = (function () {",
 	"var module = { exports: {} };",
 	ariaBundle,
 	";",
 	"return module.exports;",
-	"};",
+	"})();",
 	`const semantic = {\n${SEMANTIC_SOURCE}\n};`,
 	`const roleRules = ${roleRules.toString()};`,
 	`const describeCover = ${describeCover.toString()};`,
