@@ -6,7 +6,7 @@ import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { materializeReadUrlToFile } from "@oh-my-pi/pi-coding-agent/tools/fetch";
+import { materializeSearchUrl } from "@oh-my-pi/pi-coding-agent/tools/fetch";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { HttpSession } from "@oh-my-pi/pi-coding-agent/web/http-session";
@@ -192,9 +192,9 @@ describe("raw URL response bytes", () => {
 		const artifactPath = path.join(testDir, "session", spillFileName(artifactId!));
 		expect(await Bun.file(artifactPath).text()).toBe(body);
 
-		const materialized = await materializeReadUrlToFile(session, { path: `${origin}/body`, raw: true });
-		expect(await Bun.file(materialized.path).text()).toBe(body);
-		for (const target of [`${origin}/body`, artifactPath, materialized.path]) {
+		const materialized = await materializeSearchUrl(session, `${origin}/body:raw`);
+		expect(await Bun.file(materialized!.sourcePath).text()).toBe(body);
+		for (const target of [`${origin}/body`, artifactPath, materialized!.sourcePath]) {
 			expect((await read(`${target}:301-302:raw`)).text).toBe("body 301\nbody 302\n");
 		}
 

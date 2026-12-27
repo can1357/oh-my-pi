@@ -215,18 +215,9 @@ behavior {
 	exclude-models provider="xiaomi-token-plan-sgp" substring="-tts" substring="-asr"
 	// Text-chat transports cannot serve StepFun's audio-only and image-editing
 	// SKUs, which its /v1/models roster interleaves with the chat models, nor
-	// `dr-search-api` (StepFun's `POST /v1/search` API;
-	// platform.stepfun.com/docs/zh/api-reference/search/search), `search-image`,
-	// or `step-asr*`, which are not chat models. Current rows carry
-	// `supported_protocols`/`model_type` and are filtered by the discovery
-	// mapper; these rules cover legacy rows without metadata.
+	// its search services (`dr-search-api`, `search-image`). All four StepFun
+	// providers use this list.
 	exclude-models provider="stepfun" prefix="stepaudio-" prefix="step-image-" prefix="step-tts-" prefix="step-2x-large" \
-		prefix="step-asr" prefix="step-1o-audio" exact="dr-search-api" exact="search-image"
-	exclude-models provider="stepfun-cn" prefix="stepaudio-" prefix="step-image-" prefix="step-tts-" prefix="step-2x-large" \
-		prefix="step-asr" prefix="step-1o-audio" exact="dr-search-api" exact="search-image"
-	exclude-models provider="stepfun-plan" prefix="stepaudio-" prefix="step-image-" prefix="step-tts-" prefix="step-2x-large" \
-		prefix="step-asr" prefix="step-1o-audio" exact="dr-search-api" exact="search-image"
-	exclude-models provider="stepfun-plan-cn" prefix="stepaudio-" prefix="step-image-" prefix="step-tts-" prefix="step-2x-large" \
 		prefix="step-asr" prefix="step-1o-audio" exact="dr-search-api" exact="search-image"
 	// Helmcode's /v1/models roster lists embedding, rerank, TTS, and STT models
 	// beside the chat models (helmcode.com/docs/models).

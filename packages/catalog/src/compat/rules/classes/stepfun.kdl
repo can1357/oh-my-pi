@@ -7,4 +7,41 @@ class "stepfun" {
 			thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 		}
 	}
+	// StepFun's own API. Verified 2026-09-23: low/medium/high return 200 on every Step
+	// model, including `step-3.5-flash-2603`, whose docs list only low/high.
+	on "stepfun" "stepfun-cn" "stepfun-plan" "stepfun-plan-cn" {
+		family "step" {
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high"
+		}
+		models "step-5" {
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high" "xhigh" "max"
+		}
+		// The model cards cap output at 64K; the live roster reports 128K for Step 5.
+		models "step-5" "step-5-preview" {
+			max-tokens-ceiling 64000
+		}
 	}
+	// Step Plan doubles Step 5 Credits Mon-Fri 01:00-04:00 and 06:00-10:00 UTC.
+	// https://platform.stepfun.ai/docs/en/step-plan/overview.md#peak-hour-deduction
+	on "stepfun-plan" "stepfun-plan-cn" {
+		models "step-5" {
+			time-based-cost {
+				off-peak-multiplier 0.5
+				peak-windows {
+					morning {
+						weekdays "1,2,3,4,5"
+						start-minute 60
+						end-minute 240
+					}
+					afternoon {
+						weekdays "1,2,3,4,5"
+						start-minute 360
+						end-minute 600
+					}
+				}
+			}
+		}
+	}
+}

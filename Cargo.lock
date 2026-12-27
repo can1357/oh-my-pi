@@ -1103,15 +1103,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cmake"
-version = "0.1.58"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2110,6 +2101,11 @@ name = "esaxx-rs"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d817e038c30374a4bcb22f94d0a8a0e216958d4c3dcde369b1439fec4bdda6e6"
+
+[[package]]
+name = "etude"
+version = "0.1.0"
+source = "git+https://github.com/stencil-hq/etude#d874059b3b8987a55eafe3aa2089470c62dadd43"
 
 [[package]]
 name = "euclid"
@@ -5917,7 +5913,7 @@ dependencies = [
 
 [[package]]
 name = "omp-ast"
-version = "19.8.14"
+version = "19.8.15"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -5956,7 +5952,7 @@ dependencies = [
 
 [[package]]
 name = "omp-builtins"
-version = "19.8.14"
+version = "19.8.15"
 dependencies = [
  "anyhow",
  "ast-grep-config",
@@ -6050,14 +6046,14 @@ dependencies = [
 
 [[package]]
 name = "omp-diff"
-version = "19.8.14"
+version = "19.8.15"
 dependencies = [
  "xutf",
 ]
 
 [[package]]
 name = "omp-edit"
-version = "19.8.14"
+version = "19.8.15"
 dependencies = [
  "async-trait",
  "omp-ast",
@@ -6078,7 +6074,7 @@ dependencies = [
 
 [[package]]
 name = "omp-iso"
-version = "19.8.14"
+version = "19.8.15"
 dependencies = [
  "async-trait",
  "libc",
@@ -6091,7 +6087,7 @@ dependencies = [
 
 [[package]]
 name = "omp-natives"
-version = "19.8.14"
+version = "19.8.15"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -6178,7 +6174,7 @@ dependencies = [
 
 [[package]]
 name = "omp-predict"
-version = "19.8.14"
+version = "19.8.15"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -6196,7 +6192,7 @@ dependencies = [
 
 [[package]]
 name = "omp-shell"
-version = "19.8.14"
+version = "19.8.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6234,7 +6230,7 @@ dependencies = [
 
 [[package]]
 name = "omp-vcs"
-version = "19.8.14"
+version = "19.8.15"
 dependencies = [
  "futures",
  "gix",
@@ -6252,7 +6248,7 @@ dependencies = [
 
 [[package]]
 name = "omp-vfs"
-version = "19.8.14"
+version = "19.8.15"
 dependencies = [
  "async-trait",
  "libc",
@@ -6266,13 +6262,13 @@ dependencies = [
 
 [[package]]
 name = "omp-voice"
-version = "19.8.14"
+version = "19.8.15"
 dependencies = [
  "async-trait",
  "bytes",
+ "etude",
  "flume",
  "libc",
- "opus",
  "parking_lot",
  "rtc",
  "sonora",
@@ -6284,7 +6280,7 @@ dependencies = [
 
 [[package]]
 name = "omp-web"
-version = "19.8.14"
+version = "19.8.15"
 dependencies = [
  "base64 0.23.1",
  "encoding_rs",
@@ -6302,7 +6298,7 @@ dependencies = [
 
 [[package]]
 name = "omp-xfs"
-version = "19.8.14"
+version = "19.8.15"
 dependencies = [
  "async-trait",
  "flume",
@@ -6359,24 +6355,6 @@ checksum = "1e68317604e77e53b85896388e1a803c1d21b74c899ec9e5e1112db90735edd7"
 dependencies = [
  "cc",
  "pkg-config",
-]
-
-[[package]]
-name = "opus"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33718946cc77d4032911d4efe03a66dbcbfbd2bb16c3da06aaeadcc637c32216"
-dependencies = [
- "opusic-sys",
-]
-
-[[package]]
-name = "opusic-sys"
-version = "0.7.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "986d749e9dc12035f11bf3ecc83a2a696ff7534d4143be9469a4a0faa25b9fd1"
-dependencies = [
- "cmake",
 ]
 
 [[package]]
