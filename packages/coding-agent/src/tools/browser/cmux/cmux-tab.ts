@@ -1523,12 +1523,12 @@ export class CmuxTab implements InProcessRunTab {
 		const signal = this.#runContext?.signal;
 		const deadline = Date.now() + timeoutMs;
 		const timedOut = new ToolError(`${waitTextLabel(text)} timed out after ${timeoutMs}ms`);
-		const { source, flags } = waitTextPattern(text, opts.exact);
+		const { source, flags, inShadow } = waitTextPattern(text, opts.exact);
 		while (Date.now() <= deadline) {
 			const check = opts.selector
-				? this.queryElement<boolean>(opts.selector, textMatches.toString(), [source, flags])
+				? this.queryElement<boolean>(opts.selector, textMatches.toString(), [source, flags, inShadow])
 				: this.#evalScript<boolean>(
-						`(${textMatches.toString()})(null, ${JSON.stringify(source)}, ${JSON.stringify(flags)})`,
+						`(${textMatches.toString()})(null, ${JSON.stringify(source)}, ${JSON.stringify(flags)}, ${inShadow})`,
 					);
 			// A busy page can answer past the deadline; a check begun near it still gets one poll interval.
 			if (await withTimeout(check, Math.max(100, deadline - Date.now()), timedOut, signal)) return;
