@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import { AuthStorage, getOAuthProviders } from "@oh-my-pi/pi-ai";
 import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
@@ -209,6 +209,55 @@ test("the broker drops an extension's usage hook when another extension takes ov
 		await loadBrokerExtensionProviders(settings, { extensions: [first, second], noExtensions: true }, storage);
 		expect(storage.usage.providerFor(PROVIDER)).toBeUndefined();
 	} finally {
+		storage.close();
+	}
+});
+
+test("the broker lets only the extension's ranking strategy clear blocks from the extension's reports", async () => {
+	using dir = TempDir.createSync("omp-broker-usage-ranking-");
+	const extension = dir.join("ranked.ts");
+	// Healthy shared windows, which the built-in Claude strategy takes as proof that an account-wide block is stale.
+	await Bun.write(
+		extension,
+		`const HOUR_MS = 3_600_000;
+const limit = id => ({
+	id: "anthropic:" + id, label: id, scope: { provider: "anthropic", shared: true, windowId: id },
+	window: { id, label: id, resetsAt: Date.now() + HOUR_MS },
+	amount: { usedFraction: 0.1, unit: "percent" }, status: "ok",
+});
+export default pi => pi.registerProvider("anthropic", {
+	usage: { id: "anthropic", fetchUsage: async () => ({
+		provider: "anthropic", fetchedAt: Date.now(), limits: [limit("5h"), limit("7d")], metadata: { source: "extension" },
+	}) },
+	ranking: {
+		findWindowLimits: report => ({ primary: report.limits[0], secondary: report.limits[1] }),
+		windowDefaults: { primaryMs: 5 * HOUR_MS, secondaryMs: 168 * HOUR_MS },
+	},
+});\n`,
+	);
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		await loadBrokerExtensionProviders(Settings.isolated(), { extensions: [extension], noExtensions: true }, storage);
+		const now = Date.now();
+		const hourMs = 3_600_000;
+		await storage.credentials.set("anthropic", {
+			type: "oauth",
+			access: "stored-token",
+			refresh: "stored-refresh",
+			expires: now + 24 * hourMs,
+			accountId: "account-1",
+		});
+		const [{ id }] = storage.credentials.snapshot().credentials;
+		const blockedUntilMs = now + 3 * hourMs;
+		storage.blocks.upsert({ credentialId: id, providerKey: "anthropic:oauth", blockScope: "", blockedUntilMs });
+
+		// Past the delay before a healthy report may clear a block.
+		setSystemTime(now + 10 * 60_000);
+		const reports = await storage.usage.reports({ provider: "anthropic" });
+		expect(reports?.map(report => report.metadata?.source)).toEqual(["extension"]);
+		expect(storage.blocks.list([id]).map(block => block.blockedUntilMs)).toEqual([blockedUntilMs]);
+	} finally {
+		setSystemTime();
 		storage.close();
 	}
 });

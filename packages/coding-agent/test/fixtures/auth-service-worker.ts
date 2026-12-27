@@ -30,6 +30,8 @@ export interface AuthProbe {
 		apiKey: string | undefined;
 	}>;
 	observeWrapUp(lane: string): Promise<{ remoteLane: boolean; stage: string | undefined }>;
+	/** Registers a usage provider with a ranking strategy through the worker's storage; the error message, if any. */
+	setRankedUsageProvider(provider: string): Promise<string | undefined>;
 }
 
 /** Test-only boot globals next to the services' own. */
@@ -110,6 +112,17 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 			);
 			const controller = anthropicSlowModeLanes.lane(lane);
 			return { remoteLane: controller instanceof RemoteSlowModeLane, stage: controller.status()?.stage };
+		},
+		setRankedUsageProvider: async provider => {
+			try {
+				storage.usage.setProvider(provider, { id: provider, fetchUsage: async () => null }, undefined, {
+					findWindowLimits: report => ({ primary: report.limits[0] }),
+					windowDefaults: { primaryMs: 3_600_000, secondaryMs: 86_400_000 },
+				});
+				return undefined;
+			} catch (error) {
+				return error instanceof Error ? error.message : String(error);
+			}
 		},
 	};
 }

@@ -16,6 +16,7 @@ import type {
 	ClientUsageReport,
 	ClientUsageSummary,
 	CredentialRankingContext,
+	CredentialRankingStrategy,
 	UsageCredential,
 	UsageFetchParams,
 	UsageHistoryEntry,
@@ -159,7 +160,10 @@ function tagReportCredentialId(report: UsageReport | null, request: UsageRequest
 export class UsageService implements UsageApi {
 	#deps: UsageServiceDeps;
 	/** Runtime extension providers take precedence over configured and resolver providers. */
-	#runtimeUsageProviderOverrides: Map<Provider, { provider: UsageProvider; apiKey?: string }> = new Map();
+	#runtimeUsageProviderOverrides: Map<
+		Provider,
+		{ provider: UsageProvider; apiKey?: string; ranking?: CredentialRankingStrategy }
+	> = new Map();
 	/** Configuration-sourced providers (models.yml gateways); above the resolver, below runtime overrides. */
 	#configuredUsageProviders: Map<Provider, UsageProvider> = new Map();
 	/** One probe per credential report key, tagged with the refresh epoch it can answer. */
@@ -172,6 +176,8 @@ export class UsageService implements UsageApi {
 	#rowFailureKeys = new Map<string, string>();
 	/** Usage providers already warned about by {@link supports}. */
 	readonly #throwingSupports = new WeakSet<UsageProvider>();
+	/** Ranking strategies already warned about by {@link reportingModelIds}. */
+	readonly #throwingStrategies = new WeakSet<CredentialRankingStrategy>();
 	/** How long a fetched report stays fresh; `null` turns polling off (see {@link #offProbeDue}). */
 	#refreshIntervalMs: number | null = USAGE_REPORT_TTL_MS;
 	/** Polling off: the cache refresh epoch each report key last probed under. */
@@ -219,6 +225,11 @@ export class UsageService implements UsageApi {
 		);
 	}
 
+	/** The ranking strategy a runtime usage provider override brought for `provider`, if any. */
+	rankingFor(provider: Provider): CredentialRankingStrategy | undefined {
+		return this.#runtimeUsageProviderOverrides.get(provider)?.ranking;
+	}
+
 	/** Whether `usageProvider` can report for `params`. One that throws cannot, so it fails no other provider's usage. */
 	supports(usageProvider: UsageProvider, params: UsageFetchParams): boolean {
 		try {
@@ -234,7 +245,8 @@ export class UsageService implements UsageApi {
 	}
 
 	/**
-	 * Install a runtime usage provider override (not persisted to disk).
+	 * Install a runtime usage provider override (not persisted to disk), with the
+	 * strategy that ranks the provider's accounts by its reports.
 	 *
 	 * Runtime overrides are checked before the configured resolver, including its
 	 * built-in fallback. Removing the override restores that resolver unchanged.
@@ -245,7 +257,12 @@ export class UsageService implements UsageApi {
 	 * persisted reports were written by another process with that same
 	 * registration, under the same cache version.
 	 */
-	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void {
+	setProvider(
+		provider: Provider,
+		usageProvider: UsageProvider,
+		apiKey?: string,
+		ranking?: CredentialRankingStrategy,
+	): void {
 		const before =
 			this.#runtimeUsageProviderOverrides.get(provider)?.provider ??
 			this.#configuredUsageProviders.get(provider) ??
@@ -253,6 +270,7 @@ export class UsageService implements UsageApi {
 		this.#runtimeUsageProviderOverrides.set(provider, {
 			provider: usageProvider,
 			apiKey,
+			ranking,
 		});
 		if (before !== undefined && before !== usageProvider) this.#deps.cache.invalidateForProvider(provider);
 	}
@@ -791,8 +809,9 @@ export class UsageService implements UsageApi {
 		if (credential.orgName && metadata.orgName === undefined) metadata.orgName = credential.orgName;
 		const report: UsageReport = { ...parsedReport, metadata };
 
-		// A login the store lends rather than holds keeps its reports in this cache.
-		if (this.#deps.store.coversUsage?.(provider, credential) ?? true) {
+		// A login the store lends rather than holds keeps its reports in this cache, and so
+		// does a provider ranked by its own adapter's reports.
+		if (this.rankingFor(provider) === undefined && (this.#deps.store.coversUsage?.(provider, credential) ?? true)) {
 			const storeIngest = this.#deps.store.ingestUsageReport?.bind(this.#deps.store);
 			if (storeIngest) {
 				const ingested = storeIngest(provider, credential, report);
@@ -1099,13 +1118,15 @@ export class UsageService implements UsageApi {
 	 * Whether the store's hooks (the auth broker) answer `credential`'s usage. Authoritative
 	 * when they do: the broker aggregates usage from a less-throttled IP, and a local fetch
 	 * would defeat routing through it. API keys, on-demand providers, providers the store
-	 * keeps on this machine, and logins it lends rather than holds are probed locally.
+	 * keeps on this machine, providers ranked by their runtime adapter's reports
+	 * ({@link rankingFor}), and logins it lends rather than holds are probed locally.
 	 */
 	#storeCoversUsage(provider: Provider, credential: AuthCredential): credential is OAuthCredential {
 		return (
 			credential.type === "oauth" &&
 			this.#deps.store.getUsageReport !== undefined &&
 			!this.providerFor(provider)?.onDemandOnly &&
+			this.rankingFor(provider) === undefined &&
 			!this.#deps.store.localUsageProviders?.().has(provider) &&
 			(this.#deps.store.coversUsage?.(provider, credential) ?? true)
 		);
@@ -1143,6 +1164,7 @@ export class UsageService implements UsageApi {
 	 * Provider strategies supply model/tier mapping when available; otherwise
 	 * only explicitly matching model ids and account-wide shared limits count.
 	 * Label-only or ambiguous tier limits are excluded rather than guessed.
+	 * A strategy that throws maps no model, so it hides no other provider's.
 	 */
 	reportingModelIds(provider: Provider, modelIds: readonly string[], reports: readonly UsageReport[]): string[] {
 		const strategy = this.#deps.strategies(provider);
@@ -1154,13 +1176,23 @@ export class UsageService implements UsageApi {
 			if (seen.has(modelId)) continue;
 			seen.add(modelId);
 			const context: CredentialRankingContext = { modelId };
-			const hasUsage = providerReports.some(report => {
+			const hasUsage = (report: UsageReport): boolean => {
 				const limits = strategy
 					? scopedUsageLimits(strategy, report, context)
 					: report.limits.filter(limit => limit.scope.shared === true || limit.scope.modelId === modelId);
 				return limits.some(limit => isUsageLimitExhausted(limit) || resolveUsedFraction(limit) !== undefined);
-			});
-			if (hasUsage) reporting.push(modelId);
+			};
+			try {
+				if (providerReports.some(hasUsage)) reporting.push(modelId);
+			} catch (error) {
+				if (!strategy) throw error;
+				if (!this.#throwingStrategies.has(strategy)) {
+					this.#throwingStrategies.add(strategy);
+					// Not the error's text, which may hold account data.
+					logger.warn("Ranking strategy threw on a usage report; listing no models for it", { provider });
+				}
+				return [];
+			}
 		}
 		return reporting;
 	}
@@ -1243,10 +1275,15 @@ export class UsageService implements UsageApi {
 			}
 			const fetched = await raceSignal(shared, options?.signal, "usage fetch aborted");
 			if (fetched === null) options?.onStoreFetchFailed?.();
+			// A runtime ranking strategy reads only its own adapter's reports, so the broker's
+			// neither heal that provider's blocks nor stand in for its local probe.
 			const reports =
-				fetched && options?.provider !== undefined
-					? fetched.filter(report => report.provider === options.provider)
-					: fetched;
+				fetched &&
+				fetched.filter(
+					report =>
+						(options?.provider === undefined || report.provider === options.provider) &&
+						this.rankingFor(report.provider) === undefined,
+				);
 			if (reports) this.#deps.blocks.reconcileReports(reports);
 			// Logins the store lends rather than holds get a local probe beside the broker's reports.
 			const uncovered = this.#uncoveredUsageRequests(options);

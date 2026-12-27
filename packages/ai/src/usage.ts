@@ -594,7 +594,8 @@ export interface CredentialRankingStrategy {
 	 * gating it. {@link AuthStorage} clears a stale block under a returned scope
 	 * once every listed limit is below exhaustion, so a 429 whose retry-after
 	 * overstated the real reset does not sideline a recovered account until the
-	 * clock runs out. Scopes not returned expire by clock only.
+	 * clock runs out. Scopes not returned expire by clock only; a hook that
+	 * throws clears none.
 	 *
 	 * `healthy` is the provider's own verdict for the scope (e.g. meter metadata):
 	 * false never heals; true heals even with empty limits; absent requires
