@@ -37,26 +37,30 @@ const VENDOR_FILES: Array<[string, string]> = [
 	["isomorphic/yaml.ts", "isomorphic/yaml.ts"],
 ];
 
-// [anchor, replacement] edits to Playwright's ariaSnapshot.ts that make a ref name one element.
-const REF_IDENTITY_EDITS: Array<[string, string]> = [
+// [anchor, matches, replacement] edits to Playwright's ariaSnapshot.ts that make a ref name one element. Another
+// number of matches means that upstream changed there and the edit needs another look.
+const REF_IDENTITY_EDITS: Array<[string, number, string]> = [
 	// The module counter restarts with every evaluation of the bundle; counting on the document
 	// never gives a removed element's ref to another one. The expando records that document, since
 	// an element moved here from a frame carries a number this document may have given out too.
 	[
 		"(++lastRef)",
+		1,
 		`(document[Symbol.for("omp.ariaLastRef")] = (document[Symbol.for("omp.ariaLastRef")] ?? 0) + 1), document`,
 	],
 	// Playwright skips elements that take no pointer events before it compares role and name, which
 	// would leave a renamed one its old ref.
 	[
 		"if (options.refs === 'interactable' &&",
+		1,
 		`const issued = ariaNodeElement(ariaNode)._ariaRef;
   if (issued && (issued.document !== document || issued.role !== ariaNode.role || issued.name !== ariaNode.name))
     delete ariaNodeElement(ariaNode)._ariaRef;
   if (options.refs === 'interactable' &&`,
 	],
-	// A form or control with a matching `name` shadows a string key on the document or its form.
-	["._ariaRef", `[Symbol.for("omp.ariaRef")]`],
+	// A form or control with a matching `name` shadows a string key on the document or its form. Two of the matches
+	// come from the edit above.
+	["._ariaRef", 4, `[Symbol.for("omp.ariaRef")]`],
 ];
 
 // Entry wrapping the upstream modules. Always runs Playwright's `ai` mode so every
@@ -184,8 +188,11 @@ async function main(): Promise<void> {
 			if (!res.ok) throw new Error(`Failed to fetch ${url}: ${res.status}`);
 			let source = await res.text();
 			if (dst === "injected/ariaSnapshot.ts") {
-				for (const [anchor, replacement] of REF_IDENTITY_EDITS) {
-					if (!source.includes(anchor)) throw new Error(`${src}: ${JSON.stringify(anchor)} not found`);
+				for (const [anchor, matches, replacement] of REF_IDENTITY_EDITS) {
+					const found = source.split(anchor).length - 1;
+					if (found !== matches) {
+						throw new Error(`${src}: ${JSON.stringify(anchor)} found ${found} times, expected ${matches}`);
+					}
 					source = source.replaceAll(anchor, replacement);
 				}
 			}
