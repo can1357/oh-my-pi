@@ -1072,6 +1072,11 @@ export class ExtensionRunner {
 		return this.sessionManager.getSessionId();
 	}
 
+	/** Whether the live session is still the conversation that had `sessionId` ({@link SessionManager.continuesSession}). */
+	continuesSession(sessionId: string): boolean {
+		return this.sessionManager.continuesSession(sessionId);
+	}
+
 	/**
 	 * Writer for the records the approval gate keeps in this session's file. The gate scopes its
 	 * grants to this runner's session, so its records belong to that same file; the tool context

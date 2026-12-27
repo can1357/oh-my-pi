@@ -242,10 +242,6 @@ export interface TernOpenOptions {
 	name: string;
 	/** Pane that owns the PiP (`TERN_PANE`). */
 	pane: number;
-	/** First real navigation after configuration. */
-	url?: string;
-	/** Lifecycle the first navigation awaits. */
-	waitUntil?: WaitUntil;
 	/** Page layout size. */
 	viewport: ViewportOptions;
 	/** Budget of the whole open. */
@@ -656,9 +652,9 @@ export class TernTab implements InProcessRunTab {
 
 	/**
 	 * Open a PiP over pane `opts.pane` at `about:blank`, wait for that load to
-	 * report, configure the PiP (dialog policy, allowlist, agent, TLS, downloads,
-	 * scripts) and only then make the first real navigation. The PiP closes
-	 * again when configuration fails, and when the open was abandoned
+	 * report and configure the PiP (dialog policy, allowlist, agent, TLS,
+	 * downloads, scripts); the first real navigation is the caller's. The PiP
+	 * closes again when configuration fails, and when the open was abandoned
 	 * (timeout/abort) but Tern answered late.
 	 */
 	static async open(client: TernSocketClient, opts: TernOpenOptions): Promise<TernTab> {
@@ -687,10 +683,6 @@ export class TernTab implements InProcessRunTab {
 		const tab = new TernTab({ client, block: opened.block, name: opts.name, viewport: opts.viewport });
 		try {
 			await tab.#configure(opts, remainingMs());
-			// The PiP already shows about:blank, and a Tern web view never reloads an unchanged address.
-			if (opts.url && opts.url !== "about:blank") {
-				await tab.goto(opts.url, { waitUntil: opts.waitUntil ?? "load", timeoutMs: remainingMs() });
-			}
 		} catch (error) {
 			await tab.close({ timeoutMs: 5_000 }).catch(() => undefined);
 			throw error;
@@ -702,12 +694,10 @@ export class TernTab implements InProcessRunTab {
 	 * Drive the user's existing browser block `opts.block` (docked or PiP)
 	 * without opening anything: skip the events it reported before, apply only
 	 * the page settings the caller gave (plus omp's document-start scripts,
-	 * installed into the current document too), and navigate only when `url`
-	 * is given. A failure releases the block again; it is never closed.
+	 * installed into the current document too). A failure releases the block
+	 * again; it is never closed.
 	 */
 	static async adopt(client: TernSocketClient, opts: TernAdoptOptions): Promise<TernTab> {
-		const startedAt = Date.now();
-		const remainingMs = (): number => Math.max(1, opts.timeoutMs - (Date.now() - startedAt));
 		const tab = new TernTab({
 			client,
 			block: opts.block.block,
@@ -716,7 +706,7 @@ export class TernTab implements InProcessRunTab {
 			adopted: opts.block,
 		});
 		try {
-			const answer = await tab.#op("events", { after: 0 }, remainingMs());
+			const answer = await tab.#op("events", { after: 0 }, opts.timeoutMs);
 			if (isRecord(answer) && typeof answer.next === "number") tab.#cursor = answer.next;
 			// The address the block shows: a `goto` to it must become a reload (see `gotoResponse`).
 			await tab.#refreshState();
@@ -724,9 +714,6 @@ export class TernTab implements InProcessRunTab {
 			await tab.#applySettings(opts);
 			if (opts.viewport && opts.block.owner !== null) await tab.setViewport(opts.viewport);
 			await tab.#applyCapture();
-			if (opts.url) {
-				await tab.goto(opts.url, { waitUntil: opts.waitUntil ?? "load", timeoutMs: remainingMs() });
-			}
 		} catch (error) {
 			await tab.close({ timeoutMs: 5_000 }).catch(() => undefined);
 			throw error;
@@ -3752,22 +3739,21 @@ export class TernTab implements InProcessRunTab {
 				legend.push({ ...box, role: element?.role ?? "generic", name: element?.name });
 			}
 		}
-		let comparison: Buffer;
+		let comparison: Buffer | undefined;
 		let buffer: Buffer;
 		const scale = this.#viewport.deviceScaleFactor ?? 1;
 		try {
 			const capture = { selector: opts.selector, fullPage: opts.fullPage, scale };
-			comparison = await this.captureBytes({ ...capture, format: "png" }, frame);
-			buffer =
-				format === "png"
-					? comparison
-					: await this.captureBytes({ ...capture, format, quality: opts.quality }, frame);
+			if (changeDetection && format !== "png") {
+				comparison = await this.captureBytes({ ...capture, format: "png" }, frame);
+			}
+			buffer = await this.captureBytes({ ...capture, format, quality: opts.quality }, frame);
 		} finally {
 			if (annotation) await this.#kit("removeOverlay", [annotation.token]).catch(() => undefined);
 		}
 		let change: ScreenshotChangeResult | undefined;
 		if (changeDetection) {
-			change = await this.#screenshotHistory.record(screenshotScope(opts), comparison, threshold);
+			change = await this.#screenshotHistory.record(screenshotScope(opts), comparison ?? buffer, threshold);
 			if (!change.changed) return change;
 		}
 		const dest = await emitScreenshot(
