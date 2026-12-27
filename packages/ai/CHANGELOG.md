@@ -8,6 +8,7 @@
 
 ### Added
 
+- Added a `xiaomi-asr` transcription runner that reads Xiaomi MiMo ASR's chat-completions audio replies ([#23234](https://github.com/can1357/oh-my-pi/pull/23234) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - A tool whose schema or description changes mid-conversation reaches Claude on the Anthropic API without breaking the prompt cache, as does one added mid-conversation on GPT-5.4 and later
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
@@ -85,7 +86,6 @@
 
 ### Added
 
-- Added a `xiaomi-asr` transcription runner that reads Xiaomi MiMo ASR's chat-completions audio replies ([#23234](https://github.com/can1357/oh-my-pi/pull/23234) by [@Golden0Voyager](https://github.com/Golden0Voyager))
 - `/login fireworks-nexus` signs in to a Fireworks Nexus plan, and `omp usage` shows its 5-hour and monthly limits ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 - Added the `ollama-systemone` judgment API for decision models on Ollama and Ollama Cloud, with image support ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
 - Added `groupResetCreditsByClears`, which groups an account's spendable saved-reset credits by the limits they clear ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
