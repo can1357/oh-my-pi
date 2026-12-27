@@ -241,9 +241,13 @@ function validAnchor(value: unknown): value is NonNullable<ShakeDelta["anchor"]>
 		isRecord(snapshot) &&
 		nonnegative(snapshot.promptTokens) &&
 		nonnegative(snapshot.nonMessageTokens) &&
-		["toolSchemaTokens", "historyRewriteTokensRemoved", "compactionEpoch", "lastMessageTimestamp"].every(
-			key => snapshot[key] === undefined || nonnegative(snapshot[key]),
-		)
+		[
+			"toolSchemaTokens",
+			"historyRewriteTokensRemoved",
+			"compactionEpoch",
+			"lastMessageTimestamp",
+			"archiveFrames",
+		].every(key => snapshot[key] === undefined || nonnegative(snapshot[key]))
 	);
 }
 

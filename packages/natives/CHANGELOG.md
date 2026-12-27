@@ -6,6 +6,13 @@
 
 - Android apps that embed the `omp-voice` Rust crate can run live calls through the phone’s microphone and speaker or a connected headset; this npm package still ships no Android addon ([#24319](https://github.com/can1357/oh-my-pi/pull/24319) by [@highly-proteus-helper](https://github.com/highly-proteus-helper))
 
+### Fixed
+
+- Fixed `computer` letter shortcuts such as `ctrl+c` being refused on Wayland while a Russian, Greek, Hebrew or other non-Latin layout is active beside a Latin one ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Linux `ax()` and `find()` waiting for all of an element's answers before asking about the next: reading a Chrome window now takes about 15% less time, and a gedit window about 8% ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed a PTY run whose cancellation or timeout fired during PTY setup, before the child started, rejecting with a setup error instead of resolving with `cancelled` or `timedOut` like a mid-run cancellation ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
+- Fixed built-in `pgrep` omitting the calling host process when ancestors are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Changed
