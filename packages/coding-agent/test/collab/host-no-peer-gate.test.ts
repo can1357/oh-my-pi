@@ -26,8 +26,7 @@ afterEach(async () => {
 });
 
 /** A host whose transport sends are recorded (and swallowed) by frame tag. */
-async function quietHost() {
-	const fixture = hostFixture();
+async function quietHost(fixture = hostFixture()) {
 	const connect = CollabSocket.prototype.connect;
 	let transport: CollabSocket | undefined;
 	const capture = spyOn(CollabSocket.prototype, "connect").mockImplementation(function (this: CollabSocket) {
@@ -123,6 +122,26 @@ function sentStates(h: { send: { mock: { calls: unknown[][] } } }): Extract<Coll
 		.map(([frame]) => (typeof frame === "string" ? JSON.parse(frame) : frame) as CollabFrame)
 		.filter((frame): frame is Extract<CollabFrame, { t: "state" }> => frame.t === "state");
 }
+
+it("tells guests as soon as a question opens, and when it is answered", async () => {
+	const h = hostFixture();
+	let changed = () => {};
+	Object.assign(h.ctx.session, {
+		subscribeUserWaits: (listener: () => void) => {
+			changed = listener;
+			return () => {};
+		},
+	});
+	const quiet = await quietHost(h);
+	vi.useFakeTimers();
+	quiet.hello(1);
+	for (const userWaits of [{ ms: 0, since: 5_000 }, { ms: 600_000 }]) {
+		Object.assign(h.ctx.session, { userWaits });
+		changed();
+		vi.advanceTimersByTime(150);
+		expect(sentStates(quiet).at(-1)?.state.userWaits).toEqual(userWaits);
+	}
+});
 
 describe("collab host compaction state broadcast", () => {
 	it("re-arms state broadcast when auto_compaction_end fires before session.isCompacting clears", async () => {

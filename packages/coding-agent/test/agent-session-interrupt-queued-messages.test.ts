@@ -2,14 +2,23 @@
  * Contract: an editor-restoring interrupt (`clearQueue({ forInterrupt: true })` + user-interrupt abort)
  * hands back only what the person typed; visible messages others queued are recorded without starting
  * a turn and go to the model with the next turn; hidden queued context is discarded.
+ * A follow-up queued while an interrupt still unwinds runs once it settles when the user set it off,
+ * typed or as a command's hidden kickoff; any other hidden follow-up waits for the user.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { MockModel, MockResponse, MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
+import {
+	createMockModel,
+	type MockModel,
+	type MockResponse,
+	type MockResponseSource,
+} from "@oh-my-pi/pi-ai/providers/mock";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import { createTestSession, disposeTestSessions, holdApiKey } from "./helpers/t-agent-session-7";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
 const IMAGE = {
 	type: "image" as const,
@@ -241,5 +250,68 @@ describe("AgentSession editor-restoring interrupt", () => {
 
 		expect(transcript(sessionManager)).toEqual(["user: first task"]);
 		expect(JSON.stringify(session.agent.state.messages)).not.toMatch(/hidden (context|directive)/);
+	});
+});
+
+/** Interrupt the running turn and run `submit` while the abort still unwinds. */
+async function submitDuringInterrupt(session: AgentSession, submit: () => Promise<unknown>) {
+	const agentWaitForIdle = session.agent.waitForIdle.bind(session.agent);
+	session.agent.waitForIdle = async () => {
+		session.agent.waitForIdle = agentWaitForIdle;
+		expect(session.isStreaming).toBe(true);
+		await submit();
+		expect(session.agent.peekFollowUpQueue()).toHaveLength(1);
+		await agentWaitForIdle();
+	};
+	await session.abort({ reason: USER_INTERRUPT_LABEL });
+	await session.waitForIdle();
+}
+
+describe("AgentSession follow-up queued while an interrupt unwinds", () => {
+	it.each([
+		["runs a typed one", undefined, 2],
+		["runs a hidden one the user set off", { synthetic: true, userInitiated: true }, 2],
+		["holds a hidden one the user did not set off", { synthetic: true }, 1],
+	])("%s", async (_case, options, calls) => {
+		const { session, mock, running } = await startParked([{ content: ["answered"] }]);
+		await submitDuringInterrupt(session, () => session.followUp("queued work", undefined, options));
+		await running.catch(() => {});
+
+		expect(mock.calls).toHaveLength(calls);
+		expect(session.agent.peekFollowUpQueue()).toHaveLength(2 - calls);
+	});
+});
+
+describe("command kickoff queued while an interrupt unwinds", () => {
+	let mock: MockModel;
+	const h = useModeHarness({
+		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+		agent: { getApiKey: () => "test-key", convertToLlm, streamFn: (...args) => mock.stream(...args) },
+	});
+
+	it.each(["/guided-goal ship the release", "/ratchet speed up the parser"])("runs %s", async command => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		// What `/ratchet` asks of the session before it sends its kickoff.
+		const enabled = h.session.getEnabledToolNames();
+		spyOn(h.session, "getEnabledToolNames").mockReturnValue([...enabled, "eval", "task"]);
+		spyOn(h.session, "getEvalPreludes").mockReturnValue([{ name: "ratchet", documentation: "hillclimb" }] as never);
+		const started = Promise.withResolvers<void>();
+		mock = createMockModel({
+			responses: [
+				() => {
+					started.resolve();
+					return { content: ["working"], delayMs: 60_000 };
+				},
+				{ content: ["on it"] },
+			],
+		});
+		const running = h.session.prompt("first task");
+		await started.promise;
+		await submitDuringInterrupt(h.session, () => executeBuiltinSlashCommand(command, { ctx: h.mode }));
+		await running.catch(() => {});
+
+		expect(mock.calls).toHaveLength(2);
+		expectInOrder(mock.calls[1]!.context.messages, "first task", command.slice(command.indexOf(" ") + 1));
+		expect(h.session.agent.hasQueuedMessages()).toBe(false);
 	});
 });

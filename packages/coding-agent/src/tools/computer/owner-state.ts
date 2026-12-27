@@ -28,7 +28,7 @@ export async function revokeComputerControlForOwner(
 }
 
 /**
- * An agent session's turn began, or went on after the user answered a dialog: computer runs keep the display awake
+ * An agent session's turn began, or went on once no dialog waited on screen: computer runs keep the display awake
  * until {@link endComputerTurnForOwner}.
  */
 export function beginComputerTurnForOwner(ownerId: string | undefined): void {
@@ -39,7 +39,7 @@ export function beginComputerTurnForOwner(ownerId: string | undefined): void {
 
 /**
  * The turn ended or stopped to wait for the user's answer: let the display sleep now instead of a grace period later.
- * Nothing else ends with the turn; its next computer request after the answer, or the next turn's first, holds the
+ * Nothing else ends with the turn; its next computer request once it goes on, or the next turn's first, holds the
  * display again.
  */
 export function endComputerTurnForOwner(ownerId: string | undefined): void {
@@ -50,8 +50,9 @@ export function endComputerTurnForOwner(ownerId: string | undefined): void {
 }
 
 /**
- * The turn went on after the dialog that ended it settled: later runs hold the display until the turn ends, and so
- * does a run of the turn that is still active, such as one whose control confirmation the dialog was.
+ * The turn went on after the dialog that ended it left the screen, answered or not: later runs hold the display until
+ * the turn ends, and so does a run of the turn that is still active, such as one whose control confirmation the dialog
+ * was.
  */
 export function resumeComputerTurnForOwner(ownerId: string | undefined): void {
 	const state = ownerId ? ownerTurns.get(ownerId) : undefined;

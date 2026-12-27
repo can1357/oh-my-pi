@@ -2991,7 +2991,7 @@ export class AcpAgent implements Agent {
 			readPlan: url => readPlanFile(url, planFileOptions),
 			listPlanFiles: () => listPlanFiles(planFileOptions),
 		});
-		const approved = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent);
+		const approved = await this.#requestAcpPlanApprovalChoice(record, resolvedTitle, planContent);
 		const details: PlanApprovalDetails = {
 			planFilePath,
 			title: resolvedTitle,
@@ -3071,7 +3071,11 @@ export class AcpAgent implements Agent {
 	 * confirmation surface exists and silence must never read as approval (#11686);
 	 * the caller tells the agent how to proceed.
 	 */
-	async #requestAcpPlanApprovalChoice(sessionId: string, title: string, planContent: string): Promise<boolean> {
+	async #requestAcpPlanApprovalChoice(
+		record: ManagedSessionRecord,
+		title: string,
+		planContent: string,
+	): Promise<boolean> {
 		const supportsForm = this.#clientCapabilities?.elicitation?.form != null;
 		if (!supportsForm) return false;
 		// Include a short preview of the plan so the user has context in the
@@ -3080,13 +3084,15 @@ export class AcpAgent implements Agent {
 		const previewLines = planContent.split("\n").slice(0, 12).join("\n");
 		const ellipsis = planContent.split("\n").length > 12 ? "\n…" : "";
 		const message = `Approve plan "${title}" and start implementation?\n\n${previewLines}${ellipsis}`;
-		const value = await elicitFromAcpClient(
-			this.#connection,
-			sessionId,
-			"select",
-			message,
-			{ type: "string", enum: [APPROVE_OPTION, REFINE_OPTION] },
-			undefined,
+		const value = await record.session.waitForUser(() =>
+			elicitFromAcpClient(
+				this.#connection,
+				record.protocolSessionId,
+				"select",
+				message,
+				{ type: "string", enum: [APPROVE_OPTION, REFINE_OPTION] },
+				undefined,
+			),
 		);
 		// Approve ONLY on the explicit approve selection. Dismissal, cancel,
 		// timeout, or any other non-approve response falls through to refine

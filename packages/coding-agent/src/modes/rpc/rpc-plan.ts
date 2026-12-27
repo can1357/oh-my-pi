@@ -50,6 +50,7 @@ export type RpcPlanSession = Pick<
 	| "setPlanReferencePath"
 	| "markPlanReferenceSent"
 	| "awaitUserBeforePlanDecision"
+	| "waitForUser"
 	| "sendPlanModeContext"
 	| "getEnabledToolNames"
 	| "getMountedToolCommandNames"
@@ -299,13 +300,15 @@ export class RpcPlanController {
 		this.#review = review;
 		let choice: string | undefined;
 		try {
-			choice = await this.#requestApproval(
-				{
-					title: `Approve plan "${resolvedTitle}" and start implementation?\n\n${preview}`,
-					options: [RPC_PLAN_APPROVE_OPTION, RPC_PLAN_REFINE_OPTION],
-					planFilePath: resolvePlanFilePath(planFilePath, planFileOptions),
-				},
-				signal ? AbortSignal.any([signal, review.signal]) : review.signal,
+			choice = await session.waitForUser(() =>
+				this.#requestApproval(
+					{
+						title: `Approve plan "${resolvedTitle}" and start implementation?\n\n${preview}`,
+						options: [RPC_PLAN_APPROVE_OPTION, RPC_PLAN_REFINE_OPTION],
+						planFilePath: resolvePlanFilePath(planFilePath, planFileOptions),
+					},
+					signal ? AbortSignal.any([signal, review.signal]) : review.signal,
+				),
 			);
 		} finally {
 			if (this.#review === review) this.#review = undefined;

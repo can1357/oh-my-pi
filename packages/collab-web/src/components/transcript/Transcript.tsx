@@ -17,6 +17,8 @@ export interface TranscriptProps {
 	streamDone: boolean;
 	activeTools: ReadonlyMap<string, ActiveTool>;
 	working: boolean;
+	/** The working run only waits for background work; absent for the agent drawer's compact transcript. */
+	awaitingWork?: boolean;
 	compact?: boolean; // dense variant for the agent drawer
 	/** Sub-session drill-down capabilities forwarded to tool renderers. */
 	host?: ToolRenderHost;
@@ -271,7 +273,7 @@ const WINDOW = 100;
 const EARLIER_TRIGGER_PX = 200;
 
 export function Transcript(props: TranscriptProps): ReactNode {
-	const { entries, stream, streamDone, activeTools, working, compact, host, phase } = props;
+	const { entries, stream, streamDone, activeTools, working, awaitingWork, compact, host, phase } = props;
 
 	// null follows the tail. A number pins the first mounted entry while the
 	// reader is scrolled away from the bottom, so appended entries never
@@ -424,7 +426,7 @@ export function Transcript(props: TranscriptProps): ReactNode {
 			)}
 			{working && stream === null && activeTools.size === 0 && (
 				<Row kind="assistant" gutter="agent">
-					<div className="tr-shimmer">thinking…</div>
+					<div className="tr-shimmer">{awaitingWork === true ? "waiting for background work…" : "thinking…"}</div>
 				</Row>
 			)}
 		</div>

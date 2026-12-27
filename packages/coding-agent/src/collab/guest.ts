@@ -29,6 +29,7 @@ import type { GuestHostActivity } from "../modes/controllers/event-controller";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
+import { hasOpenRun } from "../session/agent-session-handle";
 import { fromWireEvent } from "../session/loop-end-wire";
 import type { SessionEntry } from "../session/session-entries";
 import { mintSessionId, SessionManager } from "../session/session-manager";
@@ -81,6 +82,9 @@ const WELCOME_TIMEOUT_MS = 30_000;
 const SNAPSHOT_PROGRESS_TIMEOUT_MS = 30_000;
 const TRANSCRIPT_TIMEOUT_MS = 20_000;
 
+/** How far a frame's send time may drift from the known clock offset before the offset is taken anew. */
+const CLOCK_SLACK_MS = 1000;
+
 type WelcomeFrame = Extract<CollabFrame, { t: "welcome" }>;
 type SnapshotChunkFrame = Extract<CollabFrame, { t: "snapshot-chunk" }>;
 
@@ -106,20 +110,20 @@ export interface GuestIdleReconcilerCtx {
  * Close the guest UI state held open by an earlier `agent_start` whose
  * matching `agent_end` never reached us — most often because a reconnect
  * dropped the event mid-stream. Reached via {@link reconcileGuestSnapshotHostState}
- * (the live `state`-frame and welcome/resync reconciler) when the host reports `isStreaming === false`:
+ * (the live `state`-frame and welcome/resync reconciler) when the host reports no open run:
  * folds the in-flight active-time window into the per-session meter (so
  * `time_spent` stops ticking), takes down the turn's `Working…` row if one
- * still shows, and settles the run status and progress. No-op when the host is
- * still streaming.
+ * still shows, and settles the run status and progress. No-op while the host's
+ * run is open.
  *
  * Exported for direct unit testing.
  */
 export function reconcileGuestIdleHostState(
 	ctx: GuestIdleReconcilerCtx,
-	isStreaming: boolean,
+	running: boolean,
 	activity: GuestHostActivity = {},
 ): void {
-	if (isStreaming) return;
+	if (running) return;
 	ctx.statusLine.markActivityEnd();
 	ctx.clearWorking("turn");
 	ctx.eventController.reconcileMainRun(false, activity);
@@ -140,17 +144,21 @@ export interface GuestSnapshotActivityReconcilerCtx extends GuestIdleReconcilerC
 	/**
 	 * Show the turn's "Working…" row unless a compaction or retry row holds the status row.
 	 * `EventController` calls it on `agent_start`; a guest that missed an earlier `agent_start`
-	 * (a reconnect dropped it mid-stream) needs it when the host later reports it is streaming.
+	 * (a reconnect dropped it mid-run) needs it when the host later reports an open run.
 	 */
 	ensureWorkingRow: InteractiveModeContext["ensureWorkingRow"];
 }
 
+/**
+ * `running` is the host's open run ({@link hasOpenRun}), not its stream: a run waiting on background
+ * work between two responses keeps its row, meter and status, as on the host.
+ */
 export function reconcileGuestSnapshotHostState(
 	ctx: GuestSnapshotActivityReconcilerCtx,
-	isStreaming: boolean,
+	running: boolean,
 	activity: GuestHostActivity = {},
 ): void {
-	if (isStreaming) {
+	if (running) {
 		ctx.statusLine.markActivityStart();
 		ctx.ensureWorkingRow();
 		ctx.eventController.reconcileMainRun(true, activity);
@@ -256,7 +264,10 @@ export class CollabGuestLink {
 	#streamedSnapshot: AssistantMessage | undefined;
 	/** Mirrors host lifecycle events into the local extension runner while joined. */
 	#lifecycleEmitter = new GuestLifecycleEmitter();
+	/** The host's last footer snapshot, its times moved to this machine's clock. */
 	state: CollabSessionState | null = null;
+	/** What to add to a host time to get this machine's; 0 for an older host, which sends no clock. */
+	#clockOffset = 0;
 	/** Local mirror of the host's agent ecosystem (refs carry `session: null`). */
 	readonly agentRegistry = new AgentRegistry();
 	/** Per-agent `hasSessionFile` from the last snapshot; gates remote transcript fetches. */
@@ -400,6 +411,8 @@ export class CollabGuestLink {
 			introduce();
 		};
 		socket.onFrame = frame => {
+			// Read on arrival: applying a frame can wait for the ones before it.
+			if (frame.t === "welcome" || frame.t === "state") this.#readHostClock(frame.sentAt);
 			this.#applyChain = this.#applyChain
 				.then(async () => {
 					if (this.#left) return;
@@ -588,22 +601,23 @@ export class CollabGuestLink {
 		this.#ctx.eventController.resetTranscriptAnchors();
 		this.#clearTransientUi();
 		this.#clearAgentMirror();
-		this.state = pending.state;
+		const state = this.#onGuestClock(pending.state);
+		this.state = state;
 		// #clearTransientUi() already cleared working rows; at the welcome/resync boundary,
 		// absent host flags default to false so a reconnect to an older host clears stale
 		// mirrored compaction/retry latches.
-		reconcileGuestSnapshotHostState(this.#ctx, pending.state.isStreaming, {
-			isCompacting: pending.state.isCompacting ?? false,
-			isRetrying: pending.state.isRetrying ?? false,
+		reconcileGuestSnapshotHostState(this.#ctx, hasOpenRun(state), {
+			isCompacting: state.isCompacting ?? false,
+			isRetrying: state.isRetrying ?? false,
 		});
-		this.#reconcileLifecycle(pending.state.isStreaming);
-		this.#applyHostState(pending.state);
+		this.#reconcileLifecycle(state.isStreaming);
+		this.#applyHostState(state);
 		this.#ctx.resetObserverRegistry();
 		this.#applyAgentSnapshots(pending.agents);
 		this.#ctx.syncRunningSubagentBadge();
 		this.#assistantStreamSynced = false;
 		this.#streamedSnapshot = undefined;
-		setSessionTerminalTitle(pending.state.sessionName ?? pending.header.title, pending.state.cwd);
+		setSessionTerminalTitle(state.sessionName ?? pending.header.title, state.cwd);
 		// No eager teardown here: renderInitialMessages() stages the replacement
 		// transcript and disposes the visible children only when the staged tree
 		// commits (ui-helpers), which both preserves its atomicity/rollback
@@ -701,12 +715,13 @@ export class CollabGuestLink {
 				this.#applyEvent(fromWireEvent(frame.event));
 				break;
 			case "state": {
-				this.state = frame.state;
-				this.#applyHostState(frame.state);
-				setSessionTerminalTitle(frame.state.sessionName, frame.state.cwd);
+				const state = this.#onGuestClock(frame.state);
+				this.state = state;
+				this.#applyHostState(state);
+				setSessionTerminalTitle(state.sessionName, state.cwd);
 				this.#updateStatusSegment();
-				reconcileGuestSnapshotHostState(this.#ctx, frame.state.isStreaming, frame.state);
-				this.#reconcileLifecycle(frame.state.isStreaming);
+				reconcileGuestSnapshotHostState(this.#ctx, hasOpenRun(state), state);
+				this.#reconcileLifecycle(state.isStreaming);
 				break;
 			}
 			case "bus":
@@ -804,6 +819,28 @@ export class CollabGuestLink {
 		this.#ctx.eventController.dispatchMainEvent(event).catch(err => {
 			logger.warn("collab guest event dispatch failed", { type: event.type, error: String(err) });
 		});
+	}
+
+	/**
+	 * Learn the host clock's offset from a frame's send time. The offset includes the frame's time on
+	 * the way, so a difference under {@link CLOCK_SLACK_MS} keeps the known one: the row's times stay put.
+	 */
+	#readHostClock(sentAt: number | undefined): void {
+		const offset = sentAt === undefined ? 0 : Date.now() - sentAt;
+		if (sentAt === undefined || Math.abs(offset - this.#clockOffset) >= CLOCK_SLACK_MS) this.#clockOffset = offset;
+	}
+
+	/** `state` with the host's times on this machine's clock, which the working row counts from. */
+	#onGuestClock(state: CollabSessionState): CollabSessionState {
+		const offset = this.#clockOffset;
+		if (offset === 0) return state;
+		const { runStartedAt, lastPromptAt, userWaits } = state;
+		return {
+			...state,
+			...(runStartedAt !== undefined && { runStartedAt: runStartedAt + offset }),
+			...(lastPromptAt !== undefined && { lastPromptAt: lastPromptAt + offset }),
+			...(userWaits?.since !== undefined && { userWaits: { ...userWaits, since: userWaits.since + offset } }),
+		};
 	}
 
 	/**

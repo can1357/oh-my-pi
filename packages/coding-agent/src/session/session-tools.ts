@@ -793,6 +793,7 @@ export class SessionTools {
 		},
 		settings: this.#host.settings,
 		localProtocolOptions: this.#host.localProtocolOptions(),
+		waitForUser: dialog => this.#host.waitForUser(dialog),
 	});
 	#setActiveToolNames: SessionToolsOptions["setActiveToolNames"];
 	#ensureGoalRegistered: SessionToolsOptions["ensureGoalRegistered"];

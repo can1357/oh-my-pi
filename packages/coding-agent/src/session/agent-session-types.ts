@@ -97,7 +97,7 @@ export type CommandMetadataChangedListener = () => void | Promise<void>;
 /** Public summary of an asynchronous job. */
 export type AsyncJobSnapshotItem = Pick<
 	AsyncJob,
-	"id" | "type" | "status" | "label" | "intent" | "startTime" | "endTime" | "agentId" | "ownerId"
+	"id" | "generation" | "type" | "status" | "label" | "intent" | "startTime" | "endTime" | "agentId" | "ownerId"
 > & {
 	/** Full command line of a job that runs a process; `label` is cut to 120 characters. */
 	command?: string;
@@ -214,9 +214,13 @@ export interface UsageFallbackConfirmation {
  * Confirms whether a reserve-triggered model fallback may proceed.
  *
  * Interactive callers use the confirmation details to present the pending
- * route change; aborting `signal` cancels that pending confirmation.
+ * route change; aborting `signal` cancels that pending confirmation. `onScreen` hears whether it shows.
  */
-export type UsageFallbackConfirmer = (confirmation: UsageFallbackConfirmation, signal: AbortSignal) => Promise<boolean>;
+export type UsageFallbackConfirmer = (
+	confirmation: UsageFallbackConfirmation,
+	signal: AbortSignal,
+	onScreen?: (shown: boolean) => void,
+) => Promise<boolean>;
 
 /** Identifies a retry fallback chain already entered during startup model resolution. */
 export interface InitialRetryFallbackState {
@@ -684,6 +688,8 @@ export interface FollowUpOptions {
 	audios?: AudioContent[];
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
+	/** Whether a synthetic follow-up is a deliberate user action, such as a typed command's kickoff. */
+	userInitiated?: boolean;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/** Explicit billing/initiator attribution. */

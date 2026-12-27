@@ -192,6 +192,7 @@ export interface ExtensionUISelectOption {
 export type ExtensionUISelectItem = string | ExtensionUISelectOption;
 
 import type { ExtensionUISearchSource } from "./search-select";
+import type { UserOpened } from "./user-wait";
 
 import type {
 	ExtensionAskDialogQuestion,
@@ -251,6 +252,12 @@ export function timedOutAskDialogResult(questions: ExtensionAskDialogQuestion[])
  * UI dialog options for extensions.
  */
 export interface ExtensionUIDialogOptions {
+	/**
+	 * Set by omp for a host with {@link ExtensionUIContext.reportsOnScreen}; an extension's own is ignored. The host
+	 * reports whether the dialog is on screen: `false` when it waits behind another one, a full-screen view hides it
+	 * or its view closed unanswered, and no collab guest can answer it.
+	 */
+	onScreen?: (shown: boolean) => void;
 	signal?: AbortSignal;
 	timeout?: number;
 	/** Invoked when the UI times out while waiting for a selection/input */
@@ -340,6 +347,8 @@ export interface ExtensionCustomOptions {
 	onHandle?: (handle: ExtensionOverlayHandle) => void;
 	/** Abort the custom UI and reject its promise. */
 	signal?: AbortSignal;
+	/** Set by omp; an extension's own is ignored. The host reports when the view is on screen and when it is gone. */
+	onScreen?: (shown: boolean) => void;
 }
 
 /** Builds a `ExtensionUIContext.custom()` view; call `done` to close it and resolve `custom()`. */
@@ -436,6 +445,11 @@ export type ExtensionApprovalAnswer =
 // and may be invoked from event handlers that have already taken the agent
 // loop's lock — hooks intentionally cannot.
 export interface ExtensionUIContext {
+	/**
+	 * True when the host calls `onScreen` for every dialog it shows, so a wait for the user starts at the first
+	 * `onScreen(true)`. Without it, the wait lasts from the call of the dialog until it settles.
+	 */
+	reportsOnScreen?: boolean;
 	/** True when selector timeouts start only after the dialog is presented. */
 	timeoutStartsOnPresentation?: boolean;
 	/** True when pasteToEditor updates a local or remote composer; absent means unsupported. */
@@ -1208,7 +1222,7 @@ export interface ExtensionContext {
 	 * a registered tool is executing. It can differ from {@link ui}/{@link hasUI}:
 	 * plain RPC mode gives extensions a UI but tools none.
 	 */
-	toolContext?: Pick<AgentToolContext, "ui" | "hasUI" | "toolCall">;
+	toolContext?: Pick<AgentToolContext, "ui" | "hasUI" | "toolCall" | "waitForUser">;
 	/**
 	 * Run the NATIVE built-in implementation of the tool this handler re-registered, with `params`,
 	 * and return its result. Lets a tool that re-registers a built-in (e.g. wrapping `write` to add
@@ -2874,7 +2888,8 @@ export interface ExtensionContextActions {
 		input?: { feedback?: string; role?: string },
 	) => boolean;
 	getPendingPlanReview?: () => PlanReviewRequestedEvent | undefined;
-	openPlanReview?: () => Promise<boolean>;
+	/** `userOpened` names the command or link of the user's that asks for the review; left out, the extension does. */
+	openPlanReview?: (userOpened?: UserOpened) => Promise<boolean>;
 	sessionModes?: ExtensionSessionModes;
 	/** The host's effective keymap, user remaps included; omitted outside the TUI, where omp's default keymap applies. */
 	keybindings?: KeybindingsManager;

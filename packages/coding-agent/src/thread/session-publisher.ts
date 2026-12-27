@@ -102,6 +102,8 @@ export function captureSessionState(session: AgentSession): PublishedSessionStat
 	return {
 		isStreaming: read.isStreaming(session),
 		runStartedAt: read.runStartedAt(session),
+		lastPromptAt: read.lastPromptAt(session),
+		userWaits: read.userWaits(session),
 		ircWakesPending: read.ircWakesPending(session),
 		pendingWake: session.pendingWake,
 		ircQueuedFrom: session.queuedIrcSenders(),
@@ -225,6 +227,7 @@ export class SessionPublisher {
 	readonly #unsubscribeRunState: () => void;
 	readonly #unsubscribeWakeState: () => void;
 	readonly #unsubscribeSpeculationState: () => void;
+	readonly #unsubscribeUserWaits: () => void;
 	readonly #unsubscribeRequests: () => void;
 	/** The request whose facts main mirrors; undefined when no request is live. */
 	#requestTrace: RequestTrace | undefined;
@@ -267,6 +270,7 @@ export class SessionPublisher {
 		// `ircWakesPending` gates main's idle parking and, like `hasPendingWake`, changes without an event.
 		this.#unsubscribeWakeState = session.subscribeWakeState(() => this.schedule());
 		this.#unsubscribeSpeculationState = session.subscribeSpeculationState(() => this.schedule());
+		this.#unsubscribeUserWaits = session.subscribeUserWaits(() => this.schedule());
 		this.#unsubscribeRequests = session.requests.subscribe(trace => this.#onRequestBegin(trace));
 		session.addDisposer(() => this.close());
 	}
@@ -397,6 +401,7 @@ export class SessionPublisher {
 		this.#unsubscribeRunState();
 		this.#unsubscribeWakeState();
 		this.#unsubscribeSpeculationState();
+		this.#unsubscribeUserWaits();
 		this.#stopFollowingRequest();
 		this.#unsubscribeRequests();
 		this.#toolBases.clear();

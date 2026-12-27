@@ -306,6 +306,11 @@ function isFullscreen(node: UiNode): boolean {
 	return node.kind === "overlay" && "size" in props && props.size === "full";
 }
 
+/** Index of the layer that fills the screen, hiding what is under it; -1 without one. */
+export function fullscreenLayer(layer: readonly UiNode[]): number {
+	return layer.findLastIndex(isFullscreen);
+}
+
 /**
  * Columns a non-fullscreen overlay takes: its `size` fraction of the screen,
  * or the terminal-only `term.width` (`"full"`, or a cell count) for sheets
@@ -1120,12 +1125,14 @@ export class TermBackend {
 			const block = this.#paint(node, overlayCols);
 			const anchor = layerAnchor(node);
 			while (rows.length < Math.min(height, block.rows.length)) rows.unshift("");
+			// A dock taller than the terminal shows only its last `height` rows: center on those.
+			const cut = Math.max(0, rows.length - height);
 			const top =
 				anchor === "top"
 					? 0
 					: anchor === "bottom"
 						? Math.max(0, rows.length - block.rows.length)
-						: Math.max(0, Math.floor((rows.length - block.rows.length) / 2));
+						: cut + Math.max(0, Math.floor((rows.length - cut - block.rows.length) / 2));
 			const left = Math.max(0, Math.floor((width - overlayCols) / 2));
 			if (this.#window)
 				this.#pointerCovers.push({
@@ -1145,7 +1152,7 @@ export class TermBackend {
 			if (block.cursor) cursor = { row: top + block.cursor.row, col: left + block.cursor.col };
 			for (const hit of block.hits ?? []) hits.push({ hit, top, left });
 		};
-		const fullscreenAt = layer.findLastIndex(isFullscreen);
+		const fullscreenAt = fullscreenLayer(layer);
 		const screen = this.#options.screen?.() ?? "inline";
 		if (this.#search && (flush || !this.#searchable())) this.#closeSearch();
 		if (fullscreenAt !== -1) {

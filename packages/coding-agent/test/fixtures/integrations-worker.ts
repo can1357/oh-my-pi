@@ -59,7 +59,7 @@ export interface IntegrationsProbe {
 		registry: ModelRegistry,
 		args: Record<string, unknown>,
 		abortOnUpdate?: boolean,
-	): Promise<ToolCallOutcome & { abortsSeen: number }>;
+	): Promise<ToolCallOutcome & { abortsSeen: number; waits: string[] }>;
 	/** Read bridged executor options synchronously, as the child does. */
 	readOptions(options: ExecutorOptions): Promise<{
 		roots: unknown;
@@ -112,7 +112,7 @@ async function runTool(
 	}
 }
 
-function workerContext(registry: ModelRegistry, onAbort: () => void): CustomToolContext {
+function workerContext(registry: ModelRegistry, onAbort: () => void, waits: string[] = []): CustomToolContext {
 	return {
 		sessionManager: SessionManager.inMemory("/tmp/worker-cwd"),
 		modelRegistry: registry,
@@ -121,6 +121,11 @@ function workerContext(registry: ModelRegistry, onAbort: () => void): CustomTool
 		hasQueuedMessages: () => true,
 		abort: onAbort,
 		localProtocolOptions: { getArtifactsDir: () => "/tmp/worker-artifacts", getSessionId: () => "worker-session" },
+		waitForUser: async dialog => {
+			waits.push("began");
+			await dialog();
+			waits.push("ended");
+		},
 	};
 }
 
@@ -220,15 +225,15 @@ function buildProbe(): IntegrationsProbe {
 		},
 		customCall: async (tool, registry, args, abortOnUpdate) => {
 			let abortsSeen = 0;
+			const waits: string[] = [];
+			const onAbort = () => void abortsSeen++;
 			const outcome = await runTool(
 				tool,
-				workerContext(registry, () => {
-					abortsSeen++;
-				}),
+				workerContext(registry, onAbort, waits),
 				args,
 				abortOnUpdate ? "on-update" : undefined,
 			);
-			return { ...outcome, abortsSeen };
+			return { ...outcome, abortsSeen, waits };
 		},
 		readOptions: async options => ({
 			roots: options.extensionRoots?.(),

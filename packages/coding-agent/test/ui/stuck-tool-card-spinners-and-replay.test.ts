@@ -418,7 +418,9 @@ describe("PR 3: tool-card spinners, clocks, and historical replay", () => {
 		const ctx = createInteractiveModeContext({
 			session: {
 				getAsyncJobSnapshot: () => ({
-					running: [{ id: "job-2", type: "task", status: "running", label: "Worker-2", startTime: 0 }],
+					running: [
+						{ id: "job-2", generation: 1, type: "task", status: "running", label: "Worker-2", startTime: 0 },
+					],
 					recent: [],
 					delivery: { queued: 0, delivering: false, pendingJobIds: [] },
 				}),

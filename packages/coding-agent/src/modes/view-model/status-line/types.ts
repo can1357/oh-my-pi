@@ -1,5 +1,6 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { SessionState } from "@oh-my-pi/pi-wire";
+import type { UserWaits } from "../../../session/user-wait-clock";
 import type {
 	ContextLineMode,
 	StatusLinePreset,
@@ -25,6 +26,8 @@ export type CollabSessionState = SessionState & {
 	model?: Model;
 	/** Host status-line context numbers (guest system prompt/tools differ, so local estimates drift). */
 	contextUsage?: ContextUsage;
+	/** The run's waits for the user's answers since that prompt (host clock); absent before the first or from an older host. */
+	userWaits?: UserWaits;
 };
 
 export interface StatusLineSegmentOptions {

@@ -33,6 +33,7 @@ import type {
 	PlanReviewChoice,
 	PlanReviewRequestedEvent,
 } from "../extensibility/extensions/types";
+import type { UserOpened } from "../extensibility/extensions/user-wait";
 import type { Skill } from "../extensibility/skills";
 import type { DialogVim } from "../ui/composer/vim-editor";
 import type { SecretPasteAnswer, SecretPasteQuestion } from "../ui/overlays/panels/secret-paste-prompt";
@@ -101,6 +102,7 @@ import type { TanDispatch } from "./tangents";
 import type { ConversationPosition } from "./utils/conversation-position";
 import type { ShowStatusOptions } from "./view-model/chrome/status-notice";
 import type { TrackSegment } from "./view-model/chrome/segment-track";
+import type { WorkText } from "./view-model/overlays/running-subagent-badge";
 import type { TurnUsageSummary } from "./view-model/overlays/usage-row";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
 import type { ContextUsage } from "./view-model/status-line/types";
@@ -894,7 +896,7 @@ export interface InteractiveModeContext {
 	clearPendingExecRuns(): void;
 	flushPendingModelSwitch(): Promise<void>;
 	/** No argument restores the default; a function label is re-read on every frame. */
-	setWorkingMessage(message?: string | (() => string)): void;
+	setWorkingMessage(message?: string | (() => string | WorkText)): void;
 	applyPendingWorkingMessage(): void;
 	/** Show the turn's working row (default label, interrupt key, accent, tok/s trailer) unless one holds the row. */
 	ensureWorkingRow(): void;
@@ -1282,7 +1284,7 @@ export interface InteractiveModeContext {
 	handlePlanApproval(details: PlanApprovalDetails): Promise<void>;
 	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: { feedback?: string; role?: string }): boolean;
 	getPendingPlanReview(): PlanReviewRequestedEvent | undefined;
-	openPlanReview(options?: { fromExtension?: boolean }): Promise<boolean>;
+	openPlanReview(options?: { fromExtension?: boolean; userOpened?: UserOpened }): Promise<boolean>;
 	readonly sessionModes: ExtensionSessionModes;
 
 	// Hook UI methods

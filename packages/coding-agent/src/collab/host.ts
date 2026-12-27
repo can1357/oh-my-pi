@@ -218,6 +218,7 @@ interface PendingCollabUiRequest {
 	recipients: Set<number>;
 	retainOnReconnect?: boolean;
 	inputKind: CollabInputKind;
+	onHeld?: (held: boolean) => void;
 }
 
 /**
@@ -435,6 +436,8 @@ export class CollabHost {
 	 * All current production callers opt in. The false default is a safeguard for
 	 * future guest-only callers without a local dialog to own cancellation: their
 	 * waits settle as unavailable when the relay recreates the room.
+	 * `onHeld` hears at once, and on every change until the request settles, whether a writer
+	 * has the question and can answer it: one kept for the next writer to join is nobody's.
 	 *
 	 * Refused, and the room ended, once the active session is no longer the
 	 * one this room mirrors: `/resume` runs the new session's `session_switch`
@@ -444,7 +447,7 @@ export class CollabHost {
 	requestGuestUi(
 		request: CollabUiRequestDraft,
 		signal?: AbortSignal,
-		options?: { retainOnReconnect?: boolean; ask?: boolean },
+		options?: { retainOnReconnect?: boolean; ask?: boolean; onHeld?: (held: boolean) => void },
 	): Promise<CollabGuestUiResult> | null {
 		if (!this.#guestTrafficAllowed() || signal?.aborted || this.#pendingUi.size >= MAX_PENDING_UI_REQUESTS)
 			return null;
@@ -486,7 +489,9 @@ export class CollabHost {
 			settle,
 			retainOnReconnect: options?.retainOnReconnect,
 			inputKind: request.kind === "select" && request.approval ? "approval" : options?.ask ? "ask" : "dialog",
+			onHeld: options?.onHeld,
 		});
+		options?.onHeld?.(recipients.size > 0);
 		if (hadWritable && recipients.size === 0) settle({ kind: "unavailable" });
 		return promise;
 	}
@@ -539,6 +544,7 @@ export class CollabHost {
 		const writersRemain = this.#hasWritablePeers();
 		for (const pending of this.#pendingUi.values()) {
 			if (!pending.recipients.delete(peer) || pending.recipients.size > 0) continue;
+			pending.onHeld?.(false);
 			if (writersRemain && !pending.responsePending) pending.settle({ kind: "unavailable" });
 		}
 	}
@@ -639,6 +645,7 @@ export class CollabHost {
 				this.#broadcastEvent({ type: "notice", level: "warning", message: describeFallbackApplied(event) });
 			}
 		});
+		this.#busUnsubscribers.push(this.#ctx.session.subscribeUserWaits(() => this.#scheduleStateBroadcast()));
 		// Subagent frames publish on the session tree's observability bus at
 		// any spawn depth; mirroring from it is what lets nested agents reach
 		// guests at all. Embedders on the previous constructor signature only
@@ -1042,6 +1049,7 @@ export class CollabHost {
 		const welcome = encodeFrame({
 			t: "welcome",
 			proto: COLLAB_PROTO,
+			sentAt: Date.now(),
 			header: snapshot.header,
 			state,
 			agents: this.#snapshotAgents(),
@@ -1067,7 +1075,10 @@ export class CollabHost {
 		// becomes the baseline.
 		if (firstPeer) this.#lastStateJson = JSON.stringify(state);
 		if (canWrite) {
-			for (const pending of replayed) pending.recipients.add(fromPeer);
+			for (const pending of replayed) {
+				pending.recipients.add(fromPeer);
+				pending.onHeld?.(true);
+			}
 		} else {
 			// A hello without the write token demotes the peer; it can no longer answer.
 			this.#dropAskRecipient(fromPeer);
@@ -1202,6 +1213,7 @@ export class CollabHost {
 				// The guest dismissed its dialog on submitting, so it holds the ask no more and
 				// a transition replay must re-pose it there.
 				pending.recipients.delete(fromPeer);
+				pending.onHeld?.(pending.recipients.size > 0);
 				return;
 			}
 			if (suspended) {
@@ -1247,6 +1259,7 @@ export class CollabHost {
 			for (const peerId of this.#sendWritablePeers(pending.frame, holders)) {
 				pending.recipients.add(peerId);
 			}
+			pending.onHeld?.(pending.recipients.size > 0);
 			if (hadWritable && pending.recipients.size === 0) pending.settle({ kind: "unavailable" });
 		} catch (error) {
 			logger.warn("Collab UI response could not await session transition", { error: String(error) });
@@ -1314,8 +1327,12 @@ export class CollabHost {
 			return;
 		}
 		const name = peer.name;
-		void this.#ctx.session
-			.abort({ reason: USER_INTERRUPT_LABEL })
+		// A run that only waits for background work ends as the host's own Esc ends it: stopped, not complete.
+		const { eventController, session } = this.#ctx;
+		const stopped = eventController.isAwaitingAsyncWork()
+			? eventController.stopAwaitingAsyncWork()
+			: session.abort({ reason: USER_INTERRUPT_LABEL });
+		void stopped
 			.then(() => {
 				if (!this.#guestTrafficAllowed()) return;
 				this.#ctx.session.emitNotice("info", `${name} interrupted`, "collab");
@@ -1380,6 +1397,7 @@ export class CollabHost {
 		for (const pending of this.#pendingUi.values()) {
 			// Old-room ids may be reissued; only a writer that says hello again holds it.
 			pending.recipients.clear();
+			pending.onHeld?.(false);
 			if (!pending.retainOnReconnect) pending.settle({ kind: "unavailable" });
 		}
 		this.#updateStatusSegment();
@@ -1467,6 +1485,9 @@ export class CollabHost {
 			},
 			participants: this.participants,
 			continueShortcuts: [...cfgContinueShortcuts.get(this.#ctx.settings)],
+			runStartedAt: session.runStartedAt,
+			lastPromptAt: session.lastPromptAt,
+			userWaits: session.userWaits,
 		};
 	}
 
@@ -1668,7 +1689,7 @@ export class CollabHost {
 			const json = JSON.stringify(state);
 			if (json !== this.#lastStateJson || compactionSettled || retrySettled) {
 				// A dropped `state` is retried and never becomes the dedupe baseline.
-				if (!this.#broadcast({ t: "state", state }, true)) {
+				if (!this.#broadcast({ t: "state", state, sentAt: Date.now() }, true)) {
 					this.#scheduleStateBroadcast();
 					return;
 				}

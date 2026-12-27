@@ -195,6 +195,8 @@ describe("integrations thread service", () => {
 					localSession: ctx.localProtocolOptions?.getSessionId?.(),
 					onMain: isMainThread(),
 				});
+				// The worker session's wait for the user, on a sign-in main shows.
+				await ctx.waitForUser?.(async () => {});
 				onUpdate?.({ content: [{ type: "text", text: "step 1" }], details: undefined });
 				onUpdate?.({ content: [{ type: "text", text: "step 2" }], details: undefined });
 				if (Reflect.get(Object(params), "hang") === true && signal) {
@@ -214,7 +216,12 @@ describe("integrations thread service", () => {
 		expect(toWorkerCustomTool(tool)).toBe(view);
 
 		const outcome = await probe.customCall(view, registry, {});
-		expect(outcome).toMatchObject({ text: "done", updates: ["step 1", "step 2"], abortsSeen: 0 });
+		expect(outcome).toMatchObject({
+			text: "done",
+			updates: ["step 1", "step 2"],
+			abortsSeen: 0,
+			waits: ["began", "ended"],
+		});
 		expect(seen).toEqual([
 			{
 				cwd: "/tmp/worker-cwd",

@@ -32,6 +32,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "./agent-session";
 import type { RawSseSource } from "../debug/raw-sse-buffer";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
+import type { UserWaits } from "./user-wait-clock";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
@@ -139,6 +140,10 @@ export interface AgentSessionHandle {
 	readonly isStreaming: boolean;
 	/** When the current run started; undefined between runs. */
 	readonly runStartedAt: number | undefined;
+	/** When the current run took its last prompt; undefined between runs or when no prompt started it. */
+	readonly lastPromptAt: number | undefined;
+	/** The current run's waits for the user's answers since that prompt; undefined before the first. */
+	readonly userWaits: UserWaits | undefined;
 	/** Whether the session still owes turns to IRC messages (held, queued, or awaiting compaction). */
 	readonly ircWakesPending: boolean;
 	/**
@@ -323,7 +328,7 @@ export function isAgentViewSession(session: AgentSessionHandle): session is Agen
 }
 
 /** Whether `session` is working: a response streams, or its run is open between responses. */
-export function hasOpenRun(session: Pick<AgentSessionHandle, "isStreaming" | "runStartedAt">): boolean {
+export function hasOpenRun(session: { readonly isStreaming: boolean; readonly runStartedAt?: number }): boolean {
 	return session.isStreaming || session.runStartedAt !== undefined;
 }
 
@@ -375,6 +380,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly compactionSpeculation: "idle" | "running" | "armed";
 	/** Subscribe to speculative-compaction state changes; returns the unsubscribe function. */
 	subscribeSpeculationState?(listener: () => void): () => void;
+	/** Subscribe to waits for the user that begin or end; returns the unsubscribe function. */
+	subscribeUserWaits?(listener: () => void): () => void;
 	/** Bumped whenever context usage changes. */
 	readonly contextUsageRevision: number;
 	/** Whether a retry is pending. */

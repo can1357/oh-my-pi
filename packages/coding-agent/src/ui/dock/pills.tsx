@@ -6,8 +6,8 @@
  * something to count. The agents segment stays as a muted icon while the
  * session still holds agents the hub can inspect, so the click into the hub
  * outlives the last running subagent. While jobs draw widgets the jobs
- * segment adds the freshest widget's figure and mini spark, and a hover card
- * of their tiles. On a host that draws the tray the row is hidden: the tray
+ * segment adds the freshest widget's mini spark, and a hover card of their
+ * tiles, where each figure has its label. On a host that draws the tray the row is hidden: the tray
  * shows the agents, and the job lines (`./jobs`) the jobs.
  *
  * A click sends `agents.open` (the agent hub) or `jobs.open` (the jobs
@@ -15,7 +15,9 @@
  * and jobs; the subagents HUD lists agents).
  */
 import { computed, createRoot, type JSXNode, resolveChildren, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
-import type { TspPropNode, TspSpan } from "@oh-my-pi/pi-wire";
+import { pluralize } from "@oh-my-pi/pi-utils";
+import type { TspPropNode } from "@oh-my-pi/pi-wire";
+import { runningLabel } from "../../modes/view-model/overlays/running-subagent-badge";
 import {
 	type JobWidgetEntry,
 	type JobWidgetSparkBlock,
@@ -47,11 +49,6 @@ export class HudPillsModel {
 const MINI_SPARK_POINTS = 16;
 /** Tiles the hover card shows before it counts the rest. */
 const HOVERCARD_JOBS = 4;
-
-/** `1 job running`, `2 agents running`. */
-function running(count: number, noun: string): string {
-	return `${count} ${noun}${count === 1 ? "" : "s"} running`;
-}
 
 /** The first spark block, cut to its newest values. */
 function primarySpark(view: JobWidgetView): JobWidgetSparkBlock | undefined {
@@ -101,8 +98,8 @@ export function propNodeOf(node: UiNode): TspPropNode {
 	});
 }
 
-/** The jobs' hover card: up to four live tiles, then `+N more jobs · /jobs`. */
-function jobsHovercard(entries: readonly JobWidgetEntry[]): TspPropNode | undefined {
+/** The jobs' hover card: up to four live tiles, then the rest of the `count` running jobs as `+N more jobs · /jobs`. */
+function jobsHovercard(count: number, entries: readonly JobWidgetEntry[]): TspPropNode | undefined {
 	if (entries.length === 0) return undefined;
 	const tiles = entries.slice(0, HOVERCARD_JOBS).map((entry): JobTile => ({
 		id: entry.id,
@@ -112,7 +109,7 @@ function jobsHovercard(entries: readonly JobWidgetEntry[]): TspPropNode | undefi
 		live: true,
 		widget: entry.view,
 	}));
-	const rest = entries.length - tiles.length;
+	const rest = count - tiles.length;
 	return createRoot(dispose => {
 		const card = (
 			<col role="omp.jobs.hovercard" gap="md">
@@ -121,7 +118,7 @@ function jobsHovercard(entries: readonly JobWidgetEntry[]): TspPropNode | undefi
 					<text
 						spans={[
 							{
-								t: `+${rest} more ${rest === 1 ? "job" : "jobs"} · /jobs`,
+								t: `+${rest} more ${pluralize("job", rest)} · /jobs`,
 								s: "dim",
 							},
 						]}
@@ -136,19 +133,6 @@ function jobsHovercard(entries: readonly JobWidgetEntry[]): TspPropNode | undefi
 		dispose();
 		return described;
 	});
-}
-
-/** A widget's glance as spans: strong figure, toned trend (the label is the tooltip's: no room for it in a pill). */
-function glanceSpans(view: JobWidgetView): TspSpan[] | undefined {
-	const glance = jobWidgetGlance(view);
-	if (!glance) return undefined;
-	const spans: TspSpan[] = [{ t: glance.text, s: "num strong" }];
-	if (glance.trend)
-		spans.push({
-			t: ` ${plainLine(glance.trend.text)}`,
-			s: toneColor(glance.trend.tone),
-		});
-	return spans;
 }
 
 /** A widget's primary spark as the HUD's mini chart (keyed `spark`). */
@@ -187,7 +171,7 @@ function AgentsSegment(props: { readonly running: number; readonly inSession: nu
 			</row>
 		);
 	}
-	const label = running(props.running, "agent");
+	const label = runningLabel(props.running, "agent");
 	return (
 		<row
 			key="agents"
@@ -205,16 +189,15 @@ function AgentsSegment(props: { readonly running: number; readonly inSession: nu
 }
 
 function JobsSegment(props: { readonly running: number; readonly entries: readonly JobWidgetEntry[] }): JSXNode {
-	const label = running(props.running, "job");
+	const label = runningLabel(props.running, "job");
 	const entries = props.entries;
 	const latest = latestJobWidget(entries)?.view;
-	const glance = latest && glanceSpans(latest);
 	const spark = latest && primarySpark(latest);
 	const title =
 		entries.length > 0
 			? [`${label}  /jobs`, ...entries.map(entry => `${entry.id}  ${jobWidgetSummary(entry.view)}`)].join("\n")
 			: `${label}  /jobs`;
-	const hovercard = jobsHovercard(entries);
+	const hovercard = jobsHovercard(props.running, entries);
 	return (
 		<row
 			key="jobs"
@@ -228,7 +211,6 @@ function JobsSegment(props: { readonly running: number; readonly entries: readon
 		>
 			<icon key="icon" name="job" tone="warning" />
 			<text key="count" spans={[{ t: String(props.running), s: "num" }]} wrap="none" />
-			{glance && <text key="glance" role="omp.hud.glance" spans={glance} wrap="none" />}
 			{spark && <MiniSpark spark={spark} />}
 		</row>
 	);

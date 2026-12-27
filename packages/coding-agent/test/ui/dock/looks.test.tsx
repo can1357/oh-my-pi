@@ -305,6 +305,8 @@ describe("subagents HUD", () => {
 describe("job lines", () => {
 	const job = (id: string, extra: Partial<JobLineSource> = {}): JobLineSource => ({
 		id,
+		generation: 1,
+		status: "running",
 		label: id,
 		startTime: NOW - 1000,
 		...extra,

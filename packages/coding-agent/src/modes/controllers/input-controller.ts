@@ -41,7 +41,7 @@ import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/ski
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { BtwSpanMessage } from "./btw-controller";
 import { PromptDroppedError } from "../../session/agent-session";
-import type { AgentViewSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, hasOpenRun } from "../../session/agent-session-handle";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -1345,7 +1345,8 @@ export class InputController {
 			// Guest Esc: ask the host to interrupt its agent; the local replica
 			// session is never streaming, so the native abort path below would
 			// no-op.
-			if (this.ctx.collabGuest.state?.isStreaming || this.ctx.working === "turn") {
+			const state = this.ctx.collabGuest.state;
+			if ((state && hasOpenRun(state)) || this.ctx.working === "turn") {
 				this.ctx.collabGuest.sendAbort();
 			}
 			return;

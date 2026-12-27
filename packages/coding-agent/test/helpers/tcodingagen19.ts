@@ -17,6 +17,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
+import type { MCPManager } from "../../src/mcp/manager";
 import { createModeTerminal, type ModeTerminal, type ModeTerminalOptions } from "./mode-terminal";
 
 export interface ModeHarnessOptions {
@@ -34,6 +35,7 @@ export interface ModeHarnessOptions {
 	/** Hand the mode a fresh `EventBus` (exposed as `eventBus`). */
 	eventBus?: boolean;
 	setToolUIContext?: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
+	mcpManager?: (dir: string) => MCPManager;
 	/** Overrides passed to `Settings.init({ inMemory: true, cwd: dir, overrides })`. */
 	settingsOverrides?: Record<string, unknown>;
 	/** Run after global settings init, before the session is built. */
@@ -83,7 +85,7 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 		"test",
 		options.setToolUIContext,
 		undefined,
-		undefined,
+		options.mcpManager?.(dir),
 		options.eventBus ? eventBus : undefined,
 		term.frame,
 	);

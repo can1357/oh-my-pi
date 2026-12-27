@@ -82,6 +82,7 @@ import type {
 	SessionModeState,
 	ExtensionCustomFactory,
 } from "../extensibility/extensions/types";
+import type { OnScreen, UserOpened } from "../extensibility/extensions/user-wait";
 import type { Skill } from "../extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
 import { rescopeSessionToCwd } from "../session/cwd-rescope";
@@ -286,9 +287,12 @@ import { OAuthManualInputManager } from "./oauth-manual-input";
 import { formatPersistenceNotice } from "./persistence-failure";
 import { hintUsage } from "../utils/usage-counter";
 import {
+	countRunningWork,
 	getInspectableSubagentCount,
 	getRunningSubagentBadgeAgentIds,
 	getRunningSubagentBadgeRegistry,
+	type RunningWork,
+	type WorkText,
 } from "./view-model/overlays/running-subagent-badge";
 import { SessionObserverRegistry } from "../task/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
@@ -346,6 +350,7 @@ import {
 	cfgDisplayUsageItems,
 	cfgDisplaySubagentLivePreview,
 	cfgDisplayToolActivity,
+	cfgDisplayWorkingTime,
 	cfgGitChildRepoDiscovery,
 	cfgGitEnabled,
 	cfgLoopConditionTimeoutMs,
@@ -595,6 +600,7 @@ const cfgLiveUiSettings = combine({
 	"display.stepSummaries": cfgDisplayStepSummaries,
 	"display.usage.enabled": cfgDisplayUsageEnabled,
 	"display.usage.items": cfgDisplayUsageItems,
+	"display.workingTime": cfgDisplayWorkingTime,
 	"display.requestStatusDelaySeconds": cfgDisplayRequestStatusDelaySeconds,
 	"tui.colorfulMarkdown": cfgTuiColorfulMarkdown,
 	"tui.showLinkUrl": cfgTuiShowLinkUrl,
@@ -1018,7 +1024,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		const pills = this.hud.pills;
 		const showAgents = cfgDisplayPinnedAgents.get(this.settings) !== "off";
 		pills.showAgents.set(showAgents);
-		pills.agentsRunning.set(showAgents ? this.#runningSubagentCount : 0);
 		pills.agentsInSession.set(showAgents ? this.#inspectableSubagentCount : 0);
 		this.#syncJobWidgetsListener();
 		const running = this.session.getAsyncJobSnapshot()?.running ?? [];
@@ -1026,7 +1031,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		for (const job of running) {
 			if (job.agentId === undefined) background.add(job.id);
 		}
-		pills.jobsRunning.set(background.size);
 		pills.jobWidgets.set(this.session.getRunningJobWidgets().filter(entry => background.has(entry.id)));
 		this.statusLine.refreshJobs();
 		this.#syncJobLines(running);
@@ -1042,9 +1046,24 @@ export class InteractiveMode implements InteractiveModeContext {
 			})),
 		);
 	}
-	/** Feed the job lines: the main session's live background jobs that run no agent (an agent's job is its card's). */
+	/** What the pills and the status line last counted. */
+	#runningWork: RunningWork = { agents: 0, jobs: 0 };
+	/**
+	 * Feed the job lines (the main session's live background jobs that run no agent: an agent's job is its
+	 * card's) and the pills' and status line's counts, so a job counts as soon as its line shows.
+	 */
 	#syncJobLines(running: readonly AsyncJobSnapshotItem[]): void {
 		const manager = this.session.asyncJobManager;
+		const registry = getRunningSubagentBadgeRegistry(this.collabGuest, AgentRegistry.global());
+		const work = countRunningWork(getRunningSubagentBadgeAgentIds(registry), running);
+		const pills = this.hud.pills;
+		pills.agentsRunning.set(pills.showAgents.peek() ? work.agents : 0);
+		pills.jobsRunning.set(work.jobs);
+		const counted = this.#runningWork;
+		if (counted.agents !== work.agents || counted.jobs !== work.jobs) {
+			this.#runningWork = work;
+			this.statusLine.refreshJobs();
+		}
 		const jobs: AsyncJob[] = [];
 		for (const entry of running) {
 			const job = entry.agentId === undefined ? manager?.getJob(entry.id) : undefined;
@@ -1801,9 +1820,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#toolUiContextSetter = setToolUIContext;
 		this.lspServers = lspServers;
 		this.mcpManager = mcpManager;
-		// An MCP sign-in can wait for the user mid-turn, so it runs as a wait for the user.
-		this.mcpManager?.setAuthHandler((serverName, challenge) =>
-			this.session.waitForUser(() => new MCPCommandController(this).handleMCPAuthChallenge(serverName, challenge)),
+		this.mcpManager?.setAuthHandler((serverName, challenge, waitForUser) =>
+			new MCPCommandController(this).handleMCPAuthChallenge(serverName, challenge, waitForUser),
 		);
 		if (this.mcpManager) {
 			// Every connect reports here, startup or not; a skipped login needs the user's action even under quiet
@@ -1892,7 +1910,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			shimmer: () => cfgMotionResolved.get(this.settings).shimmer,
 			trailer: () => this.#workingRowTrailer(),
-			runStartedAt: () => this.viewSession.runStartedAt,
+			// A collab guest's main run is the host's, known only from its state frames.
+			run: () => {
+				const view = this.viewSession;
+				return (view === this.session && this.collabGuest?.state) || view;
+			},
+			timeOrigin: () => cfgDisplayWorkingTime.get(this.settings),
 			retryHintWanted: () =>
 				!this.collabGuest && !this.viewSession.isStreaming && this.viewSession.hasAbortedToolCallTail,
 			retryKey: () => this.keybindings.keysFor("app.retry")[0] ?? "f5",
@@ -2563,16 +2586,17 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Process-global consent gate (subagents resolve through it); `Settings.instance` persists the decision to disk.
 		setAutoQaConsentHandler(
-			grievance => this.session.waitForUser(() => this.#promptAutoQaConsent(grievance)),
+			grievance =>
+				this.session.waitForUser(onScreen => this.#promptAutoQaConsent(grievance, onScreen), { shownLater: true }),
 			Settings.instance,
 		);
 		// cfg:// writes are confirmed here; this session's changes get the settings panel's side effects.
 		setCfgApprovalHost({
-			// A timed prompt settles on its own, so it stays agent time like a timed `ask`.
 			approve: (request, options) =>
-				askTimeoutMs(this.session.settings) === undefined
-					? this.session.waitForUser(() => this.#promptCfgChange(request, options?.signal))
-					: this.#promptCfgChange(request, options?.signal),
+				this.session.waitForUser(onScreen => this.#promptCfgChange(request, onScreen, options?.signal), {
+					timed: askTimeoutMs(this.session.settings) !== undefined,
+					shownLater: true,
+				}),
 			applied: change => {
 				if (change.settings !== this.session.settings) return;
 				this.#selectorController.handleSettingChange(change.path, change.value);
@@ -3919,6 +3943,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (any("composer.shape")) this.syncComposerShape();
 		if (any("spelling.autocomplete")) this.#wordCompletion.setMethod(cfgSpellingAutocomplete.get(this.settings));
 		if (anyPrefixed("tui.vim")) this.#applyVimModeSetting();
+		if (any("display.workingTime") && this.#working.kind !== undefined) this.#working.ensureTurn();
 		if (any("display.pinnedAgents")) this.applyPinnedAgentsSetting();
 		else if (any("display.subagentLivePreview", "task.showResolvedModelBadge")) this.#renderSubagentList();
 		const composerPrediction = this.#eventController.composerPrediction;
@@ -6135,7 +6160,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					? flattenRichText([template.slice(0, at), initialRich, template.slice(at + 1)])
 					: undefined;
 			const images = input?.images?.length ? input.images : undefined;
-			const options = { synthetic: true, ...(richText ? { richText } : {}) };
+			const options = { synthetic: true, userInitiated: true, ...(richText ? { richText } : {}) };
 			if (this.session.isStreaming) {
 				await this.session.followUp(kickoff, images, options);
 			} else {
@@ -6299,9 +6324,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	/**
 	 * (Re-)open the plan review on the newest `local://<slug>-plan.md` (`/plan-review`). `fromExtension` backs
 	 * `ctx.openPlanReview`: a busy session refuses instead of aborting, an open review is kept, refusals are
-	 * silent. Resolves once a review awaits an answer.
+	 * silent; `userOpened` names the user's own command or link behind it. Resolves once a review awaits an answer.
 	 */
-	async openPlanReview(options?: { fromExtension?: boolean }): Promise<boolean> {
+	async openPlanReview(options?: { fromExtension?: boolean; userOpened?: UserOpened }): Promise<boolean> {
 		const fromExtension = options?.fromExtension === true;
 		const warn = (message: string): void => {
 			if (!fromExtension) this.showWarning(message);
@@ -6332,6 +6357,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			{ planFilePath, title, planExists: true },
 			{
 				abortTurn: !fromExtension,
+				userOpened: fromExtension ? options.userOpened : "plan-review",
 				onOpened: () => {
 					isOpen = true;
 					opened.resolve(true);
@@ -6357,7 +6383,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** `abortTurn: false` skips the turn abort (the review is refused if a turn started); `onOpened` runs once open. */
 	async handlePlanApproval(
 		details: PlanApprovalDetails,
-		options?: { abortTurn?: boolean; onOpened?: () => void },
+		options?: { abortTurn?: boolean; userOpened?: UserOpened; onOpened?: () => void },
 	): Promise<void> {
 		if (!this.planModeEnabled) {
 			this.showWarning("Plan mode is not active.");
@@ -6499,6 +6525,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		const host = this.collabHost;
 		let guestReview: AbortController | undefined;
 		let guestApprovedContent: string | undefined;
+		// The review is a wait while it is on screen here or a guest who can answer has it.
+		const shown = { local: false, guest: false };
+		let reportShown: OnScreen = () => {};
+		const report = (side: "local" | "guest", onScreen: boolean): void => {
+			shown[side] = onScreen;
+			reportShown(shown.local || shown.guest);
+		};
 		const refreshGuestReview = (): void => {
 			guestReview?.abort();
 			const model = this.#planReview;
@@ -6523,11 +6556,16 @@ export class InteractiveMode implements InteractiveModeContext {
 					approval: true,
 				},
 				signal,
-				{ retainOnReconnect: true },
+				{ retainOnReconnect: true, onHeld: held => report("guest", held) },
 			);
+			if (!result) report("guest", false);
 			const current = (): boolean => !signal.aborted && this.#pendingPlanReview === pending;
 			void result?.then(async answer => {
-				if (!current() || answer.kind === "unavailable") return;
+				if (!current()) return;
+				if (answer.kind === "unavailable") {
+					report("guest", false);
+					return;
+				}
 				if (answer.value === undefined) {
 					this.#hidePlanReview(pending);
 					return;
@@ -6612,7 +6650,19 @@ export class InteractiveMode implements InteractiveModeContext {
 			() => requestDelivered.resolve(),
 		);
 		const release = holdBlockedStatus({ state: "blocked", kind: "permission", msg: `Review plan: ${details.title}` });
-		const choice = await choicePromise.finally(() => {
+		// The aborted turn's run is still open when jobs or agents hold it.
+		const review = this.#planReviewOverlayHandle;
+		let stopWatching: (() => void) | undefined;
+		const answered = this.session.waitForUser(
+			onScreen => {
+				reportShown = onScreen;
+				stopWatching = this.shell.watchShown(review?.node, visible => report("local", visible));
+				return choicePromise;
+			},
+			{ userOpened: options?.userOpened, shownLater: true },
+		);
+		const choice = await answered.finally(() => {
+			stopWatching?.();
 			guestReview?.abort();
 			release();
 		});
@@ -6725,7 +6775,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * The report_tool_issue consent popup (mirrored to writable `/collab` guests). Shows the grievance that
 	 * triggered it, with every field that gets sent; a long report is previewed until the user asks for all of it.
 	 */
-	async #promptAutoQaConsent(grievance: AutoQaGrievance): Promise<boolean | null> {
+	async #promptAutoQaConsent(grievance: AutoQaGrievance, onScreen: OnScreen): Promise<boolean | null> {
 		const pool = InteractiveMode.#AUTOQA_CONSENT_PROMPTS;
 		const [headline, body] = pool[Math.floor(Math.random() * pool.length)];
 		let preview = autoQaReportPreview(grievance.report);
@@ -6738,7 +6788,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			const choice = await this.#extensionUiController.showCollabAwareSelector(
 				`${headline}\n${body}\n\n${payload}\n\nYes also sends later reports without asking; review them with \`omp grievances\`.`,
 				preview === undefined ? ["Yes", "No"] : ["Yes", "No", AUTOQA_SHOW_FULL_REPORT],
-				undefined,
+				{ onScreen },
 				{ kind: "permission" },
 			);
 			if (choice !== AUTOQA_SHOW_FULL_REPORT) return choice === "Yes";
@@ -6750,7 +6800,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Ask to approve one `cfg://` change (collab guests too; first answer wins). Dismissal, a turn abort or a stop
 	 * denies; an `ask.timeout` expiry drops the write as `timeout`.
 	 */
-	async #promptCfgChange(request: CfgChangeRequest, callerSignal?: AbortSignal): Promise<CfgApproval> {
+	async #promptCfgChange(
+		request: CfgChangeRequest,
+		onScreen: OnScreen,
+		callerSignal?: AbortSignal,
+	): Promise<CfgApproval> {
 		const headline = request.save
 			? `💾 Your agent wants to save \`${request.path}\` to your config.`
 			: `⚙️ Your agent wants to change \`${request.path}\` for this session.`;
@@ -6769,6 +6823,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			{
 				// A reflexive Enter approves this change only, never the whole session.
 				initialIndex: 1,
+				onScreen,
 				timeout,
 				signal,
 				// An unanswered prompt approves nothing (the selector would auto-pick on expiry).
@@ -7460,6 +7515,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					},
 					...(selected ? { selected } : {}),
 					refresh: tick,
+					columns: () => (this.shell.native() ? undefined : this.shell.size().columns),
 				}),
 			{ mouse: "off", onClose: () => this.#onSheetClosed("jobs") },
 		);
@@ -7571,7 +7627,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Set the working row's label (a function is re-read every frame); no argument restores the default. */
-	setWorkingMessage(message?: string | (() => string)): void {
+	setWorkingMessage(message?: string | (() => string | WorkText)): void {
 		this.#working.setMessage(message);
 	}
 

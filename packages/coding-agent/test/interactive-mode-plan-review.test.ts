@@ -19,6 +19,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { cfgExtensionAssistantTextRenderers } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -261,6 +262,8 @@ describe("InteractiveMode plan review rendering", () => {
 			tempDir.path(),
 			session.sessionManager,
 			modelRegistry,
+			undefined,
+			session.settings,
 		);
 		Object.defineProperty(session, "extensionRunner", { configurable: true, get: () => runner });
 		await mode.initHooksAndCustomTools();
@@ -296,6 +299,46 @@ describe("InteractiveMode plan review rendering", () => {
 	const stubPrompt = () => vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
 	const stubClear = () => vi.spyOn(mode, "handleClearCommand").mockResolvedValue();
 	const pick = (choice: string | undefined) => vi.spyOn(mode, "showPlanReview").mockResolvedValue(choice);
+
+	it.each([
+		["a submitted plan", true, () => approve()],
+		["an extension", true, (runner: ExtensionRunner) => runner.createContext().openPlanReview()],
+		["an extension's command", false, (runner: ExtensionRunner) => runner.createCommandContext().openPlanReview()],
+		["an extension's link", false, (runner: ExtensionRunner) => runner.emitLinkActivate("demo:review")],
+		["/plan-review", false, () => mode.openPlanReview()],
+	] as const)("stops the prompt's time for a review opened by %s: %s", async (_by, counts, openReview) => {
+		await planReady();
+		cfgExtensionAssistantTextRenderers.set(session.settings, true);
+		const openOnClick = async (...args: unknown[]) => void (await (args[1] as ExtensionContext).openPlanReview());
+		const runner = await loadExtensions({
+			...planReviewExtension("opener", () => {}),
+			linkSchemes: ["demo"],
+			handlers: new Map([["link_activate", [openOnClick]]]),
+		});
+		const counted: boolean[] = [];
+		vi.spyOn(session, "waitForUser").mockImplementation((dialog, options) => {
+			counted.push(options?.userOpened === undefined);
+			return dialog(() => {});
+		});
+		pick(undefined);
+		await openReview(runner);
+		await vi.waitFor(() => expect(counted).toEqual([counts]));
+	});
+
+	it("reports a review off the screen while Settings hides it", async () => {
+		await planReady();
+		const shown: boolean[] = [];
+		vi.spyOn(session, "waitForUser").mockImplementation(dialog => dialog(onScreen => void shown.push(onScreen)));
+		const review = approve();
+		await vi.waitFor(() => expect(shown).toEqual([true]));
+		mode.showSettingsSelector();
+		await vi.waitFor(() => expect(shown).toEqual([true, false]));
+		mode.shell.overlays.top()!.close();
+		expect(shown).toEqual([true, false, true]);
+		mode.shell.overlays.closeAll();
+		mode.stop();
+		await review;
+	});
 
 	/** Context usage of `tokens` against `fixedWindow`, or against whatever window the caller measures. */
 	function contextUsage(tokens: number | undefined, fixedWindow?: number) {
