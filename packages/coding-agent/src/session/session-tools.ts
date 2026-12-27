@@ -10,6 +10,7 @@ import {
 	wireToolsHash,
 } from "@oh-my-pi/pi-agent-core";
 import { type Model, toolWireSchema } from "@oh-my-pi/pi-ai";
+import { sameActiveTools } from "@oh-my-pi/pi-agent-core/wire-tools";
 import {
 	isRecord,
 	logger,
@@ -107,7 +108,7 @@ import { resolveToolWireName } from "../utils/tool-wire-name";
 import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
-import { carriesToolChanges } from "@oh-my-pi/pi-ai/utils/tool-carry";
+import { carriesToolChanges, redefinableTools } from "@oh-my-pi/pi-ai/utils/tool-carry";
 import { cfgApplyToolChangesImmediately } from "./context-settings";
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
 import {
@@ -277,6 +278,11 @@ interface SessionToolsOptions {
 	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
 	restoredHead?: PersistedHead;
 	skills?: Skill[];
+	/**
+	 * Whether this session republishes its skills as the process-wide list; false for a session that binds no process
+	 * state, which never publishes it. Default: true.
+	 */
+	publishesSkills?: boolean;
 	initialSkillVisibility?: SkillVisibilitySnapshot;
 	explicitSkills?: Skill[];
 	skillWarnings?: SkillWarning[];
@@ -690,6 +696,8 @@ export class SessionTools {
 	#headDrift = false;
 	/** `provider\0modelId` of models whose provider refused to carry tool changes ({@link noteToolCarryRefused}). */
 	readonly #carryRefused = new Set<string>();
+	/** Models whose provider refused to redefine a declared tool, as `provider\0id`. */
+	readonly #redefinitionRefused = new Set<string>();
 	/**
 	 * {@link SessionToolsHost.forcedSeq} when the heads were last started over (construction or
 	 * {@link restartHeads}): the fold sequence of a head the branch persisted before then.
@@ -790,6 +798,7 @@ export class SessionTools {
 	#ensureGoalRegistered: SessionToolsOptions["ensureGoalRegistered"];
 	#reconcileSettingsGatedTools: SessionToolsOptions["reconcileSettingsGatedTools"];
 	#skills: Skill[];
+	readonly #publishesSkills: boolean;
 	#promptSkills: Skill[];
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
@@ -853,6 +862,7 @@ export class SessionTools {
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
 		this.#skills = options.skills ?? [];
+		this.#publishesSkills = options.publishesSkills !== false;
 		this.#promptSkills = this.#skills;
 		this.#hiddenSkillNames = options.initialSkillVisibility?.hiddenNames ?? NO_HIDDEN_SKILLS;
 		this.#restoredPromptHiddenSkillNames = options.initialSkillVisibility?.promptHiddenNames;
@@ -930,9 +940,14 @@ export class SessionTools {
 	 * Pass the sources built with `prompt`; a prompt built before an appended memory promotion keeps
 	 * the current sources, since promotion only appends a block.
 	 */
-	restoreBaseSystemPrompt(prompt: string[], sources: SystemPromptSources | undefined): void {
+	restoreBaseSystemPrompt(
+		prompt: string[],
+		sources: SystemPromptSources | undefined,
+		options?: { apply?: boolean },
+	): void {
 		this.#baseSystemPrompt = prompt;
 		this.#systemPromptSources = sources;
+		if (options?.apply) this.#applyAgentSystemPrompt(prompt);
 	}
 
 	/** Sources committed with the base prompt; appended blocks (memory promotion) keep them valid. */
@@ -969,9 +984,14 @@ export class SessionTools {
 		return prompt === this.#lastTurnSystemPromptOverride?.prompt ? this.#lastTurnSystemPromptOverride.base : prompt;
 	}
 
-	/** Drops the active per-turn override; later rebuilds fall back to the base prompt. */
-	clearTurnSystemPromptOverride(): void {
+	/**
+	 * Drops the active per-turn override. Turn-end `finally` leaves the override on the
+	 * agent so idle-time `/compact`, handoff, and `/btw` share that turn's cached prefix;
+	 * pass `{ applyBase: true }` on the next turn's commit when no override is returned.
+	 */
+	clearTurnSystemPromptOverride(options?: { applyBase?: boolean }): void {
 		this.#turnSystemPromptOverride = undefined;
+		if (options?.applyBase) this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
@@ -1027,12 +1047,17 @@ export class SessionTools {
 	 * prompt's skill list at the next allowed fold.
 	 */
 	async replaceSkills(skills: readonly Skill[]): Promise<void> {
-		this.#skills = [...skills];
-		if (this.#host.agentKind() === "main") {
-			setActiveSkills(this.#skills);
-		}
+		this.adoptSkills(skills);
 		await this.proposeHeadRefresh();
 		this.#host.notifyCommandMetadataChanged();
+	}
+
+	/** Stores a fixed skill list for a caller that refreshes the head and notifies itself. */
+	adoptSkills(skills: readonly Skill[]): void {
+		this.#skills = [...skills];
+		if (this.#publishesSkills && this.#host.agentKind() === "main") {
+			setActiveSkills(this.#skills);
+		}
 	}
 
 	/** Runs `rediscover`, or joins the rediscovery already in flight, so concurrent misses share one pass. */
@@ -1063,7 +1088,7 @@ export class SessionTools {
 	 * list and the process snapshot stay as they were. The base prompt is not rebuilt here: a rebuild
 	 * re-reads rules and context files, and a read-only miss must not invalidate the prompt cache.
 	 * The process snapshot follows only while it is this session's list, so another session's stays
-	 * published.
+	 * published, and never for a session that does not publish its skills.
 	 */
 	#adoptNewSkills(): Promise<readonly Skill[]> {
 		return this.runToolRegistryMutation(async () => {
@@ -1077,7 +1102,7 @@ export class SessionTools {
 			) {
 				return this.#skills;
 			}
-			const published = getActiveSkills() === this.#skills;
+			const published = this.#publishesSkills && getActiveSkills() === this.#skills;
 			this.#skills = discovered.skills;
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
@@ -1951,9 +1976,9 @@ export class SessionTools {
 
 		this.#notifyToolCommandMountDelta(previousPresented);
 		const currentTools = this.#host.agent.state.tools;
-		if (currentTools.length !== tools.length || currentTools.some((tool, index) => tool !== tools[index])) {
-			this.#host.agent.setTools(tools);
-		}
+		const replaced =
+			currentTools.length !== tools.length || currentTools.some((tool, index) => tool !== tools[index]);
+		if (replaced) this.#host.agent.setTools(tools);
 		this.#host.agent.setStandbyTools(standbyTools(this.#toolRegistry, validToolNames));
 		if (rendered) {
 			this.#commitHead(rendered, foldCause ?? "roster");
@@ -1962,8 +1987,9 @@ export class SessionTools {
 			this.#headSignature = signature;
 			if (!this.#rebuildSystemPrompt) this.#promptSurface = candidate;
 			this.#commitHead(undefined, foldCause ?? "roster");
-		} else if (changed) {
-			this.#headDrift = true;
+		} else if (changed || replaced) {
+			if (changed) this.#headDrift = true;
+			// A replaced tool may differ only in its schema, which the signature leaves out.
 			this.#commitHead(undefined, "tool-change", true);
 		}
 		this.#stepNoticesDue = true;
@@ -2086,26 +2112,39 @@ export class SessionTools {
 	 * against. The only writer of a fold.
 	 *
 	 * `toolsOnly` moves just the tool half, on a model whose API carries mid-conversation tool
-	 * changes ({@link carriesToolChanges}: Anthropic tool controls, OpenAI `additional_tools`): declared tools keep
-	 * their pinned specs, and the prompt, the held drift and the fold sequence stay as they are.
+	 * changes ({@link carriesToolChanges}: Anthropic tool controls, OpenAI `additional_tools`): the prompt, the
+	 * held drift and the fold sequence stay as they are. A declared tool whose spec moved is redefined where the
+	 * API allows ({@link redefinableTools}) and keeps its pinned spec elsewhere. A no-op when nothing moved.
 	 */
 	#commitHead(rendered: RenderedHead | undefined, cause: string, toolsOnly = false): void {
 		const model = this.#host.model();
 		const previous = model ? this.#heads.get(wireModelKey(model)) : undefined;
 		if (toolsOnly) {
 			if (!model || !previous || previous.modelKey !== this.#headModelKey || !this.#carries(model)) return;
-			const wire = this.#host.agent.carryWireTools();
-			// Declared tools keep their pinned specs, so they keep the parameters they were declared with.
+			const redefines = this.#redefinitionRefused.has(`${model.provider}\0${model.id}`)
+				? () => false
+				: redefinableTools(model, this.#host.agent.state.messages);
+			const wire = this.#host.agent.carryWireTools(redefines);
+			const { toolsHash } = headHashes(previous.systemPrompt, wire);
+			if (toolsHash === previous.toolsHash) return;
+			// Where declared tools keep their pinned specs, they keep the parameters they were declared with.
 			const head: CommittedHead = {
 				...previous,
 				wire,
 				activeToolNames: this.getActiveToolNames(),
-				parameterHashes: this.#liveParameterHashes(previous.parameterHashes),
-				toolsHash: headHashes(previous.systemPrompt, wire).toolsHash,
+				// A withdrawn tool stays declared: its hash is kept for when it comes back reshaped.
+				parameterHashes: new Map([
+					...previous.parameterHashes,
+					...this.#liveParameterHashes(name => (redefines(name) ? undefined : previous.parameterHashes.get(name))),
+				]),
+				toolsHash,
 			};
 			this.#heads.set(head.modelKey, head);
-			// The carry declares the roster; a declared tool's changed parameters, once told, still hold.
-			this.#rosterAdvertised = { ...NO_ROSTER_DIFFERENCE, changed: this.#rosterAdvertised.changed };
+			// The carry declares the roster; changed parameters it could not redefine, once told, still hold.
+			this.#rosterAdvertised = {
+				...NO_ROSTER_DIFFERENCE,
+				changed: this.#rosterAdvertised.changed.filter(name => !redefines(name)),
+			};
 			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
 			return;
 		}
@@ -2136,11 +2175,9 @@ export class SessionTools {
 		this.#host.onHeadFolded({ ...this.#foldOf(head), changed, cause });
 	}
 
-	/** {@link parameterHash} of each live tool; names in `kept` keep the hash they were declared with. */
-	#liveParameterHashes(kept?: ReadonlyMap<string, string>): Map<string, string> {
-		return new Map(
-			this.#host.agent.state.tools.map(tool => [tool.name, kept?.get(tool.name) ?? parameterHash(tool)]),
-		);
+	/** {@link parameterHash} of each live tool; a name `kept` answers for keeps the hash it was declared with. */
+	#liveParameterHashes(kept?: (name: string) => string | undefined): Map<string, string> {
+		return new Map(this.#host.agent.state.tools.map(tool => [tool.name, kept?.(tool.name) ?? parameterHash(tool)]));
 	}
 
 	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {
@@ -3004,7 +3041,7 @@ export class SessionTools {
 		this.#skills = discovered.skills;
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
-		if (this.#host.agentKind() === "main") {
+		if (this.#publishesSkills && this.#host.agentKind() === "main") {
 			setActiveSkills(this.#skills);
 		}
 	}
@@ -3229,6 +3266,7 @@ export class SessionTools {
 	proposeHeadRefresh(commitIf?: () => boolean): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			if (!this.#headFoldAllowed(false)) {
+				this.#commitHead(undefined, "tool-change", true);
 				// Held only when it would change what the head sends: a theme or keybinding change
 				// renders the same bytes, and reverting a setting clears what it held.
 				this.#headDrift = await this.#liveHeadDiffers();
@@ -3264,12 +3302,31 @@ export class SessionTools {
 		this.#carryRefused.add(`${provider}\0${modelId}`);
 	}
 
+	/** The provider refused to redefine a declared tool for a model: later changes to one wait for a fold. */
+	noteToolRedefinitionRefused(provider: string, modelId: string): void {
+		this.#redefinitionRefused.add(`${provider}\0${modelId}`);
+	}
+
 	/** Whether live state differs from the committed head and the change is held for a warm cache. */
 	get headChangeHeld(): boolean {
 		return this.#headDrift;
 	}
 
-	/** Whether committing now would change what the current model's head sends. Renders; commits nothing. */
+	/** Whether the current model's provider carries tool changes after the cached prefix. */
+	get carriesToolChanges(): boolean {
+		const model = this.#host.model();
+		return model !== undefined && this.#carries(model);
+	}
+
+	/** Moves the head's tools to the live ones without a fold, as far as the current model's provider carries that. */
+	carryLiveTools(): Promise<void> {
+		return this.runToolRegistryMutation(async () => this.#commitHead(undefined, "tool-change", true));
+	}
+
+	/**
+	 * Whether a fold now would change what the model gets: its prompt, its tools or their form. Specs a
+	 * carried head merely keeps declared do not count. Renders; commits nothing.
+	 */
 	liveHeadDiffers(): Promise<boolean> {
 		return this.runToolRegistryMutation(() => this.#liveHeadDiffers());
 	}
@@ -3287,7 +3344,9 @@ export class SessionTools {
 			return true;
 		}
 		const live = headHashes(prepared?.systemPrompt ?? this.#baseSystemPrompt, wire);
-		return live.promptHash !== head.promptHash || live.toolsHash !== head.toolsHash;
+		if (live.promptHash !== head.promptHash) return true;
+		if (model && wire && head.wire && this.#carries(model)) return !sameActiveTools(head.wire, wire);
+		return live.toolsHash !== head.toolsHash;
 	}
 
 	/** Renders the base prompt for the live tools; committing it folds the head. */

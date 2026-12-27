@@ -64,6 +64,14 @@ on-api "nace-systemone" {
 		judgment-questions-max 512
 	}
 }
+// Ollama refuses more than 64 questions with `questions must contain 1–64
+// fields`, and Ollama Cloud has the same limit
+// (docs.ollama.com/api/systemone).
+on-api "ollama-systemone" {
+	models "*" {
+		judgment-questions-max 64
+	}
+}
 // SubQ Snap 1.3 and its alias take 1-256 questions; the retired ids it routes
 // keep the earlier 128-question limit
 // (docs.subq.ai/endpoints/decisions-api#request).

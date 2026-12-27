@@ -11,6 +11,7 @@ import * as AIError from "../error";
 import type {
 	Api,
 	AssistantMessage,
+	AudioContent,
 	Context,
 	FetchImpl,
 	ImageContent,
@@ -53,7 +54,13 @@ import type {
 	UsageMetadata,
 } from "./google-types";
 import { transformMessages } from "./transform-messages";
-import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import {
+	flattenFallbackMediaBlocks,
+	type InlineVideo,
+	NON_VISION_IMAGE_PLACEHOLDER,
+	sendsAudioInputOnWire,
+	sendsVideoInputOnWire,
+} from "./vision-guard";
 import { assertStreamSucceeded, failStream, finishStream } from "./assistant-stream";
 
 export type {
@@ -66,6 +73,10 @@ export type {
 export { normalizeSchemaForGoogle };
 
 type GoogleApiType = "google-generative-ai" | "google-vertex";
+
+function convertGoogleClipPart({ mimeType, data }: AudioContent | InlineVideo): Part {
+	return { inlineData: { mimeType, data } };
+}
 
 function convertGoogleImagePart(image: ImageContent): Part {
 	if (image.providerFile?.provider === "google" && image.providerFile.uri) {
@@ -223,6 +234,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 	const contents: Content[] = [];
 	const emittedToolCallNames = new Map<string, string>();
 	const callOrder = new FunctionCallOrder();
+	const inlineMedia = { audio: sendsAudioInputOnWire(model), video: sendsVideoInputOnWire(model) };
 
 	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id));
 
@@ -252,11 +264,13 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				const supportsImages = model.input.includes("image");
 				const parts: Part[] = [];
 				let omittedImages = false;
-				for (const item of flattenFallbackMediaBlocks(msg.content)) {
+				for (const item of flattenFallbackMediaBlocks(msg.content, inlineMedia)) {
 					if (item.type === "text") {
 						const text = item.text.toWellFormed();
 						if (text.trim().length === 0) continue;
 						parts.push({ text });
+					} else if (item.type !== "image") {
+						parts.push(convertGoogleClipPart(item));
 					} else if (supportsImages) {
 						parts.push(convertGoogleImagePart(item));
 					} else {
@@ -343,12 +357,13 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				parts,
 			});
 		} else if (msg.role === "toolResult") {
-			// Extract text and image content
 			const supportsImages = model.input.includes("image");
-			const textContent = msg.content.filter((c): c is TextContent => c.type === "text");
+			const content = flattenFallbackMediaBlocks(msg.content, inlineMedia);
+			const textContent = content.filter((c): c is TextContent => c.type === "text");
 			const textResult = textContent.map(c => c.text).join("\n");
-			const imageContent = supportsImages ? msg.content.filter((c): c is ImageContent => c.type === "image") : [];
-			const omittedImages = !supportsImages && msg.content.some((c): c is ImageContent => c.type === "image");
+			const imageContent = supportsImages ? content.filter((c): c is ImageContent => c.type === "image") : [];
+			const omittedImages = !supportsImages && content.some(c => c.type === "image");
+			const clips = content.filter(c => c.type === "audio" || c.type === "video");
 
 			const hasText = textResult.length > 0;
 			const hasImages = imageContent.length > 0;
@@ -364,7 +379,9 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 					? textResult.toWellFormed()
 					: hasImages
 						? "(see attached image)"
-						: "";
+						: clips.length > 0
+							? "(see attached media)"
+							: "";
 
 			const imageParts = imageContent.map(convertGoogleImagePart);
 
@@ -397,6 +414,13 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				pendingToolImages.push({
 					ordinal: callOrder.ordinal(msg.toolCallId),
 					parts: [{ text: "Tool result image:" }, ...imageParts],
+				});
+			}
+			// Audio and video always follow in a user message, which every Gemini takes.
+			if (clips.length > 0) {
+				pendingToolImages.push({
+					ordinal: callOrder.ordinal(msg.toolCallId),
+					parts: [{ text: "Tool result media:" }, ...clips.map(convertGoogleClipPart)],
 				});
 			}
 		}
