@@ -143,6 +143,9 @@ export function resolveCliEntryCmd(): string[] {
 	return [executable, path.resolve(import.meta.dir, "..", "cli.ts")];
 }
 
+/** Where the dev launcher's preload shim (`scripts/omp.ts`) keeps the launcher path as invoked. */
+const DEV_LAUNCHER = Symbol.for("omp.devLauncher");
+
 /**
  * Resolve the command that relaunches omp later: `/restart` re-execs it, and
  * OSC 7577 reports it as the resume command a terminal may run after a reboot.
@@ -157,13 +160,20 @@ export function resolveCliEntryCmd(): string[] {
  * PATH lookup. Never a different `omp` on PATH: a build started by path
  * restarts as itself. On Windows a bare `argv0` names no launcher: `cmd.exe`
  * runs a copy in the current directory before PATH and still passes the bare
- * name, while PowerShell passes the full path. Keep the entry command when no
+ * name, while PowerShell passes the full path. A source run names the dev
+ * launcher (`scripts/omp`) it was started through, except on Windows, which
+ * cannot spawn that shell script. Keep the entry command when no
  * executable launcher is found, and leave workers on
  * {@link resolveExecutablePath} so they stay pinned to the parent build
  * (issues #16262, #19259).
  */
 export function resolveRestartCmd(): string[] {
-	if (!isCompiledBinary()) return resolveCliEntryCmd();
+	if (!isCompiledBinary()) {
+		const launcher = (globalThis as Record<symbol, unknown>)[DEV_LAUNCHER];
+		return process.platform !== "win32" && typeof launcher === "string" && isExecutable(launcher)
+			? [launcher]
+			: resolveCliEntryCmd();
+	}
 	const argv0 = stripWindowsExtendedLengthPathPrefix(restartLauncherArgv0());
 	const isPath = argv0.includes("/") || argv0.includes("\\") || argv0.includes(":");
 	const launcher = isPath

@@ -51,6 +51,7 @@
 - Fixed `read()` of a web URL in an eval cell returning only the first 300 lines or 50 KiB with no sign that the rest was cut, and line ranges ending in a note on how to continue ([#24385](https://github.com/can1357/oh-my-pi/pull/24385) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed a `bash` service that exits with an error before passing its `ready` check showing as a successful call ([#24384](https://github.com/can1357/oh-my-pi/pull/24384) by [@will-bogusz](https://github.com/will-bogusz))
 - On Chromium and cmux tabs, `tab.waitForText` now takes a `RegExp` instead of throwing, and finds a string in any case ([#24405](https://github.com/can1357/oh-my-pi/pull/24405) by [@will-bogusz](https://github.com/will-bogusz))
+- On macOS and Linux, `/restart` and a terminal's session restore now bring back an omp run from source on the checkout its `omp` launcher currently points to, instead of the one it first ran from
 - Fixed `history://` and `session://` views with a `budget` returning no messages when one message at full detail was larger than the budget; only that message is dropped now ([#24421](https://github.com/can1357/oh-my-pi/pull/24421) by [@will-bogusz](https://github.com/will-bogusz))
 - Closing the terminal while a browser sign-in window is open no longer leaves that browser's temporary profile folder behind, nor does an SDK program that exits with a headless tab open ([#24506](https://github.com/can1357/oh-my-pi/pull/24506) by [@will-bogusz](https://github.com/will-bogusz))
 ### Added

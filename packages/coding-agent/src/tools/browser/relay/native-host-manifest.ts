@@ -1,8 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getBrowserRelayInstallRegistryFile, isEnoent } from "@oh-my-pi/pi-utils";
+import { getBrowserRelayInstallRegistryFile, isCompiledBinary, isEnoent } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
-import { resolveRestartCmd } from "../../../subprocess/worker-client";
+import { resolveCliEntryCmd, resolveRestartCmd } from "../../../subprocess/worker-client";
 import { writeFileAtomically } from "../../../utils/atomic-file";
 import { quotePosixArgument, quotePosixArgv } from "../../../utils/shell-quote";
 import { tokenizeShellSegments } from "../../shell-tokenize";
@@ -83,6 +83,14 @@ function manifestPaths(platform: NodeJS.Platform, options: RelayNativeHostOption
 	}).map(browser => path.join(browser.dir, "NativeMessagingHosts", file));
 }
 
+/**
+ * The omp command Chrome starts. A source run names its own checkout, not the dev launcher it was started
+ * through: {@link relayLauncherHeldByAnother} tells checkouts apart by this command.
+ */
+function nativeHostCommand(): string[] {
+	return isCompiledBinary() ? resolveRestartCmd() : resolveCliEntryCmd();
+}
+
 function launcherText(platform: NodeJS.Platform, command: readonly string[], env: LauncherEnv): string {
 	const argv = [...command, "browser-relay", "native-host"];
 	const vars = LAUNCHER_ENV.flatMap(name => {
@@ -115,7 +123,7 @@ function parseLauncherCommand(script: string, platform: NodeJS.Platform): string
  */
 export async function relayLauncherHeldByAnother(
 	dir: string,
-	command: readonly string[] = resolveRestartCmd(),
+	command: readonly string[] = nativeHostCommand(),
 	platform: NodeJS.Platform = process.platform,
 ): Promise<boolean> {
 	const script = await Bun.file(launcherPath(dir, platform))
@@ -150,7 +158,7 @@ async function writeLauncher(
 		});
 	const current = pickLauncherEnv(options.env ?? process.env);
 	const env = keepEnv && prior !== null ? { ...parseLauncherEnv(prior, platform), ...current } : current;
-	const script = launcherText(platform, options.command ?? resolveRestartCmd(), env);
+	const script = launcherText(platform, options.command ?? nativeHostCommand(), env);
 	if (prior !== script) await writeFileAtomically(file, script, 0o700);
 }
 

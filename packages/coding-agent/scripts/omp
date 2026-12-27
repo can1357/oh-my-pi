@@ -15,6 +15,24 @@
 # preload shim alongside this file.
 set -e
 
+# Name this launcher as invoked, before resolving symlinks, so `/restart` and a
+# terminal's session restore follow a repointed symlink to its current build
+# (`resolveRestartCmd`). A terminal may restore with a minimal PATH that has no
+# bun, so name it only when bun is also in a directory searched here.
+bun=bun
+unset OMP_DEV_LAUNCHER
+case $0 in
+/*)
+	for dir in "${HOME}/.bun/bin" "${0%/*}" /opt/homebrew/bin /usr/local/bin /usr/bin; do
+		[ -x "$dir/bun" ] || continue
+		OMP_DEV_LAUNCHER=$0
+		export OMP_DEV_LAUNCHER
+		command -v bun >/dev/null 2>&1 || bun=$dir/bun
+		break
+	done
+	;;
+esac
+
 # Resolve this script's real location even when invoked through a symlink
 # (`$HOME/.bun/bin/omp` -> this file).
 self=$0
@@ -52,9 +70,9 @@ cd "$launch_dir"
 # preserve OMP's identity while still running the development CLI through Bun.
 run_bun() {
 	if [ "${HERDR_ENV:-}" = 1 ] && [ "$(uname -s)" = Darwin ]; then
-		exec -a omp bun "$@"
+		exec -a omp "$bun" "$@"
 	fi
-	exec bun "$@"
+	exec "$bun" "$@"
 }
 
 # Plain timing measures startup without source instrumentation. Match whole

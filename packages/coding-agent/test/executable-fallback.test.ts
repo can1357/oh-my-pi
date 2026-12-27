@@ -131,6 +131,62 @@ process.stdout.write(Bun.spawnSync([exe, "-e", "console.log('running build')"]).
 		},
 	);
 
+	it.skipIf(process.platform === "win32")(
+		"relaunches a source run on the build its launcher symlink now names, even with a minimal PATH",
+		() => {
+			using dir = utils.TempDir.createSync("omp-dev-launcher-");
+			const home = path.join(dir.path(), "home");
+			const devLauncher = path.join(dir.path(), "bin", "omp");
+			const bun = path.join(home, ".bun", "bin", "bun");
+			for (const parent of [path.dirname(devLauncher), path.dirname(bun)]) fs.mkdirSync(parent, { recursive: true });
+			fs.symlinkSync(process.execPath, bun);
+			// Stands in for the CLI: reports what /restart would run and what a program omp starts inherits.
+			const probe = `import * as fs from "node:fs";
+import { resolveCliEntryCmd, resolveRestartCmd } from ${JSON.stringify(path.join(import.meta.dir, "../src/subprocess/worker-client"))};
+const restart = resolveRestartCmd();
+const printEnv = "process.stdout.write(JSON.stringify([process.env.OMP_DEV_LAUNCHER ?? null, process.env.PATH]))";
+const child = JSON.parse(Bun.spawnSync([process.execPath, "-e", printEnv], { env: Bun.env }).stdout.toString());
+fs.rmSync(${JSON.stringify(devLauncher)});
+const withoutLauncher = Bun.deepEquals(resolveRestartCmd(), resolveCliEntryCmd());
+console.log(JSON.stringify({ build: import.meta.path.split("/").at(-3), restart, child, withoutLauncher }));`;
+			for (const build of ["old", "new"]) {
+				for (const script of ["omp", "omp.ts"]) {
+					const copy = path.join(dir.path(), build, "scripts", script);
+					fs.mkdirSync(path.dirname(copy), { recursive: true });
+					fs.copyFileSync(path.join(import.meta.dir, "../scripts", script), copy);
+				}
+				fs.symlinkSync(
+					path.join(import.meta.dir, "../../../node_modules"),
+					path.join(dir.path(), build, "node_modules"),
+				);
+				fs.mkdirSync(path.join(dir.path(), build, "src"));
+				fs.writeFileSync(path.join(dir.path(), build, "src", "cli.ts"), probe);
+			}
+			const launch = (build: string, cmd: string[], PATH: string) => {
+				fs.symlinkSync(path.join(dir.path(), build, "scripts", "omp"), devLauncher);
+				const run = Bun.spawnSync(cmd, { cwd: home, env: { HOME: home, PATH } });
+				expect(run.stderr.toString()).toBe("");
+				return JSON.parse(run.stdout.toString());
+			};
+
+			const fullPath = `${path.dirname(bun)}:/usr/bin:/bin`;
+			const first = launch("old", [devLauncher], fullPath);
+			expect(first).toEqual({
+				build: "old",
+				restart: [devLauncher],
+				child: [null, fullPath],
+				withoutLauncher: true,
+			});
+			expect(launch("new", first.restart, "/usr/bin:/bin")).toEqual({
+				build: "new",
+				restart: [devLauncher],
+				child: [null, "/usr/bin:/bin"],
+				withoutLauncher: true,
+			});
+		},
+		30_000,
+	);
+
 	// cmd.exe runs `omp` from the current directory before PATH and passes argv0 as typed, so on
 	// Windows a bare argv0 cannot say which copy is running.
 	it.skipIf(process.platform !== "win32")("restarts a bare-named Windows launch as itself", () => {
