@@ -1219,7 +1219,7 @@ async function summarizeConversationWindow(
  * Run `check` on a summary `response` gave for `context`. The fix question goes
  * out as the next user turn after `response`, with the same request options, so
  * the fix request extends the summary request's prefix (cacheable where the
- * provider caches prompts). Fixes must keep the summary within the request's
+ * provider caches prompts). A fix that lengthens the summary must keep it within the request's
  * `maxTokens`. A live session takes no second request, and neither does a request
  * whose deadline has passed, so unseen numbers are blanked unasked. Without a check,
  * or when `context` shows content the check cannot read, the summary is returned as

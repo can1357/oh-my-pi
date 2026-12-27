@@ -631,7 +631,7 @@ describe("AgentSession handoff", () => {
 			// The writer's fix reply fails, so the fabricated count is blanked.
 			return options.numberCheck.verify(
 				"## Goal\n- 9731 files left",
-				compactionModule.numbersSeenIn([]),
+				new compactionModule.SeenNumbers([]),
 				async () => undefined,
 			);
 		});

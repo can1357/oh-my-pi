@@ -4,9 +4,9 @@
  * A compaction summary or handoff document is all the agent keeps of the turns
  * it replaces, so a number in it that the summarizer never saw (a miscopy, or
  * the writer's own sum) becomes a fact the agent cannot check. The check
- * extracts every number the summary writes, compares it with the numbers in
- * the input the summarizer was sent, names the unseen ones back to the writer
- * once in the same request fork, and blanks any still unseen to `?`.
+ * looks for every number the summary states in the input the summarizer was
+ * sent, names the unseen ones back to the writer once in the same request
+ * fork, and blanks any still unseen to `?`.
  *
  * Blanking a correct number is worse than missing a wrong one: whatever the
  * check cannot read clearly stays as written.
@@ -14,6 +14,7 @@
  * Based on the approach in nace-ai/intern.
  */
 import { type Context, type Message, toolWireSchema } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import summaryNumberFixPrompt from "./prompts/summary-number-fix.md" with { type: "text" };
 
@@ -25,26 +26,26 @@ export interface NumberCheckReport {
 	blanked: string[];
 }
 
-/** Numbers as the input shows them, anywhere: `1234.5`, `.5`, `60_000`, `18.20.2`, digits inside identifiers. */
-const SHOWN = /\.?\d+(?:[._]\d+)*/g;
-/** Digits grouped by thousands, which {@link SHOWN} reads in pieces. */
-const SHOWN_GROUPED = /\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?/g;
+/** What may join two digit groups of one number in the input: one character, but no ASCII letter, tab or line break. */
+const GAP = String.raw`[^\dA-Za-z\t\r\n]`;
 const UNIT = String.raw`(?:KiB|MiB|GiB|TiB|KB|MB|GB|TB|ms|us|ns|px|[%smhdBkKMGx])`;
 /**
  * A number the summary states: a standalone one, with at most one unit suffix (`88.4%`, `4KB`, `3x`). Digits in or
  * joined to a word are not (`IPv6`, `v22.1`, `HTTP/2`, `3.13rc1`, a hash), nor is what follows the first number of a
- * ratio, range or date. Comma-joined digits are one token, read by {@link SeenNumbers.has}. A sign is not part of it:
- * the input shows `45 deletions(-)` for `-45`, and `tail -50` for 50 lines.
+ * ratio, range or date, whichever dash or colon joins them (`2024–25`, `80%-90%`, `14:05`). Comma-joined digits are one
+ * token, read by {@link SeenNumbers.has}. A sign is not part of it: the input shows `45 deletions(-)` for `-45`, and
+ * `tail -50` for 50 lines.
  */
 const STATED = new RegExp(
-	String.raw`(?<![\p{L}\p{N}_./]|[\p{L}\p{N}_./\-]-)\d+(?:[.,]\d+)*(?=${UNIT}(?![\p{L}\p{N}_])|(?![\p{L}\p{N}_]|[.,]\d))`,
+	String.raw`(?<![\p{L}\p{N}_./]|\d,|[\p{L}\p{N}_./\-][\-\u2010\u2011]|\d${UNIT}?[\p{Pd}\u2212~:])\d+(?:[.,]\d+)*(?=${UNIT}(?![\p{L}\p{N}_])|(?![\p{L}\p{N}_]|[.,]\d))`,
 	"gu",
 );
 /**
  * Where a line's content starts: after list, quote, checkbox, heading and emphasis markers, and after the line's own
- * number (`2.`, `- [ ] 3)`, `**4.**`, `### 1.2 Scope`), which is structure, not a value.
+ * number (`2.`, `- [ ] 3)`, `**4.**`, `### 1.2 Scope`, `## **10:** Next`), which is structure, not a value.
  */
-const LEAD = /^(?:[\s>*_#+-]|\[[ xX]\]|\d{1,3}(?:\.\d{1,3})*[.)](?=[\s*_])|(?<=#\s+)\d{1,3}(?:\.\d{1,3})*(?=\s))*/;
+const LEAD =
+	/^(?:[\s>*_#+-]|\[[ xX]\]|\d{1,3}(?:\.\d{1,3})*[.)](?=[\s*_]|$)|(?<=#[\s*_]+)\d{1,3}(?:\.\d{1,3})*(?=[\s*_:\p{Pd}]|$))*/u;
 /** A fenced code block's opening or closing line, from its content. With a later backtick it is a code span. */
 const FENCE = /^(`{3,}(?!.*`)|~{3,})/;
 /** An inline code span. */
@@ -95,52 +96,64 @@ function numberTokens(text: string): NumberToken[] {
 	return tokens;
 }
 
-/** `1,234.50`, `1_234.5` and `1234.5` are one number; a dotted version (`1.10.0`) is kept as written. */
-function numberValue(number: string): string {
-	let plain = number.replace(/[,_]/g, "");
-	if (plain.split(".").length === 2) plain = plain.replace(/0+$/, "").replace(/\.$/, "");
-	plain = plain.replace(/^0+(?=\d)/, "");
-	return plain === "" || plain.startsWith(".") ? `0${plain}` : plain;
+/**
+ * Where an input shows `number`: its digit groups in the same order, with one {@link GAP} or none at each join and no
+ * further digit at either end. An undivided integer may be grouped by thousands. Leading zeros do not count, nor do
+ * those that end a decimal.
+ */
+function shownPattern(number: string): RegExp {
+	const join = (groups: string) => groups.replace(/[.,]/g, `${GAP}?`);
+	const grouped = number.replace(/^0+(?=\d)/, "").replace(/^\d{4,}/, run => {
+		const head = run.length % 3 || 3;
+		return run.slice(0, head) + run.slice(head).replace(/\d{3}/g, ",$&");
+	});
+	let form = join(grouped);
+	const decimal = /^([\d,]+)\.(\d+)$/.exec(grouped);
+	if (decimal) {
+		const fraction = decimal[2].replace(/0+$/, "");
+		// `0.5` may be shown as `.5`, but not as the `05` of a date.
+		if (fraction && decimal[1] === "0") form = `(?:0${GAP}|\\.)${fraction}0*`;
+		else form += `|${join(decimal[1])}${fraction && `${GAP}${fraction}0*`}`;
+	}
+	// Seven digits or more may be the start of a longer commit hash.
+	return new RegExp(`(?<!\\d)0*(?:${form})${/^\d{7,}$/.test(number) ? "" : "(?!\\d)"}`);
 }
 
-/** The numbers an input shows, read as loosely as possible: a wider set can only make the check keep more. */
+/** Looks up stated numbers in the texts of an input. */
 export class SeenNumbers {
-	readonly #values = new Set<string>();
+	readonly #texts: readonly string[];
+	readonly #known = new Map<string, boolean>();
 
-	add(text: string): void {
-		for (const [number] of text.matchAll(SHOWN)) {
-			this.#values.add(numberValue(number));
-			for (const digits of number.split(/[._]/)) this.#values.add(numberValue(digits));
-			// `22.11` is short for `22.11.0`.
-			const parts = number.split(".", 4);
-			for (let end = 2; end < parts.length; end++) this.#values.add(numberValue(parts.slice(0, end).join(".")));
-		}
-		for (const [number] of text.matchAll(SHOWN_GROUPED)) this.#values.add(numberValue(number));
+	constructor(texts: Iterable<string>) {
+		this.#texts = [...texts];
 	}
 
 	/** Whether the input showed `number`, or the check cannot tell that it did not. */
 	has(number: string): boolean {
 		// One digit is too little to go by: the input spells such counts out, or shows that many things.
-		const value = numberValue(number);
-		if (number.length === 1 || this.#values.has(value)) return true;
-		// `120,126` may be a packed list of numbers the input shows apart; no list item starts like the `000` of `5,000`.
-		if (number.includes(",")) return !/,0\d/.test(number) && number.split(",").every(item => this.has(item));
-		// A commit hash may be cut to its leading digits.
-		if (number.length >= 7 && !number.includes(".")) {
-			for (const shown of this.#values) if (shown.startsWith(value)) return true;
+		if (number.length === 1) return true;
+		let known = this.#known.get(number);
+		if (known === undefined) {
+			const pattern = shownPattern(number);
+			known =
+				this.#texts.some(text => pattern.test(text)) ||
+				// `120,126` may be a packed list of numbers the input shows apart, but `5,000` is one number.
+				(number.includes(",") &&
+					!/^[1-9]\d{0,2}(?:,\d{3})*,0\d\d(?:,\d{3})*(?:\.\d+)?$/.test(number) &&
+					number.split(",").every(item => this.has(item)));
+			this.#known.set(number, known);
 		}
-		return false;
+		return known;
 	}
 }
 
-/** Every number in `texts`. */
-export function numbersSeenIn(texts: Iterable<string>): SeenNumbers {
-	const seen = new SeenNumbers();
-	for (const text of texts) seen.add(text);
-	return seen;
-}
-
 function* messageTexts(message: Message): Generator<string> {
+	if (message.role === "toolResult" && message.providerMetadata && message.providerMetadata.type !== "computer") {
+		// Providers with native video tools send this in place of the content.
+		const metadata = message.providerMetadata;
+		yield typeof metadata.output === "string" ? metadata.output : JSON.stringify(metadata.output);
+		if (metadata.type === "video_read" && metadata.note) yield metadata.note;
+	}
 	if (typeof message.content === "string") {
 		yield message.content;
 		return;
@@ -162,10 +175,13 @@ function* messageTexts(message: Message): Generator<string> {
 
 function* contextTexts(context: Context): Generator<string> {
 	if (context.systemPrompt) yield* context.systemPrompt;
-	// The provider sends each tool's description and its parameter schema (descriptions, enums, bounds).
-	for (const tool of context.tools ?? []) {
-		yield tool.description;
-		yield JSON.stringify(toolWireSchema(tool));
+	// The provider sends each tool's description and its parameter schema (descriptions, enums, bounds), and Anthropic
+	// also those of withdrawn and redefined tools.
+	for (const tools of [context.tools, context.inactiveTools, context.supersededTools]) {
+		for (const tool of tools ?? []) {
+			yield tool.description;
+			yield JSON.stringify(toolWireSchema(tool));
+		}
 	}
 	for (const message of context.messages) yield* messageTexts(message);
 }
@@ -204,7 +220,7 @@ function showsUnreadableContent(message: Message): boolean {
  * cannot read: any number may come from there, so none can be called unseen.
  */
 export function numbersSeenInContext(context: Context): SeenNumbers | undefined {
-	return context.messages.some(showsUnreadableContent) ? undefined : numbersSeenIn(contextTexts(context));
+	return context.messages.some(showsUnreadableContent) ? undefined : new SeenNumbers(contextTexts(context));
 }
 
 /** The numbers `text` states that `seen` lacks, as `text` writes them, sorted and unique. */
@@ -270,9 +286,9 @@ export class SummaryNumberCheck {
 	 * `summary` with numbers its input never showed fixed by one `requestFix` round, and those
 	 * still unseen blanked. `requestFix` sends the fix prompt in the summary request's own fork
 	 * and returns the reply text; a failed or empty reply skips straight to blanking, unless
-	 * `signal`, the caller's cancel, is aborted: that alone propagates. `fits`
-	 * bounds the fixed summary to the original request's output budget: fixes that overrun it
-	 * or empty it are dropped and the original summary is blanked instead.
+	 * `signal`, the caller's cancel, is aborted: that alone propagates. `fits` bounds a fixed
+	 * summary that grew to the original request's output budget: fixes that overrun it or empty
+	 * the summary are dropped and the original is blanked instead.
 	 */
 	async verify(
 		summary: string,
@@ -294,15 +310,17 @@ export class SummaryNumberCheck {
 			const reply = await requestFix(prompt.render(summaryNumberFixPrompt, { items }));
 			if (reply) {
 				const fixed = applyNumberFixes(summary, reply, new Set(tokens.map(token => token.lineIndex)));
-				if (fixed.trim() && (!fits || fits(fixed))) text = fixed;
+				const inBudget = fixed.length <= summary.length || !fits || fits(fixed);
+				if (fixed.trim() && inBudget) text = fixed;
 			}
 		} catch (error) {
-			if (signal?.aborted) throw error;
-			logger.warn("Summary number fix request failed; blanking unseen numbers", {
-				error: error instanceof Error ? error.message : String(error),
-			});
+			if (!signal?.aborted) {
+				logger.warn("Summary number fix request failed; blanking unseen numbers", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
 		}
-		signal?.throwIfAborted();
+		if (signal?.aborted) throw new AIError.AbortError("Summary number check aborted", { cause: signal.reason });
 		const left = unseenNumbers(text, seen);
 		// A fix line may itself write a number the input never showed; it is unseen and blanked too.
 		for (const number of [...flagged, ...left]) this.#unseen.add(number);

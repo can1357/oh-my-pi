@@ -7,11 +7,19 @@ import {
 	DEFAULT_COMPACTION_SETTINGS,
 	generateHandoffFromContext,
 	generateSummary,
-	numbersSeenIn,
+	SeenNumbers,
 	SummaryNumberCheck,
 	unseenNumbers,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Context, ImageContent, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	Context,
+	ImageContent,
+	Message,
+	Model,
+	SimpleStreamOptions,
+	ToolResultProviderMetadata,
+} from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { Type } from "@sinclair/typebox";
@@ -154,7 +162,7 @@ describe("compaction.numberCheck", () => {
 	});
 
 	test("leaves digits inside identifiers alone", () => {
-		const seen = numbersSeenIn(["edited src/auth/oauth2.ts at commit 9f3c2e1a7b, tests pass"]);
+		const seen = new SeenNumbers(["edited src/auth/oauth2.ts at commit 9f3c2e1a7b, tests pass"]);
 		const summary = "tokens are base64url, served over HTTP/2 on IPv6\n- Model: claude-sonnet-4-5";
 
 		expect(unseenNumbers(summary, seen)).toEqual([]);
@@ -164,16 +172,16 @@ describe("compaction.numberCheck", () => {
 	test("reads a long digit run in linear time and keeps its versions and lists", () => {
 		const run = "1".repeat(60_000);
 		const start = performance.now();
-		const seen = numbersSeenIn([`value ${run} then 18.20.2 and ids 120, 126`]);
-		expect(performance.now() - start).toBeLessThan(1_000);
-
+		const seen = new SeenNumbers([`value ${run} then 18.20.2 and ids 120, 126`]);
 		expect(seen.has(run)).toBe(true);
 		expect(seen.has("18.20.2")).toBe(true);
 		expect(seen.has("120,126")).toBe(true);
+		expect(seen.has("111,112")).toBe(false);
+		expect(performance.now() - start).toBeLessThan(1_000);
 	});
 
 	test("skips code but still checks standalone numbers with units and versions", () => {
-		const seen = numbersSeenIn(["upgraded to 18.20.2; bundle is 4KB, 3x smaller, 12ms load"]);
+		const seen = new SeenNumbers(["upgraded to 18.20.2; bundle is 4KB, 3x smaller, 12ms load"]);
 		const summary = [
 			"- ran `sleep 9999` first",
 			"```sh",
@@ -252,7 +260,7 @@ describe("compaction.numberCheck", () => {
 	});
 
 	test("checks a number without its sign, which the input may write in another way", () => {
-		const seen = numbersSeenIn([
+		const seen = new SeenNumbers([
 			"3 files changed, 120 insertions(+), 45 deletions(-)",
 			"temperature \u221212, range 27-39 on claude-sonnet-4-5",
 			JSON.stringify({ command: "tail -50 build.log", content: "offsets:\n-17" }),
@@ -272,13 +280,13 @@ describe("compaction.numberCheck", () => {
 	])("leaves code in %s as written and checks the prose after it", (_label, open, code, close) => {
 		const block = [open, code, close].join("\n");
 
-		expect(blankUnseenNumbers(`${block}\n2. Expect 9999 passes`, numbersSeenIn(["run the suite"]))).toBe(
+		expect(blankUnseenNumbers(`${block}\n2. Expect 9999 passes`, new SeenNumbers(["run the suite"]))).toBe(
 			`${block}\n2. Expect ? passes`,
 		);
 	});
 
 	test("does not take a line that starts with an inline code span for a fence", () => {
-		expect(blankUnseenNumbers("```exit 11``` was the result\n- 9999 pass", numbersSeenIn(["run it"]))).toBe(
+		expect(blankUnseenNumbers("```exit 11``` was the result\n- 9999 pass", new SeenNumbers(["run it"]))).toBe(
 			"```exit 11``` was the result\n- ? pass",
 		);
 	});
@@ -286,11 +294,11 @@ describe("compaction.numberCheck", () => {
 	test("reads a list spread over lines in tool arguments", () => {
 		const content = "export const ids = [\n\t120,\n\t126,\n];";
 
-		expect(unseenNumbers("ids 120,126", numbersSeenIn([JSON.stringify({ content })]))).toEqual([]);
+		expect(unseenNumbers("ids 120,126", new SeenNumbers([JSON.stringify({ content })]))).toEqual([]);
 	});
 
 	test("keeps the leading part of a version or commit hash the input shows", () => {
-		const seen = numbersSeenIn([
+		const seen = new SeenNumbers([
 			"node v22.11.0 and react 19.1.0 installed",
 			"commit 6528769389ae0c7ab78b5ea1e4104c0ff5547ed6",
 		]);
@@ -300,7 +308,7 @@ describe("compaction.numberCheck", () => {
 	});
 
 	test("reads the input's digit separators, bare decimals and compact lists by value", () => {
-		const seen = numbersSeenIn(["TIMEOUT = 60_000; opacity: .5", JSON.stringify({ retryOn: [429, 500, 503] })]);
+		const seen = new SeenNumbers(["TIMEOUT = 60_000; opacity: .5", JSON.stringify({ retryOn: [429, 500, 503] })]);
 
 		expect(unseenNumbers("60,000 ms / 60000, opacity 0.5, retries on 429, 500 and 503", seen)).toEqual([]);
 		expect(unseenNumbers("60,001 ms, opacity 0.6, retries on 502", seen)).toEqual(["0.6", "502", "60,001"]);
@@ -309,14 +317,214 @@ describe("compaction.numberCheck", () => {
 	test("leaves what it cannot read as one plain number", () => {
 		const summary = "3.13rc1, v22.12.0, 1,234tok, 59.94fps, 2026-11-28, 2 of the 5 files";
 
-		expect(blankUnseenNumbers(summary, numbersSeenIn(["in 2026"]))).toBe(summary);
+		expect(blankUnseenNumbers(summary, new SeenNumbers(["in 2026"]))).toBe(summary);
 	});
 
 	test("reads comma-joined digits as a grouped value or as a list of numbers the input shows", () => {
-		const seen = numbersSeenIn(["ids 120, 126 and 12", "then 13", "rows 538791,481979", "total 1234567.80, limit 5"]);
+		const seen = new SeenNumbers([
+			"ids 120, 126 and 12",
+			"then 13",
+			"rows 538791,481979",
+			"total 1234567.80, limit 5",
+		]);
 
 		expect(unseenNumbers("ids 120,126 and 12,13; rows 538791,481979; total 1,234,567.8", seen)).toEqual([]);
 		expect(unseenNumbers("ids 120,127, joined 1213, limit 5,000", seen)).toEqual(["120,127", "1213", "5,000"]);
+	});
+
+	test.each([
+		["a decimal comma", "Fehlerquote 1,05 %"],
+		["zero-padded list items", "minutes 01,02,03"],
+		["a decimal comma after grouping dots", "1.234,05 EUR"],
+		["lakh grouping", "1,00,000 rows"],
+	])("keeps %s copied from the input", (_label, text) => {
+		expect(blankUnseenNumbers(text, new SeenNumbers([text]))).toBe(text);
+	});
+
+	test("reads a number that follows a dot in the input without that dot", () => {
+		const seen = new SeenNumbers([
+			"tests/test_a.py ....73.25s",
+			"libssl.so.1.1.1",
+			"range 0.5..1.75",
+			"app.4.12.3.tgz",
+			"wheel_3.11_20.whl",
+		]);
+
+		expect(unseenNumbers("took 73.25s, libssl 1.1.1 (1.1), up to 1.75, app 4.12.3, py 3.11", seen)).toEqual([]);
+		expect(unseenNumbers("took 73.26s, libssl 1.1.2", seen)).toEqual(["1.1.2", "73.26"]);
+	});
+
+	test.each([
+		["an en dash", "covers 2024\u201325"],
+		["an em dash", "covers 2024\u201425"],
+		["a non-breaking hyphen", "covers 2024\u201125"],
+		["a colon", "covers 2024:25"],
+		["a hyphen after a unit", "covers 2024%-25%"],
+		["a grouped end", "covers 2024\u20139,300"],
+	])("does not check the end of a range or ratio written with %s", (_label, summary) => {
+		expect(blankUnseenNumbers(summary, new SeenNumbers(["covers 2024-2025"]))).toBe(summary);
+	});
+
+	test("still checks a number that a dash or colon sets off from a word", () => {
+		expect(blankUnseenNumbers("passed:4871, done\u20144872 left, run 12: 4873", new SeenNumbers(["run 12"]))).toBe(
+			"passed:?, done\u2014? left, run 12: ?",
+		);
+	});
+
+	test.each([
+		"### 1.2: Scope",
+		"## 10: Next",
+		"### 1.2",
+		"### 10.",
+		"## **10** Next",
+		"## **1.2: Scope**",
+		"## 10\u2014Next",
+	])("leaves the section number of the heading %p alone", heading => {
+		expect(blankUnseenNumbers(`${heading}\n- 9999 pass`, new SeenNumbers(["run it"]))).toBe(`${heading}\n- ? pass`);
+	});
+
+	test("reports a cancel during the fix request as an abort, whatever its reason", async () => {
+		const controller = new AbortController();
+		let calls = 0;
+		const result = generateSummary(
+			messages,
+			getModel(),
+			16_384,
+			"test-key",
+			controller.signal,
+			undefined,
+			undefined,
+			{
+				completeImpl: async () => {
+					if (++calls === 1) return reply("- 4871 tests pass");
+					controller.abort("Interrupted by user");
+					return reply("", "aborted");
+				},
+				oneshotRetry: false,
+				numberCheck: new SummaryNumberCheck(),
+			},
+		);
+
+		const error = await result.catch((reason: unknown) => reason);
+		expect(calls).toBe(2);
+		expect(error).toMatchObject({ name: "AbortError", cause: "Interrupted by user" });
+	});
+
+	test.each<[string, ToolResultProviderMetadata, string]>([
+		[
+			"video metadata",
+			{
+				type: "video_metadata",
+				execution: "client",
+				output: { duration_seconds: 90.52, width: 1920, height: 1080, has_audio: true },
+			},
+			"clip runs 90.52s",
+		],
+		[
+			"a video read's note",
+			{ type: "video_read", execution: "client", output: "No frames.", note: "The clip ends at 88.25s." },
+			"clip ends at 88.25s",
+		],
+	])("counts numbers a handoff request sends as %s", async (_label, providerMetadata, line) => {
+		const mock = writer(`## Goal\n${line}`);
+		const check = new SummaryNumberCheck();
+		const message: Message = {
+			role: "toolResult",
+			toolCallId: "call",
+			toolName: "video_read",
+			content: [{ type: "text", text: "1m30s" }],
+			providerMetadata,
+			isError: false,
+			timestamp: 1,
+		};
+
+		const document = await generateHandoffFromContext({ messages: [message] }, getModel(), {
+			streamOptions: { apiKey: "test-key" },
+			completeImpl: mock.completeImpl,
+			numberCheck: check,
+		});
+
+		expect(document).toBe(`## Goal\n${line}`);
+		expect(mock.calls).toHaveLength(1);
+		expect(check.report).toBeUndefined();
+	});
+
+	test.each([
+		[
+			"an address with a port after a dot",
+			"tcp4 0 0 127.0.0.1.5432 *.* LISTEN",
+			"Postgres listens on 127.0.0.1:5432",
+		],
+		["tcpdump addresses", "IP 192.168.1.10.54321 > 10.0.0.5.443", "192.168.1.10 to 10.0.0.5"],
+		["a hyphenated model id", "model: claude-sonnet-4-5", "runs on Claude Sonnet 4.5"],
+		["a hyphenated image name", "image: ubuntu-22-04", "Ubuntu 22.04"],
+		["thousands grouped by a space", "limit is 10 000 requests", "limit is 10,000 requests"],
+		["thousands grouped by a no-break space", "limit is 10\u00a0000 requests", "limit is 10,000 or 10000 requests"],
+		["thousands grouped by an apostrophe", "limit is 10'000 requests", "limit is 10,000 requests"],
+		["thousands grouped by a dot", "limit is 10.000 requests", "limit is 10,000 requests"],
+		["ungrouped thousands", "limit is 10000 requests", "limit is 10,000 requests"],
+		["a version without a separator", "cp311-manylinux wheel", "Python 3.11"],
+		["the start of a version", "node 22.11.0", "Node 22.11"],
+	])("keeps a number the input writes as %s", (_label, input, summary) => {
+		expect(blankUnseenNumbers(summary, new SeenNumbers([input]))).toBe(summary);
+	});
+
+	test.each([
+		["transposed digits", "4817 passed", "4871 passed", "? passed"],
+		["a changed decimal", "took 73.25s", "took 73.52s", "took ?s"],
+		["a round thousand of a small number", "limit 5", "limit 5,000", "limit ?"],
+		["a wrong round thousand", "limit is 10 000", "limit is 20,000 or 100,000", "limit is ? or ?"],
+		["a part of a longer number", "id 548172, 73.255s", "id 4817, 73.25s", "id ?, ?s"],
+		["a changed address", "127.0.0.1.5432", "at 127.0.0.2", "at ?"],
+		["groups that end one line and start the next", "exit 12\n5 left", "took 12.5s", "took ?s"],
+		["the end of a date", "on 2026-12-05", "ratio 0.5", "ratio ?"],
+	])("still blanks %s", (_label, input, summary, blanked) => {
+		expect(blankUnseenNumbers(summary, new SeenNumbers([input]))).toBe(blanked);
+	});
+
+	test("counts numbers in the definitions of withdrawn and redefined tools", async () => {
+		const tool = (name: string, description: string) => ({ name, description, parameters: Type.Object({}) });
+		const context: Context = {
+			inactiveTools: [tool("search", "At most 250 results.")],
+			supersededTools: [tool("fetch", "Stops after 975 lines.")],
+			messages: [{ role: "user", content: "search the repo", timestamp: 1 }],
+		};
+		const mock = writer("## Goal\nsearch caps at 250 results, fetch at 975 lines");
+
+		const document = await generateHandoffFromContext(context, getModel(), {
+			streamOptions: { apiKey: "test-key" },
+			completeImpl: mock.completeImpl,
+			numberCheck: new SummaryNumberCheck(),
+		});
+
+		expect(document).toBe("## Goal\nsearch caps at 250 results, fetch at 975 lines");
+		expect(mock.calls).toHaveLength(1);
+	});
+
+	test("applies a fix that does not lengthen a document over the budget in bytes on Gemini 4", async () => {
+		const prose = "and every other suite passed too ".repeat(20);
+		const mock = writer(
+			`- 4871 pass ${prose}end`,
+			reply(`OLD: - 4871 pass ${prose}end\nNEW: - 4817 pass ${prose}end`),
+		);
+		const result = await generateSummary(
+			messages,
+			getBundledModel("google", "gemini-4-argon"),
+			16_384,
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			{
+				completeImpl: mock.completeImpl,
+				oneshotRetry: false,
+				numberCheck: new SummaryNumberCheck(),
+				summaryMaxTokens: 256,
+			},
+		);
+
+		expect(mock.calls[0].options.maxTokens).toBe(256);
+		expect(result).toBe(`- 4817 pass ${prose}end`);
 	});
 
 	test("the fix round leaves fenced code alone and cannot open a fence", async () => {
