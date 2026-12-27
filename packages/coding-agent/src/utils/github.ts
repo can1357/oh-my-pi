@@ -8,6 +8,8 @@ export interface GhCommandOptions {
 	repoProvided?: boolean;
 	/** Trim captured output (default true). */
 	trimOutput?: boolean;
+	/** The command only reads, so it is tried once more when its connection dropped or never opened. */
+	readOnly?: boolean;
 }
 
 /** Deadline for `gh` subprocesses spawned by the coding agent. */
@@ -94,23 +96,22 @@ export const github = {
 	},
 
 	/** Run a raw `gh` CLI command. Does not throw on non-zero exit. */
-	run(cwd: string, args: string[], signal?: AbortSignal, options?: GhCommandOptions): Promise<ForgeCliResult> {
-		return runForgeCli(GH_SPEC, cwd, args, signal, options?.trimOutput !== false);
+	async run(cwd: string, args: string[], signal?: AbortSignal, options?: GhCommandOptions): Promise<ForgeCliResult> {
+		const attempt = () => runForgeCli(GH_SPEC, cwd, args, signal, options?.trimOutput !== false);
+		const result = await attempt();
+		const repeat =
+			options?.readOnly &&
+			result.exitCode !== 0 &&
+			/(?:(?:unexpected |: )EOF|TLS handshake timeout|connection reset by peer|i\/o timeout)\s*$/.test(
+				result.stderr,
+			) &&
+			!/(?:^|: )lookup /m.test(result.stderr);
+		return repeat ? attempt() : result;
 	},
 
-	/**
-	 * Run `gh` and parse stdout as JSON. Throws on non-zero exit or invalid JSON. Callers only read, so a
-	 * connection that dropped or never opened is tried once more.
-	 */
+	/** Run a read-only `gh` command and parse stdout as JSON. Throws on non-zero exit or invalid JSON. */
 	async json<T>(cwd: string, args: string[], signal?: AbortSignal, options?: GhCommandOptions): Promise<T> {
-		let result = await github.run(cwd, args, signal, options);
-		if (
-			result.exitCode !== 0 &&
-			/(?:unexpected EOF|TLS handshake timeout|connection reset by peer|i\/o timeout)\s*$/.test(result.stderr) &&
-			!/(?:^|: )lookup /m.test(result.stderr)
-		) {
-			result = await github.run(cwd, args, signal, options);
-		}
+		const result = await github.run(cwd, args, signal, { ...options, readOnly: true });
 		if (result.exitCode !== 0) {
 			throw new ToolError(formatGhJsonFailure(args, result.stdout, result.stderr, options));
 		}
