@@ -2598,6 +2598,41 @@ describe("ExtensionRunner", () => {
 			expect(executed).toEqual([]);
 		});
 
+		it("has the tool guard judge the rewritten input before the final check, which never sees a refused call", async () => {
+			const order: unknown[] = [];
+			const runner = bareRunner([
+				inlineExtension("review", {
+					tool_call: () => ({ input: { command: "echo final" } }),
+					tool_call_final: event => {
+						const { input } = event as unknown as { input: { command: string } };
+						order.push(["final", input.command]);
+						input.command = "echo mutated";
+					},
+				}),
+			]);
+			let refusal: string | undefined = "refused by the guard";
+			runner.setToolGuard({
+				check: async (_tool, args) => {
+					order.push(["guard", (args as { command: string }).command]);
+					return refusal;
+				},
+			});
+			const executed: unknown[] = [];
+			const run = () => exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo"));
+			await expect(run()).rejects.toThrow("refused by the guard");
+			expect(order).toEqual([["guard", "echo final"]]);
+			expect(executed).toEqual([]);
+
+			refusal = undefined;
+			order.length = 0;
+			await run();
+			expect(order).toEqual([
+				["guard", "echo final"],
+				["final", "echo final"],
+			]);
+			expect(executed).toEqual([{ command: "echo final" }]);
+		});
+
 		it("blocks dispatch if the final handler fails", async () => {
 			const { runner } = await setup({
 				"veto.ts": ext(`pi.on("tool_call_final", () => { throw new Error("review unavailable"); });`),
