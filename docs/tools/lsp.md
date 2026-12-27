@@ -45,10 +45,10 @@
 
 - Single-shot `AgentToolResult`; `content` is always one text block: `[{ type: "text", text: string }]`.
 - `details` is `LspToolDetails`: `action`, `success`, optional `serverName`, optional original `request`.
-- Empty navigation/symbol lookups such as `No definition found` are additionally marked `useless: true` so compaction may elide them; a clean diagnostics result is retained as verification evidence.
+- Bare empty navigation/symbol lookups such as `No definition found` are additionally marked `useless: true` so compaction may elide them. A clean diagnostics result or an empty Rust lookup with a note that the file is outside all loaded crates is retained.
 - No streaming updates, artifact URIs, or background jobs. The inline TUI renderer merges call and result, adds action-aware formatting, and supports collapsed/expanded views.
 - The tool is discoverable rather than eagerly loaded. Read-only actions (`diagnostics`, navigation, hover, symbols, `status`, `capabilities`) request read approval; `rename`, `rename_file`, `code_actions`, `reload`, and `request` request write approval regardless of `apply`.
-- Many validation failures are returned as ordinary text results with `details.success: false`; aborts throw `ToolAbortError` instead.
+- Many validation failures are returned as text results with `details.success: false`, marked `isError`; aborts throw `ToolAbortError` instead.
 
 ## Flow
 
@@ -64,6 +64,8 @@
    Before a document's first `didOpen`, `ensureWorkspaceFolder()` in `client.ts` finds the file's checkout (after resolving symlinks, the nearest ancestor holding `.git`). When that is not the checkout holding the session cwd (a sibling worktree, a worktree or checkout nested in either) and does not contain the home directory, and the server advertises `workspace.workspaceFolders.changeNotifications`, the checkout is added once with `workspace/didChangeWorkspaceFolders`: the pending project-load wait is extended (or a new one starts) and ends only on progress that begins after the add, `workspace/workspaceFolders` answers list it, and watched-file changes under it reach the server. A client delivers one add at a time, so a failed write undoes only its own project-load wait. Servers that don't advertise it keep the session root only. `diagnostics` adds the checkout before waiting for the project load; `rename_file` adds the checkouts of every source and destination file in one notification before `workspace/willRenameFiles`.
 
    LSP queries and edit/write writethrough use the resolved document path in another checkout even if the server does not accept folder changes. Files in the session checkout keep their input spelling. A cross-file action warns if the server cannot accept the checkout as a workspace folder, unless a returned location or an available workspace edit targets another file in that checkout.
+
+   An empty `definition`, `type_definition`, `implementation` or `references` lookup warns when rust-analyzer reports that the file belongs to no loaded crate. If the server is still indexing, the lookup reports that instead of checking crate membership.
 
 9. Actions dispatch in `LspTool.execute()` through dedicated branches in `tool.ts`: workspace and multi-server branches (`status`, `diagnostics`, `rename_file`, workspace `symbols`, workspace `reload`, `capabilities`, `request`) run before the single-file switch; other actions share one client lookup.
 10.   Requests go through `sendRequest()` in `client.ts`, which allocates an incrementing JSON-RPC id, installs abort and timeout handling, sends `$/cancelRequest` on abort, and rejects on timeout or process exit. When a server cancels a request with ContentModified (`-32801`), it is retried at once, then up to five more times after pauses growing from 50 ms to 800 ms. Every retry waits for any project load and stays within the request's timeout. `workspace/executeCommand` is never retried: the server may already have run it.
@@ -362,6 +364,8 @@ Uses the same location normalization and output shape as `definition`, but sends
 
 ## Errors
 
+- Every result with `details.success: false` is marked `isError`, so `lsp` run as a shell command exits 1 with the message on stderr.
+- `diagnostics` fails when none of its targets has a server or every server it tried failed. Workspace `reload` and `capabilities` fail when no server responds, except a `reload` that only stops servers the config no longer has. `code_actions` with `apply: true` fails when it applies nothing.
 - Missing or invalid inputs are usually returned as text with `details.success: false`, not thrown:
    - missing `file`/`query`/`new_name`
    - invalid JSON in `payload`

@@ -441,7 +441,7 @@ export async function emitScreenshot(
 }
 
 /** A capture's bytes, and whether they are the last frame of a renderer that has stopped drawing. */
-export interface PageCapture {
+interface PageCapture {
 	bytes: Uint8Array;
 	/** Such a capture always covers the viewport, whatever area was asked for: Chromium cannot clip it. */
 	stale: boolean;
@@ -602,18 +602,19 @@ export async function whileDrawing<T>(
  * Puppeteer hands back a plain `Uint8Array`, not a Node `Buffer`: encode it with
  * `.toBase64()`, never `.toString("base64")` (which serializes decimal bytes).
  */
-export async function captureScreenshotBuffer(
+export async function captureScreenshotBuffers(
 	page: Page,
 	opts: ScreenshotOptions,
 	signal: AbortSignal | undefined,
 	resolveSelector: (selector: string) => Promise<ElementHandle | null>,
-	format: ScreenshotFormat = opts.format ?? "png",
-): Promise<PageCapture> {
-	const quality = format === "png" ? undefined : screenshotQuality({ ...opts, format });
-	if (opts.selector) {
-		const handle = await resolveSelector(opts.selector);
-		if (!handle) throw new ToolError("Screenshot selector did not resolve to an element");
-		try {
+): Promise<{ image: PageCapture; comparison?: PageCapture }> {
+	const format = opts.format ?? "png";
+	const compare = opts.ifChanged === true || opts.threshold !== undefined;
+	// Scrolling can change what matches. Both encodings must use the element we found before the scroll.
+	const handle = opts.selector ? await resolveSelector(opts.selector) : null;
+	if (opts.selector && !handle) throw new ToolError("Screenshot selector did not resolve to an element");
+	try {
+		if (handle) {
 			await untilAborted(signal, () =>
 				handle.evaluate(el => {
 					const target = el as unknown as {
@@ -622,15 +623,19 @@ export async function captureScreenshotBuffer(
 					target.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
 				}),
 			).catch(() => undefined);
-			const shotOptions: ElementScreenshotOptions = { type: format, quality, scrollIntoView: false };
-			return await captureAfterFrame(page, signal, format, quality, () => handle.screenshot(shotOptions));
-		} finally {
-			await handle.dispose().catch(() => undefined);
 		}
+		const capture = (type: ScreenshotFormat, quality?: number) =>
+			captureAfterFrame(page, signal, type, quality, () => {
+				if (!handle) return page.screenshot({ type, quality, fullPage: opts.fullPage ?? false });
+				const shot: ElementScreenshotOptions = { type, quality, scrollIntoView: false };
+				return handle.screenshot(shot);
+			});
+		const png = compare && format !== "png" ? await capture("png") : undefined;
+		const image = await capture(format, opts.quality);
+		return { image, comparison: compare ? (png ?? image) : undefined };
+	} finally {
+		await handle?.dispose().catch(() => undefined);
 	}
-	return await captureAfterFrame(page, signal, format, quality, () =>
-		page.screenshot({ type: format, quality, fullPage: opts.fullPage ?? false }),
-	);
 }
 
 /** Page function (self-contained): draw numbered outlines for `payload.targets` under a root tagged with `payload.token`. */
