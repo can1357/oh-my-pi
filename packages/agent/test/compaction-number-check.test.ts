@@ -123,6 +123,30 @@ describe("compaction.numberCheck", () => {
 		expect(check.report).toEqual({ unseenNumbers: ["4871"], blanked: [] });
 	});
 
+	test("a writer that answers each listed item fixes repeated numbers and lines with several", async () => {
+		const correct: Record<string, string> = { "4871": "4817", "73.52": "73.25" };
+		const check = new SummaryNumberCheck();
+		const result = await generateSummary(messages, getModel(), 16_384, "test-key", undefined, undefined, undefined, {
+			completeImpl: async (_model, context) => {
+				const listed = [...lastUserText(context).matchAll(/^- (`.+?`) in: (.+)$/gm)];
+				if (listed.length === 0) return reply("- 4871 pass in 73.52s\n- Baseline: 4871 passing");
+				const fixes = listed.map(([, numbers, line]) => {
+					const fixed = [...numbers.matchAll(/`([^`]+)`/g)].reduce(
+						(text, [, number]) => text.replace(number, correct[number]),
+						line,
+					);
+					return `OLD: ${line}\nNEW: ${fixed}`;
+				});
+				return reply(fixes.join("\n"));
+			},
+			oneshotRetry: false,
+			numberCheck: check,
+		});
+
+		expect(result).toBe("- 4817 pass in 73.25s\n- Baseline: 4817 passing");
+		expect(check.report).toEqual({ unseenNumbers: ["4871", "73.52"], blanked: [] });
+	});
+
 	test("blanks a number the fix round left unseen and refuses fixes to other lines", async () => {
 		const summary = "## Progress\n- 4871 tests pass\n- coverage 88.4%";
 		const { result, check, calls } = summarize(

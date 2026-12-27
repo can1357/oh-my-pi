@@ -1,10 +1,10 @@
-These numbers in your summary appear nowhere in the input you were given. Each is listed with the summary line that holds it:
+Your summary has numbers that appear nowhere in the input you were given. Each summary line that holds such numbers is listed once, after all of its numbers to fix:
 
 {% for item in items %}
-- `{{ item.number }}` in: {{ item.line }}
+- `{{ item.numbers | join("`, `") }}` in: {{ item.line }}
 {% endfor %}
 
-Fix each one on its line: copy the number exactly from where the input shows it, or drop the number from the line if the input never shows it. You MUST reply with only the fixes, each as two lines:
+Fix every listed number: copy it exactly from where the input shows it, or drop it from the line if the input never shows it. You MUST reply with only the fixes, one for each listed line with all of its numbers fixed, each as two lines:
 
 OLD: <the whole line, copied exactly from your summary>
 NEW: <that line, corrected>

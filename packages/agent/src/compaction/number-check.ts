@@ -306,12 +306,11 @@ export class SummaryNumberCheck {
 	): Promise<string> {
 		const tokens = numberTokens(summary).filter(token => !seen.has(token.text));
 		if (tokens.length === 0) return summary;
-		const flagged = [...new Set(tokens.map(token => token.text))].sort();
-		// Each number with the first line that holds it, so the writer can copy that line as OLD.
-		const items = flagged.map(number => ({
-			number,
-			line: tokens.find(token => token.text === number)?.line.trim(),
-		}));
+		// Each line once with all its unseen numbers: a line takes only one fix, whose OLD is that line.
+		const items = Array.from(
+			Map.groupBy(tokens, token => token.line.trim()),
+			([line, held]) => ({ line, numbers: [...new Set(held.map(token => token.text))] }),
+		);
 		let text = summary;
 		try {
 			const reply = await requestFix(prompt.render(summaryNumberFixPrompt, { items }));
@@ -330,7 +329,7 @@ export class SummaryNumberCheck {
 		if (signal?.aborted) throw new AIError.AbortError("Summary number check aborted", { cause: signal.reason });
 		const left = unseenNumbers(text, seen);
 		// A fix line may itself write a number the input never showed; it is unseen and blanked too.
-		for (const number of [...flagged, ...left]) this.#unseen.add(number);
+		for (const number of [...tokens.map(token => token.text), ...left]) this.#unseen.add(number);
 		for (const number of left) this.#blanked.add(number);
 		return blankUnseenNumbers(text, seen);
 	}
