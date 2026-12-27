@@ -55,7 +55,11 @@ export class CollabPanelSession implements PanelSession {
 	abort(): Promise<readonly QueuedDraft[]> {
 		if (this.#client.getSnapshot().phase !== "live") return Promise.reject(new Error("not connected to the host"));
 		this.#client.sendAbort();
-		if (!this.#client.getSnapshot().working) return Promise.resolve([]);
+		const { working, loopActive } = this.#client.getSnapshot();
+		if (!working) return Promise.resolve([]);
+		// A stopped turn can leave the run open: the host then answers what was queued. Only a run that is
+		// waiting for background work, with no turn to stop, ends as a whole.
+		let sawLoop = loopActive;
 		const { promise, resolve, reject } = Promise.withResolvers<readonly QueuedDraft[]>();
 		const settle = (error?: Error) => {
 			unsubscribe();
@@ -66,7 +70,8 @@ export class CollabPanelSession implements PanelSession {
 		const unsubscribe = this.#client.subscribe(() => {
 			const snapshot = this.#client.getSnapshot();
 			if (snapshot.phase === "ended") settle(new Error(snapshot.endedReason ?? "the session ended"));
-			else if (!snapshot.working) settle();
+			else if (!snapshot.working || (sawLoop && !snapshot.loopActive)) settle();
+			else sawLoop = snapshot.loopActive;
 		});
 		const timer = setTimeout(() => settle(new Error("the host did not stop in time")), ABORT_TIMEOUT_MS);
 		return promise;

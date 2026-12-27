@@ -1327,8 +1327,12 @@ export class CollabHost {
 			return;
 		}
 		const name = peer.name;
-		void this.#ctx.session
-			.abort({ reason: USER_INTERRUPT_LABEL })
+		// A run that only waits for background work ends as the host's own Esc ends it: stopped, not complete.
+		const { eventController, session } = this.#ctx;
+		const stopped = eventController.isAwaitingAsyncWork()
+			? eventController.stopAwaitingAsyncWork()
+			: session.abort({ reason: USER_INTERRUPT_LABEL });
+		void stopped
 			.then(() => {
 				if (!this.#guestTrafficAllowed()) return;
 				this.#ctx.session.emitNotice("info", `${name} interrupted`, "collab");

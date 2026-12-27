@@ -37,15 +37,16 @@ describe("SessionAnonymizer", () => {
 		anonymizer = new SessionAnonymizer();
 	});
 
-	test("redacts parent IRC provenance without losing the transcript card's sender and body fields", () => {
+	test("redacts parent IRC provenance without losing the card's sender and body or the progress-note flag", () => {
 		const output = msg({
 			role: "user",
 			content: "model-facing envelope with launch codes",
-			parentIrc: { from: "Main", body: "secret launch codes" },
+			parentIrc: { from: "Main", body: "secret launch codes", informative: true },
 			timestamp: 1,
 		});
 		expect(at(output, "message", "parentIrc", "from")).toBeDefined();
 		expect(at(output, "message", "parentIrc", "body")).toMatch(/^\[redacted #\d+:/);
+		expect(at(output, "message", "parentIrc", "informative")).toBe(true);
 		expect(JSON.stringify(output)).not.toContain("launch codes");
 	});
 
