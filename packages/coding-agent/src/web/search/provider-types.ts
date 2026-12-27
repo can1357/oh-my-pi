@@ -40,6 +40,7 @@ export const SEARCH_PROVIDER_LABELS = {
 	mojeek: "Mojeek",
 	public: "Public Web",
 	hackernews: "Hacker News",
+	sec: "SEC EDGAR",
 } as const;
 
 /** Id of a search implementation; see {@link SEARCH_PROVIDER_LABELS}. */

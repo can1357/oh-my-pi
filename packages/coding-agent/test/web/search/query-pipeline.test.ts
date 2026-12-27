@@ -143,10 +143,55 @@ describe("web search directive pipeline", () => {
 			{ query: "tern site:news.ycombinator.com", model: "web/brave" },
 			"brave",
 		],
+		[
+			"routes an EDGAR-filings query to the EDGAR engine ahead of the role's engine",
+			{ query: '"going concern" site:www.sec.gov/Archives site:efts.sec.gov' },
+			"sec",
+		],
+		[
+			"keeps the role's engine for sec.gov pages other than filings",
+			{ query: '"staff accounting bulletin 121" site:sec.gov' },
+			"brave",
+		],
+		[
+			"keeps the role's engine when a non-SEC site shares an EDGAR query",
+			{ query: '"going concern" site:sec.gov/Archives site:reuters.com' },
+			"brave",
+		],
+		[
+			"keeps a per-request model selector for an EDGAR-filings query",
+			{ query: '"going concern" site:sec.gov/Archives', model: "web/brave" },
+			"brave",
+		],
 	])("%s", async (_name, params, expected) => {
 		const hn = answering("hackernews", [{ title: "Thread", url: "https://news.ycombinator.com/item?id=1" }]);
-		const context = await roleChain(answering("brave"), [hn]);
+		const sec = answering("sec", [
+			{ title: "Filing", url: "https://www.sec.gov/Archives/edgar/data/1/000000000126000001/a.htm" },
+		]);
+		const context = await roleChain(answering("brave"), [hn, sec]);
 		expect((await runSearchQuery(params, context)).details.response.provider).toBe(expected);
+	});
+
+	it.each<[string, SearchQueryParams]>([
+		["routed", { query: '"going concern" site:efts.sec.gov' }],
+		["pinned", { query: '"going concern" site:efts.sec.gov', model: "web/sec" }],
+	])("keeps the filings EDGAR finds for a %s query scoped only to its search host", async (_name, params) => {
+		const filing = { title: "Filing", url: "https://www.sec.gov/Archives/edgar/data/1/000000000126000001/a.htm" };
+		const context = await roleChain(answering("brave"), [answering("sec", [filing])]);
+		const { response } = (await runSearchQuery(params, context)).details;
+		expect(response.provider).toBe("sec");
+		expect(response.sources.map(source => source.url)).toEqual([filing.url]);
+	});
+
+	it.each([
+		["site:sec.gov/Archives/edgar/data/0000000001", 1],
+		["site:sec.gov/Archives -site:sec.gov/Archives/edgar/data/0000000001", 12],
+	])("matches a filer's archive directory by its whole CIK, with or without zeros: %s", async (scope, cik) => {
+		const url = (filer: number) => `https://www.sec.gov/Archives/edgar/data/${filer}/000000000126000001/a.htm`;
+		const filings = [1, 12].map(filer => ({ title: "Filing", url: url(filer) }));
+		const context = await roleChain(answering("brave"), [answering("sec", filings)]);
+		const { response } = (await runSearchQuery({ query: `merger ${scope}` }, context)).details;
+		expect(response.sources.map(source => source.url)).toEqual([url(cik)]);
 	});
 
 	it("skips an engine that answered 429 on later calls instead of paying the rate limit again", async () => {
