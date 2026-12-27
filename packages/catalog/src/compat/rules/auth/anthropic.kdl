@@ -2,6 +2,13 @@ auth "anthropic" {
 	name "Anthropic (Claude Pro/Max)"
 	connected-name "Anthropic"
 	org-scoped-identity #true
+	// A grant dies 30 days after the interactive login; refresh-token rotation does
+	// not extend it. The token endpoint then answers `invalid_grant: "Refresh token
+	// expired"` for the latest rotated token and only a new login recovers the
+	// account. Observed against production (grants authorized 2026-06-20/06-25 died
+	// 30d later to the hour despite healthy 8h rotations). Estimates the deadline of
+	// logins that recorded no server-stated end (`refresh-expires-in`).
+	grant-ttl-ms 2592000000
 	// Foundry mode optionally switches Anthropic auth to enterprise gateway credentials.
 	env hook="anthropic-foundry"
 	login "oauth-code" {
