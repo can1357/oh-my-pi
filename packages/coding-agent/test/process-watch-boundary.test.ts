@@ -140,12 +140,18 @@ it("drops a pending notice about a job handed to the parent, whose own watch jud
 	expect(helper.sawNotice()).not.toContain(true);
 });
 
-it("drops a pending notice when the setting is turned off", async () => {
+it("drops a pending notice for good when the setting is turned off", async () => {
 	const { session, settings } = await start(() => ({ content: ["unused"] }));
 	leaveRunning(session.asyncJobManager, session.getAgentId()!);
 	await noticeQueued(session);
 
 	cfgAsyncProcessWatchEnabled.override(settings, false);
+	expect(pending(session)).toBe(false);
+
+	// The job still runs and its next look is an hour away: only the old notice could be pending.
+	// A settings listener runs in the microtask after the change.
+	await Promise.resolve();
+	cfgAsyncProcessWatchEnabled.override(settings, true);
 	expect(pending(session)).toBe(false);
 });
 

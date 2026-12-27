@@ -3760,7 +3760,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}),
 			});
 			// A `wait` can block with no job starting and no tool call ending: a change applies at once.
-			cfgAsyncProcessWatchTiming.listen(this, () => this.#inLogContext(() => this.#processWatch?.poke()));
+			cfgAsyncProcessWatchTiming.listen(this, ({ enabled }) =>
+				this.#inLogContext(() => {
+					// Dropped, not only held back: turned on again, the watch must not deliver an old verdict.
+					if (!enabled) this.yieldQueue.clear(PROCESS_WATCH_MESSAGE_TYPE);
+					this.#processWatch?.poke();
+				}),
+			);
 		}
 		// Wake sources that change without a session event: a job settling (cancelled ones
 		// deliver nothing), a delivery ending without starting a turn (stale, suppressed, folded)

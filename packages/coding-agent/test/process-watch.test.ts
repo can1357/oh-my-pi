@@ -17,7 +17,7 @@ import {
 	PROCESS_WATCH_MESSAGE_TYPE,
 	type ProcessWatchNotice,
 } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
-import { cfgAsyncProcessWatchSchedule } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgAsyncProcessWatchEnabled, cfgAsyncProcessWatchSchedule } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { createInMemoryAuthStorage, sonnet } from "./helpers/agent-session-setup";
 
 type Probabilities = Record<string, number>;
@@ -624,6 +624,21 @@ describe("ProcessWatch", () => {
 		expect(judge.requests).toHaveLength(5);
 		await advance(50);
 		expect(judge.requests).toHaveLength(6);
+	});
+
+	it("queues no notice from a look the setting was turned off during", async () => {
+		jobs = [job("bg1", "sleep 100")];
+		start();
+		judge.answer = () => {
+			cfgAsyncProcessWatchEnabled.override(settings, false);
+			watch.poke();
+			return { stalled: 1 };
+		};
+
+		await advance(30);
+		expect(judge.requests).toHaveLength(1);
+		cfgAsyncProcessWatchEnabled.override(settings, true);
+		expect(drain(queue)).toHaveLength(0);
 	});
 
 	it("asks nothing while the setting is off", async () => {

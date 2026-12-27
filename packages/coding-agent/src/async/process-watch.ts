@@ -154,8 +154,11 @@ export class ProcessWatch {
 
 	/** Watch the jobs running now: (re)arm the timer for the next look due. */
 	poke(): void {
-		if (this.#disposed || this.#inFlight) return;
-		this.#arm();
+		if (this.#disposed) return;
+		if (!this.#inFlight) this.#arm();
+		else if (!cfgAsyncProcessWatchEnabled.get(this.#host.settings)) {
+			this.#inFlight.abort(new Error("the process watch was turned off"));
+		}
 	}
 
 	/** Stop watching; an in-flight judgment is aborted and its answer ignored. */
