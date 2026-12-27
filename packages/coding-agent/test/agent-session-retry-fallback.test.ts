@@ -3908,6 +3908,49 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model && session.effectiveServiceTier(session.model)).toBeUndefined();
 	});
 
+	it("gains image input on discovery when a pinned context window hides every other change", async () => {
+		const model = catalogModel({
+			provider: "anthropic",
+			id: "claude-test-vision",
+			api: "anthropic-messages",
+			baseUrl: "https://api.anthropic.com/v1",
+			contextWindow: 500_000,
+			input: ["text"],
+		});
+		const { promise: discovered, resolve: settleDiscovery } = Promise.withResolvers<void>();
+		vi.spyOn(h.registry, "awaitInitialBackgroundRefresh").mockReturnValue(discovered);
+		vi.spyOn(h.registry, "find").mockReturnValue({ ...model, input: ["text", "image"] });
+		const { session } = h.fallback({ model, session: { rebindModelAfterDiscovery: true } });
+		const changed = nextSessionEvent(session, "model_changed");
+		settleDiscovery();
+		await changed;
+		expect(session.model?.input).toEqual(["text", "image"]);
+	});
+
+	it("gains image input when a local model's first response reveals it at an unchanged window", async () => {
+		const model = catalogModel({
+			provider: "llama.cpp",
+			id: "local-vision",
+			api: "openai-completions",
+			baseUrl: "http://127.0.0.1:8080/v1",
+			contextWindow: 32_000,
+			input: ["text"],
+		});
+		vi.spyOn(h.registry, "hasLazyRuntimeMetadata").mockReturnValue(true);
+		vi.spyOn(h.registry, "refreshSelectedModelMetadata").mockResolvedValue({ ...model, input: ["text", "image"] });
+		const { session } = h.fallback({
+			model,
+			session: {
+				sideStreamFn: async (requested, _context, options) => {
+					await options?.onResponse?.({ status: 200, headers: {} }, requested);
+					return gatedTextStream(requested, Promise.resolve(), "ok");
+				},
+			},
+		});
+		await session.runEphemeralTurn({ promptText: "Question?" });
+		expect(session.model?.input).toEqual(["text", "image"]);
+	});
+
 	it("keeps an upstream pin when the post-discovery rebind refreshes the window", async () => {
 		const routedModel = (contextWindow: number, upstream?: string) =>
 			catalogModel({
@@ -4270,6 +4313,116 @@ describe("AgentSession retry fallback", () => {
 			model: MINI,
 			fallback: { from: SONNET, trigger: "usage-preflight", reason: fallbacks[0].reason },
 		});
+	});
+
+	it("returns to the model a usage fallback left once its usage reads healthy, even before its reported reset", async () => {
+		const advance = frozenClock();
+		const hour = 60 * 60_000;
+		const firstReset = Date.now() + hour;
+		let anthropic: ModelUsageHealth = {
+			state: "depleted",
+			accounts: [account(1, "depleted", { resetsAt: firstReset })],
+		};
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async provider =>
+			provider === "anthropic" ? anthropic : { state: "healthy", accounts: [] },
+		);
+		const { session, requested, events } = h.fallback({ chains: [MINI], settings: USAGE_AWARE });
+
+		await turn(session, "Work on the fallback");
+		expect(session.preferredModel).toEqual({ selector: SONNET, returns: true, resetsAt: firstReset });
+		expect(events("retry_fallback_applied")[0].reason).toMatch(/returns to it once its usage recovers/);
+
+		advance(hour);
+		const secondReset = Date.now() + hour;
+		anthropic = {
+			state: "reserve",
+			accounts: [account(1, "reserve", { remainingFraction: 0.05, resetsAt: secondReset })],
+		};
+		await turn(session, "Still inside the reserve after the reset");
+		expect(session.preferredModel?.resetsAt).toBe(secondReset);
+
+		anthropic = { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.9 })] };
+		await turn(session, "Back on the preferred model");
+
+		expect(requested).toEqual([MINI, MINI, SONNET]);
+		expect(session.preferredModel).toBeUndefined();
+		expect(session.servingModel).toEqual(servedBy(SONNET, false));
+		expect(events("notice").map(event => event.message)).toEqual([`Back on ${SONNET}: its usage recovered.`]);
+	});
+
+	it("keeps the fallback model exactly once it is picked explicitly", async () => {
+		const advance = frozenClock();
+		let anthropic: ModelUsageHealth = { state: "depleted", accounts: [account(1, "depleted")] };
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async provider =>
+			provider === "anthropic" ? anthropic : { state: "healthy", accounts: [] },
+		);
+		const { session, requested } = h.fallback({ chains: [MINI], settings: USAGE_AWARE });
+
+		await turn(session, "Work on the fallback");
+		await session.setModelTemporary(bundled(MINI));
+		expect(session.preferredModel).toBeUndefined();
+		advance(60 * 60_000);
+		anthropic = { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.9 })] };
+		await turn(session, "Stay on the picked model");
+
+		expect(requested).toEqual([MINI, MINI]);
+	});
+
+	it("returns from a rate-limit fallback after its cooldown in a new session", async () => {
+		const advance = frozenClock();
+		const { session, requested } = h.fallback({
+			chains: [HAIKU],
+			settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
+			respond: (model, { attempt }) =>
+				sel(model) === SONNET && attempt === 0 ? RATE_LIMITED : { content: ["answer"] },
+		});
+		await turn(session, "Fall back on a rate limit");
+		await session.newSession();
+		advance(60 * 60_000);
+		await turn(session, "Back on the primary");
+		expect(requested).toEqual([SONNET, HAIKU, SONNET]);
+	});
+
+	it("returns from a new session's fallback to its own model, not the previous session's", async () => {
+		let depleted = "anthropic";
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async provider =>
+			provider === depleted
+				? { state: "depleted", accounts: [account(1, "depleted")] }
+				: { state: "healthy", accounts: [] },
+		);
+		const { session, requested } = h.fallback({
+			chains: { [SONNET]: [MINI], [MINI]: [HAIKU] },
+			settings: USAGE_AWARE,
+		});
+		await turn(session, "Work on the fallback");
+		await session.newSession();
+		expect(session.preferredModel).toBeUndefined();
+		depleted = "openai";
+		await turn(session, "Fall back again");
+		expect(session.preferredModel?.selector).toBe(MINI);
+		depleted = "";
+		await turn(session, "Return to this session's model");
+		expect(requested).toEqual([MINI, HAIKU, MINI]);
+	});
+
+	it("keeps a usage fallback under the never revert policy", async () => {
+		const advance = frozenClock();
+		let anthropic: ModelUsageHealth = { state: "depleted", accounts: [account(1, "depleted")] };
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async provider =>
+			provider === "anthropic" ? anthropic : { state: "healthy", accounts: [] },
+		);
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: { ...USAGE_AWARE, "retry.fallbackRevertPolicy": "never" },
+		});
+
+		await turn(session, "Work on the fallback");
+		expect(session.preferredModel).toEqual({ selector: SONNET, returns: false, resetsAt: undefined });
+		advance(60 * 60_000);
+		anthropic = { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.9 })] };
+		await turn(session, "Stay on the fallback");
+
+		expect(requested).toEqual([MINI, MINI]);
 	});
 
 	// A thinking-loop abort is a same-model resample signal, not a provider failure. It must not walk

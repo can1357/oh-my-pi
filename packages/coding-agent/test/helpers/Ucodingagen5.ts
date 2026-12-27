@@ -2,16 +2,12 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { browserValue, managedChromiumSession, resultText, toolSession as baseToolSession } from "./ucodingagen7";
+
+export { browserValue, resultText };
 
 export function toolSession(cwd: string, overrides: Partial<ToolSession> = {}): ToolSession {
-	return {
-		cwd,
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated(),
-		...overrides,
-	};
+	return baseToolSession(cwd, { getSessionSpawns: () => "*", ...overrides });
 }
 
 export function artifactSession(cwd: string, settings: Record<string, unknown> = {}): ToolSession {
@@ -28,23 +24,8 @@ export function artifactSession(cwd: string, settings: Record<string, unknown> =
 	});
 }
 
-export function resultText(result: { content: readonly { type: string; text?: string }[] }): string {
-	return result.content.flatMap(block => (block.type === "text" ? [block.text ?? ""] : [])).join("\n");
-}
-
 export function browserSession(settings: Record<string, unknown> = {}, overrides: Partial<ToolSession> = {}) {
-	return toolSession(process.cwd(), {
-		settings: Settings.isolated({
-			"browser.webkit": false,
-			"browser.enabled": true,
-			"browser.headless": true,
-			"browser.cmux": false,
-			"browser.tern": false,
-			"tools.maxTimeout": 0,
-			...settings,
-		}),
-		...overrides,
-	});
+	return managedChromiumSession(process.cwd(), overrides, settings);
 }
 
 export function browserHarness(session = browserSession()) {
@@ -62,13 +43,6 @@ export function browserHarness(session = browserSession()) {
 			};
 		},
 	};
-}
-
-export function browserValue<T = unknown>(result: { details?: unknown }): T {
-	if (!result.details || typeof result.details !== "object" || !("value" in result.details)) {
-		throw new Error("Browser result did not include a value");
-	}
-	return result.details.value as T;
 }
 
 export function htmlUrl(html: string, mime = "text/html"): string {

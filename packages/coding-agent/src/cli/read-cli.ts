@@ -87,6 +87,7 @@ export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {
 				// `omp read` has no Eval prelude, so browser MCP remains available.
 				filterBrowser: false,
 				allowedServers: cfgMcpAllowedServers.get(settings),
+				settings,
 				authStorage,
 			});
 			mcpManager = result.manager;

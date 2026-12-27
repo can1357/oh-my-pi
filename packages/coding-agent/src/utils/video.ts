@@ -31,15 +31,23 @@ export function videoMimeForPath(filePath: string): string | undefined {
 
 /**
  * Frame (`clip.mp4:412`), timestamp (`clip.mp4:1h5m42s`) or clip-range
- * (`clip.mp4:1h5m-1h7m`, `clip.mp4:90s-`) subread selector. Ranges bound a
- * `?q=` video question; an open end runs to the end of the video.
+ * (`clip.mp4:90-150`, `clip.mp4:1h5m-1h7m`, `clip.mp4:90s-`) subread selector.
  */
 export type VideoSelector =
 	| { kind: "frame"; frame: number }
 	| { kind: "time"; seconds: number; raw: string }
 	| VideoClipRange;
 
-/** A `start-end` clip window in seconds; `end` undefined runs to the end of the video. */
+/** Part of a recording or video, in seconds. */
+export interface MediaRange {
+	start: number;
+	end: number;
+}
+
+/**
+ * A clip window in seconds. An undefined `end` runs to the end of the video and
+ * only bounds a `?q=` video question.
+ */
 export interface VideoClipRange {
 	kind: "range";
 	start: number;
@@ -58,12 +66,14 @@ const BARE_SECONDS_RE = /^\d+\.\d+$/;
 /**
  * Parse a read-selector suffix for a video path. Bare integers are frame
  * indices; colon/unit timestamps and fractional seconds are seek positions;
- * two timestamps joined by `-` (or one followed by `-`) are a clip range.
- * Returns null when the suffix is not video-selector-shaped.
+ * a `start-end` range ({@link parseMediaRange}), or one timestamp followed by
+ * `-`, is a clip. Returns null when the suffix is not video-selector-shaped.
  */
 export function parseVideoSelector(sel: string | undefined): VideoSelector | null {
 	if (sel === undefined || sel.length === 0) return null;
 	const trimmed = sel.trim();
+	const range = parseMediaRange(trimmed);
+	if (range) return { kind: "range", ...range, raw: trimmed };
 	const frameMatch = FRAME_SELECTOR_RE.exec(trimmed);
 	// A bare integer is always a frame index — timestamps need a unit, a colon,
 	// or a fraction, so `:412` means frame 412 while `:42s` seeks to 42 seconds.
@@ -71,17 +81,26 @@ export function parseVideoSelector(sel: string | undefined): VideoSelector | nul
 		const frame = Number.parseInt(frameMatch[1]!, 10);
 		return Number.isSafeInteger(frame) ? { kind: "frame", frame } : null;
 	}
-	const dash = trimmed.indexOf("-");
-	if (dash > 0) {
-		const startText = trimmed.slice(0, dash);
+	if (trimmed.endsWith("-")) {
+		const startText = trimmed.slice(0, -1);
 		const start = startText === "0" ? 0 : parseVideoTimestamp(startText);
-		const endText = trimmed.slice(dash + 1);
-		const end = endText.length === 0 ? undefined : parseVideoTimestamp(endText);
-		if (start === null || end === null || (end !== undefined && end <= start)) return null;
-		return { kind: "range", start, end, raw: trimmed };
+		return start === null ? null : { kind: "range", start, end: undefined, raw: trimmed };
 	}
 	const seconds = parseVideoTimestamp(trimmed);
 	return seconds === null ? null : { kind: "time", seconds, raw: trimmed };
+}
+
+/** Parse a `start-end` clip selector (`90-150`, `1:30-2:30`, `90s-2m`); a bare number is seconds. */
+export function parseMediaRange(value: string | undefined): MediaRange | null {
+	const parts = value?.split("-");
+	if (parts?.length !== 2) return null;
+	const [start, end] = parts.map(part => (/^\d+$/.test(part) ? Number(part) : parseVideoTimestamp(part)));
+	return start != null && end != null && end > start ? { start, end } : null;
+}
+
+/** ffmpeg input options that seek to `range`. */
+export function rangeInputArgs(range: MediaRange | undefined): string[] {
+	return range ? ["-ss", String(range.start), "-t", String(range.end - range.start)] : [];
 }
 
 /** Parse a timestamp suffix into seconds, or null when not timestamp-shaped. */
@@ -110,14 +129,15 @@ export function parseVideoTimestamp(value: string): number | null {
  * Pure string split — the caller checks the base resolves to a video file so
  * real filenames containing colons keep precedence.
  */
-const VIDEO_PATH_SELECTOR_RE = /^(.*\.(?:mp4|mov|mkv|webm|m4v|avi|wmv)):(.+)$/is;
+const VIDEO_PATH_SELECTOR_RE =
+	/^(.*\.(?:mp4|mov|mkv|webm|m4v|avi|wmv|mp3|wav|m4a|aac|flac|ogg|oga|opus|aiff?|wma)):(.+)$/is;
 
 export function splitVideoReadTarget(rawPath: string): { path: string; sel: string } | null {
 	const match = VIDEO_PATH_SELECTOR_RE.exec(rawPath);
 	if (!match) return null;
 	const base = match[1]!;
 	const sel = match[2]!;
-	if (!isVideoPath(base) || parseVideoSelector(sel) === null) return null;
+	if ((isVideoPath(base) ? parseVideoSelector(sel) : parseMediaRange(sel)) === null) return null;
 	return { path: base, sel };
 }
 
@@ -194,14 +214,21 @@ export function findMediaBinary(name: "ffmpeg" | "ffprobe"): string | undefined 
 	return $which(name) ?? $which(name, { PATH: mediaBinaryFallbackPath() }) ?? undefined;
 }
 
+/** What to tell a user who sends media without the binary `name` installed. */
+function missingMediaBinaryMessage(name: "ffmpeg" | "ffprobe"): string {
+	const install =
+		process.platform === "win32"
+			? "Run `winget install Gyan.FFmpeg`"
+			: process.platform === "darwin"
+				? "Run `brew install ffmpeg`"
+				: "Install `ffmpeg` with your package manager";
+	return `Audio and video need ${name}, which is not installed. ${install} (it includes ffmpeg and ffprobe) and try again.`;
+}
+
 /** Resolve a system media binary or throw a user-facing install hint. */
 export function requireMediaBinary(name: "ffmpeg" | "ffprobe"): string {
 	const found = findMediaBinary(name);
-	if (!found) {
-		throw new VideoError(
-			`Media operations require ${name}, which was not found on PATH. Install it (e.g. \`brew install ffmpeg\`) and retry.`,
-		);
-	}
+	if (!found) throw new VideoError(missingMediaBinaryMessage(name));
 	return found;
 }
 
@@ -380,6 +407,44 @@ export async function runFfmpeg(args: string[], signal?: AbortSignal): Promise<v
 	});
 	const [, stderr, exitCode] = await waitForMediaProcess(child, signal);
 	if (exitCode !== 0) throw new VideoError(`ffmpeg failed (exit ${exitCode}): ${stderr.trim().slice(-300)}`);
+}
+
+/** Whether models that take inline video read this container as it is. */
+export function isInlineVideoMime(mimeType: string | undefined): boolean {
+	return mimeType === "video/mp4" || mimeType === "video/webm" || mimeType === "video/quicktime";
+}
+
+/**
+ * Write a video, or the `range` of it, to `output` as MP4. A whole H.264 or HEVC file only changes container; anything
+ * else is encoded at up to 1280 pixels wide, since copying streams can cut only at keyframes.
+ */
+export async function writeMp4(
+	absolutePath: string,
+	output: string,
+	meta: VideoMetadata,
+	range: MediaRange | undefined,
+	signal?: AbortSignal,
+): Promise<void> {
+	const copy = !range && (meta.videoCodec === "h264" || meta.videoCodec === "hevc");
+	const video = copy
+		? ["-c:v", "copy"]
+		: [
+				"-c:v",
+				"libx264",
+				"-preset",
+				"veryfast",
+				"-crf",
+				"28",
+				"-pix_fmt",
+				"yuv420p",
+				"-vf",
+				"scale='trunc(min(1280,iw)/2)*2':-2",
+			];
+	const streams = ["-map", "0:v:0", "-map", "0:a:0?", ...video, "-c:a", "aac", "-b:a", "96k", "-ac", "2"];
+	await runFfmpeg(
+		[...rangeInputArgs(range), "-i", absolutePath, ...streams, "-movflags", "+faststart", output],
+		signal,
+	);
 }
 
 /**

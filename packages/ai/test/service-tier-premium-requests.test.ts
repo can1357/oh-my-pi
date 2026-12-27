@@ -131,6 +131,13 @@ it.each([
 	["Google", "google", ["flex", "priority"], ["scale", "ultrafast"]],
 	["Vertex", "google-vertex", ["priority"], ["flex"]],
 	["Fireworks", { ...fireworksOpenAI, serviceTiers: ["ultrafast"] }, ["priority"], ["flex", "ultrafast"]],
+	["Nexus: no lane", { ...fireworksOpenAI, provider: "fireworks-nexus" }, [], ["priority"]],
+	[
+		"Nexus: priority lane",
+		{ ...fireworksOpenAI, provider: "fireworks-nexus", serviceTiers: ["priority"] },
+		["priority"],
+		["flex", "ultrafast"],
+	],
 	["Anthropic", "anthropic", [], ["priority"]],
 	["Codex: discovery absent", codex, ["priority"], ["ultrafast", "auto"]],
 	["Codex: empty list", unreported, ["priority"], ["ultrafast"]],
@@ -161,6 +168,13 @@ it.each([
 ] as const)("separates priority realization from billing for $provider/$id", (model, realized, billed) => {
 	expect(realizesPriorityServiceTier("priority", model)).toBe(realized);
 	expect(getPremiumServiceTierRequests("priority", model)).toBe(billed);
+});
+
+it("classifies a Devin model advertising priority via serviceTiers without a priorityLane", () => {
+	const gatewayDevin = { ...m("devin", "devin-agent", "claude-opus-5"), serviceTiers: ["priority"] };
+	expect(serviceTierFamily(gatewayDevin)).toBe("devin");
+	expect(realizesPriorityServiceTier("priority", gatewayDevin)).toBe(true);
+	expect(realizesPriorityServiceTier("priority", m("devin", "devin-agent", "claude-opus-5"))).toBe(false);
 });
 
 const proxy = m("claude-proxy", "anthropic-messages", "claude-opus-4-6");

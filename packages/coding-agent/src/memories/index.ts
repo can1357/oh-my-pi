@@ -42,6 +42,7 @@ import {
 	closeMemoryDb,
 	enqueueGlobalWatermark,
 	heartbeatGlobalJob,
+	listRecentThreads,
 	listStage1OutputsForGlobal,
 	type MemoryThread,
 	markGlobalPhase2Failed,
@@ -171,7 +172,10 @@ export function startMemoryStartupTask(options: {
 }
 
 interface MemoryInstructionSession {
-	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "getBranch" | "appendCustomEntry">;
+	sessionManager: Pick<
+		AgentSession["sessionManager"],
+		"getSessionFile" | "getBranch" | "appendCustomEntry" | "getSessionId"
+	>;
 	agent?: { state: { messages: readonly unknown[] } };
 }
 
@@ -186,8 +190,14 @@ function memoryConversationStarted(session: MemoryInstructionSession): boolean {
 	return (session.agent?.state.messages.length ?? 0) > 0;
 }
 
-interface CachedMemoryToolDeveloperInstructions {
+interface MemoryCacheKey {
 	sessionFile: string | undefined;
+	root: string;
+	sessionId: string;
+}
+
+interface CachedMemoryToolDeveloperInstructions {
+	key: MemoryCacheKey;
 	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined;
 	value: string | undefined;
 }
@@ -198,8 +208,16 @@ const memoryToolDeveloperInstructionsBySession = new WeakMap<
 >();
 const memoryToolDeveloperInstructionsByRoot = new Map<string, MemoryToolDeveloperInstructionsSnapshot | undefined>();
 
-function getMemoryInstructionSessionFile(session: MemoryInstructionSession): string | undefined {
-	return session.sessionManager.getSessionFile() ?? undefined;
+function getMemoryCacheKey(session: MemoryInstructionSession, root: string): MemoryCacheKey {
+	return {
+		sessionFile: session.sessionManager.getSessionFile() ?? undefined,
+		root,
+		sessionId: session.sessionManager.getSessionId(),
+	};
+}
+
+function sameMemoryCacheKey(a: MemoryCacheKey, b: MemoryCacheKey): boolean {
+	return a.sessionFile === b.sessionFile && a.root === b.root && a.sessionId === b.sessionId;
 }
 
 // The session's branch records the snapshot its prompt was built from, so a resumed
@@ -286,12 +304,12 @@ function renderMemoryToolDeveloperInstructionsSnapshot(
 
 function cacheMemoryToolDeveloperInstructions(
 	session: MemoryInstructionSession,
-	sessionFile: string | undefined,
+	key: MemoryCacheKey,
 	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined,
 	settings: Settings,
 ): string | undefined {
 	const value = renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
-	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot, value });
+	memoryToolDeveloperInstructionsBySession.set(session, { key, snapshot, value });
 	return value;
 }
 
@@ -313,7 +331,8 @@ export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstruc
  * Startup may finish after the first prompt build and write `memory_summary.md`.
  * The session adopts that summary only while it holds no messages: once a
  * request went out, signed thinking is bound to the prompt it carried, so the
- * new summary waits for the next session, whose cache key (session file) differs.
+ * new summary waits for the next session, whose cache key (session file, root
+ * and session id) differs.
  * It must not reread `learned.md`, because a `learn` call racing with startup
  * belongs to the next session's memory prompt, not the active prompt-cache prefix.
  */
@@ -324,22 +343,22 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	settings: Settings,
 ): Promise<void> {
 	if (memoryConversationStarted(session)) return;
-	const sessionFile = getMemoryInstructionSessionFile(session);
-	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	const root = getMemoryRoot(agentDir, cwd);
+	const key = getMemoryCacheKey(session, root);
+	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
-	if (memoryConversationStarted(session)) return;
+	if (memoryConversationStarted(session) || !sameMemoryCacheKey(key, getMemoryCacheKey(session, root))) return;
 	// This session's own record comes first: the per-root baseline is shared, and another session under
 	// the same root may have replaced it since this session's first build.
 	const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
-	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
+	const cachedLearned = cached && sameMemoryCacheKey(cached.key, key) ? cached.snapshot?.learned : undefined;
 	const learned = recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "";
 	const snapshot = current ? { summary: current.summary, learned } : undefined;
 	// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
 	if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
 		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
 	}
-	cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
+	cacheMemoryToolDeveloperInstructions(session, key, snapshot, settings);
 }
 
 /**
@@ -362,19 +381,24 @@ export async function buildMemoryToolDeveloperInstructions(
 		return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
 	}
 
-	const sessionFile = getMemoryInstructionSessionFile(session);
+	const key = getMemoryCacheKey(session, root);
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
-	if (cached && cached.sessionFile === sessionFile) return cached.value;
+	if (cached && sameMemoryCacheKey(cached.key, key)) return cached.value;
 
 	const persisted = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
 	const snapshot = persisted ?? (await readMemoryToolDeveloperInstructionsSnapshot(root, settings));
-	if (!persisted && snapshot) {
-		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
+	if (!persisted) {
+		// The per-root baseline is shared across sessions: only a fresh read of the files may set it, never one
+		// session's recorded snapshot.
+		memoryToolDeveloperInstructionsByRoot.set(root, snapshot);
+		if (!sameMemoryCacheKey(key, getMemoryCacheKey(session, root))) {
+			return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
+		}
+		if (snapshot) {
+			session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
+		}
 	}
-	// The per-root baseline is shared across sessions: only a fresh read of the files may set it, never one
-	// session's recorded snapshot.
-	if (!persisted) memoryToolDeveloperInstructionsByRoot.set(root, snapshot);
-	return cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
+	return cacheMemoryToolDeveloperInstructions(session, key, snapshot, settings);
 }
 
 /**
@@ -445,6 +469,9 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 		const threads = await collectThreads(session, currentThreadId);
 		if (!isMemoryStartupActive(options)) return;
 		upsertThreads(db, threads);
+		const restated = await restatThreads(listRecentThreads(db, config.threadScanLimit));
+		if (!isMemoryStartupActive(options)) return;
+		upsertThreads(db, restated);
 
 		const phase1Model = await resolveMemoryModel({
 			modelRegistry,
@@ -668,6 +695,7 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 			}
 			const consolidated = await runConsolidationModel({
 				memoryRoot,
+				outputs,
 				model: phase2Model,
 				session,
 				apiKey: modelRegistry.resolver(phase2Model, session.sessionId),
@@ -809,6 +837,27 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
 		});
 	}
 	return threads;
+}
+
+/**
+ * Threads whose session file's mtime differs from their row, carrying the new mtime.
+ *
+ * `collectThreads` only scans the starting session's own folder, so a session
+ * resumed since its folder was last scanned keeps a stale `updated_at` and would
+ * look idle to a startup in another project. Missing files keep their row.
+ */
+async function restatThreads(threads: MemoryThread[]): Promise<MemoryThread[]> {
+	const restated = await Promise.all(
+		threads.map(async thread => {
+			try {
+				const updatedAt = Math.floor((await fs.stat(thread.rolloutPath)).mtimeMs / 1000);
+				return updatedAt === thread.updatedAt ? undefined : { ...thread, updatedAt };
+			} catch {
+				return undefined;
+			}
+		}),
+	);
+	return restated.filter(thread => thread !== undefined);
 }
 
 function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {
@@ -1050,16 +1099,28 @@ async function cleanupConsolidatedArtifacts(memoryRoot: string): Promise<void> {
 	await fs.rm(path.join(memoryRoot, "skills"), { recursive: true, force: true });
 }
 
-function buildRawMemoriesMarkdown(outputs: Stage1OutputRow[]): string {
+/** Phase 2 prompt budget for raw memories: ~20k tokens at ~4 chars/token. */
+const PHASE2_RAW_MEMORIES_MAX_CHARS = 80_000;
+
+/**
+ * Render stage-1 outputs as the raw-memories corpus (`raw_memories.md` and the phase 2 prompt).
+ * `outputs` arrive newest-first, so `maxChars` keeps the newest whole entries and drops the oldest.
+ */
+function buildRawMemoriesMarkdown(outputs: Stage1OutputRow[], maxChars = Number.POSITIVE_INFINITY): string {
 	if (outputs.length === 0) {
 		return "# Raw Memories\n\nNo raw memories yet.\n";
 	}
 
-	const blocks = outputs.map(row => {
-		const header = [`## ${row.threadId}`, `updated_at: ${row.sourceUpdatedAt}`, ""].join("\n");
-		return `${header}${row.rawMemory.trim()}\n`;
-	});
-	return `# Raw Memories\n\n${blocks.join("\n")}`;
+	let body = "# Raw Memories\n\n";
+	let kept = 0;
+	for (const row of outputs) {
+		const block = `${kept > 0 ? "\n" : ""}## ${row.threadId}\nupdated_at: ${row.sourceUpdatedAt}\n${row.rawMemory.trim()}\n`;
+		if (body.length + block.length > maxChars) break;
+		body += block;
+		kept++;
+	}
+	const omitted = outputs.length - kept;
+	return omitted > 0 ? `${body}\n...[${omitted} older raw memories omitted]...\n` : body;
 }
 
 async function readRolloutSummaries(memoryRoot: string): Promise<string> {
@@ -1082,6 +1143,7 @@ async function readRolloutSummaries(memoryRoot: string): Promise<string> {
 
 async function runConsolidationModel(options: {
 	memoryRoot: string;
+	outputs: Stage1OutputRow[];
 	model: Model;
 	session: AgentSession;
 	apiKey: ApiKey;
@@ -1098,11 +1160,10 @@ async function runConsolidationModel(options: {
 		examples: ConsolidationSkillFileSchema[];
 	}>;
 }> {
-	const { memoryRoot } = options;
-	const rawMemories = await Bun.file(path.join(memoryRoot, "raw_memories.md")).text();
+	const { memoryRoot, outputs } = options;
 	const rolloutSummaries = await readRolloutSummaries(memoryRoot);
 	const input = prompt.render(consolidationTemplate, {
-		raw_memories: truncateByApproxTokens(rawMemories, 20_000),
+		raw_memories: buildRawMemoriesMarkdown(outputs, PHASE2_RAW_MEMORIES_MAX_CHARS),
 		rollout_summaries: truncateByApproxTokens(rolloutSummaries, 12_000),
 	});
 
@@ -1287,6 +1348,7 @@ async function completeMemoryPrompt(
 					// OpenAI chat-completions owns its transient retries in the HTTP
 					// transport; never restart that budget at the provider/oneshot layers.
 					maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
+					oneOff: true,
 				},
 			);
 		},
@@ -1482,9 +1544,10 @@ async function resolveMemoryModel(options: {
 }): Promise<Model | undefined> {
 	const { modelRegistry, session, fallbackRole } = options;
 	const provider = session.model?.provider;
-	if (cfgOffline.get(session.settings) && !provider) return undefined;
-	const models = cfgOffline.get(session.settings)
-		? modelRegistry.getAll().filter(model => model.provider === provider)
+	const offline = cfgOffline.get(session.settings);
+	if (offline && !provider) return undefined;
+	const models = offline
+		? modelRegistry.getProviderModels(provider!, "chat").filter(model => model.provider === provider)
 		: modelRegistry.getAll();
 	const requestedModel = session.settings.getModelRole(fallbackRole) || session.settings.getModelRole("default");
 	if (requestedModel) {

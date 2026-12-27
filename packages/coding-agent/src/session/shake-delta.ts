@@ -4,9 +4,10 @@ import {
 	type ShakeActionLevel,
 	type ShakeApplicationItem,
 	type ShakeApplicationRegion,
+	stampShakeRewrite,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { INTERRUPTED_THINKING_MESSAGE_TYPE, stripImagesFromMessage } from "./messages";
 import type { SessionEntry } from "./session-entries";
 import type { IdleCompactionMarkerInfo } from "./compaction/labels";
@@ -27,6 +28,7 @@ type Replacement = { replacement: string; replacementTokens: number; level: Shak
 /** Sparse edits address an ancestor entry, never the transient message index. */
 export type ShakeEdit = { entryId: string } & (
 	| { kind: "images" | "thinking" | "suppressNote" }
+	| { kind: "prune"; toolCallId: string; notice: string }
 	| (Replacement &
 			(
 				| {
@@ -198,6 +200,8 @@ function isEdit(value: unknown): value is ShakeEdit {
 		case "thinking":
 		case "suppressNote":
 			return true;
+		case "prune":
+			return typeof value.toolCallId === "string" && typeof value.notice === "string";
 	}
 	if (
 		typeof value.replacement !== "string" ||
@@ -298,6 +302,7 @@ class ShakePass {
 	constructor(
 		readonly path: SessionEntry[],
 		readonly indices: Map<string, number>,
+		readonly at: number,
 	) {}
 
 	copy<T extends Editable>(entry: T): T {
@@ -315,11 +320,14 @@ class ShakePass {
 		if (entry.type !== "message" && entry.type !== "custom_message") return;
 		switch (op.kind) {
 			case "images":
-				this.path[pos] = applyShakeImages(entry).entry;
+			case "suppressNote": {
+				const rewritten = op.kind === "images" ? applyShakeImages(entry).entry : suppressNote(entry);
+				if (rewritten !== entry && (rewritten.type === "message" || rewritten.type === "custom_message")) {
+					stampShakeRewrite(rewritten.type === "message" ? rewritten.message : rewritten, this.at);
+					this.path[pos] = rewritten;
+				}
 				return;
-			case "suppressNote":
-				this.path[pos] = suppressNote(entry);
-				return;
+			}
 			case "block":
 			case "prose": {
 				const slot = spliceSlot(entry, op);
@@ -338,6 +346,19 @@ class ShakePass {
 						replacementTokens: 0,
 					});
 				return;
+			case "prune": {
+				if (
+					message.role !== "toolResult" ||
+					message.toolCallId !== op.toolCallId ||
+					message.collapsedAt ||
+					message.collapsedStub
+				)
+					return;
+				const target = this.copy(entry).message as ToolResultMessage;
+				target.content = [{ type: "text", text: op.notice }];
+				target.prunedAt = this.at;
+				return;
+			}
 			case "toolResult": {
 				if (message.role !== "toolResult" || message.toolCallId !== op.toolCallId) return;
 				const actual = resultDigest(message.content);
@@ -398,7 +419,7 @@ export function projectShakeBranch(path: SessionEntry[]): SessionEntry[] {
 			projected[index] = { ...event, customType: `${SHAKE_DELTA_TYPE}:applied`, data: undefined };
 			const delta = event.data;
 			if (!indices.has(event.id) && isRecord(delta) && nonnegative(delta.at) && Array.isArray(delta.ops)) {
-				const pass = new ShakePass(projected, indices);
+				const pass = new ShakePass(projected, indices, delta.at);
 				for (const op of delta.ops) if (isEdit(op)) pass.queue(op);
 				applyShakeRegions(pass.items, delta.at, observeSplice);
 				if (validAnchor(delta.anchor)) pass.applyAnchor(delta.anchor);

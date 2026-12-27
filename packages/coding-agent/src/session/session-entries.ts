@@ -7,7 +7,9 @@ import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type {
 	ImageContent,
+	Message,
 	MessageAttribution,
+	ModelDoses,
 	ServiceTierByFamily,
 	StopReason,
 	TextContent,
@@ -344,7 +346,7 @@ export interface ModelChangeEntry extends SessionEntryBase {
 export type SamplingParameter = "temperature" | "topP" | "topK";
 
 /** A snapshot of session sampling overrides; omitted parameters inherit settings. */
-export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>>>;
+export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>> & { doses?: ModelDoses }>;
 
 /** Session-wide sampling state, recorded without moving the conversation leaf. */
 export interface SamplingChangeEntry extends SessionEntryBase {
@@ -570,7 +572,7 @@ export interface ModeChangeEntry extends SessionEntryBase {
  * - false: hidden entirely
  * - true: rendered with distinct styling (different from user messages)
  */
-export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
+export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<Message, "shakeRewriteAt"> {
 	type: "custom_message";
 	customType: string;
 	content: string | (TextContent | ImageContent)[];

@@ -3,6 +3,7 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import { validateAgentSpotlightOverrides } from "../config/agent-spotlight";
 import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
 import {
 	type AgentCompactionThresholdOverride,
@@ -21,6 +22,7 @@ const EMPTY_EFFORT_RECORD: Record<string, string> = {};
 const EMPTY_AGENT_SERVICE_TIER_OVERRIDES: Record<string, ServiceTierInheritSettingValue> = {};
 const EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES: Record<string, AgentCompactionThresholdOverride> = {};
 const EMPTY_AGENT_CACHE_RETENTION_OVERRIDES: Record<string, CacheRetentionSettingValue> = {};
+const EMPTY_AGENT_SPOTLIGHT_OVERRIDES: Record<string, boolean> = {};
 const EMPTY_AGENT_ACCOUNT_POOLS: Record<string, OAuthAccountPools> = {};
 const EMPTY_AGENT_SOFT_REQUEST_BUDGET: Record<string, number | null> = {};
 
@@ -72,7 +74,7 @@ export const cfgIsolationBackend = register({
 			{
 				value: "block-clone",
 				label: "Block clone",
-				description: "Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (NTFS/ReFS)",
+				description: "Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (ReFS / Dev Drive)",
 			},
 			{
 				value: "rcopy",
@@ -805,6 +807,14 @@ export const cfgTaskAgentCacheRetentionOverrides = register({
 	type: "record",
 	default: EMPTY_AGENT_CACHE_RETENTION_OVERRIDES,
 	validate: validateAgentCacheRetentionOverrides,
+});
+
+export const cfgTaskAgentSpotlightOverrides = register({
+	id: "task.agentSpotlightOverrides",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: EMPTY_AGENT_SPOTLIGHT_OVERRIDES,
+	validate: validateAgentSpotlightOverrides,
 });
 
 export const cfgTaskPromptCacheFanout = register({
