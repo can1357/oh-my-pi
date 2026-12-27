@@ -95,22 +95,24 @@ export function clipViewportImages(
 	}
 }
 
-function imageMultiplexer(row: string) {
-	return row.includes(TMUX) ? "tmux" : row.includes("\x1bP\x1b_G") ? "screen" : null;
+/** A row drawing a direct Kitty band under an id of its own, and the sequence removing just that band. */
+export interface PlacedBand {
+	readonly row: string;
+	readonly deletion: string;
 }
 
-/** Assign an alternate-screen position to a direct Kitty band and encode how to remove just that placement. */
-export function alternatePlacement(row: string, y: number): { row: string; deletion: string } | undefined {
+/**
+ * Put the direct Kitty band `row` draws under id `placement`. The painter's ids are per image: the same
+ * blob can appear twice at the same fitted size (an attachment reused in two turns), and showing one
+ * copy must never move the other. Ids start above the 24-bit range reserved for virtual placements.
+ */
+export function placeBand(row: string, placement: number): PlacedBand | undefined {
 	if (!row.includes("\x1b_Ga=p,")) return undefined;
 	const match = DIRECT_KITTY.exec(row);
 	if (!match) return undefined;
-	// Direct placement IDs are per image. The same blob can appear twice at the same fitted size
-	// (an attachment reused in two turns). Address its alternate placements by screen row, outside
-	// the 24-bit range reserved for virtual placements, so showing one copy never moves the other.
 	const id = Number(match[1]);
-	const placement = 0x100_0000 + y;
 	const at = match.index + match[0].length - match[2]!.length - 1;
-	const multiplexer = imageMultiplexer(row);
+	const multiplexer = row.includes(TMUX) ? "tmux" : row.includes("\x1bP\x1b_G") ? "screen" : null;
 	return {
 		row: row.slice(0, at) + placement + row.slice(at + match[2]!.length),
 		deletion: kittyDeletePlacement(id, placement, multiplexer),
@@ -185,7 +187,6 @@ export function maskOverlayImages(
 	left: number,
 	width: number,
 	cellWidth: number,
-	inline = false,
 ): (() => void) | undefined {
 	let kept: { row: number; bytes: string }[] | undefined;
 	for (let y = top; y < rows.length; ++y) {
@@ -212,17 +213,7 @@ export function maskOverlayImages(
 		const covered = left < image.x + w && image.x < left + width;
 		if (!covered && y >= top + height) continue;
 		rows[y] = image.without;
-		if (!covered) {
-			(kept ??= []).push({ row: y, bytes: column(image.x) + image.bytes });
-		} else if (inline) {
-			// The alternate screen retires placements in the writer. On the main screen,
-			// overwriting text leaves direct Kitty bands visible until explicitly removed.
-			const band = DIRECT_KITTY.exec(image.bytes);
-			if (band) {
-				const bytes = kittyDeletePlacement(Number(band[1]), Number(band[2]), imageMultiplexer(image.bytes));
-				(kept ??= []).push({ row: y, bytes });
-			}
-		}
+		if (!covered) (kept ??= []).push({ row: y, bytes: column(image.x) + image.bytes });
 	}
 	if (!kept) return undefined;
 	const drawings = kept;

@@ -24,6 +24,7 @@ export function LiveDevicePicker(props: LiveDevicePickerProps): JSXNode {
 			title={input ? "Microphone" : "Speaker"}
 			icon={LIVE_DEVICE_ICONS[props.kind]}
 			noun="devices"
+			anchor="composer"
 			items={props.items}
 			current={props.current}
 			empty={input ? "No microphones" : "No speakers"}

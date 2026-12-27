@@ -103,6 +103,59 @@ test("preserves legacy response_format for multipart DALL-E edits", async () => 
 	expect(form?.get("response_format")).toBe("b64_json");
 });
 
+test("sends Stencil Cloud its aspect ratio, resolution and references, at most five", async () => {
+	const requests: { url: string; body: Record<string, unknown> }[] = [];
+	const model = testModel({
+		id: "xai/grok-imagine-image-2.0",
+		api: "openai-images",
+		provider: "stencil",
+		baseUrl: "https://cloud.example.test/v1",
+		kind: "image",
+		input: ["text", "image"],
+	});
+	const run = (count: number, imageSize?: string, aspectRatio?: string) =>
+		generateOpenAIImage(
+			model,
+			{
+				prompt: "paint",
+				aspectRatio,
+				imageSize,
+				inputImages: Array.from({ length: count }, () => image),
+			},
+			{
+				apiKey: "test",
+				fetch: async (input, init) => {
+					requests.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+					return success();
+				},
+			},
+		);
+	const body = {
+		model: "xai/grok-imagine-image-2.0",
+		prompt: "paint",
+		n: 1,
+		response_format: "b64_json",
+	};
+	await run(0, "1024x1024", "16:9");
+	await run(5, "1536x1024");
+	await expect(run(6)).rejects.toThrow("stencil image edits accept up to 5 reference images; got 6");
+	expect(requests).toEqual([
+		{
+			url: "https://cloud.example.test/v1/images/generations",
+			body: { ...body, aspect_ratio: "16:9", resolution: "1k" },
+		},
+		{
+			url: "https://cloud.example.test/v1/images/edits",
+			body: {
+				...body,
+				aspect_ratio: "3:2",
+				resolution: "2k",
+				images: Array.from({ length: 5 }, () => ({ image_url: `data:image/png;base64,${data}` })),
+			},
+		},
+	]);
+});
+
 test("merges compat.extraBody into generations and JSON edit bodies", async () => {
 	const extraBody = { watermark: false, seed: 7 };
 	const model = testModel({

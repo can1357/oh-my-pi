@@ -6,22 +6,9 @@ import { createRoot, isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import type { FleetView, JobRun } from "../../../src/ui/fleet/types";
-import { type BashArgs, bashPresenter, shellPresenter } from "../../../src/ui/tools/bash";
+import { type BashArgs, bashPresenter } from "../../../src/ui/tools/bash";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
-import { plainToolRows, toolScreenSuite } from "./screens";
-
-/** The corpus drove a shell renderer titled "Shell" whose command is `args.cmd`. */
-
-toolScreenSuite({ dir: "tools/bash", name: "bash", presenter: bashPresenter });
-toolScreenSuite({
-	dir: "tools/shell",
-	name: "shell",
-	presenter: shellPresenter<{ cmd?: string }>({
-		title: () => "Shell",
-		command: args => args?.cmd,
-		header: true,
-	}),
-});
+import { plainToolRows } from "./screens";
 
 test("service results paint the preset's compact PID marker in the footer", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "nerd" }));
@@ -152,6 +139,17 @@ test.each([
 );
 
 export type { BashArgs };
+
+test("counts the tool commands a running loop made before those its card lists", () => {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const call = new ToolCall({ id: "loop", name: "bash", presenter: bashPresenter, args: { command: "./watch.sh" } });
+	const toolCommands = [{ tool: "status", mode: "execute", exitCode: 0, args: {} }];
+	call.updateResult(
+		{ content: [{ type: "text", text: "" }], details: { toolCommands, toolCommandsOmitted: 126 } },
+		true,
+	);
+	expect(plainToolRows(call, env).join("\n")).toContain("+126 earlier tool commands");
+});
 
 test("names the changed files a run lists no card for", () => {
 	const env = staticEnvironment(loadThemeSync("dark"));

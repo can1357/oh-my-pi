@@ -20,7 +20,6 @@ import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
-import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import {
 	type ExtensionAskDialogQuestion,
@@ -86,6 +85,7 @@ import type { SlashCommandHostFeature } from "../../slash-commands/types";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
 import { isDictationAvailable } from "../../stt/stt-controller";
+import { canTurnThinkingOff } from "../../thinking/levels";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
@@ -2306,13 +2306,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// `--no-ui` hosts show no dialogs, so they cannot approve a plan (see `setPlanMode` below).
 	const hostFeatures: Record<SlashCommandHostFeature, boolean> = { plan: !options.headless, loop: true, goal: true };
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
-	const reloadPluginState = async () => {
-		const cwd = session.sessionManager.getCwd();
-		const projectPath = await resolveActiveProjectRegistryPath(cwd);
-		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-		await session.refreshSkillsAndCommands();
-		await emitAvailableCommandsUpdate();
-	};
 	const emitAvailableCommandsUpdate = async () => {
 		output({ type: "available_commands_update", commands: await getAvailableCommands() });
 	};
@@ -2408,7 +2401,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							cwd: session.sessionManager.getCwd(),
 							output: commandOutput => output({ type: "command_output", text: commandOutput }),
 							refreshCommands: emitAvailableCommandsUpdate,
-							reloadPlugins: reloadPluginState,
+							reloadPlugins: restartExtensions =>
+								session.reloadSources(restartExtensions, { refreshCommands: emitAvailableCommandsUpdate }),
 							mcpManager: options.mcpManager,
 							reconnectMcpServer: options.mcpManager
 								? async (mcpName, selected) => {
@@ -3174,11 +3168,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "get_available_thinking_levels": {
 				// Pi-compatible discovery: the selectable levels for the live model,
-				// including `off` (which `set_thinking_level` accepts but the
-				// effort-only helper excludes). OMP-only `auto`/`inherit` are
+				// including `off` where the model can stop thinking (the
+				// effort-only helper excludes it). OMP-only `auto`/`inherit` are
 				// intentionally omitted — that selector stays an OMP dialect.
 				return success(id, "get_available_thinking_levels", {
-					levels: [ThinkingLevel.Off, ...session.getAvailableThinkingLevels()],
+					levels: canTurnThinkingOff(session.model)
+						? [ThinkingLevel.Off, ...session.getAvailableThinkingLevels()]
+						: [...session.getAvailableThinkingLevels()],
 				});
 			}
 

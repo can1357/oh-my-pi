@@ -51,8 +51,10 @@ export interface BashToolDetails {
 	cwd?: string;
 	/** `;` when the hoisted leading cd was `cd <dir>;`, so the card redraws it as written; absent means `&&`. */
 	cdSeparator?: ";";
-	/** Tool command invocations of this run, in invocation order. */
+	/** Tool command invocations of this run, in invocation order; a card update carries only the latest. */
 	toolCommands?: ToolCommandRenderDispatch[];
+	/** Invocations before {@link toolCommands} that a card update leaves out; absent when it has them all. */
+	toolCommandsOmitted?: number;
 	/** What the run did through the embedded shell's filesystem; absent when it touched nothing or was not observed. */
 	access?: BashAccess;
 	/**
@@ -71,8 +73,6 @@ export interface BashToolDetails {
 	 * the card follows the pipes and files it writes. Live frames only.
 	 */
 	job?: string;
-	/** Live ACP update only; completed results refer to released terminals. */
-	terminalId?: string;
 	service?: {
 		name: string;
 		state: string;
@@ -121,6 +121,11 @@ export function formatOutputIncompleteNotice(exitCode: number | undefined): stri
 /** Formats the notice bash and eval add when the requested `timeout` was clamped. */
 export function formatTimeoutClampNotice(requestedSec: number, effectiveSec: number): string {
 	return `[timeout clamped: ${requestedSec}s → ${effectiveSec}s]`;
+}
+
+/** The user-facing line of a bash card whose run made `count` tool command calls before those it lists. */
+export function formatToolCommandsOmitted(count: number): string {
+	return `+${count} earlier tool command${count === 1 ? "" : "s"}`;
 }
 
 /** The user-facing line of a bash or eval card whose run changed `count` more files than it lists cards for. */

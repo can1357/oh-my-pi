@@ -1,5 +1,6 @@
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import type { Settings } from "../config/settings";
+import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
 import type { SlashCommandIconName } from "../modes/view-model/theme/symbols";
 import type { InteractiveModeContext, SubmittedUserInput } from "../modes/types";
 import type { ShowStatusOptions } from "../modes/view-model/chrome/status-notice";
@@ -28,6 +29,8 @@ export interface BuiltinSlashCommand {
 	icon?: SlashCommandIconName;
 	/** Whether the command consumes text after the command name; the dispatcher refuses arguments otherwise. */
 	allowArgs?: boolean;
+	/** Set false when arguments are not file paths and must not fall back to file completion. */
+	allowFileArgs?: boolean;
 	/** The argument is one model selector (`/model opus:high:fast`), completed by the model mention palette. */
 	modelArgument?: boolean;
 	/** Subcommands for dropdown completion (e.g. /mcp add, /mcp list). */
@@ -75,8 +78,8 @@ export interface SlashCommandRuntime {
 	report?: (title: string, text: string) => void;
 	/** Re-advertise the available command list (no-op outside ACP). */
 	refreshCommands: () => Promise<void> | void;
-	/** Reload plugin state (caches, skills, slash commands, project registries) and re-emit available commands. */
-	reloadPlugins: () => Promise<void>;
+	/** Refresh plugin state. `/reload` also restarts extension instances; marketplace changes leave them running. */
+	reloadPlugins: (restartExtensions?: boolean) => Promise<ExtensionReloadResult | null | void>;
 	/**
 	 * Keep the host's prompt turn open until the session goes idle. ACP only: its prompt turn owns
 	 * the event subscription, so work a command merely schedules (`/retry`) would otherwise stream

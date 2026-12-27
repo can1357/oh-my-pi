@@ -2,7 +2,7 @@ import { describe, expect, test, vi } from "bun:test";
 import { type Api, Effort, type Model, type ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -146,8 +146,11 @@ describe("pickDefaultAvailableModel", () => {
 	});
 
 	test("prefers Codex OAuth for the shared GPT default but keeps earlier provider defaults ahead", () => {
-		expect(route(pickDefaultAvailableModel(gpt55Models))).toBe("openai-codex/gpt-5.5");
-		expect(pickDefaultAvailableModel([anthropicDefault, ...gpt55Models])).toBe(anthropicDefault);
+		const shared = ["openai", "github-copilot", "openai-codex"].map(provider =>
+			mk(provider, DEFAULT_MODEL_PER_PROVIDER[provider], think("effort", LOW_XHIGH)),
+		);
+		expect(pickDefaultAvailableModel(shared)?.provider).toBe("openai-codex");
+		expect(pickDefaultAvailableModel([anthropicDefault, ...shared])).toBe(anthropicDefault);
 	});
 
 	test("uses the Zhipu Coding Plan login-validated model before newer z.ai defaults", () => {
@@ -563,7 +566,7 @@ describe("resolveAgentModelPatterns", () => {
 		const builtin = (agentModel: string) => resolveAgentModelPatterns({ agentModel, settings: Settings.isolated() });
 		const patterns = (agentModel: string, modelRoles: Roles) =>
 			resolveAgentModelPatterns({ agentModel, settings: roles(modelRoles) });
-		// Advisor stays on the built-in slow chain instead of inheriting default.
+		// Advisor stays on its built-in chain instead of inheriting default.
 		expect(patterns("@advisor", { default: "local/default" })).toEqual(builtin("@advisor"));
 		// default: @tiny would cycle tiny → smol → default → tiny; the cycle breaks onto the built-in chain.
 		const smolChain = builtin("@smol");
@@ -571,6 +574,14 @@ describe("resolveAgentModelPatterns", () => {
 		expect(patterns("@tiny", { default: "@tiny" })).toEqual(smolChain);
 		expect(patterns("@smol", { default: "@tiny" })).toEqual(smolChain);
 		expect(patterns("@tiny", { smol: "@tiny:high" })).toEqual(smolChain.map(pattern => `${pattern}:high`));
+	});
+
+	test("a Claude-only login's advisor differs from the default main model", () => {
+		const settings = Settings.isolated();
+		const models = getBundledModels("anthropic");
+		const advisor = resolveModelRoleValue("@advisor", models, { settings }).model;
+		expect(advisor).toBeDefined();
+		expect(advisor?.id).not.toBe(DEFAULT_MODEL_PER_PROVIDER.anthropic);
 	});
 
 	test("slow priority falls forward to Opus 4.8 before older Opus aliases", () => {
