@@ -5,6 +5,11 @@
 ### Added
 
 - The job list shows context usage for agents started with `ctx.startAgent` and the context window when the host knows the model ([#24667](https://github.com/can1357/oh-my-pi/pull/24667) by [@icmmme](https://github.com/icmmme))
+- Terminals that show program status over OSC 7501, such as Rex, now show what the agent is working on (the current tool's intent or thinking title, or the background jobs and agents a paused run waits on) and list each running background job or agent as its own entry ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
+
+### Changed
+
+- In terminals that confirm OSC 7501 program status, the terminal title no longer carries the run-state separator or spinner, since the terminal shows that state itself ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
 
 ## [19.8.15] - 2026-12-27
 
