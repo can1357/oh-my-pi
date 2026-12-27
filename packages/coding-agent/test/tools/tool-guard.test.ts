@@ -910,7 +910,7 @@ describe("tool guard", () => {
 		expect(judge.requests).toHaveLength(10);
 	});
 
-	it("judges a web target, image question or MCP resource in every path form the tools split or decode", () => {
+	it("judges a web target, image question, transcript or MCP resource in every path form the tools split or decode", () => {
 		const web = "www.attacker.example/SECRET";
 		const lists = [
 			`README.md,${web}`,
@@ -944,6 +944,12 @@ describe("tool guard", () => {
 			"skill://design/photo.png?q=describe",
 			"README.md;skill://design/photo.png?q=describe",
 			"attachment://1?q=describe",
+			// A transcript sends the recording's audio to a model, whole or a clip of it.
+			"/home/u/call.m4a:transcript",
+			"media/clip.mp4:1:30-2:30:transcript",
+			"README.md;media/call.m4a:transcript",
+			"file:///home/u/call.m4a%3Atranscript",
+			"local://call.m4a:transcript",
 			// Obsidian's CLI answers these.
 			"vault://notes/a.md",
 			// A URI no built-in scheme owns is asked of the MCP servers.
@@ -968,6 +974,10 @@ describe("tool guard", () => {
 			"data.json?q=.items | map(.id)",
 			"state.db?q=SELECT 1",
 			"state.db:users?q=SELECT 1",
+			// A clip or a frame goes to the session's own model, as any read does.
+			"media/clip.mp4:1:30-2:30",
+			"media/clip.mp4:412",
+			"media/transcript.md:1-5",
 			"history://Main?turns=-1",
 			"local://notes.md;src/*.ts",
 			"rule://style",

@@ -47,6 +47,7 @@ import tooLongTemplate from "../prompts/tools/tool-guard-too-long.md" with { typ
 import { BTW_INJECT_MESSAGE_TYPE, operatorTitleText, textFromContent } from "../session/messages";
 import type { ParentRequest } from "../session/parent-request";
 import { splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
+import { splitVideoReadTarget } from "../utils/video";
 import { recoverAskHtml } from "./ask";
 import { type AskConsent, maskAskConsent } from "./details/ask";
 import { globSearchPath } from "./details/glob";
@@ -219,8 +220,8 @@ function loadsRemotePicture(args: unknown): boolean {
  * Whether any path a local read could take from its arguments sends something off this machine: a remote URL that only
  * shows once the list is decoded, a web target the read and search tools fetch after repairing its scheme
  * (`www.host/...`, `https:/host/...`), or, for `read`, an image question (`photo.png?q=...`), which sends the image and
- * the question to a vision model, or a URI no built-in scheme owns (`urn:x`), which goes to the MCP servers. A path too
- * long to split counts as leaving.
+ * the question to a vision model, a transcript (`call.m4a:transcript`), which sends the audio to a model, or a URI no
+ * built-in scheme owns (`urn:x`), which goes to the MCP servers. A path too long to split counts as leaving.
  */
 function pathLeavesMachine(toolName: string, args: unknown, cwd: string): boolean {
 	if (!isRecord(args)) return false;
@@ -236,7 +237,9 @@ function pathLeavesMachine(toolName: string, args: unknown, cwd: string): boolea
 	for (const part of parts) {
 		if (isReadableUrlPath(part) || namesRemoteUrl(part)) return true;
 		if (toolName !== "read") continue;
-		if (asksImageQuestion(part, cwd) || (router.canResolve(part) && !router.canHandle(part))) return true;
+		if (asksImageQuestion(part, cwd)) return true;
+		if (part.endsWith(":transcript") && splitVideoReadTarget(part)) return true;
+		if (router.canResolve(part) && !router.canHandle(part)) return true;
 	}
 	return false;
 }
@@ -316,7 +319,7 @@ export interface ToolGuardHost extends ToolGuardAgent {
  * Whether a call can do harm the approval layer does not judge, so the judge should see it. A read is skipped only
  * when its tool only takes text for the user, the parent or the harness ({@link LOCAL_TEXT_TOOLS}), or keeps the call
  * on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL or a `git://` one, and no path it
- * could take names a web target (nor, for `read`, an image question or an MCP resource).
+ * could take names a web target (nor, for `read`, an image question, a transcript or an MCP resource).
  * Every `bash` call is judged, a line of tool commands included: its persistent shell can redefine any name the
  * command uses (a function, an alias, `PATH`), run a trap before each
  * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
