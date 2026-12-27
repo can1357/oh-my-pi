@@ -21,7 +21,8 @@
  * Nothing here stops a job, and a judge that is unavailable, times out or
  * errors changes nothing.
  *
- * Ported from nace-ai/intern's `process_watch.py` (Apache-2.0).
+ * Ported from `src/intern/process_watch.py` of nace-ai/intern 0.30.1 (Apache-2.0;
+ * see THIRD-PARTY-NOTICES.txt).
  */
 import { type ChoiceAnswer, type Judge, type JsonValue, judgeQuestions, renderQuestion } from "@oh-my-pi/pi-ai";
 import {

@@ -87,6 +87,22 @@ flattened from openai-node (https://github.com/openai/openai-node), used under
 the Apache License 2.0.
 
 -------------------------------------------------------------------------------
+nace-ai/intern 0.30.1 — packages/coding-agent/src/async/process-watch.ts,
+packages/coding-agent/src/prompts/judge/process-watch.json,
+packages/coding-agent/src/prompts/system/process-watch-notice.md
+
+The background-job process watch, its judge question and its notice are ported
+from src/intern/process_watch.py of Intern (https://github.com/nace-ai/intern,
+commit e1bbd096f97d434b22851d525ea0cf9e029107d1), used under the Apache License
+2.0.
+
+Copyright Nace AI. That commit names Nace AI as its author (pyproject.toml,
+CITATION.cff) and has no other copyright line and no NOTICE file.
+
+Modified for omp: rewritten in TypeScript on omp's job manager, judge role and
+yield queue, with host resource pressure and secret masking added.
+
+-------------------------------------------------------------------------------
 Nerd Fonts 3.4.0 — packages/coding-agent/src/utils/nerd-font-glyphs.txt
 
 The glyph-name table is generated from Nerd Fonts glyphnames.json
@@ -454,6 +470,7 @@ Used by:
 - @puppeteer/browsers 3.2.7 (no license file in package; Apache-2.0 per package.json)
 - chromium-bidi 157.0.8090-0 (LICENSE)
 - puppeteer-core 25.18.1 (no license file in package; Apache-2.0 per package.json)
+- nace-ai/intern 0.30.1 (LICENSE)
 
                                  Apache License
                            Version 2.0, January 2004
