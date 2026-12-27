@@ -83,6 +83,65 @@ describe("AgentSession branching", () => {
 		},
 	);
 
+	it.each(["navigateTree", "branch"] as const)(
+		"leaves the branch intact when two recordings claim one slot via %s",
+		async mode => {
+			const { session, sessionManager } = harness.create();
+			const id = sessionManager.appendMessage({
+				role: "user",
+				richText: [
+					{ type: "audio", n: 1, link: "local://first.wav" },
+					{ type: "audio", n: 1, link: "local://second.wav" },
+				],
+				content: [{ type: "audio", data: "Qg==", mimeType: "audio/wav", sourcePath: "local://second.wav" }],
+				timestamp: 42,
+			});
+			const leaf = sessionManager.appendMessage(assistantMessage("ok"));
+			const sessionId = sessionManager.getSessionId();
+
+			await expect(session[mode](id)).rejects.toThrow(/audio #1/);
+			expect(sessionManager.getSessionId()).toBe(sessionId);
+			expect(sessionManager.getLeafId()).toBe(leaf);
+		},
+	);
+
+	it("does not bind a missing recording in a paste to the next attachment", async () => {
+		const { session, sessionManager } = harness.create();
+		const id = sessionManager.appendMessage({
+			role: "user",
+			richText: [{ type: "paste", n: 1, content: [{ type: "audio", n: 2 }] }],
+			content: [{ type: "audio", data: "QQ==", mimeType: "audio/wav" }],
+			timestamp: 42,
+		});
+		await expect(session.navigateTree(id)).rejects.toThrow(/audio #2/);
+		expect(sessionManager.getLeafId()).toBe(id);
+	});
+
+	it("does not use a chip link as a substitute for an unavailable recording", async () => {
+		const { session, sessionManager } = harness.create();
+		const id = sessionManager.appendMessage({
+			role: "user",
+			richText: [{ type: "audio", n: 1, link: "local://recording.wav" }],
+			content: [{ type: "audio", data: `blob:sha256:${"0".repeat(64)}`, mimeType: "audio/wav" }],
+			timestamp: 42,
+		});
+		await expect(session.navigateTree(id)).rejects.toThrow(/audio #1/);
+		expect(sessionManager.getLeafId()).toBe(id);
+	});
+
+	it("allows two references to the same recording", async () => {
+		const { session, sessionManager } = harness.create();
+		const clip = { type: "audio", n: 1, link: "local://one.wav" } as const;
+		const richText = [clip, " again ", clip];
+		const id = sessionManager.appendMessage({
+			role: "user",
+			richText,
+			content: [{ type: "audio", data: "QQ==", mimeType: "audio/wav" }],
+			timestamp: 42,
+		});
+		expect((await session.navigateTree(id)).editorRichText).toEqual(richText);
+	});
+
 	it("restores video attachment metadata (kind, keptPath, videoId) when rewinding a prompt", async () => {
 		const { session, sessionManager } = harness.create();
 		const kept = sessionManager.appendMessage(userMessage("earlier"));
