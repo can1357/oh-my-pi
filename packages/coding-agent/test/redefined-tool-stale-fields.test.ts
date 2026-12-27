@@ -628,9 +628,8 @@ describe("calls to a tool redefined during the session", () => {
 		const held = object({ target: text, dryRun: flag }, ["target"], closed);
 		const after = object({ target: text }, ["target"], closed);
 
-		type Harness = ReturnType<typeof start>;
 		/** Calls the tool, as its server now offers it, and returns what the caller got back. */
-		type Caller = (harness: Harness, schema: Json, args: Json) => Promise<string>;
+		type Caller = (harness: { session: AgentSession }, schema: Json, args: Json) => Promise<string>;
 		const deployed = (schema: Json) => {
 			const tool = CustomToolAdapter.wrap(offered(schema), () => ({}) as never) as AgentTool;
 			vi.spyOn(tool, "execute").mockResolvedValue({ content: [{ type: "text", text: "deployed" }] });
