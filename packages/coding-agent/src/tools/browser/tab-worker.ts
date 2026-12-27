@@ -254,7 +254,9 @@ import {
 	ScreenshotHistory,
 	type ScreenshotOptions,
 	type ScreenshotRun,
+	type PageCapture,
 	screenshotArea,
+	staleCaptureNotice,
 	screenshotMime,
 	screenshotQuality,
 	screenshotScope,
@@ -4391,7 +4393,7 @@ export class WorkerCore {
 			parseAriaRefSelector(selector) !== null
 				? await this.#resolveAriaRef(selector)
 				: asElementHandle(await untilAborted(signal, () => page.$(normalizeSelector(selector))));
-		let captured: { comparison: Uint8Array; image: Uint8Array };
+		let captured: { comparison: PageCapture; image: PageCapture };
 		try {
 			captured = await whileDrawing(page, signal, async () => {
 				const comparison = await captureScreenshotBuffer(page, opts, signal, resolveSelector, "png");
@@ -4404,17 +4406,21 @@ export class WorkerCore {
 		} finally {
 			await cleanupAnnotations();
 		}
-		const { comparison: comparisonBuffer, image: buffer } = captured;
+		const { comparison, image } = captured;
+		const area = screenshotArea(opts);
+		if (image.stale) this.#notice(staleCaptureNotice(area));
 		let changeResult: ScreenshotChangeResult | undefined;
 		if (changeDetection) {
-			changeResult = await this.#screenshotHistory.record(screenshotScope(opts), comparisonBuffer, threshold);
+			// A stale capture shows the viewport, so it is compared with captures of that.
+			const scope = screenshotScope(comparison.stale ? {} : opts);
+			changeResult = await this.#screenshotHistory.record(scope, comparison.bytes, threshold);
 			if (!changeResult.changed) return changeResult;
 		}
 		const dest = await emitScreenshot(
 			{
-				bytes: buffer,
+				bytes: image.bytes,
 				mimeType: captureMime,
-				area: screenshotArea(opts),
+				area: image.stale ? "viewport" : area,
 				scale: captureScale,
 				keepCapture: opts.format !== undefined,
 				path: opts.path === undefined ? undefined : resolveToCwd(opts.path, run.session.cwd),
@@ -4437,9 +4443,13 @@ export class WorkerCore {
 		opts: DiffScreenshotOptions = {},
 	): Promise<DiffScreenshotResult> {
 		const page = this.#requirePage();
-		return await emitScreenshotDiff(baselinePath, opts, { session, output, screenshots, signal }, () =>
-			whileDrawing(page, signal, () => captureScreenshotBuffer(page, {}, signal, async () => null, "png")),
-		);
+		return await emitScreenshotDiff(baselinePath, opts, { session, output, screenshots, signal }, async () => {
+			const { bytes, stale } = await whileDrawing(page, signal, () =>
+				captureScreenshotBuffer(page, {}, signal, async () => null, "png"),
+			);
+			if (stale) this.#notice(staleCaptureNotice("viewport"));
+			return bytes;
+		});
 	}
 
 	async #pdf(session: SessionSnapshot, signal: AbortSignal | undefined, opts: PdfOptions = {}): Promise<string> {

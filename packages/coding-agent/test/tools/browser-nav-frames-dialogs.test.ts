@@ -6,9 +6,19 @@ import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-
 import { noFrameError } from "@oh-my-pi/pi-coding-agent/tools/browser/frames";
 import { loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { navigateMainFrame } from "@oh-my-pi/pi-coding-agent/tools/browser/navigation";
-import { getBrowsersMapForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import {
+	acquireBrowser,
+	getBrowsersMapForTest,
+	releaseBrowser,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
-import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import {
+	acquireTab,
+	releaseAllTabs,
+	releaseTab,
+	runInTab,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { Page, WaitForOptions } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumHost } from "../helpers/Ucodingagen3";
@@ -215,6 +225,43 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 			await Bun.file(await tab.call<string>("screenshot", { silent: true })).bytes(),
 		);
 		expect([...pixels.subarray(0, 3)]).toEqual([0, 128, 0]);
+	}, 30_000);
+
+	test("says that a screenshot of a page that stopped drawing is stale and not cut to the element", async () => {
+		const browser = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
+		const name = `stale-${crypto.randomUUID()}`;
+		try {
+			await acquireTab(name, browser, { url: url("one"), timeoutMs: 20_000 });
+			const notices: string[] = [];
+			const { returnValue } = await runInTab(name, {
+				// omp waits for a frame in its isolated world; there, none ever comes.
+				code: `const poll = () => tab.screenshot({ selector: "#f", silent: true, ifChanged: true });
+await poll();
+const realm = page.mainFrame().isolatedRealm();
+await realm.evaluate(() => { globalThis.draw = requestAnimationFrame; globalThis.requestAnimationFrame = () => 0; });
+const { path } = await poll();
+await realm.evaluate(() => { globalThis.requestAnimationFrame = globalThis.draw; });
+const { width, height } = page.viewport();
+return { width, height, path, changedAfter: (await poll()).changed };`,
+				timeoutMs: 20_000,
+				session: {
+					cwd: process.cwd(),
+					hasUI: false,
+					settings: Settings.isolated(),
+					getSessionFile: () => null,
+				} as never,
+				onNotice: text => notices.push(text),
+			});
+			const shot = returnValue as { width: number; height: number; path: string; changedAfter: boolean };
+			const { width, height } = await decodePng(await Bun.file(shot.path).bytes());
+			expect(width / height).toBeCloseTo(shot.width / shot.height, 2);
+			expect(notices.join("\n")).toMatch(/may be out of date.*whole viewport, not only the element/);
+			// The element's own history never saw the stale capture.
+			expect(shot.changedAfter).toBe(false);
+		} finally {
+			await releaseTab(name, { kill: true });
+			await releaseBrowser(browser, { kill: true });
+		}
 	}, 30_000);
 
 	test("navigates while a child frame never finishes loading", async () => {

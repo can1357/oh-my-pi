@@ -440,6 +440,19 @@ export async function emitScreenshot(
 	return dest;
 }
 
+/** A capture's bytes, and whether they are the last frame of a renderer that has stopped drawing. */
+export interface PageCapture {
+	bytes: Uint8Array;
+	/** Such a capture always covers the viewport, whatever area was asked for: Chromium cannot clip it. */
+	stale: boolean;
+}
+
+/** What the caller is told of a {@link PageCapture.stale} capture taken for `area`. */
+export function staleCaptureNotice(area: ScreenshotArea): string {
+	const covers = area === "viewport" ? "" : ` It shows the whole viewport, not only the ${area} asked for.`;
+	return `This screenshot may be out of date: the page has stopped drawing, so it is the last frame shown.${covers} DOM helpers still read the current page; reopen the tab with kill:true to get a fresh renderer.`;
+}
+
 /** How long a capture waits for the page to draw an animation frame before treating its renderer as stalled. */
 const RENDER_FRAME_WAIT_MS = 1_500;
 /** How long a capture of a stalled renderer may take before it fails with a named error. */
@@ -507,8 +520,9 @@ async function describeUnpainted(page: Page, signal: AbortSignal | undefined): P
  * Capture once the page has drawn a frame. One that has yet to paint for the first time
  * gets longer to do so. Any other renderer that drew none gets a capture from the view
  * (`fromSurface: false`), which needs no new frame, bounded so a dead compositor fails
- * fast with a named error instead of the op timeout. That capture has its own session:
- * Puppeteer keeps every later screenshot of the tab behind one that does not finish.
+ * fast with a named error instead of the op timeout; it is reported as stale. That capture
+ * has its own session: Puppeteer keeps every later screenshot of the tab behind one that
+ * does not finish.
  */
 async function captureAfterFrame(
 	page: Page,
@@ -516,13 +530,16 @@ async function captureAfterFrame(
 	format: ScreenshotFormat,
 	quality: number | undefined,
 	capture: () => Promise<Uint8Array>,
-): Promise<Uint8Array> {
-	if (await waitForRenderFrame(page, signal, RENDER_FRAME_WAIT_MS)) return await untilAborted(signal, capture);
-	const unpainted = await describeUnpainted(page, signal);
-	if (unpainted) {
-		if (await waitForRenderFrame(page, signal, STALLED_CAPTURE_MS)) return await untilAborted(signal, capture);
-		throw new ToolError(`Screenshot failed: ${unpainted}`);
+): Promise<PageCapture> {
+	let drew = await waitForRenderFrame(page, signal, RENDER_FRAME_WAIT_MS);
+	if (!drew) {
+		const unpainted = await describeUnpainted(page, signal);
+		if (unpainted) {
+			drew = await waitForRenderFrame(page, signal, STALLED_CAPTURE_MS);
+			if (!drew) throw new ToolError(`Screenshot failed: ${unpainted}`);
+		}
 	}
+	if (drew) return { bytes: await untilAborted(signal, capture), stale: false };
 	logger.debug("Browser screenshot: page drew no animation frame; capturing from the view");
 	const session = await untilAbortedOrReleased(signal, page.createCDPSession(), late => late.detach());
 	const { promise: stalled, reject } = Promise.withResolvers<never>();
@@ -539,7 +556,7 @@ async function captureAfterFrame(
 		const { data } = await untilAborted(signal, () =>
 			Promise.race([session.send("Page.captureScreenshot", { format, quality, fromSurface: false }), stalled]),
 		);
-		return Uint8Array.fromBase64(data);
+		return { bytes: Uint8Array.fromBase64(data), stale: true };
 	} finally {
 		clearTimeout(timer);
 		await session.detach().catch(() => undefined);
@@ -591,7 +608,7 @@ export async function captureScreenshotBuffer(
 	signal: AbortSignal | undefined,
 	resolveSelector: (selector: string) => Promise<ElementHandle | null>,
 	format: ScreenshotFormat = opts.format ?? "png",
-): Promise<Uint8Array> {
+): Promise<PageCapture> {
 	const quality = format === "png" ? undefined : screenshotQuality({ ...opts, format });
 	if (opts.selector) {
 		const handle = await resolveSelector(opts.selector);
