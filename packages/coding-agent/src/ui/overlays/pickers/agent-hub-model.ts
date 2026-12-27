@@ -151,6 +151,31 @@ function servedHubModel(ref: AgentRecordLike, observed: ObservableSession | unde
 	};
 }
 
+/** Where and when a row's agent runs elsewhere, as the extension running it reported it (`ctx.startAgent`). */
+export interface HubExecution {
+	/** Its reported host, job and session, each labeled, in that order: `Host gpu-box`, `Job 42`. */
+	readonly where: readonly { readonly label: string; readonly value: string }[];
+	/** Its reported start, as {@link localDateTime}. */
+	readonly started?: string;
+	/** Its reported finish, as {@link localDateTime}. */
+	readonly finished?: string;
+}
+
+/** A row's {@link HubExecution}: from its progress, else from what its last turn left in history. */
+export function hubExecution(ref: AgentRecordLike, observed: ObservableSession | undefined): HubExecution | undefined {
+	const execution = observed?.progress?.execution ?? ref.history?.execution;
+	if (!execution) return undefined;
+	const where: { label: string; value: string }[] = [];
+	if (execution.host) where.push({ label: "Host", value: sanitizeDisplaySingleLine(execution.host) });
+	if (execution.jobId) where.push({ label: "Job", value: sanitizeDisplaySingleLine(execution.jobId) });
+	if (execution.sessionId) where.push({ label: "Session", value: sanitizeDisplaySingleLine(execution.sessionId) });
+	return {
+		where,
+		...(execution.startedAt !== undefined ? { started: localDateTime(execution.startedAt) } : {}),
+		...(execution.finishedAt !== undefined ? { finished: localDateTime(execution.finishedAt) } : {}),
+	};
+}
+
 /** `1m5s active` (the duration's kind); undefined without a duration. */
 export function formatMetricDuration(metrics: AgentMetrics): string | undefined {
 	const ms = Number.isFinite(metrics.durationMs) ? metrics.durationMs : 0;

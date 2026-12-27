@@ -17,7 +17,7 @@ import { type ProjectPathMove, remapMovePath } from "../session/move-control";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "../task/task-details";
-import { type AgentMetricsSummary, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
+import { type AgentExecution, type AgentMetricsSummary, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
 import { noteAgentArrival } from "../ui/tools/agent-identity";
 export { MAIN_AGENT_ID };
 export type { AgentStatus, AgentMetricsSummary };
@@ -69,6 +69,8 @@ export interface AgentHistorySummary {
 	branchName?: string;
 	/** Captured nested-repo patches (`<id>.nested-<n>-<path>.patch`), one per nested repository the agent changed. */
 	nestedPatchPaths?: string[];
+	/** Where it ran, as the extension that runs it elsewhere reported it (`ctx.startAgent`). */
+	execution?: AgentExecution;
 	/**
 	 * The MCP tools the agent's view saw when its session last closed (see `MCPManagerApi.closeToolScope`);
 	 * its revive reopens exactly that view. A view with none shares {@link NO_MCP_TOOL_GRANTS}.

@@ -218,6 +218,12 @@ describe("ExtensionContext.startAgent", () => {
 			.map(frame => frame.payload as SubagentLifecyclePayload)
 			.filter(payload => payload.id === id)
 			.map(payload => payload.status);
+	/** The progress snapshot of the newest progress frame. */
+	const lastProgress = () =>
+		frames
+			.filter(frame => frame.channel === TASK_SUBAGENT_PROGRESS_CHANNEL)
+			.map(frame => (frame.payload as SubagentProgressPayload).progress)
+			.at(-1)!;
 
 	it("registers a session-less subagent with a transcript on disk and a task job", async () => {
 		await start();
@@ -304,6 +310,107 @@ describe("ExtensionContext.startAgent", () => {
 		const snapshot = session!.getAsyncJobSnapshot()!.running.find(job => job.id === jobId)!;
 		expect(snapshot).toMatchObject({ type: "task", agentId: id });
 		expect(AgentRegistry.global().get(id)?.activity).toBe("reading src/");
+		agent.open("done");
+	});
+
+	it("reports where and on what it runs, from its spec and from updates while it runs", async () => {
+		await start();
+		const agent = gated();
+		let runCtx: ExtensionAgentRunContext | undefined;
+		const { id } = await ctx.startAgent!(
+			{ name: "Placed", model: "remote/requested", execution: { host: "gpu-box", startedAt: 1_000 } },
+			async run => {
+				runCtx = run;
+				return agent.run(run);
+			},
+		);
+		expect(AgentRegistry.global().get(id)?.history).toMatchObject({
+			resolvedModel: "remote/requested",
+			execution: { host: "gpu-box", startedAt: 1_000 },
+		});
+
+		runCtx!.setExecution({ jobId: "job-7", sessionId: "s-7", model: "remote/served", effort: "high" });
+		runCtx!.setExecution({ finishedAt: 2_000 });
+		const execution = { host: "gpu-box", jobId: "job-7", sessionId: "s-7", startedAt: 1_000, finishedAt: 2_000 };
+		expect(lastProgress()).toMatchObject({
+			resolvedModel: "remote/served:high",
+			resolvedModelIdentity: "remote/served",
+			resolvedThinkingLevel: "high",
+			execution,
+		});
+		agent.open("done");
+		await untilStatus(id, "parked");
+		expect(AgentRegistry.global().get(id)?.history).toMatchObject({ resolvedModel: "remote/served:high", execution });
+	});
+
+	it("applies a reported effort to the model its messages named", async () => {
+		await start();
+		const agent = gated();
+		let runCtx: ExtensionAgentRunContext | undefined;
+		const { id } = await ctx.startAgent!({ name: "Effort" }, async run => {
+			runCtx = run;
+			return agent.run(run);
+		});
+		runCtx!.append(assistant("Working."));
+		runCtx!.setExecution({ effort: "high" });
+		const progress = lastProgress();
+		expect(progress).toMatchObject({
+			resolvedModel: "remote-model:high",
+			resolvedModelIdentity: "remote-model",
+			resolvedThinkingLevel: "high",
+		});
+		agent.open("done");
+		await untilStatus(id, "parked");
+		expect(AgentRegistry.global().get(id)?.history).toMatchObject({ resolvedModel: "remote-model:high" });
+	});
+
+	it("clears a reported field set to null and keeps the rest", async () => {
+		await start();
+		const agent = gated();
+		let runCtx: ExtensionAgentRunContext | undefined;
+		const { id } = await ctx.startAgent!(
+			{ name: "Cleared", execution: { host: "gpu-box", jobId: "job-1", startedAt: 1_000 } },
+			async run => {
+				runCtx = run;
+				return agent.run(run);
+			},
+		);
+
+		runCtx!.setExecution({ jobId: null, sessionId: "s-2" });
+		const execution = { host: "gpu-box", sessionId: "s-2", startedAt: 1_000 };
+		expect(lastProgress().execution).toEqual(execution);
+		agent.open("done");
+		await untilStatus(id, "parked");
+		expect(AgentRegistry.global().get(id)?.history?.execution).toEqual(execution);
+	});
+
+	it("keeps only string labels and finite times an untyped extension reports", async () => {
+		await start();
+		const agent = gated();
+		let runCtx: ExtensionAgentRunContext | undefined;
+		await ctx.startAgent!({ name: "Untyped", execution: { host: "gpu-box", startedAt: 1_000 } }, async run => {
+			runCtx = run;
+			return agent.run(run);
+		});
+
+		runCtx!.setExecution({ host: 42, startedAt: Number.NaN, finishedAt: "soon" } as never);
+		expect(lastProgress().execution).toEqual({ host: "gpu-box", startedAt: 1_000 });
+		agent.open("done");
+	});
+
+	it("ignores a reported time outside the Date range, such as an epoch in nanoseconds", async () => {
+		await start();
+		const agent = gated();
+		let runCtx: ExtensionAgentRunContext | undefined;
+		await ctx.startAgent!({ name: "Nanoseconds", execution: { startedAt: 1_000 } }, async run => {
+			runCtx = run;
+			return agent.run(run);
+		});
+
+		runCtx!.setExecution({ host: "gpu-box", startedAt: 1.8e18, finishedAt: -1.8e18 });
+		expect(lastProgress().execution).toEqual({ host: "gpu-box", startedAt: 1_000 });
+		runCtx!.setExecution({ finishedAt: 8.64e15 });
+		expect(lastProgress().execution).toEqual({ host: "gpu-box", startedAt: 1_000, finishedAt: 8.64e15 });
 		agent.open("done");
 	});
 
@@ -725,6 +832,22 @@ describe("ExtensionContext.startAgent", () => {
 			expect(await Bun.file(path.join(path.dirname(ref.sessionFile!), `${id}.md`)).text()).toBe(
 				"turn 2: and the docs?",
 			);
+		});
+
+		it("starts a follow-up turn without the last turn's reported finish", async () => {
+			await start();
+			const { id } = await ctx.startAgent!(
+				{ name: "Again", execution: { host: "gpu-box" }, onFollowUp: () => new Promise<string>(() => {}) },
+				async run => {
+					run.setExecution({ startedAt: 1_000, finishedAt: 2_000 });
+					return "turn 1";
+				},
+			);
+			await untilStatus(id, "idle");
+
+			await sendOperatorMessage(id, "again", { lifecycle: AgentLifecycleManager.global() });
+			expect(AgentRegistry.global().get(id)?.status).toBe("running");
+			expect(lastProgress().execution).toEqual({ host: "gpu-box", startedAt: 1_000 });
 		});
 
 		it("stays idle after a failed turn and runs the one after it", async () => {

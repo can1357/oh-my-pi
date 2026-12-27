@@ -29,6 +29,7 @@ import { formatCost } from "../../../modes/view-model/overlays/agent-hub-rendere
 import type { AgentStatus } from "../../../registry/agent-hub-types";
 import {
 	formatMetricDuration,
+	type HubExecution,
 	type HubModel,
 	metricsText,
 	STATUS_COLOR,
@@ -95,6 +96,8 @@ export interface HubDetail {
 	readonly active: string;
 	readonly role?: HubBadge;
 	readonly model?: HubModel;
+	/** Where and when it runs elsewhere, when an extension runs it there. */
+	readonly execution?: HubExecution;
 	readonly task?: string;
 	readonly current?: string;
 	readonly retry?: string;
@@ -577,6 +580,8 @@ function detailPanel(
 	add(`${theme.fg(STATUS_COLOR[detail.status], detail.status)}${theme.fg("dim", `${pen.sep}${lifecycle}`)}`);
 	const model = modelLine(pen, detail.role, detail.model);
 	if (model) add(model);
+	const where = detail.execution?.where.map(part => `${part.label} ${part.value}`).join(pen.sep);
+	if (where) add(theme.fg("dim", where));
 	if (detail.task) {
 		section("Task");
 		addWrapped(detail.task);
@@ -599,6 +604,8 @@ function detailPanel(
 	);
 	if (children.length > 0) add(theme.fg("dim", childIds(children, width)));
 	add(theme.fg("dim", `Registered ${detail.registered}`));
+	if (detail.execution?.started) add(theme.fg("dim", `Started ${detail.execution.started}`));
+	if (detail.execution?.finished) add(theme.fg("dim", `Finished ${detail.execution.finished}`));
 	section("Changes");
 	add(theme.fg("dim", detail.readOnly ? "Read-only · 0 LoC" : "Shared workspace · per-agent LoC not attributable"));
 	for (const artifact of detail.artifacts) addWrapped(artifact);
