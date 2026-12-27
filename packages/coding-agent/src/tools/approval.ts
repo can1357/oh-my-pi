@@ -1017,6 +1017,8 @@ export interface ApprovalRequestOptions {
 	sanitizeText?: (text: string) => string;
 	/** Runs right before the host's dialog opens; not when an extension answered first. */
 	onDialog?: () => void;
+	/** Runs on an approving answer before it is reported; throwing rejects the request and reports it unapproved. */
+	checkApproved?: () => void;
 }
 
 export interface ApprovalOutcome {
@@ -1054,7 +1056,8 @@ export class ApprovalBroker {
 	/**
 	 * Ask for the prompt `buildPrompt` renders. It is rendered only for a reader, the dialog on `ui` or approval
 	 * handlers. The journal's requested record is written first, so every request gets exactly one resolved
-	 * record, also when the prompt throws or the call aborts while it renders. Then `tool_approval_requested`
+	 * record, also when the prompt throws or the call aborts while it renders; only a request whose session was
+	 * replaced meanwhile gets none, as its journal is no longer open. Then `tool_approval_requested`
 	 * handlers run (one may answer at once), and the dialog opens unless something answered; `tool_approval_resolved`
 	 * follows only a request that was announced. Without `ui` nobody but an extension could answer, and none may:
 	 * the request settles `deny`. Rejects when the call is aborted, also when an answer lands in the same tick as
@@ -1070,7 +1073,8 @@ export class ApprovalBroker {
 		const requestedHandlers = reporting.hasHandlers("tool_approval_requested");
 		const resolvedHandlers = reporting.hasHandlers("tool_approval_resolved");
 		if (signal?.aborted) throw new AbortError(signal);
-		await recordToolApprovalRequested(reporting.records(), {
+		const records = reporting.records();
+		const ownerSessionId = await recordToolApprovalRequested(records, {
 			toolCallId: subject.toolCallId,
 			...(subject.parentToolCallId !== undefined && { parentToolCallId: subject.parentToolCallId }),
 			toolName: subject.toolName,
@@ -1080,7 +1084,7 @@ export class ApprovalBroker {
 		let announced = false;
 		const reportResolved = async (approved: boolean, by: ApprovalAnswerer, rawReason?: string): Promise<void> => {
 			const reason = rawReason === undefined ? undefined : (options.sanitizeText?.(rawReason) ?? rawReason);
-			await recordToolApprovalResolved(reporting.records(), {
+			await recordToolApprovalResolved(records, ownerSessionId, {
 				toolCallId: subject.toolCallId,
 				toolName: subject.toolName,
 				approved,
@@ -1117,6 +1121,7 @@ export class ApprovalBroker {
 				if (signal?.aborted) throw new AbortError(signal);
 				announced = true;
 				outcome = await this.#settle(ui, prompt, options, requestedHandlers);
+				if (outcome.answer !== "deny") options.checkApproved?.();
 			} else {
 				// No prompt means nobody could read it: no UI and no approval handlers, so the call is refused.
 				outcome = { answer: "deny", by: "local" };
