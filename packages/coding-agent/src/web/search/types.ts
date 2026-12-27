@@ -1,4 +1,5 @@
 import type { WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
+import type { SpotlightDetails } from "../../tools/details/spotlight";
 import type { SearchProviderId, SearchResponse } from "./provider-types";
 
 export * from "./provider-types";
@@ -19,6 +20,8 @@ export interface SearchResultDetails {
 	error?: string;
 	/** Providers that failed, in chain order; absent when the first candidate answered. */
 	failures?: SearchFailureDetail[];
+	/** The Spotlight trace of a call whose snippets Spotlight ranked (see `./passages`). */
+	spotlight?: SpotlightDetails;
 }
 
 /** Default hard timeout for each web-search provider transport. */
@@ -26,6 +29,9 @@ export const DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS = 60;
 
 /** Maximum configurable hard timeout for each web-search provider transport. */
 export const MAX_WEB_SEARCH_TIMEOUT_SECONDS = 300;
+
+/** Longest source snippet a search result shows whole; a longer one is cut to this many characters. */
+export const SNIPPET_CHARS = 240;
 
 /** Pure search engines represented by `web/*` catalog models. */
 export type SearchEngineId = Exclude<SearchProviderId, WebSearchGrounding>;
