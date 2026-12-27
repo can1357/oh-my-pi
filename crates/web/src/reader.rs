@@ -689,9 +689,8 @@ impl Reader {
 			decode::decode(&response.body, content_type_opt, is_html)
 		};
 		let mut blocked = wall::http(status, &response.headers, &text);
-		let rendered = (ok && is_html && !self.options.raw && blocked.is_none()).then(|| {
-			render::render_for_read(&text, Some(&page_url), &self.options.render, !self.probed)
-		});
+		let rendered = (ok && is_html && !self.options.raw && blocked.is_none())
+			.then(|| render::render(&text, Some(&page_url), &self.options.render));
 		if let Some(Rendered { verdict: Verdict::Wall(name), .. }) = &rendered {
 			blocked = Some(name.clone());
 		}
@@ -823,9 +822,8 @@ impl Reader {
 			});
 		}
 		if kind == Kind::Html {
-			let rendered = rendered.unwrap_or_else(|| {
-				render::render_for_read(&text, Some(&page_url), &self.options.render, !self.probed)
-			});
+			let rendered = rendered
+				.unwrap_or_else(|| render::render(&text, Some(&page_url), &self.options.render));
 			return self.html(Html {
 				url: page_url,
 				status,
@@ -906,8 +904,7 @@ impl Reader {
 				queue.push_back(Probe::Remote(html.url.clone()));
 			}
 			if html.rendered.renders_to_nothing() {
-				// A page-scoped feed stands in only for a page that renders to
-				// nothing.
+				// These stand in only for a page that renders to nothing.
 				queue.extend(
 					facts
 						.alternates
@@ -921,9 +918,7 @@ impl Reader {
 						.into_iter()
 						.map(Probe::Llms),
 				);
-			}
-			if let Some(link) = html.rendered.linked_document.take() {
-				queue.push_back(Probe::LinkedDoc(link));
+				queue.extend(facts.first_document.clone().map(Probe::LinkedDoc));
 			}
 		}
 		self.next_probe(html, queue)
@@ -1178,8 +1173,7 @@ impl Reader {
 			let note = format!("The headless browser got HTTP {}", response.status);
 			return self.after_browse(fallback, note, remote);
 		}
-		let rendered =
-			render::render_for_read(&text, Some(&page_url), &self.options.render, !self.probed);
+		let rendered = render::render(&text, Some(&page_url), &self.options.render);
 		if let Verdict::Wall(name) = &rendered.verdict {
 			let note = format!("The headless browser was also stopped by {name}");
 			return self.after_browse(fallback, note, remote);
@@ -2025,25 +2019,28 @@ mod tests {
 
 	#[test]
 	fn a_linked_document_standing_in_for_its_page_is_named() {
-		let run = pump(
-			Options::default(),
-			"https://x.test/manual",
-			|request| match request.purpose {
-				Purpose::Page => html("<main><a href='/manual.pdf'>Download the manual</a></main>"),
-				Purpose::LinkedDoc => response(200, "application/pdf", "%PDF-1.7"),
-				_ => not_found(),
-			},
-			no_browser,
-		);
-		let Output::Blob { url, notes, .. } = &run.output else {
-			panic!("expected a blob, got {:?}", run.output);
-		};
-		assert_eq!(url, "https://x.test/manual.pdf");
-		assert!(notes.contains(
-			&"https://x.test/manual rendered no readable content; read the document it links instead: \
-			  https://x.test/manual.pdf"
-				.to_owned()
-		));
+		for mode in [render::Mode::Reader, render::Mode::Full] {
+			let render = render::Options { mode, ..render::Options::default() };
+			let run = pump(
+				Options { render, ..Options::default() },
+				"https://x.test/manual",
+				|request| match request.purpose {
+					Purpose::Page => html("<main><a href='/manual.pdf'>Download the manual</a></main>"),
+					Purpose::LinkedDoc => response(200, "application/pdf", "%PDF-1.7"),
+					_ => not_found(),
+				},
+				no_browser,
+			);
+			let Output::Blob { url, notes, .. } = &run.output else {
+				panic!("expected a blob, got {:?}", run.output);
+			};
+			assert_eq!(url, "https://x.test/manual.pdf");
+			assert!(notes.contains(
+				&"https://x.test/manual rendered no readable content; read the document it links \
+				  instead: https://x.test/manual.pdf"
+					.to_owned()
+			));
+		}
 	}
 
 	#[test]
