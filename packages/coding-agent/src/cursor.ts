@@ -49,7 +49,7 @@ import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
 import type { MCPResourceReadResult } from "./mcp/types";
 import nativeDeleteDescription from "./prompts/tools/cursor-native-delete.md" with { type: "text" };
-import nativeWriteDescription from "./prompts/tools/cursor-native-write.md" with { type: "text" };
+import nativeReadResourceDescription from "./prompts/tools/cursor-native-read-resource.md" with { type: "text" };
 import {
 	approvalRestrictions,
 	resolveApproval,
@@ -555,22 +555,33 @@ async function refuseByWritePolicy(
 			return formatInterceptionDenyReason(interception) ?? `Tool "${toolName}" was intercepted.`;
 		}
 	}
-	if (policy !== "allow") return `Tool "${toolName}" requires approval, which this channel cannot request.`;
-	// No prompt is asked here, so the tool guard screens the mutation like any unprompted write.
-	const cwd = options.getCwd?.() ?? options.cwd;
-	// Describes the frame to the guard only; the frame itself mutates the file, so this tool never executes.
-	const frameTool: AgentTool = {
-		name: toolName,
-		label: toolName,
-		description: NATIVE_WRITE_DESCRIPTIONS[toolName] ?? toolName,
-		parameters: type({ path: "string" }),
-		approval: "write",
-		approvalCacheTargets: () => [resolveToCwd(pathArg, cwd)],
-		execute: async () => {
-			throw new Error(`The native "${toolName}" frame runs outside the tool registry.`);
+	return policy === "allow" ? null : `Tool "${toolName}" requires approval, which this channel cannot request.`;
+}
+
+/**
+ * The tool guard's refusal of a native frame that runs outside the tool registry, where no prompt is asked; undefined
+ * lets it run. `frame` describes it to the guard only: the frame does the work itself, so this tool never executes.
+ */
+async function refuseByToolGuard(
+	options: CursorExecBridgeOptions,
+	frame: Pick<AgentTool, "name" | "description" | "parameters" | "approvalCacheTargets">,
+	args: unknown,
+	tier: ToolTier,
+	signal?: AbortSignal,
+): Promise<string | undefined> {
+	return options.runToolGuard?.(
+		{
+			...frame,
+			label: frame.name,
+			approval: tier,
+			execute: async () => {
+				throw new Error(`The native "${frame.name}" frame runs outside the tool registry.`);
+			},
 		},
-	};
-	return (await options.runToolGuard?.(frameTool, { path: pathArg }, "write", signal)) ?? null;
+		args,
+		tier,
+		signal,
+	);
 }
 
 /**
@@ -588,12 +599,6 @@ function pinFrameContext(options: CursorExecBridgeOptions): () => void {
 		}
 	};
 }
-
-/** What the native frames that mutate the filesystem directly do, as the tool guard's judge reads them. */
-const NATIVE_WRITE_DESCRIPTIONS: Readonly<Record<string, string>> = {
-	delete: nativeDeleteDescription,
-	write: nativeWriteDescription,
-};
 
 async function executeDelete(
 	options: CursorExecBridgeOptions,
@@ -613,7 +618,20 @@ async function executeDelete(
 	// different question from "does the user's policy allow this call" — without
 	// this, a configured `deny` or an `always-ask` session still lost the file.
 	const checkContext = pinFrameContext(options);
-	const refusal = await refuseByWritePolicy(options, toolName, pathArg, signal);
+	const refusal =
+		(await refuseByWritePolicy(options, toolName, pathArg, signal)) ??
+		(await refuseByToolGuard(
+			options,
+			{
+				name: toolName,
+				description: nativeDeleteDescription,
+				parameters: type({ path: "string" }),
+				approvalCacheTargets: () => [resolveToCwd(pathArg, options.getCwd?.() ?? options.cwd)],
+			},
+			{ path: pathArg },
+			"write",
+			signal,
+		));
 	if (refusal) {
 		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(refusal), true);
 	}
@@ -1162,6 +1180,9 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * native `delete` frame — on the session actually granting a file-writing
 	 * tool, and on the user's `write`-tier policy. The gate runs before the read
 	 * so a refused download never fetches the resource either.
+	 *
+	 * The tool guard screens every read, downloaded or not: the uri goes to the
+	 * server, as it does through the `read` tool.
 	 */
 	async readMcpResource(
 		{
@@ -1183,11 +1204,25 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			const refusal = await refuseByWritePolicy(this.options, "write", downloadPath, frame?.signal);
 			if (refusal) throw new Error(refusal);
 		}
+		const mcp = this.options.mcpResources;
+		if (!mcp) return null;
+		// Names no approval targets: a download inside the working directory still sends the uri away, so it is judged.
+		const refusal = await refuseByToolGuard(
+			this.options,
+			{
+				name: "read_mcp_resource",
+				description: nativeReadResourceDescription,
+				parameters: type({ server: "string", uri: "string", "download_path?": "string" }),
+			},
+			downloadPath ? { server, uri, download_path: downloadPath } : { server, uri },
+			downloadPath ? "write" : "read",
+			frame?.signal,
+		);
+		if (refusal) throw new Error(refusal);
 		if (frame?.signal?.aborted) {
 			throw new Error("Resource read cancelled");
 		}
-		const mcp = this.options.mcpResources;
-		if (!mcp) return null;
+		checkContext();
 		const read = await mcp.readServerResource(server, uri);
 		if (!read) return null;
 		// The mime type must describe the bytes actually sent, not whatever item
