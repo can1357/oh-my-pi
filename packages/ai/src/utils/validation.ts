@@ -1960,6 +1960,24 @@ function healInbandArgSpill(value: unknown): { value: unknown; changed: boolean 
 	return { value: out, changed: true };
 }
 
+/**
+ * The pairs JSON repair cut off after a leading array or object (`targets: '["a"]</arg_key>\n<arg_key>dryRun…'`), restored
+ * beside the `repaired` arguments; undefined when it cut none. Text that repair kept is not a cut pair.
+ */
+function restoreCutArgSpill(sent: unknown, repaired: unknown): Record<string, unknown> | undefined {
+	if (!isRecord(sent) || !isRecord(repaired)) return undefined;
+	const cut: Record<string, unknown> = {};
+	for (const key in sent) {
+		const text = sent[key];
+		const value = repaired[key];
+		if (typeof text !== "string" || typeof value !== "object" || value === null) continue;
+		const split = text.includes(SPILL_KEY_CLOSE) ? splitSpilledValue(text) : null;
+		if (!split || tryParseLeadingJsonContainer(split.head.trim()) === undefined) continue;
+		if (!JSON.stringify(value).includes(SPILL_KEY_CLOSE)) Object.assign(cut, Object.fromEntries(split.pairs));
+	}
+	return Object.keys(cut).length > 0 ? { ...cut, ...repaired } : undefined;
+}
+
 const MAX_COERCION_PASSES = 5;
 
 /**
@@ -2005,7 +2023,8 @@ export interface ValidateToolArgumentsOptions {
 	keepUnknownRootKeys?: boolean;
 	/**
 	 * Called when arguments that fail validation have pairs swallowed into one string as in-band `<arg_key>` text, with
-	 * those pairs restored as arguments. The repair that follows still drops the ones the schema does not declare.
+	 * those pairs restored as arguments. Repair still drops the ones the schema does not declare, and all that follow
+	 * an array or object sent as JSON text. May be called once for each of these two cases.
 	 */
 	onArgSpillHealed?: (args: unknown) => void;
 }
@@ -2125,6 +2144,10 @@ export function validateToolArguments(
 
 	const droppedRootKeys = options.keepUnknownRootKeys ? new Map<string, unknown>() : undefined;
 	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys);
+	if (options.onArgSpillHealed) {
+		const restored = restoreCutArgSpill(normalizedArgs, coercionOutcome.args);
+		if (restored) options.onArgSpillHealed(restored);
+	}
 	normalizedArgs = coercionOutcome.args;
 	changed ||= coercionOutcome.changed;
 	result = coercionOutcome.result;

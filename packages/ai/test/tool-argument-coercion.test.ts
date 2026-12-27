@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { ToolCall } from "@oh-my-pi/pi-ai/types";
+import type { Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { type ValidateToolArgumentsOptions, validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 
 type Props = Record<string, unknown>;
@@ -905,5 +905,54 @@ describe("property names shadowing Object.prototype", () => {
 	it("rejects a present key whose dependency is an absent inherited name", () => {
 		const schema = { ...open({ to: str }, []), dependentRequired: { to: ["toString"] } };
 		expect(errorOf(() => run(schema, { to: "now" }))).toContain('toString: is required when "to" is present');
+	});
+});
+
+describe("onArgSpillHealed", () => {
+	const spill = "</arg_key>\n<arg_key>dryRun</arg_key>\n<arg_value>true</arg_value>";
+	const schema = {
+		type: "object",
+		properties: {
+			list: { type: "array", items: { type: "string" } },
+			record: { type: "object", properties: { note: { type: "string" } } },
+			either: { type: ["string", "array"], items: { type: "string" } },
+			count: { type: "number" },
+		},
+		additionalProperties: false,
+	};
+	const validated = (args: Record<string, unknown>) => {
+		const tool = { name: "t", description: "", parameters: schema } as Tool;
+		const call: ToolCall = { type: "toolCall", id: "c", name: "t", arguments: args };
+		const healed: unknown[] = [];
+		const value = validateToolArguments(tool, call, { onArgSpillHealed: seen => healed.push(seen) });
+		expect(validateToolArguments(tool, call)).toEqual(value);
+		return { value, healed };
+	};
+
+	it.each([
+		["an array", { list: `["a"]${spill}` }, { list: ["a"] }],
+		["an object", { record: `{"note":"b"}${spill}` }, { record: { note: "b" } }],
+		["an array, without its opener", { list: '["a"]\n\ndryRun</arg_key><arg_value>true' }, { list: ["a"] }],
+		[
+			"an array beside an argument recovered later",
+			{ list: `["a"]${spill}`, count: "3</arg_key>" },
+			{ list: ["a"], count: 3 },
+		],
+	])("reports pairs that JSON repair cuts off after %s", (_name, args, value) => {
+		const result = validated(args);
+		expect(result.value).toEqual(value);
+		expect(result.healed).toContainEqual(expect.objectContaining({ dryRun: "true" }));
+	});
+
+	it.each([
+		["inside a JSON string", { record: JSON.stringify({ note: `b${spill}` }) }],
+		[
+			"inside a JSON string, unclosed",
+			{ record: '{"note":"b</arg_key><arg_key>dryRun</arg_key><arg_value>true"} x' },
+		],
+		["in an argument that stays text", { either: `["a"]${spill}` }],
+		["in text kept as the only item", { list: `[a]${spill}` }],
+	])("reports nothing for pairs %s", (_name, args) => {
+		expect(validated(args).healed).toEqual([]);
 	});
 });
