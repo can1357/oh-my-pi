@@ -1354,8 +1354,8 @@ export function formatClientUsage(clients: ClientUsageClientSummary[], sinceMs: 
 	const lines: string[] = [];
 	lines.push(chalk.bold(`Per-client token burn since ${new Date(sinceMs).toISOString().slice(0, 10)}`));
 	for (const client of clients) {
-		const label = client.hostname ?? client.installId;
-		const idNote = client.hostname ? ` · ${client.installId.slice(0, 8)}` : "";
+		const label = oneLine(client.hostname ?? client.installId);
+		const idNote = client.hostname ? ` · ${oneLine(client.installId.slice(0, 8))}` : "";
 		const lastSeen = `last seen ${formatDuration(Math.max(0, nowMs - client.lastSeen))} ago`;
 		lines.push("");
 		lines.push(`${chalk.cyan(label)}${chalk.dim(idNote)} ${chalk.dim(`· ${lastSeen}`)}`);
@@ -1371,10 +1371,10 @@ export function formatClientUsage(clients: ClientUsageClientSummary[], sinceMs: 
 		const labels = ["app", ...(hasClient ? ["client"] : []), "provider", ...(hasAccount ? ["account"] : [])];
 		const headers = [...labels, "requests", "input", "output", "cache r", "cache w", "total", "est cost"];
 		const rows: string[][] = spent.map(usage => [
-			usage.app ?? "—",
-			...(hasClient ? [usage.client ?? "—"] : []),
-			usage.provider,
-			...(hasAccount ? [usage.account ?? "—"] : []),
+			oneLine(usage.app ?? "—"),
+			...(hasClient ? [oneLine(usage.client ?? "—")] : []),
+			oneLine(usage.provider),
+			...(hasAccount ? [oneLine(usage.account ?? "—")] : []),
 			formatNumber(usage.requests),
 			formatTokenCount(usage.inputTokens),
 			formatTokenCount(usage.outputTokens),

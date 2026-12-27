@@ -3,6 +3,7 @@ import { afterEach, expect, test, vi } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore, type UsageHistoryEntry } from "@oh-my-pi/pi-ai";
 import { startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import type { ClientUsageSummary } from "@oh-my-pi/pi-ai/usage";
+import { formatClientUsage } from "@oh-my-pi/pi-coding-agent/cli/usage-cli";
 import { memoryAuthStorage, runUsageJson, useUsageEnv } from "./helpers/tcodingagen35-usage";
 
 const BROKER_ENV = ["OMP_AUTH_BROKER_URL", "OMP_AUTH_BROKER_TOKEN"] as const;
@@ -30,6 +31,15 @@ function serveBroker() {
 	useUsageEnv(memoryAuthStorage());
 	return { brokerStore, handle };
 }
+
+test("broker labels cannot clear the terminal or split a usage row", () => {
+	const totals = { requests: 1, inputTokens: 1, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0 };
+	const source = { ...totals, client: "a\x1b[2Jb", account: "email:x\ny" };
+	const providers = [{ ...totals, provider: "p", sources: [source] }];
+	const text = formatClientUsage([{ installId: "laptop", firstSeen: 0, lastSeen: 0, providers }], 0, 0);
+	expect(text).toMatch(/ab +p +email:x y +1/);
+	expect(text).not.toContain("\x1b[2J");
+});
 
 test("omp usage clients --redact tells accounts apart without revealing any of them", async () => {
 	const { brokerStore, handle } = serveBroker();
