@@ -36,6 +36,7 @@ import {
 	writeEnvServer,
 } from "./helpers/halve-mcp-command";
 import { pressKey } from "./helpers/mode-terminal";
+import { nativeShell } from "./helpers/native-shell";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { useModeHarness } from "./helpers/tcodingagen19";
 import { installInMemoryRelay } from "./collab/helpers/in-memory-relay";
@@ -1108,4 +1109,23 @@ describe("an MCP server's sign-in while a run is open", () => {
 		expect(await duringRun(() => h.mode.handleMCPCommand("/mcp reauth envserver"))).toBe(false);
 		expect(shown).toEqual([false]);
 	});
+});
+
+it("in Tern, a page hides what lies under it and a settings sheet beside the session does not", async () => {
+	await using ui = await nativeShell();
+	const seen: boolean[] = [];
+	const stop = ui.shell.watchShown(undefined, shown => seen.push(shown));
+	const sheet = ui.shell.overlays.show(() => jsx("prefs", { pages: [], page: "" }));
+	expect(seen).toEqual([true]);
+	const done = Promise.withResolvers<void>();
+	const app = presentFullscreen(ui.shell, () => ({
+		view: () => jsx("text", { children: "The app" }),
+		done: done.promise,
+	}));
+	expect(seen).toEqual([true, false]);
+	done.resolve();
+	await app;
+	expect(seen).toEqual([true, false, true]);
+	stop();
+	sheet.close();
 });
