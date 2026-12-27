@@ -140,6 +140,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		// anthropic-messages compat flags (same `compat` slot, per-api interpretation)
 		"supportsContextManagement?": "boolean",
 		"supportsNoneToolChoice?": "boolean",
+		"supportsMidConversationToolChanges?": "boolean",
 		"supportsEagerToolInputStreaming?": "boolean",
 		"allowAnthropicHeaderOverrides?": "boolean",
 		"requiresToolResultId?": "boolean",

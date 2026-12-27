@@ -32,6 +32,7 @@
 - Fixed DeepSeek models on Stencil rejecting every request with HTTP 400 when an extension or MCP tool's parameters are a root `anyOf`/`oneOf` of objects ([#24278](https://github.com/can1357/oh-my-pi/issues/24278))
 - Fixed the prompt that discovers a stored login was revoked failing with "No API key found", or running on another account or API key, while the account it should use still worked ([#24507](https://github.com/can1357/oh-my-pi/pull/24507) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `omp usage clients` counting a continuously active client's older requests in a recent window ([#24367](https://github.com/can1357/oh-my-pi/pull/24367) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed tool changes breaking Claude sessions behind a custom `baseUrl` or `ANTHROPIC_BASE_URL`; set `compat.supportsMidConversationToolChanges: true` if your proxy supports them. ([#24347](https://github.com/can1357/oh-my-pi/pull/24347) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.13] - 2026-12-24
 

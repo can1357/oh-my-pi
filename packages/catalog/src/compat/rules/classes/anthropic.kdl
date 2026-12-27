@@ -318,6 +318,34 @@ class "anthropic" {
 			}
 		}
 	}
+	// Model lines that take `tool_addition`/`tool_removal` blocks, on any host.
+	// `supports-mid-conversation-tool-changes` says which hosts pass them on, and a
+	// models.yml `compat` can say it for a proxy; older lines never get the blocks.
+	family "fable" {
+		revision ">=5" {
+			mid-conversation-tool-changes #true
+		}
+	}
+	family "mythos" {
+		revision ">=5" {
+			mid-conversation-tool-changes #true
+		}
+	}
+	family "sonnet" {
+		revision ">=5.5" {
+			mid-conversation-tool-changes #true
+		}
+	}
+	family "haiku" {
+		revision ">=5.5 <6" {
+			mid-conversation-tool-changes #true
+		}
+	}
+	family "opus" {
+		revision ">=4.8" {
+			mid-conversation-tool-changes #true
+		}
+	}
 	// Vertex rejects `thinking.block_binding` on Sonnet 5.5 and Fable 5.2 with 400
 	// `thinking.adaptive.block_binding: Extra inputs are not permitted`,
 	// per-message `output_config` with 400 `messages.N.output_config: Extra
@@ -330,9 +358,9 @@ class "anthropic" {
 	// 5.1/5.2, Opus 5.5 and Sonnet 5.5 write them.
 	// https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates
 	on "anthropic" "cloudflare-ai-gateway" {
+		supports-mid-conversation-tool-changes #true
 		family "fable" {
 			revision ">=5" {
-				supports-mid-conversation-tool-changes #true
 				supports-thinking-display-updates #true
 			}
 			revision ">=5.1" {
@@ -341,9 +369,6 @@ class "anthropic" {
 			}
 		}
 		family "mythos" {
-			revision ">=5" {
-				supports-mid-conversation-tool-changes #true
-			}
 			revision ">=5.1" {
 				supports-per-message-effort #true
 				supports-thinking-display-updates #true
@@ -351,7 +376,6 @@ class "anthropic" {
 		}
 		family "sonnet" {
 			revision ">=5.5" {
-				supports-mid-conversation-tool-changes #true
 				supports-thinking-binding-controls #true
 				supports-per-message-effort #true
 			}
@@ -362,15 +386,11 @@ class "anthropic" {
 		// Haiku 5.5 mirrors Sonnet 5.5; Vertex stays off until verified.
 		family "haiku" {
 			revision ">=5.5 <6" {
-				supports-mid-conversation-tool-changes #true
 				supports-thinking-binding-controls #true
 				supports-per-message-effort #true
 			}
 		}
 		family "opus" {
-			revision ">=4.8" {
-				supports-mid-conversation-tool-changes #true
-			}
 			revision ">=5" {
 				supports-per-message-effort #true
 			}

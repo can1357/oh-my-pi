@@ -120,7 +120,8 @@ describe("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", () => {
 		]) {
 			expect(disabled.beta).not.toContain(beta);
 		}
-		// Only the standard tool fields stay, as in Claude Code.
+		// Only the standard tool fields stay, as in Claude Code, and the deferred tool stays callable.
+		expect(disabled.body.tools?.map(tool => tool.name)).toEqual(["edit", "find"]);
 		for (const tool of disabled.body.tools ?? []) {
 			expect(["name", "description", "input_schema", "cache_control"]).toEqual(
 				expect.arrayContaining(Object.keys(tool)),
