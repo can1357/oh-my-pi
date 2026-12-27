@@ -5,7 +5,7 @@
  * 20 minutes and 50 MiB (including the data URL prefix and base64 payload) in WAV, MP3,
  * M4A, WebM, Ogg, or raw PCM. Native formats within those limits ship verbatim without
  * requiring ffmpeg; other formats (FLAC, AAC, AIFF, Opus, WMA) or oversized uncompressed
- * WAV files transcode to M4A via system ffmpeg.
+ * WAV files transcode to MP3 via system ffmpeg.
  */
 import * as path from "node:path";
 import type { AudioContent } from "@oh-my-pi/pi-ai";
@@ -15,10 +15,14 @@ import {
 	findMediaBinary,
 	formatByteSize,
 	formatDurationLong,
+	type MediaRange,
+	rangeInputArgs,
 	runFfmpeg,
 	VideoError,
 	waitForMediaProcess,
 } from "./video";
+
+const MP3_MIME = "audio/mpeg";
 
 /** Maximum single-recording duration accepted by the OpenAI Responses API (20 minutes). */
 export const MAX_AUDIO_DURATION_SEC = 20 * 60;
@@ -345,7 +349,7 @@ export async function extractAudioWaveform(
 /**
  * Prepare a local audio file as an inline `AudioContent` block ready for Responses API input.
  * Validates the 20-minute duration cap and 50 MiB inline data URL cap, transcoding non-native
- * formats or oversized uncompressed files to mono AAC M4A via ffmpeg when needed.
+ * formats, oversized uncompressed files and clips to MP3 via ffmpeg.
  */
 export async function prepareAudioContent(
 	absolutePath: string,
@@ -357,13 +361,23 @@ export async function prepareAudioContent(
 		meta?: AudioMetadata;
 		/** Override detected MIME (e.g. `audio/webm` for audio-only `.webm` files). */
 		mimeType?: string;
+		/** Attach only this part of the recording. */
+		range?: MediaRange;
 	},
 ): Promise<PreparedAudioResult> {
 	const signal = options?.signal;
 	const meta = options?.meta ?? (await probeAudio(absolutePath, signal));
-	if (meta.durationSec !== undefined && meta.durationSec > MAX_AUDIO_DURATION_SEC) {
+	const range = options?.range;
+	const end = Math.min(range?.end ?? Infinity, meta.durationSec ?? Infinity);
+	const durationSec = Number.isFinite(end) ? end - (range?.start ?? 0) : undefined;
+	if (durationSec !== undefined && durationSec <= 0) {
 		throw new AudioError(
-			`Audio '${path.basename(absolutePath)}' is ${formatDurationLong(meta.durationSec)}, exceeding the ${formatDurationLong(MAX_AUDIO_DURATION_SEC)} limit.`,
+			`The clip starts after '${path.basename(absolutePath)}' ends (${formatDurationLong(meta.durationSec ?? 0)}).`,
+		);
+	}
+	if (durationSec !== undefined && durationSec > MAX_AUDIO_DURATION_SEC) {
+		throw new AudioError(
+			`Audio '${path.basename(absolutePath)}' is ${formatDurationLong(durationSec)}, exceeding the ${formatDurationLong(MAX_AUDIO_DURATION_SEC)} limit. Read a shorter clip with :start-end (e.g. :0-1200).`,
 		);
 	}
 
@@ -375,6 +389,7 @@ export async function prepareAudioContent(
 	}
 
 	const nativeOk =
+		!range &&
 		detectedMime !== undefined &&
 		isNativeResponsesAudioMime(detectedMime) &&
 		inlineDataUrlLength(detectedMime, byteSize) <= MAX_INLINE_AUDIO_DATA_URL_BYTES;
@@ -407,56 +422,45 @@ export async function prepareAudioContent(
 		);
 	}
 
-	const tmp = TempDir.createSync("@pi-audio-transcode-");
-	try {
-		const outPath = path.join(tmp.path(), "audio.m4a");
-		try {
-			await runFfmpeg(
-				[
-					"-y",
-					"-i",
-					absolutePath,
-					"-vn",
-					"-ac",
-					"1",
-					"-c:a",
-					"aac",
-					"-b:a",
-					"96k",
-					"-movflags",
-					"+faststart",
-					outPath,
-				],
-				signal,
-			);
-		} catch (error) {
-			if (error instanceof VideoError) throw new AudioError(error.message);
-			throw error;
-		}
-		const transcodedBytes = Buffer.from(await Bun.file(outPath).arrayBuffer());
-		if (transcodedBytes.byteLength === 0) {
-			throw new AudioError(`Audio '${path.basename(absolutePath)}' produced no decodable audio stream.`);
-		}
-		const targetMime = "audio/mp4";
-		if (inlineDataUrlLength(targetMime, transcodedBytes.byteLength) > MAX_INLINE_AUDIO_DATA_URL_BYTES) {
-			throw new AudioError(
-				`Audio '${path.basename(absolutePath)}' exceeds the 50 MiB inline limit even after transcoding.`,
-			);
-		}
-		const waveform = await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal);
-		return {
-			audio: {
-				type: "audio",
-				data: transcodedBytes.toBase64(),
-				mimeType: targetMime,
-				...(meta.durationSec !== undefined ? { durationSeconds: meta.durationSec } : {}),
-				...(options?.sourcePath ? { sourcePath: options.sourcePath } : {}),
-			},
-			meta,
-			transcoded: true,
-			...(waveform ? { waveform } : {}),
-		};
-	} finally {
-		tmp.removeSync();
+	const transcodedBytes = await transcodeToMp3(absolutePath, range, signal);
+	if (inlineDataUrlLength(MP3_MIME, transcodedBytes.byteLength) > MAX_INLINE_AUDIO_DATA_URL_BYTES) {
+		throw new AudioError(
+			`Audio '${path.basename(absolutePath)}' exceeds the 50 MiB inline limit even after transcoding.`,
+		);
 	}
+	const waveform = range ? undefined : await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal);
+	return {
+		audio: {
+			type: "audio",
+			data: transcodedBytes.toBase64(),
+			mimeType: MP3_MIME,
+			...(durationSec !== undefined ? { durationSeconds: durationSec } : {}),
+			...(options?.sourcePath ? { sourcePath: options.sourcePath } : {}),
+		},
+		meta,
+		transcoded: true,
+		...(waveform ? { waveform } : {}),
+	};
+}
+
+/** Encode a recording, or the `range` of it, as mono 96 kbps MP3, which every audio model takes. */
+export async function transcodeToMp3(
+	absolutePath: string,
+	range: MediaRange | undefined,
+	signal: AbortSignal | undefined,
+): Promise<Buffer> {
+	using tmp = TempDir.createSync("@pi-audio-transcode-");
+	const outPath = tmp.join("audio.mp3");
+	const encoding = ["-vn", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "96k", outPath];
+	try {
+		await runFfmpeg([...rangeInputArgs(range), "-i", absolutePath, ...encoding], signal);
+	} catch (error) {
+		if (error instanceof VideoError) throw new AudioError(error.message);
+		throw error;
+	}
+	const bytes = Buffer.from(await Bun.file(outPath).arrayBuffer());
+	if (bytes.byteLength === 0) {
+		throw new AudioError(`Audio '${path.basename(absolutePath)}' produced no decodable audio stream.`);
+	}
+	return bytes;
 }

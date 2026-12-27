@@ -180,12 +180,15 @@ function appendSystemPromptEntries(session: AgentSession, state: SnapshotBuildSt
 
 function appendToolDefinitionEntries(session: AgentSession, state: SnapshotBuildState): void {
 	const toolSourcesByName = new Map(session.getAllToolInfos().map(info => [info.name, info.sourceInfo]));
-	for (const [index, tool] of session.agent.state.tools.entries()) {
+	const normalized = session.agent.contextTools();
+	const pruneDescriptions = session.agent.prunesToolDescriptions(session.model);
+	for (const [index, tool] of (normalized ?? session.agent.state.tools).entries()) {
 		const categoryId = session.hasBuiltInTool(tool.name) ? "built-in-tools" : "custom-tools";
 		// Count the compact wire text; show the same fragments with an indented schema.
 		const { fragments, display, schemaError } = toolSchemaFragments(tool, {
 			displayIndent: 2,
-			pruneDescriptions: session.agent.prunesToolDescriptions(session.model),
+			pruneDescriptions,
+			normalized: normalized !== undefined,
 		});
 		const tokens = session.model?.toolSchemasInContext === false ? 0 : session.agent.tokenizer.countTokens(fragments);
 		const shown = display ?? fragments;
