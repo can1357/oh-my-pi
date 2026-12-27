@@ -345,6 +345,17 @@ export interface LspRoot {
 	policy: LspSourcePolicy;
 }
 
+function hasLspConfigFile(dir: string): boolean {
+	return [dir, ...getConfigDirPaths("", { user: false, project: true, cwd: dir })].some(configDir =>
+		hasRootMarkers(configDir, LSP_CONFIG_FILENAMES),
+	);
+}
+
+/** The enabled servers claiming `target` in the config a root at `dir` would load. */
+function serversClaiming(target: string, dir: string, policy: LspSourcePolicy): Array<[string, ServerConfig]> {
+	return getServersForFile(loadConfigCandidates(dir, policy), target).filter(([, config]) => !config.disabled);
+}
+
 /**
  * Preserve ordinary session roots. From an unsafe cwd, a concrete file can
  * instead select its nearest project without searching descendants or siblings.
@@ -367,15 +378,23 @@ export async function resolveLspRoot(
 	// A target that is missing or cannot be inspected is treated as a file.
 	const stat = moved ? undefined : await fs.promises.stat(target).catch(() => undefined);
 	const start = stat?.isDirectory() ? target : path.dirname(target);
-	const targetMarkers = getServersForFile(loadConfigCandidates(start, policy), target).flatMap(([, config]) =>
-		config.disabled ? [] : config.rootMarkers.filter(marker => marker !== "."),
-	);
+	const known = serversClaiming(target, start, policy);
+	const targetMarkers = known.flatMap(([, config]) => config.rootMarkers.filter(marker => marker !== "."));
 	const markers = targetMarkers.length > 0 ? [".git", ...new Set(targetMarkers)] : PROJECT_ROOT_MARKERS;
+	// Without a marker of the target's own, the nearest one may be an unrelated language's. A config further
+	// up the repository that changes which servers claim the target wins: it only applies when rooted there.
+	const seekConfig =
+		policy.projectConfig && targetMarkers.length === 0 && !(known.length > 0 && hasLspConfigFile(start));
+	let nearest: string | undefined;
 	for (const dir of lspProjectAncestors(start)) {
-		if (hasRootMarkers(dir, markers) || hasRootMarkers(dir, LSP_CONFIG_FILENAMES)) return { root: dir, policy };
-		const configDirs = getConfigDirPaths("", { user: false, project: true, cwd: dir });
-		if (configDirs.some(configDir => hasRootMarkers(configDir, LSP_CONFIG_FILENAMES))) return { root: dir, policy };
+		const configured = hasLspConfigFile(dir);
+		if (seekConfig && configured && !Bun.deepEquals(serversClaiming(target, dir, policy), known)) {
+			return { root: dir, policy };
+		}
+		if (nearest === undefined && (configured || hasRootMarkers(dir, markers))) nearest = dir;
+		if (nearest !== undefined && (!seekConfig || hasRootMarkers(dir, [".git"]))) break;
 	}
+	if (nearest !== undefined) return { root: nearest, policy };
 	if (moved) return resolveLspRoot(cwd, targetPath, sessionPolicy);
 	throw new UnsafeLspRootError(cwd);
 }

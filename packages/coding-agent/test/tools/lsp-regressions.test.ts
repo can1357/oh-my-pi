@@ -771,6 +771,35 @@ describe("lsp regressions", () => {
 			expect(textResult(result)).toContain(`"rootPath": "${project}"`);
 		});
 
+		it.each([
+			{ server: "a server only that config defines", extension: ".foo", marker: "foo.toml" },
+			{ server: "a user-level server that config changes", extension: ".omp-root-probe", marker: "." },
+		])("roots a file at the project config above an unrelated language marker for $server", async row => {
+			await Bun.write(path.join(project, "foo.toml"), "");
+			await Bun.write(path.join(project, "src", "Makefile"), "");
+			const server = {
+				command: process.execPath,
+				args: probeConfig.args,
+				fileTypes: [row.extension],
+				rootMarkers: [row.marker],
+				initOptions: { fromProject: true },
+			};
+			await Bun.write(path.join(project, ".omp", "lsp.json"), JSON.stringify({ servers: { probe: server } }));
+			const file = path.join(project, "src", `file${row.extension}`);
+			await Bun.write(file, "probe\n");
+			const state = await runLsp({ action: "request", file, query: "test/state" }, os.tmpdir());
+			expect(state).toContain(`"rootPath": "${project}"`);
+			expect(state).toContain('"fromProject": true');
+		});
+
+		it("does not take a server from a config outside the file's own repository", async () => {
+			const vendored = path.join(project, "vendor");
+			fs.mkdirSync(path.join(vendored, ".git"), { recursive: true });
+			const server = { command: process.execPath, fileTypes: [".foo"], rootMarkers: ["."] };
+			await Bun.write(path.join(project, ".omp", "lsp.json"), JSON.stringify({ servers: { foo: server } }));
+			expect((await lspConfig.resolveLspRoot(os.tmpdir(), path.join(vendored, "x.foo"))).root).toBe(vendored);
+		});
+
 		it("preserves custom linter diagnostics and status at a shared root", async () => {
 			const shared = path.join(fixture.path(), "shared");
 			fs.mkdirSync(shared);
