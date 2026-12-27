@@ -108,6 +108,15 @@ function foldFloatingRejections(active: ActiveRun, result: RunResult, hooks: Run
 	return folded;
 }
 
+/** The process directory, or `undefined` once it is deleted. */
+function processCwd(): string | undefined {
+	try {
+		return process.cwd();
+	} catch {
+		return undefined;
+	}
+}
+
 export class WorkerCore {
 	#transport: Transport;
 	#runtime: JsRuntime | null = null;
@@ -116,15 +125,24 @@ export class WorkerCore {
 	#recentCellFiles = new Set<string>();
 	#lateRejections: string[] = [];
 	#omittedLateRejections = 0;
-	#unsubscribe: () => void;
+	#unsubscribe: () => void = () => {};
 	#uninstallRejectionGuard: () => void;
 	#options: WorkerCoreOptions;
+	/** Set by a close; a stopped core takes no more messages. */
+	#stopped = false;
 
 	constructor(transport: Transport, options: WorkerCoreOptions) {
 		this.#transport = transport;
 		this.#options = options;
-		this.#unsubscribe = transport.onMessage(msg => this.#handle(msg));
+		// The CLI host's inbox replays buffered messages synchronously inside `onMessage`, so a replayed close can stop
+		// the core before `onMessage` returns, while the replay goes on to the messages queued behind that close; the
+		// rejection guard must already be installed.
 		this.#uninstallRejectionGuard = this.#installRejectionGuard();
+		const unsubscribe = transport.onMessage(msg => {
+			if (!this.#stopped) this.#handle(msg);
+		});
+		if (this.#stopped) unsubscribe();
+		else this.#unsubscribe = unsubscribe;
 	}
 
 	/**
@@ -268,6 +286,9 @@ export class WorkerCore {
 			sessionId: snapshot.sessionId,
 			localRoots: snapshot.localRoots,
 			packageRoot: snapshot.packageRoot,
+			// Only here does the process directory belong to the cells; elsewhere it is the host's.
+			extraGlobals:
+				this.#options.mode === "isolated" && this.#options.chdir ? { __omp_process_cwd__: processCwd } : undefined,
 		});
 		return this.#runtime;
 	}
@@ -491,6 +512,7 @@ export class WorkerCore {
 	}
 
 	#close(): void {
+		this.#stopped = true;
 		this.#releaseRuntime();
 		this.#transport.send({ type: "closed" });
 		this.#uninstallRejectionGuard();

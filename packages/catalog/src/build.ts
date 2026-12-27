@@ -20,7 +20,16 @@ import {
 	NO_RECURRING_TARIFF,
 	parseDatedCostCards,
 } from "./pricing";
-import { type Api, type EffectiveTokenCost, MODEL_KINDS, type Model, type ModelCost, type ModelSpec } from "./types";
+import {
+	type Api,
+	type EffectiveTokenCost,
+	INPUT_MODALITIES,
+	type InputModality,
+	MODEL_KINDS,
+	type Model,
+	type ModelCost,
+	type ModelSpec,
+} from "./types";
 import { cleanModelName } from "./utils";
 
 function numberField(source: object, key: string): number | undefined {
@@ -34,8 +43,11 @@ function objectPayload(value: unknown): object | undefined {
 }
 
 /** Narrow a compiled `input-modalities` axis value to the model input union. */
-function isInputModalities(value: unknown): value is ("text" | "image" | "audio")[] {
-	return Array.isArray(value) && value.every(entry => entry === "text" || entry === "image" || entry === "audio");
+function isInputModalities(value: unknown): value is InputModality[] {
+	return (
+		Array.isArray(value) &&
+		value.every(entry => typeof entry === "string" && (INPUT_MODALITIES as readonly string[]).includes(entry))
+	);
 }
 
 /**
@@ -477,6 +489,8 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 	}
 	// Configured kinds and lifetimes replace catalog values rather than merging with them.
 	if (spec.kindConfig !== undefined) model.kind = spec.kindConfig;
+	// An extension may declare `input: null`, which leaves it unset.
+	if (spec.inputConfig) model.input = spec.inputConfig;
 	if (spec.promptCacheConfig !== undefined) model.promptCache = { ...spec.promptCacheConfig };
 	return model;
 }

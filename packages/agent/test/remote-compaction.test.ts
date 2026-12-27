@@ -2871,6 +2871,25 @@ describe("Responses Lite remote compaction", () => {
 		expect(v2.body.input?.at(-1)).toEqual({ type: "compaction_trigger" });
 	});
 
+	test("V1 and V2 compaction of a fork route to the inherited cache session but keep the fork's identity", async () => {
+		const model = makeCodexLiteModel();
+		const sessionId = "fork-session";
+		const cacheAffinitySessionId = "parent-session";
+		const { fetch, requests } = recordFetch();
+		const options = { fetch, providerSessionState: new Map(), codexCompaction: TEST_CODEX_COMPACTION };
+
+		await requestOpenAiRemoteCompaction(model, CODEX_RESIDENCY_TOKEN, INPUT, "compact instructions", undefined, {
+			...options,
+			sessionId,
+			cacheAffinitySessionId,
+		});
+		const request = { ...liteRequest(model, sessionId), cacheAffinitySessionId };
+		await requestCompactionV2Streaming(model, CODEX_RESIDENCY_TOKEN, request, undefined, options);
+
+		expect(requests.map(({ headers }) => headers.get("session-id"))).toEqual(["parent-session", "parent-session"]);
+		expect(requests[1].body.client_metadata).toMatchObject({ session_id: sessionId });
+	});
+
 	test.each([false, true])(
 		"V2 compaction matches the normal turn's shape on a Lite-flagged model (Lite session: %s)",
 		async responsesLite => {

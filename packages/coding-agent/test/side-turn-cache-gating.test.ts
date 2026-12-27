@@ -40,7 +40,10 @@ describe("side-turn-cache gating", () => {
 		// Speculation / bridge handoff requires mid-turn cache ("always").
 		expect(resolveSpeculationMethod(claudeModel, handoffSettings)).toBe("handoff");
 		expect(resolveSpeculationMethod(agyModel, handoffSettings)).toBeUndefined();
-		expect(resolveSpeculationMethod(neverModel, handoffSettings)).toBeUndefined();
+		// A never model's threshold pass skips the handoff, so its next method speculates.
+		expect(resolveSpeculationMethod(neverModel, handoffSettings)).toBe("soft");
+		const handoffOnly = cfgCompaction.get(Settings.isolated({ "compaction.methodOrder": ["handoff"] }));
+		expect(resolveSpeculationMethod(neverModel, handoffOnly)).toBeUndefined();
 
 		// Prefix-free / non-forked `soft` speculation is unaffected.
 		const softSettings = cfgCompaction.get(Settings.isolated({ "compaction.methodOrder": ["soft"] }));
@@ -56,6 +59,11 @@ describe("side-turn-cache gating", () => {
 		expect(neverIdle.armsIdleTimer).toBe(false);
 		expect(neverIdle.warmPrefixMethods).toEqual([]);
 		expect(neverIdle.coldResumeMethods).toEqual(["shake"]);
+
+		// A live handoff keeps the turn-end threshold pass; idle passes fork, so they stay gated.
+		setRuntimeProviderRule(neverProvider, { "side-turn-cache": "never", "handoff-session": "live" });
+		expect(resolveIdleCompactionPlan(neverModel, handoffSettings).warmPrefixMethods).toEqual([]);
+		expect(resolveSpeculationMethod(neverModel, handoffSettings)).toBeUndefined();
 	});
 
 	it("skips composer predictions on never models while keeping turn-end models active", () => {
