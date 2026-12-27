@@ -54,6 +54,7 @@ import {
 	userMessage,
 	writeLocalUrl,
 } from "./helpers/agent-session-8";
+import { liveAfterGc } from "./helpers/gc";
 
 const PLAN_URL = "local://approved-plan.md";
 const PLAN_MARKER = "PLAN-MARKER";
@@ -194,6 +195,24 @@ function queueNextTurn(session: AgentSession, content: string): Promise<boolean>
 		{ customType: "reset-window-next-turn", content, display: false, attribution: "agent" },
 		{ deliverAs: "nextTurn" },
 	);
+}
+
+/** Four targets allow one conservative-stack survivor without hiding a retained batch. */
+function queueDeferredNotes(session: AgentSession, marker: string): WeakRef<object>[] {
+	const notes: WeakRef<object>[] = [];
+	for (let index = 0; index < 4; index++) {
+		const note: CustomMessage = {
+			role: "custom",
+			customType: "reset-window-deferred",
+			content: `${marker}_${index}\n${"payload ".repeat(16_384)}`,
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+		session.queueDeferredMessage(note);
+		notes.push(new WeakRef(note));
+	}
+	return notes;
 }
 
 function bashResult(output: string): bashExecutor.BashResult {
@@ -2877,6 +2896,46 @@ describe("AgentSession run starts inside a session reset", () => {
 		}
 		expect(messagesWith(await rebuiltFromFile(file), marker)).toBe(1);
 		expect(session.agent.state.messages).toEqual([]);
+	});
+
+	it("releases the hidden drains /clear held once disposal finishes before the reset resumes", async () => {
+		const { session, mock } = await createSession();
+		const { clearing, held } = clearHeldAfterReset(session);
+		await held.reached;
+		let notes: WeakRef<object>[] = [];
+		try {
+			notes = queueDeferredNotes(session, "NOTE_HELD_BEFORE_DISPOSAL");
+			// The next event-loop turn lets the refused drains finish before disposal.
+			const drained = Promise.withResolvers<void>();
+			setImmediate(drained.resolve);
+			await drained.promise;
+			await session.dispose();
+			expect(await liveAfterGc(notes)).toBeLessThanOrEqual(1);
+		} finally {
+			held.open();
+			await clearing;
+		}
+		expect(await liveAfterGc(notes)).toBeLessThanOrEqual(1);
+		expect(mock.calls).toHaveLength(0);
+		expect(session.isDisposed).toBe(true);
+	});
+
+	it("releases a hidden drain that ends after disposal while /clear still holds its reset", async () => {
+		const { session, mock } = await createSession();
+		const { clearing, held } = clearHeldAfterReset(session);
+		await held.reached;
+		let notes: WeakRef<object>[] = [];
+		try {
+			await session.dispose();
+			notes = queueDeferredNotes(session, "NOTE_QUEUED_AFTER_DISPOSAL");
+			expect(await liveAfterGc(notes)).toBeLessThanOrEqual(1);
+		} finally {
+			held.open();
+			await clearing;
+		}
+		expect(await liveAfterGc(notes)).toBeLessThanOrEqual(1);
+		expect(mock.calls).toHaveLength(0);
+		expect(session.isDisposed).toBe(true);
 	});
 
 	it("admits commands without a cycle when session_switch and session_clear hooks await them", async () => {

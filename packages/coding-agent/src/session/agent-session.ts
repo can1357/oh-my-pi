@@ -8778,6 +8778,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Holds an entry, with the reset point it was made under, until the last open reset window closes. */
 	#stashRefused(entry: Omit<ResetStashEntry, "resetPointStamp">): void {
+		// Teardown still saves accepted idle records, but no later turn can own a refused start's payload.
+		if (this.#isDisposed && !entry.idleRecord) {
+			if (entry.autoArm) this.#prewalk.releaseAutoArm(entry.autoArm);
+			return;
+		}
 		this.#resetStash.push({ ...entry, resetPointStamp: this.#resetPointStamp });
 	}
 
