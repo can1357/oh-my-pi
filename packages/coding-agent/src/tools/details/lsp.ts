@@ -4,6 +4,8 @@ export interface LspParams {
 		| "diagnostics"
 		| "definition"
 		| "references"
+		| "callers"
+		| "callees"
 		| "hover"
 		| "symbols"
 		| "rename"
@@ -18,6 +20,7 @@ export interface LspParams {
 	file?: string;
 	line?: number;
 	symbol?: string;
+	depth?: number;
 	query?: string;
 	new_name?: string;
 	apply?: boolean;

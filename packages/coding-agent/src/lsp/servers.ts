@@ -30,6 +30,8 @@ export const LSP_READONLY_ACTIONS: ReadonlySet<string> = new Set([
 	"type_definition",
 	"implementation",
 	"references",
+	"callers",
+	"callees",
 	"hover",
 	"symbols",
 	"status",

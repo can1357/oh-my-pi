@@ -2,6 +2,7 @@ Symbol-aware code intelligence from language servers — navigation, refactors, 
 
 <operations>
 - Position-based: `file` + `line` + `symbol` (substring; `#N` for Nth match). `line` is 1-indexed.
+- `callers` shows who calls a symbol; `callees` shows what it calls. Requires server call hierarchy support. `depth` counts hops (1–5, default 1).
 - `rename` — applies by default; `apply: false` previews. Project-aware lookups ERROR without `symbol` — no silent fallback on missing/ambiguous matches.
 - `code_actions` — lists by default; apply ONE with `apply: true` + `query` (title substring or index).
 - `rename_file` — moves file AND rewrites all imports/references; applies by default.

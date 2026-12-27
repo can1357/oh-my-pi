@@ -98,6 +98,8 @@ export const PROJECT_INDEXED_ACTIONS: ReadonlySet<string> = new Set([
 	"type_definition",
 	"implementation",
 	"references",
+	"callers",
+	"callees",
 	"rename",
 	"hover",
 ]);
