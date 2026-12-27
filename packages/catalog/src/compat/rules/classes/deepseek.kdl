@@ -74,6 +74,11 @@ class "deepseek" {
 	on "alibaba-token-plan" "deepseek" {
 		supports-developer-role #false
 	}
+	// Stencil's DeepSeek route 400s a tool whose parameters omit the root `type`,
+	// such as an `anyOf` of objects (#24278). DeepSeek's own API accepts them.
+	on "stencil" {
+		tool-schema-flavor "typed-root"
+	}
 	on "deepseek" "opencode-go" {
 		family "pro" {
 			max-tokens-field "max_tokens"
@@ -122,7 +127,7 @@ class "deepseek" {
 	// leaks it into content — hosted gateways, local backends, and custom
 	// providers alike, DeepSeek's own API included. On hosts that parse it the
 	// healer sees no markup. Whether a healed call runs is the request's
-	// (`StreamOptions.textToolCalls`): healing cannot tell a call the model
+	// (`StreamOptions.textToolCalls`, off by default): healing cannot tell a call the model
 	// meant from one it repeats out of a file.
 	stream-markup-healing-pattern "dsml"
 	thinking-loop-guard "semantic"

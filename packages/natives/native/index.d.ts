@@ -2739,9 +2739,11 @@ export interface DesktopSessionOptions {
 /** What a typing call did. */
 export interface DesktopTypeResult {
   /**
-   * Why the text was sent but the target was not seen reading it before
-   * focus went back; absent when it was, or the backend does not wait for
-   * it (only Windows takeover typing does).
+   * Why the text was sent but the target may not have read it: Windows
+   * takeover typing did not see it read before focus went back, or the
+   * target of Windows background typing did not answer, or could not be
+   * asked before the run ended. Absent otherwise, and on backends that
+   * check neither.
    */
   unconfirmed?: string
   /**
@@ -3604,6 +3606,8 @@ export interface GrepResult {
    * their content matches; search one as an explicit path to read it as text.
    */
   binaryMatches?: Array<string>
+  /** Why the pattern is no valid regex, when it was searched as literal text. */
+  literalFallback?: string
 }
 
 /**
@@ -4509,6 +4513,12 @@ export interface MinimizerResult {
  * unless a text mixes U+FFFD words with lone-surrogate words.
  */
 export declare function mmrRerankIndices(contents: Array<string>, scores: Float64Array, lambdaParam: number, topK: number): Uint32Array
+
+/**
+ * The path under the system temp directory that the POSIX alias `/tmp/x`
+ * names, as the shell resolves it; `null` for any other path or off Windows.
+ */
+export declare function msysTmpAlias(path: string): string | null
 
 /** Construction options for [`NativeOAuthCallback`]. */
 export interface NativeOAuthCallbackOptions {
