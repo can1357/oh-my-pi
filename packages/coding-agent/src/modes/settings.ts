@@ -1278,18 +1278,6 @@ export const cfgSteeringTarget = register({
 	},
 });
 
-export const cfgAsideHoldLatest = register({
-	id: "aside.holdLatest",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "interaction",
-		group: "Input",
-		label: "Hold Latest Aside",
-		description:
-			"Keep the latest aside (Steering Target: aside) at the bottom of the transcript until you fold it, a newer one comes or the agent replies; off keeps every aside where you sent its message",
-	},
-});
 export const cfgTuiVimMode = register({
 	id: "tui.vimMode",
 	prepaint: true,
