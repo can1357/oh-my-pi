@@ -8,6 +8,8 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { AsyncJobManager } from "../../../../src/async/job-manager";
+import type { KeybindingsConfig } from "../../../../src/config/keybindings/config-file";
+import { KeybindingsManager, setKeybindings } from "../../../../src/config/keybindings/keybindings";
 import { asyncJobTree, cancelOwnedAsyncJob } from "../../../../src/session/async-job-views";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -18,6 +20,7 @@ import {
 	type JobsPanelSource,
 } from "../../../../src/ui/overlays/pickers/jobs-panel";
 import type { ShellStream } from "../../../../src/tools/shell-steps";
+import { keyGlyph } from "../../../../src/ui/styles/panels/common";
 import { keyFromRaw, nodeAtKeypath } from "../harness";
 
 // The capture's own clock (its cases ran in order: `jobs` moved it 1.5s for the rest).
@@ -392,6 +395,60 @@ test("never stops a job that took the asked one's id between two refreshes, even
 		root.dispose();
 		for (const gate of gates) gate.resolve("done");
 		await manager.dispose();
+	}
+});
+
+test.each<[string, KeybindingsConfig, string, string]>([
+	["confirm unbound", { "tui.select.confirm": [] }, "x", "\r"],
+	["confirm moved", { "tui.select.confirm": "ctrl+y" }, "\x19", "\r"],
+])("the stop question names the key that answers it: %s", (_name, bindings, pick, dead) => {
+	setKeybindings(KeybindingsManager.inMemory(bindings));
+	try {
+		withGroupedJobs((root, _tabs, cancelled) => {
+			const theme = loadThemeSync("dark", { symbolPreset: "ascii" });
+			const heading = () => stripEscapes(paintNode(staticEnvironment(theme), root, 80).rows[0]!);
+			const type = (...keys: string[]) => keys.forEach(key => bubbleKey([root], keyFromRaw(key)));
+			const strip = pathTo([root], nodeAtKeypath(root, TABS_PATH)!);
+			bubbleEvent(strip, { type: "select", key: TABS_PATH, item: "main" });
+			const named = keyGlyph(keyFromRaw(pick).id);
+
+			type("x");
+			expect(heading()).toContain(`[${named} keep running]`);
+			type(dead);
+			expect(heading()).toContain(`[${named} keep running]`);
+			type(pick);
+			expect(heading()).not.toContain("Stop “");
+			expect(cancelled).toEqual([]);
+
+			type("x", "\x1b[B");
+			expect(heading()).toContain(`[${named} stop]`);
+			type(dead);
+			expect(cancelled).toEqual([]);
+			type(pick);
+			expect(cancelled).toEqual(["main"]);
+		});
+	} finally {
+		setKeybindings(KeybindingsManager.inMemory());
+	}
+});
+
+test("names the other keys that reach an answer when the arrows and cancel are unbound", () => {
+	setKeybindings(KeybindingsManager.inMemory({ "tui.select.up": [], "tui.select.down": [], "tui.select.cancel": [] }));
+	try {
+		withGroupedJobs((root, _tabs, cancelled) => {
+			const heading = () => stripEscapes(paintNode(staticEnvironment(currentTheme()), root, 80).rows[0]!);
+			const type = (...keys: string[]) => keys.forEach(key => bubbleKey([root], keyFromRaw(key)));
+			const strip = pathTo([root], nodeAtKeypath(root, TABS_PATH)!);
+			bubbleEvent(strip, { type: "select", key: TABS_PATH, item: "main" });
+			type("x");
+			expect(heading()).toContain(`${keyGlyph("right")} stop`);
+			type("\x1b[C");
+			expect(heading()).toContain(`${keyGlyph("left")} keep running`);
+			type("\x1b[D", "\r");
+			expect(cancelled).toEqual([]);
+		});
+	} finally {
+		setKeybindings(KeybindingsManager.inMemory());
 	}
 });
 

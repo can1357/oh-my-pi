@@ -46,15 +46,16 @@ import {
 	type JobsTermRow,
 	type StopAnswer,
 	type StopQuestion,
+	stopAnswerKey,
 	stopQuestion,
 } from "../../styles/pickers/jobs";
 import { shortenEmbeddedPaths } from "../../../utils/render-utils";
 import { JobWidget } from "../../tools/jobs/widget";
 import { stableKey } from "./format";
 import type { SheetAttributes } from "../sheet";
-import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
+import { listKeyId } from "../../../config/keybindings/matchers";
 import { ActionButton, QuietButton } from "../panels/common";
-import { confirmKbd } from "../../keys/hints";
+import { kbdOf } from "../../keys/hints";
 import { countRunningWork, type RunningWork } from "../../../modes/view-model/overlays/running-subagent-badge";
 
 /** One async job as the session snapshots it. */
@@ -221,7 +222,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const preferences = signal<ShellVizPreferences>(defaultShellVizPreferences());
 	/** The job whose stop waits for an answer, as listed when asked: a later run under its id is another job. */
 	const asked = signal<JobsPanelJob | undefined>(undefined);
-	/** The question's highlighted answer, which Enter picks. */
+	/** The question's highlighted answer, which {@link stopAnswerKey} picks. */
 	const answer = signal<StopAnswer>("keep");
 
 	const snapshot = computed(() => {
@@ -289,10 +290,13 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const question = (id: string): StopQuestion | undefined =>
 		stopQuestion(askedTitle(id), props.columns?.() ?? Number.POSITIVE_INFINITY, answer());
 
+	/** Whether the question about job `id` can be shown: a native window has buttons, terminal rows need the room and the keys. */
+	const askable = (id: string): boolean => props.columns?.() === undefined || question(id) !== undefined;
+
 	/** Id of the {@link asked} job while that run can still be stopped and the question shows which one it is. */
 	const asking = computed(() => {
 		const job = asked();
-		return job && stoppable(job.id)?.generation === job.generation && question(job.id) ? job.id : undefined;
+		return job && stoppable(job.id)?.generation === job.generation && askable(job.id) ? job.id : undefined;
 	});
 
 	const askStop = (id: string | undefined): void => {
@@ -309,6 +313,12 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		// The snapshot can be a refresh old and cancelling goes by id: only the run asked about may be stopped.
 		const live = untrack(() => source.load()).running.find(entry => entry.id === job.id);
 		if (!live || live.generation === job.generation) source.cancel?.(job.id);
+	};
+
+	/** Pick the highlighted answer. */
+	const pickAnswer = (): void => {
+		if (answer() === "stop") stop();
+		else asked.set(undefined);
 	};
 
 	const askedTitle = (id: string): string => {
@@ -329,12 +339,11 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	};
 
 	const onKey = (key: KeyEvent): boolean => {
-		if (matchesSelectCancel(key)) {
-			if (asking() !== undefined) asked.set(undefined);
-			else source.close();
-			return true;
-		}
-		switch (selectKeyId(key)) {
+		switch (listKeyId(key)) {
+			case "escape":
+				if (asking() !== undefined) asked.set(undefined);
+				else source.close();
+				return true;
 			// While the question is open the arrows go to its answer on that side.
 			case "left":
 			case "up":
@@ -347,12 +356,12 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 				else move(1);
 				return true;
 			case "x":
-				askStop(selectedId());
+				if (asking() !== undefined && stopAnswerKey() === "x") pickAnswer();
+				else askStop(selectedId());
 				return true;
 			case "enter":
 				if (asking() === undefined) return false;
-				if (answer() === "stop") stop();
-				else asked.set(undefined);
+				pickAnswer();
 				return true;
 		}
 		return false;
@@ -449,10 +458,11 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	);
 }
 
-/** The question before a running job is stopped, as `omp ps` asks before a kill. Enter picks the highlighted answer. */
+/** The question before a running job is stopped, as `omp ps` asks before a kill. {@link stopAnswerKey} picks the highlighted answer. */
 function StopConfirm(props: { readonly title: string; readonly answer: StopAnswer }): JSXNode {
 	const stopping = props.answer === "stop";
-	const enter = confirmKbd();
+	const key = stopAnswerKey();
+	const pick = key === undefined ? undefined : kbdOf(key);
 	return (
 		<row key="question" role="omp.app.confirm" tone="error" gap="sm" align="center">
 			<text spans={[{ s: "strong", t: `Stop “${props.title}”?` }]} truncate="end" grow={1} shrink={1} />
@@ -460,13 +470,13 @@ function StopConfirm(props: { readonly title: string; readonly answer: StopAnswe
 				id="stop-cancel"
 				label="Keep running"
 				tone={stopping ? undefined : "accent"}
-				keys={stopping ? undefined : enter}
+				keys={stopping ? undefined : pick}
 			/>
 			<ActionButton
 				id="stop-confirm"
 				label="Stop"
 				tone={stopping ? "accent" : "error"}
-				keys={stopping ? enter : undefined}
+				keys={stopping ? pick : undefined}
 			/>
 		</row>
 	);
