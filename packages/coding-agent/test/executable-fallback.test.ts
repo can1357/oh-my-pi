@@ -131,6 +131,95 @@ process.stdout.write(Bun.spawnSync([exe, "-e", "console.log('running build')"]).
 		},
 	);
 
+	it.skipIf(process.platform === "win32")(
+		"relaunches a source run on the build its launcher symlink now names, even with a minimal PATH",
+		() => {
+			using dir = utils.TempDir.createSync("omp-dev-launcher-");
+			const home = path.join(dir.path(), "home");
+			const devLauncher = path.join(dir.path(), "bin", "omp");
+			const bun = path.join(home, ".bun", "bin", "bun");
+			for (const parent of [path.dirname(devLauncher), path.dirname(bun)]) fs.mkdirSync(parent, { recursive: true });
+			fs.symlinkSync(process.execPath, bun);
+			// The launcher must forward the terminal token to the CLI, but not to its shell helpers.
+			fs.writeFileSync(
+				path.join(path.dirname(bun), "readlink"),
+				'#!/bin/sh\n[ -z "$OSC7577_TOKEN" ] || exit 1\nexec /usr/bin/readlink "$@"\n',
+				{ mode: 0o755 },
+			);
+			// Stands in for the CLI: reports what /restart would run and what a program omp starts inherits.
+			const probe = `import * as fs from "node:fs";
+import { resolveCliEntryCmd, resolveRestartCmd } from ${JSON.stringify(path.join(import.meta.dir, "../src/subprocess/worker-client"))};
+import { relayLauncherHeldByAnother, writeRelayNativeHost } from ${JSON.stringify(path.join(import.meta.dir, "../src/tools/browser/relay/native-host-manifest"))};
+if (process.env.OSC7577_TOKEN !== "test-resume") throw Error("missing resume token");
+const restart = resolveRestartCmd();
+const options = { home: process.env.HOME, dir: process.env.HOME + "/relay" };
+await writeRelayNativeHost([], options);
+const host = await Bun.file(options.dir + "/native-host").text();
+if (!host.includes("cli.ts") || await relayLauncherHeldByAnother(options.dir)) throw Error("wrong native host command");
+const printEnv = "process.stdout.write(JSON.stringify([process.env.OMP_DEV_LAUNCHER ?? null, process.env.PATH]))";
+const child = JSON.parse(Bun.spawnSync([process.execPath, "-e", printEnv], { env: Bun.env }).stdout.toString());
+fs.rmSync(${JSON.stringify(devLauncher)});
+const withoutLauncher = Bun.deepEquals(resolveRestartCmd(), resolveCliEntryCmd());
+console.log(JSON.stringify({ build: import.meta.path.split("/").at(-3), restart, child, withoutLauncher }));`;
+			for (const build of ["old", "new"]) {
+				for (const script of ["omp", "omp.ts"]) {
+					const copy = path.join(dir.path(), build, "scripts", script);
+					fs.mkdirSync(path.dirname(copy), { recursive: true });
+					fs.copyFileSync(path.join(import.meta.dir, "../scripts", script), copy);
+				}
+				fs.symlinkSync(
+					path.join(import.meta.dir, "../../../node_modules"),
+					path.join(dir.path(), build, "node_modules"),
+				);
+				fs.mkdirSync(path.join(dir.path(), build, "src"));
+				fs.writeFileSync(path.join(dir.path(), build, "src", "cli.ts"), probe);
+			}
+			const launch = (build: string, cmd: string[], PATH: string) => {
+				fs.symlinkSync(path.join(dir.path(), build, "scripts", "omp"), devLauncher);
+				const run = Bun.spawnSync(cmd, { cwd: home, env: { HOME: home, PATH, OSC7577_TOKEN: "test-resume" } });
+				expect(run.exitCode).toBe(0);
+				expect(run.stderr.toString()).toBe("");
+				return JSON.parse(run.stdout.toString());
+			};
+
+			const fullPath = `${path.dirname(bun)}:/usr/bin:/bin`;
+			const first = launch("old", [devLauncher], fullPath);
+			expect(first).toEqual({
+				build: "old",
+				restart: [devLauncher],
+				child: [null, fullPath],
+				withoutLauncher: true,
+			});
+			expect(launch("new", first.restart, "/usr/bin:/bin")).toEqual({
+				build: "new",
+				restart: [devLauncher],
+				child: [null, "/usr/bin:/bin"],
+				withoutLauncher: true,
+			});
+
+			// Dropping the first PATH entry would expose an older Bun. The saved
+			// direct command must still run on the original Bun with that reduced PATH.
+			const otherBun = path.join(dir.path(), "other", "bun");
+			fs.mkdirSync(path.dirname(otherBun));
+			fs.writeFileSync(otherBun, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+			const reduced = `${path.dirname(otherBun)}:/usr/bin:/bin`;
+			const ambiguous = launch("old", [devLauncher], `${path.dirname(bun)}:${reduced}`);
+			expect(ambiguous.restart.at(-1)).toBe(resolveCliEntryCmd().at(-1));
+			const restored = Bun.spawnSync([...ambiguous.restart, "--version"], {
+				cwd: home,
+				env: { HOME: home, PATH: reduced },
+			});
+			expect(restored.exitCode).toBe(0);
+
+			// Inverse case: a PATH with no bun would pick a different fallback.
+			fs.renameSync(bun, otherBun);
+			fs.writeFileSync(bun, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+			const mixed = launch("old", [devLauncher], `${path.dirname(otherBun)}:/usr/bin:/bin`);
+			expect(mixed.restart.at(-1)).toBe(resolveCliEntryCmd().at(-1));
+		},
+		30_000,
+	);
+
 	// cmd.exe runs `omp` from the current directory before PATH and passes argv0 as typed, so on
 	// Windows a bare argv0 cannot say which copy is running.
 	it.skipIf(process.platform !== "win32")("restarts a bare-named Windows launch as itself", () => {
