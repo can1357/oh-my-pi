@@ -564,6 +564,72 @@ it("reports a rejected agy sign-in as a retryable 401", async () => {
 	expect(AIError.isAuthRetryableError(error)).toBe(true);
 });
 
+describe("AgyHost managed binary resolution", () => {
+	it("keeps a slow managed install outside the ACP setup deadline", async () => {
+		const harness = new Harness();
+		const startupTimeoutMs = 20;
+		const release = Promise.withResolvers<string>();
+		let resolving = false;
+		let binary: string | undefined;
+		const host = new AgyHost({
+			startupTimeoutMs,
+			schedule: harness.schedule,
+			resolveBinary: () => {
+				resolving = true;
+				return release.promise;
+			},
+			startTransport: options => {
+				binary = options.binary;
+				return harness.startTransport(options);
+			},
+		});
+		try {
+			const stream = new AssistantMessageEventStream();
+			const writer = new StepWriter(model, stream);
+			const step = host.step(model, { messages: [user("hi")] }, { geminiDir: harness.geminiDir }, writer);
+			// An assertion below can fail while the step is still pending; keep its rejection observed.
+			void step.catch(() => undefined);
+			for (let round = 0; round < 20 && !resolving && harness.transports.length === 0; round++) await Bun.sleep(0);
+			expect(resolving).toBe(true);
+			expect(harness.transports).toHaveLength(0);
+			// The setup deadline must not be running while the download is pending: a host
+			// that armed it around the install would reject the step before spawning agy.
+			expect(harness.timers.filter(timer => timer.delayMs === startupTimeoutMs && !timer.cancelled)).toEqual([]);
+			expect(stream.hasPendingLocalWork).toBe(true);
+			release.resolve("agy-downloaded");
+			await step;
+			expect(binary).toBe("agy-downloaded");
+			expect(stream.hasPendingLocalWork).toBe(false);
+			expect(writer.output.stopReason).toBe("stop");
+			// It is still armed for spawning and initializing the CLI.
+			expect(harness.timers.some(timer => timer.delayMs === startupTimeoutMs)).toBe(true);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("fails the step when resolving the managed binary fails", async () => {
+		const harness = new Harness();
+		const host = new AgyHost({
+			startupTimeoutMs: 20,
+			schedule: harness.schedule,
+			resolveBinary: () => Promise.reject(new Error("manifest unreachable")),
+			startTransport: harness.startTransport,
+		});
+		try {
+			const writer = new StepWriter(model, new AssistantMessageEventStream());
+			await expect(
+				host.step(model, { messages: [user("hi")] }, { geminiDir: harness.geminiDir }, writer),
+			).rejects.toThrow(/manifest unreachable/);
+			expect(harness.transports).toHaveLength(0);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("AgyHost idle stop", () => {
 	it("stops the transport on the idle timer and reloads the same conversation on the next turn", async () => {
 		const harness = new Harness();
