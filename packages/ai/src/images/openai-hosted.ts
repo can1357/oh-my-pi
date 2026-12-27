@@ -8,7 +8,7 @@ import {
 	URL_PATHS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
 import { prompt, readSseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
-import { withAuth } from "../auth-retry";
+import { NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { applySessionHeader } from "../providers/inference-headers";
 import {
@@ -74,7 +74,7 @@ async function headers(
 ): Promise<Headers> {
 	const result = new Headers(await modelHeaders(carrier, signal));
 	result.set("Content-Type", "application/json");
-	result.set("Authorization", `Bearer ${key}`);
+	if (key !== NO_AUTH_SENTINEL) result.set("Authorization", `Bearer ${key}`);
 	applySessionHeader(result, carrier.compat, sessionId);
 	if (carrier.api === "openai-codex-responses" || carrier.provider === "openai-codex") {
 		const accountId = getCodexAccountId(key);

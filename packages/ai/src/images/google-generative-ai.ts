@@ -1,5 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-catalog/types";
-import { withAuth } from "../auth-retry";
+import { NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { errorMessage, ImageApiError, imageBaseUrl, modelHeaders, usageFromWire, validateImageInput } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
@@ -46,7 +46,7 @@ export async function generateGoogleImage(
 					headers: {
 						...(await modelHeaders(model, options.signal)),
 						"Content-Type": "application/json",
-						"x-goog-api-key": key,
+						...(key === NO_AUTH_SENTINEL ? {} : { "x-goog-api-key": key }),
 					},
 					body: JSON.stringify(body),
 					signal: options.signal,

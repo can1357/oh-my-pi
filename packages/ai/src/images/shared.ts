@@ -2,7 +2,7 @@ import type { FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { base64ImageDataFailureReason, isRecord, parseImageMetadata, USER_AGENT } from "@oh-my-pi/pi-utils";
 import type { ApiKey } from "../auth-retry";
-import { withAuth } from "../auth-retry";
+import { NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { applyInferenceHeaders } from "../providers/inference-headers";
 import type { ImageContent } from "../types";
@@ -110,7 +110,7 @@ export async function postJson(options: {
 				method: "POST",
 				headers: {
 					...(await requestHeaders(options.model, options.sessionId, options.signal)),
-					Authorization: `Bearer ${key}`,
+					...(key === NO_AUTH_SENTINEL ? {} : { Authorization: `Bearer ${key}` }),
 					"Content-Type": "application/json",
 					"User-Agent": USER_AGENT,
 				},
@@ -139,7 +139,7 @@ export async function postMultipart(options: {
 				method: "POST",
 				headers: {
 					...(await modelHeaders(options.model, options.signal)),
-					Authorization: `Bearer ${key}`,
+					...(key === NO_AUTH_SENTINEL ? {} : { Authorization: `Bearer ${key}` }),
 					"User-Agent": USER_AGENT,
 				},
 				body: options.body,
