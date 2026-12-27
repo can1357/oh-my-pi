@@ -280,7 +280,13 @@ export type MCPAuthHandler = (
 /** The sessions whose calls share one reconnect: each waits for the user while its sign-in is shown. */
 class SignInWait {
 	readonly #sessions: WaitForUser[] = [];
+	readonly #host: WaitForUser;
 	#shown: Promise<void> | undefined;
+
+	/** `host` runs around the wait of each session. */
+	constructor(host: WaitForUser = wait => wait()) {
+		this.#host = host;
+	}
 
 	/** Add the session of a call that needs the reconnect, also once the sign-in shows. */
 	add(session: WaitForUser | undefined): void {
@@ -298,7 +304,7 @@ class SignInWait {
 
 	#wait(session: WaitForUser, shown: Promise<void>): void {
 		// A session on a worker thread can be gone before the user is done.
-		session(() => shown).catch((error: unknown) =>
+		this.#host(() => session(() => shown)).catch((error: unknown) =>
 			logger.debug("A session's wait for an MCP sign-in failed", { error: String(error) }),
 		);
 	}
@@ -542,6 +548,7 @@ export class MCPManager implements MCPManagerApi {
 	#builtinDrops = new Map<string, MCPDroppedServer>();
 	#authStorage: AuthStorage | null = null;
 	#authHandler?: MCPAuthHandler;
+	#aroundSignInWait: WaitForUser | undefined;
 	#notificationListeners = new Set<(serverName: string, method: string, params: unknown) => void>();
 	#connectionStatusListeners = new Set<(event: McpConnectionStatusEvent) => void>();
 	#catalogChangeListeners = new Set<(event: McpCatalogChangeEvent) => void>();
@@ -933,9 +940,13 @@ export class MCPManager implements MCPManagerApi {
 		this.#authStorage = authStorage;
 	}
 
-	/** Set the callback used to complete OAuth after a tool-level auth challenge. */
-	setAuthHandler(handler: MCPAuthHandler | undefined): void {
+	/**
+	 * Set the callback used to complete OAuth after a tool-level auth challenge. `aroundWait` runs around the wait of
+	 * each session whose call needs the sign-in shown, a subagent's included; it ends early for an interrupted call.
+	 */
+	setAuthHandler(handler: MCPAuthHandler | undefined, aroundWait?: WaitForUser): void {
 		this.#authHandler = handler;
+		this.#aroundSignInWait = aroundWait;
 	}
 
 	/**
@@ -2182,7 +2193,7 @@ export class MCPManager implements MCPManagerApi {
 			this.#signInWaits.get(pending)?.add(options?.waitForUser);
 			return pending;
 		}
-		const signIn = new SignInWait();
+		const signIn = new SignInWait(this.#aroundSignInWait);
 		signIn.add(options?.waitForUser);
 		const attempt = this.#doReconnect(name, options ?? {}, signIn);
 		this.#signInWaits.set(attempt, signIn);
