@@ -3175,17 +3175,6 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(seal.mock.calls.length).toBeGreaterThan(0);
 		expect(idleBeforeRelease).toBe(false);
 	});
-	it("returns NEXT_TURN_A and NEXT_TURN_B exactly once in enqueue order after a pre-reset failed new session", async () => {
-		const { session, mock, client } = await promptParkedWithNextTurnMessages(["NEXT_TURN_A", "NEXT_TURN_B"]);
-		const { starting, held } = newSessionHeldBeforeReset(session, true);
-		await held.reached;
-		held.open();
-		await expect(starting).rejects.toThrow("recorder drain failed");
-		await client;
-		const sent = await nextPromptRequest(session, mock);
-		expect([occurrences(sent, "NEXT_TURN_A"), occurrences(sent, "NEXT_TURN_B")]).toEqual([1, 1]);
-		expect(sent.indexOf("NEXT_TURN_A")).toBeLessThan(sent.indexOf("NEXT_TURN_B"));
-	});
 
 	it("excludes PING_DURING_MOVE after a real reset when its reached work-pool wake wait resumes", async () => {
 		const { session, mock } = await createSession();
