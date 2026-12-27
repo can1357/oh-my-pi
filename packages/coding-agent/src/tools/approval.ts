@@ -895,6 +895,7 @@ function approvalGrantChoices(
 	tool: ApprovalSubject,
 	args: unknown,
 	folder: { key: string; label: string } | undefined,
+	cwd: string | undefined,
 ): ExtensionApprovalGrant[] {
 	const grants: ExtensionApprovalGrant[] = [];
 	if (folder) {
@@ -906,7 +907,7 @@ function approvalGrantChoices(
 	}
 	const targets = approvalCacheTargets(tool, args);
 	if (targets.some(target => target !== folder?.key)) {
-		const files = targets.every(target => approvalTargetNamesFile(target));
+		const files = targets.every(target => approvalTargetNamesFile(target, cwd));
 		grants.push({
 			scope: "target",
 			label: files ? "Approve File" : "Approve",
@@ -921,7 +922,8 @@ function approvalGrantChoices(
  * with the details summarized to a row, so the composer beneath a dialog keeps its room. `appendix`
  * lines follow the prompt on both. With a `sessionSubject` it offers to approve that subject for the
  * rest of the session; with `grants`, the `always-ask-cached` grants the call can record, and the
- * prompt lists the folder a directory grant would cover. `sanitizeText` redacts both renderings
+ * prompt lists the folder a directory grant would cover; on Windows a folder on a share is looked up
+ * only when `cwd`, the session's directory, is on that host. `sanitizeText` redacts both renderings
  * (named secrets), before the prompt reaches a dialog, an extension or a listing.
  */
 export async function buildApprovalPrompt(
@@ -932,6 +934,7 @@ export async function buildApprovalPrompt(
 		appendix?: readonly string[];
 		sessionSubject?: string;
 		grants?: boolean;
+		cwd?: string;
 		sanitizeText?: (text: string) => string;
 	} = {},
 ): Promise<ExtensionApprovalPrompt> {
@@ -940,9 +943,11 @@ export async function buildApprovalPrompt(
 	const details = approvalDetails(tool, args);
 	const session = sessionSubject === undefined ? undefined : `Approve ${sessionSubject} for this session`;
 	const folder = options.grants ? approvalFolderCandidate(tool, args) : undefined;
-	const grants = options.grants ? approvalGrantChoices(tool, args, folder) : [];
+	const grants = options.grants ? approvalGrantChoices(tool, args, folder, options.cwd) : [];
 	// A directory answer names what it covers: the folder's own entries, listed in the prompt.
-	const listing = folder ? await approvalFolderListing(folder.key, APPROVAL_FOLDER_FULL_LISTING) : undefined;
+	const listing = folder
+		? await approvalFolderListing(folder.key, APPROVAL_FOLDER_FULL_LISTING, options.cwd)
+		: undefined;
 	const folderBlock = approvalFolderPromptBlock(folder?.label, listing, APPROVAL_FOLDER_FULL_LISTING);
 	const full = [...header, ...details, ...(folderBlock ? [folderBlock] : []), ...appendix].join("\n");
 	const summary = approvalSummary(details);
@@ -1241,6 +1246,7 @@ export async function requestApproval(
 		appendix?: readonly string[];
 		sessionSubject?: string;
 		grants?: boolean;
+		cwd?: string;
 		sanitizeText?: (text: string) => string;
 		signal?: AbortSignal;
 		broker: ({ broker: ApprovalBroker } & Pick<ApprovalRequestOptions, "subject" | "answerable">) | null;

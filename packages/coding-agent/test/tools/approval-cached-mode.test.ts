@@ -416,6 +416,52 @@ describe("always-ask-cached wrapper cycle", () => {
 		expect(select).toHaveBeenCalledTimes(3);
 	});
 
+	it("lists a folder on the share the session runs on, and looks no other host up, on Windows", async () => {
+		const share = path.join(agentDir, "share");
+		fs.mkdirSync(share);
+		fs.writeFileSync(path.join(share, "a.ts"), "x");
+		const session = SessionManager.inMemory(agentDir);
+		vi.spyOn(session, "getCwd").mockReturnValue("//srv/team/proj");
+		const looked: string[] = [];
+		/** Where a lookup of `file` lands: the share's `src` folder is `share` here. */
+		const onDisk = (file: fs.PathLike): fs.PathLike => {
+			if (!/^[\\/]{2}/.test(String(file))) return file;
+			looked.push(String(file));
+			return String(file).replace(/^\/\/srv\/team\/proj\/src/, share);
+		};
+		const { statSync } = fs;
+		const { opendir } = fs.promises;
+		const spies = [
+			vi
+				.spyOn(fs, "statSync")
+				.mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) =>
+					statSync(onDisk(file), options)) as typeof fs.statSync),
+			vi.spyOn(fs.promises, "opendir").mockImplementation((file, options) => opendir(String(onDisk(file)), options)),
+		];
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		try {
+			const promptFor = async (target: string) => {
+				const select = picking("Approve Once");
+				const tool: AgentTool = { ...pathTool("write", "write", agentDir), approvalCacheTargets: () => [target] };
+				await run(session, select, tool, { path: target });
+				return select.mock.calls[0]!;
+			};
+			const [own, ownChoices] = await promptFor("//srv/team/proj/src/a.ts");
+			expect(own).toContain("1 entry (0 folders, 1 file)\n  - a.ts");
+			expect(ownChoices).toContain("Approve File");
+
+			looked.length = 0;
+			const [, otherChoices] = await promptFor("//other/team/a.ts");
+			expect(otherChoices).toContain("Approve");
+			expect(otherChoices).not.toContain("Approve File");
+			expect(looked).toEqual([]);
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			for (const spy of spies) spy.mockRestore();
+		}
+	});
+
 	it("offers an exec call without targets the session answer, not grants", async () => {
 		const session = SessionManager.inMemory(path.join(agentDir, "work"));
 		const select = picking("Approve probe_exec for this session");

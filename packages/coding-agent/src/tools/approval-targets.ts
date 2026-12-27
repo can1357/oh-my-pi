@@ -103,12 +103,16 @@ export interface ApprovalFolderListing {
 	readonly truncated: boolean;
 }
 
-/** The entries one level inside `directory` for the approval prompt, or `undefined` when it is unreadable. */
+/**
+ * The entries one level inside `directory` for the approval prompt, or `undefined` when it is unreadable or on a host
+ * `cwd` is not on.
+ */
 export async function approvalFolderListing(
 	directory: string,
 	limit: number,
+	cwd?: string,
 ): Promise<ApprovalFolderListing | undefined> {
-	if (lookupContactsHost(directory)) return undefined;
+	if (lookupContactsHost(directory, cwd)) return undefined;
 	let handle: fs.Dir;
 	try {
 		handle = await fs.promises.opendir(directory);

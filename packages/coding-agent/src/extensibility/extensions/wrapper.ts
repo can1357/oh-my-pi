@@ -607,6 +607,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 									: [],
 								sessionSubject: sessionScope?.subject,
 								grants: cacheTargets,
+								cwd: approvalCwd,
 							});
 						},
 						{
