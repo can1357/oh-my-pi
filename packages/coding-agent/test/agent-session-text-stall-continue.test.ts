@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, vi } from "bun:test";
 import { type AssistantMessage, Effort, type FetchImpl, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { InteractionsRequest } from "@oh-my-pi/pi-ai/providers/google-interactions";
@@ -6,6 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { stubTool, useSessionHarness } from "./helpers/agent-session-9";
+import { until } from "./helpers/fake-clock";
 
 // A stream that died after the reply's text rendered used to end the session on the stall
 // error: replay would duplicate the shown text and there was no tool call to resume from.
@@ -53,6 +54,8 @@ it("continues after a quiet Google AI Ultra response without replaying streamed 
 	const requests: InteractionsRequest[] = [];
 	let bodyCancelled = false;
 	let sendComment: (() => void) | undefined;
+	let commentSent = false;
+	let quiet = false;
 	const fetch: FetchImpl = async (_input, init) => {
 		requests.push(JSON.parse(String(init?.body)));
 		if (requests.length > 1) {
@@ -79,7 +82,14 @@ it("continues after a quiet Google AI Ultra response without replaying streamed 
 								}),
 						),
 					);
-					sendComment = () => controller.enqueue(encoder.encode(": keep-alive\n\n"));
+					sendComment = () => {
+						commentSent = true;
+						controller.enqueue(encoder.encode(": keep-alive\n\n"));
+					};
+				},
+				// Asked for more after the comment: the client has read everything this response will ever send.
+				pull() {
+					quiet = commentSent;
 				},
 				cancel() {
 					bodyCancelled = true;
@@ -89,10 +99,11 @@ it("continues after a quiet Google AI Ultra response without replaying streamed 
 		);
 	};
 	let toolExecutions = 0;
+	const idleTimeoutSeconds = 60;
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
-		"providers.streamFirstEventTimeoutSeconds": 2,
-		"providers.streamIdleTimeoutSeconds": 0.1,
+		"providers.streamFirstEventTimeoutSeconds": 120,
+		"providers.streamIdleTimeoutSeconds": idleTimeoutSeconds,
 		"retry.baseDelayMs": 1,
 	});
 	const { session } = h.create({
@@ -121,8 +132,30 @@ it("continues after a quiet Google AI Ultra response without replaying streamed 
 		}
 	});
 
-	await session.prompt("Explain what you found");
-	await session.waitForIdle();
+	vi.useFakeTimers();
+	try {
+		let settled = false;
+		const turn = session
+			.prompt("Explain what you found")
+			.then(() => session.waitForIdle())
+			.finally(() => {
+				settled = true;
+			});
+		// The clock stands still except for the one quiet stretch, so no watchdog can cut the healthy continuation.
+		// Advancing by zero only releases the agent's zero-delay sleep before each request.
+		const untilFrozen = (condition: () => boolean, what: string) =>
+			until(() => {
+				vi.advanceTimersByTime(0);
+				return condition();
+			}, what);
+		await untilFrozen(() => quiet || settled, "the first response going quiet");
+		expect(settled).toBe(false);
+		vi.advanceTimersByTime(idleTimeoutSeconds * 1000);
+		await untilFrozen(() => settled, "the continued turn");
+		await turn;
+	} finally {
+		vi.useRealTimers();
+	}
 
 	expect(bodyCancelled).toBe(true);
 	expect(failures).toHaveLength(1);
