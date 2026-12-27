@@ -38,9 +38,9 @@ import type {
 	AutoThinkingInput,
 	AutoThinkingInputKind,
 	AutoThinkingLevel,
+	AutoThinkingModelView,
 	AutoThinkingResolver,
 	ReadonlyAutoThinkingChoiceQuestion,
-	ReadonlyAutoThinkingModel,
 } from "./resolver";
 
 type Level = AutoThinkingLevel;
@@ -170,37 +170,31 @@ function freezeQuestion(question: ChoiceQuestion): ReadonlyAutoThinkingChoiceQue
 	});
 }
 
-function cloneAndFreezeValue(value: unknown, seen = new WeakMap<object, unknown>()): unknown {
-	if (value === null || typeof value !== "object") return value;
-	const existing = seen.get(value);
-	if (existing !== undefined) return existing;
-	if (Array.isArray(value)) {
-		const copy: unknown[] = [];
-		seen.set(value, copy);
-		for (const item of value) {
-			copy.push(cloneAndFreezeValue(item, seen));
-		}
-		return Object.freeze(copy);
-	}
-	const proto = Object.getPrototypeOf(value);
-	const copy: Record<PropertyKey, unknown> = proto === null ? Object.create(null) : {};
-	seen.set(value, copy);
-	for (const key of Object.keys(value)) {
-		const entry = (value as Record<string, unknown>)[key];
-		if (typeof entry === "function") continue;
-		const cloned = cloneAndFreezeValue(entry, seen);
-		if (key === "__proto__") {
-			Object.defineProperty(copy, key, { value: cloned, enumerable: true, writable: false, configurable: false });
-		} else {
-			copy[key] = cloned;
-		}
-	}
-	return Object.freeze(copy);
-}
-
-function cloneAndFreezeModel(model: Model): ReadonlyAutoThinkingModel {
-	const { resolveHeaders: _resolveHeaders, ...plainModel } = model;
-	return cloneAndFreezeValue(plainModel) as ReadonlyAutoThinkingModel;
+function createModelView(model: Model): AutoThinkingModelView {
+	const { id, provider, api } = model;
+	const modelClass = model.identity?.class ?? "unknown";
+	const family = model.identity?.family;
+	const revision = model.identity?.revision;
+	return Object.freeze({
+		get id() {
+			return id;
+		},
+		get provider() {
+			return provider;
+		},
+		get api() {
+			return api;
+		},
+		get class() {
+			return modelClass;
+		},
+		get family() {
+			return family;
+		},
+		get revision() {
+			return revision;
+		},
+	});
 }
 
 const REQUEST_QUESTIONS = buildQuestionSet(QUESTIONS.level.instructions, QUESTIONS.bucket.instructions);
@@ -269,11 +263,12 @@ export async function classifyDifficulty(
 			request: input.request,
 			...(input.solutionSpace !== undefined ? { solutionSpace: input.solutionSpace } : {}),
 		});
+		const modelView = createModelView(deps.model);
 		for (const resolver of resolvers) {
 			const context = Object.freeze({
 				input: frozenInput,
 				inputKind,
-				model: cloneAndFreezeModel(deps.model),
+				model: modelView,
 				sessionId: deps.sessionId,
 				signal: deps.signal,
 				ceiling,

@@ -505,7 +505,7 @@ describe("auto thinking classifier helpers", () => {
 		).rejects.toThrow("auto-thinking: resolver produced no supported buckets");
 	});
 
-	it("passes detached, deeply frozen model, question, and state views so returning undefined cannot mutate the judge request or shared model", async () => {
+	it("exposes a flat frozen getter-only model view without leaking the underlying Model or mutating judge state", async () => {
 		const base = ladder(XHIGH_LADDER);
 		const sharedModel: Model = {
 			...base,
@@ -514,15 +514,25 @@ describe("auto thinking classifier helpers", () => {
 			resolveHeaders: async () => ({ Authorization: "Bearer secret" }),
 		};
 		const mutationAttempts: boolean[] = [];
-		const seenModels: unknown[] = [];
-		const firstResolver: AutoThinkingResolver = ctx => {
-			seenModels.push(ctx.model);
+		const resolver: AutoThinkingResolver = ctx => {
 			expect(ctx.model).not.toBe(sharedModel);
-			expect(ctx.model.cost).not.toBe(sharedModel.cost);
-			expect(ctx.model.input).not.toBe(sharedModel.input);
-			expect(ctx.model.thinking).not.toBe(sharedModel.thinking);
-			expect(ctx.model.headers).not.toBe(sharedModel.headers);
+			expect(Object.keys(ctx.model)).toEqual(["id", "provider", "api", "class", "family", "revision"]);
+			expect(ctx.model.id).toBe(sharedModel.id);
+			expect(ctx.model.provider).toBe(sharedModel.provider);
+			expect(ctx.model.api).toBe(sharedModel.api);
+			expect(ctx.model.class).toBe(sharedModel.identity.class);
+			expect(ctx.model.family).toBe(sharedModel.identity.family);
+			expect(ctx.model.revision).toBe(sharedModel.identity.revision);
+			expect("requestModelId" in ctx.model).toBe(false);
+			expect("headers" in ctx.model).toBe(false);
 			expect("resolveHeaders" in ctx.model).toBe(false);
+			expect("compat" in ctx.model).toBe(false);
+			expect("cost" in ctx.model).toBe(false);
+			for (const key of Object.keys(ctx.model)) {
+				const desc = Object.getOwnPropertyDescriptor(ctx.model, key);
+				expect(typeof desc?.get).toBe("function");
+				expect(desc?.set).toBeUndefined();
+			}
 			for (const attempt of [
 				() => {
 					(ctx.levelQuestion.criteria as Record<string, string | null>).high = "TAMPERED";
@@ -537,26 +547,19 @@ describe("auto thinking classifier helpers", () => {
 					(ctx.state as Record<string, string>).request = "TAMPERED";
 				},
 				() => {
-					// @ts-expect-error ctx.model is deeply read-only
+					// @ts-expect-error ctx.model is read-only
+					ctx.model.id = "changed-id";
+				},
+				() => {
+					// @ts-expect-error ctx.model does not expose requestModelId
 					ctx.model.requestModelId = "changed-in-resolver";
 				},
 				() => {
-					// @ts-expect-error nested model objects are read-only
-					ctx.model.cost.input = 999;
+					// @ts-expect-error ctx.model.family is read-only
+					ctx.model.family = "tampered-family";
 				},
 				() => {
-					// @ts-expect-error nested model arrays are read-only
-					ctx.model.input.push("image");
-				},
-				() => {
-					// @ts-expect-error nested thinking efforts are read-only
-					ctx.model.thinking?.efforts?.push(Effort.Max);
-				},
-				() => {
-					if (ctx.model.headers) {
-						// @ts-expect-error nested model headers are read-only
-						ctx.model.headers["x-origin"] = "tampered";
-					}
+					(ctx.model as unknown as Record<string, unknown>).extra = "added";
 				},
 			]) {
 				let threw = false;
@@ -569,25 +572,13 @@ describe("auto thinking classifier helpers", () => {
 			}
 			return undefined;
 		};
-		const secondResolver: AutoThinkingResolver = ctx => {
-			seenModels.push(ctx.model);
-			expect(ctx.model).not.toBe(seenModels[0]);
-			expect(ctx.model.requestModelId).toBe("original");
-			return undefined;
-		};
 
 		const fixture = onlineFixture(sharedModel, "high");
-		expect(
-			await classifyDifficulty(
-				{ request: "original prompt" },
-				{ ...fixture.deps, resolvers: [firstResolver, secondResolver] },
-			),
-		).toBe(Effort.High);
-		expect(mutationAttempts).toEqual([true, true, true, true, true, true, true, true, true]);
+		expect(await classifyDifficulty({ request: "original prompt" }, { ...fixture.deps, resolvers: [resolver] })).toBe(
+			Effort.High,
+		);
+		expect(mutationAttempts).toEqual([true, true, true, true, true, true, true, true]);
 		expect(sharedModel.requestModelId).toBe("original");
-		expect(sharedModel.cost.input).toBe(0);
-		expect(sharedModel.input).toEqual(["text"]);
-		expect(sharedModel.thinking?.efforts).toEqual(XHIGH_LADDER);
 		expect(sharedModel.headers).toEqual({ "x-origin": "1" });
 		expect(typeof sharedModel.resolveHeaders).toBe("function");
 		const sentPrompt = JSON.stringify(fixture.completeSimpleMock.mock.calls[0]?.[1]);

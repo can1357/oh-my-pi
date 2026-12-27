@@ -1,4 +1,4 @@
-import type { Effort, JudgmentState, Model } from "@oh-my-pi/pi-ai";
+import type { Api, Effort, JudgmentState, Provider } from "@oh-my-pi/pi-ai";
 
 /** Online effort labels selectable by the `auto` thinking classifier. */
 export type AutoThinkingLevel = "low" | "medium" | "high" | "xhigh" | "max";
@@ -27,14 +27,28 @@ export interface ReadonlyAutoThinkingChoiceQuestion {
 	readonly criteria: Readonly<Record<string, string | null>>;
 }
 
-type DeepReadonly<T> = T extends (...args: never[]) => unknown
-	? T
-	: T extends object
-		? { readonly [K in keyof T]: DeepReadonly<T[K]> }
-		: T;
-
-/** Deeply read-only snapshot of a {@link Model} passed to an {@link AutoThinkingResolver}. */
-export type ReadonlyAutoThinkingModel = DeepReadonly<Omit<Model, "resolveHeaders">>;
+/**
+ * Flat, read-only, getter-backed view of the target model's identification
+ * fields passed to an {@link AutoThinkingResolver}.
+ *
+ * The underlying `Model` instance is kept internal and never exposed; every
+ * property is a read-only getter returning a primitive value, so resolvers
+ * cannot mutate shared session or catalog model state.
+ */
+export interface AutoThinkingModelView {
+	/** Provider-relative model identifier. */
+	readonly id: string;
+	/** Provider hosting the model. */
+	readonly provider: Provider;
+	/** Transport API adapter used for the model. */
+	readonly api: Api;
+	/** Structured vendor lineage class (e.g. `"claude"`, `"gpt"`, `"unknown"`). */
+	readonly class: string;
+	/** Product family within `class`, when classified. */
+	readonly family?: string;
+	/** Canonical `major.minor.patch` revision, when extracted. */
+	readonly revision?: string;
+}
 
 /**
  * Partial override for either the online (`level`) or local (`bucket`) choice question.
@@ -54,15 +68,17 @@ export interface AutoThinkingQuestionOverride<L extends string> {
 /**
  * Read-only snapshot passed to each {@link AutoThinkingResolver} for one `auto` turn.
  *
- * All nested structures (`input`, `model`, `state`, `levelQuestion`, `bucketQuestion`,
- * `supportedLevels`, `supportedBuckets`) are detached, deeply frozen snapshots so
- * returning `undefined` can never mutate the native classification request or shared
+ * `model` is a flat, frozen getter-only view that does not expose the
+ * underlying `Model` instance, and all other nested structures (`input`,
+ * `state`, `levelQuestion`, `bucketQuestion`, `supportedLevels`,
+ * `supportedBuckets`) are detached, frozen defensive views so returning
+ * `undefined` can never mutate the native classification request or shared
  * session model.
  */
 export interface AutoThinkingResolveContext {
 	readonly input: AutoThinkingInput;
 	readonly inputKind: AutoThinkingInputKind;
-	readonly model: ReadonlyAutoThinkingModel;
+	readonly model: AutoThinkingModelView;
 	readonly sessionId?: string;
 	readonly signal?: AbortSignal;
 	/** Active online ceiling (`xhigh` by default, or `max` when opted in and supported). */
