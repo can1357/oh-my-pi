@@ -1121,9 +1121,10 @@ describe("spotlight shaping", () => {
 	it.each([
 		{ next: "a log", under: [""], title: [] },
 		{ next: "another document", under: [], title: ["# Log"] },
+		{ next: "a shallower section", under: [], title: ["## Log"] },
 	])("does not head $next with the last section of the document printed before it", async ({ under, title }) => {
 		const guide = ["Setup", "Usage", "Limits"].flatMap(name => [
-			`## ${name} ${"of the service ".repeat(8)}`,
+			`### ${name} ${"of the service ".repeat(8)}`,
 			...under,
 			...Array.from({ length: 60 }, (_, i) => "x".repeat(i + 100)),
 		]);
@@ -1300,6 +1301,28 @@ describe("spotlight shaping", () => {
 		expect(shown).toContain(commits[7][18]);
 		// A gap hiding whole commits says how many and which.
 		expect(out.text).toMatch(/^… \[\d+-\d+\] \(\d+ commits: \d\da{5}(?:, \d\da{5})*(?:, …)?\)$/m);
+	});
+
+	it("shows a merge's commit header above its combined diff when another commit has an ordinary one", async () => {
+		const files = (kind: string, at: string, sign: string, names: string[]) =>
+			names.flatMap(name => [
+				`diff ${kind} ${name}.ts`,
+				`--- a/${name}.ts`,
+				`+++ b/${name}.ts`,
+				`${at} -1,0 +1,100 ${at}`,
+				...Array.from({ length: 100 }, (_, i) => `${sign}${name} ${"x".repeat(i + 20)}`),
+			]);
+		const merge = [`commit ${"a".repeat(40)}`, "Merge: 1111111 2222222", "", "    merge side"];
+		const fix = [`commit ${"b".repeat(40)}`, "", "    fix: three", ""];
+		const lines = [...fix, ...files("--git a/three.ts", "@@", "+", ["b/three"]), "", ...merge, ""];
+		lines.push(...files("--cc", "@@@", "++", ["one", "two"]));
+		const hot = `++two ${"x".repeat(50)}`;
+		const out = await shape(bash("git log -p --cc", lines.join("\n")), {
+			rank: item => (item === hot ? 1 : item.startsWith("+b/three") ? 0.1 : 0),
+		});
+		const [above, below] = out.text.split(hot);
+		expect(below).toBeDefined();
+		expect(above).toContain(merge.join("\n"));
 	});
 
 	it("collapses seen lines even when the intent names them, pointing at the run's own artifact when it numbers the same lines", async () => {
