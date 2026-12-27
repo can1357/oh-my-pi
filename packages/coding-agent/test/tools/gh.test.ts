@@ -1227,6 +1227,114 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 		},
 	);
 
+	describe.each(["run", "commit"] as const)("run_watch %s mode when a passed run lists unfinished jobs", mode => {
+		const smoke = (status: string, conclusion?: string) => ({ id: 202, name: "smoke", status, conclusion });
+		const build = { id: 201, name: "build", status: "completed", conclusion: "success" };
+
+		/** Watch run 77, which always reads as passed, serving one job list per poll and repeating the last. */
+		async function watchJobs(
+			jobLists: object[][],
+			otherRuns: object[] = [],
+			runPolls = [runSnapshot("owner/repo", 77)],
+			otherJobs: object[] = [],
+		) {
+			mockSchedulerWaitWithClock();
+			let jobsPoll = 0;
+			let runPoll = 0;
+			const nextRun = () => runPolls[Math.min(runPoll++, runPolls.length - 1)]!;
+			vi.spyOn(github, "run").mockImplementation(async (_cwd, args) => {
+				const endpoint = args.find(arg => arg.startsWith("/repos/"));
+				if (endpoint === "/repos/owner/repo/actions/jobs/202/logs") {
+					return { exitCode: 0, stdout: "smoke exploded", stderr: "" };
+				}
+				let response: unknown;
+				if (endpoint === "/repos/owner/repo/branches/main") response = { commit: { sha: "0123456789abcdef" } };
+				else if (endpoint === "/repos/owner/repo/actions/runs/77") response = nextRun();
+				else if (endpoint === "/repos/owner/repo/actions/runs")
+					response = { workflow_runs: [nextRun(), ...otherRuns] };
+				else if (endpoint === "/repos/owner/repo/actions/runs/77/jobs") {
+					const jobs = jobLists[Math.min(jobsPoll++, jobLists.length - 1)]!;
+					response = { total_count: jobs.length, jobs };
+				} else if (endpoint?.endsWith("/jobs")) response = { total_count: otherJobs.length, jobs: otherJobs };
+				else throw new Error(`Unexpected gh command: ${args.join(" ")}`);
+				return { exitCode: 0, stdout: JSON.stringify(response), stderr: "" };
+			});
+			const result = await ghTool("/tmp/gh-run-watch-unfinished").execute("watch-unfinished", {
+				op: "run_watch",
+				repo: "owner/repo",
+				...(mode === "run" ? { run: "77" } : { branch: "main" }),
+			});
+			return { text: textOf(result), state: result.details?.watch?.state };
+		}
+
+		it("reports the failure once the unfinished job fails", async () => {
+			const { text } = await watchJobs([
+				[build, smoke("in_progress")],
+				[build, smoke("completed", "failure")],
+			]);
+			expect(text).toContain("smoke exploded");
+			expect(text).not.toContain("passed.");
+		});
+
+		it("reports success once the unfinished job passes", async () => {
+			const { text } = await watchJobs([
+				[build, smoke("queued")],
+				[build, smoke("completed", "success")],
+			]);
+			expect(text).toContain("- [success] smoke");
+			expect(text).toContain("passed.");
+		});
+
+		it("stops and reports the mismatch when the job never finishes", async () => {
+			const { text, state } = await watchJobs([[build, smoke("in_progress")]]);
+			expect(state).toBe("completed");
+			expect(text).toContain("still lists 1 unfinished job.");
+			expect(text).not.toContain("passed.");
+		});
+
+		it("waits the full limit again when a re-run interrupts the mismatch", async () => {
+			// The re-run outlasts the limit; its own job list then lags for one poll.
+			const rerun = Array.from({ length: 40 }, () =>
+				runSnapshot("owner/repo", 77, { status: "in_progress", conclusion: null }),
+			);
+			const passed = runSnapshot("owner/repo", 77);
+			const lagging = [build, smoke("in_progress")];
+			const { text } = await watchJobs(
+				[...Array.from({ length: 42 }, () => lagging), [build, smoke("completed", "success")]],
+				[],
+				[passed, ...rerun, passed],
+			);
+			expect(text).toContain("- [success] smoke");
+			expect(text).toContain("passed.");
+		});
+
+		if (mode === "commit") {
+			it("keeps the failure message when another run failed without jobs", async () => {
+				const { text } = await watchJobs(
+					[[build, smoke("in_progress")]],
+					[runSnapshot("owner/repo", 78, { conclusion: "startup_failure" })],
+				);
+				expect(text).toContain("did not complete successfully");
+				expect(text).not.toContain("GitHub reports success");
+			});
+
+			it("gives a run that passes late the full limit while another run is stuck", async () => {
+				// Run 78 is stuck from the first poll; run 77 outlasts the limit, then lags for two polls.
+				const running = Array.from({ length: 40 }, () =>
+					runSnapshot("owner/repo", 77, { status: "in_progress", conclusion: null }),
+				);
+				const lagging = [build, smoke("in_progress")];
+				const { text } = await watchJobs(
+					[...Array.from({ length: 42 }, () => lagging), [build, smoke("completed", "failure")]],
+					[runSnapshot("owner/repo", 78)],
+					[...running, runSnapshot("owner/repo", 77)],
+					[{ id: 301, name: "deploy", status: "in_progress" }],
+				);
+				expect(text).toContain("smoke exploded");
+			});
+		}
+	});
+
 	describe("run_watch with an explicit `repo`", () => {
 		const targetRepo = "cagedbird043/cxf";
 		const forbidRepoView = () =>
