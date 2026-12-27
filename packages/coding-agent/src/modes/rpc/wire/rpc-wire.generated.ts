@@ -114,6 +114,8 @@ export interface ParentIrc {
 	from: string;
 	/** Message body as the parent wrote it. */
 	body: string;
+	/** A progress note or relayed result, not an instruction. */
+	informative?: boolean;
 }
 
 export interface UserMessage {

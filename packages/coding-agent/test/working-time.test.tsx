@@ -2,6 +2,7 @@
 /** The time beside `Working…`: which messages restart it, and what the row shows for it. */
 import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { type WorkingRun, WorkingRows, type WorkingTimeOrigin } from "../src/modes/interactive/working";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../src/session/messages";
@@ -148,6 +149,58 @@ describe("the last prompt a run took", () => {
 		await session.waitForRunEnd();
 
 		expect(seen).toEqual([START]);
+	});
+
+	describe("a parent's message", () => {
+		const fromParent = (kind: Partial<IrcMessage>): IrcMessage => ({
+			id: "m1",
+			from: "Main",
+			to: "Worker",
+			body: "from the parent",
+			ts: Date.now(),
+			...kind,
+		});
+		const kinds = [
+			["an instruction", {}, true],
+			["a progress note", { progress: true }, false],
+			["a relayed result", { wakeRelay: true }, false],
+		] as const;
+		const subagent = (calls: (() => void | Promise<void>)[]) => {
+			AgentRegistry.resetGlobalForTests();
+			AgentRegistry.global().register({
+				id: "Worker",
+				displayName: "task",
+				kind: "sub",
+				parentId: "Main",
+				session: null,
+			});
+			return sessionWith(calls, { agentKind: "sub" });
+		};
+		afterEach(() => AgentRegistry.resetGlobalForTests());
+
+		it.each(kinds)("%s steered into a running subagent restarts its time: %p %p", async (_, kind, restarts) => {
+			const seen: (number | undefined)[] = [];
+			const session = subagent([
+				async () => {
+					setSystemTime(START + 5 * MINUTE);
+					await session.deliverIrcMessage(fromParent(kind));
+				},
+				() => void seen.push(session.lastPromptAt),
+			]);
+			await session.prompt("your assignment", { attribution: "agent" });
+			await session.waitForRunEnd();
+
+			expect(seen).toEqual([restarts ? START + 5 * MINUTE : START]);
+		});
+
+		it.each(kinds)("%s waking an idle subagent starts its time: %p %p", async (_, kind, starts) => {
+			const woken = Promise.withResolvers<number | undefined>();
+			const session = subagent([() => woken.resolve(session.lastPromptAt)]);
+			await session.deliverIrcMessage(fromParent(kind));
+
+			expect(await woken.promise).toBe(starts ? START : undefined);
+			await session.waitForRunEnd();
+		});
 	});
 });
 
