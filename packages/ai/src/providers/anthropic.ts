@@ -3726,6 +3726,13 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 	}
 	if (stableMessageEnd < messageEnd && stableMessageEnd >= 0) decorate(stableMessageEnd);
 	for (const index of trailingCandidates) decorate(index);
+	// A session's first request has one message, which leaves a breakpoint unused. Spend it on a
+	// trailing `<project-context>` block, so other sessions in the workspace read the whole system
+	// prompt from cache. The message breakpoint already writes that prefix: no extra write cost.
+	if (appliedCount < messageBudget && Array.isArray(params.system)) {
+		const last = params.system.at(-1);
+		if (last?.text.startsWith("<project-context>")) last.cache_control ??= { ...cacheControl };
+	}
 }
 
 /** Anchor cache_control on the stable head (last non-deferred tool, last stable system block). */
