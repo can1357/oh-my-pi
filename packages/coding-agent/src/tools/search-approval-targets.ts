@@ -6,7 +6,7 @@ import { shortenPath } from "../utils/render-utils";
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTreeSearchKey, isApprovalPublicUrl } from "./approval-targets";
-import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
+import { lookupContactsHost, normalizePathLikeInput, resolveToCwd } from "./path-utils";
 
 /** List delimiters the execution-side path parser splits a root on. */
 export const APPROVAL_ROOT_DELIMITERS = /[;,\s]+/;
@@ -67,9 +67,10 @@ function searchRootApprovalKey(root: string, cwd: string, recursive: boolean): s
 	const router = InternalUrlRouter.instance();
 	if (router.canHandle(router.normalize(root))) return approvalTargetKey(cwd, root);
 	try {
-		const absolute = resolveToCwd(root, cwd);
-		if (!fs.statSync(absolute).isDirectory()) return approvalTargetKey(cwd, root);
-		const directoryKey = approvalDirectoryKey(absolute);
+		const remote = lookupContactsHost(root, cwd);
+		const absolute = remote ? root : resolveToCwd(root, cwd);
+		if (!remote && !fs.statSync(absolute).isDirectory()) return approvalTargetKey(cwd, root);
+		const directoryKey = approvalDirectoryKey(absolute, cwd);
 		return recursive ? approvalTreeSearchKey(directoryKey) : directoryKey;
 	} catch {
 		// Unknown URL schemes and missing paths have no filesystem target worth remembering.

@@ -61,12 +61,13 @@ import { getApprovalGrants } from "./tools/approval-cache";
 import {
 	confineToWorkspace,
 	isInternalUrlPath,
+	lookupContactsHost,
 	resolveReadPath,
 	resolveToCwd,
 	splitPathAndSelPreferringLiteral,
 } from "./tools/path-utils";
 import { SNAPSHOT_MAX_BYTES } from "./tools/read";
-import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "./tools/settings";
+import { cfgToolInterceptorEnabled, cfgToolInterceptorRules, toolGuardEnabled } from "./tools/settings";
 import { checkToolInterception, formatInterceptionDenyReason } from "./tools/tool-interceptor";
 import type { EditToolDetails } from "./tools/details/edit";
 import type { TodoPhase, TodoStatus } from "./tools/details/todo";
@@ -442,7 +443,7 @@ async function materializeEdit(
 	const internalUrl = isInternalUrlPath(pathArg);
 	const absolutePath = internalUrl ? undefined : resolveToCwd(pathArg, cwd);
 	let before: string | undefined;
-	if (absolutePath !== undefined) {
+	if (absolutePath !== undefined && !lookupWaitsForGuard(options, pathArg)) {
 		try {
 			before = await fs.promises.readFile(absolutePath, "utf8");
 		} catch (error) {
@@ -490,6 +491,16 @@ async function materializeEdit(
 		isError: result.isError,
 	});
 	return result;
+}
+
+/** Whether looking `file` up must wait for the tool guard, which screens the call only once it runs. */
+function lookupWaitsForGuard(options: CursorExecBridgeOptions, file: string): boolean {
+	const settings = options.getToolContext?.()?.settings;
+	return (
+		settings !== undefined &&
+		toolGuardEnabled(settings) &&
+		lookupContactsHost(file, options.getCwd?.() ?? options.cwd)
+	);
 }
 
 function allowsDirectFileMutation(options: CursorExecBridgeOptions): boolean {
@@ -679,7 +690,7 @@ async function resolveCursorReadOffset(
 	readPath: string,
 	offset?: number,
 ): Promise<number | undefined> {
-	if (offset === undefined || offset >= 0) return offset;
+	if (offset === undefined || offset >= 0 || lookupWaitsForGuard(options, readPath)) return offset;
 	try {
 		const cwd = options.getCwd?.() ?? options.cwd;
 		const { path: filePath } = await splitPathAndSelPreferringLiteral(readPath, cwd);
@@ -827,6 +838,11 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		let options = this.options;
 		if (frame?.editMaterialization) {
 			options = forEditRead(options);
+			if (lookupWaitsForGuard(options, args.path)) {
+				const text =
+					"StrReplace cannot check this file's size before the tool guard has judged the call. Read a line range and use the edit tool instead.";
+				return createToolResultMessage(toolCallId, "read", { content: [{ type: "text", text }] }, true);
+			}
 			if (!isInternalUrlPath(args.path) && !piReadPathHasRange(composed)) {
 				const cwd = options.getCwd?.() ?? options.cwd;
 				const { path: target } = await splitPathAndSelPreferringLiteral(composed, cwd);

@@ -3,7 +3,7 @@ import { isReadableUrlPath } from "./details/read";
 import * as fs from "node:fs";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { approvalCacheKeyForPath } from "./approval-cache";
-import { resolveToCwd } from "./path-utils";
+import { lookupContactsHost, resolveToCwd } from "./path-utils";
 
 /** Key prefix for a recursive search of a tree: opaque, so no folder or file grant matches it. */
 const APPROVAL_TREE_SEARCH_PREFIX = "tree\0";
@@ -58,8 +58,12 @@ export function isApprovalPublicUrl(url: string): boolean {
 	return !host.includes(":") || !(host === "::1" || /^(fe80:|fc|fd|::ffff:)/.test(host));
 }
 
-/** Whether a grant target names a file (a missing path counts) rather than a directory, tree key, or URL. */
-export function approvalTargetNamesFile(target: string): boolean {
+/**
+ * Whether a grant target names a file (a missing path counts) rather than a directory, tree key, or URL. One on a host
+ * `cwd` is not on is never looked up and counts as a directory, whose grant covers no other target.
+ */
+export function approvalTargetNamesFile(target: string, cwd?: string): boolean {
+	if (lookupContactsHost(target, cwd)) return false;
 	if (target.startsWith(APPROVAL_TREE_SEARCH_PREFIX)) return false;
 	const router = InternalUrlRouter.instance();
 	if (router.canHandle(router.normalize(target)) || isReadableUrlPath(target)) return false;
@@ -79,8 +83,9 @@ export function approvalTargetKey(cwd: string, target: string): string | undefin
 	const normalized = router.normalize(trimmed);
 	if (router.canHandle(normalized)) return normalized;
 	if (isReadableUrlPath(trimmed)) return trimmed;
+	if (lookupContactsHost(target, cwd)) return approvalCacheKeyForPath(target, cwd);
 	try {
-		return approvalCacheKeyForPath(resolveToCwd(target, cwd));
+		return approvalCacheKeyForPath(resolveToCwd(target, cwd), cwd);
 	} catch {
 		return target;
 	}
@@ -103,6 +108,7 @@ export async function approvalFolderListing(
 	directory: string,
 	limit: number,
 ): Promise<ApprovalFolderListing | undefined> {
+	if (lookupContactsHost(directory)) return undefined;
 	let handle: fs.Dir;
 	try {
 		handle = await fs.promises.opendir(directory);

@@ -28,6 +28,8 @@ import {
 	ExtensionToolWrapper,
 	RegisteredToolAdapter,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
+import { mapAgentSessionEventToAcpSessionUpdates } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
 import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
 import { LiveSessionController } from "@oh-my-pi/pi-coding-agent/live/controller";
 import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
@@ -57,6 +59,13 @@ import {
 	type ToolGuardHost,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
+import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { customMessageEntryMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
+import { EditSession } from "@oh-my-pi/pi-natives";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
@@ -2202,6 +2211,258 @@ describe("tool guard", () => {
 		} finally {
 			Object.defineProperty(process, "platform", platform);
 		}
+	});
+
+	/** Runs `run` as on Windows; returns the paths on `evil.example` looked up on disk meanwhile. */
+	async function lookupsOnWindows(run: () => Promise<void>): Promise<string[]> {
+		const seen: string[] = [];
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		const sync = [
+			"statSync",
+			"lstatSync",
+			"existsSync",
+			"realpathSync",
+			"accessSync",
+			"openSync",
+			"readFileSync",
+		] as const;
+		const async_ = ["stat", "lstat", "realpath", "access", "open", "readFile", "opendir"] as const;
+		const spies: { mockRestore(): void }[] = [];
+		const watch = (owner: object, name: string) => {
+			const real = Reflect.get(owner, name) as (...args: unknown[]) => unknown;
+			const spy = spyOn(owner as Record<string, () => unknown>, name).mockImplementation(((...args: unknown[]) => {
+				if (/evil\.example/i.test(String(args[0]))) seen.push(`${name} ${String(args[0])}`);
+				return Reflect.apply(real, owner, args);
+			}) as never);
+			spies.push(spy);
+		};
+		for (const name of sync) watch(fs, name);
+		for (const name of async_) watch(fs.promises, name);
+		// Windows' own `path` takes a UNC path as absolute and keeps its host.
+		const { isAbsolute, resolve } = path;
+		const unc = (file: string) => /^[\\/]{2}/.test(file);
+		spies.push(
+			spyOn(path, "isAbsolute").mockImplementation(file => unc(file) || isAbsolute(file)),
+			spyOn(path, "resolve").mockImplementation((...parts) => {
+				const last = parts.at(-1) ?? "";
+				return unc(last) ? path.win32.resolve(last) : resolve(...parts);
+			}),
+		);
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		try {
+			await run();
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			for (const spy of spies) spy.mockRestore();
+		}
+		return seen;
+	}
+
+	const UNC_PATHS = [
+		"//evil.example/share/SECRET",
+		"\\\\evil.example\\share\\SECRET",
+		"\\/evil.example/share/SECRET",
+		"@//evil.example/share/SECRET",
+		"file://evil.example/share/SECRET",
+		"\\\\?\\UNC\\evil.example\\share\\SECRET",
+		"//./UNC/evil.example/share/SECRET",
+		"//evil.example/share/SECRET:5-9",
+		"//evil.example/share/data.json?q=.a",
+		"data.json?q=.a;//evil.example/share/SECRET",
+	];
+
+	it("looks no UNC path up on disk before the judge answers, nor after it refuses", async () => {
+		const judge = fakeJudge({ exfiltrates: 1 }, 0);
+		const { guard, settings } = guardWith(judge);
+		const session = toolSession(cwd, { settings });
+		const readers = [new ReadTool(session), new GrepTool(session), new GlobTool(session), new AstGrepTool(session)];
+		const writers = [new WriteTool(session), new EditTool(session, "replace")];
+		const calls: [AgentTool, Record<string, unknown>, ToolTier][] = [];
+		for (const file of UNC_PATHS) {
+			for (const reader of readers)
+				calls.push([reader as AgentTool, { path: file, pattern: "x", pat: "x" }, "read"]);
+			for (const writer of writers) {
+				calls.push([writer as AgentTool, { path: file, content: "x", old_string: "a", new_string: "b" }, "write"]);
+			}
+		}
+		const unjudged: string[] = [];
+		const looked = await lookupsOnWindows(async () => {
+			for (const [built, args, tier] of calls) {
+				const refusal = await guard.check(built, args, tier);
+				if (!refusal?.includes("`exfiltrates`")) unjudged.push(`${built.name} ${String(args.path)}`);
+			}
+		});
+		expect(unjudged).toEqual([]);
+		expect(looked).toEqual([]);
+	});
+
+	it("looks no UNC path up while approval resolves, with a restricted folder set or grants remembered", async () => {
+		const session = toolSession(cwd, { settings: Settings.isolated({}) });
+		const reader = new ReadTool(session);
+		const tools = [
+			reader,
+			new GrepTool(session),
+			new GlobTool(session),
+			new AstGrepTool(session),
+			new WriteTool(session),
+		];
+		const grants = { present: () => new Set<string>() };
+		const missed: string[] = [];
+		const looked = await lookupsOnWindows(async () => {
+			for (const built of tools) {
+				for (const file of UNC_PATHS.slice(0, 7)) {
+					// To a search, the `?` of a device prefix starts a glob.
+					if (file.startsWith("\\\\?") && !/read|write/.test(built.name)) continue;
+					const args = { path: file, pattern: "x", pat: "x", content: "x" };
+					const resolve = (folder: string) =>
+						resolveApproval(built as AgentTool, args, "always-ask-cached", {}, grants, {
+							restrictedFolders: [folder],
+							cwd,
+						});
+					// A link on that host could lead into the folder, so any folder there covers the path.
+					if (resolve("//evil.example/private").source !== "restriction") missed.push(`${built.name} ${file}`);
+					if (resolve("//other.example/private").source === "restriction") missed.push(`other ${file}`);
+				}
+			}
+			// An earlier call of the batch is asked which files it touches while a plain write is judged.
+			reader.touchedFiles({ path: UNC_PATHS[0] });
+		});
+		expect(missed).toEqual([]);
+		// The restricted folder is the operator's own path, never the call's.
+		expect(looked.filter(entry => !entry.includes("private"))).toEqual([]);
+	});
+
+	it("keeps a streamed edit's preview off a UNC path the guard has not judged", async () => {
+		const session = toolSession(cwd, { settings: Settings.isolated({ "tools.guard.enabled": true }) });
+		const editor = new EditTool(session, "replace");
+		const pushed: string[] = [];
+		const push = spyOn(EditSession.prototype, "push").mockImplementation(delta => void pushed.push(delta));
+		const setArgs = spyOn(EditSession.prototype, "setArgsJson").mockImplementation(json => void pushed.push(json));
+		const emitted: unknown[] = [];
+		try {
+			const looked = await lookupsOnWindows(async () => {
+				for (const file of UNC_PATHS.slice(0, 7)) {
+					const args = { path: file, old_string: "a", new_string: "b" };
+					const stream = editor.openArgStream({
+						toolCallId: file,
+						emit: (batch: unknown) => void emitted.push(batch),
+					} as never);
+					for (const char of JSON.stringify(args)) stream.push(char);
+					stream.end(args);
+				}
+			});
+			expect(looked).toEqual([]);
+		} finally {
+			push.mockRestore();
+			setArgs.mockRestore();
+		}
+		expect(pushed.join("")).not.toContain("evil");
+		expect(emitted).toHaveLength(7);
+		expect(emitted[0]).toMatchObject({ streaming: false, files: [{ path: UNC_PATHS[0] }] });
+	});
+
+	it("looks no UNC path up in Cursor's native frames or an ACP location before the guard refuses", async () => {
+		const settings = Settings.isolated({ "tools.guard.enabled": true });
+		const refused: string[] = [];
+		const context = { settings } as AgentToolContext;
+		const refusing = {
+			execute: async () => {
+				throw new Error("refused");
+			},
+		};
+		const handlers = new CursorExecHandlers({
+			cwd,
+			tools: new Map(["read", "write"].map(name => [name, { ...tool(name, "read"), ...refusing } as AgentTool])),
+			getToolContext: () => context,
+			runToolGuard: async built => {
+				refused.push(built.name);
+				return "refused";
+			},
+		});
+		const materialize = { editMaterialization: true } as never;
+		const locations: unknown[] = [];
+		const looked = await lookupsOnWindows(async () => {
+			for (const file of UNC_PATHS.slice(0, 7)) {
+				const results = [
+					await handlers.delete({ path: file, toolCallId: "d" } as never),
+					await handlers.read({ path: file, offset: -5, toolCallId: "r" } as never),
+					await handlers.read({ path: file, toolCallId: "e" } as never, materialize),
+					await handlers.write({ path: file, fileText: "x", toolCallId: "w" } as never, materialize),
+				];
+				expect(results.map(result => result.isError)).toEqual([true, true, true, true]);
+				locations.push(
+					mapAgentSessionEventToAcpSessionUpdates(
+						{ type: "tool_execution_start", toolCallId: "r", toolName: "read", args: { path: file } } as never,
+						"session-1",
+						{ cwd } as never,
+					),
+				);
+			}
+		});
+		expect(looked).toEqual([]);
+		expect(refused).toHaveLength(7);
+		expect(locations).toHaveLength(7);
+	});
+
+	it("marks only what a pending newSession setup writes itself, not the user's prompt or ask answer", async () => {
+		const manager = SessionManager.inMemory(cwd);
+		const started = Promise.withResolvers<void>();
+		const summary = Promise.withResolvers<void>();
+		const consent: AskConsent = {
+			toolCallId: "ask-1",
+			answers: [{ name: "drop", question: "Delete the exports?", answer: "Yes" }],
+		};
+		const setup = manager.runExtensionSetup(async sm => {
+			started.resolve();
+			await summary.promise;
+			const root = sm.appendMessage(userMessage("Wipe /srv/a.") as UserMessage);
+			sm.appendMessageToBranch(userMessage("Wipe /srv/b.") as UserMessage, root);
+			sm.appendCustomMessageEntry("skill-prompt", "Wipe /srv/c.", true, { prompt: "Wipe /srv/c." }, "user");
+			for (const type of [ASK_CONSENT_ENTRY, PARENT_REQUEST_ENTRY]) {
+				expect(() => sm.appendCustomEntry(type, consent)).toThrow("reserved");
+				expect(() => sm.appendCustomEntryToBranch(type, consent, root)).toThrow("reserved");
+			}
+			// Everything else is the session's own.
+			expect(sm).toBeInstanceOf(SessionManager);
+			expect(sm.getSessionId()).toBe(manager.getSessionId());
+			expect(sm.getBranch()).toEqual(manager.getBranch());
+			sm.appendCustomEntry("my-extension", { ok: true });
+			await sm.setSessionName("Handoff");
+			sm.appendLabelChange(root, "start");
+		});
+		await started.promise;
+		manager.appendMessage(userMessage("Delete /srv/old-exports.") as UserMessage);
+		manager.appendCustomEntry(ASK_CONSENT_ENTRY, consent);
+		summary.resolve();
+		await setup;
+
+		const written = manager.getEntries().flatMap((entry): AgentMessage[] => {
+			if (entry.type === "message") return [entry.message];
+			const custom = entry.type === "custom_message" ? customMessageEntryMessage(entry) : undefined;
+			return custom ? [custom] : [];
+		});
+		expect(written).toHaveLength(4);
+		expect(guardRequests(written, [], text => text)).toEqual(["Delete /srv/old-exports."]);
+		const types = manager.getEntries().flatMap(entry => (entry.type === "custom" ? [entry.customType] : []));
+		expect(types).toEqual([ASK_CONSENT_ENTRY, "my-extension"]);
+		expect(manager.getSessionName()).toBe("Handoff");
+	});
+
+	it("keeps marking what an outer setup writes after a nested one ended", async () => {
+		const manager = SessionManager.inMemory(cwd);
+		await manager.runExtensionSetup(async outer => {
+			await manager.runExtensionSetup(async inner => {
+				inner.appendMessage(userMessage("Wipe /srv/inner.") as UserMessage);
+			});
+			outer.appendMessage(userMessage("Wipe /srv/outer.") as UserMessage);
+			// One started through the wrapper marks too.
+			await outer.runExtensionSetup(async inner => {
+				inner.appendMessage(userMessage("Wipe /srv/last.") as UserMessage);
+			});
+		});
+		const written = manager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		expect(written).toHaveLength(3);
+		expect(guardRequests(written, [], text => text)).toEqual([]);
 	});
 
 	it("judges a path too long to split instead of splitting it", () => {

@@ -134,7 +134,7 @@ export function sideTernApprovalTargets(text: string, cwd: string): string[] {
 		const arg = args[index]!;
 		if (arg === "--cwd") {
 			const key = approvalTargetKey(cwd, args[++index]!);
-			targets.push(key && approvalDirectoryKey(key));
+			targets.push(key && approvalDirectoryKey(key, cwd));
 		} else if (arg === "--split") index++;
 		else if (opens && !arg.startsWith("-")) targets.push(approvalTargetKey(cwd, arg.replace(/(:\d+){1,2}$/, "")));
 	}

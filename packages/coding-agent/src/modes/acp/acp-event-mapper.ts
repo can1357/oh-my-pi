@@ -16,7 +16,7 @@ import type { SchemeSpec } from "../../internal-urls/types";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../../session/async-job-delivery";
 import type { AsyncResultDetails } from "../../ui/transcript/messages/async-cards";
-import { resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
+import { lookupContactsHost, resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
 import type { TodoStatus } from "../../tools/details/todo";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 
@@ -738,7 +738,8 @@ function readLocationBasePath(
 	toolName: string | undefined,
 ): string | undefined {
 	if (raw === undefined || toolName !== "read") return raw;
-	if (!cwd || INTERNAL_URL_SUBJECT.test(raw)) return undefined;
+	// Reported before the call is allowed, so a path on another host is not looked up.
+	if (!cwd || INTERNAL_URL_SUBJECT.test(raw) || lookupContactsHost(raw, cwd)) return undefined;
 
 	const candidate = splitPathAndSelPreferringLiteralSync(raw, cwd).path;
 	return existingFileLocationPath(candidate, cwd);

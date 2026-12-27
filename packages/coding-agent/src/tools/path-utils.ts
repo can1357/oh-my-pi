@@ -103,6 +103,52 @@ function normalizeAtPrefix(filePath: string): string {
 	return filePath;
 }
 
+/**
+ * Whether opening `file` contacts another host: on Windows a UNC path (`\\host\share`, in either slash, behind a device
+ * prefix or as a `file:` URL), which also offers that host the user's network credentials. A drive behind a device
+ * prefix (`\\?\C:\`) is local.
+ */
+export function namesUncPath(file: string): boolean {
+	if (process.platform !== "win32") return false;
+	const url = /^file:/i.test(file) ? URL.parse(file) : null;
+	if (url?.host) return true;
+	return /^[\\/]{2,}(?![?.][\\/][a-z]:)[^\\/]|^[\\/]\?\?[\\/](?![a-z]:)/i.test(url?.pathname ?? expandPath(file));
+}
+
+/** A UNC path as `\\host\share\...`, whatever its spelling, by its text alone; `undefined` for any other path. */
+export function canonicalUncPath(file: string): string | undefined {
+	if (!namesUncPath(file)) return undefined;
+	const url = /^file:/i.test(file) ? URL.parse(file) : null;
+	let text = expandPath(file);
+	if (url) {
+		text = `//${url.host}${url.pathname}`;
+		try {
+			text = decodeURIComponent(text);
+		} catch {
+			// A stray percent sign stays as written.
+		}
+	}
+	const names = text.split(/[\\/]+/).filter(Boolean);
+	if (/^(?:\?\??|\.)$/.test(names[0] ?? "")) names.shift();
+	if (names[0]?.toLowerCase() === "unc") names.shift();
+	return path.win32.normalize(`\\\\${names.join("\\")}`);
+}
+
+/** The host a UNC path is on, lowercased; `undefined` for any other path. */
+export function uncHost(file: string): string | undefined {
+	return canonicalUncPath(file)?.split("\\")[2]?.toLowerCase();
+}
+
+/**
+ * Whether merely looking `file` up on disk contacts a host that `cwd` is not on already. What runs before a call is
+ * allowed (approval keys, previews, the tool guard) must not look such a path up: the host name alone can carry a
+ * secret out, and a refusal would come too late.
+ */
+export function lookupContactsHost(file: string, cwd?: string): boolean {
+	const host = uncHost(file);
+	return host !== undefined && (cwd === undefined || uncHost(cwd) !== host);
+}
+
 function stripFileUrl(filePath: string): string {
 	if (!filePath.toLowerCase().startsWith("file://")) return filePath;
 
@@ -290,6 +336,7 @@ export async function splitPathAndSelPreferringLiteral(
  * the async version exactly.
  */
 export function probeLiteralPathExistsSync(filePath: string, cwd: string): "exists" | "missing" | "unknown" {
+	if (lookupContactsHost(filePath, cwd)) return "unknown";
 	const resolved = resolveReadPathSync(filePath, cwd);
 	try {
 		fs.lstatSync(resolved);

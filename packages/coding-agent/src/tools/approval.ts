@@ -47,7 +47,7 @@ import {
 	approvalTargetNamesFile,
 	approvalTreeSearchFolderKey,
 } from "./approval-targets";
-import { expandTilde, resolveToCwd } from "./path-utils";
+import { expandTilde, lookupContactsHost, resolveToCwd, uncHost } from "./path-utils";
 
 export type { ToolApproval, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
 
@@ -575,14 +575,14 @@ function restrictionSubjects(
 			const subject = treeFolder ?? target;
 			// Re-keyed: the path resolves symlinks and drops a directory key's trailing separator.
 			if (path.isAbsolute(subject)) {
-				subjects.push({ path: approvalCacheKeyForPath(subject), recursive: treeFolder !== undefined });
+				subjects.push({ path: approvalCacheKeyForPath(subject, cwd), recursive: treeFolder !== undefined });
 			}
 		}
 		return subjects;
 	}
 	const subjects = (tool.approvalRestrictionPaths?.(args) ?? [])
 		.filter(target => path.isAbsolute(target))
-		.map(target => ({ path: approvalCacheKeyForPath(target), recursive: false }));
+		.map(target => ({ path: approvalCacheKeyForPath(target, cwd), recursive: false }));
 	if (cwd === undefined) return subjects;
 	let workingDirectory = cwd;
 	const requested = isRecord(args) ? args.cwd : undefined;
@@ -593,7 +593,7 @@ function restrictionSubjects(
 			// An internal-URL working directory is no local folder; the session's still applies.
 		}
 	}
-	subjects.push({ path: approvalCacheKeyForPath(workingDirectory), recursive: false });
+	subjects.push({ path: approvalCacheKeyForPath(workingDirectory, cwd), recursive: false });
 	return subjects;
 }
 
@@ -602,7 +602,8 @@ function restrictionSubjects(
  * none. A restricted folder covers itself and everything below it; a recursive search rooted above
  * one reads into it, so it is covered too. Configured folders expand `~` and resolve relative to the
  * call's working directory; they are compared like grant keys, so a symlink or a differently cased
- * Windows path names the same folder and `/a/foo` never covers `/a/foobar`.
+ * Windows path names the same folder and `/a/foo` never covers `/a/foobar`. A path on another host is not looked up:
+ * any folder restricted on that host covers it.
  */
 export function restrictedFolderReason(
 	tool: ApprovalSubject,
@@ -616,11 +617,17 @@ export function restrictedFolderReason(
 	for (const entry of restrictions.restrictedFolders) {
 		if (typeof entry !== "string" || entry.trim().length === 0) continue;
 		const label = path.resolve(base, expandTilde(entry.trim()));
-		folders.push({ key: approvalCacheKeyForPath(label), label });
+		// The operator's own path, so it is resolved wherever it is.
+		folders.push({ key: approvalCacheKeyForPath(label, label), label });
 	}
 	if (folders.length === 0) return undefined;
 	for (const subject of restrictionSubjects(tool, args, restrictions.cwd)) {
+		// Keyed as written, without a lookup: a link or short name on that host could still lead into the folder.
+		const unresolved = lookupContactsHost(subject.path, base);
 		for (const { key, label } of folders) {
+			if (unresolved && uncHost(key) === uncHost(subject.path)) {
+				return `Restricted folder: ${sanitizeText(shortenPath(label))}`;
+			}
 			if (isWithinFolder(key, subject.path) || (subject.recursive && isWithinFolder(subject.path, key))) {
 				return `Restricted folder: ${sanitizeText(shortenPath(label))}`;
 			}
@@ -899,7 +906,7 @@ function approvalGrantChoices(
 	}
 	const targets = approvalCacheTargets(tool, args);
 	if (targets.some(target => target !== folder?.key)) {
-		const files = targets.every(approvalTargetNamesFile);
+		const files = targets.every(target => approvalTargetNamesFile(target));
 		grants.push({
 			scope: "target",
 			label: files ? "Approve File" : "Approve",

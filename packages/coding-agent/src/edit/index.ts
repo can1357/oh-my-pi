@@ -59,7 +59,8 @@ import {
 	writeFileWithFallback,
 } from "../tools/file-write-fallback";
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
-import { formatPathRelativeToCwd } from "../tools/path-utils";
+import { formatPathRelativeToCwd, lookupContactsHost } from "../tools/path-utils";
+import { toolGuardEnabled } from "../tools/settings";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
 import { type EditMode, getPatchInputMode } from "../tools/details/edit";
@@ -471,6 +472,12 @@ function deferredPlaceholder(path: string): PerFileDiffPreview {
 	return { path, notice: DEFERRED_PREVIEW_NOTICE };
 }
 
+/** What the preview entry of a file on another host says while the tool guard is on. */
+const UNJUDGED_PREVIEW_NOTICE = "Preview skipped: the file is on another host and is opened only once the edit may run";
+
+/** Text that could begin a UNC path, as typed or JSON-escaped: two slashes of either kind, or `\\??\\`. */
+const MAYBE_UNC = /[\\/]{2}|\\\?|\\u00(?:2f|5c)/i;
+
 /** Whether the authored edit target `authored` names the internal URL `url` as the native engine keys it. */
 function namesUrl(authored: string, url: string): boolean {
 	const normalized = InternalUrlRouter.instance().normalize(
@@ -758,6 +765,10 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		};
 		let open = startPreview(rawInput);
 		let streamed = "";
+		// The preview opens the files a payload names while it still streams, before the tool guard can judge the call.
+		// Text that could name another host is held back until the whole payload shows which files it names.
+		const screens = process.platform === "win32" && toolGuardEnabled(this.session.settings);
+		let held = false;
 		open.argsJson = () => (rawInput ? JSON.stringify({ input: streamed }) : streamed);
 		this.#sessions.delete(init.toolCallId);
 		this.#sessions.set(init.toolCallId, open);
@@ -771,12 +782,24 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			push: delta => {
 				streamed += delta;
 				open.argsVersion++;
-				open.native.push(delta);
+				held ||= screens && MAYBE_UNC.test(streamed.slice(-delta.length - 6));
+				if (!held) open.native.push(delta);
 			},
 			end: args => {
 				if (this.#sessions.get(init.toolCallId) !== open) return;
 				const json = JSON.stringify(args);
-				const matches = rawInput ? isRecord(args) && args.input === streamed : json === streamed;
+				if (screens) {
+					const targets = this.#writtenTargets(args);
+					if (targets.some(target => lookupContactsHost(unwrapHashlineHeaderPath(target), this.session.cwd))) {
+						// Running the edit opens a session of its own, once the call was allowed.
+						open.native.close();
+						this.#sessions.delete(init.toolCallId);
+						const files = targets.map(path => ({ path, notice: UNJUDGED_PREVIEW_NOTICE }));
+						init.emit({ generation: 0, streaming: false, files } satisfies SettledPreviewBatch);
+						return;
+					}
+				}
+				const matches = !held && (rawInput ? isRecord(args) && args.input === streamed : json === streamed);
 				if (!matches) {
 					// Providers can omit or revise deltas. A raw session would treat JSON as patch text.
 					if (rawInput) {

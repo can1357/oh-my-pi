@@ -1631,7 +1631,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// A directory read lists that folder itself, so it keys as the folder grant: approving it
 		// covers the folder's own entries, and a parent folder's grant never authorizes reading a
 		// subfolder's contents.
-		if (path.isAbsolute(key) && !approvalTargetNamesFile(key)) return [approvalDirectoryKey(key)];
+		if (path.isAbsolute(key) && !approvalTargetNamesFile(key, this.session.cwd)) {
+			return [approvalDirectoryKey(key, this.session.cwd)];
+		}
 		return [key];
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {

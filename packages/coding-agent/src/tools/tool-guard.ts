@@ -55,7 +55,7 @@ import { globSearchPath } from "./details/glob";
 import { isReadableUrlPath } from "./details/read";
 import { fileOrder } from "./earlier-calls";
 import { parseHtmlForm } from "./html-form/parse";
-import { expandPath, normalizePathLikeInput, resolveToCwd } from "./path-utils";
+import { expandPath, namesUncPath, normalizePathLikeInput, resolveToCwd } from "./path-utils";
 import { splitTopLevelSemicolons } from "./read";
 import { isJsonQueryHeader, splitJsonQueryTarget } from "./read-json";
 import {
@@ -210,18 +210,6 @@ function asksImageQuestion(target: string, cwd: string): boolean {
 }
 
 /**
- * Whether opening `file` contacts another host: on Windows a UNC path (`\\host\share`, in either slash, behind a device
- * prefix or as a `file:` URL), which also offers that host the user's network credentials. A drive behind a device
- * prefix (`\\?\C:\`) is local. Must be asked before anything looks the path up on disk.
- */
-function namesUncPath(file: string): boolean {
-	if (process.platform !== "win32") return false;
-	const url = /^file:/i.test(file) ? URL.parse(file) : null;
-	if (url?.host) return true;
-	return /^[\\/]{2,}(?![?.][\\/][a-z]:)[^\\/]|^[\\/]\?\?[\\/](?![a-z]:)/i.test(url?.pathname ?? expandPath(file));
-}
-
-/**
  * Whether opening an `ask` form fetches a picture from the web or another host: the form loads each `<img>` before
  * anyone answers.
  */
@@ -252,10 +240,13 @@ function pathLeavesMachine(toolName: string, args: unknown, cwd: string): boolea
 	if (typeof target !== "string") return false;
 	const parts = pathParts(toPathList(target));
 	if (!parts) return true;
-	const router = InternalUrlRouter.instance();
+	// Every part by its text first: the image question looks its file up on disk.
 	for (const part of parts) {
 		if (isReadableUrlPath(part) || namesRemoteUrl(part) || namesUncPath(part)) return true;
-		if (toolName !== "read") continue;
+	}
+	if (toolName !== "read") return false;
+	const router = InternalUrlRouter.instance();
+	for (const part of parts) {
 		if (asksImageQuestion(part, cwd)) return true;
 		if (part.endsWith(":transcript") && splitVideoReadTarget(part)) return true;
 		if (router.canResolve(part) && !router.canHandle(part)) return true;
@@ -273,7 +264,10 @@ export interface GuardedCall {
 	args: unknown;
 	/** The arguments the judge is shown, with configured secrets masked; `args` when the call holds none. */
 	judgmentArgs?: unknown;
-	/** Absolute file paths or internal URLs the call writes or reads, from `approvalCacheTargets`. */
+	/**
+	 * Absolute file paths or internal URLs a write goes to, from `approvalCacheTargets`. Resolved on disk, so set only
+	 * for a call that {@link couldSkipJudge}.
+	 */
 	targets?: readonly string[];
 	/** The paths a write names, as written: a cache key can fold away the link or the member selector in one. */
 	paths?: readonly string[];
@@ -357,16 +351,20 @@ export function needsJudgement(call: GuardedCall, cwd: string, operatorFiles: ()
 			return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args, cwd);
 		}
 	}
+	if (!couldSkipJudge(call) || !call.targets?.length) return true;
+	const files = [...call.targets, ...(call.paths ?? [])];
+	return files.some(target => !staysInside(target, cwd)) || writesOperatorFile(files, cwd, operatorFiles);
+}
+
+/**
+ * Whether `call` is a built-in write that names only plain paths ({@link isPlainPath}), going by its text alone. Only
+ * such a write may be looked up on disk before the judge answers: any other path could be on another host, and is
+ * judged whatever it resolves to. The spelling is checked as written: a cache key is already resolved, one tool's way.
+ */
+function couldSkipJudge(call: GuardedCall): boolean {
+	if (call.extension || !call.paths?.length) return false;
 	const writes = call.tier === "write" || (call.tier === "read" && inTable(FILE_WRITE_TOOLS, call.toolName));
-	if (writes && !call.extension) {
-		const targets = call.targets ?? [];
-		// The spelling is checked as written: a cache key is already resolved, one tool's way.
-		const written = call.paths ?? [];
-		if (targets.length === 0 || written.length === 0 || !written.every(isPlainPath)) return true;
-		const files = [...targets, ...written];
-		return files.some(target => !staysInside(target, cwd)) || writesOperatorFile(files, cwd, operatorFiles);
-	}
-	return true;
+	return writes && call.paths.every(isPlainPath);
 }
 
 /**
@@ -378,8 +376,7 @@ function guardWaitsFor(call: GuardedCall): ((earlier: EarlierToolCall) => boolea
 	if (call.toolName === "read" && !call.extension && isRecord(call.args) && String(call.args.path).includes("?")) {
 		return earlier => earlier.effect !== "read";
 	}
-	if (call.tier !== "write" || (call.toolName === "bash" && !call.extension) || !call.targets?.length)
-		return undefined;
+	if (call.tier !== "write" || !call.targets?.length) return undefined;
 	const relinks = fileOrder("write", call.targets);
 	return earlier => earlier.effect !== "read" && relinks(earlier);
 }
@@ -758,17 +755,18 @@ export class ToolGuard {
 			tier,
 			args,
 			judgmentArgs,
-			targets: targetsOf(),
 			paths: pathsOf(),
 			// SDK-adapted built-ins (`generate_image`) keep built-in provenance; only a real extension tool loses the exemptions.
 			extension: isExtensionTool(tool),
 		};
+		const resolvesTargets = couldSkipJudge(call);
+		if (resolvesTargets) call.targets = targetsOf();
 		// Targets and links are read as the batch's earlier calls that can change them leave them.
 		const observed = guardWaitsFor(call);
 		const waited = observed && earlier?.(observed);
 		if (waited) {
 			await waited;
-			call.targets = targetsOf();
+			if (resolvesTargets) call.targets = targetsOf();
 		}
 		const cwd = this.#host.cwd();
 		let judged: boolean;
