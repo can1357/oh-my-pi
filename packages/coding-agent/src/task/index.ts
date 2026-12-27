@@ -51,8 +51,6 @@ import { callerTranscriptStorage, hasResolvableTranscript } from "../internal-ur
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
-import { generateTaskName } from "./name-generator";
-import { AgentOutputManager } from "./output-manager";
 import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
 import { renderStepsBrief } from "./steps";
 import { repairTaskParams } from "./repair-args";
@@ -60,6 +58,7 @@ import {
 	invalidModelSelectorReason,
 	normalizeModelSelector,
 	renderSubagentUserPrompt,
+	reserveStructuredSubagentId,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
 	StructuredSubagentError,
@@ -1026,19 +1025,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return resolveSpawnPolicy(this.session.getSessionSpawns()).defaultAgent;
 	}
 
-	/** Session-retained id allocator; async ids are claimed before job registration. */
-	#outputManager(): AgentOutputManager {
-		let manager = this.session.agentOutputManager;
-		if (!manager) {
-			manager = new AgentOutputManager(this.session.getArtifactsDir ?? (() => null), {
-				settings: this.session.settings,
-				sessionStorage: this.session.sessionManager?.getStorage?.(),
-			});
-			this.session.agentOutputManager = manager;
-		}
-		return manager;
-	}
-
 	/** Start one spawn's subagent run behind the session semaphore. */
 	#launch(spawn: {
 		toolCallId: string;
@@ -1110,7 +1096,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			return undefined;
 		}
 		const detached = this.session.asyncJobManager !== undefined && !blocking;
-		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
+		const agentId = await reserveStructuredSubagentId(this.session, { label: spawn.name });
 		if (signal.aborted) return undefined;
 		return this.#launch({ toolCallId, params: spawn, index, agentId, detached });
 	}
@@ -1316,7 +1302,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						this.session.getSessionSpawns?.() ?? "*",
 					),
 				});
-		const outputManager = this.#outputManager();
 		const callStartedAt = Date.now();
 		const spawns: Array<{
 			agentId: string;
@@ -1332,7 +1317,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const agentSource = policy.agent.source;
 			const run = adopted.get(index);
 			const agentId =
-				run?.identity.agentId ?? (await outputManager.allocate(item.name?.trim() || generateTaskName()));
+				run?.identity.agentId ?? (await reserveStructuredSubagentId(this.session, { label: item.name }));
 			const assignment = spawnAssignment(item);
 			spawns.push({
 				agentId,

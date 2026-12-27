@@ -21,6 +21,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { PROCESS_WATCH_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -29,6 +30,7 @@ import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { type } from "@oh-my-pi/omptype";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { mockDiscovery, taskResult, taskSession, testAgent } from "./helpers/Ucodingagen10";
 import { finishedVibeRun, vibeParent } from "./helpers/Ucodingagen20";
 
 const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -331,6 +333,50 @@ describe("process watch secrets", () => {
 		expect(job.progressText).toContain("dddd");
 		expect(job.progressText).not.toMatch(LEAK);
 	});
+
+	it.each(["dispatched", "started while its call streams"])(
+		"masks a task's name before the job id is derived from it: %s",
+		async how => {
+			// Cleaning a name for use as an id drops the punctuation, and with it any match.
+			const secret = "hunter.front+hunter.back/pw";
+			const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+			mockDiscovery([testAgent()]);
+			const started = Promise.withResolvers<string>();
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				started.resolve(options.id!);
+				return taskResult(options.id!);
+			});
+			manager = new AsyncJobManager({ onJobComplete: async () => {} });
+			const tool = await TaskTool.create(
+				taskSession(
+					{ "task.batch": true },
+					{
+						asyncJobManager: manager,
+						getAgentId: () => "Lead",
+						obfuscate: (text: string) => obfuscator.obfuscate(text),
+					},
+				),
+			);
+			const args = { context: "ctx", tasks: [{ name: `login ${secret}`, agent: "task", task: "Log in." }] };
+			if (how !== "dispatched") {
+				const stream = await tool.speculation.stream.open({
+					coordinator: { authorizeLaunch: async () => ({ allowed: true }) },
+					parentToolCallId: "t1",
+				});
+				stream!.update({ type: "toolCall", id: "t1", name: "task", arguments: {} }, JSON.stringify(args));
+				await started.promise;
+				stream!.finalize({ toolCall: { type: "toolCall", id: "t1", name: "task", arguments: {} }, args });
+			}
+			await tool.execute("t1", args);
+
+			const id = await started.promise;
+			const job = manager.getJob(id)!;
+			await job.promise;
+			expect(job.id).toStartWith("login");
+			expect(job.id).not.toMatch(LEAK);
+			expect(job.label).not.toMatch(LEAK);
+		},
+	);
 
 	it("masks an extension job's label and intent before they are cut to one line", () => {
 		const registered: { label: string; intent?: string }[] = [];
