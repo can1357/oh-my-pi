@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Codex usage now distinguishes a missing cache-read count from a reported zero ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz))
+- Codex now retries gateway `upstream_stream_break` failures before output is delivered instead of stopping the turn ([#24654](https://github.com/can1357/oh-my-pi/pull/24654) by [@nakayama-shizuno](https://github.com/nakayama-shizuno)).
+- Streaming large tool calls with the Google Interactions provider no longer re-parses the growing arguments on every chunk, so long `write` and `edit` calls stay responsive ([#24639](https://github.com/can1357/oh-my-pi/pull/24639) by [@eggpeat](https://github.com/eggpeat))
+- A first Antigravity CLI request no longer fails with a setup timeout while a slow managed download is still progressing; the download now runs outside the ACP setup deadline and the deadline still applies to spawning and initializing the CLI ([#24637](https://github.com/can1357/oh-my-pi/pull/24637) by [@eggpeat](https://github.com/eggpeat)).
+- HTTP error messages keep the correct `type=`, `param=`, and `code=` labels when some fields are missing ([#24521](https://github.com/can1357/oh-my-pi/pull/24521) by [@eggpeat](https://github.com/eggpeat))
+- Fixed Antigravity CLI follow-up side requests failing on the 150,000-byte replay limit when an earlier side chat was deleted ([#24455](https://github.com/can1357/oh-my-pi/pull/24455) by [@eggpeat](https://github.com/eggpeat))
+
+### Added
+
+- The omp log now records when a session moves to another OAuth account, with both accounts' credential ids and the rule that moved it ([#24498](https://github.com/can1357/oh-my-pi/pull/24498) by [@will-bogusz](https://github.com/will-bogusz))
+- Added `ContextSnapshot.archiveFrames`, how many snapcompact archive frames a reply's request carried ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz))
+- Codex usage reports carry the purchased credit balance, whether credits can still pay, and the plan's own included-usage verdict (`UsageReport.credits`), through the usage cache, auth broker/gateway `/v1/usage` and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.8.15] - 2026-12-27
 
 ### Breaking Changes
