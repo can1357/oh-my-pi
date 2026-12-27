@@ -62,6 +62,15 @@ describe("AgentSession magic keyword settings", () => {
 		expect(noticeTypes(await promptMessages(text, toolNames))).toEqual([...expected]);
 	});
 
+	it("distinguishes waiting for automatic wake from closing the task when wait is available", async () => {
+		const orchestration = async (tools: string[]) =>
+			noticeText(await promptMessages("orchestrate this", tools), "orchestrate-notice");
+		const withWait = await orchestration(["task", "wait"]);
+		expect(withWait).toContain("only when `wait` says results will start your next turn");
+		expect(withWait).toContain("Keep the task open");
+		expect(await orchestration(["task"])).not.toContain("`wait`");
+	});
+
 	it("appends no notices when magic keywords or the matching per-keyword toggles are off", async () => {
 		const disabled = await promptMessages("please workflowz this and ultrathink through it", undefined, s =>
 			cfgMagicKeywordsEnabled.set(s, false),
