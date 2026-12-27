@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `MarkdownOptions.sourceListNumbers` to number ordered lists in terminal Markdown as the source does instead of counting up from the first item ([#24656](https://github.com/can1357/oh-my-pi/pull/24656) by [@utkudarilmaz](https://github.com/utkudarilmaz))
+
 ### Fixed
 
 - In Tern, a scroll request on a pane rebuilt in the same update now scrolls it instead of being dropped ([#24211](https://github.com/can1357/oh-my-pi/issues/24211))
