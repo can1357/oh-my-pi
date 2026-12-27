@@ -57,12 +57,20 @@ export interface RetryFallbackResolutionContext {
 export interface ActiveRetryFallbackState extends InitialRetryFallbackState {
 	lastAppliedFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
 	pinned: boolean;
+	/** Request-scoped refusal fallback: restore only after a replacement response succeeds. */
+	restoreAfterSuccess?: boolean;
+	/** Availability fallback to resume when a request-scoped refusal fallback completes. */
+	previousFallback?: ActiveRetryFallbackState;
+	/** Preserve attribution when restoring a model reached by a non-chain fallback. */
+	originalWasFallback?: boolean;
 	/**
 	 * Set once a turn on the fallback target settles successfully. Until then the
 	 * switch is only a routing decision — nothing has been produced by the new
 	 * model, so no observer may report the run as having used it.
 	 */
 	served?: boolean;
+	/** Only a completed replacement can restore the primary. Progress still counts toward `served`. */
+	replacementStatus?: "awaiting-verdict" | "complete";
 }
 
 /** The model a usage fallback stands in for, as the session's status shows it. */

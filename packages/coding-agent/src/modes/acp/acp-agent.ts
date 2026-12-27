@@ -2371,6 +2371,7 @@ export class AcpAgent implements Agent {
 				promptTurn.errorTextDelivery = prior ? Promise.all([prior, outcome]).then(([a, b]) => a || b) : outcome;
 			}
 			await delivery;
+			if (record.promptTurn !== promptTurn || promptTurn.settled) return;
 		}
 		if (!this.#canDeliver(record, promptTurn)) return;
 		if (event.type === "tool_execution_end") {
