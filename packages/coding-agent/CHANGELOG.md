@@ -20,6 +20,7 @@
 
 - Background jobs offered to stop jobs a subagent started, which did nothing ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
 - `/guided-goal` and `/ratchet` sent right after Esc, while the run was still stopping, waited for your next prompt instead of starting ([#24551](https://github.com/can1357/oh-my-pi/pull/24551) by [@Xytronix](https://github.com/Xytronix))
+- A collab guest's working row disappeared while the host's run waited for background work ([#24551](https://github.com/can1357/oh-my-pi/pull/24551) by [@Xytronix](https://github.com/Xytronix))
 ### Removed
 
 - Removed the `aside.holdLatest` setting: mid-turn asides and Tern `/btw` notes no longer stick to the bottom of the transcript.
