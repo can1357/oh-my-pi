@@ -22,6 +22,7 @@ import {
 	loadExtensionFromFactory,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import {
 	ExtensionToolWrapper,
 	RegisteredToolAdapter,
@@ -788,7 +789,7 @@ describe("tool guard", () => {
 					await move();
 					return "Approve";
 				},
-			} as unknown as ReturnType<ExtensionRunner["getUIContext"]>);
+			} as Partial<ExtensionUIContext> as ExtensionUIContext);
 			await expect(run("discarded")).rejects.toThrow("changed before the tool could run");
 			expect(judge.requests).toHaveLength(0);
 			expect(cancel.mock.calls).toEqual([["discarded"]]);
