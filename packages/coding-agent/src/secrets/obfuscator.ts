@@ -356,6 +356,8 @@ export class SecretObfuscator {
 	#recordingFoundValues = false;
 	/** The texts those values can appear as; stale once a value or a replace-mode literal is added. */
 	#foundNeedles: readonly { needle: string; found: FoundRegexValue }[] | undefined;
+	/** {@link #maskedInText} of those values, for the current literals. */
+	readonly #foundValuesInText = new Map<string, string>();
 
 	/** Regex values seen in the current obfuscate input, used to keep friendly labels from exposing normalized matches that are discovered later in the same pass. */
 	#currentRegexSecretValues = new SecretValueSet();
@@ -692,6 +694,7 @@ export class SecretObfuscator {
 		this.#configuredLiteralDetector = undefined;
 		this.#lineEndForms = undefined;
 		this.#foundNeedles = undefined;
+		this.#foundValuesInText.clear();
 		this.#literalCachePlainVersion = plainVersion;
 		this.#literalCacheReplaceVersion = replaceVersion;
 	}
@@ -786,6 +789,7 @@ export class SecretObfuscator {
 			this.#standaloneScans.clear();
 		} else {
 			this.#foundRegexValues.clear();
+			this.#foundValuesInText.clear();
 			this.#foundNeedles = undefined;
 		}
 	}
@@ -1070,7 +1074,10 @@ export class SecretObfuscator {
 		return cursor === 0 ? text : result + text.slice(cursor);
 	}
 
-	/** Each found value as written, and as it reads once the replace-mode secrets in it are replaced. */
+	/**
+	 * Each found value as written, and as it reads in text where the secrets in it were masked before: by
+	 * {@link obfuscate}, with only the replace-mode literals replaced, and with the shorter found values replaced too.
+	 */
 	#foundValueNeedles(): readonly { needle: string; found: FoundRegexValue }[] {
 		this.#syncLiteralCaches();
 		if (this.#foundNeedles !== undefined) return this.#foundNeedles;
@@ -1081,17 +1088,51 @@ export class SecretObfuscator {
 		replaced.sort((a, b) => b[0].length - a[0].length);
 		const needles: { needle: string; found: FoundRegexValue }[] = [];
 		for (const [value, found] of this.#foundRegexValues) {
-			needles.push({ needle: value, found });
-			let masked = this.#withReplacements(value);
+			const literalsMasked = this.#withReplacements(value);
+			let allMasked = literalsMasked;
 			for (const [inner, replacement] of replaced) {
-				if (inner.length < value.length && masked.includes(inner)) {
-					masked = masked.replaceAll(inner, () => replacement);
+				if (inner.length < value.length && allMasked.includes(inner)) {
+					allMasked = allMasked.replaceAll(inner, () => replacement);
 				}
 			}
-			if (masked !== value && masked.length >= MIN_OBFUSCATE_SECRET_LEN) needles.push({ needle: masked, found });
+			for (const needle of new Set([value, this.#maskedInText(value), literalsMasked, allMasked])) {
+				if (needle.length >= MIN_OBFUSCATE_SECRET_LEN) needles.push({ needle, found });
+			}
 		}
 		this.#foundNeedles = needles;
 		return needles;
+	}
+
+	/**
+	 * `value` as {@link obfuscate} masks the secrets in it within a longer text, placeholders expanded; `value` itself
+	 * when it is masked whole there.
+	 */
+	#maskedInText(value: string): string {
+		this.#syncLiteralCaches();
+		const cached = this.#foundValuesInText.get(value);
+		if (cached !== undefined) return cached;
+		const recording = this.#recordingFoundValues;
+		// What a pattern matches here is a part of a value that is known already.
+		this.#recordingFoundValues = false;
+		let form: string;
+		try {
+			// Between spaces, as in a command: a pattern may match only at the start or end of a text.
+			const masked = this.obfuscate(` ${value} `);
+			const { text: view } = buildReplaceRegexScan(
+				masked,
+				this.#knownPlaceholderRanges(masked),
+				this.#deobfuscateMap,
+			);
+			form = view.startsWith(" ") && view.endsWith(" ") ? view.slice(1, -1) : value;
+			// A replacement alone holds no part of the value, and other text may show it.
+			if (this.#generatedReplaceChunks.has(form) || this.#regexEntries.some(entry => entry.replacement === form)) {
+				form = value;
+			}
+		} finally {
+			this.#recordingFoundValues = recording;
+		}
+		this.#foundValuesInText.set(value, form);
+		return form;
 	}
 
 	/** `value` with the replace-mode literals in it replaced. */

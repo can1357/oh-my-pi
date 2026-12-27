@@ -2516,6 +2516,49 @@ describe("SecretObfuscator.obfuscateShown", () => {
 		expect(obfuscator.obfuscate(`login ${value} now`)).toBe(maskedBefore);
 	});
 
+	it.each<[string, string, SecretEntry[], RegExp]>([
+		[
+			"adjoining plain secrets, and a shorter value the pattern matches in masked text",
+			"postgres://app-user-name:db-pass-secret@db.internal/orders",
+			[
+				plain("app-user-name"),
+				{ type: "plain", content: "db-pass-secret", mode: "replace" },
+				{ type: "regex", content: "(?<=KEY=)[a-z0-9:/@._-]+", mode: "replace", replacement: "postgres://***" },
+			],
+			/app-user|db-pass|internal|orders/,
+		],
+		[
+			"adjoining plain secrets without a separator",
+			"deployuserhunterpass-prodtail",
+			[
+				plain("deployuser"),
+				{ type: "plain", content: "hunterpass", mode: "replace" },
+				{ type: "regex", content: "(?<=KEY=)[a-z-]+", mode: "replace", replacement: "[GONE]" },
+			],
+			/deployuser|hunterpass|prodtail/,
+		],
+		[
+			"a plain secret that overlaps another pattern's match",
+			"front-inner-value/back-part",
+			[
+				plain("inner-value"),
+				{ type: "regex", content: "inner-value/", mode: "replace" },
+				{ type: "regex", content: "(?:^|(?<=KEY=))[a-z/-]+", mode: "replace", replacement: "***" },
+			],
+			/front|inner|back|part/,
+		],
+	])("masks a found value whole in text masked before it was found: %s", (_name, value, entries, leak) => {
+		const obfuscator = new SecretObfuscator(entries, KEY);
+		obfuscator.setRecordingFoundValues(true);
+		const stored = obfuscator.obfuscate(`"${value}"`);
+		expect(stored).toMatch(leak);
+		obfuscator.obfuscateShown(`KEY=${value}`);
+
+		const shown = obfuscator.obfuscateShown(stored);
+		expect(shown).not.toMatch(leak);
+		expect(obfuscator.deobfuscate(shown)).not.toMatch(leak);
+	});
+
 	it("leaves a found value of fewer than 8 characters in other texts", () => {
 		const obfuscator = new SecretObfuscator([{ type: "regex", content: "(?<=PIN=)\\d+", mode: "replace" }], KEY);
 		obfuscator.setRecordingFoundValues(true);
