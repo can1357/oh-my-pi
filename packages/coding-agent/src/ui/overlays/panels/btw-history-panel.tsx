@@ -13,6 +13,7 @@
 import { type Accessor, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
+import { BTW_INJECT_LABEL } from "../../../modes/view-model/overlays/btw-inject";
 import type { BtwHistoryRecord, BtwHistoryTurn } from "../../../session/btw-history-model";
 import { getBtwLatestTurn } from "../../../session/btw-history-model";
 import { BtwImages, btwQuestionText } from "./btw-question";
@@ -278,7 +279,7 @@ function Actions(props: { readonly model: BtwHistoryModel; readonly record: BtwH
 	return (
 		<row key="actions" role="omp.actions" align="center" gap="sm">
 			{running && <Button label="Stop answer" act="stop" shortcut={hides ? "x" : cancelKey} />}
-			{model.canInject(record) && <Button label="Send as steer" act="inject" shortcut={model.injectKey} />}
+			{model.canInject(record) && <Button label={BTW_INJECT_LABEL} act="inject" shortcut={model.injectKey} />}
 			{model.canBranch(record) && <Button label="Branch to chat" act="branch" shortcut="b" />}
 			{model.canCopy(record) && [
 				<Button label={copied ? "Copy again" : "Copy answer"} act="copy-answer" shortcut="c" />,

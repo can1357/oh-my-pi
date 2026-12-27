@@ -89,6 +89,7 @@
 ### Fixed
 
 - The agent no longer loses your answers to `ask` forms after `/shake` or automatic shake and Spotlight compaction, which could make it ask the same questions again ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
+- On `/btw` and aside notes, Steer with this is now Send whole side chat and Send as steer is now Send drafted request, so the menu says how much each one sends ([#24374](https://github.com/can1357/oh-my-pi/pull/24374) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.14] - 2026-12-24
 
