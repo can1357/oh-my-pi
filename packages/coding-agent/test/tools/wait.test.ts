@@ -754,6 +754,31 @@ describe("wait", () => {
 		expect(text).not.toContain("delivered by this wait");
 	});
 
+	// Each read of a worker's row is its own call to main, where the row can expire in between.
+	test("reports a result's images with its text when the row expires after the first read", async () => {
+		const image = { type: "image" as const, mimeType: "image/png", data: "cGl4ZWw=" };
+		const manager = quietManager();
+		const parked = parkDeliveries(manager);
+		const id = manager.register(
+			"eval",
+			"plot",
+			async ({ reportProgress }) => {
+				await reportProgress("plot ready", { images: [image] });
+				return "plot ready";
+			},
+			{ ownerId: "Main" },
+		);
+		await parked.entered;
+		const job = manager.getJob(id)!;
+		const getJob = vi.fn().mockReturnValueOnce({ ...job });
+		const worker = new Proxy(snapshotRows(manager), {
+			get: (rows, key) => (key === "getJob" ? getJob : Reflect.get(rows, key)),
+		});
+		const { content } = buildJobResult(session(worker), worker, "wait", [job], []);
+		expect(content).toEqual([{ type: "text", text: expect.stringContaining("plot ready") }, image]);
+		parked.release();
+	});
+
 	test("finds nothing to wait for in an agent whose only running work is another agent's job on it", async () => {
 		const registry = AgentRegistry.global();
 		const streaming = { isStreaming: true, hasIrcInterrupts: () => false } as never;
