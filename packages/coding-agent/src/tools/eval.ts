@@ -6,7 +6,7 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
-import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
 import { LineJournal, runJobOutputs } from "../async/job-output";
 import { jsBackend, pythonBackend } from "../eval";
@@ -64,6 +64,9 @@ import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import { docTopicsReadable } from "./doc-topics";
 import { FileChanges } from "./file-changes";
+import { sessionLocalProtocolOptions } from "../internal-urls/context";
+import { resolveLocalUrlToPath } from "../internal-urls/local-protocol";
+import { maybeWriteSnapshotHeader } from "./write-content";
 
 import { cfgEvalAutoProvision, cfgEvalToolsEnabled } from "../eval/settings";
 import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
@@ -133,6 +136,38 @@ const MAX_VIEW_JSON_CHARS = 32 * 1024;
 const MAX_CELL_VIEW_JSON_CHARS = 256 * 1024;
 /** Minimum spacing between live eval updates; bursts coalesce to one trailing snapshot. */
 const LIVE_UPDATE_INTERVAL_MS = 50;
+/** Minimum line count for auto-saving a failed inline eval cell to `local://` for patch-and-rerun. */
+const FAILED_EVAL_SAVE_MIN_LINES = 40;
+
+function countSourceLines(source: string): number {
+	if (source.length === 0) return 0;
+	const trimmed = source.endsWith("\n") ? source.slice(0, -1) : source;
+	return trimmed.split("\n").length;
+}
+
+/**
+ * Save a failed inline eval cell at or above {@link FAILED_EVAL_SAVE_MIN_LINES} to session-scoped `local://`
+ * and pre-seed `EditStore` when in hashline mode so the model can patch and re-run via `%load`.
+ */
+async function saveFailedEvalCell(
+	session: ToolSession,
+	language: EvalLanguage,
+	code: string,
+): Promise<string | undefined> {
+	if (countSourceLines(code) < FAILED_EVAL_SAVE_MIN_LINES) return undefined;
+	const ext = language === "python" ? "py" : "js";
+	const displayUrl = `local://eval-failed-${crypto.randomUUID().slice(0, 8)}.${ext}`;
+	try {
+		const absPath = resolveLocalUrlToPath(displayUrl, sessionLocalProtocolOptions(session));
+		await Bun.write(absPath, code);
+		const snapshotHeader = maybeWriteSnapshotHeader(session, absPath, code, displayUrl);
+		const target = snapshotHeader ?? displayUrl;
+		return `[saved to ${target} — fix with edit and re-run %load ${displayUrl}]`;
+	} catch (error) {
+		logger.debug("Failed to auto-save failed eval cell", { displayUrl, error });
+		return undefined;
+	}
+}
 
 /** Model-facing eval description: core kernel surface plus one pointer per linked doc topic. */
 export function getEvalToolDescription(options: EvalToolDescriptionOptions = {}): string {
@@ -799,6 +834,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			// from the cell result, without repeating a notice the caller did print.
 			for (const promoted of shellNotices) {
 				if (!outputText.includes(promoted)) outputText += `\n\n${promoted}`;
+			}
+			if (failed && !aborted && cell.filename === undefined) {
+				const savedHint = await saveFailedEvalCell(session, backend.id, cell.code);
+				if (savedHint) outputText += `\n\n${savedHint}`;
 			}
 			const summary = summarizeFinal(cellOutput, await finalizeOutput());
 			const details = buildDetails(false);
