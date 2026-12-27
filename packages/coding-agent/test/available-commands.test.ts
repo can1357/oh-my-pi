@@ -7,7 +7,11 @@ const custom = (name: string, description: string, path?: string, source = "proj
 	command: { name, description },
 });
 
-async function build(session: Record<string, unknown>, fileCommands: FileCommand[] = []) {
+async function build(
+	session: Record<string, unknown>,
+	fileCommands: FileCommand[] = [],
+	hostFeatures = { plan: true, loop: true, goal: true },
+) {
 	const loaded: FileCommand[][] = [];
 	const commands = await buildAvailableSlashCommands(
 		{
@@ -18,6 +22,7 @@ async function build(session: Record<string, unknown>, fileCommands: FileCommand
 			isSpotlightCompactionAvailable: () => false,
 			...session,
 		} as never,
+		hostFeatures,
 		async () => fileCommands,
 	);
 	return { byName: Object.fromEntries(commands.map(command => [command.name, command])), loaded };
@@ -53,7 +58,7 @@ describe("buildAvailableSlashCommands", () => {
 		expect(byName.usage.subcommands).toContainEqual({
 			name: "reset",
 			description: "Spend a saved provider rate-limit reset",
-			usage: "[provider/credential-id|provider/active]",
+			usage: "[provider/credential-id|provider/active][:credit-id]",
 		});
 		expect(byName["reset-usage"]).toBeUndefined();
 		expect(byName["extended-context"].description).toBe("Toggle extended context");
@@ -106,5 +111,14 @@ describe("buildAvailableSlashCommands", () => {
 		expect(byName.models).toBeUndefined();
 		expect(byName.plugins.source).toBe("builtin");
 		expect(byName.plugins.aliases).toEqual(["plugin"]);
+	});
+
+	test("lists a builtin only where the host runs its feature, and keeps its name reserved elsewhere", async () => {
+		const loopFile = [{ name: "loop", description: "My loop note", content: "body", source: "test" }];
+		expect((await build({}, loopFile)).byName.loop.source).toBe("builtin");
+		// The host cannot run /loop, yet dispatch still resolves the builtin, so the file command is not offered.
+		const { byName } = await build({}, loopFile, { plan: true, loop: false, goal: true });
+		expect(byName.loop).toBeUndefined();
+		expect(byName.plan.source).toBe("builtin");
 	});
 });

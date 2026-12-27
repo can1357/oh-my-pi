@@ -1,6 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, ToolExample } from "@oh-my-pi/pi-ai";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
@@ -96,7 +96,7 @@ function describeLanguageField(langs: readonly EvalLanguageToken[]): string {
 
 const evalCellCommonFields = {
 	code: type("string").describe("Code or standalone % command."),
-	"title?": type("string").describe("Short transcript label."),
+	"title?": type("string"),
 	"timeout?": evalTimeoutSchema(),
 	"reset?": type("boolean").describe("Wipe only this kernel."),
 };
@@ -301,18 +301,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		};
 	}
 
-	/** Only syntax not obvious from the field schema; filtered by enabled language. */
-	static readonly #examples: readonly ToolExample<typeof evalSchema.infer>[] = [
-		{
-			caption: "Load a script with spaces without echoing its source",
-			call: { language: "py", code: '%load "scripts/my setup.py"' },
-		},
-	];
-	get examples(): readonly ToolExample<typeof evalSchema.infer>[] {
-		const langs = new Set(this.#enabledLanguages());
-		return EvalTool.#examples.filter(ex => "call" in ex && langs.has(ex.call.language));
-	}
-
 	/** Session-scoped schema advertising only the enabled runtimes and the configured timeout ceiling. */
 	get parameters(): typeof evalSchema {
 		const langs = this.#enabledLanguages();
@@ -365,7 +353,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const earlier = earlierCalls(ctx, signal, call => call.name === "eval" || OBSERVED_BY.exec(call));
 		if (earlier) await earlier;
 		const result = await this.#execute(toolCallId, params, signal, onUpdate, ctx);
-		if (!this.session) return result;
+		// A program parses the result: Spotlight's markers and cut lines would corrupt it.
+		if (!this.session || ctx?.programmatic) return result;
 		// Output shaped by the session's Spotlight experiment no longer matches the sink's line ranges.
 		return shapeToolResult(
 			this.session,
@@ -586,6 +575,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const languages = [backend.id];
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES * 2);
 		const shellNotices: string[] = [];
+		let backgroundJobIds: Set<string> | undefined;
 		const images: ImageContent[] = [];
 		const cellResult: EvalCellResult = {
 			index: 0,
@@ -611,6 +601,16 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						: cellResult,
 				],
 			};
+			if (backgroundJobIds) {
+				let backgroundJobs: { id: string; label: string }[] | undefined;
+				for (const id of backgroundJobIds) {
+					const job = session.asyncJobManager?.getJob(id);
+					if (job?.type === "bash" && job.status === "running") {
+						(backgroundJobs ??= []).push({ id, label: job.label });
+					}
+				}
+				if (backgroundJobs) details.backgroundJobs = backgroundJobs;
+			}
 			if (live && images.length > 0) details.images = images;
 			if (notice) details.notice = notice;
 			return details;
@@ -676,8 +676,15 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					onStatus: event => {
 						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
 						if (event.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();
-						if (event.op === "run" && typeof event.shellJobNotice === "string")
-							shellNotices.push(event.shellJobNotice);
+						if (event.op === "run") {
+							if (typeof event.shellJobNotice === "string") shellNotices.push(event.shellJobNotice);
+							// Display events are bounded; recovery must keep handles from earlier bridge calls too.
+							if (Array.isArray(event.backgroundJobIds)) {
+								for (const id of event.backgroundJobIds) {
+									if (typeof id === "string") (backgroundJobIds ??= new Set()).add(id);
+								}
+							}
+						}
 						if (event.op === "log" && journal) journal.push(`${String(event.message ?? "")}\n`);
 						recordStatusEvent(cellResult, resolveStatusEvent(event));
 						pushUpdate();

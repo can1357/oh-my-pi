@@ -25,6 +25,7 @@ import {
 	clearInitializationFailure,
 	describeActiveProgress,
 	ensureWorkspaceFolders,
+	executeCommand,
 	getActiveClients,
 	getClientForFile,
 	getOrCreateClient,
@@ -49,7 +50,7 @@ import {
 } from "./client";
 import { getLinterClient } from "./clients";
 import { locationsNotMentioning, missingOccurrencesNote } from "./completeness";
-import { configCache, describeMissingServers, getConfig, getServersForFile } from "./config";
+import { describeMissingServers, getConfig, getServersForFile, refreshConfig, resolvedServerConfigs } from "./config";
 import {
 	formatLocationWithContext,
 	hasRustWorkspaceAncestor,
@@ -102,6 +103,7 @@ import type { LspIdentitySplit } from "./mux/protocol";
 import { type LspParams, type LspToolDetails } from "../tools/details/lsp";
 import {
 	applyCodeAction,
+	codeActionDiagnostics,
 	dedupeWorkspaceSymbols,
 	extractHoverText,
 	filterWorkspaceSymbols,
@@ -131,6 +133,12 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { type Theme } from "@oh-my-pi/pi-tui/theme/contract";
 
 const MAX_RENAME_PAIRS = 1000;
+/** Minimum remaining call budget kept for `textDocument/codeAction` after an optional diagnostics wait. */
+const CODE_ACTION_REQUEST_RESERVE_MS = 1_000;
+
+function isStaleDiagnosticsVersion(version: number | null | undefined, expectedVersion: number | undefined): boolean {
+	return version !== undefined && version !== null && expectedVersion !== undefined && version < expectedVersion;
+}
 
 interface FileRenamePair {
 	oldUri: string;
@@ -429,6 +437,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		);
 		const timeoutSec = budget.call;
 		const waitMs = budget.wait * 1000;
+		const callDeadline = Date.now() + timeoutSec * 1000;
 		const timeoutSignal = AbortSignal.timeout(timeoutSec * 1000);
 		const callerSignal = signal;
 		signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
@@ -451,7 +460,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		};
 
 		const sourcePolicy = cfgOperatorLspSources.get(this.session.settings);
-		const config = getConfig(this.session.cwd, sourcePolicy);
+		const config =
+			action === "reload"
+				? refreshConfig(this.session.cwd, sourcePolicy)
+				: getConfig(this.session.cwd, sourcePolicy);
 
 		// Status action doesn't need a file
 		if (action === "status") {
@@ -1124,7 +1136,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// Apply the reference edits and move as one unit: a failed move rolls
 			// the reference edits back so the source, destination, and every
 			// reference file are left unchanged.
-			await applyEditsThenRename(referenceEdits, renameSource, renameDest);
+			await applyEditsThenRename(referenceEdits, renameSource, renameDest, this.session.recordFileChange);
 			summary.push(`  Renamed ${sourceLabel} → ${destLabel}`);
 
 			for (const [serverName, serverConfig] of servers) {
@@ -1283,7 +1295,13 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				if (documentPath) {
 					await reconcileFileFromDisk(client, documentPath, signal);
 				}
-				const result = await sendRequest(client, method, requestParams, signal);
+				const result =
+					method === "workspace/executeCommand"
+						? await executeCommand(client, requestParams, {
+								signal,
+								recordFileChange: this.session.recordFileChange,
+							})
+						: await sendRequest(client, method, requestParams, signal);
 				const formatted =
 					result === null || result === undefined
 						? "null"
@@ -1447,25 +1465,16 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			};
 		}
 
-		if (action === "reload" && (isWorkspace || !resolvedFile)) {
-			// `reload *` is the user's explicit request to re-read config from
-			// disk. Drop the per-cwd cache entry so `.omp/lsp.json`, root markers,
-			// and plugin configs added after the first LSP call become visible —
-			// otherwise `getConfig` returns the first observation for the rest of
-			// the process lifetime (#3546).
-			configCache.delete(this.session.cwd);
-			const refreshedConfig = getConfig(this.session.cwd, sourcePolicy);
+		// File routing can discover a project absent from the workspace config.
+		// Resolve it before deciding which client identities are stale.
+		const candidates = resolvedFile ? getLspServersForFile(config, resolvedFile) : [];
+		let stopped: string[] | undefined;
+		if (action === "reload") {
 			reconcileIdleChecker();
-			const servers = getLspServers(refreshedConfig);
-			// Identity-aware client keys make a changed server resolve to a fresh
-			// client below, but the process spawned from the superseded config
-			// would stay registered and running otherwise (#8384). This also
-			// clears every old client when the refreshed config removes all servers.
-			const stopped = await shutdownStaleClients(
-				this.session.cwd,
-				servers.map(([, serverConfig]) => serverConfig),
-				signal,
-			);
+			stopped = await shutdownStaleClients(this.session.cwd, resolvedServerConfigs(config), signal);
+		}
+		if (stopped && !resolvedFile) {
+			const servers = getLspServers(config);
 			if (servers.length === 0) {
 				return {
 					content: [{ type: "text", text: "No language server found for this action" }],
@@ -1501,7 +1510,6 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			};
 		}
 
-		const candidates = resolvedFile ? getLspServersForFile(config, resolvedFile) : [];
 		if (candidates.length === 0) {
 			return {
 				content: [
@@ -1772,33 +1780,53 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				}
 
 				case "code_actions": {
-					let diagnostics = client.diagnostics.get(uri)?.diagnostics ?? [];
-					// A reconcile dropped the stale diagnostics and pushed a didChange (or
-					// reopened a document closed for idleness); the server re-publishes (or a
-					// pull answers) asynchronously, so read the map now and quick-fix
-					// providers see an empty context.diagnostics.
-					// Wait for diagnostics matching the reconciled document version first.
+					const openVersion = client.openFiles.get(uri)?.version;
+					const cachedDiagnostics = client.diagnostics.get(uri);
+					const hasStaleVersion = isStaleDiagnosticsVersion(cachedDiagnostics?.version, openVersion);
+					const missingDiagnostics =
+						cachedDiagnostics === undefined &&
+						(supportsDocumentDiagnostics(client) || client.publishedDiagnostics.has(uri));
+					let diagnostics = hasStaleVersion ? [] : (cachedDiagnostics?.diagnostics ?? []);
+					// A reconcile, refresh (such as after apply=true), or reopen drops cached
+					// diagnostics and pushes a didChange (or reopens a document closed for
+					// idleness); the server re-publishes (or a pull answers) asynchronously,
+					// so reading the map now hands quick-fix providers an empty
+					// context.diagnostics. Wait when reconciled, when cached diagnostics are
+					// older than the open document version, or when missing on a pull server
+					// or a URI that has previously published diagnostics.
 					// Non-diagnostic actions (refactors, source actions) still return if the
-					// wait cannot complete, so a diagnostics failure never breaks code_actions.
-					if (reconciledFromDisk) {
-						try {
-							const reported = await waitForDiagnostics(client, uri, {
-								timeoutMs: Math.min(
-									isProjectAwareLspServer(serverConfig) ? waitMs : SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
-									timeoutSec * 1000,
-								),
-								signal,
-								expectedDocumentVersion: client.openFiles.get(uri)?.version,
-							});
-							// No fresh report: the cached one belongs to an older document version.
-							diagnostics = reported ?? [];
-						} catch (err) {
-							if (err instanceof ToolAbortError || signal?.aborted) throw err;
-							diagnostics = client.diagnostics.get(uri)?.diagnostics ?? [];
+					// wait cannot complete, so leave part of the call deadline for codeAction.
+					if (reconciledFromDisk || hasStaleVersion || missingDiagnostics) {
+						const remainingCallMs = callDeadline - Date.now();
+						const diagnosticsWaitMs = Math.min(
+							isProjectAwareLspServer(serverConfig) ? waitMs : SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
+							remainingCallMs - CODE_ACTION_REQUEST_RESERVE_MS,
+							Math.floor(remainingCallMs / 2),
+						);
+						if (diagnosticsWaitMs > 0) {
+							try {
+								const reported = await waitForDiagnostics(client, uri, {
+									timeoutMs: diagnosticsWaitMs,
+									signal,
+									expectedDocumentVersion: client.openFiles.get(uri)?.version,
+								});
+								// No fresh report: the cached one belongs to an older document version.
+								diagnostics = reported ?? [];
+							} catch (err) {
+								if (err instanceof ToolAbortError || signal?.aborted) throw err;
+								const fallback = client.diagnostics.get(uri);
+								diagnostics = isStaleDiagnosticsVersion(fallback?.version, client.openFiles.get(uri)?.version)
+									? []
+									: (fallback?.diagnostics ?? []);
+							}
 						}
 					}
+					const contextDiagnostics = codeActionDiagnostics(
+						diagnostics,
+						line === undefined && !symbol ? undefined : symbol ? position : { line: position.line },
+					);
 					const requestActions = async (only: string[] | undefined) => {
-						const context: CodeActionContext = { diagnostics, only, triggerKind: 1 };
+						const context: CodeActionContext = { diagnostics: contextDiagnostics, only, triggerKind: 1 };
 						return (await sendRequest(
 							client,
 							"textDocument/codeAction",
@@ -1859,17 +1887,19 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 								(await sendRequest(client, "codeAction/resolve", actionItem, signal)) as CodeAction,
 							applyWorkspaceEdit: edit => {
 								answer = edit;
-								return applyWorkspaceEditWithLsp(edit, this.session.cwd, signal);
+								return applyWorkspaceEditWithLsp(edit, this.session.cwd, {
+									signal,
+									recordFileChange: this.session.recordFileChange,
+								});
 							},
 							executeCommand: async commandItem => {
-								await sendRequest(
+								await executeCommand(
 									client,
-									"workspace/executeCommand",
 									{
 										command: commandItem.command,
 										arguments: commandItem.arguments ?? [],
 									},
-									signal,
+									{ signal, recordFileChange: this.session.recordFileChange },
 								);
 							},
 						});
@@ -1981,7 +2011,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						answer = result;
 						const shouldApply = apply !== false;
 						if (shouldApply) {
-							const applied = await applyWorkspaceEditWithLsp(result, this.session.cwd, signal);
+							const applied = await applyWorkspaceEditWithLsp(result, this.session.cwd, {
+								signal,
+								recordFileChange: this.session.recordFileChange,
+							});
 							output = `Applied rename:\n${applied.map(a => `  ${a}`).join("\n")}`;
 							// Whatever still names the old symbol was not renamed.
 							const leftover = symbolName
