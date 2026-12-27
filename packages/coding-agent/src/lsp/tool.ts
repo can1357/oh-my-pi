@@ -623,6 +623,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				let succeededServers = 0;
 				// Servers with no fresh report within the wait: the file is unverified, not clean.
 				const unreportedServers: string[] = [];
+				// Linters that lint no project holding the file: they did not check it.
+				const skippedServers: string[] = [];
 				// Servers still importing/indexing the project when they answered, with their progress.
 				const indexingServers = new Map<string, string>();
 
@@ -634,7 +636,13 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						throwIfAborted(signal);
 						if (serverConfig.createClient) {
 							const linterClient = getLinterClient(serverName, serverConfig, this.session.cwd);
-							const diagnostics = await linterClient.lint(documentPath, signal);
+							const diagnostics = await linterClient.lint(documentPath, signal, timeoutSec * 1000);
+							if (diagnostics === null) {
+								// Not an attempt: the server does not lint this file.
+								totalServerAttempts--;
+								skippedServers.push(serverName);
+								continue;
+							}
 							allDiagnostics.push(...diagnostics);
 							succeededServers++;
 							reportedServers.push(serverName);
@@ -745,7 +753,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					notes.push(`${statusSymbol("warning")} ${relPath}: some servers failed (${failedServers.join(", ")})`);
 				}
 				const lines: string[] = [];
-				if (succeededServers === 0 && unreportedServers.length === 0) {
+				if (succeededServers === 0 && unreportedServers.length === 0 && failedServers.length === 0) {
+					lines.push(
+						`${statusSymbol("warning")} ${relPath}: not checked; no project of ${skippedServers.join(", ")} holds this file`,
+					);
+				} else if (succeededServers === 0 && unreportedServers.length === 0) {
 					lines.push(
 						`${statusSymbol("error")} ${relPath}: all language servers failed (${failedServers.join(", ")})`,
 					);
@@ -765,11 +777,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				if (!detailed) {
 					return {
 						content: [{ type: "text", text: lines.join("\n") }],
-						// Unverified is not failed: success unless every server errored.
+						// Unverified or skipped is not failed: success unless every server that ran errored.
 						details: {
 							action,
 							serverName: Array.from(allServerNames).join(", "),
-							success: succeededServers > 0 || unreportedServers.length > 0,
+							success: succeededServers > 0 || unreportedServers.length > 0 || failedServers.length === 0,
 						},
 					};
 				}

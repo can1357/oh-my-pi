@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
+import { BiomeClient, type LinterCliLimits } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import {
@@ -22,6 +23,7 @@ import type { DeferredDiagnosticsEntry, ToolSession } from "@oh-my-pi/pi-coding-
 import { type FileDiagnosticsResult, FileFormatResult } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { type ptree, TempDir } from "@oh-my-pi/pi-utils";
+import { writeFakeExecutable } from "../helpers/fake-executable";
 
 const TEST_SERVER: ServerConfig = { command: "test-lsp", fileTypes: ["ts"], rootMarkers: [] };
 const FORMATTED = "export const value = 1;\n";
@@ -673,8 +675,10 @@ describe("diagnostics pipeline wall-clock budget", () => {
 
 	it("a linter that never settles cannot hang getDiagnosticsForFile", async () => {
 		const started = Date.now();
-		// The hung server is skipped, so no server produced results.
-		expect(await lintWith("hung-linter", () => Promise.withResolvers<Diagnostic[]>().promise, 50)).toBeUndefined();
+		// The hung server is cut off and named as unverified: it reported nothing, so the file does not read as clean.
+		const result = await lintWith("hung-linter", () => Promise.withResolvers<Diagnostic[]>().promise, 50);
+		expect(result).toMatchObject({ unreported: ["hung-linter"], messages: [], errored: false });
+		expect(result?.summary).not.toBe("OK");
 		// Bounded by the budget, not any multi-second default; generous ceiling for slow CI machines.
 		expect(Date.now() - started).toBeLessThan(5_000);
 	});
@@ -693,7 +697,7 @@ describe("diagnostics pipeline wall-clock budget", () => {
 			);
 			return pending.promise;
 		};
-		expect(await lintWith("cancellable-linter", lint, 50)).toBeUndefined();
+		expect(await lintWith("cancellable-linter", lint, 50)).toMatchObject({ unreported: ["cancellable-linter"] });
 		expect(aborted).toBe(true);
 	});
 
@@ -701,4 +705,55 @@ describe("diagnostics pipeline wall-clock budget", () => {
 		const result = await lintWith("healthy-linter", async () => [], 5_000);
 		expect(result).toMatchObject({ server: "healthy-linter", summary: "OK", errored: false });
 	});
+
+	/**
+	 * Diagnostics for a file a stand-in `biome` lints under `pipelineBudgetMs`: the stand-in runs `source`, in which
+	 * `REPORT` prints one error on the linted file, with the runner's own bounds set to `limits`.
+	 */
+	async function biomeDiagnostics(
+		source: string,
+		limits: LinterCliLimits,
+		pipelineBudgetMs: number,
+	): Promise<FileDiagnosticsResult | undefined> {
+		const tmp = TempDir.createSync("@omp-lsp-biome-budget-");
+		try {
+			const root = tmp.path();
+			await Bun.write(path.join(root, "biome.json"), "{}\n");
+			const target = path.join(root, "target.ts");
+			await Bun.write(target, "export const target = 1;\n");
+			const report = `process.stdout.write(JSON.stringify({ diagnostics: [{ category: "lint/suspicious/noDoubleEquals",
+	severity: "error", message: "stand-in diagnostic", location: { path: process.argv[process.argv.length - 1],
+	start: { line: 1, column: 1 }, end: { line: 1, column: 2 } } }] }));`;
+			const config: ServerConfig = {
+				command: "biome",
+				fileTypes: [".ts"],
+				rootMarkers: [],
+				resolvedCommand: writeFakeExecutable(root, "biome", source.replace("REPORT", report)),
+				createClient: (serverConfig, cwd) => new BiomeClient(serverConfig, cwd, limits),
+			};
+			return await getDiagnosticsForFile(target, root, [["biome", config]], { pipelineBudgetMs });
+		} finally {
+			tmp.removeSync();
+		}
+	}
+
+	it("gives a Biome lint the pipeline budget when it is longer than the runner's own bound", async () => {
+		const result = await biomeDiagnostics("setTimeout(() => { REPORT }, 2_500);\n", { timeoutMs: 1_000 }, 8_000);
+		expect(result?.messages.join("\n")).toContain("stand-in diagnostic");
+	}, 30_000);
+
+	it.skipIf(process.platform !== "linux")(
+		"names a Biome lint its memory cap ends as unverified, not clean",
+		async () => {
+			const result = await biomeDiagnostics(
+				// Grows past the cap, then reports and exits: without the cap the file reads as linted.
+				"const held = [];\nconst grow = setInterval(() => { if (held.length < 64) return held.push(Buffer.alloc(8 * 1024 * 1024, 1)); clearInterval(grow); REPORT }, 20);\n",
+				{ maxRssBytes: 128 * 1024 * 1024 },
+				20_000,
+			);
+			expect(result).toMatchObject({ unreported: ["biome"], messages: [] });
+			expect(result?.summary).not.toBe("OK");
+		},
+		30_000,
+	);
 });

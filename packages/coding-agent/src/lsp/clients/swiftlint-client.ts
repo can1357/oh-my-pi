@@ -3,7 +3,7 @@
  * Runs `swiftlint lint --reporter json` and converts violations to LSP diagnostics.
  */
 import type { Diagnostic, LinterClient, ServerConfig } from "../../lsp/types";
-import { runLinterCli } from "./biome-client";
+import { type LinterCliLimits, linterBoundError, runLinterCli } from "./biome-client";
 
 /** Shape of a single violation from `swiftlint lint --reporter json`. */
 interface SwiftLintViolation {
@@ -17,14 +17,16 @@ interface SwiftLintViolation {
 export class SwiftLintClient implements LinterClient {
 	#config: ServerConfig;
 	#cwd: string;
+	#limits: LinterCliLimits;
 
 	static create(config: ServerConfig, cwd: string): LinterClient {
 		return new SwiftLintClient(config, cwd);
 	}
 
-	constructor(config: ServerConfig, cwd: string) {
+	constructor(config: ServerConfig, cwd: string, limits: LinterCliLimits = {}) {
 		this.#config = config;
 		this.#cwd = cwd;
+		this.#limits = limits;
 	}
 
 	/** SwiftLint doesn't support formatting. */
@@ -32,10 +34,15 @@ export class SwiftLintClient implements LinterClient {
 		return content;
 	}
 
-	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {
+	async lint(filePath: string, signal?: AbortSignal, budgetMs?: number): Promise<Diagnostic[]> {
 		const args = ["lint", "--quiet", "--reporter", "json", filePath];
+		const result = await runLinterCli(this.#config.resolvedCommand ?? "swiftlint", args, this.#cwd, signal, {
+			...this.#limits,
+			budgetMs,
+		});
+		if (result.exceeded) throw linterBoundError("SwiftLint", result.exceeded);
 		// swiftlint exits non-zero when violations are found; only empty stdout is a failure.
-		const { stdout } = await runLinterCli(this.#config.resolvedCommand ?? "swiftlint", args, this.#cwd, signal);
+		const { stdout } = result;
 		if (!stdout) return [];
 		const diagnostics: Diagnostic[] = [];
 		try {
