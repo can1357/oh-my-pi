@@ -4,6 +4,8 @@ provider "ollama-cloud" {
 	default-model "gpt-oss:120b"
 	env "OLLAMA_CLOUD_API_KEY"
 	discovery label="Ollama Cloud" oauth-provider="ollama-cloud"
+	// `/api/tags` lists every model served, decision models included.
+	dynamic-models-authoritative #true runners=#true
 
 	// Legacy deployments can reject assistant thinking history (#1000).
 	strip-thinking-history #true
@@ -32,5 +34,18 @@ provider "ollama-cloud" {
 	}
 	models "glm-5.2:cloud" {
 		strip-thinking-history #false
+	}
+	// Decision models: cloud requests take 4 images of at most 4 MiB and 16 MP
+	// each, 8 MiB in total (docs.ollama.com/api/systemone).
+	on-api "ollama-systemone" {
+		models "*" {
+			judgment-image-input {
+				mime-types "image/png,image/jpeg,image/webp"
+				max-count 4
+				max-bytes 4194304
+				max-total-bytes 8388608
+				max-pixels 16000000
+			}
+		}
 	}
 }

@@ -31,15 +31,15 @@ def _make_commit():
         return __omp_skip_echo__(value)
 
     class _Draft:
-        __slots__ = ("id", "_details", "_text")
+        __slots__ = ("id", "_details", "_summary")
 
-        def __init__(self, details, text):
+        def __init__(self, details, summary):
             self.id = details["id"]
             self._details = details
-            self._text = text
+            self._summary = summary
 
         def __repr__(self):
-            return self._text
+            return self._summary
 
         def details(self):
             return self._details
@@ -55,22 +55,22 @@ def _make_commit():
             return _quiet(text)
 
         async def take(self, path=None, *units, grep=None, silent=False):
-            text, _ = await self._run(
+            _, details = await self._run(
                 "take", {"path": path, "units": _units(units), "grep": grep}, silent
             )
-            self._text = text
+            self._summary = details["summary"]
             return _quiet(self)
 
         async def drop(self, path=None, *units, grep=None, silent=False):
-            text, _ = await self._run(
+            _, details = await self._run(
                 "drop", {"path": path, "units": _units(units), "grep": grep}, silent
             )
-            self._text = text
+            self._summary = details["summary"]
             return _quiet(self)
 
         async def only(self, *globs, silent=False):
-            text, _ = await self._run("only", {"globs": _flat(globs)}, silent)
-            self._text = text
+            _, details = await self._run("only", {"globs": _flat(globs)}, silent)
+            self._summary = details["summary"]
             return _quiet(self)
 
         async def diff(self, *, silent=False):
@@ -91,7 +91,7 @@ def _make_commit():
         ):
             if isinstance(fixes, (int, str)):
                 fixes = [fixes]
-            text, details = await self._run(
+            _, details = await self._run(
                 "commit",
                 {
                     "subject": subject,
@@ -104,10 +104,11 @@ def _make_commit():
                 silent,
             )
             # The committed draft is gone; continue with what remains.
-            self.id = details["remaining"]["id"]
-            self._details = details["remaining"]
-            self._text = text
-            return _quiet(details)
+            receipt = details["receipt"]
+            self.id = receipt["remaining"]["id"]
+            self._details = receipt["remaining"]
+            self._summary = details["summary"]
+            return _quiet(receipt)
 
     class _Commit:
         __slots__ = ()

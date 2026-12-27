@@ -31,7 +31,7 @@ use std::{
 pub use self::imp::PIPE_PREFIX;
 #[cfg(unix)]
 pub use self::imp::socket_pair;
-pub use self::imp::{OsPipe, Timer, reclaim};
+pub use self::imp::{Channel, OsPipe, Timer};
 
 /// A pipe between a pump and a child: our end, and the child's end (`true`
 /// = the child reads).
@@ -142,7 +142,7 @@ mod imp {
 		io::{self, Read, Write},
 		os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
 		ptr,
-		task::{Context, Poll},
+		task::{Context, Poll, Waker},
 		time::{Duration, Instant},
 	};
 
@@ -228,24 +228,128 @@ mod imp {
 		}
 
 		pub fn available(&self) -> io::Result<usize> {
-			let mut n: libc::c_int = 0;
-			// SAFETY: FIONREAD stores the byte count into `n` for our open
-			// descriptor.
-			if unsafe { libc::ioctl(self.file.as_raw_fd(), libc::FIONREAD as _, &raw mut n) } < 0 {
-				return Err(io::Error::last_os_error());
-			}
-			Ok(usize::try_from(n).unwrap_or(0))
+			waiting(&self.file)
 		}
 	}
 
-	/// What a feed's pipe still holds, read through the child's end `read`
-	/// once our write end `pipe` is closed: the pipe's only writer is gone,
-	/// so the read ends at end of file instead of waiting.
-	pub fn reclaim(pipe: Option<OsPipe>, mut read: &fs::File) -> Vec<u8> {
-		drop(pipe);
-		let mut back = Vec::new();
-		let _ = read.read_to_end(&mut back);
-		back
+	/// Bytes waiting in the pipe whose read end is `read`.
+	fn waiting(read: &fs::File) -> io::Result<usize> {
+		let mut n: libc::c_int = 0;
+		// SAFETY: FIONREAD stores the byte count into `n` for our open
+		// descriptor.
+		if unsafe { libc::ioctl(read.as_raw_fd(), libc::FIONREAD as _, &raw mut n) } < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		Ok(usize::try_from(n).unwrap_or(0))
+	}
+
+	/// The children's side of a feed's pipe, and the way back out of it.
+	pub struct Channel {
+		read:   fs::File,
+		/// Our own reader, once needed. Children hold duplicates of `read` and
+		/// wait in it, so it cannot be made non-blocking itself.
+		reader: Option<fs::File>,
+	}
+
+	impl Channel {
+		pub fn new() -> io::Result<(OsPipe, Self)> {
+			let (pipe, read) = pipe(true)?;
+			Ok((pipe, Self { read, reader: None }))
+		}
+
+		/// A duplicate of the children's end.
+		pub fn child_end(&self) -> io::Result<fs::File> {
+			self.read.try_clone()
+		}
+
+		/// Take back all that no child has read from the pipe; nothing where
+		/// the shell cannot have a reader of its own ([`reopen`]). Never
+		/// pending: our reads do not wait.
+		pub fn recall(&mut self, _pipe: Option<&OsPipe>, _waker: &Waker) -> Poll<Vec<u8>> {
+			let mut back = Vec::new();
+			while let Ok(n @ 1..) = waiting(&self.read) {
+				if self.reader.is_none() {
+					self.reader = reopen(&self.read, fs::OpenOptions::new().read(true)).ok();
+				}
+				let Some(mut reader) = self.reader.as_ref() else {
+					break;
+				};
+				// In one read, or a child could take bytes from the middle.
+				let start = back.len();
+				back.resize(start + n, 0);
+				let got = reader.read(&mut back[start..]);
+				back.truncate(start + got.as_ref().map_or(0, |n| *n));
+				match got {
+					Ok(1..) => {},
+					Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+					// A child was faster.
+					_ => break,
+				}
+			}
+			Poll::Ready(back)
+		}
+
+		/// Never: a recall is never pending.
+		#[allow(clippy::unused_self, reason = "same shape as the Windows channel")]
+		pub const fn owes(&self) -> bool {
+			false
+		}
+
+		/// Never, as [`Self::owes`].
+		#[allow(
+			clippy::unused_self,
+			clippy::needless_pass_by_ref_mut,
+			reason = "same shape as the Windows channel"
+		)]
+		pub const fn behind(&mut self) -> bool {
+			false
+		}
+
+		/// Nothing, as [`Self::owes`].
+		#[allow(
+			clippy::unused_self,
+			clippy::needless_pass_by_ref_mut,
+			reason = "same shape as the Windows channel"
+		)]
+		pub const fn returned(&mut self) -> Vec<u8> {
+			Vec::new()
+		}
+
+		/// A new write end, once the pipe's own is closed.
+		pub fn writer(&self) -> Option<OsPipe> {
+			reopen(&self.read, fs::OpenOptions::new().write(true))
+				.and_then(|file| UnixEnd::new(OwnedFd::from(file)))
+				.map(OsPipe)
+				.ok()
+		}
+
+		/// Close the write end `pipe`, the only one, and return what no child
+		/// read.
+		#[allow(clippy::needless_pass_by_ref_mut, reason = "same shape as the Windows channel")]
+		pub fn close(&mut self, pipe: Option<OsPipe>) -> Vec<u8> {
+			drop(pipe);
+			let mut back = Vec::new();
+			// Ends at end of file: there is no writer left.
+			let _ = (&self.read).read_to_end(&mut back);
+			back
+		}
+	}
+
+	/// The pipe `read` is an end of, opened anew: a non-blocking open file
+	/// description of our own.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	fn reopen(read: &fs::File, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+		use std::os::unix::fs::OpenOptionsExt;
+
+		options
+			.custom_flags(libc::O_NONBLOCK)
+			.open(format!("/proc/self/fd/{}", read.as_raw_fd()))
+	}
+
+	/// Not here: elsewhere opening `/dev/fd/N` duplicates the descriptor.
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
+	fn reopen(_read: &fs::File, _options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+		Err(io::ErrorKind::Unsupported.into())
 	}
 
 	/// Run `op` on the non-blocking `fd`; on `WouldBlock` register the
@@ -408,14 +512,16 @@ mod imp {
 		ffi::c_void,
 		fs,
 		io::{self, Read},
+		mem,
 		os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
 		ptr,
 		sync::{
 			Arc, LazyLock,
 			atomic::{AtomicU32, Ordering},
+			mpsc::{Receiver, RecvTimeoutError, channel},
 		},
 		task::{Context, Poll, Waker},
-		time::Instant,
+		time::{Duration, Instant},
 	};
 
 	use parking_lot::Mutex;
@@ -530,8 +636,14 @@ mod imp {
 	}
 
 	/// An overlapped server instance of pipe `wide` (the first creates it),
-	/// of at most `max` instances; ours, not inheritable.
-	fn instance(wide: &[u16], child_reads: bool, first: bool, max: u32) -> io::Result<OwnedHandle> {
+	/// of at most `max` instances, buffering `buf` bytes; ours, not inheritable.
+	fn instance(
+		wide: &[u16],
+		child_reads: bool,
+		first: bool,
+		max: u32,
+		buf: usize,
+	) -> io::Result<OwnedHandle> {
 		let access = if child_reads {
 			PIPE_ACCESS_OUTBOUND
 		} else {
@@ -549,8 +661,8 @@ mod imp {
 				access | first | FILE_FLAG_OVERLAPPED,
 				PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
 				max,
-				BUF as u32,
-				BUF as u32,
+				buf as u32,
+				buf as u32,
 				0,
 				ptr::null(),
 			)
@@ -558,8 +670,13 @@ mod imp {
 	}
 
 	pub fn pipe(child_reads: bool) -> io::Result<(OsPipe, fs::File)> {
+		pipe_of(child_reads, BUF)
+	}
+
+	/// [`pipe`] buffering `buf` bytes.
+	fn pipe_of(child_reads: bool, buf: usize) -> io::Result<(OsPipe, fs::File)> {
 		let (_, wide) = pipe_name();
-		let server = instance(&wide, child_reads, true, 1)?;
+		let server = instance(&wide, child_reads, true, 1, buf)?;
 		// The access `CreatePipe` gives its ends: the child can query and set
 		// the pipe state of its own end.
 		let desired = if child_reads {
@@ -577,7 +694,7 @@ mod imp {
 
 	pub fn named_pipe(child_reads: bool) -> io::Result<(OsPipe, String)> {
 		let (name, wide) = pipe_name();
-		let first = WinEnd::new(instance(&wide, child_reads, true, PIPE_UNLIMITED_INSTANCES)?)?;
+		let first = WinEnd::new(instance(&wide, child_reads, true, PIPE_UNLIMITED_INSTANCES, BUF)?)?;
 		let bridge = Bridge {
 			wide,
 			child_reads,
@@ -655,11 +772,9 @@ mod imp {
 			}
 		}
 
-		fn close(self) -> Vec<u8> {
-			match self {
-				Self::End(e) => e.close(),
-				Self::Bridge(b) => b.chosen.map_or_else(Vec::new, WinEnd::close),
-			}
+		/// Whether a pipe without a buffer ([`Channel`]) holds unread bytes.
+		fn unread(&self) -> bool {
+			matches!(self, Self::End(e) if e.writing())
 		}
 	}
 
@@ -725,6 +840,7 @@ mod imp {
 					self.child_reads,
 					false,
 					PIPE_UNLIMITED_INSTANCES,
+					BUF,
 				)?)?;
 				self.listeners.push(Listener { end, since: None });
 			}
@@ -806,17 +922,149 @@ mod imp {
 		}
 	}
 
-	/// What a feed's pipe still holds, read through the child's end `read`
-	/// once our write end `pipe` is closed (at once: its write in flight is
-	/// cancelled, see [`WinEnd::close`]), followed by the part of that write
-	/// the pipe never took. With our end closed the read ends at end of file
-	/// instead of waiting.
-	pub fn reclaim(pipe: Option<OsPipe>, mut read: &fs::File) -> Vec<u8> {
-		let unsent = pipe.map_or_else(Vec::new, |p| p.0.close());
-		let mut back = Vec::new();
-		let _ = read.read_to_end(&mut back);
-		back.extend_from_slice(&unsent);
-		back
+	/// How long the shell waits for a recall's read, which takes microseconds
+	/// unless a child is ahead of it, before it goes on to other work.
+	const PATIENCE: Duration = Duration::from_millis(5);
+
+	/// How long the pump leaves the pipe alone for a recall's read to return.
+	const TURN: Duration = Duration::from_millis(50);
+
+	/// The children's side of a feed's pipe, and the way back out of it.
+	///
+	/// The pipe has no buffer of its own, so a write is in flight exactly while
+	/// the children have not read all of it, and one read takes the rest of it
+	/// back. That read goes through the children's end, the pipe's only client
+	/// handle, which is synchronous: the system runs one operation on it at a
+	/// time, and one that queues behind a child's blocking read cannot be
+	/// cancelled. A child may get there first, so a thread does the reading,
+	/// and the shell waits its turn as a second reader of one pipe does.
+	pub struct Channel {
+		read: fs::File,
+		/// The read a thread is in, until it returned.
+		reading: Option<Receiver<Vec<u8>>>,
+		/// What reads returned, in order, that no recall has handed out.
+		back: Vec<u8>,
+		/// Holds each read up, as a busy system may.
+		#[cfg(test)]
+		pub(in crate::sys::pump) stall: Duration,
+	}
+
+	impl Channel {
+		pub fn new() -> io::Result<(OsPipe, Self)> {
+			let (pipe, read) = pipe_of(true, 0)?;
+			let channel = Self {
+				read,
+				reading: None,
+				back: Vec::new(),
+				#[cfg(test)]
+				stall: Duration::ZERO,
+			};
+			Ok((pipe, channel))
+		}
+
+		/// A duplicate of the children's end.
+		pub fn child_end(&self) -> io::Result<fs::File> {
+			self.read.try_clone()
+		}
+
+		/// Take back all that no child has read from the pipe. Pending when a
+		/// child got to it first and waits for more; `waker` is woken once the
+		/// shell's turn came. Ready only with no read under way and the pipe
+		/// empty, so what it returns is the head of the stream, whatever was
+		/// written meanwhile.
+		pub fn recall(&mut self, pipe: Option<&OsPipe>, waker: &Waker) -> Poll<Vec<u8>> {
+			if self.is_reading(Duration::ZERO) {
+				return Poll::Pending;
+			}
+			// That read left nothing. Not asked again after it: the write's
+			// status trails it by a moment, and a second read would wait.
+			if pipe.is_some_and(|p| p.0.unread())
+				&& self.start_read(waker.clone()).is_ok()
+				&& self.is_reading(PATIENCE)
+			{
+				return Poll::Pending;
+			}
+			Poll::Ready(self.returned())
+		}
+
+		fn start_read(&mut self, waker: Waker) -> io::Result<()> {
+			let mut read = self.read.try_clone()?;
+			let (done, reading) = channel();
+			#[cfg(test)]
+			let stall = self.stall;
+			std::thread::Builder::new()
+				.name("shell-recall".into())
+				.stack_size(64 << 10)
+				.spawn(move || {
+					// All of one write: never more is in the pipe.
+					let mut got = vec![0; BUF];
+					#[cfg(test)]
+					std::thread::sleep(stall);
+					let n = read.read(&mut got).unwrap_or(0);
+					#[cfg(test)]
+					std::thread::sleep(stall);
+					got.truncate(n);
+					let _ = done.send(got);
+					waker.wake();
+				})?;
+			self.reading = Some(reading);
+			Ok(())
+		}
+
+		/// Whether the read under way has still not returned after `limit`.
+		fn is_reading(&mut self, limit: Duration) -> bool {
+			let Some(reading) = &self.reading else {
+				return false;
+			};
+			match reading.recv_timeout(limit) {
+				Ok(mut got) => self.back.append(&mut got),
+				Err(RecvTimeoutError::Timeout) => return true,
+				Err(RecvTimeoutError::Disconnected) => {},
+			}
+			self.reading = None;
+			false
+		}
+
+		/// Whether a pending [`Self::recall`] is still to be taken up.
+		pub const fn owes(&self) -> bool {
+			self.reading.is_some() || !self.back.is_empty()
+		}
+
+		/// Whether a pending [`Self::recall`] is behind a child, which only
+		/// more input moves on. Its thread may as well hold bytes that go
+		/// before any more, so this gives it [`TURN`] to return them.
+		pub fn behind(&mut self) -> bool {
+			self.is_reading(TURN)
+		}
+
+		/// What reads returned that no [`Self::recall`] handed out.
+		pub fn returned(&mut self) -> Vec<u8> {
+			mem::take(&mut self.back)
+		}
+
+		/// None: the write end closes only once the children read everything,
+		/// so nothing is left to write again, and a closed pipe is gone.
+		#[allow(clippy::unused_self, reason = "same shape as the Unix channel")]
+		pub const fn writer(&self) -> Option<OsPipe> {
+			None
+		}
+
+		/// Close the write end `pipe`, the only one, and return what no child
+		/// read.
+		pub fn close(&mut self, pipe: Option<OsPipe>) -> Vec<u8> {
+			if let Poll::Ready(back) = self.recall(pipe.as_ref(), Waker::noop()) {
+				return back;
+			}
+			// Closing discards a write still in flight, so the read, or a child
+			// ahead of it, must have it first.
+			while pipe.as_ref().is_some_and(|p| p.0.unread()) {
+				std::thread::yield_now();
+			}
+			// Ends every read that waits.
+			drop(pipe);
+			while self.is_reading(TURN) {}
+			self.returned()
+		}
 	}
 
 	impl OsPipe {
@@ -1199,32 +1447,22 @@ mod imp {
 			Ok(self.end - self.start + waiting as usize)
 		}
 
-		/// Close at once (see `Drop`); the part of a write in flight the pipe
-		/// never took, when its cancellation completed at once (the usual
-		/// case for a pipe: the pipe completes a cancelled operation inside
-		/// `CancelIoEx`); else nothing.
-		fn close(self) -> Vec<u8> {
-			let Inflight::Writing { len } = self.inflight else {
-				return Vec::new();
-			};
-			let h = self.raw();
-			// SAFETY: the operation in flight on our open handle.
-			unsafe { CancelIoEx(h, self.op.ov.get()) };
+		/// Whether a write is in flight, by the status the kernel keeps: the
+		/// completion callback comes later. That status trails the read that
+		/// ends the write by a moment, hence the second look.
+		fn writing(&self) -> bool {
 			let ov = self.op.ov.get();
-			// SAFETY: reads the status the kernel writes into the OVERLAPPED
-			// at completion (`HasOverlappedIoCompleted`); volatile, as the
-			// kernel may write it concurrently.
-			let status = unsafe { ptr::read_volatile(&raw const (*ov).Internal) };
-			if status == STATUS_PENDING as usize {
-				return Vec::new();
-			}
-			// SAFETY: the operation completed, so the kernel wrote the byte
-			// count before the status read above.
-			let sent = unsafe { ptr::read_volatile(&raw const (*ov).InternalHigh) }.min(len);
-			// SAFETY: the operation completed: the kernel is done with the
-			// buffer (the completion callback never touches it).
-			let buf = unsafe { &*self.op.buf.get() };
-			buf[sent..len].to_vec()
+			matches!(self.inflight, Inflight::Writing { .. })
+				&& (0..3).all(|look| {
+					if look > 0 {
+						std::thread::yield_now();
+					}
+					// SAFETY: reads the status the kernel writes into the
+					// OVERLAPPED at completion (`HasOverlappedIoCompleted`);
+					// volatile, as the kernel may write it concurrently.
+					let status = unsafe { ptr::read_volatile(&raw const (*ov).Internal) };
+					status == STATUS_PENDING as usize
+				})
 		}
 	}
 

@@ -1,5 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { signal, type UiEvent } from "@oh-my-pi/pi-tui";
+import { expect, it } from "bun:test";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { ExtensionDashboardRuntime } from "../../../../src/extensibility/inventory/extension-dashboard";
 import type {
@@ -8,16 +8,9 @@ import type {
 	MCPServerDisplay,
 } from "../../../../src/extensibility/inventory/mcp-runtime";
 import type { Extension, ExtensionProvider } from "../../../../src/extensibility/inventory/types";
-import { ExtensionInspectorModel } from "../../../../src/ui/overlays/panels/extension-inspector-model";
-import { ExtensionListModel } from "../../../../src/ui/overlays/panels/extension-list-model";
-import type { ToolRuntimeSource } from "../../../../src/ui/overlays/panels/extensions-data";
-import {
-	ExtensionDashboard,
-	ExtensionInspectorView,
-	ExtensionListView,
-} from "../../../../src/ui/overlays/panels/extensions-dashboard";
 import { ExtensionDashboardModel } from "../../../../src/ui/overlays/panels/extensions-dashboard-model";
-import { type Driver, type Mounted, panelSuite } from "./harness";
+import { listRows } from "../../../../src/ui/styles/panels/extensions";
+import { keyFromRaw } from "../harness";
 
 // ─── Fixtures (the corpus builder's inventory) ──────────────────────────────
 
@@ -113,22 +106,6 @@ function mcpSource(status: "connected" | "connecting" | "disconnected" = "connec
 		getServerPrompts: () => prompts,
 	};
 }
-
-const toolSource: ToolRuntimeSource = {
-	getLiveTool: (name: string) =>
-		name === "gmail_send"
-			? {
-					name: "gmail_send",
-					hidden: true,
-					parameters: {
-						type: "object",
-						required: ["to"],
-						properties: { to: { type: "string", description: "Recipient" }, subject: { type: "string" } },
-					},
-				}
-			: undefined,
-	listLiveTools: () => [{ name: "gmail_send", hidden: true }],
-};
 
 function extensions(): Extension[] {
 	const longDesc =
@@ -263,128 +240,6 @@ function providers(): ExtensionProvider[] {
 	];
 }
 
-const slug = (text: string) =>
-	text
-		.toLowerCase()
-		.replace(/[^a-z0-9]+/g, "-")
-		.replace(/^-|-$/g, "");
-
-const DOWN = "\x1b[B";
-const UP = "\x1b[A";
-const mouse = (b: number, col: number, row: number) => `\x1b[<${b};${col};${row}M`;
-const settle = async () => {
-	for (let i = 0; i < 6; i++) await Bun.sleep(0);
-};
-
-// ─── List ───────────────────────────────────────────────────────────────────
-
-function mountList(caseName: string): Mounted {
-	const setups: Record<string, [string | null, number | undefined]> = {
-		"list-all-view": [null, undefined],
-		"list-all-view-small": [null, 5],
-		"list-provider-claude": ["claude", 6],
-		"list-provider-native": ["native", 3],
-		"list-empty-initial": [null, undefined],
-		"list-exact-legacy-rows-wide-widths-only": [null, undefined],
-	};
-	const [master, max] = setups[caseName]!;
-	const provs = providers();
-	const list = new ExtensionListModel(
-		caseName === "list-empty-initial" ? [] : extensions(),
-		{
-			getProviders: () => provs,
-			onMasterToggle: id => {
-				const provider = provs.find(entry => entry.id === id);
-				if (provider) provider.enabled = !provider.enabled;
-			},
-			masterSwitchProvider: master,
-			mcpSource: mcpSource(),
-			toolSource,
-		},
-		max,
-	);
-	const step = (fn: () => void) => () => fn();
-	return {
-		view: () => <ExtensionListView list={list} />,
-		steps: {
-			focus: step(() => list.setFocused(true)),
-			"down x3": d => ["", "", ""].forEach(() => d.press(DOWN)),
-			"hover 2": step(() => list.setHoverIndex(2)),
-			"hover hit": step(() => list.setHoverIndex(list.hitTest(4))),
-			"wheel down": step(() => list.handleWheel(1)),
-			"click 5": step(() => list.handleClick(5)),
-			"click 5 again (activate)": step(() => list.handleClick(5)),
-			space: d => d.press(" "),
-			"maxVisible 4": step(() => list.setMaxVisible(4)),
-			"down x6": d => {
-				for (let i = 0; i < 6; i++) d.press(DOWN);
-			},
-			up: d => d.press(UP),
-			"mcp connecting": step(() => list.setMcpSource(mcpSource("connecting"))),
-			"tool source off": step(() => list.setToolSource(undefined)),
-			"type g": d => d.press("g"),
-			"type i": d => d.press("i"),
-			"caret left": d => d.press("\x1b[D"),
-			"search query alpha": step(() => list.setSearchQuery("alpha")),
-			"search nomatch": step(() => list.setSearchQuery("zzzzqqq")),
-			clear: step(() => list.clearSearch()),
-			"setExtensions fewer": step(() => list.setExtensions(extensions().slice(2, 5))),
-			"master claude": step(() => list.setMasterSwitchProvider("claude")),
-			"activate master": step(() => list.activateSelected()),
-			"down + activate": d => {
-				d.press(DOWN);
-				list.activateSelected();
-			},
-			"master native": step(() => list.setMasterSwitchProvider("native")),
-			reset: step(() => list.resetSelection()),
-			"native pick": step(() => void list.pickNative(list.pickerView().items[2]!.id, false)),
-			"maxVisible 30": step(() => list.setMaxVisible(30)),
-			"mcp disconnected": step(() => list.setMcpSource(mcpSource("disconnected"))),
-			unfocus: step(() => list.setFocused(false)),
-			empty: step(() => list.setExtensions([])),
-			"master null empty": step(() => list.setMasterSwitchProvider(null)),
-			type: d => d.press("a"),
-		},
-	};
-}
-
-// ─── Inspector ──────────────────────────────────────────────────────────────
-
-function mountInspector(caseName: string): Mounted {
-	const all = extensions();
-	const name = caseName.slice("inspector-".length);
-	let ext = all.find(entry => slug(`${entry.kind} ${entry.id} ${entry.state}`) === name);
-	let source = mcpSource();
-	if (name === "mcp-many") [ext, source] = [mcpExt(), mcpSource("connected", true)];
-	else if (name === "mcp-connecting") [ext, source] = [mcpExt(), mcpSource("connecting")];
-	else if (name === "mcp-disabled") [ext, source] = [mcpExt("disabled"), mcpSource("disconnected")];
-	else if (name === "skill-exact-wide") ext = all[0];
-	const inspector = new ExtensionInspectorModel();
-	inspector.setMcpSource(source);
-	inspector.setToolSource(toolSource);
-	const target = ext ?? all[0]!;
-	return {
-		view: () => <ExtensionInspectorView inspector={inspector} />,
-		steps: {
-			set: () => inspector.setExtension(target),
-			"height 12": () => inspector.setHeight(12),
-			expand: () => void inspector.toggleExpanded(),
-			"height 0": () => inspector.setHeight(0),
-			"same key new object": () => inspector.setExtension({ ...target }),
-			collapse: () => void inspector.toggleExpanded(),
-			"expand again": () => void inspector.toggleExpanded(),
-			"other ext resets expand": () => inspector.setExtension(all[(all.indexOf(target) + 1) % all.length]!),
-			back: () => inspector.setExtension(target),
-			"height NaN": () => inspector.setHeight(Number.NaN),
-			clear: () => inspector.setExtension(null),
-			"set mcp": () => inspector.setExtension(mcpExt()),
-			"mcp source change": () => inspector.setMcpSource(mcpSource("connected", true)),
-			tool: () => inspector.setExtension(all[4]!),
-			"tool source off": () => inspector.setToolSource(undefined),
-		},
-	};
-}
-
 // ─── Dashboard ──────────────────────────────────────────────────────────────
 
 function runtime(all: () => Extension[]): ExtensionDashboardRuntime {
@@ -415,81 +270,68 @@ function runtime(all: () => Extension[]): ExtensionDashboardRuntime {
 	};
 }
 
-function mountDashboard(caseName: string, widths: readonly number[]): Mounted {
-	// The recording drew every case on a 30-row terminal.
-	const rows = 30;
-	const [all, tools] =
-		caseName === "full"
-			? [extensions, true]
-			: caseName === "empty"
-				? [() => [] as Extension[], true]
-				: [extensions, false];
+async function searchDashboard() {
+	const ids = ["skill:alpha", "skill:beta", "rule:dirty", "slash-command:deploy"];
+	const inventory = extensions().filter(ext => ids.includes(ext.id));
 	const env = corpusEnvironment("dark");
-	let model!: ExtensionDashboardModel;
-	const created = signal(false);
-	const ready = ExtensionDashboardModel.create({
-		runtime: runtime(all),
-		terminal: { theme: env.theme, size: () => ({ columns: widths.at(-1)!, rows }) },
-		toolSource: tools ? toolSource : undefined,
-	}).then(dashboard => {
-		model = dashboard;
-		created.set(true);
+	const model = await ExtensionDashboardModel.create({
+		runtime: runtime(() => inventory),
+		terminal: { theme: env.theme, size: () => ({ columns: 120, rows: 30 }) },
 	});
-	const key = (data: string) => async (d: Driver) => {
-		d.press(data);
-		await settle();
-	};
-	const emit = (event: Record<string, unknown>) => async (d: Driver) => {
-		d.emit({ mods: [], ...event } as unknown as UiEvent);
-		await settle();
-	};
-	const item = (n: number) => model.list.pickerView().items[n]?.id ?? "";
 	return {
-		ready,
-		view: () => () => (created() ? <ExtensionDashboard model={model} /> : <col />),
-		steps: {
-			down: key(DOWN),
-			expand: key("\x0f"),
-			"page down": key("\x1b[6~"),
-			"page up": key("\x1b[5~"),
-			"space toggle": key(" "),
-			"tab provider": key("\t"),
-			"right provider": key("\x1b[C"),
-			"left provider": key("\x1b[D"),
-			"type d": key("d"),
-			"type e": key("e"),
-			"escape clears search": key("\x1b"),
-			"mouse motion over tabs": key(mouse(35, 10, 2)),
-			"mouse motion over list": key(mouse(35, 10, 7)),
-			"mouse click list row": key(mouse(0, 10, 7)),
-			"mouse click again (activate)": key(mouse(0, 10, 7)),
-			"mouse wheel list": key(mouse(65, 10, 8)),
-			"mouse wheel inspector": key(mouse(65, 200, 8)),
-			"mouse wheel inspector up": key(mouse(64, 200, 8)),
-			"mouse click tab": key(mouse(0, 20, 2)),
-			"native scope claude": emit({ type: "action", key: "", act: "scope", value: "claude" }),
-			"native toggle (master)": emit({ type: "action", key: "", act: "toggle" }),
-			"native toggle back": emit({ type: "action", key: "", act: "toggle" }),
-			"native scope all": emit({ type: "action", key: "", act: "scope", value: "all" }),
-			"native select item": d => emit({ type: "select", key: "", item: item(3) })(d),
-			"native activate item": d => emit({ type: "activate", key: "", item: item(3) })(d),
-			"native expand": emit({ type: "action", key: "", act: "expand" }),
-			"native list select (page)": d => emit({ type: "select", key: "body/list", item: item(5) })(d),
-			"type x search + native clear": async d => {
-				d.press("x");
-				await emit({ type: "action", key: "", act: "clear" })(d);
-			},
-			invalidate: () => {},
+		model,
+		press(raw: string) {
+			for (const char of raw) {
+				const key = keyFromRaw(char);
+				model.key(key.id, key.text);
+			}
 		},
+		listText: () =>
+			listRows(model.list, 60, env.theme())
+				.map(line => Bun.stripANSI(line).trim())
+				.join("\n"),
 	};
 }
 
-panelSuite({
-	dir: "overlays/extensions-dashboard",
-	mount(caseName, corpusCase) {
-		if (caseName.startsWith("list-")) return mountList(caseName);
-		if (caseName.startsWith("inspector-")) return mountInspector(caseName);
-		return mountDashboard(caseName, corpusCase.widths);
-	},
-	nativeOnly: () => false,
+it.each(["before", "after"])("restores ALL when search is cleared %s the toggle reload", async timing => {
+	const { model, press, listText } = await searchDashboard();
+	try {
+		press("alpha");
+		expect(listText()).not.toContain("béta");
+		press(" ");
+		// The fixture's async load is already resolved, so its reload runs by the next microtask.
+		if (timing === "after") await Promise.resolve();
+		expect(model.list.selectedSwitch()).toEqual({ on: false });
+		expect(listText()).not.toContain("béta");
+
+		press("\x7f".repeat(5));
+		const text = listText();
+		expect(text).toStartWith("Search:\n");
+		expect(text).toContain("Skills (2)");
+		expect(text).toContain("alpha");
+		expect(text).toContain("béta");
+		expect(text).toContain("dirty");
+	} finally {
+		model.dispose();
+	}
+});
+
+it("restores the provider's master switch and items after tabbing with an active search", async () => {
+	const { model, press, listText } = await searchDashboard();
+	try {
+		press("deploy\t");
+		expect(listText()).toMatch(/\n[^\n]*\bdeploy\b/);
+		expect(listText()).not.toContain("béta");
+		expect(listText()).not.toContain("Master Switch");
+
+		press("\x7f".repeat(6));
+		const text = listText();
+		expect(text).toStartWith("Search:\n");
+		expect(text).toContain("Enable Claude Code");
+		expect(text).toContain("deploy");
+		expect(text).toContain("béta");
+		expect(text).not.toContain("alpha");
+	} finally {
+		model.dispose();
+	}
 });

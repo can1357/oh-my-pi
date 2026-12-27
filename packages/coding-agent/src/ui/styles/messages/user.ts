@@ -18,7 +18,7 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext, roleOf } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
+import { renderMarkdownFrame, shieldLiteral } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
@@ -49,7 +49,7 @@ interface PromptTerm {
 	keywords?: readonly GlowingKeyword[];
 }
 
-/** Paint only the actual atoms, without restyling matching prose or rewriting another chip's label. */
+/** Markdown source with only the actual atoms painted; the punctuation in their labels is not Markdown. */
 export function paintRichTextChips(
 	theme: Theme,
 	text: string,
@@ -63,7 +63,7 @@ export function paintRichTextChips(
 	for (const chip of chips) {
 		const prose = text.slice(at, chip.from);
 		if (prose) out += paintProse ? paintProse(prose, at) : prose;
-		const styled = chipInk(theme, chip.t, chip.color, chip.pill);
+		const styled = chipInk(theme, shieldLiteral(chip.t), chip.color, chip.pill);
 		out += fileLink({ hyperlinks }, styled, chip.link?.path, chip.link?.line);
 		at = chip.to;
 	}

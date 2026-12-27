@@ -280,10 +280,10 @@ pub fn locate_element_click<B: Backend + ?Sized>(
 	// Desktop refs and parent traversal can leave the snapshot's original
 	// window; only the live element can establish ownership.
 	let ax = backend.ax().ok_or_else(DesktopError::ax_unsupported)?;
-	let target = Target::Window(ax.window_id(element, &windows)?);
+	let id = ax.window_id(element, &windows)?;
 	let event = click.at(x, y);
-	super::cursor::announce_element_click(&event);
-	Ok((target, event))
+	super::cursor::announce_element_click(&event, windows.iter().find(|w| w.id == id));
+	Ok((Target::Window(id), event))
 }
 
 pub trait Backend: Send {
@@ -644,6 +644,14 @@ pub trait AxBackend {
 		Ok(bounds.center())
 	}
 	fn children(&mut self, h: &AxHandle) -> CoreResult<Vec<AxHandle>>;
+	/// Fills in the actions of an element [`Self::walk_node`] read, for a
+	/// backend whose walk leaves them out because they cost a request of their
+	/// own. The app may replace the element's children in answering, so read
+	/// those first. Unreadable actions stay empty; the call fails only when the
+	/// app has stopped answering or the operation ran out of time.
+	fn read_actions(&mut self, _h: &AxHandle, _props: &mut AxProps) -> CoreResult<()> {
+		Ok(())
+	}
 	/// Reads an element and its children for a tree walk, letting a backend
 	/// share one children read and skip bounds the walk does not need. A
 	/// backend may read a subset of up to `max_children` children, counting
@@ -666,6 +674,10 @@ pub trait AxBackend {
 			"choosing a menu item in the action that opens the menu is available only on macOS, and \
 			 on Linux for a combo box's options",
 		))
+	}
+	/// Whether the app would answer a press of `h` with success and drop it.
+	fn drops_press(&mut self, _h: &AxHandle) -> bool {
+		false
 	}
 	fn set_value(&mut self, h: &AxHandle, value: &str) -> CoreResult<()>;
 	fn focus(&mut self, h: &AxHandle) -> CoreResult<()>;

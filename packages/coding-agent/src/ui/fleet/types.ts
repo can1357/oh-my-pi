@@ -16,8 +16,8 @@ export interface AgentThread {
 	readonly tail: readonly TrayEvent[];
 	/** Its last output lines. */
 	readonly out: readonly string[];
-	/** Still under way: Stop turn applies. */
-	readonly live: boolean;
+	/** Under way in this session: Stop turn applies (an agent that runs elsewhere can only be killed). */
+	readonly stoppable: boolean;
 }
 
 /** A background job's run as a wait card's console shows it. */
