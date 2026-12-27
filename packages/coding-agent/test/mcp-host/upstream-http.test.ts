@@ -614,6 +614,8 @@ describe("era probe of a remote server", () => {
 		const closing = seen.at(-1);
 		expect(closing?.method).toBe("DELETE");
 		expect(closing?.headers.get("Mcp-Session-Id")).toBe("session-1");
+		// Nor does it open the GET stream, which a server may hold without answering.
+		expect(seen.some(entry => entry.method === "GET")).toBe(false);
 	});
 
 	it("falls back to initialize on a plain 415 and reports a legacy server", async () => {

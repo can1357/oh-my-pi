@@ -25,11 +25,16 @@ export const MCP_LEGACY_INITIALIZE_PARAMS: MCPInitializeParams = {
  * The transport's `onRequest` handler must already be installed: a server may
  * ask for `roots/list` as soon as it has seen `notifications/initialized`.
  * The GET stream is opened only after that notification, because servers may
- * reject session traffic that precedes it.
+ * reject session traffic that precedes it. `openSse: false` skips it, for a
+ * session that closes right after the handshake.
  *
  * @throws MCPTransportError when a step fails or the server's answer is not an `initialize` result; the abort reason when `signal` aborts. The transport is left open either way; the caller closes it.
  */
-export async function openLegacySession(transport: MCPTransport, signal?: AbortSignal): Promise<MCPInitializeResult> {
+export async function openLegacySession(
+	transport: MCPTransport,
+	signal?: AbortSignal,
+	{ openSse = true }: { openSse?: boolean } = {},
+): Promise<MCPInitializeResult> {
 	const session = parseInitializeResult(
 		await transport.request<unknown>("initialize", { ...MCP_LEGACY_INITIALIZE_PARAMS }, { signal }),
 	);
@@ -39,7 +44,7 @@ export async function openLegacySession(transport: MCPTransport, signal?: AbortS
 	transport.setProtocolVersion?.(session.protocolVersion);
 	await transport.notify("notifications/initialized");
 	signal?.throwIfAborted();
-	if (transport instanceof HttpUpstream) await transport.startSSEListener(signal);
+	if (openSse && transport instanceof HttpUpstream) await transport.startSSEListener(signal);
 	signal?.throwIfAborted();
 	return session;
 }
