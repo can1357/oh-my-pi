@@ -2009,10 +2009,38 @@ export class SelectorController {
 		await this.#rewindTo(prompt.id, { turn });
 	}
 
-	/** Fork from here: the session moves onto a new file holding the conversation up to `entryId`. */
+	/**
+	 * Fork from here: the session moves onto a new file holding the conversation up to `entryId`. An entry fork
+	 * requires an idle session, so a running turn is stopped first, once the user agrees. The question belongs to
+	 * the turn it was asked about: that turn's end dismisses it and nothing is forked, so a late yes can never
+	 * stop a turn started after it (a queued message, a background result, loop mode).
+	 */
 	async #forkAt(entryId: string): Promise<void> {
-		// An entry fork requires an idle session; stop the running turn first.
-		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
+		const session = this.ctx.session;
+		if (session.isStreaming) {
+			const turnEnd = session.watchTurnEnd();
+			if (!turnEnd) {
+				this.ctx.showStatus("Nothing to stop yet. Choose Fork from here again in a moment");
+				return;
+			}
+			// The question would wait unseen behind an open dialog, or take a picker's place.
+			if (this.ctx.isDialogPresented || this.ctx.editorAreaDialogOpen()) {
+				this.ctx.showStatus("Answer or close the open prompt first, then choose Fork from here again");
+				return;
+			}
+			const confirmed = await this.ctx.showHookConfirm(
+				"Fork from here?",
+				"This stops the running turn.",
+				{ signal: turnEnd },
+				{ kind: "user" },
+			);
+			const stopped = confirmed && this.ctx.session === session && (await session.abortTurn(turnEnd));
+			if (!stopped) {
+				if (turnEnd.aborted)
+					this.ctx.showStatus("The turn ended before you answered. Choose Fork from here again to fork");
+				return;
+			}
+		}
 		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
 		// The fork keeps a prefix of the history on screen: drop only what it leaves out, as a rewind does.
 		const shown = this.ctx.transcriptMessages();
