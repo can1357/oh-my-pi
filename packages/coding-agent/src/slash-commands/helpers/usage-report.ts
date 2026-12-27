@@ -8,6 +8,7 @@ import {
 	formatLimitTitle,
 	formatModelShares,
 	shownWindowLabel,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
 	usageUnavailable,
 } from "../../session/usage-display";
@@ -84,18 +85,27 @@ function oneLineNote(note: string): string {
 	return sanitizeText(note.replace(/[\r\n]+/g, " ").replace(/\t/g, "  "));
 }
 
+/** An account's label for its account-wide lines (credits, saved resets). */
+function reportLabel(report: UsageReport, peers: readonly UsageReport[]): string {
+	const identity = metadataString(report, "email") ?? metadataString(report, "accountId") ?? "account";
+	const label = accountLabel(report, peers, identity);
+	return report.provider === "openai-codex" ? label : oneLine(label);
+}
+
+/** The purchased credits an account holds or needs, when worth showing. */
+function formatCreditLine(report: UsageReport, peers: readonly UsageReport[]): string[] {
+	const credits = summarizeUsageCredits(report);
+	return credits ? [`- ${reportLabel(report, peers)}: ${credits.text}`] : [];
+}
+
 /** The saved rate-limit resets an account has banked, when it has any. */
 function formatResetLines(report: UsageReport, peers: readonly UsageReport[], nowMs: number): string[] {
 	const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
 	if (!resets || resets.bankedCount === 0) return [];
-	const email = report.metadata?.email;
-	const accountId = report.metadata?.accountId;
-	const identity = typeof email === "string" ? email : typeof accountId === "string" ? accountId : "account";
-	const label = accountLabel(report, peers, identity);
 	const availability =
 		resets.redeemableCount === resets.bankedCount ? "available" : `${resets.redeemableCount} usable now`;
 	const lines = [
-		`- ${report.provider === "openai-codex" ? label : oneLine(label)}: ${resets.bankedCount} saved rate-limit reset${resets.bankedCount === 1 ? "" : "s"} — ${availability} — /usage reset to spend`,
+		`- ${reportLabel(report, peers)}: ${resets.bankedCount} saved rate-limit reset${resets.bankedCount === 1 ? "" : "s"} — ${availability} — /usage reset to spend`,
 	];
 	if (resets.soonestExpiry) {
 		const remaining = Date.parse(resets.soonestExpiry) - nowMs;
@@ -134,6 +144,7 @@ function renderUsageReports(
 		}
 		for (const [reportIndex, report] of providerReports.entries()) {
 			const inUse = reportMatchesActiveAccount(report, activeAccount);
+			lines.push(...formatCreditLine(report, providerReports));
 			lines.push(...formatResetLines(report, providerReports, nowMs));
 			if (report.limits.length === 0) {
 				const email = typeof report.metadata?.email === "string" ? report.metadata.email : "account";
