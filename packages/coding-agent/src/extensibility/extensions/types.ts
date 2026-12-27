@@ -1012,6 +1012,8 @@ export interface ExtensionLiveSession {
 }
 
 export interface ExtensionContext {
+	/** Effective session mode (ACP reports `always-ask` for the implicit `yolo` default), not a decision for a particular call; `undefined` without a session. */
+	getApprovalMode(): ApprovalMode | undefined;
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
 	/** Current run mode. Use `"tui"` to guard terminal-only UI such as custom components. */

@@ -715,14 +715,16 @@ defaulting to 5 min for API keys and 1 h for OAuth subscriber sessions; API keys
 explicitly select `long`. Claude on native Amazon Bedrock Converse has a 5 min TTL; 1 h is
 available only where both catalog metadata and the request wire support it. Claude on
 Bedrock Runtime or Mantle's Anthropic Messages route has a 5 min lifetime under existing
-request support; an explicit `long` request falls back to `short` when unsupported. A tier
+request support; an explicit `long` request falls back to `short` when unsupported. GPT-5.6 and
+later on the `openai` and `stencil` providers, a custom `baseUrl` included, last 30 min for either
+tier; set `promptCache` for a proxy that evicts sooner. A tier
 without a declared lifetime is assumed to last 5 min: the status line's cache marker and idle
 compaction on a cold resume count from it.
 
 Lifetimes alone do not warm a model: the warmer refreshes an entry only with the refresh the
-catalog declares for the provider's endpoint (`prompt-cache-refresh`). First-party Anthropic
-pre-warms with `max_tokens: 0`; Amazon Bedrock Converse replays under a one-token output cap,
-for any model whose responses report cache usage. Everything else — gateways and proxies
+catalog declares for the provider's endpoint (`prompt-cache-refresh`). First-party Anthropic and
+Claude on Stencil's Messages endpoint pre-warm with `max_tokens: 0`; Amazon Bedrock Converse replays under a one-token output cap,
+for any model whose responses report cache usage. Everything else — other gateways and proxies
 reusing a provider id, Bedrock's Anthropic Messages routes, OpenRouter (which
 bills a cancelled replay in full) — is left to expire. See `providers.cacheWarming` in
 [Settings](./settings.md).

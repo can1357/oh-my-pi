@@ -1154,7 +1154,7 @@ export const cfgImagesQuestionTimeoutMs = register({
 		group: "Execution",
 		label: "Image Question Timeout",
 		description:
-			"Per-request timeout for the vision-model call behind read's ?q= image questions, in milliseconds. A stalled provider fails fast with a timeout error instead of blocking until manual abort. Set to 0 to disable the timeout.",
+			"Per-request timeout for the model call behind read's ?q= image questions and :transcript, in milliseconds. A stalled provider fails fast with a timeout error instead of blocking until manual abort. Set to 0 to disable the timeout.",
 		options: [
 			{ value: "0", label: "Disabled" },
 			{ value: "60000", label: "1 minute" },
@@ -1175,17 +1175,17 @@ export const cfgImagesQuestionRouting = register({
 		group: "Execution",
 		label: "Image Question Routing",
 		description:
-			"Which model answers read's ?q= image questions. Auto tries the vision role, the default role and the active model, then any available vision model, possibly on another provider. Active only uses the active model and fails if it cannot read images.",
+			"Which model answers read's ?q= image questions and writes its :transcript of a recording. Auto sends images to the vision role, the default role, the active model, then any available vision model, possibly on another provider; recordings go to the active model, else only to a model you set for the vision or default role. Active only uses the active model and fails if it cannot.",
 		options: [
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Vision role, default role, active model, then any vision model.",
+				description: "Images: any available vision model. Recordings: only the active model or one you configured.",
 			},
 			{
 				value: "active",
 				label: "Active Model Only",
-				description: "Never send images to another model or provider.",
+				description: "Never send images or recordings to another model or provider.",
 			},
 		],
 	},
