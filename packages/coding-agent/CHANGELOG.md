@@ -18,6 +18,7 @@
 - Changing or resetting a setting in `/settings` now takes effect even when a command or launch flag had overridden it for the session
 - `/reload` during a reply waits until the agent yields instead of interrupting running extension tools
 - On Claude models that accept tool changes mid-conversation, tools changed by a reload, setting or MCP server reach the model at once without a prompt cache break, also with `/reload keep`; on GPT-5.4 and later (OpenAI API, Stencil Cloud, OpenCode Go) this works for tools added mid-conversation
+- The default prompt now distinguishes “keep working, start with X” from a request to fix just X ([#24604](https://github.com/can1357/oh-my-pi/pull/24604) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Fixed
 
