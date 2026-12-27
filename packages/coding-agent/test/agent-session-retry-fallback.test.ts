@@ -66,6 +66,7 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { BTW_INJECT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -813,6 +814,29 @@ describe("AgentSession retry fallback", () => {
 		expect(sel(session.model!)).toBe("openai/gpt-5.5");
 		expect(firstLine(events("retry_fallback_applied")[0])).toEndWith("-> openai/gpt-5.5 · auto");
 	});
+
+	it.each(["ultrathink", "chillax"])(
+		"names auto when a usage fallback switches before a rewritten request's %s sets the level",
+		async keyword => {
+			spyReserveForModel(h, bundled(SONNET).id);
+			const { session, events } = h.fallback({ chains: ["openai/gpt-5.5"], settings: RESERVE_AUTO });
+			session.setThinkingLevel("auto");
+
+			await session.promptCustomMessage(
+				{
+					customType: BTW_INJECT_MESSAGE_TYPE,
+					content: "handle the edge cases",
+					display: true,
+					attribution: "user",
+				},
+				{ keywordSource: `${keyword} the edge cases` },
+			);
+			await session.waitForIdle();
+
+			expect(sel(session.model!)).toBe("openai/gpt-5.5");
+			expect(firstLine(events("retry_fallback_applied")[0])).toEndWith("-> openai/gpt-5.5 · auto");
+		},
+	);
 
 	it("names the level the rest of the run uses when a usage fallback switches between its model calls", async () => {
 		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);

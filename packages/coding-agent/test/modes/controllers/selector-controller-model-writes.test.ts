@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -275,21 +276,35 @@ describe("SelectorController model selector writes", () => {
 		const { controller, showError } = start(Settings.isolated(), model("claude-sonnet-4-5"));
 		const { callbacks } = openModelPicker(controller);
 
-		// A deliberate pick of another model lands while the first apply is still awaiting
-		// the model switch; only a repeat of the same pick is dropped. The first apply is
-		// the slower one: it must not land after and overwrite the newer pick.
+		// Deliberate picks of other models land while the first apply is still awaiting the
+		// model switch; only a repeat of the same pick is dropped. The first apply is held
+		// open: it must not land after and overwrite the newer pick.
+		const applying = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const applied: string[] = [];
 		const realSetModelTemporary = session!.setModelTemporary.bind(session!);
 		vi.spyOn(session!, "setModelTemporary").mockImplementation(async (picked, level) => {
-			if (picked.id === "claude-opus-4-5") await new Promise(resolve => setTimeout(resolve, 50));
+			applied.push(picked.id);
+			if (picked.id === opus.id) {
+				applying.resolve();
+				await release.promise;
+			}
 			return realSetModelTemporary(picked, level);
 		});
 		const first = callbacks.onPick(opus, "anthropic/claude-opus-4-5", {});
-		const second = callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
-		await Promise.all([first, second]);
+		await applying.promise;
+		const superseded = callbacks.onPick(model("claude-opus-4-7"), "anthropic/claude-opus-4-7", {});
+		const latest = callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
+		// One loop turn drains every microtask, so a pick not queued behind the first would have started applying.
+		await scheduler.yield();
+		expect(applied).toEqual([opus.id]);
 
-		// The second pick applied despite the first being in flight and slower: the session
-		// ends on it, with one model_change recorded for the final choice.
-		expect(modelChanges()).toHaveLength(1);
+		release.resolve();
+		await Promise.all([first, superseded, latest]);
+
+		// The newest pick applied after the one in flight; the pick it superseded never did.
+		expect(applied).toEqual([opus.id, sonnet.id]);
+		expect(modelChanges()).toHaveLength(2);
 		expect(session!.model?.id).toBe("claude-sonnet-4-5");
 		expect(showError).not.toHaveBeenCalled();
 	});
