@@ -16,6 +16,8 @@ import { encodePcm16Wav, floatToPcm16, rmsLevel } from "./wav";
 
 import { cfgSttEnabled, cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
 
+const MAX_DICTATION_MS = 5 * 60_000;
+
 export type SttState = "idle" | "recording" | "transcribing";
 
 /** How a capture reports progress and state to its host. */
@@ -98,6 +100,8 @@ export function isDictationAvailable(
 /** Coordinates native microphone capture with streaming local or buffered cloud transcription. */
 export class STTController {
 	#state: SttState = "idle";
+	#recordingTimer?: NodeJS.Timeout;
+	#autoStop?: Promise<void>;
 	#resolvedModelKey: SttModelKey | null = null;
 	#toggling = false;
 	#stopAfterStart = false;
@@ -157,6 +161,16 @@ export class STTController {
 
 	#setState(state: SttState, options: SttCallbacks): void {
 		this.#state = state;
+		if (state === "recording") {
+			this.#recordingTimer = setTimeout(() => {
+				// Reaching the limit isn't a deliberate release or a command to submit.
+				this.#autoStop = this.#transition(options, () => this.#stop({ ...options, manualSubmit: true }));
+			}, MAX_DICTATION_MS);
+		} else {
+			clearTimeout(this.#recordingTimer);
+			this.#recordingTimer = undefined;
+			if (state === "idle") this.#autoStop = undefined;
+		}
 		options.onStateChange(state);
 	}
 
@@ -170,8 +184,9 @@ export class STTController {
 
 	/** Stop the running capture and transcribe it. A capture still starting is cancelled: a pending
 	 *  model preflight stops waiting (the worker keeps loading), otherwise it stops once it is up.
-	 *  A no-op unless starting or recording. */
+	 *  A stop racing the recording limit must wait for the same transcript. */
 	async stop(): Promise<void> {
+		if (this.#autoStop) return this.#autoStop;
 		if (this.#toggling) {
 			if (this.#state === "idle" || this.#state === "recording") this.#stopAfterStart = true;
 			if (this.#state === "idle") this.#startAbort?.abort();
@@ -638,6 +653,7 @@ export class STTController {
 
 	dispose(): void {
 		this.#disposed = true;
+		clearTimeout(this.#recordingTimer);
 		this.#startAbort?.abort();
 		if (this.#streamAbort) {
 			this.#streamAbort.abort();

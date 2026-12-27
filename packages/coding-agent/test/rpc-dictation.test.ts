@@ -275,6 +275,31 @@ describe("RpcDictationBridge", () => {
 		);
 	});
 
+	test("a stop during the five-minute flush waits for the local transcript", async () => {
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
+		vi.spyOn(downloader, "downloadSttModel").mockResolvedValue();
+		const flush = Promise.withResolvers<string>();
+		const stop = vi.fn(() => flush.promise);
+		vi.spyOn(asr.sttClient, "startStream").mockReturnValue({ pushAudio: vi.fn(), stop, cancel: vi.fn() });
+		const micStop = vi.fn();
+		const { bridge, frames } = sttHarness("local", "whisper-base", "unused", async () => ({ stop: micStop }));
+		vi.useFakeTimers();
+		try {
+			await bridge.start("local");
+			vi.advanceTimersByTime(300_000);
+			expect(micStop).toHaveBeenCalledTimes(1);
+			expect(frames.at(-1)).toEqual(state("local", "transcribing"));
+			const stopping = bridge.stop();
+			flush.resolve("last words");
+			expect(await stopping).toEqual({ text: "last words" });
+			expect(stop).toHaveBeenCalledTimes(1);
+			expect(frames.at(-1)).toEqual(end("local", "last words"));
+		} finally {
+			bridge.dispose();
+			vi.useRealTimers();
+		}
+	});
+
 	test("cancels the real STT preflight before it can open the microphone", async () => {
 		const preflight = Promise.withResolvers<void>();
 		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(false);

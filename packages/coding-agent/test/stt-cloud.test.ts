@@ -152,6 +152,55 @@ describe("STTController cloud transcription", () => {
 		},
 	);
 
+	it("stops at five minutes and keeps a forgotten recording as a draft even with release submission", async () => {
+		cfgSttSubmitTrigger.set(settings, "release");
+		const transcribe = vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
+			text: "please review this",
+			usage: ZERO_USAGE,
+		});
+		const { stt, editor, options, samples, stop } = capture();
+		const idle = Promise.withResolvers<void>();
+		options.onStateChange.mockImplementation(state => {
+			if (state === "idle") idle.resolve();
+		});
+		vi.useFakeTimers();
+		try {
+			await stt.start(editor, options);
+			samples(new Float32Array([0.25]));
+			vi.advanceTimersByTime(299_999);
+			expect(stop).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+			expect(stop).toHaveBeenCalledTimes(1);
+			await idle.promise;
+			expect(editor.commitVolatileText).toHaveBeenCalledWith("please review this");
+			expect(editor.submit).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(120_000);
+			expect(transcribe).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("gives a new recording its own five minutes after an early stop", async () => {
+		vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({ text: "a clip", usage: ZERO_USAGE });
+		const { stt, editor, options, stop } = capture();
+		vi.useFakeTimers();
+		try {
+			await stt.start(editor, options);
+			vi.advanceTimersByTime(60_000);
+			await stt.stop();
+			await stt.start(editor, options);
+			vi.advanceTimersByTime(240_000);
+			expect(stt.state).toBe("recording");
+			vi.advanceTimersByTime(60_000);
+			expect(stop).toHaveBeenCalledTimes(2);
+			await stt.stop();
+			expect(stt.state).toBe("idle");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("aborts an in-flight cloud request when the controller is disposed", async () => {
 		let requestSignal: AbortSignal | undefined;
 		const pending = Promise.withResolvers<TranscriptionResult>();
