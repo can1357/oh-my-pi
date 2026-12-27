@@ -46,6 +46,11 @@ const STATED = new RegExp(
  */
 const LEAD =
 	/^(?:[\s>*_#+-]|\[[ xX]\]|\d{1,3}(?:\.\d{1,3})*[.)](?=[\s*_]|$)|(?<=#[\s*_]+)\d{1,3}(?:\.\d{1,3})*(?=[\s*_:\p{Pd}]|$))*/u;
+/**
+ * A nested step's number without a dot after it (`1.2 Wire it`), from the line's content. It is the line's own number
+ * only below an item or heading whose number starts the same.
+ */
+const OUTLINE = /^\d{1,3}(?:\.\d{1,3})+(?=[*_]*:?[*_]*\s)/;
 /** A fenced code block's opening or closing line, from its content. With a later backtick it is a code span. */
 const FENCE = /^(`{3,}(?!.*`)|~{3,})/;
 /** An inline code span. */
@@ -57,6 +62,14 @@ const CODE_SPAN = /(`+)[^`].*?\1/g;
 const SPACED = /(?<!\p{N}|\d[.,])(?:\d{1,3}|\d+[.,]\d{3})(?:[\p{Zs}'\u2019]\d{3}(?:[.,]\d{3})?)+(?!\d)/gu;
 /** A dotted date that ends in its year (`27.12.2026`), which the input may show in another order. */
 const DOTTED_DATE = /(?<![\d.,])\d{1,2}\.\d{1,2}\.(?:19|20)\d\d(?!\d|[.,]\d)/g;
+/**
+ * Every number a line writes, also where {@link numberTokens} reads none. Group 2 is a {@link DOTTED_DATE}; group 1 or 3
+ * is set when the number is part of a ratio, range, date or time.
+ */
+const WRITTEN = new RegExp(
+	String.raw`(?<=(\d${UNIT}?[\p{Pd}\u2212~:/])?)(?:${SPACED.source}|(${DOTTED_DATE.source})|\d+(?:[.,]\d+)*)(?=(${UNIT}?[\p{Pd}\u2212~:/]\d)?)`,
+	"gu",
+);
 
 const FIX_OLD = /^\s*OLD:[ \t]?(.*)$/;
 const FIX_NEW = /^\s*NEW:[ \t]?(.*)$/;
@@ -64,6 +77,8 @@ const FIX_NEW = /^\s*NEW:[ \t]?(.*)$/;
 /** A number the summary states: where it is, as written, and the line (and its index) that holds it. */
 interface NumberToken {
 	index: number;
+	/** Where it is in `line`. */
+	column: number;
 	text: string;
 	/** Whether it is the first number of a ratio, range, date or time. */
 	joined: boolean;
@@ -73,18 +88,22 @@ interface NumberToken {
 
 /**
  * The numbers `text` states, in order. Code is quoted, not stated: fenced blocks and inline
- * code spans are skipped, as are {@link SPACED} digits, a {@link DOTTED_DATE}, and list and heading numbering.
+ * code spans are skipped, as are {@link SPACED} digits, a {@link DOTTED_DATE}, and list, {@link OUTLINE} and heading
+ * numbering.
  */
 function numberTokens(text: string): NumberToken[] {
 	const tokens: NumberToken[] = [];
 	let offset = 0;
 	let fence: string | undefined;
 	let lineIndex = -1;
+	// First parts of the numbers that the latest heading and the items below it carry.
+	const sections = new Set<string>();
 	for (const line of text.split("\n")) {
 		lineIndex++;
 		const lineStart = offset;
 		offset += line.length + 1;
-		const lead = LEAD.exec(line)![0].length;
+		const markers = LEAD.exec(line)![0];
+		let lead = markers.length;
 		const content = line.slice(lead);
 		const marker = FENCE.exec(content)?.[1];
 		if (fence !== undefined) {
@@ -96,12 +115,27 @@ function numberTokens(text: string): NumberToken[] {
 			fence = marker;
 			continue;
 		}
+		if (markers.includes("#")) sections.clear();
+		const own = /\d+/.exec(markers)?.[0];
+		if (own !== undefined) {
+			sections.add(own);
+		} else {
+			const outline = OUTLINE.exec(content)?.[0];
+			if (outline && sections.has(outline.slice(0, outline.indexOf(".")))) lead += outline.length;
+		}
 		const skipped = [CODE_SPAN, SPACED, DOTTED_DATE].flatMap(pattern =>
 			[...line.matchAll(pattern)].map(span => [span.index, span.index + span[0].length]),
 		);
 		for (const { index, 0: number, 1: rest } of line.matchAll(STATED)) {
 			if (index < lead || skipped.some(([start, end]) => index >= start && index < end)) continue;
-			tokens.push({ index: lineStart + index, text: number, joined: rest !== undefined, line, lineIndex });
+			tokens.push({
+				index: lineStart + index,
+				column: index,
+				text: number,
+				joined: rest !== undefined,
+				line,
+				lineIndex,
+			});
 		}
 	}
 	return tokens;
@@ -203,7 +237,9 @@ function* contextTexts(context: Context): Generator<string> {
 /**
  * Whether `message` shows its reader something the check cannot: images (tool results rendered to
  * frames among them), audio, video, a provider's own tool blocks, or a native compaction item that
- * replaces the text it is sent with.
+ * replaces the text it is sent with. Reasoning the provider replays hidden (redacted, or signed with
+ * no text) does not count: it is in most handoff requests of models that hide their reasoning, so
+ * counting it would leave them all unchecked.
  */
 function showsUnreadableContent(message: Message): boolean {
 	if (message.role === "toolResult" && message.providerMetadata) {
@@ -231,7 +267,8 @@ function showsUnreadableContent(message: Message): boolean {
 /**
  * Every number a provider request shows: system prompt, tools with their parameter schemas, text,
  * reasoning, tool arguments and results. `undefined` when the request also shows content the check
- * cannot read: any number may come from there, so none can be called unseen.
+ * cannot read ({@link showsUnreadableContent}): any number may come from there, so none can be
+ * called unseen.
  */
 export function numbersSeenInContext(context: Context): SeenNumbers | undefined {
 	return context.messages.some(showsUnreadableContent) ? undefined : new SeenNumbers(contextTexts(context));
@@ -258,14 +295,61 @@ export function blankUnseenNumbers(text: string, seen: SeenNumbers): string {
 }
 
 /**
+ * The numbers a line writes that are not among the `tokens` read from its text (code spans, {@link SPACED} digits, a
+ * {@link DOTTED_DATE}, the line's own number, digits joined to a word or another number), in the form
+ * {@link SeenNumbers.has} takes.
+ */
+function unreadNumbers(line: string, lineIndex: number, tokens: NumberToken[]): { number: string; joined: boolean }[] {
+	const read = new Set(tokens.filter(token => token.lineIndex === lineIndex).map(token => token.column));
+	return [...line.matchAll(WRITTEN)]
+		.filter(({ index }) => !read.has(index))
+		.map(({ 0: written, 1: before, 2: date, 3: after }) => ({
+			// Comma-joined, digit groups count as one number or as several the input shows apart, in any order.
+			number: written.replace(date ? /\./g : /[\p{Zs}'\u2019]/gu, ","),
+			joined: Boolean(before ?? date ?? after),
+		}));
+}
+
+/**
+ * Whether putting `replacement` at line `at` would take an unseen number out of the check's sight: by writing one that
+ * the line did not already hold where the check reads none, or by changing the numbering that tells which decimals on
+ * other lines are step numbers ({@link OUTLINE}).
+ */
+function hidesUnseenNumber(lines: readonly string[], at: number, replacement: string, seen: SeenNumbers): boolean {
+	const before = numberTokens(lines.join("\n"));
+	const after = numberTokens(lines.with(at, replacement).join("\n"));
+	const [unseenBefore, unseenAfter] = [before, after].map(tokens =>
+		tokens
+			.filter(token => token.lineIndex !== at && !seen.has(token.text, token.joined))
+			.map(token => token.lineIndex)
+			.join(),
+	);
+	if (unseenBefore !== unseenAfter) return true;
+	const kept = unreadNumbers(lines[at], at, before).map(({ number }) => number);
+	return unreadNumbers(replacement, at, after).some(({ number, joined }) => {
+		const at = kept.indexOf(number);
+		if (at === -1) return !seen.has(number, joined);
+		kept.splice(at, 1);
+		return false;
+	});
+}
+
+/**
  * Apply the writer's `OLD:`/`NEW:` line fixes to `text`. A fix applies only when its OLD line
  * matches exactly one line of `text` (ignoring surrounding whitespace), that line is one of
  * `flaggedLines` (the lines the full-summary scan found an unseen number on, so never a line
- * inside a fenced block), and NEW does not open or close a fence. The fix round can only rewrite
- * or drop lines that hold an unseen number. An empty NEW drops the line.
+ * inside a fenced block), and NEW neither opens or closes a fence nor hides a number that `seen`
+ * lacks from the check. The fix round can only rewrite or drop lines that hold an unseen number.
+ * An empty NEW drops the line.
  */
-export function applyNumberFixes(text: string, reply: string, flaggedLines: ReadonlySet<number>): string {
-	const lines: (string | null)[] = text.split("\n");
+export function applyNumberFixes(
+	text: string,
+	reply: string,
+	flaggedLines: ReadonlySet<number>,
+	seen: SeenNumbers,
+): string {
+	const lines = text.split("\n");
+	const dropped = new Set<number>();
 	const replyLines = reply.split("\n");
 	for (let i = 0; i < replyLines.length - 1; i++) {
 		const oldMatch = FIX_OLD.exec(replyLines[i]);
@@ -274,14 +358,16 @@ export function applyNumberFixes(text: string, reply: string, flaggedLines: Read
 		i++;
 		const target = oldMatch[1].trim();
 		if (!target) continue;
-		const at = lines.flatMap((line, index) => (line?.trim() === target ? [index] : []));
+		const at = lines.flatMap((line, index) => (line.trim() === target ? [index] : []));
 		if (at.length !== 1 || !flaggedLines.has(at[0])) continue;
-		const replacement = newMatch[1].trim();
-		if (FENCE.test(replacement.replace(LEAD, ""))) continue;
-		const line = lines[at[0]] as string;
-		lines[at[0]] = replacement ? (/^\s*/.exec(line)?.[0] ?? "") + replacement : null;
+		const fixed = newMatch[1].trim();
+		if (FENCE.test(fixed.replace(LEAD, ""))) continue;
+		const replacement = fixed && /^\s*/.exec(lines[at[0]])![0] + fixed;
+		if (hidesUnseenNumber(lines, at[0], replacement, seen)) continue;
+		lines[at[0]] = replacement;
+		if (!replacement) dropped.add(at[0]);
 	}
-	return lines.filter(line => line !== null).join("\n");
+	return lines.filter((_line, index) => !dropped.has(index)).join("\n");
 }
 
 /**
@@ -325,7 +411,7 @@ export class SummaryNumberCheck {
 		try {
 			const reply = await requestFix(prompt.render(summaryNumberFixPrompt, { items }));
 			if (reply) {
-				const fixed = applyNumberFixes(summary, reply, new Set(tokens.map(token => token.lineIndex)));
+				const fixed = applyNumberFixes(summary, reply, new Set(tokens.map(token => token.lineIndex)), seen);
 				const inBudget = fixed.length <= summary.length || !fits || fits(fixed);
 				if (fixed.trim() && inBudget) text = fixed;
 			}

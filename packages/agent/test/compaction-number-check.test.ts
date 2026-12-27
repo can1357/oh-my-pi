@@ -118,26 +118,24 @@ describe("compaction.numberCheck", () => {
 			content: [{ type: "text", text: summary }],
 		});
 		// The question gives the line that holds the number, so the writer can copy it as OLD.
-		expect(lastUserText(fix.context)).toContain("`4871` in: - 4871 tests pass");
+		expect(lastUserText(fix.context)).toContain("- 4871 tests pass");
 		expect(fix.options.maxTokens).toBe(first.options.maxTokens);
 		expect(check.report).toEqual({ unseenNumbers: ["4871"], blanked: [] });
 	});
 
-	test("a writer that answers each listed item fixes repeated numbers and lines with several", async () => {
-		const correct: Record<string, string> = { "4871": "4817", "73.52": "73.25" };
+	test("a writer that answers each listed line fixes repeated numbers and lines with several", async () => {
+		const corrected = {
+			"- 4871 pass in 73.52s": "- 4817 pass in 73.25s",
+			"- Baseline: 4871 passing": "- Baseline: 4817 passing",
+		};
 		const check = new SummaryNumberCheck();
+		let calls = 0;
 		const result = await generateSummary(messages, getModel(), 16_384, "test-key", undefined, undefined, undefined, {
 			completeImpl: async (_model, context) => {
-				const listed = [...lastUserText(context).matchAll(/^- (`.+?`) in: (.+)$/gm)];
-				if (listed.length === 0) return reply("- 4871 pass in 73.52s\n- Baseline: 4871 passing");
-				const fixes = listed.map(([, numbers, line]) => {
-					const fixed = [...numbers.matchAll(/`([^`]+)`/g)].reduce(
-						(text, [, number]) => text.replace(number, correct[number]),
-						line,
-					);
-					return `OLD: ${line}\nNEW: ${fixed}`;
-				});
-				return reply(fixes.join("\n"));
+				if (++calls === 1) return reply(Object.keys(corrected).join("\n"));
+				const question = lastUserText(context);
+				const listed = Object.entries(corrected).filter(([line]) => question.includes(line));
+				return reply(listed.map(([line, fixed]) => `OLD: ${line}\nNEW: ${fixed}`).join("\n"));
 			},
 			oneshotRetry: false,
 			numberCheck: check,
@@ -158,6 +156,57 @@ describe("compaction.numberCheck", () => {
 		expect(await result).toBe("## Progress\n- ? tests passed\n- coverage 88.4%");
 		expect(calls).toHaveLength(2);
 		expect(check.report).toEqual({ unseenNumbers: ["4871"], blanked: ["4871"] });
+	});
+
+	test.each([
+		["an inline code span", "- 4871 tests pass", "- `4871` tests pass", "- ? tests pass"],
+		["a new number in a code span", "- 4871 tests pass", "- `4900` tests pass", "- ? tests pass"],
+		["digits grouped by a space", "- 4871 tests pass", "- 4 871 tests pass", "- ? tests pass"],
+		["digits grouped by an apostrophe", "- 4871 tests pass", "- 4'871 tests pass", "- ? tests pass"],
+		["the end of a ratio", "- 4871 tests pass", "- 4817/4871 tests pass", "- ? tests pass"],
+		["a word", "- 4871 tests pass", "- v4871 tests pass", "- ? tests pass"],
+		["a dotted date", "- 2019 tests pass", "- 1.1.2019 tests pass", "- ? tests pass"],
+		["a list number", "- 487 tests pass", "- 487. tests pass", "- ? tests pass"],
+		["a nested step number", "1. Suite\n- took 1.9s", "- 1.9 seconds", "1. Suite\n- took ?s"],
+		["a second code span", "- `run 4871` left 4871", "- `run 4871` left `4871`", "- `run 4871` left ?"],
+		["a code span at the line's start", "- 1.9 seconds", "- `1.9` seconds", "- ? seconds"],
+	])("refuses a fix that hides an unseen number in %s", async (_label, summary, fix, blanked) => {
+		const { result, check } = summarize(summary, reply(`OLD: ${summary.split("\n").at(-1)}\nNEW: ${fix}`));
+
+		expect(await result).toBe(blanked);
+		expect(check.report?.blanked).toEqual(check.report?.unseenNumbers);
+	});
+
+	test.each([
+		["numbers its line", "- 487 items\n- 1.9 seconds", "OLD: - 487 items\nNEW: 1. items", "- ? items\n- ? seconds"],
+		[
+			"drops a heading",
+			"1. Suite\n## Took 487 items\n- 1.9 seconds",
+			"OLD: ## Took 487 items\nNEW:",
+			"1. Suite\n## Took ? items\n- ? seconds",
+		],
+	])(
+		"refuses a fix that %s and so turns an unseen decimal below into a step number",
+		async (_label, summary, fix, blanked) => {
+			const { result, check } = summarize(summary, reply(fix));
+
+			expect(await result).toBe(blanked);
+			expect(check.report).toEqual({ unseenNumbers: ["1.9", "487"], blanked: ["1.9", "487"] });
+		},
+	);
+
+	test.each([
+		["a number the input shows, in a code span", "- 4871 tests pass", "- `4817` tests pass"],
+		["a number the input shows, grouped by a space", "- 4871 tests pass", "- 4 817 tests pass"],
+		["the code already on the line", "- `sleep 9999` ran, 4871 pass", "- `sleep 9999` ran, 4817 pass"],
+		["the line's own number", "12. 4871 tests pass", "12. 4817 tests pass"],
+		["the line's nested step number", "1. Suite\n   1.2 Rerun 4871", "1. Suite\n   1.2 Rerun 4817"],
+	])("applies a fix that writes %s", async (_label, summary, fixed) => {
+		const [old, corrected] = [summary, fixed].map(text => text.split("\n").at(-1));
+		const { result, check } = summarize(summary, reply(`OLD: ${old}\nNEW: ${corrected}`));
+
+		expect(await result).toBe(fixed);
+		expect(check.report).toEqual({ unseenNumbers: ["4871"], blanked: [] });
 	});
 
 	test("blanks unseen numbers when the fix request fails", async () => {
@@ -183,6 +232,26 @@ describe("compaction.numberCheck", () => {
 
 		expect(await result).toBe(summary);
 		expect(calls).toHaveLength(1);
+	});
+
+	test("leaves the numbers of nested steps alone, but checks a decimal that continues no numbered item", () => {
+		const seen = new SeenNumbers(["plan a parser and its docs"]);
+		const steps = [
+			"## Next Steps",
+			"1. Parser",
+			"   1.1 Add lexer",
+			"      1. tokens",
+			"      2. strings",
+			"   - **1.2** Wire it",
+			"      1.2.1 Export it",
+			"2. Docs",
+			"   2.1: Write them",
+		].join("\n");
+
+		expect(blankUnseenNumbers(steps, seen)).toBe(steps);
+		expect(blankUnseenNumbers(`${steps}\n   3.5 hours left\n   2.5s each\n## Notes\n- 1.5 hours spent`, seen)).toBe(
+			`${steps}\n   ? hours left\n   ?s each\n## Notes\n- ? hours spent`,
+		);
 	});
 
 	test("leaves digits inside identifiers alone", () => {
