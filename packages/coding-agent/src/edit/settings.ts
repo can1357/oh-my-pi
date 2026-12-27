@@ -142,7 +142,7 @@ export const cfgEditRecoverInlineEdits = register({
 		group: "Editing",
 		label: "Recover Inline Edit Payloads",
 		description:
-			"For models that write tool calls as text, run edit payloads the model writes as plain text by converting them into edit tool calls. Follows Run Tool Calls Written As Text, and shares its warning",
+			"For models that write tool calls as text, run edit payloads the model writes as plain text by converting them into edit tool calls. Follows Dangerously Enable In-Band Text Tool Calls, and shares its warning",
 	},
 });
 

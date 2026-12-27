@@ -5,6 +5,7 @@ import {
 	buildTerminalTitleWithState,
 	disposeTerminalTitleState,
 	initTerminalTitleState,
+	osc7Url,
 	popTerminalTitle,
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
@@ -355,6 +356,14 @@ describe("reporting the session to Tern", () => {
 			`file://${os.hostname()}/work/my%20project`,
 			`file://${os.hostname()}/work/other`,
 		]);
+	});
+
+	it("keeps a Windows share's server in the path, not the host", () => {
+		const host = os.hostname();
+		expect(osc7Url(String.raw`\\127.0.0.1\ovnfs\wt-example`, { windows: true })).toBe(
+			`file://${host}//127.0.0.1/ovnfs/wt-example`,
+		);
+		expect(osc7Url(String.raw`C:\Users\me\My Repo`, { windows: true })).toBe(`file://${host}/C:/Users/me/My%20Repo`);
 	});
 
 	it("reports nothing to other terminals", () => {
