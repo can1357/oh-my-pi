@@ -2,17 +2,6 @@
 
 ## [Unreleased]
 
-## [19.8.15] - 2026-12-27
-
-### Breaking Changes
-
-- Removed the `ANTHROPIC_OAUTH_GRANT_TTL_MS` export. Use `authPolicyFor("anthropic")?.grantTtlMs` from `@oh-my-pi/pi-catalog/compat/auth` instead.
-
-### Added
-
-- Preserved prompt caching when a tool’s schema or description changes mid-conversation on the Anthropic API, or when a tool is added mid-conversation on GPT-5.4 and later.
-- Added native audio and video input for Gemini via Generative AI, Vertex, and Interactions, and native video input for Chat Completions models that support it ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715)).
-
 ### Fixed
 
 - Scoped auth-gateway clients can no longer use a caller-supplied service tier to select a different credential ([#24196](https://github.com/can1357/oh-my-pi/pull/24196) by [@eggpeat](https://github.com/eggpeat)).
@@ -27,6 +16,20 @@
 - A briefly locked local `agent.db` no longer blocks a signed-in account for five minutes in every running omp session ([#23751](https://github.com/can1357/oh-my-pi/issues/23751)) ([#24068](https://github.com/can1357/oh-my-pi/pull/24068) by [@wolfiesch](https://github.com/wolfiesch))
 - A login that another process was still refreshing when its lease lapsed now retries instead of reporting a missing API key ([#24358](https://github.com/can1357/oh-my-pi/pull/24358) by [@eggpeat](https://github.com/eggpeat))
 - A session started while the login keychain was locked no longer loses its logins when another session refreshes them: once the keychain is unlocked, its next request picks them up without a restart ([#24328](https://github.com/can1357/oh-my-pi/issues/24328))
+
+## [19.8.15] - 2026-12-27
+
+### Breaking Changes
+
+- Removed the `ANTHROPIC_OAUTH_GRANT_TTL_MS` export. Use `authPolicyFor("anthropic")?.grantTtlMs` from `@oh-my-pi/pi-catalog/compat/auth` instead.
+
+### Added
+
+- Preserved prompt caching when a tool’s schema or description changes mid-conversation on the Anthropic API, or when a tool is added mid-conversation on GPT-5.4 and later.
+- Added native audio and video input for Gemini via Generative AI, Vertex, and Interactions, and native video input for Chat Completions models that support it ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715)).
+
+### Fixed
+
 - Fireworks Nexus Auto now reports the public name of the model that served each turn and preserves that turn’s reasoning when you switch to the same pinned model ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).
 - The auth gateway now honors structured output formats across compatible upstreams. `/v1/responses` forwards `text.format` (`json_schema` or `json_object`) to OpenAI Responses, Azure, Codex, and Chat Completions upstreams, and returns HTTP 400 when the upstream cannot honor it instead of silently returning free text. `/v1/chat/completions` now also forwards `response_format` to Responses, Azure, and Codex upstreams ([#24499](https://github.com/can1357/oh-my-pi/issues/24499)).
 - Fixed credential isolation for scoped auth-gateway clients: requesting a service tier no longer changes which credential the gateway uses ([#24196](https://github.com/can1357/oh-my-pi/pull/24196) by [@eggpeat](https://github.com/eggpeat)).
