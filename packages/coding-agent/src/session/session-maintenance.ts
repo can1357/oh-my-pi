@@ -215,6 +215,11 @@ const COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION: CompactionCheckResult = {
 	automaticContinuationBlocked: true,
 };
 
+// Unlike a history dead end, this block expires as soon as the fixed prompt shrinks.
+const COMPACTION_CHECK_FIXED_CONTEXT: CompactionCheckResult = {
+	continuationScheduled: false,
+	automaticContinuationBlocked: true,
+};
 const FIXED_CONTEXT_DEAD_END_WARNING =
 	"Compaction cannot create headroom — pausing automatic maintenance. " +
 	"The system prompt and always-sent tool schemas alone exceed the recovery band; " +
@@ -4163,15 +4168,14 @@ export class SessionMaintenance {
 			}
 		}
 		const shouldThresholdCompact = shouldCompact(contextTokens, contextWindow, compactionSettings);
-		// A later cut cannot shrink the system prompt or tool schemas. Check their live
-		// size before waiting for the journal, unless a larger window could help.
-		if (
-			shouldThresholdCompact &&
-			!this.isBackgroundCompacting &&
-			!this.#contextPromotionSource() &&
-			this.#thresholdFixedContextDeadEnd()
-		) {
-			return;
+		// No summary can shrink the fixed prompt. Try a larger window before
+		// starting speculation or waiting for the journal, even inside the grace band.
+		if (shouldThresholdCompact && !this.isBackgroundCompacting) {
+			if (this.#contextPromotionSource() && this.#fixedContextExceedsRecoveryBand()) {
+				if (await this.#promoteContextModel()) return;
+				if (signal?.aborted || this.#host.isDisposed()) return;
+			}
+			if (this.#thresholdFixedContextDeadEnd()) return;
 		}
 		const persistedDeadEnd = this.#midTurnCompactionDeadEnds.has(activeMessages);
 		if (persistedDeadEnd) {
@@ -4232,9 +4236,9 @@ export class SessionMaintenance {
 			phase: "mid_turn",
 			detachPostCommit: true,
 		});
-		// Promotion can fail, or fixed context can grow while persistence settles.
-		// Only a history-dependent failure needs a cut-point guard.
-		if (result.automaticContinuationBlocked && !this.#fixedContextExceedsRecoveryBand()) {
+		// A warning subscriber may already have shortened the prompt. Use the
+		// dispatch outcome, not the prompt's current size, to decide what blocked.
+		if (result.automaticContinuationBlocked && result !== COMPACTION_CHECK_FIXED_CONTEXT) {
 			const deadEndFirstKeptId = model
 				? (prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
 						?.firstKeptEntryId ?? null)
@@ -5821,7 +5825,7 @@ export class SessionMaintenance {
 			this.#host.emitNotice("warning", FIXED_CONTEXT_DEAD_END_WARNING, "compaction");
 			this.#fixedContextDeadEndNotifiedSessionId = sessionId;
 		}
-		return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+		return COMPACTION_CHECK_FIXED_CONTEXT;
 	}
 
 	#compactionDeadEndWarning(remedies: string): string {
