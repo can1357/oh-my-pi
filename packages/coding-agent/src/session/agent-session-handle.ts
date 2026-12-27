@@ -325,7 +325,7 @@ export function isAgentViewSession(session: AgentSessionHandle): session is Agen
 }
 
 /** Whether `session` is working: a response streams, or its run is open between responses. */
-export function hasOpenRun(session: Pick<AgentSessionHandle, "isStreaming" | "runStartedAt">): boolean {
+export function hasOpenRun(session: { readonly isStreaming: boolean; readonly runStartedAt?: number }): boolean {
 	return session.isStreaming || session.runStartedAt !== undefined;
 }
 
