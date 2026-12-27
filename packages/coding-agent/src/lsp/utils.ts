@@ -514,6 +514,14 @@ export async function collectGlobMatches(
 	return { matches, truncated: false };
 }
 
+/** The entries of a `;`-separated diagnostics `file`. */
+export function diagnosticEntries(file: string): string[] {
+	return file
+		.split(";")
+		.map(entry => entry.trim())
+		.filter(entry => entry.length > 0);
+}
+
 /**
  * Files a diagnostics `file` names: a path, a glob, or a `;`-separated list of
  * either (unless the whole string is itself an existing path).
@@ -523,10 +531,7 @@ export async function resolveDiagnosticTargets(
 	cwd: string,
 	maxMatches: number,
 ): Promise<{ matches: string[]; truncated: boolean }> {
-	const entries = file
-		.split(";")
-		.map(entry => entry.trim())
-		.filter(entry => entry.length > 0);
+	const entries = diagnosticEntries(file);
 	if (entries.length > 1 && !(await pathExists(resolveToCwd(file, cwd)))) {
 		const matches = new Set<string>();
 		for (const entry of entries) {

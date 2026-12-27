@@ -119,6 +119,7 @@ import {
 	applyCodeAction,
 	codeActionDiagnostics,
 	dedupeWorkspaceSymbols,
+	diagnosticEntries,
 	extractHoverText,
 	filterWorkspaceSymbols,
 	findSymbolInFile,
@@ -476,10 +477,14 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		const sessionPolicy = cfgOperatorLspSources.get(this.session.settings);
 		// A real path may contain glob characters (e.g. Next.js `app/[slug]/page.tsx`).
 		const candidatePath = file && file !== "*" ? resolveToCwd(file, this.session.cwd) : undefined;
+		// A glob or a list names files of possibly several projects, so none of them can choose the root.
+		const namesSeveral =
+			file !== undefined &&
+			(hasGlobPattern(file) || (action === "diagnostics" && diagnosticEntries(file).length > 1));
 		const targetPath =
 			file &&
 			candidatePath &&
-			(!hasGlobPattern(file) ||
+			(!namesSeveral ||
 				(await fs.promises.access(candidatePath).then(
 					() => true,
 					() => false,

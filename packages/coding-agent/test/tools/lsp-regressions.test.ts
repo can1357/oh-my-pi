@@ -833,6 +833,31 @@ describe("lsp regressions", () => {
 			expect(textResult(status)).toContain("file-scoped-linter");
 		});
 
+		it("refuses a diagnostics list from a shared cwd unless it names one existing file", async () => {
+			const first = path.join(project, "a.omp-root-probe");
+			const second = path.join(fixture.path(), "other", "b.omp-root-probe");
+			fs.mkdirSync(path.join(fixture.path(), "other", ".git"), { recursive: true });
+			await Bun.write(first, "probe\n");
+			await Bun.write(second, "probe\n");
+			const server = fakeServer({}, (message, fake) => {
+				if (message.method !== "textDocument/didOpen") return;
+				const params = { uri: documentUri(message.params), version: 1, diagnostics: [] };
+				fake.send({ method: "textDocument/publishDiagnostics", params });
+			});
+			await expect(runLsp({ action: "diagnostics", file: `${first};${second}` }, os.tmpdir())).rejects.toThrow(
+				"Refusing LSP workspace root",
+			);
+			expect(server.spawnCount).toBe(0);
+
+			const lint = vi.fn(async () => [] as Diagnostic[]);
+			const createClient = () => ({ lint, format: async (_file: string, content: string) => content });
+			useServers({ linter: { ...probeConfig, createClient } });
+			const literal = path.join(project, "a;b.omp-root-probe");
+			await Bun.write(literal, "probe\n");
+			expect(await runLsp({ action: "diagnostics", file: literal }, os.tmpdir())).toContain("OK");
+			expect(lint).toHaveBeenCalledWith(literal, expect.any(AbortSignal));
+		});
+
 		describe("with a linter both on PATH and in the project", () => {
 			let shared: string;
 			let file: string;

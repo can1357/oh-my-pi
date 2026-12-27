@@ -368,7 +368,7 @@ Uses the same location normalization and output shape as `definition`, but sends
    - invalid JSON in `payload`
    - no matching server
    - invalid `rename_file` source/destination conditions
-- From an unsafe session root, a call without a file in a project throws `Refusing LSP workspace root ...`, except `status`, `rename_file`, and single-file diagnostics from file-scoped linters. A diagnostics glob is always refused there.
+- From an unsafe session root, a call without a file in a project throws `Refusing LSP workspace root ...`, except `status`, `rename_file`, and single-file diagnostics from file-scoped linters. A diagnostics glob or `;`-separated list is always refused there, unless the text is the path of an existing file.
 - `resolveSymbolColumn()` throws explicit errors for missing files, missing symbols, and out-of-bounds `#N` selectors; these surface as `LSP error: ...` or request-specific error text.
 - `sendRequest()` rejects on timeout with `LSP request <method> timed out after <ms>ms`.
 - Client process exit rejects all pending requests with an exit-code/stderr error assembled in `getOrCreateClient()`.
