@@ -9,6 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type ImageGenParams, imageGenTool } from "@oh-my-pi/pi-coding-agent/tools/image-gen";
+import { readRgba } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { hasFsCode, removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -332,6 +333,64 @@ describe("imageGenTool catalog routing", () => {
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 		expect(text).toContain("Model: gpt-image-2-codex (catalog entry openai-codex/gpt-image-2)");
 		expect(text).toContain("(1774x887, quality low)");
+	});
+
+	it("cuts out through Codex: the file stays transparent, the model sees it on gray", async () => {
+		// Left half solid red, right half see-through with leftover green behind it.
+		const pixels = new Uint8Array(4 * 2 * 4);
+		for (let i = 0; i < pixels.length; i += 4) pixels.set((i / 4) % 4 < 2 ? [255, 0, 0, 255] : [0, 255, 0, 0], i);
+		const cutout = encodeRawPng(pixels, 4, 2, 4).toBase64();
+		const { run, requests } = codexClient(() =>
+			codexResponse(
+				completed([{ ...imageItem(cutout), size: "4x2", background: "transparent", quality: "medium" }]),
+			),
+		);
+		const result = await run({ background: "transparent", quality: "high", image_size: "1536x1024" });
+		expect(requests[0]?.body).toMatchObject({ tools: [{ background: "transparent", quality: "high" }] });
+		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		// What was rendered, not what was asked for.
+		expect(text).toContain("(1536x1024, quality medium, transparent background)");
+
+		const middleRow = async (bytes: Uint8Array) => {
+			const image = await readRgba(new Bun.Image(bytes));
+			const row = image!.pixels.subarray(512 * 1536 * 4, 513 * 1536 * 4);
+			return (x: number) => Array.from(row.subarray(x * 4, x * 4 + 4));
+		};
+		const saved = await middleRow(fs.readFileSync(result.details!.imagePaths[0]!));
+		expect(saved(100).slice(0, 3)).toEqual([255, 0, 0]);
+		expect(saved(100)[3]).toBeGreaterThan(240);
+		expect(saved(1400)[3]).toBeLessThan(16);
+		// Resizing must not pull the hidden green into the visible edge.
+		const edge = Array.from({ length: 1536 }, (_, x) => saved(x)).filter(pixel => pixel[3]! > 16);
+		expect(Math.max(...edge.map(pixel => pixel[1]!))).toBeLessThan(16);
+
+		const preview = result.content[1];
+		if (preview?.type !== "image") throw new Error("Expected an image");
+		const [r, g, b, a] = (await middleRow(Buffer.from(preview.data, "base64")))(1400) as [
+			number,
+			number,
+			number,
+			number,
+		];
+		expect(a).toBe(255);
+		// Gray, not the leftover green.
+		expect(Math.max(r, g, b) - Math.min(r, g, b)).toBeLessThan(16);
+	});
+
+	it("skips image models that would silently return an opaque picture", async () => {
+		const { run, requests } = imageClient(
+			{ models: [first, codexImage, codexCarrier], settings: imageRole(first, codexImage) },
+			() => codexResponse(completed([imageItem(WEBP_DATA)])),
+		);
+		expect((await run({ background: "transparent" })).details?.provider).toBe("openai-codex");
+		expect(requests).toHaveLength(1);
+
+		const onlyOpaque = imageClient({ models: [first], settings: imageRole(first) });
+		await expect(onlyOpaque.run({ background: "transparent" })).rejects.toThrow(
+			/deepinfra\/first-image \(no transparent background\)/,
+		);
+		expect(onlyOpaque.requests).toEqual([]);
+		expect((await onlyOpaque.run({ background: "opaque" })).details?.provider).toBe("deepinfra");
 	});
 
 	it("fails when Codex returns no image", async () => {

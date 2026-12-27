@@ -26,6 +26,8 @@ The custom tool is registered only when `generate_image.enabled=true` (default `
 | `changes`      | `string[]`                                                      |       No | Edit instructions for input images.                                                                                                                                             |
 | `aspect_ratio` | `"1:1" \| "3:4" \| "4:3" \| "9:16" \| "16:9" \| "3:2" \| "2:3"` |       No | Requested output aspect ratio.                                                                                                                                                  |
 | `image_size`   | `"1024x1024" \| "1536x1024" \| "1024x1536"`                     |       No | Requested output size where the selected model transport supports it.                                                                                                           |
+| `background`   | `"auto" \| "opaque" \| "transparent"`                           |       No | Background treatment on OpenAI image models. `transparent` also cuts out a picture given as `input`.                                                                            |
+| `quality`      | `"auto" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"`     |       No | Rendering quality on OpenAI image models. A ChatGPT login ignores it and picks its own.                                                                                         |
 | `input`        | `Array<{ path?: string; data?: string; mime_type?: string }>`   |       No | Input images by local path or inline base64 data.                                                                                                                               |
 | `model`        | `string`                                                        |       No | Image-model selector for this request, for example `openrouter/google/gemini-nano-banana-3` or `xai/grok-imagine-image`. When omitted, the configured `image` role chain is used. |
 
@@ -35,7 +37,8 @@ The custom tool is registered only when `generate_image.enabled=true` (default `
    - `content[0].type = "text"`
    - `content[0].text` summarizes provider/model and saved image paths, with each image's reported size/quality when the provider returns them.
    - `details = { provider, model, imageCount, imagePaths, images, responseText?, usage? }`; each image includes base64 `data` and `mimeType`.
-   - `model` is the image model the provider reports having run when it echoes one (hosted OpenAI transports), otherwise the selected catalog model id. When they differ, the text shows both, e.g. `Model: gpt-image-2-codex (catalog entry openai-codex/gpt-image-2)`. Each `images[]` entry may carry the provider-reported `size` and `quality`.
+   - `model` is the image model the provider reports having run when it echoes one (hosted OpenAI transports), otherwise the selected catalog model id. When they differ, the text shows both, e.g. `Model: gpt-image-2-codex (catalog entry openai-codex/gpt-image-2)`. Each `images[]` entry may carry the provider-reported `size`, `quality` and `background`.
+   - With `background: "transparent"`, models that cannot return transparency are skipped and named in the error when none is left.
 - Model responses with no image data return `No image data returned.`, `imageCount: 0`, empty `imagePaths` / `images`, and any response text/usage available. No image content blocks are returned; open the saved paths with `read`.
 
 ## Flow

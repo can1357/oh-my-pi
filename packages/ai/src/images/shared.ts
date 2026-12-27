@@ -177,10 +177,15 @@ export async function decodeImageResponse(
 	if (value === null || typeof value !== "object") {
 		throw new AIError.ProviderResponseError("Image API returned a malformed response", { kind: "envelope" });
 	}
-	const root = value as { data?: unknown; usage?: unknown };
+	const root = value as { data?: unknown; usage?: unknown; size?: unknown; quality?: unknown; background?: unknown };
 	if (!Array.isArray(root.data)) {
 		throw new AIError.ProviderResponseError("Image API response is missing data", { kind: "envelope" });
 	}
+	// OpenAI reports what it rendered once for the whole response, not per image.
+	const rendered: Pick<GeneratedImage, "size" | "quality" | "background"> = {};
+	if (typeof root.size === "string") rendered.size = root.size;
+	if (typeof root.quality === "string") rendered.quality = root.quality;
+	if (typeof root.background === "string") rendered.background = root.background;
 	const images: GeneratedImage[] = [];
 	for (const item of root.data) {
 		if (item === null || typeof item !== "object") continue;
@@ -190,9 +195,9 @@ export async function decodeImageResponse(
 				typeof image.media_type === "string"
 					? image.media_type
 					: (sniffBase64ImageMimeType(image.b64_json) ?? "image/png");
-			images.push({ data: image.b64_json, mimeType });
+			images.push({ data: image.b64_json, mimeType, ...rendered });
 		} else if (typeof image.url === "string" && image.url.length > 0) {
-			images.push(await imageFromUrl(image.url, fetch, signal));
+			images.push({ ...(await imageFromUrl(image.url, fetch, signal)), ...rendered });
 		}
 	}
 	return { images, usage: usageFromWire(root.usage) };

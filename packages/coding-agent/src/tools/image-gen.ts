@@ -7,6 +7,7 @@ import {
 	type ImageContent,
 	type ImageGenerationRequest,
 	type ImageGenerationResult,
+	canRequestImageBackground,
 	isImageGenerationApi,
 	type Model,
 } from "@oh-my-pi/pi-ai";
@@ -23,6 +24,7 @@ import type { CustomTool } from "../extensibility/custom-tools/types";
 import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "text" };
 import { journalCompletion } from "../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../session/role-models";
+import { flattenTranslucentPng, resizeTranslucentPng } from "../utils/image-resize";
 import { saveImagesToTemp } from "../utils/image-temp";
 import { resolveReadPath, specialFileKind } from "./path-utils";
 
@@ -33,6 +35,8 @@ const MAX_FAILURE_REASON_CHARS = 300;
 
 const aspectRatioSchema = type('"1:1" | "3:4" | "4:3" | "9:16" | "16:9" | "3:2" | "2:3"').describe("aspect ratio");
 const imageSizeSchema = type('"1024x1024" | "1536x1024" | "1024x1536"').describe("image size");
+const backgroundSchema = type('"auto" | "opaque" | "transparent"').describe("background");
+const qualitySchema = type('"auto" | "low" | "medium" | "high" | "xhigh" | "max"').describe("rendering quality");
 const inputImageSchema = type({
 	"path?": type("string").describe("input image path"),
 	"data?": type("string").describe("base64 image data"),
@@ -50,6 +54,8 @@ export const imageGenSchema = type({
 	"changes?": type("string[]").describe("edits to make"),
 	"aspect_ratio?": aspectRatioSchema,
 	"image_size?": imageSizeSchema,
+	"background?": backgroundSchema,
+	"quality?": qualitySchema,
 	"input?": inputImageSchema.array().describe("input images"),
 	"model?": type("string").describe("image model selector for this request"),
 });
@@ -171,15 +177,29 @@ async function atRequestedSize(image: GeneratedImage, requested: string | undefi
 	const bytes = Buffer.from(image.data, "base64");
 	const actual = await new Bun.Image(bytes).metadata();
 	if (actual.width === width && actual.height === height) return { ...image, size: requested };
-	const resized = new Bun.Image(bytes).resize(width, height);
 	const jpeg = image.mimeType === "image/jpeg";
-	const encoded = await (jpeg ? resized.jpeg({ quality: 92 }) : resized.png()).bytes();
+	const resized = new Bun.Image(bytes).resize(width, height);
+	const encoded =
+		(await resizeTranslucentPng(bytes, width, height)) ??
+		(await (jpeg ? resized.jpeg({ quality: 92 }) : resized.png()).bytes());
 	return {
 		...image,
 		data: Buffer.from(encoded).toBase64(),
 		mimeType: jpeg ? "image/jpeg" : "image/png",
 		size: requested,
 	};
+}
+
+/**
+ * What the model and the transcript show for `image`: a transparent one on flat gray, because models ignore
+ * alpha and would judge the leftover color hidden behind the cutout.
+ */
+async function previewOf(image: GeneratedImage): Promise<ImageContent> {
+	const flat =
+		image.background === "transparent" ? await flattenTranslucentPng(Buffer.from(image.data, "base64")) : undefined;
+	return flat
+		? { type: "image", data: flat.toBase64(), mimeType: "image/png" }
+		: { type: "image", data: image.data, mimeType: image.mimeType };
 }
 
 async function buildToolResult(
@@ -203,12 +223,17 @@ async function buildToolResult(
 		ranModel === model.id ? `Model: ${ranModel}` : `Model: ${ranModel} (catalog entry ${model.provider}/${model.id})`;
 	const lines = [`Provider: ${model.provider}`, modelLine, `Generated ${imagePaths.length} image(s):`];
 	for (const [index, imagePath] of imagePaths.entries()) {
-		const { size, quality } = result.images[index] ?? {};
-		const meta = [size, quality && `quality ${quality}`].filter(Boolean).join(", ");
+		const { size, quality, background } = result.images[index] ?? {};
+		const meta = [size, quality && `quality ${quality}`, background && `${background} background`]
+			.filter(Boolean)
+			.join(", ");
 		lines.push(meta ? `  ${imagePath} (${meta})` : `  ${imagePath}`);
 	}
+	if (result.images.some(image => image.background === "transparent")) {
+		lines.push("Transparent areas are shown on gray here; the saved file is transparent.");
+	}
 	if (result.text) lines.push("", result.text.trim());
-	const images = result.images.map(({ data, mimeType }): ImageContent => ({ type: "image", data, mimeType }));
+	const images = await Promise.all(result.images.map(previewOf));
 	return {
 		content: [{ type: "text", text: lines.join("\n") }, ...images],
 		details: {
@@ -273,6 +298,10 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					skipped.push(`${label} (unsupported ${model.api})`);
 					continue;
 				}
+				if (params.background === "transparent" && !canRequestImageBackground(model)) {
+					skipped.push(`${label} (no transparent background)`);
+					continue;
+				}
 				if (!(await authenticated(model))) {
 					skipped.push(`${label} (credentials unavailable)`);
 					continue;
@@ -306,6 +335,8 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					inputImages,
 					aspectRatio: params.aspect_ratio,
 					imageSize: params.image_size,
+					background: params.background,
+					quality: params.quality,
 					count: 1,
 				};
 				// The tool result's `details.usage` is display-only: session totals never sum it, so the request is

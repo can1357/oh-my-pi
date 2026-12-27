@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The `generate_image` view shows the requested background and quality.
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

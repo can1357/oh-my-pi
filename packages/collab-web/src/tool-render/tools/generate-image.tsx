@@ -49,6 +49,8 @@ const PROMPT_FIELDS = [
 	["text", "text"],
 	["aspect_ratio", "aspect"],
 	["image_size", "size"],
+	["background", "background"],
+	["quality", "quality"],
 ] as const;
 
 function Body({ args, result }: ToolRenderProps): ReactNode {

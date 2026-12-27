@@ -41,6 +41,9 @@ export async function generateOpenAIImage(
 	// Hand-built models may carry no resolved compat.
 	const extraBody = (model as Model<"openai-images">).compat?.extraBody;
 	const sizeAspectRatio = isStencil && request.imageSize ? SIZE_ASPECT_RATIOS[request.imageSize] : undefined;
+	const renderOptions: Record<string, string> = {};
+	if (isGptImage && request.background) renderOptions.background = request.background;
+	if (isGptImage && request.quality) renderOptions.quality = request.quality;
 	const generationBody: Record<string, unknown> = {
 		...(isXAI || isStencil
 			? {
@@ -58,6 +61,7 @@ export async function generateOpenAIImage(
 					...(isGptImage ? {} : { response_format: "b64_json" }),
 					...(size ? { size } : {}),
 				}),
+		...renderOptions,
 		...extraBody,
 	};
 	const inputImages = request.inputImages ?? [];
@@ -106,6 +110,7 @@ export async function generateOpenAIImage(
 				form.set("n", String(count));
 				if (!isGptImage) form.set("response_format", "b64_json");
 				if (size) form.set("size", size);
+				for (const [key, value] of Object.entries(renderOptions)) form.set(key, value);
 				// Multipart carries scalars only; nested values stay on the JSON routes.
 				for (const [key, value] of Object.entries(extraBody ?? {})) {
 					if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {

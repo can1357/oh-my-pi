@@ -8,6 +8,7 @@
 
 ### Added
 
+- Image requests accept `background` and `quality` for OpenAI image models, and OpenAI Images API results report the size, quality and background that were rendered.
 - A tool whose schema or description changes mid-conversation reaches Claude on the Anthropic API without breaking the prompt cache, as does one added mid-conversation on GPT-5.4 and later
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 

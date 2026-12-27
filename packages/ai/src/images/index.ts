@@ -23,6 +23,19 @@ export function isImageGenerationApi(api: Api): api is ImageGenerationApi {
 	return (IMAGE_GENERATION_APIS as readonly Api[]).includes(api);
 }
 
+/**
+ * Whether the model's transport passes a requested background on. The others have no such option and would
+ * return an opaque image without an error.
+ */
+export function canRequestImageBackground(model: Model<Api>): boolean {
+	if (getProviderHooks(model.provider)?.generateImage) return false;
+	return (
+		model.api === "openai-responses" ||
+		model.api === "openai-codex-responses" ||
+		(model.api === "openai-images" && model.identity?.family === "gpt-image")
+	);
+}
+
 /** Generate (or edit, when `request.inputImages` is set) images through the provider's hook, else the transport selected by the model's `api`. */
 export async function generateImage(
 	model: Model<Api>,

@@ -1,12 +1,19 @@
 import { expect, test } from "bun:test";
 import { generateOpenAIImage } from "../src/images/openai-images";
+import type { ImageGenerationRequest } from "../src/images/types";
 import type { FetchImpl } from "../src/types";
 import { testModel } from "./helpers/uai7";
 
 const data = Buffer.from("image bytes").toString("base64");
 const image = { data, mimeType: "image/png" };
 
-function generate(provider: string, id: string, fetch: FetchImpl, count = 0) {
+function generate(
+	provider: string,
+	id: string,
+	fetch: FetchImpl,
+	count = 0,
+	options: Pick<ImageGenerationRequest, "background" | "quality"> = {},
+) {
 	const model = testModel({
 		id,
 		api: "openai-images",
@@ -17,7 +24,7 @@ function generate(provider: string, id: string, fetch: FetchImpl, count = 0) {
 	});
 	return generateOpenAIImage(
 		model,
-		{ prompt: "paint", inputImages: count ? Array.from({ length: count }, () => image) : undefined },
+		{ prompt: "paint", inputImages: count ? Array.from({ length: count }, () => image) : undefined, ...options },
 		{ apiKey: "test", fetch },
 	);
 }
@@ -45,6 +52,48 @@ test.each([
 		count,
 	);
 	expect(result.images[0]?.data).toBe(data);
+});
+
+test.each([0, 1])(
+	"sends background and quality to GPT Image models and reports what was rendered (%d inputs)",
+	async count => {
+		const result = await generate(
+			"openai",
+			"gpt-image-2.6-sunburst",
+			async (_input, init) => {
+				const body = init?.body;
+				const sent =
+					body instanceof FormData
+						? { background: body.get("background"), quality: body.get("quality") }
+						: JSON.parse(String(body));
+				expect(sent).toMatchObject({ background: "transparent", quality: "max" });
+				return Response.json({
+					data: [{ b64_json: data }],
+					size: "1536x1024",
+					quality: "high",
+					background: "transparent",
+				});
+			},
+			count,
+			{ background: "transparent", quality: "max" },
+		);
+		expect(result.images).toMatchObject([{ size: "1536x1024", quality: "high", background: "transparent" }]);
+	},
+);
+
+test("does not send GPT Image options to other models on the Images API", async () => {
+	await generate(
+		"gateway",
+		"flux-1",
+		async (_input, init) => {
+			const body = JSON.parse(String(init?.body));
+			expect(body).not.toHaveProperty("background");
+			expect(body).not.toHaveProperty("quality");
+			return success();
+		},
+		0,
+		{ background: "opaque", quality: "high" },
+	);
 });
 
 test.each([

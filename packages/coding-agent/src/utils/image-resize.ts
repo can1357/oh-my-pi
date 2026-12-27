@@ -332,6 +332,47 @@ async function premultipliedPng(input: Uint8Array): Promise<Uint8Array | undefin
 	return translucent ? encodeRawPng(pixels, source.width, source.height, 4, 0) : undefined;
 }
 
+/**
+ * `input` stretched to exactly `width`×`height` as PNG when some pixel is translucent, keeping the color
+ * under transparent pixels out of the edges; `undefined` when every pixel is opaque.
+ */
+export async function resizeTranslucentPng(
+	input: Uint8Array,
+	width: number,
+	height: number,
+): Promise<Uint8Array | undefined> {
+	const premultiplied = mayHaveAlpha(input) ? await premultipliedPng(input) : undefined;
+	if (!premultiplied) return undefined;
+	const resized = await readRgba(new Bun.Image(premultiplied).resize(width, height));
+	if (!resized) throw new Error("resizeTranslucentPng: the resized image did not read back as RGB(A)");
+	unpremultiply(resized.pixels);
+	return encodeRawPng(resized.pixels, resized.width, resized.height, 4);
+}
+
+/** Behind a flattened picture: both light and dark edges stay visible on it. */
+const FLATTEN_GRAY = 0xc0;
+
+/**
+ * `input` drawn onto flat gray as an opaque PNG; `undefined` when every pixel is opaque. For viewers that
+ * ignore alpha, such as vision models: they see the leftover color hidden under transparent pixels.
+ */
+export async function flattenTranslucentPng(input: Uint8Array): Promise<Uint8Array | undefined> {
+	const source = mayHaveAlpha(input) ? await readRgba(new Bun.Image(input)) : undefined;
+	if (!source) return undefined;
+	const { pixels } = source;
+	let translucent = false;
+	for (let i = 0; i < pixels.length; i += 4) {
+		const alpha = pixels[i + 3];
+		if (alpha === 255) continue;
+		translucent = true;
+		for (let c = i; c < i + 3; c++) {
+			pixels[c] = Math.round((pixels[c] * alpha + FLATTEN_GRAY * (255 - alpha)) / 255);
+		}
+		pixels[i + 3] = 255;
+	}
+	return translucent ? encodeRawPng(pixels, source.width, source.height, 4) : undefined;
+}
+
 /** Undoes premultiplication on resampled RGBA; a channel the kernel's overshoot left above alpha clamps to full. */
 function unpremultiply(pixels: Uint8Array): void {
 	for (let i = 0; i < pixels.length; i += 4) {
