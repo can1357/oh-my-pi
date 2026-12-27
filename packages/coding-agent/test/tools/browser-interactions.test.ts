@@ -1173,6 +1173,7 @@ return {
 <input id="passport" data-to="v.replace(/^R(....)/, 'R $1 ')">
 <input id="cents" data-to="(Number(d) / 100).toFixed(2)">
 <input id="thousandths" data-to="(Number(d) / 1000).toFixed(3)">
+<input id="padded" data-to="v + '.000'">
 <input id="undotted" data-to="Number(d).toLocaleString('en-US')">
 <input id="points" data-to="d.replace(/^(.)(...)/, '$1.$2.')">
 <input id="commas" data-to="d.replace(/^(.)(...)/, '$1,$2,')">
@@ -1212,7 +1213,7 @@ for (const [enter, read] of [
 }
 const changed = {};
 for (const [id, value] of Object.entries({
-  cents: "1000", thousandths: "1234", undotted: "70000.00", points: "123456", commas: "12345", month: "12/2026", range: "1.5-2.5", unsigned: "-50", negative: "50.00", minus: "CHF50",
+  cents: "1000", thousandths: "1234", padded: "459", undotted: "70000.00", points: "123456", commas: "12345", month: "12/2026", range: "1.5-2.5", unsigned: "-50", negative: "50.00", minus: "CHF50",
   country: "4155550123", cut: "4242424242424242", secret: "hunter",
 })) changed[id] = await tab.fill("#" + id, value).then(() => "", error => error.message);
 return { shown, changed };`;
@@ -1246,6 +1247,7 @@ return { shown, changed };`;
 				changed: {
 					cents: mismatch,
 					thousandths: mismatch,
+					padded: mismatch,
 					undotted: mismatch,
 					points: mismatch,
 					commas: mismatch,

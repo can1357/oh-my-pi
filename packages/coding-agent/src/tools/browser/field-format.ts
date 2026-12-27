@@ -45,8 +45,13 @@ function readAmount(text: string): Amount | undefined {
 	};
 }
 
-/** The same number: the page may add a currency or `%`, grouping, a zero before a bare decimal, or zeros after the decimals. */
+/**
+ * The same number: the page may add a currency or `%`, grouping, a zero before a bare decimal, or zeros after the
+ * decimals. Zeros that make three decimals are refused where they could be a thousand: `459.000` is 459,000 to a page
+ * that groups with points.
+ */
 function isSameAmount(wanted: Amount, actual: Amount): boolean {
+	if (actual.decimals.length === 3 && wanted.decimals.length < 3 && /^[1-9]\d{0,2}$/.test(actual.integer)) return false;
 	return (
 		actual.sign === wanted.sign &&
 		(!wanted.unit || actual.unit === wanted.unit) &&
@@ -112,11 +117,15 @@ function isSameText(requested: string, shown: string): boolean {
 	return true;
 }
 
+/** Longest text read as a formatted value: no card, phone, date or amount comes near it, and the patterns backtrack. */
+const MAX_FORMATTED_CHARS = 200;
+
 /**
  * Whether a field shows `requested` with nothing but formatting the page added, as card, phone, date and amount fields
  * do. A digit, sign or decimal point that was dropped, added, moved or reordered is a different value.
  */
 export function isFormattedValue(kind: string, { requested, shown }: FormattedField): boolean {
+	if (Math.max(requested.length, shown.length) > MAX_FORMATTED_CHARS) return false;
 	switch (kind) {
 		case "text":
 		case "tel":
