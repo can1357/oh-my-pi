@@ -1028,6 +1028,26 @@ export interface AgentState {
 	error?: string;
 }
 
+/** A file a `read` opened, with the selector it applied. */
+export interface ReadTarget {
+	path: string;
+	sel?: string;
+}
+
+/**
+ * Files a tool call touched, as the tool resolved them when it ran. The `read` and `edit` tools record these on their
+ * result `details`; compaction file lists and stale-read pruning prefer them over the paths in the call's arguments.
+ */
+export interface ToolFileTargets {
+	/** The file a `read` opened, so a literal name like `notes:-60` stays distinct from lines of `notes`. */
+	readTarget?: ReadTarget;
+	/**
+	 * Files an `edit` changed, with both ends of a move, even when other operations of the call failed. Files behind
+	 * internal URLs or in a session sandbox are left out.
+	 */
+	editedPaths?: string[];
+}
+
 export interface AgentToolResult<T = any, _TInput = unknown> {
 	// Content blocks supporting text, images, audio, and video references
 	content: UserContentBlock[];

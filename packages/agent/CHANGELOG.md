@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cancelling a compaction no longer starts a split-turn or short summary request after the cancellation ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat))
+
+## [19.8.15] - 2026-12-27
+
+### Added
+
+- `Agent.carryWireTools()` can now redefine declared tools on supported providers. The original tool definitions remain available in `WireTools.superseded`.
+- Added `transformSideProviderContext` to customize provider context for requests made outside the main agent loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix)).
+- Context usage estimates now include audio and video sent to the model ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715)).
+
+### Fixed
+
+- Soft compaction now preserves the original conversation when a history or turn summary is blank ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
+- Shake and tool-output pruning presets now preserve answered `ask` calls and their results ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
+
+## [19.8.13] - 2026-12-24
+
+### Added
+
+- Use `Agent.contextTools()` to inspect the active model’s tool definitions, including in-band tools but excluding standby tools ([#23321](https://github.com/can1357/oh-my-pi/pull/23321) by [@wolfiesch](https://github.com/wolfiesch)).
+- Added the `doses` agent option to dose neurons only while their associated model is selected.
+
+### Fixed
+
+- Compaction and branch summaries now track files named only inside `edit` patches and report both the old and new paths when a file is moved ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz)).
+- The agent now retries at most three times in a row when the output limit cuts off tool calls, then ends the run if the calls are still incomplete ([#23388](https://github.com/can1357/oh-my-pi/pull/23388) by [@sjawhar](https://github.com/sjawhar)).
+- Compaction now groups reads by the actual file opened, including reads with tail, image, raw, or colon-folded selectors. A full plain read replaces earlier text-range and tail reads without discarding image or raw reads or reads of distinct filenames containing colons ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.8.12] - 2026-12-23
+
 ### Breaking Changes
 
 - Agents now ignore `dialect` and `dialectResolver`, and refuse tool calls the model writes as text, unless `textToolCalls` is `true`. It can also be a function that decides per model.

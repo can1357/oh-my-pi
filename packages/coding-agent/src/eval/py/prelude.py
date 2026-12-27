@@ -129,7 +129,7 @@ if "__omp_prelude_loaded__" not in globals():
         if _should_delegate_read(path):
             result = _bridge_call("write", {"path": path, "content": content})
             # A failed write (an agent that cannot take the message, a read-only scheme) is a result, not a raise.
-            if isinstance(result, dict) and result.get("hasError"):
+            if isinstance(result, dict) and result.get("isError"):
                 raise RuntimeError(f"write() to {path} failed: {result.get('text', '')}")
             _emit_status("write", path=str(path), chars=len(content))
             return path
@@ -504,6 +504,11 @@ if "__omp_prelude_loaded__" not in globals():
         """A bridged tool's result: a dict whose keys also read as attributes (`r.text`, `r["text"]`)."""
 
         __slots__ = ()
+
+        @property
+        def isError(self) -> bool:
+            """The host sets the key only on a failed result."""
+            return self.get("isError", False)
 
         def __getattr__(self, name: str):
             try:
