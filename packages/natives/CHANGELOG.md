@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed Mermaid ER diagrams drawing connections over entity names and cutting off relationship labels. Diagrams too wide for the terminal now show their source instead of losing boxes.
+- Fixed Mermaid ER diagrams drawing connections over entity names and cutting off relationship labels. Diagrams too wide for the terminal now show their source instead of losing boxes ([#24628](https://github.com/can1357/oh-my-pi/pull/24628) by [@Gitter09](https://github.com/Gitter09)).
 - Fixed the `computer` tool's takeover clicks and mouse holds on macOS doing nothing in Blender and other apps that act where they last saw the pointer move ([#24509](https://github.com/can1357/oh-my-pi/pull/24509) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed slow accessibility reads on Windows: in six stock apps, `ax()` and `find()` now take less than half the time ([#24447](https://github.com/can1357/oh-my-pi/pull/24447) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed background `type` and `press` on Windows failing with `PostMessageW failed with Win32 error 1400` when their Return had worked and closed its dialog ([#24496](https://github.com/can1357/oh-my-pi/pull/24496) by [@will-bogusz](https://github.com/will-bogusz))
