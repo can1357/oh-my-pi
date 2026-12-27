@@ -239,6 +239,9 @@ selection prefers an account with allowance left and a spent window blocks only 
 It takes precedence over a built-in strategy for the same name; registering `ranking` without
 `usage` is an error. The strategy reads only reports from this `usage` hook, so with an auth broker
 omp probes the provider's accounts from this machine instead of using the broker's usage reports.
+If `ranking` replaces a built-in strategy, load the extension on the broker host too (see
+[`auth.broker.extensions`](./auth-broker-gateway.md)); otherwise the broker can still clear this
+provider's usage blocks by the built-in strategy.
 
 ```ts
 pi.registerProvider("my-provider", {
