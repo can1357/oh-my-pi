@@ -4,7 +4,7 @@ import { SearchProviderError } from "../types";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
-import { withHardTimeout } from "./utils";
+import { type FanOutDeadlines, fanOutWithDeadlines, withHardTimeout } from "./utils";
 
 /**
  * Credential-free engines the Public Web aggregate fans out to. Order is the
@@ -41,10 +41,7 @@ const SOFT_DEADLINE_MS = 5_000;
 const HARD_DEADLINE_MS = 30_000;
 
 /** Deadline overrides — test seam; production callers use the defaults. */
-export interface PublicWebDeadlines {
-	softMs?: number;
-	hardMs?: number;
-}
+export type PublicWebDeadlines = Partial<FanOutDeadlines>;
 
 /** Accumulator for one deduplicated URL across engines. */
 interface MergedSource {
@@ -104,21 +101,17 @@ function mergeSources(merged: Map<string, MergedSource>, sources: readonly Searc
  * cross-engine consensus (how many engines returned them), then by best
  * per-engine rank.
  *
- * The fan-out races three exits and returns at the earliest: every engine
- * settled; the soft deadline elapsed with at least one success in hand; the
- * hard deadline elapsed regardless. If the soft deadline fires before any
- * engine has delivered, the aggregate keeps waiting (up to the hard cap) for
- * the first success, so a slow field degrades to fewer engines rather than
- * an empty answer. Stragglers are aborted once the race resolves. Individual
- * engine failures (bot challenges, timeouts) are tolerated; the call fails
- * only when every engine fails.
+ * The fan-out ({@link fanOutWithDeadlines}) returns once every engine
+ * settled, the soft deadline elapsed with at least one success in hand, or
+ * the hard deadline elapsed; a slow field degrades to fewer engines rather
+ * than an empty answer, and stragglers are aborted. Individual engine
+ * failures (bot challenges, timeouts) are tolerated; the call fails only
+ * when every engine fails.
  */
 export async function searchPublicWeb(
 	params: SearchParams,
 	deadlines: PublicWebDeadlines = {},
 ): Promise<SearchResponse> {
-	const softMs = deadlines.softMs ?? SOFT_DEADLINE_MS;
-	const hardMs = deadlines.hardMs ?? HARD_DEADLINE_MS;
 	const numResults = clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
 	const engineIds = PUBLIC_ENGINE_IDS;
 	// `provider` constructs this class in its static registry; defer the reverse
@@ -126,46 +119,29 @@ export async function searchPublicWeb(
 	const { formatSearchProviderFailures, getSearchProvider } = await import("../provider");
 
 	// Each engine composes its own per-request ceiling on top of the shared
-	// hard deadline; the straggler controller lets the aggregate cancel
-	// still-running engines once it decides to return.
-	const straggler = new AbortController();
-	const signal = AbortSignal.any([withHardTimeout(params.signal, params.timeoutMs), straggler.signal]);
-
-	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
-	const responses: (SearchResponse | undefined)[] = new Array(engineIds.length);
-	const failures: { provider: { id: SearchProviderId; label: string }; error: unknown }[] = [];
-	const firstSuccess = Promise.withResolvers<void>();
-	const all = Promise.all(
-		engineIds.map(async (id, index) => {
-			try {
-				const provider = await getSearchProvider(id);
-				responses[index] = await provider.search({ ...params, signal });
-				firstSuccess.resolve();
-			} catch (error) {
-				failures.push({ provider: { id, label: id }, error });
-			}
+	// hard deadline; the fan-out cancels still-running engines once it returns.
+	const { results, failures } = await fanOutWithDeadlines(
+		engineIds.map(id => async (signal: AbortSignal) => {
+			const provider = await getSearchProvider(id);
+			return provider.search({ ...params, signal });
 		}),
+		withHardTimeout(params.signal, params.timeoutMs),
+		{ softMs: deadlines.softMs ?? SOFT_DEADLINE_MS, hardMs: deadlines.hardMs ?? HARD_DEADLINE_MS },
 	);
-
-	await Promise.race([all, Bun.sleep(softMs)]);
-	if (!responses.some(response => response !== undefined) && failures.length < engineIds.length) {
-		await Promise.race([all, firstSuccess.promise, Bun.sleep(Math.max(0, hardMs - softMs))]);
-	}
-	straggler.abort();
 
 	// Merge in engine-priority order (not settlement order) so ranking
 	// tiebreaks stay deterministic.
 	const merged = new Map<string, MergedSource>();
-	for (const response of responses) {
+	for (const response of results) {
 		if (response) mergeSources(merged, response.sources);
 	}
 
 	if (merged.size === 0 && failures.length === engineIds.length) {
-		throw new SearchProviderError(
-			"public",
-			`All public engines failed: ${formatSearchProviderFailures(failures)}`,
-			503,
-		);
+		const named = failures.map(({ index, error }) => ({
+			provider: { id: engineIds[index], label: engineIds[index] },
+			error,
+		}));
+		throw new SearchProviderError("public", `All public engines failed: ${formatSearchProviderFailures(named)}`, 503);
 	}
 
 	const sources = [...merged.values()]
