@@ -11,7 +11,7 @@
 ### Fixed
 
 - Soft compaction rejects blank history or turn summaries before they can replace the original conversation ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
-- Cancelling a compaction now aborts split-turn and short summaries before they start, instead of dispatching a request that reports partial or empty output ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat))
+- Cancelling a compaction no longer starts a split-turn or short summary request after the cancellation ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat))
 ### Fixed
 
 - Shake and tool-output pruning presets now keep answered `ask` calls and their results ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
