@@ -144,12 +144,17 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				return { text: view, details: view === patch ? undefined : { patch } };
 			}
 			case "only":
-				return { text: `${draft.only(params.globs)}\n${draft.summary()}`, details: undefined };
 			case "take":
 			case "drop": {
-				const target = { path: params.path, units: params.units, grep: params.grep };
-				const message = params.action === "take" ? draft.take(target) : draft.drop(target);
-				return { text: `${message}\n${draft.summary()}`, details: undefined };
+				let message: string;
+				if (params.action === "only") {
+					message = draft.only(params.globs);
+				} else {
+					const target = { path: params.path, units: params.units, grep: params.grep };
+					message = params.action === "take" ? draft.take(target) : draft.drop(target);
+				}
+				const summary = draft.summary();
+				return { text: `${message}\n${summary}`, details: { summary } };
 			}
 			case "commit": {
 				const outcome = await commitSelection(
@@ -176,7 +181,7 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				const lines = [`[${draft.branch ?? "HEAD"} ${outcome.sha.slice(0, 10)}] ${outcome.subject}`];
 				if (outcome.amended) {
 					lines.push(
-						`amended ${outcome.amended.slice(0, 10)} (parent ${outcome.parent?.slice(0, 10) ?? "none, root commit"})`,
+						`amended ${outcome.amended.slice(0, 10)} (parent ${outcome.parent?.slice(0, 10) ?? "none, root commit"})${outcome.messageOnly ? "; message only, no changes added" : ""}`,
 					);
 				}
 				lines.push(`${outcome.paths.length} path(s): ${outcome.paths.join(", ")}`);
@@ -184,8 +189,10 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				if (placedOn && placedOn !== draft.head) {
 					lines.push(`HEAD had moved to ${placedOn.slice(0, 10)}; the selection applied cleanly on top.`);
 				}
-				lines.push(...outcome.indexNotes, "", "Remaining:", remaining.summary());
-				return { text: lines.join("\n"), details: { ...outcome, remaining: describe(remaining) } };
+				const summary = remaining.summary();
+				lines.push(...outcome.indexNotes, "", "Remaining:", summary);
+				const receipt = { ...outcome, remaining: describe(remaining) };
+				return { text: lines.join("\n"), details: { summary, receipt } };
 			}
 		}
 	};

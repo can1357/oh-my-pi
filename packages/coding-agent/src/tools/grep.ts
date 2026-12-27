@@ -63,8 +63,9 @@ import {
 import { RACY_STAMP_WINDOW_MS } from "./racy-stamp";
 import { approvalRootCandidates, searchApprovalDetails } from "./search-approval-targets";
 import { exclusionAwareApprovalCacheTargets, exclusionsForRoot, isExclusionEntry } from "./search-exclusions";
+import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-ranges";
-import { isReadableUrlPath, splitPathAndSel } from "./details/read";
+import { isReadableUrlPath } from "./details/read";
 import { toPathList } from "../utils/render-utils";
 import { isRawSelector } from "./read-selector";
 import { formatCodeFrameLine } from "../utils/render-utils";
@@ -752,6 +753,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						let limitReached = false;
 						let totalMatches = 0;
 						let filesSearched = 0;
+						let literalFallback: string | undefined;
 						const targets = exactFilePaths
 							? exactFilePaths.map(filePath => ({
 									basePath: filePath,
@@ -785,6 +787,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								},
 								undefined,
 							);
+							literalFallback ??= targetResult.literalFallback;
 							skippedOversizedCount += targetResult.skippedOversized ?? 0;
 							for (const binaryPath of targetResult.binaryMatches ?? []) {
 								const absolute = resolveSearchResultPath(target.basePath, binaryPath);
@@ -814,6 +817,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							filesWithMatches: new Set(matches.map(match => match.path)).size,
 							filesSearched: exactFilePaths ? exactFilePaths.length : filesSearched,
 							limitReached,
+							literalFallback,
 						};
 					} else {
 						result = await grep(
@@ -954,11 +958,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						rangesByMatch.set(kept, ranges);
 					}
 					result = {
+						...result,
 						matches: filteredMatches,
 						totalMatches: filteredMatches.length,
 						filesWithMatches: new Set(filteredMatches.map(match => match.path)).size,
-						filesSearched: result.filesSearched,
-						limitReached: result.limitReached,
 					};
 				}
 				if (archiveDisplayMap.size > 0) {
@@ -1104,8 +1107,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				const missingPathsForNote = missingPaths.filter(p => !archiveUnreadablePaths.has(p));
 				const missingPathsNote =
 					missingPathsForNote.length > 0 ? `Skipped missing paths: ${missingPathsForNote.join(", ")}` : undefined;
+				const literalFallbackNote = result.literalFallback
+					? `[Invalid regex (${sanitizeText(result.literalFallback)}); searched as literal text]`
+					: undefined;
 				const warningNote =
-					[missingPathsNote, archiveNote, oversizedNote, oversizedScanNote, binaryMatchNote]
+					[literalFallbackNote, missingPathsNote, archiveNote, oversizedNote, oversizedScanNote, binaryMatchNote]
 						.filter((s): s is string => Boolean(s))
 						.join("\n") || undefined;
 				if (selectedMatches.length === 0) {

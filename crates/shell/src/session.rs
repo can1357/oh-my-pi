@@ -1618,8 +1618,8 @@ mod tests {
 		}
 	}
 
-	/// A job, or one nested in it, that outlives the run that started it has
-	/// all its output readable once it settles.
+	/// A job that outlives the run that started it has all its output readable
+	/// once it settles, including that of a nested job it waited for.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn settled_job_output_is_complete_after_its_run_ended() {
 		let dir = tempfile::tempdir().unwrap();
@@ -1635,19 +1635,15 @@ mod tests {
 			assert_eq!(result.outcome.units.len(), 1, "round {round}");
 			std::fs::write(&gate, []).unwrap();
 			let job = result.outcome.units[0].token;
-			loop {
-				let (token, ..) = settled(&rx).await;
-				let lines = u
-					.streams(token)
-					.unwrap()
-					.read_lines(0, 1, 1, true, 256)
-					.unwrap();
-				assert_eq!((lines.total, lines.lines), (300, vec!["300".to_owned()]), "round {round}");
-				u.release(token);
-				if token == job {
-					break;
-				}
-			}
+			let (token, ..) = settled(&rx).await;
+			assert_eq!(token, job, "round {round}");
+			let lines = u
+				.streams(job)
+				.unwrap()
+				.read_lines(0, 1, 1, true, 256)
+				.unwrap();
+			assert_eq!((lines.total, lines.lines), (600, vec!["300".to_owned()]), "round {round}");
+			u.release(job);
 		}
 		// A flush whose wake is lost waits out `MAX_PARK`, a second each round.
 		assert!(start.elapsed() < MAX_PARK * 50, "settling stalled");
