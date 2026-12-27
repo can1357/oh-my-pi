@@ -117,6 +117,7 @@ import {
 	isTemplateKwargReasoningEffortRenderFailure,
 	type OpenAIReasoningEffortFallback,
 	type OpenAIReasoningEffortFallbackState,
+	readOpenAIReasoningEffort,
 	rememberOpenAIReasoningEffortFallback,
 	resolveOpenAIReasoningEffortFallback,
 } from "./openai-reasoning-fallback";
@@ -1082,7 +1083,7 @@ const streamOpenAICompletionsOnce = (
 			);
 			const premiumRequestsTotal = copilotPremiumRequests;
 			let appliedStrictTools = false;
-			const requestReasoningEffortFallbacks = new Map<string, OpenAIReasoningEffortFallback>();
+			const requestReasoningEffortFallbacks = createOpenAIReasoningEffortFallbackState();
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let activeReasoningEffortFallbackKey: string | undefined;
 			let activeRequestParams: OpenAICompletionsParams | undefined;
@@ -1117,12 +1118,22 @@ const streamOpenAICompletionsOnce = (
 				const reasoningEffortFallbackKey = builtParams.reasoningEffortFallbackAllowed
 					? createOpenAIReasoningEffortFallbackKey("chat-completions", trimmedBaseUrl, params.model)
 					: undefined;
-				const requestReasoningEffortFallback =
-					reasoningEffortFallbackKey === undefined
-						? undefined
-						: requestReasoningEffortFallbacks.has(reasoningEffortFallbackKey)
-							? requestReasoningEffortFallbacks.get(reasoningEffortFallbackKey)
-							: getOpenAIReasoningEffortFallback(providerSessionState, reasoningEffortFallbackKey);
+				let requestReasoningEffortFallback: OpenAIReasoningEffortFallback | undefined;
+				if (reasoningEffortFallbackKey !== undefined) {
+					const requestEffort = readOpenAIReasoningEffort(params);
+					requestReasoningEffortFallback = getOpenAIReasoningEffortFallback(
+						requestReasoningEffortFallbacks,
+						reasoningEffortFallbackKey,
+						requestEffort,
+					);
+					if (requestReasoningEffortFallback === undefined) {
+						requestReasoningEffortFallback = getOpenAIReasoningEffortFallback(
+							providerSessionState,
+							reasoningEffortFallbackKey,
+							requestEffort,
+						);
+					}
+				}
 				if (requestReasoningEffortFallback !== undefined) {
 					applyOpenAIReasoningEffortFallback(params, requestReasoningEffortFallback);
 				}
@@ -1249,10 +1260,16 @@ const streamOpenAICompletionsOnce = (
 							})
 						: undefined;
 				if (reasoningEffortFallback !== undefined && activeReasoningEffortFallbackKey) {
+					const rejectedEffort = readOpenAIReasoningEffort(activeRequestParams);
 					const retryMarker = `${activeReasoningEffortFallbackKey}:${String(reasoningEffortFallback)}`;
 					if (attemptedReasoningEffortFallbacks.has(retryMarker)) throw error;
 					attemptedReasoningEffortFallbacks.add(retryMarker);
-					requestReasoningEffortFallbacks.set(activeReasoningEffortFallbackKey, reasoningEffortFallback);
+					rememberOpenAIReasoningEffortFallback(
+						requestReasoningEffortFallbacks,
+						activeReasoningEffortFallbackKey,
+						reasoningEffortFallback,
+						rejectedEffort,
+					);
 					openaiStream = await createCompletionsStream();
 					// Explicit-disable fallbacks stay per-request so a reasoning-off
 					// side request cannot downgrade later normal turns sharing
@@ -1262,6 +1279,7 @@ const streamOpenAICompletionsOnce = (
 							providerSessionState,
 							activeReasoningEffortFallbackKey,
 							reasoningEffortFallback,
+							rejectedEffort,
 						);
 					}
 				} else if (

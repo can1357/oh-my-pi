@@ -895,7 +895,7 @@ const streamOpenAIResponsesOnce = (
 					resetOpenAIResponsesChainState(chainState);
 				}
 			}
-			const requestReasoningEffortFallbacks = new Map<string, OpenAIReasoningEffortFallback>();
+			const requestReasoningEffortFallbacks = createOpenAIReasoningEffortFallbackState();
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let pendingReasoningEffortFallback:
 				| { key: string; fallback: OpenAIReasoningEffortFallback; rejectedEffort: string | undefined }
@@ -908,11 +908,18 @@ const streamOpenAIResponsesOnce = (
 					resolvedBaseUrl,
 					typeof requestParams.model === "string" ? requestParams.model : model.id,
 				);
-				const requestReasoningEffortFallback = requestReasoningEffortFallbacks.has(fallbackKey)
-					? requestReasoningEffortFallbacks.get(fallbackKey)
-					: getOpenAIReasoningEffortFallback(providerSessionState, fallbackKey);
+				const requestEffort = readOpenAIReasoningEffort(requestParams);
+				const requestFallback = getOpenAIReasoningEffortFallback(
+					requestReasoningEffortFallbacks,
+					fallbackKey,
+					requestEffort,
+				);
+				const requestReasoningEffortFallback =
+					requestFallback !== undefined
+						? requestFallback
+						: getOpenAIReasoningEffortFallback(providerSessionState, fallbackKey, requestEffort);
 				if (requestReasoningEffortFallback !== undefined) {
-					applyOpenAIReasoningEffortFallback(requestParams, requestReasoningEffortFallback);
+					applyOpenAIReasoningEffortFallback(requestParams, requestReasoningEffortFallback, requestEffort);
 				}
 				return fallbackKey;
 			};
@@ -955,6 +962,7 @@ const streamOpenAIResponsesOnce = (
 					disableStrictTools,
 					attemptContext.dropEncryptedReasoning,
 					additionalToolsRejected,
+					resolvedBaseUrl,
 				);
 				const { params, trailingScaffoldingItems } = builtParams;
 				wireToolNames = builtParams.toolNamesByWire;
@@ -1188,6 +1196,7 @@ const streamOpenAIResponsesOnce = (
 										providerSessionState,
 										pendingReasoningEffortFallback.key,
 										pendingReasoningEffortFallback.fallback,
+										pendingReasoningEffortFallback.rejectedEffort,
 									);
 									if (routingSessionId !== undefined && providerSessionState) {
 										const controlState = providerSessionState.effortControls.get(
@@ -1216,13 +1225,18 @@ const streamOpenAIResponsesOnce = (
 										})
 									: undefined;
 							if (reasoningEffortFallback !== undefined && activeReasoningEffortFallbackKey) {
+								const rejectedEffort = readOpenAIReasoningEffort(activeRequestParams);
 								const retryMarker = `${activeReasoningEffortFallbackKey}:${String(reasoningEffortFallback)}`;
 								if (attemptedReasoningEffortFallbacks.has(retryMarker)) throw error;
 								attemptedReasoningEffortFallbacks.add(retryMarker);
-								const rejectedEffort = readOpenAIReasoningEffort(activeRequestParams);
-								requestReasoningEffortFallbacks.set(activeReasoningEffortFallbackKey, reasoningEffortFallback);
-								applyOpenAIReasoningEffortFallback(chained.params, reasoningEffortFallback);
-								applyOpenAIReasoningEffortFallback(activeParams, reasoningEffortFallback);
+								rememberOpenAIReasoningEffortFallback(
+									requestReasoningEffortFallbacks,
+									activeReasoningEffortFallbackKey,
+									reasoningEffortFallback,
+									rejectedEffort,
+								);
+								applyOpenAIReasoningEffortFallback(chained.params, reasoningEffortFallback, rejectedEffort);
+								applyOpenAIReasoningEffortFallback(activeParams, reasoningEffortFallback, rejectedEffort);
 								capturePendingLiveRoot(chained.params);
 								activeRawRequestDump.body = chained.params;
 								pendingReasoningEffortFallback = {
@@ -1320,6 +1334,7 @@ const streamOpenAIResponsesOnce = (
 								forceDisableStrictTools,
 								attemptContext.dropEncryptedReasoning,
 								additionalToolsRejected,
+								resolvedBaseUrl,
 							);
 							const currentParams = currentBuilt.params;
 							recordResponsesToolControls(output, currentBuilt.responsesToolControls);
@@ -1904,6 +1919,7 @@ export function buildParams(
 	disableStrictToolsOverride = false,
 	dropEncryptedReasoning = false,
 	disableAdditionalTools = false,
+	resolvedFallbackBaseUrl?: string,
 ): {
 	params: OpenAIResponsesSamplingParams;
 	trailingScaffoldingItems: number;
@@ -2141,7 +2157,7 @@ export function buildParams(
 	if (model.reasoningMode && !options?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
-	applyResponsesStableEffort(model, params, messages, options, providerSessionState);
+	applyResponsesStableEffort(model, params, messages, options, providerSessionState, resolvedFallbackBaseUrl);
 
 	if (model.compat.isVercelGatewayHost) {
 		applyVercelResponsesCacheControls(params, model.compat, cacheRetention);
@@ -2185,6 +2201,7 @@ function applyResponsesStableEffort(
 	input: ResponseInput,
 	options: OpenAIResponsesOptions | undefined,
 	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
+	resolvedFallbackBaseUrl?: string,
 ): void {
 	if (!model.compat.supportsConfigurationUpdate || model.reasoningMode === "pro" || !providerSessionState) return;
 	const reasoning = params.reasoning;
@@ -2193,16 +2210,18 @@ function applyResponsesStableEffort(
 	if (effort === undefined || effort === null || effort === "none") return;
 	const sessionId = getOpenAIResponsesRoutingSessionId(options);
 	if (!sessionId) return;
-	const fallbackBaseUrl = (model.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
-	const rememberedFallback = getOpenAIReasoningEffortFallback(
-		providerSessionState,
-		createOpenAIReasoningEffortFallbackKey(
-			"responses",
-			fallbackBaseUrl,
-			typeof params.model === "string" ? params.model : model.id,
-		),
+	const fallbackBaseUrl = (resolvedFallbackBaseUrl ?? model.baseUrl ?? "https://api.openai.com/v1").replace(
+		/\/+$/,
+		"",
 	);
+	const fallbackKey = createOpenAIReasoningEffortFallbackKey(
+		"responses",
+		fallbackBaseUrl,
+		typeof params.model === "string" ? params.model : model.id,
+	);
+	const rememberedFallback = getOpenAIReasoningEffortFallback(providerSessionState, fallbackKey);
 	if (rememberedFallback === null) return;
+	const rememberedEffortFallback = getOpenAIReasoningEffortFallback(providerSessionState, fallbackKey, effort);
 	const state = resolveOpenAIEffortControlState(
 		providerSessionState.effortControls,
 		id => `${model.baseUrl ?? ""}\u0000${model.id}\u0000${id}`,
@@ -2213,6 +2232,9 @@ function applyResponsesStableEffort(
 			? peekOpenAIResponsesProviderSessionState(model, options.parentProviderSessionState)?.effortControls
 			: providerSessionState.effortControls,
 	);
+	if (typeof rememberedEffortFallback === "string" && isResponsesStableEffort(rememberedEffortFallback)) {
+		applyEffortFallbackToControlState(state, effort, rememberedEffortFallback);
+	}
 	params.reasoning = {
 		...reasoning,
 		effort: planStableOpenAIEffort(state, input, effort, minimizedResponsesEffort(model, options)),

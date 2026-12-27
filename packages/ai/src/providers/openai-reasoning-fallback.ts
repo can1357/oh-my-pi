@@ -52,8 +52,20 @@ export function clearOpenAIReasoningEffortFallbackState(state: OpenAIReasoningEf
 export function getOpenAIReasoningEffortFallback(
 	state: OpenAIReasoningEffortFallbackState | undefined,
 	key: string,
+	rejectedEffort?: string,
 ): OpenAIReasoningEffortFallback | undefined {
-	return state?.reasoningEffortFallbacks.get(key);
+	const fallbacks = state?.reasoningEffortFallbacks;
+	if (!fallbacks) return undefined;
+	const fallback = fallbacks.get(key);
+	// Reasoning-unsupported is model-wide and wins over every effort-specific
+	// remap. String fallbacks otherwise apply only to their rejected effort;
+	// the kwargs-spelling marker remains model-wide.
+	if (fallback === null) return null;
+	if (rejectedEffort !== undefined) {
+		const scoped = fallbacks.get(scopeOpenAIReasoningEffortFallbackKey(key, rejectedEffort));
+		if (scoped !== undefined) return scoped;
+	}
+	return rejectedEffort !== undefined && typeof fallback === "string" ? undefined : fallback;
 }
 
 /** @internal */
@@ -61,8 +73,14 @@ export function rememberOpenAIReasoningEffortFallback(
 	state: OpenAIReasoningEffortFallbackState | undefined,
 	key: string,
 	fallback: OpenAIReasoningEffortFallback,
+	rejectedEffort?: string,
 ): void {
-	state?.reasoningEffortFallbacks.set(key, fallback);
+	const storageKey = typeof fallback === "string" ? scopeOpenAIReasoningEffortFallbackKey(key, rejectedEffort) : key;
+	state?.reasoningEffortFallbacks.set(storageKey, fallback);
+}
+
+function scopeOpenAIReasoningEffortFallbackKey(key: string, rejectedEffort: string | undefined): string {
+	return rejectedEffort === undefined ? key : `${key}:${rejectedEffort}`;
 }
 
 /** @internal */
@@ -70,17 +88,32 @@ export function createOpenAIReasoningEffortFallbackKey(
 	endpoint: "chat-completions" | "responses" | "azure-responses",
 	baseUrl: string | undefined,
 	wireModelId: string | undefined,
+	rejectedEffort?: string,
 ): string {
-	return `${endpoint}:${baseUrl ?? ""}:${wireModelId ?? ""}`;
+	return scopeOpenAIReasoningEffortFallbackKey(`${endpoint}:${baseUrl ?? ""}:${wireModelId ?? ""}`, rejectedEffort);
 }
 
 /** @internal */
 export function readOpenAIReasoningEffort(params: unknown): string | undefined {
 	if (!isRecord(params)) return undefined;
+	const configurationUpdateEffort = readConfigurationUpdateReasoningEffort(params);
+	if (configurationUpdateEffort !== undefined) return configurationUpdateEffort;
 	if (typeof params.reasoning_effort === "string") return params.reasoning_effort;
 	const reasoning = params.reasoning;
 	if (isRecord(reasoning) && typeof reasoning.effort === "string") return reasoning.effort;
 	return readTemplateKwargReasoningEffort(params);
+}
+
+function readConfigurationUpdateReasoningEffort(params: Record<string, unknown>): string | undefined {
+	const input = params.input;
+	if (!Array.isArray(input)) return undefined;
+	for (let index = input.length - 1; index >= 0; index--) {
+		const item: unknown = input[index];
+		if (!isRecord(item) || item.type !== "configuration_update") continue;
+		const reasoning = item.reasoning;
+		if (isRecord(reasoning) && typeof reasoning.effort === "string") return reasoning.effort;
+	}
+	return undefined;
 }
 
 function readTemplateKwargReasoningEffort(params: Record<string, unknown>): string | undefined {
@@ -108,8 +141,39 @@ function deleteReasoningEffort(reasoning: Record<string, unknown>, parent: Recor
 	return true;
 }
 
+function applyConfigurationUpdateReasoningEffortFallback(
+	params: Record<string, unknown>,
+	rejectedEffort: string | undefined,
+	fallback: string | null,
+): boolean {
+	const input = params.input;
+	if (!Array.isArray(input) || rejectedEffort === undefined) return false;
+	let changed = false;
+	for (let index = input.length - 1; index >= 0; index--) {
+		const item: unknown = input[index];
+		if (!isRecord(item) || item.type !== "configuration_update") continue;
+		const reasoning = item.reasoning;
+		if (!isRecord(reasoning) || typeof reasoning.effort !== "string") continue;
+		// A null fallback disables reasoning model-wide, so no effort update may
+		// remain. A string fallback remaps only the rejected effort; other
+		// updates and the pinned request-level baseline stay byte-stable.
+		if (fallback === null) {
+			input.splice(index, 1);
+		} else {
+			if (reasoning.effort !== rejectedEffort) continue;
+			reasoning.effort = fallback;
+		}
+		changed = true;
+	}
+	return changed;
+}
+
 /** @internal */
-export function applyOpenAIReasoningEffortFallback(params: unknown, fallback: OpenAIReasoningEffortFallback): boolean {
+export function applyOpenAIReasoningEffortFallback(
+	params: unknown,
+	fallback: OpenAIReasoningEffortFallback,
+	rejectedEffortOverride?: string,
+): boolean {
 	if (!isRecord(params)) return false;
 	if (fallback === STRIP_TEMPLATE_KWARG_REASONING_EFFORT) {
 		const kwargs = params.chat_template_kwargs;
@@ -122,8 +186,12 @@ export function applyOpenAIReasoningEffortFallback(params: unknown, fallback: Op
 		if (typeof params.reasoning_effort !== "string") params.reasoning_effort = effort;
 		return true;
 	}
-	let changed = false;
-	if (typeof params.reasoning_effort === "string") {
+	const configurationUpdateEffort = readConfigurationUpdateReasoningEffort(params);
+	const rejectedEffort = rejectedEffortOverride ?? configurationUpdateEffort ?? readOpenAIReasoningEffort(params);
+	let changed = applyConfigurationUpdateReasoningEffortFallback(params, rejectedEffort, fallback);
+	const matchesRejectedEffort = (effort: string): boolean =>
+		fallback === null || configurationUpdateEffort === undefined || effort === rejectedEffort;
+	if (typeof params.reasoning_effort === "string" && matchesRejectedEffort(params.reasoning_effort)) {
 		if (fallback === null) {
 			delete params.reasoning_effort;
 		} else {
@@ -132,7 +200,7 @@ export function applyOpenAIReasoningEffortFallback(params: unknown, fallback: Op
 		changed = true;
 	}
 	const reasoning = params.reasoning;
-	if (isRecord(reasoning) && typeof reasoning.effort === "string") {
+	if (isRecord(reasoning) && typeof reasoning.effort === "string" && matchesRejectedEffort(reasoning.effort)) {
 		if (fallback === null) {
 			changed = deleteReasoningEffort(reasoning, params) || changed;
 		} else {
@@ -143,7 +211,11 @@ export function applyOpenAIReasoningEffortFallback(params: unknown, fallback: Op
 	// Keep the Qwen template kwarg twin in lockstep — a value remap or drop
 	// must not leave a stale effort for kwargs-reading renderers.
 	const kwargs = params.chat_template_kwargs;
-	if (isRecord(kwargs) && typeof kwargs.reasoning_effort === "string") {
+	if (
+		isRecord(kwargs) &&
+		typeof kwargs.reasoning_effort === "string" &&
+		matchesRejectedEffort(kwargs.reasoning_effort)
+	) {
 		if (fallback === null) {
 			deleteTemplateKwargReasoningEffort(kwargs, params);
 		} else {
