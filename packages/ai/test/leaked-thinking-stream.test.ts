@@ -385,6 +385,22 @@ describe("wrapLeakedThinkingStream", () => {
 		expect(thinks(result).map(block => block.thinkingSignature)).toEqual([signature]);
 	});
 
+	it("keeps the title flag a delta sets and the narration flag the block's end sets", async () => {
+		// Live status reads `titles` mid-stream; Anthropic names narration in the closing signature.
+		const { result } = await run(s =>
+			s
+				.emit("thinking_delta", 0, "Running tests", { titles: true })
+				.emit("thinking_end", 0, "", { thinkingSignature: "sig-title" })
+				.emit("thinking_delta", 1, "The build is running.")
+				.emit("thinking_end", 1, "", { thinkingSignature: "sig-prose", narration: true })
+				.done(),
+		);
+		expect(thinks(result)).toMatchObject([
+			{ thinking: "Running tests", titles: true },
+			{ thinking: "The build is running.", narration: true },
+		]);
+	});
+
 	it("emits a late native thinking signature by source index after later blocks start", async () => {
 		const call: ToolCall = { type: "toolCall", id: "call_between", name: "read", arguments: {} };
 		const { events, result } = await run(s =>

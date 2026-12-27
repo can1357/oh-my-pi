@@ -63,18 +63,24 @@ bun install -g @oh-my-pi/pi-coding-agent
 **Nix**
 
 ```sh
-# Run without installing
-nix run github:can1357/oh-my-pi
+# Run the prebuilt release on Linux or macOS (x86_64 and ARM64)
+nix run github:can1357/oh-my-pi/nix-release
 
 # Or install into the active profile (Nix < 2.30: `nix profile install`)
-nix profile add github:can1357/oh-my-pi
+nix profile add github:can1357/oh-my-pi/nix-release
+
+# Compile from source instead. Replace main with a beta tag or commit to pin it.
+nix run github:can1357/oh-my-pi/main
 ```
 
-Flake consumers can use `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, or `homeManagerModules.default`. A Home Manager configuration can install OMP and own its settings declaratively:
+The `nix-release` branch tracks stable releases. Commit your `flake.lock` to keep the same version across machines. Run `nix flake update omp` to upgrade without editing the URL.
+
+Both the release and source flakes expose `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, and `homeManagerModules.default` (including `cudaSupport` and `withWaylandScreencast` overrides on Linux). For example, with Home Manager:
 
 ```nix
 {
-  inputs.omp.url = "github:can1357/oh-my-pi";
+  inputs.omp.url = "github:can1357/oh-my-pi/nix-release";
+  # To compile from source instead, set the URL to "github:can1357/oh-my-pi/main".
 
   # In your Home Manager module:
   imports = [ inputs.omp.homeManagerModules.default ];
@@ -617,6 +623,8 @@ mcp:
 ```
 
 Use `--no-extensions` to skip ambient extension discovery; or use `--trusted-extension /absolute/path/to/file.ts` for an exact extension allowlist. `--no-tools` disables built-in tools, but project tool modules remain a separate discovery surface. These flags narrow inputs without changing the repository-trust model.
+
+To work on code you do not trust, such as a stranger's pull request, start omp from a directory you control and point it at the checkout: `omp --cwd /path/to/checkout --untrusted-project`. omp then ignores every project input listed above, including context files and `SYSTEM.md`, and turns LSP off; your user-level configuration still applies. Start it elsewhere because Bun and omp read `.env` and `bunfig.toml` from the launch directory before any flag is parsed. Relative paths in `--config`, `--extension` and your user-level configuration resolve against the agent directory (`~/.omp/agent`) instead of the project, so pass absolute ones. The flag does not sandbox the agent: commands it runs, such as the project's tests, still execute the project's code.
 
 ---
 

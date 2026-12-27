@@ -31,7 +31,7 @@ import { canonicalKeyId, type KeyId } from "../../config/keybindings/key-id";
 import { KeybindingsManager } from "../../config/keybindings/keybindings";
 import { KEYBINDINGS, type Keybinding } from "../../config/keybindings/app-keybindings";
 import { appApproveKeys, appFollowUpKeys } from "../../config/keybindings/matchers";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isProjectTrusted, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
@@ -43,7 +43,7 @@ import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
-import { ApprovalBroker } from "../../tools/approval";
+import { ApprovalBroker, type ApprovalMode } from "../../tools/approval";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -574,11 +574,13 @@ export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner 
 		if (!extensionRunner.hasHandlers("session_shutdown")) return false;
 		await extensionRunner.emit({
 			type: "session_shutdown",
+			reason: "shutdown",
 		});
 		return true;
 	} finally {
 		extensionRunner.disposeFileFallbacks();
 		extensionRunner.clearManagedTimers();
+		for (const extension of extensionRunner.getLoadedExtensions()) extension.disposeEvents?.();
 		await extensionRunner.closeExtensionAgents();
 	}
 }
@@ -592,6 +594,7 @@ interface ToolRegistrationScope {
 	signal?: AbortSignal;
 	closed: boolean;
 }
+type ToolRegistrationObserver = (tool: RegisteredTool, signal?: AbortSignal) => void | Promise<void>;
 
 /** One extension's place in its delivery queue for one {@link ExtensionRunner.emit} call. */
 interface DeliveryTurn {
@@ -646,6 +649,19 @@ export interface ExtensionHostUIContext extends ExtensionUIContext {
 	setOwnedWidget?(owner: string, key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void;
 }
 
+export interface ExtensionReloadResult {
+	loaded: number;
+	errors: Array<{ path: string; error: string }>;
+}
+
+/**
+ * Imports what a reload will run and returns the step that binds it. Only the returned step may touch
+ * the running extensions: they shut down between the two.
+ */
+type ExtensionReloader = () => Promise<
+	() => Promise<{ extensions: Extension[]; errors: ExtensionReloadResult["errors"] }>
+>;
+
 export class ExtensionRunner {
 	#uiContext: ExtensionHostUIContext;
 	#ownedUi = new Map<string, ExtensionUIContext>();
@@ -668,6 +684,7 @@ export class ExtensionRunner {
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
 	#hasPendingMessagesFn: () => boolean = () => false;
+	#getApprovalModeFn: () => ApprovalMode | undefined = () => undefined;
 	#getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	#compactFn: (instructionsOrOptions?: string | CompactOptions) => Promise<void> = async () => {};
 	#getSystemPromptFn: () => string[] = () => [];
@@ -873,6 +890,11 @@ export class ExtensionRunner {
 		this.#nativeToolResolver = resolve;
 	}
 
+	/** Wires the session's enforced approval mode into `ctx.getApprovalMode()`. */
+	setApprovalModeReader(read: () => ApprovalMode): void {
+		this.#getApprovalModeFn = read;
+	}
+
 	setToolCallPreflight(preflight: ToolCallPreflight | undefined): void {
 		this.#toolCallPreflight = preflight;
 	}
@@ -1014,6 +1036,11 @@ export class ExtensionRunner {
 		return this.sessionManager.getSessionId();
 	}
 
+	/** Whether the live session is still the conversation that had `sessionId` ({@link SessionManager.continuesSession}). */
+	continuesSession(sessionId: string): boolean {
+		return this.sessionManager.continuesSession(sessionId);
+	}
+
 	/**
 	 * Writer for the records the approval gate keeps in this session's file. The gate scopes its
 	 * grants to this runner's session, so its records belong to that same file; the tool context
@@ -1114,12 +1141,10 @@ export class ExtensionRunner {
 		this.#mode = mode;
 		this.#initialized = true;
 
-		// Re-initialize (e.g. a mode switch rewiring UI/runtime actions) must not
-		// accumulate duplicate global registrations — drop the prior generation before
-		// installing this one's trampolines.
+		// Reinitialize without duplicating process-wide registrations. Keep
+		// suspended extensions' fallbacks installed so they can resume in place.
 		this.disposeFileFallbacks();
-		// Suspended extensions keep a (gated) trampoline so resuming them needs no rewire.
-		for (const ext of this.getLoadedExtensions()) this.#installFileFallbacks(ext);
+		for (const extension of this.getLoadedExtensions()) this.#installFileFallbacks(extension);
 
 		// Drain events buffered by emitCredentialDisabled() before initialize ran. The
 		// spread adds the `type` discriminator — `event` is the pi-ai shape (no `type`).
@@ -1459,6 +1484,61 @@ export class ExtensionRunner {
 		return { suspended, resumed };
 	}
 
+	#extensionReloader?: ExtensionReloader;
+	#removeReloadedTools?: (names: string[]) => Promise<void>;
+	#extensionReload?: Promise<ExtensionReloadResult>;
+
+	setExtensionReloader(reloader: ExtensionReloader, removeTools?: (names: string[]) => Promise<void>): void {
+		this.#extensionReloader = reloader;
+		this.#removeReloadedTools = removeTools;
+	}
+
+	/**
+	 * Restart the extension instances while retaining the session and its runtime. The new code is
+	 * imported first, so nothing stops when that fails; an extension that does not load keeps running
+	 * its previous version.
+	 */
+	async reloadExtensions(beforeStart?: () => void): Promise<ExtensionReloadResult | null> {
+		const reloader = this.#extensionReloader;
+		if (!this.#initialized || !reloader) return null;
+		return (this.#extensionReload ??= this.#reloadExtensions(reloader, beforeStart).finally(() => {
+			this.#extensionReload = undefined;
+		}));
+	}
+
+	async #reloadExtensions(reloader: ExtensionReloader, beforeStart?: () => void): Promise<ExtensionReloadResult> {
+		const bind = await reloader();
+		const previous = this.getLoadedExtensions();
+		const hadPresenters = previous.some(extension => extension.transcriptPresenters.length > 0);
+		try {
+			await this.#emitTo(previous, { type: "session_shutdown", reason: "reload" });
+		} finally {
+			this.clearManagedTimers();
+			this.disposeFileFallbacks();
+			for (const extension of previous) {
+				extension.disposeEvents?.();
+				extension.toolRegistrationListeners?.clear();
+			}
+			await this.closeExtensionAgents();
+		}
+
+		const previousToolNames = new Set(this.getAllRegisteredTools().map(tool => tool.definition.name));
+		const result = await bind();
+		for (const { path, error } of result.errors) logger.error("Failed to reload extension", { path, error });
+		this.#loadOrder = undefined;
+		this.#suspendedExtensions.clear();
+		this.extensions.length = 0;
+		beforeStart?.();
+		await this.addExtensions(result.extensions);
+		if (!this.#sessionStartEvent) await this.emit({ type: "session_start" });
+		if (hadPresenters && !result.extensions.some(extension => extension.transcriptPresenters.length > 0)) {
+			notifyTranscriptPresentersChanged();
+		}
+		for (const listener of this.#suspensionListeners) listener();
+		await this.#removeReloadedTools?.([...previousToolNames].filter(name => !this.getRegisteredTool(name)));
+		return { loaded: result.extensions.length, errors: result.errors };
+	}
+
 	/**
 	 * Call `listener` whenever {@link setSuspendedExtensions} suspends or resumes an extension, so
 	 * a UI can redraw what their renderers and link schemes drew. Returns the unsubscribe.
@@ -1493,8 +1573,8 @@ export class ExtensionRunner {
 	 * promises are drained before the lifecycle handler that registered them
 	 * completes, keeping the model tool snapshot and system prompt coherent.
 	 */
-	onToolRegistered(listener: (tool: RegisteredTool, signal?: AbortSignal) => void | Promise<void>): () => void {
-		const subscriptions: Array<{ extension: Extension; listener: ToolRegistrationListener }> = [];
+	onToolRegistered(listener: ToolRegistrationObserver): () => void {
+		const subscriptions = new WeakMap<Extension, ToolRegistrationListener>();
 		const attach = (extension: Extension): ToolRegistrationListener => {
 			const trackRegistration = (pending: Promise<void>): void => {
 				const registrationBarrier = pending.then(
@@ -1538,15 +1618,16 @@ export class ExtensionRunner {
 			};
 			extension.toolRegistrationListeners ??= new Set();
 			extension.toolRegistrationListeners.add(wrapped);
-			subscriptions.push({ extension, listener: wrapped });
+			subscriptions.set(extension, wrapped);
 			return wrapped;
 		};
-		for (const extension of this.extensions) attach(extension);
+		for (const extension of this.getLoadedExtensions()) attach(extension);
 		this.#toolRegistrationSubscribers.add(attach);
 		return () => {
 			this.#toolRegistrationSubscribers.delete(attach);
-			for (const subscription of subscriptions) {
-				subscription.extension.toolRegistrationListeners?.delete(subscription.listener);
+			for (const extension of this.getLoadedExtensions()) {
+				const subscription = subscriptions.get(extension);
+				if (subscription) extension.toolRegistrationListeners?.delete(subscription);
 			}
 		};
 	}
@@ -2193,6 +2274,7 @@ export class ExtensionRunner {
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
+			getApprovalMode: () => this.#getApprovalModeFn(),
 			getContextUsage: () => this.#getContextUsageFn(),
 			getContextBreakdown: () => this.#getContextBreakdownFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
@@ -2202,7 +2284,7 @@ export class ExtensionRunner {
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
 			modelRegistry: this.modelRegistry,
-			isProjectTrusted: () => true,
+			isProjectTrusted,
 			agent,
 			get model() {
 				return getModel();

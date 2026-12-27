@@ -2291,11 +2291,8 @@ function openLiveSteering(
 			const userMessages: UserMessage[] = [];
 			for (const message of converted) {
 				if (message.role !== "user") return undefined;
-				// Media waits for the next request: its budgets (images, decoded audio) apply to the whole context there.
-				if (
-					typeof message.content !== "string" &&
-					message.content.some(part => part.type === "image" || part.type === "audio")
-				) {
+				// Media waits for the next request: its budgets (images, audio, video) apply to the whole context there.
+				if (typeof message.content !== "string" && message.content.some(part => part.type !== "text")) {
 					return undefined;
 				}
 				userMessages.push(message);
@@ -2349,6 +2346,7 @@ async function prepareProviderCall(
 		messages: normalizedMessages,
 		tools: wire ? [...wire.tools] : normalizeTools(context.tools, toolOptions),
 	};
+	if (wire?.superseded) llmContext.supersededTools = [...wire.superseded];
 	// Before the transform too, so a request-size clamp in it measures the withdrawn definitions the provider
 	// re-declares; recomputed below against what the transform returns. Standby tools are normalized like
 	// `tools`, so a standby tool's definition matches the one it is sent with once active.
@@ -2385,6 +2383,7 @@ async function prepareProviderCall(
 			messages: encodeInbandToolHistory(llmContext.messages, withheldDialect, llmContext.tools, model),
 			tools: undefined,
 			inactiveTools: undefined,
+			supersededTools: undefined,
 		};
 	}
 	// After `transformProviderContext`, so the recorded definitions are exactly what the provider receives.
