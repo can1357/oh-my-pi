@@ -754,6 +754,31 @@ describe("wait", () => {
 		expect(text).not.toContain("delivered by this wait");
 	});
 
+	// Each read of a worker's row is its own call to main, where the row can expire in between.
+	test("reports a result's images with its text when the row expires after the first read", async () => {
+		const image = { type: "image" as const, mimeType: "image/png", data: "cGl4ZWw=" };
+		const manager = quietManager();
+		const parked = parkDeliveries(manager);
+		const id = manager.register(
+			"eval",
+			"plot",
+			async ({ reportProgress }) => {
+				await reportProgress("plot ready", { images: [image] });
+				return "plot ready";
+			},
+			{ ownerId: "Main" },
+		);
+		await parked.entered;
+		const job = manager.getJob(id)!;
+		const getJob = vi.fn().mockReturnValueOnce({ ...job });
+		const worker = new Proxy(snapshotRows(manager), {
+			get: (rows, key) => (key === "getJob" ? getJob : Reflect.get(rows, key)),
+		});
+		const { content } = buildJobResult(session(worker), worker, "wait", [job], []);
+		expect(content).toEqual([{ type: "text", text: expect.stringContaining("plot ready") }, image]);
+		parked.release();
+	});
+
 	test("finds nothing to wait for in an agent whose only running work is another agent's job on it", async () => {
 		const registry = AgentRegistry.global();
 		const streaming = { isStreaming: true, hasIrcInterrupts: () => false } as never;
@@ -1514,10 +1539,10 @@ describe("wait", () => {
 		});
 
 		test.each<["job" | "reply" | "parent", number, number]>([
-			["job", 3_600_000, 1_800_000],
+			["job", 3_600_000, 600_000],
 			["job", 600_000, 540_000],
 			["job", 300_000, 240_000],
-			["reply", 3_600_000, 1_800_000],
+			["reply", 3_600_000, 600_000],
 			["reply", 600_000, 540_000],
 			["parent", 600_000, 540_000],
 		])("a back-to-back %s wait with a cache lifetime of %pms blocks up to %pms", async (kind, ttlMs, topMs) => {
@@ -1534,7 +1559,7 @@ describe("wait", () => {
 		test("the interactive session's first window stretches to the cache lifetime too", async () => {
 			const { manager } = idleJob();
 			const tool = cached(manager, "Main", 3_600_000, { tuiTranscript: true });
-			expect((await elapse(tool, 1_800_000)).useless).toBe(true);
+			expect((await elapse(tool, 600_000)).useless).toBe(true);
 		});
 
 		test("an elapsed wait of the top-level session names the agent blocked on it instead of ending the turn", async () => {
