@@ -58,6 +58,7 @@ import {
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 	truncateResponseItemId,
 } from "@oh-my-pi/pi-ai/utils";
+import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
@@ -1156,15 +1157,16 @@ export async function requestOpenAiRemoteCompaction(
 	const isAzureOpenAiResponses = (model.remoteCompaction?.api ?? model.api) === "azure-openai-responses";
 	const isCodexResponses =
 		model.provider === "openai-codex" || (model.remoteCompaction?.api ?? model.api) === "openai-codex-responses";
+	const keyless = apiKey === NO_AUTH_SENTINEL;
 	const headers: Record<string, string> = isAzureOpenAiResponses
 		? {
 				"content-type": "application/json",
-				"api-key": apiKey,
+				...(keyless ? {} : { "api-key": apiKey }),
 				...model.headers,
 			}
 		: {
 				"content-type": "application/json",
-				Authorization: `Bearer ${apiKey}`,
+				...(keyless ? {} : { Authorization: `Bearer ${apiKey}` }),
 				...model.headers,
 			};
 	// Same gate as the V2 request, against the request this compaction actually
@@ -1319,7 +1321,7 @@ export async function requestRemoteCompaction(
 	const isChatCompletions = /\/chat\/completions\/?$/.test(endpointPath);
 	const headers = new Headers({ "content-type": "application/json" });
 	if (isChatCompletions) {
-		if (opts?.apiKey) headers.set("Authorization", `Bearer ${opts.apiKey}`);
+		if (opts?.apiKey && opts.apiKey !== NO_AUTH_SENTINEL) headers.set("Authorization", `Bearer ${opts.apiKey}`);
 		const model = opts?.model;
 		const configuredHeaders = model ? (await withResolvedHeaders(model, signal)).headers : undefined;
 		// `set` replaces case-insensitively, so a configured `authorization` overrides the default bearer.

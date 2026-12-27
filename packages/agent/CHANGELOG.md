@@ -14,6 +14,7 @@
 ### Fixed
 
 - Shake and tool-output pruning presets now keep answered `ask` calls and their results ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
+- Remote compaction against a provider configured without a key no longer sends `Authorization: Bearer N/A` or `api-key: N/A` ([#25234](https://github.com/can1357/oh-my-pi/pull/25234) by [@sampotaas-hub](https://github.com/sampotaas-hub)).
 
 ## [19.8.13] - 2026-12-24
 

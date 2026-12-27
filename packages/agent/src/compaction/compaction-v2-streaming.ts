@@ -37,6 +37,7 @@ import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
+import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import { applyCodexRequestHeaders, CODEX_BASE_URL, OPENAI_HEADER_VALUES } from "@oh-my-pi/pi-catalog/wire/codex";
 import { $env, isUnexpectedSocketCloseMessage, logger, ptree, stringifyJson, toError } from "@oh-my-pi/pi-utils";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
@@ -554,7 +555,8 @@ function buildCompactionV2Transport(
 	if (api === "azure-openai-responses") {
 		headers = {
 			"content-type": "application/json",
-			"api-key": apiKey,
+			// Keyless providers resolve to the sentinel, not a real key: send no `api-key`.
+			...(apiKey === NO_AUTH_SENTINEL ? {} : { "api-key": apiKey }),
 			...model.headers,
 		};
 	} else {

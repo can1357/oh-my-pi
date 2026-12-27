@@ -3935,6 +3935,51 @@ describe("requestOpenAiRemoteCompaction", () => {
 		expect(body.model).toBe("azure-gpt-5-compact");
 	});
 
+	test("sends no credential header for the keyless sentinel", async () => {
+		const azure = makeModel("azure-openai-responses", {
+			provider: "azure-openai",
+			baseUrl: "https://example-resource.openai.azure.com/openai/v1",
+			remoteCompaction: { enabled: true, api: "azure-openai-responses", model: "gpt-5-compact" },
+		});
+		const { fetch, requests } = recordFetch(() => v1Response());
+		await requestOpenAiRemoteCompaction(azure, NO_AUTH_SENTINEL, INPUT, "instructions", undefined, { fetch });
+		await requestOpenAiRemoteCompaction(makeOpenAiModel(), NO_AUTH_SENTINEL, INPUT, "instructions", undefined, {
+			fetch,
+		});
+		expect(requests.map(request => headerValues(request.headers, "api-key", "authorization"))).toEqual([
+			{ "api-key": null, authorization: null },
+			{ "api-key": null, authorization: null },
+		]);
+	});
+
+	test("sends no credential header on V2 Azure compaction for the keyless sentinel", async () => {
+		// V2 streaming runs before the V1 `/responses/compact` fallback on Azure;
+		// its plain `api-key` header must honor the sentinel too.
+		const model = makeModel("azure-openai-responses", {
+			provider: "azure-openai",
+			baseUrl: "https://example-resource.openai.azure.com/openai/v1",
+			remoteCompaction: {
+				enabled: true,
+				api: "azure-openai-responses",
+				model: "gpt-5-compact",
+				v2StreamingEnabled: true,
+			},
+		});
+		const { fetch, requests } = recordFetch(() => compactionSse());
+		const result = await requestCompactionV2Streaming(
+			model,
+			NO_AUTH_SENTINEL,
+			buildCompactionV2Request(model, turnBody(model, INPUT, "instructions")),
+			undefined,
+			{ fetch },
+		);
+
+		expect(result.compactionItem.encrypted_content).toBe("enc");
+		const [{ url, headers }] = requests;
+		expect(url).toBe("https://example-resource.openai.azure.com/openai/v1/responses?api-version=v1");
+		expect(headerValues(headers, "api-key", "authorization")).toEqual({ "api-key": null, authorization: null });
+	});
+
 	test("a never-responding endpoint rejects with TimeoutError instead of hanging", async () => {
 		// The compact endpoint is a raw fetch outside the pi-ai stream watchdogs:
 		// a silently dropped connection must not hang compaction forever.
@@ -3984,6 +4029,19 @@ describe("requestRemoteCompaction wire formats", () => {
 			stream: false,
 			max_tokens: 16_384,
 		});
+	});
+
+	test("sends no bearer for the keyless sentinel on chat completions", async () => {
+		const model = makeModel("openai-completions", { provider: "local-llama", baseUrl: "http://127.0.0.1:8001/v1" });
+		const { fetch, requests } = recordFetch(() =>
+			Response.json({ choices: [{ message: { content: "remote summary" } }] }),
+		);
+		await requestRemoteCompaction("http://127.0.0.1:8001/v1/chat/completions", request, undefined, {
+			fetch,
+			model,
+			apiKey: NO_AUTH_SENTINEL,
+		});
+		expect(requests[0]?.headers.get("authorization")).toBeNull();
 	});
 
 	test("keeps the generic omp summarizer format for other endpoints", async () => {
