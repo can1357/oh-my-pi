@@ -23,7 +23,10 @@ const RECENCY_DAYS: Record<"day" | "week" | "month" | "year", number> = {
 	year: 365,
 };
 
-/** UTC `YYYY-MM-DD` lower bound for a relative recency window, for engines that only accept absolute `after` dates. */
-export function recencyAfterDate(recency: "day" | "week" | "month" | "year"): string {
-	return new Date(Date.now() - RECENCY_DAYS[recency] * 86_400_000).toISOString().slice(0, 10);
+/**
+ * `YYYY-MM-DD` lower bound for a relative recency window, for engines that only accept absolute `after` dates.
+ * `now` is the engine's clock in ms (UTC by default); pass a shifted clock for engines on a local calendar.
+ */
+export function recencyAfterDate(recency: "day" | "week" | "month" | "year", now = Date.now()): string {
+	return new Date(now - RECENCY_DAYS[recency] * 86_400_000).toISOString().slice(0, 10);
 }
