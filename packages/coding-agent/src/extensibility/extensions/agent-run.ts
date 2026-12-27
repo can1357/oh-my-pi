@@ -65,7 +65,7 @@ export interface ExtensionAgentAccess {
 /** Where {@link startExtensionAgent} registers. */
 export interface ExtensionAgentHost extends ExtensionJobHost, ExtensionAgentAccess {
 	manager: Pick<AsyncJobManagerApi, "register" | "cancel" | "getJob" | "onJobSettled">;
-	modelRegistry: Pick<ModelRegistry, "find">;
+	modelRegistry: Pick<ModelRegistry, "findLiteral">;
 	/** The owner's session: its file places the transcript, its backend stores it, and it saves capped-result artifacts. */
 	sessionManager: Pick<SessionManager, "saveArtifact" | "getSessionFile" | "getStorage">;
 	cwd: string;
@@ -214,13 +214,6 @@ export async function startExtensionAgent(
 		};
 		host.emitFrame(TASK_SUBAGENT_LIFECYCLE_CHANNEL, payload);
 	};
-	// Registry lookup also resolves aliases. Only an exact match can supply a remote model's window.
-	const contextWindowFor = (provider: string, modelId: string): number | undefined => {
-		if (!provider || !modelId) return undefined;
-		const local = host.modelRegistry.find(provider, modelId);
-		if (local?.provider !== provider || local.id !== modelId) return undefined;
-		return local.contextWindow ?? undefined;
-	};
 	let contextProvider: string | undefined;
 	let contextModel: string | undefined;
 	const fold = (message: ExtensionAgentMessage): void => {
@@ -234,7 +227,7 @@ export async function startExtensionAgent(
 				contextProvider = provider;
 				contextModel = modelId;
 				progress.contextTokens = occupied;
-				progress.contextWindow = contextWindowFor(provider, modelId);
+				progress.contextWindow = host.modelRegistry.findLiteral(provider, modelId)?.contextWindow ?? undefined;
 			} else if (provider !== contextProvider || modelId !== contextModel) {
 				progress.contextTokens = undefined;
 				progress.contextWindow = undefined;

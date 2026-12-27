@@ -144,7 +144,7 @@ describe("ExtensionContext.startAgent", () => {
 			cwd: tempDir,
 			agentDir: tempDir,
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings }),
 			settings,
 			sessionManager: SessionManager.create(tempDir, path.join(tempDir, "sessions"), storage),
 			eventBus,
@@ -334,6 +334,29 @@ describe("ExtensionContext.startAgent", () => {
 		runCtx!.append(assistantMessage("case mismatch", { model: second.model.toUpperCase() }));
 		const mismatch = await read.execute("mismatch", { path: `proc://${jobId}` });
 		expect(mismatch.content[0]).toMatchObject({ text: expect.stringMatching(/ctx 120(?![\d/])/) });
+		agent.open("done");
+	});
+
+	it("shows a window only for a listed model, even when OpenRouter can route the requested id", async () => {
+		await start(Settings.isolated({ disabledProviders: ["anthropic"], "launch.enabled": false }));
+		const agent = gated();
+		let runCtx: ExtensionAgentRunContext | undefined;
+		const { jobId } = await ctx.startAgent!({ name: "Routed" }, async run => {
+			runCtx = run;
+			return agent.run(run);
+		});
+		const read = session!.getToolByName("read")!;
+		const progress = async (model: string, provider = "openrouter") => {
+			runCtx!.append(assistantMessage("update", { provider, model }));
+			const result = await read.execute(model, { path: `proc://${jobId}` });
+			return result.content[0];
+		};
+		const base = "openai/gpt-5.5";
+		expect(await progress(base)).toMatchObject({ text: expect.stringMatching(/ctx 120\/[1-9]/) });
+		const tokensOnly = { text: expect.stringMatching(/ctx 120(?![\d/])/) };
+		expect(await progress(`${base}:remote-only`)).toMatchObject(tokensOnly);
+		expect(await progress(`${base}-20260101`)).toMatchObject(tokensOnly);
+		expect(await progress(sonnet().id, "anthropic")).toMatchObject(tokensOnly);
 		agent.open("done");
 	});
 
