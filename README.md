@@ -630,7 +630,7 @@ Use `--no-extensions` to skip ambient extension discovery; or use `--trusted-ext
 
 ### Getting started from source
 
-Fresh clones need both workspace dependencies and the local Rust/N-API addon before the source CLI can start.
+Fresh clones need both the workspace dependencies and the local Rust/N-API addon before the source CLI can start.
 
 ```sh
 bun setup
