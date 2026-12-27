@@ -78,6 +78,6 @@ export async function linkFullExcerpts(
 
 	const url = spillUrl(id);
 	const pointers = ranges.map(({ index, from, to }) => `[${index}] ${url}:${from}-${to}:raw`);
-	const text = `${result.content[0]!.text}\n\nFull text of the shortened excerpts, readable without fetching the pages:\n${pointers.join("\n")}`;
+	const text = `${result.content[0]!.text}\n\nFull excerpts, no fetch needed:\n${pointers.join("\n")}`;
 	return { ...result, content: [{ type: "text", text }] };
 }
