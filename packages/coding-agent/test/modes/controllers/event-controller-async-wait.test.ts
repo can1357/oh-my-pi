@@ -24,7 +24,10 @@ import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { installInMemoryRelay } from "../../collab/helpers/in-memory-relay";
+import { waitFor } from "../../collab/helpers/throttled-host";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { cleanupCollab, hostFixture, startHost } from "../../helpers/ucodingagen12";
 import {
 	AGENT_START,
 	agentEnd,
@@ -220,6 +223,34 @@ describe("EventController — run paused on outside work", () => {
 		expect(controller.isAwaitingAsyncWork()).toBe(false);
 		expect(notify).not.toHaveBeenCalled();
 		expect(predict).not.toHaveBeenCalled();
+		expect(ctx.showStatus).toHaveBeenCalledWith("Stopped waiting · 1 job still running (/jobs)");
+	});
+
+	it("ends the wait as stopped, not complete, when a collab guest interrupts it", async () => {
+		installInMemoryRelay();
+		const { ctx, controller, emit, abort, end } = makeAwaitingContext(["bg_1"]);
+		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const notify = vi.spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
+		controller.subscribeToAgent();
+		await emit(yieldedPause());
+		const { ctx: room, seen } = hostFixture();
+		Object.assign(room, { eventController: controller });
+		Object.assign(room.session, { abort });
+		try {
+			const { join } = await startHost(room);
+			const phone = join("phone", true);
+			await waitFor(() => phone.frames.some(frame => frame.t === "welcome"), "the guest was not welcomed");
+			phone.socket.send({ t: "abort" });
+			await waitFor(() => seen.notices.includes("phone interrupted"), "the host did not name who interrupted");
+		} finally {
+			await cleanupCollab();
+		}
+		expect(abort).toHaveBeenCalledTimes(1);
+		end();
+		await emit(agentEnd([assistantMessage()]));
+
+		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+		expect(notify).not.toHaveBeenCalled();
 		expect(ctx.showStatus).toHaveBeenCalledWith("Stopped waiting · 1 job still running (/jobs)");
 	});
 
