@@ -3,6 +3,7 @@
 
       const marked = new globalThis.ompMarkdown.Marked();
       const compactionEntryLabel = globalThis.ompCompactionEntryLabel;
+      const conversationNodes = globalThis.ompConversationNodes;
       const THEME_STORAGE_KEY = 'omp-export-theme';
       const themeSelect = document.getElementById('theme-select');
       let themePreference = 'auto';
@@ -177,13 +178,13 @@
       }
 
       /**
-       * Flatten tree into list with indentation and connector info.
+       * Flatten tree into list with indentation and connector info. Bookkeeping journaled beside the
+       * conversation is no branch: it follows its parent at the same depth.
        * Returns array of { node, indent, showConnector, isLast, gutters, isVirtualRootChild, multipleRoots }.
        * Matches tree-selector.ts logic exactly.
        */
       function flattenTree(roots, activePathIds) {
         const result = [];
-        const multipleRoots = roots.length > 1;
 
         // Mark which subtrees contain the active leaf. Use iterative post-order
         // traversal so valid, deep conversation chains do not exhaust the
@@ -207,6 +208,10 @@
           containsActive.set(node, has);
         }
 
+        // By the leaf the page opened on, not the entry last clicked: the layout stays put while browsing.
+        const carrying = conversationNodes(allNodes, leafId);
+        const multipleRoots = roots.filter(root => carrying.has(root)).length > 1;
+
         // Stack: [node, indent, showConnector, isLast, gutters, isVirtualRootChild]
         const stack = [];
 
@@ -225,12 +230,13 @@
           result.push({ node, indent, showConnector, isLast, gutters, isVirtualRootChild, multipleRoots });
 
           const children = node.children;
-          const multipleChildren = children.length > 1;
+          const beside = children.filter(child => !carrying.has(child));
 
           // Order children (active branch first)
-          const orderedChildren = [...children].sort((a, b) => 
+          const orderedChildren = children.filter(child => carrying.has(child)).sort((a, b) => 
             Number(containsActive.get(b)) - Number(containsActive.get(a))
           );
+          const multipleChildren = orderedChildren.length > 1;
 
           // Real branch points add visual depth, and a virtual root's direct
           // children (the session roots) nest one level under the shared
@@ -249,6 +255,10 @@
           for (let i = orderedChildren.length - 1; i >= 0; i--) {
             const childIsLast = i === orderedChildren.length - 1;
             stack.push([orderedChildren[i], childIndent, multipleChildren, childIsLast, childGutters, false]);
+          }
+          const besideIndent = isVirtualRootChild ? indent + 1 : indent;
+          for (let i = beside.length - 1; i >= 0; i--) {
+            stack.push([beside[i], besideIndent, false, true, childGutters, false]);
           }
         }
 

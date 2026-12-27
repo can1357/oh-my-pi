@@ -31,6 +31,7 @@ import {
 } from "../../../modes/view-model/overlays/tree-entry-labels";
 import { isUserRequestEntry, type TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
 import { sessionConversationTree } from "../../../session/conversation-tree";
+import { conversationNodes } from "../../../session/entry-branches";
 import { type ConversationRow, conversationRows } from "../../../modes/view-model/overlays/conversation-rows";
 import { TREE_FILTER_MODES, type TreeFilterMode } from "../../../modes/view-model/overlays/tree-selector";
 import { resolveAssistantErrorPresentation } from "../../../session/transcript/transcript-render-helpers";
@@ -321,6 +322,8 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			unvisited.push(child);
 		}
 	}
+	/** The nodes that can be a branch: bookkeeping beside the conversation is none. */
+	const carrying = conversationNodes(visited, leafId);
 	// Entries at and under each node; parents were visited before their children.
 	const sizeOf = new Map<TreeSelectorNode, number>();
 	for (let at = visited.length - 1; at >= 0; at--) {
@@ -586,7 +589,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 
 	/**
 	 * Branch targets in rendered order: for every fork (siblings under one
-	 * parent, or several roots), each branch's first visible row (its head, or
+	 * parent, or several roots; bookkeeping beside them is none), each branch's first visible row (its head, or
 	 * the first visible row under it when the filter hides the head), keyed by
 	 * every raw branch head that leads to it.
 	 */
@@ -606,7 +609,9 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			if (target) firstVisible.set(node.entry.id, target);
 		}
 		const byTarget = new Map<string, { heads: string[]; target: TreeSelectorNode }>();
-		const addFork = (branches: readonly TreeSelectorNode[]): void => {
+		const addFork = (children: readonly TreeSelectorNode[]): void => {
+			if (children.length < 2) return;
+			const branches = children.filter(child => carrying.has(child));
 			if (branches.length < 2) return;
 			for (const branch of branches) {
 				const target = firstVisible.get(branch.entry.id);
@@ -629,8 +634,9 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const branchHeadOf = (id: string): string | undefined => {
 		let head = id;
 		for (let parent = parentOf.get(head); parent !== undefined; parent = parentOf.get(head)) {
-			const siblings = parent === null ? props.roots.length : (nodeById.get(parent)?.children.length ?? 0);
-			if (siblings > 1) return head;
+			const siblings = parent === null ? props.roots : (nodeById.get(parent)?.children ?? []);
+			const forked = siblings.filter(node => carrying.has(node));
+			if (forked.length > 1 && forked.some(node => node.entry.id === head)) return head;
 			if (parent === null) return undefined;
 			head = parent;
 		}

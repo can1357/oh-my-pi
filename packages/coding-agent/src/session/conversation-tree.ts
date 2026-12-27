@@ -1,4 +1,5 @@
 import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { conversationNodes } from "./entry-branches";
 import { isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 
 /** Characters of a prompt or reply the conversation tree keeps: enough to tell sibling branches apart. */
@@ -119,9 +120,6 @@ export function sessionConversationTree(
 	return buildConversationTree(sessionConversationPaths(roots, currentLeafId));
 }
 
-/** Entry types journaled beside the conversation, never part of it: a subtree of only these is no branch. */
-const BOOKKEEPING_ENTRIES: Readonly<Record<string, true>> = { model_usage: true, custom: true, sampling_change: true };
-
 /**
  * An entry tree walked flat: each entry's parent and entry, and its leaves (each root's in pre-order). A
  * bookkeeping-only subtree ends no branch, yet a branch ends on the bookkeeping it left behind on itself.
@@ -146,19 +144,7 @@ function walkEntryTree(roots: readonly SessionTreeLike[], currentLeafId: string 
 		for (let index = node.children.length - 1; index >= 0; index--)
 			unvisited.push({ node: node.children[index]!, parent: node.entry.id });
 	}
-	// Children before parents: an entry carries the conversation on when it is not bookkeeping, is the current
-	// leaf, or has such an entry under it. Bookkeeping journaled off the branch (usage records, extension state)
-	// ends no branch of its own.
-	const live = new Set<SessionTreeLike>();
-	for (let index = order.length - 1; index >= 0; index--) {
-		const node = order[index]!;
-		if (
-			!BOOKKEEPING_ENTRIES[node.entry.type] ||
-			node.entry.id === currentLeafId ||
-			node.children.some(child => live.has(child))
-		)
-			live.add(node);
-	}
+	const live = conversationNodes(order, currentLeafId);
 	const leaves: string[] = [];
 	for (const node of order) {
 		if (!live.has(node) || node.children.some(child => live.has(child))) continue;

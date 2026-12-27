@@ -251,6 +251,37 @@ describe("selector navigation keybindings", () => {
 		expect(mountTree(roots, leaf).press(...keys)).toEqual(expected);
 	});
 
+	/** What a run that worked on after its last reply saves beside `reply`, and a sampling change made there. */
+	function journalBeside(reply: SessionTreeNode): SessionTreeNode {
+		const base = { parentId: reply.entry.id, activeLeafId: reply.entry.id, timestamp: "2024-01-01T00:00:00Z" };
+		reply.children.unshift(
+			{ entry: { ...base, id: `${reply.entry.id}-time`, type: "custom", customType: "active-time" }, children: [] },
+			{ entry: { ...base, id: `${reply.entry.id}-sampling`, type: "sampling_change", sampling: {} }, children: [] },
+		);
+		return reply;
+	}
+
+	it("finds no branch in a session that only has bookkeeping journaled beside it", () => {
+		setKeybindings(BRANCH_KEYBINDINGS);
+		const last = journalBeside(node("reply-3"));
+		const second = journalBeside(node("reply-2", [node("prompt-3", [last])]));
+		const first = journalBeside(node("reply-1", [node("prompt-2", [second])]));
+		const tree = mountTree([node("prompt-1", [first])], "reply-3");
+		expect(tree.press(SHIFT_LEFT, SHIFT_LEFT, SHIFT_RIGHT)).toEqual(["reply-3", "reply-3", "reply-3"]);
+		// Alt+A lists the bookkeeping too; it still is no branch.
+		tree.layer.handleInput("\x1ba");
+		expect(tree.press(SHIFT_LEFT)).toEqual(["reply-3", "reply-3", "reply-3", "reply-3"]);
+	});
+
+	it("still finds the branches of a fork that has bookkeeping beside them", () => {
+		setKeybindings(BRANCH_KEYBINDINGS);
+		const fork = journalBeside(node("fork", [node("active-branch"), node("sibling-branch")]));
+		expect(mountTree([node("root", [fork])], "active-branch").press(SHIFT_RIGHT, SHIFT_RIGHT)).toEqual([
+			"sibling-branch",
+			"active-branch",
+		]);
+	});
+
 	it("recomputes branch targets after the filter changes", () => {
 		setKeybindings(BRANCH_KEYBINDINGS);
 		const tree = mountTree(
