@@ -3,10 +3,10 @@ import {
 	fitImage,
 	formatDimensionNote,
 	readImageHeaderDimensions,
-	readRgba,
 	resizeImage,
 } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
-import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+import { readRgba } from "@oh-my-pi/pi-utils/image-pixels";
+import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
 
 describe("readImageHeaderDimensions", () => {
 	it.each([

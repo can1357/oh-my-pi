@@ -18,11 +18,10 @@ import {
 	paddedMapping,
 	type ResizedImage,
 	readImageHeaderDimensions,
-	readRgba,
-	type RgbaPixels,
 	resizeImage,
 } from "../../utils/image-resize";
-import { encodeRawPng, PNG_SIGNATURE } from "../../utils/png-encode";
+import { readRgba, type RgbaPixels } from "@oh-my-pi/pi-utils/image-pixels";
+import { encodeRawPng, PNG_SIGNATURE } from "@oh-my-pi/pi-utils/png-encode";
 import { throwIfAborted } from "../tool-errors";
 import { untilAbortedOrReleased } from "./op-timeouts";
 import type { PointerFrame, PointerSpace } from "./pointer-space";

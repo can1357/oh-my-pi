@@ -10,6 +10,7 @@
  */
 import type { TspExtent, TspImageProps } from "@oh-my-pi/pi-wire";
 import type { ImageRows } from "../../driver/images/store";
+import type { ThumbnailSize } from "../../driver/images/thumbnail";
 import type { UiNode } from "../../node";
 import { type BlobEntry, getBlob } from "../../native/blobs";
 import { truncate } from "../../text/width";
@@ -60,12 +61,12 @@ export interface Picture {
  * cells they span and whether they show the image, with `label` (styled) as
  * the text fallback. Undefined when there is nothing to ask the terminal for
  * (no image protocol, no registered blob, no pixel size). `cells` draws it
- * only as cells of text, for a caller that puts other text on its rows.
+ * only as cells of text. A `thumbnail` can also draw a raster inside its own cells.
  */
 export function pictureRows(
 	picture: Picture,
 	cx: PaintContext,
-	options: { readonly label: string; readonly cells?: boolean },
+	options: { readonly label: string; readonly cells?: boolean; readonly thumbnail?: ThumbnailSize },
 ): ImageRows | undefined {
 	const fallback = truncate(options.label, cx.width);
 	const entry = picture.blob ? getBlob(picture.blob) : undefined;
@@ -83,7 +84,9 @@ export function pictureRows(
 		{
 			key: picture.blob,
 			blob: picture.blob,
-			data: base64Of(entry),
+			get data() {
+				return base64Of(entry);
+			},
 			mime: entry.mime,
 			widthPx: picture.w,
 			heightPx: picture.h,
@@ -92,6 +95,7 @@ export function pictureRows(
 			...(fits ? {} : { maxColumns, ...(Number.isFinite(maxRows) ? { maxRows } : {}) }),
 			fallback,
 			...(options.cells ? { cells: true } : {}),
+			...(options.thumbnail ? { thumbnail: options.thumbnail } : {}),
 		},
 	);
 }

@@ -14,7 +14,8 @@ import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { FormBlock, HtmlForm } from "../../../tools/html-form/parse";
-import { decodePixels, type RgbaPixels, readImageHeaderDimensions } from "../../../utils/image-resize";
+import type { RgbaPixels } from "@oh-my-pi/pi-utils/image-pixels";
+import { decodePixels, readImageHeaderDimensions } from "../../../utils/image-resize";
 import {
 	DEFAULT_FIGURE_CELL,
 	type FigureCell,

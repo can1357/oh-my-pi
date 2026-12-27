@@ -1,4 +1,4 @@
-import { encodeRawPng } from "../../../../utils/png-encode";
+import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
 
 /** Encoded image and geometry used by terminal protocol probes. */
 export interface SampleImage {

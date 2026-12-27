@@ -12,7 +12,7 @@ import { cfgProvidersCacheWarming, cfgRetryBaseDelayMs } from "@oh-my-pi/pi-codi
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
-import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
 import { asGlobalFetch, mockFetch } from "./helpers/fetch-mock";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 

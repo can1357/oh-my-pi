@@ -33,7 +33,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { widthEpoch } from "../../text/width";
 import type { FramePlan, HistoryBatch } from "../contract";
-import { dropCutImages, RESERVED_ROW } from "../images/anchor";
+import { dropCutImages, hasThumbnail, RESERVED_ROW } from "../images/anchor";
 import { kittyReferences } from "../images/kitty";
 import { type PlacedBand, placeBand, rasterDamage } from "../images/viewport";
 import type { ScreenSwitch } from "../io";
@@ -931,7 +931,7 @@ export class FrameWriter {
 		const placed = this.#placeBands(stream);
 		const pen = shift
 			? this.#shifted(stream, past.length, viewport.length, streamWidths)
-			: this.#rewritten(stream, placed.rows, streamWidths, streamOsc66);
+			: this.#rewritten(stream, placed.rows, streamWidths, streamOsc66, previousGraphics);
 		body += placed.retired + pen.out;
 		const written = pen.out !== "" || past.length > 0;
 
@@ -995,11 +995,18 @@ export class FrameWriter {
 		drawn: readonly string[],
 		widths: readonly (number | undefined)[],
 		osc66: boolean,
+		previousGraphics: boolean,
 	): Pen {
 		const pen = new Pen(this.#cursorRow, this.#existing());
 		const shown = this.#shown;
+		const damaged = previousGraphics ? rasterDamage(shown, stream) : undefined;
+		const scrolling = this.#shownGraphics && stream.length > pen.limit;
 		for (let k = 0; k < stream.length; k++) {
-			if (k < shown.length && k < pen.limit && shown[k] === stream[k]) continue;
+			// A taller editor can scroll an unchanged anchor. Finish scrolling before the first draw
+			// and repaint all visible thumbnails at their final positions, even after pen.limit advances.
+			if (scrolling && k >= stream.length - this.#rows && hasThumbnail(stream[k]!)) {
+				if (pen.limit < stream.length) pen.goto(stream.length - 1);
+			} else if (k < shown.length && k < pen.limit && shown[k] === stream[k] && !damaged?.[k]) continue;
 			pen.goto(k);
 			pen.out += drawRow(drawn[k]!, this.#columns, osc66 ? coveredCells(stream, k) : 0, widths[k]);
 		}

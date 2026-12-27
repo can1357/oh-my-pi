@@ -24,7 +24,7 @@ import "../../../../src/ui/styles/messages/index";
 import { propsOf } from "../../../../src/ui/styles/messages/fill";
 import { BtwCard } from "../../../../src/ui/transcript/btw-aside";
 import { DEFAULT_FIGURE_CELL, figureWorkSettled } from "../../../../src/ui/transcript/figures";
-import { encodeRawPng } from "../../../../src/utils/png-encode";
+import { encodeRawPng } from "@oh-my-pi/pi-utils/png-encode";
 import { KITTY } from "../../transcript/messages/harness";
 import { nodeAtKeypath } from "../harness";
 

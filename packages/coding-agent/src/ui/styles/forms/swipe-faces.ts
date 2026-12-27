@@ -11,7 +11,7 @@ import { hexToRgb, type RGB } from "@oh-my-pi/pi-utils/color";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import { cardTitle } from "../../../tools/html-form/data";
 import { type FormBlock, spansText, type SwipeCard } from "../../../tools/html-form/parse";
-import type { RgbaPixels } from "../../../utils/image-resize";
+import type { RgbaPixels } from "@oh-my-pi/pi-utils/image-pixels";
 import type { MediaState } from "../../forms/html-form/media";
 import type { SwipeDeckModel, Verdict } from "../../forms/html-form/swipe-model";
 import { ASPECT, type Face, type FaceCell, inkChar } from "./card-raster";
