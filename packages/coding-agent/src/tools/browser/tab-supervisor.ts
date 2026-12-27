@@ -1190,12 +1190,6 @@ async function adoptsSameBlock(existing: TernTabSession, opts: AcquireTabOptions
 	return pickTernBlock(blocks, opts.target, ternBlocksTaken(existing.name))?.block === existing.ternTab.block;
 }
 
-/**
- * Open a Tern browser PiP over omp's pane and configure it before its first
- * real navigation (the PiP closes again when anything after `open` fails), or
- * with `opts.target` adopt the user's browser block it names (released again,
- * never closed, on failure and on close).
- */
 /** Session fields of a freshly opened Tern-driver block (a Tern PiP or an omp WebKit block). */
 function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserHandle>(
 	name: string,
@@ -1224,18 +1218,46 @@ function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserH
 	};
 }
 
+/**
+ * The first navigation of a Tern-driver tab opened at `startedAt`. A page that
+ * arrived but never finished loading is usable: returns what to say about it
+ * instead of throwing, so its tab can stay.
+ */
+async function openTernPage(
+	ternTab: Tern.TernTab,
+	url: string,
+	opts: AcquireTabOptions,
+	startedAt: number,
+): Promise<string | undefined> {
+	const waitUntil = opts.waitUntil ?? "load";
+	try {
+		await ternTab.goto(url, { waitUntil, timeoutMs: openNavigationMs(opts, startedAt) });
+		return undefined;
+	} catch (error) {
+		if (!(error instanceof TernPageUnfinishedError)) throw error;
+		// A redirect may have added a signed query the caller never saw: name the page as a successful open does.
+		return `Browser open timed out: ${redactUrlForLog(error.url, "omit")} arrived, but the wait for "${waitUntil}" did not finish.`;
+	}
+}
+
+/**
+ * Open a Tern browser PiP over omp's pane and configure it before its first
+ * real navigation, or with `opts.target` adopt the user's browser block it
+ * names. When anything after that fails, the PiP closes again and an adopted
+ * block is released (never closed), except for a page that arrived but never
+ * finished loading: its tab stays.
+ */
 async function acquireTernTab(
 	name: string,
 	browser: TernBrowserHandle,
 	opts: AcquireTabOptions,
 ): Promise<AcquireTabResult> {
 	assertNoMobileViewport(opts.viewport);
+	const startedAt = opts.deadlineStartMs ?? performance.now();
 	// Tern's driver stays out of sessions that never open a Tern tab.
 	const { TernTab } = await import("./tern/tern-tab");
 	const settings = {
 		name,
-		url: opts.url,
-		waitUntil: opts.waitUntil,
 		timeoutMs: opts.timeoutMs,
 		signal: opts.signal,
 		dialogs: opts.dialogs,
@@ -1259,17 +1281,24 @@ async function acquireTernTab(
 		if (!block) throw noTernBlockError(blocks, opts.target, taken);
 		ternTab = await TernTab.adopt(browser.tern, { ...settings, block, viewport: opts.viewport });
 	}
+	let tab: TernTabSession;
+	let unfinished: string | undefined;
 	try {
+		// A new PiP already shows about:blank, and a Tern web view never reloads an unchanged address.
+		if (opts.url && (ternTab.adopted || opts.url !== "about:blank")) {
+			unfinished = await openTernPage(ternTab, opts.url, opts, startedAt);
+		}
 		const info = await ternTab.readyInfo();
 		if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
 		holdBrowser(browser);
-		const tab: TernTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "tern" };
+		tab = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "tern" };
 		tabs.set(name, tab);
-		return { tab, created: true };
 	} catch (error) {
 		await ternTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
 		throw error;
 	}
+	if (unfinished) throw tabStaysOpenError(name, unfinished);
+	return { tab, created: true };
 }
 
 /**
@@ -1327,18 +1356,13 @@ async function acquireWebKitTab(
 		await ternTab.setFileAccess(true);
 		if (opts.url && opts.url !== "about:blank") {
 			try {
-				await ternTab.goto(opts.url, {
-					waitUntil: opts.waitUntil ?? "load",
-					timeoutMs: openNavigationMs(opts, startedAt),
-				});
+				unfinished = await openTernPage(ternTab, opts.url, opts, startedAt);
 			} catch (error) {
 				// An engine built without TLS (ABKit on Windows) cannot load any https page: the open goes to Chromium.
 				const message = error instanceof Error ? error.message : String(error);
 				if (WEBKIT_NO_TLS.test(message))
 					throw new WebKitUnavailableError(`its engine has no TLS support: ${message}`);
-				if (!(error instanceof TernPageUnfinishedError)) throw error;
-				// A redirect may have added a signed query the caller never saw: name the page as a successful open does.
-				unfinished = `Browser open timed out: ${redactUrlForLog(error.url, "omit")} arrived, but the wait for "${opts.waitUntil ?? "load"}" did not finish.`;
+				throw error;
 			}
 		}
 		const info = await ternTab.readyInfo();
