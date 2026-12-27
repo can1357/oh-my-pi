@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The job list shows context usage for agents started with `ctx.startAgent` and the context window when the host knows the model ([#24667](https://github.com/can1357/oh-my-pi/pull/24667) by [@icmmme](https://github.com/icmmme))
+
 ## [19.8.15] - 2026-12-27
 
 ### Added
