@@ -21,11 +21,10 @@ import {
 	usageFromWire,
 } from "./shared";
 import codexFormatDirective from "./codex-format-directive.md" with { type: "text" };
+import codexInstructions from "./codex-instructions.md" with { type: "text" };
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
-const IMAGE_SYSTEM_INSTRUCTION =
-	"You are an AI image generator. Generate images based on user descriptions. Focus on creating high-quality, visually appealing images that match the user's request.";
 
 interface HostedOutput {
 	type: "image_generation_call" | "message";
@@ -194,7 +193,7 @@ export async function generateHostedImage(
 		tools: [tool],
 		tool_choice: { type: "image_generation" },
 		store: false,
-		...(stream ? { instructions: IMAGE_SYSTEM_INSTRUCTION, stream: true } : {}),
+		...(stream ? { instructions: codexInstructions.trim(), stream: true } : {}),
 	};
 	const fetchImpl = options.fetch ?? fetch;
 	return withAuth(
