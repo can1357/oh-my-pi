@@ -102,7 +102,7 @@ export interface FrameApiHooks {
 	/** Run an input action like {@link op}, so the tab's next look waits for its effects. */
 	act: FrameOperation;
 	captureScreenshot(frame: Frame, selector: string | undefined, signal: AbortSignal): Promise<string>;
-	/** Show the caller `text` (a fill's warning) at once. */
+	/** Show the caller `text` (a fill's warning, or that the page formatted its value) at once. */
 	notice(text: string): void;
 }
 
@@ -391,7 +391,7 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 				selector,
 				signal => actionHandle(label, selector, signal),
 				async (handle, signal) => {
-					const warning = await fillViaHandle(handle, value, label, signal);
+					const warning = await fillViaHandle(handle, value, label, signal, hooks.notice);
 					if (warning) hooks.notice(warning);
 					return warning;
 				},
@@ -408,7 +408,7 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 					return handle;
 				},
 				async (handle, signal) => {
-					const warning = await typeIntoElement(handle, text, label, signal);
+					const warning = await typeIntoElement(handle, text, label, signal, undefined, hooks.notice);
 					if (warning) hooks.notice(warning);
 					return warning;
 				},
