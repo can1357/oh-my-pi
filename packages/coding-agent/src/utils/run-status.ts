@@ -346,6 +346,7 @@ export function initProgramStatus(options?: { startupRun?: boolean }): void {
 	runtime.dialogs.length = 0;
 	runtime.startup = undefined;
 	runtime.supported = false;
+	runtime.activity = undefined;
 	runtime.jobs = [];
 	syncTitleState();
 	if (options?.startupRun) {

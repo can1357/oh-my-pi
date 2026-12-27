@@ -278,6 +278,17 @@ describe("run status OSC 7501 reporting", () => {
 		expect(writes).toEqual([status("working"), status(ran ? "done" : "idle")]);
 	});
 
+	it("drops a previous UI's activity when a new UI claims the terminal", () => {
+		setRunStatus({ state: "working" });
+		setRunActivity("Reading the old file");
+		disposeProgramStatus();
+		writes.length = 0;
+		initProgramStatus({ startupRun: true });
+		setProgramStatusEnabled(true);
+
+		expect(writes).toEqual([status("working")]);
+	});
+
 	it("keeps prompt navigation before negotiation and suppresses prompt marks only after confirmation", () => {
 		// User messages can mark their scrollback rows while this reads true.
 		const marked = () => promptZonesEnabled();
