@@ -35,7 +35,7 @@ const MAX_FAILURE_REASON_CHARS = 300;
 
 const aspectRatioSchema = type('"1:1" | "3:4" | "4:3" | "9:16" | "16:9" | "3:2" | "2:3"').describe("aspect ratio");
 const imageSizeSchema = type('"1024x1024" | "1536x1024" | "1024x1536"').describe("image size");
-const backgroundSchema = type('"auto" | "opaque" | "transparent"').describe("background");
+const backgroundSchema = type('"auto" | "opaque" | "transparent"').describe("transparent makes a cutout");
 const qualitySchema = type('"auto" | "low" | "medium" | "high" | "xhigh" | "max"').describe("rendering quality");
 const inputImageSchema = type({
 	"path?": type("string").describe("input image path"),
