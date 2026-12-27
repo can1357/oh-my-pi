@@ -40,6 +40,14 @@ export const TITLE_CHANGE_ENTRY_TYPE = "title_change";
  */
 export const COMMITTED_HEAD_CUSTOM_TYPE = "committed-head";
 
+/** Custom entry holding the parameters of an MCP tool that a rejected call listed outside that tool's own results. */
+export const LISTED_PARAMETERS_CUSTOM_TYPE = "listed-parameters";
+
+export interface ListedParametersData {
+	tool: string;
+	parameters: string[];
+}
+
 /** Marks the end of a `/tan` session's inherited history; data is the fork's session ID. */
 export const TAN_FORK_BOUNDARY_CUSTOM_TYPE = "tan-fork-boundary";
 

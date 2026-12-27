@@ -213,11 +213,11 @@ candidate is never carried forward solely because it changed.
 
 ### Tools redefined during a session
 
-When a server removes a parameter from a tool's `inputSchema`, the model may still send it. Such a call is refused before anything runs, instead of having the field dropped or renamed. The error names the removed fields and lists the current parameters. Earlier definitions are those sent to the model since the session began or was last cleared with `/clear`, and those listed in the error of a rejected call. If the parameter comes back while the call is being written, the call is still refused when it would run without it; the error then asks to call the tool again.
+When a server removes a parameter from a tool's `inputSchema`, the model may still send it. Such a call is refused before anything runs, instead of having the field dropped or renamed. The error names the removed fields and lists the current parameters. Earlier definitions are those sent to the model since the session began or was last cleared with `/clear`, and those listed in the error of a rejected call, also one made from `eval`. If the parameter comes back while the call is being written, the call is still refused when it would run without it; the error then asks to call the tool again.
 
 Only fields of plain schemas are checked: objects that list their `properties` and arrays with one `items` schema, written with nothing beyond `type` (`object` or `array`, alone or with `null`), `required`, `additionalProperties: false`, annotations and simple size limits. Any other keyword, such as `$ref`, `anyOf`, `enum` or `patternProperties`, turns the check off for that object or array and everything in it, and on the root for the whole tool; those calls run as before. A tool whose current schema has empty `properties` is checked only if its root sets `additionalProperties: false`. Arguments are compared in the shape the argument repair above gives them, so a removed field is also found in an object or array sent as JSON text, in a lone item sent for an array, under a quoted key and in `<arg_key>` text that ran into another argument. A removed field sent as `null`, `"null"`, `""`, `{}` or `[]` counts as not sent.
 
-Tools that do not come from an MCP server, and tools reached only as `bash` commands or as `eval` namespace methods, are not checked.
+Tools that do not come from an MCP server, and tools reached only as `bash` commands, are not checked. For tools reached only as `eval` namespace methods, the only earlier definitions are those listed in the error of a rejected call.
 
 ### Outbound argument normalization
 

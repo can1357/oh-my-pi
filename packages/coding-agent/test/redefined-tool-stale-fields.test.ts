@@ -621,6 +621,94 @@ describe("calls to a tool redefined during the session", () => {
 		});
 	});
 
+	describe("a call whose result does not carry the tool's name", () => {
+		const NAME = offered(UNGUARDED).name;
+		const closed = { additionalProperties: false };
+		const before = object({ target: text, force: flag }, ["target"], closed);
+		const held = object({ target: text, dryRun: flag }, ["target"], closed);
+		const after = object({ target: text }, ["target"], closed);
+
+		type Harness = ReturnType<typeof start>;
+		/** Calls the tool, as its server now offers it, and returns what the caller got back. */
+		type Caller = (harness: Harness, schema: Json, args: Json) => Promise<string>;
+		const deployed = (schema: Json) => {
+			const tool = CustomToolAdapter.wrap(offered(schema), () => ({}) as never) as AgentTool;
+			vi.spyOn(tool, "execute").mockResolvedValue({ content: [{ type: "text", text: "deployed" }] });
+			return tool;
+		};
+		const fromEval: Caller = async ({ session }, schema, args) => {
+			const tool = deployed(schema);
+			const caller = {
+				cwd: os.tmpdir(),
+				settings: Settings.isolated({ "tools.approvalMode": "yolo" }),
+				getToolByName: () => tool,
+				staleCallRefusal: (candidate: AgentTool, sent: unknown) => session.staleCallRefusal(candidate, sent),
+			} as unknown as ToolSession;
+			return callSessionTool(NAME, args, { session: caller }).then(JSON.stringify, String);
+		};
+		const underAlias: Caller = async ({ session }, schema, args) => {
+			const tool = deployed(schema);
+			const cursor = new CursorExecHandlers({
+				cwd: os.tmpdir(),
+				tools: new Map(),
+				getExecutableTool: () => tool,
+				staleCallRefusal: (candidate, sent) => session.staleCallRefusal(candidate, sent),
+			});
+			const alias = "mcp__Ops__deploy";
+			const call = { name: alias, toolName: alias, providerIdentifier: "", toolCallId: "c", args, rawArgs: {} };
+			return JSON.stringify((await cursor.mcp(call)).content);
+		};
+		async function declared(manager?: SessionManager) {
+			const harness = start({ name: NAME, schema: before, manager });
+			await harness.session.prompt("first");
+			return harness;
+		}
+
+		it.each<[string, Json, Caller]>([
+			["a refusal in eval", { target: "a", force: true }, fromEval],
+			["a missing argument in eval", {}, fromEval],
+			["a refusal in Cursor under an alias", { target: "a", force: true }, underAlias],
+			["a missing argument in Cursor under an alias", {}, underAlias],
+		])("counts the parameters listed for %s", async (_name, rejected, call) => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-listed-"));
+			dirs.push(dir);
+			const harness = await declared(SessionManager.create(dir, dir));
+			expect(await call(harness, held, rejected)).toContain("Expected parameters: target (required), dryRun");
+
+			await harness.manager.flush();
+			const reloaded = await SessionManager.open(harness.manager.getSessionFile()!);
+			for (const now of [harness, start({ name: NAME, manager: reloaded })]) {
+				expect(await call(now, after, STALE)).toContain("no longer has");
+				expect(await call(now, after, CURRENT)).toContain("deployed");
+			}
+		});
+
+		it("records the same listed parameters once", async () => {
+			const harness = await declared();
+			const entries = harness.manager.getBranch().length;
+
+			for (const _ of [1, 2]) await fromEval(harness, held, {});
+			await fromEval(harness, held, CURRENT);
+
+			expect(harness.manager.getBranch()).toHaveLength(entries + 1);
+		});
+
+		it("does not count what the text of another tool's result says", async () => {
+			const harness = await declared();
+			const refusal = `Tool "${NAME}" was not run: its definition changed\n\nExpected parameters: target, dryRun`;
+			harness.manager.appendMessage({
+				role: "toolResult",
+				toolCallId: "cell",
+				toolName: "eval",
+				content: [{ type: "text", text: refusal }],
+				isError: true,
+				timestamp: 1,
+			});
+
+			expect(await fromEval(harness, after, STALE)).toContain("deployed");
+		});
+	});
+
 	it("does not check a name that moved from an MCP tool to another tool", async () => {
 		const { session, tool, call, runs } = await redefined(GUARDED, UNGUARDED);
 		session.agent.setTools([{ ...tool, mcpServerName: undefined, mcpToolName: undefined } as AgentTool]);

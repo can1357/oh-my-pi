@@ -5,10 +5,16 @@
  */
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { validateToolArguments } from "@oh-my-pi/pi-ai";
+import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { mcpToolRoute } from "../mcp/namespaces";
-import { COMMITTED_HEAD_CUSTOM_TYPE, type SessionEntry } from "./session-entries";
+import {
+	COMMITTED_HEAD_CUSTOM_TYPE,
+	LISTED_PARAMETERS_CUSTOM_TYPE,
+	type ListedParametersData,
+	type SessionEntry,
+} from "./session-entries";
 import type { PersistedHeadData } from "./session-tools";
 
 type Schema = Record<string, unknown>;
@@ -117,11 +123,14 @@ function findRemoved(value: unknown, shown: unknown, now: unknown, found: Set<st
 	}
 }
 
+const withFields = (names: string[]): Schema => ({ properties: Object.fromEntries(names.map(name => [name, {}])) });
+
 const EXPECTED = "\n\nExpected parameters: ";
 
 /**
  * Every definition of `name` the model was shown since the last `/clear`: those its requests declared, and the
- * parameters a rejected call listed, which may be of a change no request declared yet.
+ * parameters a rejected call listed, which may be of a change no request declared yet. Only the tool's own results are
+ * read for these; a call made from another tool has them recorded, as that tool's text can say anything.
  */
 function* shownDefinitions(branch: readonly SessionEntry[], name: string): Generator<Schema> {
 	for (let index = branch.length - 1; index >= 0; index--) {
@@ -132,6 +141,9 @@ function* shownDefinitions(branch: readonly SessionEntry[], name: string): Gener
 			for (const spec of [...(wire?.tools ?? []), ...(wire?.standby ?? [])]) {
 				if (spec.name === name && isRecord(spec.parameters)) yield spec.parameters;
 			}
+		} else if (entry.type === "custom" && entry.customType === LISTED_PARAMETERS_CUSTOM_TYPE) {
+			const listed = entry.data as ListedParametersData | undefined;
+			if (listed?.tool === name) yield withFields(listed.parameters);
 		} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.isError) {
 			const [block] = entry.message.content;
 			if (entry.message.toolName !== name || block?.type !== "text") continue;
@@ -139,8 +151,7 @@ function* shownDefinitions(branch: readonly SessionEntry[], name: string): Gener
 				continue;
 			const listed = block.text.split(EXPECTED)[1]?.split("\n", 1)[0];
 			if (!listed) continue;
-			const names = listed.split(", ").map(field => field.replace(/ \((required|optional)\)$/, ""));
-			yield { properties: Object.fromEntries(names.map(name => [name, {}])) };
+			yield withFields(listed.split(", ").map(field => field.replace(/ \((required|optional)\)$/, "")));
 		}
 	}
 }
@@ -195,4 +206,33 @@ export function staleCallRefusal(
 	const lost = [...removedBy(replaced, forms)].filter(path => !kept.has(path));
 	if (lost.length === 0) return undefined;
 	return `${refusalOf(tool.name)} while it was being called, and it would have run without ${quoted(lost)}. Call it again.`;
+}
+
+/**
+ * The parameters that the error of a rejected call lists, to record for a call whose result may not carry the name of
+ * `tool`; undefined when the call is not rejected, its error lists none, or an earlier definition has them all.
+ */
+export function listedParameters(
+	branch: readonly SessionEntry[],
+	tool: AgentTool,
+	args: unknown,
+	refusal: string | undefined,
+): ListedParametersData | undefined {
+	if (!mcpToolRoute(tool)) return undefined;
+	// The names come from the definition, not from the error, which also quotes what was sent.
+	const { properties } = toolWireSchema(tool);
+	if (!isRecord(properties)) return undefined;
+	const parameters = Object.keys(properties);
+	for (const shown of shownDefinitions(branch, tool.name)) {
+		const { properties: earlier } = shown;
+		if (isPlain(shown) && isRecord(earlier) && parameters.every(name => Object.hasOwn(earlier, name)))
+			return undefined;
+	}
+	let error = refusal;
+	try {
+		if (!error) validateToolArguments(tool, callOf(tool, args));
+	} catch (invalid) {
+		error = String(invalid);
+	}
+	return error?.includes(EXPECTED) ? { tool: tool.name, parameters } : undefined;
 }
