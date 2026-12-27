@@ -613,7 +613,7 @@ export const cfgTerminalProgramStatus = register({
 		group: "Display",
 		label: "Program Status (OSC 7501)",
 		description:
-			"Report whether the agent is working, waiting on you, done, or failed over OSC 7501, for terminal tab indicators and agent inboxes",
+			"Report over OSC 7501 whether the agent is working and on what, waiting on you, done, or failed, and which background jobs run, for terminal tab indicators and agent inboxes",
 	},
 });
 
@@ -762,7 +762,7 @@ export const cfgTuiTitleState = register({
 		group: "Display",
 		label: "Terminal Title Run State",
 		description:
-			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you",
+			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you. Left out in terminals that show the run state themselves over OSC 7501",
 	},
 });
 
