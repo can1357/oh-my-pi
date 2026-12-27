@@ -121,7 +121,7 @@ All non-header entries include:
 }
 ```
 
-`activeMs` is how long omp had worked in the session when it wrote the entry, in milliseconds over all its runs, without waits for the user's answers. Every reply of a run has it, other entries only when it grew. The largest one in the file, on any branch, is the session's total. When a run works on after its last entry (it waited for a background job), a `custom` entry of type `active-time` saves the rest off the branch.
+`activeMs` is how long omp had worked in the session when it wrote the entry, in milliseconds over all its runs, without waits for the user's answers. Every reply omp adds to its session has it (0 before the first run), other entries only when it grew. A reply without it, from an older version or another agent, took unknown time. The largest one in the file, on any branch, is the session's total. When a run works on after its last entry (it waited for a background job), a `custom` entry of type `active-time` saves the rest off the branch.
 
 `parentId` can be `null` for a root entry (first append, or after `resetLeaf()`). Generated entry ids are normally eight hexadecimal characters, with a full Snowflake id as the collision-exhaustion fallback; consumers must not assume a fixed width.
 

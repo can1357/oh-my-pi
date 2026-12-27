@@ -458,7 +458,7 @@ export async function startExtensionAgent(
 					}
 					if (turnEnded) return;
 					for (const message of list) {
-						transcript.appendMessage(message);
+						transcript.appendMessage(message, { untimed: true });
 						fold(message);
 					}
 					publishProgress();

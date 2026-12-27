@@ -144,7 +144,7 @@ export class AdvisorTranscriptRecorder {
 				});
 				this.#file = file;
 			}
-			this.#manager?.appendMessage(persisted);
+			this.#manager?.appendMessage(persisted, { untimed: true });
 		});
 	}
 

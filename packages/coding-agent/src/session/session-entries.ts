@@ -239,8 +239,8 @@ export interface SessionEntryBase {
 	activeLeafId?: string | null;
 	/**
 	 * How long omp had worked in the session when it wrote this entry, in ms over all runs. The largest one in the
-	 * file is the session's total. Set on every reply of a run, on other entries when it grew; a reply without
-	 * it (an older version's, or an imported one) took unknown time.
+	 * file is the session's total. Set on every reply omp adds, on other entries when it grew; a reply without
+	 * it (an older version's, or another agent's) took unknown time.
 	 */
 	activeMs?: number;
 }

@@ -29,13 +29,9 @@ export class ActiveTimeClock {
 		return Math.floor(this.#endedMs + this.#openMs());
 	}
 
-	get running(): boolean {
-		return this.#startedAt !== undefined;
-	}
-
 	/** Start or stop counting; repeating the current state changes nothing. */
 	setRunning(running: boolean): void {
-		if (running === this.running) return;
+		if (running === (this.#startedAt !== undefined)) return;
 		if (running) {
 			this.#open();
 		} else {

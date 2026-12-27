@@ -281,7 +281,10 @@ describe("ExtensionContext.startAgent", () => {
 		await settled;
 		const output = await new AgentProtocolHandler().resolve(new URL(`agent://${id}`) as never);
 		expect(output.content).toContain("The race is fixed.");
-		expect(await Bun.file(sessionFile).text()).not.toContain('"session_init"');
+		const saved = await Bun.file(sessionFile).text();
+		expect(saved).not.toContain('"session_init"');
+		// Opened as a session, it must not claim that the remote replies took no time.
+		expect(saved).not.toContain('"activeMs"');
 	});
 
 	it("sums tokens, requests, cost and tools from appended messages into its progress", async () => {

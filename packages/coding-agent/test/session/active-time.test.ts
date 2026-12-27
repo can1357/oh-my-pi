@@ -376,10 +376,51 @@ describe("time spent", () => {
 		expect(lineText(resumed.line)).not.toContain("≥");
 	});
 
+	it("knows the time of a session opened from a /btw answer in a session from before the time was saved", async () => {
+		const omp = start(create());
+		await omp.run(() => pass(6));
+		await omp.session.dispose();
+		await Bun.write(omp.file, (await Bun.file(omp.file).text()).replace(/,"activeMs":\d+/g, ""));
+
+		const { session, line, run } = start(await reopen(omp.file));
+		const { sessionManager } = session;
+		await session.branchFromBtw(
+			"why?",
+			{ ...assistantMessage("because"), timestamp: START },
+			sessionManager.getLeafId()!,
+			sessionManager.getSessionId(),
+		);
+		expect(session.sessionFile).not.toBe(omp.file);
+		await run(() => pass(4));
+		line.refresh();
+		expect(lineText(line)).toContain("4m");
+		expect(lineText(line)).not.toContain("≥");
+		const branched = session.sessionFile!;
+		await session.dispose();
+
+		const resumed = start(await reopen(branched));
+		expect(resumed.minutes()).toBe(4);
+		expect(lineText(resumed.line)).not.toContain("≥");
+	});
+
 	it("claims no time for a session imported from another agent", async () => {
 		const imported = SessionManager.inMemory(dir.path());
-		imported.appendMessage({ role: "user", content: "hi", timestamp: START });
-		imported.appendMessage({ ...assistantMessage("hello"), timestamp: START });
+		const timestamp = new Date(START).toISOString();
+		// As the stores of other agents' sessions do.
+		imported.ingestReplicatedEntry({
+			type: "message",
+			id: "ask",
+			parentId: null,
+			timestamp,
+			message: { role: "user", content: "hi", timestamp: START },
+		});
+		imported.ingestReplicatedEntry({
+			type: "message",
+			id: "reply",
+			parentId: "ask",
+			timestamp,
+			message: { ...assistantMessage("hello"), timestamp: START },
+		});
 		const omp = start(await imported.persistCopy({ sessionDir: dir.path() }));
 		await omp.run(() => pass(2));
 		omp.line.refresh();

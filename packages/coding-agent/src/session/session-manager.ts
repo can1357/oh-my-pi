@@ -2904,8 +2904,8 @@ export class SessionManager {
 		}
 	}
 
-	/** `replicated`: another process wrote the entry; it keeps the time that one saved. */
-	#recordEntry(entry: SessionEntry, replicated = false): void {
+	/** `foreign`: no run of this manager made the entry; it keeps the time it came with, if any. */
+	#recordEntry(entry: SessionEntry, foreign = false): void {
 		this.#moveWriter.assertWritable();
 		if (this.#released) {
 			logger.warn("Dropped session entry appended after terminal release", { type: entry.type });
@@ -2914,11 +2914,10 @@ export class SessionManager {
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantMessage(entry.message)) {
 			logger.warn("Assistant message recorded with missing usage or model", { id: entry.id });
 		}
-		if (!replicated) {
+		if (!foreign) {
 			const activeMs = this.#activeTime.ms;
-			// Replies imported from another agent come before any time was counted, and keep none.
-			const timed = activeMs > 0 || this.#activeTime.running;
-			if (activeMs > this.#savedActiveMs() || (timed && isAssistantEntry(entry))) entry.activeMs = activeMs;
+			// 0 counts too: a reply without a time makes the session's total a minimum.
+			if (isAssistantEntry(entry) || activeMs > this.#savedActiveMs()) entry.activeMs = activeMs;
 		}
 		this.#entries.push(entry);
 		this.#index.insert(entry);
@@ -4870,6 +4869,9 @@ export class SessionManager {
 	 * Append a message as a child of the current leaf, then advance the leaf.
 	 * CompactionSummaryMessage / BranchSummaryMessage are rejected here — they are
 	 * top-level entries via appendCompaction()/branchWithSummary().
+	 *
+	 * Pass `untimed` for a message of an agent whose runs this manager does not
+	 * count ({@link setActive}): its time is not known, rather than zero.
 	 */
 	appendMessage(
 		message:
@@ -4879,9 +4881,10 @@ export class SessionManager {
 			| BashExecutionMessage
 			| PythonExecutionMessage
 			| FileMentionMessage,
+		options?: { untimed?: boolean },
 	): string {
 		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message };
-		this.#recordEntry(entry);
+		this.#recordEntry(entry, options?.untimed);
 		return entry.id;
 	}
 
