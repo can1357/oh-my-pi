@@ -56,7 +56,7 @@ function isInputModalities(value: unknown): value is InputModality[] {
  * `context-window-floor`) overwrite upstream values; selection metadata
  * (`priority`, `apply-patch-tool-type`, `service-tier-cost`,
  * `requires-cursor-tool-schema-projection`, `replays-cursor-thinking-from-content`, `requires-tool-result-image-hoisting`,
- * `supports-assistant-prefill`, `video-input`, `agentic-video-input`) is rule-owned; `context-promotion-target` fills
+ * `supports-assistant-prefill`, `agentic-video-input`) is rule-owned; `context-promotion-target` fills
  * only when the spec left it unset.
  */
 function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: Record<string, unknown>): void {
@@ -142,11 +142,6 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 		model.supportsAssistantPrefill = true;
 	} else {
 		delete model.supportsAssistantPrefill;
-	}
-	if (catalog.videoInput === true) {
-		model.videoInput = true;
-	} else {
-		delete model.videoInput;
 	}
 	if (catalog.agenticVideoInput === true) {
 		model.agenticVideoInput = true;

@@ -44,11 +44,15 @@ function acceptsTinyOrChat(model: Model): boolean {
 }
 
 /**
- * Chat models a video part reaches on their wire: vision-capable models whose
- * catalog rules declare `video-input` (Gemini on its generateContent adapters).
+ * Chat models a video question reaches: they take video input, and their wire is generateContent, whose payload the
+ * question's video part is added to. Other wires that carry inline video (Interactions, Chat Completions) do not fit.
  */
 export function acceptsVideoChat(model: Model): boolean {
-	return modelKind(model) === "chat" && model.input.includes("image") && model.videoInput === true;
+	return (
+		modelKind(model) === "chat" &&
+		model.input.includes("video") &&
+		(model.api === "google-generative-ai" || model.api === "google-vertex")
+	);
 }
 
 function acceptsWeb(model: Model): boolean {
