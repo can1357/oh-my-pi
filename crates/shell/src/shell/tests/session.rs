@@ -1388,7 +1388,6 @@ async fn pids_reports_in_flight_children_until_run_returns() {
 }
 
 /// Run `command` on `shell`, which must succeed; its output.
-#[cfg(unix)]
 async fn run_ok(shell: &Shell, command: &str) -> String {
 	let (tx, rx) = flume::unbounded();
 	let result = shell
@@ -1521,6 +1520,136 @@ async fn fork_starts_from_the_state_before_the_running_command() {
 
 	release_held(owner, &gate).await;
 	assert_eq!(run_ok(&shell, "printf %s \"$PI_FORK_VAR\"").await, "during");
+}
+
+/// A fork of a busy shell leaves the jobs that shell still runs out of its
+/// listings. Named, they say whose they are; the fork cannot wait for them
+/// and can signal only one that is a program.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_hides_the_jobs_the_busy_shell_still_runs() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release");
+	let shell = Arc::new(Shell::new(None));
+	run_ok(&shell, "serve() { sleep 60; }; serve api & /bin/sleep 60 &").await;
+	let owner = run_held(&shell, ":", &gate).await;
+	for (command, expected) in [
+		("jobs; jobs -l; emulate zsh; jobs; jobs -p; jobs -r; echo end", "end\n"),
+		("jobs %1 | grep -c 'Running .* &  (from another session)$'", "1\n"),
+		("sleep 9 & jobs | grep -c Running; jobs | grep -c another; kill $!", "1\n0\n"),
+		(
+			"m=$(wait %1 2>&1; wait $! 2>&1); echo \"$m\" | grep -c 'it runs in another session$'",
+			"2\n",
+		),
+		("wait %1 2> /dev/null; echo $?", "127\n"),
+		("wait $! 2> /dev/null; echo $?", "127\n"),
+		("wait -n %1 2> /dev/null; echo $?", "127\n"),
+		("wait -n; echo $?", "127\n"),
+		("jobs -p; jobs -r; jobs -s; echo end", "end\n"),
+		("(exit 3) & for pid in $(jobs -p); do wait $pid; echo $?; done", "3\n"),
+		("emulate zsh; : & disown %3; echo $?", "0\n"),
+		// Its own job is all a plain `wait` waits for, without a complaint.
+		("(exit 3) & wait; echo $?", "0\n"),
+		("kill %1 2> /dev/null; echo $?", "1\n"),
+		("kill -0 %2 && kill -0 $! && kill %2; echo $?", "0\n"),
+	] {
+		let seen = time::timeout(Duration::from_secs(5), run_ok(&shell.fork(), command))
+			.await
+			.unwrap_or_else(|_| panic!("{command} hung"));
+		assert_eq!(seen, expected, "{command}");
+	}
+	release_held(owner, &gate).await;
+	assert_eq!(run_ok(&shell, "wait %2; echo $?; kill %1; wait %1; echo $?").await, "143\n143\n");
+}
+
+/// A fork follows the busy shell's jobs while it runs, and that shell's end.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_sees_jobs_that_end_while_it_runs() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release");
+	let shell = Arc::new(Shell::new(None));
+	let cwd = quote_arg(&dir.path().to_string_lossy());
+	run_ok(
+		&shell,
+		&format!("cd {cwd}; (while [ ! -e go ]; do sleep 0.01; done; exit 3) & /bin/sleep 60 &"),
+	)
+	.await;
+	let owner = run_held(&shell, ":", &gate).await;
+	let fork = shell.fork();
+	let poll = async |command: &str| {
+		time::timeout(Duration::from_secs(5), run_ok(&fork, command))
+			.await
+			.expect("the job never ended for the fork")
+	};
+	let seen =
+		poll("jobs; : > go; until jobs | grep -q 'Exit 3'; do sleep 0.01; done; wait %1; echo $?")
+			.await;
+	assert_eq!(seen, "3\n");
+	release_held(owner, &gate).await;
+	drop(shell);
+	let lost = poll("until jobs | grep -q 'sleep 60'; do sleep 0.01; done; wait %2; echo $?").await;
+	assert_eq!(lost, "137\n");
+}
+
+/// A fork of a fork follows a job from the shell that runs it, not from the
+/// idle fork between them.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_fork_follows_the_shell_that_runs_the_job() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let shell = Shell::new(None);
+	let cwd = quote_arg(&dir.path().to_string_lossy());
+	run_ok(
+		&shell,
+		&format!(
+			"cd {cwd}; serve() {{ while [ ! -e go ]; do sleep 0.01; done; return 3; }}; serve &"
+		),
+	)
+	.await;
+	let fork = shell.fork();
+	assert_eq!(run_ok(&fork, "jobs").await, "");
+	let nested = fork.fork();
+	let seen = time::timeout(
+		Duration::from_secs(5),
+		run_ok(
+			&nested,
+			"jobs; : > go; until jobs | grep -q 'Exit 3 .*  (from another session)$'; do sleep 0.01; \
+			 done; wait %1; echo $?",
+		),
+	)
+	.await
+	.expect("the job never ended for the nested fork");
+	assert_eq!(seen, "3\n");
+	assert_eq!(run_ok(&shell, "wait %1; echo $?").await, "3\n");
+}
+
+/// A job that ends while the shell is busy has ended in the next fork too,
+/// with its status, whether or not the running command waited for it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_sees_jobs_that_ended_during_the_running_command() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release");
+	let shell = Arc::new(Shell::new(None));
+	let cwd = quote_arg(&dir.path().to_string_lossy());
+	let wait_for_go = "while [ ! -e go ]; do sleep 0.01; done";
+	run_ok(&shell, &format!("cd {cwd}; ({wait_for_go}; exit 3) & ({wait_for_go}; exit 4) &")).await;
+	let owner = run_held(
+		&shell,
+		"set_by_owner=1; : > go; wait %2; while [ \"$(jobs -r)\" ]; do :; done",
+		&gate,
+	)
+	.await;
+	let seen =
+		run_ok(&shell.fork(), "jobs -r; wait %1; echo $?; wait %2; echo $? ${set_by_owner-unset}")
+			.await;
+	release_held(owner, &gate).await;
+	assert_eq!(seen, "3\n4 unset\n");
+	assert_eq!(run_ok(&shell, "wait %1; echo $?").await, "3\n");
 }
 
 /// `adopt` carries what a fork of a busy shell set back into it: forks taken

@@ -123,6 +123,7 @@ function passthroughRunner(onCall: (toolName: string) => unknown = () => {}): Ex
 	return {
 		hasHandlers: (event: string) => event === "tool_call" || event === "tool_result",
 		consumeToolCallEmitted: () => false,
+		continuesSession: () => true,
 		runScoped<T>(fn: () => T): T {
 			return fn();
 		},
