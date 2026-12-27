@@ -16,9 +16,11 @@ async function session() {
 		id: "call-1",
 		name: "bash",
 		args: { command: "for n in 1 2; do echo $n; done" },
+		native: shell.native,
 		inspectShell: source => presentShellInspector(shell, source),
 	});
 	call.setArgsComplete();
+	call.setExpanded(true);
 	const block = shell.transcript.append(() => <ToolBlock call={call} />);
 	let field: UiNode | null = null;
 	shell.dock.slot("composer").set(() => <editor key="input" text="" cursor={0} ref={node => (field = node)} />);
@@ -64,9 +66,10 @@ describe("the bash card's shell inspector in Tern", () => {
 	});
 
 	it("runs the inspector's keys and native controls on the presentation it shows", async () => {
-		const { ui, shellNode, preferences, act } = await session();
+		const { ui, call, shellNode, preferences, act } = await session();
 		await using _ui = ui;
 		act("inspect");
+		call.toggle(true);
 
 		ui.type("c");
 		expect(preferences().layers.color).toBe(false);
