@@ -214,7 +214,7 @@ function customFace(
 		return { face: () => <CollabPrompt message={prompt} obfuscator={env.obfuscator} /> };
 	}
 	if (customType === BTW_INJECT_MESSAGE_TYPE) {
-		// Its aside card already shows it while on screen; once a rebuild dropped the card, it draws here.
+		// Its aside card shows it, through rebuilds during its run too; once a later rebuild dropped the card, it draws here.
 		if (shownInAsideCard(message)) return undefined;
 		const content = message.content;
 		return { face: () => <BtwToMain content={content} obfuscator={env.obfuscator} /> };

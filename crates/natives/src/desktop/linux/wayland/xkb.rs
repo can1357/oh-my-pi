@@ -1,10 +1,11 @@
 //! Group-aware character resolution for compositor-provided XKB keymaps.
 //!
 //! libei sends the already-compiled textual keymap, so this module reads its
-//! keycodes, types, and per-group symbol levels directly. Resolution never
-//! borrows a key from another group: libei has no portable request for changing
-//! the compositor's active group, and doing so implicitly would type the wrong
-//! glyph when the switch failed.
+//! keycodes, types, and per-group symbol levels directly. Text never borrows a
+//! key from another group: libei has no portable request for changing the
+//! compositor's active group, and doing so implicitly would type the wrong
+//! glyph when the switch failed. A shortcut can, since apps look it up in the
+//! other groups themselves ([`KeyboardLayout::latin_shortcut_key`]).
 
 use std::{
 	collections::{HashMap, HashSet},
@@ -172,6 +173,47 @@ impl KeyboardLayout {
 			.iter()
 			.filter_map(|candidate| candidate.stroke(active, &holdable))
 			.min_by_key(|stroke| stroke.modifiers.len())
+	}
+
+	/// The key a shortcut presses for `character` while the active layout
+	/// (Russian) types neither it nor Latin letters: the first Latin layout's
+	/// key, which apps look up when the active layout matches nothing.
+	///
+	/// `None` when any layout reads that key as ASCII but not as the Latin one
+	/// does, with Shift too when the shortcut holds it, since apps can take the
+	/// shortcut it reads: Greek has `;` on the Q key and French `a` beside US,
+	/// Arabic types `}` with Shift+C, and Qt takes the `C` Hebrew types with
+	/// Shift+C as Ctrl+C.
+	pub(super) fn latin_shortcut_key(&self, character: char, shift: bool) -> Option<KeyStroke> {
+		let types_latin = |group: &usize| self.keys_at(*group, 'a', 0).next().is_some();
+		if types_latin(&(self.modifiers.group as usize)) {
+			return None;
+		}
+		let latin = (0..self.groups.len()).find(types_latin)?;
+		let keycode = self.keys_at(latin, character, 0).next()?;
+		let reads = |group: usize| {
+			[0, usize::from(shift)].map(|level| {
+				('!'..='~').find(|&typed| self.keys_at(group, typed, level).any(|key| key == keycode))
+			})
+		};
+		let expected = reads(latin);
+		let ambiguous = (0..self.groups.len())
+			.map(reads)
+			.any(|read| read != [None, None] && read != expected);
+		(!ambiguous).then(|| KeyStroke { keycode, modifiers: Vec::new() })
+	}
+
+	/// The keys typing `character` in `group` at `level`: 0 with no modifier
+	/// held, 1 with Shift.
+	fn keys_at(&self, group: usize, character: char, level: usize) -> impl Iterator<Item = u32> {
+		self
+			.groups
+			.get(group)
+			.and_then(|group| group.get(&character))
+			.into_iter()
+			.flatten()
+			.filter(move |candidate| candidate.level == level)
+			.map(|candidate| candidate.keycode)
 	}
 }
 

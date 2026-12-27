@@ -47,6 +47,7 @@
 		"browser.webkit": true,
 		"browser.webkitPath": null,
 		"btw.inject": true,
+		"btw.ternActions": true,
 		"checkpoint.enabled": false,
 		"claudeResets.autoRedeem5h": "unset",
 		"claudeResets.autoRedeemFable": "unset",

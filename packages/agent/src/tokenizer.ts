@@ -16,6 +16,12 @@ import {
 	isSameModelTurn,
 	shouldDropTruncatedThinkingOnlyAssistant,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import {
+	base64Length,
+	inlineMediaBudget,
+	sendsAudioInputOnWire,
+	sendsVideoInputOnWire,
+} from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { parseReasoningDetailsSignature, replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
@@ -61,7 +67,16 @@ type TokenizerModel = Pick<Model, "tokenizer"> &
 		thinking?: Model["thinking"];
 		reasoning?: boolean;
 		requestModelId?: string;
+		input?: Model["input"];
 	};
+
+function sendsAudio(model: TokenizerModel | null | undefined): boolean {
+	return Boolean(model?.input && sendsAudioInputOnWire(model as Model));
+}
+
+function videoBudget(model: TokenizerModel | null | undefined): number {
+	return model?.input && sendsVideoInputOnWire(model as Model) ? inlineMediaBudget(model as Model) : 0;
+}
 
 /** The api/provider/model a {@link Tokenizer} counts for. */
 interface ModelIdentity {
@@ -220,6 +235,12 @@ function isImageBlock(value: unknown): value is ImageContent {
 	return isRecord(value) && value.type === "image" && typeof value.data === "string";
 }
 
+/** What Gemini charges for a second of audio, and of video on top of its soundtrack. */
+const AUDIO_TOKENS_PER_SECOND = 32;
+const VIDEO_TOKENS_PER_SECOND = 263;
+/** 128 kbps: prices a recording whose length nobody probed. */
+const AUDIO_BYTES_PER_SECOND = 16_000;
+
 interface NativeTokenCount {
 	tokens: number;
 	exact: boolean;
@@ -372,6 +393,9 @@ export class Tokenizer {
 	readonly #reasoningReader: ModelIdentity | undefined;
 	/** The counted model's identity, set even when filtering leaves no reasoning reader. */
 	readonly #model: ModelIdentity | undefined;
+	readonly #sendsAudio: boolean;
+	/** Most base64 characters of video the reader is sent in one request; 0 when it takes none. */
+	readonly #videoBudget: number;
 	/** Whether the reader strips native reasoning items out of its Responses requests. */
 	readonly #filtersReasoningHistory: boolean;
 	/** Which turns the reader's encoder rebuilds a stripped reasoning item for, carrying the thinking text. */
@@ -420,6 +444,8 @@ export class Tokenizer {
 		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);
 		this.#reasoningReader = reasoningReplayReader(model);
 		this.#model = modelIdentity(model);
+		this.#sendsAudio = sendsAudio(model);
+		this.#videoBudget = videoBudget(model);
 		this.#filtersReasoningHistory = filtersReasoningHistory(model);
 		this.#rebuiltThinkingTurns = rebuiltThinkingTurns(model);
 		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
@@ -573,6 +599,22 @@ export class Tokenizer {
 		return total;
 	}
 
+	/** Audio and video the reader is sent, priced by length; the native counter knows only text and images. */
+	#clipTokens(message: AgentMessage): number {
+		if (!(this.#sendsAudio || this.#videoBudget) || !("content" in message) || !Array.isArray(message.content))
+			return 0;
+		let tokens = 0;
+		for (const block of message.content) {
+			if (block.type === "audio" && this.#sendsAudio) {
+				const seconds = block.durationSeconds ?? (block.data.length * 3) / 4 / AUDIO_BYTES_PER_SECOND;
+				tokens += seconds * AUDIO_TOKENS_PER_SECOND;
+			} else if (block.type === "video" && base64Length(block.metadata?.fileSize ?? 0) < this.#videoBudget) {
+				tokens += (block.metadata?.durationSeconds ?? 0) * (VIDEO_TOKENS_PER_SECOND + AUDIO_TOKENS_PER_SECOND);
+			}
+		}
+		return Math.ceil(tokens);
+	}
+
 	#measureMessage(
 		message: AgentMessage,
 		excludeEncryptedReasoning: boolean,
@@ -584,7 +626,7 @@ export class Tokenizer {
 		// request, so it costs nothing however large it is; the native counter's own
 		// execution guard covers `!!`/`$$` only.
 		if (isExcludedFromContext(message)) return 0;
-		if (message.role !== "assistant") return this.#counter.count(message);
+		if (message.role !== "assistant") return this.#counter.count(message) + this.#clipTokens(message);
 		const replayed = this.#replayedReasoningTokens(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn, replayed);
 		// Unreported reasoning prices its signature; clear thinking text so the summary is not counted twice.
@@ -792,6 +834,8 @@ export class Tokenizer {
 	countsAlike(model: TokenizerModel | null | undefined, options?: TokenizerOptions): boolean {
 		return (
 			tokenizerEncodingForModel(model) === this.#encoding &&
+			sendsAudio(model) === this.#sendsAudio &&
+			videoBudget(model) === this.#videoBudget &&
 			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&
 			reasoningReplayKey(model) === this.reasoningReplayKey &&
 			filtersReasoningHistory(model) === this.#filtersReasoningHistory &&

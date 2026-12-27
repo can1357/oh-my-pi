@@ -10,10 +10,11 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-picker";
 import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
 import { ModelPicker } from "../src/ui/overlays/pickers/model-picker";
 import { segmentPalette } from "../src/ui/styles/pickers/model-browser";
-import { type LayerTerminal, mountLayer, paintedIn } from "./helpers/layer-terminal";
+import { firstOfKind, type LayerTerminal, mountLayer, paintedIn } from "./helpers/layer-terminal";
 import { testModel } from "./helpers/t-model-3";
 
 const DOWN = "\x1b[B";
@@ -120,6 +121,28 @@ describe("ModelPicker", () => {
 		expect(text().includes("context>4.1k") && text().includes("compacts before the next turn")).toBe(overContext);
 		picker.handleInput("\n");
 		expect(onPick.mock.calls).toEqual([[models[overContext ? 0 : 1], expect.anything(), {}]]);
+	});
+
+	test("names the model a usage fallback stands in for, in the terminal and native heads, outside quick roles", () => {
+		const models = [makeModel("fallback-model"), makeModel("left-model")];
+		const { picker, text } = createPicker({
+			models,
+			scoped: true,
+			picker: {
+				currentSelector: "test/fallback-model",
+				preferred: { selector: "test/left-model", returns: true, resetsAt: undefined },
+			},
+		});
+		const standIn = "Standing in for test/left-model while its usage is low; switches back once it recovers";
+		const native = () => firstOfKind(picker.term.surface.layer()[0]!, "picker")!.props() as TspPickerProps;
+		expect(text()).toContain(standIn);
+		expect(native().title).toBe("Switch model");
+		expect(native().subtitle).toEqual([{ s: "warning", t: standIn }]);
+
+		picker.handleInput("@");
+		expect(text()).not.toContain(standIn);
+		expect(native().title).toBeUndefined();
+		expect(native().subtitle).toBeUndefined();
 	});
 
 	test("the slider can explicitly pick persistent but does not carry it to an unsupported row", () => {
