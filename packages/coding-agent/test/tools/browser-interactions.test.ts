@@ -557,6 +557,40 @@ return { ...refused, received: await tab.evaluate(() => window.received), name: 
 		});
 	});
 
+	test("clicks and waits on the buttons a cover refusal names by the label shown, exact matches first", async () => {
+		const html = `<!doctype html><meta charset="utf-8"><style>dialog button { text-transform: uppercase }</style>
+<script>window.clicked = []; addEventListener("click", event => clicked.push(event.composedPath()[0].id));</script>
+<button id="under">Under</button>
+<dialog><button id="styled">Not now</button><br><button id="spaced">Save&nbsp;and&nbsp;exit</button><button id="tabbed" style="white-space: pre">Save&#9;draft</button><x-more></x-more>
+<table><tr><td>Keep</td><td>all</td></tr></table></dialog>
+<script>
+const dialog = document.querySelector("dialog");
+dialog.querySelector("x-more").attachShadow({ mode: "open" }).innerHTML = '<button id="shadowed" style="text-transform: uppercase">Learn&nbsp;more</button>';
+dialog.showModal();
+</script>`;
+		const code = `const refusal = await tab.click("#under").then(() => "clicked", error => error.message);
+const named = JSON.parse("[" + /its buttons: ((?:"[^"]*"(?:, )?)+)/.exec(refusal)[1] + "]");
+for (const label of named) await tab.click("text/" + label);
+const counts = {};
+for (const query of ["NOT NOW", "Not now", "not now", " OT NOW", "NOT NOW SAVE", "Keep all"]) counts[query] = await tab.count("text/" + query);
+// An element whose own text is the query wins over an earlier one that only shows it, which keeps waits going after it.
+await tab.evaluate(() => { dialog.insertAdjacentHTML("beforeend", '<button id="exact">NOT NOW</button>'); });
+await tab.click("text/NOT NOW");
+await tab.evaluate(() => { document.getElementById("exact").remove(); });
+const gone = (state, timeout) => tab.waitForSelector("text/NOT NOW", { state, timeout }).then(() => true, () => false);
+const goneWhileShown = [await gone("hidden", 300), await gone("detached", 300)];
+await tab.evaluate(() => { document.getElementById("styled").hidden = true; });
+const goneOnceHidden = [await gone("hidden", 10_000), await gone("detached", 10_000)];
+return { named, counts, goneWhileShown, goneOnceHidden, clicked: await tab.evaluate(() => window.clicked) };`;
+		expect(await runInTab(html, code)).toEqual({
+			named: ["NOT NOW", "SAVE AND EXIT", "SAVE DRAFT", "LEARN MORE"],
+			counts: { "NOT NOW": 1, "Not now": 1, "not now": 0, " OT NOW": 0, "NOT NOW SAVE": 0, "Keep all": 0 },
+			goneWhileShown: [false, false],
+			goneOnceHidden: [true, true],
+			clicked: ["styled", "spaced", "tabbed", "shadowed", "exact"],
+		});
+	}, 30_000);
+
 	test("a click under a backdrop names its hidden dialog's text, and waitUnobscured clicks once the backdrop goes", async () => {
 		const html = `<!doctype html><meta charset="utf-8">
 <div class="modal fade" role="dialog" style="display:none"><p>Uzun süredir işlem yapmadınız.</p><button>Devam</button></div>
@@ -1124,6 +1158,130 @@ return {
 			],
 		});
 	}, 30_000);
+
+	test("accepts a value the page only formatted and says so, but not one it changed", async () => {
+		// `data-to` is the script each field runs on its text (`v`) and digits (`d`) at every input.
+		const html = `<!doctype html>
+<input id="card" data-to="d.replace(/(.{4})(?=.)/g, '$1 ')">
+<input id="phone" type="tel" data-to="d.length > 6 ? '(' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6) : d">
+<input id="date" data-to="d.replace(/^(..)(..)/, '$1.$2.')">
+<input id="dotted" type="tel" data-to="d.replace(/^(...)(...)/, '$1.$2.')">
+<input id="usd" data-to="'$' + Number(v).toLocaleString('en-US', { minimumFractionDigits: 2 })">
+<input id="brl" data-to="Number(v).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })">
+<input id="code" data-to="v.toUpperCase()">
+<input id="mail" type="email" data-to="v.toLowerCase()">
+<input id="passport" data-to="v.replace(/^R(....)/, 'R $1 ')">
+<input id="cents" data-to="(Number(d) / 100).toFixed(2)">
+<input id="thousandths" data-to="(Number(d) / 1000).toFixed(3)">
+<input id="padded" data-to="v + '.000'">
+<input id="undotted" data-to="Number(d).toLocaleString('en-US')">
+<input id="points" data-to="d.replace(/^(.)(...)/, '$1.$2.')">
+<input id="commas" data-to="d.replace(/^(.)(...)/, '$1,$2,')">
+<input id="month" data-to="d.replace(/^(..)(..)/, '$1/$2/')">
+<input id="range" data-to="v.replaceAll('.', '-')">
+<input id="unsigned" data-to="v.replace('-', '')">
+<input id="negative" data-to="'(' + v + ')'">
+<input id="minus" data-to="v.replace('CHF', 'CHF-')">
+<input id="country" type="tel" data-to="'+' + d.replace(/^(..)/, '$1 ')">
+<input id="cut" data-to="v.slice(0, 8).replace(/^(.{4})/, '$1 ')">
+<input id="secret" type="password" data-to="v.toUpperCase()">
+<iframe id="inner" srcdoc="<input id='amount' oninput='this.value = Number(this.value).toLocaleString(&quot;en-US&quot;)'>"></iframe>
+<script>
+for (const field of document.querySelectorAll("[data-to]")) {
+  const to = new Function("v", "d", "return " + field.dataset.to);
+  field.addEventListener("input", () => { field.value = to(field.value, field.value.replace(/\\D/g, "")); });
+}
+</script>`;
+		const code = `const phone = await tab.waitFor("#phone");
+const frame = await tab.frame("#inner");
+const shown = [];
+for (const [enter, read] of [
+  [() => tab.fill("#card", "4242424242424242"), () => tab.value("#card")],
+  [() => phone.type("415-555-0123"), () => phone.value()],
+  [() => tab.type("#date", "25122026"), () => tab.value("#date")],
+  [() => tab.fill("#date", "010203"), () => tab.value("#date")],
+  [() => tab.fill("#dotted", "4155550123"), () => tab.value("#dotted")],
+  [() => tab.fill("#usd", "1234567.5"), () => tab.value("#usd")],
+  [() => tab.fill("#brl", "1234.5"), () => tab.value("#brl")],
+  [() => frame.fill("#amount", "70000"), () => frame.value("#amount")],
+  [() => tab.type("#code", "sw1a1aa"), () => tab.value("#code")],
+  [() => tab.fill("#mail", "Ann@Example.com"), () => tab.value("#mail")],
+  [() => tab.fill("#passport", "R12345678"), () => tab.value("#passport")],
+]) {
+  await enter();
+  shown.push(await read());
+}
+const changed = {};
+for (const [id, value] of Object.entries({
+  cents: "1000", thousandths: "1234", padded: "459", undotted: "70000.00", points: "123456", commas: "12345", month: "12/2026", range: "1.5-2.5", unsigned: "-50", negative: "50.00", minus: "CHF50",
+  country: "4155550123", cut: "4242424242424242", secret: "hunter",
+})) changed[id] = await tab.fill("#" + id, value).then(() => "", error => error.message);
+return { shown, changed };`;
+		const session = makeSession();
+		const prelude = createBrowserPrelude(session);
+		const printed: string[] = [];
+		const context = {
+			session,
+			toolCallId: `browser-${crypto.randomUUID()}`,
+			print: (text: string) => void printed.push(text),
+		};
+		const name = `formatted-${crypto.randomUUID()}`;
+		await prelude.invoke({ name, action: "open", url: `data:text/html,${encodeURIComponent(html)}` }, context);
+		try {
+			const result = await prelude.invoke({ name, action: "run", code, timeout: 25 }, context);
+			const mismatch = expect.stringContaining("did not retain the requested value");
+			expect(valueFrom<{ shown: string[]; changed: Record<string, string> }>(result)).toEqual({
+				shown: [
+					"4242 4242 4242 4242",
+					"(415) 555-0123",
+					"25.12.2026",
+					"01.02.03",
+					"415.555.0123",
+					"$1,234,567.50",
+					"R$\u00a01.234,50",
+					"70,000",
+					"SW1A1AA",
+					"ann@example.com",
+					"R 1234 5678",
+				],
+				changed: {
+					cents: mismatch,
+					thousandths: mismatch,
+					padded: mismatch,
+					undotted: mismatch,
+					points: mismatch,
+					commas: mismatch,
+					month: mismatch,
+					range: mismatch,
+					unsigned: mismatch,
+					negative: mismatch,
+					minus: mismatch,
+					country: mismatch,
+					cut: mismatch,
+					secret: mismatch,
+				},
+			});
+		} finally {
+			await prelude.invoke({ name, action: "close", kill: true }, context).catch(() => undefined);
+		}
+		// Each notice names its own call, and none the value.
+		expect(printed).toEqual(
+			[
+				'tab.fill("#card")',
+				"handle.type()",
+				'tab.type("#date")',
+				'tab.fill("#date")',
+				'tab.fill("#dotted")',
+				'tab.fill("#usd")',
+				'tab.fill("#brl")',
+				'frame.fill("#amount")',
+				'tab.type("#code")',
+				'tab.fill("#mail")',
+				'tab.fill("#passport")',
+			].map(call => expect.stringContaining(call)),
+		);
+		expect(printed.join()).not.toMatch(/\d/);
+	}, 40_000);
 
 	test("verifies Chromium fills against native normalization but not a page resetting a picker", async () => {
 		const html = `<!doctype html>

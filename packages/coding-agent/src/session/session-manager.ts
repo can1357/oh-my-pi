@@ -3,6 +3,7 @@ import type { Settings } from "../config/settings";
 import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type {
 	ImageContent,
 	Message,
@@ -39,6 +40,7 @@ import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
+import { drainWork, WORK_SLICE_MS } from "../utils/sliced-work";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
@@ -2189,44 +2191,52 @@ export class SessionManager {
 		});
 	}
 
-	/**
-	 * Serialize the whole file — title slot, header, entries — as lines, stamped with the state they came from.
-	 * Runs as the `session.rewrite` loop phase: a long transcript takes hundreds of milliseconds to stringify.
-	 */
 	#serializeBody(): SessionFileBody {
+		return drainWork(this.#serializeBodyWork());
+	}
+
+	/** Serialize a journal without keeping any cold fields hot across slices. */
+	*#serializeBodyWork({ sliced = false } = {}): Generator<void, SessionFileBody> {
 		const titleLine = this.#titleSlotLine();
 		const headerLine = this.#lineFor(this.#header);
 		const entries = this.#entries;
+		const revision = this.#bodyRevision;
 		const lines: SessionLine[] = [titleLine, headerLine];
 		let bytes = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
 		// A fork's history is its source's: copy those lines, serializing only entries recorded since.
 		const verbatim = this.#verbatimEntryLines;
-		let first = 0;
+		let next = 0;
 		if (
 			verbatim &&
 			verbatim.entries === entries &&
-			verbatim.revision === this.#bodyRevision &&
+			verbatim.revision === revision &&
 			entries.length >= verbatim.entryCount &&
 			(verbatim.entryCount === 0 || entries[verbatim.entryCount - 1] === verbatim.lastEntry)
 		) {
 			if (verbatim.bytes > 0) lines.push(verbatim.data);
 			bytes += verbatim.bytes;
-			first = verbatim.entryCount;
+			next = verbatim.entryCount;
 		}
-		withLoopPhase("session.rewrite", () =>
-			readColdTransiently(() => {
-				for (let index = first; index < entries.length; index++) {
-					const line = this.#lineFor(entries[index]);
-					bytes += Buffer.byteLength(line, "utf8");
-					lines.push(line);
-				}
-			}),
-		);
+
+		while (next < entries.length) {
+			const deadline = sliced ? performance.now() + WORK_SLICE_MS : Infinity;
+			withLoopPhase("session.rewrite", () =>
+				readColdTransiently(() => {
+					do {
+						const line = this.#lineFor(entries[next++]);
+						bytes += Buffer.byteLength(line, "utf8");
+						lines.push(line);
+					} while (next < entries.length && (!sliced || performance.now() < deadline));
+				}),
+			);
+			if (next < entries.length) yield;
+		}
+
 		const stamp: SessionBodyStamp = {
 			entries,
-			entryCount: entries.length,
-			lastEntry: entries.at(-1),
-			revision: this.#bodyRevision,
+			entryCount: next,
+			lastEntry: entries[next - 1],
+			revision,
 			prefix: titleLine + headerLine,
 		};
 		return { lines, bytes, stamp };
@@ -2383,9 +2393,8 @@ export class SessionManager {
 
 	/**
 	 * Shared fenced atomic-rewrite loop used by `#rewriteAtomically` and the
-	 * `#persistTitleChangeEntry` fallback. Holds `#atomicRewriteActive` across
-	 * the writer close and the full-file replace, and loops on
-	 * `#atomicRewriteDirty` so any fenced append that lands during the rewrite
+	 * `#persistTitleChangeEntry` fallback. Fences the writer close and full-file
+	 * replace, and loops on `#atomicRewriteDirty` so any fenced append
 	 * is captured before the task resolves. On a store that defers its
 	 * publishes, entries recorded while the body published follow it as one
 	 * append when they are all the body lacks, instead of another full
@@ -2395,23 +2404,46 @@ export class SessionManager {
 	 */
 	async #runFencedAtomicRewrite(epoch: number): Promise<boolean> {
 		if (this.#released) return false;
-		this.#atomicRewriteFenceEpoch = epoch;
 		// The first body holds every entry recorded before it, those that waited
 		// on an earlier rewrite included.
 		this.#unsavedWaitingEntry = undefined;
+		const sliced = this.#storage instanceof FileSessionStorage;
 		let recoveries = 0;
 		try {
 			do {
+				if (this.#diskEpoch !== epoch) return false;
 				this.#atomicRewriteDirty = false;
+				let body: SessionFileBody | undefined;
+				if (sliced) {
+					// Before closing the writer, ordinary appends can still land on the old
+					// file. Fencing this scan would turn those appends into synchronous rewrites.
+					if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
+					const work = this.#serializeBodyWork({ sliced });
+					let step = work.next();
+					while (!step.done) {
+						await setImmediate();
+						if (this.#diskEpoch !== epoch) return false;
+						step = work.next();
+					}
+					body = step.value;
+				}
+
+				this.#atomicRewriteFenceEpoch = epoch;
 				await this.#closeWriterHandle();
+				if (this.#diskEpoch !== epoch) return false;
 				if (this.#sessionOwnedElsewhere()) this.#moveOffSessionFile("open-elsewhere");
 				const sessionFile = this.#sessionFile;
-				if (!sessionFile) return false;
-				if (this.#diskEpoch !== epoch) return false;
+				if (!sessionFile || this.#diskEpoch !== epoch) return false;
+				// Never publish a mixed snapshot if the history or title changed between
+				// slices, or a tail entry arrived after the final slice.
+				if (body && (body.stamp.entryCount !== this.#entries.length || !this.#matchesBodyPrefix(body.stamp))) {
+					this.#atomicRewriteDirty = true;
+					continue;
+				}
 				// An entry that waited until here is in this body; one that waits from
 				// here on is not, and replaces the one read here.
 				const waitingInBody: SessionEntry | undefined = this.#unsavedWaitingEntry;
-				const body = this.#serializeBody();
+				body ??= this.#serializeBody();
 				const options = {
 					expectedSize: this.#expectedDiskSize,
 					commitGuard: () => !this.#released && this.#diskEpoch === epoch,
@@ -2476,17 +2508,18 @@ export class SessionManager {
 	 * header, a replaced history), which only a full rewrite saves.
 	 */
 	#entriesRecordedSince(stamp: SessionBodyStamp): readonly SessionEntry[] | undefined {
+		if (this.#matchesBodyPrefix(stamp)) return this.#entries.slice(stamp.entryCount);
+	}
+
+	#matchesBodyPrefix(stamp: SessionBodyStamp): boolean {
 		const entries = this.#entries;
-		if (
-			stamp.entries !== entries ||
-			entries.length < stamp.entryCount ||
-			entries[stamp.entryCount - 1] !== stamp.lastEntry ||
-			stamp.revision !== this.#bodyRevision ||
-			stamp.prefix !== this.#titleSlotLine() + this.#lineFor(this.#header)
-		) {
-			return undefined;
-		}
-		return entries.slice(stamp.entryCount);
+		return (
+			stamp.entries === entries &&
+			entries.length >= stamp.entryCount &&
+			entries[stamp.entryCount - 1] === stamp.lastEntry &&
+			stamp.revision === this.#bodyRevision &&
+			stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header)
+		);
 	}
 
 	/**
