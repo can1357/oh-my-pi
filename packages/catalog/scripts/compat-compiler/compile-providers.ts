@@ -25,6 +25,8 @@ import type {
 	SeedBundlePolicy,
 } from "../../src/compat/types";
 import {
+	INPUT_MODALITIES,
+	type InputModality,
 	KIND_API_KINDS,
 	RUNNER_APIS,
 	type Api,
@@ -189,11 +191,12 @@ function parseCost(node: KdlNodeView): TokenCost {
 	return { input, output, cacheRead, cacheWrite };
 }
 
-function parseInput(node: KdlNodeView): ("text" | "image" | "audio")[] {
-	const input: ("text" | "image" | "audio")[] = [];
+function parseInput(node: KdlNodeView): InputModality[] {
+	const input: InputModality[] = [];
 	for (const value of stringList(node)) {
-		if ((value !== "text" && value !== "image" && value !== "audio") || input.includes(value)) malformed(node);
-		input.push(value);
+		const modality = INPUT_MODALITIES.find(candidate => candidate === value);
+		if (!modality || input.includes(modality)) malformed(node);
+		input.push(modality);
 	}
 	return input;
 }
@@ -211,7 +214,7 @@ function parseModel(node: KdlNodeView, provider: string, defaults: SeedDefaults)
 	const records = API_COMPAT_RECORDS[api] ?? [];
 
 	let reasoning: boolean | undefined;
-	let input: ("text" | "image" | "audio")[] | undefined;
+	let input: InputModality[] | undefined;
 	let cost: TokenCost | undefined;
 	let limits: { contextWindow: number | null; maxTokens: number | null } | undefined;
 	let supportsTools: boolean | undefined;
