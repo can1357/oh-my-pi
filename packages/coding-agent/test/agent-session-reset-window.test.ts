@@ -1519,6 +1519,39 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect([occurrences(sent, "mcp__nucleus_fetch"), occurrences(sent, "mcp__nucleus_search")]).toEqual([1, 1]);
 	});
 
+	it("keeps a pooled worker's peer wake delivered before /clear's reset for exactly one later turn", async () => {
+		AgentRegistry.global().register({ id: "Sub", displayName: "Sub", kind: "sub", parentId: "Main", session: null });
+		try {
+			const { session, sessionManager, mock } = await createSession();
+			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+			const clear = await clearHeldBeforeReset(session);
+			try {
+				const wake = ircEntryRefusal(session, "FROM_PEER_POOLED");
+				await session.deliverIrcMessage({
+					id: "irc-pooled",
+					from: "Peer",
+					to: "Sub",
+					body: "FROM_PEER_POOLED",
+					ts: Date.now(),
+				});
+				await wake.refused;
+			} finally {
+				clear.open();
+			}
+			await clear.clearing;
+			expect(mock.calls).toHaveLength(0);
+			await session.setWorkPoolYieldItems([]);
+			await session.waitForIdle();
+			expect(
+				mock.calls.filter(call => JSON.stringify(call.context.messages).includes("FROM_PEER_POOLED")),
+			).toHaveLength(1);
+			expect(messagesWith(session.agent.state.messages, "FROM_PEER_POOLED")).toBe(1);
+			expect(messagesWith(sessionManager.buildSessionContext().messages, "FROM_PEER_POOLED")).toBe(1);
+		} finally {
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
 	it("rebuilds exactly one roster and mount notice after reset removes their prior context", async () => {
 		{
 			const setupHold = hold();

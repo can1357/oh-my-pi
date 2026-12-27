@@ -2600,10 +2600,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const records = this.#parkHeldPeerWakes(wakeRecords);
 		if (records.length === 0) return false;
-		// A reset window is open: stash the rest before the follow-ups below are parked for a turn that cannot start.
-		// Peer messages held above wait for a turn of their own, as they do outside a window.
+		// A pool owns its deferred wake across context resets; ordinary records belong to the outgoing transcript.
 		if (this.#resetWindowDepth > 0) {
-			this.#stashRefused({ nextTurnMessages: [], ircRecords: records });
+			if (this.#workPoolYieldItems.length > 0) this.#irc.queueDeferredWake(records);
+			else this.#stashRefused({ nextTurnMessages: [], ircRecords: records });
 			return false;
 		}
 		// Park only a *blocked* follow-up (one a user interrupt is intentionally holding); an
