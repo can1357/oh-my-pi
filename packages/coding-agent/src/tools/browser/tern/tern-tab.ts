@@ -1666,19 +1666,18 @@ export class TernTab implements InProcessRunTab {
 				if (blocked) {
 					throw new ToolError(`${label} was blocked by allowed_domains: ${stringOr(blocked.url, "")}`);
 				}
-				const commit = events.findLast(event => event.type === "committed");
-				const committed = commit !== undefined;
-				if (commit) committedUrl = stringOr(commit.url, this.#url);
-				const changed = committed || events.some(event => event.type === "url");
+				const commitIndex = events.findLastIndex(event => event.type === "committed");
+				const commit = events[commitIndex];
+				const changed = commit !== undefined || events.some(event => event.type === "url");
 				// Leaving a page, by this navigation or its own redirect, cuts off its unfinished frames, which ends
 				// its load: that `loaded` comes before the next page's commit, whose own `loaded` follows it.
-				const commitIndex = events.findLastIndex(event => event.type === "committed");
 				// A host that dropped events may have dropped the commit: then any `loaded` since has to do.
 				const lost = this.#lostBefore > since;
-				const ofDocument = commitIndex >= 0 ? events.slice(commitIndex) : lost ? events : [];
-				const next = nextDocument(commitIndex >= 0 ? ofDocument : events);
+				const ofDocument = commit ? events.slice(commitIndex) : lost ? events : [];
+				const next = nextDocument(commit ? ofDocument : events);
 				const leaving = next !== undefined && !next.ended && next.seq >= this.#lostBefore;
-				if (commitIndex >= 0) {
+				if (commit) {
+					committedUrl = stringOr(commit.url, this.#url);
 					const answered = (event: TernEvent): boolean => event.type === "response" && event.main === true;
 					arrivedId = events.slice(0, commitIndex).findLast(answered)?.id;
 				}
@@ -1696,7 +1695,7 @@ export class TernTab implements InProcessRunTab {
 						state.loading === false &&
 						arrived &&
 						// Without a commit, a request in flight is the goto's own: the end is that of the page it leaves.
-						(commitIndex >= 0 || !leaving) &&
+						(commit || !leaving) &&
 						(changed || (!opts.requireChange && this.#url !== opts.startUrl))
 					) {
 						loaded = true;
@@ -1723,7 +1722,7 @@ export class TernTab implements InProcessRunTab {
 				if (opts.requireChange && !changed && !settledByState) return undefined;
 				if (waitUntil === "domcontentloaded") {
 					if (loaded) return true;
-					if (!committed) return undefined;
+					if (!commit) return undefined;
 					const ready = await this.#eval("function () { return document.readyState; }", [], "page", null).catch(
 						() => "loading",
 					);
