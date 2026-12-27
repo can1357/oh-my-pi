@@ -5,6 +5,7 @@
 ### Added
 
 - Extensions can read the effective session approval mode with `ctx.getApprovalMode()` without waiting for a prompt ([#23883](https://github.com/can1357/oh-my-pi/pull/23883) by [@geibos](https://github.com/geibos)).
+
 ### Removed
 
 - Removed the `aside.holdLatest` setting: mid-turn asides and Tern `/btw` notes no longer stick to the bottom of the transcript.
