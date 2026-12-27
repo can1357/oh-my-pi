@@ -1092,30 +1092,37 @@ export class InteractiveMode implements InteractiveModeContext {
 	/**
 	 * Draw a fleet row at the end of the main transcript now (when it is shown) and save it in the
 	 * session there, a display-only message: it emits no message events (this draws it) and, never
-	 * in context, needs no turn boundary, so a row landing mid-run is saved where it showed.
+	 * in context, needs no turn boundary, so a row landing mid-run is saved where it showed. While
+	 * `/clear` or `/new` replaces the conversation, the row waits for it and is drawn once saved
+	 * ({@link AgentSession.recordIdle}).
 	 */
 	#recordFleetRow(row: FleetRow): void {
 		const timestamp = Date.now();
-		if (this.focusedAgentId === undefined) {
-			this.#presenter.presentMessage({
-				role: "custom",
-				customType: row.customType,
-				content: row.content,
-				display: true,
-				details: row.details,
-				excludeFromContext: true,
-				timestamp,
-			});
-		}
-		this.session.sessionManager.appendCustomMessageEntry(
-			row.customType,
-			row.content,
-			true,
-			row.details,
-			"agent",
-			timestamp,
-			true,
-		);
+		const session = this.session;
+		session.recordIdle({
+			save: () =>
+				session.sessionManager.appendCustomMessageEntry(
+					row.customType,
+					row.content,
+					true,
+					row.details,
+					"agent",
+					timestamp,
+					true,
+				),
+			paint: () => {
+				if (this.focusedAgentId !== undefined) return;
+				this.presentMessage({
+					role: "custom",
+					customType: row.customType,
+					content: row.content,
+					display: true,
+					details: row.details,
+					excludeFromContext: true,
+					timestamp,
+				});
+			},
+		});
 	}
 
 	/**
@@ -4341,11 +4348,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void {
+		this.#rebuildChatFromMessages(undefined, options);
+	}
+
+	#rebuildChatFromMessages(resetLive?: Set<TranscriptBlock>, options?: { readonly reuseRows?: boolean }): void {
 		this.#uiHelpers.discardParkedView();
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
 		// their live blocks in place, the replay lands above them (#3656).
 		const transcript = this.shell.transcript;
-		const live = new Set<TranscriptBlock>();
+		const live = resetLive ?? new Set<TranscriptBlock>();
 		const livePendingTools = new Map<string, PendingTool>();
 		if (this.viewSession?.isStreaming) {
 			if (this.streaming) live.add(this.streaming.block);
@@ -4358,7 +4369,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		for (const tool of this.#eventController.takeDisplaceableComponents()) {
 			tool.seal();
 		}
-		const collapseCompactedHistory = cfgDisplayCollapseCompacted.get(settings);
+		const collapseCompactedHistory = resetLive !== undefined || cfgDisplayCollapseCompacted.get(settings);
 		const context = this.viewSession.buildTranscriptSessionContext({
 			collapseCompactedHistory,
 			includeLiveTranscript: true,
@@ -7452,14 +7463,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#sessionInfoOverlayHandle?.close();
 	}
 
-	resetTranscript(): void {
-		this.#uiHelpers.discardParkedView();
-		this.transcriptBlocks = new WeakMap();
-		this.#frame.welcomeBlock = undefined;
-		this.#headerBlocks = [];
-		this.shell.transcript.clear();
-		this.#frame.showWelcome();
-		this.#syncHeaderExtras();
+	replaceResetDisplay(options?: { sessionReplaced?: boolean }): void {
+		this.#presenter.withResetExecRuns(live => {
+			this.clearTransientSessionUi(options);
+			this.#rebuildChatFromMessages(live);
+		});
 		this.#commandController.clearCommandReport();
 	}
 

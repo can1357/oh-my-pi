@@ -105,7 +105,7 @@ describe("InteractiveMode command reports", () => {
 		await h.mode.handleContextCommand();
 		expect(h.mode.shell.overlays.open()).toBe(true);
 
-		h.mode.resetTranscript();
+		h.mode.replaceResetDisplay({ sessionReplaced: true });
 
 		expect(h.mode.shell.overlays.open()).toBe(false);
 		expect(h.mode.shell.focused()).toBe(h.mode.composer.field);
@@ -128,7 +128,7 @@ describe("InteractiveMode command reports", () => {
 			try {
 				await withTimeout(entered.promise, 2000, "context report did not begin resolving a font");
 				if (change === "history") session.agent.appendMessage({ role: "user", content: "New turn", timestamp: 0 });
-				else mode.resetTranscript();
+				else mode.replaceResetDisplay({ sessionReplaced: true });
 			} finally {
 				frames.resolve(1);
 				await pending;

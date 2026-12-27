@@ -3,6 +3,7 @@ import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
+import type { IdleRecord } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -61,6 +62,10 @@ async function deliveredText(streaming: boolean, delivery: Omit<IrcMessage, "id"
 		planModeEnabled: () => false,
 		emitSessionEvent: async () => {},
 		wakeForIrc: (records: AgentMessage[]) => received.push(...records),
+		recordIdle: ({ make, save }: IdleRecord) => {
+			make?.();
+			save?.();
+		},
 	} as unknown as IrcBridgeHost;
 	await new IrcBridge(host).deliver({ id: "m", ts: 1, ...delivery });
 	return modelText(received);

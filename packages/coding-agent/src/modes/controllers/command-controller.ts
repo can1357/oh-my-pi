@@ -1513,8 +1513,7 @@ export class CommandController {
 		this.ctx.statusLine.refresh();
 		this.ctx.statusLine.resetActiveTime();
 		this.ctx.updateEditorBorderColor();
-		this.ctx.clearTransientSessionUi({ sessionReplaced: true });
-		this.ctx.resetTranscript();
+		this.ctx.replaceResetDisplay({ sessionReplaced: true });
 
 		if (label) this.ctx.present(() => successLineView(label));
 		await this.ctx.reloadTodos();
@@ -1549,14 +1548,10 @@ export class CommandController {
 			this.ctx.showWarning("Wait for the current response to finish or abort it before resetting the context.");
 			return;
 		}
-		// Drop the rendered transcript so the UI matches the now-empty model
-		// context (mirrors #runNewSessionFlow's teardown, minus the new session —
-		// the session id, title, and transcript file all survive).
 		this.ctx.eventController.resetTranscriptAnchors();
 		this.ctx.statusLine.refresh();
 		this.ctx.updateEditorBorderColor();
-		this.ctx.clearTransientSessionUi();
-		this.ctx.resetTranscript();
+		this.ctx.replaceResetDisplay();
 		const noun = result.droppedCount === 1 ? "message" : "messages";
 		this.ctx.present(() =>
 			successLineView(`Context reset — ${result.droppedCount} ${noun} dropped; session continues.`),
@@ -2112,7 +2107,6 @@ export class CommandController {
 		});
 		run.setExpanded(this.ctx.toolOutputExpanded);
 		this.ctx.bashRun = run;
-		// Provisional until the session records the run.
 		const presentation = this.ctx.presentExecRun(run, { deferred: isDeferred });
 		let detachInput: (() => void) | undefined;
 		let finished = false;
@@ -2120,6 +2114,7 @@ export class CommandController {
 		try {
 			const result = await this.ctx.session.executeBash(command, chunk => run.appendOutput(chunk), {
 				excludeFromContext,
+				onAdmitted: current => presentation.admitted(current),
 				onRecorded: message => presentation.record(message),
 				useUserShell: true,
 				// User-shell zsh/fish `!` commands run on a headless PTY; raw
@@ -2224,12 +2219,12 @@ export class CommandController {
 		});
 		run.setExpanded(this.ctx.toolOutputExpanded);
 		this.ctx.pythonRun = run;
-		// Provisional until the session records the cell.
 		const presentation = this.ctx.presentExecRun(run, { deferred: isDeferred });
 
 		try {
 			const result = await this.ctx.session.executePython(code, chunk => run.appendOutput(chunk), {
 				excludeFromContext,
+				onAdmitted: current => presentation.admitted(current),
 				onRecorded: message => presentation.record(message),
 			});
 			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();

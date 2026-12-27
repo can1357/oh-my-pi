@@ -246,6 +246,8 @@ its own. The `bash` response is emitted when the command completes; hosts
 correlate it via `id`. Ordering across concurrent commands is not guaranteed
 — clients MUST match responses on `id`, not on emission order.
 
+A `bash` request received during `clear_context`, `new_session`, or a project move waits for command admission to reopen. A reset releases it once the conversation boundary is committed, before lifecycle callbacks finish. `abort_bash` cancels waiting requests too: they return a cancelled result without starting a shell or adding a transcript entry. Disposal cancels waiting requests rather than starting them afterward.
+
 ### Session
 
 - `{ id?, type: "get_session_stats" }`
@@ -1333,8 +1335,8 @@ such notice and dropped, and the `btw` or session change proceeds.
 
 Ordinary commands run on a serialized queue. Extension UI responses and host
 tool/URI updates/results bypass that queue, so they can complete a request
-while its command handler is waiting. `bash` also bypasses the serial queue and
-is tracked as background command work; its response may arrive out of order.
+while its command handler is waiting. `bash` and `abort_bash` also bypass the serial queue and
+are tracked as background command work; their responses may arrive out of order. This lets cancellation overtake a reset that is holding command admission.
 `prompt` and `steer_subagent` start in queue order but await admission in the
 background, so their responses may also arrive after later commands'.
 

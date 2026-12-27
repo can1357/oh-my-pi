@@ -498,6 +498,7 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
  */
 const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"bash",
+	"abort_bash",
 	"predict_word",
 	"live_start",
 	"live_connect",
@@ -508,15 +509,15 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 /**
  * Dispatch a single parsed frame from the RPC input stream.
  *
- * `bash`, `predict_word`, `prompt`, `steer_subagent`, and `handoff` are dispatched in the
+ * `bash`, `abort_bash`, `predict_word`, `prompt`, `steer_subagent`, and `handoff` are dispatched in the
  * background so the caller can keep reading subsequent frames while one is
  * still settling: a `bash` command can run for a long time, and a `prompt`
  * command's response is held until the message is admitted, which can span
  * real wall-clock time (image normalization, a vision-model description call).
  * `steer_subagent` likewise holds its response until the subagent accepts the
  * message, which for a subagent between turns includes its whole
- * pre-`agent_start` setup. Backgrounding them lets a client send `abort_bash`
- * while a shell command runs, or `abort` (and `steer`/`follow_up`/`get_state`)
+ * pre-`agent_start` setup. `abort_bash` must also bypass a reset that holds command admission.
+ * Backgrounding prompts lets a client send `abort` (and `steer`/`follow_up`/`get_state`)
  * while a `prompt` or `steer_subagent` is still admitting. `predict_word` is
  * backgrounded too, so a cold prediction engine never stalls the command queue
  * behind a keystroke. `live_start`, `live_connect` and `dictation_start` respond only once
@@ -541,16 +542,8 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 	// the union here.
 	const command = parsed as RpcCommand;
 
-	// `bash` can run for a long time, and `prompt`'s response is held until
-	// admission (see PromptOptions.onPromptAdmitted), which can likewise span
-	// real wall-clock time; `steer_subagent` waits for the subagent to accept.
-	// Dispatch them in the background so a subsequent frame — `abort_bash` for
-	// a running `bash`, or `abort`/`steer`/`follow_up`/`get_state` for an
-	// admitting `prompt` — can be read and handled without waiting for the
-	// earlier command to finish on its own. `predict_word` is backgrounded so a
-	// cold prediction engine never stalls the command queue behind a keystroke.
-	// The response is emitted when `handleCommand` resolves; clients correlate
-	// via `command.id`.
+	// Cancellation must overtake a reset that holds its command's admission. Slow admission,
+	// prediction, and long-running commands must also leave the input reader free.
 	if (
 		BACKGROUND_COMMANDS.has(command.type) ||
 		command.type === "prompt" ||
@@ -652,7 +645,7 @@ export class RpcUserInputGate {
 }
 
 /** Starts prompts, steers, follow-ups, `steer_subagent` and `handoff` after earlier ordinary commands, without
- * awaiting admission. Control frames, `bash` and `predict_word` dispatch immediately (see
+ * awaiting admission. Control frames, `bash`, `abort_bash` and `predict_word` dispatch immediately (see
  * dispatchRpcInputFrame). `acceptInput` runs synchronously in {@link dispatch}, before the
  * handler is queued, so an abort can invalidate a frame that has not started yet. */
 export class RpcInputDispatcher {
@@ -678,9 +671,7 @@ export class RpcInputDispatcher {
 			if (dispatchRpcControlFrame(parsed, this.#deps)) return;
 			const command = parsed as RpcCommand;
 			this.#acceptInput?.(command);
-			// Bash and predict_word retain their immediate side channel. Prompts,
-			// steers, follow-ups, steer_subagent and handoff start through the serial tail,
-			// but dispatchRpcInputFrame doesn't await their responses.
+			// A cancellation must overtake a reset that keeps its command waiting for admission.
 			if (BACKGROUND_COMMANDS.has(command.type)) {
 				dispatchRpcInputFrame(command, this.#deps);
 				return;

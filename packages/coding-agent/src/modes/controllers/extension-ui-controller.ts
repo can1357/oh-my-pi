@@ -456,8 +456,7 @@ export class ExtensionUiController {
 				await options?.setup?.(sessionManager);
 				this.ctx.statusLine.refresh();
 				this.ctx.statusLine.resetActiveTime();
-				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
-				this.ctx.resetTranscript();
+				this.ctx.replaceResetDisplay({ sessionReplaced: true });
 				await this.ctx.reloadTodos();
 				return { cancelled: false };
 			},

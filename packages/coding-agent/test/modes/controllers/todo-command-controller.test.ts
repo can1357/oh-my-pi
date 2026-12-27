@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, type Mock, vi } from "bun:test";
 import { TodoCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/todo-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { IdleRecord } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { useInteractiveMode } from "../../helpers/tcodingagen17";
 
 const WORK: TodoPhase[] = [{ name: "Work", tasks: [{ content: "Ship it", status: "pending" }] }];
 
@@ -16,7 +19,15 @@ function setup(phases: TodoPhase[] = []) {
 	const dir = TempDir.createSync("omp-todo-");
 	dirs.push(dir);
 	const sessionManager = { appendMessage: vi.fn(), getBranch: () => [], getCwd: () => dir.path() };
-	const session = { getTodoPhases: () => phases, commitTodoPhases: vi.fn(), sessionManager };
+	const session = {
+		getTodoPhases: () => phases,
+		commitTodoPhases: vi.fn(),
+		sessionManager,
+		recordIdle: ({ make, save }: IdleRecord) => {
+			make?.();
+			save?.();
+		},
+	};
 	const ctx = {
 		agent: { appendMessage: vi.fn() },
 		session,
@@ -117,5 +128,35 @@ describe("TodoCommandController", () => {
 		]);
 		await run("done");
 		expect(reminder()).not.toMatch(/Do NOT/i);
+	});
+});
+
+describe("TodoCommandController across /clear", () => {
+	const fixture = useInteractiveMode();
+
+	it("saves its reminder after the boundary of a /clear that clears the conversation while it runs", async () => {
+		// `/clear` parks in its memory reset: after its reset point and before its boundary write.
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementationOnce(async () => {
+			reached.resolve();
+			await release.promise;
+		});
+		const { session } = fixture;
+		const clearing = session.resetSessionContext();
+		await reached.promise;
+		try {
+			await fixture.mode.handleTodoCommand("append Ship");
+		} finally {
+			release.resolve();
+		}
+		expect(await clearing).toBeDefined();
+		await session.waitForIdle();
+		const entries = session.sessionManager.getEntries();
+		const boundary = entries.findIndex(entry => entry.type === "reset_boundary");
+		const reminder = entries.findIndex(entry => entry.type === "message" && entry.message.role === "developer");
+		expect(boundary).toBeGreaterThan(-1);
+		expect(reminder).toBeGreaterThan(boundary);
+		expect(session.agent.state.messages.filter(message => message.role === "developer")).toHaveLength(1);
 	});
 });

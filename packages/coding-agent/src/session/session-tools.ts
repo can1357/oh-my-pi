@@ -415,6 +415,17 @@ interface ToolRosterNoticeDetails {
 
 const NO_ROSTER_DIFFERENCE: ToolRosterNoticeDetails = { added: [], removed: [], changed: [] };
 
+/**
+ * The delivery marks a prompt's one-shot notices move when taken: the roster notice's and the mount notice's. The
+ * other prompt notices are derived from the transcript, so a prompt that never sent them derives them again. Held by
+ * reference, not copied: {@link SessionTools.restoreNoticeMarks} tells a mark a take left alone by its identity.
+ */
+export interface NoticeMarks {
+	readonly rosterAdvertised: ToolRosterNoticeDetails;
+	readonly mountDelta: { added: Set<string>; removed: Set<string> } | undefined;
+	readonly announcedMounts: Set<string>;
+}
+
 const parameterHashes = new WeakMap<object, string>();
 
 /** Content hash of a tool's live parameter schema as the wire renders it, memoized per schema object. */
@@ -2905,6 +2916,35 @@ export class SessionTools {
 	#consumeToolCommandMountProjection(projection: ToolCommandMountNoticeProjection): void {
 		this.#pendingToolCommandMountDelta = undefined;
 		this.#announcedMounts = projection.announcedMounts;
+	}
+
+	/** The marks {@link restoreNoticeMarks} needs, read before a prompt takes its notices and again after. */
+	noticeMarks(): NoticeMarks {
+		return {
+			rosterAdvertised: this.#rosterAdvertised,
+			mountDelta: this.#pendingToolCommandMountDelta,
+			announcedMounts: this.#announcedMounts,
+		};
+	}
+
+	/**
+	 * Undoes the one-shot notice takes of a prompt a reset window refused before its run, so the next prompt takes them
+	 * again. The window's settle calls it newest take first.
+	 * - The roster mark goes back unless something moved it since: a fold that declared the roster, or a later take.
+	 *   A roster notice tells the whole difference from the head, so a later take's mark already covers this one's.
+	 * - A mount notice tells only what changed, so the take is undone rather than restored over later changes: the
+	 *   delta it consumed goes back ahead of any change since, and the names it marked go back to what they were.
+	 */
+	restoreNoticeMarks(before: NoticeMarks, after: NoticeMarks): void {
+		if (this.#rosterAdvertised === after.rosterAdvertised) this.#rosterAdvertised = before.rosterAdvertised;
+		const consumed = before.mountDelta;
+		if (!consumed || consumed === after.mountDelta) return;
+		for (const name of consumed.added) if (!before.announcedMounts.has(name)) this.#announcedMounts.delete(name);
+		for (const name of consumed.removed) if (before.announcedMounts.has(name)) this.#announcedMounts.add(name);
+		const since = this.#pendingToolCommandMountDelta;
+		this.#pendingToolCommandMountDelta = since
+			? coalesceNameDelta(consumed, [...since.added], [...since.removed])
+			: consumed;
 	}
 
 	/** Stable fingerprint of a mount notice's rendered text, ignoring its timestamp. */

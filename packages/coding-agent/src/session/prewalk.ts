@@ -245,11 +245,22 @@ export class PrewalkCoordinator {
 	 */
 	releaseHandoff(): void {
 		this.#selectionEpoch++;
-		if (this.#autoArm && this.#autoArm === this.#prewalk) {
-			this.#scrubPlanNudge(undefined, true);
-			this.#clearPrewalkState();
-		}
+		this.#dropAutoArm(this.#autoArm);
 		this.#handoff = undefined;
+	}
+
+	/**
+	 * Drops `arm` if it is still the pending auto arm: a prompt that armed it and was then refused before its run gives
+	 * it back. A newer arm, a used arm or a manual or configured one stays; the handoff is left alone.
+	 */
+	releaseAutoArm(arm: Prewalk): void {
+		this.#dropAutoArm(arm);
+	}
+
+	#dropAutoArm(arm: Prewalk | undefined): void {
+		if (!arm || arm !== this.#autoArm || arm !== this.#prewalk) return;
+		this.#scrubPlanNudge(undefined, true);
+		this.#clearPrewalkState();
 	}
 
 	/** Retire the outgoing cycle and prepare a configured prewalk for a fresh main session. */
@@ -328,10 +339,7 @@ export class PrewalkCoordinator {
 		if (handoff?.escalation?.task === task) return;
 		this.#continuePending = false;
 		this.#continueNudgesSent = 0;
-		if (this.#autoArm && this.#autoArm === this.#prewalk) {
-			this.#scrubPlanNudge(undefined, true);
-			this.#clearPrewalkState();
-		}
+		this.#dropAutoArm(this.#autoArm);
 		if (!handoff?.auto) return;
 		this.releaseHandoff();
 		if (this.#onHandoffTarget(handoff)) await this.#restoreSource(handoff);

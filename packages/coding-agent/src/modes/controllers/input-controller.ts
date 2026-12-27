@@ -1321,13 +1321,13 @@ export class InputController {
 				if (this.ctx.restoreUnstartedTurn(() => this.#withdrawQueuedMessages({ forInterrupt: true }))) return;
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			});
-		} else if (this.ctx.session.isBashRunning) {
+		} else if (this.ctx.bashRun || this.ctx.session.isBashRunning || this.ctx.session.isBashWaiting) {
 			this.ctx.session.abortBash();
 		} else if (this.ctx.isBashMode) {
 			this.ctx.composer.setText("");
 			this.ctx.isBashMode = false;
 			this.ctx.updateEditorBorderColor();
-		} else if (this.ctx.session.isEvalRunning) {
+		} else if (this.ctx.pythonRun || this.ctx.session.isEvalRunning || this.ctx.session.isEvalWaiting) {
 			this.ctx.session.abortEval();
 		} else if (this.ctx.isPythonMode) {
 			this.ctx.composer.setText("");
@@ -1970,7 +1970,7 @@ export class InputController {
 				const isExcluded = text.startsWith("!!");
 				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
 				if (command) {
-					if (this.ctx.session.isBashRunning) {
+					if (this.ctx.bashRun || this.ctx.session.isBashRunning || this.ctx.session.isBashWaiting) {
 						this.ctx.showWarning(
 							`A bash command is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
 						);
@@ -1991,7 +1991,7 @@ export class InputController {
 			if (pythonCommand) {
 				const { code, isExcluded } = pythonCommand;
 				if (code) {
-					if (this.ctx.session.isEvalRunning) {
+					if (this.ctx.pythonRun || this.ctx.session.isEvalRunning || this.ctx.session.isEvalWaiting) {
 						this.ctx.showWarning(
 							`A Python execution is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
 						);

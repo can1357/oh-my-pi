@@ -382,7 +382,11 @@ export class TodoCommandController {
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
-		this.ctx.agent.appendMessage(message);
-		this.ctx.sessionManager.appendMessage(message);
+		// While `/clear` or `/new` replaces the conversation, the reminder waits for it (`AgentSession.recordIdle`).
+		const { agent, sessionManager } = this.ctx;
+		this.ctx.session.recordIdle({
+			make: () => agent.appendMessage(message),
+			save: () => sessionManager.appendMessage(message),
+		});
 	}
 }

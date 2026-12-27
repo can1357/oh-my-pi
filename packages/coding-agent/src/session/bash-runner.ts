@@ -13,6 +13,8 @@ import {
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
+import { OutputSink } from "../tools/streaming-output";
+import type { IdleRecord } from "./agent-session-types";
 import type { BashExecutionMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
@@ -41,6 +43,8 @@ export interface BashExecuteOptions {
 	excludeFromContext?: boolean;
 	useUserShell?: boolean;
 	pty?: BashPtyOptions;
+	/** Called at admission; the predicate turns false after a reset point so outgoing presentations cannot follow it. */
+	onAdmitted?: (isCurrentConversation: () => boolean) => void;
 	/** Receives the `bashExecution` message the run is recorded as, once it is persisted or queued for a mid-turn flush. */
 	onRecorded?: (message: BashExecutionMessage) => void;
 }
@@ -64,12 +68,20 @@ export interface BashRunnerHost {
 	settings: Settings;
 	extensionRunner(): ExtensionRunner | undefined;
 	isStreaming(): boolean;
+	admitCommand(signal: AbortSignal): Promise<boolean> | undefined;
+	commandPresentationScope(): () => boolean;
+	/**
+	 * Makes a record that starts no turn at once, or holds it while a reset window that passed its reset point is open,
+	 * so it lands in the conversation that window started.
+	 */
+	recordIdle(record: IdleRecord): void;
 }
 
 /** Owns bash execution and preserves result ownership across transcript transitions. */
 export class BashRunner {
 	readonly #host: BashRunnerHost;
-	#abortControllers = new Set<AbortController>();
+	#abortControllers = new Map<AbortController, "waiting" | "active">();
+	#disposing = false;
 	/** Session ids of cancelled commands; a command keeps the id it started under across transitions. */
 	#cancelledSessionIds = new Set<string>();
 	#pendingMessages: PendingBashMessage[] = [];
@@ -95,13 +107,32 @@ export class BashRunner {
 		onChunk?: (chunk: string) => void,
 		options?: BashExecuteOptions,
 	): Promise<BashResult> {
+		const abortController = new AbortController();
+		this.#abortControllers.set(abortController, "waiting");
+		try {
+			while (!this.#disposing && !abortController.signal.aborted) {
+				const admission = this.#host.admitCommand(abortController.signal);
+				if (!admission) break;
+				if (!(await admission)) {
+					abortController.abort();
+					break;
+				}
+			}
+			if (this.#disposing || abortController.signal.aborted) {
+				this.#abortControllers.delete(abortController);
+				return { exitCode: undefined, cancelled: true, ...(await new OutputSink().dump("cancelled")) };
+			}
+		} catch (error) {
+			this.#abortControllers.delete(abortController);
+			throw error;
+		}
+		this.#abortControllers.set(abortController, "active");
 		const target = this.#captureSessionTarget();
 		let targetTransferred = false;
 		const excludeFromContext = options?.excludeFromContext === true;
 		const cwd = this.#host.sessionManager.getCwd();
-		const abortController = new AbortController();
-		this.#abortControllers.add(abortController);
 		try {
+			options?.onAdmitted?.(this.#host.commandPresentationScope());
 			const extensionRunner = this.#host.extensionRunner();
 			if (extensionRunner?.hasHandlers("user_bash")) {
 				const hookResult = await extensionRunner.emitUserBash({
@@ -191,8 +222,23 @@ export class BashRunner {
 	}
 
 	/** Cancels every running bash command. */
-	abort(): void {
-		for (const abortController of this.#abortControllers) abortController.abort();
+	abort(options?: { activeOnly?: boolean }): void {
+		for (const [controller, state] of this.#abortControllers) {
+			if (!options?.activeOnly || state === "active") {
+				controller.abort();
+				if (state === "waiting") this.#abortControllers.delete(controller);
+			}
+		}
+	}
+
+	beginDispose(): void {
+		this.#disposing = true;
+		for (const [controller, state] of this.#abortControllers) {
+			if (state === "waiting") {
+				controller.abort();
+				this.#abortControllers.delete(controller);
+			}
+		}
 	}
 
 	/** Waits for every cancelled command's native TERM→KILL cleanup, whichever session it started under. */
@@ -202,7 +248,13 @@ export class BashRunner {
 
 	/** Whether a bash command is currently running. */
 	get isRunning(): boolean {
-		return this.#abortControllers.size > 0;
+		for (const state of this.#abortControllers.values()) if (state === "active") return true;
+		return false;
+	}
+
+	get isWaiting(): boolean {
+		for (const state of this.#abortControllers.values()) if (state === "waiting") return true;
+		return false;
 	}
 
 	/** Whether bash results are waiting for a safe persistence boundary. */
@@ -398,10 +450,14 @@ export class BashRunner {
 
 	#appendMessage(destination: BashAppendDestination, message: BashExecutionMessage): void {
 		switch (destination.kind) {
-			case "current":
-				this.#host.agent.appendMessage(message);
-				destination.manager.appendMessage(message);
+			case "current": {
+				const manager = destination.manager;
+				this.#host.recordIdle({
+					make: () => this.#host.agent.appendMessage(message),
+					save: () => manager.appendMessage(message),
+				});
 				break;
+			}
 			case "detached":
 				destination.manager.appendMessage(message);
 				break;

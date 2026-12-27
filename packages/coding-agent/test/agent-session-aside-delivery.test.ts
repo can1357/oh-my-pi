@@ -99,6 +99,10 @@ function bridgeHost(overrides: Partial<IrcBridgeHost> = {}): IrcBridgeHost {
 		planModeEnabled: () => false,
 		emitSessionEvent: async () => {},
 		wakeForIrc: () => {},
+		recordIdle: ({ make, save }) => {
+			make?.();
+			save?.();
+		},
 		...overrides,
 	};
 }

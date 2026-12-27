@@ -105,10 +105,9 @@ describe("dispatchRpcInputFrame", () => {
 		await flushMicrotasks();
 		expect(outputs).toHaveLength(0);
 
-		// abort_bash runs serially past the pending bash and resolves after handleCommand completes.
 		const abortAwait = dispatchRpcInputFrame({ id: "a1", type: "abort_bash" }, deps);
-		expect(abortAwait).toBeInstanceOf(Promise);
-		await abortAwait;
+		expect(abortAwait).toBeUndefined();
+		await flushMicrotasks();
 		expect(outputs).toEqual([ok("a1", "abort_bash")]);
 		// As `session.abortBash()` would, the abort cancels the in-flight bash.
 		bash.resolve(cancelledBash);
