@@ -22,8 +22,8 @@
 //
 // Before anything is sent, the build's manifest (product, version, channel,
 // source, every file's target/size/sha256; packages/coding-agent/src/cli/build-manifest.ts)
-// is signed with Stencil Labs' Cloud KMS key (scripts/codesign.ts, the job's
-// OIDC token) and checked against the keys clients pin. The manifest and its
+// is signed with Stencil Labs' Cloud KMS key (scripts/codesign.ts; only for a
+// commit a maintainer GPG-signed) and checked against the keys clients pin. The manifest and its
 // signature ship as two more web files, which updaters fetch from
 // /web/omp/<version>/ and trust instead of the service's answer. A build that
 // cannot be signed is not published.

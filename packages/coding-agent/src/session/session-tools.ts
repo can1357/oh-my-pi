@@ -1610,12 +1610,7 @@ export class SessionTools {
 					const restrictions = approvalRestrictions(this.#host.settings, cwd);
 					// A restricted call is approved per call: a remembered ACP answer never covers it.
 					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
-					const explicitAutoApprove = this.#isExplicitAutoApproveMode();
-					const { approvalMode, userPolicies } = resolveApprovalFromContext({
-						autoApprove: this.#autoApprove,
-						settings: this.#host.settings,
-					});
-					const mode = approvalMode === "yolo" && !explicitAutoApprove ? "always-ask" : approvalMode;
+					const { approvalMode: mode, userPolicies } = this.#resolveApproval(bridge);
 					const acpResolved = resolveApproval(
 						target,
 						isRecord(args) ? { ...args } : args,
@@ -1759,6 +1754,24 @@ export class SessionTools {
 				};
 			},
 		}) as T;
+	}
+
+	getApprovalMode(): ApprovalMode {
+		return this.#resolveApproval(this.#host.clientBridge()).approvalMode;
+	}
+
+	/** Approval inputs as enforced: a permission-capable ACP client turns the implicit yolo default into `always-ask`. */
+	#resolveApproval(bridge: ClientBridge | undefined) {
+		const resolved = resolveApprovalFromContext({ settings: this.#host.settings, autoApprove: this.#autoApprove });
+		if (
+			resolved.approvalMode === "yolo" &&
+			bridge?.capabilities.requestPermission &&
+			bridge.requestPermission &&
+			!this.#isExplicitAutoApproveMode()
+		) {
+			resolved.approvalMode = "always-ask";
+		}
+		return resolved;
 	}
 
 	#isExplicitAutoApproveMode(): boolean {
