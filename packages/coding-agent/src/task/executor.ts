@@ -6008,11 +6008,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			// Precedence: a parent thinking `off` > per-call `:level` > caller `effort` > explicit `:level`
 			// suffix on the resolved model pattern > agent-definition default (e.g. task's `auto`) >
-			// pattern-derived level. The session clamps whichever wins to `spawnEffortCeiling`.
-			const effectiveThinkingLevel =
+			// pattern-derived level. Whichever concrete level wins is clamped to `spawnEffortCeiling`;
+			// `auto` keeps its provisional and per-turn picks capped inside the session.
+			const selectedThinkingLevel =
 				parentThinking === ThinkingLevel.Off
 					? ThinkingLevel.Off
 					: (effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel)));
+			const effectiveThinkingLevel =
+				selectedThinkingLevel === AUTO_THINKING
+					? selectedThinkingLevel
+					: clampThinkingLevelToCeiling(model, selectedThinkingLevel, modelEffortCeiling);
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
 			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening
