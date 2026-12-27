@@ -31,6 +31,8 @@
 - On Linux, omp no longer gets suspended at startup (`suspended (tty input)`) when the update check runs an `ldd` wrapper on `PATH` that takes over the terminal ([#24605](https://github.com/can1357/oh-my-pi/issues/24605))
 - An extension aside sent to an idle session starts a turn again after you pressed Enter to interrupt the agent and send your queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597))
 - Explicit user effort changes on a subagent, such as `/effort`, cycling, or the effort picker, can now raise it above `task.capEffortAtParent` and `task.maxEffort` and survive a revive; only automatic and agent-originated effort stays capped.
+- Task effort caps now follow the child model's reasoning-effort aliases before limiting a subagent, so a `medium` cap on a low/high/max host clamps to its `high` alias instead of dropping to `low`.
+- Effort aliases now resolve to their served tier in model selectors, `/effort`, and model mentions, so an alias that maps to `max` is applied and shown as `max`.
 - The `/live` voice now follows its instructions on ChatGPT calls; the service accepted them but the voice ignored them ([#24598](https://github.com/can1357/oh-my-pi/pull/24598) by [@camjac251](https://github.com/camjac251))
 
 ## [19.8.15] - 2026-12-27
