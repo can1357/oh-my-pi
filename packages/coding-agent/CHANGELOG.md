@@ -83,6 +83,7 @@
 - Fixed `commit.draft()` in eval silently drafting the session directory's repository after a cell changed directory into another one; it now names both and asks for an absolute `repo` ([#24463](https://github.com/can1357/oh-my-pi/pull/24463) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed failed `lsp` lookups, file diagnostics, server reloads and code-action applies counting as successes. As shell commands they now exit 1 with the message on stderr ([#24393](https://github.com/can1357/oh-my-pi/pull/24393) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed the browser tool's `tab.frame()` rejecting part of a frame's URL on Chromium, WebKit and Tern tabs: it matches a URL the way `waitForUrl` does, and refuses a part that fits several frames, listing them ([#21661](https://github.com/can1357/oh-my-pi/pull/21661) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed the first browser call failing for models that look at a page with `tab.snapshot()`, as GPT-6.3 Astra does: it now returns the page's accessibility snapshot ([#24450](https://github.com/can1357/oh-my-pi/pull/24450) by [@will-bogusz](https://github.com/will-bogusz))
 ### Added
 
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
