@@ -149,6 +149,8 @@ import {
 import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
+import { claimLoginExpiryNotices } from "../session/login-expiry";
+import { collectStoredAccounts } from "../slash-commands/helpers/usage-accounts";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
 import { isUserAuthoredMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
@@ -380,7 +382,6 @@ import {
 	cfgTerminalProgramStatus,
 	cfgTerminalShowImages,
 	cfgTuiHyperlinks,
-	cfgAsideHoldLatest,
 	cfgTuiMaxFps,
 	cfgTuiImeSafeCursor,
 	cfgTuiMaxInlineImages,
@@ -767,6 +768,8 @@ const CTRL_L_APPEARANCE_RESPONSE_DEADLINE_MS = 2000;
 
 /** Repaint cadence of the open jobs sheet: output tails, pids and list ages are polled, not pushed. */
 const JOBS_SHEET_REFRESH_MS = 250;
+/** How often an open session checks whether a login entered its final days. */
+const LOGIN_EXPIRY_CHECK_MS = 3_600_000;
 interface IdleMaintenanceActivity {
 	target: AgentViewSession | undefined;
 	ready: boolean;
@@ -1499,6 +1502,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#spotlightSheetHandle: OverlayHandle | undefined;
 	#jobsSheetHandle: OverlayHandle | undefined;
 	#jobsSheetTimer: NodeJS.Timeout | undefined;
+	#loginExpiryTimer: NodeJS.Timeout | undefined;
 	/** The last frame presented (seeds a new recorder or stream viewer). */
 	#lastFrame: PresentedFrame | undefined;
 	#editorAreaDialog: OverlayHandle | undefined;
@@ -2294,11 +2298,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Follow the started host: terminal appearance, mouse, link routing, the tray, frame settings. */
 	#bindShellHost(): void {
 		this.#eventBusUnsubscribers.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
-		this.#eventBusUnsubscribers.push(
-			cfgAsideHoldLatest.listen(this.settings, hold => {
-				if (!hold) this.#btwController.placeHeldAside();
-			}),
-		);
 		this.shell.transcript.onSelect = href => this.#onTranscriptSelect(href);
 		// Fleet buttons (an unfolded agent's, a job thread's, a receipt's, a wait tile) act on their item.
 		this.shell.transcript.onAction = (act, value) => {
@@ -2716,6 +2715,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#eventBusUnsubscribers.push(
 				extensionRunner.onSuspensionChange(() => {
 					syncWidgets();
+					this.registerExtensionShortcuts();
 					this.#applyExtensionLinks();
 					this.#redrawExtensionLinks();
 					this.#syncTranscriptPresenters();
@@ -2957,6 +2957,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			? [...preloaded]
 			: await loadSlashCommands({ cwd: basePath, extensionRoots: this.session.effectiveExtensionRoots });
 		this.session.setSlashCommands(fileCommands);
+		this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 		this.#rebuildSlashCommandAutocomplete(basePath);
 	}
 
@@ -6821,6 +6822,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.cancelGoalContinuation();
 		clearInterval(this.#jobsSheetTimer);
 		this.#jobsSheetTimer = undefined;
+		clearInterval(this.#loginExpiryTimer);
+		this.#loginExpiryTimer = undefined;
 		this.#sttController?.dispose();
 		this.#sttController = undefined;
 		this.#extensionUiController.disposeSessionSwitchSubscription();
@@ -7601,6 +7604,32 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	applyPendingWorkingMessage(): void {
 		this.#working.applyPending();
+	}
+
+	/** Warn daily about logins about to end, now and while the session stays open. */
+	watchLoginExpiry(): void {
+		this.#loginExpiryTimer = setInterval(() => void this.#warnLoginExpiry(), LOGIN_EXPIRY_CHECK_MS);
+		this.#loginExpiryTimer.unref();
+		void this.#warnLoginExpiry();
+	}
+
+	async #warnLoginExpiry(): Promise<void> {
+		// agent.db records which days were warned about across omp processes; without it, stay quiet.
+		const storage = settings.getStorage();
+		if (!storage) return;
+		const { authStorage } = this.session.modelRegistry;
+		try {
+			// Another process may have renewed the login since this one last read it.
+			await authStorage.credentials.poll();
+		} catch (error) {
+			logger.debug("Login expiry check could not reload credentials", { error: errorMessage(error) });
+			return;
+		}
+		if (!this.#loginExpiryTimer) return;
+		const notices = claimLoginExpiryNotices(collectStoredAccounts(authStorage), Date.now(), (key, expiresAtMs) =>
+			storage.claimNotice(key, expiresAtMs),
+		);
+		for (const notice of notices) this.showWarning(notice);
 	}
 
 	showNewVersionNotification(newVersion: string): void {
