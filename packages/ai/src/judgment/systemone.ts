@@ -151,8 +151,10 @@ function wireQuestions(questions: Questions): Record<string, WireQuestion> {
 }
 
 /** A System One dialect posting the verbatim request to `path` under the base URL with the key as bearer. */
-function systemOneWire(path: string): JudgmentWire {
+function systemOneWire(label: string, path: string): JudgmentWire {
 	return {
+		label,
+		path,
 		target: (baseUrl, _model, key) => ({ url: `${baseUrl}${path}`, token: key }),
 		encode: (request, model) => ({ state: request.state, model, questions: wireQuestions(request.questions) }),
 		decode: decodeSystemOne,
@@ -161,7 +163,7 @@ function systemOneWire(path: string): JudgmentWire {
 
 /** TypeSafe's own route, shared by every System One server. */
 export const typesafeWire: JudgmentWire = {
-	...systemOneWire("/v1/systemone"),
+	...systemOneWire("TypeSafe SystemOne", "/v1/systemone"),
 	images: { mimeTypes: ["image/png", "image/jpeg"] },
 	supportsImageAssets: true,
 	imagesRequireOptIn: true,
@@ -232,7 +234,7 @@ function decodePortable(payload: unknown, request: JudgmentRequest): DecodedJudg
  * placement every model reads: Gemini Decision rejects parts nested in an object.
  */
 export const openrouterDecisionsWire: JudgmentWire = {
-	...systemOneWire("/decisions"),
+	...systemOneWire("OpenRouter Decisions", "/decisions"),
 	images: {},
 	imagesRequireOptIn: true,
 	boxes: true,
@@ -254,11 +256,16 @@ export const openrouterDecisionsWire: JudgmentWire = {
 /** Stencil Cloud's System One route: the OpenRouter Decisions dialect posted to `/v1/systemone`. */
 export const stencilSystemOneWire: JudgmentWire = {
 	...openrouterDecisionsWire,
+	label: "Stencil SystemOne",
+	path: "/v1/systemone",
 	target: (baseUrl, _model, key) => ({ url: `${normalizeStencilCloudOrigin(baseUrl)}/v1/systemone`, token: key }),
 };
 
 /** Cloudflare Workers AI decision models (Clef) through the account-scoped `ai/run` route or a proxy. */
 export const workersAiWire: JudgmentWire = {
+	label: "Workers AI SystemOne",
+	path: "/{model}",
+	rootHelp: "Keep <account> in the root to fill it from the credential's account ID or CLOUDFLARE_ACCOUNT_ID.",
 	// Clef's `images` extension: https://developers.cloudflare.com/workers-ai/models/clef/
 	images: {
 		mimeTypes: ["image/png", "image/jpeg", "image/webp"],
@@ -302,7 +309,7 @@ function encodeWithImageDataUrls(request: JudgmentRequest, model: string): Recor
 
 /** Liquid AI decision models (`d1.2`, `d1.2-ultra`, and the deprecated `d1.1` and `d1-ultra`). */
 export const liquidWire: JudgmentWire = {
-	...systemOneWire("/decisions/v1/systemone"),
+	...systemOneWire("Liquid SystemOne", "/decisions/v1/systemone"),
 	// https://docs.liquid.ai/lfm/models/d1.md#image-requirements: JPEG, PNG and WebP only (the API answers
 	// a GIF with 422). The documented 4.5 MB cap covers the whole JSON body; 3 MB of images is 4 MB as
 	// base64, leaving room for state and questions.
@@ -334,7 +341,7 @@ function describeMediaDataUrls(value: unknown): unknown {
 
 /** Nace Drex decision models (`drex-max-v1.1`, `drex-max-finance`, `drex-v2.0`). */
 export const naceWire: JudgmentWire = {
-	...systemOneWire("/v1/systemone"),
+	...systemOneWire("Nace SystemOne", "/v1/systemone"),
 	// https://console.nace.ai/docs/drex/api-reference/systemone: at most 8 images of at most 40 megapixels,
 	// with state, questions and images serialized together at most 4 MiB; 3 MB of images is 4 MB as base64,
 	// leaving room for state and questions.
@@ -360,6 +367,8 @@ export const naceWire: JudgmentWire = {
  * https://docs.ollama.com/api/systemone
  */
 export const ollamaWire: JudgmentWire = {
+	label: "Ollama SystemOne",
+	path: "/v1/systemone",
 	// A provider base URL override may name the OpenAI-compatible `/v1` or native `/api` root;
 	// System One sits at the server root's `/v1`.
 	target: (baseUrl, _model, key) => ({ url: `${baseUrl.replace(/\/(?:v1|api)$/, "")}/v1/systemone`, token: key }),
@@ -387,6 +396,8 @@ export const ollamaWire: JudgmentWire = {
  * https://docs.subq.ai/endpoints/decisions-api
  */
 export const subqWire: JudgmentWire = {
+	label: "SubQ SystemOne",
+	path: "/v1/systemone",
 	// A provider base URL override names the chat endpoint, which Snap rows
 	// inherit: post beside its `/v1`, not under it.
 	target: (baseUrl, _model, key) => ({ url: `${subqSystemOneBaseUrl(baseUrl)}/v1/systemone`, token: key }),
