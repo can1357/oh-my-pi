@@ -9,7 +9,7 @@ import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oaut
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
-import { OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
+import { OAuthRefreshUnavailableError, SealedCredentialError } from "@oh-my-pi/pi-ai/error";
 import { serviceTierOffersByAccount } from "@oh-my-pi/pi-ai/types";
 import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import type {
@@ -5864,9 +5864,9 @@ export class ModelRegistry {
 
 	/**
 	 * Resolve a provider's credential or the no-auth sentinel, for availability
-	 * checks. A transient OAuth refresh failure resolves `undefined` (like
-	 * `authStorage.keys.get`); request paths use
-	 * {@link getApiKeyWithCredentialForProvider}, which surfaces it.
+	 * checks. A transient OAuth refresh failure or a login that cannot be
+	 * decrypted resolves `undefined` (like `authStorage.keys.get`); request paths
+	 * use {@link getApiKeyWithCredentialForProvider}, which surfaces it.
 	 *
 	 * `options.forceRefresh` re-mints the session-sticky OAuth token even when
 	 * the cached copy still looks valid. `options.signal` is threaded into any
@@ -5880,7 +5880,7 @@ export class ModelRegistry {
 		try {
 			return (await this.getApiKeyWithCredentialForProvider(provider, sessionId, options))?.apiKey;
 		} catch (error) {
-			if (error instanceof OAuthRefreshUnavailableError) return undefined;
+			if (error instanceof OAuthRefreshUnavailableError || error instanceof SealedCredentialError) return undefined;
 			throw error;
 		}
 	}
@@ -5890,7 +5890,8 @@ export class ModelRegistry {
 	 *
 	 * `options.forceRefresh` powers step (b) of the auth-retry policy. Rejects
 	 * with `OAuthRefreshUnavailableError` (transient, retryable) when OAuth
-	 * refresh failed with a retryable error and nothing else can serve.
+	 * refresh failed with a retryable error and nothing else can serve, and with
+	 * `SealedCredentialError` when the only stored login cannot be decrypted.
 	 */
 	async getApiKeyWithCredentialForProvider(
 		provider: string,

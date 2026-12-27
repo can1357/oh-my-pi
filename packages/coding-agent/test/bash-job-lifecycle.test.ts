@@ -309,6 +309,26 @@ it("leaves resultTail unset and skips allocation for a silent settled shell chil
 	await manager.dispose();
 });
 
+it("keeps pipe input out of a settled shell child's result when its output is discarded", async () => {
+	const saved: string[] = [];
+	const tool = new BashTool({
+		...session(),
+		allocateOutputArtifact: async () => {
+			const path = dir.join("artifacts", `${saved.length}.log`);
+			saved.push(path);
+			return { id: String(saved.length - 1), path };
+		},
+	});
+	const job = await settleShellChild(tool, `{ echo "secret-1" | sed "s/secret/safe/"; } > /dev/null`);
+	expect(job.status).toBe("completed");
+	// The pipe stays readable on request.
+	const pipe = (await job.outputs?.list())?.find(stream => stream.kind === "pipe");
+	if (!pipe) throw new Error("expected a tapped pipe");
+	expect((await job.outputs?.readLines(pipe.id, { from: 1, max: 1 }))?.lines[0]).toStartWith("secret-");
+	expect(job.resultTail?.lines.join("\n") ?? "").not.toContain("secret-");
+	for (const path of saved) expect(await Bun.file(path).text()).not.toContain("secret-");
+});
+
 it("keeps proc:// without spilled when saving a shell child artifact fails", async () => {
 	const tool = new BashTool({
 		...session(),
