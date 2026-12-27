@@ -12,8 +12,8 @@ import type { Api, FetchImpl, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { VERSION } from "@oh-my-pi/pi-utils";
 import { anthropicChunks, completionsChunks } from "./helpers/sse-capture";
-import { type Gateway, startGateway } from "./helpers/tai7";
-import { fetchSnapshotOk, startBrokerFixture, waitUntil } from "./helpers/tai9";
+import { assistant, eventsFor, type Gateway, startGateway, usage } from "./helpers/tai7";
+import { type BrokerFixture, fetchSnapshotOk, startBrokerFixture, waitUntil } from "./helpers/tai9";
 
 const GATEWAY_TOKEN = "gateway-token";
 const CI_TOKEN = "ci-token";
@@ -340,17 +340,42 @@ describe("auth-gateway scoped clients", () => {
 		expect(await answer(unscoped)).not.toBe("served:access-b");
 	});
 
+	async function useBroker(broker: BrokerFixture) {
+		await broker.storage.credentials.set("mock", [oauthAccount("a"), oauthAccount("b")]);
+		storage.close();
+		const client = broker.client();
+		const { snapshot: initialSnapshot } = await fetchSnapshotOk(client);
+		storage = new AuthStorage(new RemoteAuthCredentialStore({ client, initialSnapshot, observedUsageFlushMs: 25 }));
+		await storage.credentials.reload();
+	}
+
+	it("counts turns served by another gateway without crediting its row id to a local account", async () => {
+		const broker = await startBrokerFixture({ version: VERSION });
+		try {
+			await useBroker(broker);
+			const reply = assistant([{ type: "text", text: "ok" }], {
+				credentialId: storage.credentials.list("mock")[0]!.id,
+				usage: usage({ input: 10, totalTokens: 10 }),
+			});
+			const events = eventsFor(reply).map(event => `data: ${JSON.stringify(event)}\n\n`);
+			const { model, fetchImpl } = grantedUpstream("anthropic-messages", events.join(""));
+			await boot([{ ...model, transport: "pi-native" }], [CI_CLIENT], { fetch: fetchImpl });
+			for (const stream of [false, true]) {
+				expect(await (await chat(CI_TOKEN, "mock/granted", undefined, stream)).text()).toContain("ok");
+			}
+			const recorded = () => broker.storage.usage.clientSummary(0).clients[0]?.providers[0];
+			await waitUntil(() => recorded()?.requests === 2);
+			expect(recorded()?.sources).toMatchObject([{ client: "ci", account: undefined, inputTokens: 20 }]);
+		} finally {
+			await gateway?.close();
+			await broker.close();
+		}
+	});
+
 	it("reports the token's client and the account that finished the request to the broker, not a caller's header", async () => {
 		const broker = await startBrokerFixture({ version: VERSION });
 		try {
-			await broker.storage.credentials.set("mock", [oauthAccount("a"), oauthAccount("b")]);
-			storage.close();
-			const client = broker.client();
-			const { snapshot: initialSnapshot } = await fetchSnapshotOk(client);
-			storage = new AuthStorage(
-				new RemoteAuthCredentialStore({ client, initialSnapshot, observedUsageFlushMs: 25 }),
-			);
-			await storage.credentials.reload();
+			await useBroker(broker);
 			// Whichever account the first request picks is out of quota, so it finishes on the other.
 			const sent: unknown[] = [];
 			const granted = createMockModel({

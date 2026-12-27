@@ -388,6 +388,15 @@ function turnErrorResponse(
 async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 	const { bootOpts, model, client, context, streamOpts, lease, controller, requestId, startedAt, peer, wire } = turn;
 	const aborted = (): Response => wire.errorResponse(499, "request_aborted", "client closed request");
+	const recordUsage = (message: AssistantMessage): void =>
+		recordGatewayUsage(
+			bootOpts.storage,
+			model,
+			client,
+			message.usage,
+			message.viaGateway ? undefined : message.credentialId,
+			message.timestamp || undefined,
+		);
 
 	logger.info("auth-gateway request", {
 		requestId,
@@ -404,14 +413,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		try {
 			if (controller.signal.aborted) return aborted();
 			const message = await completeSimple(model, context, streamOpts);
-			recordGatewayUsage(
-				bootOpts.storage,
-				model,
-				client,
-				message.usage,
-				message.credentialId,
-				message.timestamp || undefined,
-			);
+			recordUsage(message);
 			if (message.stopReason === "aborted" || message.stopReason === "error") {
 				const errorMessage =
 					message.errorMessage ??
@@ -468,16 +470,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		if (controller.signal.aborted) return aborted();
 		void events
 			.result()
-			.then(message =>
-				recordGatewayUsage(
-					bootOpts.storage,
-					model,
-					client,
-					message.usage,
-					message.credentialId,
-					message.timestamp || undefined,
-				),
-			)
+			.then(recordUsage)
 			.catch(() => {})
 			.finally(settle);
 		streamOwnsLease = true;
