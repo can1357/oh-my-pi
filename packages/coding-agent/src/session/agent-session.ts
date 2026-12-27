@@ -2632,6 +2632,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// delaying the observation's finish and mis-attributing the successor's RPC
 		// progress to this now-dead wake monitor.
 		const generation = this.#promptGeneration;
+		const resetPointStamp = this.#resetPointStamp;
 		const inFlightEpoch = this.#beginInFlight();
 		let turnError: unknown;
 		let delivery: IdleDelivery | undefined;
@@ -2641,6 +2642,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the transition before building the turn from a consistent contract.
 		void this.whenWorkPoolYieldSettled()
 			.then(() => {
+				// Records retained across this await still belong to the transcript that received them.
+				if (resetPointStamp !== this.#resetPointStamp) return;
 				// Synchronous ownership check, atomic with the dispatch below:
 				// agent.prompt() claims streaming with no await in between, and the
 				// yield contract above mutates synchronously, so no install can
@@ -16223,6 +16226,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
 		let sessionTransitioned = false;
 		let resetPointPassed = false;
+		let headsRestarted = false;
 		try {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
@@ -16307,6 +16311,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// The new transcript has no head of its own yet: its first request folds one.
 			this.#restartHeads();
+			headsRestarted = true;
 			this.#memory.rekeyForCurrentSessionId();
 			// Best-effort, as the prewalk reset above: the new session is committed, so a memory backend whose
 			// prompt rebuild fails must not stop the rest of its setup. The rebuild below renders the prompt again.
@@ -16370,6 +16375,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					else this.#advisors.reattachRecorderFeeds();
 				}
 			} finally {
+				if (resetPointPassed && !headsRestarted) this.#tools.resetNoticeContext();
 				// A committed new session keeps answering whatever failed after the commit. Past the reset point the
 				// window's settle makes its held records in the conversation live now, and only an attached session saves
 				// the ones the agent's events make. A no-op once reconnected, after a nested transition disconnected

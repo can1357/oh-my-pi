@@ -2486,6 +2486,18 @@ export class SessionTools {
 		this.#announcedMountsSeeded = false;
 	}
 
+	/** A reset removes delivered notices even when a failed switch leaves their committed head in place. */
+	resetNoticeContext(): void {
+		this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
+		const declared = new Set([...this.#basePromptToolCommandNames, ...this.#basePromptRoutedToolCommandNames]);
+		const mounted = this.#collectPresentedMounts();
+		this.#announcedMounts = declared;
+		this.#announcedMountsSeeded = true;
+		const added = new Set([...mounted.keys()].filter(name => !declared.has(name)));
+		const removed = new Set([...declared].filter(name => !mounted.has(name)));
+		this.#pendingToolCommandMountDelta = added.size > 0 || removed.size > 0 ? { added, removed } : undefined;
+	}
+
 	/**
 	 * Seed {@link #announcedMounts} from persisted mount notices the first time a
 	 * notice is consumed. On resume the in-memory mount set is rebuilt from
@@ -2869,15 +2881,14 @@ export class SessionTools {
 	peekPendingToolCommandMountNotice(options: {
 		baseCatalogDelivered: boolean;
 		baseRoutesDelivered: boolean;
-	}): PendingNoticePreview<ToolCommandMountNoticeDetails> | undefined {
+	}): PendingNoticePreview<ToolCommandMountNoticeDetails> {
 		const projection = this.#projectPendingToolCommandMountNotice(
 			options.baseCatalogDelivered,
 			options.baseRoutesDelivered,
 		);
-		if (!projection) return undefined;
 		return {
-			notice: projection.notice,
-			contentKey: this.#toolCommandNoticeContentKey(projection.notice),
+			notice: projection?.notice,
+			contentKey: this.#toolCommandNoticeContentKey(projection?.notice),
 		};
 	}
 

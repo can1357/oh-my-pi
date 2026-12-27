@@ -35,6 +35,9 @@ import { SessionMemory } from "../src/session/session-memory";
 import { TtsrCoordinator } from "../src/session/ttsr-coordinator";
 import { TurnRecovery } from "../src/session/turn-recovery";
 import type { ToolCommandState } from "../src/tools/tool-commands";
+import { SessionMaintenance } from "../src/session/session-maintenance";
+import { SessionTools } from "../src/session/session-tools";
+import { cfgToolsCommandDocs, cfgToolsCommandInline } from "../src/tools/settings";
 import { type ImageDescriptionDeps, ImageDescriptions } from "../src/utils/image-vision-fallback";
 import {
 	assistantMessage,
@@ -191,6 +194,7 @@ describe("AgentSession run starts inside a session reset", () => {
 	const harness = useSessionHarness();
 
 	interface Setup {
+		model?: Model;
 		messages?: AgentMessage[];
 		settings?: Record<string, unknown>;
 		/** Model calls follow `responses`, then answer "answer". */
@@ -211,11 +215,14 @@ describe("AgentSession run starts inside a session reset", () => {
 		const answered = Promise.withResolvers<void>();
 		const created = harness.create({
 			sessionManager,
+			model: setup.model,
 			messages: setup.messages,
 			settings: setup.settings,
 			tools: setup.tools,
 			agent: { convertToLlm },
 			mock: {
+				id: setup.model?.id,
+				provider: setup.model?.provider,
 				responses: setup.responses,
 				handler: () => {
 					answered.resolve();
@@ -389,7 +396,9 @@ describe("AgentSession run starts inside a session reset", () => {
 	 * A client prompt with the approved plan, parked in the busy-retry loop behind a scheduled continue. `/new`'s
 	 * abort drains that continue, so the prompt's next pass comes before `/new` waits for idle.
 	 */
-	async function promptParkedBehindContinue(setup: Setup & { autoPrewalk?: boolean } = {}) {
+	async function promptParkedBehindContinue(
+		setup: Setup & { autoPrewalk?: boolean; approveAfterContinue?: boolean } = {},
+	) {
 		const setupHold = hold();
 		const hooks = setupHooks(setupHold);
 		const continueStreaming = Promise.withResolvers<void>();
@@ -401,13 +410,15 @@ describe("AgentSession run starts inside a session reset", () => {
 			on: hooks.on,
 		});
 		const { session, sessionManager, agent } = created;
-		approvePlan(session, sessionManager);
+		if (!setup.approveAfterContinue) approvePlan(session, sessionManager);
 		if (setup.autoPrewalk) armAutoPrewalk(session);
 		const client = session.prompt("client task");
 		await setupHold.reached;
 		// The continue claims while the client prompt is still in setup.
 		session.resumeAfterAskReanswer();
 		await continueStreaming.promise;
+		// The competing request must not consume the plan whose delivery this held setup owns.
+		if (setup.approveAfterContinue) approvePlan(session, sessionManager);
 		const parked = watchBusyRetry(agent);
 		setupHold.open();
 		await parked(1);
@@ -692,7 +703,10 @@ describe("AgentSession run starts inside a session reset", () => {
 	});
 
 	it("gives back the plan reference and auto arm of a prompt /new refused after its setup, when /new then fails", async () => {
-		const { session, mock, client } = await promptParkedBehindContinue({ autoPrewalk: true });
+		const { session, mock, client } = await promptParkedBehindContinue({
+			autoPrewalk: true,
+			approveAfterContinue: true,
+		});
 		expect(session.getPrewalkState()).toBeDefined();
 		const { starting, held } = newSessionHeldBeforeReset(session, true);
 		await held.reached;
@@ -700,6 +714,7 @@ describe("AgentSession run starts inside a session reset", () => {
 		await expect(starting).rejects.toThrow("recorder drain failed");
 		await client;
 		expect(session.getPrewalkState()).toBeUndefined();
+		expect(planReferences(convertToLlm([...session.agent.state.messages]))).toBe(0);
 		expect(await planInjectedByNextPrompt(session, mock)).toBe(1);
 	});
 
@@ -715,7 +730,10 @@ describe("AgentSession run starts inside a session reset", () => {
 	});
 
 	it("gives back the plan reference when a newer refused setup only armed auto-prewalk", async () => {
-		const { session, mock, client, parked } = await promptParkedBehindContinue({ autoPrewalk: true });
+		const { session, mock, client, parked } = await promptParkedBehindContinue({
+			autoPrewalk: true,
+			approveAfterContinue: true,
+		});
 		const firstArm = session.getPrewalkState();
 		expect(firstArm).toBeDefined();
 		// A user-invoked skill prompt queued for the next turn starts its own hidden drain, which arms and parks too.
@@ -739,6 +757,7 @@ describe("AgentSession run starts inside a session reset", () => {
 		} finally {
 			drainSetup.open();
 		}
+		expect(planReferences(convertToLlm([...session.agent.state.messages]))).toBe(0);
 		expect(await planInjectedByNextPrompt(session, mock)).toBe(1);
 	});
 
@@ -1458,7 +1477,7 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect([occurrences(sent, "mcp__nucleus_fetch"), occurrences(sent, "mcp__nucleus_search")]).toEqual([1, 1]);
 	});
 
-	it("lets the roster and mount notices a refused prompt took stand when /new fails after its reset", async () => {
+	it("rebuilds exactly one roster and mount notice after reset removes their prior context", async () => {
 		{
 			const setupHold = hold();
 			const continueStreaming = Promise.withResolvers<void>();
@@ -1471,8 +1490,9 @@ describe("AgentSession run starts inside a session reset", () => {
 				() => session.setActiveToolPresentation(["read", "bash"], []),
 				{ throwAfterReset: true },
 			);
+			expect(occurrences(JSON.stringify(session.agent.state.messages), ROSTER_NOTICE)).toBe(0);
 			const sent = await nextPromptRequest(session, mock);
-			expect(occurrences(sent, ROSTER_NOTICE)).toBe(0);
+			expect(occurrences(sent, ROSTER_NOTICE)).toBe(1);
 		}
 		{
 			const setupHold = hold();
@@ -1486,8 +1506,111 @@ describe("AgentSession run starts inside a session reset", () => {
 				() => session.refreshMCPTools([mcpTool("search")]),
 				{ throwAfterReset: true },
 			);
+			expect(occurrences(JSON.stringify(session.agent.state.messages), MOUNT_NOTICE)).toBe(0);
 			const sent = await nextPromptRequest(session, mock);
-			expect(occurrences(sent, MOUNT_NOTICE)).toBe(0);
+			expect(occurrences(sent, MOUNT_NOTICE)).toBe(1);
+		}
+		{
+			const builtIns = [stubTool("read"), stubTool("bash")];
+			const toolCommands: ToolCommandState = {
+				tools: new Map(builtIns.map(tool => [tool.name, tool])),
+				mountedNames: new Set(),
+				builtInNames: new Set(["read", "bash"]),
+				isActive: () => true,
+			};
+			const { session, mock } = await createSession({
+				tools: builtIns,
+				responses: [{ content: ["first answer"], usage: CACHE_WRITE }],
+				config: {
+					toolCommands,
+					toolRegistry: toolCommands.tools,
+					builtInToolNames: ["read", "bash"],
+					rebuildSystemPrompt: async toolNames => ({ systemPrompt: [`tools:${toolNames.join(",")}`] }),
+				},
+			});
+			cfgToolsCommandDocs.set(session.settings, "builtins");
+			cfgToolsCommandInline.set(session.settings, ["mcp__nucleus_*"]);
+			await session.refreshMCPTools([mcpTool("search")]);
+			await session.prompt("first task");
+			expect(occurrences(requestsSince(mock, 0), MOUNT_NOTICE)).toBe(1);
+			const mountPreviews: string[] = [];
+			let deferred = false;
+			const fetchName = "mcp__nucleus_fetch";
+			let budgetedPreview:
+				| { contentKey: string; notice?: { details?: { added: string[]; removed: string[] } } }
+				| undefined;
+			let budgetedFetchMounted = false;
+			let budgetedHistory = "";
+			const previewMount = SessionTools.prototype.peekPendingToolCommandMountNotice;
+			const takeMount = SessionTools.prototype.takePendingToolCommandMountNotice;
+			const maintenance = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+			const observePreview = function (
+				this: SessionTools,
+				...args: Parameters<SessionTools["peekPendingToolCommandMountNotice"]>
+			) {
+				const preview = previewMount.apply(this, args);
+				mountPreviews.push(JSON.stringify(preview?.notice) ?? "");
+				budgetedPreview = preview;
+				budgetedFetchMounted = toolCommands.mountedNames.has(fetchName);
+				budgetedHistory = JSON.stringify(session.agent.state.messages);
+				return preview;
+			};
+			const previewObserver = vi
+				.spyOn(SessionTools.prototype, "peekPendingToolCommandMountNotice")
+				.mockImplementation(observePreview);
+			const takeObserver = vi
+				.spyOn(SessionTools.prototype, "takePendingToolCommandMountNotice")
+				.mockImplementation(function (
+					this: SessionTools,
+					options: Parameters<SessionTools["takePendingToolCommandMountNotice"]>[0],
+				) {
+					const sameHistory = JSON.stringify(session.agent.state.messages) === budgetedHistory;
+					const addedUnbudgetedMount =
+						options.expectedContentKey === budgetedPreview?.contentKey &&
+						!budgetedFetchMounted &&
+						toolCommands.mountedNames.has(fetchName) &&
+						!budgetedPreview.notice?.details?.added.includes(fetchName) &&
+						!budgetedPreview.notice?.details?.removed.includes(fetchName) &&
+						!budgetedHistory.includes(fetchName);
+					const notice = takeMount.call(this, options);
+					if (sameHistory && addedUnbudgetedMount && notice === undefined) deferred = true;
+					return notice;
+				});
+			const maintenanceObserver = vi
+				.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded")
+				.mockImplementationOnce(async function (
+					this: SessionMaintenance,
+					...args: Parameters<SessionMaintenance["runPrePromptCompactionIfNeeded"]>
+				) {
+					await session.refreshMCPTools([mcpTool("search"), mcpTool("fetch")]);
+					return maintenance.apply(this, args);
+				});
+			const from = mock.calls.length;
+			try {
+				await session.prompt("task whose new mount was not budgeted");
+			} finally {
+				maintenanceObserver.mockRestore();
+				takeObserver.mockRestore();
+				previewObserver.mockRestore();
+			}
+			expect(deferred).toBe(true);
+			expect(occurrences(requestsSince(mock, from), MOUNT_NOTICE)).toBe(1);
+			expect(requestsSince(mock, from)).not.toContain("mcp__nucleus_fetch");
+			failNewSessionAfterReset();
+			await expect(session.newSession()).rejects.toThrow("session file write failed");
+			expect(occurrences(JSON.stringify(session.agent.state.messages), MOUNT_NOTICE)).toBe(0);
+			const resetPreviewObserver = vi
+				.spyOn(SessionTools.prototype, "peekPendingToolCommandMountNotice")
+				.mockImplementation(observePreview);
+			let sent: string;
+			try {
+				sent = await nextPromptRequest(session, mock);
+			} finally {
+				resetPreviewObserver.mockRestore();
+			}
+			expect(occurrences(sent, MOUNT_NOTICE)).toBe(1);
+			expect(sent).toContain("mcp__nucleus_fetch");
+			expect(mountPreviews.at(-1)).toContain("mcp__nucleus_fetch");
 		}
 	});
 
@@ -1596,9 +1719,7 @@ describe("AgentSession run starts inside a session reset", () => {
 			// Where the drain's setup starts inside /new, the gate holds it until /new clears the pending IRC, so it
 			// runs in the new session.
 			const setupGate = hold();
-			vi.spyOn(TurnRecovery.prototype, "maybeRestoreRetryFallbackPrimary").mockImplementationOnce(async () => {
-				await setupGate.pass();
-			});
+			parkNextPromptSetup(setupGate);
 			const clearPending = IrcBridge.prototype.clearPending;
 			vi.spyOn(IrcBridge.prototype, "clearPending").mockImplementationOnce(function (this: IrcBridge) {
 				setupGate.open();
@@ -1757,6 +1878,7 @@ describe("AgentSession run starts inside a session reset", () => {
 		const releaseToolCall = Promise.withResolvers<void>();
 		const stepTaken = Promise.withResolvers<void>();
 		const created = await createSession({
+			model: sonnet(),
 			tools: [stubTool("read"), stubTool("bash"), stubTool("grep")],
 			responses: [
 				{ content: ["first answer"], usage: CACHE_WRITE },
@@ -1768,6 +1890,9 @@ describe("AgentSession run starts inside a session reset", () => {
 				callUntilAborted(stepTaken),
 			],
 			on: hooks.on,
+			config: {
+				rebuildSystemPrompt: async toolNames => ({ systemPrompt: [`tools:${toolNames.join(",")}`] }),
+			},
 		});
 		const { session, mock } = created;
 		await session.setActiveToolPresentation(["read"], []);
@@ -1780,9 +1905,26 @@ describe("AgentSession run starts inside a session reset", () => {
 			{
 				afterParked: async () => {
 					await session.setActiveToolPresentation(["read", "bash", "grep"], []);
-					releaseToolCall.resolve();
-					// The continue's second model call comes after its step boundary took the roster notice.
-					await stepTaken.promise;
+					// The provider receives the notice before message_end records it in the transcript.
+					const rosterRecorded = Promise.withResolvers<void>();
+					const unsubscribe = session.agent.subscribe(event => {
+						if (
+							event.type === "message_end" &&
+							event.message.role === "custom" &&
+							event.message.customType === "tool-roster-notice"
+						) {
+							rosterRecorded.resolve();
+						}
+					});
+					try {
+						releaseToolCall.resolve();
+						await stepTaken.promise;
+						await rosterRecorded.promise;
+					} finally {
+						unsubscribe();
+					}
+					expect(occurrences(JSON.stringify(mock.calls.at(-1)?.context.messages), ROSTER_NOTICE)).toBe(1);
+					expect(occurrences(JSON.stringify(session.agent.state.messages), ROSTER_NOTICE)).toBe(1);
 				},
 			},
 		);
@@ -2840,5 +2982,33 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(sealedBeforeRelease).toBe(0);
 		expect(seal.mock.calls.length).toBeGreaterThan(0);
 		expect(idleBeforeRelease).toBe(false);
+	});
+	it("returns NEXT_TURN_A and NEXT_TURN_B exactly once in enqueue order after a pre-reset failed new session", async () => {
+		const { session, mock, client } = await promptParkedWithNextTurnMessages(["NEXT_TURN_A", "NEXT_TURN_B"]);
+		const { starting, held } = newSessionHeldBeforeReset(session, true);
+		await held.reached;
+		held.open();
+		await expect(starting).rejects.toThrow("recorder drain failed");
+		await client;
+		const sent = await nextPromptRequest(session, mock);
+		expect([occurrences(sent, "NEXT_TURN_A"), occurrences(sent, "NEXT_TURN_B")]).toEqual([1, 1]);
+		expect(sent.indexOf("NEXT_TURN_A")).toBeLessThan(sent.indexOf("NEXT_TURN_B"));
+	});
+
+	it("excludes PING_DURING_MOVE after a real reset when its reached work-pool wake wait resumes", async () => {
+		const { session, mock } = await createSession();
+		const workPoolYield = hold();
+		const yieldWait = vi.spyOn(session, "whenWorkPoolYieldSettled").mockImplementationOnce(workPoolYield.pass);
+		await deliverPeerMessage(session, "PING_DURING_MOVE");
+		await workPoolYield.reached;
+		expect(yieldWait).toHaveBeenCalledTimes(1);
+		const switching = sessionManagerSwitchHeld(true);
+		const starting = session.newSession();
+		await switching.reached;
+		workPoolYield.open();
+		switching.open();
+		await expect(starting).rejects.toThrow("session file write failed");
+		const sent = await nextPromptRequest(session, mock);
+		expect(occurrences(sent, "PING_DURING_MOVE")).toBe(0);
 	});
 });
