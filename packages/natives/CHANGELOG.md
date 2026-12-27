@@ -18,6 +18,7 @@
 - Fixed background typing into a Windows app that no longer answers messages looking delivered while the text could still be waiting in its queue, so typing it again doubled it; the output now says so ([#24518](https://github.com/can1357/oh-my-pi/pull/24518) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `computer` shortcuts on X11 with several keyboard layouts: `ctrl+a` arrived as Ctrl+Q with French active beside US, and `ctrl+c` was refused with Russian first. `press("a")` also no longer types `A` while Caps Lock is on ([#24477](https://github.com/can1357/oh-my-pi/pull/24477) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `computer.apps.open()` on macOS refusing an app's name or ID as ambiguous when two copies of it are installed and only one is running: it now opens the running copy ([#24395](https://github.com/can1357/oh-my-pi/pull/24395) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS `setValue` into an app's password field, such as Screen Sharing's sign-in, throwing `AxFailed` although the password was written ([#24381](https://github.com/can1357/oh-my-pi/pull/24381) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.13] - 2026-12-24
 
