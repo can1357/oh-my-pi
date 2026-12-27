@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed an issue where cancelling conversation compaction could still trigger a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
+- `/compact` no longer drops the end of a message too large to summarize: it now stops and suggests `/compact shake` or `/compact spotlight` ([#24314](https://github.com/can1357/oh-my-pi/pull/24314) by [@ArcueidMP](https://github.com/ArcueidMP)).
 
 ## [19.8.15] - 2026-12-27
 

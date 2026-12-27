@@ -184,6 +184,35 @@ describe("summarization input budget", () => {
 		expect(summary).toBe(`summary ${call}`);
 	});
 
+	test.each([
+		["the catalog window rules out", 40_000, 0],
+		["the provider rejects", 400_000, 1],
+	])("fails rather than cutting a message %s", async (_, contextWindow, requests) => {
+		const { accepted, rejected } = spyProviderCap(160_000, () => "summary");
+		const paste: AgentMessage = { role: "user", content: `${"work ".repeat(60_000)}END OF PASTE`, timestamp: 1 };
+		const error = await generateSummary([paste], model(contextWindow), 16_384, "test-key").catch(error => error);
+
+		// Auto-compaction reads this flag to move on to a larger model or the next method instead of retrying.
+		expect(AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow)).toBe(true);
+		expect(rejected).toHaveLength(requests);
+		expect(accepted).toEqual([]);
+	});
+
+	test.each([
+		["the output allowance leaves the window no room", model(16_000), 1_500],
+		// Gemini 4 budgets are checked in bytes, several times the token count.
+		[
+			"only its byte count exceeds the budget",
+			{ ...getBundledModel("google", "gemini-4-neon"), contextWindow: 40_000 },
+			10_000,
+		],
+	])("sends a message whole when %s", async (_, summarizer, words) => {
+		const spy = spyComplete();
+		const text = `${"work ".repeat(words)}END OF MESSAGE`;
+		await generateSummary([{ role: "user", content: text, timestamp: 1 }], summarizer, 16_384, "test-key");
+		expect(promptsOf(spy)[0].includes(text)).toBe(true);
+	});
+
 	test("propagates a non-overflow failure instead of shrinking", async () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockRejectedValue(new Error("provider exploded"));
 		await expect(generateSummary(turns(12), model(40_000), 16_384, "test-key")).rejects.toThrow("provider exploded");
