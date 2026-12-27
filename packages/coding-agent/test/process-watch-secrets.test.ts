@@ -1,6 +1,6 @@
 /** The process watch's judge may be another provider than the session's: no configured secret reaches it, whole or in part. */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { type JudgmentRequest, tokenUsage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -22,8 +22,11 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { PROCESS_WATCH_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { type } from "@oh-my-pi/omptype";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { finishedVibeRun, vibeParent } from "./helpers/Ucodingagen20";
@@ -33,7 +36,9 @@ const TOKEN = "hunterfront-hunterback-pw";
 const KEY = "BEGINKEY-front\nmiddlekeypart\nENDKEY-back";
 const TABBED_KEY = '{\n\t"private_key": "hunter-tabbed-value"\n}';
 const CRLF_KEY = "BEGINKEY-crlf\r\nmiddlekeypart\r\nENDKEY-crlf";
-const SECRETS = [TOKEN, KEY, TABBED_KEY, CRLF_KEY].map(content => ({ type: "plain" as const, content }));
+/** One line, longer than the columns `tools.outputMaxColumns` keeps of it. */
+const LONG_KEY = `hunter${"k".repeat(1700)}`;
+const SECRETS = [TOKEN, KEY, TABBED_KEY, CRLF_KEY, LONG_KEY].map(content => ({ type: "plain" as const, content }));
 /** Any part of a secret a cut could leave behind. */
 const LEAK = /hunter|BEGINKEY|middlekeypart|ENDKEY/;
 
@@ -61,10 +66,12 @@ interface Watched {
 	options?: AsyncJobRegisterOptions;
 	/** Starts the job once the turn has ended, as a woken subagent does, rather than in a tool call. */
 	late?: boolean;
+	/** Starts the job itself, in place of one that reports `output`. */
+	start?: (jobs: AsyncJobManager) => Promise<unknown>;
 }
 
 /** Runs one job in a real session until the watch has looked at it; returns what the judge, the log and the agent got. */
-async function look({ stored, label = "job", output = "working", options, late }: Watched) {
+async function look({ stored, label = "job", output = "working", options, late, start }: Watched) {
 	const asked = Promise.withResolvers<JudgmentRequest>();
 	const logged = Promise.withResolvers<unknown>();
 	const info = logger.info;
@@ -99,7 +106,8 @@ async function look({ stored, label = "job", output = "working", options, late }
 		description: "Starts the job",
 		parameters: type({}),
 		execute: async () => {
-			if (!late) startJob();
+			if (start) await start(jobs);
+			else if (!late) startJob();
 			return { content: [{ type: "text", text: "started" }] };
 		},
 	};
@@ -210,6 +218,61 @@ describe("process watch secrets", () => {
 		expect(seen.notice).not.toMatch(LEAK);
 	});
 
+	it("never sends the start of a secret the output view cut to its column limit", async () => {
+		await using dir = await TempDir.create("process-watch-long-secret-");
+		await Bun.write(dir.join("key.txt"), `KEY=${LONG_KEY}\n`);
+		const obfuscator = new SecretObfuscator(SECRETS);
+		const seen = await look({
+			start: jobs => {
+				const interrupt = new AbortController();
+				const tool = new BashTool({
+					cwd: dir.path(),
+					hasUI: false,
+					getSessionFile: () => null,
+					getSessionSpawns: () => "*",
+					getAgentId: () => "Lead",
+					settings: Settings.isolated({ "bashInterceptor.enabled": false }),
+					asyncJobManager: jobs,
+					getClientBridge: () => undefined,
+				} as unknown as ToolSession);
+				const context = {
+					abort: () => {},
+					hasQueuedMessages: () => false,
+					toolCall: {
+						batchId: "b",
+						index: 0,
+						total: 1,
+						toolCalls: [{ id: "c1", name: "bash" }],
+						detachSignal: interrupt.signal,
+					},
+					toolSecrets: {
+						prepareArguments: args => args,
+						sanitizeArguments: args => args,
+						transformResult: result => result,
+						deliverUpdate: (update, _toolName, deliver) => deliver(update),
+						sanitizeText: text => obfuscator.obfuscate(text),
+					},
+				} as Partial<AgentToolContext> as AgentToolContext;
+				// Moved to the background once its output is in, so the look finds it.
+				return tool.execute(
+					"c1",
+					{ command: "cat key.txt; sleep 30", timeout: 60 },
+					interrupt.signal,
+					update => {
+						if (JSON.stringify(update.content).includes("KEY=")) interrupt.abort();
+					},
+					context,
+				);
+			},
+		});
+
+		expect(seen.request).toContain("KEY=");
+		expect(seen.request).not.toMatch(LEAK);
+		expect(seen.log).not.toMatch(LEAK);
+		expect(seen.notice).toContain("KEY=");
+		expect(seen.notice).not.toMatch(LEAK);
+	});
+
 	it("looks at a job that starts after the session's last tool call ended", async () => {
 		const seen = await look({ late: true, options: { process: process("bun run dev") } });
 
@@ -298,6 +361,31 @@ describe("process watch secrets", () => {
 		expect(label).not.toMatch(LEAK);
 		expect(intent).toContain("Using");
 		expect(intent).not.toMatch(LEAK);
+	});
+
+	it("masks an extension job's progress before it is cut to its newest part", async () => {
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: TOKEN }]);
+		manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const id = startExtensionJob(
+			{
+				manager,
+				mask: text => obfuscator.obfuscate(text),
+				ownerId: "Lead",
+				settings: undefined,
+				sessionManager: SessionManager.inMemory(),
+			},
+			"sync",
+			async job => {
+				// The cut falls inside the secret and leaves its second half first in the text.
+				await job.reportProgress(`${TOKEN}${"d".repeat(DEFAULT_MAX_BYTES - "hunterback-pw".length)}`);
+				return "done";
+			},
+		);
+		const job = manager.getJob(id)!;
+		await job.promise;
+
+		expect(job.progressText).toContain("dddd");
+		expect(job.progressText).not.toMatch(LEAK);
 	});
 
 	it("masks an extension agent's activity before it is cut to the progress text the watch reads", async () => {

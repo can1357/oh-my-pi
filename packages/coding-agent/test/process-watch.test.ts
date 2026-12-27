@@ -473,7 +473,9 @@ describe("ProcessWatch", () => {
 			readLines: async () => null,
 		};
 		const command = "echo building; make > build.log";
-		jobs = [{ ...job("bg1", command, "building"), outputs: runJobOutputs(undefined, native) }];
+		const journal = new LineJournal();
+		journal.push("building\n");
+		jobs = [{ ...job("bg1", command, "building"), outputs: runJobOutputs(journal, native) }];
 		judge.answer = () => ({ stalled: 1 });
 		start();
 

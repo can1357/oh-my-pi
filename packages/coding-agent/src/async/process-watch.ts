@@ -345,15 +345,14 @@ interface StreamOutput {
 	modified?: number;
 }
 
-/** Reads a job's streams: when each was last written, and the text only when the job reported no progress text. */
+/** Reads a job's streams: when each was last written, and the newest text of the one that shows the job best. */
 async function readStreams(job: AsyncJob): Promise<StreamOutput> {
 	const sources = await jobOutputSources(job);
 	let modified: number | undefined;
 	for (const source of sources) {
 		if (source.modified !== undefined) modified = Math.max(modified ?? source.modified, source.modified);
 	}
-	const tail = job.progressText ? undefined : await tailOutputSource(sources)?.readTail(OUTPUT_READ_BYTES);
-	return { tail, modified };
+	return { tail: await tailOutputSource(sources)?.readTail(OUTPUT_READ_BYTES), modified };
 }
 
 function describe(
@@ -370,7 +369,9 @@ function describe(
 			.replace(/\s*\r?\n\s*/g, " "),
 		COMMAND_CHARS,
 	);
-	const output = job.progressText ? { text: job.progressText, cut: false } : streams?.tail;
+	// The progress text of a job with streams is a view of them whose long lines were cut before it was
+	// masked, so it never stands in for a stream, not even for one that could not be read.
+	const output = job.outputs ? streams?.tail : job.progressText ? { text: job.progressText, cut: false } : undefined;
 	const lastOutput = output && lastLines(output, mask);
 	// A job can write to a file or pipe long after its last progress, and the other way round.
 	const lastOutputAt =
