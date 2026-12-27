@@ -32,7 +32,7 @@ function render(source: string, options: MermaidRenderOptions): string | null {
 function forcedDirections(source: string): readonly ("TD" | "LR")[] {
 	const header = (source.split("\n", 1)[0] ?? "").trim().toLowerCase();
 	if (/^xychart(?:-beta)?(?![a-z0-9_])/.test(header)) return [];
-	if (header === "sequencediagram" || header === "classdiagram" || header === "erdiagram") return [];
+	if (header === "sequencediagram" || header === "classdiagram") return [];
 	const authored = /^(?:graph|flowchart)\s+(td|tb|lr|rl)$/.exec(header)?.[1];
 	if (authored === "td" || authored === "tb") return ["LR"];
 	if (authored === "lr" || authored === "rl") return ["TD"];
@@ -65,7 +65,9 @@ interface Layout {
 
 function layoutOf(art: string, authored: boolean): Layout {
 	const rows = art.split("\n");
-	return { rows, width: Math.max(0, ...rows.map(visibleWidth)), authored };
+	let width = 0;
+	for (const row of rows) width = Math.max(width, visibleWidth(row));
+	return { rows, width, authored };
 }
 
 /** The rows of a Mermaid diagram fitted to `width`, or undefined when the source does not render. */
@@ -75,6 +77,11 @@ export function mermaidRows(source: string, width: number, theme: Theme): string
 	const options = themedOptions(theme);
 	const authored = render(normalized, options);
 	if (authored === null) return undefined;
+	// ER diagrams have no alternate orientation. Ignore the canvas's right padding when fitting them.
+	if (/^erDiagram\b/i.test(normalized)) {
+		const rows = authored.split("\n").map(row => row.trimEnd());
+		return rows.every(row => visibleWidth(row) <= width) ? rows : undefined;
+	}
 	const candidates = [layoutOf(authored, true)];
 	for (const direction of forcedDirections(normalized)) {
 		const art = render(normalized, { ...options, direction });

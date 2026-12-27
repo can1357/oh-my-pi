@@ -410,7 +410,7 @@
 			"useAscii": true,
 			"colorMode": "none"
 		},
-		"output": "+----------------+      +------------------+    \n| PERSON         |      | ADDRESS          |    \n+----------------+|---o<+------------------+    \n| PK string name |lives_|    string street |    \n+----------------+      |    string city   |    \n                        +------------------+    \n                                                \n                                                "
+		"output": "+----------------+        +------------------+    \n| PERSON         |        | ADDRESS          |    \n+----------------+|-----o<+------------------+    \n| PK string name |lives_at|    string street |    \n+----------------+        |    string city   |    \n                          +------------------+    \n                                                  \n                                                  "
 	},
 	{
 		"name": "golden/ascii/er_identifying.txt@unicode",
@@ -419,7 +419,7 @@
 			"useAscii": false,
 			"colorMode": "none"
 		},
-		"output": "┌────────────────┐      ┌──────────────────┐    \n│ PERSON         │      │ ADDRESS          │    \n├────────────────┤│───○╟├──────────────────┤    \n│ PK string name │lives_│    string street │    \n└────────────────┘      │    string city   │    \n                        └──────────────────┘    \n                                                \n                                                "
+		"output": "┌────────────────┐        ┌──────────────────┐    \n│ PERSON         │        │ ADDRESS          │    \n├────────────────┤│─────○╟├──────────────────┤    \n│ PK string name │lives_at│    string street │    \n└────────────────┘        │    string city   │    \n                          └──────────────────┘    \n                                                  \n                                                  "
 	},
 	{
 		"name": "golden/ascii/flowchart_tb_simple.txt@ascii",
@@ -1476,7 +1476,7 @@
 			"useAscii": true,
 			"colorMode": "none"
 		},
-		"output": "+----------------+      +------------------+    \n| PERSON         |      | ADDRESS          |    \n+----------------+|---o<+------------------+    \n| PK string name |lives_|    string street |    \n+----------------+      |    string city   |    \n                        +------------------+    \n                                                \n                                                "
+		"output": "+----------------+        +------------------+    \n| PERSON         |        | ADDRESS          |    \n+----------------+|-----o<+------------------+    \n| PK string name |lives_at|    string street |    \n+----------------+        |    string city   |    \n                          +------------------+    \n                                                  \n                                                  "
 	},
 	{
 		"name": "golden/unicode/er_identifying.txt@unicode",
@@ -1485,7 +1485,7 @@
 			"useAscii": false,
 			"colorMode": "none"
 		},
-		"output": "┌────────────────┐      ┌──────────────────┐    \n│ PERSON         │      │ ADDRESS          │    \n├────────────────┤│───○╟├──────────────────┤    \n│ PK string name │lives_│    string street │    \n└────────────────┘      │    string city   │    \n                        └──────────────────┘    \n                                                \n                                                "
+		"output": "┌────────────────┐        ┌──────────────────┐    \n│ PERSON         │        │ ADDRESS          │    \n├────────────────┤│─────○╟├──────────────────┤    \n│ PK string name │lives_at│    string street │    \n└────────────────┘        │    string city   │    \n                          └──────────────────┘    \n                                                  \n                                                  "
 	},
 	{
 		"name": "golden/unicode/graph_bt_direction.txt@ascii",

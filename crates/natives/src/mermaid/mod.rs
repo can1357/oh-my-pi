@@ -124,7 +124,7 @@ const fn word_char(c: char) -> bool {
 /// on the detected diagram type.
 ///
 /// # Errors
-/// Flowchart/state sources with an empty body or an unrecognized header.
+/// Invalid flowchart/state sources or an ER diagram that cannot be laid out.
 pub fn render(text: &str, options: &RenderOptions) -> Result<String, ParseError> {
 	let config = flowchart::AsciiConfig {
 		use_ascii:          options.use_ascii,
@@ -139,7 +139,8 @@ pub fn render(text: &str, options: &RenderOptions) -> Result<String, ParseError>
 		DiagramKind::XyChart => xychart::render(text, &config, mode, theme),
 		DiagramKind::Sequence => sequence::render(text, &config, mode, theme),
 		DiagramKind::Class => class::render(text, &config, mode, theme),
-		DiagramKind::Er => er::render(text, &config, mode, theme),
+		DiagramKind::Er => er::render(text, &config, mode, theme)
+			.ok_or_else(|| ParseError("Could not lay out ER diagram".into()))?,
 		DiagramKind::Flowchart => flowchart::render(text, config, options.direction, mode, theme)?,
 	})
 }
@@ -230,7 +231,8 @@ impl MermaidRenderOptions {
 /// TUI compositor.
 ///
 /// # Errors
-/// Unparseable flowchart source or an unknown `direction`/`colorMode` value.
+/// Invalid flowchart source, failed ER layout, or unknown
+/// `direction`/`colorMode`.
 #[napi]
 pub fn render_mermaid_ascii(
 	text: String,
@@ -245,6 +247,115 @@ mod tests {
 	use std::fmt::Write;
 
 	use super::*;
+
+	#[test]
+	fn er_relationships_keep_boxes_labels_and_cardinalities_intact() {
+		let source = "erDiagram\nOBJECT ||--o{ REVISION : has\nOBJECT ||--o{ ALIAS : \
+		              known_as\nOBJECT ||--o{ RELATION : subject\nOBJECT ||--o{ RELATION : \
+		              target\nOBJECT ||--o{ PLACEMENT : represented_by";
+		for use_ascii in [false, true] {
+			let options =
+				RenderOptions { use_ascii, color_mode: Some(ColorMode::None), ..Default::default() };
+			let art = render(source, &options).unwrap();
+			for word in [
+				"OBJECT",
+				"REVISION",
+				"ALIAS",
+				"RELATION",
+				"PLACEMENT",
+				"has",
+				"known_as",
+				"subject",
+				"target",
+				"represented_by",
+			] {
+				assert!(art.contains(word), "{word} overwritten\n{art}");
+			}
+			let markers = if use_ascii {
+				["o<", ">o", "o^", "ov"]
+			} else {
+				["○╟", "╢○", "○╤", "○╧"]
+			};
+			assert_eq!(
+				markers
+					.iter()
+					.map(|m| art.matches(m).count())
+					.sum::<usize>(),
+				5,
+				"{art}"
+			);
+			assert_eq!(render(source, &options).unwrap(), art);
+		}
+	}
+
+	#[test]
+	fn er_self_link_and_disconnected_pair_keep_their_labels() {
+		let source = "erDiagram\nNODE ||--o{ NODE : parent\nPERSON ||--o{ CITY : 居住する場所";
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..Default::default() };
+		let art = render(source, &options).unwrap();
+		for word in ["NODE", "parent", "PERSON", "CITY", "居住する場所"] {
+			assert!(art.contains(word), "{word} overwritten\n{art}");
+		}
+		assert!(!art.contains("erDiagram"), "{art}");
+	}
+
+	#[test]
+	fn er_unlabeled_vertical_link_connects_both_markers() {
+		let source = "erDiagram\nA ||--o{ B : \"\"\nA ||--o{ C : \"\"";
+		for label in ["<br>", " <br> ", "<br><br>"] {
+			let multiline = source.replace("\"\"", &format!("\"{label}\""));
+			let options = RenderOptions { color_mode: Some(ColorMode::None), ..Default::default() };
+			assert_eq!(render(&multiline, &options).unwrap(), render(source, &options).unwrap());
+		}
+		for (use_ascii, one, line, many) in [(false, '─', '│', '╧'), (true, '-', '|', '^')] {
+			let options =
+				RenderOptions { use_ascii, color_mode: Some(ColorMode::None), ..Default::default() };
+			let art = render(source, &options).unwrap();
+			let rows: Vec<_> = art.lines().collect();
+			let (row, header) = rows
+				.iter()
+				.enumerate()
+				.find(|(_, s)| s.contains(" A "))
+				.unwrap();
+			let column = header.chars().position(|c| c == 'A').unwrap();
+			let mut path = rows[row + 2..].iter().map(|s| s.chars().nth(column));
+			assert_eq!(path.next(), Some(Some(one)), "{art}");
+			assert_eq!(path.find(|c| *c != Some(line)), Some(Some(many)), "{art}");
+		}
+	}
+
+	#[test]
+	fn er_blank_pair_label_does_not_expand_the_canvas() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..Default::default() };
+		let plain = render("erDiagram\nA ||--o{ B : \"\"", &options).unwrap();
+		let blank = render("erDiagram\nA ||--o{ B : \"<br><br><br><br>\"", &options).unwrap();
+		assert_eq!(blank, plain);
+	}
+
+	#[test]
+	fn er_optional_markers_face_their_entities() {
+		for (use_ascii, markers) in [(false, "│○──○│"), (true, "|o--o|")] {
+			let options =
+				RenderOptions { use_ascii, color_mode: Some(ColorMode::None), ..Default::default() };
+			let art = render("erDiagram\nA |o--o| B : link", &options).unwrap();
+			assert!(art.contains(markers), "{art}");
+		}
+	}
+
+	#[test]
+	fn er_over_budget_reports_failure_without_echoing_source_controls() {
+		let mut source = String::from("erDiagram\n%% \x1b[2J\n");
+		for i in 0..70 {
+			writeln!(source, "ROOT ||--o{{ N{i} : link{i}").unwrap();
+		}
+		for mode in [ColorMode::None, ColorMode::Truecolor] {
+			let options = RenderOptions { color_mode: Some(mode), ..Default::default() };
+			let Err(error) = render(&source, &options) else {
+				panic!("expected layout failure")
+			};
+			assert!(!error.0.contains('\x1b'));
+		}
+	}
 
 	/// Render `source` and check that every edge label in it shows whole.
 	fn assert_edge_labels_intact(source: &str) -> String {
