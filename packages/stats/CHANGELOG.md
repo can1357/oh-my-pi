@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- See the README for the turn and alternative counts available with `omp stats --predictions --json` ([#23314](https://github.com/can1357/oh-my-pi/pull/23314) by [@wolfiesch](https://github.com/wolfiesch))
+
 ### Fixed
 
 - Fixed the `omp stats` dashboard missing new requests from running sessions on macOS until the 5-minute resync; they now show within about a second ([#24433](https://github.com/can1357/oh-my-pi/pull/24433) by [@will-bogusz](https://github.com/will-bogusz))
