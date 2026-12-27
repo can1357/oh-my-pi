@@ -346,7 +346,12 @@ it("queues overlapping host UI requests until the host ends one or the guest ans
 	apply({ t: "ui-request-end", reqId: 7 });
 	expect(snap().uiRequest).toEqual(second);
 	client.sendUiResponse(8, "Yes");
-	expect(sent).toEqual([{ t: "ui-response", reqId: 8, value: "Yes" }]);
+	expect(sent).toEqual([
+		{ t: "ui-request-shown", reqId: 7, shown: true },
+		{ t: "ui-request-shown", reqId: 8, shown: false },
+		{ t: "ui-request-shown", reqId: 8, shown: true },
+		{ t: "ui-response", reqId: 8, value: "Yes" },
+	]);
 	expect(snap().uiRequest).toBeNull();
 });
 

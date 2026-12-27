@@ -176,6 +176,8 @@ export class GuestClient {
 	#readOnly = false;
 	#uiRequest: CollabUiRequest | null = null;
 	#uiRequestQueue: CollabUiRequest[] = [];
+	/** The request the host was last told is on screen. */
+	#shownUiRequest: CollabUiRequest | null = null;
 	#notices: readonly Notice[] = [];
 	/** Undefined between passes; null until a live entry identifies what this pass actually committed. */
 	#compactionRecord: CompactionEntry | IdleCompactionMarkerInfo | null | undefined;
@@ -303,8 +305,18 @@ export class GuestClient {
 		if ((options.flush ?? true) && this.#cancelFrameCommit !== null) this.#commit();
 	}
 
+	#sendHello(): void {
+		this.#socket.send({
+			t: "hello",
+			proto: COLLAB_PROTO,
+			name: this.#name,
+			writeToken: this.#writeToken,
+			reportsShown: true,
+		});
+	}
+
 	#handleOpen(): void {
-		this.#socket.send({ t: "hello", proto: COLLAB_PROTO, name: this.#name, writeToken: this.#writeToken });
+		this.#sendHello();
 		// Before the first welcome, connect()'s timer already covers this hello.
 		if (this.#welcomed) this.#armRejoinTimer();
 		this.#phase = this.#everConnected ? "reconnecting" : "waiting";
@@ -326,7 +338,7 @@ export class GuestClient {
 		this.#pendingSnapshot = null;
 		this.#clearUiRequests();
 		this.#phase = "reconnecting";
-		this.#socket.send({ t: "hello", proto: COLLAB_PROTO, name: this.#name, writeToken: this.#writeToken });
+		this.#sendHello();
 		this.#armRejoinTimer();
 		this.#commit();
 	}
@@ -540,8 +552,10 @@ export class GuestClient {
 				}
 				break;
 			case "ui-request":
-				if (this.#uiRequest) this.#uiRequestQueue = [...this.#uiRequestQueue, frame.request];
-				else this.#uiRequest = frame.request;
+				if (this.#uiRequest) {
+					this.#uiRequestQueue = [...this.#uiRequestQueue, frame.request];
+					this.#socket.send({ t: "ui-request-shown", reqId: frame.request.reqId, shown: false });
+				} else this.#uiRequest = frame.request;
 				break;
 			case "ui-request-end":
 				if (this.#uiRequest?.reqId === frame.reqId) this.#showNextUiRequest();
@@ -776,5 +790,14 @@ export class GuestClient {
 		}
 		this.#snapshot = this.#buildSnapshot();
 		for (const listener of this.#listeners) listener();
+		this.#reportShownUiRequest();
+	}
+
+	/** The published request is on screen once the session is live; it stays there until it is answered or ends. */
+	#reportShownUiRequest(): void {
+		const request = this.#phase === "live" ? this.#uiRequest : null;
+		if (request === this.#shownUiRequest) return;
+		this.#shownUiRequest = request;
+		if (request) this.#socket.send({ t: "ui-request-shown", reqId: request.reqId, shown: true });
 	}
 }

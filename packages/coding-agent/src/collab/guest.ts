@@ -381,6 +381,7 @@ export class CollabGuestLink {
 				proto: COLLAB_PROTO,
 				name: collabDisplayName(this.#ctx),
 				writeToken: this.#writeToken,
+				reportsShown: true,
 			});
 		};
 		// The host dropped us (or never answered) while the relay link stayed up: say
@@ -950,6 +951,19 @@ export class CollabGuestLink {
 		if (this.#readOnly || this.#pendingUiRequests.has(request.reqId)) return;
 		const abort = new AbortController();
 		this.#pendingUiRequests.set(request.reqId, abort);
+		let shown = false;
+		let reported: boolean | undefined;
+		const report = (): void => {
+			if (shown === reported || this.#pendingUiRequests.get(request.reqId) !== abort) return;
+			reported = shown;
+			this.#socket?.send({ t: "ui-request-shown", reqId: request.reqId, shown });
+		};
+		const onScreen = (now: boolean): void => {
+			shown = now;
+			// An answered dialog leaves the screen just before its answer is sent; that one says it all.
+			if (now) report();
+			else setTimeout(report, 0);
+		};
 		const dialog =
 			request.kind === "select"
 				? this.#ctx.showHookSelector(
@@ -957,6 +971,7 @@ export class CollabGuestLink {
 						request.options,
 						{
 							signal: abort.signal,
+							onScreen,
 							initialIndex: request.initialIndex,
 							selectionMarker: request.selectionMarker,
 							checkedIndices: request.checkedIndices,
@@ -965,7 +980,7 @@ export class CollabGuestLink {
 						},
 						{ kind: request.approval ? "permission" : "question" },
 					)
-				: this.#ctx.showHookEditor(request.title, request.prefill, { signal: abort.signal });
+				: this.#ctx.showHookEditor(request.title, request.prefill, { signal: abort.signal, onScreen });
 		dialog
 			.then(value => {
 				// Identity check: only the presentation that still owns the reqId
@@ -978,6 +993,8 @@ export class CollabGuestLink {
 			})
 			.catch(err => {
 				if (this.#pendingUiRequests.get(request.reqId) === abort) {
+					shown = false;
+					report();
 					this.#pendingUiRequests.delete(request.reqId);
 				}
 				logger.warn("collab guest ui-request presentation failed", {

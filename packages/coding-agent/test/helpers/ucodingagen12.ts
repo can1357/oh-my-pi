@@ -79,8 +79,9 @@ export async function startHost(ctx: InteractiveModeContext) {
 	if ("error" in parsed) throw new Error(parsed.error);
 	const key = await importRoomKey(parsed.key);
 	const writeToken = parsed.writeToken ? Buffer.from(parsed.writeToken).toString("base64url") : undefined;
-	/** A guest socket collecting every frame; it says hello as `name` on open unless `name` is undefined. */
-	const join = (name: string | undefined, writer = false): TestGuest => {
+	/** A guest socket collecting every frame; it says hello as `name` on open unless `name` is undefined. Without
+	 * `reportsShown` it is a guest from before `ui-request-shown`. */
+	const join = (name: string | undefined, writer = false, reportsShown?: true): TestGuest => {
 		const socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key });
 		cleanups.push(() => socket.close());
 		const frames: CollabFrame[] = [];
@@ -89,7 +90,7 @@ export async function startHost(ctx: InteractiveModeContext) {
 		};
 		if (name !== undefined) {
 			socket.onOpen = () =>
-				socket.send({ t: "hello", proto: COLLAB_PROTO, name, writeToken: writer ? writeToken : undefined });
+				socket.send({ t: "hello", proto: COLLAB_PROTO, name, writeToken: writer ? writeToken : undefined, reportsShown });
 		}
 		socket.connect();
 		return { socket, frames };

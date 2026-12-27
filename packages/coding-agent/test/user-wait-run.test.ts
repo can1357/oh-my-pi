@@ -22,7 +22,12 @@ import { USER_AWAIT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { resolveAutoQaConsent } from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
+import {
+	__awaitAutoQaRecordPipelineForTests,
+	type AutoQaGrievance,
+	resolveAutoQaConsent,
+	setAutoQaConsentHandler,
+} from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
 import { createMCPProxyTools } from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as openUtil from "@oh-my-pi/pi-coding-agent/utils/open";
 import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
@@ -50,6 +55,13 @@ const call = (name: string, args: Record<string, unknown>): MockResponse => ({
 	stopReason: "toolUse",
 });
 const DONE: MockResponse = { content: ["done"] };
+const GRIEVANCE: AutoQaGrievance = {
+	tool: "read",
+	report: "wrong line",
+	source: "builtin",
+	model: "m",
+	version: "1",
+};
 
 /** An extension that asks the user the first time `event` reaches it. */
 const askOnce =
@@ -171,6 +183,49 @@ describe("a dialog opened while a run is open", () => {
 		await session.prompt("go");
 		expect(await counted).toBe(true);
 	});
+
+	it("counts the consent to send a tool report for the session that reports, not for another", async () => {
+		const main = (await start()).session;
+		const { session } = await start({ settings: { "dev.autoqa": true } });
+		const waits: boolean[] = [];
+		const asked = Promise.withResolvers<void>();
+		setAutoQaConsentHandler((_grievance, waitForUser) =>
+			waitForUser(async () => {
+				waits.push(session.userWaits?.since !== undefined, main.userWaits?.since !== undefined);
+				asked.resolve();
+				return null;
+			}),
+		);
+		try {
+			const mainOpen = Promise.withResolvers<void>();
+			main.agent.streamFn = createMockModel({
+				responses: [
+					async () => {
+						mainOpen.resolve();
+						await asked.promise;
+						return DONE;
+					},
+				],
+			}).stream;
+			session.agent.streamFn = createMockModel({
+				responses: [
+					call("bash", { command: "report_issue 'read: wrong line'" }),
+					async () => {
+						await asked.promise;
+						return DONE;
+					},
+				],
+			}).stream;
+			const mainRun = main.prompt("go");
+			await mainOpen.promise;
+			await session.prompt("go");
+			await mainRun;
+			await __awaitAutoQaRecordPipelineForTests();
+			expect(waits).toEqual([true, false]);
+		} finally {
+			setAutoQaConsentHandler(null);
+		}
+	}, 20_000);
 
 	it("counts for a command in the background while the run works on", async () => {
 		const { session, counted } = await start();
@@ -297,13 +352,15 @@ describe("a dialog of the app opened while a run is open", () => {
 			true,
 			(open: ExtensionUiController["showCollabAwareSelector"]) => {
 				vi.spyOn(ExtensionUiController.prototype, "showCollabAwareSelector").mockImplementation(open);
-				return resolveAutoQaConsent(undefined, {
-					tool: "read",
-					report: "wrong line",
-					source: "builtin",
-					model: "m",
-					version: "1",
-				});
+				return resolveAutoQaConsent(undefined, GRIEVANCE, h.session.waitForUser.bind(h.session));
+			},
+		],
+		[
+			"the consent to send a subagent's tool report",
+			false,
+			(open: ExtensionUiController["showCollabAwareSelector"]) => {
+				vi.spyOn(ExtensionUiController.prototype, "showCollabAwareSelector").mockImplementation(open);
+				return resolveAutoQaConsent(undefined, GRIEVANCE, dialog => dialog(() => {}));
 			},
 		],
 		[
@@ -773,9 +830,9 @@ describe("a question whose view leaves the screen before it is answered", () => 
 			const room = await startHost(h.mode);
 			h.mode.collabHost = room.host;
 			const guests = () => room.host.participants.filter(peer => peer.role === "guest").length;
-			const join = async (writer: boolean) => {
+			const join = async (writer: boolean, reportsShown?: true) => {
 				const before = guests();
-				const guest = room.join("guest", writer);
+				const guest = room.join("guest", writer, reportsShown);
 				await waitFor(() => guests() > before, "the guest never joined");
 				return guest;
 			};
@@ -850,6 +907,62 @@ describe("a question whose view leaves the screen before it is answered", () => 
 				});
 			},
 		);
+
+		it("waits for a guest's question only while the guest says it shows it", async () => {
+			await duringRun(async () => {
+				const guest = await (await openRoom()).join(true, true);
+				const shows = async (reqId: number, shown: boolean) => {
+					guest.socket.send({ t: "ui-request-shown", reqId, shown });
+					// The host answers an unknown request, so it has read what came before.
+					const probe = 1_000_000 + guest.frames.length;
+					guest.socket.send({ t: "ui-response", reqId: probe, value: undefined });
+					await waitFor(() => ended(guest, probe), "the host never read the guest's report");
+				};
+				void h.mode.showHookSelector("Mine", ["a"]);
+				const options = [{ label: "A" }, { label: "B" }];
+				const answer = ui.askDialog!([
+					{ id: "one", question: "One?", options },
+					{ id: "two", question: "Two?", options },
+				]);
+				const first = await copyOf(guest, "One?");
+				await shows(first, false);
+				expect(waiting()).toBe(false);
+				await shows(first, true);
+				expect(waiting()).toBe(true);
+				await shows(first, false);
+				expect(waiting()).toBe(false);
+				await shows(first, true);
+				// The next question of the same dialog goes on with the wait, unless the guest has it queued.
+				const seen = countGaps();
+				guest.socket.send({ t: "ui-response", reqId: first, value: "A" });
+				const second = await copyOf(guest, "Two?");
+				expect(waiting()).toBe(true);
+				await shows(second, true);
+				expect(seen.gaps).toBe(0);
+				seen.stop();
+				await shows(second, false);
+				expect(waiting()).toBe(false);
+				guest.socket.send({ t: "ui-response", reqId: second, value: undefined });
+				expect(await answer).toBeUndefined();
+			});
+		});
+
+		it("takes a guest that cannot say so to show only the oldest question it has", async () => {
+			await duringRun(async () => {
+				const { join, host } = await openRoom();
+				const guest = await join(true);
+				const abort = new AbortController();
+				void host.requestGuestUi({ kind: "select", title: "Earlier", options: ["a"] }, abort.signal);
+				void h.mode.showHookSelector("Mine", ["a"]);
+				const answer = ui.select("Go on?", ["Yes"]);
+				const reqId = await copyOf(guest, "Go on?");
+				expect(waiting()).toBe(false);
+				abort.abort();
+				expect(waiting()).toBe(true);
+				guest.socket.send({ t: "ui-response", reqId, value: "Yes" });
+				expect(await answer).toBe("Yes");
+			});
+		});
 
 		it("is one wait while the question shows, leaves the host's screen and the guest answers it", async () => {
 			await duringRun(async () => {
