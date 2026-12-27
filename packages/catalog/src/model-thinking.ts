@@ -89,8 +89,30 @@ export function clampThinkingLevelForModel<TApi extends Api>(
 		return fallback !== undefined && levels.includes(fallback) ? fallback : undefined;
 	}
 
+	return resolveEffortCeilingForModel(model, requested) ?? minimumSupportedEffort(model);
+}
+
+/**
+ * Maps an effort ceiling onto `model`'s supported ladder for clamping bounds.
+ * A served ceiling stays; an unserved ceiling follows an explicit effort alias
+ * to its served tier (even when that tier sits above it canonically), otherwise
+ * it steps down to the highest supported tier at or below it. A Persistent
+ * ceiling allows the model's highest standard tier when Persistent is not
+ * served. Unlike {@link clampThinkingLevelForModel}, absence of any qualifying
+ * tier returns undefined instead of rounding up to the model's floor, so a
+ * ceiling below the floor stays unhonorable.
+ */
+export function resolveEffortCeilingForModel<TApi extends Api>(
+	model: ApiModel<TApi>,
+	ceiling: Effort,
+): Effort | undefined {
+	if (!model.reasoning) return undefined;
+	const levels = getSupportedEfforts(model);
+	if (levels.length === 0) return undefined;
+	if (levels.includes(ceiling)) return ceiling;
+	if (ceiling === Effort.Persistent) return levels.findLast(level => level !== Effort.Persistent);
 	const effortMap = model.thinking?.effortMap;
-	const aliased = effortMap?.[requested] as Effort | undefined;
+	const aliased = effortMap?.[ceiling] as Effort | undefined;
 	if (
 		aliased !== undefined &&
 		aliased !== Effort.Persistent &&
@@ -99,21 +121,14 @@ export function clampThinkingLevelForModel<TApi extends Api>(
 	) {
 		return aliased;
 	}
-
-	const requestedIndex = STANDARD_EFFORTS.indexOf(requested);
-	if (requestedIndex === -1) {
-		return undefined;
-	}
-
-	let clamped: Effort | undefined;
+	const ceilingIndex = STANDARD_EFFORTS.indexOf(ceiling);
+	if (ceilingIndex === -1) return undefined;
+	let resolved: Effort | undefined;
 	for (const effort of levels) {
-		if (effort === Effort.Persistent || STANDARD_EFFORTS.indexOf(effort) > requestedIndex) {
-			break;
-		}
-		clamped = effort;
+		if (effort === Effort.Persistent || STANDARD_EFFORTS.indexOf(effort) > ceilingIndex) break;
+		resolved = effort;
 	}
-
-	return clamped ?? minimumSupportedEffort(model);
+	return resolved;
 }
 
 export function requireSupportedEffort<TApi extends Api>(model: ApiModel<TApi>, effort: Effort): Effort {

@@ -31,6 +31,7 @@
 - On Linux, omp no longer gets suspended at startup (`suspended (tty input)`) when the update check runs an `ldd` wrapper on `PATH` that takes over the terminal ([#24605](https://github.com/can1357/oh-my-pi/issues/24605))
 - An extension aside sent to an idle session starts a turn again after you pressed Enter to interrupt the agent and send your queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597))
 - Explicit user effort changes on a subagent, such as `/effort`, cycling, or the effort picker, can now raise it above `task.capEffortAtParent` and `task.maxEffort` and survive a revive; only automatic and agent-originated effort stays capped.
+- Task effort caps now follow the child model's reasoning-effort aliases before limiting a subagent, so a `medium` cap on a low/high/max host clamps to its `high` alias instead of dropping to `low`.
 
 ## [19.8.15] - 2026-12-27
 

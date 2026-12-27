@@ -23,6 +23,11 @@ import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10"
 const workspace = useMockWorkspace("omp-parent-effort-cap-", "test/parent-effort-cap", { headless: true });
 const lowToHigh = { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] } as const;
 const highAndMax = { mode: "effort", efforts: [Effort.High, Effort.Max] } as const;
+const aliasedLowHighMax = {
+	mode: "effort",
+	efforts: [Effort.Low, Effort.High, Effort.Max],
+	effortMap: { [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.Max },
+} as const;
 const cleanups: (() => Promise<void> | void)[] = [];
 
 afterEach(async () => {
@@ -33,7 +38,7 @@ interface Spawn {
 	parent: ThinkingLevel;
 	/** The child's selector from its agent definition (`auto` for the bundled `task` agent). */
 	level?: typeof AUTO_THINKING | Effort;
-	thinking?: typeof lowToHigh | typeof highAndMax;
+	thinking?: typeof lowToHigh | typeof highAndMax | typeof aliasedLowHighMax;
 }
 
 /** Spawns a kept-alive `task` subagent on `mock/mock-model` under a parent at `parent`. */
@@ -153,3 +158,20 @@ it("runs a child model whose floor is above the parent's effort at that floor", 
 	const applied = await run.live.applyAgentModelChange({ effort: ThinkingLevel.Max });
 	expect(applied.effort).toBe(Effort.High);
 }, 30_000);
+
+it.each([
+	["medium", ThinkingLevel.Medium, Effort.High],
+	["xhigh", ThinkingLevel.XHigh, Effort.Max],
+] as const)(
+	"maps a %s parent cap through the child model's effort aliases",
+	async (_name, parent, expected) => {
+		const run = await spawn("Aliased", {
+			parent,
+			level: Effort.Max,
+			thinking: aliasedLowHighMax,
+		});
+
+		expect(run.live.thinkingLevel).toBe(expected);
+	},
+	30_000,
+);
