@@ -61,6 +61,8 @@
 - On Chromium, a screenshot of a page that stopped drawing now says that it may be out of date, and that it shows the whole viewport when an element or the full page was asked for
 - On Chromium, a browser call that has finished no longer waits for a busy page before answering, which could end with its result lost and the tab closed ([#24516](https://github.com/can1357/oh-my-pi/pull/24516) by [@will-bogusz](https://github.com/will-bogusz))
 - `tab.expect()` right after a click or `tab.act()` no longer judges a Chromium page from before that step had landed, which returned `false` for steps that worked ([#24517](https://github.com/can1357/oh-my-pi/pull/24517) by [@will-bogusz](https://github.com/will-bogusz))
+- `session://<id>?turns=…` mentions show the session's title instead of the start of its id ([#24198](https://github.com/can1357/oh-my-pi/pull/24198) by [@wolfiesch](https://github.com/wolfiesch))
+- Word completion no longer continues the label of a chip right before the caret ([#24198](https://github.com/can1357/oh-my-pi/pull/24198) by [@wolfiesch](https://github.com/wolfiesch))
 ### Added
 
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
@@ -69,6 +71,7 @@
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 - The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- A chat link copied from Tern (`tern://omp?…`) now pastes into the composer as a chip with the session's title. The agent gets a `session://` reference it can read, or the original link when the session isn't on this machine ([#24198](https://github.com/can1357/oh-my-pi/pull/24198) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Changed
 

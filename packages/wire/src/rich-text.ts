@@ -56,6 +56,8 @@ export type RichTextAtom =
 			readonly label: string;
 			readonly fallbackLabel?: string;
 			readonly agent?: string;
+			/** What a click opens in place of `url`: the `tern://omp` link a session mention was pasted as. */
+			readonly link?: string;
 	  };
 
 export type RichTextNode = { readonly type: "md"; readonly data: string } | RichTextAtom;

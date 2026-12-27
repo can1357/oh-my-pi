@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import {
+	encodeRichTextClipboard,
+	OMP_RICHTEXT_MIME,
+	parseTypedRichText,
+	richTextToLlmText,
+} from "@oh-my-pi/pi-coding-agent/atoms";
 import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
@@ -804,6 +810,28 @@ describe("InputController image paste into an image-accepting prompt", () => {
 			await attached;
 			if (owns) expect(t.editor.richText()).toContainEqual(expect.objectContaining({ type: "image", n: 1 }));
 			else expect(t.fn.shell.paste).toHaveBeenCalledWith("see");
+		}
+	});
+
+	it("resolves a copied Tern chat link against the machine it is pasted on", async () => {
+		const id = "0197f3a0-1111-7000-8000-000000000001";
+		const link = `tern://omp?session=${encodeURIComponent(`/s/2026-07-01T10-00-00-000Z_${id}.jsonl`)}&pane=3`;
+		const copy = (title?: string) =>
+			encodeRichTextClipboard(
+				parseTypedRichText(`[Copied](${link})`, { mentionHost: { sessionTitle: () => title } }),
+			).richtextJson;
+		for (const { copied, here, expected } of [
+			{ copied: "Theirs", here: undefined, expected: { url: link, label: "Theirs" } },
+			{ copied: undefined, here: "Ours", expected: { url: `session://${id}`, label: "Ours", link } },
+		]) {
+			const t = wired({ session: { mentionHost: { sessionTitle: () => here } } });
+			const inserted = nextCall(vi.spyOn(t.editor, "insertRichText"));
+			enhancedPaste(t, [OMP_RICHTEXT_MIME], base64(copy(copied)));
+			await inserted;
+			const mention = t.editor.richText().find(part => typeof part !== "string" && part.type === "mention");
+			expect(mention).toMatchObject(expected);
+			expect(richTextToLlmText([mention!])).toContain(expected.url);
+			if (!here) expect(mention).not.toHaveProperty("link");
 		}
 	});
 
