@@ -1056,7 +1056,8 @@ export class ApprovalBroker {
 	/**
 	 * Ask for the prompt `buildPrompt` renders. It is rendered only for a reader, the dialog on `ui` or approval
 	 * handlers. The journal's requested record is written first, so every request gets exactly one resolved
-	 * record, also when the prompt throws or the call aborts while it renders. Then `tool_approval_requested`
+	 * record, also when the prompt throws or the call aborts while it renders; only a request whose session was
+	 * replaced meanwhile gets none, as its journal is no longer open. Then `tool_approval_requested`
 	 * handlers run (one may answer at once), and the dialog opens unless something answered; `tool_approval_resolved`
 	 * follows only a request that was announced. Without `ui` nobody but an extension could answer, and none may:
 	 * the request settles `deny`. Rejects when the call is aborted, also when an answer lands in the same tick as

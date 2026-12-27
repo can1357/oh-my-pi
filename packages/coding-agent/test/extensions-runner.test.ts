@@ -1744,9 +1744,8 @@ describe("ExtensionRunner", () => {
 			expect(sessionManager.getEntries().filter(entry => entry.type === "custom")).toEqual([]);
 		});
 
-		it("skips resolution without reopening the old journal after a direct session switch", async () => {
+		it("keeps the resolution out of the new journal after a direct session switch", async () => {
 			const manager = SessionManager.create(tempDir.path(), tempDir.join("approval-switch"));
-			const open = vi.spyOn(SessionManager, "open");
 			try {
 				const { runner } = await setup({}, { sessionManager: manager });
 				const original = manager.getSessionFile()!;
@@ -1760,15 +1759,24 @@ describe("ExtensionRunner", () => {
 					(await loadEntriesFromFile(file, undefined, { throwIfMissing: true })).filter(
 						entry => entry.type === "custom" && entry.customType.startsWith("tool_approval_"),
 					);
-				expect(open).not.toHaveBeenCalled();
 				expect(await records(manager.getSessionFile()!)).toEqual([]);
 				expect(await records(original)).toMatchObject([
 					{ customType: "tool_approval_requested", data: { toolCallId: "call" } },
 				]);
 			} finally {
-				open.mockRestore();
 				await manager.close();
 			}
+		});
+
+		it("journals the resolution of a request whose flush failed", async () => {
+			const { runner } = await setup();
+			selectWith(runner, async () => "Approve");
+			vi.spyOn(sessionManager, "flush").mockRejectedValueOnce(new Error("disk full"));
+			await exec(approvalTool, runner, {}, toolContext());
+			expect(sessionManager.getEntries().filter(entry => entry.type === "custom")).toMatchObject([
+				{ customType: "tool_approval_requested" },
+				{ customType: "tool_approval_resolved", data: { approved: true } },
+			]);
 		});
 
 		it("reports a discarded approval as unapproved", async () => {

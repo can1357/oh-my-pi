@@ -49,16 +49,19 @@ export async function recordToolApprovalRequested(
 	data: Omit<ToolApprovalRequestedData, "requestedAt">,
 ): Promise<string | undefined> {
 	const sessionId = sink.getSessionId();
-	return persist(async () => {
+	let ownerSessionId: string | undefined;
+	await persist(async () => {
 		await sink.ensureOnDisk();
 		if (!sink.continuesSession(sessionId)) return;
 		sink.appendCustomEntry(TOOL_APPROVAL_REQUESTED_CUSTOM_TYPE, {
 			...data,
 			requestedAt: new Date().toISOString(),
 		} satisfies ToolApprovalRequestedData);
+		// Appended, so it needs its resolution even when the flush fails: a later one can still write both.
+		ownerSessionId = sessionId;
 		await sink.flush();
-		return sessionId;
 	});
+	return ownerSessionId;
 }
 
 export async function recordToolApprovalResolved(
@@ -77,9 +80,9 @@ export async function recordToolApprovalResolved(
 }
 
 /** The records serve observers; a failed disk write must not decide the approval itself. */
-async function persist<T>(append: () => Promise<T>): Promise<T | undefined> {
+async function persist(append: () => Promise<void>): Promise<void> {
 	try {
-		return await append();
+		await append();
 	} catch (error) {
 		logger.warn("Failed to persist a tool approval record", { error: String(error) });
 	}
