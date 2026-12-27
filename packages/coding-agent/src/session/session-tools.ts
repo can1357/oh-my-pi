@@ -424,6 +424,8 @@ export interface NoticeMarks {
 	readonly rosterAdvertised: ToolRosterNoticeDetails;
 	readonly mountDelta: { added: Set<string>; removed: Set<string> } | undefined;
 	readonly announcedMounts: Set<string>;
+	readonly mountRevision: number;
+	readonly mountRevisions: ReadonlyMap<string, number> | undefined;
 }
 
 const parameterHashes = new WeakMap<object, string>();
@@ -733,6 +735,8 @@ export class SessionTools {
 	 */
 	#announcedMounts = new Set<string>();
 	#announcedMountsSeeded = false;
+	#mountRevision = 0;
+	readonly #mountRevisions = new Map<string, number>();
 	/** Presented mounted command names → member tool names of the last applied slate; resolves presented names of tools the registry already dropped. */
 	#presentedMounts: ReadonlyMap<string, readonly string[]> = new Map();
 	#mcpNamespaceThreshold: SessionToolsOptions["mcpNamespaceThreshold"];
@@ -2926,16 +2930,30 @@ export class SessionTools {
 
 	/** Marks a projected mount delta delivered: the pending delta clears and its mounts count as announced. */
 	#consumeToolCommandMountProjection(projection: ToolCommandMountNoticeProjection): void {
+		const revision = ++this.#mountRevision;
+		const pending = this.#pendingToolCommandMountDelta;
+		if (pending) {
+			for (const name of pending.added) this.#mountRevisions.set(name, revision);
+			for (const name of pending.removed) this.#mountRevisions.set(name, revision);
+		}
 		this.#pendingToolCommandMountDelta = undefined;
 		this.#announcedMounts = projection.announcedMounts;
 	}
 
 	/** The marks {@link restoreNoticeMarks} needs, read before a prompt takes its notices and again after. */
 	noticeMarks(): NoticeMarks {
+		const pending = this.#pendingToolCommandMountDelta;
+		const mountRevisions = pending ? new Map<string, number>() : undefined;
+		if (pending && mountRevisions) {
+			for (const name of pending.added) mountRevisions.set(name, this.#mountRevisions.get(name) ?? 0);
+			for (const name of pending.removed) mountRevisions.set(name, this.#mountRevisions.get(name) ?? 0);
+		}
 		return {
 			rosterAdvertised: this.#rosterAdvertised,
 			mountDelta: this.#pendingToolCommandMountDelta,
 			announcedMounts: this.#announcedMounts,
+			mountRevision: this.#mountRevision,
+			mountRevisions,
 		};
 	}
 
@@ -2944,19 +2962,34 @@ export class SessionTools {
 	 * again. The window's settle calls it newest take first.
 	 * - The roster mark goes back unless something moved it since: a fold that declared the roster, or a later take.
 	 *   A roster notice tells the whole difference from the head, so a later take's mark already covers this one's.
-	 * - A mount notice tells only what changed, so the take is undone rather than restored over later changes: the
-	 *   delta it consumed goes back ahead of any change since, and the names it marked go back to what they were.
+	 * - Mount changes are independent: a later delivered take supersedes only the names it consumed. Other names
+	 *   return ahead of pending changes, including when newer refused takes are unwound first.
 	 */
 	restoreNoticeMarks(before: NoticeMarks, after: NoticeMarks): void {
 		if (this.#rosterAdvertised === after.rosterAdvertised) this.#rosterAdvertised = before.rosterAdvertised;
 		const consumed = before.mountDelta;
 		if (!consumed || consumed === after.mountDelta) return;
-		for (const name of consumed.added) if (!before.announcedMounts.has(name)) this.#announcedMounts.delete(name);
-		for (const name of consumed.removed) if (before.announcedMounts.has(name)) this.#announcedMounts.add(name);
+		const added = new Set<string>();
+		const removed = new Set<string>();
+		for (const [names, restored] of [
+			[consumed.added, added],
+			[consumed.removed, removed],
+		] as const) {
+			for (const name of names) {
+				if ((this.#mountRevisions.get(name) ?? 0) > after.mountRevision) continue;
+				if (before.announcedMounts.has(name)) this.#announcedMounts.add(name);
+				else this.#announcedMounts.delete(name);
+				const revision = before.mountRevisions?.get(name) ?? 0;
+				if (revision === 0) this.#mountRevisions.delete(name);
+				else this.#mountRevisions.set(name, revision);
+				restored.add(name);
+			}
+		}
+		if (added.size === 0 && removed.size === 0) return;
 		const since = this.#pendingToolCommandMountDelta;
 		this.#pendingToolCommandMountDelta = since
-			? coalesceNameDelta(consumed, [...since.added], [...since.removed])
-			: consumed;
+			? coalesceNameDelta({ added, removed }, [...since.added], [...since.removed])
+			: { added, removed };
 	}
 
 	/** Stable fingerprint of a mount notice's rendered text, ignoring its timestamp. */
@@ -2976,6 +3009,7 @@ export class SessionTools {
 			if (!this.#basePromptToolCommandNames.has(name)) continue;
 			pending.added.delete(name);
 			this.#announcedMounts.add(name);
+			this.#mountRevisions.set(name, ++this.#mountRevision);
 			changed = true;
 		}
 		if (!changed) return;

@@ -1925,6 +1925,88 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(noticeCopies(session, sent, ROSTER_NOTICE_TYPE) - inTranscript).toBe(0);
 	});
 
+	it("keeps a delivered remount while returning an unrelated removal from a refused prompt", async () => {
+		const setupHold = hold();
+		const hooks = setupHooks(setupHold, 3);
+		const continueStreaming = Promise.withResolvers<void>();
+		const releaseToolCall = Promise.withResolvers<void>();
+		const stepTaken = Promise.withResolvers<void>();
+		const builtIns = [stubTool("read"), stubTool("bash")];
+		const toolCommands: ToolCommandState = {
+			tools: new Map(builtIns.map(tool => [tool.name, tool])),
+			mountedNames: new Set(),
+			builtInNames: new Set(["read", "bash"]),
+			isActive: () => true,
+		};
+		const created = await createSession({
+			model: sonnet(),
+			tools: builtIns,
+			responses: [
+				{ content: ["first answer"], usage: CACHE_WRITE },
+				{ content: ["commands learned"], usage: CACHE_WRITE },
+				async () => {
+					continueStreaming.resolve();
+					await releaseToolCall.promise;
+					return { ...toolCallResponse("read"), usage: CACHE_WRITE };
+				},
+				callUntilAborted(stepTaken),
+			],
+			on: hooks.on,
+			config: {
+				toolCommands,
+				toolRegistry: toolCommands.tools,
+				builtInToolNames: ["read", "bash"],
+				rebuildSystemPrompt: async toolNames => ({ systemPrompt: [`tools:${toolNames.join(",")}`] }),
+			},
+		});
+		const { session, mock } = created;
+		const fetchName = "mcp__nucleus_fetch";
+		const searchName = "mcp__nucleus_search";
+		cfgToolsCommandDocs.set(session.settings, "builtins");
+		cfgToolsCommandInline.set(session.settings, ["mcp__nucleus_*"]);
+		await session.prompt("warm the head without commands");
+		await session.refreshMCPTools([mcpTool("search"), mcpTool("fetch")]);
+		await session.prompt("learn the mounted commands");
+		const initial = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).at(-1);
+		expect(initial?.details).toMatchObject({ added: expect.arrayContaining([searchName, fetchName]), removed: [] });
+		await noticeTakenByRefusedPrompt(created, setupHold, continueStreaming, () => session.refreshMCPTools([]), {
+			afterParked: async () => {
+				const recorded = Promise.withResolvers<void>();
+				const unsubscribe = session.agent.subscribe(event => {
+					if (
+						event.type === "message_end" &&
+						event.message.role === "custom" &&
+						event.message.customType === MOUNT_NOTICE_TYPE
+					) {
+						recorded.resolve();
+					}
+				});
+				try {
+					await session.refreshMCPTools([mcpTool("fetch")]);
+					releaseToolCall.resolve();
+					await stepTaken.promise;
+					await recorded.promise;
+				} finally {
+					unsubscribe();
+				}
+				const remount = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).at(-1);
+				expect(remount?.details).toEqual({ added: [fetchName], removed: [] });
+				if (!remount) throw new Error("Expected the running request's remount notice");
+				expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain(serializedContent(remount));
+			},
+		});
+		const before = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).length;
+		const sent = await nextPromptRequest(session, mock);
+		const appended = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).slice(before);
+		expect(appended).toHaveLength(1);
+		expect(appended[0].details).toEqual({ added: [], removed: [searchName] });
+		expect(sent).toContain(serializedContent(appended[0]));
+		for (const notice of noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE)) {
+			expect(notice.details).toMatchObject({ removed: expect.not.arrayContaining([fetchName]) });
+		}
+		expect(session.getMountedToolCommandNames()).toEqual([fetchName]);
+	});
+
 	it("leaves an image description mark a run's step boundary moved after a refused prompt's take", async () => {
 		const setupHold = hold();
 		const hooks = setupHooks(setupHold);
