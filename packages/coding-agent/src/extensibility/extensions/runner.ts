@@ -2343,6 +2343,7 @@ export class ExtensionRunner {
 									...jobHost,
 									...agentAccess,
 									cwd: this.cwd,
+									modelRegistry: this.modelRegistry,
 									onTeardown: close => {
 										this.#agentTeardowns.add(close);
 										return () => this.#agentTeardowns.delete(close);
