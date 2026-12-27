@@ -76,6 +76,7 @@ import type {
 	AsyncJobSnapshot,
 	AsyncJobTree,
 	DequeuedMessage,
+	RestoredQueuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
 	Prewalk,
@@ -863,6 +864,13 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#settle(id);
 		}
 		return restored;
+	}
+
+	withdrawQueuedInput(): Promise<RestoredQueuedMessage[]> {
+		if (this.#closed !== undefined) return Promise.resolve([]);
+		// The home hands them all back: popping one from the mirror meanwhile would restore it twice.
+		this.#view = { ...this.#view, restorableQueue: { steering: [], followUp: [] } };
+		return this.#command("withdrawQueuedInput");
 	}
 
 	resume(): Promise<void> {
