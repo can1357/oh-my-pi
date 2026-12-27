@@ -35,7 +35,7 @@ import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { $env, isRecord, parseImageMetadata, tryParseJson } from "@oh-my-pi/pi-utils";
-import { type ApiKey, withAuth } from "../auth-retry";
+import { type ApiKey, NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { validateImageInput } from "../images/shared";
 import { resolveCopilotRequestIdentity, resolveGitHubCopilotBaseUrl } from "../providers/github-copilot-headers";
@@ -643,9 +643,11 @@ export class NativeJudge implements Judge {
 		const headers: Record<string, string> = {
 			...this.#headers,
 			...requestHeaders,
-			...(target.tokenHeader === undefined
-				? { Authorization: `Bearer ${target.token}` }
-				: { [target.tokenHeader]: target.token }),
+			...(target.token === NO_AUTH_SENTINEL
+				? {}
+				: target.tokenHeader === undefined
+					? { Authorization: `Bearer ${target.token}` }
+					: { [target.tokenHeader]: target.token }),
 			Accept: "application/json",
 			"Content-Type": "application/json",
 		};
