@@ -42,7 +42,9 @@ import type { Provider } from "../types";
 import type {
 	ClientProviderUsage,
 	ClientUsageReport,
+	ClientUsageSource,
 	ClientUsageSummary,
+	ClientUsageTotals,
 	UsageHistoryEntry,
 	UsageHistoryQuery,
 } from "../usage";
@@ -1236,8 +1238,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				recorded_at INTEGER NOT NULL,
 				install_id TEXT NOT NULL,
 				app TEXT NOT NULL DEFAULT '',
+				client TEXT NOT NULL DEFAULT '',
 				provider TEXT NOT NULL,
 				model TEXT NOT NULL,
+				account TEXT NOT NULL DEFAULT '',
 				requests INTEGER NOT NULL,
 				input_tokens INTEGER NOT NULL,
 				output_tokens INTEGER NOT NULL,
@@ -1249,6 +1253,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			CREATE INDEX IF NOT EXISTS idx_client_usage_recorded ON client_usage(recorded_at);
 		`);
 		this.#ensureColumn("client_usage", "app", "TEXT NOT NULL DEFAULT ''");
+		this.#ensureColumn("client_usage", "client", "TEXT NOT NULL DEFAULT ''");
+		this.#ensureColumn("client_usage", "account", "TEXT NOT NULL DEFAULT ''");
 		this.#ensureColumn("clients", "version", "TEXT");
 
 		if (!this.#authCredentialsTableExists()) {
@@ -2513,9 +2519,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			)
 			.run(report.installId, report.hostname ?? null, report.version ?? null, now, now);
 		const app = report.app?.trim() ?? "";
+		const client = report.client ?? "";
 		const findBucket = this.#db.query(
 			`SELECT id FROM client_usage
-			 WHERE install_id = ? AND app = ? AND provider = ? AND model = ? AND recorded_at >= ? AND recorded_at < ?
+			 WHERE install_id = ? AND app = ? AND client = ? AND provider = ? AND model = ? AND account = ?
+				AND recorded_at >= ? AND recorded_at < ?
 			 ORDER BY recorded_at DESC LIMIT 1`,
 		);
 		const merge = this.#db.query(
@@ -2524,18 +2532,21 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				cache_write_tokens = cache_write_tokens + ?, cost_usd = cost_usd + ? WHERE id = ?`,
 		);
 		const insert = this.#db.query(
-			`INSERT INTO client_usage (recorded_at, install_id, app, provider, model, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO client_usage (recorded_at, install_id, app, client, provider, model, account, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		);
 		for (const entry of report.entries) {
+			const account = entry.account ?? "";
 			// Merge only within the entry's own fixed bucket: a window sliding with
 			// `recorded_at` would keep a continuously active client in one row forever.
 			const bucketStart = Math.floor(entry.at / CLIENT_USAGE_BUCKET_MS) * CLIENT_USAGE_BUCKET_MS;
 			const existing = findBucket.get(
 				report.installId,
 				app,
+				client,
 				entry.provider,
 				entry.model,
+				account,
 				bucketStart,
 				bucketStart + CLIENT_USAGE_BUCKET_MS,
 			) as { id: number } | null;
@@ -2556,8 +2567,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				entry.at,
 				report.installId,
 				app,
+				client,
 				entry.provider,
 				entry.model,
+				account,
 				entry.requests,
 				entry.inputTokens,
 				entry.outputTokens,
@@ -2572,42 +2585,52 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const clients = this.#db
 			.query("SELECT install_id, hostname, first_seen, last_seen FROM clients ORDER BY last_seen DESC")
 			.all() as Array<{ install_id: string; hostname: string | null; first_seen: number; last_seen: number }>;
-		const aggregates = this.#db
+		// Totals are folded from their sources, one read, so a report landing meanwhile cannot
+		// make the two disagree. Largest aggregate first, then its largest source.
+		const rows = this.#db
 			.query(
-				`SELECT install_id, app, provider, SUM(requests) requests, SUM(input_tokens) input_tokens,
-					SUM(output_tokens) output_tokens, SUM(cache_read_tokens) cache_read_tokens,
-					SUM(cache_write_tokens) cache_write_tokens, SUM(cost_usd) cost_usd
-				 FROM client_usage WHERE recorded_at >= ? GROUP BY install_id, app, provider
-				 ORDER BY install_id, SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) DESC`,
+				`SELECT install_id, app, provider, client, account, SUM(requests) requests, SUM(input_tokens) inputTokens,
+					SUM(output_tokens) outputTokens, SUM(cache_read_tokens) cacheReadTokens,
+					SUM(cache_write_tokens) cacheWriteTokens, SUM(cost_usd) costUsd,
+					SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) tokens
+				 FROM client_usage WHERE recorded_at >= ? GROUP BY install_id, app, provider, client, account
+				 ORDER BY install_id, SUM(tokens) OVER (PARTITION BY install_id, app, provider) DESC, app, provider, tokens DESC`,
 			)
-			.all(sinceMs) as Array<{
-			install_id: string;
-			app: string;
-			provider: string;
-			requests: number;
-			input_tokens: number;
-			output_tokens: number;
-			cache_read_tokens: number;
-			cache_write_tokens: number;
-			cost_usd: number;
-		}>;
+			.all(sinceMs) as Array<
+			ClientUsageTotals & {
+				install_id: string;
+				app: string;
+				provider: string;
+				client: string;
+				account: string;
+				tokens: number;
+			}
+		>;
 		const providersByInstall = new Map<string, ClientProviderUsage[]>();
-		for (const row of aggregates) {
-			let list = providersByInstall.get(row.install_id);
+		for (const { install_id, app, provider, client, account, tokens: _tokens, ...totals } of rows) {
+			let list = providersByInstall.get(install_id);
 			if (!list) {
 				list = [];
-				providersByInstall.set(row.install_id, list);
+				providersByInstall.set(install_id, list);
 			}
-			list.push({
-				app: row.app === "" ? undefined : row.app,
-				provider: row.provider,
-				requests: row.requests,
-				inputTokens: row.input_tokens,
-				outputTokens: row.output_tokens,
-				cacheReadTokens: row.cache_read_tokens,
-				cacheWriteTokens: row.cache_write_tokens,
-				costUsd: row.cost_usd,
-			});
+			const source: ClientUsageSource = { client: client || undefined, account: account || undefined, ...totals };
+			const usage = list.at(-1);
+			if (usage && (usage.app ?? "") === app && usage.provider === provider) {
+				usage.requests += totals.requests;
+				usage.inputTokens += totals.inputTokens;
+				usage.outputTokens += totals.outputTokens;
+				usage.cacheReadTokens += totals.cacheReadTokens;
+				usage.cacheWriteTokens += totals.cacheWriteTokens;
+				usage.costUsd += totals.costUsd;
+				usage.sources?.push(source);
+			} else {
+				list.push({ app: app || undefined, provider, ...totals, sources: [source] });
+			}
+		}
+		for (const list of providersByInstall.values()) {
+			for (const usage of list) {
+				if (!usage.sources?.some(source => source.client || source.account)) delete usage.sources;
+			}
 		}
 		return {
 			clients: clients.map(client => ({

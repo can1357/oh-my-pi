@@ -26,7 +26,7 @@ import {
 import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
-import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
+import type { ClientUsageClientSummary, ClientUsageSource } from "@oh-my-pi/pi-ai/usage";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -1344,17 +1344,18 @@ function formatTokenCount(value: number): string {
 
 /**
  * Render per-client token burn: one section per install (hostname, short
- * install id, last-seen), one row per (app, provider) aggregate, plus a
- * per-client total. Data comes from broker `/v1/usage/clients` or the local
- * agent DB when this machine hosts the broker.
+ * install id, last-seen), one row per (app, provider) aggregate, split by
+ * scoped gateway client and account where known, plus a per-client total. The
+ * client and account columns appear only for an install that reported them.
+ * Data comes from broker `/v1/usage/clients` or the local agent DB when this
+ * machine hosts the broker.
  */
 export function formatClientUsage(clients: ClientUsageClientSummary[], sinceMs: number, nowMs: number): string {
 	const lines: string[] = [];
 	lines.push(chalk.bold(`Per-client token burn since ${new Date(sinceMs).toISOString().slice(0, 10)}`));
-	const headers = ["app", "provider", "requests", "input", "output", "cache r", "cache w", "total", "est cost"];
 	for (const client of clients) {
-		const label = client.hostname ?? client.installId;
-		const idNote = client.hostname ? ` · ${client.installId.slice(0, 8)}` : "";
+		const label = oneLine(client.hostname ?? client.installId);
+		const idNote = client.hostname ? ` · ${oneLine(client.installId.slice(0, 8))}` : "";
 		const lastSeen = `last seen ${formatDuration(Math.max(0, nowMs - client.lastSeen))} ago`;
 		lines.push("");
 		lines.push(`${chalk.cyan(label)}${chalk.dim(idNote)} ${chalk.dim(`· ${lastSeen}`)}`);
@@ -1362,9 +1363,18 @@ export function formatClientUsage(clients: ClientUsageClientSummary[], sinceMs: 
 			lines.push(chalk.dim("  no usage in this window"));
 			continue;
 		}
-		const rows: string[][] = client.providers.map(usage => [
-			usage.app ?? "—",
-			usage.provider,
+		const spent = client.providers.flatMap(({ app, provider, sources, ...totals }) =>
+			(sources ?? [totals]).map((source: ClientUsageSource) => ({ ...source, app, provider })),
+		);
+		const hasClient = spent.some(usage => usage.client !== undefined);
+		const hasAccount = spent.some(usage => usage.account !== undefined);
+		const labels = ["app", ...(hasClient ? ["client"] : []), "provider", ...(hasAccount ? ["account"] : [])];
+		const headers = [...labels, "requests", "input", "output", "cache r", "cache w", "total", "est cost"];
+		const rows: string[][] = spent.map(usage => [
+			oneLine(usage.app ?? "—"),
+			...(hasClient ? [oneLine(usage.client ?? "—")] : []),
+			oneLine(usage.provider),
+			...(hasAccount ? [oneLine(usage.account ?? "—")] : []),
 			formatNumber(usage.requests),
 			formatTokenCount(usage.inputTokens),
 			formatTokenCount(usage.outputTokens),
@@ -1383,8 +1393,7 @@ export function formatClientUsage(clients: ClientUsageClientSummary[], sinceMs: 
 			{ requests: 0, tokens: 0, costUsd: 0 },
 		);
 		rows.push([
-			"",
-			"total",
+			...labels.map(label => (label === "provider" ? "total" : "")),
 			formatNumber(total.requests),
 			"",
 			"",
@@ -1395,7 +1404,7 @@ export function formatClientUsage(clients: ClientUsageClientSummary[], sinceMs: 
 		]);
 		const widths = headers.map((header, column) => Math.max(header.length, ...rows.map(row => row[column].length)));
 		const renderRow = (cells: string[]): string =>
-			`  ${cells.map((cell, column) => (column < 2 ? cell.padEnd(widths[column]) : cell.padStart(widths[column]))).join("  ")}`;
+			`  ${cells.map((cell, column) => (column < labels.length ? cell.padEnd(widths[column]) : cell.padStart(widths[column]))).join("  ")}`;
 		lines.push(chalk.dim(renderRow(headers)));
 		for (const [index, row] of rows.entries()) {
 			const rendered = renderRow(row);
@@ -1782,8 +1791,23 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			// DB, which has rows only when this machine hosts the broker.
 			const broker = await resolveBrokerClient();
 			const clients = broker
-				? (await broker.fetchClientUsageSummary({ sinceMs })).clients
+				? (await broker.fetchClientUsageSummary({ sinceMs, sources: true })).clients
 				: authStorage.usage.clientSummary(sinceMs).clients;
+			if (cmd.redact) {
+				// Numbered, not masked: identity keys share their `email:`/`account:` prefix, so telling
+				// several apart by a revealed part can spell one out.
+				const aliases = new Map<string, string>();
+				for (const client of clients) {
+					for (const usage of client.providers) {
+						for (const source of usage.sources ?? []) {
+							if (source.account === undefined) continue;
+							const alias = aliases.get(source.account) ?? `account ${aliases.size + 1}`;
+							aliases.set(source.account, alias);
+							source.account = alias;
+						}
+					}
+				}
+			}
 			if (cmd.json) {
 				process.stdout.write(`${JSON.stringify({ generatedAt: nowMs, sinceMs, clients }, null, 2)}\n`);
 				return;

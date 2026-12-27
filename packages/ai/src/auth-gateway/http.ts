@@ -11,6 +11,7 @@ import { getInstallId } from "@oh-my-pi/pi-utils";
 import { extractClaudeMetadataSessionId } from "../providers/anthropic-identity";
 import type { Api, Model, ServiceTier } from "../types";
 import type { ClientUsageIdentity } from "../usage";
+import type { AuthGatewayClientScope } from "./clients";
 
 const JSON_HEADERS = {
 	"Content-Type": "application/json",
@@ -293,8 +294,14 @@ export function captureRequestHeaders(headers: Headers): Record<string, string> 
  * vanishing. These headers are attribution-only — they are deliberately
  * absent from {@link captureRequestHeaders}'s allow-list and never reach the
  * upstream provider.
+ *
+ * `client` comes only from `scope`, the client the bearer token authenticated;
+ * no header can set it.
  */
-export function resolveClientIdentity(headers: Headers): ClientUsageIdentity {
+export function resolveClientIdentity(
+	headers: Headers,
+	scope: AuthGatewayClientScope | undefined,
+): ClientUsageIdentity {
 	const read = (name: string): string | undefined => {
 		const value = headers.get(name)?.trim();
 		return value ? value : undefined;
@@ -302,9 +309,9 @@ export function resolveClientIdentity(headers: Headers): ClientUsageIdentity {
 	const installId = read("x-omp-install-id");
 	const app = read("x-omp-app");
 	if (!installId) {
-		return { installId: getInstallId(), hostname: os.hostname(), app: app ?? "gateway" };
+		return { installId: getInstallId(), hostname: os.hostname(), app: app ?? "gateway", client: scope?.name };
 	}
-	return { installId, hostname: read("x-omp-hostname"), app: app ?? "gateway" };
+	return { installId, hostname: read("x-omp-hostname"), app: app ?? "gateway", client: scope?.name };
 }
 
 /**

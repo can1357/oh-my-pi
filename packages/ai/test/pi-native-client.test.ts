@@ -280,7 +280,7 @@ describe("streamPiNative request shape", () => {
 });
 
 describe("streamPiNative event flow", () => {
-	it("pushes parsed events verbatim and resolves `.result()` on terminal `done`", async () => {
+	it("pushes parsed events marked `viaGateway` and resolves `.result()` on terminal `done`", async () => {
 		const final = baseAssistant({
 			content: [{ type: "text", text: "hi" }],
 			usage: {
@@ -302,8 +302,13 @@ describe("streamPiNative event flow", () => {
 		const seen = await collectEvents(stream);
 		const result = await stream.result();
 
-		expect(seen).toEqual(events);
-		expect(result).toEqual(final);
+		const viaGateway = true;
+		expect(seen).toEqual([
+			{ type: "start", partial: { ...baseAssistant(), viaGateway } },
+			{ type: "text_delta", contentIndex: 0, delta: "hi", partial: { ...partial, viaGateway } },
+			{ type: "done", reason: "stop", message: { ...final, viaGateway } },
+		]);
+		expect(result).toEqual({ ...final, viaGateway });
 	});
 
 	it.each([

@@ -56,6 +56,9 @@ function videoOptions(bootOpts: AuthGatewayRouteOptions, resolved: ResolvedVideo
 			resolved.controller.signal,
 			"video",
 			peer,
+			rotated => {
+				resolved.apiKey = rotated;
+			},
 		),
 		fetch: bootOpts.fetch,
 		signal: resolved.controller.signal,
@@ -92,7 +95,8 @@ function recordCompletedUsage(
 		model: resolved.model.id,
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		costUsd: job.usage.cost.total,
-		client: resolveClientIdentity(req.headers),
+		credentialId: resolved.apiKey.credentialId,
+		client: resolveClientIdentity(req.headers, bootOpts.client),
 	});
 }
 

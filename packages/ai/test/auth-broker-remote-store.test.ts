@@ -267,12 +267,27 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 
 		// An explicit identity (the auth-gateway attributing a caller) gets its own client row.
 		const attributed = { ...OBSERVED_ENTRY, at: at + 4, inputTokens: 7, outputTokens: 3, costUsd: 0.05 };
-		store.recordObservedUsage([attributed], { installId: "robomp-install", hostname: "robomp-box", app: "robomp" });
+		// Two accounts of one provider stay apart in the same flush.
+		const onAccount = { ...attributed, inputTokens: 1, account: "account:b" };
+		store.recordObservedUsage([attributed, onAccount], {
+			installId: "robomp-install",
+			hostname: "robomp-box",
+			app: "robomp",
+		});
 		await waitUntil(() => clients().length === 2);
 		const robomp = clients().find(c => c.installId === "robomp-install");
 		expect(robomp?.hostname).toBe("robomp-box");
-		const expected = { ...attributed, app: "robomp", at: undefined, model: undefined };
-		expect(robomp?.providers).toEqual([expected]);
+		expect(robomp?.providers).toMatchObject([
+			{
+				app: "robomp",
+				requests: 2,
+				inputTokens: 8,
+				sources: [
+					{ account: undefined, inputTokens: 7 },
+					{ account: "account:b", inputTokens: 1 },
+				],
+			},
+		]);
 	});
 
 	test("a process that quits before the flush interval still reports its observed usage", async () => {

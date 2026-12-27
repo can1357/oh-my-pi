@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { RemoteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { type AuthGatewayClient, hashAuthGatewayToken, parseAuthGatewayClients } from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
@@ -9,8 +10,10 @@ import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type { Api, FetchImpl, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { VERSION } from "@oh-my-pi/pi-utils";
 import { anthropicChunks, completionsChunks } from "./helpers/sse-capture";
-import { type Gateway, startGateway } from "./helpers/tai7";
+import { assistant, eventsFor, type Gateway, startGateway, usage } from "./helpers/tai7";
+import { type BrokerFixture, fetchSnapshotOk, startBrokerFixture, waitUntil } from "./helpers/tai9";
 
 const GATEWAY_TOKEN = "gateway-token";
 const CI_TOKEN = "ci-token";
@@ -335,6 +338,81 @@ describe("auth-gateway scoped clients", () => {
 		const unscoped = await chat(GATEWAY_TOKEN, "mock/granted", "conversation-3");
 		expect(unscoped.status).toBe(200);
 		expect(await answer(unscoped)).not.toBe("served:access-b");
+	});
+
+	async function useBroker(broker: BrokerFixture) {
+		await broker.storage.credentials.set("mock", [oauthAccount("a"), oauthAccount("b")]);
+		storage.close();
+		const client = broker.client();
+		const { snapshot: initialSnapshot } = await fetchSnapshotOk(client);
+		storage = new AuthStorage(new RemoteAuthCredentialStore({ client, initialSnapshot, observedUsageFlushMs: 25 }));
+		await storage.credentials.reload();
+	}
+
+	it("counts turns served by another gateway without crediting its row id to a local account", async () => {
+		const broker = await startBrokerFixture({ version: VERSION });
+		try {
+			await useBroker(broker);
+			const reply = assistant([{ type: "text", text: "ok" }], {
+				credentialId: storage.credentials.list("mock")[0]!.id,
+				usage: usage({ input: 10, totalTokens: 10 }),
+			});
+			const events = eventsFor(reply).map(event => `data: ${JSON.stringify(event)}\n\n`);
+			const { model, fetchImpl } = grantedUpstream("anthropic-messages", events.join(""));
+			await boot([{ ...model, transport: "pi-native" }], [CI_CLIENT], { fetch: fetchImpl });
+			for (const stream of [false, true]) {
+				expect(await (await chat(CI_TOKEN, "mock/granted", undefined, stream)).text()).toContain("ok");
+			}
+			const recorded = () => broker.storage.usage.clientSummary(0).clients[0]?.providers[0];
+			await waitUntil(() => recorded()?.requests === 2);
+			expect(recorded()?.sources).toMatchObject([{ client: "ci", account: undefined, inputTokens: 20 }]);
+		} finally {
+			await gateway?.close();
+			await broker.close();
+		}
+	});
+
+	it("reports the token's client and the account that finished the request to the broker, not a caller's header", async () => {
+		const broker = await startBrokerFixture({ version: VERSION });
+		try {
+			await useBroker(broker);
+			// Whichever account the first request picks is out of quota, so it finishes on the other.
+			const sent: unknown[] = [];
+			const granted = createMockModel({
+				provider: "mock",
+				id: "granted",
+				handler: (_context, options) => {
+					sent.push(options?.apiKey);
+					if (options?.apiKey === sent[0]) {
+						throw new ProviderHttpError("Usage limit reached", 429, { code: "insufficient_quota" });
+					}
+					return { content: ["ok"], usage: { input: 10, output: 1 } };
+				},
+			});
+			await boot([granted], [{ ...CI_CLIENT, accounts: { mock: ["account:acc-a", "account:acc-b"] } }]);
+			const messages = [{ role: "user", content: "hi" }];
+			const headers = { "x-omp-install-id": "laptop", "x-omp-app": "ide", "x-omp-client": "impostor" };
+			for (const [token, stream] of [
+				[CI_TOKEN, false],
+				[GATEWAY_TOKEN, true],
+			] as const) {
+				const body = { model: "mock/granted", messages, stream };
+				expect(await (await send(token, "/v1/chat/completions", body, headers)).text()).toContain("ok");
+			}
+
+			const account = sent[0] === "access-a" ? "account:acc-b" : "account:acc-a";
+			const recorded = () => broker.storage.usage.clientSummary(0).clients[0]?.providers[0]?.sources ?? [];
+			await waitUntil(() => recorded().length === 2);
+			expect(recorded().map(source => [source.client, source.account, source.requests])).toEqual(
+				expect.arrayContaining([
+					["ci", account, 1],
+					[undefined, account, 1],
+				]),
+			);
+		} finally {
+			await gateway?.close();
+			await broker.close();
+		}
 	});
 
 	it("refuses models outside a client's grants before any credential lookup", async () => {

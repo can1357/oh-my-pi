@@ -61,10 +61,11 @@ async function handleImages(
 		);
 	}
 
-	const client = resolveClientIdentity(req.headers);
+	const client = resolveClientIdentity(req.headers, bootOpts.client);
 	const credential = await resolveRouteCredential(bootOpts, model, "images", controller.signal, peer);
 	if (credential instanceof Response) return credential;
 	const { sessionId, apiKey } = credential;
+	let servedBy = apiKey.credentialId;
 	logGatewayRequest(bootOpts, {
 		requestId,
 		format: "images",
@@ -77,12 +78,23 @@ async function handleImages(
 
 	try {
 		const result = await generateImage(model, parsed.request, {
-			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "images", peer),
+			apiKey: buildGatewayApiKeyResolver(
+				bootOpts,
+				model,
+				sessionId,
+				apiKey,
+				controller.signal,
+				"images",
+				peer,
+				resolved => {
+					servedBy = resolved.credentialId;
+				},
+			),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
 		if (result.usage.cost.total === 0) calculateCost(model, result.usage);
-		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
+		recordGatewayUsage(bootOpts.storage, model, client, result.usage, servedBy);
 		return json(
 			200,
 			imagesServer.encodeResponse(result, parsed.modelId),

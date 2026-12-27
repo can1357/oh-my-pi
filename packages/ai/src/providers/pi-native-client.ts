@@ -259,6 +259,8 @@ export function streamPiNative<TApi extends Api>(
 			for await (const frame of watchedSource) {
 				const event = isGatewayFailureFrame(frame) ? gatewayFailureEvent(model as Model<Api>, frame) : frame;
 				if (event.type === "done" || event.type === "error") sawTerminal = true;
+				const message = "partial" in event ? event.partial : event.type === "done" ? event.message : event.error;
+				message.viaGateway = true;
 				stream.push(event);
 				// `stream.push` resolves `.result()` on `done`/`error`; subsequent
 				// pushes are silently dropped by the base class. We still iterate
@@ -270,6 +272,7 @@ export function streamPiNative<TApi extends Api>(
 				const aborted = abortTracker.wasCallerAbort();
 				const partial = createInitialAssistantMessage(model.api, model.provider, model.id);
 				if (aborted) {
+					partial.viaGateway = true;
 					partial.stopReason = "aborted";
 					partial.errorMessage = "stream closed without terminal event";
 					stream.push({ type: "error", reason: "aborted", error: partial });

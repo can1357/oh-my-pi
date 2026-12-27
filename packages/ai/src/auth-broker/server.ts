@@ -951,8 +951,13 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				if (req.method === "GET" && pathname === "/v1/usage/clients") {
 					const sinceMsRaw = url.searchParams.get("sinceMs");
 					const sinceMsParsed = sinceMsRaw === null ? Number.NaN : Number.parseInt(sinceMsRaw, 10);
-					const summary = opts.storage.usage.clientSummary(Number.isFinite(sinceMsParsed) ? sinceMsParsed : 0);
-					return json(200, { generatedAt: Date.now(), clients: summary.clients });
+					const { clients } = opts.storage.usage.clientSummary(Number.isFinite(sinceMsParsed) ? sinceMsParsed : 0);
+					// `sources` names accounts, so it goes only to a caller that asks: an `omp usage clients
+					// --redact` from before it prints fields it does not know as they came.
+					if (url.searchParams.get("sources") !== "1") {
+						for (const client of clients) for (const usage of client.providers) delete usage.sources;
+					}
+					return json(200, { generatedAt: Date.now(), clients });
 				}
 				if (req.method === "POST" && pathname === "/v1/usage/stale") {
 					const provider = url.searchParams.get("provider") || undefined;

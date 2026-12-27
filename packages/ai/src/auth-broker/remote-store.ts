@@ -1696,7 +1696,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		const relayed = client !== undefined;
 		const identity = client ?? { installId: getInstallId(), hostname: os.hostname(), app: getAppName() };
 		for (const entry of entries) {
-			const key = `${relayed}\u0000${identity.installId}\u0000${identity.app ?? ""}\u0000${entry.provider}\u0000${entry.model}`;
+			const key = `${relayed}\u0000${identity.installId}\u0000${identity.app ?? ""}\u0000${identity.client ?? ""}\u0000${entry.provider}\u0000${entry.model}\u0000${entry.account ?? ""}`;
 			const pending = this.#observedUsage.get(key);
 			if (pending) {
 				pending.entry.at = Math.max(pending.entry.at, entry.at);
@@ -1752,7 +1752,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			{ client: ClientUsageIdentity; relayed: boolean; entries: ObservedUsageEntry[] }
 		>();
 		for (const { client, relayed, entry } of batch) {
-			const key = `${relayed}\u0000${client.installId}\u0000${client.app ?? ""}`;
+			const key = `${relayed}\u0000${client.installId}\u0000${client.app ?? ""}\u0000${client.client ?? ""}`;
 			const group = groups.get(key);
 			if (group) group.entries.push(entry);
 			else groups.set(key, { client, relayed, entries: [entry] });
@@ -1764,6 +1764,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 						installId: client.installId,
 						hostname: client.hostname,
 						app: client.app,
+						client: client.client,
 						entries,
 					},
 					undefined,
@@ -1785,7 +1786,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				logger.debug("auth-broker observed usage flush failed; retrying next flush", { error: String(error) });
 				// Merge the failed group back under the (possibly refilled) buffer so
 				// nothing is lost; bounded because entries are keyed per
-				// (identity, provider, model).
+				// (identity, provider, model, account).
 				if (!this.#closed) this.recordObservedUsage(entries, relayed ? client : undefined);
 			}
 		}

@@ -6535,6 +6535,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						cacheWrite: assistantMsg.usage.cacheWrite,
 					},
 					costUsd: assistantMsg.usage.cost.total,
+					credentialId: assistantMsg.viaGateway ? undefined : assistantMsg.credentialId,
 				});
 				// Persist which account served this turn so a resumed process can
 				// re-pin it and keep the provider's account-scoped prompt cache

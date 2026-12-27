@@ -149,9 +149,9 @@ The server stops after a canonical `done` or `error` event and then writes
 `{"type":"error","reason":"error","errorMessage":"..."}` followed by `[DONE]`.
 Cancelling the HTTP body propagates cancellation to the gateway request.
 
-The client parses every event and pushes it verbatim into
-`AssistantMessageEventStream`; there is no partial-content reconstruction or
-tool conversion. A caller abort cancels the response body. First-event and
+The client parses every event, sets `viaGateway` on the message it carries and
+pushes it into `AssistantMessageEventStream`; there is no partial-content
+reconstruction or tool conversion. A caller abort cancels the response body. First-event and
 idle watchdogs use request options when supplied, otherwise the standard
 `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` / `PI_STREAM_IDLE_TIMEOUT_MS` policy.
 The initial `start` event is not considered progress for the idle watchdog.

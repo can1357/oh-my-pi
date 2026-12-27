@@ -312,6 +312,8 @@ export interface ObservedUsageEntry {
 	at: number;
 	provider: Provider;
 	model: string;
+	/** OAuth identity key of the account that served the folded requests; absent for API keys and unknown accounts. */
+	account?: string;
 	/** Completed requests folded into this bucket. */
 	requests: number;
 	inputTokens: number;
@@ -330,6 +332,8 @@ export interface ClientUsageReport {
 	hostname?: string;
 	/** Application label for the process that burned the tokens (e.g. `omp`, `robomp`). */
 	app?: string;
+	/** Name of the scoped auth-gateway client whose token authenticated the requests; absent outside a scoped gateway. */
+	client?: string;
 	/**
 	 * omp version of the process that sent its own report (never a gateway-relayed one). Stored
 	 * per install, so apps sharing a config root leave the last version any of them reported.
@@ -348,19 +352,35 @@ export interface ClientUsageIdentity {
 	installId: string;
 	hostname?: string;
 	app?: string;
+	/** See {@link ClientUsageReport.client}. */
+	client?: string;
 }
 
-/** Per-provider aggregate of one client's recorded usage. */
-export interface ClientProviderUsage {
-	/** Application label the usage was reported under; absent for legacy rows. */
-	app?: string;
-	provider: string;
+/** Summed usage of a group of recorded requests. */
+export interface ClientUsageTotals {
 	requests: number;
 	inputTokens: number;
 	outputTokens: number;
 	cacheReadTokens: number;
 	cacheWriteTokens: number;
 	costUsd: number;
+}
+
+/** The part of a {@link ClientProviderUsage} one scoped gateway client spent on one account. */
+export interface ClientUsageSource extends ClientUsageTotals {
+	/** See {@link ClientUsageReport.client}. */
+	client?: string;
+	/** See {@link ObservedUsageEntry.account}. */
+	account?: string;
+}
+
+/** Per-provider aggregate of one client's recorded usage. */
+export interface ClientProviderUsage extends ClientUsageTotals {
+	/** Application label the usage was reported under; absent for legacy rows. */
+	app?: string;
+	provider: string;
+	/** The same usage split by gateway client and account, largest first; absent when no report named either. */
+	sources?: ClientUsageSource[];
 }
 
 /** One known client with its usage aggregates over the queried window. */

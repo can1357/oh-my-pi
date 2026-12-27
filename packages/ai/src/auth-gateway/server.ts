@@ -388,6 +388,15 @@ function turnErrorResponse(
 async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 	const { bootOpts, model, client, context, streamOpts, lease, controller, requestId, startedAt, peer, wire } = turn;
 	const aborted = (): Response => wire.errorResponse(499, "request_aborted", "client closed request");
+	const recordUsage = (message: AssistantMessage): void =>
+		recordGatewayUsage(
+			bootOpts.storage,
+			model,
+			client,
+			message.usage,
+			message.viaGateway ? undefined : message.credentialId,
+			message.timestamp || undefined,
+		);
 
 	logger.info("auth-gateway request", {
 		requestId,
@@ -404,7 +413,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		try {
 			if (controller.signal.aborted) return aborted();
 			const message = await completeSimple(model, context, streamOpts);
-			recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
+			recordUsage(message);
 			if (message.stopReason === "aborted" || message.stopReason === "error") {
 				const errorMessage =
 					message.errorMessage ??
@@ -461,9 +470,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		if (controller.signal.aborted) return aborted();
 		void events
 			.result()
-			.then(message =>
-				recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined),
-			)
+			.then(recordUsage)
 			.catch(() => {})
 			.finally(settle);
 		streamOwnsLease = true;
@@ -522,7 +529,7 @@ async function handleFormatEndpoint(
 	}
 	const kindRejection = chatRouteRejection(model);
 	if (kindRejection) return route.module.formatError(400, "invalid_request_error", kindRejection);
-	const client = resolveClientIdentity(req.headers);
+	const client = resolveClientIdentity(req.headers, bootOpts.client);
 
 	// Parse the wire-format request BEFORE resolving the credential so we
 	// have a stable per-conversation `sessionId` to thread into AuthStorage.
@@ -702,7 +709,7 @@ async function handlePiNative(
 	}
 	const kindRejection = chatRouteRejection(model);
 	if (kindRejection) return noStoreErrorResponse(400, "invalid_request_error", kindRejection);
-	const client = resolveClientIdentity(req.headers);
+	const client = resolveClientIdentity(req.headers, bootOpts.client);
 	// Pi-native already parsed `streamOpts.sessionId` (when set by the
 	// client); fall back to the derived key so credential-stickiness lines
 	// up with cache-prefix stickiness — same identity used for both means
