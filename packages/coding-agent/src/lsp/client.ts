@@ -1192,6 +1192,7 @@ async function handleConfigurationRequest(client: LspClient, message: LspJsonRpc
 
 /** A `workspace/executeCommand` request awaiting its response. */
 interface RunningCommand {
+	sessionCwd: string;
 	recordFileChange: RecordFileChange | undefined;
 }
 
@@ -1199,19 +1200,20 @@ const runningCommands = new WeakMap<LspClient, Set<RunningCommand>>();
 
 /**
  * Run a server command for an agent. The server makes the command's edits by sending
- * `workspace/applyEdit` back before it responds; they are journaled through `recordFileChange`.
+ * `workspace/applyEdit` back before it responds; they are journaled through `recordFileChange`
+ * and announced to the clients of the session at `sessionCwd`.
  */
 export async function executeCommand(
 	client: LspClient,
 	params: unknown,
-	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
+	options: { signal?: AbortSignal; sessionCwd: string; recordFileChange?: RecordFileChange },
 ): Promise<unknown> {
 	let running = runningCommands.get(client);
 	if (!running) {
 		running = new Set();
 		runningCommands.set(client, running);
 	}
-	const command: RunningCommand = { recordFileChange: options.recordFileChange };
+	const command: RunningCommand = { sessionCwd: options.sessionCwd, recordFileChange: options.recordFileChange };
 	running.add(command);
 	try {
 		return await sendRequest(client, "workspace/executeCommand", params, options.signal);
@@ -1237,9 +1239,11 @@ async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequ
 	}
 
 	try {
-		const [command, ...others] = runningCommands.get(client) ?? [];
-		const recordFileChange = others.length === 0 ? command?.recordFileChange : undefined;
-		await applyWorkspaceEditWithLsp(params.edit, client.cwd, { recordFileChange });
+		const commands = [...(runningCommands.get(client) ?? [])];
+		const recordFileChange = commands.length === 1 ? commands[0].recordFileChange : undefined;
+		// A session in an unsafe directory has clients at several projects, all of which may serve the edited files.
+		const unsafeCwd = commands.find(command => isUnsafeLspRoot(command.sessionCwd))?.sessionCwd;
+		await applyWorkspaceEditWithLsp(params.edit, unsafeCwd ?? client.cwd, { recordFileChange });
 		await sendResponse(client, message.id, { applied: true }, "workspace/applyEdit");
 	} catch (err) {
 		await sendResponse(client, message.id, { applied: false, failureReason: String(err) }, "workspace/applyEdit");
@@ -1283,6 +1287,18 @@ function uriIsWithin(uri: string, root: string): boolean {
 	return uri === root || uri.startsWith(root.endsWith("/") ? root : `${root}/`);
 }
 
+/**
+ * The ready clients of a session at `cwd`. A `cwd` too broad to host a server has its clients at the
+ * projects of the files it touches, so there every ready client may be one of them.
+ */
+function readyClientsFor(cwd: string): LspClient[] {
+	const workspace = path.resolve(cwd);
+	const unsafeCwd = isUnsafeLspRoot(workspace);
+	return Array.from(clients.values()).filter(
+		client => client.status === "ready" && (unsafeCwd || path.resolve(client.cwd) === workspace),
+	);
+}
+
 /** Reconcile open overlays and file watchers with the ops a workspace edit actually performed. */
 async function reconcileExecutedChanges(
 	executed: ExecutedWorkspaceChange[],
@@ -1291,12 +1307,8 @@ async function reconcileExecutedChanges(
 ): Promise<void> {
 	if (executed.length === 0) return;
 	const { finalUris, deletedRoots, watchedFiles } = workspaceEditChanges(executed);
-	const workspace = path.resolve(cwd);
-	const activeClients = Array.from(clients.values()).filter(
-		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
-	);
 
-	for (const activeClient of activeClients) {
+	for (const activeClient of readyClientsFor(cwd)) {
 		for (const uri of Array.from(activeClient.openFiles.keys())) {
 			let deleted = false;
 			for (const root of deletedRoots) {
@@ -1323,19 +1335,19 @@ async function reconcileExecutedChanges(
  * `ignoreIfExists`/`ignoreIfNotExists` neither closes overlays nor notifies watchers, and
  * when the edit fails partway the already-executed prefix is still reconciled before the
  * error propagates so mutated files never keep stale overlays.
- * `cwd` selects the clients; reported paths are relative to `displayCwd`, by default `cwd`.
+ * `cwd` is the session's: it selects the clients, and reported paths are relative to it.
  * Pass the session's `recordFileChange` to journal the changes as the calling agent's.
  */
 export async function applyWorkspaceEditWithLsp(
 	edit: WorkspaceEdit,
 	cwd: string,
-	options: { signal?: AbortSignal; displayCwd?: string; recordFileChange?: RecordFileChange } = {},
+	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
 ): Promise<string[]> {
-	const { signal, displayCwd = cwd, recordFileChange } = options;
+	const { signal, recordFileChange } = options;
 	const executed: ExecutedWorkspaceChange[] = [];
 	let applied: string[];
 	try {
-		({ applied } = await applyWorkspaceEdit(edit, displayCwd, {
+		({ applied } = await applyWorkspaceEdit(edit, cwd, {
 			onExecuted: change => executed.push(change),
 			recordFileChange,
 		}));
@@ -2635,11 +2647,7 @@ export async function notifyWorkspaceWatchedFiles(
 	throwIfAborted(signal);
 	if (changes.length === 0) return;
 
-	const workspace = path.resolve(cwd);
-	const unsafeCwd = isUnsafeLspRoot(workspace);
-	const activeClients = Array.from(clients.values()).filter(
-		client => client.status === "ready" && (unsafeCwd || path.resolve(client.cwd) === workspace),
-	);
+	const activeClients = readyClientsFor(cwd);
 	if (activeClients.length === 0) return;
 
 	const timeoutSignal = AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS);

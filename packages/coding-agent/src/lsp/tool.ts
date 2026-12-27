@@ -1348,6 +1348,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					method === "workspace/executeCommand"
 						? await executeCommand(client, requestParams, {
 								signal,
+								sessionCwd: this.session.cwd,
 								recordFileChange: this.session.recordFileChange,
 							})
 						: await sendRequest(client, method, requestParams, signal);
@@ -1931,9 +1932,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 								(await sendRequest(client, "codeAction/resolve", actionItem, signal)) as CodeAction,
 							applyWorkspaceEdit: edit => {
 								answer = edit;
-								return applyWorkspaceEditWithLsp(edit, workspaceRoot, {
+								return applyWorkspaceEditWithLsp(edit, this.session.cwd, {
 									signal,
-									displayCwd: this.session.cwd,
 									recordFileChange: this.session.recordFileChange,
 								});
 							},
@@ -1944,7 +1944,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 										command: commandItem.command,
 										arguments: commandItem.arguments ?? [],
 									},
-									{ signal, recordFileChange: this.session.recordFileChange },
+									{
+										signal,
+										sessionCwd: this.session.cwd,
+										recordFileChange: this.session.recordFileChange,
+									},
 								);
 							},
 						});
@@ -2056,9 +2060,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						answer = result;
 						const shouldApply = apply !== false;
 						if (shouldApply) {
-							const applied = await applyWorkspaceEditWithLsp(result, workspaceRoot, {
+							const applied = await applyWorkspaceEditWithLsp(result, this.session.cwd, {
 								signal,
-								displayCwd: this.session.cwd,
 								recordFileChange: this.session.recordFileChange,
 							});
 							output = `Applied rename:\n${applied.map(a => `  ${a}`).join("\n")}`;

@@ -921,6 +921,83 @@ describe("lsp regressions", () => {
 			]);
 		});
 
+		it("announces a file created in a nested package to the enclosing project's server from a shared cwd", async () => {
+			const ui = path.join(project, "packages", "ui");
+			await Bun.write(path.join(ui, "package.json"), "{}");
+			const importer = path.join(project, "main.omp-root-probe");
+			await Bun.write(importer, "import button\n");
+			const enclosing = fakeServer();
+			const client = await lspClient.getOrCreateClient(probeConfig, project, 1_000);
+			await lspClient.ensureFileOpen(client, importer);
+
+			const nested = fakeServer({}, (message, server) => {
+				if (message.method !== "textDocument/didOpen") return;
+				const params = { uri: documentUri(message.params), version: 1, diagnostics: [] };
+				server.send({ method: "textDocument/publishDiagnostics", params });
+			});
+			const file = path.join(ui, "button.omp-root-probe");
+			await createLspWritethrough(os.tmpdir(), { enableDiagnostics: true })(file, "probe\n");
+
+			expect(nested.messages("initialize")[0]?.params).toMatchObject({ rootPath: ui });
+			expect(enclosing.messages("workspace/didChangeWatchedFiles").map(message => message.params)).toEqual([
+				{ changes: [{ uri: fileToUri(file), type: FileChangeType.Created }] },
+			]);
+			// The importer is resent so the server resolves its missing module again.
+			expect(enclosing.messages("textDocument/didChange").map(message => documentUri(message.params))).toEqual([
+				fileToUri(importer),
+			]);
+		});
+
+		it.each(["symbol rename", "code action edit", "code action command"])(
+			"refreshes a file changed by a nested package's %s in the enclosing project's server from a shared cwd",
+			async change => {
+				const ui = path.join(project, "packages", "ui");
+				await Bun.write(path.join(ui, "package.json"), "{}");
+				const file = path.join(ui, "button.omp-root-probe");
+				await Bun.write(file, "foo\n");
+				const enclosing = fakeServer();
+				const client = await lspClient.getOrCreateClient(probeConfig, project, 1_000);
+				await lspClient.ensureFileOpen(client, file);
+
+				const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } };
+				const edit = { changes: { [fileToUri(file)]: [{ range, newText: "bar" }] } };
+				let command: RpcMessage | undefined;
+				const nested = fakeServer({ renameProvider: true, codeActionProvider: true }, (message, server) => {
+					if (message.method === "textDocument/didOpen") {
+						const params = { uri: documentUri(message.params), version: 1, diagnostics: [] };
+						server.send({ method: "textDocument/publishDiagnostics", params });
+					} else if (message.method === "textDocument/rename") {
+						server.reply(message, edit);
+					} else if (message.method === "textDocument/codeAction") {
+						const effect = change === "code action edit" ? { edit } : { command: "use-bar" };
+						server.reply(message, [{ title: "Use bar", ...effect }]);
+					} else if (message.method === "workspace/executeCommand") {
+						command = message;
+						server.send({ id: "push-1", method: "workspace/applyEdit", params: { edit } });
+					} else if (message.id === "push-1" && command) {
+						server.reply(command, null);
+					} else return false;
+					return true;
+				});
+				vi.spyOn(lspClient, "waitForProjectLoaded").mockResolvedValue(undefined);
+				await runLsp(
+					change === "symbol rename"
+						? { action: "rename", file, line: 1, symbol: "foo", new_name: "bar" }
+						: { action: "code_actions", file, line: 1, query: "Use bar", apply: true },
+					os.tmpdir(),
+				);
+
+				expect(nested.messages("initialize")[0]?.params).toMatchObject({ rootPath: ui });
+				expect(fs.readFileSync(file, "utf8")).toBe("bar\n");
+				expect(enclosing.messages("textDocument/didChange").map(message => message.params)).toMatchObject([
+					{ textDocument: { uri: fileToUri(file) }, contentChanges: [{ text: "bar\n" }] },
+				]);
+				expect(enclosing.messages("workspace/didChangeWatchedFiles").map(message => message.params)).toEqual([
+					{ changes: [{ uri: fileToUri(file), type: FileChangeType.Changed }] },
+				]);
+			},
+		);
+
 		it.each(["project config", "local binary"])(
 			"never runs a server from the %s of a project outside a shared cwd",
 			async source => {
