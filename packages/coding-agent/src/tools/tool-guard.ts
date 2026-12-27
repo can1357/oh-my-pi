@@ -528,9 +528,9 @@ function userRole(message: AgentMessage): message is Extract<AgentMessage, { rol
 	return message.role === "user";
 }
 
-/** Whether the harness or an MCP server put `message` in the session, rather than the user or a parent agent. */
+/** Whether the harness, an MCP server or a `/live` voice server put `message` in the session, rather than the user or a parent agent. */
 function isInjected(message: Extract<AgentMessage, { role: "user" }>): boolean {
-	return message.synthetic === true || message.mcpNotification === true;
+	return message.synthetic === true || message.mcpNotification === true || message.liveControl === true;
 }
 
 /** What the user asked for in a steer a /btw side answer wrote; one that does not record it asks for nothing. */

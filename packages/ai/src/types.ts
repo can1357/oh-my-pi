@@ -1775,6 +1775,8 @@ export interface UserMessage {
 	duringLiveCall?: true;
 	/** An MCP server's resource notification: nobody's request. Never sent to the provider. */
 	mcpNotification?: true;
+	/** A `/live` voice server's steer or follow-up: no proof the user asked for it. Never sent to the provider. */
+	liveControl?: true;
 	/** True when the provider delivered this steer into the response it was streaming (`response.steer`). Display-only; never sent. */
 	liveSteered?: boolean;
 	/** Timestamp of a client-side history rewrite represented by this message. */

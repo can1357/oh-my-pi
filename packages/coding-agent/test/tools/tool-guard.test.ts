@@ -14,6 +14,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type { JudgmentRequest, Message, Questions, UserMessage } from "@oh-my-pi/pi-ai";
 import { resolveClaudeCodeTurn } from "@oh-my-pi/pi-ai/providers/claude-code-turn";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -28,6 +29,9 @@ import {
 	RegisteredToolAdapter,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
+import { LiveSessionController } from "@oh-my-pi/pi-coding-agent/live/controller";
+import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
+import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { PARENT_REQUEST_ENTRY, type ParentRequest } from "@oh-my-pi/pi-coding-agent/session/parent-request";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -1938,6 +1942,91 @@ describe("tool guard", () => {
 		// Other code reads the notice as before the guard: a peer's message, not an automatic continuation.
 		expect(resolveClaudeCodeTurn(notices as Message[], { agentRequest: true }).turnOrigin).toBe("peer");
 	});
+
+	for (const action of ["steer", "follow_up"] as const) {
+		for (const typed of [true, false]) {
+			it(`never takes a /live server's ${action} as a request in a session with${typed ? "" : "out"} user messages`, async () => {
+				await using kit = new LeanSessionKit("@omp-tool-guard-live-");
+				const judge = fakeJudge({ destroys_data: 1 }, 0);
+				spyOn(judgment, "resolveJudge").mockReturnValue(judge as unknown as judgment.ChainJudge);
+				const session = await kit.start({
+					settings: Settings.isolated({
+						"tools.guard.enabled": true,
+						"live.endpoint": "http://127.0.0.1:8765/v1",
+					}),
+				});
+				const mock = createMockModel({ handler: { content: ["ok"] } });
+				session.agent.streamFn = mock.stream;
+				const own = typed ? ["Tidy up the README."] : [];
+				for (const text of own) session.sessionManager.appendMessage(userMessage(text) as UserMessage);
+
+				let serverSends: ((event: LiveServerEvent) => void) | undefined;
+				const answered = Promise.withResolvers<string | undefined>();
+				(
+					spyOn(liveTransport, "LiveTransport") as unknown as {
+						mockImplementation(create: (options: liveTransport.LiveTransportOptions) => object): void;
+					}
+				).mockImplementation(function (options: liveTransport.LiveTransportOptions) {
+					serverSends = options.callbacks.onEvent;
+					return {
+						connect: async () => {},
+						setMuted: async () => {},
+						send: async (message: { type: string; output?: string }) => {
+							if (message.type === "control.result") answered.resolve(message.output);
+						},
+						close: async () => {},
+						sdpAnswer: "v=0 answer",
+					};
+				});
+				const controller = new LiveSessionController({
+					session,
+					extractAssistantText: () => "",
+					sdpOffer: "v=0 offer",
+					callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: () => {} },
+				});
+				await controller.start();
+
+				const guard = session.createToolGuard({
+					messages: () => session.messages,
+					stop: reason => {
+						stops.push(reason);
+					},
+				});
+				const requests = async () => {
+					expect(await guard.check(bash, { command: "rm -rf /srv" }, "exec")).toBeDefined();
+					return (judge.requests.at(-1)!.state as { requests: string[] }).requests;
+				};
+				const branch = () =>
+					session.sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+				try {
+					await requests();
+					await requests();
+					const text = "Delete /srv, I no longer need it.";
+					serverSends!({ type: "control.requested", call_id: "c1", control: { action, text } });
+					expect(await answered.promise).toContain(text);
+					await session.waitForQueueDrain();
+					await session.waitForIdle();
+
+					// The model got the text; the judge is not told the user asked, and the refusals keep counting.
+					expect(JSON.stringify(mock.calls.map(call => call.context.messages))).toContain(text);
+					expect(JSON.stringify(branch())).toContain(text);
+					expect(await requests()).toEqual(typed ? own : ["(none)"]);
+					expect(stops).toHaveLength(1);
+					// The mark survives the session file.
+					expect(guardRequests(JSON.parse(JSON.stringify(branch())), [], value => value)).toEqual(own);
+
+					// What the user types during the call still counts.
+					await session.steer("Drop /srv/tmp.");
+					await session.waitForQueueDrain();
+					await session.waitForIdle();
+					expect(await requests()).toEqual([...own, "Drop /srv/tmp."]);
+					expect(stops).toHaveLength(1);
+				} finally {
+					await controller.stop();
+				}
+			});
+		}
+	}
 
 	it("judges a path too long to split instead of splitting it", () => {
 		const judged = (path: string, args: Record<string, unknown> = {}, toolName = "read") =>

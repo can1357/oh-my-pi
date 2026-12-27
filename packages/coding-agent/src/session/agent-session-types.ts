@@ -688,6 +688,8 @@ export interface FollowUpOptions {
 	expandPromptTemplates?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** The `/live` voice server sent this text, not the user. See {@link SteerOptions.liveControl}. */
+	liveControl?: boolean;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }
@@ -700,6 +702,8 @@ export interface SteerOptions {
 	audios?: AudioContent[];
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** The `/live` voice server sent this text, not the user: the tool guard never takes it as a request. */
+	liveControl?: boolean;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }

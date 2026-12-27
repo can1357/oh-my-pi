@@ -13267,6 +13267,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const preparing = this.#queueUserMessage(expanded.text, images, "steer", {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
+			liveControl: options?.liveControl,
 			richText: expanded.richText,
 			audios: options?.audios,
 			rawText: text,
@@ -13334,6 +13335,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#queueUserMessage(expanded.text, images, "followUp", {
 				timestamp: submittedAt,
 				attribution: options?.attribution,
+				liveControl: options?.liveControl,
 				richText: expanded.richText,
 				audios: options?.audios,
 				rawText: text,
@@ -13478,6 +13480,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options?: {
 			timestamp?: number;
 			attribution?: MessageAttribution;
+			/** See {@link SteerOptions.liveControl}. */
+			liveControl?: boolean;
 			prependMessages?: readonly CustomMessage[];
 			/** Text the caller originally submitted, before slash/custom-command
 			 *  rewriting, prompt-template expansion, or `^model` mention substitution.
@@ -13629,6 +13633,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp ?? Date.now(),
 			rawText,
 			richText,
+			options?.liveControl,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -13653,6 +13658,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		timestamp: number,
 		rawText: string,
 		richText?: readonly RichTextPart[],
+		liveControl?: boolean,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage = {
@@ -13660,6 +13666,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			content,
 			...(richText && { richText }),
 			...(mode === "steer" && { steering: true }),
+			...(liveControl && { liveControl: true as const }),
 			attribution,
 			timestamp,
 		};
