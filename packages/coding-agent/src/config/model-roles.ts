@@ -43,6 +43,18 @@ function acceptsTinyOrChat(model: Model): boolean {
 	return kind === "tiny" || kind === "chat";
 }
 
+/**
+ * Chat models a video question reaches: they take video input, and their wire is generateContent, whose payload the
+ * question's video part is added to. Other wires that carry inline video (Interactions, Chat Completions) do not fit.
+ */
+export function acceptsVideoChat(model: Model): boolean {
+	return (
+		modelKind(model) === "chat" &&
+		model.input.includes("video") &&
+		(model.api === "google-generative-ai" || model.api === "google-vertex")
+	);
+}
+
 function acceptsWeb(model: Model): boolean {
 	const kind = modelKind(model);
 	return kind === "search" || (kind === "chat" && model.webSearch !== undefined);
@@ -58,6 +70,7 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 	smol: { tag: "SMOL", name: "Fast", color: "warning", section: "chat", accepts: acceptsChat },
 	slow: { tag: "SLOW", name: "Thinking", color: "accent", section: "chat", accepts: acceptsChat },
 	vision: { tag: "VISION", name: "Vision", color: "error", section: "chat", accepts: acceptsChat },
+	video: { tag: "VIDEO", name: "Video", color: "accent", section: "chat", accepts: acceptsVideoChat },
 	plan: { tag: "PLAN", name: "Architect", color: "muted", section: "chat", accepts: acceptsChat },
 	commit: { tag: "COMMIT", name: "Commit", color: "dim", section: "chat", accepts: acceptsChat },
 	tiny: { tag: "TINY", name: "Tiny", color: "dim", section: "chat", accepts: acceptsTinyOrChat },
