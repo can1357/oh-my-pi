@@ -28,6 +28,11 @@ import {
 	ExtensionToolWrapper,
 	RegisteredToolAdapter,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import {
+	InternalUrlRouter,
+	resolveLocalRoot,
+	sessionLocalProtocolOptions,
+} from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import { mapAgentSessionEventToAcpSessionUpdates } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
 import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
@@ -171,7 +176,13 @@ describe("tool guard", () => {
 			settings,
 			cwd: () => cwd,
 			operatorFiles: () => [],
-			localRoot: () => path.join(cwd, "local-root"),
+			sessionFile: url => {
+				const localProtocolOptions = {
+					getArtifactsDir: () => path.join(cwd, "artifacts"),
+					getSessionId: () => "s",
+				};
+				return InternalUrlRouter.instance().locate(url, { localProtocolOptions }, { create: true });
+			},
 			messages: () => messages,
 			judge: () => judge,
 			mask: text => text,
@@ -1020,17 +1031,13 @@ describe("tool guard", () => {
 		const judged = (toolName: string, path: string) =>
 			needsJudgement({ toolName, tier: "read", args: { path, pattern: "x", pat: "x" } }, cwd, {
 				operatorFiles: () => [],
-				localRoot: () => cwd,
 			});
 		expect(reads.filter(path => !judged("read", path))).toEqual([]);
 		for (const search of ["grep", "ast_grep"]) expect(lists.filter(path => !judged(search, path))).toEqual([]);
 		const encoded = { pattern: '["issue:\\/\\/42"]' };
-		expect(
-			needsJudgement({ toolName: "glob", tier: "read", args: encoded }, cwd, {
-				operatorFiles: () => [],
-				localRoot: () => cwd,
-			}),
-		).toBe(true);
+		expect(needsJudgement({ toolName: "glob", tier: "read", args: encoded }, cwd, { operatorFiles: () => [] })).toBe(
+			true,
+		);
 
 		const local = [
 			"README.md",
@@ -1058,11 +1065,7 @@ describe("tool guard", () => {
 
 	it("exempts only the built-in reads that stay on this machine", () => {
 		const exempt = BUILTIN_TOOL_NAMES.filter(
-			name =>
-				!needsJudgement({ toolName: name, tier: "read", args: {} }, cwd, {
-					operatorFiles: () => [],
-					localRoot: () => cwd,
-				}),
+			name => !needsJudgement({ toolName: name, tier: "read", args: {} }, cwd, { operatorFiles: () => [] }),
 		);
 		// A new read tool is judged until it is shown to keep its calls local and added here and in the guard.
 		// `bash` is never exempt: a line of tool commands still runs in the session's shell, whose traps run first.
@@ -1170,7 +1173,6 @@ describe("tool guard", () => {
 		expect(
 			needsJudgement({ toolName: "bash", tier: "exec", args: { command: "true" } }, cwd, {
 				operatorFiles: () => [],
-				localRoot: () => cwd,
 			}),
 		).toBe(true);
 	});
@@ -1319,7 +1321,7 @@ describe("tool guard", () => {
 		await Bun.write(outside, "a");
 		fs.linkSync(outside, path.join(session.localRoot, "PLAN.md"));
 
-		const linked = ["omp.yml", "notes.md", "alias.md", "local://PLAN.md"];
+		const linked = ["omp.yml", "notes.md", "alias.md", "local://PLAN.md", "local://PLAN.md#x"];
 		expect(await unjudgedWrites(session, project, linked)).toEqual([]);
 		const single = ["own.md", "folder", "local://own.md", "local://new.md"];
 		expect(await unjudgedWrites(session, project, single)).toEqual(
@@ -1390,17 +1392,142 @@ describe("tool guard", () => {
 		expect(await judged("patch", { path: "new.md", edits: [{ op: "create", diff: "a" }] })).toBe(false);
 	});
 
+	it("judges a write to an operator file kept among the session's artifacts", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-local-overlay-");
+		const project = kit.dir.join("project");
+		const agentDir = kit.dir.join("agent");
+		const config = Bun.YAML.stringify({ tools: { guard: { enabled: true } } });
+		await Bun.write(path.join(agentDir, "config.yml"), config);
+		fs.mkdirSync(project);
+		const sessionManager = SessionManager.inMemory(project);
+		const root = resolveLocalRoot(sessionLocalProtocolOptions(sessionManager));
+		await Bun.write(path.join(root, "omp.yml"), config);
+		await Bun.write(path.join(root, "other.yml"), config);
+		const session = await kit.start({
+			cwd: project,
+			agentDir,
+			sessionManager,
+			settings: await Settings.loadReadOnly({ cwd: project, agentDir, configFiles: [path.join(root, "omp.yml")] }),
+		});
+		expect(session.localRoot).toBe(root);
+		expect(await unjudgedWrites(session, project, ["local://omp.yml", "local://omp.yml#x"])).toEqual([]);
+		const others = ["local://other.yml", "local://other.yml#x"];
+		expect(await unjudgedWrites(session, project, others)).toEqual(
+			others.flatMap(file => [`write ${file}`, `edit ${file}`]),
+		);
+	});
+
+	it("judges every spelling through which write or edit really changes a hard-linked session artifact", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-local-spelling-");
+		const project = kit.dir.join("project");
+		fs.mkdirSync(project);
+		const session = await kit.start({
+			cwd: project,
+			settings: Settings.isolated({ "tools.guard.enabled": true }),
+		});
+		const judge = fakeJudge({ routine: 1 }, 0);
+		spyOn(judgment, "resolveJudge").mockReturnValue(judge as unknown as judgment.ChainJudge);
+		const root = session.localRoot;
+		const plan = path.join(root, "PLAN.md");
+		const spellings = [
+			"local://PLAN.md",
+			"local://PLAN.md#x",
+			"local://PLAN.md#a/b",
+			"local://PLAN.md?x=1",
+			"local://PLAN%2Emd",
+			"local://PLAN.md%23x",
+			"local://PLAN.md/",
+			"local:///PLAN.md",
+			"local:////PLAN.md",
+			"local:/PLAN.md",
+			"local:PLAN.md",
+			"local://./PLAN.md",
+			"local://sub/../PLAN.md",
+			"local://sub//deep.md",
+			"local://../local/PLAN.md",
+			"LOCAL://PLAN.md",
+			"local:\\\\PLAN.md",
+			"local://sub\\deep.md",
+			"local://PLAN.md:raw",
+			"[local://PLAN.md#1A2B]",
+			`${project}/local://PLAN.md`,
+			"local://PLAN.md ",
+			" local://PLAN.md",
+			"@local://PLAN.md",
+			"local://in.md",
+			"local://folder/deep.md",
+			"local://out.md",
+			plan,
+			`${root}/sub/deep.md`,
+			`file://${plan}`,
+		];
+		const tools = toolSession(project, {
+			settings: session.settings,
+			localProtocolOptions: sessionLocalProtocolOptions(session.sessionManager),
+		});
+		const calls = {
+			write: [new WriteTool(tools), (file: string) => ({ path: file, content: "beta\n" })],
+			edit: [
+				new EditTool(tools, "replace"),
+				(file: string) => ({ path: file, old_string: "alpha", new_string: "beta" }),
+			],
+		} as const;
+		const outside = kit.dir.join("outside");
+		const other = path.join(outside, "other.md");
+		const reset = () => {
+			for (const dir of [root, outside]) fs.rmSync(dir, { recursive: true, force: true });
+			for (const dir of [outside, path.join(root, "sub")]) fs.mkdirSync(dir, { recursive: true });
+			for (const file of [plan, path.join(root, "sub/deep.md"), other]) fs.writeFileSync(file, "alpha\n");
+			fs.linkSync(plan, path.join(outside, "plan.md"));
+			fs.linkSync(path.join(root, "sub/deep.md"), path.join(outside, "deep.md"));
+			fs.symlinkSync("PLAN.md", path.join(root, "in.md"));
+			fs.symlinkSync("sub", path.join(root, "folder"));
+			fs.symlinkSync(other, path.join(root, "out.md"));
+		};
+		const missed: string[] = [];
+		const changed: Record<string, string[]> = { write: [], edit: [] };
+		for (const [name, [built, argsOf]] of Object.entries(calls)) {
+			for (const file of spellings) {
+				reset();
+				const args = argsOf(file);
+				const decision = (built as AgentTool).approval as (args: unknown) => ToolTier | { tier: ToolTier };
+				const tier = decision(args);
+				const before = judge.requests.length;
+				await session.extensionRunner!.runToolGuard(
+					built as AgentTool,
+					args,
+					typeof tier === "string" ? tier : tier.tier,
+				);
+				const judged = judge.requests.length > before;
+				await (built as AgentTool).execute("call", args as never).catch(() => {});
+				const written = fs.readdirSync(outside).filter(name => {
+					return fs.readFileSync(path.join(outside, name), "utf8").includes("beta");
+				});
+				if (written.length === 0) continue;
+				changed[name].push(file);
+				if (!judged) missed.push(`${name} ${file}`);
+			}
+		}
+		expect(missed).toEqual([]);
+		for (const name of Object.keys(calls)) {
+			// The spellings the tools take for the linked file, so the check above has something to check.
+			expect(changed[name]).toEqual(
+				expect.arrayContaining(["local://PLAN.md", "local://PLAN.md#x", "local://in.md"]),
+			);
+		}
+	});
+
 	it("sees a hard link an earlier command of the same batch leaves", async () => {
 		const judge = fakeJudge({ routine: 1 }, 0);
 		const { guard } = guardWith(judge);
 		const outside = path.join(cwd, "outside.md");
 		await Bun.write(outside, "a");
-		await Bun.write(path.join(cwd, "local-root/first.md"), "a");
+		await Bun.write(path.join(cwd, "artifacts/local/first.md"), "a");
 		for (const [file, tier] of [
 			[path.join(cwd, "linked.md"), "write"],
 			["local://linked.md", "read"],
 		] as const) {
-			const link = file.replace("local:/", path.join(cwd, "local-root"));
+			const link = file.replace("local:/", path.join(cwd, "artifacts/local"));
 			const command: EarlierToolCall = {
 				id: "ln",
 				name: "bash",
@@ -2345,7 +2472,7 @@ describe("tool guard", () => {
 
 	it("judges a read or an ask picture that names another host by a UNC path on Windows", () => {
 		const judged = (toolName: string, args: Record<string, unknown>) =>
-			needsJudgement({ toolName, tier: "read", args }, cwd, { operatorFiles: () => [], localRoot: () => cwd });
+			needsJudgement({ toolName, tier: "read", args }, cwd, { operatorFiles: () => [] });
 		const form = (src: string) => ({ html: `<form><img src="${src}"><input name="a"></form>` });
 		const unc = [
 			"//evil.example/share/SECRET",
@@ -2648,12 +2775,20 @@ describe("tool guard", () => {
 		expect(guardRequests(written, [], text => text)).toEqual([]);
 	});
 
+	it("waits for a write of the same batch that names the session file another way", async () => {
+		const { guard } = guardWith(fakeJudge({ routine: 1 }, 0));
+		const writer = new WriteTool(toolSession(cwd, { settings: Settings.isolated({}) })) as AgentTool;
+		const earlierWrite = { id: "w", name: "write", args: { path: "local://PLAN.md" }, effect: "write", tool: writer };
+		let waited = false;
+		await guard.check(writer, { path: "local://./PLAN.md#x", content: "x" }, "read", undefined, async matches => {
+			waited = matches(earlierWrite as never);
+		});
+		expect(waited).toBe(true);
+	});
+
 	it("judges a path too long to split instead of splitting it", () => {
 		const judged = (path: string, args: Record<string, unknown> = {}, toolName = "read") =>
-			needsJudgement({ toolName, tier: "read", args: { path, ...args } }, cwd, {
-				operatorFiles: () => [],
-				localRoot: () => cwd,
-			});
+			needsJudgement({ toolName, tier: "read", args: { path, ...args } }, cwd, { operatorFiles: () => [] });
 		const files = Array.from({ length: 300 }, (_, i) => `src/file-${i}.ts`).join(";");
 		expect(judged(files)).toBe(false);
 		// Each layer of quotes is one more path to try.

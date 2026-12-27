@@ -272,6 +272,7 @@ import {
 	type LocalProtocolOptions,
 	resolveLocalRoot,
 	sessionLocalProtocolOptions,
+	sessionResolveContext,
 } from "../internal-urls";
 import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { IrcMessage } from "../irc/irc-types";
@@ -5019,7 +5020,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...agent,
 			settings: this.settings,
 			cwd: () => this.sessionManager.getCwd(),
-			localRoot: () => this.localRoot,
+			// As `write` and `edit` resolve it, so the guard checks the file they write.
+			sessionFile: async url => {
+				const router = InternalUrlRouter.instance();
+				const tools = this.#evalToolSession;
+				const context = tools
+					? sessionResolveContext(tools)
+					: { localProtocolOptions: this.#localProtocolOptions() };
+				return await router.locate(router.peelWriteSelector(url, "write"), context, { create: true });
+			},
 			operatorFiles: () => operatorFiles(this.settings, this.#modelRegistry.modelsConfigPath()),
 			judge: () => {
 				// The agent can write the project config, so the project neither chooses who judges the agent nor

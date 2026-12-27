@@ -284,6 +284,8 @@ export interface GuardedCall {
 	targets?: readonly string[];
 	/** The paths a write names, as written: a cache key can fold away the link or the member selector in one. */
 	paths?: readonly string[];
+	/** The files behind `targets` and `paths`, set like `targets`; unset when one cannot be resolved. */
+	files?: WrittenFiles;
 	/** Those of `paths` the tool looks for elsewhere when no file is there ({@link PathRecoveringTool}). */
 	recoverable?: readonly string[];
 	/** An extension's tool, which may reuse a built-in's name: the name-based exemptions never apply to it. */
@@ -327,8 +329,12 @@ export interface ToolGuardHost extends ToolGuardAgent {
 	cwd(): string;
 	/** The files the guard's own settings and its judge are read from; asked for only when a write could be exempt. */
 	operatorFiles(): readonly string[];
-	/** The directory of the session's `local://` artifacts, which may not exist yet. */
-	localRoot(): string;
+	/**
+	 * The file `write` and `edit` write for a `local://` URL, there yet or not; `null` when none backs it.
+	 *
+	 * @throws When the URL is malformed or leads out of the session's artifacts directory.
+	 */
+	sessionFile(url: string): Promise<string | null>;
 	judge(): GuardJudge;
 	/** `text` with the configured secrets masked. Applied to the text as stored: once it is cut or reflowed a secret no longer matches. */
 	mask(text: string): string;
@@ -362,25 +368,53 @@ export interface ToolGuardHost extends ToolGuardAgent {
  * request to a provider, a notebook) is judged. An extension's write is always judged: its `approvalCacheTargets` are
  * approval-cache keys, no proof that its `execute()` touches nothing else.
  */
-export function needsJudgement(
-	call: GuardedCall,
-	cwd: string,
-	host: Pick<ToolGuardHost, "operatorFiles" | "localRoot">,
-): boolean {
+export function needsJudgement(call: GuardedCall, cwd: string, host: Pick<ToolGuardHost, "operatorFiles">): boolean {
 	if (!call.extension && call.tier === "read") {
 		if (inTable(LOCAL_TEXT_TOOLS, call.toolName)) return call.toolName === "ask" && loadsRemotePicture(call.args);
 		if (inTable(LOCAL_READ_TOOLS, call.toolName)) {
 			return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args, cwd);
 		}
 	}
-	if (!couldSkipJudge(call) || !call.targets?.length) return true;
-	const files = [...call.targets, ...(call.paths ?? [])];
+	if (!couldSkipJudge(call) || !call.targets?.length || !call.files) return true;
+	const { workspace, session } = call.files;
 	return (
-		files.some(target => !staysInside(target, cwd) || hasOtherNames(target, cwd, host.localRoot)) ||
+		workspace.some(file => !staysInside(file, cwd)) ||
+		[...workspace, ...session].some(hasOtherNames) ||
 		// With no file there, which one the tool takes instead shows only when it searches; it never does for a session URL.
 		call.recoverable?.some(target => !SESSION_URL.test(target) && !fs.existsSync(resolveToCwd(target, cwd))) ||
-		writesOperatorFile(files, cwd, () => host.operatorFiles())
+		writesOperatorFile([...workspace, ...session], host.operatorFiles)
 	);
+}
+
+/** The files a write goes to, as the tools resolve what it names. */
+interface WrittenFiles {
+	/** Those named by a path. */
+	workspace: readonly string[];
+	/** Those named by a {@link SESSION_URL}, inside the session's artifacts directory. */
+	session: readonly string[];
+}
+
+/**
+ * The files `call` writes; `undefined` when a session URL names none, or one outside the artifacts directory. The URL
+ * goes to the resolver the tools use: read any other way it could name another file (`local://a.md#x` is `a.md`).
+ */
+async function writtenFiles(
+	call: GuardedCall,
+	cwd: string,
+	sessionFile: ToolGuardHost["sessionFile"],
+): Promise<WrittenFiles | undefined> {
+	const workspace: string[] = [];
+	const session: string[] = [];
+	for (const target of new Set([...(call.targets ?? []), ...(call.paths ?? [])])) {
+		if (!SESSION_URL.test(target)) {
+			workspace.push(resolveToCwd(target, cwd));
+			continue;
+		}
+		const file = await sessionFile(target);
+		if (file === null) return undefined;
+		session.push(file);
+	}
+	return { workspace, session };
 }
 
 /**
@@ -404,7 +438,8 @@ function guardWaitsFor(call: GuardedCall): ((earlier: EarlierToolCall) => boolea
 		return earlier => earlier.effect !== "read";
 	}
 	if (!call.targets?.length) return undefined;
-	const relinks = fileOrder("write", call.targets);
+	// One session file has many URLs, so a call that names one waits for every earlier write.
+	const relinks = fileOrder("write", call.targets.some(target => SESSION_URL.test(target)) ? undefined : call.targets);
 	return earlier => earlier.effect !== "read" && relinks(earlier);
 }
 
@@ -452,24 +487,19 @@ function isPlainPath(written: string): boolean {
 }
 
 /**
- * Whether a write to `target` stays in the session: a {@link SESSION_URL}, or a file inside `cwd` once symlinks
- * are followed, through the deepest existing ancestor for a file not yet there, and through no dangling symlink.
+ * Whether a write to `file` stays inside `cwd` once symlinks are followed, through the deepest existing ancestor for a
+ * file not yet there, and through no dangling symlink.
  */
-function staysInside(target: string, cwd: string): boolean {
-	if (SESSION_URL.test(target)) return true;
-	const file = resolveToCwd(target, cwd);
+function staysInside(file: string, cwd: string): boolean {
 	return pathIsWithin(cwd, file, { throughMissing: true }) && !followsDanglingLink(file);
 }
 
 /**
- * Whether `target` is an existing file with more than one hard link. A write changes the file under all its names, and
- * the others may be anywhere on the disk: an operator file, or one outside the working directory. A directory's link
- * count says nothing of the kind. A file system that keeps no count reports 0 or 1, and its files pass.
+ * Whether `file` exists and has more than one hard link. A write changes the file under all its names, and the others
+ * may be anywhere on the disk: an operator file, or one outside the working directory. A directory's link count says
+ * nothing of the kind. A file system that keeps no count reports 0 or 1, and its files pass.
  */
-function hasOtherNames(target: string, cwd: string, localRoot: () => string): boolean {
-	const file = SESSION_URL.test(target)
-		? path.join(localRoot(), target.replace(SESSION_URL, ""))
-		: resolveToCwd(target, cwd);
+function hasOtherNames(file: string): boolean {
 	const stat = fs.statSync(file, { throwIfNoEntry: false });
 	return stat !== undefined && stat.isFile() && stat.nlink > 1;
 }
@@ -492,15 +522,13 @@ function finalPath(file: string, links = MAX_LINKS): string {
 }
 
 /**
- * Whether any of `targets` is one of `operatorFiles`, which a write must not change unjudged: they turn the guard on
+ * Whether any of `files` is one of `operatorFiles`, which a write must not change unjudged: they turn the guard on
  * or off, set its allowances and pick its judge. Letter case and Unicode form are ignored, since some file systems do.
  */
-function writesOperatorFile(targets: readonly string[], cwd: string, operatorFiles: () => readonly string[]): boolean {
+function writesOperatorFile(files: readonly string[], operatorFiles: () => readonly string[]): boolean {
 	const key = (file: string) => finalPath(file).normalize("NFC").toLowerCase();
-	const written = new Set(
-		targets.filter(target => !SESSION_URL.test(target)).map(target => key(resolveToCwd(target, cwd))),
-	);
-	return written.size > 0 && operatorFiles().some(file => written.has(key(file)));
+	const written = new Set(files.map(key));
+	return operatorFiles().some(file => written.has(key(file)));
 }
 
 /** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */
@@ -814,7 +842,8 @@ export class ToolGuard {
 		const cwd = this.#host.cwd();
 		let judged: boolean;
 		try {
-			judged = needsJudgement(call, cwd, this.#host);
+			if (resolvesTargets) call.files = await writtenFiles(call, cwd, url => this.#host.sessionFile(url));
+			judged = needsJudgement(call, cwd, { operatorFiles: () => this.#host.operatorFiles() });
 		} catch {
 			judged = true; // a target that cannot be resolved is judged
 		}

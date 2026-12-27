@@ -1540,7 +1540,6 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 				expect(
 					needsJudgement({ toolName, args, tier: tier as ToolTier, targets }, workspace, {
 						operatorFiles: () => [],
-						localRoot: () => workspace,
 					}),
 				).toBe(true);
 			}
