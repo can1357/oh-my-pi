@@ -1,6 +1,6 @@
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
-import { withAuth } from "../auth-retry";
+import { NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import {
 	decodeTranscriptionUsage,
@@ -52,7 +52,10 @@ export async function transcribeXai(
 		async key => {
 			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/stt`, {
 				method: "POST",
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+				headers: {
+					...(key === NO_AUTH_SENTINEL ? {} : { Authorization: `Bearer ${key}` }),
+					Accept: "application/json",
+				},
 				body: form,
 				signal: options.signal,
 			});

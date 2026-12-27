@@ -1,7 +1,7 @@
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
-import { type ApiKey, withAuth } from "../auth-retry";
+import { type ApiKey, NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type { TranscriptionRequest, TranscriptionResult, TranscriptionSegment, TranscriptionWord } from "./types";
@@ -96,9 +96,21 @@ export async function transcribeOpenAI(
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
+			// Configured headers (e.g. an endpoint's own `x-api-key`) ride on every
+			// attempt; the sentinel only suppresses the bearer, never the endpoint's
+			// own credential (#6188).
+			const configuredHeaders = {
+				...model.headers,
+				...(await model.resolveHeaders?.(options.signal)),
+			};
 			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/audio/transcriptions`, {
 				method: "POST",
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+				// Keyless providers resolve to the sentinel, not a real key.
+				headers: {
+					...configuredHeaders,
+					...(key === NO_AUTH_SENTINEL ? {} : { Authorization: `Bearer ${key}` }),
+					Accept: "application/json",
+				},
 				body: form,
 				signal: options.signal,
 			});
