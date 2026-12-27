@@ -130,6 +130,7 @@ class MemoryDriver implements TerminalDriver {
 	async stop(): Promise<void> {}
 	present(frame: FramePlan): number | undefined {
 		this.last = frame;
+		frame.onPresented?.();
 		if (!frame.history) return undefined;
 		if (frame.history.kind === "replay") this.written = [];
 		this.written.push(...frame.history.rows);

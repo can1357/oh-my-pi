@@ -22,6 +22,15 @@ import type { Theme } from "../theme/contract";
 export interface Cell {
 	readonly row: number;
 	readonly col: number;
+	/** The focused editor's ghost follows its cursor through layout, not through measurement passes. */
+	readonly ghost?: {
+		readonly offset: number;
+		readonly cells: number;
+		readonly shown: string;
+		readonly hideCursor: boolean;
+		readonly covers?: readonly { start: number; end: number }[];
+		readonly painted: (cells: number) => void;
+	};
 }
 
 /** A rectangle inside a block that a mouse event resolves to. */
@@ -84,7 +93,8 @@ function sameBlock(a: Block, b: Block): boolean {
 		a.fittable !== b.fittable ||
 		a.heading !== b.heading ||
 		a.cursor?.row !== b.cursor?.row ||
-		a.cursor?.col !== b.cursor?.col
+		a.cursor?.col !== b.cursor?.col ||
+		a.cursor?.ghost !== b.cursor?.ghost
 	)
 		return false;
 	const x = a.historyMark;
