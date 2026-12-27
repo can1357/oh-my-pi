@@ -29,6 +29,7 @@ import {
 import * as ternPane from "@oh-my-pi/pi-coding-agent/tools/browser/tern/kind";
 import { getProjectDir, postmortem, setProjectDir } from "@oh-my-pi/pi-utils";
 import { legacyTextToRichText } from "../../src/atoms";
+import { restoreDetachedDraft } from "../../src/slash-commands/helpers/draft";
 import { initTheme } from "../../src/ui/theme/service";
 import { createModeHarness, type ModeHarness } from "../helpers/tcodingagen19";
 import { withEnv } from "../helpers/Ucodingagen4";
@@ -2266,6 +2267,72 @@ describe("undecided asides return to the prompt once", () => {
 		h.term.press("enter");
 		await h.term.waitFor(() => h.mode.composer.text().includes("older prompt"));
 		expect(h.mode.composer.text()).toBe(joined("first aside", "older prompt"));
+	});
+
+	describe("next to one already back when the composer was hidden", () => {
+		/** "first aside" back in front of `draft`, and `aside` not decided yet. */
+		async function oneBack(draft: string, aside: string): Promise<void> {
+			await working();
+			await ask(draft, ["first aside"]);
+			h.mode.returnAsides();
+			expect(h.mode.composer.text()).toBe(joined("first aside", draft));
+			const calls = sideCalls;
+			await h.mode.askBtwWhileWorking({ question: aside, draft: { text: aside } });
+			await h.term.waitFor(() => sideCalls > calls);
+		}
+
+		it.each([
+			["my draft", "second aside"],
+			["", "second aside"],
+			// The old prompt is also the end of what the stop makes of it.
+			["my draft", "not the first aside"],
+		])("by the external editor, with %p behind it and %p to return", async (draft, aside) => {
+			const text = joined("first aside", "edited");
+			const script = path.join(h.dir, "editor.ts");
+			await Bun.write(script, `await Bun.write(process.argv[2]!, ${JSON.stringify(text)});`);
+			vi.spyOn(h.mode, "suspend").mockImplementation(async run => {
+				await h.session.abort({ reason: USER_INTERRUPT_LABEL });
+				await idle();
+				expect(h.mode.composer.text()).toBe(joined("first aside", aside, draft));
+				return await run();
+			});
+			await oneBack(draft, aside);
+			await withEnv({ VISUAL: `"${process.execPath}" "${script}"` }, () =>
+				new InputController(h.mode).openExternalEditor(),
+			);
+			expect(h.mode.composer.text()).toBe(joined(aside, text));
+		});
+
+		it("by the external editor, with a failed submission and a third one back too", async () => {
+			const script = path.join(h.dir, "editor.ts");
+			await Bun.write(script, `await Bun.write(process.argv[2]!, "edited");`);
+			vi.spyOn(h.mode, "suspend").mockImplementation(async run => {
+				h.mode.returnAsides();
+				restoreDetachedDraft(h.mode.composer, "failed prompt");
+				await h.mode.askBtwWhileWorking({ question: "third aside", draft: { text: "third aside" } });
+				h.mode.returnAsides();
+				return await run();
+			});
+			await oneBack("my draft", "second aside");
+			await withEnv({ VISUAL: `"${process.execPath}" "${script}"` }, () =>
+				new InputController(h.mode).openExternalEditor(),
+			);
+			expect(h.mode.composer.text()).toBe(joined("third aside", "failed prompt", "second aside", "edited"));
+		});
+
+		it("by the history search", async () => {
+			vi.spyOn(h.mode.historyStorage!, "getRecent").mockReturnValue([
+				{ id: 1, prompt: "older prompt", created_at: 0, useCount: 1 },
+			]);
+			await oneBack("my draft", "second aside");
+			new SelectorController(h.mode).showHistorySearch();
+			await h.term.waitFor(screen => screen.some(line => line.includes("older prompt")));
+			await h.session.abort({ reason: USER_INTERRUPT_LABEL });
+			await idle();
+			h.term.press("enter");
+			await h.term.waitFor(() => h.mode.composer.text().includes("older prompt"));
+			expect(h.mode.composer.text()).toBe(joined("second aside", "older prompt"));
+		});
 	});
 
 	it("when the turn /retry runs is stopped", async () => {

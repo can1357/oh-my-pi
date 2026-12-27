@@ -4434,7 +4434,7 @@ export class InputController {
 		}
 
 		const currentText = this.ctx.composer.expandedText();
-		const replaceDraft = draftReplacer(this.ctx.composer);
+		const replaceDraft = draftReplacer(this.ctx);
 		try {
 			const result = await this.ctx.suspend(() => openInEditor(editorCmd, currentText, { extension: ".omp.md" }));
 			if (result !== null) replaceDraft(result);

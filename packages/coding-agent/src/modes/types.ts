@@ -94,7 +94,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { DialogKind } from "../utils/run-status";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
-import type { HeldDraft } from "../slash-commands/helpers/draft";
+import type { HeldDraft, ReturnedDraft } from "../slash-commands/helpers/draft";
 import type { BtwAsideStage, BtwSpanMessage, ReturnAsidesOptions } from "./controllers/btw-controller";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
@@ -1129,7 +1129,7 @@ export interface InteractiveModeContext {
 	/** Put the asides not decided yet back in the composer, in front of its draft; returns them. */
 	returnAsides(options?: ReturnAsidesOptions): BtwSpanMessage[];
 	/** What the composer held when asides last went back to it, a new object each time. */
-	readonly returnedDraft: HeldDraft | undefined;
+	readonly returnedDraft: ReturnedDraft | undefined;
 	/** What the composer held when a prompt dropped before dispatch last went back to it, a new object each time. */
 	readonly droppedDraft: HeldDraft | undefined;
 	/** Settle side requests before replacing the session or deleting its artifacts. */

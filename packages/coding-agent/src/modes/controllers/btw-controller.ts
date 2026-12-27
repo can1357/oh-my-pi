@@ -31,7 +31,14 @@ import {
 	runBtwTurn,
 } from "../../session/btw-turn";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
-import { composerDraft, holdsDraft, type HeldDraft, restoreDetachedDraft } from "../../slash-commands/helpers/draft";
+import {
+	composerDraft,
+	holdsDraft,
+	type HeldDraft,
+	restoreDetachedDraft,
+	type ReturnedDraft,
+	type ReturnedPlace,
+} from "../../slash-commands/helpers/draft";
 import { capturePage } from "../../tools/browser/page-shot";
 import { actionKey } from "../../ui/keys/hints";
 import type { SideFigureOptions } from "../../ui/overlays/panels/btw-figures";
@@ -331,7 +338,7 @@ export class BtwController {
 	 * it still holds that, others that return take their place among them.
 	 */
 	#returned:
-		| { readonly messages: readonly BtwSpanMessage[]; readonly behind: HeldDraft; readonly held: HeldDraft }
+		| { readonly messages: readonly BtwSpanMessage[]; readonly behind: HeldDraft; readonly held: ReturnedDraft }
 		| undefined;
 
 	constructor(
@@ -1240,7 +1247,7 @@ export class BtwController {
 	}
 
 	/** What the composer held when messages last went back to it: a new object each time. */
-	get returnedDraft(): HeldDraft | undefined {
+	get returnedDraft(): ReturnedDraft | undefined {
 		return this.#returned?.held;
 	}
 
@@ -1248,15 +1255,25 @@ export class BtwController {
 	#restore(messages: readonly BtwSpanMessage[]): BtwSpanMessage[] {
 		if (messages.length === 0) return [];
 		const { composer } = this.ctx;
-		const last = this.#returned && holdsDraft(composer, this.#returned.held) ? this.#returned : undefined;
+		const before = this.#returned;
+		const last = before && holdsDraft(composer, before.held) ? before : undefined;
 		const behind = last?.behind ?? composerDraft(composer);
+		const { length } = behind.text;
+		// Those that went back before and are part of `behind` keep their place in it.
+		const places: ReturnedPlace[] = [];
+		if (last) places.push(...last.held.places.filter(({ start }) => start <= length));
+		else if (before && behind.text.endsWith(before.held.text)) places.push(...before.held.places);
 		const all = [...(last?.messages ?? []), ...messages].sort(this.#bySendOrder);
 		if (last) composer.setRichText(behind.richText, behind.images, behind.links, behind.audios, behind.audioLinks);
 		// Each goes in front of the draft, so the first sent goes last.
-		for (const { draft, images } of all.toReversed())
+		for (const message of all.toReversed()) {
+			const { draft, images } = message;
+			const end = composer.text().length;
 			restoreDetachedDraft(composer, draft.richText ?? draft.text, images, draft.imageLinks);
+			places.push({ message, start: composer.text().length, end });
+		}
 		composer.markReturned();
-		this.#returned = { messages: all, behind, held: composerDraft(composer) };
+		this.#returned = { messages: all, behind, held: { ...composerDraft(composer), places, behind: length } };
 		return messages.toSorted(this.#bySendOrder);
 	}
 

@@ -807,7 +807,7 @@ export class SelectorController {
 		const prompt = this.ctx.promptPasteTarget;
 		const focused = this.ctx.shell.focused();
 		const inPrompt = prompt && focused && (focused === prompt.node || within(focused, prompt.node));
-		const replaceDraft = inPrompt ? (text: string) => prompt.setText(text) : draftReplacer(this.ctx.composer);
+		const replaceDraft = inPrompt ? (text: string) => prompt.setText(text) : draftReplacer(this.ctx);
 		this.#showInEditorArea(done =>
 			HistorySearch({
 				source: historyStorage,

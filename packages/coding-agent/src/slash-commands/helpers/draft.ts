@@ -1,6 +1,8 @@
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { shiftAudioAtoms, shiftImageAtoms } from "../../atoms";
+import type { BtwSpanMessage } from "../../modes/controllers/btw-controller";
+import type { InteractiveModeContext } from "../../modes/types";
 import type { Composer } from "../../ui/composer/composer";
 import type { ParsedSlashCommand, TuiSlashCommandRuntime } from "../types";
 
@@ -23,6 +25,21 @@ export interface ComposerDraft {
 export interface HeldDraft extends Required<ComposerDraft> {
 	readonly richText: readonly RichTextPart[];
 	readonly text: string;
+}
+
+/** A returned message in a composer's text: where it starts and where what follows it does, counted from the end. */
+export interface ReturnedPlace {
+	readonly message: BtwSpanMessage;
+	readonly start: number;
+	readonly end: number;
+}
+
+/** What a composer held once asides went back to it. */
+export interface ReturnedDraft extends HeldDraft {
+	/** The asides in it, the last one first. */
+	readonly places: readonly ReturnedPlace[];
+	/** The length of the text behind those that went back together. */
+	readonly behind: number;
 }
 
 /** What `composer` holds now. */
@@ -82,15 +99,39 @@ export function restoreDetachedDraft(
 
 /**
  * Remembers the draft now, for a view that hides the composer; the result puts `text` in its place. Asides a stop
- * returned in the meantime stay in front.
+ * returned in the meantime stay in front, also those that went between asides already back and the rest of the draft.
  */
-export function draftReplacer(composer: Composer): (text: string) => void {
+export function draftReplacer(ctx: Pick<InteractiveModeContext, "composer" | "returnedDraft">): (text: string) => void {
+	const { composer } = ctx;
 	const before = composer.text();
+	const returned = ctx.returnedDraft;
+	const held = returned && holdsDraft(composer, returned) ? returned : undefined;
+	/** Where the old draft is in `now`, counted from the end, last part first; the first part is what ends it. */
+	const oldParts = (now: string): readonly Pick<ReturnedPlace, "start" | "end">[] => {
+		const latest = ctx.returnedDraft;
+		if (held && latest && now.endsWith(latest.text)) {
+			const back = new Set(held.places.filter(({ end }) => end >= held.behind).map(({ message }) => message));
+			const places = latest.places.filter(({ message }) => back.has(message));
+			if (places.length === back.size) return [{ start: held.behind, end: 0 }, ...places];
+		}
+		return [{ start: now.endsWith(before) ? before.length : 0, end: 0 }];
+	};
 	return text => {
 		const now = composer.text();
-		if (now === before || !composer.holdsReturned) composer.setText(text);
-		else if (before && now.endsWith(before)) composer.replaceRange(now.length - before.length, now.length, text);
-		else if (text) composer.replaceRange(now.length, now.length, `\n\n${text}`);
+		if (now === before || !composer.holdsReturned) {
+			composer.setText(text);
+			return;
+		}
+		const parts = oldParts(now);
+		const rich: (readonly RichTextPart[])[] = [];
+		let from = 0;
+		for (const { start, end } of parts.toReversed()) {
+			rich.push(composer.sliceRichText(from, now.length - start));
+			from = now.length - end;
+		}
+		// Every message has its separator behind it, except one that ends the text.
+		const separate = text && parts[0]!.start === 0 && rich.at(-1)!.length > 0;
+		composer.setRichText([...rich, separate ? "\n\n" : "", text]);
 	};
 }
 

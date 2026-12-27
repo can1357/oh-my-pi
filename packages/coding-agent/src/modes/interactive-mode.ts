@@ -168,7 +168,12 @@ import {
 import type { SessionWorktree } from "../worktree/backend";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
-import { composerDraft, type HeldDraft, restoreDetachedDraft } from "../slash-commands/helpers/draft";
+import {
+	composerDraft,
+	type HeldDraft,
+	restoreDetachedDraft,
+	type ReturnedDraft,
+} from "../slash-commands/helpers/draft";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 
@@ -8403,7 +8408,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			: this.#btwController.returnAsides();
 	}
 
-	get returnedDraft(): HeldDraft | undefined {
+	get returnedDraft(): ReturnedDraft | undefined {
 		return this.#btwController.returnedDraft;
 	}
 
