@@ -16,7 +16,7 @@ export const DEFAULT_WORKING_MESSAGE = "Working…";
 /** What the working rows read from the app. */
 export interface WorkingHost {
 	readonly status: StatusHudModel;
-	/** The interrupt key id (the row's stop control), undefined when Esc would not cancel. */
+	/** The interrupt key id the row's stop control names, undefined when Esc would not cancel. */
 	interruptKey(): string | undefined;
 	/** The session title seeding the accent, undefined when accents are off or the session is unnamed. */
 	accentTitle(): string | undefined;
@@ -57,6 +57,9 @@ export class WorkingRows {
 		this.#host.status.row.set({
 			kind: "working",
 			spec: {
+				// The viewed session's own runs stop by click even where Esc does not stop them (a focused
+				// subagent's). A maintenance run may be main's or have no way to stop: only its key offers one.
+				stoppable: kind !== "maintenance",
 				...spec,
 				...(accent ? { accent } : {}),
 				...(shimmer ? { shimmer } : {}),
