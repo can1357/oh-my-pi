@@ -284,7 +284,8 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 		if first.is_none() && word.is_none() {
 			break;
 		}
-		if func != JobFunc::Jobs && ctx.vp.jobs.iter().any(|j| j.inherited) {
+		if func != JobFunc::Jobs && ctx.vp.parent.is_some() && ctx.vp.jobs.iter().any(|j| j.inherited)
+		{
 			ctx.usage("can't manipulate jobs in subshell");
 			return done(1);
 		}
@@ -311,6 +312,11 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 		};
 		match f {
 			JobFunc::Fg | JobFunc::Bg => {
+				// It runs in the shell this one was forked from.
+				if ctx.vp.jobs.get(job).is_some_and(|j| j.inherited) {
+					ctx.usage("can't manipulate jobs in subshell");
+					return done(1);
+				}
 				if f == JobFunc::Bg && !stopped {
 					ctx.usage("job already in background");
 					return done(1);
@@ -411,7 +417,7 @@ pub fn job_params(
 	// zsh `selectjobtab`: a subshell reports the job table it copied from
 	// the shell (`oldjobtab`) when there was one, else its own jobs; a
 	// subshell never makes its own jobs current (`spawnjob` under `subsh`).
-	let old = vp.jobs.iter().any(|j| j.inherited);
+	let old = vp.parent.is_some() && vp.jobs.iter().any(|j| j.inherited);
 	// Once the subshell starts a job of its own, zsh's `curjob` no longer
 	// names a job of the copied table.
 	let own_jobs = vp.jobs.subshell && vp.jobs.iter().any(|j| !j.inherited);

@@ -1488,7 +1488,8 @@ async fn fork_starts_from_the_state_before_the_running_command() {
 }
 
 /// A fork of a busy shell lists the jobs that shell still runs as running. It
-/// cannot wait for them, and can signal only one that is a program.
+/// cannot wait for them, so the listings scripts wait on leave them out, and
+/// it can signal only one that is a program.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_lists_the_jobs_the_busy_shell_still_runs() {
@@ -1504,6 +1505,9 @@ async fn fork_lists_the_jobs_the_busy_shell_still_runs() {
 		("wait $! 2> /dev/null; echo $?", "127\n"),
 		("wait -n %1 2> /dev/null; echo $?", "127\n"),
 		("wait -n; echo $?", "127\n"),
+		("jobs -p; jobs -r; jobs -s; echo end", "end\n"),
+		("(exit 3) & for pid in $(jobs -p); do wait $pid; echo $?; done", "3\n"),
+		("emulate zsh; : & disown %3; echo $?", "0\n"),
 		// Its own job is all a plain `wait` waits for, without a complaint.
 		("(exit 3) & wait; echo $?; jobs | grep -c Running", "0\n2\n"),
 		("kill %1 2> /dev/null; echo $?", "1\n"),
@@ -1516,6 +1520,39 @@ async fn fork_lists_the_jobs_the_busy_shell_still_runs() {
 	}
 	release_held(owner, &gate).await;
 	assert_eq!(run_ok(&shell, "wait %2; echo $?; kill %1; wait %1; echo $?").await, "143\n143\n");
+}
+
+/// A fork follows the busy shell's jobs while it runs, and that shell's end.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_sees_jobs_that_end_while_it_runs() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release");
+	let shell = Arc::new(Shell::new(None));
+	let cwd = quote_arg(&dir.path().to_string_lossy());
+	run_ok(
+		&shell,
+		&format!("cd {cwd}; (while [ ! -e go ]; do sleep 0.01; done; exit 3) & /bin/sleep 60 &"),
+	)
+	.await;
+	let owner = run_held(&shell, ":", &gate).await;
+	let fork = shell.fork();
+	let poll = async |command: &str| {
+		time::timeout(Duration::from_secs(5), run_ok(&fork, command))
+			.await
+			.expect("the job never ended for the fork")
+	};
+	let seen = poll(
+		"jobs | grep -c Running; : > go; while [ $(jobs | grep -c Running) = 2 ]; do sleep 0.01; \
+		 done; wait %1; echo $?",
+	)
+	.await;
+	assert_eq!(seen, "2\n3\n");
+	release_held(owner, &gate).await;
+	drop(shell);
+	let lost = poll("while jobs | grep -q Running; do sleep 0.01; done; wait %2; echo $?").await;
+	assert_eq!(lost, "137\n");
 }
 
 /// A job that ends while the shell is busy has ended in the next fork too,

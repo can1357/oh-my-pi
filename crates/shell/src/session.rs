@@ -64,7 +64,7 @@
 use std::{
 	future::poll_fn,
 	sync::{
-		Arc,
+		Arc, Weak,
 		atomic::{AtomicBool, AtomicU8, Ordering},
 	},
 	task::{Wake, Waker},
@@ -350,7 +350,7 @@ impl SpawnObserver for Children {
 /// the job table; [`Session::restore`] starts a new session from it. Cheap to
 /// clone; clones share the state.
 #[derive(Clone)]
-pub struct Image(Arc<MemStore>);
+pub struct Image(Arc<MemStore>, Weak<Mutex<Latest>>);
 
 impl Image {
 	/// The shell's working directory in this state.
@@ -416,15 +416,18 @@ impl LatestImage {
 		let merge = Merge { changes, units, reference: latest.image.clone() };
 		let mut view = MemStore::clone(&merge.reference.0);
 		merge.apply(&mut view);
-		latest.image = Image(Arc::new(view));
+		latest.image.0 = Arc::new(view);
 		latest.merges.push(merge);
 		drop(latest);
 		self.waker.wake_by_ref();
 	}
 
 	fn new(store: &MemStore, waker: Waker) -> Self {
-		let latest = Latest { image: Image(Arc::new(store.clone())), merges: Vec::new() };
-		Self { slot: Arc::new(Mutex::new(latest)), waker }
+		let slot = Arc::new_cyclic(|slot| {
+			let image = Image(Arc::new(store.clone()), slot.clone());
+			Mutex::new(Latest { image, merges: Vec::new() })
+		});
+		Self { slot, waker }
 	}
 
 	/// Write the adopted changes into `store` and publish it: a command
@@ -461,7 +464,7 @@ impl Latest {
 		for merge in self.merges.drain(..) {
 			merge.apply(store);
 		}
-		self.image = Image(Arc::new(store.clone()));
+		self.image.0 = Arc::new(store.clone());
 	}
 }
 
@@ -632,7 +635,8 @@ impl Session {
 	/// variables, functions, options and working directory are the image's,
 	/// so [`SessionConfig::env`] only configures pi's commands and
 	/// [`SessionConfig::cwd`] is unused. Background jobs the image lists as
-	/// running belong to the source session: listed here, but not waitable.
+	/// running belong to the source session: listed here until they end there,
+	/// but not waitable. Without that session they are lost (status 137).
 	/// `$RANDOM` is reseeded.
 	///
 	/// # Errors
@@ -706,6 +710,8 @@ impl Session {
 		};
 		// Nothing observes events: skip building them.
 		shell.set_event_mask(EventMask::NONE);
+		let source = image.map_or_else(Weak::new, |image| image.1.clone());
+		let source_jobs = shell.live_jobs(true).map(|(_, vpid)| vpid).collect();
 		let image = LatestImage::new(&store, waker.clone());
 		let driver = Driver {
 			shell,
@@ -719,6 +725,8 @@ impl Session {
 			tools,
 			image: image.clone(),
 			live_jobs: Vec::new(),
+			source_jobs,
+			source,
 		};
 		let driver = runtime.spawn(driver.serve()).abort_handle();
 		let jobs = Arc::new(jobs);
@@ -923,7 +931,7 @@ impl Drop for CancelOnDrop<'_> {
 pub struct UnitControl {
 	units:   Units,
 	runtime: tokio::runtime::Handle,
-	jobs:    std::sync::Weak<flume::Sender<Request>>,
+	jobs:    Weak<flume::Sender<Request>>,
 	waker:   Waker,
 }
 
@@ -1024,6 +1032,10 @@ struct Driver {
 	image:       LatestImage,
 	/// The jobs `image` lists as running.
 	live_jobs:   Vec<(JobId, Vpid)>,
+	/// The jobs listed here that run in the session this one was forked from.
+	source_jobs: Vec<Vpid>,
+	/// The latest image of that session; gone with it.
+	source:      Weak<Mutex<Latest>>,
 }
 
 impl Drop for Driver {
@@ -1255,7 +1267,7 @@ impl Driver {
 		self.restore_overlay(saved);
 		self.image.publish(&mut self.store);
 		self.live_jobs.clear();
-		self.live_jobs.extend(self.shell.live_jobs());
+		self.live_jobs.extend(self.shell.live_jobs(false));
 		let cwd = store_cwd(&self.store);
 		let errexit = self.shell.root_option(&mut self.store, OptId::Errexit);
 		// The caller may have stopped waiting (dropped future).
@@ -1319,6 +1331,7 @@ impl Driver {
 	}
 
 	fn step(&mut self, budget: Budget) -> Step {
+		self.follow_source_jobs();
 		let step = self
 			.shell
 			.step(&mut Cx { host: &mut self.host, store: &mut self.store }, budget);
@@ -1333,6 +1346,28 @@ impl Driver {
 			live
 		});
 		step
+	}
+
+	/// End the source session's jobs here as they ended there.
+	fn follow_source_jobs(&mut self) {
+		if self.source_jobs.is_empty() {
+			return;
+		}
+		let source = self
+			.source
+			.upgrade()
+			.map(|latest| latest.lock().image.0.clone());
+		self.source_jobs.retain(|&vpid| {
+			let status = match source.as_ref().map(|store| store.record(Key::Proc(vpid))) {
+				Some(Some(Record::Proc { status: None, .. })) => return true,
+				Some(Some(Record::Proc { status, .. })) => *status,
+				// That session has collected the status already.
+				Some(_) => None,
+				None => Some(137),
+			};
+			self.shell.source_job_ended(&mut self.store, vpid, status);
+			false
+		});
 	}
 
 	/// Suspend until the shell may make progress, a job or cancel request

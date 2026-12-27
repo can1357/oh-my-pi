@@ -1833,13 +1833,36 @@ impl Shell {
 		}
 	}
 
-	/// The root's own jobs that have not ended.
-	pub(crate) fn live_jobs(&self) -> impl Iterator<Item = (JobId, Vpid)> {
+	/// The root's jobs that have not ended: its own, or those `inherited` from
+	/// the shell it was forked from.
+	pub(crate) fn live_jobs(&self, inherited: bool) -> impl Iterator<Item = (JobId, Vpid)> {
 		self.procs[0]
 			.jobs
 			.iter()
-			.filter(|j| !j.inherited && !matches!(j.state, proc::JobState::Done(_)))
+			.filter(move |j| j.inherited == inherited && !matches!(j.state, proc::JobState::Done(_)))
 			.map(|j| (j.id, j.vpid))
+	}
+
+	/// The job `vpid` runs in the shell this one was forked from ended there,
+	/// with `status` unless that shell has collected it: here it is a finished
+	/// job like any other.
+	pub(crate) fn source_job_ended(
+		&mut self,
+		store: &mut dyn StateStore,
+		vpid: Vpid,
+		status: Option<i32>,
+	) {
+		let root = &mut self.procs[0];
+		let Some(status) = status else {
+			root.jobs.remove_where(|j| j.vpid == vpid);
+			return;
+		};
+		self.k.proc_exited(store, vpid, Some(root.vpid), status);
+		if let Some(job) = root.jobs.by_vpid_mut(vpid) {
+			job.inherited = false;
+			job.state = proc::JobState::Done(status);
+			job.notified = false;
+		}
 	}
 
 	/// Whether root option `opt` is on between runs. A store failure reads as
