@@ -96,6 +96,7 @@ export const messageDefs = {
 		"credits?": JSON_OBJECT,
 		"aiu?": JSON_OBJECT,
 		"aiuMissing?": doc("boolean", "The model reports AI credits and this call's billing frame never arrived."),
+		"cacheReadMissing?": doc("boolean", "The provider omitted the cache-read count. Zero is not an observed miss."),
 		"tokensMissing?": doc("boolean", "The provider reported no token counts: they and `cost` are unknown, not zero."),
 		cost: "UsageCost",
 	},
