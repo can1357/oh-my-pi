@@ -383,6 +383,7 @@ import { EvalTool } from "./tools/eval";
 import { GlobTool } from "./tools/glob";
 import { GrepTool } from "./tools/grep";
 import { ReadTool } from "./tools/read";
+import { createSideTernTool } from "./tools/side-tern";
 import {
 	BUILTIN_TOOLS,
 	createTools,
@@ -6510,6 +6511,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			sideTools: {
 				names: advisorTools.names,
 				create: granted => advisorTools.create(granted, sideTurnAgent),
+			},
+			// Wrapped like the slate's tools, so a user's `bash` policy and extension hooks cover it.
+			sideTernTool: actions => {
+				const tool: AgentTool | undefined = createSideTernTool(() => sessionManager.getCwd(), actions);
+				return tool && new ExtensionToolWrapper(tool, extensionRunner, sideTurnAgent);
 			},
 			sideGetToolContext: toolCall => toolContextStore.getContext(toolCall),
 			// The advisor's bridge tools are wrapped for approval, but the wrapper
