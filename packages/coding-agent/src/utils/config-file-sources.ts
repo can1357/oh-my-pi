@@ -34,6 +34,18 @@ export interface ConfigFileSourcesOptions<T> {
 	project?: boolean;
 }
 
+/** The files in `dir` that can hold a config with base name `base`, highest priority first. */
+function configFilesIn(dir: string, base: string): string[] {
+	return [`${base}.json`, `.${base}.json`, `${base}.yaml`, `.${base}.yaml`, `${base}.yml`, `.${base}.yml`].map(name =>
+		path.join(dir, name),
+	);
+}
+
+/** Every path a project at `cwd` can keep its `base` config at, existing or not: cwd files, then project config dirs. */
+export function projectConfigFiles(base: string, cwd: string): string[] {
+	return [cwd, ...getConfigDirPaths("", { user: false, project: true, cwd })].flatMap(dir => configFilesIn(dir, base));
+}
+
 /**
  * Config sources for base name `base` — `"lsp"` covers `lsp.json`/`.lsp.json`/`lsp.yaml`/`.lsp.yaml`/
  * `lsp.yml`/`.lsp.yml` — in priority order: cwd files, project config dirs, user config dirs,
@@ -46,19 +58,14 @@ export function configFileSources<T>(
 	adapt: ConfigFileAdapter<T>,
 	options: ConfigFileSourcesOptions<T> = {},
 ): ConfigFileSource<T>[] {
-	const filenames = [`${base}.json`, `.${base}.json`, `${base}.yaml`, `.${base}.yaml`, `${base}.yml`, `.${base}.yml`];
 	const sources: ConfigFileSource<T>[] = [];
-	const addDir = (dir: string): void => {
-		for (const filename of filenames) {
-			sources.push({ read: () => readConfigFile(path.join(dir, filename), adapt) });
-		}
+	const addFiles = (files: readonly string[]): void => {
+		for (const file of files) sources.push({ read: () => readConfigFile(file, adapt) });
 	};
+	const addDir = (dir: string): void => addFiles(configFilesIn(dir, base));
 
 	const project = options.project ?? true;
-	if (project) {
-		addDir(cwd);
-		for (const dir of getConfigDirPaths("", { user: false, project: true, cwd })) addDir(dir);
-	}
+	if (project) addFiles(projectConfigFiles(base, cwd));
 
 	for (const dir of getConfigDirPaths("", { user: true, project: false })) addDir(dir);
 

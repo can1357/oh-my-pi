@@ -12,12 +12,12 @@ import {
 	type WhichOptions,
 } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
-import { getConfigDirPaths } from "../config";
 import type { ClaudePluginRoot } from "../discovery/helpers";
 import {
 	type ConfigFileAdapter,
 	type ConfigFileSource,
 	configFileSources,
+	projectConfigFiles,
 	readConfigFile,
 } from "../utils/config-file-sources";
 import { BiomeClient } from "./clients/biome-client";
@@ -336,19 +336,12 @@ function* lspProjectAncestors(cwd: string): Generator<string> {
 	}
 }
 
-const LSP_CONFIG_FILENAMES = ["lsp.json", ".lsp.json", "lsp.yaml", ".lsp.yaml", "lsp.yml", ".lsp.yml"];
 const PROJECT_ROOT_MARKERS = [".git", ...new Set(Object.values(DEFAULTS).flatMap(config => config.rootMarkers))];
 
 /** A language server root, and the project-controlled sources its config may use. */
 export interface LspRoot {
 	root: string;
 	policy: LspSourcePolicy;
-}
-
-function hasLspConfigFile(dir: string): boolean {
-	return [dir, ...getConfigDirPaths("", { user: false, project: true, cwd: dir })].some(configDir =>
-		hasRootMarkers(configDir, LSP_CONFIG_FILENAMES),
-	);
 }
 
 /** The enabled servers claiming any of `files` in the config a root at `dir` would load. */
@@ -412,7 +405,7 @@ export async function resolveLspRoot(
 	let nearest: string | undefined;
 	let unrelated: string | undefined;
 	for (const dir of lspProjectAncestors(start)) {
-		const configured = hasLspConfigFile(dir);
+		const configured = projectConfigFiles("lsp", dir).some(file => fs.existsSync(file));
 		if (seekConfig && configured) {
 			userServers ??= serversClaiming(files, start, { ...policy, projectConfig: false });
 			if (!Bun.deepEquals(serversClaiming(files, dir, policy), userServers)) return { root: dir, policy };
