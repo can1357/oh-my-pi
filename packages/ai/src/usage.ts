@@ -209,6 +209,18 @@ export function isSpendableResetCredit(credit: UsageResetCreditDetail, nowMs = D
 	return expiresAtMs === undefined || !Number.isFinite(expiresAtMs) || expiresAtMs > nowMs;
 }
 
+/** Last-chance horizon before a saved reset expires; bypasses salvage usage thresholds and non-terminal deferrals, never consent or cooldown. */
+export const IMMINENT_RESET_EXPIRY_MS = 5 * 60_000;
+
+/** A saved-reset window with its own automatic-spending consent. */
+export type ResetWindow = "5h" | "weekly" | "fable";
+
+/**
+ * Windows whose saved resets this process spends without asking, by provider id.
+ * A provider left out spends none, so its saved resets do not affect ranking.
+ */
+export type AutoSpentResetWindows = Readonly<Record<string, readonly ResetWindow[] | undefined>>;
+
 /**
  * Banked credits that can still be spent, grouped by the exact limits each clears, in
  * listing order. Expired, redeemed and empty credits are left out. More than one group
@@ -549,6 +561,18 @@ export interface CredentialRankingStrategy {
 		primary?: UsageLimit;
 		secondary?: UsageLimit;
 	};
+	/**
+	 * When the saved reset the provider would spend next expires, if it clears `limit` and
+	 * `autoSpent` has the window that will govern spending it near its expiry, which need not
+	 * be `limit`. `undefined` when no such reset exists or that window cannot be known yet;
+	 * a reset that is used up, expired, undated or not offered now does not count.
+	 */
+	savedResetExpiresAt?(
+		report: UsageReport,
+		limit: UsageLimit,
+		autoSpent: readonly ResetWindow[],
+		nowMs: number,
+	): number | undefined;
 	/**
 	 * Restrict limits to the ones relevant for the requested model before
 	 * credential-wide exhaustion checks and ranking. Providers with shared

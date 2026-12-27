@@ -59,16 +59,22 @@
  * {@link CodexAutoRedeemCoordinator} container, whose read-only views are
  * passed in so the planner itself stays deterministic.
  */
-import type {
-	OAuthAccountIdentity,
-	ResetCreditAccountStatus,
-	ResetCreditTarget,
-	UsageLimit,
-	UsageReport,
-	UsageResetCreditDetail,
+import {
+	IMMINENT_RESET_EXPIRY_MS,
+	type OAuthAccountIdentity,
+	type ResetCreditAccountStatus,
+	type ResetCreditTarget,
+	type ResetWindow,
+	type UsageReport,
 } from "@oh-my-pi/pi-ai";
 import { matchesUsageAccount } from "@oh-my-pi/pi-ai/auth/usage-report";
-import type { ResetAutoRedeemMode, ResetWindow, ResetWindowModes } from "./settings";
+import {
+	type CodexChatWindowUsage,
+	codexChatWindows,
+	fullestCodexChatWindow,
+	soonestAvailableCodexCredit,
+} from "@oh-my-pi/pi-ai/usage/openai-codex-reset";
+import type { ResetAutoRedeemMode, ResetWindowModes } from "./settings";
 import { reportMatchesActiveAccount } from "../slash-commands/helpers/active-oauth-account";
 
 /** A chat window counts as exhausted at `usedFraction >= 0.999` (used_percent >= 99.9). */
@@ -79,8 +85,6 @@ export const MAX_PLAUSIBLE_WEEKLY_REMAINING_MS = 7 * 24 * 3_600_000 + 60 * 60_00
 export const MAX_PLAUSIBLE_PRIMARY_REMAINING_MS = 5 * 3_600_000 + 60 * 60_000;
 /** Slack before a live 429 deadline past the reported resets counts as a later window: the hint is rounded. */
 const LIVE_HINT_TOLERANCE_MS = 5 * 60_000;
-/** Shared last-chance expiry horizon; bypasses salvage usage thresholds and non-terminal deferrals, never consent or cooldown. */
-export const IMMINENT_RESET_EXPIRY_MS = 5 * 60_000;
 /** Below this usage on BOTH chat windows, non-imminent salvage restores too little to bother. */
 export const SALVAGE_MIN_USED_FRACTION = 0.25;
 /** Retry spacing after a non-terminal consume outcome, except during imminent-expiry salvage. */
@@ -235,100 +239,19 @@ export interface CodexResetPlan {
 	skipped: CodexResetSkip[];
 }
 
-/** Soonest future-expiring available credit, or undefined. */
-function soonestAvailableCredit(
-	credits: readonly UsageResetCreditDetail[] | undefined,
-	nowMs: number,
-): { id: string | undefined; expiresAtMs: number } | undefined {
-	let soonest: { id: string | undefined; expiresAtMs: number } | undefined;
-	for (const credit of credits ?? []) {
-		if ((credit.status ?? "available") !== "available") continue;
-		if (!credit.expiresAt) continue;
-		const expiry = Date.parse(credit.expiresAt);
-		if (Number.isNaN(expiry) || expiry <= nowMs) continue;
-		if (soonest === undefined || expiry < soonest.expiresAtMs) soonest = { id: credit.id, expiresAtMs: expiry };
-	}
-	return soonest;
-}
-
-type CodexChatWindow = "5h" | "weekly";
-
-export interface CodexChatWindowSnapshot {
-	limit: UsageLimit;
-	window: CodexChatWindow;
-	usedFraction: number | undefined;
-	resetsAt: number | undefined;
-	plausibleMs: number;
-}
-
 interface AccountSnapshot {
 	accountKey: string;
 	target: ResetCreditTarget;
 	label: string;
 	active: boolean;
 	availableCount: number;
-	windows: CodexChatWindowSnapshot[];
+	windows: CodexChatWindowUsage[];
 	limitReached: boolean;
 	creditExpiresAtMs: number | undefined;
 	creditId: string | undefined;
 }
 
-function classifyChatWindow(limit: UsageLimit, fallback: CodexChatWindow): CodexChatWindow {
-	const durationMs = limit.window?.durationMs;
-	if (durationMs !== undefined && Number.isFinite(durationMs)) {
-		if (Math.abs(durationMs - 7 * 24 * 3_600_000) <= 60_000) return "weekly";
-		if (Math.abs(durationMs - 5 * 3_600_000) <= 60_000) return "5h";
-	}
-	const windowId = limit.window?.id.toLowerCase();
-	const scopeWindowId = limit.scope.windowId?.toLowerCase();
-	if (windowId === "7d" || scopeWindowId === "7d") return "weekly";
-	if (windowId === "5h" || scopeWindowId === "5h") return "5h";
-	return fallback;
-}
-
-function snapshotChatWindow(limit: UsageLimit, fallback: CodexChatWindow): CodexChatWindowSnapshot {
-	const window = classifyChatWindow(limit, fallback);
-	return {
-		limit,
-		window,
-		usedFraction: limit.amount.usedFraction,
-		resetsAt: limit.window?.resetsAt,
-		plausibleMs: window === "weekly" ? MAX_PLAUSIBLE_WEEKLY_REMAINING_MS : MAX_PLAUSIBLE_PRIMARY_REMAINING_MS,
-	};
-}
-
-/** The 5h and weekly chat windows, selected by their stable limit ids. */
-function codexChatWindows(report: UsageReport): CodexChatWindowSnapshot[] {
-	const primary = report.limits.find(l => l.id === "openai-codex:primary");
-	const weekly = report.limits.find(l => l.id === "openai-codex:secondary");
-	const windows: CodexChatWindowSnapshot[] = [];
-	if (primary) windows.push(snapshotChatWindow(primary, "5h"));
-	if (weekly) windows.push(snapshotChatWindow(weekly, "weekly"));
-	return windows;
-}
-
-/**
- * The fullest chat window with known usage: the one a salvage redeem restores. A tie
- * goes to weekly, so a spend that restores the weekly window is governed by its key.
- */
-function fullestChatWindow(windows: readonly CodexChatWindowSnapshot[]): CodexChatWindowSnapshot | undefined {
-	let fullest: CodexChatWindowSnapshot | undefined;
-	for (const window of windows) {
-		if (window.usedFraction === undefined || window.usedFraction < 0) continue;
-		const top = fullest?.usedFraction ?? 0;
-		if (!fullest || window.usedFraction > top || (window.usedFraction === top && window.window === "weekly")) {
-			fullest = window;
-		}
-	}
-	return fullest;
-}
-
-/** The chat window the `expiring-credit` rule measures for one Codex usage report. */
-export function fullestCodexChatWindow(report: UsageReport): CodexChatWindowSnapshot | undefined {
-	return fullestChatWindow(codexChatWindows(report));
-}
-
-function usedFractionForWindow(snapshot: AccountSnapshot, window: CodexChatWindow): number | undefined {
+function usedFractionForWindow(snapshot: AccountSnapshot, window: "5h" | "weekly"): number | undefined {
 	let fullest: number | undefined;
 	for (const entry of snapshot.windows) {
 		if (entry.window !== window || entry.usedFraction === undefined) continue;
@@ -398,7 +321,7 @@ export function planCodexResetRedemptions(input: CodexResetPlanInput): CodexRese
 		const windows = codexChatWindows(report);
 		const baseLabel = email ?? accountId ?? accountKey;
 		const label = orgId && orgId !== baseLabel ? `${baseLabel} (${orgId})` : baseLabel;
-		const soonestCredit = soonestAvailableCredit(report.resetCredits?.credits, nowMs);
+		const soonestCredit = soonestAvailableCodexCredit(report.resetCredits?.credits, nowMs);
 		snapshots.push({
 			accountKey,
 			target: {
@@ -458,7 +381,7 @@ export function planCodexResetRedemptions(input: CodexResetPlanInput): CodexRese
 			// `status` (see the Decision-2 trap in the module docs). Either
 			// window qualifies: a banked reset also clears a 5h-only block
 			// (openai/codex#28525).
-			const exhausted: CodexChatWindowSnapshot[] = [];
+			const exhausted: CodexChatWindowUsage[] = [];
 			for (const window of snapshot.windows) {
 				if (window.usedFraction !== undefined && window.usedFraction >= WINDOW_EXHAUSTED_MIN_FRACTION) {
 					exhausted.push(window);
@@ -473,15 +396,18 @@ export function planCodexResetRedemptions(input: CodexResetPlanInput): CodexRese
 				let latest = Number.NEGATIVE_INFINITY;
 				let invalid: CodexResetSkipReason | undefined;
 				for (const entry of exhausted) {
-					if (entry.resetsAt === undefined) {
+					const resetsAt = entry.limit.window?.resetsAt;
+					if (resetsAt === undefined) {
 						invalid = "no-reset-time";
 						break;
 					}
-					if (entry.resetsAt - nowMs > entry.plausibleMs) {
+					const plausibleMs =
+						entry.window === "weekly" ? MAX_PLAUSIBLE_WEEKLY_REMAINING_MS : MAX_PLAUSIBLE_PRIMARY_REMAINING_MS;
+					if (resetsAt - nowMs > plausibleMs) {
 						invalid = "reset-implausible";
 						break;
 					}
-					if (entry.resetsAt > latest) latest = entry.resetsAt;
+					if (resetsAt > latest) latest = resetsAt;
 				}
 				if (invalid) {
 					skip(invalid);
@@ -604,7 +530,7 @@ export function planCodexResetRedemptions(input: CodexResetPlanInput): CodexRese
 		// Broader salvage needs meaningful usage in either chat window. In the
 		// last five minutes, live credit eligibility outranks zero/unknown usage:
 		// let the provider decide whether there is anything left to restore.
-		const fullestWindow = fullestChatWindow(snapshot.windows);
+		const fullestWindow = fullestCodexChatWindow(snapshot.windows);
 		const salvageUsedFraction = fullestWindow?.usedFraction;
 		if (resetWindowMode(settings.modes, fullestWindow?.window) === "no") {
 			skip("window-disabled");

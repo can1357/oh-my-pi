@@ -52,7 +52,7 @@ import {
 	cfgUsageRefreshInterval,
 	usageRefreshIntervalMs,
 } from "../config/model-settings";
-import { cfgRetryUsageReservePct } from "./settings";
+import { cfgAutoSpentResetWindows, cfgRetryUsageReservePct } from "./settings";
 
 export { type AuthBrokerClientConfig, getAuthBrokerTokenFilePath };
 
@@ -189,6 +189,7 @@ const cfgAuthStorageSettings = combine({
 	usageReservePct: cfgRetryUsageReservePct,
 	unpausedProviders: cfgOperatorUnpausedProviders,
 	usageRefreshInterval: cfgUsageRefreshInterval,
+	autoSpentResets: cfgAutoSpentResetWindows,
 });
 
 /**
@@ -215,6 +216,9 @@ export interface AuthStorageSettingsSync {
 /**
  * Keeps a long-lived `authStorage` in step with the auth settings of `scope`:
  * - `auth.accountPolicies` / `retry.usageReservePct` re-apply account routing policy.
+ * - The `codexResets.*` / `claudeResets.*` consent tells account ranking which saved resets
+ *   will be spent without asking. The status line's usage polls find expiring resets, so only an
+ *   interactive host with polling on passes it; print, RPC, ACP and SDK hosts never do.
  * - `auth.unpausedProviders` (operator layers only) re-applies which paused providers are back
  *   on — loaded credential pools refilter on their next read — and refreshes `modelRegistry`'s
  *   catalog for each newly unpaused provider, as a login does.
@@ -316,6 +320,11 @@ export function createAuthStorageSettingsSync(
 	if (!sameBrokerSettings(observedSettings, initialSettings)) queueBrokerCheck();
 
 	authStorage.usage.setRefreshInterval(usageRefreshIntervalMs(settings));
+	const applyResetConsent = () => {
+		const spendsExpiringResets = isInteractiveHost() && usageRefreshIntervalMs(settings) !== null;
+		authStorage.setAutoSpentResetWindows(spendsExpiringResets ? cfgAutoSpentResetWindows.get(settings) : {});
+	};
+	applyResetConsent();
 	const stopPolicies = cfgAuthStorageSettings.listen(settings, (next, previous) => {
 		const policiesChanged =
 			next.usageReservePct !== previous.usageReservePct ||
@@ -324,6 +333,12 @@ export function createAuthStorageSettingsSync(
 		const unpausedAdded = next.unpausedProviders.filter(provider => !previous.unpausedProviders.includes(provider));
 		if (next.usageRefreshInterval !== previous.usageRefreshInterval) {
 			authStorage.usage.setRefreshInterval(usageRefreshIntervalMs(settings));
+		}
+		if (
+			next.autoSpentResets !== previous.autoSpentResets ||
+			next.usageRefreshInterval !== previous.usageRefreshInterval
+		) {
+			applyResetConsent();
 		}
 		pending = pending.then(async () => {
 			if (policiesChanged) await applyPolicies();

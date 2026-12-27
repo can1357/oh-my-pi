@@ -18,7 +18,7 @@ import type {
 } from "../usage";
 import { isRecord } from "../utils";
 import { normalizeCodexBaseUrl } from "./openai-codex-base-url";
-import { listCodexResetCredits } from "./openai-codex-reset";
+import { codexSavedResetExpiresAt, listCodexResetCredits } from "./openai-codex-reset";
 import {
 	buildUsageAmount as buildCounterAmount,
 	HOUR_MS,
@@ -970,6 +970,7 @@ export const codexRankingStrategy: CredentialRankingStrategy = {
 			secondary: findLimit("secondary"),
 		};
 	},
+	savedResetExpiresAt: codexSavedResetExpiresAt,
 	windowDefaults: { primaryMs: 60 * 60 * 1000, secondaryMs: 7 * 24 * 60 * 60 * 1000 },
 	hasPriorityBoost(primary, primaryUncapped = false, context) {
 		// Chat plans can omit an uncapped primary window while retaining their
