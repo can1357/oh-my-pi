@@ -123,15 +123,24 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 					align="start"
 					items={() => {
 						rev();
-						return model.choices.map((choice): TspMenuItem => {
+						const items: TspMenuItem[] = [];
+						if (model.toggle) {
+							items.push({
+								id: "toggle",
+								label: model.toggle.label,
+								checked: model.toggleChecked,
+							});
+						}
+						for (const choice of model.choices) {
 							const detail = choice.detail ?? choice.meta;
-							return {
+							items.push({
 								id: choice.id,
 								label: choice.label,
 								...(detail ? { detail } : {}),
 								...(choice.disabled !== undefined ? { disabled: choice.disabled || true } : {}),
-							};
-						});
+							});
+						}
+						return items;
 					}}
 				/>
 			</buttons>

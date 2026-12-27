@@ -44,6 +44,13 @@ export interface PlanReviewSlider {
 	onChange?(index: number): void;
 }
 
+/** An in-place checkable option row (e.g. orchestrate execution). */
+export interface PlanReviewToggle {
+	readonly label: string;
+	readonly checked: boolean;
+	onChange?(checked: boolean): void;
+}
+
 /** What the review reports to its owner. */
 export interface PlanReviewCallbacks {
 	/** An option was committed (an approval choice or Refine); the review stays up, locked. */
@@ -72,6 +79,8 @@ export interface PlanReviewOptions {
 	readonly helpText?: string;
 	readonly initialIndex?: number;
 	readonly slider?: PlanReviewSlider;
+	/** A checkable row above the approval choices. */
+	readonly toggle?: PlanReviewToggle;
 	/** The external editor's key as the hints name it (`ctrl+e`). */
 	readonly externalEditorLabel?: string;
 	readonly annotationState?: PlanReviewAnnotationState;
@@ -102,8 +111,9 @@ export interface ReviewSection extends PlanSection {
 	annotations: PlanAnnotation[];
 }
 
-/** One option row: Refine, an approval choice or Save. */
+/** One option row: a toggle, Refine, an approval choice or Save. */
 export type PlanOption =
+	| { readonly kind: "toggle"; readonly toggle: PlanReviewToggle }
 	| { readonly kind: "refine"; readonly id: string; readonly label: string }
 	| { readonly kind: "approve"; readonly choice: PlanReviewOverlayChoice }
 	| { readonly kind: "save" };
@@ -158,6 +168,8 @@ export class PlanReviewModel {
 	readonly cancelKey: string;
 	readonly slider: PlanReviewSlider | undefined;
 	sliderIndex = 0;
+	readonly toggle: PlanReviewToggle | undefined;
+	toggleChecked = false;
 	hasFeedback = false;
 	selected: number;
 	focus: PlanFocus = "actions";
@@ -211,7 +223,10 @@ export class PlanReviewModel {
 			this.slider = options.slider;
 			this.sliderIndex = Math.max(0, Math.min(options.slider.index, options.slider.segments.length - 1));
 		}
-		this.selected = this.#coerce(options.initialIndex ?? 0);
+		this.toggle = options.toggle;
+		if (options.toggle) this.toggleChecked = options.toggle.checked === true;
+		const initialIndex = options.initialIndex ?? this.entries().findIndex(entry => entry.kind !== "toggle");
+		this.selected = this.#coerce(initialIndex < 0 ? 0 : initialIndex);
 		this.#setSections(plan);
 		this.#restore(options.annotationState);
 		if ((options.annotationState?.annotations.length ?? 0) > 0) this.#feedbackChanged();
@@ -613,8 +628,10 @@ export class PlanReviewModel {
 		if (hasFeedback === this.hasFeedback) return;
 		this.hasFeedback = hasFeedback;
 		if (!this.refine) return;
-		// Refine arrives preselected; when it leaves, the cursor keeps its option.
-		this.selected = hasFeedback ? 0 : this.#coerce(Math.max(0, this.selected - 1));
+		// Refine arrives preselected; when it leaves, the cursor keeps its option (never the toggle above it).
+		const refineIndex = this.toggle ? 1 : 0;
+		if (hasFeedback) this.selected = this.#coerce(refineIndex);
+		else this.selected = this.#coerce(this.selected > refineIndex ? this.selected - 1 : this.selected);
 		this.hovered = undefined;
 	}
 
@@ -696,9 +713,13 @@ export class PlanReviewModel {
 
 	// ─── Options ────────────────────────────────────────────────────────────
 
-	/** The option rows: Refine (while the plan has feedback), the approval choices, Save. */
+	/**
+	 * The option rows: the toggle (when offered), Refine (while the plan has feedback), the approval choices,
+	 * Save.
+	 */
 	entries(): PlanOption[] {
 		const entries: PlanOption[] = [];
+		if (this.toggle) entries.push({ kind: "toggle", toggle: this.toggle });
 		if (this.hasFeedback && this.refine) entries.push({ kind: "refine", ...this.refine });
 		for (const choice of this.choices) entries.push({ kind: "approve", choice });
 		if (this.callbacks.onSave) entries.push({ kind: "save" });
@@ -754,6 +775,7 @@ export class PlanReviewModel {
 	/** An option's label and its dim meta. */
 	entryLabel(entry: PlanOption): { label: string; meta?: string } {
 		if (entry.kind === "approve") return { label: entry.choice.label, meta: entry.choice.meta };
+		if (entry.kind === "toggle") return { label: entry.toggle.label };
 		return { label: entry.kind === "refine" ? entry.label : "Save" };
 	}
 
@@ -766,7 +788,8 @@ export class PlanReviewModel {
 	#runEntry(index: number): void {
 		const entry = this.entries()[index];
 		if (!entry || this.isDisabled(index)) return;
-		if (entry.kind === "save") this.callbacks.onSave?.(this.content());
+		if (entry.kind === "toggle") this.flipToggle();
+		else if (entry.kind === "save") this.callbacks.onSave?.(this.content());
 		else if (entry.kind === "refine") this.#commit(entry.id, entry.label);
 		else this.#commit(entry.choice.id, entry.choice.label);
 	}
@@ -783,6 +806,21 @@ export class PlanReviewModel {
 	#cancel(): void {
 		this.committed = true;
 		this.callbacks.onCancel();
+	}
+
+	/** Flip the toggle row, reporting through its `onChange`; no-op when committed or absent. */
+	flipToggle(): void {
+		if (this.committed || !this.toggle) return;
+		this.toggleChecked = !this.toggleChecked;
+		this.toggle.onChange?.(this.toggleChecked);
+		this.touch();
+	}
+
+	/** Sync the toggle's checked state without reporting it; no-op when unchanged. */
+	setToggleChecked(checked: boolean): void {
+		if (this.committed || !this.toggle || this.toggleChecked === checked) return;
+		this.toggleChecked = checked;
+		this.touch();
 	}
 
 	// ─── Owner API ──────────────────────────────────────────────────────────
@@ -956,6 +994,10 @@ export class PlanReviewModel {
 		}
 		if (isDownKey(id, text)) return this.#moveSelection(1);
 		if (id === "enter") return this.#runEntry(this.selected);
+		if (id === "space" || text === " ") {
+			if (this.entries()[this.selected]?.kind === "toggle") this.flipToggle();
+			return;
+		}
 		this.#scrollKey(id, text);
 	}
 
@@ -1315,6 +1357,7 @@ export class PlanReviewModel {
 	action(leaf: string, act: string): void {
 		if (this.committed || this.annotating || this.chooser) return;
 		if (leaf === "more") {
+			if (this.toggle && act === "toggle") return this.flipToggle();
 			const choice = this.choices.find(candidate => candidate.id === act);
 			if (choice && choice.disabled === undefined) this.#commit(choice.id, choice.label);
 		} else if (leaf === "model") {

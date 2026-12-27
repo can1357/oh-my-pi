@@ -21,6 +21,7 @@ import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extens
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { renderOrchestrateNotice } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { HookSelectorSlider } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/hook-selector";
 import type { PlanReviewAnnotationState } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/plan-review-overlay";
@@ -33,7 +34,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { formatNumber, TempDir } from "@oh-my-pi/pi-utils";
-import { PlanReviewModel } from "../src/ui/overlays/panels/plan-review-model";
+import { PlanReviewModel, type PlanReviewToggle } from "../src/ui/overlays/panels/plan-review-model";
 import { initTheme } from "../src/ui/theme/service";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
@@ -534,6 +535,33 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(mode.planModeEnabled).toBe(true);
 			expect(prompt).not.toHaveBeenCalled();
 			expect(mode.shell.overlays.open()).toBe(false);
+		});
+
+		it("mirrors the orchestrate checkbox to writers and executes their enabled pick with the notice", async () => {
+			const plan = "# Retire a worker\n\nDrain it before shutdown.";
+			await planReady(plan);
+			vi.spyOn(session, "getEnabledToolNames").mockReturnValue(["read", "task"]);
+			vi.spyOn(session, "restoreNonMCPToolPresentation").mockResolvedValue();
+			stubClear();
+			const prompt = stubPrompt();
+			const host = await startHost(mode);
+			const { settled } = await openReview();
+			const writer = await joinWelcomed(host.link);
+			const { request } = await writer.expect("ui-request");
+			if (request.kind !== "select") throw new Error("expected plan choices");
+			const labels = (options: Array<string | { label: string }>) =>
+				options.map(option => (typeof option === "string" ? option : option.label));
+			expect(labels(request.options)).toContain("Orchestrate execution: off");
+			writer.send({ t: "ui-response", reqId: request.reqId, value: "Orchestrate execution: off" });
+			const changed = (await writer.until("ui-request")).request;
+			if (changed.kind !== "select") throw new Error("expected refreshed plan choices");
+			expect(labels(changed.options)).toContain("Orchestrate execution: on");
+			expect(labels(changed.options)).not.toContain("Orchestrate execution: off");
+			writer.send({ t: "ui-response", reqId: changed.reqId, value: "Approve and execute" });
+			await settled;
+			expect(prompt.mock.calls.find(isPlanApprovedCall)?.[0]).toContain(
+				renderOrchestrateNotice({ tools: ["read", "task"] }),
+			);
 		});
 
 		it("saves from a writer without resolving the plan or opening a local path picker", async () => {
@@ -1670,6 +1698,192 @@ describe("InteractiveMode plan review rendering", () => {
 			const saved = path.join(tempDir.path(), ".omp", "plans", "AUTOSAVE_PLAN.md");
 			expect(await Bun.file(saved).text()).toBe("# Plan\n\nAutosave me.");
 		}
+	});
+
+	describe("orchestrate execution toggle", () => {
+		const notice = renderOrchestrateNotice({ tools: ["read", "task"] });
+
+		function enableTask(): void {
+			vi.spyOn(session, "getEnabledToolNames").mockReturnValue(["read", "task"]);
+			vi.spyOn(session, "restoreNonMCPToolPresentation").mockResolvedValue();
+		}
+
+		it("offers the checkbox and reports orchestrate false only when task is enabled", async () => {
+			await planReady();
+			contextUsage(undefined);
+			enableTask();
+			const prompt = stubPrompt();
+			const seen: Array<PlanReviewToggle | undefined> = [];
+			vi.spyOn(mode, "showPlanReview").mockImplementation(async (_plan, _title, _options, _dialog, extra) => {
+				seen.push(extra?.toggle);
+				return "keep";
+			});
+			const events = observeExtensionEvents(session);
+
+			await approve();
+
+			const requested = events.find(
+				(event): event is PlanReviewRequestedEvent => event.type === "plan_review_requested",
+			);
+			expect(requested?.orchestrate).toBe(false);
+			expect(seen[0]).toMatchObject({ label: "Orchestrate execution", checked: false });
+			expect(prompt.mock.calls.find(isPlanApprovedCall)?.[0]).not.toContain(notice);
+		});
+
+		it("hides the checkbox without task and refuses remote orchestrate input", async () => {
+			await planReady();
+			contextUsage(undefined);
+			vi.spyOn(session, "getEnabledToolNames").mockReturnValue(["read"]);
+			stubPrompt();
+			const seen: Array<PlanReviewToggle | undefined> = [];
+			const show = mode.showPlanReview.bind(mode);
+			vi.spyOn(mode, "showPlanReview").mockImplementation((plan, title, options, dialog, extra) => {
+				seen.push(extra?.toggle);
+				return show(plan, title, options, dialog, extra);
+			});
+			let refused: boolean | undefined;
+			let accepted: boolean | undefined;
+			const recorder = planReviewRecorder("no-task", (event, ctx) => {
+				refused = ctx.resolvePlanReview(event.reviewId, "execute", { orchestrate: true });
+				accepted = ctx.resolvePlanReview(event.reviewId, "keep");
+			});
+			await loadExtensions(recorder.extension);
+
+			await approve();
+
+			expect("orchestrate" in recorder.requested[0]!).toBe(false);
+			expect(seen[0]).toBeUndefined();
+			expect(refused).toBe(false);
+			expect(accepted).toBe(true);
+		});
+
+		it("refuses orchestrate with a role before moving the tier", async () => {
+			await openTieredPlanReview();
+			vi.spyOn(session, "getEnabledToolNames").mockReturnValue(["read"]);
+			let refused: boolean | undefined;
+			let accepted: boolean | undefined;
+			let optionsAfterRefusal: PlanReviewRequestedEvent["options"] | undefined;
+			const recorder = planReviewRecorder("no-task-tier", (event, ctx) => {
+				refused = ctx.resolvePlanReview(event.reviewId, "execute", { role: "slow", orchestrate: true });
+				optionsAfterRefusal = ctx.getPendingPlanReview()?.options;
+				accepted = ctx.resolvePlanReview(event.reviewId, "keep", { role: "slow" });
+			});
+			await loadExtensions(recorder.extension);
+
+			await approve();
+			const resolved = await recorder.resolved;
+
+			expect("orchestrate" in recorder.requested[0]!).toBe(false);
+			expect(refused).toBe(false);
+			expect(optionsAfterRefusal).toEqual(recorder.requested[0]?.options);
+			expect(accepted).toBe(true);
+			expect(resolved).toMatchObject({ choice: "keep", by: "extension" });
+			expect("orchestrate" in resolved).toBe(false);
+		});
+
+		it.each(["execute", "compact", "keep"] as const)(
+			"puts the notice in the approved prompt for %s when the checkbox is checked",
+			async choice => {
+				await planReady("# Plan\n\nDo the thing.");
+				contextUsage(undefined);
+				enableTask();
+				const prompt = stubPrompt();
+				if (choice === "execute") stubClear();
+				if (choice === "compact") vi.spyOn(mode, "handleCompactCommand").mockResolvedValue("ok");
+				let toggle: PlanReviewToggle | undefined;
+				vi.spyOn(mode, "showPlanReview").mockImplementation(async (_plan, _title, _options, _dialog, extra) => {
+					toggle = extra?.toggle;
+					extra?.toggle?.onChange?.(true);
+					return choice;
+				});
+
+				await approve();
+
+				const call = prompt.mock.calls.find(isPlanApprovedCall);
+				expect(toggle).toMatchObject({ label: "Orchestrate execution", checked: false });
+				expect(call?.[0]).toContain(notice);
+				expect(call?.[1]).toEqual({ synthetic: true });
+			},
+		);
+
+		it("leaves the notice out when the checkbox stays unchecked", async () => {
+			await planReady();
+			contextUsage(undefined);
+			enableTask();
+			const prompt = stubPrompt();
+			pick("keep");
+
+			await approve();
+
+			const call = prompt.mock.calls.find(isPlanApprovedCall);
+			expect(call?.[0]).not.toContain(notice);
+			expect(call?.[1]).toEqual({ synthetic: true });
+		});
+
+		it("queues the orchestrated plan as a synthetic follow-up when a turn is in flight", async () => {
+			await planReady();
+			contextUsage(undefined);
+			enableTask();
+			let streaming = false;
+			Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
+			vi.spyOn(session, "abort").mockResolvedValue();
+			vi.spyOn(session, "prompt").mockRejectedValue(new AgentBusyError());
+			const followUp = vi.spyOn(session, "followUp").mockResolvedValue();
+			vi.spyOn(mode, "showPlanReview").mockImplementation(async (_plan, _title, _options, _dialog, extra) => {
+				extra?.toggle?.onChange?.(true);
+				streaming = true;
+				return "keep";
+			});
+
+			await approve();
+
+			expect(followUp).toHaveBeenCalledTimes(1);
+			const [text, images, options] = followUp.mock.calls[0]!;
+			expect(text).toContain(notice);
+			expect(images).toBeUndefined();
+			expect(options).toEqual({ synthetic: true });
+		});
+
+		it("round-trips the checkbox through extension requests and resolved events", async () => {
+			await planReady();
+			contextUsage(undefined);
+			enableTask();
+			const prompt = stubPrompt();
+			let seenOrchestrate: boolean | undefined;
+			let accepted: boolean | undefined;
+			const recorder = planReviewRecorder("orchestrate", (event, ctx) => {
+				seenOrchestrate = event.orchestrate;
+				accepted = ctx.resolvePlanReview(event.reviewId, "keep", { orchestrate: true });
+			});
+			await loadExtensions(recorder.extension);
+
+			await approve();
+			const resolved = await recorder.resolved;
+
+			expect(seenOrchestrate).toBe(false);
+			expect(accepted).toBe(true);
+			expect(resolved).toMatchObject({ choice: "keep", by: "extension", orchestrate: true });
+			expect(prompt.mock.calls.find(isPlanApprovedCall)?.[0]).toContain(notice);
+		});
+
+		it("toggles and approves from the real overlay keys", async () => {
+			await planReady();
+			contextUsage(undefined);
+			enableTask();
+			const prompt = stubPrompt();
+			stubClear();
+			onOverlayShown(() => {
+				pressKey(mode.shell, "k");
+				pressKey(mode.shell, "enter");
+				pressKey(mode.shell, "j");
+				pressKey(mode.shell, "enter");
+			});
+
+			await approve();
+
+			expect(prompt.mock.calls.find(isPlanApprovedCall)?.[0]).toContain(notice);
+			expect(mode.shell.overlays.open()).toBe(false);
+		});
 	});
 
 	describe("openPlanReview (manual /plan-review)", () => {

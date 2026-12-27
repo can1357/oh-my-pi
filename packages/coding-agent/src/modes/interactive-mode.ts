@@ -109,6 +109,7 @@ import { prePlanJournalData, readPrePlanJournalData } from "../plan-mode/journal
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
+import { renderOrchestrateNotice } from "./magic-keywords";
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
 import type { AgentHubRegistry } from "../registry/agent-hub-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -506,7 +507,7 @@ import type { SecretPasteAnswer, SecretPasteQuestion } from "../ui/overlays/pane
 import { SpotlightSheet, spotlightOverlay } from "../ui/overlays/panels/spotlight-sheet";
 import { renderAssistantText } from "../ui/transcript/messages/assistant-message";
 import { setActiveTodoDescriptions } from "../ui/tools/todo";
-import { PlanReviewModel } from "../ui/overlays/panels/plan-review-model";
+import { PlanReviewModel, type PlanReviewToggle } from "../ui/overlays/panels/plan-review-model";
 import { PLAN_SAVE_SHEET, PlanSave } from "../ui/overlays/panels/plan-save";
 import { SESSION_INFO_SHEET, SessionInfo } from "../ui/overlays/panels/session-info";
 import { JOBS_SHEET, JobsPanel } from "../ui/overlays/pickers/jobs-panel";
@@ -1501,6 +1502,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				remote?: { choice: PlanReviewChoice; feedback?: string };
 				/** Applies a remote tier pick; false for an unknown/disabled tier. Undefined when the slider is hidden. */
 				selectTier?: (role: string, choice: PlanReviewChoice) => boolean;
+				/** Applies a remote orchestrate checkbox pick; undefined when the review offers no checkbox. */
+				setOrchestrate?: (checked: boolean) => void;
 				/** A remote Save: writes the plan to its default file name; the review stays open. */
 				save: () => void;
 		  }
@@ -5197,7 +5200,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			/** Called once, with the settled choice, when the review overlay is hidden. */
 			onClose?: (choice: string | undefined) => void;
 		},
-		extra?: { slider?: HookSelectorSlider },
+		extra?: { slider?: HookSelectorSlider; toggle?: PlanReviewToggle },
 	): Promise<string | undefined> {
 		this.#hidePlanReview();
 		const pending = this.#pendingPlanReview;
@@ -5232,6 +5235,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				...(dialogOptions?.helpText ? { helpText: dialogOptions.helpText } : {}),
 				...(dialogOptions?.initialIndex !== undefined ? { initialIndex: dialogOptions.initialIndex } : {}),
 				...(extra?.slider ? { slider: extra.slider } : {}),
+				...(extra?.toggle ? { toggle: extra.toggle } : {}),
 				...(externalEditorKey
 					? { externalEditorLabel: actionKey("app.editor.external", this.keybindings), externalEditorKey }
 					: {}),
@@ -5289,12 +5293,13 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/**
 	 * Answer the open plan review as if the operator picked `choice` (backs `ctx.resolvePlanReview`). `input.role`
-	 * moves an approval's execution tier first; `save` writes the plan and leaves the review open.
+	 * moves an approval's execution tier first; `input.orchestrate` sets the review's orchestrate checkbox (false
+	 * when the review offers no checkbox); `save` writes the plan and leaves the review open.
 	 */
 	resolvePlanReview(
 		reviewId: string,
 		choice: PlanReviewChoice,
-		input?: { feedback?: string; role?: string },
+		input?: { feedback?: string; role?: string; orchestrate?: boolean },
 	): boolean {
 		const pending = this.#pendingPlanReview;
 		const pick = this.#planReviewPick;
@@ -5303,6 +5308,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!option) return false;
 		const feedback = input?.feedback;
 		if (choice === "refine" && !feedback?.trim()) return false;
+		const orchestrate = input?.orchestrate;
+		// Validate the checkbox before the role branch: selectTier has visible side effects.
+		if (orchestrate !== undefined && (pending.request.orchestrate === undefined || !pending.setOrchestrate))
+			return false;
 		if (input?.role !== undefined) {
 			// The tier decides availability (keep-context is measured against its window).
 			const approves = choice === "execute" || choice === "compact" || choice === "keep";
@@ -5310,6 +5319,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		} else if (option.disabled) {
 			return false;
 		}
+		if (orchestrate !== undefined) pending.setOrchestrate?.(orchestrate);
 		if (choice === "save") {
 			pending.save();
 			return true;
@@ -5592,6 +5602,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			preserveContext?: boolean;
 			compactBeforeExecute?: boolean;
 			executionModel?: ResolvedRoleModel;
+			orchestrate?: boolean;
 			reviewOwner: object;
 		},
 	): Promise<boolean> {
@@ -5643,11 +5654,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		// Force-enable `read` so the durable local:// plan stays reachable.
-		const executionTools = previousPresentation.enabled.includes("read")
+		const presentedTools = previousPresentation.enabled.includes("read")
 			? previousPresentation.enabled
 			: [...previousPresentation.enabled, "read"];
 		await this.session.restoreNonMCPToolPresentation(
-			executionTools,
+			presentedTools,
 			previousPresentation.mounted,
 			previousPresentation.registered,
 		);
@@ -5699,11 +5710,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		this.session.markPlanReferenceSent();
+		const executionTools = this.session.getEnabledToolNames();
+		const orchestrateNotice =
+			options.orchestrate === true && executionTools.includes("task")
+				? renderOrchestrateNotice({ tools: executionTools })
+				: undefined;
 		const planModePrompt = prompt.render(planModeApprovedPrompt, {
 			planFilePath: options.planFilePath,
 			planContent,
 			contextPreserved: options.preserveContext === true,
-			tools: this.session.getEnabledToolNames(),
+			tools: executionTools,
+			orchestrateNotice,
 		});
 		// Hide right before the execution turn queues (#5688): the prompt blocks for the whole run, and earlier
 		// restored focus could let keystrokes submit ahead of it. The owner-bound hide is idempotent.
@@ -6355,6 +6372,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#notifyModeChanged();
 		}
 
+		const orchestrateAvailable = this.session.getEnabledToolNames().includes("task");
+		let orchestrate = false;
 		// Model-tier slider picking the role model that executes the plan: starts on `default`, hidden for one tier.
 		const cycle = this.session.getRoleModelCycle(cfgCycleOrder.get(this.session.settings));
 		const defaultTierIndex = cycle ? cycle.models.findIndex(entry => entry.role === "default") : -1;
@@ -6427,6 +6446,14 @@ export class InteractiveMode implements InteractiveModeContext {
 						...(entry.explicitThinkingLevel && entry.thinkingLevel ? { thinkingLevel: entry.thinkingLevel } : {}),
 					}))
 				: undefined,
+			...(orchestrateAvailable ? { orchestrate } : {}),
+		};
+		const setOrchestrate = (checked: boolean): void => {
+			if (!orchestrateAvailable || orchestrate === checked) return;
+			orchestrate = checked;
+			request.orchestrate = checked;
+			this.#planReview?.setToggleChecked(checked);
+			refreshGuestReview();
 		};
 		const reviewId = request.reviewId;
 		// Save writes the plan as it stands (in-overlay edits, else the file) and leaves the review open.
@@ -6455,6 +6482,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						return true;
 					}
 				: undefined,
+			setOrchestrate: orchestrateAvailable ? setOrchestrate : undefined,
 		};
 		const pending = this.#pendingPlanReview;
 		// Bind the mirror to this room and review, not a successor. Replacing its request ID on an
@@ -6473,7 +6501,11 @@ export class InteractiveMode implements InteractiveModeContext {
 				.filter(entry => entry.kind !== "approve" || entry.choice.disabled === undefined);
 			const choices = entries.map(entry => {
 				const { label, meta } = model.entryLabel(entry);
-				return { label, description: entry.kind === "approve" ? (entry.choice.detail ?? meta) : undefined };
+				const choiceLabel = entry.kind === "toggle" ? `${label}: ${model.toggleChecked ? "on" : "off"}` : label;
+				return {
+					label: choiceLabel,
+					description: entry.kind === "approve" ? (entry.choice.detail ?? meta) : undefined,
+				};
 			});
 			const tier = slider?.segments[selectedTierIndex];
 			const heading = tier ? `${details.title} (${tier.label}: ${tier.detail})` : details.title;
@@ -6496,6 +6528,10 @@ export class InteractiveMode implements InteractiveModeContext {
 					return;
 				}
 				const entry = entries[choices.findIndex(choice => choice.label === answer.value)];
+				if (entry?.kind === "toggle") {
+					model.flipToggle(); // onChange -> setOrchestrate -> refreshGuestReview
+					return;
+				}
 				if (entry?.kind === "save") pending.save();
 				else if (entry?.kind === "approve") {
 					// Read after the overlay's write, and pin these bytes: finalization must
@@ -6560,11 +6596,17 @@ export class InteractiveMode implements InteractiveModeContext {
 						sessionId: reviewSessionId,
 						choice: request.options.find(option => option.id === closedWith)?.id,
 						by: pending.remote ? "extension" : "local",
+						...(request.orchestrate !== undefined ? { orchestrate: request.orchestrate } : {}),
 					} as const;
 					void requestDelivered.promise.then(() => extensionRunner.emit(resolved));
 				},
 			},
-			{ slider },
+			{
+				slider,
+				toggle: orchestrateAvailable
+					? { label: "Orchestrate execution", checked: orchestrate, onChange: setOrchestrate }
+					: undefined,
+			},
 		);
 		refreshGuestReview();
 		options?.onOpened?.();
@@ -6614,6 +6656,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					preserveContext: choice !== "execute",
 					compactBeforeExecute: choice === "compact",
 					executionModel,
+					orchestrate,
 					reviewOwner: pending,
 				});
 				if (executionDispatched) this.#planReviewAnnotationState.delete(annotationStateKey);
