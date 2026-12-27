@@ -822,6 +822,64 @@ describe("lsp regressions", () => {
 			expect(textResult(status)).toContain("file-scoped-linter");
 		});
 
+		describe("with a linter both on PATH and in the project", () => {
+			let shared: string;
+			let file: string;
+			let pathLinter: string;
+			let projectLinter: string;
+			let originalPath: string | undefined;
+			let spawned: BunSpawnCall[];
+
+			beforeEach(async () => {
+				const launcher = process.platform === "win32" ? "biome.exe" : "biome";
+				shared = path.join(fixture.path(), "shared");
+				fs.mkdirSync(shared);
+				process.env.TEMP = shared;
+				pathLinter = path.join(fixture.path(), "bin", launcher);
+				projectLinter = path.join(project, "node_modules", ".bin", launcher);
+				fs.mkdirSync(path.dirname(pathLinter));
+				fs.writeFileSync(pathLinter, "", { mode: 0o755 });
+				fs.mkdirSync(path.dirname(projectLinter), { recursive: true });
+				await Bun.write(path.join(project, "package.json"), "{}");
+				await Bun.write(path.join(project, "biome.json"), "{}");
+				file = path.join(project, "a.css");
+				await Bun.write(file, "a {}\n");
+				originalPath = process.env.PATH;
+				process.env.PATH = path.dirname(pathLinter);
+				spawned = [];
+				recordBunSpawn(spawned, () => ({ stdout: '{"diagnostics":[]}' }));
+			});
+
+			afterEach(() => restoreEnvValue("PATH", originalPath));
+
+			/** The linter binary that diagnostics of `file` run for a session at `root`. */
+			async function linterRunFrom(root: string): Promise<string | undefined> {
+				spawned.length = 0;
+				await runLsp({ action: "diagnostics", file }, root);
+				return spawned[0]?.cmd[0];
+			}
+
+			it.each([
+				{ first: "a session outside the project", outsideFirst: true },
+				{ first: "the project's own session", outsideFirst: false },
+			])("runs the binary each session's source policy resolves when $first lints first", async row => {
+				fs.writeFileSync(projectLinter, "", { mode: 0o755 });
+				const sessions = [
+					{ root: shared, linter: pathLinter },
+					{ root: project, linter: projectLinter },
+				];
+				if (!row.outsideFirst) sessions.reverse();
+				for (const { root, linter } of [...sessions, ...sessions]) expect(await linterRunFrom(root)).toBe(linter);
+			});
+
+			it("runs a linter installed in the project once a reload rereads the config", async () => {
+				expect(await linterRunFrom(project)).toBe(pathLinter);
+				fs.writeFileSync(projectLinter, "", { mode: 0o755 });
+				await runLsp({ action: "reload" }, project);
+				expect(await linterRunFrom(project)).toBe(projectLinter);
+			});
+		});
+
 		it("reports write-time diagnostics from the file's project when cwd is a shared root", async () => {
 			const file = path.join(project, "file.omp-root-probe");
 			const write = createLspWritethrough(os.tmpdir(), { enableDiagnostics: true });

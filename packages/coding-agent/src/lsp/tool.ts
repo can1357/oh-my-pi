@@ -672,7 +672,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					try {
 						throwIfAborted(signal);
 						if (serverConfig.createClient) {
-							const linterClient = getLinterClient(serverName, serverConfig, workspaceRoot);
+							const linterClient = getLinterClient(serverConfig, workspaceRoot);
 							const diagnostics = await linterClient.lint(documentPath, signal);
 							allDiagnostics.push(...diagnostics);
 							succeededServers++;

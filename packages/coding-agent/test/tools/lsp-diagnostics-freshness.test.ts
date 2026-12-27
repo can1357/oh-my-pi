@@ -653,7 +653,7 @@ describe("LSP diagnostics freshness", () => {
  * with the budget shrunk so the bound is observable in milliseconds.
  */
 describe("diagnostics pipeline wall-clock budget", () => {
-	/** Diagnostics from linter `name` (unique: getLinterClient caches by `serverName:cwd`) under `budgetMs`. */
+	/** Diagnostics from linter `name` under `budgetMs`. */
 	function lintWith(name: string, lint: LinterClient["lint"], budgetMs: number) {
 		const config: ServerConfig = {
 			command: name,

@@ -8,16 +8,23 @@ export { BiomeClient } from "./biome-client";
 export { LspLinterClient } from "./lsp-linter-client";
 export { SwiftLintClient } from "./swiftlint-client";
 
-// Cache of linter clients by server name + cwd
-const clientCache = new Map<string, LinterClient>();
+/**
+ * Linter clients per config object, then cwd. Each source policy loads its own config objects, so a
+ * client never runs a binary another policy resolved, and a client goes away with the config a reload replaces.
+ */
+const clientCache = new WeakMap<ServerConfig, Map<string, LinterClient>>();
 
 /** Get or create a linter client; uses the server's custom factory if provided, otherwise LSP. */
-export function getLinterClient(serverName: string, config: ServerConfig, cwd: string): LinterClient {
-	const key = `${serverName}:${cwd}`;
-	let client = clientCache.get(key);
+export function getLinterClient(config: ServerConfig, cwd: string): LinterClient {
+	let byCwd = clientCache.get(config);
+	if (!byCwd) {
+		byCwd = new Map();
+		clientCache.set(config, byCwd);
+	}
+	let client = byCwd.get(cwd);
 	if (!client) {
 		client = config.createClient ? config.createClient(config, cwd) : LspLinterClient.create(config, cwd);
-		clientCache.set(key, client);
+		byCwd.set(cwd, client);
 	}
 	return client;
 }
