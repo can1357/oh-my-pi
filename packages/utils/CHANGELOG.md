@@ -2,14 +2,17 @@
 
 ## [Unreleased]
 
+## [19.8.15] - 2026-12-27
 
 ### Added
 
-- Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+- Added `isProjectTrusted()` to check whether a project is trusted and `distrustProject()` to revoke that trust.
+- Added `configBaseDir()` to get the base configuration directory.
+- Added `LRUCache.entries()` to iterate over cached key-value pairs ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
 
-- Fixed a limited login coming back after a minute, or hours early, when the provider stated its wait in several units, such as `try again in 6m50.832s` or `resets in 9d 7h` ([#24423](https://github.com/can1357/oh-my-pi/pull/24423) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed login retries that occurred too early when a provider reported a rate-limit wait time in multiple units, such as minutes and seconds or days and hours ([#24423](https://github.com/can1357/oh-my-pi/pull/24423) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.13] - 2026-12-24
 
