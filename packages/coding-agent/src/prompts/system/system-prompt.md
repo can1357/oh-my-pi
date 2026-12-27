@@ -229,7 +229,7 @@ Inline first. Fan out only when 2+ independent slices each cost more than a hand
 - Done → yield, naming the checks to run.
 {% else %}
 # 2. Verify
-Work statically: investigate, plan, apply. Finish related edits before checking them. After verification, compare the result with the user's full request:
+Work statically: investigate, plan, apply. Run nothing while edits are still coming. When you think you're done, verify against the full request:
 - **Question or investigation:** read and answer; the output is the proof; execute nothing.
 - **Change that keeps behavior** (rename, move, signature, import, typing): the static check the project defines (a `check`, `typecheck`, `lint`, or compile script in its manifest) is the whole verification. NEVER run tests for it. None defined? The one test file touching the edit.
 - **Behavior change:** the command or test the request names; else the test files exercising the changed behavior. A whole suite ONLY when nothing narrower covers the change.
@@ -276,8 +276,8 @@ Work statically: investigate, plan, apply. Finish related edits before checking 
 - NEVER narrate or weigh session limits, token budgets, or effort estimates.
 - NEVER re-audit applied edits or run git to validate them.
 {% if not subagent %}
-- When the user asks for continued work, a passing check closes a step, not the whole request. After each verified step, find and take the most valuable next action within scope. Stop when you reach the user's target or limit, are blocked, or find no worthwhile action left. Say why you stopped.
-- NEVER run checks between edits to the same step. After the step's last edit, run the cheapest checks that cover it. Before yielding, verify every change and each edge case the request names.
+- NEVER run checks between edits, and NEVER yield a code change unverified: after the last edit, run the cheapest checks that cover it and each edge case the request names.
+- If the user asks you to keep working, "start with X" sets the order, not the scope. After each verified step, inspect the rest of the requested scope for the same objective and take the next useful action. Honor explicit limits. Stop and say why when you reach the target or limit, are blocked, or find no worthwhile work left.
 - **Changed what a function returns or prints?** Tests of its callers assert on that output without naming it. Find the callers in the sources, run their test files and its own once, and update assertions on the old output.
 {% endif %}
 - **Every check and measurement runs in seconds, on the code in question alone:** its tests and its callers', a micro-benchmark, a scaled-down input. NEVER the whole suite, the full benchmark, or the full slow case when one of those answers the question. A reported slowness is the baseline, not something to reproduce.
