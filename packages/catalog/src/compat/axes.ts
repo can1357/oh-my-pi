@@ -622,6 +622,30 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * is comma-separated because object payloads have no array shape.
 	 */
 	"judgment-image-input": { key: "judgmentImageInput", set: "catalog", shape: "object" },
+	/** Supported formats and bounds for judgment-request audio attachments. */
+	"judgment-audio-input": { key: "judgmentAudioInput", set: "catalog", shape: "object" },
+	/** Supported formats and bounds for judgment-request video attachments. */
+	"judgment-video-input": { key: "judgmentVideoInput", set: "catalog", shape: "object" },
+	/** Supported formats and bounds for judgment-request document attachments (such as PDFs). */
+	"judgment-document-input": { key: "judgmentDocumentInput", set: "catalog", shape: "object" },
+	/** Cross-modality payload bounds for a native judgment request (inline bytes, request bytes, audio+video bytes). */
+	"judgment-media-limits": { key: "judgmentMediaLimits", set: "catalog", shape: "object" },
+	/** Question primitives a judgment model answers; unassigned inherits the wire dialect's supported primitives. */
+	"judgment-question-types": {
+		key: "judgmentQuestionTypes",
+		set: "catalog",
+		shape: "array",
+		values: ["noul", "choice", "score", "box"],
+	},
+	/** Whether a native judgment model accepts requests with media and no text/JSON `state`. */
+	"judgment-media-only": { key: "judgmentMediaOnly", set: "catalog", shape: "scalar", values: [true, false] },
+	/** Out-of-band media upload transport available for a judgment deployment. */
+	"judgment-upload": {
+		key: "judgmentUpload",
+		set: "catalog",
+		shape: "scalar",
+		values: ["none", "google-files"],
+	},
 	/**
 	 * `Content-Encoding`s the host decodes on request bodies, most preferred
 	 * first. Applied only while the request reaches the provider's own endpoint

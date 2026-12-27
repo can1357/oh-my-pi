@@ -1,31 +1,60 @@
 /**
  * {@link TextBackend} over a chat model: the bridge that lets any smol/tiny
  * LLM serve {@link TextJudge} when no native judgment provider is configured.
+ *
+ * Forwards only wire-verified inline image and audio blocks (never silently
+ * substituting transcripts, contact sheets, or text extractions for video or PDFs).
  */
 import { type } from "@oh-my-pi/omptype";
 import * as AIError from "../error";
 import { retryTransientCompletion } from "../oneshot-retry";
-import { sendsImageInputOnWire } from "../providers/vision-guard";
+import {
+	inlineMediaBudget,
+	sendsAudioInputOnWire,
+	sendsImageInputOnWire,
+	takesResponsesAudio,
+} from "../providers/vision-guard";
 import { completeSimple } from "../stream";
-import type { Api, AssistantMessage, Model, SimpleStreamOptions, Tool } from "../types";
+import type { Api, AssistantMessage, Model, SimpleStreamOptions, Tool, UserContentBlock } from "../types";
 import type { TextBackend, TextCompletion, TextPrompt } from "./text";
-import type { JudgeOptions } from "./types";
+import type { JudgeOptions, JudgmentCapabilities, JudgmentMediaInputBounds } from "./types";
 
-/**
- * Output budget for keyword replies. Sized against two independent constraints:
- *   - Backends that ignore `disableReasoning` still emit a thinking preamble
- *     (e.g. Qwen3 via llama.cpp catalogued `reasoning: false` but still thinking;
- *     Anthropic via LiteLLM/Vertex, whose `openai-completions` route downgrades a
- *     disabled request to the lowest reasoning effort instead of turning thinking
- *     off). The keyword must have room to land after that preamble (issue #4355).
- *   - Anthropic-dialect proxies reject `max_tokens <= thinking.budget_tokens`. The
- *     pinned lowest effort maps to at least Anthropic's 1024-token minimum budget,
- *     so the cap MUST comfortably exceed 1024 or every call 400s with
- *     `max_tokens must be greater than thinking.budget_tokens` (issue #8610).
- * `maxTokens` is a hard cap — non-thinking completions still return in a handful
- * of tokens.
- */
 export const JUDGMENT_CHAT_MAX_TOKENS = 4096;
+
+/** Exact audio MIME types encoded by `convertCompletionsAudio` without substituting an omission notice. */
+const CHAT_COMPLETIONS_AUDIO_MIMES = ["audio/wav", "audio/x-wav", "audio/wave", "audio/mpeg", "audio/mp3"] as const;
+
+/** Native audio MIME types encoded by `convertResponsesInputAudio`. */
+const RESPONSES_AUDIO_MIMES = ["audio/wav", "audio/mpeg", "audio/mp4", "audio/webm", "audio/ogg", "audio/pcm"] as const;
+
+/** Native audio MIME types accepted by Google chat APIs (`google-generative-ai`, `google-vertex`, `google-interactions`). */
+const GOOGLE_CHAT_AUDIO_MIMES = [
+	"audio/wav",
+	"audio/mp3",
+	"audio/mpeg",
+	"audio/mp4",
+	"audio/m4a",
+	"audio/aiff",
+	"audio/aac",
+	"audio/ogg",
+	"audio/flac",
+	"audio/opus",
+	"audio/webm",
+] as const;
+
+function chatAudioBounds(model: Model<Api>): JudgmentMediaInputBounds | undefined {
+	if (!sendsAudioInputOnWire(model)) return undefined;
+	if (model.api === "openai-completions") {
+		return { mimeTypes: CHAT_COMPLETIONS_AUDIO_MIMES };
+	}
+	if (takesResponsesAudio(model.api)) {
+		return { mimeTypes: RESPONSES_AUDIO_MIMES };
+	}
+	if (model.api === "google-generative-ai" || model.api === "google-vertex" || model.api === "google-interactions") {
+		return { mimeTypes: GOOGLE_CHAT_AUDIO_MIMES };
+	}
+	return undefined;
+}
 
 const SUBMIT_JUDGMENT: Tool = {
 	name: "submit_judgment",
@@ -39,20 +68,76 @@ export type ChatTextBackendOptions = Pick<SimpleStreamOptions, "apiKey" | "sessi
 	onAttempt?: (message: AssistantMessage) => void;
 };
 
+/** Resolve multimodal capabilities supported on the wire by a chat judgment model. */
+export function resolveChatJudgmentCapabilities(model: Model<Api>): JudgmentCapabilities {
+	const supportsImages = sendsImageInputOnWire(model);
+	const audio = chatAudioBounds(model);
+	const supportsAudio = audio !== undefined;
+	return {
+		modalities: {
+			...(supportsImages && { image: { supportsDetail: true } }),
+			...(audio && { audio }),
+		},
+		questionTypes: ["noul", "choice", "score"],
+		allowsMediaOnly: supportsImages || supportsAudio,
+		...(supportsAudio && { limits: { maxInlineBytes: inlineMediaBudget(model) } }),
+		upload: "none",
+	};
+}
+
 /** Chat completions with reasoning disabled, temperature 0, and transient-failure retry. */
 export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptions): TextBackend {
-	const supportsImages = sendsImageInputOnWire(model);
+	const capabilities = resolveChatJudgmentCapabilities(model);
+	const supportsImages = capabilities.modalities.image !== undefined;
+	const supportsAudio = capabilities.modalities.audio !== undefined;
 	return {
 		api: model.api,
 		provider: model.provider,
 		model: model.id,
+		capabilities,
 		...(supportsImages ? { supportsImages: true } : {}),
+		...(supportsAudio ? { supportsAudio: true } : {}),
 		parseRetries: 2,
 		async complete(prompt: TextPrompt, judge: JudgeOptions): Promise<TextCompletion> {
-			if (prompt.images?.length && !supportsImages) {
-				throw new AIError.ValidationError(
-					`Chat judgment backend ${model.provider}/${model.id} does not support image inputs`,
-				);
+			const contentBlocks: UserContentBlock[] = [{ type: "text", text: prompt.user }];
+			if (prompt.media?.length) {
+				for (const item of prompt.media) {
+					if (item.type === "image") {
+						if (!supportsImages) {
+							throw new AIError.ValidationError(
+								`Chat judgment backend ${model.provider}/${model.id} does not support image inputs`,
+							);
+						}
+						contentBlocks.push({
+							type: "image",
+							data: item.data,
+							mimeType: item.mimeType,
+							...(item.detail !== undefined && { detail: item.detail }),
+						});
+					} else if (item.type === "audio") {
+						if (!supportsAudio) {
+							throw new AIError.ValidationError(
+								`Chat judgment backend ${model.provider}/${model.id} does not support audio inputs`,
+							);
+						}
+						contentBlocks.push({
+							type: "audio",
+							data: item.data,
+							mimeType: item.mimeType,
+						});
+					} else {
+						throw new AIError.ValidationError(
+							`Chat judgment backend ${model.provider}/${model.id} does not support ${item.type} inputs`,
+						);
+					}
+				}
+			} else if (prompt.images?.length) {
+				if (!supportsImages) {
+					throw new AIError.ValidationError(
+						`Chat judgment backend ${model.provider}/${model.id} does not support image inputs`,
+					);
+				}
+				contentBlocks.push(...prompt.images);
 			}
 			const response = await retryTransientCompletion(
 				() =>
@@ -63,9 +148,7 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 							messages: [
 								{
 									role: "user",
-									content: prompt.images?.length
-										? [{ type: "text" as const, text: prompt.user }, ...prompt.images]
-										: prompt.user,
+									content: contentBlocks.length > 1 ? contentBlocks : prompt.user,
 									timestamp: Date.now(),
 								},
 							],

@@ -1,28 +1,34 @@
 /**
- * Gemini Decisions dialect (`POST {baseUrl}/decisions`, `gemini-decision-1`).
+ * Gemini Decisions dialect (`POST {baseUrl}/decisions`, `gemini-decision-1` and `gemini-decision-2`).
  * https://aistudio.google.com/docs/decisions-api
  *
- * The API asks System One's three question kinds under the same names and
- * answers with the same fields, so only these differ:
- *
- * | System One                         | Gemini Decisions                                     |
- * | ---------------------------------- | ---------------------------------------------------- |
- * | `state` (text or JSON)             | `input` text (JSON serialized)                       |
- * | separate images                    | `image` blocks of base64 `data` after a `text` block |
- * | question id                        | positional key `q<index>`                            |
- * | `noul` criteria `{ true, false }`  | `{ true_description, false_description }`            |
- * | `choice` criteria option → `null`  | option → `""`                                        |
+ * The API evaluates up to 1,000 independent `noul`, `choice`, and `score` questions
+ * against one shared multimodal `input` (text/JSON, images, audio, video, and PDF
+ * documents — inline base64, public HTTP(S)/YouTube URLs, or Gemini Files API URIs)
+ * with zero output tokens.
  *
  * Question keys are limited to 64 characters of `[A-Za-z0-9_-]`, which caller
- * ids need not satisfy, so each question travels under its position and its
- * answer is read back from the same position. The key goes in
+ * ids need not satisfy, so each question travels under its position (`q<index>`)
+ * and its answer is read back from the same position. The key goes in
  * `x-goog-api-key`. Billing is input tokens only, so cost is priced from the
  * catalog model.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import { type Answer, idMap, type Question, tokenUsage } from "./types";
+import { hasJudgmentState } from "./media";
+import {
+	type Answer,
+	idMap,
+	type JudgmentDocumentProcessing,
+	type PreparedJudgmentMedia,
+	type Question,
+	tokenUsage,
+} from "./types";
 import { finiteNumber, type JudgmentWire, questionKey } from "./wire";
+
+const GEMINI_FILES_MAX_BYTES = 2_000_000_000;
+const GEMINI_INLINE_REQUEST_MAX_BYTES = 100_000_000;
+const GEMINI_PDF_INLINE_MAX_BYTES = 50_000_000;
 
 function encodeQuestion(id: string, question: Question): Record<string, unknown> {
 	switch (question.type) {
@@ -49,6 +55,53 @@ function encodeQuestion(id: string, question: Question): Record<string, unknown>
 		case "box":
 			throw new AIError.ValidationError(`Gemini Decisions has no box question type (question "${id}")`);
 	}
+}
+
+function encodeDocumentProcessing(processing: JudgmentDocumentProcessing): Record<string, unknown> | undefined {
+	let startPage: number | undefined;
+	let endPage: number | undefined;
+	if (processing.pages !== undefined) {
+		const pages = processing.pages;
+		if (Array.isArray(pages)) {
+			const sorted = [...pages].sort((a, b) => a - b);
+			const unique = sorted.filter((page, idx) => idx === 0 || page !== sorted[idx - 1]);
+			const contiguous = unique.every((page, idx) => idx === 0 || page === unique[idx - 1] + 1);
+			if (!contiguous) {
+				throw new AIError.ValidationError(
+					"Gemini Decisions document processing.pages requires a contiguous 1-based page range ({ start?, end? })",
+				);
+			}
+			startPage = unique[0];
+			endPage = unique[unique.length - 1];
+		} else {
+			const range = pages as { start?: number; end?: number };
+			startPage = range.start;
+			endPage = range.end;
+		}
+	}
+	const pageOptions: Record<string, unknown> = {
+		...(startPage !== undefined && { start_page: startPage }),
+		...(endPage !== undefined && { end_page: endPage }),
+		...(processing.layers !== undefined && { content_layers: [...processing.layers] }),
+	};
+	if (Object.keys(pageOptions).length === 0) return undefined;
+	return { type: "static", page_options: pageOptions };
+}
+
+function encodeMediaBlock(item: PreparedJudgmentMedia): Record<string, unknown> {
+	const block: Record<string, unknown> = {
+		type: item.type,
+		mime_type: item.mimeType,
+		...(item.kind === "uri" ? { uri: item.uri } : { data: item.data }),
+	};
+	if ("resolution" in item && item.resolution !== undefined) {
+		block.resolution = item.resolution;
+	}
+	if (item.type === "document" && item.processing !== undefined) {
+		const encodedProcessing = encodeDocumentProcessing(item.processing);
+		if (encodedProcessing) block.processing = encodedProcessing;
+	}
+	return block;
 }
 
 /** `value` as a probability map; `undefined` when it is not an object of numbers. */
@@ -89,38 +142,95 @@ function decodeAnswer(entry: Record<string, unknown>): Answer | undefined {
 
 /** The Gemini API's `/v1beta/decisions` route. */
 export const googleDecisionsWire: JudgmentWire = {
-	// https://aistudio.google.com/docs/decisions-api#input: inline data up to 100 MB per request, counted as
-	// base64. `maxTotalBytes` counts decoded bytes, which base64 grows by 4/3.
-	images: {
-		mimeTypes: [
-			"image/png",
-			"image/jpeg",
-			"image/webp",
-			"image/heic",
-			"image/heif",
-			"image/gif",
-			"image/bmp",
-			"image/tiff",
-		],
-		maxTotalBytes: 75_000_000,
+	capabilities: {
+		modalities: {
+			image: {
+				mimeTypes: [
+					"image/png",
+					"image/jpeg",
+					"image/webp",
+					"image/heic",
+					"image/heif",
+					"image/gif",
+					"image/bmp",
+					"image/tiff",
+				],
+				maxBytes: GEMINI_FILES_MAX_BYTES,
+				uriKinds: ["https", "google-files"],
+				resolutions: ["low", "medium", "high", "ultra_high"],
+			},
+			audio: {
+				mimeTypes: [
+					"audio/wav",
+					"audio/mp3",
+					"audio/mpeg",
+					"audio/mp4",
+					"audio/aiff",
+					"audio/aac",
+					"audio/ogg",
+					"audio/flac",
+					"audio/m4a",
+					"audio/opus",
+					"audio/webm",
+					"audio/l16",
+					"audio/alaw",
+					"audio/mulaw",
+				],
+				maxBytes: GEMINI_FILES_MAX_BYTES,
+				uriKinds: ["https", "google-files"],
+			},
+			video: {
+				mimeTypes: [
+					"video/mp4",
+					"video/mpeg",
+					"video/mov",
+					"video/quicktime",
+					"video/avi",
+					"video/webm",
+					"video/wmv",
+					"video/x-flv",
+					"video/3gpp",
+				],
+				maxBytes: GEMINI_FILES_MAX_BYTES,
+				uriKinds: ["https", "google-files", "youtube"],
+				resolutions: ["low", "medium", "high"],
+			},
+			document: {
+				mimeTypes: ["application/pdf"],
+				maxBytes: GEMINI_FILES_MAX_BYTES,
+				maxInlineBytes: GEMINI_PDF_INLINE_MAX_BYTES,
+				uriKinds: ["https", "google-files"],
+				resolutions: ["low", "medium", "high"],
+				processingKinds: ["pages", "layers"],
+			},
+		},
+		questionTypes: ["noul", "choice", "score"],
+		allowsMediaOnly: true,
+		limits: { maxInlineBytes: GEMINI_INLINE_REQUEST_MAX_BYTES },
+		upload: "google-files",
 	},
 	ignoresImageDetail: true,
 	target: (baseUrl, _model, key) => ({ url: `${baseUrl}/decisions`, token: key, tokenHeader: "x-goog-api-key" }),
 	encode: (request, model) => {
-		const state = typeof request.state === "string" ? request.state : JSON.stringify(request.state);
+		const stateText = hasJudgmentState(request.state)
+			? typeof request.state === "string"
+				? request.state
+				: JSON.stringify(request.state)
+			: undefined;
 		const questions: Record<string, unknown> = {};
 		let index = 0;
 		for (const id in request.questions) questions[questionKey(index++)] = encodeQuestion(id, request.questions[id]);
-		return {
-			model,
-			input: request.images?.length
-				? [
-						{ type: "text", text: state },
-						...request.images.map(image => ({ type: "image", data: image.data, mime_type: image.mimeType })),
-					]
-				: state,
-			questions,
-		};
+
+		let input: unknown;
+		if (request.media.length === 0) {
+			input = stateText ?? "";
+		} else {
+			const blocks: Record<string, unknown>[] = [];
+			if (stateText !== undefined) blocks.push({ type: "text", text: stateText });
+			for (const item of request.media) blocks.push(encodeMediaBlock(item));
+			input = blocks;
+		}
+		return { model, input, questions };
 	},
 	decode(payload, request) {
 		if (!isRecord(payload) || !isRecord(payload.answers)) return undefined;

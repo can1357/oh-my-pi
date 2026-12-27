@@ -15,7 +15,7 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../../error";
 import { classifyGatewayError } from "../../error/gateway";
-import { checkNativeJudgmentImages, createNativeJudge, isJudgmentApi } from "../../judgment/native";
+import { checkNativeJudgmentRequest, createNativeJudge, isJudgmentApi } from "../../judgment/native";
 import * as systemOne from "../../providers/systemone-server";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import { withResolvedHeaders } from "../../utils/model-headers";
@@ -65,7 +65,9 @@ export async function handleSystemOne(
 	}
 	// Model capability and dialect caps are known locally: reject before credential lookup or refresh.
 	try {
-		checkNativeJudgmentImages(model, parsed.request, parsed.imageAssets);
+		checkNativeJudgmentRequest(model, parsed.canonical, parsed.imageAssets, {
+			allowWireOmittedImageIndex: true,
+		});
 	} catch (error) {
 		return noStoreErrorResponse(422, "invalid_request_error", error instanceof Error ? error.message : String(error));
 	}
@@ -99,9 +101,10 @@ export async function handleSystemOne(
 			headers,
 			fetch: bootOpts.fetch,
 		});
-		const result = await judge.judge(parsed.request, {
+		const result = await judge.judgeCanonical(parsed.canonical, {
 			signal: controller.signal,
 			imageAssets: parsed.imageAssets,
+			allowWireOmittedImageIndex: true,
 			// A rejected judgment still billed its rejected response and any chunks that answered.
 			onPartialUsage: usage => {
 				if (usage.cost.total === 0) calculateCost(model, usage);

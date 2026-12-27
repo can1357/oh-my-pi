@@ -80,7 +80,7 @@ async function expectAfterSave(onSaved: string) {
 	const judge = new ChainJudge({ settings, registry, purpose: "test" });
 	spyOn(judge, "judge").mockImplementation(async ({ state, questions, images }) => {
 		const { page } = state as { page: { url: string; title: string } };
-		const { pixels } = await decodePng(Buffer.from(images![0]!.data, "base64"));
+		const { pixels } = await decodePng(Buffer.from(images![0]!.data!, "base64"));
 		judged.push({ path: new URL(page.url).pathname, title: page.title, corner: [...pixels.subarray(0, 3)] });
 		const answers = Object.fromEntries(Object.keys(questions).map(key => [key, { type: "noul" as const, noul: 1 }]));
 		if (!answersYesNo(questions, answers)) throw new Error("Expected yes/no questions");

@@ -1,29 +1,21 @@
 /**
- * Server side of TypeSafe's System One wire format (`POST /v1/systemone`),
- * served by the auth-gateway so TypeSafe SDKs and omp's own `NativeJudge`
- * can point `TYPESAFE_BASE_URL` at the gateway and never hold the real key.
+ * Server side of TypeSafe's System One wire format (`POST /v1/systemone` and
+ * `POST /alpha/decisions`), served by the auth-gateway so TypeSafe SDKs and
+ * omp's own `NativeJudge` can point at the gateway and never hold the real key.
  *
- * Requests are validated only as far as routing needs — the `model` id, the
- * shape of the `questions` map, top-level embedded images, and inline asset
- * maps — and otherwise forwarded to the selected native judgment wire.
- * Validation failures answer `422` like TypeSafe.
+ * Accepts text/JSON `state` (optional when media is provided on a media-only
+ * backend), `questions`, inline TypeSafe `assets`, and multimodal attachments
+ * (`images`, `audio`, `videos`, `documents`, or ordered `media` — inline base64
+ * or HTTP(S) URIs only, never client filesystem paths). Validation failures
+ * answer `422` like TypeSafe.
  */
 import { type } from "@oh-my-pi/omptype";
 import * as AIError from "../error";
 import { isEmbeddedImageContent } from "../images/shared";
-import type { JudgmentRequest, JudgmentResult } from "../judgment/types";
+import { hasJudgmentState, normalizeJudgmentRequest } from "../judgment/media";
+import type { CanonicalJudgmentRequest, JudgmentRequest, JudgmentResult } from "../judgment/types";
 import type { JudgmentImageAssets } from "../judgment/wire";
-import type { ImageContent } from "../types";
 
-/** Image shape only; the shared embedded-image guard validates data, MIME type, and detail. */
-const systemOneImageSchema = type({
-	type: "'image'",
-	data: "string > 0",
-	mimeType: "string > 0",
-	"detail?": "unknown",
-});
-
-/** Inline JSON assets only: multipart `part` assets need a multipart body this ingress does not parse. */
 const systemOneAssetSchema = type({
 	"type?": "'image'",
 	format: "'png' | 'jpg' | 'jpeg'",
@@ -35,22 +27,22 @@ const systemOneAssetsSchema = type({ "[string]": systemOneAssetSchema }).narrow(
 	(assets, context) => !Array.isArray(assets) || context.mustBe("an object map"),
 );
 
-/**
- * TypeSafe accepts `instructions` and `criteria` as strings or structured
- * JSON (https://docs.typesafe.ai/api); only `type` decides how an answer is
- * read back, so that is all the gateway pins down.
- */
 const systemOneRequestSchema = type({
 	model: "string > 0",
-	state: "string | object",
-	questions: type({ "[string]": { type: "'noul' | 'choice' | 'score'", instructions: "string | object" } }),
-	"images?": systemOneImageSchema.array(),
+	"state?": "string | object",
+	questions: type({ "[string]": { type: "'noul' | 'choice' | 'score' | 'box'", instructions: "string | object" } }),
+	"images?": "unknown[]",
+	"audio?": "unknown[]",
+	"videos?": "unknown[]",
+	"documents?": "unknown[]",
+	"media?": "unknown[]",
 	"assets?": systemOneAssetsSchema,
 });
 
 export interface SystemOneParsedRequest {
 	modelId: string;
 	request: JudgmentRequest;
+	canonical: CanonicalJudgmentRequest;
 	imageAssets?: JudgmentImageAssets;
 }
 
@@ -62,25 +54,16 @@ export interface SystemOneResponseBody {
 }
 
 /**
- * Validate the routing-relevant parts of a System One request body, including
- * top-level embedded images and inline TypeSafe image assets.
+ * Validate the routing-relevant parts of a System One / multimodal judgment request body.
  *
  * @throws {AIError.ValidationError} when required routing fields are missing
- * or malformed, supplied image data is invalid, or an asset uses multipart
+ * or malformed, supplied media/image data is invalid, or an asset uses multipart
  * `part`, which this JSON ingress cannot read.
  */
 export function parseRequest(body: unknown): SystemOneParsedRequest {
 	const parsed = systemOneRequestSchema(body);
 	if (parsed instanceof type.errors) throw new AIError.ValidationError(`systemone: ${parsed.summary}`);
 
-	const images: ImageContent[] | undefined = parsed.images?.map((image, index) => {
-		if (!isEmbeddedImageContent(image)) {
-			throw new AIError.ValidationError(
-				`systemone: images[${index}] must contain non-empty base64 data and an image MIME type`,
-			);
-		}
-		return image;
-	});
 	const imageAssets: JudgmentImageAssets | undefined =
 		parsed.assets === undefined
 			? undefined
@@ -99,14 +82,38 @@ export function parseRequest(body: unknown): SystemOneParsedRequest {
 						return [reference, image];
 					}),
 				);
-	const request = {
-		state: parsed.state,
+
+	const candidate = {
+		...(parsed.state !== undefined ? { state: parsed.state } : {}),
 		questions: parsed.questions,
-		...(images === undefined ? {} : { images }),
+		...(parsed.images !== undefined ? { images: parsed.images } : {}),
+		...(parsed.audio !== undefined ? { audio: parsed.audio } : {}),
+		...(parsed.videos !== undefined ? { videos: parsed.videos } : {}),
+		...(parsed.documents !== undefined ? { documents: parsed.documents } : {}),
+		...(parsed.media !== undefined ? { media: parsed.media } : {}),
 	} as JudgmentRequest;
+
+	let canonical: CanonicalJudgmentRequest;
+	try {
+		canonical = normalizeJudgmentRequest(candidate);
+	} catch (error) {
+		throw new AIError.ValidationError(
+			`systemone: ${error instanceof Error ? error.message.replace(/^judgment:\s*/, "") : String(error)}`,
+		);
+	}
+
+	if (
+		!hasJudgmentState(canonical.state) &&
+		canonical.media.length === 0 &&
+		Object.keys(imageAssets ?? {}).length === 0
+	) {
+		throw new AIError.ValidationError("systemone: state or at least one media attachment is required");
+	}
+
 	return {
 		modelId: parsed.model,
-		request,
+		request: candidate,
+		canonical,
 		...(imageAssets === undefined ? {} : { imageAssets }),
 	};
 }

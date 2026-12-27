@@ -40,8 +40,8 @@ export const MODEL_KINDS = [
 ] as const;
 /** Technical capability of a catalog model; absent model kinds mean chat. */
 export type ModelKind = (typeof MODEL_KINDS)[number];
-/** What a chat model takes as input. */
-export const INPUT_MODALITIES = ["text", "image", "audio", "video"] as const;
+/** What a model takes as input. */
+export const INPUT_MODALITIES = ["text", "image", "audio", "video", "document"] as const;
 export type InputModality = (typeof INPUT_MODALITIES)[number];
 /** Kinds a provider maps to a runner transport through `kind-apis` in its KDL; discovery drops rows of these kinds when the provider declares no API. */
 export const KIND_API_KINDS = ["image", "tts", "stt", "embedding", "rerank", "video"] as const;
