@@ -89,6 +89,7 @@
 - The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 - `read talk.mp3:transcript` and `read clip.mp4:transcript` return what is said as timestamped text, using the active model, or one you set for the vision or default role, if it takes audio; `:0-20:00:transcript` transcribes part of a recording ([#16611](https://github.com/can1357/oh-my-pi/pull/16611) by [@will-bogusz](https://github.com/will-bogusz))
+- Set `composer.predictionModel` to a model or role to get suggestions without switching your conversation model ([#16287](https://github.com/can1357/oh-my-pi/issues/16287)) ([#24030](https://github.com/can1357/oh-my-pi/pull/24030) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Changed
 

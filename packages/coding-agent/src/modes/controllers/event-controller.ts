@@ -719,7 +719,7 @@ export class EventController {
 		this.#pendingMessageRestart = false;
 		this.#streamingReveal.stop();
 		this.#toolArgsReveal.stop();
-		this.composerPrediction.cancel();
+		this.composerPrediction.dispose();
 		this.#setTerminalProgress(false);
 		this.#unwatchMainRun?.();
 		this.#unwatchMainRun = undefined;

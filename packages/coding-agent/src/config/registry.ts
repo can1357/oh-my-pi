@@ -91,6 +91,11 @@ interface DefinitionBase {
 	/** Dotted setting path as written in config files, e.g. `"lsp.diagnosticsOnWrite"`. */
 	id: string;
 	/**
+	 * Read only through {@link operatorValue}: loads validate the operator's value, and ignore a project's
+	 * instead of letting it hide or cause an error.
+	 */
+	operatorOnly?: true;
+	/**
 	 * Marks a credential: never printed or exported without an explicit request. Drives both CLI
 	 * redaction and settings-panel masking (together with `ui.secret`, see {@link Setting.isCredential}).
 	 */
@@ -281,6 +286,14 @@ export abstract class Derived<T> {
 	/** Registry plumbing: computes the value from `inputs` (as returned by {@link inputs}). */
 	abstract compute(inputs: readonly unknown[], settings: Settings): T;
 
+	/**
+	 * Registry plumbing: calls `listener` synchronously whenever this value may have changed in
+	 * `settings`. Returns the unsubscribe. Consumers use {@link listen}.
+	 */
+	watch(settings: Settings, listener: () => void): () => void {
+		return settings.onEffectiveChange(this.sources, listener);
+	}
+
 	/** Latest value in `scope`. */
 	get(scope: ScopeLike): T {
 		const settings = settingsOf(scope);
@@ -329,7 +342,7 @@ export abstract class Derived<T> {
 		let current = this.get(settings);
 		let queued = false;
 		let active = true;
-		const stop = settings.onEffectiveChange(sources, () => {
+		const stop = this.watch(settings, () => {
 			if (queued) return;
 			queued = true;
 			// One recompute per microtask, however many inputs a bulk reload touched.
@@ -416,6 +429,10 @@ class MappedValue<S, T> extends Derived<T> {
 		return [this.#source.get(settings)];
 	}
 
+	override watch(settings: Settings, listener: () => void): () => void {
+		return this.#source.watch(settings, listener);
+	}
+
 	compute(inputs: readonly unknown[]): T {
 		return this.#fn(inputs[0] as S);
 	}
@@ -437,6 +454,11 @@ class OperatorValue<T> extends Derived<T> {
 		return [this.#source.get(settings.grantAuthority())];
 	}
 
+	/** A project layer can shadow an operator change, so the merged value's notifications miss it. */
+	override watch(settings: Settings, listener: () => void): () => void {
+		return settings.onAuthorityChange(listener);
+	}
+
 	compute(inputs: readonly unknown[]): T {
 		return inputs[0] as T;
 	}
@@ -445,8 +467,8 @@ class OperatorValue<T> extends Derived<T> {
 /**
  * `source` as the operator configured it ({@link Settings.grantAuthority}: global, `--config` and
  * runtime layers, never a project layer), for settings a repository must not control because the
- * agent can write its settings files. Listeners and effects fire when the merged value changes, so
- * pair it with a settings-panel condition that hides the row while a project layer supplies it.
+ * agent can write its settings files. Listeners and effects follow the operator's value. Pair it with
+ * a settings-panel condition that hides the row while a project layer supplies it.
  */
 export function operatorValue<T>(source: Derived<T>): Derived<T> {
 	return new OperatorValue(source);
@@ -477,6 +499,13 @@ class CombinedValue<R extends Record<string, Derived<unknown>>, T> extends Deriv
 
 	inputs(settings: Settings): readonly unknown[] {
 		return this.#parts.map(part => part.get(settings));
+	}
+
+	override watch(settings: Settings, listener: () => void): () => void {
+		const stops = this.#parts.map(part => part.watch(settings, listener));
+		return () => {
+			for (const stop of stops) stop();
+		};
 	}
 
 	compute(inputs: readonly unknown[]): T {
@@ -957,7 +986,7 @@ class SettingEffect<T> implements EffectEntry {
 		// may visit that new entry too, but must not subscribe or apply it twice.
 		if (this.#stop) return;
 		let current = this.#value.get(settings);
-		this.#stop = settings.onEffectiveChange(this.#value.sources, () => {
+		this.#stop = this.#value.watch(settings, () => {
 			const next = this.#value.get(settings);
 			if (settingValuesEqual(next, current)) return;
 			current = next;
