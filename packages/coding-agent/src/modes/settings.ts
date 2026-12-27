@@ -1264,6 +1264,19 @@ export const cfgBtwInject = register({
 	},
 });
 
+export const cfgBtwTernActions = register({
+	id: "btw.ternActions",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "/btw and Aside Tern Actions",
+		description:
+			"In Tern, let /btw and aside answers open new blocks, tabs, sessions and files when you ask. They never launch a command in them, or type into, move or close blocks",
+	},
+});
+
 export const cfgSteeringTarget = register({
 	id: "steeringTarget",
 	type: "enum",
