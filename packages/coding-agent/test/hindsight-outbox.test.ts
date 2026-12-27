@@ -7,7 +7,7 @@ import { hindsightBackend } from "../src/hindsight/backend";
 import { HindsightApi } from "../src/hindsight/client";
 import { loadHindsightConfig } from "../src/hindsight/config";
 import { HindsightOperationTracker } from "../src/hindsight/operations";
-import type { OutboxEvent } from "../src/hindsight/outbox";
+import { createHindsightOutbox, type OutboxEvent } from "../src/hindsight/outbox";
 import { HindsightSessionState } from "../src/hindsight/state";
 import type { AgentSession, AgentSessionEventListener } from "../src/session/agent-session";
 import type { ToolSession } from "../src/tools";
@@ -207,18 +207,67 @@ describe("Hindsight retain outbox", () => {
 	it("persists a sanitized private event before acknowledging, without contacting the API", async () => {
 		const { tool } = fixture({ "hindsight.apiToken": "test-sensitive-bearer" });
 		const result = await tool.execute("call-1", {
-			items: [{ content: "A fact\u001b[31m with test-sensitive-bearer", context: "review" }],
+			items: [{ content: "A fact with test-sensi\u001b[31mtive-bearer", context: "review" }],
 		});
 		expect(result.content[0]).toEqual({ type: "text", text: "1 memory queued." });
 		expect(requests).toHaveLength(0);
 		const [file] = await eventFiles();
 		const raw = await Bun.file(file).text();
-		expect(raw).not.toContain("\u001b");
+		expect(JSON.parse(raw).content).not.toContain("\u001b");
 		expect(raw).not.toContain("test-sensitive-bearer");
 		if (process.platform !== "win32") {
 			expect((await fs.stat(path.dirname(file))).mode & 0o777).toBe(0o700);
 			expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
 		}
+	});
+
+	it("rejects invalid batches before publishing even the first item", async () => {
+		const { state } = fixture();
+		const box = createHindsightOutbox({
+			agentDir: temp.path(),
+			apiUrl: server.url.origin,
+			bankId: "test",
+			client: state.client,
+			ensureBank: async () => {},
+		});
+		const event: OutboxEvent = {
+			version: 1,
+			id: `omp-retain-${"a".repeat(32)}`,
+			scope: "project",
+			tags: [],
+			timestamp: new Date().toISOString(),
+			content: "first",
+			context: "review",
+			sessionId: "session-a",
+		};
+		await expect(box.enqueue([event, { ...event, id: "plain" }])).rejects.toThrow("Invalid outbox event ID");
+		await expect(box.enqueue([event, { ...event, content: "second" }])).rejects.toThrow("duplicate outbox event ID");
+		await expect(box.enqueueSnapshot({ ...event, documentId: "" })).rejects.toThrow("document ID");
+		expect(await events()).toEqual([]);
+	});
+
+	it("quarantines an array ID even when it stringifies to the filename", async () => {
+		const host = fixture();
+		await host.retain("bad-id", "never send");
+		const [file] = await eventFiles();
+		const [event] = await events();
+		await Bun.write(file, JSON.stringify({ ...event, id: [event.id] }));
+		await host.drain();
+		expect(requests).toEqual([]);
+		expect(await Bun.file(quarantined(event)).exists()).toBe(true);
+	});
+
+	it("quarantines a refused current snapshot without retrying it", async () => {
+		const host = fixture();
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "refused snapshot"));
+		const [event] = await events();
+		status = 422;
+		await host.drain();
+		expect(await Bun.file(quarantined(event)).exists()).toBe(true);
+		status = 202;
+		await host.drain();
+		expect(requests).toHaveLength(1);
+		expect(await events()).toEqual([]);
 	});
 
 	it("keeps a failed delivery and sends it from the next primary session with its document id and time", async () => {
@@ -350,7 +399,8 @@ describe("Hindsight retain outbox", () => {
 		expect(await events()).toEqual([]);
 	});
 
-	it("keeps a newer snapshot that replaced the one a drain was delivering, for the next drain", async () => {
+	it.each([202, 422])("keeps a newer snapshot when the in-flight one receives HTTP %d", async response => {
+		status = response;
 		const host = fixture();
 		await host.state.retainQueue.persistTranscript(snapshot("session-a", "stale snapshot"));
 
@@ -366,12 +416,13 @@ describe("Hindsight retain outbox", () => {
 		gate = undefined;
 		await flushing;
 
-		// Acknowledging the stale send must not delete its replacement.
-		expect(accepted.map(item => item.content)).toEqual(["stale snapshot"]);
+		// Neither acknowledging nor quarantining the stale send may remove its replacement.
 		expect((await events()).map(event => event.content)).toEqual(["newer snapshot"]);
 
+		status = 202;
 		await host.drain();
-		expect(accepted.map(item => item.content)).toEqual(["stale snapshot", "newer snapshot"]);
+		expect(requests.flat().map(item => item.content)).toEqual(["stale snapshot", "newer snapshot"]);
+		expect(accepted.at(-1)?.content).toBe("newer snapshot");
 		expect(await events()).toEqual([]);
 	});
 
@@ -464,6 +515,28 @@ describe("Hindsight retain outbox", () => {
 		expect(accepted.map(item => item.content)).toEqual(["written before the snapshot", "written mid-flush"]);
 		expect(await events()).toEqual([]);
 		await owner;
+	});
+
+	it("re-drains a mid-flush event published alongside a retried copy of it", async () => {
+		const host = fixture();
+		await host.retain("before-flush", "written before the snapshot");
+
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const owner = host.state.flushRetainQueue();
+		await requested.promise;
+		// A retried tool call overlaps the original: one publishes the event, the other finds it and adds nothing.
+		await Promise.all([host.retain("mid-flush", "written mid-flush"), host.retain("mid-flush", "written mid-flush")]);
+		stall.resolve();
+		onRequest = undefined;
+		gate = undefined;
+
+		// The owner's re-drain delivers it; nothing waits on disk for the debounce timer.
+		await owner;
+		expect(accepted.map(item => item.content)).toEqual(["written before the snapshot", "written mid-flush"]);
+		expect(await events()).toEqual([]);
 	});
 
 	it("does not re-drain right after a failed drain, for the owner or a waiter", async () => {

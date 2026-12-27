@@ -25,6 +25,7 @@
 
 ### Fixed
 
+- Hindsight keeps newer transcript updates when the server rejects an older snapshot still in flight ([#24557](https://github.com/can1357/oh-my-pi/pull/24557) by [@panosAthDBX](https://github.com/panosAthDBX))
 - Chromium `tab.screenshot()` now captures the selected element even when scrolling it into view makes it stop matching the selector, including JPEG and WebP captures with change detection ([#24648](https://github.com/can1357/oh-my-pi/pull/24648) by [@wolfiesch](https://github.com/wolfiesch))
 - Switching sessions or working directories during a tool prompt now discards the pending approval instead of applying it in the new context ([#23884](https://github.com/can1357/oh-my-pi/pull/23884) by [@geibos](https://github.com/geibos)).
 - Typing no longer lags more and more while a long-running `bash` loop calls tool commands; its card shows the latest 10 calls and counts the earlier ones
