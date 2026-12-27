@@ -1278,7 +1278,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		const text = `Your last run failed${why ? `: ${why}` : ""}. Run your assignment again from the start.`;
 		AgentLifecycleManager.global()
 			.ensureLive(id)
-			.then(handle => handle.prompt(text))
+			// omp wrote this, and the error in it may quote anything: the assignment stays what the agent was asked.
+			.then(handle =>
+				handle.prompt(text, {
+					synthetic: true,
+					userInitiated: true,
+					expandPromptTemplates: false,
+				}),
+			)
 			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
 	}
 
