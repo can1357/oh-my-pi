@@ -368,6 +368,22 @@ describe("agent bridging across subagent workers", () => {
 		expect((await bus.send({ from: "Main", to: "Remote", body: "after" })).outcome).toBe("failed");
 	});
 
+	it("lets a worker's agent kill an idle agent it owns that is shown under another", async () => {
+		const { probe } = await startWorker();
+		AgentRegistry.global().register({
+			id: "Nested",
+			displayName: "Nested",
+			kind: "sub",
+			parentId: "Work",
+			ownerId: "W1",
+			session: null,
+			status: "idle",
+			runsElsewhere: true,
+		});
+		expect(await probe.kill("Nested", "Work")).toBe("not_found");
+		expect(await probe.kill("Nested", "W1")).toBe("cancelled");
+	});
+
 	it("holds the home worker after a disposing session's last hold ends, until its dispose answers", async () => {
 		const { worker, probe } = await startWorker();
 		await probe.open("Only", {});

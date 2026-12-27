@@ -9,6 +9,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Effort } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { cancelAgentRegistration } from "../../src/async/job-control";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { EffectiveExtensionRoots } from "../../src/capability/types";
@@ -103,6 +104,8 @@ export interface AgentsProbe {
 	receive(id: string): Promise<void>;
 	/** Bodies the receiver of `id` took. */
 	received(id: string): Promise<string[]>;
+	/** Kill agent `id` as `ownerId`, from the refs this worker reads; returns the outcome's status. */
+	kill(id: string, ownerId: string): Promise<string>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -195,6 +198,10 @@ const probe: AgentsProbe = {
 		});
 	},
 	received: async id => receivedBodies.get(id) ?? [],
+	kill: async (id, ownerId) => {
+		const scope = { agentRegistry: AgentRegistry.global(), agentLifecycle: () => AgentLifecycleManager.global() };
+		return (await cancelAgentRegistration(scope, ownerId, id, "Stopped by parent agent")).status;
+	},
 	open: async (id, options) => {
 		const session = await makeSession(id, options.gated === true, options);
 		const registry = AgentRegistry.global();

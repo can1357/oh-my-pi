@@ -736,6 +736,13 @@ export type ExtensionAgentMessage = UserMessage | AssistantMessage | ToolResultM
 export interface ExtensionAgentSpec {
 	/** Preferred id; cleaned and made unique like a `task` subagent's name. */
 	name?: string;
+	/**
+	 * Show it under another agent this session agent started with {@link ExtensionContext.startAgent}, by the id that
+	 * returned, instead of directly under this session's agent. The parent may have finished, or come from before a
+	 * restart. Display only: this session's agent still owns it, and ending the parent does not end it. `startAgent`
+	 * rejects any other id.
+	 */
+	parent?: string;
 	/** Agent type the roster and HUD show (default `"external"`). */
 	agent?: string;
 	/** One line on what it works on, for the roster, HUD and job list. */

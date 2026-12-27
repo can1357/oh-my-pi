@@ -8,7 +8,7 @@
  * (`RemoteAsyncJobManager.ownerWake`), so a worker pays one round trip per read.
  */
 import { type AsyncJobManagerApi, holdsOwnerRun } from "../async/job-manager";
-import type { AgentRegistryApi } from "../registry/agent-registry";
+import { type AgentRegistryApi, agentOwnerId } from "../registry/agent-registry";
 import { RemoteAgentRegistry } from "../thread/services/agents-remote";
 import { RemoteAsyncJobManager } from "../thread/services/async-jobs-remote";
 
@@ -61,7 +61,7 @@ export function computeOwnerWake(
 	const agents: string[] = [];
 	if (registry && agentId) {
 		for (const ref of registry.list()) {
-			if (ref.parentId !== agentId || ref.kind !== "sub" || !registry.isRunning(ref)) continue;
+			if (agentOwnerId(ref) !== agentId || ref.kind !== "sub" || !registry.isRunning(ref)) continue;
 			if (tangents?.has(ref.id) || registry.awaits.blocksOn(ref.id, agentId, 0)) continue;
 			agents.push(ref.id);
 		}

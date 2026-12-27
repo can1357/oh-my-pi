@@ -98,6 +98,7 @@ interface RefSnapshot {
 	readonly displayName: string;
 	readonly kind: AgentRef["kind"];
 	readonly parentId: AgentRef["parentId"];
+	readonly ownerId: AgentRef["ownerId"];
 	readonly parentSessionKey: AgentRef["parentSessionKey"];
 	readonly status: AgentRef["status"];
 	readonly session: AgentSessionHandle | null;
@@ -154,6 +155,7 @@ const mainRefCodec: RpcCodec<AgentRef> = {
 			displayName: ref.displayName,
 			kind: ref.kind,
 			parentId: ref.parentId,
+			ownerId: ref.ownerId,
 			parentSessionKey: ref.parentSessionKey,
 			status: ref.status,
 			session: ref.session,
@@ -187,6 +189,7 @@ function refresh(ref: AgentRef, snapshot: RefSnapshot): AgentRef {
 	ref.displayName = snapshot.displayName;
 	ref.kind = snapshot.kind;
 	ref.parentId = snapshot.parentId;
+	ref.ownerId = snapshot.ownerId;
 	ref.parentSessionKey = snapshot.parentSessionKey;
 	ref.status = snapshot.status;
 	ref.session = snapshot.session;
