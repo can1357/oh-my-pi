@@ -11,7 +11,7 @@
  */
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { STANDARD_EFFORTS, type StandardEffort, THINKING_EFFORTS } from "../effort";
-import { MODEL_KINDS, SAMPLING_PARAMETER_NAMES, type ThinkingControlMode } from "../types";
+import { INPUT_MODALITIES, MODEL_KINDS, SAMPLING_PARAMETER_NAMES, type ThinkingControlMode } from "../types";
 
 /** Value shape a directive accepts (see `rules/README.md`). */
 export type AxisShape = "scalar" | "array" | "object";
@@ -214,7 +214,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		"chat-template",
 	]),
 	"thinking-keep": wire("thinkingKeep", ["openai"]),
-	"tool-schema-flavor": wire("toolSchemaFlavor", OAI, "scalar", ["moonshot-mfjs", "grammar", "google", "none"]),
+	"tool-schema-flavor": wire("toolSchemaFlavor", OAI, "scalar", [
+		"moonshot-mfjs",
+		"grammar",
+		"google",
+		"typed-root",
+		"none",
+	]),
 	"tool-strict-mode": wire("toolStrictMode", ["openai"], "scalar", ["all_strict", "none", "mixed"]),
 	"uses-openai-tool-call-id-limit": wire("usesOpenAIToolCallIdLimit", OAI),
 	"when-thinking": wire("whenThinking", ["openai"], "object"),
@@ -261,6 +267,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-long-cache-retention": wire("supportsLongCacheRetention", ["anthropic"]),
 	"supports-mid-conversation-system": wire("supportsMidConversationSystem", ["anthropic"]),
 	"supports-mid-conversation-tool-changes": wire("supportsMidConversationToolChanges", ["anthropic"]),
+	"tool-redefinition": wire("toolRedefinition", ["anthropic", "openai-responses"], "scalar", ["any", "added"]),
 	"supports-per-message-effort": wire("supportsPerMessageEffort", ["anthropic"]),
 	"supports-thinking-display-updates": wire("supportsThinkingDisplayUpdates", ["anthropic"]),
 	"supports-thinking-display-titles": wire("supportsThinkingDisplayTitles", ["anthropic"]),
@@ -500,7 +507,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"discovery-api": { key: "discoveryApi", set: "catalog", shape: "scalar" },
 	"edit-prompt-variant": { key: "editPromptVariant", set: "catalog", shape: "scalar", values: ["full", "compact"] },
 	"edit-revision": { key: "editRevision", set: "catalog", shape: "scalar" },
-	"input-modalities": { key: "inputModalities", set: "catalog", shape: "array", values: ["text", "image", "audio"] },
+	"input-modalities": { key: "inputModalities", set: "catalog", shape: "array", values: INPUT_MODALITIES },
 	kind: { key: "kind", set: "catalog", shape: "scalar", values: MODEL_KINDS },
 	"web-search": {
 		key: "webSearch",
@@ -569,7 +576,15 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"image-model": { key: "imageModel", set: "catalog", shape: "scalar" },
 	/** Longest image edge the host passes to the model: it downscales larger images to fit first. */
 	"image-max-edge": { key: "imageMaxEdge", set: "catalog", shape: "scalar" },
+	/**
+	 * Longest image edge the model accepts at any image count, where it allows
+	 * more in a request of few images. The Messages wire fits images to it from
+	 * the first one on, so a growing count never changes an image already sent.
+	 */
+	"many-image-max-edge": { key: "manyImageMaxEdge", set: "catalog", shape: "scalar" },
 	"inline-image-byte-budget": { key: "inlineImageByteBudget", set: "catalog", shape: "scalar" },
+	/** Most base64 characters of inline audio and video one request may carry, under the same host gate. */
+	"inline-media-byte-budget": { key: "inlineMediaByteBudget", set: "catalog", shape: "scalar" },
 	/**
 	 * Largest request body the host accepts. Where set, the inline-image byte clamp keeps images within what the
 	 * request's other bytes leave of it, and keeps the newest user message's and newest tool result's images past
@@ -664,10 +679,9 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"prompt-cache-lookback": { key: "promptCacheLookback", set: "catalog", shape: "scalar" },
 	/**
-	 * The provider's own endpoint keeps prompt-cache entries indefinitely
-	 * (logged-in Codex subscriptions): an idle gap never cools the prefix, so
-	 * rewriting it while idle only discards a warm cache. Read through
-	 * `compat/prompt-cache-persistent.ts`. Unassigned: entries expire.
+	 * Leave cache expiry to the provider instead of inferring a cold prefix
+	 * from elapsed time. This is a local policy, not evidence of a cache hit.
+	 * Read through `compat/prompt-cache-persistent.ts`.
 	 */
 	"prompt-cache-persistent": { key: "promptCachePersistent", set: "catalog", shape: "scalar", values: [true, false] },
 	/**

@@ -2739,9 +2739,11 @@ export interface DesktopSessionOptions {
 /** What a typing call did. */
 export interface DesktopTypeResult {
   /**
-   * Why the text was sent but the target was not seen reading it before
-   * focus went back; absent when it was, or the backend does not wait for
-   * it (only Windows takeover typing does).
+   * Why the text was sent but the target may not have read it: Windows
+   * takeover typing did not see it read before focus went back, or the
+   * target of Windows background typing did not answer, or could not be
+   * asked before the run ended. Absent otherwise, and on backends that
+   * check neither.
    */
   unconfirmed?: string
   /**

@@ -1625,7 +1625,7 @@ impl Session {
 				})
 				.await;
 				if let Ok(Ok(file)) = written {
-					command = command.env("WATCHEXEC_EVENTS_FILE", file.path().to_string_lossy());
+					command = command.env("WATCHEXEC_EVENTS_FILE", file.path());
 					events_file = Some(file);
 				}
 			},

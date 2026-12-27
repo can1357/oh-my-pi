@@ -37,6 +37,8 @@ provider "fireworks-nexus" priority=-1 {
 	thinking-effort-map {
 		minimal "none"
 	}
+	supports-prompt-cache-key #true
+	replay-reasoning-content #true
 	drop-thinking-when-reasoning-effort #true
 	thinking-mode "effort"
 	class "qwen" {
