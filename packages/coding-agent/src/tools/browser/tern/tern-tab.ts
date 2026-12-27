@@ -3160,7 +3160,7 @@ export class TernTab implements InProcessRunTab {
 		return new TernElementHandle(this, spec, null);
 	}
 
-	/** Handle for ARIA snapshot ref `eN` (from the last `ariaSnapshot()`); its methods work before it is awaited. */
+	/** Handle for ARIA snapshot ref `eN`; its methods work before it is awaited. */
 	ref(id: string): PendingElement<TernElementHandle> {
 		return pendingElement(this.#ref(id));
 	}
@@ -3171,7 +3171,7 @@ export class TernTab implements InProcessRunTab {
 		const held = this.#native ? await this.#refThroughKit(spec, null) : null;
 		if (this.#native ? held === null : (await this.#kit<number>("count", [spec])) === 0) {
 			throw new ToolError(
-				`Unknown ARIA ref ${JSON.stringify(ref)}. Run tab.ariaSnapshot() to refresh refs (they renumber each snapshot).`,
+				`Unknown ARIA ref ${JSON.stringify(ref)}: no element on the page has it now. Run tab.ariaSnapshot() for current refs.`,
 			);
 		}
 		return new TernElementHandle(this, held === null ? spec : { engine: "ref", ref: held }, null);
