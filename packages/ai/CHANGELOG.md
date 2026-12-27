@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Streaming large tool calls with the Google Interactions provider no longer re-parses the growing arguments on every chunk, so long `write` and `edit` calls stay responsive ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Switching from Fireworks Nexus Auto to a pinned model keeps the reasoning of turns that same model served, and Auto reports the served model under its public name (`kimi-k3.1-pro`, not `kimi-k3p1-pro`) ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).
 - The auth gateway's `/v1/responses` now honors structured `text.format` (`json_schema`/`json_object`) on OpenAI Responses, Azure, Codex and Chat Completions upstreams, and returns 400 for upstreams that cannot, instead of silently returning free text. `/v1/chat/completions` `response_format` now also reaches Responses, Azure and Codex upstreams ([#24499](https://github.com/can1357/oh-my-pi/issues/24499))
 - Scoped auth-gateway clients can no longer use a caller-supplied service tier to select a different credential ([#24196](https://github.com/can1357/oh-my-pi/pull/24196) by [@eggpeat](https://github.com/eggpeat)).
