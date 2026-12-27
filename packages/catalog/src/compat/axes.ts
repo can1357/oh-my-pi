@@ -786,11 +786,6 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	},
 	"supports-assistant-prefill": { key: "supportsAssistantPrefill", set: "catalog", shape: "scalar" },
 	/**
-	 * The model accepts video parts on its request adapter. Declared per
-	 * lineage and adapter in `classes/*.kdl`; read by the `video` model role.
-	 */
-	"video-input": { key: "videoInput", set: "catalog", shape: "scalar" },
-	/**
 	 * The model takes `"processing": "agentic"` video parts on the Gemini
 	 * Interactions API. Declared per SKU in `classes/gemini.kdl`.
 	 */

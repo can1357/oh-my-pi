@@ -192,6 +192,32 @@ describe("resolveVideoQuestionModel", () => {
 			"No video-capable model is available",
 		);
 	});
+
+	it("never picks an OpenCode Zen Gemini, whose proxy may drop the video, even as the video role", () => {
+		const zen = gemini("opencode-zen", "google-generative-ai", "https://opencode.ai/zen/v1");
+		expect(() => resolveVideoQuestionModel(session([zen], { video: "opencode-zen/gemini-3.8-flash" }))).toThrow(
+			"No video-capable model is available",
+		);
+		const resolved = resolveVideoQuestionModel(session([zen, aiStudio], { video: "opencode-zen/gemini-3.8-flash" }));
+		expect(resolved.model.provider).toBe("google");
+	});
+
+	it("never picks a video model on a wire the generateContent video part does not fit", () => {
+		const ultra = gemini(
+			"google-ai-ultra",
+			"google-interactions",
+			"https://generativelanguage.googleapis.com/v1beta",
+		);
+		const completions = gemini("opencode-go", "openai-completions", "https://opencode.ai/zen/go/v1", {
+			id: "glm-5.3-flash",
+			name: "GLM 5.3 Flash",
+			input: ["text", "image", "video"],
+		});
+		for (const model of [ultra, completions]) {
+			expect(model.input).toContain("video");
+			expect(() => resolveVideoQuestionModel(session([model]))).toThrow("No video-capable model is available");
+		}
+	});
 });
 
 describe("askVideoQuestion", () => {
