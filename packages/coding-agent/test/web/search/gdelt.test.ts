@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
@@ -50,6 +51,7 @@ describe("GDELT search provider", () => {
 	});
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		vi.useRealTimers();
 	});
 
@@ -178,6 +180,12 @@ describe("GDELT search provider", () => {
 	it("waits only on requests actually sent, not on queued searches that were aborted", async () => {
 		const start = Date.UTC(2026, 11, 6, 12);
 		vi.useFakeTimers({ now: start });
+		// Bun's fake timers do not drive `scheduler.wait`, which paces the queue; run it on the faked `setTimeout`.
+		vi.spyOn(scheduler, "wait").mockImplementation(ms => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, ms);
+			return promise;
+		});
 		const capture = captureFetch();
 		await searchGdelt(makeParams("ukraine", capture.fetchMock));
 
