@@ -30,6 +30,7 @@
 - Hindsight mental models whose last refresh failed no longer go stale unnoticed: after the models load (at startup, in a new session or on `/memory mm reload`), a warning names them and how to refresh them, and `/memory mm list` marks them ([#24407](https://github.com/can1357/oh-my-pi/pull/24407) by [@rgeraskin](https://github.com/rgeraskin)).
 - On Linux, omp no longer gets suspended at startup (`suspended (tty input)`) when the update check runs an `ldd` wrapper on `PATH` that takes over the terminal ([#24605](https://github.com/can1357/oh-my-pi/issues/24605))
 - An extension aside sent to an idle session starts a turn again after you pressed Enter to interrupt the agent and send your queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597))
+- Cancelling a composer prediction no longer risks an unhandled `AbortError` killing the session: routine prediction cancel and timeout reasons are now marked as expected cleanup ([#22541](https://github.com/can1357/oh-my-pi/issues/22541), [#22935](https://github.com/can1357/oh-my-pi/pull/22935) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.15] - 2026-12-27
 
@@ -250,7 +251,6 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
-- Cancelling a composer prediction no longer risks an unhandled `AbortError` killing the session: routine prediction cancel and timeout reasons are now marked as expected cleanup ([#22541](https://github.com/can1357/oh-my-pi/issues/22541), [#22935](https://github.com/can1357/oh-my-pi/pull/22935) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.10] - 2026-12-22
 
