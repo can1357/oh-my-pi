@@ -104,6 +104,42 @@ describe("wrapToolWithMetaNotice idempotency", () => {
 		expect((result.details as { meta?: OutputMeta } | undefined)?.meta?.truncation?.artifactId).toBe("4");
 	});
 
+	it("replaces a delegated notice when the wrapper extends its metadata in place", async () => {
+		const meta = outputMeta().matchLimit(5, 10).get()!;
+		const inner = makeTool("native_grep", async () => ({
+			content: [{ type: "text", text: "matches" }],
+			details: { meta },
+		}));
+		const outer = makeTool("grep", async (id, params, signal, onUpdate, ctx) => {
+			const native = await inner.execute(id, params, signal, onUpdate, ctx);
+			meta.limits = { ...meta.limits, headLimit: { reached: 2, suggestion: 4 } };
+			return native;
+		});
+
+		const result = await outer.execute("call-1", {});
+		expect(textOf(result)).toBe(
+			"matches\n\n[5 matches limit reached. Use limit=10 for more. 2 results limit reached. Use limit=4 for more]",
+		);
+	});
+
+	it("removes an obsolete limit from rebuilt text without dropping the wrapper footer", async () => {
+		const meta = outputMeta().matchLimit(5, 10).get()!;
+		const inner = makeTool("native_grep", async () => ({
+			content: [{ type: "text", text: "matches" }],
+			details: { meta },
+		}));
+		const native = await inner.execute("call-1", {});
+		delete meta.limits;
+		const result = await postProcessToolResult(
+			{
+				...native,
+				content: [{ type: "text", text: `${textOf(native)}\nfooter` }],
+			},
+			"grep",
+		);
+		expect(textOf(result)).toBe("matches\nfooter");
+	});
+
 	it("appends a notice when an outer wrapper replaces delegated content but retains the original metadata", async () => {
 		const inner = makeTool("native_bash", async () => ({
 			content: [{ type: "text", text: "tail output" }],
