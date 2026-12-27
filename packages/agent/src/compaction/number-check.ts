@@ -115,7 +115,8 @@ function numberTokens(text: string): NumberToken[] {
 			fence = marker;
 			continue;
 		}
-		if (markers.includes("#")) sections.clear();
+		// A heading, not a reference such as `- #123`.
+		if (/#[\s*_]/.test(markers)) sections.clear();
 		const own = /\d+/.exec(markers)?.[0];
 		if (own !== undefined) {
 			sections.add(own);
@@ -350,7 +351,7 @@ export function applyNumberFixes(
 ): string {
 	const lines = text.split("\n");
 	const dropped = new Set<number>();
-	const replyLines = reply.split("\n");
+	const replyLines = reply.split(/\r?\n/);
 	for (let i = 0; i < replyLines.length - 1; i++) {
 		const oldMatch = FIX_OLD.exec(replyLines[i]);
 		const newMatch = oldMatch ? FIX_NEW.exec(replyLines[i + 1]) : null;
@@ -362,7 +363,8 @@ export function applyNumberFixes(
 		if (at.length !== 1 || !flaggedLines.has(at[0])) continue;
 		const fixed = newMatch[1].trim();
 		if (FENCE.test(fixed.replace(LEAD, ""))) continue;
-		const replacement = fixed && /^\s*/.exec(lines[at[0]])![0] + fixed;
+		const line = lines[at[0]];
+		const replacement = fixed && /^\s*/.exec(line)![0] + fixed + (line.endsWith("\r") ? "\r" : "");
 		if (hidesUnseenNumber(lines, at[0], replacement, seen)) continue;
 		lines[at[0]] = replacement;
 		if (!replacement) dropped.add(at[0]);

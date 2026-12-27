@@ -209,6 +209,19 @@ describe("compaction.numberCheck", () => {
 		expect(check.report).toEqual({ unseenNumbers: ["4871"], blanked: [] });
 	});
 
+	test.each([
+		["a reply with CRLF line ends", "\n", "\r\n"],
+		["a summary with CRLF line ends", "\r\n", "\n"],
+	])("applies a fix from %s and keeps the summary's line ends", async (_label, summaryEnd, replyEnd) => {
+		const { result, check } = summarize(
+			["## Progress", "- 4871 tests pass", "- done"].join(summaryEnd),
+			reply(["OLD: - 4871 tests pass", "NEW: - 4817 tests pass", ""].join(replyEnd)),
+		);
+
+		expect(await result).toBe(["## Progress", "- 4817 tests pass", "- done"].join(summaryEnd));
+		expect(check.report).toEqual({ unseenNumbers: ["4871"], blanked: [] });
+	});
+
 	test("blanks unseen numbers when the fix request fails", async () => {
 		const { result, check } = summarize("- took 97.5s", reply("", "error"));
 
@@ -252,6 +265,12 @@ describe("compaction.numberCheck", () => {
 		expect(blankUnseenNumbers(`${steps}\n   3.5 hours left\n   2.5s each\n## Notes\n- 1.5 hours spent`, seen)).toBe(
 			`${steps}\n   ? hours left\n   ?s each\n## Notes\n- ? hours spent`,
 		);
+	});
+
+	test("keeps nested step numbers below an item that starts with an issue reference", () => {
+		const steps = ["1. Finish the PRs", "   1.1 Fix", "      - #123: lint", "   1.2 Push both"].join("\n");
+
+		expect(blankUnseenNumbers(steps, new SeenNumbers(["PR #123 has findings"]))).toBe(steps);
 	});
 
 	test("leaves digits inside identifiers alone", () => {
