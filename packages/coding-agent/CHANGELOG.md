@@ -69,6 +69,7 @@
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 - The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Added native web search for Mistral models through the Conversations API's built-in `web_search` tool, on the selected model's Mistral key ([#22100](https://github.com/can1357/oh-my-pi/pull/22100) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 

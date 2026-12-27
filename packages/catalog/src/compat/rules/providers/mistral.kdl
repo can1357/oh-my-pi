@@ -3,6 +3,13 @@
 provider "mistral" {
 	default-model "devstral-medium-latest"
 	env "MISTRAL_API_KEY"
+	// Built-in `web_search` on the Conversations API (not Chat Completions) runs on
+	// Mistral's own models; third-party hosted models (GLM, DeepSeek), the
+	// Voxtral audio models and the retired open-mistral/open-mixtral rows stay
+	// ungrounded.
+	models "mistral-*" "magistral-*" "devstral-*" "codestral-*" "ministral-*" "pixtral-*" {
+		web-search "mistral"
+	}
 
 	// Public-preview aliases and current USD / 1M token pricing:
 	// https://docs.mistral.ai/models/mistral-large-4-0 (2026-10-06).
