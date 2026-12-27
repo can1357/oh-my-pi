@@ -94,6 +94,7 @@
 ### Fixed
 
 - The agent no longer loses your answers to `ask` forms after `/shake` or automatic shake and Spotlight compaction, which could make it ask the same questions again ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
+- Agent-initiated prompts no longer repeat the todo reminder for unchanged open tasks. New user input still re-arms it ([#23732](https://github.com/can1357/oh-my-pi/pull/23732) by [@mattmireles](https://github.com/mattmireles)).
 
 ## [19.8.14] - 2026-12-24
 
