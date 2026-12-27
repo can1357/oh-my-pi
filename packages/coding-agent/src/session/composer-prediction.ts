@@ -1,14 +1,16 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+// Default prompt inspired by Codex composer predictions (server prompt version 5.3).
 import composerPredictionPrompt from "../prompts/system/composer-prediction-user.md" with { type: "text" };
+import precisePredictionPrompt from "../prompts/system/precise-prediction-user.md" with { type: "text" };
 import { PLACEHOLDER_RE } from "../secrets/placeholder";
 import { shouldDisableReasoning, takesPerMessageEffort } from "../thinking/levels";
 
 /** Reply the prediction prompt asks for when the model has no confident guess. */
 export const COMPOSER_PREDICTION_SKIP_REPLY = "NO_PREDICTION";
 /** Longer replies are rambling, not a message the user would type; drop them. */
-const MAX_PREDICTION_LENGTH = 500;
+const MAX_PREDICTION_LENGTH = 2000;
 /** Most alternatives one request asks for and the composer offers. */
 export const MAX_PREDICTION_CHOICES = 4;
 /**
@@ -34,12 +36,17 @@ export interface ComposerPredictionCapSession {
 	ephemeralMaxTokensPreservesRequest(): boolean;
 }
 
-/** Render the static composer-prediction side-turn prompt. */
-export function renderComposerPredictionPrompt(alternatives = false): string {
-	return prompt.render(composerPredictionPrompt, {
+/** Render the composer-prediction side-turn prompt from a `COMPOSER_PREDICTION.md` template, else the bundled one. */
+export function renderComposerPredictionPrompt(alternatives = false, template?: string): string {
+	return prompt.render(template?.trim() ? template : composerPredictionPrompt, {
 		skip: COMPOSER_PREDICTION_SKIP_REPLY,
 		choices: alternatives ? MAX_PREDICTION_CHOICES : undefined,
 	});
+}
+
+/** Render the prompt `/precise` predicts with; its stop judge is tuned to skip on low confidence. */
+export function renderPrecisePredictionPrompt(): string {
+	return prompt.render(precisePredictionPrompt, { skip: COMPOSER_PREDICTION_SKIP_REPLY });
 }
 
 /**

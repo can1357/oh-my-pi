@@ -37,7 +37,7 @@ describe("parseComposerPrediction", () => {
 		expect(parseComposerPrediction("NO_PREDICTION")).toBeUndefined();
 		expect(parseComposerPrediction("NO_PREDICTION.")).toBeUndefined();
 		expect(parseComposerPrediction(' "" ')).toBeUndefined();
-		expect(parseComposerPrediction("word ".repeat(200))).toBeUndefined();
+		expect(parseComposerPrediction("word ".repeat(500))).toBeUndefined();
 		expect(parseComposerPrediction("check $$SEC1$$")).toBeUndefined();
 		expect(parseComposerPrediction("compare $$IMG1$$ with $$IMG2$$")).toBeUndefined();
 		expect(parseComposerPrediction("echo $$APIKEY_ABCD1234:U$$")).toBeUndefined();
@@ -55,7 +55,7 @@ describe("parseComposerPredictions", () => {
 	it("declines on a leading skip and drops unusable lines after a real one", () => {
 		expect(parseComposerPredictions("NO_PREDICTION", 4)).toBeUndefined();
 		expect(parseComposerPredictions("\nNO_PREDICTION\nship it", 4)).toBeUndefined();
-		expect(parseComposerPredictions(`ship it\nNO_PREDICTION\n${"word ".repeat(200)}\n""`, 4)).toEqual(["ship it"]);
+		expect(parseComposerPredictions(`ship it\nNO_PREDICTION\n${"word ".repeat(500)}\n""`, 4)).toEqual(["ship it"]);
 		expect(parseComposerPredictions(" \n", 4)).toBeUndefined();
 	});
 
@@ -208,6 +208,23 @@ async function offer(options: HarnessOptions = {}, text = "now run the tests", t
 }
 
 describe("ComposerPredictionController", () => {
+	it("renders a project COMPOSER_PREDICTION.md in place of the bundled prompt, unless it is empty", async () => {
+		using dir = TempDir.createSync("pi-prediction-prompt-");
+		for (const [file, expected] of [
+			["Guess. {% if choices %}{{ choices }}{% endif %} Else {{skip}}", "Guess. 4 Else NO_PREDICTION"],
+			["\n", "<composer-prediction>"],
+		]) {
+			await Bun.write(dir.join(".omp", "COMPOSER_PREDICTION.md"), file!);
+			const sessionManager = SessionManager.inMemory(dir.path());
+			sessionManager.appendMessage(userMessage("fix the bug", 1));
+			const { controller, turns } = harness({ sessionManager, alternatives: true });
+			controller.request();
+			while (turns.length === 0) await Bun.sleep(1);
+
+			expect(turns[0]!.options.promptText).toContain(expected!);
+		}
+	});
+
 	it("offers the reply for the conversation it was predicted from", async () => {
 		const { controller, reply, renders } = harness();
 		controller.request();

@@ -70,7 +70,7 @@ import {
 	COMPOSER_PREDICTION_MAX_TOKENS,
 	composerPredictionCapFits,
 	parseComposerPrediction,
-	renderComposerPredictionPrompt,
+	renderPrecisePredictionPrompt,
 } from "./composer-prediction";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "./model-usage-journal";
 import {
@@ -1668,7 +1668,7 @@ export class TurnRecovery {
 				ephemeralMaxTokensPreservesRequest: () => this.#host.ephemeralMaxTokensPreservesRequest?.() === true,
 			});
 			const { replyText } = await runEphemeralTurn({
-				promptText: renderComposerPredictionPrompt(false),
+				promptText: renderPrecisePredictionPrompt(),
 				maxTokens: capFits ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
 				minimizeEffort: true,
 				signal: predictionController.signal,

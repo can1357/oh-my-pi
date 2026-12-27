@@ -342,6 +342,20 @@ A template source and literal custom prompt cannot be combined: `systemPromptTem
 
 The CLI flags and files do **not** set `systemPrompt`: they select the plain/template custom route and append route, which continue through the OMP-generated blocks described above.
 
+### Customize composer predictions
+
+`COMPOSER_PREDICTION.md` replaces the prompt behind the composer's ghost-text suggestion. It is looked up in `<cwd>/.omp/` first, then `~/.omp/agent/`, and read on every prediction; an empty file uses the bundled prompt. `/precise` is not affected.
+
+The file is a prompt template with two variables: `{{skip}}` is the reply that means "no suggestion", and `{{choices}}` is set (to 4) only when `composer.predictionAlternatives` is on. Replies longer than 2000 characters are dropped.
+
+```text
+# ~/.omp/agent/COMPOSER_PREDICTION.md
+Predict my next message. {% if choices %}Give up to {{ choices }}, one per line.{% else %}Reply with it only.{% endif %}
+If you cannot tell, reply exactly {{skip}}.
+```
+
+The bundled prompt is inspired by Codex composer predictions (server prompt version 5.3).
+
 ## Quick reference
 
 | Goal                                                                       | Use                                                                                                                    |
@@ -354,6 +368,7 @@ The CLI flags and files do **not** set `systemPrompt`: they select the plain/tem
 | Supply raw template source through the programmatic API                    | `CreateAgentSessionOptions.systemPromptTemplate` or `buildSystemPrompt({ systemPromptTemplate })`                      |
 | Replace every provider-facing system block                                 | `CreateAgentSessionOptions.systemPrompt`                                                                               |
 | Customize automatic session titles                                         | `TITLE_SYSTEM.md`                                                                                                      |
+| Customize composer predictions                                             | `COMPOSER_PREDICTION.md`                                                                                               |
 | Replace the personality block while keeping the rest of the default prompt | `PERSONALITY.md`                                                                                                       |
 | Use `{{cwd}}` or other internal variables in a plain user file             | Not supported; plain user content is inserted verbatim                                                                 |
 | Include live settings, tool inventory, or mounted tool command docs in a template          | Reference the corresponding fields, such as `{{eagerTasks}}`, `{{toolInventory}}`, and `{{toolCommandDocs}}`       |
