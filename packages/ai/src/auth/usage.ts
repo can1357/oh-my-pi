@@ -176,6 +176,8 @@ export class UsageService implements UsageApi {
 	#rowFailureKeys = new Map<string, string>();
 	/** Usage providers already warned about by {@link supports}. */
 	readonly #throwingSupports = new WeakSet<UsageProvider>();
+	/** Ranking strategies already warned about by {@link reportingModelIds}. */
+	readonly #throwingStrategies = new WeakSet<CredentialRankingStrategy>();
 	/** How long a fetched report stays fresh; `null` turns polling off (see {@link #offProbeDue}). */
 	#refreshIntervalMs: number | null = USAGE_REPORT_TTL_MS;
 	/** Polling off: the cache refresh epoch each report key last probed under. */
@@ -1162,6 +1164,7 @@ export class UsageService implements UsageApi {
 	 * Provider strategies supply model/tier mapping when available; otherwise
 	 * only explicitly matching model ids and account-wide shared limits count.
 	 * Label-only or ambiguous tier limits are excluded rather than guessed.
+	 * A strategy that throws maps no model, so it hides no other provider's.
 	 */
 	reportingModelIds(provider: Provider, modelIds: readonly string[], reports: readonly UsageReport[]): string[] {
 		const strategy = this.#deps.strategies(provider);
@@ -1173,13 +1176,23 @@ export class UsageService implements UsageApi {
 			if (seen.has(modelId)) continue;
 			seen.add(modelId);
 			const context: CredentialRankingContext = { modelId };
-			const hasUsage = providerReports.some(report => {
+			const hasUsage = (report: UsageReport): boolean => {
 				const limits = strategy
 					? scopedUsageLimits(strategy, report, context)
 					: report.limits.filter(limit => limit.scope.shared === true || limit.scope.modelId === modelId);
 				return limits.some(limit => isUsageLimitExhausted(limit) || resolveUsedFraction(limit) !== undefined);
-			});
-			if (hasUsage) reporting.push(modelId);
+			};
+			try {
+				if (providerReports.some(hasUsage)) reporting.push(modelId);
+			} catch (error) {
+				if (!strategy) throw error;
+				if (!this.#throwingStrategies.has(strategy)) {
+					this.#throwingStrategies.add(strategy);
+					// Not the error's text, which may hold account data.
+					logger.warn("Ranking strategy threw on a usage report; listing no models for it", { provider });
+				}
+				return [];
+			}
 		}
 		return reporting;
 	}

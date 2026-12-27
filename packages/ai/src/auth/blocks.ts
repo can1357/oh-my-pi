@@ -183,6 +183,8 @@ export class CredentialBlocks implements BlocksApi {
 	#credentialBackoff: Map<string, Map<number, CredentialBackoff>> = new Map();
 	/** `provider\0serviceTierBlockScope` -> deadline of a tier refusal against a key with no stored row. */
 	#unstoredKeyRefusals: Map<string, number> = new Map();
+	/** Ranking strategies already warned about by {@link reconcile}. */
+	readonly #throwingStrategies = new WeakSet<CredentialRankingStrategy>();
 
 	constructor(deps: CredentialBlocksDeps) {
 		this.#deps = deps;
@@ -720,18 +722,44 @@ export class CredentialBlocks implements BlocksApi {
 	 * scope is below every limit gating it, drop its persisted and in-memory
 	 * blocks so credential selection re-includes the recovered account before
 	 * the block expires by clock. Providers declare their scopes and any meter
-	 * verdicts via {@link CredentialRankingStrategy.healableBlockScopes}.
+	 * verdicts via {@link CredentialRankingStrategy.healableBlockScopes}; one that
+	 * throws clears nothing, so it fails no other provider's usage.
 	 */
 	reconcile(provider: Provider, credentialId: number, report: UsageReport): void {
 		const providerKey = providerTypeKey(provider, "oauth");
 		const credentialIndex = this.#deps.pool.entries(provider).findIndex(entry => entry.id === credentialId);
 		if (credentialIndex < 0) return;
 		const strategy = this.#deps.strategies(provider);
+		if (!strategy) return;
 		// Only a live report proves recovery. A broker can serve its retained
 		// last-good report for hours after `/usage` starts failing, and those
 		// healthy limits describe the account before the 429 that blocked it.
 		if (!Number.isFinite(report.fetchedAt) || Date.now() - report.fetchedAt > USAGE_REPORT_TTL_MS) return;
-		for (const { blockScope, limits, healthy, resetMatchRequired } of strategy?.healableBlockScopes?.(report) ?? []) {
+		let healed: string[];
+		try {
+			healed = this.#healedBlockScopes(strategy, providerKey, credentialId, report);
+		} catch {
+			if (!this.#throwingStrategies.has(strategy)) {
+				this.#throwingStrategies.add(strategy);
+				// Not the error's text, which may hold account data.
+				logger.warn("Ranking strategy threw on a usage report; clearing no usage blocks", { provider });
+			}
+			return;
+		}
+		for (const blockScope of healed) {
+			this.#clearHealedBlockScope(provider, providerKey, credentialId, blockScope, report.fetchedAt);
+		}
+	}
+
+	/** Block scopes `strategy` reads as recovered in `report`. Throws when the strategy or its verdicts are broken. */
+	#healedBlockScopes(
+		strategy: CredentialRankingStrategy,
+		providerKey: string,
+		credentialId: number,
+		report: UsageReport,
+	): string[] {
+		const healed: string[] = [];
+		for (const { blockScope, limits, healthy, resetMatchRequired } of strategy.healableBlockScopes?.(report) ?? []) {
 			if (healthy === false || isUsageLimitReached(limits) || (healthy === undefined && limits.length === 0))
 				continue;
 			if (resetMatchRequired) {
@@ -748,8 +776,9 @@ export class CredentialBlocks implements BlocksApi {
 				});
 				if (!resetMatchesBlock) continue;
 			}
-			this.#clearHealedBlockScope(provider, providerKey, credentialId, blockScope, report.fetchedAt);
+			healed.push(blockScope);
 		}
+		return healed;
 	}
 
 	/**

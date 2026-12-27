@@ -109,6 +109,44 @@ it("attributes a usesRequestKey probe to the stored row the resolved key belongs
 	expect((await find()).map(report => report.metadata?.credentialId)).toEqual([2]);
 });
 
+it("contains a ranking strategy that throws on its provider's report", async () => {
+	const { storage } = await setup([
+		apiKeyRow(2, "account-two"),
+		{ id: 4, provider: "acme-broken", credential: oauthCredential("secret"), disabledCause: null },
+	]);
+	const fetchUsage = vi.fn(async () => ({ provider: "acme-broken", fetchedAt: Date.now(), limits: [] }));
+	const firstLimit = (report: UsageReport) => {
+		const [limit] = report.limits;
+		if (!limit) throw new Error("no limit for access-secret");
+		return limit;
+	};
+	storage.usage.setProvider("acme-broken", { id: "acme-broken", fetchUsage }, undefined, {
+		findWindowLimits: report => ({ primary: firstLimit(report) }),
+		scopeLimits: report => [firstLimit(report)],
+		healableBlockScopes: report => [{ blockScope: "", limits: [firstLimit(report)] }],
+		windowDefaults: { primaryMs: 1, secondaryMs: 1 },
+	});
+	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+	try {
+		for (let poll = 0; poll < 2; poll++) {
+			const reports = (await storage.usage.reports()) ?? [];
+			expect(reports.map(report => report.provider).sort()).toEqual(["acme-broken", "anthropic"]);
+			expect(storage.usage.reportingModelIds("acme-broken", ["one", "two"], reports)).toEqual([]);
+			await storage.usage.invalidate("anthropic");
+		}
+		// The report the strategy threw on is cached all the same.
+		expect(fetchUsage).toHaveBeenCalledTimes(1);
+		await storage.usage.invalidate("acme-broken");
+		await storage.usage.reports();
+		expect(fetchUsage).toHaveBeenCalledTimes(2);
+		// One warning for each of the two hooks, however often they throw.
+		expect(warn.mock.calls.filter(call => JSON.stringify(call).includes("acme-broken"))).toHaveLength(2);
+		expect(JSON.stringify(warn.mock.calls)).not.toContain("secret");
+	} finally {
+		warn.mockRestore();
+	}
+});
+
 it("skips a usage provider whose support check throws and still reports the others", async () => {
 	const broken = (id: number): StoredAuthCredential => ({
 		...apiKeyRow(id, `secret-${id}`),
