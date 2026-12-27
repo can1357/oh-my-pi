@@ -1111,6 +1111,25 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
+	it("persists the next accepted request after /new fails before its reset", async () => {
+		const { session, mock, sessionManager } = await createSession({ persisted: true });
+		const file = sessionManager.getSessionFile();
+		vi.spyOn(SessionAdvisors.prototype, "drainAndDetachRecorders").mockRejectedValueOnce(
+			new Error("recorder drain failed"),
+		);
+		await expect(session.newSession()).rejects.toThrow("recorder drain failed");
+		await session.prompt("PERSIST_AFTER_FAILED_NEW");
+		await session.waitForIdle();
+		await sessionManager.flush();
+		expect(mock.calls).toHaveLength(1);
+		expect(sessionManager.getSessionFile()).toBe(file);
+		expect(userTexts(session.agent.state.messages)).toEqual(["PERSIST_AFTER_FAILED_NEW"]);
+		expect(session.agent.state.messages.filter(message => message.role === "assistant")).toHaveLength(1);
+		const saved = await rebuiltFromFile(file);
+		expect(userTexts(saved)).toEqual(["PERSIST_AFTER_FAILED_NEW"]);
+		expect(saved.filter(message => message.role === "assistant")).toHaveLength(1);
+	});
+
 	it("runs a prompt a session_clear handler sends after the boundary", async () => {
 		const failures: unknown[] = [];
 		const handler: { session?: AgentSession } = {};

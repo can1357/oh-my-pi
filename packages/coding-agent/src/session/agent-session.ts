@@ -16233,179 +16233,179 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Opened once no hook can cancel the switch, closed once the agent is reconnected after the reset.
 		using resetWindow = this.#openResetWindow();
 		const disconnectGeneration = this.#disconnectFromAgent();
-		let advisorRecordersDetached = false;
-		await this.#abortOperation(undefined, true);
-		this.#cancelOwnAsyncJobs();
-		this.#maintenance.cancelSpeculation();
-		this.#maintenance.resetColdCompactionState();
-		this.#closeAllProviderSessions("new session");
-		await this.#bash.flushPending();
-		this.#flushExcludedRows();
-		// Eval work the abort cancelled (a `$` cell, or the eval tool's python or JS) belongs to the conversation /new
-		// leaves, so a cell's result is recorded before the reset point, as a bash command /new finds running goes to
-		// that conversation's file. The window defers a cell sent since, so only cancelled work is waited for. A dispose
-		// ends the wait: the session is being released, so it starts no new one.
-		if (!(await this.#eval.waitForIdleUnlessDisposing())) return false;
-		this.#eval.flushPending();
-		const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
-		let sessionTransitioned = false;
-		let resetPointPassed = false;
-		let headsRestarted = false;
 		try {
-			advisorRecordersDetached = true;
-			await this.#advisors.drainAndDetachRecorders();
+			let advisorRecordersDetached = false;
+			await this.#abortOperation(undefined, true);
+			this.#cancelOwnAsyncJobs();
+			this.#maintenance.cancelSpeculation();
+			this.#maintenance.resetColdCompactionState();
+			this.#closeAllProviderSessions("new session");
+			await this.#bash.flushPending();
+			this.#flushExcludedRows();
+			// Eval work the abort cancelled (a `$` cell, or the eval tool's python or JS) belongs to the conversation /new
+			// leaves, so a cell's result is recorded before the reset point, as a bash command /new finds running goes to
+			// that conversation's file. The window defers a cell sent since, so only cancelled work is waited for. A dispose
+			// ends the wait: the session is being released, so it starts no new one.
+			if (!(await this.#eval.waitForIdleUnlessDisposing())) return false;
+			this.#eval.flushPending();
+			const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
+			let sessionTransitioned = false;
+			let resetPointPassed = false;
+			let headsRestarted = false;
 			try {
-				this.#releaseQueuedTtsrReservations();
-				this.#passResetPoint();
-				resetPointPassed = true;
-				this.agent.reset();
-				// A failed manager switch still leaves the live transcript without its delivered plan reference.
-				this.#planReferenceSent = false;
-				// The reset drops the old conversation, so its queued next-turn messages and every pending IRC record go
-				// with it now, as at the session-boundary clears below; a throw before those clears cannot carry them into
-				// the reset or the new session. What a refused start took waits in the window's stash.
-				this.#irc.clearPending();
-				this.#pendingNextTurnMessages = [];
-				this.#prunedTerminalFailure = undefined;
-				this.tokenRate.reset();
-				if (options?.drop && previousSessionFile) {
-					try {
-						await this.sessionManager.dropSession(previousSessionFile);
-					} catch (err) {
-						logger.error("Failed to delete session during /delete", { err });
-					}
-				} else {
-					await this.sessionManager.flush();
-				}
-				const header = this.sessionManager.getHeader();
+				advisorRecordersDetached = true;
+				await this.#advisors.drainAndDetachRecorders();
 				try {
-					await this.sessionManager.newSession({
-						...options,
-						additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
-					});
-				} finally {
-					// The session manager switches before its disk write: a throw after the switch still leaves `local://`
-					// in the new session.
-					if (this.sessionManager.getHeader() !== header) {
-						this.#planReferencePath = "local://PLAN.md";
-						this.#planReferenceApproved = false;
+					this.#releaseQueuedTtsrReservations();
+					this.#passResetPoint();
+					resetPointPassed = true;
+					this.agent.reset();
+					// A failed manager switch still leaves the live transcript without its delivered plan reference.
+					this.#planReferenceSent = false;
+					// The reset drops the old conversation, so its queued next-turn messages and every pending IRC record go
+					// with it now, as at the session-boundary clears below; a throw before those clears cannot carry them into
+					// the reset or the new session. What a refused start took waits in the window's stash.
+					this.#irc.clearPending();
+					this.#pendingNextTurnMessages = [];
+					this.#prunedTerminalFailure = undefined;
+					this.tokenRate.reset();
+					if (options?.drop && previousSessionFile) {
+						try {
+							await this.sessionManager.dropSession(previousSessionFile);
+						} catch (err) {
+							logger.error("Failed to delete session during /delete", { err });
+						}
+					} else {
+						await this.sessionManager.flush();
 					}
+					const header = this.sessionManager.getHeader();
+					try {
+						await this.sessionManager.newSession({
+							...options,
+							additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
+						});
+					} finally {
+						// The session manager switches before its disk write: a throw after the switch still leaves `local://`
+						// in the new session.
+						if (this.sessionManager.getHeader() !== header) {
+							this.#planReferencePath = "local://PLAN.md";
+							this.#planReferenceApproved = false;
+						}
+					}
+					await this.#secrets.load([]);
+					this.#restoreSamplingOverrides();
+					this.ttsrManager?.resetSession();
+					this.#recordActivation();
+					this.#bash.markSessionTransition(bashTransition);
+					// The new session owns the transcript from here, so the previous
+					// conversation's advisor spend is retired with it. Clearing at the commit
+					// point keeps the status line honest even if a later step below throws.
+					this.#advisors.clearCost();
+					this.#recovery.clearActiveUsageFallback();
+					sessionTransitioned = true;
+				} finally {
+					await this.#finishBashTransition(bashTransition, sessionTransitioned);
 				}
-				await this.#secrets.load([]);
-				this.#restoreSamplingOverrides();
-				this.ttsrManager?.resetSession();
-				this.#recordActivation();
-				this.#bash.markSessionTransition(bashTransition);
-				// The new session owns the transcript from here, so the previous
-				// conversation's advisor spend is retired with it. Clearing at the commit
-				// point keeps the status line honest even if a later step below throws.
-				this.#advisors.clearCost();
-				this.#recovery.clearActiveUsageFallback();
-				sessionTransitioned = true;
+				// The new session is committed: the outgoing session's UI goes now, so a later step that
+				// throws cannot leave it on the new session, and before the hooks below register the new one's.
+				this.#beginSessionUiTeardown().commit();
+
+				this.#clearSessionScopedToolState();
+				this.#clearCheckpointRuntimeState();
+				this.setTodoPhases([]);
+				this.#freshProviderSessionId = undefined;
+				this.#releaseInheritedProviderPromptCacheKey();
+				this.#syncAgentSessionId();
+				const fresh = this.#startsTranscriptsFresh();
+				if (fresh) {
+					// Neither prewalk's planner nor a retry fallback's primary may pull the departing
+					// session's model back into the new transcript.
+					this.#prewalk.releaseHandoff();
+					this.#recovery.clearActiveRetryFallback();
+					await this.#restoreLaunchModelState(undefined);
+					const selection = this.#freshModelSelection();
+					await this.#setModelWithProviderSessionReset(selection.model, { restoringSession: true, commit: true });
+					this.#models.restoreThinkingLevel(selection.thinkingLevel);
+				} else if (this.#agentKind === "main") {
+					this.#releaseTranscriptRoleEdits();
+				}
+				await this.#prewalk.resetForNewSession(this.#agentKind === "main" && cfgPrewalkEnabled.get(this.settings));
+				if (!fresh) {
+					// Restart auto at the provisional level rather than inheriting the last classification.
+					this.#models.restoreThinkingLevel(this.configuredThinkingLevel());
+				}
+				// The new transcript has no head of its own yet: its first request folds one.
+				this.#restartHeads();
+				headsRestarted = true;
+				this.#memory.rekeyForCurrentSessionId();
+				// Best-effort, as the prewalk reset above: the new session is committed, so a memory backend whose
+				// prompt rebuild fails must not stop the rest of its setup. The rebuild below renders the prompt again.
+				try {
+					await this.#memory.resetContextForNewTranscript();
+				} catch (error) {
+					logger.warn("Failed to reset the memory context for the new session", { error: String(error) });
+				}
+				this.#pendingNextTurnMessages = [];
+				this.#pendingExcludedRows = [];
+				// The abort above may have skipped the loop's final aside poll (issue: stranded
+				// asides survive an aborted turn by design so a resumed session can still see
+				// them); discard here so they cannot leak into the new session's transcript via
+				// the first ordinary prompt's IrcBridge.flushPending(). Bump #sessionGeneration in
+				// the same breath so an aside-queueing call still awaiting normalization for the
+				// outgoing session also drops its record instead of landing in this new one.
+				this.#irc.clearPending();
+				this.#sessionGeneration++;
+				this.#scheduledHiddenNextTurnGeneration = undefined;
+				this.#queuedMessageDrainBlocked = false;
+				this.#usagePreflightReadyForNextModelCall = false;
+
+				this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
+				this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
+				this.#recordModelPreset();
+
+				this.#todo.resetCycle();
+				this.#scheduledPrompts.reload();
+				this.#advisors.resetSessionState();
+				advisorRecordersDetached = false;
+				this.#reconnectToAgent(disconnectGeneration);
+				resetWindow.close();
+				await this.#reconcileModeAfterTransition();
+				// Drop the process-lifetime context-file cache so the rebuild re-reads
+				// AGENTS.md and friends from disk: the user may have edited them since
+				// the previous session started, and proposeHeadRefresh() re-runs
+				// discovery but would otherwise hit stale cached bytes (issue #9273).
+				// The workspace-roots block must also reflect the new session's
+				// directory set, not the previous session's — refresh before the next
+				// turn goes out.
+				resetCapabilities();
+				this.#transcriptEpoch++;
+				await this.proposeHeadRefresh();
+
+				this.#reseedCostGate();
+				// Emit session_switch event with reason "new" to hooks
+				if (this.#extensionRunner) {
+					await this.#extensionRunner.emit({
+						type: "session_switch",
+						reason: "new",
+						previousSessionFile,
+					});
+				}
+
+				this.#releasePersistedBrowserTabs();
+				return true;
 			} finally {
-				await this.#finishBashTransition(bashTransition, sessionTransitioned);
+				try {
+					if (advisorRecordersDetached) {
+						if (sessionTransitioned) this.#advisors.resetSessionState();
+						else this.#advisors.reattachRecorderFeeds();
+					}
+				} finally {
+					if (resetPointPassed && !headsRestarted) this.#tools.resetNoticeContext();
+				}
 			}
-			// The new session is committed: the outgoing session's UI goes now, so a later step that
-			// throws cannot leave it on the new session, and before the hooks below register the new one's.
-			this.#beginSessionUiTeardown().commit();
-
-			this.#clearSessionScopedToolState();
-			this.#clearCheckpointRuntimeState();
-			this.setTodoPhases([]);
-			this.#freshProviderSessionId = undefined;
-			this.#releaseInheritedProviderPromptCacheKey();
-			this.#syncAgentSessionId();
-			const fresh = this.#startsTranscriptsFresh();
-			if (fresh) {
-				// Neither prewalk's planner nor a retry fallback's primary may pull the departing
-				// session's model back into the new transcript.
-				this.#prewalk.releaseHandoff();
-				this.#recovery.clearActiveRetryFallback();
-				await this.#restoreLaunchModelState(undefined);
-				const selection = this.#freshModelSelection();
-				await this.#setModelWithProviderSessionReset(selection.model, { restoringSession: true, commit: true });
-				this.#models.restoreThinkingLevel(selection.thinkingLevel);
-			} else if (this.#agentKind === "main") {
-				this.#releaseTranscriptRoleEdits();
-			}
-			await this.#prewalk.resetForNewSession(this.#agentKind === "main" && cfgPrewalkEnabled.get(this.settings));
-			if (!fresh) {
-				// Restart auto at the provisional level rather than inheriting the last classification.
-				this.#models.restoreThinkingLevel(this.configuredThinkingLevel());
-			}
-			// The new transcript has no head of its own yet: its first request folds one.
-			this.#restartHeads();
-			headsRestarted = true;
-			this.#memory.rekeyForCurrentSessionId();
-			// Best-effort, as the prewalk reset above: the new session is committed, so a memory backend whose
-			// prompt rebuild fails must not stop the rest of its setup. The rebuild below renders the prompt again.
-			try {
-				await this.#memory.resetContextForNewTranscript();
-			} catch (error) {
-				logger.warn("Failed to reset the memory context for the new session", { error: String(error) });
-			}
-			this.#pendingNextTurnMessages = [];
-			this.#pendingExcludedRows = [];
-			// The abort above may have skipped the loop's final aside poll (issue: stranded
-			// asides survive an aborted turn by design so a resumed session can still see
-			// them); discard here so they cannot leak into the new session's transcript via
-			// the first ordinary prompt's IrcBridge.flushPending(). Bump #sessionGeneration in
-			// the same breath so an aside-queueing call still awaiting normalization for the
-			// outgoing session also drops its record instead of landing in this new one.
-			this.#irc.clearPending();
-			this.#sessionGeneration++;
-			this.#scheduledHiddenNextTurnGeneration = undefined;
-			this.#queuedMessageDrainBlocked = false;
-			this.#usagePreflightReadyForNextModelCall = false;
-
-			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
-			this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
-			this.#recordModelPreset();
-
-			this.#todo.resetCycle();
-			this.#scheduledPrompts.reload();
-			this.#advisors.resetSessionState();
-			advisorRecordersDetached = false;
-			this.#reconnectToAgent(disconnectGeneration);
-			resetWindow.close();
-			await this.#reconcileModeAfterTransition();
-			// Drop the process-lifetime context-file cache so the rebuild re-reads
-			// AGENTS.md and friends from disk: the user may have edited them since
-			// the previous session started, and proposeHeadRefresh() re-runs
-			// discovery but would otherwise hit stale cached bytes (issue #9273).
-			// The workspace-roots block must also reflect the new session's
-			// directory set, not the previous session's — refresh before the next
-			// turn goes out.
-			resetCapabilities();
-			this.#transcriptEpoch++;
-			await this.proposeHeadRefresh();
-
-			this.#reseedCostGate();
-			// Emit session_switch event with reason "new" to hooks
-			if (this.#extensionRunner) {
-				await this.#extensionRunner.emit({
-					type: "session_switch",
-					reason: "new",
-					previousSessionFile,
-				});
-			}
-
-			this.#releasePersistedBrowserTabs();
-			return true;
 		} finally {
-			try {
-				if (advisorRecordersDetached) {
-					if (sessionTransitioned) this.#advisors.resetSessionState();
-					else this.#advisors.reattachRecorderFeeds();
-				}
-			} finally {
-				if (resetPointPassed && !headsRestarted) this.#tools.resetNoticeContext();
-				// A committed new session keeps answering whatever failed after the commit. Past the reset point the
-				// window's settle makes its held records in the conversation live now, and only an attached session saves
-				// the ones the agent's events make. A no-op once reconnected, after a nested transition disconnected
-				// again, or after dispose.
-				if (resetPointPassed) this.#reconnectToAgent(disconnectGeneration);
-			}
+			// Refused starts settle when the window closes; their event-backed records need the subscription first.
+			this.#reconnectToAgent(disconnectGeneration);
 		}
 	}
 
