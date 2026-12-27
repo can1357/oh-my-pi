@@ -8,7 +8,7 @@
 
 ### Changed
 
-- Composer predictions use a new default prompt, inspired by Codex composer predictions (prompt version 5.3): more specific, skips less, and may be longer (up to 2000 characters)
+- Composer predictions use a new default prompt, inspired by Codex composer predictions (prompt version 5.3): more specific, skips less, and may be longer (up to 2000 characters) ([#24645](https://github.com/can1357/oh-my-pi/pull/24645) by [@keethesh](https://github.com/keethesh))
 - `/btw` and mid-turn asides can also look things up with `find`, `ast_grep`, `web_search` and read-only `lsp`, and in Tern list and read blocks. Lookups that do more than read, such as `ssh://` paths, are now refused
 - In Tern, `/btw` and mid-turn asides can open new blocks, tabs, sessions and files when you ask; turn off `btw.ternActions` to stop them
 - Each mid-turn aside now has its own card that stays where you sent its message. Starting another aside folds the previous one in place.
@@ -64,7 +64,7 @@
 - `tab.expect()` right after a click or `tab.act()` no longer judges a Chromium page from before that step had landed, which returned `false` for steps that worked ([#24517](https://github.com/can1357/oh-my-pi/pull/24517) by [@will-bogusz](https://github.com/will-bogusz))
 ### Added
 
-- Added a `COMPOSER_PREDICTION.md` file (in `.omp/` or `~/.omp/agent/`) to replace the composer prediction prompt
+- Added a `COMPOSER_PREDICTION.md` file (in `.omp/` or `~/.omp/agent/`) to replace the composer prediction prompt ([#24645](https://github.com/can1357/oh-my-pi/pull/24645) by [@keethesh](https://github.com/keethesh))
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
