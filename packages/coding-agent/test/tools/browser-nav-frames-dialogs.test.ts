@@ -222,7 +222,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		await rejectionOf(tab.call("screenshot", { silent: true }));
 		await tab.call("goto", url("green"));
 		const { pixels } = await decodePng(
-			await Bun.file(await tab.call<string>("screenshot", { silent: true })).bytes(),
+			await Bun.file(await tab.call<string>("screenshot", { format: "png", silent: true })).bytes(),
 		);
 		expect([...pixels.subarray(0, 3)]).toEqual([0, 128, 0]);
 	}, 30_000);
@@ -235,7 +235,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 			const notices: string[] = [];
 			const { returnValue } = await runInTab(name, {
 				// omp waits for a frame in its isolated world; there, none ever comes.
-				code: `const poll = () => tab.screenshot({ selector: "#f", silent: true, ifChanged: true });
+				code: `const poll = () => tab.screenshot({ selector: "#f", format: "png", silent: true, ifChanged: true });
 await poll();
 const realm = page.mainFrame().isolatedRealm();
 await realm.evaluate(() => { globalThis.draw = requestAnimationFrame; globalThis.requestAnimationFrame = () => 0; });
