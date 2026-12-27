@@ -104,6 +104,11 @@ function scheduleFrame(callback: () => void): () => void {
 	return () => clearTimeout(timer);
 }
 
+/** Whether the host's run is open: streaming, or waiting for background work between two responses. */
+function hasOpenRun(state: SessionState): boolean {
+	return state.isStreaming || state.runStartedAt !== undefined;
+}
+
 /** High-rate frames whose publish is deferred to the next animation frame. */
 function isCoalescable(frame: HostFrame): boolean {
 	if (frame.t === "event")
@@ -411,7 +416,7 @@ export class GuestClient {
 				// Read every field that can throw on a malformed frame before any
 				// state changes, so a failed welcome leaves the guest as it was.
 				const agents = [...frame.agents];
-				const working = frame.state.isStreaming;
+				const working = hasOpenRun(frame.state);
 				// A fresh welcome (first join or reconnect) restarts the snapshot.
 				// Entries already on screen stay until the new snapshot replaces
 				// them once complete, so a resync never blanks the transcript.
@@ -500,12 +505,12 @@ export class GuestClient {
 			case "state":
 				this.#state = frame.state;
 				// Host state is authoritative for liveness in both directions: the
-				// payload is built at fire time, so `isStreaming` is never stale.
+				// payload is built at fire time, so it is never stale.
 				// This covers a connected guest that misses the discrete `agent_start`
 				// without receiving a new `welcome` (for example, mid-stream).
-				this.#working = frame.state.isStreaming;
+				this.#working = hasOpenRun(frame.state);
 				if (!frame.state.isStreaming) {
-					// Host idle implies no tool can be running, so clear any card
+					// No model loop implies no tool can be running, so clear any card
 					// pinned by a dropped `tool_execution_end` off this signal.
 					this.#activeTools = new Map();
 					if (this.#streamDone) {
@@ -664,7 +669,8 @@ export class GuestClient {
 				this.#working = true;
 				break;
 			case "agent_end":
-				this.#working = false;
+				// A loop that stops inside a run leaves the run open.
+				if (event.isTerminal !== false) this.#working = false;
 				break;
 			case "notice":
 				this.#pushNotice(event.level, event.message);

@@ -150,6 +150,26 @@ it("tracks tool start/update/end and reconciles dropped events against authorita
 	expect(snap().working).toBe(true);
 });
 
+it("stays working while the host's open run waits for background work", () => {
+	const waiting: SessionState = { ...STATE, runStartedAt: 1 };
+	const { snap, apply, event } = guest();
+	event({ type: "agent_start" });
+	event({ type: "tool_execution_start", ...TOOL });
+	event({ type: "agent_end", isTerminal: false });
+	expect(snap().working).toBe(true);
+	apply({ t: "state", state: waiting });
+	expect(snap().working).toBe(true);
+	expect(snap().activeTools.size).toBe(0);
+	event({ type: "agent_end", isTerminal: true });
+	expect(snap().working).toBe(false);
+
+	const joiner = guest(false);
+	joiner.apply({ ...WELCOME, state: waiting });
+	expect(joiner.snap().working).toBe(true);
+	joiner.apply({ t: "state", state: STATE });
+	expect(joiner.snap().working).toBe(false);
+});
+
 it("publishes streaming updates once per animation frame or early with an immediate frame", () => {
 	vi.useFakeTimers();
 	const { client, event, apply, snap } = guest();
