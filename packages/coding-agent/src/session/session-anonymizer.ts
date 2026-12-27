@@ -131,6 +131,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"elidedOutputTokens",
 		"demotedReasoningBlocks",
 		"compactionEpoch",
+		"archiveFrames",
 		"lastMessageTimestamp",
 		"historyRewriteAt",
 		"cacheRead",
