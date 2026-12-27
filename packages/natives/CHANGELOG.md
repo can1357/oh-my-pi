@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed the `computer` tool's takeover clicks and mouse holds on macOS doing nothing in Blender and other apps that act where they last saw the pointer move ([#24509](https://github.com/can1357/oh-my-pi/pull/24509) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed the embedded shell's `env NAME=VALUE command` replacing bytes that are not UTF-8 with U+FFFD in the program's environment ([#24638](https://github.com/can1357/oh-my-pi/issues/24638)).
 - Fixed slow accessibility reads on Windows: in six stock apps, `ax()` and `find()` now take less than half the time ([#24447](https://github.com/can1357/oh-my-pi/pull/24447) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed background `type` and `press` on Windows failing with `PostMessageW failed with Win32 error 1400` when their Return had worked and closed its dialog ([#24496](https://github.com/can1357/oh-my-pi/pull/24496) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
