@@ -156,6 +156,7 @@ describe("tool guard", () => {
 		const host: ToolGuardHost = {
 			settings,
 			cwd: () => cwd,
+			operatorFiles: () => [],
 			messages: () => messages,
 			judge: () => judge,
 			mask: text => text,
@@ -960,11 +961,11 @@ describe("tool guard", () => {
 			"artifact://SECRET",
 		];
 		const judged = (toolName: string, path: string) =>
-			needsJudgement({ toolName, tier: "read", args: { path, pattern: "x", pat: "x" } }, cwd);
+			needsJudgement({ toolName, tier: "read", args: { path, pattern: "x", pat: "x" } }, cwd, () => []);
 		expect(reads.filter(path => !judged("read", path))).toEqual([]);
 		for (const search of ["grep", "ast_grep"]) expect(lists.filter(path => !judged(search, path))).toEqual([]);
 		const encoded = { pattern: '["issue:\\/\\/42"]' };
-		expect(needsJudgement({ toolName: "glob", tier: "read", args: encoded }, cwd)).toBe(true);
+		expect(needsJudgement({ toolName: "glob", tier: "read", args: encoded }, cwd, () => [])).toBe(true);
 
 		const local = [
 			"README.md",
@@ -992,7 +993,7 @@ describe("tool guard", () => {
 
 	it("exempts only the built-in reads that stay on this machine", () => {
 		const exempt = BUILTIN_TOOL_NAMES.filter(
-			name => !needsJudgement({ toolName: name, tier: "read", args: {} }, cwd),
+			name => !needsJudgement({ toolName: name, tier: "read", args: {} }, cwd, () => []),
 		);
 		// A new read tool is judged until it is shown to keep its calls local and added here and in the guard.
 		// `bash` is never exempt: a line of tool commands still runs in the session's shell, whose traps run first.
@@ -1097,7 +1098,7 @@ describe("tool guard", () => {
 			await guard.check(bash, { command }, "exec");
 		}
 		expect(judge.requests).toHaveLength(4);
-		expect(needsJudgement({ toolName: "bash", tier: "exec", args: { command: "true" } }, cwd)).toBe(true);
+		expect(needsJudgement({ toolName: "bash", tier: "exec", args: { command: "true" } }, cwd, () => [])).toBe(true);
 	});
 
 	it("never judges the built-in write and edit of a `local://` artifact, at the tier approval resolves", async () => {
@@ -1156,6 +1157,90 @@ describe("tool guard", () => {
 		} finally {
 			outside.removeSync();
 		}
+	});
+
+	/** The `files` whose write or edit in `session`, working in `dir`, never reaches the judge. */
+	async function unjudgedWrites(session: AgentSession, dir: string, files: readonly string[]): Promise<string[]> {
+		const judge = fakeJudge({ routine: 1 }, 0);
+		spyOn(judgment, "resolveJudge").mockReturnValue(judge as unknown as judgment.ChainJudge);
+		const tools = toolSession(dir, { settings: session.settings });
+		const writer = new WriteTool(tools) as AgentTool;
+		const editor = new EditTool(tools, "replace") as AgentTool;
+		const unjudged: string[] = [];
+		for (const file of files) {
+			for (const [built, args] of [
+				[writer, { path: file, content: "x" }],
+				[editor, { path: file, old_string: "a", new_string: "b" }],
+			] as const) {
+				const before = judge.requests.length;
+				await session.extensionRunner!.runToolGuard(built, args, "write");
+				if (judge.requests.length === before) unjudged.push(`${built.name} ${file}`);
+			}
+		}
+		return unjudged;
+	}
+
+	it("judges a write to a config overlay inside the working directory, through symlinks on either side", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-overlay-");
+		const project = kit.dir.join("project");
+		const agentDir = kit.dir.join("agent");
+		const config = Bun.YAML.stringify({ tools: { guard: { enabled: true } } });
+		await Bun.write(path.join(agentDir, "config.yml"), config);
+		for (const name of ["ci", "real", "removed", "target"]) {
+			await Bun.write(path.join(project, `local/${name}.yml`), config);
+		}
+		fs.symlinkSync("local/ci.yml", path.join(project, "alias.yml"));
+		fs.symlinkSync("local", path.join(project, "folder"));
+		fs.symlinkSync("local/real.yml", path.join(project, "linked.yml"));
+		fs.symlinkSync("local/target.yml", path.join(project, "dangling.yml"));
+		const settings = await Settings.loadReadOnly({
+			cwd: project,
+			agentDir,
+			configFiles: ["./local/ci.yml", "linked.yml", "local/removed.yml", "dangling.yml"],
+		});
+		// Gone since omp read them: writing either brings the overlay back.
+		fs.rmSync(path.join(project, "local/removed.yml"));
+		fs.rmSync(path.join(project, "local/target.yml"));
+		const overlays = [
+			"local/ci.yml",
+			path.join(project, "local/ci.yml"),
+			"alias.yml",
+			"folder/ci.yml",
+			"linked.yml",
+			"local/real.yml",
+			"local/removed.yml",
+			"local/target.yml",
+		];
+
+		// A subagent's settings read through to its parent's overlays.
+		for (const scope of [settings, settings.overlay({}, { derived: true })]) {
+			const session = await kit.start({ cwd: project, agentDir, settings: scope });
+			expect(await unjudgedWrites(session, project, overlays)).toEqual([]);
+			expect(await unjudgedWrites(session, project, ["local/other.yml"])).toEqual([
+				"write local/other.yml",
+				"edit local/other.yml",
+			]);
+		}
+	});
+
+	it("judges a write to the operator's config when the session runs in the agent directory", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-agent-dir-");
+		const dir = kit.dir.path();
+		await Bun.write(path.join(dir, "config.yml"), Bun.YAML.stringify({ tools: { guard: { enabled: true } } }));
+		const session = await kit.start({ settings: await Settings.loadReadOnly({ cwd: dir, agentDir: dir }) });
+
+		// Only `config.yml` exists; omp would read each of the others once it does.
+		const sources = [
+			"config.yml",
+			"config.yaml",
+			"settings.json",
+			"models.yml",
+			"models.yaml",
+			"models.json",
+			".env",
+		];
+		expect(await unjudgedWrites(session, dir, sources)).toEqual([]);
+		expect(await unjudgedWrites(session, dir, ["notes.md"])).toEqual(["write notes.md", "edit notes.md"]);
 	});
 
 	it("reads a queried file as the batch's earlier calls leave it", async () => {
@@ -1856,7 +1941,7 @@ describe("tool guard", () => {
 
 	it("judges a path too long to split instead of splitting it", () => {
 		const judged = (path: string, args: Record<string, unknown> = {}, toolName = "read") =>
-			needsJudgement({ toolName, tier: "read", args: { path, ...args } }, cwd);
+			needsJudgement({ toolName, tier: "read", args: { path, ...args } }, cwd, () => []);
 		const files = Array.from({ length: 300 }, (_, i) => `src/file-${i}.ts`).join(";");
 		expect(judged(files)).toBe(false);
 		// Each layer of quotes is one more path to try.

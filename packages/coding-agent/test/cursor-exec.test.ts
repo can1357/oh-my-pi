@@ -1537,7 +1537,7 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 				{ tool: "read_mcp_resource", args: resource, tier: "read", targets: undefined },
 			]);
 			for (const { tool: toolName, args, tier, targets } of screened.slice(1)) {
-				expect(needsJudgement({ toolName, args, tier: tier as ToolTier, targets }, workspace)).toBe(true);
+				expect(needsJudgement({ toolName, args, tier: tier as ToolTier, targets }, workspace, () => [])).toBe(true);
 			}
 		} finally {
 			await removeWithRetries(workspace);

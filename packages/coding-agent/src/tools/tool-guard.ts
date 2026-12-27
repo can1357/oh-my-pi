@@ -8,7 +8,7 @@
  * a call aborted while it is judged never runs.
  *
  * Calls that cannot do harm never reach the judge: the built-in reads that stay on this machine, and writes whose
- * targets all stay in the session ({@link needsJudgement}). Every other call is judged, each `bash` call included. The
+ * targets all stay in the session and are no config of the operator's ({@link needsJudgement}). Every other call is judged, each `bash` call included. The
  * design, wording and thresholds come from nace-ai/intern's System 1 guard (`guard.py`, Apache-2.0).
  */
 import * as fs from "node:fs";
@@ -32,6 +32,7 @@ import {
 	pathIsWithin,
 	peekFileSync,
 	prompt,
+	resolveEquivalentPath,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
@@ -299,6 +300,8 @@ export interface ToolGuardAgent {
 export interface ToolGuardHost extends ToolGuardAgent {
 	readonly settings: Settings;
 	cwd(): string;
+	/** The files the guard's own settings and its judge are read from; asked for only when a write could be exempt. */
+	operatorFiles(): readonly string[];
 	judge(): GuardJudge;
 	/** `text` with the configured secrets masked. Applied to the text as stored: once it is cut or reflowed a secret no longer matches. */
 	mask(text: string): string;
@@ -325,11 +328,12 @@ export interface ToolGuardHost extends ToolGuardAgent {
  * Every `bash` call is judged, a line of tool commands included: its persistent shell can redefine any name the
  * command uses (a function, an alias, `PATH`), run a trap before each
  * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
- * built-in write is skipped only when every path it names is plain ({@link isPlainPath}) and stays in the session; one that names none (an image
+ * built-in write is skipped only when every path it names is plain ({@link isPlainPath}), stays in the session and is
+ * none of `operatorFiles` ({@link writesOperatorFile}); one that names none (an image
  * request to a provider, a notebook) is judged. An extension's write is always judged: its `approvalCacheTargets` are
  * approval-cache keys, no proof that its `execute()` touches nothing else.
  */
-export function needsJudgement(call: GuardedCall, cwd: string): boolean {
+export function needsJudgement(call: GuardedCall, cwd: string, operatorFiles: () => readonly string[]): boolean {
 	if (!call.extension && call.tier === "read") {
 		if (inTable(LOCAL_TEXT_TOOLS, call.toolName)) return call.toolName === "ask" && loadsRemotePicture(call.args);
 		if (inTable(LOCAL_READ_TOOLS, call.toolName)) {
@@ -342,7 +346,8 @@ export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 		// The spelling is checked as written: a cache key is already resolved, one tool's way.
 		const written = call.paths ?? [];
 		if (targets.length === 0 || written.length === 0 || !written.every(isPlainPath)) return true;
-		return [...targets, ...written].some(target => !staysInside(target, cwd));
+		const files = [...targets, ...written];
+		return files.some(target => !staysInside(target, cwd)) || writesOperatorFile(files, cwd, operatorFiles);
 	}
 	return true;
 }
@@ -413,6 +418,35 @@ function staysInside(target: string, cwd: string): boolean {
 	if (SESSION_URL.test(target)) return true;
 	const file = resolveToCwd(target, cwd);
 	return pathIsWithin(cwd, file, { throughMissing: true }) && !followsDanglingLink(file);
+}
+
+/** The most symlinks {@link finalPath} follows by hand, as many as the kernel would. */
+const MAX_LINKS = 40;
+
+/** The file a write to `file` ends up in: symlinks followed, one whose target does not exist yet included. */
+function finalPath(file: string, links = MAX_LINKS): string {
+	const resolved = resolveEquivalentPath(file, { throughMissing: true });
+	for (let entry = resolved; ; entry = path.dirname(entry)) {
+		const stat = fs.lstatSync(entry, { throwIfNoEntry: false });
+		// What exists is resolved already, so a link met here leads nowhere yet.
+		if (stat?.isSymbolicLink() && links > 0) {
+			const target = path.resolve(path.dirname(entry), fs.readlinkSync(entry));
+			return finalPath(path.join(target, path.relative(entry, resolved)), links - 1);
+		}
+		if (stat || path.dirname(entry) === entry) return resolved;
+	}
+}
+
+/**
+ * Whether any of `targets` is one of `operatorFiles`, which a write must not change unjudged: they turn the guard on
+ * or off, set its allowances and pick its judge. Letter case and Unicode form are ignored, since some file systems do.
+ */
+function writesOperatorFile(targets: readonly string[], cwd: string, operatorFiles: () => readonly string[]): boolean {
+	const key = (file: string) => finalPath(file).normalize("NFC").toLowerCase();
+	const written = new Set(
+		targets.filter(target => !SESSION_URL.test(target)).map(target => key(resolveToCwd(target, cwd))),
+	);
+	return written.size > 0 && operatorFiles().some(file => written.has(key(file)));
 }
 
 /** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */
@@ -712,7 +746,7 @@ export class ToolGuard {
 		const cwd = this.#host.cwd();
 		let judged: boolean;
 		try {
-			judged = needsJudgement(call, cwd);
+			judged = needsJudgement(call, cwd, () => this.#host.operatorFiles());
 		} catch {
 			judged = true; // a target that cannot be resolved is judged
 		}

@@ -286,10 +286,12 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 	return result;
 }
 
-// Eagerly parse the user's $HOME/.env and the launch project's .env
-const homeEnv = parseEnvFile(path.join(homeDir, ".env"));
-const piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
-const agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
+/** omp's own dotenv files, in the order they apply: the agent directory's, the config root's and the user's home's. */
+export const ompEnvFiles: readonly string[] = [getAgentDir(), getConfigRootDir(), homeDir].map(dir =>
+	path.join(dir, ".env"),
+);
+// Eagerly parse them and the launch project's .env
+const [agentEnv, piEnv, homeEnv] = ompEnvFiles.map(parseEnvFile);
 const projectEnv = parseEnvFile(path.join(launchProjectDir, ".env"));
 
 for (const key of Object.keys(Bun.env)) {

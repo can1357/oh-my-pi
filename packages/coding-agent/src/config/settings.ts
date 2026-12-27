@@ -2105,9 +2105,9 @@ export class Settings {
 		return this.#persist;
 	}
 
-	/** Resolved absolute paths of the config overlays supplied to this instance. */
+	/** Resolved absolute paths of the config overlays this instance reads; an {@link overlay} reads its parent's. */
 	getConfigFiles(): readonly string[] {
-		return [...this.#configFiles];
+		return this.#parent ? this.#parent.getConfigFiles() : [...this.#configFiles];
 	}
 
 	/**

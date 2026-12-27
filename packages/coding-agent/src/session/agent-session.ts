@@ -196,6 +196,7 @@ import {
 	sessionModelDiscoveryProviders,
 	withUpstreamPinOf,
 } from "../config/model-resolver";
+import { operatorFiles } from "../config/operator-files";
 import { expandPromptTemplate, type PromptTemplate } from "../config/prompt-templates";
 import {
 	type FastServiceTier,
@@ -5004,6 +5005,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...agent,
 			settings: this.settings,
 			cwd: () => this.sessionManager.getCwd(),
+			operatorFiles: () => operatorFiles(this.settings, this.#modelRegistry.modelsConfigPath()),
 			judge: () => {
 				// The agent can write the project config, so the project neither chooses who judges the agent nor
 				// stops the judge with a cost cap of its own.
