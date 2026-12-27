@@ -2007,6 +2007,65 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(session.getMountedToolCommandNames()).toEqual([fetchName]);
 	});
 
+	it("returns a refused catalog-fold addition when the next prompt hides the catalog", async () => {
+		const setupHold = hold();
+		const hooks = setupHooks(setupHold, 2);
+		const continueStreaming = Promise.withResolvers<void>();
+		const builtIns = [stubTool("read"), stubTool("bash")];
+		const toolCommands: ToolCommandState = {
+			tools: new Map(builtIns.map(tool => [tool.name, tool])),
+			mountedNames: new Set(),
+			builtInNames: new Set(["read", "bash"]),
+			isActive: () => true,
+		};
+		let hideCatalog = false;
+		const created = await createSession({
+			model: sonnet(),
+			tools: builtIns,
+			responses: [{ content: ["first answer"], usage: CACHE_WRITE }, callUntilAborted(continueStreaming)],
+			on: pi => {
+				hooks.on(pi);
+				pi.on("before_agent_start", () => (hideCatalog ? { systemPrompt: ["extension replacement"] } : undefined));
+			},
+			config: {
+				toolCommands,
+				toolRegistry: toolCommands.tools,
+				builtInToolNames: ["read", "bash"],
+				rebuildSystemPrompt: async toolNames => {
+					const catalog = [...toolCommands.mountedNames];
+					return {
+						systemPrompt: [`tools:${toolNames.join(",")}\ncommands:${catalog.join(",")}`],
+						toolCommandCatalogNames: catalog,
+					};
+				},
+			},
+		});
+		const { session, mock } = created;
+		const searchName = "mcp__nucleus_search";
+		await session.prompt("warm the head without commands");
+		await noticeTakenByRefusedPrompt(created, setupHold, continueStreaming, async () => {
+			await session.refreshMCPTools([mcpTool("search")]);
+			const maintenance = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+			vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+				async function (
+					this: SessionMaintenance,
+					...args: Parameters<SessionMaintenance["runPrePromptCompactionIfNeeded"]>
+				) {
+					await session.forceHeadFold();
+					return maintenance.apply(this, args);
+				},
+			);
+		});
+		hideCatalog = true;
+		const sent = await nextPromptRequest(session, mock);
+		expect(mock.calls.at(-1)?.context.systemPrompt).toEqual(["extension replacement"]);
+		const notice = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).at(-1);
+		expect(notice?.details).toEqual({ added: [searchName], removed: [] });
+		if (!notice) throw new Error("Expected the undelivered catalog addition in the next request");
+		expect(sent).toContain(serializedContent(notice));
+		expect(session.getMountedToolCommandNames()).toEqual([searchName]);
+	});
+
 	it("leaves an image description mark a run's step boundary moved after a refused prompt's take", async () => {
 		const setupHold = hold();
 		const hooks = setupHooks(setupHold);

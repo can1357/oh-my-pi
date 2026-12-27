@@ -2971,11 +2971,12 @@ export class SessionTools {
 		if (!consumed || consumed === after.mountDelta) return;
 		const added = new Set<string>();
 		const removed = new Set<string>();
-		for (const [names, restored] of [
-			[consumed.added, added],
-			[consumed.removed, removed],
+		for (const [names, remaining, restored] of [
+			[consumed.added, after.mountDelta?.added, added],
+			[consumed.removed, after.mountDelta?.removed, removed],
 		] as const) {
 			for (const name of names) {
+				if (remaining?.has(name)) continue;
 				if ((this.#mountRevisions.get(name) ?? 0) > after.mountRevision) continue;
 				if (before.announcedMounts.has(name)) this.#announcedMounts.add(name);
 				else this.#announcedMounts.delete(name);
@@ -3004,16 +3005,18 @@ export class SessionTools {
 		const pending = this.#pendingToolCommandMountDelta;
 		if (!pending) return;
 		this.#ensureAnnouncedMountsSeeded();
-		let changed = false;
+		let added: Set<string> | undefined;
+		let announced: Set<string> | undefined;
 		for (const name of pending.added) {
 			if (!this.#basePromptToolCommandNames.has(name)) continue;
-			pending.added.delete(name);
-			this.#announcedMounts.add(name);
+			(added ??= new Set(pending.added)).delete(name);
+			(announced ??= new Set(this.#announcedMounts)).add(name);
 			this.#mountRevisions.set(name, ++this.#mountRevision);
-			changed = true;
 		}
-		if (!changed) return;
-		this.#pendingToolCommandMountDelta = pending.added.size > 0 || pending.removed.size > 0 ? pending : undefined;
+		if (!added || !announced) return;
+		this.#announcedMounts = announced;
+		this.#pendingToolCommandMountDelta =
+			added.size > 0 || pending.removed.size > 0 ? { added, removed: pending.removed } : undefined;
 	}
 
 	/**
