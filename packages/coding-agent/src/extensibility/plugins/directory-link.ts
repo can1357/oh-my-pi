@@ -7,18 +7,15 @@ export async function linkPluginDirectory(target: string, linkPath: string): Pro
 	await fs.symlink(target, linkPath, process.platform === "win32" ? "junction" : "dir");
 }
 
-/** Publish a missing link or replace a link to one of this registration's prior paths. */
-export async function publishPluginDirectoryLink(
-	target: string,
-	linkPath: string,
-	previousTargets: readonly string[],
-): Promise<void> {
-	if (!(await assertPluginDirectoryLinkTarget(linkPath, previousTargets))) {
-		await linkPluginDirectory(target, linkPath);
-		return;
-	}
-	if (process.platform === "win32") {
-		await fs.unlink(linkPath);
+/**
+ * Point `linkPath` at `target`. Outside Windows an existing link is replaced by one rename, so the
+ * name never goes missing; anything else at the path is removed first.
+ */
+export async function publishPluginDirectoryLink(target: string, linkPath: string): Promise<void> {
+	const previous = await readPluginDirectoryLink(linkPath);
+	if (typeof previous !== "string" || process.platform === "win32") {
+		if (previous === null) await fs.rm(linkPath, { recursive: true, force: true });
+		else if (previous !== undefined) await fs.unlink(linkPath);
 		await linkPluginDirectory(target, linkPath);
 		return;
 	}
@@ -68,18 +65,4 @@ export async function isCaseAliasOfPluginDirectoryLink(linkPath: string, previou
 		matchingEntry = true;
 	}
 	return matchingEntry;
-}
-
-/** Return false for a missing link and refuse to replace an unrelated entry. */
-export async function assertPluginDirectoryLinkTarget(
-	linkPath: string,
-	previousTargets: readonly string[],
-): Promise<boolean> {
-	const previous = await readPluginDirectoryLink(linkPath);
-	if (previous === undefined) return false;
-	if (previous === null) throw new Error(`Runtime package path "${linkPath}" is not a symbolic link`);
-	if (!previousTargets.some(candidate => samePluginDirectoryTarget(candidate, previous))) {
-		throw new Error(`Runtime package path "${linkPath}" links to a different plugin`);
-	}
-	return true;
 }

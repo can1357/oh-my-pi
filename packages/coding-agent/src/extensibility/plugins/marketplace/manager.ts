@@ -13,7 +13,6 @@ import * as path from "node:path";
 import { hasFsCode, isEnoent, logger, pathIsWithin, withFileLock } from "@oh-my-pi/pi-utils";
 import { expandTilde } from "../../../tools/path-utils";
 import {
-	assertPluginDirectoryLinkTarget,
 	isCaseAliasOfPluginDirectoryLink,
 	publishPluginDirectoryLink,
 	readPluginDirectoryLink,
@@ -466,7 +465,7 @@ export class MarketplaceManager {
 		const cachePrefix = getCachedPluginPrefix(this.#opts.pluginsCacheDir, marketplace, name);
 		const previousRuntimePaths = await this.#resolveInstalledRuntimePaths(existing, name);
 		await this.#adoptPublishedRuntimeLinks(scope, previousRuntimePaths, name, cachePrefix, packageName);
-		await this.#verifyInstalledRuntimePaths(scope, previousRuntimePaths, name, cachePrefix);
+		await this.#adoptCaseRenamedRuntimeLinks(scope, previousRuntimePaths, name, cachePrefix);
 		await this.#assertRuntimePackageNameAvailable(
 			scope,
 			packageName,
@@ -474,7 +473,6 @@ export class MarketplaceManager {
 			pluginId,
 			previousRuntimePaths.keys(),
 		);
-		await this.#preflightRuntimeDestination(scope, packageName, previousRuntimePaths);
 		const otherReg =
 			otherRegistryPath && otherRegistryPath !== registryPath
 				? await readInstalledPluginsRegistry(otherRegistryPath)
@@ -492,11 +490,20 @@ export class MarketplaceManager {
 			const paths = await this.#resolveInstalledRuntimePaths(sharedOtherEntries, name);
 			await this.#adoptPublishedRuntimeLinks(otherScope, paths, name, cachePrefix, packageName);
 			const needsRename = !paths.has(packageName) || paths.size > 1;
-			const hasManagedLink = await this.#verifyInstalledRuntimePaths(otherScope, paths, name, cachePrefix, true);
-			if (hasManagedLink !== undefined && (needsRename || hasManagedLink)) {
+			// The peer follows only while each of its links is missing or names one of its registered copies.
+			let peerLinks: "none" | "registered" | "other" = "none";
+			for (const [peerName, candidates] of paths) {
+				const linked = await readPluginDirectoryLink(this.#runtimePackagePath(otherScope, peerName));
+				if (linked === undefined) continue;
+				if (linked === null || !candidates.some(candidate => samePluginDirectoryTarget(candidate, linked))) {
+					peerLinks = "other";
+					break;
+				}
+				peerLinks = "registered";
+			}
+			if (peerLinks !== "other" && (needsRename || peerLinks === "registered")) {
 				if (needsRename) {
 					await this.#assertRuntimePackageNameAvailable(otherScope, packageName, otherReg, pluginId, paths.keys());
-					await this.#preflightRuntimeDestination(otherScope, packageName, paths);
 					otherRuntimePaths = paths;
 					renamePeer = true;
 				} else {
@@ -560,11 +567,7 @@ export class MarketplaceManager {
 				await writeInstalledPluginsRegistry(otherRegistryPath, otherReg);
 			} else {
 				// This scope already has the right runtime name and lock configuration.
-				await publishPluginDirectoryLink(
-					cachePath,
-					this.#runtimePackagePath(otherScope, packageName),
-					otherRuntimePaths.get(packageName) ?? [],
-				);
+				await publishPluginDirectoryLink(cachePath, this.#runtimePackagePath(otherScope, packageName));
 				await writeInstalledPluginsRegistry(otherRegistryPath, otherReg);
 			}
 		}
@@ -710,11 +713,11 @@ export class MarketplaceManager {
 			const cachePrefix = getCachedPluginPrefix(this.#opts.pluginsCacheDir, parsed.marketplace, parsed.name);
 			const runtimePaths = await this.#resolveInstalledRuntimePaths(targetEntries, parsed.name);
 			await this.#adoptPublishedRuntimeLinks(targetScope, runtimePaths, parsed.name, cachePrefix);
-			await this.#verifyInstalledRuntimePaths(targetScope, runtimePaths, parsed.name, cachePrefix);
+			await this.#adoptCaseRenamedRuntimeLinks(targetScope, runtimePaths, parsed.name, cachePrefix);
 			if (options?.dryRun) return;
 
-			// Preflight every path before any write. Leave the registration in
-			// place until the links are detached so an interrupted uninstall can retry.
+			// Leave the registration in place until the runtime paths are removed so an interrupted
+			// uninstall can retry.
 			const retired = new Set<string>();
 			const config = await this.#loadRuntimeConfig(targetScope);
 			for (const [packageName, paths] of runtimePaths) {
@@ -1141,18 +1144,15 @@ export class MarketplaceManager {
 		const owned = new Set<string>();
 		for (const ownName of targetScopeOwnNames) owned.add(ownName.toLowerCase());
 
-		// An npm dependency is independent of a marketplace registration even
-		// when it uses the same name. The runtime lock, however, also holds state
-		// for the marketplace plugin's existing or renamed key.
-		for (const dependencyName of await this.#readRuntimeDependencyNames(scope)) {
-			if (dependencyName.toLowerCase() === key) {
-				throw new Error(
-					`Runtime package name "${packageName}" conflicts with installed package "${dependencyName}"`,
-				);
-			}
-		}
+		// Ordinary npm plugins (package.json dependencies) and linked plugins
+		// (runtime-config entries with no dependency or installed_plugins record)
+		// would still have their node_modules link clobbered by registration on a
+		// case-insensitive filesystem. Other marketplace plugins also appear in the
+		// runtime config but were already rejected by the registry scan above.
+		const runtimeNames = await this.#readRuntimeDependencyNames(scope);
 		const config = await this.#loadRuntimeConfig(scope);
-		for (const runtimeName in config.plugins) {
+		for (const configuredName in config.plugins) runtimeNames.add(configuredName);
+		for (const runtimeName of runtimeNames) {
 			const runtimeKey = runtimeName.toLowerCase();
 			if (runtimeKey === key && !owned.has(runtimeKey)) {
 				throw new Error(`Runtime package name "${packageName}" conflicts with installed package "${runtimeName}"`);
@@ -1200,49 +1200,28 @@ export class MarketplaceManager {
 		return pathsByName;
 	}
 
-	async #verifyInstalledRuntimePaths(
+	/**
+	 * Add the published copy a registered runtime name links to when a stopped case-only rename left it
+	 * there: a copy of this plugin whose package name differs from the registered one only in case.
+	 */
+	async #adoptCaseRenamedRuntimeLinks(
 		scope: "user" | "project",
 		pathsByName: Map<string, string[]>,
 		fallbackName: string,
 		cachePrefix: string,
-		peer = false,
-	): Promise<boolean | undefined> {
-		let hasManagedLink = false;
+	): Promise<void> {
 		const priorCaseNames = new Map<string, string>();
 		for (const [packageName, paths] of pathsByName) {
-			const linkPath = this.#runtimePackagePath(scope, packageName);
-			const linked = await readPluginDirectoryLink(linkPath);
-			if (linked === undefined) continue;
-			if (linked === null) {
-				if (peer) return undefined;
-				throw new Error(`Runtime package path "${linkPath}" is not a symbolic link`);
-			}
-			hasManagedLink = true;
-			if (paths.some(candidate => samePluginDirectoryTarget(candidate, linked))) continue;
-			// Only an operation targeting this scope may recover a stopped handoff.
-			if (peer) return undefined;
-
-			// A stopped handoff can leave this registered runtime name pointing at
-			// another published copy of this plugin with a case-equivalent runtime name.
+			const linked = await readPluginDirectoryLink(this.#runtimePackagePath(scope, packageName));
+			if (!linked || paths.some(candidate => samePluginDirectoryTarget(candidate, linked))) continue;
 			const linkedName = await this.#publishedCopyPackageName(linked, cachePrefix, fallbackName);
-			if (linkedName !== undefined && linkedName.toLowerCase() === packageName.toLowerCase()) {
-				paths.push(linked);
-				if (linkedName !== packageName) priorCaseNames.set(linkedName, linked);
-				continue;
-			}
-			throw new Error(`Runtime package path "${linkPath}" links to a different plugin`);
+			if (linkedName === undefined || linkedName.toLowerCase() !== packageName.toLowerCase()) continue;
+			paths.push(linked);
+			if (linkedName !== packageName) priorCaseNames.set(linkedName, linked);
 		}
 		for (const [name, linked] of priorCaseNames) {
-			if (pathsByName.has(name)) continue;
-			const alias = await readPluginDirectoryLink(this.#runtimePackagePath(scope, name));
-			if (alias !== undefined && (alias === null || !samePluginDirectoryTarget(linked, alias))) {
-				throw new Error(
-					`Runtime package path "${this.#runtimePackagePath(scope, name)}" links to a different plugin`,
-				);
-			}
-			pathsByName.set(name, [linked]);
+			if (!pathsByName.has(name)) pathsByName.set(name, [linked]);
 		}
-		return hasManagedLink;
 	}
 
 	/** The package name of a published copy of this plugin, or undefined for any other path. */
@@ -1287,28 +1266,6 @@ export class MarketplaceManager {
 		}
 	}
 
-	async #preflightRuntimeDestination(
-		scope: "user" | "project",
-		packageName: string,
-		previousRuntimePaths: ReadonlyMap<string, readonly string[]>,
-	): Promise<void> {
-		const linkPath = this.#runtimePackagePath(scope, packageName);
-		const target = await readPluginDirectoryLink(linkPath);
-		if (target === undefined) return;
-		if (target === null) throw new Error(`Runtime package path "${linkPath}" is not a symbolic link`);
-		for (const [oldName, oldTargets] of previousRuntimePaths) {
-			if (oldName.toLowerCase() !== packageName.toLowerCase()) continue;
-			if (!oldTargets.some(candidate => samePluginDirectoryTarget(candidate, target))) continue;
-			if (
-				oldName === packageName ||
-				(await isCaseAliasOfPluginDirectoryLink(linkPath, this.#runtimePackagePath(scope, oldName)))
-			) {
-				return;
-			}
-		}
-		throw new Error(`Runtime package path "${linkPath}" links to a different plugin`);
-	}
-
 	/**
 	 * Move the runtime link and lock key to `packageName`, then detach the old
 	 * names, so a stop after any step leaves a locked name that loads one copy.
@@ -1340,21 +1297,19 @@ export class MarketplaceManager {
 		if (!sharesEntry) await this.#detachPreviousRuntimeLinks(scope, packageName, cachePath, previousRuntimePaths);
 	}
 
-	/** Detach verified old names; the lock keys move in {@link #registerRuntimePlugin}. */
+	/** Remove the old names; the lock keys move in {@link #registerRuntimePlugin}. */
 	async #detachPreviousRuntimeLinks(
 		scope: "user" | "project",
 		packageName: string,
 		cachePath: string,
 		previousRuntimePaths: ReadonlyMap<string, readonly string[]>,
 	): Promise<void> {
-		for (const [previousName, previousPaths] of previousRuntimePaths) {
+		for (const previousName of previousRuntimePaths.keys()) {
 			if (previousName === packageName) continue;
-			const linkPath = this.#runtimePackagePath(scope, previousName);
 			// Only the new link resolves to the copy being published: on a
 			// case-insensitive filesystem, an old name that is gone resolves to it.
-			const linked = await readPluginDirectoryLink(linkPath);
+			const linked = await readPluginDirectoryLink(this.#runtimePackagePath(scope, previousName));
 			if (linked && samePluginDirectoryTarget(linked, cachePath)) continue;
-			await assertPluginDirectoryLinkTarget(linkPath, previousPaths);
 			await this.#unlinkRuntimePlugin(scope, previousName);
 		}
 	}
@@ -1370,7 +1325,7 @@ export class MarketplaceManager {
 		// Update the old and new lock keys together after publishing the link.
 		const linkPath = this.#runtimePackagePath(scope, packageName);
 		await fs.mkdir(path.dirname(linkPath), { recursive: true });
-		await publishPluginDirectoryLink(cachePath, linkPath, previousRuntimePaths.get(packageName) ?? []);
+		await publishPluginDirectoryLink(cachePath, linkPath);
 
 		const config = await this.#loadRuntimeConfig(scope);
 		let carry: RemovedRuntimeState | undefined;
@@ -1397,12 +1352,9 @@ export class MarketplaceManager {
 		await this.#writeRuntimeConfig(scope, config);
 	}
 
+	/** Remove whatever occupies the runtime path: a link, or a directory left in its place. */
 	async #unlinkRuntimePlugin(scope: "user" | "project", packageName: string): Promise<void> {
-		try {
-			await fs.unlink(this.#runtimePackagePath(scope, packageName));
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-		}
+		await fs.rm(this.#runtimePackagePath(scope, packageName), { recursive: true, force: true });
 	}
 
 	async #setRuntimePluginEnabled(scope: "user" | "project", packageName: string, enabled: boolean): Promise<void> {

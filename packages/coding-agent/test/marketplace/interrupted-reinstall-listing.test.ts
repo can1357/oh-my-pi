@@ -70,7 +70,7 @@ test("lists a marketplace plugin once when a reinstall stopped between its link 
 		version,
 	);
 	const published = await staged.publish();
-	await publishPluginDirectoryLink(published, link, [installed.installPath]);
+	await publishPluginDirectoryLink(published, link);
 
 	const pluginId = buildPluginId(pluginName, marketplaceName);
 	const registered = getInstalledPlugin(await readInstalledPluginsRegistry(registryPath), pluginId);

@@ -37,6 +37,37 @@ function expectRuntimeLink(link: string, installPath: string): void {
 	expect(fs.realpathSync(link)).toBe(fs.realpathSync(installPath));
 }
 
+/** Run `operation` and name each filesystem write after which `file` did not exist. */
+async function writesThatRemove(file: string, operation: () => Promise<unknown>): Promise<string[]> {
+	const gaps: string[] = [];
+	const check = (write: string) => {
+		if (!exists(file)) gaps.push(write);
+	};
+	const spies = [fsp, fs.promises].flatMap(api => {
+		const { rename, rm, unlink } = api;
+		return [
+			spyOn(api, "rename").mockImplementation(async (from, to) => {
+				await rename(from, to);
+				check("rename");
+			}),
+			spyOn(api, "rm").mockImplementation(async (target, options) => {
+				await rm(target, options);
+				check("rm");
+			}),
+			spyOn(api, "unlink").mockImplementation(async target => {
+				await unlink(target);
+				check("unlink");
+			}),
+		];
+	});
+	try {
+		await operation();
+	} finally {
+		for (const spy of spies) spy.mockRestore();
+	}
+	return gaps;
+}
+
 describe("marketplace cache and legacy runtime state", () => {
 	let root: string;
 	let cwd: string;
@@ -297,17 +328,56 @@ describe("marketplace cache and legacy runtime state", () => {
 		expect(config.settings[renamed]).toEqual(SETTINGS);
 	});
 
-	it("does not take over an unrelated link when retrying an existing install", async () => {
-		const unrelated = path.join(root, "local");
-		put(path.join(unrelated, "package.json"), { name: PLUGIN, version: VERSION });
+	// The atomic replacement this observes is a POSIX rename over the link; Windows relinks a junction.
+	it.skipIf(process.platform === "win32")(
+		"replaces a link to a local checkout at its runtime path without leaving the name unlinked",
+		async () => {
+			const unrelated = path.join(root, "local");
+			put(path.join(unrelated, "package.json"), { name: PLUGIN, version: VERSION });
+			fs.unlinkSync(link);
+			fs.symlinkSync(unrelated, link, "dir");
+
+			let replacement: InstalledPluginEntry | undefined;
+			const gaps = await writesThatRemove(link, async () => {
+				replacement = await install(true);
+			});
+
+			if (!replacement) throw new Error("The reinstall returned no entry");
+			expect(gaps).toEqual([]);
+			expectRuntimeLink(link, replacement.installPath);
+			expect((await registered())?.map(entry => entry.installPath)).toEqual([replacement.installPath]);
+			expect((await Bun.file(path.join(unrelated, "package.json")).json()).name).toBe(PLUGIN);
+		},
+	);
+
+	it("replaces a directory at its runtime path on force reinstall", async () => {
 		fs.unlinkSync(link);
-		fs.symlinkSync(unrelated, link, process.platform === "win32" ? "junction" : "dir");
+		put(path.join(link, "unrelated.txt"), "left in place of the link");
 
-		await expect(install(true)).rejects.toThrow();
+		const replacement = await install(true);
 
-		expectRuntimeLink(link, unrelated);
-		expect((await registered())?.map(entry => entry.installPath)).toEqual([installed.installPath]);
-		expect(fs.statSync(installed.installPath).isDirectory()).toBe(true);
+		expectRuntimeLink(link, replacement.installPath);
+		expect((await registered())?.map(entry => entry.installPath)).toEqual([replacement.installPath]);
+		expect((await lock()).plugins[PLUGIN]?.enabled).toBe(true);
+	});
+
+	it("reinstalls, previews and upgrades when an npm dependency has the plugin's runtime name", async () => {
+		put(path.join(path.dirname(registryPath), "package.json"), { dependencies: { [PLUGIN]: VERSION } });
+
+		const reinstalled = await install(true);
+		expectRuntimeLink(link, reinstalled.installPath);
+		setSourceVersion(NEXT_VERSION);
+		const preview = await manager.previewUpgradePlugin(PLUGIN_ID, "user");
+		const previewAll = await manager.previewUpgradeAllPlugins();
+		const upgraded = await manager.upgradePlugin(PLUGIN_ID, "user");
+
+		expect({ preview, previewAll, upgraded: upgraded.version }).toEqual({
+			preview: [{ scope: "user", from: VERSION, to: NEXT_VERSION, change: "upgrade" }],
+			previewAll: [{ pluginId: PLUGIN_ID, scope: "user", from: VERSION, to: NEXT_VERSION }],
+			upgraded: NEXT_VERSION,
+		});
+		expectRuntimeLink(link, upgraded.installPath);
+		expect((await registered())?.map(entry => entry.version)).toEqual([NEXT_VERSION]);
 	});
 
 	it("retries a case-only rename interrupted after publishing its runtime lock", async () => {
@@ -341,22 +411,25 @@ describe("marketplace cache and legacy runtime state", () => {
 		expect((await lock()).plugins[renamed]).toBeUndefined();
 	});
 
-	it("keeps the old link and settings when a rename destination is occupied", async () => {
+	it("replaces a directory at the new runtime name when a reinstall renames the package", async () => {
 		const renamed = "locally-occupied-plugin";
+		const renamedLink = path.join(path.dirname(link), renamed);
 		put(path.join(sourcePlugin, "package.json"), { name: renamed, version: VERSION });
-		const unrelated = path.join(path.dirname(link), renamed, "unrelated.txt");
-		put(unrelated, "leave this directory alone");
+		put(path.join(renamedLink, "unrelated.txt"), "left at the new name");
 		const config = await lock();
 		config.settings[PLUGIN] = SETTINGS;
 		put(lockPath, config);
-		const previousRegistry = fs.readFileSync(registryPath, "utf8");
 
-		await expect(install(true)).rejects.toThrow();
+		const replacement = await install(true);
 
-		expectRuntimeLink(link, installed.installPath);
-		expect(await Bun.file(unrelated).text()).toBe("leave this directory alone");
-		expect(await lock()).toEqual(config);
-		expect(fs.readFileSync(registryPath, "utf8")).toBe(previousRegistry);
+		expectRuntimeLink(renamedLink, replacement.installPath);
+		expect(exists(link)).toBe(false);
+		const after = await lock();
+		expect({ lockKeys: Object.keys(after.plugins), settings: after.settings }).toEqual({
+			lockKeys: [renamed],
+			settings: { [renamed]: SETTINGS },
+		});
+		expect((await registered())?.map(entry => entry.installPath)).toEqual([replacement.installPath]);
 	});
 
 	it("does not leave an extension loadable after uninstalling an interrupted runtime rename", async () => {
@@ -388,19 +461,31 @@ describe("marketplace cache and legacy runtime state", () => {
 		expect(await registered()).toBeUndefined();
 	});
 
-	it("leaves a registered install intact if a directory occupies its runtime link", async () => {
+	it("uninstall removes a directory left at its runtime path", async () => {
 		fs.unlinkSync(link);
-		const unrelated = path.join(link, "unrelated.txt");
-		put(unrelated, "leave this directory alone");
-		const previousRegistry = fs.readFileSync(registryPath, "utf8");
-		const previousLock = fs.readFileSync(lockPath, "utf8");
+		put(path.join(link, "unrelated.txt"), "left in place of the link");
 
-		await expect(manager.uninstallPlugin(PLUGIN_ID, "user")).rejects.toThrow();
+		await manager.uninstallPlugin(PLUGIN_ID, "user");
 
-		expect(await Bun.file(unrelated).text()).toBe("leave this directory alone");
-		expect(fs.readFileSync(registryPath, "utf8")).toBe(previousRegistry);
-		expect(fs.readFileSync(lockPath, "utf8")).toBe(previousLock);
-		expect(fs.statSync(installed.installPath).isDirectory()).toBe(true);
+		expect(exists(link)).toBe(false);
+		expect(await registered()).toBeUndefined();
+		expect((await lock()).plugins[PLUGIN]).toBeUndefined();
+		expect(exists(installed.installPath)).toBe(false);
+	});
+
+	it("uninstall removes a link to a local checkout at its runtime path and keeps the checkout", async () => {
+		const unrelated = path.join(root, "local");
+		put(path.join(unrelated, "package.json"), { name: PLUGIN, version: VERSION });
+		fs.unlinkSync(link);
+		fs.symlinkSync(unrelated, link, process.platform === "win32" ? "junction" : "dir");
+
+		await manager.uninstallPlugin(PLUGIN_ID, "user");
+
+		expect(exists(link)).toBe(false);
+		expect(await registered()).toBeUndefined();
+		expect((await lock()).plugins[PLUGIN]).toBeUndefined();
+		expect(exists(installed.installPath)).toBe(false);
+		expect((await Bun.file(path.join(unrelated, "package.json")).json()).name).toBe(PLUGIN);
 	});
 
 	it("does not reclaim the cache copy another scope is in the middle of publishing", async () => {
@@ -466,7 +551,7 @@ describe("marketplace cache and legacy runtime state", () => {
 			const FEATURES = ["fixture-feature"];
 			const INTERRUPTION = "test interruption during a runtime rename";
 
-			type FsWrite = "rename" | "symlink" | "unlink";
+			type FsWrite = "rename" | "symlink" | "remove";
 			/** One filesystem write, matched by the path it creates or removes. */
 			interface Step {
 				name: string;
@@ -480,7 +565,7 @@ describe("marketplace cache and legacy runtime state", () => {
 			const userSteps: Step[] = [
 				{ name: "linking the new name", write: "symlink", at: file => file === renamedLink() },
 				{ name: "writing the runtime lock", write: "rename", at: file => file === lockPath },
-				{ name: "unlinking the old name", write: "unlink", at: file => file === link },
+				{ name: "removing the old name", write: "remove", at: file => file === link },
 				{ name: "writing the registry", write: "rename", at: file => file === registryPath },
 			];
 			const steps: Step[] = [
@@ -516,7 +601,7 @@ describe("marketplace cache and legacy runtime state", () => {
 				};
 				// The runtime lock goes through `fs.promises`; the other writes through `node:fs/promises`.
 				const spies = [fsp, fs.promises].flatMap(api => {
-					const { rename, symlink, unlink } = api;
+					const { rename, symlink, unlink, rm } = api;
 					return [
 						spyOn(api, "rename").mockImplementation(async (from, to) => {
 							await rename(from, to);
@@ -528,7 +613,11 @@ describe("marketplace cache and legacy runtime state", () => {
 						}),
 						spyOn(api, "unlink").mockImplementation(async file => {
 							await unlink(file);
-							check("unlink", file);
+							check("remove", file);
+						}),
+						spyOn(api, "rm").mockImplementation(async (file, options) => {
+							await rm(file, options);
+							check("remove", file);
 						}),
 					];
 				});
@@ -685,20 +774,28 @@ describe("marketplace cache and legacy runtime state", () => {
 				});
 			}
 
-			it("does not adopt a link under the new name to a directory outside the plugin cache", async () => {
+			it("replaces a link under the new name to a directory outside the plugin cache", async () => {
 				renameSource();
 				const unrelated = path.join(root, "local");
 				put(path.join(unrelated, "package.json"), { name: RENAMED, version: VERSION });
 				fs.symlinkSync(unrelated, renamedLink(), process.platform === "win32" ? "junction" : "dir");
-				const previousRegistry = fs.readFileSync(registryPath, "utf8");
-				const previousLock = fs.readFileSync(lockPath, "utf8");
 
-				await expect(install(true)).rejects.toThrow("links to a different plugin");
+				const replacement = await install(true);
 
-				expectRuntimeLink(renamedLink(), unrelated);
-				expectRuntimeLink(link, installed.installPath);
-				expect(fs.readFileSync(registryPath, "utf8")).toBe(previousRegistry);
-				expect(fs.readFileSync(lockPath, "utf8")).toBe(previousLock);
+				expectRuntimeLink(renamedLink(), replacement.installPath);
+				expect({
+					links: runtimeLinks(path.dirname(lockPath)),
+					lockKeys: Object.keys((await lock()).plugins),
+					registered: (await registered())?.map(entry => entry.installPath),
+					loaded: await loadCommands(),
+					checkout: (await Bun.file(path.join(unrelated, "package.json")).json()).name,
+				}).toEqual({
+					links: [RENAMED],
+					lockKeys: [RENAMED],
+					registered: [replacement.installPath],
+					loaded: { commands: [RENAMED_COMMAND], errors: [] },
+					checkout: RENAMED,
+				});
 			});
 		});
 	}
