@@ -22,7 +22,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { Api, Context, completeSimple, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
-import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
+import { pickCheapestModel } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, prompt, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { extractTextContent } from "../commit/utils";
@@ -151,22 +151,7 @@ function resolveVisionModel(deps: DescribeAttachedImagesDeps): Model<Api> | unde
 	const preferred = resolvePattern("@vision") ?? resolvePattern("@default") ?? resolvePattern(deps.activeModelString);
 	if (preferred) return preferred;
 
-	let cheapest: Model<Api> | undefined;
-	let cheapestPrice = Number.POSITIVE_INFINITY;
-	let firstImageModel: Model<Api> | undefined;
-	for (const model of available) {
-		if (!sendsImageInputOnWire(model)) continue;
-		firstImageModel ??= model;
-		// Rows without a rate card rank last; a declared free row prices at 0.
-		if (getModelPricingStatus(model) === "unknown") continue;
-		const cost = getEffectiveTokenCost(model.cost);
-		const price = cost.input + cost.output;
-		if (price < cheapestPrice) {
-			cheapest = model;
-			cheapestPrice = price;
-		}
-	}
-	return cheapest ?? firstImageModel;
+	return pickCheapestModel(available.filter(sendsImageInputOnWire));
 }
 
 /** Run one vision-description round-trip; returns trimmed text or `null` on any failure. */
