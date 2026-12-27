@@ -415,17 +415,44 @@ interface ToolRosterNoticeDetails {
 
 const NO_ROSTER_DIFFERENCE: ToolRosterNoticeDetails = { added: [], removed: [], changed: [] };
 
-/**
- * The delivery marks a prompt's one-shot notices move when taken: the roster notice's and the mount notice's. The
- * other prompt notices are derived from the transcript, so a prompt that never sent them derives them again. Held by
- * reference, not copied: {@link SessionTools.restoreNoticeMarks} tells a mark a take left alone by its identity.
- */
-export interface NoticeMarks {
-	readonly rosterAdvertised: ToolRosterNoticeDetails;
-	readonly mountDelta: { added: Set<string>; removed: Set<string> } | undefined;
-	readonly announcedMounts: Set<string>;
-	readonly mountRevision: number;
-	readonly mountRevisions: ReadonlyMap<string, number> | undefined;
+interface MountNoticeOperation {
+	readonly name: string;
+	readonly change: "added" | "removed";
+	readonly announcedBefore: boolean;
+	readonly revisionBefore: number;
+	readonly revision: number;
+}
+
+const promptNoticeTakeBrand = Symbol("PromptNoticeTake");
+
+/** Opaque ownership of notice changes a reset-refused prompt can return. */
+export interface PromptNoticeTake {
+	readonly [promptNoticeTakeBrand]: true;
+}
+
+interface PromptNoticeTakeState {
+	readonly mounts: readonly MountNoticeOperation[];
+	readonly roster:
+		| {
+				readonly before: ToolRosterNoticeDetails;
+				readonly tokenBefore: object;
+				readonly token: object;
+		  }
+		| undefined;
+}
+
+interface ToolRosterNoticeProjection {
+	readonly advertised: ToolRosterNoticeDetails;
+	readonly notice: CustomMessage<ToolRosterNoticeDetails> | undefined;
+}
+
+function copyRoster(details: ToolRosterNoticeDetails): ToolRosterNoticeDetails {
+	return {
+		added: [...details.added],
+		removed: [...details.removed],
+		changed: [...details.changed],
+		...(details.restored ? { restored: [...details.restored] } : {}),
+	};
 }
 
 const parameterHashes = new WeakMap<object, string>();
@@ -721,6 +748,8 @@ export class SessionTools {
 	 * (a removed tool enabled again before a fold) is told too. Empty once a fold declares the roster.
 	 */
 	#rosterAdvertised: ToolRosterNoticeDetails = NO_ROSTER_DIFFERENCE;
+	#rosterToken: object = {};
+	readonly #promptNoticeTakes = new WeakMap<PromptNoticeTake, PromptNoticeTakeState>();
 	/**
 	 * The unsent head a request captured ({@link noteHeadInFlight}) and has not sent yet: replacing it
 	 * would change bytes that request is about to send, so it counts as sent until the request goes
@@ -2156,10 +2185,10 @@ export class SessionTools {
 			};
 			this.#heads.set(head.modelKey, head);
 			// The carry declares the roster; changed parameters it could not redefine, once told, still hold.
-			this.#rosterAdvertised = {
+			this.#setRosterAdvertised({
 				...NO_ROSTER_DIFFERENCE,
 				changed: this.#rosterAdvertised.changed.filter(name => !redefines(name)),
-			};
+			});
 			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
 			return;
 		}
@@ -2241,7 +2270,7 @@ export class SessionTools {
 		this.#heads.set(head.modelKey, head);
 		this.#headModelKey = head.modelKey;
 		this.#headDrift = false;
-		this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
+		this.#setRosterAdvertised(NO_ROSTER_DIFFERENCE);
 		return head;
 	}
 
@@ -2285,7 +2314,7 @@ export class SessionTools {
 		this.#applyAgentSystemPrompt(head.systemPrompt);
 		this.#host.agent.setWireTools(head.wire);
 		this.#headDrift = true;
-		this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
+		this.#setRosterAdvertised(NO_ROSTER_DIFFERENCE);
 	}
 
 	/**
@@ -2492,7 +2521,7 @@ export class SessionTools {
 
 	/** A reset removes delivered notices even when a failed switch leaves their committed head in place. */
 	resetNoticeContext(): void {
-		this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
+		this.#setRosterAdvertised(NO_ROSTER_DIFFERENCE);
 		const declared = new Set([...this.#basePromptToolCommandNames, ...this.#basePromptRoutedToolCommandNames]);
 		const mounted = this.#collectPresentedMounts();
 		this.#announcedMounts = declared;
@@ -2534,7 +2563,7 @@ export class SessionTools {
 	 * again). Derived from the committed head, the live roster and the last notice, and told once per
 	 * difference.
 	 */
-	takePendingToolRosterNotice(): CustomMessage<ToolRosterNoticeDetails> | undefined {
+	#projectToolRosterNotice(): ToolRosterNoticeProjection | undefined {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		if (!head) return undefined;
 		// Held drift a fold may now absorb (a forced event since, a cold cache) folds before this
@@ -2570,11 +2599,11 @@ export class SessionTools {
 			(name, index, names) =>
 				names.indexOf(name) === index && declared.has(name) && liveSet.has(name) && !changedSet.has(name),
 		);
-		this.#rosterAdvertised = { added, removed, changed };
+		const advertisedNext = { added, removed, changed };
 		if (added.length === 0 && removed.length === 0 && changed.length === 0 && restored.length === 0) {
-			return undefined;
+			return { advertised: advertisedNext, notice: undefined };
 		}
-		return {
+		const notice: CustomMessage<ToolRosterNoticeDetails> = {
 			role: "custom",
 			customType: TOOL_ROSTER_NOTICE_MESSAGE_TYPE,
 			content: prompt.render(toolRosterNoticePrompt, {
@@ -2588,6 +2617,19 @@ export class SessionTools {
 			display: false,
 			timestamp: Date.now(),
 		};
+		return { advertised: advertisedNext, notice };
+	}
+
+	#setRosterAdvertised(details: ToolRosterNoticeDetails, token: object = {}): void {
+		this.#rosterAdvertised = copyRoster(details);
+		this.#rosterToken = token;
+	}
+
+	#takePendingToolRosterNotice(): CustomMessage<ToolRosterNoticeDetails> | undefined {
+		const projection = this.#projectToolRosterNotice();
+		if (!projection) return undefined;
+		this.#setRosterAdvertised(projection.advertised);
+		return projection.notice;
 	}
 
 	/**
@@ -2702,7 +2744,7 @@ export class SessionTools {
 		if (mount) this.#consumeToolCommandMountProjection(mount);
 		const notices: Array<CustomMessage | undefined> = [
 			mount?.notice,
-			this.takePendingToolRosterNotice(),
+			this.#takePendingToolRosterNotice(),
 			this.takeEvalPreludeNotice(),
 			this.takeMcpInstructionsNotice(),
 		];
@@ -2898,120 +2940,125 @@ export class SessionTools {
 	}
 
 	/**
-	 * Consumes the mount notice only when its rendered content still matches the
-	 * preview included in the context estimate.
+	 * A request can lose admission after taking notices. Its receipt owns only the
+	 * operations actually consumed, never a live delta that later mount churn can edit.
 	 */
-	takePendingToolCommandMountNotice(options: {
-		baseCatalogDelivered: boolean;
-		baseRoutesDelivered: boolean;
-		expectedContentKey: string;
-	}): CustomMessage<ToolCommandMountNoticeDetails> | undefined {
-		const projection = this.#projectPendingToolCommandMountNotice(
-			options.baseCatalogDelivered,
-			options.baseRoutesDelivered,
-		);
-		if (!projection) return undefined;
-		const contentMatches = this.#toolCommandNoticeContentKey(projection.notice) === options.expectedContentKey;
-		if (!contentMatches) {
-			// Changed rendered content can follow mount/catalog changes or a
-			// same-named MCP tool reconnect whose schema replacement does not change
-			// mount membership or the applied-tool signature.
-			// If maintenance delivered a rebuilt base, commit additions carried by
-			// that prompt before deferring the remaining notice content.
-			if (options.baseCatalogDelivered) this.#recordBasePromptToolCommandAdditions();
-			return undefined;
+	takePromptToolNotices(options: {
+		mount?: { baseCatalogDelivered: boolean; baseRoutesDelivered: boolean; expectedContentKey: string };
+		includeRoster: boolean;
+	}): {
+		mountNotice: CustomMessage<ToolCommandMountNoticeDetails> | undefined;
+		rosterNotice: CustomMessage<ToolRosterNoticeDetails> | undefined;
+		take: PromptNoticeTake | undefined;
+	} {
+		const mount = options.mount
+			? this.#projectPendingToolCommandMountNotice(
+					options.mount.baseCatalogDelivered,
+					options.mount.baseRoutesDelivered,
+				)
+			: undefined;
+		const roster = options.includeRoster ? this.#projectToolRosterNotice() : undefined;
+		const contentMatches =
+			mount !== undefined && this.#toolCommandNoticeContentKey(mount.notice) === options.mount?.expectedContentKey;
+		const mounts: MountNoticeOperation[] = [];
+		const rosterBefore = roster ? copyRoster(this.#rosterAdvertised) : undefined;
+		const tokenBefore = this.#rosterToken;
+		if (mount && contentMatches) this.#consumeToolCommandMountProjection(mount, mounts);
+		else if (mount && options.mount?.baseCatalogDelivered) this.#recordBasePromptToolCommandAdditions(mounts);
+		if (roster) this.#setRosterAdvertised(roster.advertised);
+		let take: PromptNoticeTake | undefined;
+		if (mounts.length > 0 || roster) {
+			take = { [promptNoticeTakeBrand]: true };
+			this.#promptNoticeTakes.set(take, {
+				mounts,
+				roster: rosterBefore ? { before: rosterBefore, tokenBefore, token: this.#rosterToken } : undefined,
+			});
 		}
-		// A hidden base rebuild can leave the projected notice byte-identical. The
-		// exact content was already budgeted, so consume it rather than withholding
-		// both the catalog and its availability notice from this request.
-		this.#consumeToolCommandMountProjection(projection);
-		return projection.notice;
+		return {
+			mountNotice: contentMatches ? mount?.notice : undefined,
+			rosterNotice: roster?.notice,
+			take,
+		};
 	}
 
-	/** Marks a projected mount delta delivered: the pending delta clears and its mounts count as announced. */
-	#consumeToolCommandMountProjection(projection: ToolCommandMountNoticeProjection): void {
-		const revision = ++this.#mountRevision;
+	#consumeToolCommandMountProjection(
+		projection: ToolCommandMountNoticeProjection,
+		operations?: MountNoticeOperation[],
+	): void {
 		const pending = this.#pendingToolCommandMountDelta;
 		if (pending) {
-			for (const name of pending.added) this.#markMountConsumed(name, revision);
-			for (const name of pending.removed) this.#markMountConsumed(name, revision);
+			const revision = ++this.#mountRevision;
+			for (const name of pending.added) this.#consumeMountName(name, "added", revision, operations);
+			for (const name of pending.removed) this.#consumeMountName(name, "removed", revision, operations);
 		}
 		this.#pendingToolCommandMountDelta = undefined;
 		this.#announcedMounts = projection.announcedMounts;
 	}
 
-	/** The marks {@link restoreNoticeMarks} needs, read before a prompt takes its notices and again after. */
-	noticeMarks(): NoticeMarks {
-		const pending = this.#pendingToolCommandMountDelta;
-		const mountRevisions = pending ? new Map<string, number>() : undefined;
-		if (pending && mountRevisions) {
-			for (const name of pending.added) mountRevisions.set(name, this.#mountRevisions.get(name)?.revision ?? 0);
-			for (const name of pending.removed) mountRevisions.set(name, this.#mountRevisions.get(name)?.revision ?? 0);
-		}
-		return {
-			rosterAdvertised: this.#rosterAdvertised,
-			mountDelta: this.#pendingToolCommandMountDelta,
-			announcedMounts: this.#announcedMounts,
-			mountRevision: this.#mountRevision,
-			mountRevisions,
-		};
-	}
-
-	/** Only names an unsent prompt may return need delivery tombstones. */
-	retainNoticeMarks(marks: NoticeMarks): void {
-		for (const name of marks.mountRevisions?.keys() ?? []) {
-			const held = this.#mountRevisions.get(name);
+	#consumeMountName(
+		name: string,
+		change: "added" | "removed",
+		revision: number,
+		operations?: MountNoticeOperation[],
+	): void {
+		let held = this.#mountRevisions.get(name);
+		if (operations) {
+			operations.push({
+				name,
+				change,
+				revision,
+				announcedBefore: this.#announcedMounts.has(name),
+				revisionBefore: held?.revision ?? 0,
+			});
 			if (held) held.holds++;
-			else this.#mountRevisions.set(name, { revision: 0, holds: 1 });
+			else {
+				held = { revision: 0, holds: 1 };
+				this.#mountRevisions.set(name, held);
+			}
 		}
+		if (held) held.revision = revision;
 	}
 
-	/** A claimed run or settled reset can no longer return this prompt's names. */
-	releaseNoticeMarks(marks: NoticeMarks): void {
-		for (const name of marks.mountRevisions?.keys() ?? []) {
+	/** Once claimed or discarded, this receipt must never alter notice state again. */
+	releasePromptNoticeTake(take: PromptNoticeTake): void {
+		const state = this.#promptNoticeTakes.get(take);
+		if (!state) return;
+		this.#promptNoticeTakes.delete(take);
+		this.#releaseMountOperations(state.mounts);
+	}
+
+	#releaseMountOperations(operations: readonly MountNoticeOperation[]): void {
+		for (const { name } of operations) {
 			const held = this.#mountRevisions.get(name);
 			if (held && --held.holds === 0) this.#mountRevisions.delete(name);
 		}
 	}
 
-	#markMountConsumed(name: string, revision: number): void {
-		const held = this.#mountRevisions.get(name);
-		if (held) held.revision = revision;
-	}
-
-	/**
-	 * Undoes the one-shot notice takes of a prompt a reset window refused before its run, so the next prompt takes them
-	 * again. The window's settle calls it newest take first.
-	 * - The roster mark goes back unless something moved it since: a fold that declared the roster, or a later take.
-	 *   A roster notice tells the whole difference from the head, so a later take's mark already covers this one's.
-	 * - Mount changes are independent: a later delivered take supersedes only the names it consumed. Other names
-	 *   return ahead of pending changes, including when newer refused takes are unwound first.
-	 */
-	restoreNoticeMarks(before: NoticeMarks, after: NoticeMarks): void {
-		if (this.#rosterAdvertised === after.rosterAdvertised) this.#rosterAdvertised = before.rosterAdvertised;
-		const consumed = before.mountDelta;
-		if (!consumed || consumed === after.mountDelta) return;
+	/** Newest-first undo restores prior ownership without overriding a later delivered name. */
+	restorePromptNoticeTake(take: PromptNoticeTake): void {
+		const state = this.#promptNoticeTakes.get(take);
+		if (!state) return;
+		this.#promptNoticeTakes.delete(take);
+		if (state.roster && this.#rosterToken === state.roster.token) {
+			this.#setRosterAdvertised(state.roster.before, state.roster.tokenBefore);
+		}
 		const added = new Set<string>();
 		const removed = new Set<string>();
-		for (const [names, remaining, restored] of [
-			[consumed.added, after.mountDelta?.added, added],
-			[consumed.removed, after.mountDelta?.removed, removed],
-		] as const) {
-			for (const name of names) {
-				if (remaining?.has(name)) continue;
-				if ((this.#mountRevisions.get(name)?.revision ?? 0) > after.mountRevision) continue;
-				if (before.announcedMounts.has(name)) this.#announcedMounts.add(name);
-				else this.#announcedMounts.delete(name);
-				const held = this.#mountRevisions.get(name);
-				if (held) held.revision = before.mountRevisions?.get(name) ?? 0;
-				restored.add(name);
-			}
+		for (const operation of state.mounts) {
+			const held = this.#mountRevisions.get(operation.name);
+			if (!held || held.revision !== operation.revision) continue;
+			if (operation.announcedBefore) this.#announcedMounts.add(operation.name);
+			else this.#announcedMounts.delete(operation.name);
+			held.revision = operation.revisionBefore;
+			(operation.change === "added" ? added : removed).add(operation.name);
 		}
-		if (added.size === 0 && removed.size === 0) return;
-		const since = this.#pendingToolCommandMountDelta;
-		this.#pendingToolCommandMountDelta = since
-			? coalesceNameDelta({ added, removed }, [...since.added], [...since.removed])
-			: { added, removed };
+		if (added.size > 0 || removed.size > 0) {
+			const since = this.#pendingToolCommandMountDelta;
+			this.#pendingToolCommandMountDelta = since
+				? coalesceNameDelta({ added, removed }, [...since.added], [...since.removed])
+				: { added, removed };
+		}
+		this.#releaseMountOperations(state.mounts);
 	}
 
 	/** Stable fingerprint of a mount notice's rendered text, ignoring its timestamp. */
@@ -3022,22 +3069,16 @@ export class SessionTools {
 		return content.map(part => (part.type === "text" ? part.text : "")).join("\u0000");
 	}
 
-	#recordBasePromptToolCommandAdditions(): void {
+	#recordBasePromptToolCommandAdditions(operations: MountNoticeOperation[]): void {
 		const pending = this.#pendingToolCommandMountDelta;
 		if (!pending) return;
-		this.#ensureAnnouncedMountsSeeded();
-		let added: Set<string> | undefined;
-		let announced: Set<string> | undefined;
 		for (const name of pending.added) {
 			if (!this.#basePromptToolCommandNames.has(name)) continue;
-			(added ??= new Set(pending.added)).delete(name);
-			(announced ??= new Set(this.#announcedMounts)).add(name);
-			this.#markMountConsumed(name, ++this.#mountRevision);
+			this.#consumeMountName(name, "added", ++this.#mountRevision, operations);
+			pending.added.delete(name);
+			this.#announcedMounts.add(name);
 		}
-		if (!added || !announced) return;
-		this.#announcedMounts = announced;
-		this.#pendingToolCommandMountDelta =
-			added.size > 0 || pending.removed.size > 0 ? { added, removed: pending.removed } : undefined;
+		if (pending.added.size === 0 && pending.removed.size === 0) this.#pendingToolCommandMountDelta = undefined;
 	}
 
 	/**

@@ -75,10 +75,12 @@ let delivered = 0;
 function consume(): void {
 	const preview = surface.peekPendingToolCommandMountNotice(options);
 	if (!preview) throw new Error("Expected a pending command notice");
-	const marks = surface.noticeMarks();
-	surface.retainNoticeMarks(marks);
-	if (surface.takePendingToolCommandMountNotice({ ...options, expectedContentKey: preview.contentKey })) delivered++;
-	surface.releaseNoticeMarks(marks);
+	const consumed = surface.takePromptToolNotices({
+		mount: { ...options, expectedContentKey: preview.contentKey },
+		includeRoster: false,
+	});
+	if (consumed.mountNotice) delivered++;
+	if (consumed.take) surface.releasePromptNoticeTake(consumed.take);
 }
 
 async function churn(): Promise<void> {

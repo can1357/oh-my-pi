@@ -709,7 +709,7 @@ import { isPromptCachePersistent } from "@oh-my-pi/pi-catalog/compat/prompt-cach
 import {
 	samePromptBlocks,
 	type HeadFold,
-	type NoticeMarks,
+	type PromptNoticeTake,
 	type PersistedHead,
 	type PersistedHeadData,
 	persistedHeadOf,
@@ -917,8 +917,7 @@ interface ResetStashEntry {
 	readonly hiddenDrain?: true;
 	/** The records an IRC wake was refused with. */
 	readonly ircRecords: readonly AgentMessage[];
-	/** The roster and mount marks, read before and after the setup's notice takes. */
-	readonly noticeMarks?: { readonly before: NoticeMarks; readonly after: NoticeMarks };
+	readonly noticeTake?: PromptNoticeTake;
 	readonly lateImages?: LateDescriptionTake;
 	/** `#promptSetupGeneration` as the setup that marked the plan reference sent left it. */
 	readonly planSetupGeneration?: number;
@@ -8780,7 +8779,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#stashRefused(entry: Omit<ResetStashEntry, "resetPointStamp">): void {
 		// Teardown still saves accepted idle records, but no later turn can own a refused start's payload.
 		if (this.#isDisposed && !entry.idleRecord) {
-			if (entry.noticeMarks) this.#tools.releaseNoticeMarks(entry.noticeMarks.before);
+			if (entry.noticeTake) this.#tools.releasePromptNoticeTake(entry.noticeTake);
 			if (entry.autoArm) this.#prewalk.releaseAutoArm(entry.autoArm);
 			return;
 		}
@@ -8875,12 +8874,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (let index = stash.length - 1; index >= 0; index--) {
 			const entry = stash[index];
 			if (entry.resetPointStamp === this.#resetPointStamp) {
-				if (entry.noticeMarks) this.#tools.restoreNoticeMarks(entry.noticeMarks.before, entry.noticeMarks.after);
+				if (entry.noticeTake) this.#tools.restorePromptNoticeTake(entry.noticeTake);
 				entry.lateImages?.restore();
 				if (entry.planSetupGeneration === this.#promptSetupGeneration) this.#planReferenceSent = false;
 				if (entry.assignmentWaitClearedAt === this.#promptClaims) this.#ircAwaitingAssignment = true;
 			}
-			if (entry.noticeMarks) this.#tools.releaseNoticeMarks(entry.noticeMarks.before);
+			if (entry.noticeTake) this.#tools.releasePromptNoticeTake(entry.noticeTake);
 			if (entry.autoArm) this.#prewalk.releaseAutoArm(entry.autoArm);
 		}
 		// Held records go first: what the give-back and the hand-back return is sent by a later turn, after them.
@@ -12872,7 +12871,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSequence++;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
-		let heldNoticeMarks: NoticeMarks | undefined;
+		let noticeTake: PromptNoticeTake | undefined;
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
@@ -13137,18 +13136,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The roster notice is re-derived from the live delta here and always
 			// delivered, keeping the model's stated availability in lockstep with
 			// the wire tool list even when a roster change landed during maintenance.
-			const noticeMarks = this.#tools.noticeMarks();
-			this.#tools.retainNoticeMarks(noticeMarks);
-			heldNoticeMarks = noticeMarks;
-			const toolCommandMountNotice = previewToolCommandMountNotice
-				? this.#tools.takePendingToolCommandMountNotice({
-						baseCatalogDelivered,
-						baseRoutesDelivered,
-						expectedContentKey: previewToolCommandMountNotice.contentKey,
-					})
-				: undefined;
-			const toolRosterNotice = isUserQueuedMessage(message) ? this.#tools.takePendingToolRosterNotice() : undefined;
-			const takenNoticeMarks = this.#tools.noticeMarks();
+			const toolNotices = this.#tools.takePromptToolNotices({
+				mount: previewToolCommandMountNotice
+					? {
+							baseCatalogDelivered,
+							baseRoutesDelivered,
+							expectedContentKey: previewToolCommandMountNotice.contentKey,
+						}
+					: undefined,
+				includeRoster: isUserQueuedMessage(message),
+			});
+			noticeTake = toolNotices.take;
+			const toolCommandMountNotice = toolNotices.mountNotice;
+			const toolRosterNotice = toolNotices.rosterNotice;
 			const evalPreludeNotice = isUserQueuedMessage(message) ? this.#tools.takeEvalPreludeNotice() : undefined;
 			const mcpInstructionsNotice = isUserQueuedMessage(message)
 				? this.#tools.takeMcpInstructionsNotice()
@@ -13220,9 +13220,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					agentPromptOptions,
 					() => {
 						this.#promptClaims++;
-						if (heldNoticeMarks) {
-							this.#tools.releaseNoticeMarks(heldNoticeMarks);
-							heldNoticeMarks = undefined;
+						if (noticeTake) {
+							this.#tools.releasePromptNoticeTake(noticeTake);
+							noticeTake = undefined;
 						}
 						// `agent.prompt` claims streaming synchronously before its
 						// first await: this callback fires exactly when this run
@@ -13243,12 +13243,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// the window's stash until the window closes.
 					this.#stashRefused({
 						...setupTakeEntry(callerTaken, nextTurnMessages, assignmentWaitClearedAt),
-						noticeMarks: { before: noticeMarks, after: takenNoticeMarks },
+						noticeTake,
 						lateImages: lateImageDescriptions?.take,
 						planSetupGeneration: setupGeneration,
 						autoArm,
 					});
-					heldNoticeMarks = undefined;
+					noticeTake = undefined;
 					return false;
 				}
 			} finally {
@@ -13259,7 +13259,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return true;
 		} finally {
-			if (heldNoticeMarks) this.#tools.releaseNoticeMarks(heldNoticeMarks);
+			if (noticeTake) this.#tools.releasePromptNoticeTake(noticeTake);
 			// The per-turn before_agent_start override lives only for this turn.
 			this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;

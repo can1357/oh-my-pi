@@ -529,7 +529,7 @@ describe("AgentSession run starts inside a session reset", () => {
 		pend: () => Promise<void>,
 		options: {
 			beforeDrain?: () => Promise<void>;
-			afterDrainParked?: () => void;
+			afterDrainParked?: () => void | Promise<void>;
 			afterParked?: () => Promise<void>;
 			throwAfterReset?: boolean;
 		} = {},
@@ -554,7 +554,7 @@ describe("AgentSession run starts inside a session reset", () => {
 				{ deliverAs: "nextTurn", triggerTurn: true },
 			);
 			await parked(2);
-			options.afterDrainParked?.();
+			await options.afterDrainParked?.();
 		}
 		if (options.throwAfterReset) {
 			failNewSessionAfterReset();
@@ -624,6 +624,275 @@ describe("AgentSession run starts inside a session reset", () => {
 		await created.session.prompt("first task");
 		return created;
 	}
+
+	async function partialCatalogSession(
+		setupHold?: Hold,
+		continueStreaming?: PromiseWithResolvers<void>,
+		step?: { release: PromiseWithResolvers<void>; taken: PromiseWithResolvers<void> },
+		parkRun = 2,
+	) {
+		const hooks = setupHooks(setupHold, parkRun);
+		const builtIns = [stubTool("read"), stubTool("bash")];
+		const toolCommands: ToolCommandState = {
+			tools: new Map(builtIns.map(tool => [tool.name, tool])),
+			mountedNames: new Set(),
+			builtInNames: new Set(["read", "bash"]),
+			isActive: () => true,
+		};
+		let hidden = false;
+		const created = await createSession({
+			model: sonnet(),
+			persisted: true,
+			tools: builtIns,
+			responses: [
+				{ content: ["warm"], usage: CACHE_WRITE },
+				...(parkRun === 3 ? [{ content: ["learned"], usage: CACHE_WRITE }] : []),
+				...(continueStreaming
+					? step
+						? [
+								async () => {
+									continueStreaming.resolve();
+									await step.release.promise;
+									return { ...toolCallResponse("read"), usage: CACHE_WRITE };
+								},
+								callUntilAborted(step.taken),
+							]
+						: [callUntilAborted(continueStreaming)]
+					: []),
+			],
+			on: pi => {
+				hooks.on(pi);
+				pi.on("before_agent_start", () => (hidden ? { systemPrompt: ["extension replacement"] } : undefined));
+			},
+			config: {
+				toolCommands,
+				toolRegistry: toolCommands.tools,
+				builtInToolNames: ["read", "bash"],
+				rebuildSystemPrompt: async toolNames => {
+					const catalog = [...toolCommands.mountedNames].filter(name => name === "mcp__nucleus_search");
+					return {
+						systemPrompt: [`tools:${toolNames.join(",")}\ncommands:${catalog.join(",")}`],
+						toolCommandCatalogNames: catalog,
+					};
+				},
+			},
+		});
+		cfgToolsCommandDocs.set(created.session.settings, "builtins");
+		cfgToolsCommandInline.set(created.session.settings, ["mcp__nucleus_*"]);
+		await created.session.prompt("warm without mounted commands");
+		return {
+			...created,
+			hideCatalog: () => {
+				hidden = true;
+			},
+		};
+	}
+
+	function foldCatalogDuringMaintenance(session: AgentSession): void {
+		const maintenance = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(async function (
+			this: SessionMaintenance,
+			...args: Parameters<SessionMaintenance["runPrePromptCompactionIfNeeded"]>
+		) {
+			await session.forceHeadFold();
+			return maintenance.apply(this, args);
+		});
+	}
+
+	it.each([false, true])(
+		"returns only the catalog-consumed addition after its pending remainder unmounts (surviving remainder: %p)",
+		async surviving => {
+			const setupHold = hold();
+			const streaming = Promise.withResolvers<void>();
+			const created = await partialCatalogSession(setupHold, streaming);
+			const { session, mock } = created;
+			const mounted = [mcpTool("search"), mcpTool("fetch"), ...(surviving ? [mcpTool("extra")] : [])];
+			await noticeTakenByRefusedPrompt(
+				created,
+				setupHold,
+				streaming,
+				async () => {
+					await session.refreshMCPTools(mounted);
+					foldCatalogDuringMaintenance(session);
+				},
+				{
+					afterParked: () => session.refreshMCPTools(mounted.filter(tool => tool.name !== "mcp__nucleus_fetch")),
+				},
+			);
+			created.hideCatalog();
+			const sent = await nextPromptRequest(session, mock);
+			const expected = ["mcp__nucleus_search", ...(surviving ? ["mcp__nucleus_extra"] : [])];
+			const notice = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).at(-1);
+			expect(notice?.details).toEqual({ added: expected, removed: [] });
+			if (!notice) throw new Error("Expected the catalog addition to be returned");
+			expect(occurrences(sent, serializedContent(notice))).toBe(1);
+			expect(sent).not.toContain("mcp__nucleus_fetch");
+			expect(session.getMountedToolCommandNames().sort()).toEqual([...expected].sort());
+			await session.waitForIdle();
+			await session.sessionManager.flush();
+			const saved = noticesOf(await rebuiltFromFile(session.sessionManager.getSessionFile()), MOUNT_NOTICE_TYPE);
+			expect(saved.at(-1)?.details).toEqual(notice?.details);
+		},
+	);
+
+	it("preserves a newer delivered removal of a partial catalog take while its untouched remainder unmounts", async () => {
+		const setupHold = hold();
+		const streaming = Promise.withResolvers<void>();
+		const step = { release: Promise.withResolvers<void>(), taken: Promise.withResolvers<void>() };
+		const created = await partialCatalogSession(setupHold, streaming, step);
+		const { session, mock } = created;
+		await noticeTakenByRefusedPrompt(
+			created,
+			setupHold,
+			streaming,
+			async () => {
+				await session.refreshMCPTools([mcpTool("search"), mcpTool("fetch")]);
+				foldCatalogDuringMaintenance(session);
+			},
+			{
+				afterParked: async () => {
+					await session.refreshMCPTools([mcpTool("search")]);
+					await session.refreshMCPTools([]);
+					const recorded = Promise.withResolvers<void>();
+					const unsubscribe = session.agent.subscribe(event => {
+						if (
+							event.type === "message_end" &&
+							event.message.role === "custom" &&
+							event.message.customType === MOUNT_NOTICE_TYPE
+						)
+							recorded.resolve();
+					});
+					try {
+						step.release.resolve();
+						await step.taken.promise;
+						await recorded.promise;
+					} finally {
+						unsubscribe();
+					}
+					const notice = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).at(-1);
+					expect(notice?.details).toEqual({ added: [], removed: ["mcp__nucleus_search"] });
+					if (!notice) throw new Error("Expected the running request's removal notice");
+					expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain(serializedContent(notice));
+				},
+			},
+		);
+		const before = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).length;
+		created.hideCatalog();
+		const sent = await nextPromptRequest(session, mock);
+		expect(noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE)).toHaveLength(before);
+		expect(sent).not.toContain("mcp__nucleus_fetch");
+		expect(session.getMountedToolCommandNames()).toEqual([]);
+	});
+
+	it("leaves an unconsumed catalog remainder for the next hidden-catalog request", async () => {
+		const { session, mock, hideCatalog } = await partialCatalogSession();
+		await session.refreshMCPTools([mcpTool("search"), mcpTool("fetch")]);
+		foldCatalogDuringMaintenance(session);
+		const first = mock.calls.length;
+		await session.prompt("consume only the rendered catalog");
+		const request = mock.calls[first];
+		expect(request.context.systemPrompt?.join("\n")).toContain("mcp__nucleus_search");
+		expect(request.context.systemPrompt?.join("\n")).not.toContain("mcp__nucleus_fetch");
+		expect(noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE)).toHaveLength(0);
+		expect(JSON.stringify(request.context.messages)).not.toContain("mcp__nucleus_fetch");
+		hideCatalog();
+		const sent = await nextPromptRequest(session, mock);
+		const notice = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).at(-1);
+		expect(notice?.details).toEqual({ added: ["mcp__nucleus_fetch"], removed: [] });
+		if (!notice) throw new Error("Expected the pending remainder on the next request");
+		expect(occurrences(sent, serializedContent(notice))).toBe(1);
+		expect(mock.calls.at(-1)?.context.systemPrompt).toEqual(["extension replacement"]);
+	});
+
+	it("leaves a pending removal after accepting a partial catalog addition", async () => {
+		const { session, mock, hideCatalog } = await partialCatalogSession();
+		await session.refreshMCPTools([mcpTool("fetch")]);
+		await session.prompt("learn fetch");
+		const learned = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).at(-1);
+		expect(learned?.details).toEqual({ added: ["mcp__nucleus_fetch"], removed: [] });
+		await session.refreshMCPTools([mcpTool("search")]);
+		foldCatalogDuringMaintenance(session);
+		const before = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).length;
+		await session.prompt("consume only the new catalog addition");
+		expect(noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE)).toHaveLength(before);
+		expect(mock.calls.at(-1)?.context.systemPrompt?.join("\n")).toContain("mcp__nucleus_search");
+		expect(mock.calls.at(-1)?.context.systemPrompt?.join("\n")).not.toContain("mcp__nucleus_fetch");
+		hideCatalog();
+		await nextPromptRequest(session, mock);
+		expect(noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).at(-1)?.details).toEqual({
+			added: [],
+			removed: ["mcp__nucleus_fetch"],
+		});
+	});
+
+	it("returns a partial catalog addition without fabricating its remounted removal remainder", async () => {
+		const setupHold = hold();
+		const streaming = Promise.withResolvers<void>();
+		const created = await partialCatalogSession(setupHold, streaming, undefined, 3);
+		const { session, mock } = created;
+		await session.refreshMCPTools([mcpTool("fetch")]);
+		await session.prompt("learn fetch");
+		const learned = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).at(-1);
+		expect(learned?.details).toEqual({ added: ["mcp__nucleus_fetch"], removed: [] });
+		if (!learned) throw new Error("Expected fetch's delivered addition");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain(serializedContent(learned));
+		await noticeTakenByRefusedPrompt(
+			created,
+			setupHold,
+			streaming,
+			async () => {
+				await session.refreshMCPTools([mcpTool("search")]);
+				foldCatalogDuringMaintenance(session);
+			},
+			{ afterParked: () => session.refreshMCPTools([mcpTool("search"), mcpTool("fetch")]) },
+		);
+		created.hideCatalog();
+		const sent = await nextPromptRequest(session, mock);
+		const notice = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).at(-1);
+		expect(notice?.details).toEqual({ added: ["mcp__nucleus_search"], removed: [] });
+		if (!notice) throw new Error("Expected the refused catalog addition");
+		expect(occurrences(sent, serializedContent(notice))).toBe(1);
+		expect(session.getMountedToolCommandNames().sort()).toEqual(["mcp__nucleus_fetch", "mcp__nucleus_search"]);
+		await session.waitForIdle();
+		await session.sessionManager.flush();
+		const saved = noticesOf(await rebuiltFromFile(session.sessionManager.getSessionFile()), MOUNT_NOTICE_TYPE);
+		expect(saved.at(-1)?.details).toEqual(notice.details);
+	});
+
+	it("restores both refused roster tokens before announcing the final live roster", async () => {
+		const setupHold = hold();
+		const hooks = setupHooks(setupHold, 2);
+		const streaming = Promise.withResolvers<void>();
+		const created = await createSession({
+			tools: [stubTool("read"), stubTool("bash"), stubTool("grep")],
+			responses: [{ content: ["warm"], usage: CACHE_WRITE }, callUntilAborted(streaming)],
+			on: hooks.on,
+			config: { rebuildSystemPrompt: async names => ({ systemPrompt: [`tools:${names.join(",")}`] }) },
+		});
+		const { session, mock } = created;
+		await session.setActiveToolPresentation(["read"], []);
+		await session.prompt("warm the declared read roster");
+		const drainSetup = hold();
+		await noticeTakenByRefusedPrompt(
+			created,
+			setupHold,
+			streaming,
+			() => session.setActiveToolPresentation(["read", "bash"], []),
+			{
+				beforeDrain: () => session.setActiveToolPresentation(["read", "bash", "grep"], []),
+				afterDrainParked: async () => {
+					await session.setActiveToolPresentation(["read", "bash"], []);
+					parkNextPromptSetup(drainSetup);
+				},
+			},
+		);
+		drainSetup.open();
+		const sent = await nextPromptRequest(session, mock);
+		const notice = noticesOf(session.agent.state.messages, ROSTER_NOTICE_TYPE).at(-1);
+		expect(notice?.details).toMatchObject({ added: ["bash"], removed: [], changed: [] });
+		if (!notice) throw new Error("Expected the final live bash roster notice");
+		expect(occurrences(sent, serializedContent(notice))).toBe(1);
+	});
 
 	/** Image descriptions that send each image as a failure note and describe it on a retry a minute later. */
 	function lateImageDescriptions() {
@@ -2040,76 +2309,70 @@ describe("AgentSession run starts inside a session reset", () => {
 		expect(session.getMountedToolCommandNames()).toEqual([fetchName]);
 	});
 
-	it.each([false, true])(
-		"returns a refused catalog-fold addition when the next prompt hides the catalog (pending remainder: %p)",
-		async remainder => {
-			const setupHold = hold();
-			const hooks = setupHooks(setupHold, 2);
-			const continueStreaming = Promise.withResolvers<void>();
-			const builtIns = [stubTool("read"), stubTool("bash")];
-			const toolCommands: ToolCommandState = {
-				tools: new Map(builtIns.map(tool => [tool.name, tool])),
-				mountedNames: new Set(),
-				builtInNames: new Set(["read", "bash"]),
-				isActive: () => true,
-			};
-			let hideCatalog = false;
-			const created = await createSession({
-				model: sonnet(),
-				tools: builtIns,
-				responses: [{ content: ["first answer"], usage: CACHE_WRITE }, callUntilAborted(continueStreaming)],
-				on: pi => {
-					hooks.on(pi);
-					pi.on("before_agent_start", () =>
-						hideCatalog ? { systemPrompt: ["extension replacement"] } : undefined,
-					);
+	it("returns a refused last catalog-fold addition when the next prompt hides the catalog", async () => {
+		const setupHold = hold();
+		const hooks = setupHooks(setupHold, 2);
+		const continueStreaming = Promise.withResolvers<void>();
+		const builtIns = [stubTool("read"), stubTool("bash")];
+		const toolCommands: ToolCommandState = {
+			tools: new Map(builtIns.map(tool => [tool.name, tool])),
+			mountedNames: new Set(),
+			builtInNames: new Set(["read", "bash"]),
+			isActive: () => true,
+		};
+		let hideCatalog = false;
+		const created = await createSession({
+			model: sonnet(),
+			tools: builtIns,
+			responses: [{ content: ["first answer"], usage: CACHE_WRITE }, callUntilAborted(continueStreaming)],
+			on: pi => {
+				hooks.on(pi);
+				pi.on("before_agent_start", () => (hideCatalog ? { systemPrompt: ["extension replacement"] } : undefined));
+			},
+			config: {
+				toolCommands,
+				toolRegistry: toolCommands.tools,
+				builtInToolNames: ["read", "bash"],
+				rebuildSystemPrompt: async toolNames => {
+					const catalog = [...toolCommands.mountedNames];
+					return {
+						systemPrompt: [`tools:${toolNames.join(",")}\ncommands:${catalog.join(",")}`],
+						toolCommandCatalogNames: catalog,
+					};
 				},
-				config: {
-					toolCommands,
-					toolRegistry: toolCommands.tools,
-					builtInToolNames: ["read", "bash"],
-					rebuildSystemPrompt: async toolNames => {
-						const catalog = [...toolCommands.mountedNames];
-						return {
-							systemPrompt: [`tools:${toolNames.join(",")}\ncommands:${catalog.join(",")}`],
-							toolCommandCatalogNames: catalog,
-						};
+			},
+		});
+		const { session, mock } = created;
+		const searchName = "mcp__nucleus_search";
+		await session.prompt("warm the head without commands");
+		await noticeTakenByRefusedPrompt(
+			created,
+			setupHold,
+			continueStreaming,
+			async () => {
+				await session.refreshMCPTools([mcpTool("search")]);
+				const maintenance = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+				vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+					async function (
+						this: SessionMaintenance,
+						...args: Parameters<SessionMaintenance["runPrePromptCompactionIfNeeded"]>
+					) {
+						await session.forceHeadFold();
+						return maintenance.apply(this, args);
 					},
-				},
-			});
-			const { session, mock } = created;
-			const searchName = "mcp__nucleus_search";
-			await session.prompt("warm the head without commands");
-			await noticeTakenByRefusedPrompt(
-				created,
-				setupHold,
-				continueStreaming,
-				async () => {
-					await session.refreshMCPTools([mcpTool("search")]);
-					const maintenance = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
-					vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
-						async function (
-							this: SessionMaintenance,
-							...args: Parameters<SessionMaintenance["runPrePromptCompactionIfNeeded"]>
-						) {
-							await session.forceHeadFold();
-							if (remainder) await session.refreshMCPTools([mcpTool("search"), mcpTool("fetch")]);
-							return maintenance.apply(this, args);
-						},
-					);
-				},
-				{ afterParked: remainder ? () => session.refreshMCPTools([mcpTool("search")]) : undefined },
-			);
-			hideCatalog = true;
-			const sent = await nextPromptRequest(session, mock);
-			expect(mock.calls.at(-1)?.context.systemPrompt).toEqual(["extension replacement"]);
-			const notice = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).at(-1);
-			expect(notice?.details).toEqual({ added: [searchName], removed: [] });
-			if (!notice) throw new Error("Expected the undelivered catalog addition in the next request");
-			expect(sent).toContain(serializedContent(notice));
-			expect(session.getMountedToolCommandNames()).toEqual([searchName]);
-		},
-	);
+				);
+			},
+			{},
+		);
+		hideCatalog = true;
+		const sent = await nextPromptRequest(session, mock);
+		expect(mock.calls.at(-1)?.context.systemPrompt).toEqual(["extension replacement"]);
+		const notice = noticesOf(session.agent.state.messages, MOUNT_NOTICE_TYPE).at(-1);
+		expect(notice?.details).toEqual({ added: [searchName], removed: [] });
+		if (!notice) throw new Error("Expected the undelivered catalog addition in the next request");
+		expect(sent).toContain(serializedContent(notice));
+		expect(session.getMountedToolCommandNames()).toEqual([searchName]);
+	});
 
 	it("leaves an image description mark a run's step boundary moved after a refused prompt's take", async () => {
 		const setupHold = hold();
