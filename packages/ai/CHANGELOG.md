@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Switching from Fireworks Nexus Auto to a pinned model keeps the reasoning of turns that same model served, and Auto reports the served model under its public name (`kimi-k3.1-pro`, not `kimi-k3p1-pro`) ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).
 - The auth gateway's `/v1/responses` now honors structured `text.format` (`json_schema`/`json_object`) on OpenAI Responses, Azure, Codex and Chat Completions upstreams, and returns 400 for upstreams that cannot, instead of silently returning free text. `/v1/chat/completions` `response_format` now also reaches Responses, Azure and Codex upstreams ([#24499](https://github.com/can1357/oh-my-pi/issues/24499))
 - Scoped auth-gateway clients can no longer use a caller-supplied service tier to select a different credential ([#24196](https://github.com/can1357/oh-my-pi/pull/24196) by [@eggpeat](https://github.com/eggpeat)).
 - Claude models behind OpenAI-compatible gateways no longer get stuck on `Invalid signature in thinking block` after the system prompt, tools or earlier messages change: thinking from the refused message on is dropped and the request is retried, as on direct Anthropic and Bedrock connections ([#24119](https://github.com/can1357/oh-my-pi/pull/24119) by [@nopnoppwn](https://github.com/nopnoppwn)).
@@ -21,12 +22,18 @@
 - Fixed Antigravity CLI failing with an oversized-replay error after local history elisions instead of restoring a recorded checkpoint ([#24220](https://github.com/can1357/oh-my-pi/pull/24220) by [@eggpeat](https://github.com/eggpeat))
 - Fixed Antigravity CLI sign-in errors so expired credentials are refreshed or rotated instead of failing immediately ([#24172](https://github.com/can1357/oh-my-pi/pull/24172) by [@eggpeat](https://github.com/eggpeat)).
 - Fixed the 21st image in a Claude conversation shrinking earlier images over 2,000 px, which re-billed the conversation at uncached rates ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+- One tool with a parameter name Claude refuses, such as `$filter` from an OData MCP server, no longer fails every Claude request; that tool is left out and logged ([#24290](https://github.com/can1357/oh-my-pi/issues/24290))
 - Fixed Claude progress updates being treated as reasoning and thinking titles not appearing as live status on custom Anthropic endpoints ([#24227](https://github.com/can1357/oh-my-pi/issues/24227)).
+- Fixed Devin usage reporting for enterprise accounts billed by plan-period dollar spend showing no limits ([#24244](https://github.com/can1357/oh-my-pi/pull/24244) by [@DusKing1](https://github.com/DusKing1)).
 - Fixed Devin usage reporting for ACU-billed enterprise accounts showing no limits and missing the organization name ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 - A briefly locked local `agent.db` no longer blocks a signed-in account for five minutes in every running omp session ([#23751](https://github.com/can1357/oh-my-pi/issues/23751)) ([#24068](https://github.com/can1357/oh-my-pi/pull/24068) by [@wolfiesch](https://github.com/wolfiesch))
 - A login that another process was still refreshing when its lease lapsed now retries instead of reporting a missing API key ([#24358](https://github.com/can1357/oh-my-pi/pull/24358) by [@eggpeat](https://github.com/eggpeat))
 - A session started while the login keychain was locked no longer loses its logins when another session refreshes them: once the keychain is unlocked, its next request picks them up without a restart ([#24328](https://github.com/can1357/oh-my-pi/issues/24328))
 - Fixed composer predictions on Claude models with per-message effort re-billing much of the conversation as uncached input in sessions of 30 or more user turns ([#24491](https://github.com/can1357/oh-my-pi/issues/24491))
+- Fixed DeepSeek models on Stencil rejecting every request with HTTP 400 when an extension or MCP tool's parameters are a root `anyOf`/`oneOf` of objects ([#24278](https://github.com/can1357/oh-my-pi/issues/24278))
+- Fixed the prompt that discovers a stored login was revoked failing with "No API key found", or running on another account or API key, while the account it should use still worked ([#24507](https://github.com/can1357/oh-my-pi/pull/24507) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `omp usage clients` counting a continuously active client's older requests in a recent window ([#24367](https://github.com/can1357/oh-my-pi/pull/24367) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed auth-gateway chat routes dropping the provider's retry wait: a rate-limited non-streaming request now gets `Retry-After` with its `429` ([#24366](https://github.com/can1357/oh-my-pi/pull/24366) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.13] - 2026-12-24
 

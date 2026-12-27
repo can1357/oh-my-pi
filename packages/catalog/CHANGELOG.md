@@ -9,10 +9,21 @@
 - Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 
+### Changed
+
+- Devin SWE-2 Flash's fallback price no longer carries the schedule of the enterprise promo that ended November 18, 2026, so `omp models --json` drops its `timeBased` field. Its list price is unchanged ([#24434](https://github.com/can1357/oh-my-pi/pull/24434) by [@will-bogusz](https://github.com/will-bogusz))
+- Gemini 4 Hydrogen and Neon on Devin's own host now carry up to 80 images per request, and Carbon 72, (`official-image-count-budget`) instead of Devin's 60; other models keep their counts and a custom Devin base URL stays at 40 ([#21881](https://github.com/can1357/oh-my-pi/pull/21881) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Fixed
 
+- Fireworks, Fireworks Nexus, and Fire Pass now send `prompt_cache_key` for KV-cache session affinity, replay `reasoning_content` across multi-turn tool calls for MiniMax, Qwen, GLM, and router models, and replay Kimi K3.1 Pro reasoning natively on its `-ultrafast`, `-fast` and `-us` lanes ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).
+- Kimi models no longer stop thinking after a tool call that carried no reasoning: omp sends its `.` filler only to Moonshot and Kimi Code, whose APIs require one, and other hosts get Kimi's real reasoning or nothing ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).
 - Custom chat models such as `deepseek` no longer lose native tool calls or inherit metadata from a bundled search engine with the same ID ([#24388](https://github.com/can1357/oh-my-pi/issues/24388)).
+- Added Devin plan-status dollar spend fields to the bundled Devin protocol schema ([#24244](https://github.com/can1357/oh-my-pi/pull/24244) by [@DusKing1](https://github.com/DusKing1)).
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
+- Fixed Kilo models that omp has no limits for showing no context window, output limit or image input, and new NanoGPT models not accepting images, when the gateway lists them ([#24424](https://github.com/can1357/oh-my-pi/pull/24424) by [@will-bogusz](https://github.com/will-bogusz))
+- Returning to a long GPT-5.6 or later session on OpenAI or the omp pass (`stencil`) after 5 to 30 idle minutes no longer compacts a prompt the provider still has cached, and an idle `wait` there can block up to 10 minutes instead of 4 ([#24478](https://github.com/can1357/oh-my-pi/pull/24478) by [@will-bogusz](https://github.com/will-bogusz))
+- Claude on the omp pass (`stencil`) now keeps its 5-minute prompt cache warm while a session sits idle, as direct Anthropic does (`providers.cacheWarming`) ([#24479](https://github.com/can1357/oh-my-pi/pull/24479) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.14] - 2026-12-24
 
