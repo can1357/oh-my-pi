@@ -12,7 +12,8 @@ import { UserSecretStore } from "./store";
 
 /** A session's authorized values, independent of all other sessions using the same store. */
 export class SessionSecrets {
-	#obfuscator: SecretObfuscator | undefined;
+	#current: SecretObfuscator | undefined;
+	#recordingFoundValues = false;
 	#store: Promise<UserSecretStore> | undefined;
 	#closed = false;
 	#ephemeralIndex = 0;
@@ -26,6 +27,21 @@ export class SessionSecrets {
 		initial?: SecretObfuscator,
 	) {
 		this.#obfuscator = initial;
+	}
+
+	get #obfuscator(): SecretObfuscator | undefined {
+		return this.#current;
+	}
+
+	set #obfuscator(obfuscator: SecretObfuscator | undefined) {
+		this.#current = obfuscator;
+		obfuscator?.setRecordingFoundValues(this.#recordingFoundValues);
+	}
+
+	/** {@link SecretObfuscator.setRecordingFoundValues} for the active registry and every one that replaces it. */
+	setRecordingFoundValues(enabled: boolean): void {
+		this.#recordingFoundValues = enabled;
+		this.#current?.setRecordingFoundValues(enabled);
 	}
 
 	/** The registry for the active transcript; its values never go over the session mirror. */

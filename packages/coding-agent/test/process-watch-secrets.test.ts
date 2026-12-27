@@ -14,6 +14,7 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
 import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import { type SecretEntry, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -27,6 +28,7 @@ import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manage
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
+import { cfgAsyncProcessWatchEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { type } from "@oh-my-pi/omptype";
@@ -70,6 +72,8 @@ interface Watched {
 	label?: string;
 	output?: string;
 	options?: AsyncJobRegisterOptions;
+	/** Turns the watch on only once the turn has ended. */
+	turnedOn?: boolean;
 	/** Starts the job once the turn has ended, as a woken subagent does, rather than in a tool call. */
 	late?: boolean;
 	/** Starts the job itself, in place of one that reports `output`. */
@@ -77,7 +81,16 @@ interface Watched {
 }
 
 /** Runs one job in a real session until the watch has looked at it; returns what the judge, the log and the agent got. */
-async function look({ secrets = SECRETS, stored, label = "job", output = "working", options, late, start }: Watched) {
+async function look({
+	secrets = SECRETS,
+	stored,
+	label = "job",
+	output = "working",
+	options,
+	turnedOn,
+	late,
+	start,
+}: Watched) {
 	const asked = Promise.withResolvers<JudgmentRequest>();
 	const logged = Promise.withResolvers<unknown>();
 	const info = logger.info;
@@ -121,10 +134,11 @@ async function look({ secrets = SECRETS, stored, label = "job", output = "workin
 	auth.keys.setRuntime("anthropic", "test-key");
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
-		"async.processWatch.enabled": true,
+		"async.processWatch.enabled": !turnedOn,
 		"async.processWatch.schedule": [0.01],
 		"async.processWatch.everySeconds": 3600,
 	});
+	const obfuscator = new SecretObfuscator(secrets);
 	const mock = createMockModel({
 		responses: [
 			{ content: [{ type: "toolCall", id: "t1", name: "hold", arguments: {} }] },
@@ -143,10 +157,16 @@ async function look({ secrets = SECRETS, stored, label = "job", output = "workin
 		modelRegistry: new ModelRegistry(auth, undefined, { settings }),
 		agentId: "Lead",
 		asyncJobManager: manager,
-		obfuscator: new SecretObfuscator(secrets),
+		obfuscator,
 	});
 	const enqueue = vi.spyOn(session.yieldQueue, "enqueue");
 	await session.prompt("start it and wait");
+	if (turnedOn) {
+		// Without the watch, the session remembers no value a pattern matches.
+		obfuscator.obfuscate(`password=${TOKEN}`);
+		expect(obfuscator.obfuscateShown(`login ${TOKEN}`)).toBe(`login ${TOKEN}`);
+		cfgAsyncProcessWatchEnabled.override(settings, true);
+	}
 	if (late) startJob();
 	const request = await asked.promise;
 	const log = await logged.promise;
@@ -279,6 +299,18 @@ describe("process watch secrets", () => {
 			() => ({ stored: typed(`it is password=${TOKEN}`), output: `signed in with ${TOKEN}` }),
 			"signed in with",
 		],
+		...(["obfuscate", "replace"] as const).map(
+			(mode): [string, "obfuscate" | "replace", (secrets: SecretEntry[]) => Watched, string] => [
+				"the command, found in the conversation, once the watch is turned on",
+				mode,
+				() => ({
+					stored: typed(`it is password=${TOKEN}`),
+					options: { process: process(`login ${TOKEN}`) },
+					turnedOn: true,
+				}),
+				"login",
+			],
+		),
 	])(
 		"never sends a value a secret pattern matches only in another text: in %s",
 		async (_where, mode, watched, kept) => {
@@ -293,6 +325,16 @@ describe("process watch secrets", () => {
 			expect(seen.notice).not.toMatch(LEAK);
 		},
 	);
+
+	it("keeps remembering found values when the session's secrets are replaced", () => {
+		const secrets = new SessionSecrets(Settings.isolated(), "/unused", () => "/unused");
+		secrets.setRecordingFoundValues(true);
+		const next = new SecretObfuscator([{ type: "regex", content: "(?<=password=)[A-Za-z0-9-]+" }]);
+		secrets.restore(next);
+
+		next.obfuscate(`password=${TOKEN}`);
+		expect(next.obfuscateShown(`login ${TOKEN}`)).not.toMatch(LEAK);
+	});
 
 	const MODES = ["obfuscate", "replace"] as const;
 	const COMBINATIONS = MODES.flatMap(plain => MODES.map(regex => [plain, regex] as const));

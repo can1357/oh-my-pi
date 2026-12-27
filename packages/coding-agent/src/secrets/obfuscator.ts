@@ -349,9 +349,11 @@ export class SecretObfuscator {
 
 	/**
 	 * Each value a regex entry matched, with the placeholders in it expanded. Outside the class invariant:
-	 * only {@link obfuscateShown} reads it, and no result of that is reused.
+	 * only {@link obfuscateShown} reads it, and no result of that is reused. Filled only while
+	 * {@link setRecordingFoundValues} is on.
 	 */
 	readonly #foundRegexValues = new Map<string, FoundRegexValue>();
+	#recordingFoundValues = false;
 	/** The texts those values can appear as; stale once a value or a replace-mode literal is added. */
 	#foundNeedles: readonly { needle: string; found: FoundRegexValue }[] | undefined;
 
@@ -772,6 +774,22 @@ export class SecretObfuscator {
 		this.#revision.bump();
 	}
 
+	/**
+	 * Toggle remembering the values regex entries match, which {@link obfuscateShown} masks in every text. Off by
+	 * default: they are kept until this is switched off, so only an owner that shows texts side by side turns it on.
+	 */
+	setRecordingFoundValues(enabled: boolean): void {
+		if (this.#recordingFoundValues === enabled) return;
+		this.#recordingFoundValues = enabled;
+		if (enabled) {
+			// A cached text is not scanned again, so its values would stay unknown.
+			this.#standaloneScans.clear();
+		} else {
+			this.#foundRegexValues.clear();
+			this.#foundNeedles = undefined;
+		}
+	}
+
 	/** Finish redacting already-dispatched output even if the outbound setting changed. Synchronous only. */
 	withOutputRedaction<T>(operation: () => T): T {
 		if (this.#forcingOutputRedaction) return operation();
@@ -962,7 +980,8 @@ export class SecretObfuscator {
 	 *
 	 * - a plain secret containing CR in its LF form, as the output sink leaves CRLF and lone CR line ends.
 	 *   Its placeholder still stands for the secret as configured;
-	 * - every value a regex entry has matched in any text so far, whole, also where the pattern does not match it.
+	 * - every value a regex entry has matched in any text while {@link setRecordingFoundValues} was on, whole, also
+	 *   where the pattern does not match it.
 	 *   Values shorter than {@link MIN_OBFUSCATE_SECRET_LEN} are left out: they may be ordinary words.
 	 */
 	obfuscateShown(text: string): string {
@@ -1113,6 +1132,7 @@ export class SecretObfuscator {
 
 	/** {@link #noteFoundRegexValue} for a match in partly masked text. */
 	#noteFoundRegexMatch(match: CollectedRegexMatch, entry: CompiledRegexEntry, replacement?: string): void {
+		if (!this.#recordingFoundValues) return;
 		// A match clamped beside a placeholder leaves only a fragment of the value.
 		if (match.canonicalValue.length !== match.scanMatchLength) return;
 		this.#noteFoundRegexValue(match.canonicalValue, entry, replacement);
@@ -1865,7 +1885,7 @@ export class SecretObfuscator {
 				}
 				(values ??= new Set()).add(match[0]);
 				// Noted here as written: the redaction phases see the value with the secrets in it already masked.
-				if (!scan) continue;
+				if (!scan || !this.#recordingFoundValues) continue;
 				const end = entry.regex.lastIndex;
 				if (scan.hasPlaceholderCandidate) {
 					placeholders ??= this.#knownPlaceholderRanges(text);

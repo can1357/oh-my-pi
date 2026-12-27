@@ -3755,11 +3755,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return job?.status === "running" && job.generation === generation && job.ownerId === ownerId;
 				}),
 			});
+			// Only the watch masks a value found in one text in the others.
+			this.#secrets.setRecordingFoundValues(cfgAsyncProcessWatchEnabled.get(this.settings));
 			// A `wait` can block with no job starting and no tool call ending: a change applies at once.
 			cfgAsyncProcessWatchTiming.listen(this, ({ enabled }) =>
 				this.#inLogContext(() => {
 					// Dropped, not only held back: turned on again, the watch must not deliver an old verdict.
 					if (!enabled) this.yieldQueue.clear(PROCESS_WATCH_MESSAGE_TYPE);
+					this.#secrets.setRecordingFoundValues(enabled);
 					this.#processWatch?.poke();
 				}),
 			);

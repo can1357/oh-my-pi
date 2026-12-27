@@ -2429,6 +2429,7 @@ describe("SecretObfuscator.obfuscateShown", () => {
 				[{ type: "regex", content: "(?<=password=)[A-Za-z0-9-]+", mode }],
 				KEY,
 			);
+			obfuscator.setRecordingFoundValues(true);
 			const command = "login front-back-value now";
 			expect(obfuscator.obfuscateShown(command)).toBe(command);
 			const masked = obfuscator.obfuscate("password=front-back-value").slice("password=".length);
@@ -2444,6 +2445,7 @@ describe("SecretObfuscator.obfuscateShown", () => {
 
 	it.each(["obfuscate", "replace"] as const)("masks a value first seen half printed as a whole: %s", mode => {
 		const obfuscator = new SecretObfuscator([{ type: "regex", content: "tok_[a-z0-9]+", mode }], KEY);
+		obfuscator.setRecordingFoundValues(true);
 		obfuscator.obfuscateShown("tok_abcdefgh");
 
 		const whole = "use tok_abcdefgh1234 now";
@@ -2457,6 +2459,7 @@ describe("SecretObfuscator.obfuscateShown", () => {
 			[plain("inner-value"), plain(longer), { type: "regex", content: "(?<=password=)[A-Za-z0-9-]+" }],
 			KEY,
 		);
+		obfuscator.setRecordingFoundValues(true);
 		obfuscator.obfuscateShown("password=front-inner-value-back");
 
 		expect(obfuscator.obfuscateShown("login front-inner-value-back")).not.toMatch(/front|inner|back/);
@@ -2492,6 +2495,7 @@ describe("SecretObfuscator.obfuscateShown", () => {
 			{ type: "regex", content: "(?<=password=)[^ ]+", mode },
 		];
 		const obfuscator = new SecretObfuscator(entries, KEY);
+		obfuscator.setRecordingFoundValues(true);
 		const maskedBefore = obfuscator.obfuscate(`login ${value} now`);
 		expect(maskedBefore).toContain("front-");
 		obfuscator.obfuscate(`password=${value}`);
@@ -2514,11 +2518,29 @@ describe("SecretObfuscator.obfuscateShown", () => {
 
 	it("leaves a found value of fewer than 8 characters in other texts", () => {
 		const obfuscator = new SecretObfuscator([{ type: "regex", content: "(?<=PIN=)\\d+", mode: "replace" }], KEY);
+		obfuscator.setRecordingFoundValues(true);
 		obfuscator.obfuscate("PIN=1234567 PIN=87654321");
 
 		const shown = obfuscator.obfuscateShown("unlock 1234567 or 87654321");
 		expect(shown).toStartWith("unlock 1234567 or ");
 		expect(shown).not.toContain("87654321");
+	});
+
+	it.each(["obfuscate", "replace"] as const)("knows found values only while recording is on: %s", mode => {
+		const obfuscator = new SecretObfuscator([{ type: "regex", content: "(?<=password=)[a-z-]+", mode }], KEY);
+		// Long enough that its result is cached, from the second time on.
+		const printed = `password=front-back-value ${"word ".repeat(400)}`;
+		const command = "login front-back-value now";
+		obfuscator.obfuscateShown(printed);
+		obfuscator.obfuscateShown(printed);
+		expect(obfuscator.obfuscateShown(command)).toBe(command);
+
+		obfuscator.setRecordingFoundValues(true);
+		obfuscator.obfuscateShown(printed);
+		expect(obfuscator.obfuscateShown(command)).not.toContain("front-back-value");
+
+		obfuscator.setRecordingFoundValues(false);
+		expect(obfuscator.obfuscateShown(command)).toBe(command);
 	});
 
 	it("follows secrets added and removed later", () => {
