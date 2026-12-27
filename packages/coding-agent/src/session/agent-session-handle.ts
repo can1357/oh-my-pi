@@ -324,6 +324,8 @@ export function isAgentViewSession(session: AgentSessionHandle): session is Agen
 /** Optional session-local settings applied with a temporary model switch. */
 export interface TemporaryModelOptions {
 	ephemeral?: boolean;
+	/** Role to record instead of a temporary selection, when the switch returns to a model assigned for it. */
+	role?: string;
 	speed?: ModelSpeed;
 }
 

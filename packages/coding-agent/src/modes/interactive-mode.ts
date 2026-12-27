@@ -105,7 +105,7 @@ import {
 } from "../eval/judgment-batch-events";
 import { onDownloadActivity } from "../downloads/activity";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
-import { prePlanJournalData, readPrePlanJournalData } from "../plan-mode/journal";
+import { prePlanJournalData, type PrePlanServiceTiers, readPrePlanJournalData } from "../plan-mode/journal";
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
@@ -149,6 +149,7 @@ import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
 import { type SessionContext } from "../session/session-context";
+import { modelRoleOf } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import {
@@ -796,10 +797,15 @@ function recoveredPrompt(
 	}
 	return { richText: formatQueuedRichText(messages), images, links };
 }
+
 type PlanPreModelState = {
 	model?: Model;
 	identity?: string;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The role `model` was assigned for; none for a temporary selection. */
+	role?: string;
+	/** Returned with `model`; a model that stays keeps its tier. */
+	serviceTiers?: PrePlanServiceTiers;
 };
 
 export class InteractiveMode implements InteractiveModeContext {
@@ -1479,7 +1485,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#previousGoalContinuationActivity: string | undefined;
 	#goalSuppressNextContinuation = false;
 	#planModePreviousModelState: PlanPreModelState | undefined;
-	#pendingModelSwitch: { model: Model; thinkingLevel?: ConfiguredThinkingLevel } | undefined;
+	#pendingModelSwitch: (PlanPreModelState & { model: Model }) | undefined;
 	#pendingPlanModelSwitch = false;
 	#planModeHasEntered = false;
 	#planReview: PlanReviewModel | undefined;
@@ -2210,7 +2216,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings)),
 		);
 		const thinkingLevel = resolveConfiguredThinkingLevel(model, thinking);
-		const fastTier = this.session.configuredFastTier(model);
+		// A new session starts on the default role's fast preference (`seedRoleFast`).
+		const fastTier = this.session.configuredFastTier(model, this.settings.getPersistedRoleSwitchFast("default"));
+		const globalFastTier = this.session.configuredFastTier(
+			model,
+			this.settings.getPersistedRoleSwitchFast("default", "global"),
+		);
 		const autoCompact = this.session.autoCompactionEnabled;
 		const compaction = autoCompact
 			? statusLineHost.computeCompactionBoundaries(this.session, contextWindow, model)
@@ -2236,8 +2247,8 @@ export class InteractiveMode implements InteractiveModeContext {
 					},
 				},
 			},
-			// A project-scoped default must not become every other folder's first frame.
-			{ local: this.settings.getProjectModelRole("default") !== undefined },
+			// A project-scoped default model or fast preference must not become every other folder's first frame.
+			{ local: this.settings.getProjectModelRole("default") !== undefined || fastTier !== globalFastTier },
 		);
 	}
 
@@ -2706,6 +2717,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.session.setSessionBeforeSwitchReconciler?.(async () => {
 			await this.#liveCommandController.stop();
 			await this.#quiesceVibeForSessionSwitch();
+			// The target transcript brings its own tiers; a rolled-back switch reads these from the journal again.
+			if (this.#planModePreviousModelState) this.#planModePreviousModelState.serviceTiers = undefined;
 		});
 		this.session.setSessionSwitchReconciler?.(() => this.#reconcileModeFromSession({ preserveActiveGoal: true }));
 		{
@@ -4700,13 +4713,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		const currentModel = this.session.model;
 		const resolved = this.session.resolveRoleModelWithThinking("plan");
 		if (!resolved.model) return;
+		const role = this.sessionManager.getLastModelChangeRole() ?? "default";
 		// Only an entry captures this; role changes while planning must not overwrite it.
 		this.#planModePreviousModelState = {
 			...(currentModel ? { model: currentModel, identity: formatModelStringWithRouting(currentModel) } : {}),
 			thinkingLevel: this.session.configuredThinkingLevel(),
+			role: modelRoleOf(role),
+			serviceTiers: this.session.prePlanServiceTiers(),
 		};
 
 		await this.#applyPlanModelTransition(currentModel, resolved);
+		// PLAN can be the current model: no switch lands then, and its preference still applies.
+		if (routedModelsAreEqual(currentModel, resolved.model)) this.session.applyRoleFastMode("plan");
 	}
 
 	/** A plan-role reassignment during plan mode moves the active model onto it (#5657). */
@@ -4739,20 +4757,30 @@ export class InteractiveMode implements InteractiveModeContext {
 		} else if (transition.kind === "apply") {
 			try {
 				await this.session.setModelTemporary(transition.model, transition.thinkingLevel);
+				this.#applyLandedPlanFastMode(transition.model);
 			} catch (error) {
 				this.showWarning(`Failed to switch to plan model for plan mode: ${errorMessage(error)}`);
 			}
 		}
 	}
 
+	#applyLandedPlanFastMode(model: Model): void {
+		if (this.planModeEnabled && routedModelsAreEqual(this.session.model, model)) {
+			this.session.applyRoleFastMode("plan");
+		}
+	}
+
 	/** Apply any deferred model switch after the current stream ends. */
 	async flushPendingModelSwitch(): Promise<void> {
 		const pending = this.#pendingModelSwitch;
+		const planSwitch = this.#pendingPlanModelSwitch;
 		this.#pendingModelSwitch = undefined;
 		this.#pendingPlanModelSwitch = false;
 		if (!pending) return;
 		try {
-			await this.session.setModelTemporary(pending.model, pending.thinkingLevel);
+			await this.session.setModelTemporary(pending.model, pending.thinkingLevel, { role: pending.role });
+			if (planSwitch) this.#applyLandedPlanFastMode(pending.model);
+			else this.session.restorePrePlanServiceTiers(pending.serviceTiers);
 		} catch (error) {
 			this.showWarning(`Failed to switch model after streaming: ${errorMessage(error)}`);
 		}
@@ -4903,6 +4931,8 @@ export class InteractiveMode implements InteractiveModeContext {
 							...(previousModel ? { model: previousModel } : {}),
 							identity: prePlan.identity,
 							thinkingLevel: prePlan.thinkingLevel,
+							role: prePlan.role,
+							serviceTiers: this.session.journaledPrePlanServiceTiers(),
 						}
 					: undefined,
 			});
@@ -4978,7 +5008,16 @@ export class InteractiveMode implements InteractiveModeContext {
 			previous?.identity ?? (previous?.model ? formatModelStringWithRouting(previous.model) : undefined);
 		return {
 			planFilePath,
-			...prePlanJournalData(identity ? { identity, thinkingLevel: previous?.thinkingLevel } : undefined),
+			...prePlanJournalData(
+				identity
+					? {
+							identity,
+							thinkingLevel: previous?.thinkingLevel,
+							role: previous?.role,
+							serviceTiers: previous?.serviceTiers,
+						}
+					: undefined,
+			),
 		};
 	}
 
@@ -4991,11 +5030,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			// Same model: setModelTemporary() would reset provider-side sessions.
 			this.session.setThinkingLevel(prev.thinkingLevel);
 		} else if (this.session.isStreaming) {
-			this.#pendingModelSwitch = { model: prev.model, thinkingLevel: prev.thinkingLevel };
+			this.#pendingModelSwitch = { ...prev, model: prev.model };
 			this.#pendingPlanModelSwitch = false;
+			return;
 		} else {
-			await this.session.setModelTemporary(prev.model, prev.thinkingLevel);
+			await this.session.setModelTemporary(prev.model, prev.thinkingLevel, { role: prev.role });
 		}
+		this.session.restorePrePlanServiceTiers(prev.serviceTiers);
 	}
 
 	/** Restores the tools plan mode replaced and clears plan state; a failed restore keeps both. */
@@ -5570,10 +5611,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #applyPlanExecutionModel(entry: ResolvedRoleModel | undefined): Promise<void> {
+	/** Switches to the picked execution role; `prePlanTiers` are the tiers a deferred pre-plan restore still owes. */
+	async #applyPlanExecutionModel(
+		entry: ResolvedRoleModel | undefined,
+		prePlanTiers?: PrePlanServiceTiers,
+	): Promise<void> {
 		if (!entry) return;
 		try {
 			await this.session.applyRoleModel(entry);
+			if (prePlanTiers) {
+				// Only once the switch landed: a failed one stays on the PLAN model with its tier. The execution
+				// role sets only its own family's tier, on top of the pre-plan ones.
+				this.session.restorePrePlanServiceTiers(prePlanTiers);
+				this.session.applyRoleFastMode(entry.role);
+			}
 			this.statusLine.refresh();
 			this.updateEditorBorderColor();
 		} catch (error) {
@@ -5610,8 +5661,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			modelTransitioned = true;
 			const deferredPrev = this.#planModePreviousModelState;
 			this.#planModePreviousModelState = undefined;
-			if (options.executionModel) await this.#applyPlanExecutionModel(options.executionModel);
-			else if (deferredPrev) await this.#restorePlanPreviousModel(deferredPrev);
+			if (options.executionModel) {
+				await this.#applyPlanExecutionModel(options.executionModel, deferredPrev?.serviceTiers);
+			} else if (deferredPrev) await this.#restorePlanPreviousModel(deferredPrev);
 		};
 		try {
 			await this.#tearDownPlanMode({ deferModelRestore: options.compactBeforeExecute === true });

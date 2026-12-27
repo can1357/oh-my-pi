@@ -4875,6 +4875,13 @@ export class SessionManager {
 			}
 			preset.roles = roles;
 		}
+		if (isRecord(entry.roleFast)) {
+			const roleFast: Record<string, boolean | null> = {};
+			for (const [role, value] of Object.entries(entry.roleFast)) {
+				if (value === null || typeof value === "boolean") roleFast[role] = value;
+			}
+			preset.roleFast = roleFast;
+		}
 		if (cfgDefaultThinkingLevel.accepts(entry.defaultThinkingLevel)) {
 			preset.defaultThinkingLevel = entry.defaultThinkingLevel;
 		}

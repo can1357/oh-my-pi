@@ -69,6 +69,8 @@
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 - The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Per-role fast mode (`modelRoleFast`): switching to a role turns fast mode on (`true`) or off (`false`) for its model, and model presets keep the preferences ([#21477](https://github.com/can1357/oh-my-pi/pull/21477) by [@Xytronix](https://github.com/Xytronix), [#15033](https://github.com/can1357/oh-my-pi/pull/15033) by [@tuandinh0801](https://github.com/tuandinh0801))
+- `/models` marks models and roles running Fast or Ultrafast; `F` steps a model's session tier and sets a role's fast preference ([#21477](https://github.com/can1357/oh-my-pi/pull/21477) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 

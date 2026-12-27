@@ -8,6 +8,7 @@ import { getCurrentThemeName, initTheme } from "../src/ui/theme/service";
 import { StartupCache } from "../src/modes/interactive/startup-cache";
 import { predictedStatusLine, type StatusPrediction } from "../src/modes/interactive/status-prediction";
 import { effectiveStatusSettings, segmentView } from "../src/ui/status/segments";
+import { cfgTierOpenai } from "../src/session/settings";
 import { createModeTerminal } from "./helpers/mode-terminal";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
@@ -134,6 +135,43 @@ describe("interactive mode status prediction", () => {
 		const elsewhere = cache.read(h.tempDir.join("never-ran")).status;
 		cache.close();
 		expect(own?.facts.model?.id).toBe("claude-opus-4-5");
+		expect(elsewhere).toBeUndefined();
+	});
+
+	it("marks the default role's fast preference over the configured tier", async () => {
+		h.session.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+		h.session.settings.setModelRole("default", "openai/gpt-5.5");
+		h.session.settings.setModelRoleFast("default", true);
+		const cache = await predictOnStartup();
+		const predicted = cache.read(getProjectDir()).status;
+		cache.close();
+		expect(predicted?.facts.model?.id).toBe("gpt-5.5");
+		expect(predicted?.facts.fastTier).toBe("priority");
+	});
+
+	it("drops the configured fast tier when the default role prefers standard speed", async () => {
+		h.session.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+		h.session.settings.setModelRole("default", "openai/gpt-5.5");
+		cfgTierOpenai.set(h.session.settings, "priority");
+		h.session.settings.setModelRoleFast("default", false);
+		// A session-only override is gone by the next launch.
+		h.session.settings.overrideModelRoleFast({ default: true });
+		const cache = await predictOnStartup();
+		const predicted = cache.read(getProjectDir()).status;
+		cache.close();
+		expect(predicted?.facts.model?.id).toBe("gpt-5.5");
+		expect(predicted?.facts.fastTier).toBeUndefined();
+	});
+
+	it("keeps a project-scoped fast preference out of other folders' first frame", async () => {
+		h.session.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+		h.session.settings.setModelRole("default", "openai/gpt-5.5");
+		h.session.settings.setProjectModelRoleFast("default", true);
+		const cache = await predictOnStartup();
+		const own = cache.read(getProjectDir()).status;
+		const elsewhere = cache.read(h.tempDir.join("never-ran")).status;
+		cache.close();
+		expect(own?.facts.fastTier).toBe("priority");
 		expect(elsewhere).toBeUndefined();
 	});
 });

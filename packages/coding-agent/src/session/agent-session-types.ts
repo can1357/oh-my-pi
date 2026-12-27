@@ -17,6 +17,7 @@ import type {
 	Model,
 	OAuthAccountSummary,
 	ServiceTierByFamily,
+	ServiceTierFamily,
 	SimpleStreamOptions,
 	ToolChoice,
 } from "@oh-my-pi/pi-ai";
@@ -277,6 +278,8 @@ export interface AgentSessionConfig {
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** `--model` (or an SDK `model`/`modelPattern`): the model a fresh transcript starts on with `modelRoleStorage: session`. */
 	launchModel?: Model;
+	/** The role a `--model @role` alias picked {@link launchModel} for; that fresh transcript starts on it. */
+	launchModelRole?: string;
 	/** `--preset`: the preset a fresh transcript starts on with `modelRoleStorage: session`, over `modelPreset`. */
 	launchModelPreset?: string;
 	/** `--thinking` (or an SDK `thinkingLevel`): the selector a fresh transcript starts at with `modelRoleStorage: session`. */
@@ -314,6 +317,16 @@ export interface AgentSessionConfig {
 	planYolo?: PlanYolo;
 	/** Initial per-family service tiers for the live session. */
 	serviceTierByFamily?: ServiceTierByFamily;
+	/**
+	 * Main-session tier policy: `/new` starts the fresh transcript on the session role's
+	 * `modelRoleFast` preference, as launch does. Off for internal sessions.
+	 */
+	seedRoleFast?: boolean;
+	/**
+	 * Families whose tier an explicit option pins (`--service-tier`: OpenAI); `/new` and the first model a
+	 * sign-in gives the session leave their tier alone.
+	 */
+	explicitServiceTierFamilies?: readonly ServiceTierFamily[];
 	/** Prompt templates for expansion. */
 	promptTemplates?: PromptTemplate[];
 	/** File-based slash commands for expansion. */

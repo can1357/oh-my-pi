@@ -285,6 +285,7 @@ import { parseTurnBudget } from "../modes/turn-budget";
 import { computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
 import { type PlanApprovalDetails, resolveApprovedPlan } from "../plan-mode/approved-plan";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
+import { type PrePlanServiceTiers, readPrePlanJournalData } from "../plan-mode/journal";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
 import type { PlanModeState } from "../plan-mode/state";
 import goalModeContextPrompt from "../prompts/goals/goal-mode-context.md" with { type: "text" };
@@ -1411,10 +1412,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackChainValidationDeferred = false;
 
 	readonly #models: ModelControls;
+	/** Whether `/new` re-applies the session role's `modelRoleFast` preference ({@link AgentSessionConfig.seedRoleFast}). */
+	readonly #seedRoleFast: boolean;
+	/** Families an explicit tier option pins ({@link AgentSessionConfig.explicitServiceTierFamilies}). */
+	readonly #explicitServiceTierFamilies: readonly ServiceTierFamily[];
+	/** The tiers launch started on and the mode change its transcript ended in: explicit launch tiers win over that entry's. */
+	readonly #launchTiers: { tiers: ServiceTierByFamily; modeEntryId: string | undefined };
 	/** What a fresh transcript starts from with `modelRoleStorage: session` ({@link #restoreLaunchModelState}). */
 	readonly #launch: {
 		modelRoles: Record<string, unknown> | undefined;
 		model: Model | undefined;
+		modelRole: string | undefined;
 		modelPreset: string | undefined;
 		thinkingLevel: ConfiguredThinkingLevel | undefined;
 	};
@@ -3124,6 +3132,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#launch = {
 			modelRoles: isRecord(launchRoles) ? { ...launchRoles } : undefined,
 			model: config.launchModel,
+			modelRole: config.launchModelRole,
 			modelPreset: config.launchModelPreset,
 			thinkingLevel: config.launchThinkingLevel,
 		};
@@ -3133,6 +3142,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevelCeiling: config.thinkingLevelCeiling,
 			serviceTierByFamily: config.serviceTierByFamily,
 		});
+		this.#seedRoleFast = config.seedRoleFast === true;
+		this.#explicitServiceTierFamilies = config.explicitServiceTierFamilies ?? [];
+		this.#launchTiers = {
+			tiers: config.serviceTierByFamily ?? {},
+			modeEntryId: this.sessionManager.getBranchView().findLast(item => item.type === "mode_change")?.id,
+		};
 
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
@@ -10817,7 +10832,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const provider = getOAuthCredentialProvider(providerId);
 		await this.modelRegistry.refreshProvider(provider, "online");
 		await this.refreshScopedModels();
-		await this.#models.adoptDefaultModel(provider);
+		const adopted = await this.#models.adoptDefaultModel(provider);
+		// The session's startup model, only later: it takes the role preference under launch's rules.
+		if (adopted) this.#seedTranscriptRoleFast("default", this.model);
 	}
 
 	/** Prompt templates */
@@ -10840,9 +10857,42 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#planDecisionAwaitsUser = true;
 	}
 
+	/** The live service tiers, for plan mode to return together with the live model. */
+	prePlanServiceTiers(): PrePlanServiceTiers {
+		return { tiers: this.serviceTierByFamily, roleFast: this.settings.getRoleSwitchFast("plan") !== undefined };
+	}
+
+	/**
+	 * The service tiers journaled with the pre-plan model this transcript's last mode change carries. When launch
+	 * opened that transcript, a family an explicit option set keeps that tier.
+	 */
+	journaledPrePlanServiceTiers(): PrePlanServiceTiers | undefined {
+		const entry = this.sessionManager.getBranchView().findLast(item => item.type === "mode_change");
+		const journaled = entry?.type === "mode_change" ? readPrePlanJournalData(entry.data)?.serviceTiers : undefined;
+		if (!journaled || entry?.id !== this.#launchTiers.modeEntryId) return journaled;
+		const tiers = { ...journaled.tiers };
+		for (const family of this.#explicitServiceTierFamilies) {
+			const tier = this.#launchTiers.tiers[family];
+			if (tier) tiers[family] = tier;
+			else delete tiers[family];
+		}
+		return { ...journaled, tiers };
+	}
+
+	/**
+	 * Returns the service tiers that go with the pre-plan model; a host calls it once that model is back. Without a
+	 * role fast preference plan mode replaced none, so a manual tier change made while planning stays.
+	 */
+	restorePrePlanServiceTiers(prePlan: PrePlanServiceTiers | undefined): void {
+		if (prePlan && (prePlan.roleFast || this.settings.getRoleSwitchFast("plan") !== undefined))
+			this.#models.setServiceTiers(prePlan.tiers);
+	}
+
 	setPlanModeState(state: PlanModeState | undefined): void {
+		const entering = state?.enabled === true && this.#planModeState?.enabled !== true;
+		const leaving = state?.enabled !== true && this.#planModeState?.enabled === true;
 		// Plan mode swaps the tool set it runs with: entering or leaving it folds the head.
-		if ((state?.enabled === true) !== (this.#planModeState?.enabled === true)) {
+		if (entering || leaving) {
 			this.#forceHeadEvent();
 			this.#planDecisionAwaitsUser = false;
 		}
@@ -15775,6 +15825,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Start a fresh main-session transcript, or the first model a sign-in gives one, on `role`'s fast preference, as
+	 * launch does, unless an explicit tier option pins the family of `model`, the model it records. Returns whether
+	 * the tier changed (and was recorded).
+	 */
+	#seedTranscriptRoleFast(role: string, model: Model | undefined): boolean {
+		const family = model ? serviceTierFamily(model) : undefined;
+		if (!this.#seedRoleFast || family === undefined || this.#explicitServiceTierFamilies.includes(family))
+			return false;
+		return this.#models.applyRoleFastMode(role, model);
+	}
+
+	/**
 	 * Start a new session, optionally with initial messages and parent tracking.
 	 * Clears all messages and starts a new session.
 	 * Listeners are preserved and will continue receiving events.
@@ -15792,6 +15854,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
 		}
 		const previousSessionFile = this.sessionFile;
+		// The role the carried model was switched to (see the fresh transcript's model change below).
+		const newSessionRole = this.sessionManager.getLastModelChangeRole({ skipEphemeral: true }) ?? "default";
+		const outgoingMode = this.sessionManager.getBranchView().findLast(item => item.type === "mode_change");
+		// A retry fallback still serving: the thinking level its hop applied is as ephemeral as the hop, so carry the
+		// level a resume of this transcript restores with the primary (the pre-fallback level, unless a later
+		// change superseded the hop's), not the hop's.
+		const fallbackThinking = this.#recovery.retryFallbackPrimary()
+			? this.sessionManager.buildSessionContext()
+			: undefined;
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
@@ -15903,8 +15974,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageDrainBlocked = false;
 			this.#usagePreflightReadyForNextModelCall = false;
 
-			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
-			this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
+			// The model carries into the fresh transcript, and with it the role it was switched to: record both,
+			// as launch records the initial model, so the next `/new`, a live role-fast edit, retry-role lookup,
+			// role cycling and a later resume read the same role instead of falling back to `default`. A retry
+			// fallback is still serving: record the primary it stands in for, which resume goes back to, with the
+			// thinking level captured above, while the live fallback keeps reverting by its own policy. A transcript
+			// started from the launch state (`modelRoleStorage: session`) runs the startup selection: the role a
+			// `--model @role` launch picked, else `default`.
+			const fallbackPrimary = this.#recovery.retryFallbackPrimary();
+			const carriedRole = fresh ? (this.#launch.modelRole ?? "default") : newSessionRole;
+			// Plan mode's model is transient: a transcript recording no model makes the mode reconciliation below
+			// restore the pre-plan selection, which is recorded and seeded after it.
+			const planning = this.#planModeState?.enabled === true;
+			const carriedModel = planning ? undefined : (fallbackPrimary ?? this.model);
+			if (carriedModel)
+				this.sessionManager.appendModelChange(formatModelStringWithRouting(carriedModel), carriedRole);
+			if (fallbackPrimary && fallbackThinking)
+				this.sessionManager.appendThinkingLevelChange(
+					fallbackThinking.thinkingLevel,
+					fallbackThinking.configuredThinkingLevel,
+				);
+			else this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
+			// The preference goes to the carried model's family: a fallback still serving may run another family,
+			// which resume does not go back to.
+			if (!this.#seedTranscriptRoleFast(carriedRole, carriedModel))
+				this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
 			this.#recordModelPreset();
 
 			this.#todo.resetCycle();
@@ -15916,6 +16010,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = false;
 			this.#reconnectToAgent(disconnectGeneration);
 			await this.#reconcileModeAfterTransition();
+			if (planning && !this.#planModeState?.enabled) {
+				// Leaving plan mode recorded the pre-plan model only when it switched back to it: a session that
+				// planned on its own model still runs the role it carried in.
+				const restoredModel = this.#recovery.retryFallbackPrimary() ?? this.model;
+				let restoredRole = this.sessionManager.getLastModelChangeRole({ skipEphemeral: true });
+				if (restoredModel && restoredRole === undefined) {
+					restoredRole = carriedRole;
+					this.sessionManager.appendModelChange(formatModelStringWithRouting(restoredModel), restoredRole);
+				}
+				if (restoredRole !== undefined) this.#seedTranscriptRoleFast(restoredRole, restoredModel);
+			} else if (planning && outgoingMode?.type === "mode_change" && outgoingMode.mode === "plan") {
+				// ACP keeps planning: a reopen needs the pre-plan model and tiers here, as PLAN's tier is recorded.
+				if (this.settings.getRoleSwitchFast("plan") !== undefined)
+					this.sessionManager.appendModeChange("plan", outgoingMode.data);
+			}
 			// Drop the process-lifetime context-file cache so the rebuild re-reads
 			// AGENTS.md and friends from disk: the user may have edited them since
 			// the previous session started, and proposeHeadRefresh() re-runs
@@ -16326,6 +16435,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			selector?: string;
 			thinkingLevel?: ThinkingLevel;
 			persist?: boolean;
+			/** A role-driven switch: apply `role`'s `modelRoleFast` preference. */
+			applyRoleFast?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
 		return this.#models.setModel(model, role, options);
@@ -16427,9 +16538,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.isFastModeSupported();
 	}
 
-	/** Returns the fast tier a fresh session on `model` realizes from configured `tier.*` settings. */
-	configuredFastTier(model: Model): FastServiceTier | undefined {
-		return this.#models.configuredFastTier(model);
+	/**
+	 * Returns the fast tier a fresh session on `model` realizes from configured `tier.*` settings and its
+	 * role's fast preference `roleFast`.
+	 */
+	configuredFastTier(model: Model, roleFast: boolean | undefined): FastServiceTier | undefined {
+		return this.#models.configuredFastTier(model, roleFast);
+	}
+
+	/** The fast tier a request to `model` realizes now, as the statusline marks it. */
+	realizedFastTier(model: Model): FastServiceTier | undefined {
+		return this.#models.realizedFastTier(model);
 	}
 
 	/** Effective wire service tier for a request to `model` under the live per-family tiers. */
@@ -16512,6 +16631,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Toggles priority service for the active model family. */
 	toggleFastMode(): boolean {
 		return this.#models.toggleFastMode();
+	}
+
+	/**
+	 * Applies `role`'s `modelRoleFast` preference to the active model family, as a role switch does. While a
+	 * retry fallback serves, the primary it stands in for gets it too, since recovery returns to it.
+	 */
+	applyRoleFastMode(role: string): void {
+		this.#models.applyRoleFastMode(role);
+		const primary = this.#recovery.retryFallbackPrimary();
+		if (primary) this.#models.applyRoleFastMode(role, primary);
+	}
+
+	/** Sets (or clears) the fast tier of `model`'s family, re-arming the tier for `model` as `/fast` does. */
+	setFamilyFastTier(model: Model, tier: FastServiceTier | undefined): void {
+		this.#models.setFamilyFastTier(model, tier);
 	}
 
 	/**
