@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import {
 	applyDirenvPreflight,
 	type BashExecutorOptions,
@@ -36,6 +37,7 @@ import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
+import { fileToolSession } from "./helpers/Ucodingagen24";
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
 const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
@@ -176,21 +178,23 @@ describe("executeBash", () => {
 	});
 
 	it("does not resend a snapshot newer than the polled revision", async () => {
-		const started = path.join(tempDir, "started");
 		const release = path.join(tempDir, "release");
 		const nativeVersion = piNatives.RunTrace.prototype.version;
-		let probes = 0;
+		let probed = -1;
+		let landed = false;
 		vi.spyOn(piNatives.RunTrace.prototype, "version").mockImplementation(function (this: piNatives.RunTrace) {
 			const seq = nativeVersion.call(this);
-			if (fs.existsSync(started)) {
-				// Simulate a native event landing after the first revision probe.
-				if (++probes === 1) return seq - 1;
-				if (probes === 2) queueMicrotask(() => fs.writeFileSync(release, ""));
+			if (landed) {
+				queueMicrotask(() => fs.writeFileSync(release, ""));
+				return seq;
 			}
-			return seq;
+			// Simulate a native event landing right after a probe. Revisions never go back, so it must be a new one.
+			landed = seq - 1 > probed;
+			probed = landed ? seq - 1 : seq;
+			return probed;
 		});
 		const frames: ShellTrace[] = [];
-		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release, started))}`, {
+		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release))}`, {
 			onTrace: trace => frames.push(trace),
 		});
 		expect(result.exitCode).toBe(0);
@@ -309,6 +313,15 @@ describe("executeBash", () => {
 		expect(result.outputIncomplete).toBe(true);
 		expect(result.output).toStartWith("[output incomplete:");
 		expect(result.output).toContain("first");
+
+		const session = { ...fileToolSession(tempDir, Settings.isolated({})), getSessionId: () => tempDir };
+		try {
+			const cell = await runEvalShell({ command: "printf 'first\\n'; sleep 1; printf 'last\\n'" }, { session });
+			expect(cell.exitCode).toBe(0);
+			expect(cell.output).toBe(result.output);
+		} finally {
+			releaseShellSessions(tempDir);
+		}
 	});
 
 	it("omits minimizer options when the feature is disabled", () => {

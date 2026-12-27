@@ -5,6 +5,7 @@ import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/pa
 import { TernTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/tern-tab";
 import { TernSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/wire";
 import { errorMessage } from "@oh-my-pi/pi-utils";
+import { rejectionOf } from "../helpers/rejection";
 import { browserHarness, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
 import { startFakeDaemon } from "./tern-fake-daemon";
@@ -342,6 +343,14 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 			await tab.waitForText("exact scoped text", { selector: "#empty", exact: true, timeout: 10_000 });
 			return true`),
 		).toBe(true);
+	}, 60_000);
+
+	it("waits for a RegExp, or for a string in any case unless exact", async () => {
+		// A cell's RegExp crosses the bridge in the prelude's encoding.
+		await call("waitForText", [{ __omp_re: { source: "^hello\\s+WORLD$", flags: "i" } }, { selector: "#copy" }]);
+		await call("waitForText", ["hello WORLD", { timeout: 10_000 }]);
+		const exact = call("waitForText", ["hello WORLD", { selector: "#copy", exact: true, timeout: 150 }]);
+		expect(await rejectionOf(exact)).toMatchObject({ message: expect.stringContaining("timed out") });
 	}, 60_000);
 
 	it("makes non-native Tern waitForText match case-insensitively unless exact is set", async () => {

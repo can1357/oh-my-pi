@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Unified transcript card for side answers — both mid-turn `aside` threads (`steeringTarget: aside`) and explicit
- * `/btw` (`? …`) threads — in Tern and plain terminals alike.
+ * Unified transcript card for side answers — both mid-turn `aside` messages (`steeringTarget: aside`, one card
+ * each) and explicit `/btw` (`? …`) threads — in Tern and plain terminals alike.
  *
  * Drawn behind an accent rail (`omp.btw.aside`), turning `success` once any turn steered the main session.
  * Folded: a single thin line carrying the badge (`aside` or `btw`), topic question, and any non-redundant steer
@@ -65,6 +65,8 @@ export interface BtwCardProps {
 	/** Badge label: `"aside"` for mid-turn auto-steer threads, `"btw"` for explicit `/btw` threads. */
 	readonly name: "aside" | "btw";
 	readonly record: Accessor<BtwHistoryRecord>;
+	/** The first turn the card draws, heading it with its question; default `0`. Earlier ones show in other cards. */
+	readonly firstTurn?: Accessor<number>;
 	/** Per-turn auto-steer metadata keyed by turn index (`0` = opening turn, `1+` = follow-ups). */
 	readonly turnMeta?: Accessor<ReadonlyMap<number, SideTurnMeta>>;
 	readonly showImages?: Accessor<boolean>;
@@ -488,7 +490,8 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 		metaMap: ReadonlyMap<number, SideTurnMeta> | undefined,
 	): string | undefined => {
 		const turns = getBtwTurns(record);
-		for (let i = turns.length - 1; i >= 0; i--) {
+		const first = props.firstTurn?.() ?? 0;
+		for (let i = turns.length - 1; i >= first; i--) {
 			const sent = turnSteeredMain(record, turns[i]!, i, metaMap?.get(i), props.host);
 			if (sent !== undefined) return sent;
 		}
@@ -505,6 +508,7 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 			onAction={run}
 			render={() => {
 				const record = props.record();
+				const first = props.firstTurn?.() ?? 0;
 				const metaMap = props.turnMeta?.();
 				const folded = props.folded();
 				const foldKey = props.foldKey();
@@ -518,13 +522,13 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 					const latest = getBtwLatestTurn(record);
 					const latestIndex = turns.length - 1;
 					const latestMeta = metaMap?.get(latestIndex);
-					const firstMeta = metaMap?.get(0);
-					const headQuestion = record.title ?? btwQuestionText(record);
+					const firstMeta = metaMap?.get(first);
+					const headQuestion = (first === 0 ? record.title : undefined) ?? btwQuestionText(turns[first]!);
 					const sentSteer = latestSentSteerOf(record, metaMap);
 					const canInject = props.host.canInject?.(record) ?? false;
 					const latestStatus = TURN_STATUS[latest.status];
 					const latestMetaNote = metaStatusSpan(latestMeta, latest);
-					const firstMetaNote = metaStatusSpan(firstMeta, turns[0]!);
+					const firstMetaNote = metaStatusSpan(firstMeta, turns[first]!);
 					const sameAsHead =
 						sentSteer !== undefined && formatBtwInjectText(sentSteer) === formatBtwInjectText(headQuestion);
 					const foldedSummary =
@@ -560,7 +564,7 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 						/>
 					);
 					const headStatus =
-						turns.length === 1
+						latestIndex === first
 							? (firstMetaNote ?? (latestStatus === FAILED ? undefined : latestStatus))
 							: firstMetaNote;
 					return {
@@ -571,20 +575,24 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 						headClick: native ? "btw-focus" : undefined,
 						headStatus,
 						headTools: [
-							!active && !line.running && tool("reply", "corner-down-right", "Follow up in this thread"),
+							!active &&
+								!line.running &&
+								(props.host.canFollowUp?.() ?? true) &&
+								tool("reply", "corner-down-right", "Follow up in this thread"),
 							props.host.canSteer(record) && tool("steer", "send", "Steer with this"),
-							getBtwCopyText(record) !== undefined && tool("copy", "copy", "Copy answer"),
+							getBtwCopyText(record, first) !== undefined && tool("copy", "copy", "Copy answer"),
 						],
 						body: folded
 							? undefined
 							: [
-									...turns.map((turn, index) => {
+									...turns.slice(first).map((turn, offset) => {
+										const index = first + offset;
 										const meta = metaMap?.get(index);
 										const inject = props.host.injectState(record, index);
 										const isAutoSteer = meta?.autoSteer ?? (props.name === "aside" && inject === undefined);
 										// Nothing to show under the head yet: an empty column would still take a gap.
 										if (
-											index === 0 &&
+											index === first &&
 											turn.status === "running" &&
 											!turn.answer.trim() &&
 											!turn.images?.length
@@ -592,9 +600,9 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 											return null;
 										}
 										const isLatest = index === latestIndex;
-										const turnNote = index > 0 ? metaStatusSpan(meta, turn) : undefined;
+										const turnNote = index > first ? metaStatusSpan(meta, turn) : undefined;
 										const questionSpans: TspSpan[] =
-											index > 0
+											index > first
 												? [
 														...sideQuestionSpans(btwQuestionText(turn), props.obfuscator),
 														...(turnNote ? [{ s: "dim", t: "  " } as TspSpan, turnNote] : []),
@@ -602,7 +610,7 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 												: [];
 										return (
 											<col key={`turn-${index}`} role="omp.btw.aside.turn" gap="sm">
-												{index > 0 && (
+												{index > first && (
 													<text role="omp.btw.aside.question" wrap="word" spans={questionSpans} />
 												)}
 												<BtwImages images={turn.images} showImages={props.showImages} />
