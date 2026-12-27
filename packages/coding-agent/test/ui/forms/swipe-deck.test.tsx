@@ -157,6 +157,24 @@ describe("swipe deck in Tern", () => {
 		]);
 	});
 
+	it("brings an opened note's buttons into view, each time a note opens", async () => {
+		await using ui = await nativeShell();
+		const { model, press, type } = deck();
+		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model }));
+		for (const card of [0, 1]) {
+			expect(model.current()).toBe(card);
+			const before = ui.surface().reveals.length;
+			ui.click("button", "note");
+			const row = ui.node("button", "save-note").parent;
+			expect(ui.node("button", "keep-note").parent).toBe(row);
+			expect(ui.surface().reveals.slice(before)).toEqual([[row!, "nearest"]]);
+			// Typing leaves the scroll alone.
+			type("later");
+			expect(ui.surface().reveals).toHaveLength(before + 1);
+			press("enter", "right");
+		}
+	});
+
 	it("previews a card on its pip's hover and brings it on top on a click", async () => {
 		await using ui = await nativeShell();
 		const { model, press } = deck();
