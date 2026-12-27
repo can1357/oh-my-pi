@@ -118,7 +118,7 @@ import {
 	type UsageStatistics,
 } from "./session-entries";
 import { readSessionHeaderIdSync } from "./session-header-id";
-import { assertExtensionEntryType } from "./reserved-entries";
+import { extensionSessionManager } from "./extension-setup";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
@@ -1328,8 +1328,6 @@ export class ForkSourceNotFoundError extends Error {
  */
 export class SessionManager {
 	#cwd: string;
-	/** An extension's `newSession` setup is writing entries; see {@link runExtensionSetup}. */
-	#extensionSetup = false;
 	/** Additional workspace directories beyond cwd (multi-root). Normalized absolute, deduped, excludes cwd. */
 	#additionalDirectories: string[] = [];
 	#fallbackRuntimeOnly = false;
@@ -4796,12 +4794,7 @@ export class SessionManager {
 
 	/** Runs an extension's `newSession` setup; the messages it writes are marked as an extension's, not the user's. */
 	async runExtensionSetup(setup: (sessionManager: SessionManager) => Promise<void>): Promise<void> {
-		this.#extensionSetup = true;
-		try {
-			await setup(this);
-		} finally {
-			this.#extensionSetup = false;
-		}
+		await setup(extensionSessionManager(this));
 	}
 
 	/**
@@ -4818,9 +4811,6 @@ export class SessionManager {
 			| PythonExecutionMessage
 			| FileMentionMessage,
 	): string {
-		if (this.#extensionSetup && (message.role === "user" || message.role === "custom")) {
-			message = { ...message, fromExtension: true };
-		}
 		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message };
 		this.#recordEntry(entry);
 		return entry.id;
@@ -5057,7 +5047,6 @@ export class SessionManager {
 	}
 
 	appendCustomEntry(customType: string, data?: unknown): string {
-		if (this.#extensionSetup) assertExtensionEntryType(customType);
 		const entry: CustomEntry = { type: "custom", customType, data, ...this.#freshEntryFields() };
 		this.#recordEntry(entry);
 		return entry.id;
@@ -5164,7 +5153,7 @@ export class SessionManager {
 			attribution: normalized.attribution,
 			excludeFromContext: normalized.excludeFromContext,
 			promptPrelude,
-			fromExtension: this.#extensionSetup ? true : fromExtension,
+			fromExtension,
 			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider
