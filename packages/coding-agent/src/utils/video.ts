@@ -9,6 +9,7 @@
  */
 import * as path from "node:path";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
+import { ToolError } from "../tools/tool-errors";
 import { isVideoPath } from "./video-preview";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
@@ -67,11 +68,21 @@ export function parseVideoSelector(sel: string | undefined): VideoSelector | nul
 	return seconds === null ? null : { kind: "time", seconds, raw: trimmed };
 }
 
-/** Parse `transcript`, or `<start>-<end>:transcript` for part of a recording. */
+/**
+ * Parse `transcript`, or `<start>-<end>:transcript` for part of a recording.
+ * Returns null for any other selector; throws when what precedes `:transcript` is not a range.
+ */
 export function parseTranscriptSelector(sel: string | undefined): { range?: MediaRange } | null {
 	if (sel === "transcript") return {};
-	const range = sel?.endsWith(":transcript") ? parseMediaRange(sel.slice(0, -":transcript".length)) : null;
-	return range && { range };
+	if (!sel?.endsWith(":transcript")) return null;
+	const clip = sel.slice(0, -":transcript".length);
+	const range = parseMediaRange(clip);
+	if (!range) {
+		throw new ToolError(
+			`Invalid clip ':${clip}' before ':transcript'. Use :<start>-<end>:transcript (e.g. :1:30-2:30:transcript), or :transcript for the whole recording.`,
+		);
+	}
+	return { range };
 }
 
 /** Parse a `start-end` clip selector (`90-150`, `1:30-2:30`, `90s-2m`); a bare number is seconds. */
@@ -121,9 +132,8 @@ export function splitVideoReadTarget(rawPath: string): { path: string; sel: stri
 	if (!match) return null;
 	const base = match[1]!;
 	const sel = match[2]!;
-	if ((isVideoPath(base) ? parseVideoSelector(sel) : parseMediaRange(sel)) === null && !parseTranscriptSelector(sel))
-		return null;
-	return { path: base, sel };
+	if (sel === "transcript" || sel.endsWith(":transcript")) return { path: base, sel };
+	return (isVideoPath(base) ? parseVideoSelector(sel) : parseMediaRange(sel)) === null ? null : { path: base, sel };
 }
 
 /** Stream-level facts surfaced in the text details block. */

@@ -18,6 +18,7 @@ import {
 	extractExplicitThinkingSelector,
 	getModelMatchPreferences,
 	resolveModelFromString,
+	resolveRoleChain,
 } from "../config/model-resolver";
 import imageQuestionSystemPromptTemplate from "../prompts/tools/image-question-system.md" with { type: "text" };
 import { journalCompletion } from "../session/model-usage-journal";
@@ -52,6 +53,8 @@ export interface MediaRequestKind {
 	capable: string;
 	/** What gives the user such a model. */
 	remedy: string;
+	/** Use only the active model or one the user configured, never another that happens to be available. */
+	declaredOnly?: boolean;
 }
 
 const IMAGE_QUESTION: MediaRequestKind = {
@@ -70,7 +73,9 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedMediaMo
 /**
  * Resolve the model a media request goes to. Offline mode (`models.offline`)
  * keeps every candidate on the active model's provider;
- * `images.questionRouting: active` allows only the active model.
+ * `images.questionRouting: active` allows only the active model. A `declaredOnly`
+ * kind goes to the active model, else to one set in `modelRoles` or
+ * `retry.fallbackChains` for the vision or default role.
  */
 export function resolveMediaModel(session: ToolSession, kind: MediaRequestKind): ResolvedMediaModel {
 	const { accepts, input } = kind;
@@ -107,6 +112,26 @@ export function resolveMediaModel(session: ToolSession, kind: MediaRequestKind):
 		}
 	} else if (offlineProvider) {
 		availableModels = modelRegistry.getAvailableForProviders(new Set([offlineProvider]));
+	}
+
+	if (kind.declaredOnly) {
+		const active = session.getActiveModel?.();
+		if (active && accepts(active)) return { model: active, selectedPattern: activeModelPattern };
+		for (const role of ["vision", "default"]) {
+			const declared = resolveRoleChain(role, session.settings, availableModels).find(
+				candidate => candidate.explicit && accepts(candidate.model),
+			);
+			if (!declared) continue;
+			const { model, thinkingLevel } = declared;
+			return {
+				model,
+				selectedPattern: thinkingLevel && `${model.provider}/${model.id}:${thinkingLevel}`,
+			};
+		}
+		const limit = offline ? " Offline mode (models.offline) allows only the active model's provider." : "";
+		throw new ToolError(
+			`The active model does not support ${input} input, and no model configured for the vision or default role does. ${kind.remedy}${limit}`,
+		);
 	}
 
 	const matchPreferences = getModelMatchPreferences(session.settings);

@@ -1162,12 +1162,12 @@ export const cfgImagesQuestionRouting = register({
 		group: "Execution",
 		label: "Image Question Routing",
 		description:
-			"Which model answers read's ?q= image questions and writes its :transcript of a recording. Auto tries the vision role, the default role and the active model, then any available model that takes the image or audio, possibly on another provider. Active only uses the active model and fails if it cannot.",
+			"Which model answers read's ?q= image questions and writes its :transcript of a recording. Auto sends images to the vision role, the default role, the active model, then any available vision model, possibly on another provider; recordings go to the active model, else only to a model you set for the vision or default role. Active only uses the active model and fails if it cannot.",
 		options: [
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Vision role, default role, active model, then any model that takes the image or audio.",
+				description: "Images: any available vision model. Recordings: only the active model or one you configured.",
 			},
 			{
 				value: "active",

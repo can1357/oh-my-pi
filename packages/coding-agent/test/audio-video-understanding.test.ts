@@ -337,27 +337,34 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		expect(videoFallback.content.some(b => b.type === "image")).toBe(true);
 	});
 
-	/** A reader on a model that takes no audio, whose side requests are answered with `reply`. */
-	function transcriptReader(available: Model[], reply = "") {
+	const astraVision = { modelRoles: { vision: "openai/gpt-6.3-astra" } };
+
+	/** A reader with both models logged in, whose side requests are answered with `reply`. */
+	function transcriptReader(
+		settings: Record<string, unknown>,
+		reply = "[0:00.5] Hi.",
+		{ active = nonMediaModel, stopReason = "stop" as "stop" | "length" } = {},
+	) {
 		const requests: { model: string; context: Context }[] = [];
 		const session = toolSession(tmpDir, {
-			getActiveModel: () => nonMediaModel,
-			getActiveModelString: () => `${nonMediaModel.provider}/${nonMediaModel.id}`,
+			settings: Settings.isolated(settings),
+			getActiveModel: () => active,
+			getActiveModelString: () => `${active.provider}/${active.id}`,
 			modelRegistry: {
-				getAvailable: () => available,
+				getAvailable: () => [nonMediaModel, astraModel],
 				resolver: () => async () => "test-key",
 			} as unknown as ToolSession["modelRegistry"],
 		});
 		const tool = new ReadTool(session, (async (model: Model, context: Context) => {
 			requests.push({ model: model.id, context });
-			return assistantMessage([{ type: "text", text: reply }]);
+			return { ...assistantMessage([{ type: "text", text: reply }]), stopReason };
 		}) as unknown as typeof completeSimple);
 		return { requests, read: (target: string) => tool.execute("t", { path: path.join(tmpDir, target) }) };
 	}
 
 	test("only :transcript asks another model, and a clip's times count from the start of the file", async () => {
 		const reply = "[0:00.5] First.\n**[00:00:01]** Second.\n[1.5s - 1.9s] Third.\nStill third.";
-		const { requests, read } = transcriptReader([nonMediaModel, astraModel], reply);
+		const { requests, read } = transcriptReader(astraVision, reply);
 
 		expect(resultText(await read("tone.wav"))).toContain("tone.wav:transcript");
 		expect(resultText(await read("clip.mp4"))).toContain("clip.mp4:transcript");
@@ -393,10 +400,36 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		expect(requests).toHaveLength(1);
 	});
 
-	test("without a model that takes audio, :transcript fails and no read offers it", async () => {
-		const { read } = transcriptReader([nonMediaModel]);
-		expect(resultText(await read("tone.wav"))).not.toContain(":transcript");
-		expect(String(await rejectionOf(read("tone.wav:transcript")))).toContain("does not support audio input");
+	test("a recording never goes to a logged-in model the user did not configure", async () => {
+		for (const settings of [{}, { modelRoles: { vision: "openai/gpt-6.2-astra" } }]) {
+			const { requests, read } = transcriptReader(settings);
+			expect(resultText(await read("tone.wav"))).not.toContain(":transcript");
+			expect(String(await rejectionOf(read("tone.wav:transcript")))).toContain("modelRoles.vision");
+			expect(requests).toHaveLength(0);
+		}
+	});
+
+	test("a recording goes to a configured fallback, and stays on an active model that takes audio", async () => {
+		const fallback = transcriptReader({ "retry.fallbackChains": { vision: ["openai/gpt-6.3-astra"] } });
+		await fallback.read("tone.wav:transcript");
+		expect(fallback.requests.map(request => request.model)).toEqual(["gpt-6.3-astra"]);
+
+		const other = buildModel({ ...astraModel, provider: "other", id: "gpt-6.3-astra-other" } as ModelSpec);
+		const active = transcriptReader(astraVision, undefined, {
+			active: { ...other, input: astraModel.input } as typeof nonMediaModel,
+		});
+		await active.read("tone.wav:transcript");
+		expect(active.requests.map(request => request.model)).toEqual(["gpt-6.3-astra-other"]);
+	});
+
+	test("a cut-off transcript names the clip that is left, and a clip without an end is explained", async () => {
+		const { requests, read } = transcriptReader(astraVision, "[0:00.5] First.\n[0:01.0] Sec", {
+			stopReason: "length",
+		});
+		expect(resultText(await read("clip.mp4:1-3:transcript"))).toContain(":00:02.0-00:03.0:transcript");
+		expect(String(await rejectionOf(read("tone.wav:5:transcript")))).toContain("Invalid clip ':5'");
+		expect(String(await rejectionOf(read("clip.mp4:5:transcript")))).toContain("Invalid clip ':5'");
+		expect(requests).toHaveLength(1);
 	});
 
 	test("convertToLlm projects attached video contact sheets to VideoContent on gpt-6.3-astra and preserves AudioContent", () => {

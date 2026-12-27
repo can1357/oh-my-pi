@@ -24,7 +24,8 @@ const TRANSCRIPT: MediaRequestKind = {
 	label: "Transcript",
 	input: "audio",
 	capable: "audio-capable",
-	remedy: "Log in to a provider with a model that takes audio, such as Gemini.",
+	remedy: "Set modelRoles.vision to a model that takes audio, or add one to retry.fallbackChains.vision.",
+	declaredOnly: true,
 };
 
 /** Resolve the model `:transcript` uses; throws a {@link ToolError} saying why there is none. */
@@ -96,16 +97,21 @@ export async function transcribeRecording(
 	const name = `${resolved.model.provider}/${resolved.model.id}`;
 	if (!text) throw new ToolError(`${name} returned no transcript text.`);
 	const offset = range?.start ?? 0;
-	let timed = false;
+	let lastTime: number | undefined;
 	const transcript = text.replace(LINE_TIME_RE, (_line, hours = "0", minutes = "0", seconds: string) => {
-		timed = true;
-		const time = Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds.replace(",", "."));
-		return `[${formatMediaTimestamp(offset + time)}] `;
+		lastTime = offset + Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds.replace(",", "."));
+		return `[${formatMediaTimestamp(lastTime)}] `;
 	});
 	const notes: string[] = [];
-	if (!timed && !/no speech/i.test(text)) notes.push(`[${name} gave no times.]`);
+	if (lastTime === undefined && !/no speech/i.test(text)) notes.push(`[${name} gave no times.]`);
 	if (response.stopReason === "length") {
-		notes.push(`[Stops here: ${name} reached its output limit. Read the rest with :<start>-<end>:transcript.]`);
+		const end = Math.min(range?.end ?? Infinity, offset + (measured.durationSec ?? Infinity));
+		// The last line may be cut off, so the rest starts with it.
+		const rest =
+			lastTime !== undefined && lastTime > offset && lastTime < end && Number.isFinite(end)
+				? `Read the rest with :${formatMediaTimestamp(lastTime)}-${formatMediaTimestamp(end)}:transcript.`
+				: "Read shorter clips with :<start>-<end>:transcript.";
+		notes.push(`[Stops here: ${name} reached its output limit. ${rest}]`);
 	}
 	return [transcript, ...notes].join("\n");
 }

@@ -181,8 +181,8 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
 
 For sounds, tone of voice, or background noise, read the recording directly with a model that takes audio. A transcript captures speech only, and its timestamps are approximate.
 
-- `talk.mp3:transcript` or `clip.mp4:transcript` returns what is said as `[mm:ss.s] text` lines, whatever the active model takes. `:10:00-12:00:transcript` transcribes part of a recording; its times still count from the start of the file. Requires `ffmpeg`.
-- Each `:transcript` read is one request to a model that takes audio, chosen like the model for `?q=` image questions, with the same `images.questionRouting` and `images.questionTimeoutMs`: set `modelRoles.vision` to a model that takes audio to pick it. No other read makes that request, and a silent recording is reported without one.
+- `talk.mp3:transcript` or `clip.mp4:transcript` returns what is said as `[mm:ss.s] text` lines. `:10:00-12:00:transcript` transcribes part of a recording; its times still count from the start of the file. Requires `ffmpeg`.
+- Each `:transcript` read is one request. It goes to the active model if that takes audio, else to the first model that does among those you set in `modelRoles` or `retry.fallbackChains` for `vision`, then `default`. With none configured the read fails and nothing is sent; other logged-in models are never used. `images.questionRouting: active` allows only the active model, and `images.questionTimeoutMs` limits the request. No other read makes that request, and a silent recording is reported without one.
 - One read covers up to 20 minutes; read a longer recording in clips.
 - When a recording or clip returns metadata or a preview without sound, the result names the model `:transcript` would use, if there is one. The suggested selector keeps the clip's bounds.
 
