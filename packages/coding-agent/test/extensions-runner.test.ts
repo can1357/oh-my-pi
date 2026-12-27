@@ -2781,8 +2781,11 @@ describe("ExtensionRunner", () => {
 			]);
 			const errors = collectErrors(runner);
 
+			// The budgets run on a clock that moves only to the next armed timer, after every delivery reached its wait.
+			vi.useFakeTimers();
 			const emittedAt = performance.now();
-			await Promise.all(
+			let settled = false;
+			const emissions = Promise.all(
 				Array.from({ length: 4 }, (_, i) =>
 					runner.emit({
 						type: "tool_execution_update",
@@ -2792,11 +2795,17 @@ describe("ExtensionRunner", () => {
 						partialResult: i,
 					}),
 				),
-			);
+			).finally(() => {
+				settled = true;
+			});
+			while (!settled) {
+				await nextTurn();
+				vi.advanceTimersToNextTimer();
+			}
+			await emissions;
 			expect(errors).toHaveLength(4);
 			// Served one after another the fourth update would start after three full budgets.
-			expect(entered).toHaveLength(4);
-			expect(Math.max(...entered) - emittedAt).toBeLessThan(2 * budgetMs);
+			expect(entered.map(at => at - emittedAt)).toEqual([0, budgetMs, budgetMs, budgetMs]);
 		});
 
 		it("stops waiting behind an extension's earlier event when the queued event's signal aborts", async () => {
