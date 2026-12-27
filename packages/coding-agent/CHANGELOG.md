@@ -30,6 +30,7 @@
 - Hindsight mental models whose last refresh failed no longer go stale unnoticed: after the models load (at startup, in a new session or on `/memory mm reload`), a warning names them and how to refresh them, and `/memory mm list` marks them ([#24407](https://github.com/can1357/oh-my-pi/pull/24407) by [@rgeraskin](https://github.com/rgeraskin)).
 - On Linux, omp no longer gets suspended at startup (`suspended (tty input)`) when the update check runs an `ldd` wrapper on `PATH` that takes over the terminal ([#24605](https://github.com/can1357/oh-my-pi/issues/24605))
 - An extension aside sent to an idle session starts a turn again after you pressed Enter to interrupt the agent and send your queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597))
+- The shared headless browser can idle out again after an open that replaces a tab fails to close the old one ([#24031](https://github.com/can1357/oh-my-pi/issues/24031), [#24104](https://github.com/can1357/oh-my-pi/pull/24104) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.15] - 2026-12-27
 
@@ -108,10 +109,6 @@
 ### Added
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
-
-### Fixed
-
-- The shared headless browser can idle out again after an open that replaces a tab fails to close the old one ([#24031](https://github.com/can1357/oh-my-pi/issues/24031), [#24104](https://github.com/can1357/oh-my-pi/pull/24104) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.13] - 2026-12-24
 
