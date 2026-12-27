@@ -60,6 +60,8 @@ import {
 	recordGatewayUsage,
 	resolveGatewayAccount,
 	resolveGatewayApiKey,
+	type ServedCredential,
+	trackServedCredential,
 } from "./dispatch";
 import {
 	beginGatewayJsonRequest,
@@ -345,6 +347,7 @@ interface GatewayTurn {
 	stream: boolean;
 	modelId: string;
 	apiKey: ResolvedApiKey;
+	served: ServedCredential | undefined;
 	lease: AuthGatewaySessionStateLease;
 	controller: AbortController;
 	requestId: string;
@@ -359,7 +362,8 @@ interface GatewayTurn {
  * hold) until the turn settles. Records observed usage either way.
  */
 async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
-	const { bootOpts, model, client, context, streamOpts, lease, controller, requestId, startedAt, peer, wire } = turn;
+	const { bootOpts, model, client, context, streamOpts, served, lease, controller, requestId, startedAt, peer, wire } =
+		turn;
 	const aborted = (): Response => wire.errorResponse(499, "request_aborted", "client closed request");
 
 	logger.info("auth-gateway request", {
@@ -397,7 +401,12 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			return json(
 				200,
 				wire.encodeResponse(message),
-				gatewayResponseHeaders(model, { requestId, costUsd: message.usage.cost.total, startedAt }),
+				gatewayResponseHeaders(model, {
+					requestId,
+					costUsd: message.usage.cost.total,
+					startedAt,
+					credentialId: served?.credentialId,
+				}),
 			);
 		} catch (error) {
 			if (controller.signal.aborted) return aborted();
@@ -440,6 +449,10 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			.catch(() => {})
 			.finally(settle);
 		streamOwnsLease = true;
+		if (served) {
+			await served.waitForStream(events);
+			if (controller.signal.aborted) return aborted();
+		}
 
 		const sseStream = wire.encodeStream(events, {
 			signal: controller.signal,
@@ -452,7 +465,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 		return new Response(sseStream, {
 			status: 200,
 			headers: {
-				...gatewayResponseHeaders(model, { requestId }),
+				...gatewayResponseHeaders(model, { requestId, credentialId: served?.credentialId }),
 				"Content-Type": "text/event-stream; charset=utf-8",
 				"Cache-Control": "no-cache",
 				Connection: "keep-alive",
@@ -597,6 +610,7 @@ async function handleFormatEndpoint(
 		client: bootOpts.client?.name,
 	});
 	streamOpts.providerSessionState = lease.states;
+	const served = trackServedCredential(bootOpts);
 	streamOpts.apiKey = buildGatewayApiKeyResolver(
 		bootOpts,
 		model,
@@ -605,6 +619,7 @@ async function handleFormatEndpoint(
 		controller.signal,
 		route.label,
 		peer,
+		served,
 		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
 	);
 
@@ -617,6 +632,7 @@ async function handleFormatEndpoint(
 		stream: parsed.stream,
 		modelId: parsed.modelId,
 		apiKey,
+		served,
 		lease,
 		controller,
 		requestId,
@@ -716,6 +732,7 @@ async function handlePiNative(
 	};
 	normalizeGatewayThinking(model, streamOpts);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
+	const served = trackServedCredential(bootOpts);
 	streamOpts.apiKey = buildGatewayApiKeyResolver(
 		bootOpts,
 		model,
@@ -724,6 +741,7 @@ async function handlePiNative(
 		controller.signal,
 		"pi-native",
 		peer,
+		served,
 		resolved => lease.updateAccount(resolveGatewayAccount(resolved)),
 	);
 	if (model.compat && "supportsSamplingParams" in model.compat && model.compat.supportsSamplingParams === false) {
@@ -748,6 +766,7 @@ async function handlePiNative(
 		stream: parsed.stream,
 		modelId: parsed.modelId,
 		apiKey,
+		served,
 		lease,
 		controller,
 		requestId,

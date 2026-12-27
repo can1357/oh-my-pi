@@ -119,6 +119,9 @@ export function openAIErrorResponse(status: number, type: string, message: strin
 	});
 }
 
+/** Sent only with `exposeCredentialId`; `ServedCredential` defines which credential it names. */
+const CREDENTIAL_ID_HEADER = "x-omp-credential-id";
+
 /**
  * Diagnostic response headers for translated inference requests, mirroring the
  * names existing gateway-aware clients already parse: `x-request-id` /
@@ -128,10 +131,12 @@ export function openAIErrorResponse(status: number, type: string, message: strin
  * present; `costUsd` — known only once a non-streaming response has settled —
  * adds the computed cost, and `startedAt` the wall time. Streaming responses
  * send headers before usage exists, so they carry only the identity headers.
+ * `credentialId` is set only when the operator opted in to naming the serving
+ * credential (see `ServedCredential`).
  */
 export function gatewayResponseHeaders(
 	model: Model<Api>,
-	info: { requestId: string; costUsd?: number; startedAt?: number },
+	info: { requestId: string; costUsd?: number; startedAt?: number; credentialId?: number },
 ): Record<string, string> {
 	const headers: Record<string, string> = {
 		"x-request-id": info.requestId,
@@ -145,6 +150,7 @@ export function gatewayResponseHeaders(
 		headers["x-litellm-response-duration-ms"] = elapsed;
 		headers["openai-processing-ms"] = elapsed;
 	}
+	if (info.credentialId !== undefined) headers[CREDENTIAL_ID_HEADER] = info.credentialId.toString();
 	return headers;
 }
 
@@ -413,10 +419,12 @@ export function corsHeaders(req: Request): Record<string, string> {
  * Re-emit `response` with CORS headers merged. The original response body is
  * passed through unchanged. Used by the gateway wrapper so every outbound
  * format-endpoint response carries the same CORS surface as the preflight.
+ * The opt-in credential header is exposed only on a response that carries it.
  */
 export function withCors(response: Response, req: Request): Response {
 	const headers = new Headers(response.headers);
 	const cors = corsHeaders(req);
+	if (headers.has(CREDENTIAL_ID_HEADER)) cors["Access-Control-Expose-Headers"] += `, ${CREDENTIAL_ID_HEADER}`;
 	for (const k in cors) headers.set(k, cors[k]);
 	return new Response(response.body, {
 		status: response.status,

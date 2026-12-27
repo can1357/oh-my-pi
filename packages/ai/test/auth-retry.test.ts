@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import type { ApiKeyResolveContext, OAuthAccess, OAuthAccessSource, WithAuthOptions } from "@oh-my-pi/pi-ai";
 import {
 	AUTH_RETRY_MAX_ATTEMPTS,
@@ -9,6 +9,7 @@ import {
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
 import { MissingApiKeyError, OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { logger } from "@oh-my-pi/pi-utils";
 
 function authError(status = 401): Error & { status: number } {
 	return Object.assign(new Error(`${status} authentication_error`), { status });
@@ -92,6 +93,30 @@ function keyAttempts(
 }
 
 describe("withAuth", () => {
+	it("returns a successful response once, and logs, when its onServed observer throws", async () => {
+		const warn = spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			const sent: string[] = [];
+			const result = await withAuth(
+				({ error }) => ({
+					apiKey: error === undefined ? "key-one" : "key-two",
+					onServed: () => {
+						throw new ProviderHttpError("observer failed", 401);
+					},
+				}),
+				async key => {
+					sent.push(key);
+					return "paid answer";
+				},
+			);
+			expect(sent).toEqual(["key-one"]);
+			expect(result).toBe("paid answer");
+			expect(warn).toHaveBeenCalledTimes(1);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
 	it("does not retry an unauthorized static key", async () => {
 		const error = authError();
 		let attempts = 0;
