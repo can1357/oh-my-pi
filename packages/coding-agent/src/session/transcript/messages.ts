@@ -36,8 +36,8 @@ export const BTW_INJECT_MESSAGE_TYPE = "btw-inject";
 /** Details of a {@link BTW_INJECT_MESSAGE_TYPE} message. */
 export interface BtwInjectDetails {
 	/**
-	 * What the user asked for: the message's text when the user sent it, or only the words the user typed when an
-	 * aside steered main with a draft nobody confirmed.
+	 * What the user asked for: the drafted prompt when the user sent it, or only the words the user typed when an
+	 * aside steered main with a draft nobody confirmed or the user sent a whole conversation, answers included.
 	 */
 	request: string;
 }

@@ -16228,15 +16228,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Branch a copy of assistant message `entryId` cut after its content part `keepPart` off the message's
-	 * parent, followed by the recorded results of the tool calls it keeps; returns the new leaf.
+	 * parent, followed by the recorded results of the tool calls it keeps, each `ask` answer behind the consent
+	 * recorded for it; returns the new leaf.
 	 */
 	#appendCutCopy(entryId: string, message: AssistantMessage, keepPart: number): string {
-		// The recorded results of the message's calls, in session order.
+		// The recorded results of the message's calls, in session order, and the consent that counts for each: the
+		// latest one ahead of the result, which is an empty record where the timeout submitted a later answer.
 		const path = this.sessionManager.getBranch(this.#resolveCutLeaf(entryId));
 		const results = new Map<string, ToolResultMessage>();
+		const consents = new Map<string, AskConsent>();
 		for (const entry of path.slice(path.findIndex(item => item.id === entryId) + 1)) {
-			if (entry.type === "message" && entry.message.role === "toolResult")
+			if (entry.type === "message" && entry.message.role === "toolResult") {
 				results.set(entry.message.toolCallId, entry.message);
+			} else if (
+				entry.type === "custom" &&
+				entry.customType === ASK_CONSENT_ENTRY &&
+				isAskConsent(entry.data) &&
+				!results.has(entry.data.toolCallId)
+			) {
+				consents.set(entry.data.toolCallId, entry.data);
+			}
 		}
 		// A kept call never goes without its result: one that has none is left out.
 		const content = message.content
@@ -16250,6 +16261,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		for (const part of content) {
 			if (part.type !== "toolCall") continue;
+			const consent = consents.get(part.id);
+			if (consent) leafId = this.sessionManager.appendCustomEntryToBranch(ASK_CONSENT_ENTRY, consent, leafId);
 			leafId = this.sessionManager.appendMessageToBranch(results.get(part.id)!, leafId, {
 				preserveActiveLeaf: false,
 			});
@@ -16297,12 +16310,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (onActivePath) next = active[index++];
 			else {
 				const children = this.sessionManager.getChildren(cursor);
+				const answers = (entry: SessionEntry) =>
+					entry.type === "message" && entry.message.role === "toolResult" && pending.has(entry.message.toolCallId);
+				// An `ask` answer may sit behind the consent recorded ahead of it.
 				next =
 					children.findLast(
 						child =>
-							child.type === "message" &&
-							child.message.role === "toolResult" &&
-							pending.has(child.message.toolCallId),
+							answers(child) ||
+							(child.type === "custom" &&
+								child.customType === ASK_CONSENT_ENTRY &&
+								this.sessionManager.getChildren(child.id).some(answers)),
 					) ?? (children.length === 1 ? children[0] : undefined);
 			}
 			if (!next) break;
@@ -19338,13 +19355,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		const draft = targetIsUserRequest ? userTurnForRewind(this.sessionManager, targetEntry) : undefined;
+		// Where a new `ask` answer branches off: ahead of the consent recorded for the replaced one, so every
+		// answer to a call hangs off the same entry, in the order given.
+		let reanswerParentId = targetEntry.parentId;
+		if (
+			options.reanswerAskResult &&
+			targetEntry.type === "message" &&
+			targetEntry.message.role === "toolResult" &&
+			targetIsAskResult &&
+			reanswerParentId !== null
+		) {
+			const parent = this.sessionManager.getEntry(reanswerParentId);
+			if (
+				parent?.type === "custom" &&
+				parent.customType === ASK_CONSENT_ENTRY &&
+				isAskConsent(parent.data) &&
+				parent.data.toolCallId === targetEntry.message.toolCallId
+			)
+				reanswerParentId = parent.parentId;
+		}
 		// Summarize from the actual branch point, including a request taken back into the editor,
 		// a cut assistant copy branching off its parent, or an ask result replaced by a sibling.
 		const summaryAnchorId = draft
 			? draft.parentId
-			: cutMessage || (options.reanswerAskResult !== undefined && targetIsAskResult)
+			: cutMessage
 				? targetEntry.parentId
-				: landingId;
+				: options.reanswerAskResult !== undefined && targetIsAskResult
+					? reanswerParentId
+					: landingId;
 		const { entries: entriesToSummarize, commonAncestorId } = collectEntriesForBranchSummary(
 			this.sessionManager,
 			oldLeafId,
@@ -19498,9 +19536,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isError: reanswer.isError === true,
 				timestamp: Date.now(),
 			};
-			// The form ran outside a turn and recorded no consent. The branch still holds the replaced answer's, so
-			// record this one's ahead of the result, as a live `ask` does. An answer the timeout submitted is no
-			// consent: its record is empty and only retires the old one.
+			// The form ran outside a turn and recorded no consent, so record this one's ahead of the result, as a live
+			// `ask` does. The branch still holds the replaced answer's when a parallel call's entry separates it from
+			// the result. An answer the timeout submitted is no consent: its record is empty and only retires that one.
 			const given = reanswer.details?.timedOut ? undefined : reanswer.details;
 			const consent: AskConsent = {
 				toolCallId: targetEntry.message.toolCallId,
@@ -19510,7 +19548,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const consentId = this.sessionManager.appendCustomEntryToBranch(
 				ASK_CONSENT_ENTRY,
 				maskAskConsent(consent, text => this.#obfuscator?.obfuscate(text) ?? text),
-				targetEntry.parentId,
+				reanswerParentId,
 			);
 			// The new sibling answer itself becomes the leaf below (`branch(newLeafId)`),
 			// so it must not record the pre-navigation leaf as its own.

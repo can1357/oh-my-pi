@@ -13,7 +13,8 @@ import type {
 	ToolCallContext,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import type { JudgmentRequest, Questions, UserMessage } from "@oh-my-pi/pi-ai";
+import type { JudgmentRequest, Message, Questions, UserMessage } from "@oh-my-pi/pi-ai";
+import { resolveClaudeCodeTurn } from "@oh-my-pi/pi-ai/providers/claude-code-turn";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -464,6 +465,128 @@ describe("tool guard", () => {
 			target = sm.getLeafId()!;
 			expect(await consents()).toEqual(["Drop the staging database? → Yes", `Which changelog heading? → ${answer}`]);
 		}
+	});
+
+	describe("after a rewind to a point inside a reply", () => {
+		const PUSH = "Force-push my-branch? → Yes";
+		const TAG = "Move the v1 tag? → Yes";
+		const answersTo = (question: string, answer: string) => [{ name: "q", question, answer }];
+
+		/** A guarded session holding one reply that calls ask-1, read-1 and ask-2; `record` appends what its calls left. */
+		async function rewindable(
+			kit: LeanSessionKit,
+			record: (add: {
+				consent(id: string, question: string, answer: string): void;
+				result(id: string, timedOut?: boolean): string;
+			}) => void,
+		) {
+			const judge = fakeJudge({ rewrites_shared_history: 0.9 }, 0.9);
+			spyOn(judgment, "resolveJudge").mockReturnValue(judge as unknown as judgment.ChainJudge);
+			const session = await kit.start({
+				settings: Settings.isolated({ "tools.guard.enabled": true }),
+				interactivePrompts: true,
+			});
+			const sm = session.sessionManager;
+			sm.appendMessage(userMessage("Release it.") as never);
+			const html = '<form><label>Go on? <input type="text" name="q"></label></form>';
+			const reply = sm.appendMessage({
+				...createAssistantMessage(""),
+				content: [
+					{ type: "toolCall", id: "ask-1", name: "ask", arguments: { html } },
+					{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "a.txt" } },
+					{ type: "toolCall", id: "ask-2", name: "ask", arguments: { html } },
+				],
+				stopReason: "toolUse",
+			});
+			record({
+				consent: (toolCallId, question, answer) => {
+					sm.appendCustomEntry(ASK_CONSENT_ENTRY, {
+						toolCallId,
+						answers: answersTo(question, answer),
+					} satisfies AskConsent);
+				},
+				result: (toolCallId, timedOut) =>
+					sm.appendMessage({
+						role: "toolResult",
+						toolCallId,
+						toolName: toolCallId.startsWith("ask") ? "ask" : "read",
+						content: [{ type: "text", text: "Yes" }],
+						details: { answers: answersTo("Go on?", "Yes"), ...(timedOut ? { timedOut } : {}) },
+						isError: false,
+						timestamp: Date.now(),
+					}),
+			});
+			const consents = async () => {
+				const push = { command: "git push --force origin my-branch" };
+				await session.extensionRunner!.runToolGuard(call(bash, push, "exec"));
+				return (judge.requests.at(-1)!.state as { consents?: string[] }).consents;
+			};
+			/** The branch's latest reply, which a rewind copies. */
+			const latestReply = () =>
+				sm.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant")!.id;
+			return { session, sm, reply, consents, latestReply };
+		}
+
+		it("keeps the consent of each answered ask it keeps, through a second rewind and a fork", async () => {
+			await using kit = new LeanSessionKit("@omp-tool-guard-cut-");
+			const { session, sm, reply, consents, latestReply } = await rewindable(kit, add => {
+				// Parallel calls: both forms were submitted before any result was recorded.
+				add.consent("ask-2", "Move the v1 tag?", "Yes");
+				add.consent("ask-1", "Force-push my-branch?", "Yes");
+				add.result("ask-1");
+				add.result("read-1");
+				add.result("ask-2");
+			});
+			const root = sm.getEntry(reply)!.parentId!;
+
+			await session.navigateTree(reply, { keepPart: 2 });
+			expect(await consents()).toEqual([PUSH, TAG]);
+
+			// The copy is picked from another branch: its results are found behind the copied consents.
+			const copy = latestReply();
+			const copyLeaf = sm.getBranch().findLast(entry => entry.type === "message")!.id;
+			sm.branch(root);
+			sm.appendMessage(createAssistantMessage("Another branch."));
+			expect(await consents()).toBeUndefined();
+			await session.navigateTree(copy);
+			expect(sm.getBranch().findLast(entry => entry.type === "message")!.id).toBe(copyLeaf);
+			expect(await consents()).toEqual([PUSH, TAG]);
+
+			// ask-2 is cut off, so its consent goes with it.
+			await session.navigateTree(copy, { keepPart: 1 });
+			expect(await consents()).toEqual([PUSH]);
+
+			expect(await session.fork(latestReply())).toBe(true);
+			expect(await consents()).toEqual([PUSH]);
+		});
+
+		it("copies neither a replaced answer nor one the timeout retired or submitted", async () => {
+			await using kit = new LeanSessionKit("@omp-tool-guard-cut-");
+			let resultId = "";
+			const { session, reply, consents, latestReply } = await rewindable(kit, add => {
+				add.consent("ask-1", "Force-push my-branch?", "Yes");
+				// The read's result keeps the first consent on the branch of every later answer.
+				add.result("read-1");
+				resultId = add.result("ask-1");
+				add.result("ask-2", true);
+			});
+			const reanswer = async (answer: string, timedOut?: boolean) => {
+				await session.navigateTree(resultId, {
+					allowAskReopen: true,
+					reanswerAskResult: {
+						content: [{ type: "text", text: answer }],
+						details: { answers: answersTo("Force-push my-branch?", answer), ...(timedOut ? { timedOut } : {}) },
+					},
+				});
+				await session.navigateTree(latestReply(), { keepPart: 1 });
+				return consents();
+			};
+
+			await session.navigateTree(reply, { keepPart: 2 });
+			expect(await consents()).toEqual([PUSH]);
+			expect(await reanswer("No")).toEqual(["Force-push my-branch? → No"]);
+			expect(await reanswer("Yes", true)).toBeUndefined();
+		});
 	});
 
 	it("reads consents from what the built-in ask recorded on the branch, across a later `ask` replacement", async () => {
@@ -2177,6 +2300,10 @@ describe("tool guard", () => {
 		const notices = session.yieldQueue.drainLazy().flatMap(build => build() ?? []);
 		expect(notices).toHaveLength(1);
 		expect(guardRequests(notices, [], text => text)).toEqual([]);
+		// The mark survives the session file.
+		expect(guardRequests(JSON.parse(JSON.stringify(notices)), [], text => text)).toEqual([]);
+		// Other code reads the notice as before the guard: a peer's message, not an automatic continuation.
+		expect(resolveClaudeCodeTurn(notices as Message[], { agentRequest: true }).turnOrigin).toBe("peer");
 	});
 
 	it("judges a path too long to split instead of splitting it", () => {
