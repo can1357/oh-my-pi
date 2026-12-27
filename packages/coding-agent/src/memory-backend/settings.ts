@@ -2,7 +2,12 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { register } from "../config/registry";
+import * as path from "node:path";
+import { expandTilde, pathIsWithin, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
+import { Derived, register } from "../config/registry";
+import type { Settings } from "../config/settings";
+import { cfgMnemopiExcludedDirectories } from "../mnemopi/settings";
+import type { MemoryBackendId } from "./types";
 
 // Memory backend selector — picks between local memories pipeline,
 // Mnemopi local SQLite, Hindsight remote memory, Sharpshooter project
@@ -38,3 +43,31 @@ export const cfgMemoryBackend = register({
 		],
 	},
 });
+
+/** Whether selecting Mnemopi would leave memory off in this working directory. */
+export function isMnemopiExcluded(cwd: string, directories: readonly string[]): boolean {
+	return directories.some(dir => {
+		if (typeof dir !== "string" || !dir.trim()) return false;
+		const root = path.resolve(expandTilde(dir));
+		// A launcher can canonicalize the cwd (e.g. /tmp to /private/tmp on macOS).
+		return pathIsWithinLexical(root, cwd) || pathIsWithin(root, cwd, { throughMissing: true });
+	});
+}
+
+type BackendInputs = readonly [backend: MemoryBackendId, directories: readonly string[], cwd: string];
+
+class ActiveMemoryBackend extends Derived<MemoryBackendId> {
+	readonly sources = [cfgMemoryBackend, cfgMnemopiExcludedDirectories];
+
+	inputs(settings: Settings): BackendInputs {
+		// A move can change the match even when both settings stay the same.
+		return [cfgMemoryBackend.get(settings), cfgMnemopiExcludedDirectories.get(settings), settings.getCwd()];
+	}
+
+	compute([backend, directories, cwd]: BackendInputs): MemoryBackendId {
+		return backend === "mnemopi" && isMnemopiExcluded(cwd, directories) ? "off" : backend;
+	}
+}
+
+/** Backend used by the session and its tools, without changing the configured selection. */
+export const cfgActiveMemoryBackend: Derived<MemoryBackendId> = new ActiveMemoryBackend();

@@ -20,7 +20,7 @@ import { type HindsightConfig, isHindsightConfigured, loadHindsightConfig } from
 import { type HindsightMessage, hasSubstantiveContent } from "./content";
 import { HindsightSessionState } from "./state";
 
-import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgActiveMemoryBackend } from "../memory-backend/settings";
 
 /** Reload the active session's mental-model cache and prompt; an explicit reload applies now (forced fold). */
 export async function reloadMentalModelsForSession(session: AgentSession): Promise<boolean> {
@@ -235,7 +235,7 @@ export interface MemoryBeforeCwdMove {
 export async function memoryBeforeCwdMove(session: AgentSession): Promise<MemoryBeforeCwdMove> {
 	if (!session.memoryEnabled) return { memoryRan: false };
 	await session.settleMemoryBackend();
-	switch (cfgMemoryBackend.get(session.settings)) {
+	switch (cfgActiveMemoryBackend.get(session.settings)) {
 		case "off":
 			return { memoryRan: false };
 		case "hindsight":
@@ -284,7 +284,7 @@ export async function rebindMemoryBackendForCwd(
 
 	await awaitPrimaryStateRebuild(session);
 
-	if (cfgMemoryBackend.get(session.settings) !== "mnemopi" || session.getMnemopiSessionState()) return undefined;
+	if (cfgActiveMemoryBackend.get(session.settings) !== "mnemopi" || session.getMnemopiSessionState()) return undefined;
 	// Startup is best-effort, but a forward move must not take away memory that ran.
 	if (before?.memoryRan) throw new Error("Mnemopi backend failed to initialise for the destination cwd.");
 	// Memory was already off, or this returns to where the session was: the move makes nothing worse.
@@ -386,7 +386,7 @@ async function reconcilePrimaryState(session: AgentSession): Promise<boolean> {
 
 	const settings = session.settings;
 	const config = loadHindsightConfig(settings);
-	const selected = cfgMemoryBackend.get(settings) === "hindsight" && isHindsightConfigured(config);
+	const selected = cfgActiveMemoryBackend.get(settings) === "hindsight" && isHindsightConfigured(config);
 
 	// The selection itself moved — a project layer switched `memory.backend`,
 	// or left `hindsight.apiUrl` unset. Only the session's backend owner can

@@ -5,6 +5,7 @@
 ### Added
 
 - Terminals that show program status over OSC 7501, such as Rex, now show what the agent is working on (the current tool's intent or thinking title, or the background jobs and agents a paused run waits on) and list each running background job or agent as its own entry ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- Set `mnemopi.excludedDirectories` to keep temporary workspaces and their subdirectories from opening or creating memory banks ([#24525](https://github.com/can1357/oh-my-pi/pull/24525) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Changed
 
