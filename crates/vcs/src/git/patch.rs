@@ -26,7 +26,7 @@ use gix::{
 use super::{
 	GitRepo,
 	filter::WorktreeFilter,
-	mutate::update_reference,
+	mutate::{Role, identity, update_reference},
 	open::{load_index_at, load_index_or_head, lock_index, status_with_index, write_index_to_lock},
 };
 use crate::{
@@ -485,10 +485,12 @@ impl GitRepo {
 		let author = picked
 			.author()
 			.map_err(|err| Error::backend("git cherry-pick author", err))?;
-		let committer = repo
-			.committer()
-			.ok_or_else(|| Error::backend("git cherry-pick", "committer identity is not configured"))?
-			.map_err(|err| Error::backend("git cherry-pick committer", err))?;
+		let committer =
+			identity(&repo, "git cherry-pick committer", Role::Committer)?.ok_or_else(|| {
+				Error::backend("git cherry-pick", "committer identity is not configured")
+			})?;
+		let mut committer_time = gix::date::parse::TimeBuf::default();
+		let committer = committer.to_ref(&mut committer_time);
 		let message = picked
 			.message_raw()
 			.map_err(|err| Error::backend("git cherry-pick message", err))?

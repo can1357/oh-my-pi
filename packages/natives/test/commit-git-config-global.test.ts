@@ -1,5 +1,7 @@
 /**
- * `commitCreate` must read the Git config that `GIT_CONFIG_GLOBAL` selects,
+ * `commitCreate` must resolve its Git config and identity as `git commit` does.
+ *
+ * It must read the Git config that `GIT_CONFIG_GLOBAL` selects,
  * as `git commit` does: its identity and its hooks. Issue #19819.
  *
  * The ambient `~/.gitconfig` (under a scratch HOME) names identity A. The file
@@ -46,6 +48,11 @@ async function fixture(): Promise<{ root: string; scratch: string; env: Record<s
 		XDG_CONFIG_HOME: path.join(home, ".config"),
 	};
 	delete env.GIT_CONFIG_GLOBAL;
+	// A developer's or CI's own identity variables would outrank the configs under test.
+	for (const role of ["AUTHOR", "COMMITTER"]) {
+		delete env[`GIT_${role}_NAME`];
+		delete env[`GIT_${role}_EMAIL`];
+	}
 
 	const root = path.join(scratch, "repo");
 	await fs.mkdir(root);
@@ -96,6 +103,60 @@ async function commitInChild(root: string, env: Record<string, string>, message:
 	if (code !== 0) throw new Error(`commit child failed (${code}): ${stderr}`);
 	return stdout.trim();
 }
+
+describe("commitCreate treats empty identity config as git does (issue #24675)", () => {
+	const IDENTITY = "--format=%an <%ae>|%cn <%ce>";
+
+	/** The fixture with empty `author.*` and `committer.*` and a staged change. */
+	async function blankIdentity(): Promise<{ root: string; env: Record<string, string> }> {
+		const { root, env } = await fixture();
+		for (const key of ["author.name", "author.email", "committer.name", "committer.email"]) {
+			await runGit(root, env, "config", key, "");
+		}
+		await Bun.write(path.join(root, "tracked.txt"), "one\ntwo\n");
+		await runGit(root, env, "add", "tracked.txt");
+		return { root, env };
+	}
+
+	test("empty author.* and committer.* fall back to user.*, in the commit and its reflog", async () => {
+		const { root, env } = await blankIdentity();
+		expect(await commitInChild(root, env, "feat: fallback")).toBe("committed");
+		const ambient = "Ambient A <ambient@example.test>";
+		expect(await runGit(root, env, "log", "-1", IDENTITY)).toBe(`${ambient}|${ambient}`);
+		expect(await runGit(root, env, "reflog", "-1", "--format=%gn <%ge>")).toBe(ambient);
+	});
+
+	test("an empty repository author.name hides a global author.name", async () => {
+		const { root, env } = await blankIdentity();
+		await runGit(root, env, "config", "--global", "author.name", "Global Author");
+		expect(await commitInChild(root, env, "feat: hidden")).toBe("committed");
+		expect(await runGit(root, env, "log", "-1", "--format=%an")).toBe("Ambient A");
+	});
+
+	test("an empty user.name refuses the commit", async () => {
+		const { root, env } = await blankIdentity();
+		await runGit(root, env, "config", "user.name", "");
+		const before = await runGit(root, env, "rev-parse", "HEAD");
+		expect(await commitInChild(root, env, "feat: nameless")).toContain("identity is not configured");
+		expect(await runGit(root, env, "rev-parse", "HEAD")).toBe(before);
+	});
+
+	test("an empty user.email is recorded as is", async () => {
+		const { root, env } = await blankIdentity();
+		await runGit(root, env, "config", "user.email", "");
+		expect(await commitInChild(root, env, "feat: no email")).toBe("committed");
+		expect(await runGit(root, env, "log", "-1", IDENTITY)).toBe("Ambient A <>|Ambient A <>");
+	});
+
+	test("an empty GIT_AUTHOR_NAME refuses the commit instead of falling back", async () => {
+		const { root, env } = await blankIdentity();
+		const before = await runGit(root, env, "rev-parse", "HEAD");
+		expect(await commitInChild(root, { ...env, GIT_AUTHOR_NAME: "" }, "feat: nameless")).toContain(
+			"author identity is not configured",
+		);
+		expect(await runGit(root, env, "rev-parse", "HEAD")).toBe(before);
+	});
+});
 
 describe("commitCreate honors GIT_CONFIG_GLOBAL (issue #19819)", () => {
 	test("a commit-msg hook from GIT_CONFIG_GLOBAL refuses the commit", async () => {

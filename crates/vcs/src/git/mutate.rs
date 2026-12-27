@@ -54,6 +54,53 @@ impl From<io::Error> for CloneAttemptError {
 	}
 }
 
+/// Whose configured identity [`identity`] resolves.
+#[derive(Clone, Copy)]
+pub(crate) enum Role {
+	Author,
+	Committer,
+}
+
+/// The author or committer `git commit` would record, or `None` when no usable
+/// name is configured.
+///
+/// gitoxide falls back to `user.*` only when `author.*`/`committer.*` are
+/// absent; git also does so when they are set but empty. An empty
+/// `GIT_AUTHOR_*`/`GIT_COMMITTER_*` variable is no such fallback: git refuses
+/// the empty name and records the empty email.
+pub(crate) fn identity(
+	repo: &gix::Repository,
+	op: &'static str,
+	role: Role,
+) -> Result<Option<gix::actor::Signature>> {
+	let (configured, name_key, email_key) = match role {
+		Role::Author => (repo.author(), "author.name", "author.email"),
+		Role::Committer => (repo.committer(), "committer.name", "committer.email"),
+	};
+	let Some(configured) = configured else {
+		return Ok(None);
+	};
+	let mut signature = configured
+		.and_then(|signature| signature.to_owned())
+		.map_err(|err| Error::backend(op, err))?;
+	let snapshot = repo.config_snapshot();
+	let config = snapshot.plumbing();
+	for (value, key, fallback) in [
+		(&mut signature.name, name_key, "user.name"),
+		(&mut signature.email, email_key, "user.email"),
+	] {
+		if value.is_empty()
+			&& config
+				.string_filter(key, |meta| meta.source == gix::config::Source::EnvOverride)
+				.is_none()
+			&& let Some(user) = config.string(fallback)
+		{
+			*value = user;
+		}
+	}
+	Ok((!signature.name.is_empty()).then_some(signature))
+}
+
 /// Apply a ref update, synthesizing a committer for the reflog entry when no
 /// identity is configured. Reflog lines require a signature, but git never
 /// fails branch/reset/stash ref updates over missing identity — only
@@ -81,24 +128,14 @@ pub(crate) fn update_reference(
 		name,
 		deref: false,
 	};
-	let now;
-	let committer = if let Some(signature) = repo
-		.committer()
-		.transpose()
-		.map_err(|err| Error::backend(op, err))?
-	{
-		signature
-	} else {
-		now = format!(
-			"{} +0000",
-			std::time::SystemTime::now()
-				.duration_since(std::time::UNIX_EPOCH)
-				.map_or(0, |elapsed| elapsed.as_secs())
-		);
-		gix::actor::SignatureRef { name: "omp".into(), email: "omp@localhost".into(), time: &now }
-	};
+	let committer = identity(repo, op, Role::Committer)?.unwrap_or_else(|| gix::actor::Signature {
+		name:  "omp".into(),
+		email: "omp@localhost".into(),
+		time:  gix::date::Time::now_utc(),
+	});
+	let mut committer_time = gix::date::parse::TimeBuf::default();
 	repo
-		.edit_references_as(Some(edit), Some(committer))
+		.edit_references_as(Some(edit), Some(committer.to_ref(&mut committer_time)))
 		.map_err(|err| Error::backend(op, err))?;
 	Ok(())
 }
@@ -375,22 +412,20 @@ impl GitRepo {
 				return Err(Error::backend("git commit", "nothing to commit, working tree clean"));
 			}
 		}
-		let committer = repo
-			.committer()
-			.ok_or_else(|| Error::backend("git commit", "committer identity is not configured"))?
-			.map_err(|err| Error::backend("git commit", err))?;
-		let override_author = options.author.as_ref().map(signature_for).transpose()?;
-		let mut author_time = gix::date::parse::TimeBuf::default();
-		let author = if let Some(author) = override_author.as_ref() {
-			author.to_ref(&mut author_time)
-		} else if let Some(author) = inherited_author.as_ref() {
-			author.to_ref(&mut author_time)
+		let committer = identity(&repo, "git commit", Role::Committer)?
+			.ok_or_else(|| Error::backend("git commit", "committer identity is not configured"))?;
+		let mut committer_time = gix::date::parse::TimeBuf::default();
+		let committer = committer.to_ref(&mut committer_time);
+		let author = if let Some(author) = &options.author {
+			signature_for(author)?
+		} else if let Some(author) = inherited_author {
+			author
 		} else {
-			repo
-				.author()
+			identity(&repo, "git commit", Role::Author)?
 				.ok_or_else(|| Error::backend("git commit", "author identity is not configured"))?
-				.map_err(|err| Error::backend("git commit", err))?
 		};
+		let mut author_time = gix::date::parse::TimeBuf::default();
+		let author = author.to_ref(&mut author_time);
 		// A commit with a hook session runs its hooks as `git commit -m` does
 		// (`prepare-commit-msg`, `GIT_EDITOR=:`). Without a session the hooks
 		// and message are as callers always saw them.
@@ -462,6 +497,7 @@ impl GitRepo {
 			&repo,
 			id,
 			old_commit,
+			committer,
 			if options.amend {
 				"commit (amend)"
 			} else {
@@ -528,12 +564,14 @@ impl GitRepo {
 	}
 
 	/// Move `HEAD` (through its branch) from `old` to `new`, failing with
-	/// [`Error::HeadMoved`] when it no longer names `old`.
+	/// [`Error::HeadMoved`] when it no longer names `old`. `committer` signs
+	/// the reflog line, except on reftable, where git resolves its own.
 	fn swap_head(
 		&self,
 		repo: &gix::Repository,
 		new: gix::hash::ObjectId,
 		old: Option<gix::hash::ObjectId>,
+		committer: gix::actor::SignatureRef<'_>,
 		message: &str,
 	) -> Result<()> {
 		if self.is_reftable() {
@@ -564,7 +602,7 @@ impl GitRepo {
 		let expected = old.map_or(gix::refs::transaction::PreviousValue::MustNotExist, |old| {
 			gix::refs::transaction::PreviousValue::MustExistAndMatch(old.into())
 		});
-		let edit = repo.edit_reference(gix::refs::transaction::RefEdit {
+		let edit = gix::refs::transaction::RefEdit {
 			change: gix::refs::transaction::Change::Update {
 				log: gix::refs::transaction::LogChange {
 					mode:                gix::refs::transaction::RefLog::AndReference,
@@ -578,8 +616,8 @@ impl GitRepo {
 				.try_into()
 				.map_err(|err| Error::backend("git commit", err))?,
 			deref:  true,
-		});
-		if let Err(err) = edit {
+		};
+		if let Err(err) = repo.edit_references_as(Some(edit), Some(committer)) {
 			// HEAD moved after the check above, inside the hook/signing window:
 			// the swap lost, which is the `HeadMoved` this option documents, not
 			// a backend failure. Everything else keeps its backend error.
@@ -607,22 +645,25 @@ impl GitRepo {
 			.iter()
 			.map(|parent| resolve_commit(&repo, parent))
 			.collect::<Result<Vec<_>>>()?;
-		let committer = repo
-			.committer()
-			.ok_or_else(|| Error::backend("git commit-tree", "committer identity is not configured"))?
-			.map_err(|err| Error::backend("git commit-tree", err))?;
-		let override_author = author.map(signature_for).transpose()?;
-		let mut author_time = gix::date::parse::TimeBuf::default();
-		let author = if let Some(author) = override_author.as_ref() {
-			author.to_ref(&mut author_time)
-		} else {
-			repo
-				.author()
-				.ok_or_else(|| Error::backend("git commit-tree", "author identity is not configured"))?
-				.map_err(|err| Error::backend("git commit-tree", err))?
+		let committer = identity(&repo, "git commit-tree", Role::Committer)?.ok_or_else(|| {
+			Error::backend("git commit-tree", "committer identity is not configured")
+		})?;
+		let author = match author {
+			Some(author) => signature_for(author)?,
+			None => identity(&repo, "git commit-tree", Role::Author)?.ok_or_else(|| {
+				Error::backend("git commit-tree", "author identity is not configured")
+			})?,
 		};
+		let mut committer_time = gix::date::parse::TimeBuf::default();
+		let mut author_time = gix::date::parse::TimeBuf::default();
 		let commit = repo
-			.new_commit_as(committer, author, message, tree, parents)
+			.new_commit_as(
+				committer.to_ref(&mut committer_time),
+				author.to_ref(&mut author_time),
+				message,
+				tree,
+				parents,
+			)
 			.map_err(|err| Error::backend("git commit-tree", err))?;
 		Ok(commit.id.to_hex().to_string())
 	}
