@@ -717,7 +717,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				);
 				if (veto?.block) throw new Error(veto.reason || "Final tool check refused execution");
 				if (
-					session !== this.runner.sessionId ||
+					!this.runner.continuesSession(session) ||
 					cwd !== this.runner.cwd ||
 					snapshot !== JSON.stringify(approvalArgs(privateParams, context))
 				) {
