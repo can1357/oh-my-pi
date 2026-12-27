@@ -40,7 +40,9 @@ function describePills(model: HudPillsModel): Described {
 
 /** A job snapshot running background jobs `ids`. */
 function running(...ids: string[]): AsyncJobSnapshot {
-	return snapshot(ids.map((id, index) => ({ id, type: "bash", status: "running", label: id, startTime: index })));
+	return snapshot(
+		ids.map((id, index) => ({ id, generation: index, type: "bash", status: "running", label: id, startTime: index })),
+	);
 }
 
 function snapshot(items: AsyncJobSnapshot["running"]): AsyncJobSnapshot {
@@ -131,8 +133,16 @@ describe("InteractiveMode HUD pills", () => {
 	it("counts and lists background jobs only, never a job that runs an agent", () => {
 		spyOn(h.session, "getAsyncJobSnapshot").mockReturnValue(
 			snapshot([
-				{ id: "bg_1", type: "bash", status: "running", label: "loadtest", startTime: 1 },
-				{ id: "Scout", type: "task", status: "running", label: "scout", startTime: 2, agentId: "Scout" },
+				{ id: "bg_1", generation: 14, type: "bash", status: "running", label: "loadtest", startTime: 1 },
+				{
+					id: "Scout",
+					generation: 15,
+					type: "task",
+					status: "running",
+					label: "scout",
+					startTime: 2,
+					agentId: "Scout",
+				},
 			]),
 		);
 		spyOn(h.session, "getRunningJobWidgets").mockReturnValue([
@@ -145,7 +155,17 @@ describe("InteractiveMode HUD pills", () => {
 		expect(card.c?.[0]?.c).toHaveLength(1);
 
 		spyOn(h.session, "getAsyncJobSnapshot").mockReturnValue(
-			snapshot([{ id: "Scout", type: "task", status: "running", label: "scout", startTime: 2, agentId: "Scout" }]),
+			snapshot([
+				{
+					id: "Scout",
+					generation: 18,
+					type: "task",
+					status: "running",
+					label: "scout",
+					startTime: 2,
+					agentId: "Scout",
+				},
+			]),
 		);
 		spyOn(h.session, "getRunningJobWidgets").mockReturnValue([{ id: "Scout", type: "task", view: evalRun }]);
 		expect(jobsSegment()).toBeUndefined();

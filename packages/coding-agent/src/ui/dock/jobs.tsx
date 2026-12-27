@@ -43,6 +43,10 @@ export const JOB_LINES_SHOWN = 2;
 /** One live background job as its line shows it. */
 export interface JobLine {
 	readonly id: string;
+	/** Which run this is: a later job can take the id of one that is gone. */
+	readonly generation: number;
+	/** Whether that run still goes on now, past what the line last showed. */
+	readonly live: () => boolean;
 	/** What it is for: the intent of the call that started it, else its label. */
 	readonly name: string;
 	/** What it runs, whole: its label (a bash job's command line), which the name's tooltip shows. */
@@ -60,7 +64,16 @@ export interface JobLine {
 /** What a job line reads from a job. */
 export type JobLineSource = Pick<
 	AsyncJob,
-	"id" | "label" | "intent" | "startTime" | "queued" | "holdsRun" | "request" | "progressText"
+	| "id"
+	| "generation"
+	| "status"
+	| "label"
+	| "intent"
+	| "startTime"
+	| "queued"
+	| "holdsRun"
+	| "request"
+	| "progressText"
 >;
 
 /** What stands right above the lines: a working row they hang off, another status row, or nothing. */
@@ -107,6 +120,11 @@ export class JobLinesModel {
 	}
 }
 
+/** The cancel act's value: it names the run, so a menu left open never cancels a later job under the same id. */
+function cancelRef(line: JobLine): string {
+	return `${line.generation}:${line.id}`;
+}
+
 /** One line of job text, sanitised and cut for a row. */
 function rowText(value: string, width: number): string {
 	return previewLine(shortenEmbeddedPaths(replaceTabs(sanitizeText(value))), width);
@@ -140,6 +158,8 @@ export function jobLines<J extends JobLineSource>(
 	return jobs
 		.map(job => ({
 			id: job.id,
+			generation: job.generation,
+			live: () => job.status === "running",
 			name: rowText(jobDisplayLabel(job), TRUNCATE_LENGTHS.TITLE),
 			label: replaceTabs(sanitizeText(job.label)),
 			tail: jobTail(job, widget(job)),
@@ -157,6 +177,7 @@ export function sameJobLines(a: readonly JobLine[], b: readonly JobLine[]): bool
 		const other = b[index]!;
 		return (
 			line.id === other.id &&
+			line.generation === other.generation &&
 			line.name === other.name &&
 			line.label === other.label &&
 			line.tail === other.tail &&
@@ -189,8 +210,10 @@ export function JobLines(props: { readonly model: JobLinesModel; readonly now?: 
 	const onAction = (act: string, value: string | undefined): void => {
 		const { name, ref } = actionRef(act, value);
 		if (name === "jobs.open") model.onOpen?.(ref || undefined);
-		else if (name === "jobs.cancel" && ref) model.onCancel?.(ref);
-		else if (name === "console.show" || name === "console.kill") {
+		else if (name === "jobs.cancel") {
+			const line = model.lines.peek().find(entry => cancelRef(entry) === ref);
+			if (line?.live()) model.onCancel?.(line.id);
+		} else if (name === "console.show" || name === "console.kill") {
 			const entry = model.visibleConsoles().find(c => c.id === ref);
 			if (name === "console.show") entry?.show();
 			else entry?.kill();
@@ -221,7 +244,7 @@ export function JobLines(props: { readonly model: JobLinesModel; readonly now?: 
 							click: `jobs.open=${line.id}`,
 							menu: [
 								{ id: `jobs.open=${line.id}`, label: "Show job details" },
-								{ id: `jobs.cancel=${line.id}`, label: "Cancel job", danger: true },
+								{ id: `jobs.cancel=${cancelRef(line)}`, label: "Cancel job", danger: true },
 							],
 						}}
 					>

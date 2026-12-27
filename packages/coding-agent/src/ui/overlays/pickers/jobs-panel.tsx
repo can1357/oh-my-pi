@@ -60,6 +60,8 @@ import { countRunningWork, type RunningWork } from "../../../modes/view-model/ov
 /** One async job as the session snapshots it. */
 export interface JobsPanelJob {
 	readonly id: string;
+	/** Which run this is: a later job can take the id of one that is gone. */
+	readonly generation: number;
 	readonly type: string;
 	readonly status: "running" | "completed" | "failed" | "cancelled";
 	readonly label: string;
@@ -290,7 +292,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	/** Id of the {@link asked} job while that run can still be stopped and the question shows which one it is. */
 	const asking = computed(() => {
 		const job = asked();
-		return job && stoppable(job.id)?.startTime === job.startTime && question(job.id) ? job.id : undefined;
+		return job && stoppable(job.id)?.generation === job.generation && question(job.id) ? job.id : undefined;
 	});
 
 	const askStop = (id: string | undefined): void => {
@@ -301,9 +303,12 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	};
 
 	const stop = (): void => {
-		const id = asking();
+		const job = asking() === undefined ? undefined : asked();
 		asked.set(undefined);
-		if (id !== undefined) source.cancel?.(id);
+		if (!job) return;
+		// The snapshot can be a refresh old and cancelling goes by id: only the run asked about may be stopped.
+		const live = untrack(() => source.load()).running.find(entry => entry.id === job.id);
+		if (!live || live.generation === job.generation) source.cancel?.(job.id);
 	};
 
 	const askedTitle = (id: string): string => {

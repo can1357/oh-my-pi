@@ -37,8 +37,8 @@ describe("CommandController /jobs full", () => {
 		const command = `cat <<'EOF' > /tmp/x.py\nimport sys\nEOF\n${longLine}`;
 		const startTime = Date.now();
 		const lines = await renderFullJobs([
-			{ id: "bash-1", type: "bash", status: "running", label: "cat <<'EOF'...", command, startTime },
-			{ id: "bash-2", type: "bash", status: "running", label: "sleep 5", startTime },
+			{ id: "bash-1", generation: 1, type: "bash", status: "running", label: "cat <<'EOF'...", command, startTime },
+			{ id: "bash-2", generation: 2, type: "bash", status: "running", label: "sleep 5", startTime },
 		]);
 
 		const first = lines.findIndex(line => line.includes("bash-1"));
