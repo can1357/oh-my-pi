@@ -1012,7 +1012,7 @@ export interface ExtensionLiveSession {
 }
 
 export interface ExtensionContext {
-	/** Effective session mode including autoApprove, not a decision for a particular call. */
+	/** Effective session mode (ACP reports `always-ask` for the implicit `yolo` default), not a decision for a particular call; `undefined` without a session. */
 	getApprovalMode(): ApprovalMode | undefined;
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
