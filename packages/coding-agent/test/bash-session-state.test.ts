@@ -4,6 +4,7 @@
  * `crates/shell` `exit_and_errexit_keep_session_state`).
  */
 import { afterEach, beforeEach, expect, it } from "bun:test";
+import type { AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
@@ -29,14 +30,25 @@ afterEach(async () => {
 
 const posixIt = it.skipIf(process.platform === "win32");
 
+interface HeldCommand {
+	command: string;
+	started: () => Promise<void>;
+	release: () => Promise<void>;
+}
+
 /**
- * A command that holds the session shell until {@link release} is called, so the overlap does not depend on how
- * long the calls in between take.
+ * A command that holds the session shell until {@link HeldCommand.release} is called, so the overlap does not
+ * depend on how long the calls in between take. {@link HeldCommand.started} resolves once the command runs, after
+ * `prefix`, and so has the shell.
  */
-function heldCommand(prefix = ""): { command: string; release: () => Promise<void> } {
+function heldCommand(prefix = ""): HeldCommand {
+	const marker = `${cwd}/held-call-runs`;
 	const gate = `${cwd}/release-held-call`;
 	return {
-		command: `${prefix}while [ ! -e '${gate}' ]; do sleep 0.02; done`,
+		command: `${prefix}: > '${marker}'; while [ ! -e '${gate}' ]; do sleep 0.02; done`,
+		started: async () => {
+			while (!(await Bun.file(marker).exists())) await Bun.sleep(5);
+		},
 		release: async () => {
 			await Bun.write(gate, "");
 		},
@@ -57,10 +69,30 @@ function bashTool(settings: Record<string, unknown> = {}, overrides: Partial<Too
 	return new BashTool(session);
 }
 
-async function run(tool: BashTool, command: string, timeout?: number) {
-	const result = await tool.execute("bash-session-state", { command, timeout });
+async function run(tool: BashTool, command: string, context?: AgentToolContext) {
+	const result = await tool.execute("bash-session-state", { command }, undefined, undefined, context);
 	const text = result.content.find(block => block.type === "text")?.text ?? "";
 	return { text, async: result.details?.async, jobs: result.details?.backgroundJobs };
+}
+
+/**
+ * Runs `held` and steers its call to the background once the command has the session shell: a call that takes the
+ * shell first overlaps nothing. A timeout short enough to background the call would also end the command, and with
+ * it the overlap, before a slow next call starts.
+ */
+async function runHeld(tool: BashTool, held: HeldCommand) {
+	const steering = new AbortController();
+	const toolCall: ToolCallContext = {
+		batchId: "batch-1",
+		index: 0,
+		total: 1,
+		toolCalls: [{ id: "bash-session-state", name: "bash" }],
+		steeringSignal: steering.signal,
+	};
+	const call = run(tool, held.command, { toolCall } as AgentToolContext);
+	await held.started();
+	steering.abort();
+	return call;
 }
 
 it.each([false, true])(
@@ -97,12 +129,12 @@ posixIt("keeps state and options after a call that exits non-zero", async () => 
 posixIt(
 	"carries what calls overlapping a backgrounded one set back into the session shell",
 	async () => {
-		// Only the held call backgrounds after a short wait; the rest run under the default threshold, far
+		// Only the held call is steered to the background; the rest run under the default threshold, far
 		// beyond the test's own budget, so load never backgrounds them.
 		const tool = bashTool();
 		await run(tool, "PI_STATE_VAR=kept; PI_BOTH_VAR=before");
 		const held = heldCommand("PI_BOTH_VAR=owner; ");
-		expect((await run(tool, held.command, 1.25)).async?.state).toBe("running");
+		expect((await runHeld(tool, held)).async?.state).toBe("running");
 
 		const overlapping = await run(
 			tool,
@@ -126,7 +158,7 @@ posixIt(
 	"keeps an overlapping call’s background job alive and independently addressable",
 	async () => {
 		const held = heldCommand();
-		expect((await run(bashTool(), held.command, 1.25)).async?.state).toBe("running");
+		expect((await runHeld(bashTool(), held)).async?.state).toBe("running");
 
 		const overlapping = await run(bashTool(), "/bin/sleep 30 & printf %s $!");
 		const job = overlapping.jobs?.[0];
