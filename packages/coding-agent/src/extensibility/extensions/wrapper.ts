@@ -502,8 +502,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				resolved.reason === undefined ? undefined : (secrets?.sanitizeText(resolved.reason) ?? resolved.reason),
 		};
 		const checkApprovalContext = () => {
-			if (approvalSession !== this.runner.sessionId || approvalCwd !== this.runner.cwd) {
-				throw new Error("Session or working directory changed while awaiting tool approval");
+			if (!this.runner.continuesSession(approvalSession) || approvalCwd !== this.runner.cwd) {
+				throw new Error("Session or working directory changed before the tool could run");
 			}
 		};
 		const interceptorEnabled = approvalSettings ? cfgToolInterceptorEnabled.get(approvalSettings) : false;
@@ -616,6 +616,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
 							...(brokerSignal ? { signal: brokerSignal } : {}),
 							...(secrets && { sanitizeText: secrets.sanitizeText }),
+							checkApproved: checkApprovalContext,
 							onDialog: () => {
 								checkApprovalContext();
 								context?.onApprovalPrompt?.();

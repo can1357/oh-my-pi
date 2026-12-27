@@ -1017,6 +1017,8 @@ export interface ApprovalRequestOptions {
 	sanitizeText?: (text: string) => string;
 	/** Runs right before the host's dialog opens; not when an extension answered first. */
 	onDialog?: () => void;
+	/** Runs on an approving answer before it is reported; throwing rejects the request and reports it unapproved. */
+	checkApproved?: () => void;
 }
 
 export interface ApprovalOutcome {
@@ -1118,6 +1120,7 @@ export class ApprovalBroker {
 				if (signal?.aborted) throw new AbortError(signal);
 				announced = true;
 				outcome = await this.#settle(ui, prompt, options, requestedHandlers);
+				if (outcome.answer !== "deny") options.checkApproved?.();
 			} else {
 				// No prompt means nobody could read it: no UI and no approval handlers, so the call is refused.
 				outcome = { answer: "deny", by: "local" };

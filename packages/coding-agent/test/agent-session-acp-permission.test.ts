@@ -249,6 +249,7 @@ function wrapWithoutUi(tool: AgentTool): AgentTool {
 			records: () => SessionManager.inMemory(),
 		}),
 		consumeToolCallEmitted: () => false,
+		continuesSession: () => true,
 		hasUI: () => false,
 		hasSessionApproval: () => false,
 		sessionId: "acp-permission-test",
@@ -1227,6 +1228,7 @@ it("emits approval events to extensions while an ACP permission request waits, w
 	cleanups.push(requestedHeld.resolve);
 	const runner = {
 		consumeToolCallEmitted: () => false,
+		continuesSession: () => true,
 		hasUI: () => false,
 		hasSessionApproval: () => false,
 		sessionId: "acp-permission-test",
@@ -1632,7 +1634,7 @@ it.each<[string, ClientBridgePermissionOutcome, RegExp]>([
 	expect(bashTool.executeCalls).toBe(0);
 });
 
-const staleApproval = "Session or working directory changed while awaiting tool approval";
+const staleApproval = "Session or working directory changed before the tool could run";
 
 it.each(["allow_always", "reject_always"] as const)(
 	"discards an ACP %s answer from the previous session and prompts again",

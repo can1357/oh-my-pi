@@ -28,7 +28,10 @@ export interface ToolApprovalResolvedData {
 	resolvedAt: string;
 }
 
-export type ApprovalRecordSink = Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush" | "getSessionId">;
+export type ApprovalRecordSink = Pick<
+	SessionManager,
+	"appendCustomEntry" | "continuesSession" | "ensureOnDisk" | "flush" | "getSessionId"
+>;
 
 /**
  * Approval prompts otherwise reach only extension hooks and the terminal, so a process reading the
@@ -48,15 +51,13 @@ export async function recordToolApprovalRequested(
 	const sessionId = sink.getSessionId();
 	return persist(async () => {
 		await sink.ensureOnDisk();
-		if (sink.getSessionId() !== sessionId) return;
+		if (!sink.continuesSession(sessionId)) return;
 		sink.appendCustomEntry(TOOL_APPROVAL_REQUESTED_CUSTOM_TYPE, {
 			...data,
 			requestedAt: new Date().toISOString(),
 		} satisfies ToolApprovalRequestedData);
-		// Appending can move a contested transcript to a new file and session ID.
-		const ownerSessionId = sink.getSessionId();
 		await sink.flush();
-		return ownerSessionId;
+		return sessionId;
 	});
 }
 
@@ -65,7 +66,7 @@ export async function recordToolApprovalResolved(
 	ownerSessionId: string | undefined,
 	data: Omit<ToolApprovalResolvedData, "resolvedAt">,
 ): Promise<void> {
-	if (!ownerSessionId || sink.getSessionId() !== ownerSessionId) return;
+	if (!ownerSessionId || !sink.continuesSession(ownerSessionId)) return;
 	await persist(async () => {
 		sink.appendCustomEntry(TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE, {
 			...data,

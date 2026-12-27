@@ -1603,8 +1603,8 @@ export class SessionTools {
 					const sessionId = manager.getSessionId();
 					const cwd = manager.getCwd();
 					const checkApprovalContext = () => {
-						if (sessionId !== manager.getSessionId() || cwd !== manager.getCwd()) {
-							throw new Error("Session or working directory changed while awaiting tool approval");
+						if (!manager.continuesSession(sessionId) || cwd !== manager.getCwd()) {
+							throw new Error("Session or working directory changed before the tool could run");
 						}
 					};
 					const restrictions = approvalRestrictions(this.#host.settings, cwd);
