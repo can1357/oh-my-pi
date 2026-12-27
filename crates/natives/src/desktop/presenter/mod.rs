@@ -349,6 +349,9 @@ impl Drop for RawCaptureGuard {
 	}
 }
 
+#[cfg(target_os = "macos")]
+pub(super) use platform::{cursor_anchor, cursor_probe};
+
 /// Native window numbers of this process's visible overlay, for composited
 /// captures to leave out. Stable while a composited capture guard is held:
 /// no overlay opens during one.

@@ -117,6 +117,7 @@ import {
 	formatModelShares,
 	isCriticalAllowance,
 	shownWindowLabel,
+	summarizeUsageCredits,
 	summarizeUsageResetCredits,
 	usageUnavailable,
 } from "../../session/usage-display";
@@ -191,6 +192,7 @@ interface ForkTerminalDependencies {
  * (`--profile`, `--model`, `--thinking`, `--prompt-cache-key`) or that would
  * re-point it at a stale scope (`--config`/`--cwd`/`--provider`; the child
  * gets the effective overlays via `PI_CONFIG_FILES` and the session cwd).
+ * `--resume-prefix` names the parent's launcher wrapper, which the child does not run under.
  */
 const FORK_LAUNCH_OVERRIDES: Readonly<Record<string, true>> = {
 	"--config": true,
@@ -199,6 +201,7 @@ const FORK_LAUNCH_OVERRIDES: Readonly<Record<string, true>> = {
 	"--profile": true,
 	"--prompt-cache-key": true,
 	"--provider": true,
+	"--resume-prefix": true,
 	"--thinking": true,
 };
 
@@ -298,6 +301,7 @@ export class CommandController {
 		const sheet = this.ctx.shell.overlays.show(() => reportSheetView(content, frame), {
 			focus: root => focus ?? root,
 			mouse: "off",
+			blockUnderlyingFocus: !this.ctx.shell.native(),
 			// Closed from outside the report (the overlay stack was cleared): forget it.
 			onClose: () => {
 				if (this.#report?.sheet !== sheet) return;
@@ -2438,7 +2442,7 @@ export class CommandController {
 				label: `${label}…`,
 				startedAt,
 				variant: { kind: "compaction" },
-				interruptKey: this.ctx.maintenanceInterruptKey(),
+				interruptKey: this.ctx.viewInterruptKey(),
 			};
 			this.ctx.eventController.setManualCompactionSpec(session, manualSpec);
 			if (this.ctx.viewSession === session) {
@@ -2465,7 +2469,7 @@ export class CommandController {
 				const method = completedCompactionMethod(result, effectiveMode);
 				// Shakes edit only the model context and append their own divider; the transcript stays.
 				if (method !== "shake" && method !== "spotlight") {
-					this.ctx.rebuildChatFromMessages();
+					this.ctx.rebuildChatFromMessages({ reuseRows: true });
 					// Rebuilding resets the transcript's emission ledger (#12140).
 					this.ctx.shell.host?.replayHistory({ preserveDock: true });
 				}
@@ -2709,14 +2713,16 @@ function resolveAggregateStatus(limits: UsageLimit[]): AggregateDisplayStatus {
 	return "exhausted";
 }
 
-function formatAggregateAmount(limits: UsageLimit[]): string {
+function formatAggregateAmount(limits: UsageLimit[], uiTheme: Theme): string {
 	const fractions = limits
 		.map(limit => resolveUsedFraction(limit))
 		.filter((value): value is number => value !== undefined);
 	if (fractions.length === limits.length && fractions.length > 0) {
-		const sum = fractions.reduce((total, value) => total + value, 0);
-		const avgRemaining = Math.max(0, ((limits.length - sum) / limits.length) * 100);
-		return `${formatNumber(avgRemaining)}% free`;
+		const avgUsed = fractions.reduce((total, value) => total + value, 0) / limits.length;
+		// Clamped per account: one past its limit takes nothing from what the others have left.
+		const avgFree = fractions.reduce((total, value) => total + Math.max(0, 1 - value), 0) / limits.length;
+		if (avgFree === 0 && avgUsed > 1) return uiTheme.fg("error", `${formatNumber(avgUsed * 100)}% used`);
+		return `${formatNumber(avgFree * 100)}% free`;
 	}
 
 	const amounts = limits
@@ -2950,10 +2956,13 @@ export function renderUsageReports(
 			);
 		}
 
+		const creditAccountLines: string[] = [];
 		const resetAccountLines: string[] = [];
 		for (const report of providerReports) {
+			const credits = summarizeUsageCredits(report);
 			const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
-			if (!resets || resets.bankedCount <= 0) continue;
+			const hasResets = resets !== undefined && resets.bankedCount > 0;
+			if (!credits && !hasResets) continue;
 			const identityLabel =
 				typeof report.metadata?.email === "string" && report.metadata.email
 					? report.metadata.email
@@ -2981,6 +2990,11 @@ export function renderUsageReports(
 						!!activeAccount &&
 						((!!activeAccount.accountId && activeAccount.accountId === report.metadata?.accountId) ||
 							(!!activeAccount.email && activeAccount.email === report.metadata?.email));
+			if (credits) {
+				const line = `    • ${label}: ${credits.text}${isActive ? " (active)" : ""}`;
+				creditAccountLines.push(uiTheme.fg(credits.tone ?? "dim", line));
+			}
+			if (!hasResets) continue;
 			const availability =
 				resets.redeemableCount === resets.bankedCount ? "" : ` · ${resets.redeemableCount} usable now`;
 			resetAccountLines.push(
@@ -3000,6 +3014,9 @@ export function renderUsageReports(
 				const reason = sanitizeText(resets.unavailableReason.replace(/[\r\n\t]+/g, " "));
 				resetAccountLines.push(`        unavailable: ${reason}`);
 			}
+		}
+		if (creditAccountLines.length > 0) {
+			lines.push(`  ${uiTheme.fg("accent", "Purchased credits")}`, ...creditAccountLines);
 		}
 		if (resetAccountLines.length > 0) {
 			lines.push(
@@ -3044,7 +3061,9 @@ export function renderUsageReports(
 				group,
 				sortedLimits,
 				sortedReports,
-				amountText: formatAggregateAmount(sortedLimits),
+				amountText:
+					(sortedLimits.length === 1 && formatAllowance(sortedLimits[0]!)) ||
+					formatAggregateAmount(sortedLimits, uiTheme),
 			};
 		});
 

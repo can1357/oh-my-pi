@@ -8,12 +8,15 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { mcpCommandName } from "@oh-my-pi/pi-coding-agent/mcp/namespaces";
+import { mcpToolNameParts } from "@oh-my-pi/pi-coding-agent/mcp/tool-names";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { daemonLockHeld, IsolatedDaemon } from "./fixtures/daemon-harness";
 import {
 	BOUNDED_GUIDANCE_MODE,
 	BOUNDED_GUIDANCE_TOOL_COUNT,
@@ -138,6 +141,20 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 		});
 	}, 20_000);
 
+	// A daemon the test runner reached would be the user's: another process re-execs it into
+	// its own build at any time, dropping this session's links mid-connect.
+	it("hosts its MCP servers in-process and never starts a daemon", async () => {
+		const daemon = await IsolatedDaemon.create();
+		try {
+			await withSession({}, async session => {
+				expect(textOf(await session.getToolByName(MCP_TOOL_NAME)?.execute("in-process", {}))).toBe(TOOL_RESULT);
+			});
+			expect(daemonLockHeld()).toBe(false);
+		} finally {
+			await daemon.dispose();
+		}
+	}, 20_000);
+
 	it("keeps other servers' instructions when one server opts out", async () => {
 		writeServers({ instr: { ...server(), instructions: false }, other: server("--other") });
 		await withSession({}, async session => {
@@ -188,7 +205,8 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 
 	it("bounds mounted route guidance deterministically and lists the live command inventory", async () => {
 		writeServers({ instr: server(BOUNDED_GUIDANCE_MODE) });
-		await withSession({ hasUI: true }, async session => {
+		const settings = Settings.isolated({ "mcp.namespaceThreshold": 0 });
+		await withSession({ hasUI: true, settings }, async session => {
 			const prompt = await eventually(
 				() => promptOf(session),
 				text => text.includes(SERVER_INSTRUCTIONS) && text.includes(MCP_ROUTE_SECTION),
@@ -215,6 +233,25 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			expect(mountedRows).toHaveLength(BOUNDED_GUIDANCE_TOOL_COUNT);
 			const listings = (name: string) => lines.filter(line => line.includes(`\`${name}\``)).length;
 			expect(mountedRows.filter(name => listings(name) !== 1)).toEqual([]);
+		});
+	}, 20_000);
+
+	it("collapses a server above the namespace threshold into one bash command", async () => {
+		writeServers({ instr: server(BOUNDED_GUIDANCE_MODE) });
+		const command = mcpCommandName(mcpToolNameParts("instr", "row_aa").server);
+		await withSession({ hasUI: true }, async session => {
+			const prompt = await eventually(
+				() => promptOf(session),
+				text => text.includes(SERVER_INSTRUCTIONS) && text.includes(`- \`${command}\``),
+			);
+			const entries = session
+				.getToolCommandEntries()
+				.map(entry => entry.name)
+				.filter(name => name === command || name.startsWith("mcp__instr_"));
+			expect(entries).toEqual([command]);
+			expect(prompt.split("\n").filter(line => line.startsWith(`- \`${command}\``))).toHaveLength(1);
+			expect(prompt).not.toContain("mcp__instr_");
+			expect(prompt).not.toContain(MCP_ROUTE_SECTION);
 		});
 	}, 20_000);
 

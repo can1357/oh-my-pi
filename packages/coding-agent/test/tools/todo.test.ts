@@ -364,6 +364,8 @@ describe("TodoTool lenient argument shapes", () => {
 	const stale: TodoPhase[] = [{ name: "Old", tasks: [pending("Stale")] }];
 	it.each<[Record<string, unknown>, TodoPhase[], "init" | "append", (string | string[])[][]]>([
 		[{ op: "init", items: ["A", "B"] }, [], "init", [["Tasks", ["A", "B"]]]],
+		// A model JSON-encoded the whole operation into `op` instead of sending its fields.
+		[{ op: '{"op":"append","phase":"Work","items":["Second"]}' }, work, "append", [["Work", ["First", "Second"]]]],
 		[{ op: "init", phase: "Cleanup", items: ["A"] }, [], "init", [["Cleanup", ["A"]]]],
 		// #17346: an empty placeholder list falls back to flat items; a non-empty one wins over them.
 		[{ op: "init", list: [], items: ["A"] }, stale, "init", [["Tasks", ["A"]]]],
@@ -371,6 +373,8 @@ describe("TodoTool lenient argument shapes", () => {
 		// Missing op: inferred for unambiguous shapes.
 		[{ list: [{ phase: "Fixes", items: ["A"] }] }, [], "init", [["Fixes", ["A"]]]],
 		[{ phase: "Work", items: ["Second"] }, work, "append", [["Work", ["First", "Second"]]]],
+		// An empty list is a filled-in unused param.
+		[{ op: "append", phase: "Work", items: ["Second"], list: [] }, work, "append", [["Work", ["First", "Second"]]]],
 		[{ items: ["Only"] }, [], "init", [["Tasks", ["Only"]]]],
 	])("accepts %j", async (args, initial, op, expected) => {
 		const result = await setup(initial).run(args);
@@ -395,6 +399,12 @@ describe("TodoTool lenient argument shapes", () => {
 		[{ task: "Something" }, ["Invalid todo arguments", "op"]],
 		[{ items: ["Second"] }, []], // ambiguous with existing todos: replace or append
 		[{ op: "append", phase: "Work", items: [] }, ["Missing items for append operation"]],
+		[{ op: "append", items: ['{"phase":"Verify","items":["A"]}'] }, ["append wants items"]],
+		// Applying `items` alone would silently drop the tasks in `list`.
+		[
+			{ op: "append", items: ["B"], list: [{ phase: "Verify", items: ["A"] }] },
+			["list is only for init", "append wants items"],
+		],
 	] as const)("errors on %j without changing state", async (args, messages) => {
 		const { session, run } = setup(work);
 		const result = await run(args);

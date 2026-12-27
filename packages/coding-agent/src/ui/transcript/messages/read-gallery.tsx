@@ -3,8 +3,9 @@
  * What a turn's `read` calls showed the agent, on a native host: the images as a grid of
  * thumbnails (`omp.reads.images`), each named at its foot, shown larger in its hover card
  * (`omp.reads.peek`) and in the lightbox on a click, stepping through the grid; other files (a
- * PDF, a model) as attachment chips that open them, else previews by path. An image file whose
- * result kept no pixels (a resumed session) shows from the file. A file read twice shows once.
+ * PDF, a model) as attachment chips that open them, else previews by path. An image file shows
+ * from the file, sharp at any zoom, whatever the model got: a downscaled copy, an SVG's
+ * rasterization, or nothing at all (a resumed session). A file read twice shows once.
  * The read's own row peeks the same way ({@link readPeek}), so a picture whose gallery folded away
  * with the work around it still previews where it was read.
  * The images a reply itself shows stay whole (`ImageNode`, the reply's `<img>` embeds).
@@ -34,6 +35,13 @@ export function ReadGallery(props: {
 	readonly nodeKey: string;
 	readonly media: () => ReadonlyMap<string, ToolResultMedia>;
 }): JSXNode {
+	// Each call's file is read once, as it was when its result landed: a later rewrite of the
+	// file stays out of this turn, and regrouping the gallery reads nothing again.
+	const fileLooks = new Map<string, Look | undefined>();
+	const fromFile = (id: string, file: string): Look | undefined => {
+		if (!fileLooks.has(id)) fileLooks.set(id, fileLook(file));
+		return fileLooks.get(id);
+	};
 	return (
 		<col key={props.nodeKey} role="omp.reads" gap="sm">
 			{() => {
@@ -46,15 +54,17 @@ export function ReadGallery(props: {
 						if (seen.has(mediaPath)) continue;
 						seen.add(mediaPath);
 					}
+					const look = mediaPath ? fromFile(id, mediaPath) : undefined;
+					if (look) {
+						pictures.push({ key: `${id}:0`, path: mediaPath, look });
+						continue;
+					}
 					let n = 0;
 					for (const image of images) {
 						if (!image.data || !image.mimeType) continue;
 						pictures.push({ key: `${id}:${n++}`, path: mediaPath, look: lookOf(image, mediaPath) });
 					}
-					if (n > 0 || !mediaPath) continue;
-					const look = fileLook(mediaPath);
-					if (look) pictures.push({ key: `${id}:0`, path: mediaPath, look });
-					else if (showsFiles) files.push({ key: id, path: mediaPath });
+					if (n === 0 && mediaPath && showsFiles) files.push({ key: id, path: mediaPath });
 				}
 				return untrack(() => [
 					pictures.length > 0 ? (
@@ -173,8 +183,9 @@ interface ReadOutcome {
 export function readPeek(result: ReadOutcome): TspPropNode | undefined {
 	if (result[PEEK] === undefined) {
 		const file = readMediaPath(result.details);
-		const image = result.content.find(isPicture);
-		const look = image ? lookOf(image, file) : file ? fileLook(file) : undefined;
+		const fromFile = file ? fileLook(file) : undefined;
+		const image = fromFile ? undefined : result.content.find(isPicture);
+		const look = fromFile ?? (image ? lookOf(image, file) : undefined);
 		result[PEEK] = look ? peek(look, file) : null;
 	}
 	return result[PEEK] ?? undefined;

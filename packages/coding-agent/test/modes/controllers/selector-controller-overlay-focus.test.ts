@@ -104,6 +104,7 @@ describe("SelectorController session replacement overlay", () => {
 			},
 			shell: {
 				focus: vi.fn(),
+				native: () => false,
 				size: () => ({ columns: 80, rows: 24 }),
 				overlays: {
 					show: vi.fn((factory: () => unknown) => ({ ...fakeHandle(factory), close })),

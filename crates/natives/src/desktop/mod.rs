@@ -48,7 +48,7 @@ use ax::{AppFocus, AxRegistry, register_node};
 pub use ax_delta::{AxDelta, AxDeltaMove, AxDeltaNode};
 use backend::{
 	Backend, ClickOptions, DeliveryMode, DisplayAwakeHold, ElementDelivery, ElementInput,
-	KeyboardFocus, MouseButton, PointerEvent, is_raise_action,
+	KeyboardFocus, MouseButton, PointerEvent, is_raise_action, native_action_name,
 };
 pub use canvas::{DesktopCanvasBasis, DesktopCanvasInfo, DesktopCanvasResult};
 use control::{Admit, CancellationSource, InputLease, OperationToken};
@@ -555,6 +555,12 @@ impl Request {
 			|| cfg!(target_os = "windows") && matches!(self, Self::AxPerform { menu: None, .. })
 	}
 
+	/// Whether this runs an element's press action.
+	fn is_press(&self) -> bool {
+		matches!(self, Self::AxPerform { action, .. }
+			if native_action_name(action).eq_ignore_ascii_case("AXPress"))
+	}
+
 	/// Requests that can send input or move focus, which hold the input lease.
 	/// A menu read counts: on macOS it makes its window key first.
 	const fn is_mutation(&self) -> bool {
@@ -1006,13 +1012,13 @@ impl Worker {
 		selector: DisplaySelector,
 		capabilities: Arc<Mutex<Option<DesktopCapabilities>>>,
 		display_awake: Arc<DisplayAwake>,
-		agent_cursor: bool,
+		cursor: cursor::AgentCursor,
 	) -> Self {
 		let backend = create_backend(selector);
 		Self {
 			canvases: Default::default(),
 			presenter: Default::default(),
-			cursor: cursor::AgentCursor::new(agent_cursor),
+			cursor,
 			gestures: Default::default(),
 			viewer: Default::default(),
 			ax_delta: None,
@@ -1132,10 +1138,17 @@ impl Worker {
 		target: &Target,
 		x: f64,
 		y: f64,
-	) -> CoreResult<(f64, f64, FrameGeometry)> {
+	) -> CoreResult<(f64, f64, FrameGeometry, cursor::Scope)> {
 		let (frame, current) = self.validated_frame(target)?;
 		let (x, y) = frame.map_point(x, y, current.as_ref())?;
-		Ok((x, y, frame))
+		Ok((
+			x,
+			y,
+			frame,
+			current
+				.as_ref()
+				.map_or(cursor::Scope::Display, cursor::Scope::window),
+		))
 	}
 
 	fn minimized_root(&mut self, id: &str) -> CoreResult<Option<ax::WindowRoot>> {
@@ -1679,14 +1692,15 @@ impl Worker {
 		}
 		let awaits_input = self.awaits_late_input(request);
 		// A ref whose row the app rebuilt names the row's copy before the
-		// request reads its element or its app, and an element action waits
-		// for its element's late input; both ask the element's app, so on
-		// macOS the user's front app is read before them, for the whole
-		// request (`EntryFront` in `macos::input`).
+		// request reads its element or its app, an element action waits for its
+		// element's late input, and a press first reads whether the app would
+		// drop it; all three ask the element's app, so on macOS the user's
+		// front app is read before them, for the whole request (`EntryFront` in
+		// `macos::input`).
 		#[cfg(target_os = "macos")]
 		let _front = request
 			.reference()
-			.filter(|reference| awaits_input || self.registry.has_row(reference))
+			.filter(|reference| awaits_input || request.is_press() || self.registry.has_row(reference))
 			.map(|_| macos::pin_entry_front());
 		self.row_read = None;
 		self.settle_before_read(request, token);
@@ -2275,7 +2289,7 @@ impl Worker {
 				if !keys.is_empty() {
 					self.validate_keyboard_target(target)?;
 				}
-				let (x, y, frame) = self.map_point(target, *x, *y)?;
+				let (x, y, frame, scope) = self.map_point(target, *x, *y)?;
 				let event = PointerEvent::Hold {
 					x,
 					y,
@@ -2283,7 +2297,7 @@ impl Worker {
 					keys: keys.clone(),
 					duration: *duration,
 				};
-				self.cursor.lead((x, y), token);
+				self.cursor.lead((x, y), scope, token);
 				let _pressed = self.cursor.press();
 				let mode = takeover.mode();
 				self.sending = true;
@@ -2388,8 +2402,8 @@ impl Worker {
 				if options.modifiers != backend::Modifiers::default() {
 					self.validate_keyboard_target(target)?;
 				}
-				let (x, y, frame) = self.map_point(target, *x, *y)?;
-				self.cursor.lead((x, y), token);
+				let (x, y, frame, scope) = self.map_point(target, *x, *y)?;
+				self.cursor.lead((x, y), scope, token);
 				self.cursor.click(options.count);
 				self.sending = true;
 				options.click(
@@ -2408,8 +2422,8 @@ impl Worker {
 				Ok(Response::Input(control::take_focus_return()))
 			},
 			Request::MoveMouse { target, x, y, takeover, .. } => {
-				let (x, y, frame) = self.map_point(target, *x, *y)?;
-				self.cursor.lead((x, y), token);
+				let (x, y, frame, scope) = self.map_point(target, *x, *y)?;
+				self.cursor.lead((x, y), scope, token);
 				self.sending = true;
 				self.backend()?.pointer(
 					target,
@@ -2429,11 +2443,13 @@ impl Worker {
 					.iter()
 					.map(|(x, y)| frame.map_point(*x, *y, current.as_ref()))
 					.collect::<CoreResult<Vec<_>>>()?;
-				if let Some((&first, rest)) = mapped.split_first() {
-					self.cursor.lead(first, token);
-					self.cursor.follow(rest);
+				let scope = current
+					.as_ref()
+					.map_or(cursor::Scope::Display, cursor::Scope::window);
+				if let Some(&first) = mapped.first() {
+					self.cursor.lead(first, scope, token);
 				}
-				let _pressed = self.cursor.press();
+				let end = mapped.last().copied();
 				let event = PointerEvent::Drag {
 					path:      mapped,
 					button:    options.button,
@@ -2442,17 +2458,22 @@ impl Worker {
 				};
 				let mode = options.mode();
 				self.sending = true;
-				let backend = self.backend()?;
+				let backend = self.backend.as_mut().map_err(|error| error.clone())?;
 				// The selection comes first: it reads the front app before any
 				// probe of the target, so a target the user brings forward while
 				// the menu preflight's probes block is not taken as their front
 				// app. A press on text opens no menu; any other drag still meets
 				// the preflight before it is posted.
 				if let Some(selection) = backend.drag_selection(target, &event, mode, token)? {
+					if let Some(end) = end {
+						self.cursor.track(end, scope);
+					}
 					return Ok(Response::TextSelection(selection));
 				}
 				refuse_menu_press(backend.as_mut(), options.refuse_menu, mode, target, &event)?;
-				backend.pointer(target, event, &frame, mode, token)?;
+				self
+					.cursor
+					.around_pointer(token, || backend.pointer(target, event, &frame, mode, token))?;
 				Ok(Response::Dragged {
 					note:         control::take_drag_note(),
 					focus_return: control::take_focus_return(),
@@ -2462,8 +2483,8 @@ impl Worker {
 				if !dx.is_finite() || !dy.is_finite() {
 					return Err(DesktopError::input_failed("scroll deltas must be finite"));
 				}
-				let (x, y, frame) = self.map_point(target, *x, *y)?;
-				self.cursor.lead((x, y), token);
+				let (x, y, frame, scope) = self.map_point(target, *x, *y)?;
+				self.cursor.lead((x, y), scope, token);
 				self.sending = true;
 				self.backend()?.pointer(
 					target,
@@ -2591,6 +2612,21 @@ impl Worker {
 			Request::AxPerform { reference, action, menu, .. } => {
 				let h = self.registry.resolve(reference)?;
 				self.sending = true;
+				if request.is_press() && self.ax()?.drops_press(&h) {
+					// The element's own click reaches what the press would not. It
+					// is refused where it would open the menu of another control
+					// drawn over the element, which a press never does.
+					let role = self.ax()?.props(&h)?.role;
+					let options = ParsedPointerOptions::parse(None)?;
+					let click = ClickOptions {
+						menu: menu.as_deref(),
+						refuse_menu: !matches!(role.as_str(), "popupbutton" | "menubutton"),
+						..options.click_options()
+					};
+					self.click_element(reference, &h, &click, token)?;
+					control::take_focus_return();
+					return Ok(Response::Unit);
+				}
 				let performed = match menu {
 					Some(path) => self.ax()?.perform_menu(&h, action, path),
 					None if action.eq_ignore_ascii_case("press") => ax::ax_press(self.ax()?, &h),
@@ -2622,22 +2658,8 @@ impl Worker {
 			},
 			Request::AxClick { reference, options, .. } => {
 				let h = self.registry.resolve(reference)?;
-				let click = options.click_options();
 				self.sending = true;
-				// The backend reads the bounds, after the front app on macOS; the
-				// error names the ref here, where it is known. The agent cursor
-				// glides to the point it resolves before the press goes out.
-				let backend = self.backend.as_mut().map_err(|error| error.clone())?;
-				self
-					.cursor
-					.around_element_click(token, || backend.element_click(&h, &click, token))
-					.map_err(|error| {
-						if error.message == backend::NO_CLICKABLE_BOUNDS {
-							DesktopError::ax_failed(format!("{reference} has no clickable bounds"))
-						} else {
-							error
-						}
-					})?;
+				self.click_element(reference, &h, &options.click_options(), token)?;
 				Ok(Response::Input(control::take_focus_return()))
 			},
 			Request::AxInput { reference, input, takeover, .. } => {
@@ -2659,9 +2681,34 @@ impl Worker {
 }
 
 impl Worker {
+	/// Clicks `handle`, the element `reference` names. The backend reads the
+	/// bounds, after the front app on macOS; the error names the ref here,
+	/// where it is known. The agent cursor glides to the point it resolves
+	/// before the press goes out.
+	fn click_element(
+		&mut self,
+		reference: &str,
+		handle: &ax::AxHandle,
+		click: &ClickOptions<'_>,
+		token: &OperationToken,
+	) -> CoreResult<()> {
+		let backend = self.backend.as_mut().map_err(|error| error.clone())?;
+		self
+			.cursor
+			.around_pointer(token, || backend.element_click(handle, click, token))
+			.map_err(|error| {
+				if error.message == backend::NO_CLICKABLE_BOUNDS {
+					DesktopError::ax_failed(format!("{reference} has no clickable bounds"))
+				} else {
+					error
+				}
+			})
+	}
+
 	/// `error`, an action on `reference` whose outcome is unconfirmed, naming
-	/// the window and app the element is in now, so the caller knows which one
-	/// to inspect. Only reads: nothing is sent again.
+	/// the window and app the element is in now or, when that can't be read, as
+	/// after the action destroyed it, the ones its ref was read from, so the
+	/// caller knows which to inspect. Only reads: nothing is sent again.
 	fn name_unconfirmed_target(
 		&mut self,
 		reference: &str,
@@ -2672,14 +2719,20 @@ impl Worker {
 			.backend()
 			.and_then(|backend| backend.windows())
 			.unwrap_or_default();
+		let listed = |id: String| windows.iter().find(|window| window.id == id);
 		let window = self
 			.ax()
 			.and_then(|ax| ax.window_id(handle, &windows))
 			.ok()
-			.and_then(|id| windows.into_iter().find(|window| window.id == id));
+			.and_then(listed)
+			.map(|window| ("is in", window))
+			.or_else(|| {
+				let read_from = self.registry.target(reference).ok()?;
+				listed(read_from).map(|window| ("was read from", window))
+			});
 		let target = match window {
-			Some(window) => {
-				let mut target = format!("{reference} is in window {} of ", window.id);
+			Some((place, window)) => {
+				let mut target = format!("{reference} {place} window {} of ", window.id);
 				ax::push_quoted_label(&mut target, &window.app);
 				target.push_str(" (");
 				ax::push_quoted_label(&mut target, &window.title);
@@ -2793,6 +2846,7 @@ struct SessionCore {
 	operation_timeout: Duration,
 	/// Whether the worker shows the agent cursor (the `agentCursor` option).
 	agent_cursor:      std::sync::atomic::AtomicBool,
+	cursor_state:      Arc<cursor::Shared>,
 }
 impl SessionCore {
 	fn new(
@@ -2825,6 +2879,7 @@ impl SessionCore {
 			cancellation: CancellationSource::counting_escapes(escape_stops, agent),
 			operation_timeout,
 			agent_cursor: std::sync::atomic::AtomicBool::new(true),
+			cursor_state: Arc::default(),
 		})
 	}
 
@@ -2841,12 +2896,14 @@ impl SessionCore {
 		let selector = self.selector.clone();
 		let caps = Arc::clone(&self.capabilities);
 		let display_awake = Arc::clone(&self.display_awake);
-		let agent_cursor = self.agent_cursor.load(Ordering::Acquire);
+		let cursor = cursor::AgentCursor::new(
+			self.agent_cursor.load(Ordering::Acquire),
+			Arc::clone(&self.cursor_state),
+		);
 		let join = thread::Builder::new()
 			.name("omp-desktop-session".into())
 			.spawn(move || {
-				Worker::new(selector, caps, display_awake, agent_cursor)
-					.serve(&rx, DISPLAY_AWAKE_GRACE);
+				Worker::new(selector, caps, display_awake, cursor).serve(&rx, DISPLAY_AWAKE_GRACE);
 				let _ = done_tx.send(());
 			})
 			.map_err(|e| {
@@ -3325,6 +3382,17 @@ impl DesktopSession {
 			.ok()
 			.and_then(|remaining| Instant::now().checked_add(remaining));
 		self.core.cancellation.set_deadline(deadline);
+	}
+
+	/// Draw the agent cursor in the dark or light face and palette `palette`
+	/// (0 is Main's Pass; see `agentCursorArt`) from the next frame on.
+	#[napi]
+	pub fn set_agent_cursor_appearance(&self, dark: bool, palette: u32) -> Result<()> {
+		let appearance = cursor::Appearance::new(dark, palette).ok_or_else(|| {
+			napi::Error::from_reason(format!("unknown agent cursor palette {palette}"))
+		})?;
+		*self.core.cursor_state.appearance.lock() = appearance;
+		Ok(())
 	}
 
 	#[napi]
@@ -3893,6 +3961,8 @@ mod capture_tests {
 		on_settle:         Option<Box<dyn Fn() + Send>>,
 		/// A press is delivered and the app answers with an unrelated error.
 		unconfirmed:       bool,
+		/// An unconfirmed press also destroys its element.
+		press_destroys:    bool,
 	}
 
 	#[derive(Clone, Copy, PartialEq, Eq)]
@@ -3935,6 +4005,8 @@ mod capture_tests {
 		queries_at_input:       Arc<Mutex<Vec<u32>>>,
 		/// Elements report no bounds.
 		no_bounds:              bool,
+		/// The app answers every press with success and drops it.
+		drops_press:            bool,
 		cancel_on_capabilities: Arc<Mutex<Option<CancellationSource>>>,
 		snapshot_error:         Arc<Mutex<bool>>,
 		cancel_on_snapshot:     Arc<Mutex<Option<CancellationSource>>>,
@@ -4079,6 +4151,7 @@ mod capture_tests {
 				window_queries: Arc::new(Mutex::new(0)),
 				queries_at_input: Arc::new(Mutex::new(Vec::new())),
 				no_bounds: false,
+				drops_press: false,
 				cancel_on_capabilities: Arc::new(Mutex::new(None)),
 				snapshot_error: Arc::new(Mutex::new(false)),
 				cancel_on_snapshot: Arc::new(Mutex::new(None)),
@@ -4120,7 +4193,10 @@ mod capture_tests {
 			Ok(AxHandle::Test(if self.minimized_id.is_some() { 2 } else { 1 }))
 		}
 
-		fn window_id(&mut self, _: &AxHandle, windows: &[DesktopWindow]) -> CoreResult<String> {
+		fn window_id(&mut self, h: &AxHandle, windows: &[DesktopWindow]) -> CoreResult<String> {
+			if let Some(tree) = &self.tree {
+				tree.lock().element(h)?;
+			}
 			windows
 				.iter()
 				.find(|window| window.id == self.window.id)
@@ -4158,6 +4234,10 @@ mod capture_tests {
 			unreachable!("tree traversal not exercised")
 		}
 
+		fn drops_press(&mut self, _: &AxHandle) -> bool {
+			self.drops_press
+		}
+
 		fn perform(&mut self, h: &AxHandle, action: &str) -> CoreResult<()> {
 			let Some(tree) = &self.tree else {
 				self.clicks.lock().push(format!("perform {action}"));
@@ -4181,6 +4261,9 @@ mod capture_tests {
 				return Err(DesktopError::stale_ref("the element no longer exists"));
 			}
 			if tree.unconfirmed {
+				if tree.press_destroys {
+					tree.destroyed.insert(id);
+				}
 				return Err(DesktopError::new(
 					ErrorCode::AxUnconfirmed,
 					"AX action 'AXPress' was requested, but its outcome could not be confirmed. It may \
@@ -4460,14 +4543,27 @@ mod capture_tests {
 		fn pointer(
 			&mut self,
 			target: &Target,
-			_: PointerEvent,
+			event: PointerEvent,
 			_: &FrameGeometry,
 			mode: DeliveryMode,
 			_: &OperationToken,
 		) -> CoreResult<()> {
 			self.clicks.lock().push(target.key().to_string());
 			self.modes.lock().push(mode);
-			self.pointer_error.lock().clone().map_or(Ok(()), Err)
+			let error = self.pointer_error.lock().clone();
+			if let PointerEvent::Drag { path, .. } = event {
+				let mut points = path.into_iter();
+				if error.is_some() {
+					points.next_back(); // Fail before the final move.
+				}
+				if let Some(first) = points.next() {
+					let held = cursor::begin_drag(first);
+					for at in points {
+						held.dragged(at);
+					}
+				}
+			}
+			error.map_or(Ok(()), Err)
 		}
 
 		fn drag_selection(
@@ -5899,6 +5995,17 @@ mod capture_tests {
 			error.message
 		);
 		assert_eq!(tree.lock().pressed, [2]);
+
+		// The app replaced the control it pressed.
+		tree.lock().press_destroys = true;
+		let error = press(&mut worker, "e3").unwrap_err();
+		assert!(
+			error
+				.message
+				.contains(&format!("e3 was read from window {WAYLAND_ID} of \"obsidian\"")),
+			"{}",
+			error.message
+		);
 	}
 
 	#[test]
@@ -6272,6 +6379,47 @@ mod capture_tests {
 		};
 		assert_eq!(error.code, ErrorCode::AxFailed);
 		assert_eq!(error.message, format!("{reference} has no clickable bounds"));
+	}
+
+	#[test]
+	fn a_press_the_app_would_drop_is_sent_as_the_elements_click() {
+		// `press()` sends `press`, `perform("press")` the native name.
+		let menu_click = format!("{WAYLAND_ID} menu Copy");
+		for (drops_press, action, menu, menu_control, sent) in [
+			(true, "press", None, false, Some(WAYLAND_ID)),
+			(true, "axpress", None, false, Some(WAYLAND_ID)),
+			(true, "press", Some("Copy"), true, Some(menu_click.as_str())),
+			// Another control's menu lies over the element.
+			(true, "press", None, true, None),
+			(true, "axshowmenu", None, false, Some("perform axshowmenu")),
+			(false, "press", None, true, Some("perform press")),
+		] {
+			let mut backend = FakeWaylandBackend::new();
+			backend.drops_press = drops_press;
+			backend.menu_control = menu_control;
+			let clicks = Arc::clone(&backend.clicks);
+			let mut worker = worker_with(backend);
+			let inner: &mut Worker = &mut worker;
+			let (backend, registry) = (&mut inner.backend, &mut inner.registry);
+			let ax = backend
+				.as_mut()
+				.ok()
+				.and_then(|backend| backend.ax())
+				.unwrap();
+			let node =
+				register_node(ax, registry, WAYLAND_ID, AxHandle::Test(1), &mut AppFocus::default())
+					.unwrap();
+			let (reply, _rx) = flume::bounded(1);
+			let request = Request::AxPerform {
+				reference: node.ref_,
+				action: action.to_string(),
+				menu: menu.map(|item| vec![item.to_string()]),
+				reply,
+			};
+			let pressed = worker.process(&request, &CancellationSource::default().token());
+			assert_eq!(pressed.is_ok(), sent.is_some(), "{action} {menu:?}");
+			assert_eq!(*clicks.lock(), sent.as_slice(), "{action} {menu:?}");
+		}
 	}
 
 	#[test]
@@ -7185,6 +7333,35 @@ mod capture_tests {
 		let error = worker.execute(&typed, &source.token()).err().unwrap();
 		assert_eq!(error.code, ErrorCode::UserIntervened);
 		assert!(error.message.contains("still using"), "{}", error.message);
+	}
+
+	#[test]
+	fn an_interrupted_drag_leaves_the_agent_cursor_at_the_last_move_sent() {
+		let backend = FakeWaylandBackend::new();
+		*backend.pointer_error.lock() = Some(DesktopError::input_failed("last move failed"));
+		let mut worker = worker_with(backend);
+		let token = CancellationSource::default().token();
+		let target = Target::Window(WAYLAND_ID.to_string());
+		worker
+			.process(&capture_request(target.clone()), &token)
+			.unwrap();
+		let (cursor, shown) = cursor::recording();
+		worker.cursor = cursor;
+		let request = Request::Drag {
+			target,
+			path: vec![(4.0, 10.0), (20.0, 10.0), (30.0, 10.0)],
+			options: ParsedPointerOptions::parse(None).unwrap(),
+			reply: flume::unbounded().0,
+		};
+		let Err(error) = worker.process(&request, &token) else {
+			panic!("the last move failed");
+		};
+		assert_eq!(error.code, ErrorCode::InputFailed);
+		// Pulse in place through the restored session cursor. Dropping it joins
+		// the renderer.
+		worker.cursor.click(1);
+		drop(worker);
+		assert_eq!(shown.lock().last(), Some(&((20.0, 10.0), true)));
 	}
 
 	#[test]

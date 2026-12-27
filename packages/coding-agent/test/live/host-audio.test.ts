@@ -23,6 +23,7 @@ test("a host-route call hands the native peer the configured devices and microph
 			modelRegistry: { authStorage: { oauth: { access: async () => undefined } } },
 			model: { provider: "openai-codex" },
 			settings: Settings.isolated({
+				"live.provider": "codex",
 				"live.inputDevice": "usb-mic",
 				"live.outputDevice": "desk-speakers",
 				"live.noiseSuppression": false,

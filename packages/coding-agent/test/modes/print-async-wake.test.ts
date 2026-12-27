@@ -75,7 +75,7 @@ function sessionWithJobs(
 		get isRunActive() {
 			return !disposed && (pending > 0 || retrying);
 		},
-		setTextOutputCommitted: () => {},
+		setTextOutput: () => {},
 		waitForAdvisorCatchup: async () => {
 			events.push("advisor-catchup");
 			return true;

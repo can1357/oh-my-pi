@@ -317,6 +317,22 @@ fn push_escape(out: &mut String, src: &[u8], in_bracket: bool) -> usize {
 	1
 }
 
+/// Whether the regex text `src` ends inside a bracket expression.
+pub fn ends_in_bracket(src: &[u8]) -> bool {
+	let mut i = 0;
+	while let Some(&c) = src.get(i) {
+		i += match c {
+			b'\\' => 2,
+			b'[' => match push_bracket(&mut String::new(), &src[i..]) {
+				Ok(len) => len,
+				Err(_) => return true,
+			},
+			_ => 1,
+		};
+	}
+	false
+}
+
 /// Pushes the translation of the bracket expression starting at `src[0]`
 /// (`[`); returns the bytes consumed.
 fn push_bracket(out: &mut String, src: &[u8]) -> Result<usize, String> {

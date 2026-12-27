@@ -1,5 +1,7 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+// A leaf import, not the pi-utils root: RPC hosts bundle this module for Node, and the
+// root pulls in `bun:sqlite` and `bun:ffi`.
+import { flattenLine } from "@oh-my-pi/pi-utils/format";
 import {
 	type ChoiceField,
 	type FormBlock,

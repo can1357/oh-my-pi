@@ -1,7 +1,7 @@
 /**
- * Tool-view registration included in the shared HTML export viewer
- * (built by scripts/build-export-viewer.ts; React included).
- * Importing registers `<omp-tool-view>`.
+ * Registers `<omp-tool-view>`. Imported by the HTML export viewer
+ * (src/export-standalone.ts) and the entry of the standalone tool-view bundle
+ * (scripts/build-tool-views.ts).
  */
 import { defineToolViewElement } from "./element";
 

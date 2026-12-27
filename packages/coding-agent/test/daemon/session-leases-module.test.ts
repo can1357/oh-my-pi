@@ -8,9 +8,10 @@ import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
 import type { MoveControl, SessionOwnerInfo } from "../../src/session/move-control";
 
 // Different RPC connections can legitimately have the same PID and advertised session.
-const writer: ModuleClient = { connectionId: "writer", pid: 24, session: "a", build: "test" };
+// Their PIDs never name a live process, so a dropped connection releases its claims; low PIDs are kernel threads on Linux.
+const writer: ModuleClient = { connectionId: "writer", pid: 2 ** 31 - 1, session: "a", build: "test" };
 const other: ModuleClient = { ...writer, connectionId: "other" };
-const cli: ModuleClient = { ...writer, connectionId: "cli", pid: 25 };
+const cli: ModuleClient = { ...writer, connectionId: "cli", pid: 2 ** 31 - 2 };
 // A writer in this test process stands for a live owner.
 const live: ModuleClient = { connectionId: "live", pid: process.pid, build: "test" };
 const profile = "/sessions";

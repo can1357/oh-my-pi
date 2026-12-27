@@ -27,9 +27,11 @@ auth "zai-coding-plan" {
 			email "data.user.email"
 			account-id "data.user.id"
 		}
-		// Business login then provisions/reuses OMP's durable id.secret API key.
-		after-exchange hook="zai-mint-key"
+		// Business login then issues a project token for OMP's own key.
+		// The hook replaces `expires` and stores the biz token as `refresh`.
+		after-exchange hook="zai-project-token"
 	}
 	store-as "zai"
+	// Refresh dispatches on the stored provider; `zai` declares the hook.
 	refresh "none"
 }

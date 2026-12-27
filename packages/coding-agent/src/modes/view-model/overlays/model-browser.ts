@@ -7,15 +7,11 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
-import {
-	getEffectiveTokenCost,
-	getFactoryDroidCreditRate,
-	getModelPricingStatus,
-	modelsAreEqual,
-} from "@oh-my-pi/pi-catalog/models";
+import { getEffectiveTokenCost, getModelPricingStatus, modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
+import { joinText } from "@oh-my-pi/pi-tui/text/spans";
 import { errorMessage } from "@oh-my-pi/pi-utils";
-import type { TspPickerColumn, TspPickerMark } from "@oh-my-pi/pi-wire";
+import type { TspPickerColumn, TspPickerMark, TspText } from "@oh-my-pi/pi-wire";
 import { configuredProviderIcon, logoIcon } from "../../../config/provider-icons";
 import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../../../thinking/levels";
 import { type FuzzyFilterResult, type FuzzyMatch, FuzzyQuery, FuzzyText, fuzzyRank } from "../../../utils/fuzzy";
@@ -816,7 +812,7 @@ export class ModelSearchIndex {
 		const raw = modelSearchText(item);
 		if (entry?.dynamicText === raw) return entry;
 		const fresh: ModelSearchEntry = { text: new FuzzyText(raw) };
-		if (item.model.cost?.timeBased || item.model.factoryDroidCreditCards?.length) fresh.dynamicText = raw;
+		if (item.model.cost?.timeBased) fresh.dynamicText = raw;
 		this.#entries.set(item, fresh);
 		return fresh;
 	}
@@ -973,16 +969,31 @@ export function rankModelItems(
 
 // ─── Facts ──────────────────────────────────────────────────────────────────
 
+/** The pricing state the model or its catalog policy declares, rate card or not. */
+function pricingDeclaration(model: Model): unknown {
+	return model.pricingStatus ?? resolveCatalogAxis(model, "pricingStatus");
+}
+
 /** Non-rate pricing state; apply catalog policy to snapshots without a baked declaration. */
 function declaredPricingStatus(model: Model): Exclude<ModelPricingStatus, "fixed"> | undefined {
-	const declared = model.pricingStatus ?? resolveCatalogAxis(model, "pricingStatus");
+	const declared = pricingDeclaration(model);
 	if (declared !== "free" && declared !== "included" && declared !== "variable" && declared !== "unknown") {
 		return undefined;
 	}
 	return model.cost && getModelPricingStatus(model) === "fixed" ? undefined : declared;
 }
 
-/** No token price and no subscription-credit charge (unless a pricing state is declared). */
+/** `text` struck through when the plan includes the model and its rate card is the list price (the omp pass). */
+function listPrice(model: Model, text: string): TspText {
+	return pricingDeclaration(model) === "included" ? [{ s: "strike", t: text }] : text;
+}
+
+/** What follows a price's rates: their unit, and that the plan covers them. */
+function priceUnit(model: Model): string {
+	return pricingDeclaration(model) === "included" ? " per M (included)" : " per M";
+}
+
+/** No token price (unless a pricing state is declared). */
 export function isFreeModel(model: Model): boolean {
 	const declared = declaredPricingStatus(model);
 	return declared === undefined ? hasFreeRates(model) : declared === "free";
@@ -990,8 +1001,7 @@ export function isFreeModel(model: Model): boolean {
 
 function hasFreeRates(model: Model): boolean {
 	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
-	const credits = getFactoryDroidCreditRate(model)?.rate;
-	return (!cost || (cost.input === 0 && cost.output === 0)) && (credits === undefined || credits === 0);
+	return !cost || (cost.input === 0 && cost.output === 0);
 }
 
 /** One per-million price leg: `3`, `0.25`, `12.5`; `?` when unknown. */
@@ -1002,21 +1012,6 @@ export function formatCostLeg(n: number): string {
 	return s.includes(".") ? s.replace(/\.?0+$/, "") : s;
 }
 
-/** `2× from 2026-11-22` when a dated credit card changes the rate in force now. */
-export function nextCreditRateNote(model: Model): string | undefined {
-	const next = getFactoryDroidCreditRate(model)?.next;
-	return next ? `${formatCostLeg(next.rate)}× from ${new Date(next.at).toISOString().slice(0, 10)}` : undefined;
-}
-
-/** A dollar price with the credit rate in force now (`$3/15 2×`); the badge alone without a dollar reference. */
-function withCreditBadge(model: Model, price: string): string {
-	const credits = getFactoryDroidCreditRate(model);
-	if (credits === undefined) return price;
-	const badge = `${formatCostLeg(credits.rate)}×`;
-	const cost = getEffectiveTokenCost(model.cost);
-	return cost.input !== 0 || cost.output !== 0 ? `${price} ${badge}` : badge;
-}
-
 const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: string; detail: string }> = {
 	free: { short: "free", detail: "free" },
 	included: { short: "included", detail: "included" },
@@ -1025,58 +1020,57 @@ const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: stri
 };
 
 /** The price in `sep`-joined legs (`$3/15`, `$3·15`); `free`; a declared pricing state. */
-function priceWith(model: Model, sep: string): string {
+function priceWith(model: Model, sep: string): TspText {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].short;
 	if (hasFreeRates(model)) return "free";
 	const cost = getEffectiveTokenCost(model.cost);
-	return withCreditBadge(model, `$${formatCostLeg(cost.input)}${sep}${formatCostLeg(cost.output)}`);
+	return listPrice(model, `$${formatCostLeg(cost.input)}${sep}${formatCostLeg(cost.output)}`);
 }
 
 /** `$3/15` per-million price column. */
-export function formatCostPair(model: Model): string {
+export function formatCostPair(model: Model): TspText {
 	return priceWith(model, "/");
 }
 
 /** `$3/15 per M`, or the declared pricing state in words. */
-export function formatCostDetail(model: Model): string {
+export function formatCostDetail(model: Model): TspText {
 	const declared = declaredPricingStatus(model);
-	return declared !== undefined ? PRICING_LABELS[declared].detail : `${formatCostPair(model)} per M`;
+	return declared !== undefined
+		? PRICING_LABELS[declared].detail
+		: joinText([formatCostPair(model), priceUnit(model)], "");
 }
 
 /**
- * When the price facts of `model` (its price, `free`, the credit badge) may
- * next change: the earliest dated rate or credit card still ahead; infinity
- * when none is pending. Reads the clock only for rows with dated cards.
+ * When the price facts of `model` (its price, `free`) may next change: the
+ * earliest dated rate card still ahead; infinity when none is pending. Reads
+ * the clock only for rows with dated cards.
  */
 export function nextPriceChange(model: Model): number {
 	const rates = model.cost?.timeBased?.effectiveRates;
-	const credits = model.factoryDroidCreditCards;
-	if (!rates?.length && !credits?.length) return Number.POSITIVE_INFINITY;
+	if (!rates?.length) return Number.POSITIVE_INFINITY;
 	const now = Date.now();
 	let next = Number.POSITIVE_INFINITY;
-	for (const card of rates ?? []) if (card.effectiveFrom > now && card.effectiveFrom < next) next = card.effectiveFrom;
-	for (const card of credits ?? [])
-		if (card.effectiveFrom > now && card.effectiveFrom < next) next = card.effectiveFrom;
+	for (const card of rates) if (card.effectiveFrom > now && card.effectiveFrom < next) next = card.effectiveFrom;
 	return next;
 }
 
 /** `$3·15` price fact of a picker row. */
-export function pickerPrice(model: Model): string {
+export function pickerPrice(model: Model): TspText {
 	return priceWith(model, "·");
 }
 
 /** Per-million token rates, or a non-rate pricing label without units. */
-export function previewPrice(model: Model): string {
+export function previewPrice(model: Model): TspText {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].detail;
 	if (hasFreeRates(model)) return "free";
 	const cost = getEffectiveTokenCost(model.cost);
-	const parts = [`$${formatCostLeg(cost.input)} in`, `$${formatCostLeg(cost.output)} out`];
-	if (cost.cacheRead > 0) parts.push(`$${formatCostLeg(cost.cacheRead)} cache`);
-	const priced = withCreditBadge(model, parts.join(" · "));
-	const note = nextCreditRateNote(model);
-	return note ? `${priced} (${note}) per M` : `${priced} per M`;
+	const rate = (perMillion: number): TspText => listPrice(model, `$${formatCostLeg(perMillion)}`);
+	const parts = [rate(cost.input), " in · ", rate(cost.output), " out"];
+	if (cost.cacheRead > 0) parts.push(" · ", rate(cost.cacheRead), " cache");
+	parts.push(priceUnit(model));
+	return joinText(parts, "");
 }
 
 /** Fact columns of a model picker; the lowest priority hides first. */

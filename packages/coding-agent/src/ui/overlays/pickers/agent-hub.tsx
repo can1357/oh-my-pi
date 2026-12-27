@@ -448,7 +448,11 @@ export function AgentHub<T extends AgentRecordLike>(
 		refs.sort((a, b) => compareFrozenRanks(frozenRank.get(a)!, frozenRank.get(b)!));
 		const query = filter.text.trim();
 		const matched = query
-			? refs.filter(ref => fuzzyMatch(query, `${ref.id} ${ref.displayName ?? ""}`).matches)
+			? refs.filter(ref => {
+					if (fuzzyMatch(query, `${ref.id} ${ref.displayName ?? ""}`).matches) return true;
+					const task = agentTask(ref, observedById.get(ref.id));
+					return !!task && fuzzyMatch(query, taskSummary(task)).matches;
+				})
 			: refs;
 		const status = STATUS_SCOPES.find(scope => scope.id === statusScope)?.status;
 		const scoped = status ? matched.filter(ref => ref.status === status) : matched;
