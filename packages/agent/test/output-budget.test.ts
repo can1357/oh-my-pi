@@ -88,6 +88,29 @@ describe("fitOutputTokensToContextWindow", () => {
 		expect(fitOutputTokensToContextWindow(model, context, requested, tokenizer).maxTokens).toBe(expected);
 	});
 
+	// Live 400 from api.meta.ai: omp estimated 536,717 input tokens and requested 511,795
+	// output tokens, but the host counted 536,849 input tokens, 68 past the window.
+	test.each(["meta", "muse-code"] as const)(
+		"fits Muse Ember output to the host's higher input count on %s",
+		provider => {
+			const ember = buildModel({
+				id: "muse-ember-1.1",
+				name: "Muse Ember 1.1",
+				api: "openai-responses",
+				provider,
+				baseUrl: "https://api.meta.ai/v1",
+				reasoning: true,
+				input: ["text", "image"],
+				cost: { input: 0.07, output: 0.35, cacheRead: 0.002, cacheWrite: 0 },
+				contextWindow: 1_048_576,
+				maxTokens: 524_288,
+			});
+			const context: Context = { messages: [reported(536_717, 1)] };
+			const requested = fitOutputTokensToContextWindow(ember, context, undefined, tokenizer).maxTokens ?? 524_288;
+			expect(536_849 + requested).toBeLessThanOrEqual(1_048_576);
+		},
+	);
+
 	test("counts system prompt, active and retired tool definitions, not just messages", () => {
 		const tool = (description: string) => ({ name: "t", description, parameters: {} as never });
 		const context: Context = {

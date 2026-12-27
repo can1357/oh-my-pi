@@ -205,6 +205,9 @@ function handleRelayLine(raw: string, origin: Link, sendReply: (message: ExtToRe
 		case "input":
 			handlers?.input(msg.tabId, msg.input);
 			return;
+		case "cancelInput":
+			handlers?.input(msg.tabId, { kind: "cancel", driver: msg.driver });
+			return;
 		case "callResult":
 			origin.calls.settle(msg);
 			return;

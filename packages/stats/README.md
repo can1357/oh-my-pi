@@ -21,6 +21,8 @@ Local observability dashboard for AI usage statistics.
 | Avg Latency             | Mean of `duration`                                                         |
 | TTFT                    | Mean of `ttft` (time to first token)                                       |
 
+Cache Rate leaves cache writes out of the denominator, so it is not the share of all prompt tokens served from cache. For that, compute `cache_read / (input + cache_read + cache_write)` from the token totals in `omp stats --json`. The status line's `cache_hit` segment uses the formula with writes, over the main agent's turns since the last compaction or reset.
+
 Subscription-backed models use matching public API prices when an exact public model exists; these values estimate API-equivalent usage rather than the user's bill. Subscription-only models without a public price are reported as N/A and excluded from dollar totals.
 
 ## Usage

@@ -2286,26 +2286,32 @@ describe("advisor", () => {
 
 		it("never holds the primary agent on the catch-up gate while the advisor is failing", async () => {
 			// The onTurnError hook never resolves (a wedged host callback); waiters must still release.
+			const hookEntered = Promise.withResolvers<void>();
 			const h = advisorHarness({
 				retryDelayMs: 60_000,
 				prompt: () => {
 					throw new Error("socket hang up");
 				},
-				host: { onTurnError: () => Promise.withResolvers<undefined>().promise },
+				host: {
+					onTurnError: () => {
+						hookEntered.resolve();
+						return Promise.withResolvers<undefined>().promise;
+					},
+				},
 			});
 			h.turn();
-			const started = performance.now();
-			await h.runtime.waitForCatchup(60_000, 1);
-			expect(performance.now() - started).toBeLessThan(2_000);
-			const again = performance.now();
-			await h.runtime.waitForCatchup(60_000, 1);
-			expect(performance.now() - again).toBeLessThan(100);
+			const parked = h.runtime.waitForCatchup(60_000, 1);
+			expect(Bun.peek.status(parked)).toBe("pending");
+			await hookEntered.promise;
+			expect(Bun.peek.status(parked)).toBe("fulfilled");
+			expect(Bun.peek.status(h.runtime.waitForCatchup(60_000, 1))).toBe("fulfilled");
 			h.runtime.dispose();
-		}, 10_000);
+		});
 
 		it("holds a recovery-aware catch-up through the failure but releases it on a terminal quota pause", async () => {
 			const recoveryStarted = Promise.withResolvers<void>();
 			const recovery = Promise.withResolvers<boolean>();
+			const quotaPaused = Promise.withResolvers<void>();
 			const h = advisorHarness({
 				retryDelayMs: 0,
 				prompt: () => {
@@ -2316,23 +2322,20 @@ describe("advisor", () => {
 						recoveryStarted.resolve();
 						return recovery.promise;
 					},
-					notifyQuotaExhausted: () => {},
+					notifyQuotaExhausted: () => quotaPaused.resolve(),
 				},
 			});
 			h.turn();
-			let settled = false;
-			const catchup = h.runtime.waitForCatchup(60_000, 1, undefined, { waitThroughRecovery: true }).finally(() => {
-				settled = true;
-			});
+			const catchup = h.runtime.waitForCatchup(60_000, 1, undefined, { waitThroughRecovery: true });
 			await recoveryStarted.promise;
-			expect(settled).toBe(false);
-			const released = performance.now();
+			expect(Bun.peek.status(catchup)).toBe("pending");
 			recovery.resolve(false);
+			await quotaPaused.promise;
+			expect(Bun.peek.status(catchup)).toBe("fulfilled");
 			expect(await catchup).toBe(false);
-			expect(performance.now() - released).toBeLessThan(2_000);
 			expect(h.runtime.quotaExhausted).toBe(true);
 			h.runtime.dispose();
-		}, 10_000);
+		});
 
 		it("releases a recovery-aware catch-up created while a session transition is paused", async () => {
 			let abortPrompt: ((reason: unknown) => void) | undefined;

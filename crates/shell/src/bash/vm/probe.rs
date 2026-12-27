@@ -393,7 +393,10 @@ pub fn perform(
 		},
 		Probe::Input { fd, delim, lines, nchars, timeout_ns, squeeze_nul, span_parts, .. } => {
 			let handle = input_handle(k, vp, *fd);
-			let seekable = handle.kind() == Some(FileKind::Regular);
+			let file = handle.kind() == Some(FileKind::Regular);
+			// What a host reads ahead for an external is taken byte by byte
+			// too: giving some back moves the external's input as well.
+			let seekable = file && !handle.is_read_ahead();
 			// A Windows console in line mode ends a line with `\r\n`; a Unix
 			// terminal maps the `\r` to `\n` itself (ICRNL). Pipes and files
 			// keep their `\r`, as zsh does.
@@ -431,7 +434,7 @@ pub fn perform(
 			// `read`): such a read runs to its delimiter or end of file. A
 			// here-document or here-string is a regular file only here; bash
 			// passes a short one through a pipe, which keeps the timeout.
-			let regular = seekable
+			let regular = file
 				&& handle
 					.document_len()
 					.is_none_or(|len| len > DOCUMENT_PIPE_MAX);

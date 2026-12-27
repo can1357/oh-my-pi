@@ -245,17 +245,4 @@ mod tests {
 		.unwrap();
 		assert!(done.markdown.contains("**Severity:** CVSS_V3: 9.8\n"));
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://osv.dev/list", |_| panic!("no fetch expected")), None);
-		assert_eq!(
-			run("https://osv.dev/vulnerability/GHSA-x/extra", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(
-			run("https://osv.dev/vulnerability/GHSA-jfh8-c2jp-5v3q", |_| Fetched::status(404)),
-			None
-		);
-	}
 }

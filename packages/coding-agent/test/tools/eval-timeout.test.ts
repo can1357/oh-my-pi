@@ -2,7 +2,7 @@ import { afterAll, afterEach, expect, it, vi } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import * as toolTimeouts from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
-import { toolSession } from "../helpers/tcodingagen12";
+import { headlessToolSession as toolSession } from "../helpers/ucodingagen7";
 
 const makeTool = () => new EvalTool(toolSession({ cwd: process.cwd(), getSessionSpawns: () => null }));
 
