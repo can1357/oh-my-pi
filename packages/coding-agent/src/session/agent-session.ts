@@ -16125,8 +16125,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		// The fork starts its own time; an open run's time so far stays with this session.
-		this.sessionManager.saveActiveTime();
 		await this.flushToDisk();
 		// Work admitted during the hook or flush awaits would be copied mid-flight.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
@@ -18368,11 +18366,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
-		// A run still open is closed only once the target is loaded; its time so far belongs to this session.
-		this.sessionManager.saveActiveTime();
 		// Flush pending writes before switching so restore snapshots reflect committed state.
 		await this.sessionManager.flush();
-		const previousSessionState = this.sessionManager.captureState();
+		let previousSessionState = this.sessionManager.captureState();
 		const previousObfuscator = this.#obfuscator;
 		const bashTransition = this.#bash.beginSessionTransition();
 		// Only same-session reloads compare against the prior context to detect
@@ -18452,7 +18448,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Stop and settle in-flight advisors while the old-session feeds can
 				// still observe message_end, then mute before swapping files.
 				await this.#advisors.drainAndDetachRecorders();
+				this.sessionManager.setActive(false);
 			}
+			// A run still open is closed only once the target is loaded; its time so far belongs to this session,
+			// also after a rollback.
+			if (this.sessionManager.saveActiveTime()) await this.sessionManager.flush();
+			previousSessionState = this.sessionManager.captureState();
 			// The file may be reloaded at the same path with a different latest contract (or the
 			// switch rolled back via restoreState); re-read it on the next model call either way.
 			this.#sessionInit = undefined;
@@ -18460,7 +18461,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// failure or refusal never leaves a window where another process can claim it.
 			previousSessionClaim = this.sessionManager.takeSessionClaim();
 			claimTaken = true;
-			if (switchingToDifferentSession) this.sessionManager.setActive(false);
 			await this.sessionManager.setSessionFile(sessionPath);
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();

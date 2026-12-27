@@ -6,6 +6,7 @@ import { AsyncJobManager } from "../../src/async/job-manager";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { UserWaitOptions } from "../../src/extensibility/extensions/user-wait";
 import type { AgentSession } from "../../src/session/agent-session";
+import { SessionAdvisors } from "../../src/session/session-advisors";
 import { SessionManager } from "../../src/session/session-manager";
 import { useSessionHarness } from "../helpers/agent-session-8";
 import { assistantMessage } from "../helpers/tcodingagen17";
@@ -302,7 +303,21 @@ describe("time spent", () => {
 		});
 		await session.prompt("go");
 		pass(4);
+		// The fork's setup takes time as well, which is the parent's.
+		const flush = session.sessionManager.flush.bind(session.sessionManager);
+		spyOn(session.sessionManager, "flush").mockImplementationOnce(async () => {
+			await flush();
+			pass(3);
+		});
+		const drain = SessionAdvisors.prototype.drainAndDetachRecorders;
+		spyOn(SessionAdvisors.prototype, "drainAndDetachRecorders").mockImplementationOnce(async function (
+			this: SessionAdvisors,
+		) {
+			await drain.call(this);
+			pass(7);
+		});
 		await session.fork();
+		expect(omp.minutes()).toBe(0);
 		pass(2);
 		expect(omp.minutes()).toBe(2);
 		jobs.acknowledgeDeliveries([id]);
@@ -311,7 +326,54 @@ describe("time spent", () => {
 		const forked = session.sessionFile!;
 		await session.dispose();
 		expect(start(await reopen(forked)).minutes()).toBe(2);
-		expect(start(await reopen(omp.file)).minutes()).toBe(5);
+		expect(start(await reopen(omp.file)).minutes()).toBe(15);
+		await jobs.dispose();
+	});
+
+	it.each([
+		["opens the other session", false],
+		["fails", true],
+	])("keeps the time of a switch's setup in the session that is left when the switch %s", async (_what, fails) => {
+		const other = create();
+		other.appendMessage({ role: "user", content: "hi", timestamp: 0 });
+		other.appendMessage(assistantMessage("hello"));
+		await other.close();
+		const jobs = new AsyncJobManager({ onJobComplete: async () => {} });
+		const omp = start(create(), jobs);
+		const { session } = omp;
+		const done = Promise.withResolvers<string>();
+		let id = "";
+		steps.push(() => {
+			id = jobs.register("bash", "build", () => done.promise, { ownerId: "Main" });
+			pass(1);
+		});
+		await session.prompt("go");
+		pass(4);
+		const drain = SessionAdvisors.prototype.drainAndDetachRecorders;
+		spyOn(SessionAdvisors.prototype, "drainAndDetachRecorders").mockImplementationOnce(async function (
+			this: SessionAdvisors,
+		) {
+			await drain.call(this);
+			pass(7);
+		});
+		if (fails) {
+			spyOn(session.sessionManager, "setSessionFile").mockRejectedValueOnce(new Error("unreadable"));
+			await expect(session.switchSession(other.getSessionFile()!)).rejects.toThrow("unreadable");
+			expect(omp.minutes()).toBe(12);
+			pass(2);
+			expect(omp.minutes()).toBe(14);
+			jobs.acknowledgeDeliveries([id]);
+			done.resolve("built");
+			await session.waitForRunEnd();
+		} else {
+			await session.switchSession(other.getSessionFile()!);
+			expect(session.sessionManager.getActiveTime()).toMatchObject({ ms: 0 });
+			done.resolve("built");
+		}
+		await session.dispose();
+		const saved = await reopen(omp.file);
+		expect(saved.getActiveTime().ms / MINUTE).toBe(fails ? 14 : 12);
+		await saved.close();
 		await jobs.dispose();
 	});
 

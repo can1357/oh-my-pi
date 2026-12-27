@@ -3529,6 +3529,9 @@ export class SessionManager {
 		const oldSessionFile = this.#sessionFile;
 		const parentSessionId = this.#sessionId;
 		await this.#drainAndCloseWriter();
+		// The fork starts its own time; an open run's time up to here stays with this session. It counted on through
+		// every wait before, so save once nothing else is left to write, and again should that write take long too.
+		while (this.saveActiveTime()) await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
 		// The source file holds every entry already: copy its lines rather than serialize the history.
@@ -4404,11 +4407,13 @@ export class SessionManager {
 	/**
 	 * Save active time that no entry holds yet: a run that waited for a background job ends without writing one.
 	 * Kept off the branch, so the leaf stays where it is.
+	 * @returns whether an entry was written.
 	 */
-	saveActiveTime(): void {
-		if (!this.#persist || this.#activeTime.ms - this.#savedActiveMs() < UNSAVED_ACTIVE_MS) return;
+	saveActiveTime(): boolean {
+		if (!this.#persist || this.#released) return false;
+		if (this.#activeTime.ms - this.#savedActiveMs() < UNSAVED_ACTIVE_MS) return false;
 		// The first write to a session another process owns would move this one to a new file.
-		if (this.isOwnedElsewhere()) return;
+		if (this.isOwnedElsewhere()) return false;
 		const fields = this.#freshEntryFields();
 		this.#recordEntry({
 			type: "custom",
@@ -4416,6 +4421,7 @@ export class SessionManager {
 			...fields,
 			activeLeafId: fields.parentId,
 		});
+		return true;
 	}
 
 	#savedActiveMs(): number {
