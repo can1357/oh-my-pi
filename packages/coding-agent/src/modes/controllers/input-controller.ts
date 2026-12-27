@@ -3484,15 +3484,16 @@ export class InputController {
 		const signal = hold ? AbortSignal.any([hold.signal, timeout]) : timeout;
 		try {
 			load.progress(0.2);
-			const kept = await persistSessionMediaFile(absolutePath, "audio", this.ctx.sessionManager);
-			load.progress(0.5);
 			const prepared = await prepareAudioContent(absolutePath, {
 				signal,
-				sourcePath: kept?.url ?? absolutePath,
 				mimeType: mimeOverride,
+				waveform: true,
 			});
+			load.progress(0.5);
+			const kept = await persistSessionMediaFile(absolutePath, "audio", this.ctx.sessionManager);
+			const audio = { ...prepared.audio, sourcePath: kept?.url ?? absolutePath };
 			load.progress(0.95);
-			load.land(prepared.audio, prepared.meta.durationSec, absolutePath, prepared.waveform);
+			load.land(audio, prepared.meta.durationSec, absolutePath, prepared.waveform);
 		} catch (error) {
 			if (error instanceof AudioError) {
 				this.ctx.composer.insertText(pastedPath);
