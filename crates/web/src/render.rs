@@ -141,7 +141,7 @@ pub(crate) fn render_for_read(
 	let base = facts.base.as_ref().or(page_url);
 	let output = render_selection(&nodes, &facts, base, options);
 	let linked_document = if probe_documents && output.renders_to_nothing() {
-		facts.document_links.first().cloned()
+		facts.first_document.clone()
 	} else {
 		None
 	};
