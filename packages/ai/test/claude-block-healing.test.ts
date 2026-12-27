@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import {
 	type AuthCredential,
 	type AuthCredentialStore,
 	AuthStorage,
 	type StoredAuthCredential,
 } from "@oh-my-pi/pi-ai/auth-storage";
+import { UsageService } from "@oh-my-pi/pi-ai/auth/usage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { AUTH_BLOCK_SCOPE, serviceTierBlockScope } from "@oh-my-pi/pi-ai/auth/blocks";
 import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
@@ -279,18 +280,34 @@ describe("claude usage-block healing", () => {
 
 	it("waits for another Fast account when the only confirmed one is blocked during its usage read", async () => {
 		const fast = { serviceTier: "priority" } as const;
+		const selectionWaits = Promise.withResolvers<void>();
 		const h = await fixture(healthyReport(), fableScope, {
 			reports: [withFast(healthyReport(), true), healthyReport(), withFast(healthyReport(), true)],
 			seedBlock: false,
 			onUsage: async access => {
 				if (access === "access-1") h.blocks.set(`1:${AUTH_BLOCK_SCOPE}`, Date.now() + 60 * 60_000);
-				// Stay pending past the first non-waiting usage read so selection must
-				// choose to wait before this account's Fast entitlement is known.
-				if (access === "access-3") await Bun.sleep(25);
+				// Unanswered until selection chooses to wait for this account's Fast entitlement.
+				if (access === "access-3") await selectionWaits.promise;
 			},
 		});
+		const known = UsageService.prototype.known;
+		const knownSpy = vi.spyOn(UsageService.prototype, "known").mockImplementation(function (
+			this: UsageService,
+			provider,
+			credential,
+			options,
+		) {
+			const report = known.call(this, provider, credential, options);
+			if (options?.waitForRefresh) selectionWaits.resolve();
+			return report;
+		});
 
-		expect(await h.key(fable, "session", fast)).toBe("access-3");
+		try {
+			expect(await h.key(fable, "session", fast)).toBe("access-3");
+		} finally {
+			selectionWaits.resolve();
+			knownSpy.mockRestore();
+		}
 	});
 
 	it("does not treat a neighbor's Fast refusal as this account's after a removal", async () => {

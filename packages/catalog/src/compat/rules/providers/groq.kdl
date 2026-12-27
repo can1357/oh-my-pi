@@ -5,9 +5,10 @@ provider "groq" {
 	env "GROQ_API_KEY"
 
 	// Groq validates assistant message properties and refuses `reasoning_content`
-	// (400 "property 'reasoning_content' is unsupported"), so the Kimi lineage's
-	// tool-call replay field, real or the "." placeholder, is never sent here.
+	// (400 "property 'reasoning_content' is unsupported"), so Kimi reasoning is
+	// never replayed here.
 	requires-reasoning-content-for-tool-calls #false
+	replay-reasoning-content #false
 	thinking-mode "effort"
 	class "unknown" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
