@@ -374,7 +374,13 @@ export async function loadCapability<T>(
 	const cwd = options.cwd ?? getProjectDir();
 	const home = os.homedir();
 	const repoRoot = await findRepoRoot(cwd);
-	const ctx: LoadContext = { cwd, home, repoRoot };
+	const xdgConfigHome = process.env.XDG_CONFIG_HOME ?? "";
+	const ctx: LoadContext = {
+		cwd,
+		home,
+		repoRoot,
+		xdgConfigHome: path.isAbsolute(xdgConfigHome) ? xdgConfigHome : path.join(home, ".config"),
+	};
 	if (options.agentDir !== undefined) ctx.agentDir = options.agentDir;
 	if (options.extensionRoots !== undefined) ctx.extensionRoots = options.extensionRoots;
 	const providers = filterProviders(capability, options);
