@@ -55,6 +55,7 @@ import { $env, isBunTestRuntime, isInteractiveHost } from "@oh-my-pi/pi-utils/en
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
+import { isProjectTrusted } from "@oh-my-pi/pi-utils/project-trust";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -2918,7 +2919,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
 	const currentCostGate = (): CostGateApi | undefined => session?.costGate ?? options.costGate;
-	const enableLsp = options.enableLsp ?? !restrictToolNames;
+	// Language servers run project code themselves: build scripts, the workspace's own TypeScript.
+	const enableLsp = (options.enableLsp ?? !restrictToolNames) && isProjectTrusted();
 	const lspReadOnly = options.lspReadOnly ?? restrictToolNames;
 	// Every root owns its jobs and delivery sinks, even when another root is live.
 	// Children use the exact manager passed by their parent; the singleton remains

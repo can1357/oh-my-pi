@@ -1878,7 +1878,7 @@ export class SelectorController {
 				this.ctx.showWorking("maintenance", {
 					label: "Summarizing branch…",
 					startedAt: Date.now(),
-					interruptKey: this.ctx.maintenanceInterruptKey(),
+					interruptKey: this.ctx.viewInterruptKey(),
 				});
 			}
 			let result = await this.ctx.session.navigateTree(entryId, {
