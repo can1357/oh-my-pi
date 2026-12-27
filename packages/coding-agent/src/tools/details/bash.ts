@@ -71,8 +71,6 @@ export interface BashToolDetails {
 	 * the card follows the pipes and files it writes. Live frames only.
 	 */
 	job?: string;
-	/** Live ACP update only; completed results refer to released terminals. */
-	terminalId?: string;
 	service?: {
 		name: string;
 		state: string;

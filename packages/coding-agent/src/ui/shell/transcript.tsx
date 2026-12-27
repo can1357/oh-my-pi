@@ -224,8 +224,12 @@ export class Transcript {
 	/** Stage an authoritative replay, allowing its presenters to borrow unchanged rows from the parked document. */
 	stageRepair(): void {
 		this.stage();
+		this.#beginRepair(this.#parked.peek());
+	}
+
+	#beginRepair(blocks: readonly TranscriptBlock[]): void {
 		const candidates = new Map<string, Set<TranscriptBlock>>();
-		for (const block of this.#parked.peek()) {
+		for (const block of blocks) {
 			const keys = block[replayIdentity]?.();
 			if (keys === undefined || block.node.disposed) continue;
 			for (const key of typeof keys === "string" ? [keys] : keys) {
@@ -237,7 +241,39 @@ export class Transcript {
 		this.#repair = { candidates, borrowed: new Set(), finalizers: new Map() };
 	}
 
-	/** Whether the current replay may reuse parked blocks rather than remounting them. */
+	/**
+	 * Redraw the shown transcript in place, in one update: `replay` draws the history again and its
+	 * presenters take back the rows that did not change, so Tern is only told about the rest. Head
+	 * blocks stay on top and `live` blocks stay below them; `replay` places history between the two
+	 * with {@link setInsertionPoint}. Tern only (terminal scrollback is not rebuilt), and never while
+	 * {@link staged}.
+	 */
+	repairInPlace(live: ReadonlySet<TranscriptBlock>, replay: () => void): void {
+		batch(() => {
+			this.#nativeRuns.checkOrder = true;
+			const shown = this.#shown.take();
+			const previous = shown.filter(block => !block.head && !live.has(block));
+			this.#shown.push(
+				...shown.filter(block => block.head),
+				...shown.filter(block => !block.head && live.has(block)),
+			);
+			this.#beginRepair(previous);
+			const { borrowed, finalizers } = this.#repair!;
+			try {
+				replay();
+			} finally {
+				this.#repair = undefined;
+				for (const block of previous) if (!borrowed.has(block)) block.dispose();
+				// The replay itself may have removed a row it took back (a displaced todo snapshot).
+				for (const [block, { finish, cancel }] of finalizers) {
+					if (block.node.disposed) cancel?.();
+					else finish();
+				}
+			}
+		});
+	}
+
+	/** Whether the current replay may reuse the previous rows rather than remounting them. */
 	get repairing(): boolean {
 		return this.#repair !== undefined;
 	}
@@ -247,7 +283,7 @@ export class Transcript {
 		block[replayIdentity] = keys;
 	}
 
-	/** Append the first unclaimed parked block whose identity and presentation match this replayed row. */
+	/** Place the first unclaimed previous block whose identity and presentation match this replayed row, as {@link append} would. */
 	reuse(key: string, accepts: (block: TranscriptBlock) => boolean): TranscriptBlock | undefined {
 		const repair = this.#repair;
 		const candidates = repair?.candidates.get(key);
@@ -256,7 +292,8 @@ export class Transcript {
 			if (repair.borrowed.has(block) || block.node.disposed || !accepts(block)) continue;
 			candidates.delete(block);
 			repair.borrowed.add(block);
-			this.#blocks.push(block);
+			if (this.#insertionPoint) this.#blocks.insertBefore(this.#insertionPoint, block);
+			else this.#blocks.push(block);
 			return block;
 		}
 		return undefined;
@@ -449,6 +486,9 @@ export class Transcript {
 		untrack(() => buildTree(block.node));
 		runWithOwner(holds.owner, () =>
 			effect(() => {
+				if (holds.pending().some(pending => pending())) return;
+				// The change that released the last hold may bring content with holds of its own (a side answer's figures).
+				untrack(() => buildTree(block.node));
 				if (!holds.pending().some(pending => pending())) untrack(() => settleBlock(block));
 			}),
 		);

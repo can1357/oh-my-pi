@@ -169,9 +169,12 @@ pub fn search(
 #[derive(Clone, Debug)]
 pub struct Source {
 	/// Pattern text.
-	pub pattern:     String,
+	pub pattern:          String,
 	/// Case-insensitive matching.
-	pub ignore_case: bool,
+	pub ignore_case:      bool,
+	/// Why `pattern` is no valid regex, when the engine matches it as literal
+	/// text.
+	pub literal_fallback: Option<String>,
 }
 
 /// Options of a [`grep`] search.
@@ -252,9 +255,10 @@ impl GrepOptions {
 	/// # Errors
 	/// See [`Engine::compile`].
 	pub fn compile(pattern: String, ignore_case: bool, multiline: bool) -> Result<Self, String> {
-		let engine = Engine::compile(&pattern, ignore_case, multiline)?;
+		let (engine, literal_fallback) =
+			Engine::compile_with_fallback(&pattern, ignore_case, multiline)?;
 		Ok(Self {
-			source: Some(Source { pattern, ignore_case }),
+			source: Some(Source { pattern, ignore_case, literal_fallback }),
 			multiline,
 			..Self::new(Arc::new(engine))
 		})

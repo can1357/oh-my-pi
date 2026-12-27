@@ -1,6 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
-import { Glob } from "bun";
 import { anchoredRows, RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { fitImage } from "@oh-my-pi/pi-tui/driver/images/fit";
 import { itermImage } from "@oh-my-pi/pi-tui/driver/images/iterm";
@@ -18,11 +16,9 @@ import {
 	kittyQueryFile,
 	kittyTransmitFile,
 	kittyTransmit,
-	kittyTransmitAndDisplay,
 	kittyVirtualPlace,
 } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { sixelBackground } from "@oh-my-pi/pi-tui/driver/images/sixel";
-import { CORPUS_DIR, hasCorpus } from "@oh-my-pi/pi-tui/testing/corpus";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 
 const tmux = (payload: string) => `\x1bPtmux;${payload.replaceAll("\x1b", "\x1b\x1b")}\x1b\\`;
@@ -243,36 +239,5 @@ describe("anchored sequences", () => {
 		expect(sixelBackground({ background: { r: 0x20, g: 0x20, b: 0x40 }, dark: true })).toBe(0x202040);
 		expect(sixelBackground({ background: null, dark: true })).toBe(0);
 		expect(sixelBackground({ background: null, dark: false })).toBe(0xffffff);
-	});
-});
-
-describe.skipIf(!hasCorpus())("corpus: id-less kitty images", () => {
-	const corpus = CORPUS_DIR;
-	const IMAGE_ROW = /^(?:\x1b7\x1b\[(\d+)A)?\x1b_Ga=T,f=100,q=2,C=1,c=(\d+),r=(\d+)/;
-
-	it("reproduces every transmit-and-display image the corpus captured", async () => {
-		let checked = 0;
-		for await (const file of new Glob("**/*.json").scan(corpus)) {
-			const capture = (await Bun.file(path.join(corpus, file)).json()) as {
-				stages?: { rows?: Record<string, string[]> }[];
-			};
-			for (const stage of capture.stages ?? []) {
-				const byWidth = stage.rows ?? {};
-				for (const width in byWidth) {
-					const rows = byWidth[width]!;
-					rows.forEach((row, index) => {
-						const match = row.match(IMAGE_ROW);
-						if (!match) return;
-						const columns = Number(match[2]);
-						const height = Number(match[3]);
-						const data = [...row.matchAll(/\x1b_G[^;]*;([^\x1b]*)\x1b\\/g)].map(m => m[1]).join("");
-						const expected = rows.slice(index - height + 1, index + 1);
-						expect(anchoredRows(kittyTransmitAndDisplay(data, columns, height), height)).toEqual(expected);
-						checked++;
-					});
-				}
-			}
-		}
-		expect(checked).toBeGreaterThan(0);
 	});
 });

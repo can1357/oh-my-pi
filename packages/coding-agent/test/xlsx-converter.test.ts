@@ -60,4 +60,27 @@ describe("XlsxConverter", () => {
 		const { markdown } = await new XlsxConverter().convert(input, { extension: ".xlsx" });
 		expect(markdown).toBe("## Data\n\n|  001 & true | part two  |\n| --- | --- |\n| FALSE |  |");
 	});
+
+	it("reads parts that bind the SpreadsheetML and relationship namespaces to other prefixes (issue #23567)", async () => {
+		const bytes = await encodeArchive("zip", [
+			[
+				"xl/workbook.xml",
+				`<x:workbook xmlns:x="${NS}" xmlns:rel="${REL_NS}"><x:sheets><x:sheet name="Demo" sheetId="1" rel:id="rId1"/></x:sheets></x:workbook>`,
+			],
+			[
+				"xl/_rels/workbook.xml.rels",
+				`<pr:Relationships xmlns:pr="http://schemas.openxmlformats.org/package/2006/relationships"><pr:Relationship Id="rId1" Type="${REL_NS}/worksheet" Target="worksheets/sheet1.xml"/></pr:Relationships>`,
+			],
+			["xl/sharedStrings.xml", `<s:sst xmlns:s="${NS}"><s:si><s:t>shared</s:t></s:si></s:sst>`],
+			[
+				"xl/worksheets/sheet1.xml",
+				// `row` declares a default namespace: its unprefixed descendants inherit it, prefixed ones keep `x:`.
+				`<x:worksheet xmlns:x="${NS}"><x:sheetData><row xmlns="${NS}" r="1"><c t="inlineStr"><is><t>HELLO</t></is></c><x:c t="s"><x:v>0</x:v></x:c></row></x:sheetData></x:worksheet>`,
+			],
+		]);
+
+		const { markdown } = await new XlsxConverter().convert(Buffer.from(bytes), { extension: ".xlsx" });
+
+		expect(markdown).toBe("## Demo\n\n| HELLO | shared |\n| --- | --- |");
+	});
 });
