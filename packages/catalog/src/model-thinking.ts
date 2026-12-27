@@ -79,17 +79,43 @@ export function clampThinkingLevelForModel<TApi extends Api>(
 		return undefined;
 	}
 
-	const levels = getSupportedEfforts(model);
-	if (levels.includes(requested)) {
-		return requested;
-	}
+	const served = resolveServedEffortForModel(model, requested);
+	if (served !== undefined) return served;
 
 	if (requested === Effort.Persistent) {
+		const levels = getSupportedEfforts(model);
 		const fallback = model.thinking?.defaultLevel;
 		return fallback !== undefined && levels.includes(fallback) ? fallback : undefined;
 	}
 
 	return resolveEffortCeilingForModel(model, requested) ?? minimumSupportedEffort(model);
+}
+
+/**
+ * Returns the served effort `requested` maps to: itself when the model serves
+ * it, or its explicit effort alias when `requested` is unserved and the alias
+ * targets a served tier. Unlike {@link clampThinkingLevelForModel}, unsupported
+ * levels return undefined instead of stepping down or rounding to the floor.
+ */
+export function resolveServedEffortForModel<TApi extends Api>(
+	model: ApiModel<TApi> | undefined,
+	requested: Effort | undefined,
+): Effort | undefined {
+	if (!model?.reasoning || requested === undefined) return undefined;
+	const levels = getSupportedEfforts(model);
+	if (levels.includes(requested)) return requested;
+	if (requested === Effort.Persistent) return undefined;
+	const effortMap = model.thinking?.effortMap;
+	const aliased = effortMap?.[requested] as Effort | undefined;
+	if (
+		aliased !== undefined &&
+		aliased !== Effort.Persistent &&
+		levels.includes(aliased) &&
+		(effortMap![aliased] ?? aliased) === aliased
+	) {
+		return aliased;
+	}
+	return undefined;
 }
 
 /**
@@ -111,16 +137,8 @@ export function resolveEffortCeilingForModel<TApi extends Api>(
 	if (levels.length === 0) return undefined;
 	if (levels.includes(ceiling)) return ceiling;
 	if (ceiling === Effort.Persistent) return levels.findLast(level => level !== Effort.Persistent);
-	const effortMap = model.thinking?.effortMap;
-	const aliased = effortMap?.[ceiling] as Effort | undefined;
-	if (
-		aliased !== undefined &&
-		aliased !== Effort.Persistent &&
-		levels.includes(aliased) &&
-		(effortMap![aliased] ?? aliased) === aliased
-	) {
-		return aliased;
-	}
+	const aliased = resolveServedEffortForModel(model, ceiling);
+	if (aliased !== undefined) return aliased;
 	const ceilingIndex = STANDARD_EFFORTS.indexOf(ceiling);
 	if (ceilingIndex === -1) return undefined;
 	let resolved: Effort | undefined;
