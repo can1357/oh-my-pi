@@ -89,7 +89,7 @@
 ### Fixed
 
 - The agent no longer loses your answers to `ask` forms after `/shake` or automatic shake and Spotlight compaction, which could make it ask the same questions again ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
-- Fixed language servers indexing filesystem, temporary-directory, or non-repository home roots, including symlink aliases and later workspace-folder additions; file-targeted requests and edits from those directories now use the file's nearest project, while home-directory Git repositories remain supported ([#19920](https://github.com/can1357/oh-my-pi/pull/19920) by [@Xytronix](https://github.com/Xytronix))
+- Fixed language servers indexing the whole filesystem, temp directory or home directory when omp starts there; they now use the edited file's own project ([#19920](https://github.com/can1357/oh-my-pi/pull/19920) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `lsp` `rename_file` leaving imports unchanged when the language server's root marker is only in a nested directory ([#19920](https://github.com/can1357/oh-my-pi/pull/19920) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.14] - 2026-12-24
