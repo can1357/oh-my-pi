@@ -131,16 +131,18 @@ describe("dictation through a Tern viewer", () => {
 	});
 
 	test("an endpoint change stops delivery instead of moving the microphone", async () => {
-		const p = pane();
-		const { opening, stream } = p.start();
-		p.reply({ r: "mic-open", stream, rate: 16000 });
-		await opening;
-		p.event({ ev: "audio-endpoints", active: other.id, endpoints: [other] });
-		p.event({ ev: "mic-audio", stream, pcm: "AAA=", level: 0 });
-		expect(p.audio.mock.calls.map(([error]) => error?.message)).toEqual([
-			"The recording viewer is no longer available",
-		]);
-		expect(p.queries()[1]).toEqual({ q: "mic-close", stream });
+		for (const endpoints of [[other], [other, viewer]]) {
+			const p = pane();
+			const { opening, stream } = p.start();
+			p.reply({ r: "mic-open", stream, rate: 16000 });
+			await opening;
+			p.event({ ev: "audio-endpoints", active: other.id, endpoints });
+			p.event({ ev: "mic-audio", stream, pcm: "AAA=", level: 0 });
+			expect(p.audio.mock.calls.map(([error]) => error?.message)).toEqual([
+				"The recording viewer is no longer available",
+			]);
+			expect(p.queries()[1]).toEqual({ q: "mic-close", stream });
+		}
 	});
 
 	test("a device that fails mid-recording reports why", async () => {
@@ -163,6 +165,59 @@ describe("dictation through a Tern viewer", () => {
 			if (lose === "ended") p.event({ ev: "mic-ended", stream, error: "device disconnected" });
 			else vi.advanceTimersByTime(5_000);
 			await expect(drain).rejects.toThrow(lose === "ended" ? "device disconnected" : "did not finish");
+		}
+	});
+
+	test("another viewer taking over after key-up does not cost the last packets", async () => {
+		const p = pane();
+		const { opening, stream } = p.start();
+		p.reply({ r: "mic-open", stream, rate: 16000 });
+		const drain = (await opening).stop();
+		p.event({ ev: "audio-endpoints", active: other.id, endpoints: [other, viewer] });
+		p.event({ ev: "mic-audio", stream, pcm: "AEA=", level: 0.5 });
+		p.event({ ev: "audio-endpoints", endpoints: [other, viewer] });
+		p.event({ ev: "mic-audio", stream, pcm: "AMA=", level: 0.5 });
+		p.reply({ r: "mic-close", stream });
+		await drain;
+		expect(p.audio.mock.calls.map(([error, data]) => [error, ...data])).toEqual([
+			[null, 0.5],
+			[null, -0.5],
+		]);
+		expect(p.queries()).toHaveLength(2);
+	});
+
+	test("a viewer that disappears after key-up ends the drain at once", async () => {
+		vi.useFakeTimers();
+		const p = pane();
+		const { opening, stream } = p.start();
+		p.reply({ r: "mic-open", stream, rate: 16000 });
+		const drain = (await opening).stop();
+		p.event({ ev: "audio-endpoints", active: other.id, endpoints: [other] });
+		vi.advanceTimersByTime(5_000);
+		await expect(drain).rejects.toThrow("The recording viewer is no longer available");
+		expect(p.queries()).toHaveLength(2);
+	});
+
+	test("neither a takeover nor a late suspend extends the drain", async () => {
+		vi.useFakeTimers();
+		for (const during of ["takeover", "suspend"]) {
+			const p = pane();
+			const { opening, stream } = p.start();
+			p.reply({ r: "mic-open", stream, rate: 16000 });
+			const ended = vi.fn((_error: Error) => {});
+			const drain = Promise.resolve((await opening).stop()).catch(ended);
+			vi.advanceTimersByTime(4_900);
+			if (during === "takeover") p.event({ ev: "audio-endpoints", active: other.id, endpoints: [other, viewer] });
+			else void p.link.release();
+			vi.advanceTimersByTime(99);
+			for (let i = 0; i < 5; ++i) await Promise.resolve();
+			expect(ended).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+			for (let i = 0; i < 5; ++i) await Promise.resolve();
+			expect(ended.mock.calls.map(([error]) => error.message)).toEqual([
+				"The Tern viewer did not finish sending the recording",
+			]);
+			await drain;
 		}
 	});
 

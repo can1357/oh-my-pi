@@ -141,7 +141,8 @@ function openStream(
 		});
 		const lost = new Error(RELEASED);
 		// After key-up the last packets are already on their way: keep them, within the shorter limit.
-		if (phase === "closing") clearTimeout(timer);
+		// The drain keeps its own deadline, so a late release cannot extend it.
+		if (phase === "closing") timer.unref();
 		else finish(lost, true);
 		const limit = setTimeout(() => {
 			finish(lost);
@@ -172,8 +173,13 @@ function openStream(
 		});
 	});
 	const offEvent = link.onEvent(event => {
-		if ((event.ev === "audio-endpoints" || event.ev === "features") && !available(link, endpoint)) {
-			return finish(new Error("The recording viewer is no longer available"), true);
+		if (event.ev === "audio-endpoints" || event.ev === "features") {
+			// After key-up only the last packets are missing: they still come from a viewer that is no longer active.
+			const usable =
+				phase === "closing"
+					? link.audioEndpoints()?.endpoints.some(e => e.id === endpoint)
+					: available(link, endpoint);
+			if (!usable) return finish(new Error("The recording viewer is no longer available"), true);
 		}
 		if (event.ev === "mic-ended" && event.stream === stream) return finish(new Error(event.error));
 		if (event.ev !== "mic-audio" || event.stream !== stream || phase === "opening") return;
