@@ -333,6 +333,7 @@ describe("archive activity", () => {
 		expect(comma).toContain("now the tests");
 		for (const range of ["1-2", "-2--1"]) expect(await read(range)).toBe(comma);
 		await expect(read("1-")).rejects.toThrow("range like 3-5");
+		await expect(read("1,3,5")).rejects.toThrow(/turns=1,3 includes turn 2.*separate reads/);
 	});
 
 	it("tool-run SDK transcript snapshots omit private text while native replay and ordinary display still see the archive", async () => {

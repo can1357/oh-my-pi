@@ -34,6 +34,7 @@ import {
 	type TranscriptViewOptions,
 	withoutThinkingDetail,
 } from "../session/transcript-view";
+import { parseTurns } from "./transcript-turns";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -95,15 +96,6 @@ function parseBudget(text: string): number {
 	return value;
 }
 
-/** `3` (one turn), `3-5` or `3,5` (inclusive); negatives count back from the last turn. */
-function parseTurns(text: string): number | [number, number] {
-	const match = /^(-?\d+)(?:[-,](-?\d+))?$/.exec(text.trim());
-	if (!match) {
-		throw new Error(`Invalid session:// turns "${text}". Expected a turn or range like 3-5 or -3,-1.`);
-	}
-	return match[2] === undefined ? Number(match[1]) : [Number(match[1]), Number(match[2])];
-}
-
 function sessionViewOptions(url: InternalUrl, title: string): TranscriptViewOptions {
 	const detail = url.searchParams.get("detail");
 	const budget = url.searchParams.get("budget");
@@ -111,7 +103,7 @@ function sessionViewOptions(url: InternalUrl, title: string): TranscriptViewOpti
 	return {
 		budget: budget === null ? Number.POSITIVE_INFINITY : parseBudget(budget),
 		detail: detail !== null ? parseDetail(detail) : budget !== null ? "auto" : COMPLETE_DETAIL,
-		turns: turns !== null ? parseTurns(turns) : undefined,
+		turns: turns !== null ? parseTurns("session", turns) : undefined,
 		window: undefined,
 		title,
 	};

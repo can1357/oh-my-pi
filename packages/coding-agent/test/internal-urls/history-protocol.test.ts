@@ -349,7 +349,8 @@ describe("history:// protocol", () => {
 			expect(both).toContain("second ask");
 			for (const range of ["1-2", "-2--1"]) expect(await read(`turns=${range}`)).toBe(both);
 			expect(await read("turns=2-2")).not.toContain("first ask");
-			for (const malformed of ["1-", "1-2-3", "1,2,3"]) {
+			await expect(read("turns=1,3,5")).rejects.toThrow(/turns=1,3 includes turn 2.*separate reads/);
+			for (const malformed of ["1-", "1-2-3"]) {
 				await expect(read(`turns=${malformed}`)).rejects.toThrow("a turn or a range like 3-5");
 			}
 		}
