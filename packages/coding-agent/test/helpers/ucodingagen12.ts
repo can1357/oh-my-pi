@@ -90,7 +90,13 @@ export async function startHost(ctx: InteractiveModeContext) {
 		};
 		if (name !== undefined) {
 			socket.onOpen = () =>
-				socket.send({ t: "hello", proto: COLLAB_PROTO, name, writeToken: writer ? writeToken : undefined, reportsShown });
+				socket.send({
+					t: "hello",
+					proto: COLLAB_PROTO,
+					name,
+					writeToken: writer ? writeToken : undefined,
+					reportsShown,
+				});
 		}
 		socket.connect();
 		return { socket, frames };
