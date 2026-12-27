@@ -605,9 +605,11 @@ describe("BtwController", () => {
 		expect(prompt).toHaveBeenCalledTimes(1);
 		expect(prompt.mock.calls[0]?.[0]).toContain("Q: Why?\n\nA: Because.");
 		// Sent as a `btw → main` steer, never as a user prompt that could expand as a command or template.
+		// The answer may quote what the side turn's tools read, so only the question counts as the user's request.
 		expect(prompt.mock.calls[0]?.[1]).toMatchObject({
 			customType: BTW_INJECT_MESSAGE_TYPE,
 			streamingBehavior: "steer",
+			details: { request: "Why?" },
 		});
 		expect(note.menu).not.toContain("btw-steer");
 		expect(note.clicks("btw-steer")).toEqual([]);
@@ -622,6 +624,7 @@ describe("BtwController", () => {
 		await drain();
 		expect(prompt).toHaveBeenCalledTimes(2);
 		expect(prompt.mock.calls[1]?.[0]).toContain("Q: Why?\n\nA: Because.\n\nQ: And then?\n\nA: Because.");
+		expect(prompt.mock.calls[1]?.[1]).toMatchObject({ details: { request: "Why?\n\nAnd then?" } });
 	});
 
 	it("in Tern branches a completed answer from its note's menu, leaving plain b to the composer", async () => {

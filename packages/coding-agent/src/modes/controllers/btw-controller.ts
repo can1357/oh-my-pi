@@ -11,6 +11,7 @@ import {
 } from "../../session/agent-session-handle";
 import type { DroppedPrompt } from "../../session/agent-session-types";
 import {
+	type BtwConversation,
 	type BtwHistoryRecord,
 	type BtwHistoryTurn,
 	BtwHistoryStore,
@@ -1301,7 +1302,7 @@ export class BtwController {
 	}
 
 	/** The topic's questions and answers, from its first turn to the last one in `record`. */
-	#conversation(record: BtwHistoryRecord): string | undefined {
+	#conversation(record: BtwHistoryRecord): BtwConversation | undefined {
 		return formatBtwConversation(record, (turn, index) =>
 			index === 0 && record.title ? record.title : btwQuestionText(turn),
 		);
@@ -1314,9 +1315,8 @@ export class BtwController {
 		const key = getBtwTurnKey(record);
 		this.#steers.set(key, "sending");
 		this.#bumpCard(record.id);
-		const text = renderBtwSteerPrompt(conversation);
 		await this.#sendToMain(
-			text,
+			renderBtwSteerPrompt(conversation.text),
 			`steer:${key}`,
 			(sent, reason) => {
 				if (sent) this.#steers.set(key, "sent");
@@ -1328,7 +1328,8 @@ export class BtwController {
 			},
 			() => this.#steers.delete(key),
 			undefined,
-			{ request: text },
+			// The answers are the side model's and may quote what its tools read: the user asked only the questions.
+			{ request: conversation.questions },
 		);
 	}
 
@@ -2125,7 +2126,7 @@ export class BtwController {
 			}
 			case "btw-copy-conversation": {
 				const conversation = this.#conversation(record);
-				if (conversation !== undefined) void this.#copyAnswer(conversation, undefined, "conversation");
+				if (conversation !== undefined) void this.#copyAnswer(conversation.text, undefined, "conversation");
 				return;
 			}
 			case "btw-inject":

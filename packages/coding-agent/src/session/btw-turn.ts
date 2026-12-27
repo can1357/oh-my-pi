@@ -26,7 +26,7 @@ export interface BtwTurnStart {
  */
 const BTW_READ_TOOLS = ["read", "grep", "glob", "find", "ast_grep", "lsp", "web_search"] as const;
 
-/** The message that steers the main session with a topic's conversation (`formatBtwConversation`'s text). */
+/** The message that steers the main session with a topic's conversation ({@link BtwConversation.text}). */
 export function renderBtwSteerPrompt(conversation: string): string {
 	return prompt.render(btwSteerPrompt, { conversation });
 }
