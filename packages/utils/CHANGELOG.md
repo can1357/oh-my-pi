@@ -2,12 +2,15 @@
 
 ## [Unreleased]
 
-## [19.8.15] - 2026-12-27
-
 ### Added
 
 - Exported `isCompressedArchiveFormat`, `isSingleStreamMember`, `SINGLE_STREAM_EXTENSION_ALTERNATION`, and `ArchiveReader.singleStreamMemberPath` from `@oh-my-pi/pi-utils/ar` ([#24360](https://github.com/can1357/oh-my-pi/pull/24360) by [@eggpeat](https://github.com/eggpeat))
 - Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+
+## [19.8.15] - 2026-12-27
+
+### Added
+
 - Added `isProjectTrusted()` to check whether a project is trusted and `distrustProject()` to revoke that trust.
 - Added `configBaseDir()` to get the base configuration directory.
 - Added `LRUCache.entries()` to iterate over cached key-value pairs ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix)).
