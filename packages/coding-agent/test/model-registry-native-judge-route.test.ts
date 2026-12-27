@@ -25,6 +25,7 @@ const ROOTS: Record<JudgmentApi, string> = {
 	"google-decisions": "https://native.invalid/v1beta",
 	"liquid-systemone": "https://native.invalid/liquid",
 	"nace-systemone": "https://native.invalid/nace",
+	"ollama-systemone": "https://native.invalid/ollama",
 	"subq-systemone": "https://native.invalid/subq",
 	"stencil-systemone": "https://native.invalid/stencil",
 };

@@ -548,6 +548,7 @@ Open `/models` → **Roles** → **Judge** to declare native judge routes withou
 | Workers AI SystemOne | `workers-ai-systemone` | `/{model}` (root `https://api.cloudflare.com/client/v4/accounts/<account>/ai/run`) |
 | Liquid SystemOne | `liquid-systemone` | `/decisions/v1/systemone` |
 | Nace SystemOne | `nace-systemone` | `/v1/systemone` |
+| Ollama SystemOne | `ollama-systemone` | `/v1/systemone` (root `http://127.0.0.1:11434` or `https://ollama.com`) |
 | SubQ SystemOne | `subq-systemone` | `/v1/systemone` (root `https://api.subq.ai`) |
 | Stencil SystemOne | `stencil-systemone` | `/v1/systemone` (root `https://cloud.stencil.so`) |
 

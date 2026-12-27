@@ -367,6 +367,8 @@ export const naceWire: JudgmentWire = {
  * https://docs.ollama.com/api/systemone
  */
 export const ollamaWire: JudgmentWire = {
+	label: "Ollama SystemOne",
+	path: "/v1/systemone",
 	// A provider base URL override may name the OpenAI-compatible `/v1` or native `/api` root;
 	// System One sits at the server root's `/v1`.
 	target: (baseUrl, _model, key) => ({ url: `${baseUrl.replace(/\/(?:v1|api)$/, "")}/v1/systemone`, token: key }),
