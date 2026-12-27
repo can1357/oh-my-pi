@@ -64,6 +64,29 @@ fn nested_script_resolves_its_own_directory() {
 	);
 }
 
+/// A bare script operand missing from the cwd is looked up in the command's
+/// `PATH`, keeping `$0`; zsh does so only under `pathscript`.
+#[test]
+fn nested_script_is_found_on_the_command_path() {
+	let fs = MemFs::new();
+	fs.add_file("/tools/probe.sh", b"echo \"$0 ${BASH_SOURCE[0]}\"\n", 0o644);
+	fs.add_file("/tools/hi.sh", b"echo hi\n", 0o644);
+	fs.add_file("/tools/local.sh", b"echo wrong\n", 0o644);
+	fs.add_file("/local.sh", b"echo local\n", 0o644);
+	let script = b"PATH=/tools bash probe.sh; PATH=/tools sh probe.sh; PATH=/tools bash local.sh
+		PATH=/tools zsh -o pathscript hi.sh; PATH=/tools zsh hi.sh 2>/dev/null; echo $?
+		PATH=/tools bash ./hi.sh";
+	let out = run_script(FakeHost::new().with_fs(fs), script, &[], Fault::None);
+	assert_eq!(
+		(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr), out.status),
+		(
+			"probe.sh /tools/probe.sh\nprobe.sh /tools/probe.sh\nlocal\nhi\n127\n".into(),
+			"bash: ./hi.sh: No such file or directory\n".into(),
+			127
+		)
+	);
+}
+
 /// The nested shell's exit status (after its EXIT trap) is the command's;
 /// the trap runs on `exit`, `set -e` and at the end of its input alike.
 #[test]
