@@ -250,10 +250,12 @@ fn a_spare_runs_every_kind_of_program_as_a_fresh_interpreter() {
 fn a_served_job_keeps_the_agents_pythonunbuffered_to_itself() {
 	let Some(python) = python() else { return };
 	let _spares = SPARES.lock();
-	let hook =
-		concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/coding-agent/src/eval/touch-hook");
+	// Read at run time: compiled in, it would tie the test binary to its checkout
+	// and compile caches could not share it.
+	let shell = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+	let hook = format!("{shell}/../../packages/coding-agent/src/eval/touch-hook");
 	let job_env = env(&[
-		("PYTHONPATH", hook),
+		("PYTHONPATH", &hook),
 		("PYTHONUNBUFFERED", "2"),
 		("PYTHONDONTWRITEBYTECODE", "1"),
 		("LC_CTYPE", "en_US.UTF-8"),
