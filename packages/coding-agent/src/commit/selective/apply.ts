@@ -136,7 +136,7 @@ export async function commitSelection(
 				)
 				.join("; ");
 			throw new Error(
-				`Refusing to commit: ${details.map(describe).join(", ")} hold rewrites of in-scope lines that are not selected, so committing now would silently drop them. ${guides} — or pass allowReview: true to commit without them.`,
+				`Refusing to commit: ${details.map(describe).join(", ")} hold rewrites of in-scope lines that are not selected, so committing now would silently drop them. ${guides} — or pass allowReview (allow_review in Python) to commit without them.`,
 			);
 		}
 	}
