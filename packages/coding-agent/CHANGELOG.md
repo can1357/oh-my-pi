@@ -20,7 +20,7 @@
 
 ### Fixed
 
-- Inline reply and HTML-form images over 20 MiB are now rejected, special files are refused, and form image loads time out or stop when the form closes ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Inline reply and HTML-form images over 20 MiB are now rejected, special files are refused, and form image loads time out or stop when the form closes ([#24631](https://github.com/can1357/oh-my-pi/pull/24631) by [@eggpeat](https://github.com/eggpeat))
 - An aside or `/btw` follow-up no longer loses the earlier questions and answers of its side conversation after one of them fails or is stopped, or after a restart.
 - omp no longer starts another background daemon while the last one it started is still hanging, which could pile up thousands of processes; the error names the hung process ([#24061](https://github.com/can1357/oh-my-pi/issues/24061))
 - `/compact spotlight` asks for Spotlight access again after a refusal, instead of failing for up to six hours after you get access ([#24537](https://github.com/can1357/oh-my-pi/issues/24537))
