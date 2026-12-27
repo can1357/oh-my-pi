@@ -1014,20 +1014,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			: undefined;
 	}
 	/**
-	 * Where the fixed guard rules see `command` start: the session cwd. A leading `cd ... &&` that
-	 * execution hoists onto a target with no host directory the guard can place (an internal URL such
-	 * as `local://notes`, or one execution cannot resolve, such as `@local://notes`) leaves the
-	 * probing rules an unknown starting directory ({@link GuardScope.cwdStandIn}).
+	 * Where the fixed guard rules see `command` start: the session cwd, and after a leading `cd` that
+	 * execution hoists (`cd ... &&`, or `cd ...;` onto an existing directory), the directory execution
+	 * resolves its target to ({@link GuardScope.hoistedCwd}). A `cd ... &&` onto a target with no host
+	 * directory the guard can place (an internal URL such as `local://notes`, or one execution cannot
+	 * resolve, such as `@local://notes`) leaves the probing rules an unknown starting directory
+	 * ({@link GuardScope.cwdStandIn}).
 	 */
 	#guardScope(command: string): GuardScope {
 		const scope: GuardScope = { cwd: this.session.cwd ?? process.cwd(), home: os.homedir() };
 		const cd = extractLeadingCdTarget(command);
-		if (cd?.separator !== "&&") return scope;
+		if (!cd) return scope;
 		try {
-			resolveShellDirectory(cd.path, scope.cwd);
-			return scope;
+			const hoistedCwd = path.resolve(resolveShellDirectory(cd.path, scope.cwd));
+			if (cd.separator === ";" && !fs.statSync(hoistedCwd, { throwIfNoEntry: false })?.isDirectory()) return scope;
+			return { ...scope, hoistedCwd };
 		} catch {
-			return { ...scope, cwdStandIn: true };
+			return cd.separator === "&&" ? { ...scope, cwdStandIn: true } : scope;
 		}
 	}
 	/**

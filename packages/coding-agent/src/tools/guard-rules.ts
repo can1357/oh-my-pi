@@ -106,6 +106,7 @@ import {
 	resolveShellWordPath,
 	type ShellCommand,
 	type ShellLine,
+	type ShellScope,
 	shellPositionalArgs,
 	type SucceededLink,
 } from "./shell-tokenize";
@@ -120,9 +121,8 @@ export interface GuardHit {
 }
 
 /** Where a call runs: its working directory and the home directory `~` names. */
-export interface GuardScope {
+export interface GuardScope extends ShellScope {
 	cwd: string;
-	home: string;
 	/**
 	 * Set when `cwd` only stands in for a directory the guard cannot place, such as the target of a
 	 * leading bash `cd` that is an internal URL or does not resolve: the probing rules then start from
@@ -2741,7 +2741,7 @@ function pipelineProbes(
 	options: ShellGuardOptions,
 ): (index: number) => GuardHit | undefined {
 	const budget = options.budget ?? new GuardProbeBudget();
-	const key = `${scope.cwd}\0${scope.cwdStandIn === true}\0${scope.home}\0${command}`;
+	const key = `${scope.cwd}\0${scope.hoistedCwd ?? ""}\0${scope.cwdStandIn === true}\0${scope.home}\0${command}`;
 	let kept = budget.results.get(key);
 	if (!kept) {
 		kept = new Map();

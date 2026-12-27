@@ -610,6 +610,11 @@ export interface SucceededLink {
 export interface ShellScope {
 	cwd: string | undefined;
 	home: string;
+	/**
+	 * Where the line's leading `cd` leads, set when execution takes that `cd` off the line and resolves
+	 * its target itself ({@link extractLeadingCdTarget}). It expands a quoted `~`, which the shell does not.
+	 */
+	hoistedCwd?: string;
 }
 
 /** A command line as {@link parseShellCommands} reads it. */
@@ -1506,7 +1511,9 @@ export function parseShellCommands(command: string, scope: ShellScope): ShellLin
 	};
 	const endPipeline = () => {
 		if (stages > 0) pipelines.push(pipeline);
-		if (stages === 1 && last && !last.spawned && Object.hasOwn(DIRECTORY_CHANGERS, last.argv[0])) {
+		if (stages === 1 && pipelines.length === 1 && scope.hoistedCwd !== undefined) {
+			dirs = { cwd: boundedDirectory(scope.hoistedCwd), previous: dirs.cwd, stack: undefined };
+		} else if (stages === 1 && last && !last.spawned && Object.hasOwn(DIRECTORY_CHANGERS, last.argv[0])) {
 			dirs = changeDirectory(last, dirs, scope.home);
 		} else if (stages === 1 && (changesShell || (last && Object.hasOwn(SHELL_EVALUATORS, last.argv[0])))) {
 			dirs = UNKNOWN_DIRECTORIES;
