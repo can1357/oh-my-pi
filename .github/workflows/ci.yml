@@ -873,13 +873,6 @@ jobs:
            if: matrix.platform == 'win32' && needs.release_metadata.outputs.signing != 'skip'
            continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
            run: bun scripts/codesign.ts sign "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
-         - name: Upload embedded Windows native addon
-           if: matrix.platform == 'win32'
-           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-           with:
-              name: natives-release-${{ matrix.target_id }}
-              path: packages/natives/native/pi_natives.${{ matrix.native_targets }}.node
-              if-no-files-found: error
          # macOS native addons must be Developer ID-signed and notarized
          # before being embedded: the standalone binary extracts the addon to
          # disk at runtime, and a browser-spawned native host can be the
@@ -897,6 +890,14 @@ jobs:
               APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
               APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
            run: bash scripts/ci-macos-sign.sh "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
+         # The npm leaves ship these exact signed bytes (release_native_leaves).
+         - name: Upload embedded native addon
+           if: matrix.platform != 'linux'
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: natives-release-${{ matrix.target_id }}
+              path: packages/natives/native/pi_natives.${{ matrix.native_targets }}.node
+              if-no-files-found: error
          - name: Build release binary
            env:
               RELEASE_TARGETS: ${{ matrix.target_id }}
@@ -1160,6 +1161,8 @@ jobs:
       permissions:
          id-token: write
          contents: read
+      env:
+         MACOS_SIGNING: ${{ secrets.APPLE_CERTIFICATE_P12 != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER_ID != '' && secrets.APPLE_API_KEY != '' }}
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -1200,14 +1203,27 @@ jobs:
            uses: ./.github/actions/native-artifacts
            with:
               targets: linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64
-         # The exact addons release_binary's Windows legs embedded: signed there
-         # after the same stamp, when signing succeeded.
-         - name: Install the embedded Windows native addons
+         # The exact addons release_binary's Windows and macOS legs embedded:
+         # signed there after the same stamp, when signing succeeded.
+         - name: Install the embedded Windows and macOS native addons
            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
            with:
-              pattern: natives-release-win32-*
+              pattern: natives-release-*
               path: packages/natives/native
               merge-multiple: true
+         # release_smoke checks the signature itself on macOS; this only catches
+         # the unsigned build of the addon reaching npm. A Developer ID signature
+         # embeds its certificate, whose name an ad-hoc one lacks.
+         - name: Assert the macOS addons are the signed ones
+           if: ${{ env.MACOS_SIGNING == 'true' }}
+           run: |
+              for tag in darwin-x64 darwin-arm64; do
+                addon="packages/natives/native/pi_natives.$tag.node"
+                if ! grep -qaF 'Developer ID Application: ' "$addon"; then
+                  echo "::error::$addon carries no Developer ID signature"
+                  exit 1
+                fi
+              done
          - name: Publish native leaf packages
            env:
               # Fallback auth: setup-node wrote an .npmrc referencing
