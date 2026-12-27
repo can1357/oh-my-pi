@@ -122,11 +122,12 @@ const PRESS_NEEDS_DEFAULT_ACTION: u32 = 35;
 /// empty `AXLanguage`, which web content inherits, tells the two apart. A
 /// disabled element is left to the press, which refuses it.
 pub(super) fn drops_press(element: &AXUIElement) -> bool {
-	copy_string(element, "AXLanguage").is_some_and(|language| language.is_empty())
-		&& element_pid(element)
-			.ok()
-			.and_then(process::electron_major)
-			.is_some_and(|major| major >= PRESS_NEEDS_DEFAULT_ACTION)
+	// Read from the bundle, so a press in any other app asks that app nothing.
+	element_pid(element)
+		.ok()
+		.and_then(process::electron_major)
+		.is_some_and(|major| major >= PRESS_NEEDS_DEFAULT_ACTION)
+		&& copy_string(element, "AXLanguage").is_some_and(|language| language.is_empty())
 		&& text_surface(element) == TextSurface::Web
 		&& copy_bool(element, "AXEnabled") != Some(false)
 		&& copy_strings_from_action_names(element)
