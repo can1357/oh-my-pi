@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { clearClaudePluginRootsCache } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import {
@@ -455,4 +456,250 @@ describe("marketplace cache and legacy runtime state", () => {
 			publication.mockRestore();
 		}
 	});
+
+	for (const [rename, RENAMED] of [
+		["a package rename", "hello-plugin-renamed"],
+		["a case-only package rename", "Hello-Plugin"],
+	]) {
+		describe(`a same-version reinstall with ${rename}`, () => {
+			const RENAMED_COMMAND = "marketplace-regression-renamed";
+			const FEATURES = ["fixture-feature"];
+			const INTERRUPTION = "test interruption during a runtime rename";
+
+			type FsWrite = "rename" | "symlink" | "unlink";
+			/** One filesystem write, matched by the path it creates or removes. */
+			interface Step {
+				name: string;
+				write: FsWrite;
+				at: (file: string) => boolean;
+			}
+
+			const renamedLink = () => path.join(path.dirname(link), RENAMED);
+			const runtimeLinks = (runtimeRoot: string) => fs.readdirSync(path.join(runtimeRoot, "node_modules")).sort();
+			// Every write that publishes the rename in the user scope.
+			const userSteps: Step[] = [
+				{ name: "linking the new name", write: "symlink", at: file => file === renamedLink() },
+				{ name: "writing the runtime lock", write: "rename", at: file => file === lockPath },
+				{ name: "unlinking the old name", write: "unlink", at: file => file === link },
+				{ name: "writing the registry", write: "rename", at: file => file === registryPath },
+			];
+			const steps: Step[] = [
+				{ name: "publishing the cache copy", write: "rename", at: file => path.dirname(file) === cacheDir },
+				...userSteps,
+			];
+
+			async function keepRuntimeState(): Promise<void> {
+				const config = await lock();
+				const state = config.plugins[PLUGIN];
+				if (!state) throw new Error("The installed plugin must have a runtime lock entry");
+				config.plugins[PLUGIN] = { ...state, enabledFeatures: FEATURES };
+				config.settings[PLUGIN] = SETTINGS;
+				put(lockPath, config);
+			}
+
+			function renameSource(): void {
+				put(path.join(sourcePlugin, "package.json"), {
+					name: RENAMED,
+					version: VERSION,
+					omp: { extensions: ["./extension.ts"] },
+				});
+				put(
+					path.join(sourcePlugin, "extension.ts"),
+					`export default pi => pi.registerCommand(${JSON.stringify(RENAMED_COMMAND)}, { handler: async () => {} });\n`,
+				);
+			}
+
+			/** Run `operation`, stopping it with an error right after `step` completes. */
+			async function stopAfter(step: Step, operation: () => Promise<unknown>): Promise<void> {
+				const check = (write: FsWrite, file: fs.PathLike) => {
+					if (write === step.write && typeof file === "string" && step.at(file)) throw new Error(INTERRUPTION);
+				};
+				// The runtime lock goes through `fs.promises`; the other writes through `node:fs/promises`.
+				const spies = [fsp, fs.promises].flatMap(api => {
+					const { rename, symlink, unlink } = api;
+					return [
+						spyOn(api, "rename").mockImplementation(async (from, to) => {
+							await rename(from, to);
+							check("rename", to);
+						}),
+						spyOn(api, "symlink").mockImplementation(async (target, file, type) => {
+							await symlink(target, file, type);
+							check("symlink", file);
+						}),
+						spyOn(api, "unlink").mockImplementation(async file => {
+							await unlink(file);
+							check("unlink", file);
+						}),
+					];
+				});
+				try {
+					await expect(operation()).rejects.toThrow(INTERRUPTION);
+				} finally {
+					for (const spy of spies) spy.mockRestore();
+				}
+			}
+
+			/** Load extensions as a new session does, with no plugin state cached. */
+			async function loadCommands(): Promise<{ commands: string[]; errors: unknown[] }> {
+				clearClaudePluginRootsCache();
+				const enabled = await getEnabledPlugins(cwd, { home });
+				const { extensions, errors } = await loadExtensions(enabled.flatMap(resolvePluginExtensionPaths), cwd);
+				return { commands: extensions.flatMap(extension => [...extension.commands.keys()]), errors };
+			}
+
+			async function expectOneLoadedCopy(): Promise<void> {
+				const loaded = await loadCommands();
+				expect(loaded.errors).toEqual([]);
+				// Either the old copy or the new copy, never neither and never both.
+				expect([[COMMAND], [RENAMED_COMMAND]]).toContainEqual(loaded.commands);
+			}
+
+			for (const step of steps) {
+				describe(`stopped after ${step.name}`, () => {
+					beforeEach(async () => {
+						await keepRuntimeState();
+						renameSource();
+					});
+
+					it("stays loadable, and a retry completes the rename", async () => {
+						await stopAfter(step, () => install(true));
+						await expectOneLoadedCopy();
+						// A dry-run install raises the same errors as the install itself.
+						await manager.validateInstallPlugin(PLUGIN, MARKETPLACE, { force: true, scope: "user" });
+
+						const retried = await install(true);
+
+						expectRuntimeLink(renamedLink(), retried.installPath);
+						const config = await lock();
+						expect({
+							links: runtimeLinks(path.dirname(lockPath)),
+							lockKeys: Object.keys(config.plugins),
+							enabled: config.plugins[RENAMED]?.enabled,
+							enabledFeatures: config.plugins[RENAMED]?.enabledFeatures,
+							settings: config.settings,
+							registered: (await registered())?.map(entry => entry.installPath),
+							loaded: await loadCommands(),
+						}).toEqual({
+							links: [RENAMED],
+							lockKeys: [RENAMED],
+							enabled: true,
+							enabledFeatures: FEATURES,
+							settings: { [RENAMED]: SETTINGS },
+							registered: [retried.installPath],
+							loaded: { commands: [RENAMED_COMMAND], errors: [] },
+						});
+					});
+
+					it("keeps a disabled plugin disabled through the retry", async () => {
+						await manager.setPluginEnabled(PLUGIN_ID, false, "user");
+						await stopAfter(step, () => install(true));
+						expect((await loadCommands()).commands).toEqual([]);
+
+						await install(true);
+
+						const config = await lock();
+						expect({
+							links: runtimeLinks(path.dirname(lockPath)),
+							lockKeys: Object.keys(config.plugins),
+							enabled: config.plugins[RENAMED]?.enabled,
+							registeredEnabled: (await registered())?.map(entry => entry.enabled),
+							commands: (await loadCommands()).commands,
+						}).toEqual({
+							links: [RENAMED],
+							lockKeys: [RENAMED],
+							enabled: false,
+							registeredEnabled: [false],
+							commands: [],
+						});
+					});
+
+					it("lets an uninstall leave nothing loadable", async () => {
+						await stopAfter(step, () => install(true));
+
+						await manager.uninstallPlugin(PLUGIN_ID, "user");
+
+						const config = await lock();
+						expect({
+							commands: (await loadCommands()).commands,
+							lockKeys: Object.keys(config.plugins),
+							settings: config.settings,
+						}).toEqual({ commands: [], lockKeys: [], settings: {} });
+						expect(await registered()).toBeUndefined();
+					});
+
+					it("lets a disable take effect", async () => {
+						await stopAfter(step, () => install(true));
+
+						await manager.setPluginEnabled(PLUGIN_ID, false, "user");
+
+						expect((await loadCommands()).commands).toEqual([]);
+					});
+				});
+			}
+
+			for (const step of userSteps) {
+				it(`keeps the peer user scope loadable when a project rename stops after ${step.name}`, async () => {
+					const projectRoot = path.join(root, "peer-project");
+					const project = new MarketplaceManager({
+						...options,
+						projectInstalledRegistryPath: path.join(projectRoot, "installed_plugins.json"),
+					});
+					const installProject = (force: boolean) =>
+						project.installPlugin(PLUGIN, MARKETPLACE, { force, scope: "project" });
+					// The user install follows the project's copy of the same version.
+					const shared = await installProject(false);
+					expectRuntimeLink(link, shared.installPath);
+					await keepRuntimeState();
+					renameSource();
+
+					await stopAfter(step, () => installProject(true));
+					await expectOneLoadedCopy();
+
+					const retried = await installProject(true);
+
+					const config = await lock();
+					expect({
+						userLinks: runtimeLinks(path.dirname(lockPath)),
+						projectLinks: runtimeLinks(projectRoot),
+						userLockKeys: Object.keys(config.plugins),
+						projectLockKeys: Object.keys(
+							(await Bun.file(path.join(projectRoot, "omp-plugins.lock.json")).json()).plugins,
+						),
+						enabled: config.plugins[RENAMED]?.enabled,
+						enabledFeatures: config.plugins[RENAMED]?.enabledFeatures,
+						settings: config.settings,
+						registered: (await registered())?.map(entry => entry.installPath),
+						loaded: await loadCommands(),
+					}).toEqual({
+						userLinks: [RENAMED],
+						projectLinks: [RENAMED],
+						userLockKeys: [RENAMED],
+						projectLockKeys: [RENAMED],
+						enabled: true,
+						enabledFeatures: FEATURES,
+						settings: { [RENAMED]: SETTINGS },
+						registered: [retried.installPath],
+						loaded: { commands: [RENAMED_COMMAND], errors: [] },
+					});
+					expectRuntimeLink(renamedLink(), retried.installPath);
+				});
+			}
+
+			it("does not adopt a link under the new name to a directory outside the plugin cache", async () => {
+				renameSource();
+				const unrelated = path.join(root, "local");
+				put(path.join(unrelated, "package.json"), { name: RENAMED, version: VERSION });
+				fs.symlinkSync(unrelated, renamedLink(), process.platform === "win32" ? "junction" : "dir");
+				const previousRegistry = fs.readFileSync(registryPath, "utf8");
+				const previousLock = fs.readFileSync(lockPath, "utf8");
+
+				await expect(install(true)).rejects.toThrow("links to a different plugin");
+
+				expectRuntimeLink(renamedLink(), unrelated);
+				expectRuntimeLink(link, installed.installPath);
+				expect(fs.readFileSync(registryPath, "utf8")).toBe(previousRegistry);
+				expect(fs.readFileSync(lockPath, "utf8")).toBe(previousLock);
+			});
+		});
+	}
 });
