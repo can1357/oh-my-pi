@@ -100,7 +100,11 @@ import { apiServesKind, type InputModality, modelKind, type ModelKind } from "@o
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
 import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
-import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
+import {
+	findLiteralProviderModel,
+	groupModelCandidates,
+	resolveProviderModelReference,
+} from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
 import type { AuthStorage } from "../session/auth-storage";
 import { redactUrlForLog } from "../utils/redact-url";
@@ -5755,6 +5759,12 @@ export class ModelRegistry {
 	find(provider: string, modelId: string): Model<Api> | undefined {
 		if (this.#isProviderDisabled(provider)) return undefined;
 		return resolveProviderModelReference(provider, modelId, this.#modelsForProviderLookup(provider));
+	}
+
+	/** Metadata for the exact provider and id only. `find` can synthesize a model with the requested id. */
+	findLiteral(provider: string, modelId: string): Model<Api> | undefined {
+		if (!provider || !modelId || this.#isProviderDisabled(provider)) return undefined;
+		return findLiteralProviderModel(provider, modelId, this.#modelsForProviderLookup(provider));
 	}
 
 	/** Whether settings disable `provider` (`disabledProviders`). */

@@ -551,6 +551,19 @@ export function groupModelCandidates(
 	return groups;
 }
 
+function indexedProviderModels(models: ModelPool, normalizedProvider: string): Model<Api>[] | undefined {
+	const indexes = indexesForPool(models);
+	return (indexes.providers ??= groupModelCandidates(models, "provider")).get(normalizedProvider);
+}
+
+/** Look up a catalog row without interpreting the id as an alias, route or dated variant. */
+export function findLiteralProviderModel(provider: string, modelId: string, models: ModelPool): Model<Api> | undefined {
+	const rows = indexedProviderModels(models, provider.toLowerCase());
+	if (!rows) return undefined;
+	const row = lookupProviderId(rows, modelId, providerExactIndexes);
+	return row?.provider === provider ? row : undefined;
+}
+
 export function resolveProviderModelReference(
 	provider: string,
 	modelId: string,
@@ -562,9 +575,7 @@ export function resolveProviderModelReference(
 		return undefined;
 	}
 
-	const indexes = indexesForPool(availableModels);
-	const providers = (indexes.providers ??= groupModelCandidates(availableModels, "provider"));
-	const providerModels = providers.get(normalizedProvider);
+	const providerModels = indexedProviderModels(availableModels, normalizedProvider);
 	if (!providerModels) return undefined;
 	const exactCase = lookupProviderId(providerModels, trimmedModelId, providerExactIndexes);
 	if (exactCase !== undefined) return exactCase ?? undefined; // duplicate exact ids are also ambiguous folded

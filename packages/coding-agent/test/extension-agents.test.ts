@@ -40,7 +40,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { Snowflake } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { assistantMessage, createInMemoryAuthStorage, sonnet, ZERO_USAGE } from "./helpers/agent-session-setup";
 
 function assistant(text: string, tool?: string): AssistantMessage {
 	return {
@@ -144,7 +144,7 @@ describe("ExtensionContext.startAgent", () => {
 			cwd: tempDir,
 			agentDir: tempDir,
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings }),
 			settings,
 			sessionManager: SessionManager.create(tempDir, path.join(tempDir, "sessions"), storage),
 			eventBus,
@@ -304,6 +304,90 @@ describe("ExtensionContext.startAgent", () => {
 		const snapshot = session!.getAsyncJobSnapshot()!.running.find(job => job.id === jobId)!;
 		expect(snapshot).toMatchObject({ type: "task", agentId: id });
 		expect(AgentRegistry.global().get(id)?.activity).toBe("reading src/");
+		agent.open("done");
+	});
+
+	it("shows the latest context separately from billed tokens and drops the window on an unknown model", async () => {
+		await start(Settings.isolated({ "launch.enabled": false }));
+		const agent = gated();
+		let runCtx: ExtensionAgentRunContext | undefined;
+		const { jobId } = await ctx.startAgent!({ name: "Metered", model: "Display label" }, async run => {
+			runCtx = run;
+			return agent.run(run);
+		});
+		const second = assistantMessage("two");
+		second.usage.contextTokens = 90;
+		runCtx!.append([assistant("one"), second]);
+		runCtx!.setActivity("reading src/");
+		const frame = frames.findLast(frame => frame.channel === TASK_SUBAGENT_PROGRESS_CHANNEL)!;
+		expect((frame.payload as SubagentProgressPayload).progress).toMatchObject({
+			contextTokens: 90,
+			contextWindow: sonnet().contextWindow,
+			lastIntent: "reading src/",
+		});
+
+		const read = session!.getToolByName("read")!;
+		runCtx!.append(assistant("unknown remote model"));
+		const unknown = await read.execute("unknown", { path: `proc://${jobId}` });
+		expect(unknown.content[0]).toMatchObject({ text: expect.stringMatching(/ctx 125(?![\d/])/) });
+
+		runCtx!.append(assistantMessage("case mismatch", { model: second.model.toUpperCase() }));
+		const mismatch = await read.execute("mismatch", { path: `proc://${jobId}` });
+		expect(mismatch.content[0]).toMatchObject({ text: expect.stringMatching(/ctx 120(?![\d/])/) });
+		agent.open("done");
+	});
+
+	it("shows a window only for a listed model, even when OpenRouter can route the requested id", async () => {
+		await start(Settings.isolated({ disabledProviders: ["anthropic"], "launch.enabled": false }));
+		const agent = gated();
+		let runCtx: ExtensionAgentRunContext | undefined;
+		const { jobId } = await ctx.startAgent!({ name: "Routed" }, async run => {
+			runCtx = run;
+			return agent.run(run);
+		});
+		const read = session!.getToolByName("read")!;
+		const progress = async (model: string, provider = "openrouter") => {
+			runCtx!.append(assistantMessage("update", { provider, model }));
+			const result = await read.execute(model, { path: `proc://${jobId}` });
+			return result.content[0];
+		};
+		const base = "openai/gpt-5.5";
+		expect(await progress(base)).toMatchObject({ text: expect.stringMatching(/ctx 120\/[1-9]/) });
+		const tokensOnly = { text: expect.stringMatching(/ctx 120(?![\d/])/) };
+		expect(await progress(`${base}:remote-only`)).toMatchObject(tokensOnly);
+		expect(await progress(`${base}-20260101`)).toMatchObject(tokensOnly);
+		expect(await progress(sonnet().id, "anthropic")).toMatchObject(tokensOnly);
+		agent.open("done");
+	});
+
+	it("keeps the last context without usage only while both provider and model stay the same", async () => {
+		await start();
+		const agent = gated();
+		let runCtx: ExtensionAgentRunContext | undefined;
+		await ctx.startAgent!({ name: "Switching" }, async run => {
+			runCtx = run;
+			return agent.run(run);
+		});
+		const append = (message: AssistantMessage) => {
+			runCtx!.append(message);
+			const frame = frames.findLast(frame => frame.channel === TASK_SUBAGENT_PROGRESS_CHANNEL)!;
+			return (frame.payload as SubagentProgressPayload).progress;
+		};
+		const known = append(assistantMessage("known"));
+		expect(known.contextWindow).toBeDefined();
+		const same = append(assistantMessage("no usage", { usage: ZERO_USAGE }));
+		expect(same.contextTokens).toBe(120);
+		expect(same.contextWindow).toBe(known.contextWindow);
+
+		const changedModel = append(assistantMessage("new model", { model: "remote-only", usage: ZERO_USAGE }));
+		expect(changedModel.contextTokens).toBeUndefined();
+		expect(changedModel.contextWindow).toBeUndefined();
+		const restored = append(assistantMessage("back"));
+		expect(restored.contextTokens).toBe(120);
+		expect(restored.contextWindow).toBe(known.contextWindow);
+		const changedProvider = append(assistantMessage("new provider", { provider: "remote", usage: ZERO_USAGE }));
+		expect(changedProvider.contextTokens).toBeUndefined();
+		expect(changedProvider.contextWindow).toBeUndefined();
 		agent.open("done");
 	});
 

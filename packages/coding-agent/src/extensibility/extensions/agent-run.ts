@@ -15,11 +15,13 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi, AsyncJobRun } from "../../async/job-manager";
+import type { ModelRegistry } from "../../config/model-registry";
 import type { IrcBusApi, IrcReceiver } from "../../irc/bus";
 import { OPERATOR_SENDER_ID } from "../../irc/irc-types";
 import type { AgentLifecycleApi } from "../../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../../registry/agent-registry";
 import { EXTENSION_AGENT_ENTRY } from "../../registry/persisted-agents";
+import { usageContextTokens } from "../../session/messages";
 import { SessionManager } from "../../session/session-manager";
 import { customSessionStorage } from "../../session/session-storage";
 import type { AgentOutputManager } from "../../task/output-manager";
@@ -63,6 +65,7 @@ export interface ExtensionAgentAccess {
 /** Where {@link startExtensionAgent} registers. */
 export interface ExtensionAgentHost extends ExtensionJobHost, ExtensionAgentAccess {
 	manager: Pick<AsyncJobManagerApi, "register" | "cancel" | "getJob" | "onJobSettled">;
+	modelRegistry: Pick<ModelRegistry, "findLiteral">;
 	/** The owner's session: its file places the transcript, its backend stores it, and it saves capped-result artifacts. */
 	sessionManager: Pick<SessionManager, "saveArtifact" | "getSessionFile" | "getStorage">;
 	cwd: string;
@@ -211,13 +214,25 @@ export async function startExtensionAgent(
 		};
 		host.emitFrame(TASK_SUBAGENT_LIFECYCLE_CHANNEL, payload);
 	};
+	let contextProvider: string | undefined;
+	let contextModel: string | undefined;
 	const fold = (message: ExtensionAgentMessage): void => {
 		if (message.role === "assistant") {
 			progress.requests += 1;
-			const usage = message.usage;
+			const { usage, provider, model: modelId } = message;
 			progress.tokens += (usage?.input ?? 0) + (usage?.output ?? 0) + (usage?.cacheWrite ?? 0);
 			progress.cost += usage?.cost?.total ?? 0;
-			if (!model && message.model) progress.resolvedModel = message.model;
+			const occupied = usageContextTokens(usage);
+			if (occupied > 0) {
+				contextProvider = provider;
+				contextModel = modelId;
+				progress.contextTokens = occupied;
+				progress.contextWindow = host.modelRegistry.findLiteral(provider, modelId)?.contextWindow ?? undefined;
+			} else if (provider !== contextProvider || modelId !== contextModel) {
+				progress.contextTokens = undefined;
+				progress.contextWindow = undefined;
+			}
+			if (!model && modelId) progress.resolvedModel = modelId;
 			let text = "";
 			for (const block of message.content) {
 				if (block.type === "toolCall") {
