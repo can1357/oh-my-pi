@@ -576,6 +576,16 @@ describe("RPC goal command", () => {
 		expect(toolsOf(await rpc.getState())).not.toContain("goal");
 	}, 30_000);
 
+	test("the /guided-goal kickoff says which of its words the user typed; a plain prompt needs no such mark", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		await untilSettled(rpc, "/guided-goal kickoff", () => rpc.prompt("/guided-goal tighten tests"));
+		await untilSettled(rpc, "Plain prompt", () => rpc.promptAndWait("go on"));
+		const typed = (await rpc.getMessages()).flatMap(message =>
+			message.role === "user" ? [message.typedRequest] : [],
+		);
+		expect(typed).toEqual(["tighten tests", undefined]);
+	}, 30_000);
+
 	test("a goal set by hand after /guided-goal gives back the interview's tool when dropped", async () => {
 		const rpc = await start({ continuation: false, script: "idle" });
 		const toolsBefore = toolsOf(await rpc.getState());

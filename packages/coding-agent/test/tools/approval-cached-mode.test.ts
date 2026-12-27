@@ -477,7 +477,20 @@ describe("always-ask-cached wrapper cycle", () => {
 		}
 	});
 
-	it.each([false, true])("covers UNC reads by a folder's write grant only when it may look, guard on: %p", guard => {
+	/**
+	 * Runs `run` as on Windows against a share's root folder holding `a.ts`, `b.ts` and `sub/c.ts`, with a folder grant
+	 * recorded for a write to its `a.ts`.
+	 */
+	function onShare(
+		guard: boolean,
+		run: (on: {
+			share: string;
+			tools: { reader: AgentTool; writer: AgentTool };
+			spellings: (target: string) => string[];
+			policy: (tool: AgentTool, target: string) => string;
+			restricted: (tool: AgentTool, folder: string, target: string) => boolean;
+		}) => void,
+	): void {
 		// A host to the simulated Windows, a local folder on disk, so main's lookups find it.
 		const share = `//tmp/pi-unc-${process.pid}-${guard}`;
 		fs.mkdirSync(path.join(share, "sub"), { recursive: true });
@@ -509,6 +522,25 @@ describe("always-ask-cached wrapper cycle", () => {
 				grant: "folder",
 				always: false,
 			});
+			const restricted = (tool: AgentTool, folder: string, target: string) =>
+				restrictedFolderReason(
+					tool,
+					{ path: target, content: "x" },
+					approvalRestrictions(
+						Settings.isolated({ "tools.guard.enabled": guard, "tools.restrictedFolders": [folder] }),
+						agentDir,
+					),
+				) !== undefined;
+			run({ share, tools: { reader, writer }, spellings, policy, restricted });
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			for (const spy of spies) spy.mockRestore();
+			fs.rmSync(share, { recursive: true, force: true });
+		}
+	}
+
+	it.each([false, true])("covers UNC reads by a folder's write grant only when it may look, guard on: %p", guard => {
+		onShare(guard, ({ share, tools: { reader, writer }, spellings, policy, restricted }) => {
 			for (const file of spellings(`${share}/b.ts`)) {
 				expect(policy(writer, file)).toBe("allow");
 				expect(policy(reader, file)).toBe(guard ? "prompt" : "allow");
@@ -519,25 +551,40 @@ describe("always-ask-cached wrapper cycle", () => {
 			}
 			for (const target of spellings(`${share}/sub/c.ts`)) expect(policy(writer, target)).toBe("prompt");
 
-			const restricted = (target: string) =>
-				restrictedFolderReason(
-					reader,
-					{ path: target },
-					approvalRestrictions(
-						Settings.isolated({ "tools.guard.enabled": guard, "tools.restrictedFolders": [`${share}/sub`] }),
-						agentDir,
-					),
-				) !== undefined;
 			for (const inside of ["sub", "sub/", "sub/c.ts"]) {
-				for (const target of spellings(`${share}/${inside}`)) expect(restricted(target)).toBe(true);
+				for (const target of spellings(`${share}/${inside}`)) {
+					expect(restricted(reader, `${share}/sub`, target)).toBe(true);
+				}
 			}
 			// Unresolved, a path beside the folder could be a link into it.
-			for (const target of spellings(`${share}/b.ts`)) expect(restricted(target)).toBe(guard);
-		} finally {
-			Object.defineProperty(process, "platform", platform);
-			for (const spy of spies) spy.mockRestore();
-			fs.rmSync(share, { recursive: true, force: true });
-		}
+			for (const target of spellings(`${share}/b.ts`)) {
+				expect(restricted(reader, `${share}/sub`, target)).toBe(guard);
+			}
+		});
+	});
+
+	it.each([false, true])("treats a share's root as a folder of its own, guard on: %p", guard => {
+		onShare(guard, ({ share, tools, spellings, policy, restricted }) => {
+			const { reader, writer } = tools;
+			// The grant is on the root: it covers writes directly in it and listing it, however the root is spelled.
+			for (const file of spellings(`${share}/b.ts`)) expect(policy(writer, file)).toBe("allow");
+			for (const root of [share, `${share}/`]) {
+				for (const target of spellings(root)) expect(policy(reader, target)).toBe("allow");
+			}
+			// Another share of that host whose name begins the same is another folder.
+			for (const target of spellings(`${share}-2/b.ts`)) {
+				expect(policy(reader, target)).toBe("prompt");
+				expect(policy(writer, target)).toBe("prompt");
+			}
+			for (const tool of [reader, writer]) {
+				for (const inside of ["", "/", "/b.ts", "/sub/c.ts"]) {
+					for (const target of spellings(share + inside)) expect(restricted(tool, share, target)).toBe(true);
+				}
+				for (const target of spellings(`${share}-2/b.ts`)) {
+					expect(restricted(tool, share, target)).toBe(guard);
+				}
+			}
+		});
 	});
 
 	it("offers an exec call without targets the session answer, not grants", async () => {

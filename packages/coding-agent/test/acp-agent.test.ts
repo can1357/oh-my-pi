@@ -40,6 +40,7 @@ import type {
 	UsageFallbackConfirmation,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentSession as LiveAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import {
 	type CustomMessage,
 	type HookMessage,
@@ -3462,6 +3463,29 @@ describe("ACP agent", () => {
 		await promptText(harness, sessionId, "/force read inspect package.json");
 		expect(session.forcedToolChoice).toBe("read");
 		expect(session.promptCalls).toEqual(["inspect package.json"]);
+	});
+
+	it.each([
+		["/ratchet tidy /srv/evals", "tidy /srv/evals"],
+		["/ratchet", ""],
+	])("marks which words of the prompt built from %p the user typed", async (command, typedRequest) => {
+		const { harness, sessionId, session } = await openSession();
+		const sent: Array<{ text: string; typedRequest?: string }> = [];
+		const prompt = session.prompt.bind(session);
+		Object.assign(session, {
+			getEnabledToolNames: () => ["eval", "task", "ask"],
+			getEvalPreludes: () => [{ name: "ratchet" }],
+			prompt: (text: string, options?: PromptOptions) => {
+				sent.push({ text, typedRequest: options?.typedRequest });
+				return prompt(text);
+			},
+		});
+		await promptText(harness, sessionId, command);
+		expect(sent).toEqual([{ text: expect.stringContaining("help://eval/ratchet"), typedRequest }]);
+
+		// Without a template around the typed words, there is nothing to mark.
+		await promptText(harness, sessionId, "/force read inspect package.json");
+		expect(sent.at(-1)).toEqual({ text: "inspect package.json", typedRequest: undefined });
 	});
 
 	it("settles the prompt turn when a force residual prompt resolves locally (#9206)", async () => {

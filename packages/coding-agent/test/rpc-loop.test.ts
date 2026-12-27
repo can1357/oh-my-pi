@@ -218,6 +218,15 @@ describe("RPC /loop", () => {
 		expect(await skillTurns(rpc)).toBe(2);
 	}, 30_000);
 
+	test("a command's prompt repeated by the loop still says which of its words the user typed", async () => {
+		const { rpc } = await start({ script: "idle" });
+		await rpc.promptAndWait("/loop 1");
+		await loopEnded(rpc, () => rpc.prompt("/guided-goal tighten tests"));
+		const sent = (await rpc.getMessages()).filter(message => message.role === "user");
+		expect(sent.map(message => message.typedRequest)).toEqual(["tighten tests", "tighten tests"]);
+		expect(userText(sent[1]!)).toBe(userText(sent[0]!)!);
+	}, 30_000);
+
 	test("a prompt its preflight refuses leaves the loop waiting for the next one", async () => {
 		const { rpc } = await start({ script: "idle" });
 		await rpc.promptAndWait("/loop 1");
