@@ -344,17 +344,15 @@ The CLI flags and files do **not** set `systemPrompt`: they select the plain/tem
 
 ### Customize composer predictions
 
-`COMPOSER_PREDICTION.md` replaces the prompt behind the composer's ghost-text suggestion. It is looked up in `<cwd>/.omp/` first, then `~/.omp/agent/`, and read on every prediction; an empty file uses the bundled prompt. `/precise` is not affected.
+`COMPOSER_PREDICTION.md` replaces the prompt behind the composer's ghost-text suggestion. It is read only from the agent directory (`~/.omp/agent/` by default), never from a project, and is re-read on every prediction. `/precise` keeps the bundled prompt.
 
-The file is a prompt template with two variables: `{{skip}}` is the reply that means "no suggestion", and `{{choices}}` is set (to 4) only when `composer.predictionAlternatives` is on. Replies longer than 2000 characters are dropped.
+The file is a prompt template with two variables: `{{skip}}` is the reply that means "no suggestion", and `{{choices}}` is set (to 4) only when `composer.predictionAlternatives` is on. An empty file, or one that fails to render (logged as a warning), uses the bundled prompt. Replies longer than 500 characters are dropped, and the terminal composer shows about one row of a suggestion, so ask for short replies.
 
 ```text
 # ~/.omp/agent/COMPOSER_PREDICTION.md
 Predict my next message. {% if choices %}Give up to {{ choices }}, one per line.{% else %}Reply with it only.{% endif %}
 If you cannot tell, reply exactly {{skip}}.
 ```
-
-The bundled prompt is inspired by Codex composer predictions (server prompt version 5.3).
 
 ## Quick reference
 

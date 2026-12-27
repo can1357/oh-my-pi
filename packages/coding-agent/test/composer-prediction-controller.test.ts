@@ -25,6 +25,9 @@ import { Composer } from "../src/ui/composer/composer";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
 
+// Keeps the developer's own COMPOSER_PREDICTION.md out of the suite.
+const agentDir = useTempAgentDir("omp-composer-prediction-prompt-");
+
 describe("parseComposerPrediction", () => {
 	it("normalizes a reply to the single line the composer shows", () => {
 		expect(parseComposerPrediction("  run the\n  tests\t now ")).toBe("run the tests now");
@@ -37,7 +40,7 @@ describe("parseComposerPrediction", () => {
 		expect(parseComposerPrediction("NO_PREDICTION")).toBeUndefined();
 		expect(parseComposerPrediction("NO_PREDICTION.")).toBeUndefined();
 		expect(parseComposerPrediction(' "" ')).toBeUndefined();
-		expect(parseComposerPrediction("word ".repeat(500))).toBeUndefined();
+		expect(parseComposerPrediction("word ".repeat(200))).toBeUndefined();
 		expect(parseComposerPrediction("check $$SEC1$$")).toBeUndefined();
 		expect(parseComposerPrediction("compare $$IMG1$$ with $$IMG2$$")).toBeUndefined();
 		expect(parseComposerPrediction("echo $$APIKEY_ABCD1234:U$$")).toBeUndefined();
@@ -55,7 +58,7 @@ describe("parseComposerPredictions", () => {
 	it("declines on a leading skip and drops unusable lines after a real one", () => {
 		expect(parseComposerPredictions("NO_PREDICTION", 4)).toBeUndefined();
 		expect(parseComposerPredictions("\nNO_PREDICTION\nship it", 4)).toBeUndefined();
-		expect(parseComposerPredictions(`ship it\nNO_PREDICTION\n${"word ".repeat(500)}\n""`, 4)).toEqual(["ship it"]);
+		expect(parseComposerPredictions(`ship it\nNO_PREDICTION\n${"word ".repeat(200)}\n""`, 4)).toEqual(["ship it"]);
 		expect(parseComposerPredictions(" \n", 4)).toBeUndefined();
 	});
 
@@ -208,14 +211,16 @@ async function offer(options: HarnessOptions = {}, text = "now run the tests", t
 }
 
 describe("ComposerPredictionController", () => {
-	it("renders a project COMPOSER_PREDICTION.md in place of the bundled prompt, unless it is empty", async () => {
-		using dir = TempDir.createSync("pi-prediction-prompt-");
+	it("renders only the user-level COMPOSER_PREDICTION.md, falling back to the bundled prompt", async () => {
+		await Bun.write(`${agentDir.cwd}/.omp/COMPOSER_PREDICTION.md`, "project prompt");
 		for (const [file, expected] of [
+			[undefined, "<composer-prediction>"],
 			["Guess. {% if choices %}{{ choices }}{% endif %} Else {{skip}}", "Guess. 4 Else NO_PREDICTION"],
 			["\n", "<composer-prediction>"],
+			["{% if choices %}unclosed", "<composer-prediction>"],
 		]) {
-			await Bun.write(dir.join(".omp", "COMPOSER_PREDICTION.md"), file!);
-			const sessionManager = SessionManager.inMemory(dir.path());
+			if (file !== undefined) await Bun.write(`${agentDir.dir}/COMPOSER_PREDICTION.md`, file);
+			const sessionManager = SessionManager.inMemory(agentDir.cwd);
 			sessionManager.appendMessage(userMessage("fix the bug", 1));
 			const { controller, turns } = harness({ sessionManager, alternatives: true });
 			controller.request();

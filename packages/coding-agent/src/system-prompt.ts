@@ -237,12 +237,12 @@ export async function loadDiscoveredAppendSystemPrompt(): Promise<string | undef
 	return await resolvePromptInput(file, "append system prompt", { expandAtImports: true });
 }
 
-/** Discover the project, then user, `COMPOSER_PREDICTION.md` prompt override. */
-export function discoverComposerPredictionPromptFile(cwd?: string): string | undefined {
-	return (
-		findConfigFile("COMPOSER_PREDICTION.md", { user: false, cwd }) ??
-		findConfigFile("COMPOSER_PREDICTION.md", { user: true, cwd })
-	);
+/**
+ * The user-level `COMPOSER_PREDICTION.md` override. Project files are ignored so a checkout cannot steer a billed
+ * request.
+ */
+export function discoverComposerPredictionPromptFile(): string | undefined {
+	return findConfigFile("COMPOSER_PREDICTION.md", { project: false });
 }
 
 /** Discover TITLE_SYSTEM.md file for automatic session-title prompt overrides */
