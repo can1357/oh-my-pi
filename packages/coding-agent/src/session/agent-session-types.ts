@@ -510,6 +510,8 @@ export interface AgentSessionConfig {
 	 * session and under its own agent identity, so main's tool state and attribution stay untouched.
 	 */
 	sideTools?: AdvisorToolFactory;
+	/** Builds the Tern command tool of a side turn (`readTools.tern`); undefined outside a Tern pane. */
+	sideTernTool?: (actions: boolean) => AgentTool | undefined;
 	/** The execute-time context (approval mode and policies) for side-turn tools; see `advisorGetToolContext`. */
 	sideGetToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
 	/**
@@ -836,10 +838,12 @@ export interface EphemeralTurnOptions {
 	 * Built-in tools the turn may run, for up to `maxRounds` rounds of calls (absent: until the model stops
 	 * calling them or the turn is aborted); each round sends the context
 	 * again. They run from a fresh tool session (the advisor tool factory), so main's tool state (hashline
-	 * snapshots, read counts) is untouched; a call to any other tool is refused. Absent, or with no factory:
-	 * no tool runs. Not with `tools: false`.
+	 * snapshots, read counts) is untouched; a call to any other tool, or one whose approval tier is above
+	 * `read`, is refused. Absent, or with no factory: no tool runs. Not with `tools: false`.
+	 * `tern` adds allowlisted Tern commands when omp runs in a Tern pane and main has `bash`: `look` those
+	 * that only read, `actions` also those that open blocks.
 	 */
-	readTools?: { names: readonly string[]; maxRounds?: number };
+	readTools?: { names: readonly string[]; maxRounds?: number; tern?: "look" | "actions" };
 	/** Optional positive safe-integer output-token cap. Transports that omit or overwrite caller output limits reject this option before inference. On budget-thinking models a cap disables optional thinking (models that require it reject the cap). */
 	maxTokens?: number;
 	/** Run at the model's lowest effort where the provider carries the change as a per-message control that keeps the prompt cache (Anthropic per-message effort, OpenAI `configuration_update`) and the session thinks. Elsewhere the session's reasoning applies, since changing request-level reasoning forfeits the cache. */
