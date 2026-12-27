@@ -2151,6 +2151,59 @@ describe("tool guard", () => {
 		expect(await requests()).toEqual(["cut the build time"]);
 	});
 
+	it("judges a read or an ask picture that names another host by a UNC path on Windows", () => {
+		const judged = (toolName: string, args: Record<string, unknown>) =>
+			needsJudgement({ toolName, tier: "read", args }, cwd, () => []);
+		const form = (src: string) => ({ html: `<form><img src="${src}"><input name="a"></form>` });
+		const unc = [
+			"//evil.example/share/SECRET",
+			"\\\\evil.example\\share\\SECRET",
+			"\\/evil.example/share/SECRET",
+			"@//evil.example/share/SECRET",
+			"://evil.example/share/SECRET",
+			"file://evil.example/share/SECRET",
+			"FILE:////evil.example/share/SECRET",
+			"\\\\?\\UNC\\evil.example\\share\\SECRET",
+			"//./UNC/evil.example/share/SECRET",
+			"\\??\\UNC\\evil.example\\share\\SECRET",
+			"//evil.example/share/data.json?q=.a",
+			"README.md;//evil.example/share/SECRET",
+			'["README.md","\\\\\\\\evil.example\\\\share"]',
+		];
+		const pictures = [
+			"//evil.example/share/x.png",
+			"\\\\evil.example\\share\\x.png",
+			"file:////evil.example/share/x.png",
+		];
+		const local = [
+			"C:\\repo\\a.ts",
+			"C:/repo//a.ts",
+			"\\\\?\\C:\\repo\\a.ts",
+			"//./C:/repo/a.ts",
+			"/c/repo/a.ts",
+			"src//a.ts",
+			"//",
+		];
+		// Elsewhere two leading slashes are the local root.
+		expect(judged("read", { path: "//srv/notes.md" })).toBe(false);
+
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		try {
+			for (const name of ["read", "grep", "ast_grep", "glob"]) {
+				expect(unc.filter(path => !judged(name, { path }))).toEqual([]);
+				expect(local.filter(path => judged(name, { path }))).toEqual([]);
+			}
+			expect(judged("glob", { path: "src", pattern: "//evil.example/share/*" })).toBe(true);
+			expect(pictures.filter(src => !judged("ask", form(src)))).toEqual([]);
+			for (const src of ["shots/a.png", "C:\\shots\\a.png", "file:///C:/shots/a.png", "\\\\?\\C:\\shots\\a.png"]) {
+				expect(judged("ask", form(src))).toBe(false);
+			}
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+		}
+	});
+
 	it("judges a path too long to split instead of splitting it", () => {
 		const judged = (path: string, args: Record<string, unknown> = {}, toolName = "read") =>
 			needsJudgement({ toolName, tier: "read", args: { path, ...args } }, cwd, () => []);

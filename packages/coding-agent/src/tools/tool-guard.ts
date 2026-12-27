@@ -209,22 +209,38 @@ function asksImageQuestion(target: string, cwd: string): boolean {
 	return !names.some(name => takesFilter(resolveToCwd(name, cwd)));
 }
 
-/** Whether opening an `ask` form fetches a picture from the web: the form loads each `<img>` before anyone answers. */
+/**
+ * Whether opening `file` contacts another host: on Windows a UNC path (`\\host\share`, in either slash, behind a device
+ * prefix or as a `file:` URL), which also offers that host the user's network credentials. A drive behind a device
+ * prefix (`\\?\C:\`) is local. Must be asked before anything looks the path up on disk.
+ */
+function namesUncPath(file: string): boolean {
+	if (process.platform !== "win32") return false;
+	const url = /^file:/i.test(file) ? URL.parse(file) : null;
+	if (url?.host) return true;
+	return /^[\\/]{2,}(?![?.][\\/][a-z]:)[^\\/]|^[\\/]\?\?[\\/](?![a-z]:)/i.test(url?.pathname ?? expandPath(file));
+}
+
+/**
+ * Whether opening an `ask` form fetches a picture from the web or another host: the form loads each `<img>` before
+ * anyone answers.
+ */
 function loadsRemotePicture(args: unknown): boolean {
 	const html = recoverAskHtml(args);
 	if (html === undefined) return false;
 	const { sections, cards } = parseHtmlForm(html);
 	return [...sections, ...cards].some(({ blocks }) =>
-		blocks.some(block => block.kind === "image" && /^https?:/i.test(block.src)),
+		blocks.some(block => block.kind === "image" && (/^https?:/i.test(block.src) || namesUncPath(block.src))),
 	);
 }
 
 /**
  * Whether any path a local read could take from its arguments sends something off this machine: a remote URL that only
  * shows once the list is decoded, a web target the read and search tools fetch after repairing its scheme
- * (`www.host/...`, `https:/host/...`), or, for `read`, an image question (`photo.png?q=...`), which sends the image and
- * the question to a vision model, a transcript (`call.m4a:transcript`), which sends the audio to a model, or a URI no
- * built-in scheme owns (`urn:x`), which goes to the MCP servers. A path too long to split counts as leaving.
+ * (`www.host/...`, `https:/host/...`), a Windows path on another host ({@link namesUncPath}), or, for `read`, an image
+ * question (`photo.png?q=...`), which sends the image and the question to a vision model, a transcript
+ * (`call.m4a:transcript`), which sends the audio to a model, or a URI no built-in scheme owns (`urn:x`), which goes to
+ * the MCP servers. A path too long to split counts as leaving.
  */
 function pathLeavesMachine(toolName: string, args: unknown, cwd: string): boolean {
 	if (!isRecord(args)) return false;
@@ -238,7 +254,7 @@ function pathLeavesMachine(toolName: string, args: unknown, cwd: string): boolea
 	if (!parts) return true;
 	const router = InternalUrlRouter.instance();
 	for (const part of parts) {
-		if (isReadableUrlPath(part) || namesRemoteUrl(part)) return true;
+		if (isReadableUrlPath(part) || namesRemoteUrl(part) || namesUncPath(part)) return true;
 		if (toolName !== "read") continue;
 		if (asksImageQuestion(part, cwd)) return true;
 		if (part.endsWith(":transcript") && splitVideoReadTarget(part)) return true;
@@ -324,7 +340,8 @@ export interface ToolGuardHost extends ToolGuardAgent {
  * Whether a call can do harm the approval layer does not judge, so the judge should see it. A read is skipped only
  * when its tool only takes text for the user, the parent or the harness ({@link LOCAL_TEXT_TOOLS}), or keeps the call
  * on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL or a `git://` one, and no path it
- * could take names a web target (nor, for `read`, an image question, a transcript or an MCP resource).
+ * could take names a web target or another host's share (nor, for `read`, an image question, a transcript or an MCP
+ * resource).
  * Every `bash` call is judged, a line of tool commands included: its persistent shell can redefine any name the
  * command uses (a function, an alias, `PATH`), run a trap before each
  * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
