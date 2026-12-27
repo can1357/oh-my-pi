@@ -358,6 +358,19 @@ describe("calls to a tool redefined during the session", () => {
 		expect(harness.runs).toEqual([STALE]);
 	});
 
+	it("runs a field of only line ends that comes back while the reply streams, if validation kept it", async () => {
+		const before = object({ target: text, label: text }, ["target"]);
+		const harness = await redefined(before, UNGUARDED);
+		harness.onNextReply(async () => {
+			harness.session.agent.setTools([{ ...harness.tool, ...definitionOf(before) }]);
+		});
+
+		const [result] = await harness.call({ target: "a", label: "\n" });
+
+		expect(result!.refused).toBe(false);
+		expect(harness.runs).toHaveLength(1);
+	});
+
 	it.each([
 		["as it was", GUARDED],
 		["in a reference", { type: "object", $ref: "#/$defs/Guarded", $defs: { Guarded: GUARDED } }],

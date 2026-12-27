@@ -275,6 +275,74 @@ describe("fields an MCP tool no longer has", () => {
 		},
 	);
 
+	it.each(["\n", "\r\n"])("counts %j as sent in a field whose line ends argument repair trims", async blank => {
+		const before = object({ l: list(text), at: object({ x: text, title: text }), label: text });
+		const now = object({ l: list(text), at: pointX });
+		const inner = { x: "1", title: blank };
+		expect(await refusal(before, now, { label: blank })).toEqual(naming("label"));
+		expect(await refusal(before, now, { at: inner })).toEqual(naming("at.title"));
+		expect(await refusal(before, now, { at: JSON.stringify(inner) })).toEqual(naming("at.title"));
+		const discarded = { l: `["1"]${pair("at", JSON.stringify(inner))}` };
+		expect(await refusal(before, now, discarded)).toEqual(naming("at.title"));
+	});
+
+	// Repair renames no key to a field that is also sent, and rebuilds no flattened key if one of them collides.
+	const tagged = (item: Json) => object({ at: list({ ...item, ...closed }), tags: list(text) }, [], closed);
+	const collision = { "tags[0]": "a", tags: ["b"] };
+	it.each<[string, Json, Json, Json, string]>([
+		["a quoted key", { ...ab, ...closed }, { ...a, ...closed }, { a: "1", b: null, '"b"': "2" }, "b"],
+		["a nested quoted key", at(point), at(pointX), { at: { x: "1", y: null, '"y"': "2" } }, "at.y"],
+		[
+			"a nested quoted key of an object sent as text",
+			object({ in: at(point) }),
+			object({ in: at(pointX) }),
+			{ in: { at: null, '"at"': JSON.stringify(sent.at) } },
+			"in.at.y",
+		],
+		["a flattened key beside a collision", tagged(point), tagged(pointX), { ...collision, "at[0].y": "2" }, "at.y"],
+		[
+			"a flattened item beside a collision",
+			tagged(point),
+			tagged(pointX),
+			{ ...collision, "at[0]": sent.at },
+			"at.y",
+		],
+		["a flattened key before its list", tagged(point), tagged(pointX), { "at[0].y": "2", at: [{ x: "1" }] }, "at.y"],
+		[
+			"a flattened key that a later item replaces",
+			tagged(point),
+			tagged(pointX),
+			{ "at[0].y": "2", "at[0]": { x: "1" } },
+			"at.y",
+		],
+	])(
+		"refuses a field removed under %s that repair does not move into place",
+		async (_name, before, now, args, field) => {
+			expect(await refusal(before, now, args)).toEqual(naming(field));
+		},
+	);
+
+	it("runs a call whose quoted and flattened keys hold no removed field", async () => {
+		const quotedEmpty = { a: "1", b: null, '"b"': "" };
+		expect(await refusal(ab, a, quotedEmpty)).toBeUndefined();
+		const args = { ...collision, "at[0].x": "1", "at[1]": { x: "1" }, "at[2].y": "" };
+		expect(await refusal(tagged(point), tagged(pointX), args)).toBeUndefined();
+		// However many flattened items there are.
+		const items = Array.from({ length: 1000 }, (_, i) => [`at[${i}]`, { x: "1" }]);
+		expect(await refusal(tagged(point), tagged(pointX), Object.fromEntries(items))).toBeUndefined();
+		// The name of a current field, although it reads as a path to a removed one.
+		const literal = { "b[0]": text };
+		for (const name of ["b[0]", '"b[0]"']) {
+			const named = { b: null, [name]: "1" };
+			expect(await refusal(object({ b: text, ...literal }), object(literal), named)).toBeUndefined();
+		}
+	});
+
+	it("refuses a field removed under a flattened key when all arguments are sent as text", async () => {
+		const args = JSON.stringify({ "at[0].y": "2" }) as unknown as Json;
+		expect(await refusal(tagged(point), tagged(pointX), args)).toEqual(naming("at.y"));
+	});
+
 	it.each([
 		["a removed field", "b[0].x", "1", "b"],
 		["a removed field, over the index limit of repair", "b[99999999]", "1", "b"],

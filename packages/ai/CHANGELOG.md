@@ -11,6 +11,7 @@
 - A tool whose schema or description changes mid-conversation reaches Claude on the Anthropic API without breaking the prompt cache, as does one added mid-conversation on GPT-5.4 and later
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 - Added `validateToolArguments(tool, call, { spilledArgs })` to collect the arguments found in in-band `<arg_key>` text, including those that are then dropped ([#24469](https://github.com/can1357/oh-my-pi/pull/24469) by [@Xytronix](https://github.com/Xytronix))
+- Added `validateToolArguments(tool, call, { keepLineEnds })` to keep the trailing line ends that are otherwise trimmed from paths, URLs and titles ([#24469](https://github.com/can1357/oh-my-pi/pull/24469) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

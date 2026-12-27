@@ -2104,6 +2104,11 @@ export interface ValidateToolArgumentsOptions {
 	 * text that it drops, every `<arg_key>` counts, however malformed the rest is.
 	 */
 	spilledArgs?: SpilledArg[];
+	/**
+	 * Keep the line ends that repair trims from paths, URLs and titles, to compare what was sent rather than run it: a
+	 * value of only line ends would look empty.
+	 */
+	keepLineEnds?: boolean;
 }
 
 /**
@@ -2170,7 +2175,17 @@ export function validateToolArguments(
 	}
 
 	const cut: CutPairs = options.spilledArgs;
-	const initialNormalization = normalizeOptionalNullsForSchema(json, normalizedArgs, true, json, false, false, cut);
+	// Text inside content keeps its line ends, so all of it is handled as content.
+	const insideContent = options.keepLineEnds === true;
+	const initialNormalization = normalizeOptionalNullsForSchema(
+		json,
+		normalizedArgs,
+		true,
+		json,
+		insideContent,
+		false,
+		cut,
+	);
 	if (initialNormalization.changed) {
 		normalizedArgs = initialNormalization.value;
 		changed = true;
@@ -2187,7 +2202,7 @@ export function validateToolArguments(
 	// a newline onto a short-identifier arg from stream artifacts; downstream
 	// tools then either fail to stat the target or annotate a "corrected
 	// from" hint the model misreads as tool corruption.
-	const identifierStringNormalization = normalizeIdentifierStringWhitespace(normalizedArgs);
+	const identifierStringNormalization = normalizeIdentifierStringWhitespace(normalizedArgs, insideContent);
 	if (identifierStringNormalization.changed) {
 		normalizedArgs = identifierStringNormalization.value;
 		changed = true;
@@ -2201,7 +2216,7 @@ export function validateToolArguments(
 		changed = true;
 	}
 
-	const identifierStringNormalizationAfterArray = normalizeIdentifierStringWhitespace(normalizedArgs);
+	const identifierStringNormalizationAfterArray = normalizeIdentifierStringWhitespace(normalizedArgs, insideContent);
 	if (identifierStringNormalizationAfterArray.changed) {
 		normalizedArgs = identifierStringNormalizationAfterArray.value;
 		changed = true;
@@ -2221,7 +2236,7 @@ export function validateToolArguments(
 	if (result.success) return result.value as ToolCall["arguments"];
 
 	const droppedRootKeys = options.keepUnknownRootKeys ? new Map<string, unknown>() : undefined;
-	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys, cut);
+	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, insideContent, droppedRootKeys, cut);
 	normalizedArgs = coercionOutcome.args;
 	changed ||= coercionOutcome.changed;
 	result = coercionOutcome.result;
@@ -2237,7 +2252,15 @@ export function validateToolArguments(
 		changed = true;
 		result = validateContext(ctx, normalizedArgs);
 		if (!result.success) {
-			const healedOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys, cut);
+			const healedOutcome = runCoercionPasses(
+				ctx,
+				normalizedArgs,
+				result,
+				true,
+				insideContent,
+				droppedRootKeys,
+				cut,
+			);
 			normalizedArgs = healedOutcome.args;
 			result = healedOutcome.result;
 		}
