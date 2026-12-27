@@ -667,6 +667,7 @@ export class CommandController {
 		let info = "";
 		info += `${currentTheme().fg("dim", "File:")} ${stats.sessionFile ?? "In-memory"}\n`;
 		info += `${currentTheme().fg("dim", "ID:")} ${stats.sessionId}\n`;
+		info += `${currentTheme().fg("dim", "PID:")} ${process.pid}\n`;
 		info += `${currentTheme().fg("dim", "Local:")} ${session.localRoot}\n`;
 		const builds = runtimeIdentityHistory(session.sessionManager.getEntries());
 		const running = currentRuntimeIdentity();

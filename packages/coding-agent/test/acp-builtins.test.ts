@@ -204,7 +204,7 @@ const outputCases: Array<{
 	},
 	{
 		cmd: "/session info",
-		out: ["Session: fake-session-id\nTitle: Release notes\nCWD: /tmp/project"],
+		out: [`Session: fake-session-id\nPID: ${process.pid}\nTitle: Release notes\nCWD: /tmp/project`],
 		setup: t => (t.session.sessionName = "Release notes"),
 	},
 	{ cmd: "/jobs", out: ["background jobs"] },
