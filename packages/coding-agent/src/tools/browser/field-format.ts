@@ -51,7 +51,8 @@ function readAmount(text: string): Amount | undefined {
  * that groups with points.
  */
 function isSameAmount(wanted: Amount, actual: Amount): boolean {
-	if (actual.decimals.length === 3 && wanted.decimals.length < 3 && /^[1-9]\d{0,2}$/.test(actual.integer)) return false;
+	if (actual.decimals.length === 3 && wanted.decimals.length < 3 && /^[1-9]\d{0,2}$/.test(actual.integer))
+		return false;
 	return (
 		actual.sign === wanted.sign &&
 		(!wanted.unit || actual.unit === wanted.unit) &&

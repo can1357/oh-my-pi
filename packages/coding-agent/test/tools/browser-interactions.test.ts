@@ -1159,7 +1159,7 @@ return {
 		});
 	}, 30_000);
 
-	test("accepts a value the page only formatted and says how to read it, but not one it changed", async () => {
+	test("accepts a value the page only formatted and says so, but not one it changed", async () => {
 		// `data-to` is the script each field runs on its text (`v`) and digits (`d`) at every input.
 		const html = `<!doctype html>
 <input id="card" data-to="d.replace(/(.{4})(?=.)/g, '$1 ')">
@@ -1264,22 +1264,23 @@ return { shown, changed };`;
 		} finally {
 			await prelude.invoke({ name, action: "close", kill: true }, context).catch(() => undefined);
 		}
-		// Each notice names the call that reads its own field.
+		// Each notice names its own call, and none the value.
 		expect(printed).toEqual(
 			[
-				'tab.value("#card")',
-				"handle.value()",
-				'tab.value("#date")',
-				'tab.value("#date")',
-				'tab.value("#dotted")',
-				'tab.value("#usd")',
-				'tab.value("#brl")',
-				'frame.value("#amount")',
-				'tab.value("#code")',
-				'tab.value("#mail")',
-				'tab.value("#passport")',
-			].map(read => expect.stringContaining(read)),
+				'tab.fill("#card")',
+				"handle.type()",
+				'tab.type("#date")',
+				'tab.fill("#date")',
+				'tab.fill("#dotted")',
+				'tab.fill("#usd")',
+				'tab.fill("#brl")',
+				'frame.fill("#amount")',
+				'tab.type("#code")',
+				'tab.fill("#mail")',
+				'tab.fill("#passport")',
+			].map(call => expect.stringContaining(call)),
 		);
+		expect(printed.join()).not.toMatch(/\d/);
 	}, 40_000);
 
 	test("verifies Chromium fills against native normalization but not a page resetting a picker", async () => {

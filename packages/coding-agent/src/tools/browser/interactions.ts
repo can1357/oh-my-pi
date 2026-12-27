@@ -888,11 +888,11 @@ function isNumberText(text: string): boolean {
 }
 
 /**
- * What the caller is told when the page formatted the value `label` (`tab.fill("#card")`) entered. It names the read
- * (`tab.value("#card")`) and leaves the value out: secrets are masked by their exact text, which a formatted copy lacks.
+ * What the caller is told when the page formatted the value `label` (`tab.fill("#card")`) entered. It leaves the value
+ * out, and does not suggest reading it: secrets are masked by their exact text, which a formatted copy lacks.
  */
 function formattedNotice(label: string): string {
-	return `${label}: the page formatted the value; read it with ${label.replace(/\.(?:fill|type)\(/, ".value(")}`;
+	return `${label}: the field took the value and the page formatted it`;
 }
 
 type FieldValueState = { state: "matched" | "replaced" } | { state: "mismatch"; shown: string };
