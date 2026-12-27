@@ -13,6 +13,7 @@ import {
 	type ImageContent,
 	type Message,
 	type Model,
+	type ModelDoses,
 	type ProviderSessionState,
 	type ServiceTier,
 	type SimpleStreamOptions,
@@ -48,7 +49,7 @@ import { agentPauseGate } from "./pause";
 import lateToolResultPrompt from "./prompts/late-tool-result.md" with { type: "text" };
 import { filterProviderReplayMessages } from "./replay-policy";
 import { SentToolDefinitions } from "./sent-tool-definitions";
-import { sameToolSchemas, type WireTools, wireModelKey } from "./wire-tools";
+import { sameToolSchemas, sameToolSpec, type WireTools, wireModelKey } from "./wire-tools";
 import { Tokenizer } from "./tokenizer";
 import {
 	createAdditionalContextMessage,
@@ -163,6 +164,12 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
 
 	/**
+	 * The transform for requests built outside the loop ({@link Agent.buildSideRequestContext}), where
+	 * {@link transformProviderContext} remembers what the loop sent. Defaults to that transform.
+	 */
+	transformSideProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+
+	/**
 	 * Steering mode: "all" = send all steering messages at once, "one-at-a-time" = one per turn
 	 */
 	steeringMode?: "all" | "one-at-a-time";
@@ -258,6 +265,8 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	minP?: number;
 	presencePenalty?: number;
 	repetitionPenalty?: number;
+	/** MLP neurons to dose, sent only while `modelId` is the current model. */
+	doses?: ModelDoses;
 	serviceTier?: ServiceTier;
 	/**
 	 * Per-call effective service-tier resolver. When set, it authoritatively
@@ -431,7 +440,8 @@ export class Agent {
 	#detachController?: AbortController;
 	#convertToLlm: AgentLoopConfig["convertToLlm"];
 	#transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
-	#transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+	#transformProviderContext?: AgentOptions["transformProviderContext"];
+	#transformSideProviderContext?: AgentOptions["transformSideProviderContext"];
 	#sentToolDefinitions = new SentToolDefinitions();
 	#standbyTools: AgentTool[] = [];
 	#steeringQueue: AgentMessage[] = [];
@@ -473,6 +483,7 @@ export class Agent {
 	#temperature?: number;
 	#topP?: number;
 	#topK?: number;
+	#doses?: ModelDoses;
 	#minP?: number;
 	#presencePenalty?: number;
 	#repetitionPenalty?: number;
@@ -610,6 +621,7 @@ export class Agent {
 		this.#temperature = opts.temperature;
 		this.#topP = opts.topP;
 		this.#topK = opts.topK;
+		this.#doses = opts.doses;
 		this.#minP = opts.minP;
 		this.#presencePenalty = opts.presencePenalty;
 		this.#repetitionPenalty = opts.repetitionPenalty;
@@ -658,6 +670,7 @@ export class Agent {
 		this.transformAssistantMessagePreservesToolCalls = opts.transformAssistantMessagePreservesToolCalls;
 		this.#telemetry = opts.telemetry;
 		this.#transformProviderContext = opts.transformProviderContext;
+		this.#transformSideProviderContext = opts.transformSideProviderContext ?? opts.transformProviderContext;
 	}
 
 	/**
@@ -768,12 +781,14 @@ export class Agent {
 
 	/**
 	 * Moves the pinned head to the live roster without re-declaring any tool it already declared:
-	 * tools it pinned (active or standby) keep their pinned specs, new names take fresh specs, and
-	 * withdrawn ones (including those an earlier carry withdrew) stay declared as standby until a
-	 * full commit. For APIs that carry mid-conversation tool changes
-	 * after the cached prefix. Without a head for the current model this is {@link commitWireTools}.
+	 * new names take fresh specs, and withdrawn ones (including those an earlier carry withdrew) stay
+	 * declared as standby until a full commit. A declared tool whose live spec moved takes it when the
+	 * model's provider can redefine that tool (`redefines`), with the declared spec kept in
+	 * {@link WireTools.superseded}; elsewhere it keeps its pinned spec. For APIs that carry
+	 * mid-conversation tool changes after the cached prefix. Without a head for the current model this
+	 * is {@link commitWireTools}.
 	 */
-	carryWireTools(): WireTools | undefined {
+	carryWireTools(redefines: (name: string) => boolean = () => false): WireTools | undefined {
 		const pinned = this.#wireTools;
 		const model = this.#state.model;
 		if (!model || !pinned || pinned.modelKey !== wireModelKey(model)) return this.commitWireTools();
@@ -796,7 +811,14 @@ export class Agent {
 		} catch {
 			return this.commitWireTools();
 		}
-		const tools = fresh.tools.map(keep);
+		const superseded = new Map(pinned.superseded?.map(tool => [tool.name, tool]));
+		const tools = fresh.tools.map(tool => {
+			const current = known.get(tool.name);
+			if (!current) return tool;
+			if (!redefines(tool.name) || sameToolSpec(current, tool)) return current;
+			if (!superseded.has(tool.name)) superseded.set(tool.name, current);
+			return tool;
+		});
 		const active = new Set(tools.map(tool => tool.name));
 		const standby = fresh.standby.map(keep);
 		const declared = new Set(standby.map(tool => tool.name));
@@ -805,7 +827,12 @@ export class Agent {
 			declared.add(tool.name);
 			standby.push(tool);
 		}
-		this.#wireTools = { ...pinned, tools, standby };
+		this.#wireTools = {
+			...pinned,
+			tools,
+			standby,
+			...(superseded.size > 0 ? { superseded: [...superseded.values()] } : {}),
+		};
 		return this.#wireTools;
 	}
 
@@ -829,6 +856,8 @@ export class Agent {
 				const candidate = ownerByName.get(tool.name);
 				return candidate && sameToolSchemas([tool], [candidate]) ? candidate : tool;
 			}),
+			// The fork replays the owner's transcript, whose requests declared these.
+			...(owner.superseded ? { superseded: owner.superseded } : {}),
 		};
 	}
 
@@ -973,6 +1002,15 @@ export class Agent {
 
 	set topK(value: number | undefined) {
 		this.#topK = value;
+	}
+
+	/** The neurons to dose and the model they belong to. */
+	get doses(): ModelDoses | undefined {
+		return this.#doses;
+	}
+
+	set doses(value: ModelDoses | undefined) {
+		this.#doses = value;
 	}
 
 	get minP(): number | undefined {
@@ -1170,6 +1208,7 @@ export class Agent {
 			minP: this.#minP,
 			presencePenalty: this.#presencePenalty,
 			repetitionPenalty: this.#repetitionPenalty,
+			doses: this.#doses?.modelId === this.#state.model?.id ? this.#doses?.neurons : undefined,
 			hideThinkingSummary: this.#hideThinkingSummary,
 			providerSessionState: this.#providerSessionState,
 			thinkingBudgets: this.#thinkingBudgets,
@@ -1221,11 +1260,12 @@ export class Agent {
 				? [...wire.standby]
 				: normalizeTools(this.#standbyTools, toolOptions);
 		let context: Context = { systemPrompt, messages, tools };
+		if (wire?.superseded && !withoutNativeTools) context.supersededTools = [...wire.superseded];
 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
 		// transform too, so a request-size clamp in it measures them.
 		context = this.#sentToolDefinitions.withInactiveTools(context, standby);
-		if (this.#transformProviderContext) {
-			context = await this.#transformProviderContext(context, targetModel ?? model, signal);
+		if (this.#transformSideProviderContext) {
+			context = await this.#transformSideProviderContext(context, targetModel ?? model, signal);
 		}
 		context = this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
 		return context;
@@ -2049,8 +2089,6 @@ export class Agent {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
-
-		const model = this.requireModel();
 
 		let msgs: AgentMessage[];
 		let promptOptions: AgentPromptOptions | undefined;

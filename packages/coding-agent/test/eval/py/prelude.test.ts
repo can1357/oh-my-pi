@@ -108,7 +108,7 @@ describe("python prelude", () => {
 		const failed = "Failed: Lemmas is not running.";
 		const { output } = await withBridge(
 			["try:", '    write("agent://Lemmas", "resume")', "except RuntimeError as exc:", "    print(exc)"].join("\n"),
-			() => ({ text: failed, details: {}, hasError: true }),
+			() => ({ text: failed, details: {}, isError: true }),
 		);
 		expect(output).toBe(`write() to agent://Lemmas failed: ${failed}\n`);
 	});

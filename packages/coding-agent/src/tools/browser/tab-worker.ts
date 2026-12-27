@@ -51,6 +51,7 @@ import {
 } from "./aria/aria-snapshot";
 import {
 	clickOpTimeout,
+	REQUESTED_NAVIGATION_WAIT_MS,
 	resolveOpTimeouts,
 	resolveWaitTimeout,
 	untilAbortedOrReleased,
@@ -146,6 +147,7 @@ import {
 	queryValue,
 	queryVisible,
 	waitForPageText,
+	waitTextLabel,
 } from "./queries";
 import { DownloadManager, type BrowserDownload, fetchFileFromPage } from "./downloads";
 import { InitScriptManager, type InitScriptInfo } from "./init-scripts";
@@ -239,7 +241,7 @@ import { type FormSummary, summarizeForms } from "./forms";
 import { listPageDialogs, type PageDialog, PageDialogWatcher, pageDialogNotice } from "./page-dialogs";
 import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "./select-options";
 import {
-	captureScreenshotBuffer,
+	captureScreenshotBuffers,
 	emitScreenshotDiff,
 	type DiffScreenshotOptions,
 	type DiffScreenshotResult,
@@ -253,6 +255,7 @@ import {
 	type ScreenshotOptions,
 	type ScreenshotRun,
 	screenshotArea,
+	staleCaptureNotice,
 	screenshotMime,
 	screenshotQuality,
 	screenshotScope,
@@ -273,11 +276,14 @@ import {
 	resolveFrame,
 } from "./frames";
 import {
+	awaitBody,
 	isNavigatedContextError,
 	type NavigationWaitUntil,
 	navigateMainFrame,
+	parsedHtmlInPage,
 	parseUrlPattern,
 	pushState,
+	readBody,
 	reloadPage,
 	traverseHistory,
 	waitForMainFrameDocument,
@@ -407,8 +413,6 @@ const MATCH_COUNT_PROBE_TIMEOUT_MS = 1_000;
 const DETACH_REPORT_TIMEOUT_MS = 500;
 /** Bound on the target-list read that tells a closed page from a stale session; past it the page counts as open. */
 const PAGE_CLOSED_PROBE_TIMEOUT_MS = 1_000;
-/** Longest a page call waits for a main-frame navigation the page requested to replace the document. */
-const REQUESTED_NAVIGATION_WAIT_MS = 5_000;
 
 /** Options for one tab helper run through `WorkerCore.#runOp`. */
 interface OpOptions {
@@ -552,7 +556,7 @@ interface TabApi {
 	isVisible(selector: string): Promise<boolean>;
 	isEnabled(selector: string): Promise<boolean>;
 	isChecked(selector: string): Promise<boolean>;
-	waitForText(text: string, opts?: { timeout?: number; selector?: string; exact?: boolean }): Promise<void>;
+	waitForText(text: string | RegExp, opts?: { timeout?: number; selector?: string; exact?: boolean }): Promise<void>;
 	addInitScript(source: string): Promise<{ id: string }>;
 	removeInitScript(id: string): Promise<void>;
 	initScripts(): Promise<InitScriptInfo[]>;
@@ -1108,7 +1112,8 @@ function createRunPage(page: Page, signal: AbortSignal): Page {
  * `tab.fill()`: focus, clear any existing value, then type, or set the value of a
  * colour, date, time or range input directly. `queryGuard` runs the handle's reads (`text()`, `value()`, …)
  * when they must not run under `guard`, which marks an action for the tab's next look. `notice` shows the caller a
- * guarded `type()`'s or `fill()`'s warning at once ({@link fillViaHandle}), which also resolves the call.
+ * guarded `type()`'s or `fill()`'s warning at once ({@link fillViaHandle}), which also resolves the call, and says when
+ * the page formatted the value.
  */
 export function toActionableHandle(
 	handle: ElementHandle,
@@ -1203,7 +1208,7 @@ export function toActionableHandle(
 					originals,
 					"handle.type()",
 					signal,
-					() => typeIntoElement(handle, text, "handle.type()", signal, options),
+					() => typeIntoElement(handle, text, "handle.type()", signal, options, notice),
 					invalidate,
 				),
 			),
@@ -1216,7 +1221,7 @@ export function toActionableHandle(
 					originals,
 					"handle.fill()",
 					signal,
-					() => fillViaHandle(handle, value, "handle.fill()", signal),
+					() => fillViaHandle(handle, value, "handle.fill()", signal, notice),
 					invalidate,
 				),
 			),
@@ -2007,6 +2012,8 @@ interface ActiveRun {
 	rejectionOwner: object;
 	floatingRejections: unknown[];
 	floatingFailure: { promise: Promise<never>; reject(reason?: unknown): void };
+	/** When the cell's budget ends (`Date.now()` ms). */
+	deadline: number;
 	/** Helper invocations currently awaiting the page/network, keyed by op id. */
 	inflight: Map<number, InflightOp>;
 	opCounter: number;
@@ -2034,6 +2041,18 @@ export function describeInflight(inflight: Map<number, InflightOp>): string {
 const PAGE_DIALOG_LOOK_INTERVAL_MS = 500;
 /** How long a run's end waits on its last look for in-page dialogs. */
 const FINAL_PAGE_DIALOG_LOOK_MS = 300;
+/** How long a finished run's result waits for the title and size of a page kept busy by its own script. */
+const READY_INFO_WAIT_MS = 500;
+/** What a result keeps of its caller's time to travel back in. */
+const REPLY_MARGIN_MS = 100;
+
+/** A read of the title and size of `page`, filled in as it answers. */
+interface PageInfoRead {
+	page: Page;
+	title?: string;
+	viewport?: ReadyInfo["viewport"];
+	done: Promise<void>;
+}
 
 export class WorkerCore {
 	#transport: Transport;
@@ -2042,6 +2061,7 @@ export class WorkerCore {
 	#targetId?: string;
 	/** Last viewport read from the page; reported while a dialog or failure blocks a fresh read. */
 	#lastViewport?: ReadyInfo["viewport"];
+	#pageInfo?: PageInfoRead;
 	#elementCache = new Map<number, ElementHandle>();
 	#observedElements = new Map<number, ObservedElement>();
 	#elementCounter = 0;
@@ -2604,19 +2624,61 @@ export class WorkerCore {
 		}
 	}
 
-	async #currentReadyInfo(): Promise<ReadyInfo> {
+	/** The page's title and size, read once at a time: a page too busy to answer is not asked again. */
+	#readPageInfo(page: Page): PageInfoRead {
+		if (this.#pageInfo?.page === page) return this.#pageInfo;
+		const read: PageInfoRead = { page, done: Promise.resolve() };
+		read.done = Promise.all([
+			page.title().then(
+				title => {
+					read.title = title;
+				},
+				() => undefined,
+			),
+			this.#viewport().then(
+				viewport => {
+					read.viewport = viewport;
+				},
+				() => undefined,
+			),
+		]).then(() => {
+			if (this.#pageInfo === read) this.#pageInfo = undefined;
+		});
+		this.#pageInfo = read;
+		return read;
+	}
+
+	/**
+	 * The tab's address, title and size. With `replyBy`, a page that does not answer is reported without its title, by
+	 * then at the latest. One that is leaving answers for the next document, so it has all of that time.
+	 */
+	async #currentReadyInfo(replyBy?: number): Promise<ReadyInfo> {
 		const page = this.#requirePage();
 		const targetId = this.#targetId ?? (await targetIdForTarget(page.target()));
 		this.#targetId = targetId;
-		const dialogPending = this.#dialogs?.state().open ?? false;
+		let read: PageInfoRead | undefined;
+		if (!this.#dialogs?.state().open) {
+			read = this.#readPageInfo(page);
+			if (replyBy === undefined) await read.done;
+			else {
+				const answered = read.done.then(() => true);
+				const waitMs = (): number => Math.max(0, Math.min(READY_INFO_WAIT_MS, replyBy - Date.now()));
+				while (!(await withTimeout(answered, waitMs(), "The page did not answer").catch(() => false))) {
+					if (waitMs() === 0 || !this.#leavesDocument()) break;
+				}
+			}
+		}
 		return {
 			url: redactUrlCredentials(page.url()),
-			title: dialogPending ? undefined : await page.title().catch(() => undefined),
-			viewport: dialogPending
-				? (page.viewport() ?? this.#lastViewport ?? DEFAULT_VIEWPORT)
-				: await this.#viewport().catch(() => this.#lastViewport ?? DEFAULT_VIEWPORT),
+			title: read?.title,
+			viewport: read?.viewport ?? page.viewport() ?? this.#lastViewport ?? DEFAULT_VIEWPORT,
 			targetId,
 		};
+	}
+
+	/** Whether the main frame is on its way to another document, which has not committed. */
+	#leavesDocument(): boolean {
+		return this.#mainFrameNavigationRequested || this.#network?.hasPendingMainFrameNavigation() === true;
 	}
 
 	async #viewport(signal?: AbortSignal): Promise<ReadyInfo["viewport"]> {
@@ -2636,9 +2698,9 @@ export class WorkerCore {
 			);
 	}
 
-	async #postReadyInfo(): Promise<void> {
+	async #postReadyInfo(replyBy: number): Promise<void> {
 		try {
-			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo() });
+			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo(replyBy) });
 		} catch (error) {
 			this.#log("debug", "Failed to refresh tab info", {
 				error: error instanceof Error ? error.message : String(error),
@@ -2676,6 +2738,7 @@ export class WorkerCore {
 			});
 			return;
 		}
+		const replyBy = (msg.replyBy ?? Date.now() + msg.timeoutMs) - REPLY_MARGIN_MS;
 		const timeoutSignal = AbortSignal.timeout(msg.timeoutMs);
 		const ac = new AbortController();
 		const runAc = new AbortController();
@@ -2694,6 +2757,7 @@ export class WorkerCore {
 			rejectionOwner: {},
 			floatingRejections: [],
 			floatingFailure,
+			deadline: Date.now() + msg.timeoutMs,
 			inflight: new Map(),
 			opCounter: 0,
 			codeStarted: false,
@@ -2712,6 +2776,16 @@ export class WorkerCore {
 		try {
 			throwIfAborted(signal);
 			await untilAborted(signal, () => this.#emulation?.reapply() ?? Promise.resolve());
+			this.#nativeWindows?.beginCall(this.#dialogs?.state().open === true, {
+				computer: msg.session.computerWindows === true,
+				notice: text => this.#notice(text),
+				pageDialog: () => this.#dialogs?.state().open === true,
+			});
+			if (msg.settle) {
+				const { quickOpMs } = resolveOpTimeouts(msg.timeoutMs);
+				const settle = (sig: AbortSignal) => this.#settleAfterAction(sig, quickOpMs);
+				await this.#runOp(active, "waiting for the last action", signal, quickOpMs, settle, { dialog: "blocks" });
+			}
 			runPage = createRunPageScope(this.#requirePage(), () => this.#requireNetwork().restoreInterception());
 			const browser = this.#requireBrowser();
 			const tabApi = this.#createTabApi(msg.name, msg.timeoutMs, signal, msg.session, output, screenshots, active);
@@ -2782,11 +2856,6 @@ export class WorkerCore {
 			if (signal.aborted) onCancel();
 			else signal.addEventListener("abort", onCancel, { once: true });
 			try {
-				this.#nativeWindows?.beginCall(this.#dialogs?.state().open === true, {
-					computer: msg.session.computerWindows === true,
-					notice: text => this.#notice(text),
-					pageDialog: () => this.#dialogs?.state().open === true,
-				});
 				const hooks = this.#hooksForActiveRun();
 				if (!hooks) throw new ToolError("Browser runtime started without an active run");
 				returnValue = await withBrowserPromiseCombinatorTracking(
@@ -2834,7 +2903,8 @@ export class WorkerCore {
 			}
 			this.#pageDialogs?.stop();
 			// A dialog the run's last action opened is reported with its result; a run cut off does not wait to look.
-			if (!ac.signal.aborted && !timeoutSignal.aborted) await this.#pageDialogs?.look(FINAL_PAGE_DIALOG_LOOK_MS);
+			if (!ac.signal.aborted && !timeoutSignal.aborted)
+				await this.#pageDialogs?.look(Math.max(0, Math.min(FINAL_PAGE_DIALOG_LOOK_MS, replyBy - Date.now())));
 			this.#dialogListeners.clear();
 			failure = this.#foldFloatingRejections(active, failure);
 			if (this.#active?.id === msg.id) {
@@ -2886,7 +2956,7 @@ export class WorkerCore {
 		}
 		if (completed) {
 			for (const notice of nativeNotices) output.push({ type: "text", text: notice });
-			await this.#postReadyInfo();
+			await this.#postReadyInfo(replyBy);
 			if (this.#unanswered !== active) return;
 			this.#unanswered = null;
 			this.#sendResult({
@@ -3254,6 +3324,8 @@ export class WorkerCore {
 		if (!webmcp) throw new ToolError("Tab worker WebMCP handling is not initialized");
 		const { budgetBound, quickOpMs, actionOpMs } = resolveOpTimeouts(timeoutMs);
 		const waitMs = (explicit?: number): number => resolveWaitTimeout(timeoutMs, explicit);
+		// The other ceilings assume the call starts the cell; a wait for a `<body>` starts late as easily as early.
+		const bodyWaitMs = (): number => resolveOpTimeouts(active.deadline - Date.now()).quickOpMs;
 		const INF = Number.POSITIVE_INFINITY;
 		const shots: ScreenshotRun = { session, output, screenshots, pointer: this.#pointerSpace };
 		const op = <T>(
@@ -3271,6 +3343,16 @@ export class WorkerCore {
 			op(label, perOpMs, sig => this.#rereadAfterNavigation(sig, perOpMs, () => fn(sig)), {
 				awaitNavigation: true,
 				dialog: "blocks",
+			});
+		/** A `read` of `selector`'s content; for the page's `<body>`, it waits while the document may still get one. */
+		const readContent = (
+			label: string,
+			selector: string,
+			query: (selector: string, sig: AbortSignal) => Promise<string | null>,
+		): Promise<string | null> =>
+			read(label, quickOpMs, sig => {
+				const look = () => query(normalizeSelector(selector), sig);
+				return selector === "body" ? readBody(page, { label, signal: sig, remainingMs: bodyWaitMs }, look) : look();
 			});
 		// An action marks the next look for settling; `input` runs at once, as `op` does (raw input, navigations,
 		// handle and frame actions, dialogs), and `act` keeps the navigation barrier for selector actions.
@@ -3406,8 +3488,12 @@ export class WorkerCore {
 				read(describeScreenshot(opts), quickOpMs, sig => this.#captureScreenshot(shots, sig, opts)),
 			extract: async (formatArg, optsArg) => {
 				const { format, opts } = extractArgs(formatArg, optsArg);
-				return await read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
-					const html = (await untilAborted(sig, () => page.content())) as string;
+				const label = `tab.extract(${JSON.stringify(format)})`;
+				return await read(label, quickOpMs, async sig => {
+					const html = await awaitBody(
+						{ label, signal: sig, remainingMs: bodyWaitMs },
+						async () => (await untilAborted(sig, () => page.evaluate(parsedHtmlInPage))) ?? undefined,
+					);
 					const result = await extractReadableFromHtml(html, page.url(), format, opts);
 					if (!result) {
 						throw new ToolError(
@@ -3450,8 +3536,9 @@ export class WorkerCore {
 					async sig => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
+							const label = `tab.type(${JSON.stringify(selector)})`;
 							return reportFill(
-								await typeIntoElement(handle, text, `tab.type(${JSON.stringify(selector)})`, sig),
+								await typeIntoElement(handle, text, label, sig, undefined, notice => this.#notice(notice)),
 							);
 						} finally {
 							await disposeActionHandle(handle, sig);
@@ -3466,9 +3553,8 @@ export class WorkerCore {
 					async sig => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
-							return reportFill(
-								await fillViaHandle(handle, value, `tab.fill(${JSON.stringify(selector)})`, sig),
-							);
+							const label = `tab.fill(${JSON.stringify(selector)})`;
+							return reportFill(await fillViaHandle(handle, value, label, sig, notice => this.#notice(notice)));
 						} finally {
 							await disposeActionHandle(handle, sig);
 						}
@@ -3762,6 +3848,7 @@ export class WorkerCore {
 						zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS,
 						normalizeSelector,
 						waitMs,
+						bodyWaitMs,
 						op,
 						act: input,
 						captureScreenshot: (target, selector, screenshotSignal) =>
@@ -3882,13 +3969,9 @@ export class WorkerCore {
 					return this.#requireDownloads().list();
 				}),
 			text: (selector = "body") =>
-				read(`tab.text(${JSON.stringify(selector)})`, quickOpMs, sig =>
-					queryText(page, normalizeSelector(selector), sig),
-				),
+				readContent(`tab.text(${JSON.stringify(selector)})`, selector, (query, sig) => queryText(page, query, sig)),
 			html: (selector = "body") =>
-				read(`tab.html(${JSON.stringify(selector)})`, quickOpMs, sig =>
-					queryHtml(page, normalizeSelector(selector), sig),
-				),
+				readContent(`tab.html(${JSON.stringify(selector)})`, selector, (query, sig) => queryHtml(page, query, sig)),
 			value: selector =>
 				read(`tab.value(${JSON.stringify(selector)})`, quickOpMs, sig =>
 					queryValue(page, normalizeSelector(selector), sig),
@@ -3923,7 +4006,7 @@ export class WorkerCore {
 				),
 			waitForText: (text, opts) => {
 				const w = waitMs(opts?.timeout);
-				return documentOp(`tab.waitForText(${JSON.stringify(text)})`, w, sig =>
+				return documentOp(waitTextLabel(text), w, sig =>
 					waitForPageText(page, text, {
 						timeout: w,
 						selector: opts?.selector ? normalizeSelector(opts.selector) : undefined,
@@ -4281,7 +4364,6 @@ export class WorkerCore {
 		validateScreenshotOptions(opts);
 		screenshotQuality(opts);
 		const threshold = screenshotThreshold(opts.threshold);
-		const changeDetection = opts.ifChanged === true || opts.threshold !== undefined;
 		const captureFormat = opts.format ?? "png";
 		const captureMime = screenshotMime(captureFormat);
 		const annotationTargets: ScreenshotAnnotationTarget[] = [];
@@ -4308,32 +4390,29 @@ export class WorkerCore {
 			: async (): Promise<void> => {};
 		const resolveSelector = async (selector: string): Promise<ElementHandle | null> =>
 			parseAriaRefSelector(selector) !== null
-				? await this.#resolveAriaRef(selector)
-				: asElementHandle(await untilAborted(signal, () => page.$(normalizeSelector(selector))));
-		let captured: { comparison: Uint8Array; image: Uint8Array };
-		try {
-			captured = await whileDrawing(page, signal, async () => {
-				const comparison = await captureScreenshotBuffer(page, opts, signal, resolveSelector, "png");
-				const image =
-					captureFormat === "png"
-						? comparison
-						: await captureScreenshotBuffer(page, opts, signal, resolveSelector, captureFormat);
-				return { comparison, image };
-			});
-		} finally {
-			await cleanupAnnotations();
-		}
-		const { comparison: comparisonBuffer, image: buffer } = captured;
+				? await this.#resolveAriaRef(selector, signal)
+				: asElementHandle(
+						await untilAbortedOrReleased(signal, page.$(normalizeSelector(selector)), async late => {
+							await late?.dispose().catch(() => undefined);
+						}),
+					);
+		const { image, comparison } = await whileDrawing(page, signal, () =>
+			captureScreenshotBuffers(page, opts, signal, resolveSelector),
+		).finally(cleanupAnnotations);
+		const area = screenshotArea(opts);
+		if (image.stale) this.#notice(staleCaptureNotice(area));
 		let changeResult: ScreenshotChangeResult | undefined;
-		if (changeDetection) {
-			changeResult = await this.#screenshotHistory.record(screenshotScope(opts), comparisonBuffer, threshold);
+		if (comparison) {
+			// A stale capture shows the viewport, so it is compared with captures of that.
+			const scope = screenshotScope(comparison.stale ? {} : opts);
+			changeResult = await this.#screenshotHistory.record(scope, comparison.bytes, threshold);
 			if (!changeResult.changed) return changeResult;
 		}
 		const dest = await emitScreenshot(
 			{
-				bytes: buffer,
+				bytes: image.bytes,
 				mimeType: captureMime,
-				area: screenshotArea(opts),
+				area: image.stale ? "viewport" : area,
 				scale: captureScale,
 				keepCapture: opts.format !== undefined,
 				path: opts.path === undefined ? undefined : resolveToCwd(opts.path, run.session.cwd),
@@ -4356,9 +4435,13 @@ export class WorkerCore {
 		opts: DiffScreenshotOptions = {},
 	): Promise<DiffScreenshotResult> {
 		const page = this.#requirePage();
-		return await emitScreenshotDiff(baselinePath, opts, { session, output, screenshots, signal }, () =>
-			whileDrawing(page, signal, () => captureScreenshotBuffer(page, {}, signal, async () => null, "png")),
-		);
+		return await emitScreenshotDiff(baselinePath, opts, { session, output, screenshots, signal }, async () => {
+			const { image } = await whileDrawing(page, signal, () =>
+				captureScreenshotBuffers(page, {}, signal, async () => null),
+			);
+			if (image.stale) this.#notice(staleCaptureNotice("viewport"));
+			return image.bytes;
+		});
 	}
 
 	async #pdf(session: SessionSnapshot, signal: AbortSignal | undefined, opts: PdfOptions = {}): Promise<string> {
@@ -4586,7 +4669,7 @@ export class WorkerCore {
 		);
 		if (!handle) {
 			throw new ToolError(
-				`Unknown ARIA ref ${JSON.stringify(ref)}. Run tab.ariaSnapshot() to refresh refs (they renumber each snapshot).`,
+				`Unknown ARIA ref ${JSON.stringify(ref)}: no element on the page has it now. Run tab.ariaSnapshot() for current refs.`,
 			);
 		}
 		return handle;
@@ -4594,7 +4677,7 @@ export class WorkerCore {
 
 	/**
 	 * Resolve a selector to an ElementHandle for handle-based actions. An
-	 * `aria-ref=eN` selector resolves against the latest ariaSnapshot's refs
+	 * `aria-ref=eN` selector resolves to the element ariaSnapshot gave that ref
 	 * (main world); anything else goes through the normal locator wait.
 	 */
 	async #resolveActionHandle(selector: string, timeoutMs: number, sig: AbortSignal): Promise<ElementHandle> {

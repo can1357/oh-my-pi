@@ -83,7 +83,7 @@ import {
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
-import { createSpotlightClient } from "../spotlight/access";
+import { createSpotlightClient, forgetSpotlightDenial } from "../spotlight/access";
 import type { SpotlightClient } from "../spotlight/client";
 import { cfgSpotlightThinking } from "../spotlight/settings";
 import { StencilCredential } from "../stencil/credential";
@@ -108,6 +108,7 @@ import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
+import { ASYNC_RESULT_MESSAGE_TYPE, deliveredReports } from "./async-job-delivery";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
 import { UsageResetWait } from "./usage-reset-wait";
 import {
@@ -121,6 +122,7 @@ import {
 	findCompactMode,
 	formatShakeSummary,
 	type HandoffGenerationOptions,
+	HandoffTimeoutError,
 	type IdleCompactionGateDecision,
 	isCompactionMethodUsable,
 	type PendingColdCompaction,
@@ -142,6 +144,7 @@ import {
 	convertToLlm,
 	invalidateConvertToLlmArrayCache,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	isCustomMessageContent,
 	isUserAuthoredMessage,
 	replaceLiveMessages,
 	type CustomMessage,
@@ -174,6 +177,7 @@ import {
 	isAuthoritativeServerAnchor,
 } from "./session-stats";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
+import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
@@ -231,6 +235,28 @@ const FIXED_CONTEXT_DEAD_END_WARNING =
 export const INCOMPLETE_RECOVERY_MAX_RETRIES = 3;
 
 const PROVIDER_COMPACT_RECOVERY_MAX_RETRIES = 2;
+
+/** Both callers pass a fresh concatenation. Project each report as standalone output
+ * so it gets its own head/tail allowance without changing live developer notices. */
+function convertForSnapcompact(messages: AgentMessage[]): Message[] {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i];
+		if (m.role !== "custom") continue;
+		if (m.customType !== ASYNC_RESULT_MESSAGE_TYPE && m.customType !== ASYNC_NOTIFY_MESSAGE_TYPE) continue;
+		if (m.excludeFromContext || !isCustomMessageContent(m.content)) continue;
+		const reports = deliveredReports(m).map((text): Message => ({
+			role: "toolResult",
+			// Never pair a report with (or overwrite) a real call in the same archive.
+			toolCallId: crypto.randomUUID(),
+			toolName: m.customType,
+			content: [{ type: "text", text }],
+			isError: false,
+			timestamp: m.timestamp,
+		}));
+		messages.splice(i, 1, ...reports);
+	}
+	return convertToLlm(messages);
+}
 
 /** Whether a configured preference list contains at least one automatic method. */
 function hasConfiguredCompactionMethod(settings: CompactionSettings): boolean {
@@ -484,6 +510,8 @@ interface SpeculationRun {
 	/** A provider billed one of the run's requests, which therefore read the cached prefix. */
 	accepted: boolean;
 }
+
+const NO_METHODS: ReadonlySet<CompactionMethod> = new Set();
 
 /** Summary output a bridge compaction is priced at (measured remote summaries run ~3–5k tokens). */
 const BRIDGE_SUMMARY_TOKENS = 5_000;
@@ -856,14 +884,15 @@ export class SessionMaintenance {
 	/** In-flight or armed background speculative compaction, if any. */
 	#speculation: SpeculationRun | undefined;
 	/**
-	 * {@link #remoteSpeculationKey} of the session and model whose speculative
-	 * remote compaction failed for a reason a retry would hit again (a native
-	 * request's exhausted output budget, tool call or refusal, or a
+	 * Methods whose speculative request failed for a reason a retry would hit
+	 * again (a native request's exhausted output budget, tool call or refusal, a
 	 * `compaction.remoteEndpoint` rejection such as a 404 for a model it does
-	 * not serve). Until a compaction commits, speculation does not re-send the
-	 * request and the threshold pass falls back to the next method instead.
+	 * not serve, an unusable or timed-out handoff document), with the
+	 * {@link #speculationKey} of the session and model they failed on. Until a
+	 * compaction commits, speculation does not re-send the request and the
+	 * threshold pass falls back to the next method instead.
 	 */
-	#failedRemoteSpeculation: string | undefined;
+	#failedSpeculations: { key: string; methods: Set<CompactionMethod> } | undefined;
 	#skipPostTurnMaintenanceAssistantTimestamp: number | undefined;
 	/**
 	 * Consecutive no-progress `response.incomplete` (length-stop) recoveries in
@@ -1090,7 +1119,7 @@ export class SessionMaintenance {
 	 * already carry skill protection). The matcher reads the current plan
 	 * reference path at match time, so retitled plans are covered.
 	 */
-	#withPlanProtection<T extends { protectedTools: ProtectedToolMatcher[] }>(config: T): T {
+	#withPlanProtection<T extends { protectedTools: readonly ProtectedToolMatcher[] }>(config: T): T {
 		const planMatcher = createPlanReadMatcher(() => this.#host.planReferencePath());
 		return { ...config, protectedTools: [...config.protectedTools, planMatcher] };
 	}
@@ -1789,6 +1818,7 @@ export class SessionMaintenance {
 			if (handoffForReader) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
 			const explicitSnapcompact = compactMode?.name === "snapcompact";
 			const explicitSpotlight = compactMode?.name === "spotlight";
+			if (explicitSpotlight) forgetSpotlightDenial(this.#host.settings, this.#host.modelRegistry.authStorage);
 			const spotlightAvailable = this.#isSpotlightAvailable();
 			const runsManually = (method: CompactionMethod): boolean => {
 				switch (method) {
@@ -2069,7 +2099,7 @@ export class SessionMaintenance {
 					snapcompactResult = await this.#renderSnapcompactArchive(
 						preparation,
 						{
-							convertToLlm,
+							convertToLlm: convertForSnapcompact,
 							model: this.#model,
 							shape,
 							maxFrames,
@@ -2962,7 +2992,7 @@ export class SessionMaintenance {
 		const model = this.#model;
 		if (!model) return;
 		const method = resolveSpeculationMethod(model, settings, {
-			skipRemote: this.#remoteSpeculationFailed(model),
+			failed: this.#failedSpeculationMethods(model),
 			spotlightAvailable: this.#isSpotlightAvailable(),
 		});
 		if (!method) return;
@@ -2983,7 +3013,7 @@ export class SessionMaintenance {
 			accepted: false,
 		};
 		// Keyed now: the session can switch before the run settles.
-		const remoteKey = model && this.#remoteSpeculationKey(model);
+		const key = model && this.#speculationKey(model);
 		this.#speculation = run;
 		this.#host.onSpeculationChange?.();
 		run.promise = this.#runSpeculation(run, method, contextTokens).catch(error => {
@@ -3001,18 +3031,21 @@ export class SessionMaintenance {
 			// failure costs the same single early fallback. A native failure the
 			// provider transport already retried spent its retry budget, as in the
 			// blocking pass (#21885), so a transient cause does not keep it either.
-			// Native failures arrive wrapped in NativeCompactionError. Endpoint failures
-			// arrive unwrapped.
+			// Native failures arrive wrapped in NativeCompactionError. Endpoint and
+			// handoff failures arrive unwrapped.
 			if (
-				method === "remote" &&
+				method !== "soft" &&
 				model &&
+				key &&
 				!controller.signal.aborted &&
-				((error instanceof NativeCompactionError && error.transportRetried) ||
+				(error instanceof HandoffTimeoutError ||
+					(error instanceof NativeCompactionError && error.transportRetried) ||
 					!AIError.retriable(
 						AIError.classify(error instanceof NativeCompactionError ? error.cause : error, model.api),
 					))
 			) {
-				this.#failedRemoteSpeculation = remoteKey;
+				if (this.#failedSpeculations?.key !== key) this.#failedSpeculations = { key, methods: new Set() };
+				this.#failedSpeculations.methods.add(method);
 			}
 		});
 		return run;
@@ -3038,7 +3071,7 @@ export class SessionMaintenance {
 			model,
 			{ ...settings, methodOrder },
 			{
-				skipRemote: this.#remoteSpeculationFailed(model),
+				failed: this.#failedSpeculationMethods(model),
 				spotlightAvailable: this.#isSpotlightAvailable(),
 			},
 		);
@@ -3084,14 +3117,15 @@ export class SessionMaintenance {
 		);
 	}
 
-	/** Identity of `model`'s remote speculation in the current session. */
-	#remoteSpeculationKey(model: Model): string {
+	/** Identity of `model`'s speculations in the current session. */
+	#speculationKey(model: Model): string {
 		return `${this.#host.sessionManager.getSessionId()}/${model.provider}/${model.id}`;
 	}
 
-	/** Whether `model`'s remote speculation already failed for good this cycle. */
-	#remoteSpeculationFailed(model: Model): boolean {
-		return this.#failedRemoteSpeculation === this.#remoteSpeculationKey(model);
+	/** Methods whose speculation on `model` already failed for good this cycle. */
+	#failedSpeculationMethods(model: Model): ReadonlySet<CompactionMethod> {
+		const failed = this.#failedSpeculations;
+		return failed?.key === this.#speculationKey(model) ? failed.methods : NO_METHODS;
 	}
 
 	/**
@@ -3122,7 +3156,7 @@ export class SessionMaintenance {
 		const model = this.#model;
 		if (!model) return false;
 		const method = resolveSpeculationMethod(model, settings, {
-			skipRemote: this.#remoteSpeculationFailed(model),
+			failed: this.#failedSpeculationMethods(model),
 			spotlightAvailable: this.#isSpotlightAvailable(),
 		});
 		if (!method) return false;
@@ -3195,7 +3229,7 @@ export class SessionMaintenance {
 				...(pendingMessage < 0 ? {} : { messages: liveMessages.slice(0, pendingMessage) }),
 				onAttempt,
 			});
-			if (!document) return clear();
+			if (!document) throw new Error("Speculative handoff returned no usable document");
 			const { summary, details } = handoffSummaryFromDocument(document, preparation);
 			armed = {
 				result: {
@@ -3531,8 +3565,8 @@ export class SessionMaintenance {
 			},
 		);
 		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
-		// A committed compaction starts a new cycle; remote compaction gets a fresh try.
-		this.#failedRemoteSpeculation = undefined;
+		// A committed compaction starts a new cycle; failed methods get a fresh try.
+		this.#failedSpeculations = undefined;
 		this.#modelBeforeSwitch = undefined;
 		this.#coldCompactionSuppressed = undefined;
 		const newEntries = this.#host.sessionManager.getEntries();
@@ -5374,7 +5408,7 @@ export class SessionMaintenance {
 	): Promise<snapcompact.ShapeScan> {
 		const probeText = withLoopPhase("compaction.snapcompact", () => {
 			const text = snapcompact.serializeConversation(
-				convertToLlm(preparation.messagesToSummarize.concat(preparation.turnPrefixMessages)),
+				convertForSnapcompact(preparation.messagesToSummarize.concat(preparation.turnPrefixMessages)),
 				{ includeThinking },
 			);
 			return snapcompact.renderabilityProbeText(
@@ -6314,7 +6348,7 @@ export class SessionMaintenance {
 			},
 		);
 		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
-		this.#failedRemoteSpeculation = undefined;
+		this.#failedSpeculations = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAfterCompaction();
@@ -7019,15 +7053,16 @@ export class SessionMaintenance {
 			)
 				continue;
 			const liveModel = this.#model;
+			// Re-sending a request that just failed for good only delays the
+			// fallback. Skip it while a later method can still run.
+			if (liveModel && this.#failedSpeculationMethods(liveModel).has(candidate) && laterMethodUsable(index)) {
+				logger.debug("Skipping compaction method after a failed speculative attempt", {
+					method: candidate,
+					model: `${liveModel.provider}/${liveModel.id}`,
+				});
+				continue;
+			}
 			if (candidate === "remote" && liveModel && laterMethodUsable(index)) {
-				// Re-sending a remote request that just failed for good only delays the
-				// fallback. Skip it while a later method can still run.
-				if (this.#remoteSpeculationFailed(liveModel)) {
-					logger.debug("Skipping remote compaction after a failed speculative attempt", {
-						model: `${liveModel.provider}/${liveModel.id}`,
-					});
-					continue;
-				}
 				// The native lane hands the history to the model itself, which rejects more than its window holds
 				// before summarizing anything ("prompt is too long"). A configured endpoint is its own service.
 				const contextWindow = liveModel.contextWindow ?? 0;
@@ -7222,18 +7257,18 @@ export class SessionMaintenance {
 				if (this.#speculation === pendingSpec) {
 					armedSpec = this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
 				}
-				// Awaiting a remote speculation that failed permanently populates
-				// `#failedRemoteSpeculation`; advance to the next configured method
+				// Awaiting a speculation that failed permanently populates
+				// `#failedSpeculations`; advance to the next configured method
 				// instead of re-sending the same failing request.
 				const liveModelAfterWait = this.#model;
 				if (
 					!armedSpec &&
-					method === "remote" &&
 					liveModelAfterWait &&
-					this.#remoteSpeculationFailed(liveModelAfterWait) &&
+					this.#failedSpeculationMethods(liveModelAfterWait).has(method) &&
 					laterMethodUsable(methodIndex)
 				) {
-					logger.debug("In-flight remote speculation failed permanently; trying next preference", {
+					logger.debug("In-flight speculation failed permanently; trying next preference", {
+						method,
 						model: `${liveModelAfterWait.provider}/${liveModelAfterWait.id}`,
 						reason,
 					});
@@ -7244,7 +7279,7 @@ export class SessionMaintenance {
 							result: undefined,
 							aborted: false,
 							willRetry: false,
-							errorMessage: "Speculative remote compaction failed; trying the next preferred compaction method.",
+							errorMessage: `Speculative ${method} compaction failed; trying the next preferred compaction method.`,
 						},
 						options.detachPostCommit === true,
 					);
@@ -7635,7 +7670,7 @@ export class SessionMaintenance {
 						snapcompactResult = await this.#renderSnapcompactArchive(
 							preparation,
 							{
-								convertToLlm,
+								convertToLlm: convertForSnapcompact,
 								model: this.#model,
 								shape,
 								maxFrames,

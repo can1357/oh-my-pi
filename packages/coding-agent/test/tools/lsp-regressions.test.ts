@@ -8,6 +8,7 @@ import { arkToWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { preloadPluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { drive, elapse, flush } from "../helpers/fake-clock";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { createLspWritethrough, LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
@@ -1251,11 +1252,55 @@ describe("lsp regressions", () => {
 		expect(await resolveSymbolColumn(filePath, 1, "foo")).toBe(0);
 		expect(await resolveSymbolColumn(filePath, 1, "foo#2")).toBe(8);
 		await expect(resolveSymbolColumn(filePath, 1, "nonexistent_symbol")).rejects.toThrow(
-			'Symbol "nonexistent_symbol" not found on line 1',
+			'Symbol "nonexistent_symbol" not found on line 1; occurs nowhere in the file',
 		);
 		await expect(resolveSymbolColumn(filePath, 1, "foo#3")).rejects.toThrow(
 			'Symbol "foo" occurrence 3 is out of bounds on line 1 (found 2)',
 		);
+	});
+
+	it.each<[string, string, number, string, string]>([
+		["an off-by-one line", "run();\nstop();\n", 2, "run", 'Symbol "run" not found on line 2; nearest: line 1'],
+		[
+			"more than three matching lines, with a tie and repeated matches on one line",
+			["run();", "", "run();", "", "run(); run();", "", "run();", "run();"].join("\n"),
+			6,
+			"run",
+			'Symbol "run" not found on line 6; nearest: lines 5, 7, 8',
+		],
+		[
+			"nearer compound identifiers",
+			"run();\nrunner();\n\nrerun();\n",
+			3,
+			"run",
+			'Symbol "run" not found on line 3; nearest: line 1',
+		],
+		[
+			"a case-insensitive-only match",
+			"RUNNER();\n\nRUN();\n",
+			2,
+			"run",
+			'Symbol "run" not found on line 2; nearest: line 3',
+		],
+		[
+			"a farther exact match taking precedence over a nearer differently cased match",
+			"RUN();\n\n\nrun();\n",
+			2,
+			"run",
+			'Symbol "run" not found on line 2; nearest: line 4',
+		],
+		["a line past EOF", "run();\n\nrun();\n", 10, "run", 'Symbol "run" not found on line 10; nearest: lines 3, 1'],
+		[
+			"an occurrence selector on a miss",
+			"\n\nrun();\n",
+			1,
+			"run#2",
+			'Symbol "run" not found on line 1; nearest: line 3',
+		],
+	])("suggests nearest symbol lines for %s", async (_name, contents, line, spec, message) => {
+		const filePath = path.join(cwd, "nearest.ts");
+		await Bun.write(filePath, contents);
+		expect(await rejectionOf(resolveSymbolColumn(filePath, line, spec))).toHaveProperty("message", message);
 	});
 
 	it("feeds document symbol identifier lines into references after Javadoc and annotations", async () => {
@@ -1289,6 +1334,15 @@ describe("lsp regressions", () => {
 		const references = await runLsp({ action: "references", file: filePath, line, symbol: "freezeCoupon" });
 		expect(references).toContain("Found 1 reference(s)");
 		expect(references).toContain("Example.java:5");
+
+		const missing = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "references",
+			file: filePath,
+			line,
+			symbol: "absent",
+		});
+		expect(textResult(missing)).toContain('Symbol "absent" not found');
+		expect(missing.isError).toBe(true);
 	});
 
 	it("filters and deduplicates workspace symbols by query", () => {
@@ -1856,7 +1910,24 @@ describe("lsp regressions", () => {
 		expect(output).toContain("unverified: untouched.ts");
 	});
 
-	it("reports failure when every applicable diagnostics server fails (#8377)", async () => {
+	it("reports failure only when no server handles any file to diagnose", async () => {
+		await initTheme();
+		await Bun.write(path.join(cwd, "first.ts"), "export {};\n");
+		useServers({
+			lint: { ...FAKE_TS, createClient: () => ({ format: async (_file, text) => text, lint: async () => [] }) },
+		});
+		const lsp = new LspTool(makeLspSession(cwd));
+
+		const unhandled = await lsp.execute("lsp", { action: "diagnostics", file: "notes.unhandled" });
+		expect(textResult(unhandled)).toContain("No language server handles .unhandled files");
+		expect(unhandled.isError).toBe(true);
+
+		const mixed = await lsp.execute("lsp", { action: "diagnostics", file: "notes.unhandled;first.ts" });
+		expect(textResult(mixed)).toContain("first.ts: no issues");
+		expect(mixed.isError).not.toBe(true);
+	});
+
+	it("reports failure when every server fails to diagnose (#8377), reload or list capabilities", async () => {
 		await initTheme();
 		const target = path.join(cwd, "target.ts");
 		await Bun.write(target, "export const target = 1;\n");
@@ -1867,8 +1938,17 @@ describe("lsp regressions", () => {
 
 		// A total server failure must not masquerade as a clean file.
 		expect(result.details?.success).toBe(false);
+		expect(result.isError).toBe(true);
 		expect(textResult(result)).toContain("all language servers failed");
 		expect(textResult(result)).toContain("broken");
+
+		const reload = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "reload" });
+		expect(textResult(reload)).toContain("Failed to reload broken");
+		expect(reload.isError).toBe(true);
+
+		const capabilities = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "capabilities" });
+		expect(textResult(capabilities)).toContain("broken: failed to start (server exited with code 7)");
+		expect(capabilities.isError).toBe(true);
 	});
 
 	/** Workspace-symbol search over servers (keyed by name) that each throw or answer with symbols. */
@@ -1917,6 +1997,7 @@ describe("lsp regressions", () => {
 		);
 
 		expect(result.details).toMatchObject({ success: true, serverName: "healthy" });
+		expect(result.isError).not.toBe(true);
 		const output = textResult(result);
 		expect(output).toContain("TargetSymbol");
 		expect(output).toContain("Server failures:");
@@ -2875,7 +2956,7 @@ describe("lsp regressions", () => {
 			const { server, client } = await serverClient((message, srv) => {
 				if (message.method !== "textDocument/hover") return false;
 				// Like rust-analyzer when another document is synced while it answers.
-				if (++hovers === 1) srv.send({ id: message.id, error: CONTENT_MODIFIED });
+				if (++hovers <= 3) srv.send({ id: message.id, error: CONTENT_MODIFIED });
 				else srv.reply(message, { contents: "ok" });
 				return true;
 			});
@@ -2884,7 +2965,7 @@ describe("lsp regressions", () => {
 
 			const answer = await lspClient.sendRequest(client, "textDocument/hover", {}, AbortSignal.timeout(5_000));
 			expect(answer).toEqual({ contents: "ok" });
-			expect(hovers).toBe(2);
+			expect(hovers).toBe(4);
 		});
 
 		it("adds worktrees and checkouts nested in or around the session's, never one holding home", async () => {
@@ -3042,6 +3123,44 @@ describe("lsp regressions", () => {
 			const command = lspClient.sendRequest(client, "workspace/executeCommand", { command: "x" }, undefined, 1_000);
 			expect(String(await rejectionOf(command))).toContain("-32801");
 			expect(commands).toBe(1);
+		});
+
+		it.each([
+			{ stop: "the last retry", timeout: undefined, pauses: [1, 50, 100, 200, 400, 800], hovers: 7 },
+			{ stop: "the request's deadline", timeout: 300, pauses: [1, 50, 100, 149], hovers: 4 },
+			{ stop: "the caller's abort", timeout: undefined, pauses: [1, 50, 25], hovers: 3 },
+		])("stops retrying ContentModified at $stop", async ({ stop, timeout, pauses, hovers }) => {
+			const { server, client } = await serverClient((message, srv) => {
+				if (message.method !== "textDocument/hover") return false;
+				srv.send({ id: message.id, error: CONTENT_MODIFIED });
+				return true;
+			});
+			const caller = new AbortController();
+			vi.useFakeTimers();
+			try {
+				progressRun(server, "startup");
+				await barrier(client);
+				await drive(lspClient.waitForProjectLoaded(client));
+				let settled = false;
+				const hover = lspClient.sendRequest(client, "textDocument/hover", {}, caller.signal, timeout);
+				const failure = rejectionOf(hover).finally(() => {
+					settled = true;
+				});
+				await barrier(client);
+				for (const pause of pauses) {
+					expect(settled).toBe(false);
+					await elapse(pause);
+				}
+				const aborts = stop === "the caller's abort";
+				if (aborts) caller.abort(new Error("caller gave up"));
+				await flush();
+				expect(settled).toBe(true);
+				expect(String(await failure)).toContain(aborts ? "caller gave up" : "-32801");
+				await elapse(1_000);
+				expect(server.messages("textDocument/hover")).toHaveLength(hovers);
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
 		it("adds nothing for a caller aborted before delivery; a later abort does not cancel a concurrent add", async () => {
@@ -3258,6 +3377,16 @@ describe("lsp regressions", () => {
 		const first = await runLsp({ action: "code_actions", file: filePath, line: 5 });
 		expect(first).toContain("Fix fix-5");
 		expect(first).not.toContain("stale-40");
+
+		const unmatched = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "code_actions",
+			file: filePath,
+			line: 5,
+			query: "Remove unused import",
+			apply: true,
+		});
+		expect(textResult(unmatched)).toContain('No code action matches "Remove unused import"');
+		expect(unmatched.isError).toBe(true);
 
 		const applied = await runLsp({ action: "code_actions", file: filePath, line: 5, apply: true });
 		expect(applied).toContain('Applied "Fix fix-5"');
@@ -3900,6 +4029,18 @@ describe("lsp regressions", () => {
 		);
 		expect(output).toContain("Stopped 1 server(s) with superseded configuration: fake-lsp");
 		expect(output).toContain("Reloaded fake-lsp");
+	});
+
+	it("workspace reload succeeds when it only stops a server the config no longer has", async () => {
+		const server = fakeServer();
+		await startClient();
+		useServers({});
+
+		const result = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "reload" });
+
+		expect(server.messages("shutdown")).toHaveLength(1);
+		expect(textResult(result)).toContain("Stopped 1 server(s) with superseded configuration: fake-lsp");
+		expect(result.isError).not.toBe(true);
 	});
 
 	it("file reload switches from a removed local binary to PATH without stopping another checkout's server", async () => {
