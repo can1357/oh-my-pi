@@ -226,7 +226,7 @@ describe("ast_grep parse errors", () => {
 });
 
 describe("ast_grep display output", () => {
-	it("keeps a multi-line capture on one display row while the model reads it as written", async () => {
+	it("keeps a multi-line capture on one display row while the model reads its lines, indented", async () => {
 		const filePath = path.join(tempDir, "calls.ts");
 		await Bun.write(filePath, "foo({\n  a: 1,\n\n  b: 2,\n});\nfoo(x);\n");
 
@@ -243,6 +243,6 @@ describe("ast_grep display output", () => {
 		expect(display.every(line => /^[* ]\d+│/.test(line) || line.startsWith("  meta: "))).toBe(true);
 
 		const text = resultText(result);
-		expect(text).toContain("  meta: A={\n  a: 1,\n\n  b: 2,\n}");
+		expect(text).toContain("  meta: A={\n      a: 1,\n    \n      b: 2,\n    }");
 	});
 });
