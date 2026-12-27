@@ -28,7 +28,7 @@
 - Chromium `tab.screenshot()` now captures the selected element even when scrolling it into view makes it stop matching the selector, including JPEG and WebP captures with change detection ([#24648](https://github.com/can1357/oh-my-pi/pull/24648) by [@wolfiesch](https://github.com/wolfiesch))
 - Switching sessions or working directories during a tool prompt now discards the pending approval instead of applying it in the new context ([#23884](https://github.com/can1357/oh-my-pi/pull/23884) by [@geibos](https://github.com/geibos)).
 - Typing no longer lags more and more while a long-running `bash` loop calls tool commands; its card shows the latest 10 calls and counts the earlier ones
-- Session ownership checks report sessions as unknown instead of free when the daemon stalls while enrolling an offline claim ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Session ownership checks report sessions as unknown instead of free when the daemon stalls while enrolling an offline claim ([#24659](https://github.com/can1357/oh-my-pi/pull/24659) by [@eggpeat](https://github.com/eggpeat))
 - An aside or `/btw` follow-up no longer loses the earlier questions and answers of its side conversation after one of them fails or is stopped, or after a restart.
 - omp no longer starts another background daemon while the last one it started is still hanging, which could pile up thousands of processes; the error names the hung process ([#24061](https://github.com/can1357/oh-my-pi/issues/24061))
 - `/compact spotlight` asks for Spotlight access again after a refusal, instead of failing for up to six hours after you get access ([#24537](https://github.com/can1357/oh-my-pi/issues/24537))
