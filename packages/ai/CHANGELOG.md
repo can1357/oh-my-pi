@@ -7,6 +7,7 @@
 - Codex usage now distinguishes a missing cache-read count from a reported zero ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz))
 - Codex now retries gateway `upstream_stream_break` failures before output is delivered instead of stopping the turn ([#24654](https://github.com/can1357/oh-my-pi/pull/24654) by [@nakayama-shizuno](https://github.com/nakayama-shizuno)).
 - Streaming large tool calls with the Google Interactions provider no longer re-parses the growing arguments on every chunk, so long `write` and `edit` calls stay responsive ([#24639](https://github.com/can1357/oh-my-pi/pull/24639) by [@eggpeat](https://github.com/eggpeat))
+- A first Antigravity CLI request no longer fails with a setup timeout while a slow managed download is still progressing; the download now runs outside the ACP setup deadline and the deadline still applies to spawning and initializing the CLI ([#24637](https://github.com/can1357/oh-my-pi/pull/24637) by [@eggpeat](https://github.com/eggpeat)).
 
 ### Added
 

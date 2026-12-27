@@ -114,6 +114,8 @@ export interface AgyTransportOptions {
 	geminiDir: string;
 	cwd: string;
 	tools: readonly McpToolDefinition[];
+	/** Resolved agy executable, installed before the setup deadline starts. */
+	binary: string;
 	signal: AbortSignal;
 	onCall: McpCallHandler;
 	onUpdate(notification: SessionNotification): void;
@@ -129,6 +131,13 @@ export type AgyScheduler = (delayMs: number, callback: () => void) => AgyTimer;
 
 /** Dependency seam for deterministic ACP lifecycle tests, not an alternative inference API. */
 export interface AgyHostOptions {
+	/**
+	 * Resolves the agy binary, installing the managed release if needed, before the
+	 * ACP setup deadline starts. The download has its own stall timeout and may
+	 * outlast `startupTimeoutMs`; while it waits, the step's stream tracks it as
+	 * local work so the stream watchdog does not read the silence as a stall.
+	 */
+	resolveBinary?: () => Promise<string>;
 	startTransport?: (options: AgyTransportOptions) => Promise<AgyTransport>;
 	holdLimitMs?: number;
 	cancelTimeoutMs?: number;
@@ -250,6 +259,10 @@ export class AgyHost implements ProviderSessionState {
 	constructor(options: AgyHostOptions = {}, session?: AgyHostSession) {
 		this.#session = session;
 		this.#options = {
+			// A host given an injected transport (tests) owns its own binary; only the
+			// production transport needs the managed install resolved here.
+			resolveBinary:
+				options.resolveBinary ?? (options.startTransport ? async () => "agy" : () => resolveAgyBinary()),
 			startTransport: options.startTransport ?? startTransport,
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
 			cancelTimeoutMs: options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS,
@@ -555,11 +568,21 @@ export class AgyHost implements ProviderSessionState {
 			this.#pending = detached;
 			this.#ledger = ledger;
 		}
+		// Resolve the managed binary before arming the ACP setup deadline: a slow
+		// download refreshes its own stall timer on every chunk and may outlast
+		// `startupTimeoutMs`, which still bounds spawning and initialization.
+		// Tracked as local work so the stream watchdog likewise waits it out,
+		// and raced with the step's interruption so a cancelled request does not
+		// wait for an install that continues in the background.
+		const binary = await step.writer.trackLocalWork(
+			Promise.race([this.#options.resolveBinary(), step.interrupted.promise]),
+		);
 		const token = {};
 		const starting = this.#options.startTransport({
 			geminiDir: this.#geminiDir,
 			cwd,
 			tools,
+			binary,
 			signal: step.controller.signal,
 			onCall: async (name, args, id) => {
 				try {
@@ -1193,7 +1216,7 @@ function addUsage(total: AgyUsage, usage: AgyUsage): AgyUsage {
 
 /** Production ACP subprocess. Every resource is closed if spawning or setup throws. */
 async function startTransport(options: AgyTransportOptions): Promise<AgyTransport> {
-	const binary = await resolveAgyBinary();
+	const binary = options.binary;
 	options.signal.throwIfAborted();
 	if (!$which("nc")) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
 	await writeAgentDefinition(options.geminiDir, AGENT_NAME, agentDefinition);
