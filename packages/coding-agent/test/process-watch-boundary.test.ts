@@ -174,6 +174,41 @@ it("tells the agent about its own job only, not about the user's /tan or a tange
 	expect(told).toEqual(["bg1"]);
 });
 
+it("leaves out a tangent's later turn whose finished job row is evicted while the agent's run goes on", async () => {
+	const told: string[] = [];
+	const { session } = await start(
+		async n => {
+			if (n > 1) return { content: ["later"] };
+			const manager = session.asyncJobManager!;
+			const ownerId = session.getAgentId()!;
+			manager.register("task", "/tan check the docs", async () => "Checked.", {
+				ownerId,
+				agentId: "Docs",
+				request: "check the docs",
+			});
+			await manager.waitForOwnerJobs(ownerId);
+			await manager.drainDeliveries({ filter: { ownerId } });
+			expect(manager.evictCompletedJobs({ ownerId })).toBe(1);
+
+			manager.register("task", "Docs", () => release.promise, { id: "Docs", ownerId, agentId: "Docs" });
+			leaveRunning(manager, ownerId);
+			await noticeQueued(session);
+			for (const entry of session.yieldQueue.drainLazy()) {
+				const message = entry();
+				if (message?.role !== "custom" || message.customType !== PROCESS_WATCH_MESSAGE_TYPE) continue;
+				told.push(...(message.details as ProcessWatchNotice).jobs.map(job => job.jobId));
+			}
+			release.resolve("done");
+			return { content: [REPORT] };
+		},
+		{ backgroundLifecycle: "interactive" },
+	);
+
+	await session.prompt("report");
+	await session.waitForIdle();
+	expect(told).toEqual(["bg1"]);
+});
+
 it("drops a pending notice for good when the setting is turned off", async () => {
 	const { session, settings } = await start(() => ({ content: ["unused"] }));
 	leaveRunning(session.asyncJobManager, session.getAgentId()!);

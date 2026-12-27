@@ -5268,21 +5268,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether agent `id` is a `/tan` clone of this session: a `/tan` job ran it, or the shown
-	 * branch records its dispatch or its result.
+	 * Whether agent `id` is a `/tan` clone of this session: a `/tan` job ran it, or a row records its
+	 * dispatch or its result. The job goes soon after its result is delivered, while a row sent during a run
+	 * waits for the run's end, then is shown before it is saved to the branch: each place is checked.
 	 */
 	#isTangent(id: string): boolean {
 		if (this.#asyncJobManager?.getAllJobs().some(job => job.request !== undefined && job.agentId === id)) return true;
-		return this.sessionManager
-			.getBranch()
-			.some(
-				entry =>
-					entry.type === "custom_message" &&
-					(entry.customType === TAN_RESULT_MESSAGE_TYPE ||
-						entry.customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) &&
-					isRecord(entry.details) &&
-					entry.details.agentId === id,
-			);
+		const records = (row: { customType: string; details?: unknown }) =>
+			(row.customType === TAN_RESULT_MESSAGE_TYPE || row.customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) &&
+			isRecord(row.details) &&
+			row.details.agentId === id;
+		return (
+			this.#pendingExcludedRows.some(records) ||
+			this.agent.state.messages.some(message => message.role === "custom" && records(message)) ||
+			this.sessionManager.getBranch().some(entry => entry.type === "custom_message" && records(entry))
+		);
 	}
 
 	/**
