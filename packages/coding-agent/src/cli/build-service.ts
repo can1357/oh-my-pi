@@ -19,8 +19,7 @@
 import * as fs from "node:fs";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { $env, APP_NAME, isEnoent, isRecord, VERSION } from "@oh-my-pi/pi-utils";
-import { $ } from "bun";
+import { $env, APP_NAME, isEnoent, isRecord, ptree, VERSION } from "@oh-my-pi/pi-utils";
 import {
 	isTimeoutError,
 	isUnsupportedProxyError,
@@ -119,10 +118,15 @@ function isMuslLinux(options: MuslDetectionOptions): boolean {
 /** Test seam for libc detection. */
 export { isMuslLinux as isMuslLinuxForTest };
 
+/**
+ * `ldd --version` output, empty when `ldd` cannot run. It runs in its own session:
+ * the startup update check calls this while the TUI reads the terminal, and an `ldd`
+ * wrapper on PATH that took the terminal's foreground would get omp stopped by SIGTTIN.
+ */
 async function detectLddOutput(): Promise<string> {
 	try {
-		const result = await $`ldd --version`.quiet().nothrow();
-		return `${result.stdout.toString("utf-8")}\n${result.stderr.toString("utf-8")}`;
+		const result = await ptree.exec(["ldd", "--version"], { allowNonZero: true, stderr: "full", detached: true });
+		return `${result.stdout}\n${result.stderr}`;
 	} catch {
 		return "";
 	}

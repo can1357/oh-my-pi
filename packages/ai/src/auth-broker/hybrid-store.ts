@@ -101,6 +101,14 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		this.#local.acknowledgeLocalChanges();
 	}
 
+	async unlockSealedCredentials(provider: string): Promise<void> {
+		if (this.#localProviders.has(provider)) await this.#local.unlockSealedCredentials(provider);
+	}
+
+	hasSealedCredentials(provider: string): boolean {
+		return this.#localProviders.has(provider) && this.#local.hasSealedCredentials(provider);
+	}
+
 	listAuthCredentials(provider?: string): StoredAuthCredential[] {
 		if (provider !== undefined) {
 			return this.#localProviders.has(provider)
