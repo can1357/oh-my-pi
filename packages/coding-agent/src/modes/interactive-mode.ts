@@ -135,6 +135,7 @@ import {
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
+import type { AsyncJobSnapshotItem } from "../session/agent-session-types";
 import {
 	type BashExecutionMessage,
 	type PythonExecutionMessage,
@@ -211,8 +212,10 @@ import {
 	holdAcceptedRun,
 	holdBlockedStatus,
 	initProgramStatus,
+	type ProgramStatusJob,
 	promptZonesEnabled,
 	setProgramStatusEnabled,
+	setProgramStatusJobs,
 	setProgramStatusSupported,
 	settleStartupRun,
 } from "../utils/run-status";
@@ -1023,13 +1026,25 @@ export class InteractiveMode implements InteractiveModeContext {
 		pills.showAgents.set(showAgents);
 		pills.agentsInSession.set(showAgents ? this.#inspectableSubagentCount : 0);
 		this.#syncJobWidgetsListener();
+		const running = this.session.getAsyncJobSnapshot()?.running ?? [];
 		const background = new Set<string>();
-		for (const job of this.session.getAsyncJobSnapshot()?.running ?? []) {
+		for (const job of running) {
 			if (job.agentId === undefined) background.add(job.id);
 		}
 		pills.jobWidgets.set(this.session.getRunningJobWidgets().filter(entry => background.has(entry.id)));
 		this.statusLine.refreshJobs();
-		this.#syncJobLines();
+		this.#syncJobLines(running);
+		this.#syncProgramStatusJobs(running);
+	}
+	/** Report the main session's running background jobs, background agents' included, as program status records. */
+	#syncProgramStatusJobs(running: readonly AsyncJobSnapshotItem[]): void {
+		setProgramStatusJobs(
+			running.map((entry): ProgramStatusJob => ({
+				id: entry.id,
+				title: entry.intent ?? entry.label,
+				progress: entry.completionPercent,
+			})),
+		);
 	}
 	/** What the pills and the status line last counted. */
 	#runningWork: RunningWork = { agents: 0, jobs: 0 };
@@ -1037,9 +1052,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Feed the job lines (the main session's live background jobs that run no agent: an agent's job is its
 	 * card's) and the pills' and status line's counts, so a job counts as soon as its line shows.
 	 */
-	#syncJobLines(): void {
+	#syncJobLines(running: readonly AsyncJobSnapshotItem[]): void {
 		const manager = this.session.asyncJobManager;
-		const running = this.session.getAsyncJobSnapshot()?.running ?? [];
 		const registry = getRunningSubagentBadgeRegistry(this.collabGuest, AgentRegistry.global());
 		const work = countRunningWork(getRunningSubagentBadgeAgentIds(registry), running);
 		const pills = this.hud.pills;
@@ -1064,7 +1078,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#jobLinesSyncTimer) return;
 		this.#jobLinesSyncTimer = setTimeout(() => {
 			this.#jobLinesSyncTimer = undefined;
-			this.#syncJobLines();
+			const running = this.session.getAsyncJobSnapshot()?.running ?? [];
+			this.#syncJobLines(running);
+			this.#syncProgramStatusJobs(running);
 		}, SUBAGENT_OBSERVER_UI_COALESCE_MS);
 		this.#jobLinesSyncTimer.unref?.();
 	}

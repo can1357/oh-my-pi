@@ -5,9 +5,14 @@
 ### Fixed
 
 - Centered sheets on a terminal too short for the composer lost their first rows ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
-- In Tern, a scroll request on a pane rebuilt in the same update now scrolls it instead of being dropped ([#24211](https://github.com/can1357/oh-my-pi/issues/24211))
-- Inline pictures in terminals using Kitty graphics without placeholders (such as Konsole) no longer disappear when the same picture is shown again, or stay behind when moved or removed ([#24556](https://github.com/can1357/oh-my-pi/issues/24556))
-- Deleting, adding or replacing an emoji next to another one in Tern no longer leaves deleted text showing in the prompt ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).
+
+## [19.8.15] - 2026-12-27
+
+### Fixed
+
+- Fixed dropped scroll requests when Tern rebuilds a pane in the same update ([#24211](https://github.com/can1357/oh-my-pi/issues/24211)).
+- Fixed inline images disappearing when displayed again or lingering after being moved or removed in terminals that support Kitty graphics without placeholders, such as Konsole ([#24556](https://github.com/can1357/oh-my-pi/issues/24556)).
+- Fixed deleted text remaining visible in the Tern prompt after inserting, deleting, or replacing an emoji next to another emoji ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).
 
 ## [19.8.13] - 2026-12-24
 
