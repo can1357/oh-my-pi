@@ -130,6 +130,7 @@ function paintGithub(node: UiNode, cx: PaintContext): Block {
 			lines.push(truncate(`${theme.fg("accent", run.name)}  ${theme.fg("muted", `#${run.id}`)}`, inner));
 			for (const job of run.jobs) lines.push(...jobLines(theme, job, inner, expanded));
 		}
+		if (term.note) lines.push(...wrap(theme.fg("warning", term.note), inner));
 		const sections: FrameSection[] = [{ lines }];
 		if (term.failedLogs?.length)
 			sections.push({ label: "failed logs", lines: failedLogLines(theme, term.failedLogs, inner, expanded) });
