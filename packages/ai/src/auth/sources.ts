@@ -462,9 +462,12 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 
 	readonly pollExternalChanges?: CredentialRowStore["pollExternalChanges"];
 	readonly acknowledgeLocalChanges?: CredentialRowStore["acknowledgeLocalChanges"];
+	readonly unlockSealedCredentials?: CredentialRowStore["unlockSealedCredentials"];
+	readonly hasSealedCredentials?: CredentialRowStore["hasSealedCredentials"];
 	readonly listDisabledCredentials?: CredentialRowStore["listDisabledCredentials"];
 	readonly tryUpdateAuthCredentialIfMatches?: CredentialRowStore["tryUpdateAuthCredentialIfMatches"];
 	readonly deleteCachePrefix?: CredentialCacheStore["deleteCachePrefix"];
+	readonly listCacheKeys?: CredentialCacheStore["listCacheKeys"];
 
 	readonly getCredentialBlock?: CredentialBlockStore["getCredentialBlock"];
 	readonly getCredentialBlockScopes?: CredentialBlockStore["getCredentialBlockScopes"];
@@ -506,10 +509,19 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 		// Hooks lent rows never reach pass straight through.
 		if (has(base, "pollExternalChanges")) this.pollExternalChanges = () => base.pollExternalChanges();
 		if (has(base, "acknowledgeLocalChanges")) this.acknowledgeLocalChanges = () => base.acknowledgeLocalChanges();
+		if (has(base, "unlockSealedCredentials")) {
+			this.unlockSealedCredentials = provider => base.unlockSealedCredentials(provider);
+		}
+		if (has(base, "hasSealedCredentials")) {
+			this.hasSealedCredentials = provider => base.hasSealedCredentials(provider);
+		}
 		if (has(base, "listDisabledCredentials")) {
 			this.listDisabledCredentials = (...args) => base.listDisabledCredentials(...args);
 		}
-		if (has(base, "deleteCachePrefix")) this.deleteCachePrefix = prefix => base.deleteCachePrefix(prefix);
+		if (has(base, "deleteCachePrefix")) {
+			this.deleteCachePrefix = (prefix, except) => base.deleteCachePrefix(prefix, except);
+		}
+		if (has(base, "listCacheKeys")) this.listCacheKeys = prefix => base.listCacheKeys(prefix);
 		if (has(base, "recordUsageSnapshots")) this.recordUsageSnapshots = entries => base.recordUsageSnapshots(entries);
 		if (has(base, "listUsageHistory")) this.listUsageHistory = query => base.listUsageHistory(query);
 		if (has(base, "recordObservedUsage")) {

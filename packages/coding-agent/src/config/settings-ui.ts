@@ -1,6 +1,7 @@
 import { SETTING_TABS, type SettingsDisplayEntry, type SettingsHost } from "./settings-defs";
 import { isSettingsInitialized, Settings, settings } from "./settings";
 import { orderedSettings } from "./all-settings";
+import { acknowledgeDefaultIfTracked } from "../modes/default-changes";
 import { type AnySetting, lookup } from "./registry";
 import { cfgPlanAutosave, cfgPlanEnabled } from "../plan-mode/settings";
 import {
@@ -103,8 +104,18 @@ export function createSettingsHost(): SettingsHost {
 	return {
 		entries,
 		get: path => lookup(path)?.layered(settings),
-		set: (path, value) => resolve(path).set(settings, value),
-		unset: path => resolve(path).unset(settings),
+		set: (path, value) => {
+			const setting = resolve(path);
+			setting.set(settings, value);
+			// A session override (e.g. `/extended-context`) would otherwise shadow the saved value.
+			setting.clearOverride(settings);
+			void acknowledgeDefaultIfTracked(settings, setting);
+		},
+		unset: path => {
+			const setting = resolve(path);
+			setting.unset(settings);
+			setting.clearOverride(settings);
+		},
 		normalizeProviderLimits: normalizeProviderMaxInFlightRequests,
 		validateProviderLimits: validateProviderMaxInFlightRequests,
 	};

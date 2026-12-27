@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { SourceMeta } from "@oh-my-pi/pi-coding-agent/capability/types";
 import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import { findMcpServerForAuth } from "@oh-my-pi/pi-coding-agent/mcp/oauth-reauth";
 import { collectMcpServerNames } from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { buildTuiBuiltinSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -152,6 +153,13 @@ describe("MCP server-name autocomplete", () => {
 			],
 			absent: ["test", "reconnect", "reauth"],
 		},
+		{
+			name: "a configured server the user's disabledServers turns off",
+			user: { mcpServers: { denied: { type: "stdio", command: "denied" } }, disabledServers: ["denied"] },
+			dropped: [],
+			offered: [["enable", ["denied"]]],
+			absent: ["test", "reconnect", "reauth"],
+		},
 	])("/mcp offers $name only to subcommands that can accept it", async ({ user, dropped, offered, absent }) => {
 		await writeRaw("user", user);
 		await writeConfig("project", {});
@@ -159,6 +167,29 @@ describe("MCP server-name autocomplete", () => {
 
 		for (const [sub, expected] of offered) expect(await labels(`${sub} `)).toEqual([...expected]);
 		for (const sub of absent) expect(await complete(`${sub} `)).toBeNull();
+	});
+
+	test("/mcp offers a server enabledServers turns on to subcommands that need it enabled", async () => {
+		await writeRaw("user", {
+			mcpServers: { forced: { type: "stdio", command: "forced", enabled: false } },
+			enabledServers: ["forced"],
+		});
+		const { labels } = mcpCommand();
+		for (const sub of ["test", "reconnect", "reauth"]) expect(await labels(`${sub} `)).toEqual(["forced"]);
+	});
+
+	test("/mcp test and reauth refuse only the servers the user's lists leave off", async () => {
+		await writeRaw("user", {
+			mcpServers: {
+				forced: { type: "stdio", command: "forced", enabled: false },
+				denied: { type: "stdio", command: "denied" },
+				off: { type: "stdio", command: "off", enabled: false },
+			},
+			enabledServers: ["forced"],
+			disabledServers: ["denied"],
+		});
+		const refused = async (name: string) => (await findMcpServerForAuth(name, projectDir))?.disabled;
+		expect([await refused("forced"), await refused("denied"), await refused("off")]).toEqual([false, true, true]);
 	});
 
 	test("/mcp completions return null instead of throwing when a config file is malformed", async () => {

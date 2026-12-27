@@ -4,6 +4,7 @@ import helpReferenceDoc from "../prompts/internal-urls/help-reference.md" with {
 import type { ToolSession } from "../tools";
 import { parseHelpUrl } from "../tools/doc-topics";
 import { getEvalDocTopics } from "../tools/eval-doc-topics";
+import { getReadDocTopics } from "../tools/read-doc-topics";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
 
 /**
@@ -22,6 +23,8 @@ export class HelpProtocolHandler implements ProtocolHandler {
 		immutable: true,
 		compactTranscript: true,
 	};
+
+	constructor(private readonly urlReference?: () => readonly string[]) {}
 
 	promptReference(): string {
 		return helpReferenceDoc.trim();
@@ -58,17 +61,21 @@ export class HelpProtocolHandler implements ProtocolHandler {
 		return doc;
 	}
 
-	/** A tool's doc topics; a session without eval still serves the eval docs its assignments link. */
 	#topics(session: ToolSession, name: string): Readonly<Record<string, string>> {
-		const tool = session.getToolByName?.(name);
-		const topics =
-			tool?.docTopics?.() ??
-			(name === "eval" && !tool
-				? getEvalDocTopics({ preludes: getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []) })
-				: undefined);
-		if (!topics) {
-			throw new ToolError(tool ? `Tool '${name}' has no doc topics.` : `No tool '${name}' in this session.`);
+		// createTools can populate the registry without installing the SDK lookup.
+		const tool =
+			name === "read" && !session.getToolByName ? session.toolRegistry?.get(name) : session.getToolByName?.(name);
+		const topics = tool?.docTopics?.();
+		if (topics) return topics;
+		// Serve the built-in reference for undocumented overrides and standalone `omp read`,
+		// but not when the session's registry explicitly omits read.
+		if (name === "read" && this.urlReference && (tool || (!session.getToolByName && !session.toolRegistry))) {
+			return getReadDocTopics(session.settings, this.urlReference());
 		}
-		return topics;
+		// A session without eval still serves the eval docs its assignments link.
+		if (name === "eval" && !tool) {
+			return getEvalDocTopics({ preludes: getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []) });
+		}
+		throw new ToolError(tool ? `Tool '${name}' has no doc topics.` : `No tool '${name}' in this session.`);
 	}
 }
