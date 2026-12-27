@@ -400,6 +400,20 @@ describe("calls to a tool redefined during the session", () => {
 		expect(runs).toEqual([CURRENT]);
 	});
 
+	it("runs a call whose intent quotes the tag of a removed field", async () => {
+		const closed = { additionalProperties: false };
+		const { call, runs } = await redefined(
+			object({ target: text, dryRun: flag }, ["target"], closed),
+			object({ target: text }, ["target"], closed),
+			{ intentTracing: true },
+		);
+
+		await call({ i: "Escaping <arg_key>dryRun</arg_key> in logs", ...CURRENT });
+		await call({ i: "Deploying", ...STALE });
+
+		expect(runs).toEqual([CURRENT]);
+	});
+
 	it.each([
 		["additionalProperties: true", { additionalProperties: true }, false],
 		["additionalProperties: schema", { additionalProperties: flag }, false],
@@ -619,6 +633,41 @@ describe("calls to a tool redefined during the session", () => {
 				},
 			]);
 		});
+	});
+
+	it.each([
+		[
+			"quotes a removed field",
+			{ additionalProperties: false },
+			{ i: "Escaping <arg_key>dryRun</arg_key> in logs", ...CURRENT, count: 1 },
+			false,
+		],
+		[
+			// Cursor calls are validated with the intent, so these arguments are recovered from it.
+			"swallowed the arguments",
+			{},
+			{
+				i: "Deploying</arg_key>\n<arg_key>dryRun</arg_key>\n<arg_value>true</arg_value>\n<arg_key>count</arg_key>\n<arg_value>1</arg_value>",
+				target: "prod",
+			},
+			true,
+		],
+	])("checks a Cursor call whose intent %s", async (_name, rest, args, refused) => {
+		const count = { type: "integer" };
+		const { session, tool } = await redefined(
+			object({ target: text, count, dryRun: flag }, ["target", "count"], rest),
+			object({ target: text, count }, ["target", "count"], rest),
+		);
+		const cursor = new CursorExecHandlers({
+			cwd: os.tmpdir(),
+			tools: new Map([[tool.name, tool]]),
+			staleCallRefusal: (candidate, sent) => session.staleCallRefusal(candidate, sent),
+		});
+		const call = { name: tool.name, toolName: tool.name, providerIdentifier: "", toolCallId: "c", args, rawArgs: {} };
+
+		const content = JSON.stringify((await cursor.mcp(call)).content);
+
+		expect(content).toContain(refused ? "no longer has" : "deployed");
 	});
 
 	describe("a call whose result does not carry the tool's name", () => {

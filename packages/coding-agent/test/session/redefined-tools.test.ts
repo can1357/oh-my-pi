@@ -257,6 +257,39 @@ describe("fields an MCP tool no longer has", () => {
 		expect(await refusal(at(list(point)), at(list(pointX)), { at: [{ y: empty }] })).toBeUndefined();
 	});
 
+	it.each(["", "\n", "null", "[]", " [ ]\n", "{}"])("counts the text %j as not sent", async empty => {
+		const before = object({ at: list(text), b: text });
+		const now = object({ at: list(text) });
+		expect(await refusal(before, now, { at: `["1"]${pair("b", empty)}` })).toBeUndefined();
+		expect(await refusal(before, now, { at: `["1"]${pair("b", "[0]")}` })).toEqual(naming("b"));
+		expect(await refusal(before, now, { at: ["1"], b: empty })).toBeUndefined();
+		const recovered = (value: string) => ({ a: `1${pair("b", value)}${pair("n", "3")}` });
+		expect(await refusal(spillable({ b: text }), spillable({}), recovered(empty))).toBeUndefined();
+		expect(await refusal(spillable({ b: text }), spillable({}), recovered("[0]"))).toEqual(naming("b"));
+	});
+
+	it("reads the definition no more often when more arguments ran into another one", async () => {
+		let reads = 0;
+		const counted = {
+			get type() {
+				reads++;
+				return "string";
+			},
+		};
+		const before = object({ list: list(text), at: point, b: text });
+		const tool = offered(object({ list: list(text), at: object({ x: counted }) }));
+		const session = declared(tool.name, toolWireSchema(offered(before)));
+		const readsFor = async (count: number) => {
+			const spilled = Array.from({ length: count }, (_, i) => pair("at", `{"x":"${i}"}`) + pair(`c${i}`, "1"));
+			reads = 0;
+			expect(await blocked(session, tool, { list: `["1"]${spilled.join("")}` })).toBeUndefined();
+			return reads;
+		};
+		expect(await readsFor(200)).toBe(await readsFor(1));
+		const last = `["1"]${pair("at", '{"x":"1"}')}${pair("at", '{"y":"1"}')}`;
+		expect(await blocked(session, tool, { list: last })).toEqual(naming("at.y"));
+	});
+
 	it("counts an earlier definition from another kind of tool", async () => {
 		const tool = offered(a);
 		const session = declared(tool.name, ab);

@@ -3,8 +3,8 @@
  * still send it, and argument repair would delete or rename it: a call with a removed `dryRun: true` would run for
  * real. Other tools are not checked: they may handle fields they do not declare.
  */
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import { validateToolArguments } from "@oh-my-pi/pi-ai";
+import { type AgentTool, extractIntent } from "@oh-my-pi/pi-agent-core";
+import { type Tool, validateToolArguments } from "@oh-my-pi/pi-ai";
 import type { SpilledArg } from "@oh-my-pi/pi-ai/utils/validation";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -36,7 +36,8 @@ function isPlain(schema: unknown): schema is Schema {
 }
 
 /** Which container `schema` takes, also when it takes `null` too; undefined for any other type or mix of types. */
-function containerOf({ type }: Schema): "object" | "array" | undefined {
+function containerOf(schema: Schema, isRoot = false): "object" | "array" | undefined {
+	const { type = isRoot ? "object" : undefined } = schema;
 	const [only, ...others] = [type].flat().filter(name => name !== "null");
 	return others.length === 0 && (only === "object" || only === "array") ? only : undefined;
 }
@@ -45,39 +46,50 @@ function containerOf({ type }: Schema): "object" | "array" | undefined {
 const declaredBy = ({ properties, additionalProperties }: Schema): unknown =>
 	properties ?? (additionalProperties === false ? {} : undefined);
 
-/** Whether `value` stands for "not sent", which models also write as text or as an empty object or array. */
+/** Text for an empty value, written as JSON or not. */
+const EMPTY_TEXT = /^(?:null|"null"|""|\[\s*\]|\{\s*\})?$/;
+
+/** Whether `value` stands for "not sent", which models also write as an empty object or array, or as text for one. */
 function isPlaceholder(value: unknown): boolean {
+	if (typeof value === "string") return EMPTY_TEXT.test(value.trim());
 	if (typeof value === "object") return value === null || Object.keys(value).length === 0;
-	return value === undefined || value === "" || value === "null";
+	return value === undefined;
 }
 
-/** `schema` with only what {@link findRemoved} descends into, so repair by it neither drops nor renames a field. */
-function containersOf(schema: unknown, isRoot = false): Schema {
-	if (!isPlain(schema)) return {};
-	const { type = isRoot ? "object" : undefined, properties, items } = schema;
-	const container = containerOf({ type });
-	if (container === "array") return { type, items: containersOf(items) };
-	if (container !== "object") return {};
-	const fields = Object.entries(isRecord(properties) ? properties : {});
-	return {
-		type,
-		properties: Object.fromEntries(fields.map(([name, field]) => [name, containersOf(field)])),
-	};
+/**
+ * What a definition lost: in an object its lost fields by name, with what a field it still has lost inside; in an array
+ * what its items lost.
+ */
+type Removed = Map<string, Removed | undefined> | [items: Removed];
+
+/** `now` with only the way to what it lost, so repair by it neither drops nor renames a field. */
+function containersOf(now: Schema, removed: Removed): Schema {
+	const { type = "object" } = now;
+	if (Array.isArray(removed)) return { type, items: containersOf(now.items as Schema, removed[0]) };
+	const fields: [string, Schema][] = [];
+	for (const [name, inside] of removed) {
+		if (inside) fields.push([name, containersOf((now.properties as Schema)[name] as Schema, inside)]);
+	}
+	return { type, properties: Object.fromEntries(fields) };
 }
 
-const callOf = (tool: AgentTool, args: unknown) => ({
+const callOf = (tool: Tool, args: unknown) => ({
 	type: "toolCall" as const,
 	id: "",
 	name: tool.name,
 	arguments: args as Schema,
 });
 
-/**
- * `args`, and also each argument that validation by `tool` finds in the text of another one, on its own because a name
- * can occur twice, once empty. Only that validation tells such an argument from text that just looks like it.
- * `validated` is what `tool` runs with.
- */
-function sentForms(tool: AgentTool, args: unknown): { forms: unknown[]; validated?: unknown } {
+/** What a call sends: its own arguments, and each one that ran into the text of another, once per name and text. */
+interface Sent {
+	args: unknown;
+	spilled: [name: string, value: string][];
+	/** What the validating tool runs with; undefined when the call is not valid. */
+	validated?: unknown;
+}
+
+/** What `args` send. Only validation by `tool` tells an argument in the text of another one from text that looks like it. */
+function sentBy(tool: AgentTool, args: unknown): Sent {
 	const spilledArgs: SpilledArg[] = [];
 	let validated: unknown;
 	try {
@@ -86,45 +98,96 @@ function sentForms(tool: AgentTool, args: unknown): { forms: unknown[]; validate
 		// The call's own validation reports this.
 	}
 	// An argument whose value cannot be read was still sent: any value that is not a placeholder says so.
-	const forms = [args, ...spilledArgs.map(([name, value = "?"]) => ({ [name]: value }))];
-	return { forms, validated };
+	const spilled: Sent["spilled"] = [];
+	const seen = new Set<string>();
+	for (const [name, value = "?"] of spilledArgs) {
+		const key = JSON.stringify([name, value]);
+		if (seen.has(key) || isPlaceholder(value)) continue;
+		seen.add(key);
+		spilled.push([name, value]);
+	}
+	return { args, spilled, validated };
 }
 
-/** `args` in the shape argument repair gives them, with every field kept. */
-function repaired(name: string, args: unknown, now: Schema): unknown {
-	const tool = { name, description: "", parameters: containersOf(now, true) };
+/** `args` in the shape argument repair gives them, with every field kept; `containers` is from {@link containersOf}. */
+function repaired(containers: Schema, args: unknown): unknown {
+	const tool = { name: "", description: "", parameters: containers };
 	try {
-		return validateToolArguments(tool, { type: "toolCall", id: "", name, arguments: args as Schema });
+		return validateToolArguments(tool, callOf(tool, args));
 	} catch {
 		// A container of the wrong type: the call fails its own validation too.
 		return args;
 	}
 }
 
-/** Adds to `found` the path of each field sent in `value` that `shown` declares and `now` neither declares nor requires. */
-function findRemoved(value: unknown, shown: unknown, now: unknown, found: Set<string>, path = ""): void {
-	if (!isPlain(shown) || !isPlain(now)) return;
-	if (Array.isArray(value)) {
-		if (containerOf(shown) !== "array" || containerOf(now) !== "array") return;
-		for (const item of value) findRemoved(item, shown.items, now.items, found, path);
-		return;
+/**
+ * Adds to `removed` the fields that `shown` declares and `now` neither declares nor requires; undefined when there are
+ * none. Comparing the definitions once keeps the check of a value independent of their size and number.
+ */
+function addRemoved(removed: Removed | undefined, shown: unknown, now: unknown, isRoot = false): Removed | undefined {
+	if (!isPlain(shown) || !isPlain(now)) return removed;
+	const container = containerOf(now, isRoot);
+	if (!container || containerOf(shown, isRoot) !== container) return removed;
+	if (container === "array") {
+		const items = addRemoved(Array.isArray(removed) ? removed[0] : undefined, shown.items, now.items);
+		return items && [items];
 	}
-	const isRoot = path === "";
-	const takesObject = (schema: Schema) => containerOf(schema) === "object" || (isRoot && schema.type === undefined);
-	if (!isRecord(value) || !takesObject(shown) || !takesObject(now)) return;
 	const declared = declaredBy(now);
-	if (!isRecord(shown.properties) || !isRecord(declared)) return;
+	if (!isRecord(shown.properties) || !isRecord(declared)) return removed;
 	// Empty `properties` do not mean that no field is taken: TypeScript MCP SDK 1.x publishes them for a union of
 	// objects. Only a closed root says that the tool takes no parameters.
-	if (Object.keys(declared).length === 0 && !(isRoot && now.additionalProperties === false)) return;
-	for (const name in value) {
-		if (!Object.hasOwn(shown.properties, name) || isPlaceholder(value[name])) continue;
-		if (Object.hasOwn(declared, name)) {
-			findRemoved(value[name], shown.properties[name], declared[name], found, `${path}${name}.`);
-		} else if (![now.required].flat().includes(name) && !(isRoot && name === INTENT_FIELD)) {
-			found.add(path + name);
-		}
+	if (Object.keys(declared).length === 0 && !(isRoot && now.additionalProperties === false)) return removed;
+	const fields = removed instanceof Map ? removed : new Map<string, Removed | undefined>();
+	for (const name of Object.keys(shown.properties)) {
+		const isDeclared = Object.hasOwn(declared, name);
+		if (!isDeclared && ([now.required].flat().includes(name) || (isRoot && name === INTENT_FIELD))) continue;
+		const inside = isDeclared ? addRemoved(fields.get(name), shown.properties[name], declared[name]) : undefined;
+		if (!isDeclared || inside) fields.set(name, inside);
 	}
+	return fields.size > 0 ? fields : undefined;
+}
+
+/** Adds to `found` the path of each field in `removed` that is sent in `value`. */
+function findRemoved(value: unknown, removed: Removed, found: Set<string>, path = ""): void {
+	if (Array.isArray(removed)) {
+		if (Array.isArray(value)) for (const item of value) findRemoved(item, removed[0], found, path);
+		return;
+	}
+	if (!isRecord(value)) return;
+	for (const name in value) {
+		if (!removed.has(name) || isPlaceholder(value[name])) continue;
+		const inside = removed.get(name);
+		if (inside) findRemoved(value[name], inside, found, `${path}${name}.`);
+		else found.add(path + name);
+	}
+}
+
+const ANY_OBJECT: Schema = { type: "object" };
+
+/** The path of each field in `removed`, which `now` lost, that a call sends. */
+function removedFrom({ args, spilled }: Sent, now: Schema, removed: Removed): Set<string> {
+	const found = new Set<string>();
+	const containers = containersOf(now, removed);
+	findRemoved(repaired(containers, args), removed, found);
+	// Each spilled argument is checked on its own, as a name can occur twice, once empty. There can be thousands, so
+	// each is repaired by the schema of its own field only, built once.
+	const fields = isRecord(containers.properties) ? containers.properties : {};
+	const ownContainers = new Map<string, Schema>();
+	for (const [name, value] of spilled) {
+		// Repair can also rename a field, so its name is known only after that.
+		let form = repaired(ANY_OBJECT, { [name]: value });
+		const [field] = Object.keys(form as Schema);
+		if (field !== undefined && Object.hasOwn(fields, field)) {
+			let own = ownContainers.get(field);
+			if (!own) {
+				own = { type: "object", properties: { [field]: fields[field] } };
+				ownContainers.set(field, own);
+			}
+			form = repaired(own, form);
+		}
+		findRemoved(form, removed, found);
+	}
+	return found;
 }
 
 const withFields = (names: string[]): Schema => ({ properties: Object.fromEntries(names.map(name => [name, {}])) });
@@ -185,18 +248,25 @@ export function staleCallRefusal(
 	const now = checkedBy(tool);
 	const replaced = validatedBy === tool ? undefined : checkedBy(validatedBy);
 	if (!now && !replaced) return undefined;
-	const shown = [...shownDefinitions(branch, tool.name)];
-	if (shown.length === 0) return undefined;
-	const { forms, validated } = sentForms(validatedBy, args);
-	const removedBy = (schema: Schema, sent: unknown[]) => {
-		const found = new Set<string>();
-		for (const form of sent) {
-			const value = repaired(tool.name, form, schema);
-			for (const earlier of shown) findRemoved(value, earlier, schema, found);
-		}
-		return found;
-	};
-	const stale = now && removedBy(now, forms);
+	let removedNow: Removed | undefined;
+	let removedBefore: Removed | undefined;
+	let last: Schema | undefined;
+	for (const shown of shownDefinitions(branch, tool.name)) {
+		// Each head repeats the definitions that did not change.
+		if (last && Bun.deepEquals(shown, last)) continue;
+		last = shown;
+		removedNow = addRemoved(removedNow, shown, now, true);
+		removedBefore = addRemoved(removedBefore, shown, replaced, true);
+	}
+	if (!removedNow && !removedBefore) return undefined;
+	// The harness's own intent is no argument, so what its text quotes was not sent.
+	let sent = sentBy(validatedBy, isRecord(args) ? extractIntent(args, validatedBy).strippedArgs : args);
+	if (sent.validated === undefined) {
+		// Cursor calls are validated with the intent, and may be valid only by arguments that ran into it.
+		const withIntent = sentBy(validatedBy, args);
+		if (withIntent.validated !== undefined) sent = withIntent;
+	}
+	const stale = now && removedNow && removedFrom(sent, now, removedNow);
 	if (now && stale?.size) {
 		const required = [now.required ?? []].flat();
 		const listed = [...new Set([...Object.keys(declaredBy(now) as Schema), ...required])]
@@ -204,10 +274,10 @@ export function staleCallRefusal(
 			.join(", ");
 		return `${refusalOf(tool.name)} during this session, and it no longer has ${quoted(stale)}.${listed ? EXPECTED + listed : " It takes no parameters."}`;
 	}
-	if (!replaced || replaced === now) return undefined;
+	if (!replaced || !removedBefore || replaced === now) return undefined;
 	// An open definition keeps the fields it does not declare, so they still reach the server.
-	const kept = removedBy(replaced, [validated]);
-	const lost = [...removedBy(replaced, forms)].filter(path => !kept.has(path));
+	const kept = removedFrom({ args: sent.validated, spilled: [] }, replaced, removedBefore);
+	const lost = [...removedFrom(sent, replaced, removedBefore)].filter(path => !kept.has(path));
 	if (lost.length === 0) return undefined;
 	return `${refusalOf(tool.name)} while it was being called, and it would have run without ${quoted(lost)}. Call it again.`;
 }
