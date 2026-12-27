@@ -65,7 +65,9 @@ interface Layout {
 
 function layoutOf(art: string, authored: boolean): Layout {
 	const rows = art.split("\n");
-	return { rows, width: Math.max(0, ...rows.map(visibleWidth)), authored };
+	let width = 0;
+	for (const row of rows) width = Math.max(width, visibleWidth(row));
+	return { rows, width, authored };
 }
 
 /** The rows of a Mermaid diagram fitted to `width`, or undefined when the source does not render. */
@@ -75,10 +77,12 @@ export function mermaidRows(source: string, width: number, theme: Theme): string
 	const options = themedOptions(theme);
 	const authored = render(normalized, options);
 	if (authored === null) return undefined;
-	const layout = layoutOf(authored, true);
-	// ER diagrams have no alternate orientation. Keep the source readable rather than clipping entities.
-	if (/^erDiagram\b/i.test(normalized)) return layout.width <= width ? layout.rows : undefined;
-	const candidates = [layout];
+	// ER diagrams have no alternate orientation. Ignore the canvas's right padding when fitting them.
+	if (/^erDiagram\b/i.test(normalized)) {
+		const rows = authored.split("\n").map(row => row.trimEnd());
+		return rows.every(row => visibleWidth(row) <= width) ? rows : undefined;
+	}
+	const candidates = [layoutOf(authored, true)];
 	for (const direction of forcedDirections(normalized)) {
 		const art = render(normalized, { ...options, direction });
 		if (art !== null) candidates.push(layoutOf(art, false));

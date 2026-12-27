@@ -107,24 +107,26 @@ pub struct ErRelationship {
 	pub identifying:  bool,
 }
 
-/// Render Mermaid `erDiagram` source as ASCII or Unicode terminal art.
-pub fn render(text: &str, config: &AsciiConfig, mode: ColorMode, theme: &Theme) -> String {
-	// Bound work on streamed input. Show the source rather than lose a
-	// relationship.
-	if text.len() <= 64 * 1024 {
-		let diagram = parser::parse_er_diagram(text);
-		if diagram.entities.is_empty() {
-			return String::new();
-		}
-		if diagram.entities.len() + diagram.relationships.len() <= 128
-			&& let Some(art) = render_components(&diagram, config.use_ascii, mode, theme)
-		{
-			return art;
+/// Return no art if the diagram exceeds the layout budget or cannot be routed.
+pub fn render(text: &str, config: &AsciiConfig, mode: ColorMode, theme: &Theme) -> Option<String> {
+	if text.len() > 64 * 1024 {
+		return None;
+	}
+	let mut diagram = parser::parse_er_diagram(text);
+	if diagram.entities.is_empty() {
+		return Some(String::new());
+	}
+	if diagram.entities.len() + diagram.relationships.len() > 128 {
+		return None;
+	}
+	// A blank label needs one connecting cell, even after multiline <br>
+	// expansion.
+	for relationship in &mut diagram.relationships {
+		if relationship.label.trim().is_empty() {
+			relationship.label.clear();
 		}
 	}
-	let mut source = String::new();
-	crate::mermaid::ansi::push_colorized(&mut source, text, &theme.fg, mode);
-	source
+	render_components(&diagram, config.use_ascii, mode, theme)
 }
 
 fn render_components(

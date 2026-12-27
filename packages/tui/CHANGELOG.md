@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Mermaid ER diagrams that do not fit the terminal now show their source instead of cutting off entities and labels ([#24628](https://github.com/can1357/oh-my-pi/pull/24628) by [@Gitter09](https://github.com/Gitter09)).
 - In Tern, a scroll request on a pane rebuilt in the same update now scrolls it instead of being dropped ([#24211](https://github.com/can1357/oh-my-pi/issues/24211))
 - Inline pictures in terminals using Kitty graphics without placeholders (such as Konsole) no longer disappear when the same picture is shown again, or stay behind when moved or removed ([#24556](https://github.com/can1357/oh-my-pi/issues/24556))
 - Deleting, adding or replacing an emoji next to another one in Tern no longer leaves deleted text showing in the prompt ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).

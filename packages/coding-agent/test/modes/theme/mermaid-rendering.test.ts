@@ -40,9 +40,20 @@ describe("Mermaid rendering setting", () => {
 		const wide = render(80);
 		expect(wide).toContain("┌");
 		expect(wide).not.toContain("erDiagram");
-		const narrow = render(20);
+		const narrow = render(28);
 		for (const text of ["erDiagram", "PERSON", "ADDRESS", "lives_at"]) expect(narrow).toContain(text);
-		expect(render(80)).toBe(wide);
+		for (const width of [29, 30, 31, 32, 33, 80]) expect(render(width)).toBe(wide);
+	});
+
+	it("falls back to a code fence for newline-heavy ER input", () => {
+		const theme = loadThemeSync("dark");
+		const body = `erDiagram\n${"\n".repeat(550_000)}A ||--o{ B : owns`;
+		expect(mermaidRows(body, 80, theme)).toBeUndefined();
+		// Exercise the full fence path without allocating half a million Markdown rows.
+		const source = `\`\`\`mermaid\nerDiagram\n%% ${"x".repeat(65_536)}\nA ||--o{ B : owns\n\`\`\``;
+		const rows = plainRows(renderMarkdown(source, 80, { theme }));
+		expect(rows[0]).toContain("```mermaid");
+		expect(rows.some(row => row.includes("owns"))).toBe(true);
 	});
 
 	it("draws Mermaid structure with the muted token and labels with the text token", () => {

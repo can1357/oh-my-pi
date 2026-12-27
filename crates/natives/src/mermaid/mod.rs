@@ -124,7 +124,7 @@ const fn word_char(c: char) -> bool {
 /// on the detected diagram type.
 ///
 /// # Errors
-/// Flowchart/state sources with an empty body or an unrecognized header.
+/// Invalid flowchart/state sources or an ER diagram that cannot be laid out.
 pub fn render(text: &str, options: &RenderOptions) -> Result<String, ParseError> {
 	let config = flowchart::AsciiConfig {
 		use_ascii:          options.use_ascii,
@@ -139,7 +139,8 @@ pub fn render(text: &str, options: &RenderOptions) -> Result<String, ParseError>
 		DiagramKind::XyChart => xychart::render(text, &config, mode, theme),
 		DiagramKind::Sequence => sequence::render(text, &config, mode, theme),
 		DiagramKind::Class => class::render(text, &config, mode, theme),
-		DiagramKind::Er => er::render(text, &config, mode, theme),
+		DiagramKind::Er => er::render(text, &config, mode, theme)
+			.ok_or_else(|| ParseError("Could not lay out ER diagram".into()))?,
 		DiagramKind::Flowchart => flowchart::render(text, config, options.direction, mode, theme)?,
 	})
 }
@@ -230,7 +231,8 @@ impl MermaidRenderOptions {
 /// TUI compositor.
 ///
 /// # Errors
-/// Unparseable flowchart source or an unknown `direction`/`colorMode` value.
+/// Invalid flowchart source, failed ER layout, or unknown
+/// `direction`/`colorMode`.
 #[napi]
 pub fn render_mermaid_ascii(
 	text: String,
@@ -300,6 +302,11 @@ mod tests {
 	#[test]
 	fn er_unlabeled_vertical_link_connects_both_markers() {
 		let source = "erDiagram\nA ||--o{ B : \"\"\nA ||--o{ C : \"\"";
+		for label in ["<br>", " <br> ", "<br><br>"] {
+			let multiline = source.replace("\"\"", &format!("\"{label}\""));
+			let options = RenderOptions { color_mode: Some(ColorMode::None), ..Default::default() };
+			assert_eq!(render(&multiline, &options).unwrap(), render(source, &options).unwrap());
+		}
 		for (use_ascii, one, line, many) in [(false, '─', '│', '╧'), (true, '-', '|', '^')] {
 			let options =
 				RenderOptions { use_ascii, color_mode: Some(ColorMode::None), ..Default::default() };
@@ -318,6 +325,14 @@ mod tests {
 	}
 
 	#[test]
+	fn er_blank_pair_label_does_not_expand_the_canvas() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..Default::default() };
+		let plain = render("erDiagram\nA ||--o{ B : \"\"", &options).unwrap();
+		let blank = render("erDiagram\nA ||--o{ B : \"<br><br><br><br>\"", &options).unwrap();
+		assert_eq!(blank, plain);
+	}
+
+	#[test]
 	fn er_optional_markers_face_their_entities() {
 		for (use_ascii, markers) in [(false, "│○──○│"), (true, "|o--o|")] {
 			let options =
@@ -328,13 +343,18 @@ mod tests {
 	}
 
 	#[test]
-	fn er_over_budget_returns_the_source_instead_of_a_partial_diagram() {
-		let mut source = String::from("erDiagram\n");
+	fn er_over_budget_reports_failure_without_echoing_source_controls() {
+		let mut source = String::from("erDiagram\n%% \x1b[2J\n");
 		for i in 0..70 {
 			writeln!(source, "ROOT ||--o{{ N{i} : link{i}").unwrap();
 		}
-		let options = RenderOptions { color_mode: Some(ColorMode::None), ..Default::default() };
-		assert_eq!(render(&source, &options).unwrap(), source);
+		for mode in [ColorMode::None, ColorMode::Truecolor] {
+			let options = RenderOptions { color_mode: Some(mode), ..Default::default() };
+			let Err(error) = render(&source, &options) else {
+				panic!("expected layout failure")
+			};
+			assert!(!error.0.contains('\x1b'));
+		}
 	}
 
 	/// Render `source` and check that every edge label in it shows whole.
