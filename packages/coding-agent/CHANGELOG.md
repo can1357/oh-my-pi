@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- Fixed the eval state reminder listing a released Python or JavaScript kernel as alive after `/new` then `/resume` ([#24024](https://github.com/can1357/oh-my-pi/issues/24024), [#24117](https://github.com/can1357/oh-my-pi/pull/24117) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Reading several PDF pages at once no longer sometimes times out after 30 seconds when omp falls back to Chromium to render them
 - On Chromium, following a download, `mailto:` or other link that opens no page no longer makes the next browser call take 5 seconds when the current page is still loading ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed browser clicks and `tab.check()` on Chromium tabs timing out on a checkbox or radio the page hides behind its label (moved off-screen, zero-size or `pointer-events:none`) without saying what to click; the timeout now names a selector for that label when one matches it alone ([#21724](https://github.com/can1357/oh-my-pi/pull/21724) by [@will-bogusz](https://github.com/will-bogusz))
@@ -108,10 +109,6 @@
 ### Added
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
-
-### Fixed
-
-- Fixed the eval state reminder listing a released Python or JavaScript kernel as alive after `/new` then `/resume` ([#24024](https://github.com/can1357/oh-my-pi/issues/24024), [#24117](https://github.com/can1357/oh-my-pi/pull/24117) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.8.13] - 2026-12-24
 

@@ -11,50 +11,14 @@ import {
 	disposeKernelSessionsByOwner,
 	executePython,
 } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
-import type {
-	KernelExecuteResult,
-	KernelShutdownResult,
-	PythonKernel as PythonKernelInstance,
-} from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
+import type { PythonKernel as PythonKernelInstance } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { formatEvalStateContext, getEvalState } from "@oh-my-pi/pi-coding-agent/eval/state";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { FakeKernel } from "../fixtures/fake-python-kernel";
 
 const OWNER = "released-kernel-owner";
-
-const OK_RESULT: KernelExecuteResult = {
-	status: "ok",
-	cancelled: false,
-	timedOut: false,
-	stdinRequested: false,
-};
-
-class FakeKernel {
-	readonly pythonPath = "/managed/bin/python";
-	readonly #death = Promise.withResolvers<void>();
-	alive = true;
-	execute = vi.fn(async () => OK_RESULT);
-	shutdown = vi.fn(async (): Promise<KernelShutdownResult> => {
-		this.die();
-		return { confirmed: true };
-	});
-
-	constructor(readonly id: string) {}
-
-	isAlive(): boolean {
-		return this.alive;
-	}
-
-	whenDead(): Promise<void> {
-		return this.#death.promise;
-	}
-
-	die(): void {
-		this.alive = false;
-		this.#death.resolve();
-	}
-}
 
 /** One tool session whose eval session id changes in place, as `/new` and `/resume` do. */
 function switchableSession(name: string) {

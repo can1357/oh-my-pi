@@ -185,30 +185,39 @@ function markRuntimeDead(
 }
 
 /**
+ * Marks the kernel with this language and id dead in every session that recorded
+ * it. Kernel ids are never reused, so a replacement kernel or another kernel is
+ * untouched, and a death reported after `/new` or `/resume` still reaches the
+ * session that recorded the kernel.
+ */
+export function markEvalKernelDead(language: EvalStateLanguage, kernelId: string): void {
+	for (const bucket of registry.values()) {
+		const dead = runtimeEntryByKernel(bucket, language, kernelId)?.[1];
+		if (dead) markRuntimeDead(bucket, dead, undefined, undefined);
+	}
+}
+
+/**
  * Records a real retained-runtime lifecycle transition.
  *
  * Actual kernel identities are retained separately. Owner membership keeps a
  * shared base kernel visible to parent and child sessions while an owner-scoped
  * reset fork remains private to its requester. A new identity in the same
  * lineage starts a generation with empty file-load history. A death with a kernel
- * id applies to every session, because it can arrive after `/new` or `/resume`
- * changed the session id and kernel ids are never reused.
+ * id is {@link markEvalKernelDead}, in every session.
  */
 export function updateEvalState(session: ToolSession, update: EvalStateUpdate): void {
+	const kernelId = normalizeOptional(update.kernelId);
+	if (!update.alive && kernelId) {
+		markEvalKernelDead(update.language, kernelId);
+		return;
+	}
 	const sessionId = evalSessionId(session);
 	const ownerId = evalOwnerId(session);
 	const cwd = normalizeCwd(session.cwd);
 	const interpreter = normalizeOptional(update.interpreter);
 	const environment = normalizeOptional(update.environment);
-	const kernelId = normalizeOptional(update.kernelId);
 	const configKey = runtimeConfigKey(update.language, cwd, interpreter);
-	if (!update.alive && kernelId) {
-		for (const bucket of registry.values()) {
-			const dead = runtimeEntryByKernel(bucket, update.language, kernelId)?.[1];
-			if (dead) markRuntimeDead(bucket, dead, environment, interpreter);
-		}
-		return;
-	}
 	const bucket = touchBucket(sessionId);
 	const exact = kernelId ? runtimeEntryByKernel(bucket, update.language, kernelId) : undefined;
 	let runtime = exact?.[1];
