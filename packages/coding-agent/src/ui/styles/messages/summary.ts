@@ -6,6 +6,7 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { SummaryTerm } from "../../transcript/messages/summaries";
 import { expandKeyLabel } from "../../keys/hints";
 import { fillRow, propsOf, termOf } from "./fill";
@@ -23,12 +24,13 @@ function dividerRow(cx: PaintContext, term: Partial<SummaryTerm>, expandable: bo
 	return `${theme.fg("dim", rule.repeat(left))} ${theme.fg("muted", label)}${theme.fg("dim", hint)} ${theme.fg("dim", rule.repeat(remaining - left))}`;
 }
 
-/** `markdown` in a `customMessageBg` box with one row and one cell of padding. */
-export function detailBox(cx: PaintContext, markdown: string): string[] {
+/** `markdown` with its `marks` in a `customMessageBg` box with one row and one cell of padding. */
+export function detailBox(cx: PaintContext, markdown: string, marks?: readonly TspSpan[]): string[] {
 	const theme = cx.theme;
 	const { rows } = renderMarkdownFrame(markdown, Math.max(1, cx.width - 2), {
 		theme,
 		textStyle: "customMessageText",
+		marks,
 		hyperlinks: cx.hyperlinks,
 	});
 	return ["", ...rows.map(row => ` ${row}`), ""].map(row => fillRow(theme, "customMessageBg", row, cx.width));
@@ -38,7 +40,7 @@ function paintSummary(node: UiNode, cx: PaintContext): Block {
 	const term = termOf<SummaryTerm>(node);
 	const { collapsible, collapsed } = propsOf<{ collapsible?: boolean; collapsed?: boolean }>(node);
 	const rows = ["", dividerRow(cx, term, !!collapsible), ""];
-	if (collapsible && collapsed === false) rows.push(...detailBox(cx, term.detail ?? ""));
+	if (collapsible && collapsed === false) rows.push(...detailBox(cx, term.detail ?? "", term.marks));
 	return { rows };
 }
 

@@ -36,6 +36,7 @@ import {
 	HL_MOVE_KEYWORD,
 	HL_REM_KEYWORD,
 } from "../../tools/hashline-format";
+import { shortenEmbeddedPaths } from "../../utils/render-utils";
 import { ErrorText, NoteText } from "./agent-common";
 import type { ToolActivity, ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
@@ -338,6 +339,11 @@ function shownPath(raw: string): string {
 	return displayPath(sanitizeText(raw));
 }
 
+/** Error text as the edit views show it: embedded home paths shortened. The model still gets the full path. */
+function shownError(message: string): string {
+	return shortenEmbeddedPaths(message);
+}
+
 interface HeadFacts {
 	readonly op?: Operation;
 	readonly path?: string;
@@ -456,7 +462,11 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 	const context = contextOf(state, defaultMode);
 	const facts = callFacts(args, state, context.mode);
 	const spinning = !state.argsComplete && !state.cancelled;
-	const multi = multiPreview(context);
+	const multi = multiPreview(context)?.map(preview =>
+		preview.error === undefined ? preview : { ...preview, error: shownError(preview.error) },
+	);
+	const previewError = context.editDiffPreview?.error ? shownError(context.editDiffPreview.error) : undefined;
+	const applyPatchError = facts.applyPatchError ? shownError(facts.applyPatchError) : undefined;
 	const more = facts.paths.length > 1 ? facts.paths.length - 1 : undefined;
 
 	// Terminal card.
@@ -495,13 +505,13 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 		} else if (diff) body.push({ k: "text", text: diff });
 		else if (replacement) body.push({ k: "text", text: replacement });
 		else if (context.editStreamingFallback) body.push({ k: "raw", text: context.editStreamingFallback });
-		else if (context.editDiffPreview?.error) body.push({ k: "error", text: context.editDiffPreview.error });
+		else if (previewError) body.push({ k: "error", text: previewError });
 		else if (context.editDiffPreview?.notice) body.push({ k: "note", text: context.editDiffPreview.notice });
 		else if (context.editDiffPreview?.diff) {
 			body.push({ k: "stream", diff: context.editDiffPreview.diff, path: facts.rawPath });
 			footer = "preview";
 		}
-		if (facts.applyPatchError) body.push({ k: "patchError", text: facts.applyPatchError });
+		if (applyPatchError) body.push({ k: "patchError", text: applyPatchError });
 		// Expanded approval previews hide `preview`; `streaming` ends with the args.
 		if (
 			(footer === "preview" && state.expanded) ||
@@ -566,7 +576,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 			body.push(<code text={text} path={facts.rawPath || undefined} />);
 		} else if (context.editDiffPreview) {
 			const preview = context.editDiffPreview;
-			if (preview.error) body.push(<ErrorText message={preview.error} />);
+			if (previewError) body.push(<ErrorText message={previewError} />);
 			else if (preview.notice) body.push(<NoteText message={preview.notice} />);
 			else if (preview.diff) {
 				diffText = preview.diff;
@@ -585,7 +595,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 			...stats,
 		});
 	}
-	if (facts.applyPatchError) body.push(<ErrorText message={facts.applyPatchError} />);
+	if (applyPatchError) body.push(<ErrorText message={applyPatchError} />);
 	return {
 		head,
 		body: body.length > 0 ? body : undefined,
@@ -615,7 +625,7 @@ function fileParts(
 ): FileParts {
 	const details = result.details;
 	// Rejected operations beside applied ones: error-styled, but the diff landed.
-	const rejected = details?.rejected ? sanitizeText(details.rejected) : undefined;
+	const rejected = details?.rejected ? shownError(sanitizeText(details.rejected)) : undefined;
 	const isError =
 		rejected !== undefined || Boolean(result.isError ?? (details && "isError" in details ? details.isError : false));
 	const failed = isError && rejected === undefined;
@@ -637,6 +647,7 @@ function fileParts(
 	const rename = str(args?.rename) ?? str(first?.rename) ?? str(first?.move) ?? details?.move;
 	// Details that only class a failure leave the streamed preview to locate it.
 	const preview = details && !("errorKind" in details && details.errorKind) ? undefined : context.editDiffPreview;
+	const previewError = preview?.error ? shownError(preview.error) : undefined;
 	const previewDiff = preview && !preview.error ? preview.diff : undefined;
 	const diffText = failed ? undefined : details?.diff || previewDiff;
 	const line =
@@ -660,12 +671,13 @@ function fileParts(
 	let errorText = "";
 	if (failed) {
 		const display = details && "displayErrorText" in details ? details.displayErrorText : undefined;
-		errorText =
-			display || (details && "errorText" in details ? details.errorText : "") || resultText(result as ToolResult);
+		errorText = shownError(
+			display || (details && "errorText" in details ? details.errorText : "") || resultText(result as ToolResult),
+		);
 		if (errorText) body.push(<ErrorText message={errorText} />);
 	} else if (diffText) body.push(<DiffNode diff={diffText} path={detailPath ?? rawPath} />);
 	else if (diffNotice) body.push(<NoteText message={diffNotice} />);
-	else if (preview?.error) body.push(<ErrorText message={preview.error} />);
+	else if (previewError) body.push(<ErrorText message={previewError} />);
 	else if (details && op !== "delete" && op !== "create" && !rename)
 		body.push(<NoteText message={`No changes were made${shown ? ` to ${shown}` : ""}.`} />);
 	if (rejected) body.push(<ErrorText message={rejected} />);
@@ -705,7 +717,7 @@ function fileParts(
 				parts.push({ k: "note", text: `No changes were made${noChange ? ` to ${noChange}` : ""}.` });
 			}
 		} else if (preview) {
-			if (preview.error) parts.push({ k: "error", text: preview.error });
+			if (previewError) parts.push({ k: "error", text: previewError });
 			else if (preview.diff) parts.push({ k: "diff", diff: preview.diff, path: rawPath });
 		}
 		if (rejected) parts.push({ k: "error", text: rejected });

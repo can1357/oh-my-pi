@@ -349,6 +349,88 @@ describe("session secret boundaries", () => {
 		expect(display?.content).toMatchObject([{ type: "text", text: `Used ${placeholder}` }]);
 	});
 
+	it("replays signed thinking that cites a secret alias byte for byte with its signature", async () => {
+		const execute = bashEcho();
+		const requests: { messages: { role: string; content: unknown }[] }[] = [];
+		const thinking = "I should pass $$SEC1$$ to bash, then check what it printed.";
+		using server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: async request => {
+				requests.push((await request.json()) as (typeof requests)[number]);
+				const first = requests.length === 1;
+				const blocks = first
+					? [
+							{
+								start: { type: "thinking", thinking: "", signature: "" },
+								deltas: [
+									{ type: "thinking_delta", thinking },
+									{ type: "signature_delta", signature: "c2lnbmVkLXRoaW5raW5n" },
+								],
+							},
+							{
+								start: { type: "tool_use", id: "toolu_test", name: "bash", input: {} },
+								deltas: [{ type: "input_json_delta", partial_json: '{"command":"echo $$SEC1$$"}' }],
+							},
+						]
+					: [{ start: { type: "text", text: "" }, deltas: [{ type: "text_delta", text: "Done." }] }];
+				const events = [
+					{
+						type: "message_start",
+						message: {
+							id: `msg_${requests.length}`,
+							type: "message",
+							role: "assistant",
+							model: "gemini-proxy",
+							content: [],
+							stop_reason: null,
+							stop_sequence: null,
+							usage: { input_tokens: 1, output_tokens: 0 },
+						},
+					},
+					...blocks.flatMap(({ start, deltas }, index) => [
+						{ type: "content_block_start", index, content_block: start },
+						...deltas.map(delta => ({ type: "content_block_delta", index, delta })),
+						{ type: "content_block_stop", index },
+					]),
+					{
+						type: "message_delta",
+						delta: { stop_reason: first ? "tool_use" : "end_turn", stop_sequence: null },
+						usage: { output_tokens: 1 },
+					},
+					{ type: "message_stop" },
+				];
+				return new Response(
+					events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			},
+		});
+		const model = buildModel({
+			api: "anthropic-messages",
+			provider: "gemini-bridge",
+			id: "gemini-proxy",
+			name: "Gemini Proxy",
+			baseUrl: server.url.toString().replace(/\/$/, ""),
+			contextWindow: 200_000,
+			maxTokens: 4096,
+			input: ["text"],
+			reasoning: true,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		const target = await openSession(model, {}, ["bash"]);
+		await target.registerNamedSecret(NAMED_ATOM.id, SECRET);
+		await target.prompt("Use the credential", { richText: ["Use ", NAMED_ATOM] });
+
+		expect(execute.mock.calls.map(call => call[1].command)).toEqual([`echo ${SECRET}`]);
+		expect(requests).toHaveLength(2);
+		expect(requests[1]!.messages.find(message => message.role === "assistant")?.content).toMatchObject([
+			{ type: "thinking", thinking, signature: "c2lnbmVkLXRoaW5raW5n" },
+			{ type: "tool_use", input: { command: "echo $$SEC1$$" } },
+		]);
+		expect(JSON.stringify(requests)).not.toContain(SECRET);
+	});
+
 	it("restores only named grants referenced by the reopened transcript, not ephemeral grants or unrelated vault access", async () => {
 		const initial = await openSession(createMockModel({ handler: { content: ["Recorded."] } }));
 		const store = await initial.userSecretStore;

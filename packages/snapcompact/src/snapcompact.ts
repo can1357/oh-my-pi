@@ -57,6 +57,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { Api, ImageContent, Message, Model, TextContent, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
@@ -1032,22 +1033,46 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 		}
 	};
 
-	// Tool results flagged contextually useless (and their paired calls) carry no
-	// information worth archiving — skip the whole pair. Surviving results are
-	// indexed by tool-call id so each merges into its originating `¶call:` scope.
-	const uselessCallIds = new Set<string>();
-	const resultTextByCallId = new Map<string, string>();
+	// Pair calls and results by position, using IDs only to select among pending
+	// calls. Old Ollama turns reused IDs, so a global ID lookup can attach an
+	// orphan or a later result to the wrong call. Occurrence indices also keep
+	// repeated message objects distinct. Each result is consumed at most once.
+	const resultByCall = new Map<number, number>();
+	const pairedResults = new Set<number>();
+	const uselessCalls = new Set<number>();
+	const pendingCalls = new Map<string, number[]>();
+	const resultTexts: string[] = [];
+	const takePendingCall = (toolCallId: string): number | undefined => {
+		const queue = pendingCalls.get(toolCallId);
+		const call = queue?.shift();
+		if (queue?.length === 0) pendingCalls.delete(toolCallId);
+		return call;
+	};
+	let callIndex = 0;
 	for (const msg of messages) {
-		if (msg.role !== "toolResult") continue;
-		if (msg.useless === true && msg.isError !== true) {
-			uselessCallIds.add(msg.toolCallId);
+		if (msg.role === "assistant") {
+			// An unanswered call must not steal a result from a later turn reusing
+			// its ID. Parallel calls in this turn retain their local FIFO window.
+			pendingCalls.clear();
+			for (const block of msg.content) {
+				if (block.type !== "toolCall") continue;
+				const queue = pendingCalls.get(block.id) ?? [];
+				queue.push(callIndex++);
+				pendingCalls.set(block.id, queue);
+			}
 			continue;
 		}
-		const text = msg.content
-			.filter((block): block is { type: "text"; text: string } => block.type === "text")
-			.map(block => block.text)
-			.join("");
-		if (text) resultTextByCallId.set(msg.toolCallId, text);
+		if (msg.role !== "toolResult") continue;
+		const resultIndex = resultTexts.push(joinTextContent(msg.content, "")) - 1;
+		const call = takePendingCall(msg.toolCallId);
+		if (msg.useless === true && msg.isError !== true) {
+			pairedResults.add(resultIndex);
+			if (call !== undefined) uselessCalls.add(call);
+			continue;
+		}
+		if (call === undefined || !resultTexts[resultIndex]) continue;
+		resultByCall.set(call, resultIndex);
+		pairedResults.add(resultIndex);
 	}
 
 	// Wrap a raw tool-result body in an `<out>` block, dimming only the body so
@@ -1057,8 +1082,8 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 		return `<out>\n${dimToolResults ? `${DIM_ON}${body}${DIM_OFF}` : body}\n</out>`;
 	};
 
-	const mergedCallIds = new Set<string>();
-
+	let renderCallIndex = 0;
+	let renderResultIndex = 0;
 	for (const msg of messages) {
 		if (msg.role === "user") {
 			const content =
@@ -1094,7 +1119,8 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 					const thinking = stripDimMarkers(block.thinking);
 					if (thinking.trim()) pendingThinking.push(thinking);
 				} else if (block.type === "toolCall") {
-					if (uselessCallIds.has(block.id)) continue;
+					const renderedCallIndex = renderCallIndex++;
+					if (uselessCalls.has(renderedCallIndex)) continue;
 					flushAssistant();
 					const args = block.arguments as Record<string, unknown>;
 					// Prefer the harness-derived intent, else the raw intent arg; render it as
@@ -1123,21 +1149,19 @@ export function serializeConversation(messages: Message[], options?: SerializeOp
 						firstLine += `//${intent}`;
 					}
 					lines.push(firstLine);
-					const resultText = resultTextByCallId.get(block.id);
-					if (resultText !== undefined) {
-						mergedCallIds.add(block.id);
-						lines.push(renderResultBlock(resultText));
-					}
+					const resultIndex = resultByCall.get(renderedCallIndex);
+					if (resultIndex !== undefined) lines.push(renderResultBlock(resultTexts[resultIndex]!));
 					pushPart("¶call:", lines.join("\n"));
 				}
 			}
 			flushAssistant();
 		} else if (msg.role === "toolResult") {
-			// Paired results already merged into their tool call block above;
-			// only orphans (call archived outside this window) render standalone.
-			if (uselessCallIds.has(msg.toolCallId) || mergedCallIds.has(msg.toolCallId)) continue;
-			const resultText = resultTextByCallId.get(msg.toolCallId);
-			if (resultText !== undefined) pushPart("¶call:", `\n${renderResultBlock(resultText)}`);
+			const resultIndex = renderResultIndex++;
+			// Paired results already merged into their call above; only non-empty
+			// orphans (call archived outside this window) render standalone.
+			if (pairedResults.has(resultIndex)) continue;
+			const text = resultTexts[resultIndex]!;
+			if (text) pushPart("¶call:", `\n${renderResultBlock(text)}`);
 		}
 	}
 
