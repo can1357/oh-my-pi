@@ -82,13 +82,13 @@ describe("dictation through a Tern viewer", () => {
 		await expect(p.route()(p.audio, p.abort.signal)).rejects.toThrow("local permission denied");
 		expect(local).toHaveBeenCalledTimes(1);
 		p.event({ ev: "audio-endpoints", remote: true, endpoints: [viewer] });
-		await expect(p.route()(p.audio, p.abort.signal)).rejects.toThrow("active Tern viewer");
+		await expect(p.route()(p.audio, p.abort.signal)).rejects.toThrow("cannot stream its microphone");
 		p.event({ ev: "audio-endpoints", active: "old", endpoints: [viewer, { id: "old", label: "host" }] });
-		await expect(p.route()(p.audio, p.abort.signal)).rejects.toThrow("active Tern viewer");
-		p.event({ ev: "audio-endpoints", active: viewer.id, endpoints: [viewer] });
+		await expect(p.route()(p.audio, p.abort.signal)).rejects.toThrow("cannot stream its microphone");
+		p.event({ ev: "audio-endpoints", active: viewer.id, remote: true, endpoints: [viewer, other] });
 		const chosen = p.route();
-		p.event({ ev: "audio-endpoints", active: other.id, endpoints: [viewer, other] });
-		await expect(chosen(p.audio, p.abort.signal)).rejects.toThrow("active Tern viewer");
+		p.event({ ev: "audio-endpoints", active: other.id, remote: true, endpoints: [viewer, other] });
+		await expect(chosen(p.audio, p.abort.signal)).rejects.toThrow("viewer changed");
 		expect(p.queries()).toEqual([]);
 	});
 

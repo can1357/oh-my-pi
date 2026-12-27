@@ -34,6 +34,7 @@ type Link = Pick<
 	audioEndpoints(): TspAudioEndpoints | undefined;
 };
 const RELEASED = "Dictation stopped because omp released the terminal";
+const VIEWER_CHANGED = "The active Tern viewer changed. Try dictating again.";
 
 /** Pin the origin before model preflight. Never retry a failed remote recording in another room. */
 export function dictationCapture(current: () => Link | undefined = nativeTspConnection): CaptureFactory {
@@ -54,7 +55,7 @@ export function dictationCapture(current: () => Link | undefined = nativeTspConn
 			signal.throwIfAborted();
 			const latest = link.audioEndpoints();
 			if (link !== current() || latest?.active || latest?.remote) {
-				return Promise.reject(new Error("The active Tern viewer changed. Try dictating again."));
+				return Promise.reject(new Error(VIEWER_CHANGED));
 			}
 			return openMicrophone(onAudio, signal);
 		};
@@ -62,6 +63,8 @@ export function dictationCapture(current: () => Link | undefined = nativeTspConn
 	const endpoint = state.active;
 	return (onAudio, signal) => {
 		signal.throwIfAborted();
+		// The user can move to another device while the model loads.
+		if (endpoint && link.audioEndpoints()?.active !== endpoint) return Promise.reject(new Error(VIEWER_CHANGED));
 		if (!endpoint || link !== current() || !available(link, endpoint)) {
 			return Promise.reject(
 				new Error(
