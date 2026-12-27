@@ -668,7 +668,7 @@ fn zsh_wait_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<Option<Vpid>, supe
 fn not_a_child(ctx: &mut Ctx<'_, '_>, pid: u32) {
 	let sibling = ctx.vp.jobs.by_pid(pid).is_some_and(|j| j.in_sibling());
 	let owner = if sibling {
-		"; a sibling shell runs it"
+		"; it runs in another session"
 	} else {
 		""
 	};

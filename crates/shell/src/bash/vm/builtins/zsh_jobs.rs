@@ -256,6 +256,7 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 				.vp
 				.jobs
 				.iter()
+				.filter(|j| !j.in_sibling())
 				.filter(|j| {
 					let stopped = matches!(j.state, JobState::Stopped(_));
 					r == s || (r && !stopped) || (s && stopped)

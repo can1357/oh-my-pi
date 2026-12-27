@@ -627,7 +627,7 @@ impl Job {
 	}
 
 	/// It has not ended in the sibling shell that runs it: no vproc here to
-	/// wait for or to signal.
+	/// wait for or to signal, so listings leave it out until it has a status.
 	pub const fn in_sibling(&self) -> bool {
 		matches!(self.origin, JobOrigin::Sibling) && !self.own()
 	}
@@ -635,7 +635,7 @@ impl Job {
 	/// What a listing adds to a job that is not this shell's doing.
 	pub const fn owner_note(&self) -> &'static str {
 		match self.origin {
-			JobOrigin::Sibling => "  (sibling shell)",
+			JobOrigin::Sibling => "  (from another session)",
 			JobOrigin::Own | JobOrigin::Parent => "",
 		}
 	}

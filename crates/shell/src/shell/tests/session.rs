@@ -1522,12 +1522,12 @@ async fn fork_starts_from_the_state_before_the_running_command() {
 	assert_eq!(run_ok(&shell, "printf %s \"$PI_FORK_VAR\"").await, "during");
 }
 
-/// A fork of a busy shell lists the jobs that shell still runs as running. It
-/// cannot wait for them, so the listings scripts wait on leave them out, and
-/// it can signal only one that is a program.
+/// A fork of a busy shell leaves the jobs that shell still runs out of its
+/// listings. Named, they say whose they are; the fork cannot wait for them
+/// and can signal only one that is a program.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn fork_lists_the_jobs_the_busy_shell_still_runs() {
+async fn fork_hides_the_jobs_the_busy_shell_still_runs() {
 	let _guard = shell_test_lock().lock().await;
 	let dir = tempfile::tempdir().unwrap();
 	let gate = dir.path().join("release");
@@ -1535,10 +1535,13 @@ async fn fork_lists_the_jobs_the_busy_shell_still_runs() {
 	run_ok(&shell, "serve() { sleep 60; }; serve api & /bin/sleep 60 &").await;
 	let owner = run_held(&shell, ":", &gate).await;
 	for (command, expected) in [
-		("jobs | grep -c 'Running .* &  (sibling shell)$'", "2\n"),
-		("emulate zsh; jobs | grep -c 'running .*  (sibling shell)$'", "2\n"),
-		("sleep 0 & jobs %3 | grep -q sibling; echo $?", "1\n"),
-		("m=$(wait %1 2>&1; wait $! 2>&1); echo \"$m\" | grep -c 'a sibling shell runs it$'", "2\n"),
+		("jobs; jobs -l; emulate zsh; jobs; jobs -p; jobs -r; echo end", "end\n"),
+		("jobs %1 | grep -c 'Running .* &  (from another session)$'", "1\n"),
+		("sleep 9 & jobs | grep -c Running; jobs | grep -c another; kill $!", "1\n0\n"),
+		(
+			"m=$(wait %1 2>&1; wait $! 2>&1); echo \"$m\" | grep -c 'it runs in another session$'",
+			"2\n",
+		),
 		("wait %1 2> /dev/null; echo $?", "127\n"),
 		("wait $! 2> /dev/null; echo $?", "127\n"),
 		("wait -n %1 2> /dev/null; echo $?", "127\n"),
@@ -1547,7 +1550,7 @@ async fn fork_lists_the_jobs_the_busy_shell_still_runs() {
 		("(exit 3) & for pid in $(jobs -p); do wait $pid; echo $?; done", "3\n"),
 		("emulate zsh; : & disown %3; echo $?", "0\n"),
 		// Its own job is all a plain `wait` waits for, without a complaint.
-		("(exit 3) & wait; echo $?; jobs | grep -c Running", "0\n2\n"),
+		("(exit 3) & wait; echo $?", "0\n"),
 		("kill %1 2> /dev/null; echo $?", "1\n"),
 		("kill -0 %2 && kill -0 $! && kill %2; echo $?", "0\n"),
 	] {
@@ -1581,15 +1584,13 @@ async fn fork_sees_jobs_that_end_while_it_runs() {
 			.await
 			.expect("the job never ended for the fork")
 	};
-	let seen = poll(
-		"jobs | grep -c Running; : > go; while [ $(jobs | grep -c Running) = 2 ]; do sleep 0.01; \
-		 done; wait %1; echo $?",
-	)
-	.await;
-	assert_eq!(seen, "2\n3\n");
+	let seen =
+		poll("jobs; : > go; until jobs | grep -q 'Exit 3'; do sleep 0.01; done; wait %1; echo $?")
+			.await;
+	assert_eq!(seen, "3\n");
 	release_held(owner, &gate).await;
 	drop(shell);
-	let lost = poll("while jobs | grep -q Running; do sleep 0.01; done; wait %2; echo $?").await;
+	let lost = poll("until jobs | grep -q 'sleep 60'; do sleep 0.01; done; wait %2; echo $?").await;
 	assert_eq!(lost, "137\n");
 }
 
@@ -1609,19 +1610,19 @@ async fn nested_fork_follows_the_shell_that_runs_the_job() {
 	)
 	.await;
 	let fork = shell.fork();
-	assert_eq!(run_ok(&fork, "jobs | grep -c Running").await, "1\n");
+	assert_eq!(run_ok(&fork, "jobs").await, "");
 	let nested = fork.fork();
 	let seen = time::timeout(
 		Duration::from_secs(5),
 		run_ok(
 			&nested,
-			"jobs | grep -c Running; : > go; while jobs | grep -q Running; do sleep 0.01; done; jobs \
-			 | grep -c 'Exit 3 .*  (sibling shell)$'; wait %1; echo $?",
+			"jobs; : > go; until jobs | grep -q 'Exit 3 .*  (from another session)$'; do sleep 0.01; \
+			 done; wait %1; echo $?",
 		),
 	)
 	.await
 	.expect("the job never ended for the nested fork");
-	assert_eq!(seen, "1\n1\n3\n");
+	assert_eq!(seen, "3\n");
 	assert_eq!(run_ok(&shell, "wait %1; echo $?").await, "3\n");
 }
 
