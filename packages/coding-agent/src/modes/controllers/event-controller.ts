@@ -12,7 +12,7 @@ import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
 import type { AgentSessionEvent } from "../../session/agent-session";
-import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, hasOpenRun, isLocalAgentSession } from "../../session/agent-session-handle";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
 import { AgentRegistry } from "../../registry/agent-registry";
@@ -1823,7 +1823,7 @@ export class EventController {
 	reconcileTerminalProgress(): void {
 		const mainRunning = this.ctx.collabGuest ? this.#mainRunning : this.ctx.session.isRunActive;
 		const view = this.ctx.viewSession;
-		const viewRunning = view !== this.ctx.session && (view.isStreaming || view.runStartedAt !== undefined);
+		const viewRunning = view !== this.ctx.session && hasOpenRun(view);
 		const wasMainRunning = this.#mainRunning;
 		this.#mainRunning = mainRunning;
 		this.#viewRunning = viewRunning;
@@ -3541,7 +3541,7 @@ export class EventController {
 			label: `${reasonText}${actionLabel}…`,
 			startedAt: Date.now(),
 			variant: { kind: "compaction" },
-			interruptKey: this.ctx.maintenanceInterruptKey(),
+			interruptKey: this.ctx.viewInterruptKey(),
 		};
 	}
 
@@ -3557,12 +3557,12 @@ export class EventController {
 
 	#showAutoCompactionRow(event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>): void {
 		// Replaces the turn's row; while a subagent is focused Esc returns to main
-		// instead of cancelling (#2819), so the row offers no cancel then.
+		// instead of cancelling (#2819), so the row names no cancel key then.
 		if (this.ctx.viewSession === this.ctx.session) {
 			const tracked = this.#compactionWorkingSpecs.get(this.ctx.session);
 			if (tracked?.kind === "maintenance") return;
 			if (tracked?.kind === "compaction") {
-				const spec = { ...tracked.spec, interruptKey: this.ctx.maintenanceInterruptKey() };
+				const spec = { ...tracked.spec, interruptKey: this.ctx.viewInterruptKey() };
 				this.ctx.showWorking("compaction", spec);
 				return;
 			}
@@ -3577,7 +3577,7 @@ export class EventController {
 		const view = this.ctx.viewSession;
 		const tracked = this.#compactionWorkingSpecs.get(view);
 		if (tracked?.kind === "compaction") {
-			this.ctx.showWorking("compaction", { ...tracked.spec, interruptKey: this.ctx.maintenanceInterruptKey() });
+			this.ctx.showWorking("compaction", { ...tracked.spec, interruptKey: this.ctx.viewInterruptKey() });
 			return;
 		}
 		const spec = this.#buildAutoCompactionSpec(event);
@@ -3706,7 +3706,7 @@ export class EventController {
 				reason: reason || undefined,
 				...(resetMs !== undefined && resetMs > 0 ? { resetAt: startedAt + resetMs } : {}),
 			},
-			interruptKey: this.ctx.maintenanceInterruptKey(),
+			interruptKey: this.ctx.viewInterruptKey(),
 		});
 	}
 

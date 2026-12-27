@@ -746,7 +746,9 @@ pub enum StdioSpec {
 	/// stream gives the null device.
 	Closed,
 	/// Engine fd object without an OS handle (in-memory pipe, VFS file): the
-	/// host creates an OS pipe and pumps between it and this object.
+	/// host creates an OS pipe and pumps between it and this object. The shell
+	/// may read an input too while the external runs, so the host fills the
+	/// pipe under [`FdRef::read_ahead`].
 	Pipe(FdRef),
 	/// A host file the host can wire up itself.
 	File(Box<dyn File>),
