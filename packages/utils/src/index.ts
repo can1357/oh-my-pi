@@ -6,6 +6,7 @@ export * from "./bytes";
 export * from "./cgroup";
 export * from "./color";
 export * from "./dirs";
+export * from "./project-trust";
 export * from "./env";
 export * from "./executable";
 export * from "./fetch-retry";

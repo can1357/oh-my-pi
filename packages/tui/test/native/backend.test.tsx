@@ -808,6 +808,15 @@ describe("native reconciler", () => {
 		expect(reveals(() => n.set(2))).toEqual([["reveal", "main/q", "start"]]);
 	});
 
+	it("scrolls a rebuilt node on a new request, never on the one its predecessor had", async () => {
+		const state = signal<{ text: string; scroll: ScrollRequest }>({ text: "a", scroll: { by: "end", n: 1 } });
+		const h = await mount(() => ({ main: () => <ansi key="log" scroll={state().scroll} text={state().text} /> }));
+		const scrolls = (next: { text: string; scroll: ScrollRequest }) =>
+			h.run(() => state.set(next)).filter(op => op[0] === "scroll");
+		expect(scrolls({ text: "b", scroll: { by: "end", n: 1 } })).toEqual([]);
+		expect(scrolls({ text: "c", scroll: { by: "page-down", n: 2 } })).toEqual([["scroll", "main/log", "page-down"]]);
+	});
+
 	it("scrolls on the first request an existing node gets, never on the one it was added with", async () => {
 		const scroll = signal<ScrollRequest | undefined>(undefined);
 		const shown = signal(false);
