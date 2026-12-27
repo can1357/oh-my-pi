@@ -149,6 +149,14 @@ export function lookupContactsHost(file: string, cwd?: string): boolean {
 	return host !== undefined && (cwd === undefined || uncHost(cwd) !== host);
 }
 
+/**
+ * Whether what runs before a call is allowed must leave `file` alone on disk: the tool guard is on (`guardedCwd` is
+ * the session's directory then, undefined otherwise) and the lookup would contact another host.
+ */
+export function lookupWaitsForGuard(file: string, guardedCwd: string | undefined): boolean {
+	return guardedCwd !== undefined && lookupContactsHost(file, guardedCwd);
+}
+
 function stripFileUrl(filePath: string): string {
 	if (!filePath.toLowerCase().startsWith("file://")) return filePath;
 
@@ -335,8 +343,12 @@ export async function splitPathAndSelPreferringLiteral(
  * as long as the filesystem takes to answer. The error-code handling matches
  * the async version exactly.
  */
-export function probeLiteralPathExistsSync(filePath: string, cwd: string): "exists" | "missing" | "unknown" {
-	if (lookupContactsHost(filePath, cwd)) return "unknown";
+export function probeLiteralPathExistsSync(
+	filePath: string,
+	cwd: string,
+	guardedCwd?: string,
+): "exists" | "missing" | "unknown" {
+	if (lookupWaitsForGuard(filePath, guardedCwd)) return "unknown";
 	const resolved = resolveReadPathSync(filePath, cwd);
 	try {
 		fs.lstatSync(resolved);
@@ -352,13 +364,19 @@ export function probeLiteralPathExistsSync(filePath: string, cwd: string): "exis
  * Synchronous sibling of {@link splitPathAndSelPreferringLiteral}. It applies
  * the same platform-specific handling for inconclusive literal-path probes.
  */
-export function splitPathAndSelPreferringLiteralSync(rawPath: string, cwd: string): { path: string; sel?: string } {
+export function splitPathAndSelPreferringLiteralSync(
+	rawPath: string,
+	cwd: string,
+	guardedCwd?: string,
+): { path: string; sel?: string } {
 	const strict = splitPathAndSel(rawPath);
 	if (strict.sel === undefined) return strict;
-	const probe = probeLiteralPathExistsSync(rawPath, cwd);
+	const probe = probeLiteralPathExistsSync(rawPath, cwd, guardedCwd);
 	if (probe === "exists" || (probe === "unknown" && process.platform !== "win32")) return { path: rawPath };
 	const unfolded = splitPathAndSel(rawPath, { foldListColons: false });
-	if (unfolded.path !== strict.path && probeLiteralPathExistsSync(unfolded.path, cwd) === "exists") return unfolded;
+	if (unfolded.path !== strict.path && probeLiteralPathExistsSync(unfolded.path, cwd, guardedCwd) === "exists") {
+		return unfolded;
+	}
 	return strict;
 }
 

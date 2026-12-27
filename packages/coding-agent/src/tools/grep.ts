@@ -65,7 +65,7 @@ import { formatCodeFrameLine } from "../utils/render-utils";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
-import { cfgGrepContextAfter, cfgGrepContextBefore } from "./settings";
+import { cfgGrepContextAfter, cfgGrepContextBefore, guardedCwdOf } from "./settings";
 import { cfgTaskDisabledAgents } from "../task/settings";
 
 const searchSchema = type({
@@ -491,6 +491,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 			toPathList(a?.path ?? a?.paths),
 			this.session.cwd,
 			entry => parseSearchPath(splitPathAndSel(entry).path).basePath,
+			undefined,
+			guardedCwdOf(this.session.settings, this.session.cwd),
 		);
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {

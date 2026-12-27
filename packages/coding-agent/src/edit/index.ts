@@ -60,7 +60,7 @@ import {
 } from "../tools/file-write-fallback";
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
 import { formatPathRelativeToCwd, lookupContactsHost } from "../tools/path-utils";
-import { toolGuardEnabled } from "../tools/settings";
+import { guardedCwdOf, toolGuardEnabled } from "../tools/settings";
 import type { PathRecoveringTool } from "../tools/tool-guard";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
@@ -695,8 +695,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, PathRecove
 	 */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const keys: string[] = [];
+		const guarded = guardedCwdOf(this.session.settings, this.session.cwd);
 		for (const target of this.#writtenTargets(args)) {
-			const key = approvalTargetKey(this.session.cwd, target);
+			const key = approvalTargetKey(this.session.cwd, target, guarded);
 			if (key !== undefined) keys.push(key);
 		}
 		return keys.length > 0 ? keys : undefined;

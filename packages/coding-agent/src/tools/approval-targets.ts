@@ -3,7 +3,7 @@ import { isReadableUrlPath } from "./details/read";
 import * as fs from "node:fs";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { approvalCacheKeyForPath } from "./approval-cache";
-import { lookupContactsHost, resolveToCwd } from "./path-utils";
+import { lookupWaitsForGuard, resolveToCwd } from "./path-utils";
 
 /** Key prefix for a recursive search of a tree: opaque, so no folder or file grant matches it. */
 const APPROVAL_TREE_SEARCH_PREFIX = "tree\0";
@@ -59,11 +59,11 @@ export function isApprovalPublicUrl(url: string): boolean {
 }
 
 /**
- * Whether a grant target names a file (a missing path counts) rather than a directory, tree key, or URL. One on a host
- * `cwd` is not on is never looked up and counts as a directory, whose grant covers no other target.
+ * Whether a grant target names a file (a missing path counts) rather than a directory, tree key, or URL. One whose
+ * lookup must wait for the tool guard could be either, so it counts as a directory: no other folder's grant covers it.
  */
-export function approvalTargetNamesFile(target: string, cwd?: string): boolean {
-	if (lookupContactsHost(target, cwd)) return false;
+export function approvalTargetNamesFile(target: string, guardedCwd?: string): boolean {
+	if (lookupWaitsForGuard(target, guardedCwd)) return false;
 	if (target.startsWith(APPROVAL_TREE_SEARCH_PREFIX)) return false;
 	const router = InternalUrlRouter.instance();
 	if (router.canHandle(router.normalize(target)) || isReadableUrlPath(target)) return false;
@@ -75,7 +75,7 @@ export function approvalTargetNamesFile(target: string, cwd?: string): boolean {
 }
 
 /** One tool argument's approval-cache key (raw text when unresolvable), or `undefined` when blank. */
-export function approvalTargetKey(cwd: string, target: string): string | undefined {
+export function approvalTargetKey(cwd: string, target: string, guardedCwd?: string): string | undefined {
 	// Trimming only tests for blank input: surrounding spaces are real filename bytes.
 	const trimmed = target.trim();
 	if (trimmed.length === 0) return undefined;
@@ -83,9 +83,9 @@ export function approvalTargetKey(cwd: string, target: string): string | undefin
 	const normalized = router.normalize(trimmed);
 	if (router.canHandle(normalized)) return normalized;
 	if (isReadableUrlPath(trimmed)) return trimmed;
-	if (lookupContactsHost(target, cwd)) return approvalCacheKeyForPath(target, cwd);
+	if (lookupWaitsForGuard(target, guardedCwd)) return approvalCacheKeyForPath(target, guardedCwd);
 	try {
-		return approvalCacheKeyForPath(resolveToCwd(target, cwd), cwd);
+		return approvalCacheKeyForPath(resolveToCwd(target, cwd), guardedCwd);
 	} catch {
 		return target;
 	}
@@ -104,15 +104,15 @@ export interface ApprovalFolderListing {
 }
 
 /**
- * The entries one level inside `directory` for the approval prompt, or `undefined` when it is unreadable or on a host
- * `cwd` is not on.
+ * The entries one level inside `directory` for the approval prompt, or `undefined` when it is unreadable or its
+ * lookup must wait for the tool guard.
  */
 export async function approvalFolderListing(
 	directory: string,
 	limit: number,
-	cwd?: string,
+	guardedCwd?: string,
 ): Promise<ApprovalFolderListing | undefined> {
-	if (lookupContactsHost(directory, cwd)) return undefined;
+	if (lookupWaitsForGuard(directory, guardedCwd)) return undefined;
 	let handle: fs.Dir;
 	try {
 		handle = await fs.promises.opendir(directory);

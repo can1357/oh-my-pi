@@ -6540,7 +6540,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			// Wrapped like the slate's tools, so a user's `bash` policy and extension hooks cover it.
 			sideTernTool: actions => {
-				const tool: AgentTool | undefined = createSideTernTool(() => sessionManager.getCwd(), actions);
+				const tool: AgentTool | undefined = createSideTernTool(() => sessionManager.getCwd(), settings, actions);
 				return tool && new ExtensionToolWrapper(tool, extensionRunner, sideTurnAgent);
 			},
 			sideGetToolContext: toolCall => toolContextStore.getContext(toolCall),

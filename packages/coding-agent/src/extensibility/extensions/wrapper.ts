@@ -34,7 +34,7 @@ import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
-import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
+import { cfgToolInterceptorEnabled, cfgToolInterceptorRules, guardedCwdOf } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner, ToolCallGuard } from "./runner";
@@ -607,7 +607,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 									: [],
 								sessionSubject: sessionScope?.subject,
 								grants: cacheTargets,
-								cwd: approvalCwd,
+								guardedCwd: approvalSettings && guardedCwdOf(approvalSettings, approvalCwd),
 							});
 						},
 						{

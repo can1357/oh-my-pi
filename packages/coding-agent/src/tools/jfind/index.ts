@@ -40,7 +40,7 @@ import { type CascadeResult, PARALLEL, runCascade } from "./cascade";
 import { rankedHeat } from "./passages";
 import { resolveSearchRoot } from "./tree";
 
-import { cfgFindEnabled, cfgFindHitThreshold, cfgFindTimeoutMs } from "../settings";
+import { cfgFindEnabled, cfgFindHitThreshold, cfgFindTimeoutMs, guardedCwdOf } from "../settings";
 
 const findSchema = type({
 	query: "string",
@@ -90,7 +90,14 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 	/** `always-ask-cached` keys: the tree (or file) it searches, as `grep` reports one. */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const root = (args as { path?: string } | null | undefined)?.path;
-		return searchApprovalCacheTargets(root ? [root] : [], this.session.cwd, entry => entry);
+		return searchApprovalCacheTargets(
+			root ? [root] : [],
+			this.session.cwd,
+			entry => entry,
+			undefined,
+			undefined,
+			guardedCwdOf(this.session.settings, this.session.cwd),
+		);
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const a = args as { query?: unknown; path?: unknown } | null | undefined;

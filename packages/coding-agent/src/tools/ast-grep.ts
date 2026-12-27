@@ -11,6 +11,7 @@ import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { cfgTaskDisabledAgents } from "../task/settings";
+import { guardedCwdOf } from "./settings";
 import { isScoutSpawnable } from "../task/spawn-policy";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { ensureGrammar, missingGrammarsNote, rerunWithGrammars } from "../utils/grammars";
@@ -127,6 +128,9 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			toPathList((args as { path?: string } | null | undefined)?.path),
 			this.session.cwd,
 			entry => parseSearchPath(entry).basePath,
+			undefined,
+			undefined,
+			guardedCwdOf(this.session.settings, this.session.cwd),
 		);
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const a = args as { pat?: unknown; path?: string } | null | undefined;

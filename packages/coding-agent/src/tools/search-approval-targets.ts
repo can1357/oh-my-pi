@@ -6,7 +6,7 @@ import { shortenPath } from "../utils/render-utils";
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTreeSearchKey, isApprovalPublicUrl } from "./approval-targets";
-import { lookupContactsHost, normalizePathLikeInput, resolveToCwd } from "./path-utils";
+import { lookupWaitsForGuard, normalizePathLikeInput, resolveToCwd } from "./path-utils";
 
 /** List delimiters the execution-side path parser splits a root on. */
 export const APPROVAL_ROOT_DELIMITERS = /[;,\s]+/;
@@ -44,6 +44,7 @@ export function searchApprovalCacheTargets(
 	splitBase: (root: string) => string,
 	isRecursive: (root: string) => boolean = () => true,
 	skipCandidate?: (candidate: string, wholeList: boolean) => boolean,
+	guardedCwd?: string,
 ): readonly string[] | undefined {
 	const keys = new Set<string>();
 	for (const rawRoot of roots.length > 0 ? roots : ["."]) {
@@ -53,24 +54,30 @@ export function searchApprovalCacheTargets(
 		for (const [index, candidate] of candidates.entries()) {
 			// A caller's own list syntax (grep's `!glob` exclusions) names parts that search nothing.
 			if (skipCandidate?.(candidate, candidates.length > 1 && index === 0)) continue;
-			const key = searchRootApprovalKey(normalizePathLikeInput(splitBase(candidate)), cwd, isRecursive(candidate));
+			const base = normalizePathLikeInput(splitBase(candidate));
+			const key = searchRootApprovalKey(base, cwd, isRecursive(candidate), guardedCwd);
 			if (key !== undefined) keys.add(key);
 		}
 	}
 	return keys.size > 0 ? [...keys] : undefined;
 }
 
-function searchRootApprovalKey(root: string, cwd: string, recursive: boolean): string | undefined {
+function searchRootApprovalKey(
+	root: string,
+	cwd: string,
+	recursive: boolean,
+	guardedCwd: string | undefined,
+): string | undefined {
 	if (root.length === 0) return undefined;
 	// A public page is ungated like a public read; a private host is gated like a file.
 	if (isReadableUrlPath(root)) return isApprovalPublicUrl(root) ? undefined : approvalTargetKey(cwd, root);
 	const router = InternalUrlRouter.instance();
 	if (router.canHandle(router.normalize(root))) return approvalTargetKey(cwd, root);
 	try {
-		const remote = lookupContactsHost(root, cwd);
+		const remote = lookupWaitsForGuard(root, guardedCwd);
 		const absolute = remote ? root : resolveToCwd(root, cwd);
 		if (!remote && !fs.statSync(absolute).isDirectory()) return approvalTargetKey(cwd, root);
-		const directoryKey = approvalDirectoryKey(absolute, cwd);
+		const directoryKey = approvalDirectoryKey(absolute, guardedCwd);
 		return recursive ? approvalTreeSearchKey(directoryKey) : directoryKey;
 	} catch {
 		// Unknown URL schemes and missing paths have no filesystem target worth remembering.

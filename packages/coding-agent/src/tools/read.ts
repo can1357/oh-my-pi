@@ -244,6 +244,7 @@ import {
 	cfgReadRenderMarkdown,
 	cfgReadSummarizeEnabled,
 	cfgReadSummarizeProse,
+	guardedCwdOf,
 } from "./settings";
 import { cfgImagesNoAutoResize } from "../modes/settings";
 
@@ -1614,25 +1615,26 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
 		if (rawPath.length === 0) return undefined;
 		const withoutImageQuestion = splitImageQuestionTarget(rawPath).path;
+		const guarded = guardedCwdOf(this.session.settings, this.session.cwd);
 		const router = InternalUrlRouter.instance();
 		// Authorization must key what execution reads: an existing literal file like `notes:1` is
 		// read literally, so its grant belongs to `notes:1`, not to `notes`.
 		const { path: selectorless, sel } = router.canHandle(withoutImageQuestion)
 			? router.split(withoutImageQuestion)
-			: splitPathAndSelPreferringLiteralSync(withoutImageQuestion, this.session.cwd);
+			: splitPathAndSelPreferringLiteralSync(withoutImageQuestion, this.session.cwd, guarded);
 		if (isReadableUrlPath(selectorless) && !(sel === undefined && splitPdfImageReadPath(withoutImageQuestion))) {
 			// Nobody needs permission to read a public page, so those stay ungated. A private host —
 			// loopback, a private or link-local address, a single-label intranet name — is reachable
 			// only from inside this machine or network, so it is gated like a file.
 			if (isApprovalPublicUrl(selectorless)) return undefined;
 		}
-		const key = approvalTargetKey(this.session.cwd, selectorless);
+		const key = approvalTargetKey(this.session.cwd, selectorless, guarded);
 		if (key === undefined) return undefined;
 		// A directory read lists that folder itself, so it keys as the folder grant: approving it
 		// covers the folder's own entries, and a parent folder's grant never authorizes reading a
 		// subfolder's contents.
-		if (path.isAbsolute(key) && !approvalTargetNamesFile(key, this.session.cwd)) {
-			return [approvalDirectoryKey(key, this.session.cwd)];
+		if (path.isAbsolute(key) && !approvalTargetNamesFile(key, guarded)) {
+			return [approvalDirectoryKey(key, guarded)];
 		}
 		return [key];
 	};
@@ -1658,7 +1660,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			return undefined;
 		}
 		if (rewritten !== null) {
-			const key = rewritten === undefined ? undefined : approvalTargetKey(this.session.cwd, rewritten);
+			const key =
+				rewritten === undefined
+					? undefined
+					: approvalTargetKey(this.session.cwd, rewritten, guardedCwdOf(this.session.settings, this.session.cwd));
 			return key === undefined ? undefined : [key];
 		}
 		return this.approvalCacheTargets(args);

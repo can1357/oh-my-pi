@@ -2732,7 +2732,7 @@ describe("tool guard", () => {
 	});
 
 	it("looks no UNC path up while approval resolves, with a restricted folder set or grants remembered", async () => {
-		const session = toolSession(cwd, { settings: Settings.isolated({}) });
+		const session = toolSession(cwd, { settings: Settings.isolated({ "tools.guard.enabled": true }) });
 		const reader = new ReadTool(session);
 		const tools = [
 			reader,
@@ -2753,6 +2753,7 @@ describe("tool guard", () => {
 						resolveApproval(built as AgentTool, args, "always-ask-cached", {}, grants, {
 							restrictedFolders: [folder],
 							cwd,
+							guardedCwd: cwd,
 						});
 					// A link on that host could lead into the folder, so any folder there covers the path.
 					if (resolve("//evil.example/private").source !== "restriction") missed.push(`${built.name} ${file}`);
@@ -2829,7 +2830,7 @@ describe("tool guard", () => {
 					mapAgentSessionEventToAcpSessionUpdates(
 						{ type: "tool_execution_start", toolCallId: "r", toolName: "read", args: { path: file } } as never,
 						"session-1",
-						{ cwd } as never,
+						{ cwd, guardedCwd: cwd },
 					),
 				);
 			}

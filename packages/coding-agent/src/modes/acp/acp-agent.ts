@@ -127,6 +127,7 @@ import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import { AcpDisplayTerminals } from "./acp-display-terminals";
 import {
+	type AcpEventMapperOptions,
 	buildUserMessageChunks,
 	displayedNoteContent,
 	extractAssistantMessageText,
@@ -135,6 +136,7 @@ import {
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
+import { guardedCwdOf } from "../../tools/settings";
 import {
 	cfgMcpAcpServers,
 	cfgMcpAllowedServers,
@@ -2342,7 +2344,7 @@ export class AcpAgent implements Agent {
 			getMessageId: message => this.#getLiveMessageId(record, message),
 			getMessageProgress: message => this.#getLiveMessageProgress(record, message),
 			getToolArgs: toolCallId => record.toolArgsById.get(toolCallId),
-			cwd: record.session.sessionManager.getCwd(),
+			...this.#toolDirectories(record.session),
 			resolveImageData: resolveImageDataForAcp,
 		})) {
 			if (!this.#canDeliver(record, promptTurn)) return;
@@ -3338,15 +3340,21 @@ export class AcpAgent implements Agent {
 		return parsed;
 	}
 
+	/** Where the event mapper resolves a tool call's paths, and whether looking them up waits for the tool guard. */
+	#toolDirectories(session: AgentSession): Pick<AcpEventMapperOptions, "cwd" | "guardedCwd"> {
+		const cwd = session.sessionManager.getCwd();
+		return { cwd, guardedCwd: guardedCwdOf(session.settings, cwd) };
+	}
+
 	async #replaySessionHistory(record: ManagedSessionRecord): Promise<void> {
-		const cwd = record.session.sessionManager.getCwd();
+		const dirs = this.#toolDirectories(record.session);
 		const replayedToolCallIds = new Set<string>();
 		const replayedToolCallArgs = new Map<string, unknown>();
 		for (const message of record.session.sessionManager.buildSessionContext().messages as ReplayableMessage[]) {
 			for (const notification of this.#messageToReplayNotifications(
 				record.protocolSessionId,
 				message,
-				cwd,
+				dirs,
 				replayedToolCallIds,
 				replayedToolCallArgs,
 			)) {
@@ -3358,12 +3366,12 @@ export class AcpAgent implements Agent {
 	#messageToReplayNotifications(
 		sessionId: string,
 		message: ReplayableMessage,
-		cwd: string,
+		dirs: Pick<AcpEventMapperOptions, "cwd" | "guardedCwd">,
 		replayedToolCallIds: Set<string>,
 		replayedToolCallArgs: Map<string, unknown>,
 	): SessionNotification[] {
 		if (message.role === "assistant") {
-			return this.#replayAssistantMessage(sessionId, message, cwd, replayedToolCallIds, replayedToolCallArgs);
+			return this.#replayAssistantMessage(sessionId, message, dirs, replayedToolCallIds, replayedToolCallArgs);
 		}
 		// Keep model-only instructions out of the replay without changing the loaded context.
 		if (message.role === "user") return buildUserMessageChunks(sessionId, message.content);
@@ -3377,7 +3385,7 @@ export class AcpAgent implements Agent {
 		) {
 			return this.#replayToolResult(
 				sessionId,
-				cwd,
+				dirs,
 				{
 					...message,
 					toolCallId: message.toolCallId,
@@ -3402,7 +3410,7 @@ export class AcpAgent implements Agent {
 	#replayAssistantMessage(
 		sessionId: string,
 		message: ReplayableMessage,
-		cwd: string,
+		dirs: Pick<AcpEventMapperOptions, "cwd" | "guardedCwd">,
 		replayedToolCallIds: Set<string>,
 		replayedToolCallArgs: Map<string, unknown>,
 	): SessionNotification[] {
@@ -3471,7 +3479,7 @@ export class AcpAgent implements Agent {
 								intent: typeof toolItem.intent === "string" ? toolItem.intent : undefined,
 							},
 							sessionId,
-							{ cwd },
+							dirs,
 						),
 					);
 					replayedToolCallIds.add(toolItem.id);
@@ -3504,7 +3512,7 @@ export class AcpAgent implements Agent {
 
 	#replayToolResult(
 		sessionId: string,
-		cwd: string,
+		dirs: Pick<AcpEventMapperOptions, "cwd" | "guardedCwd">,
 		message: Required<Pick<ReplayableMessage, "toolCallId" | "toolName">> & ReplayableMessage,
 		options: { includeStart?: boolean; toolArgs?: unknown } = {},
 	): SessionNotification[] {
@@ -3527,14 +3535,14 @@ export class AcpAgent implements Agent {
 			},
 		};
 		const notifications = mapAgentSessionEventToAcpSessionUpdates(endEvent, sessionId, {
-			cwd,
+			...dirs,
 			getToolArgs: toolCallId => (toolCallId === message.toolCallId ? options.toolArgs : undefined),
 			resolveImageData: (data, _mimeType) => resolveImageDataSync(this.#blobs, data),
 		});
 		if (options.includeStart === false) {
 			return notifications;
 		}
-		return [...mapAgentSessionEventToAcpSessionUpdates(startEvent, sessionId, { cwd }), ...notifications];
+		return [...mapAgentSessionEventToAcpSessionUpdates(startEvent, sessionId, dirs), ...notifications];
 	}
 
 	#buildReplayToolArgs(details: unknown): { path?: string } {

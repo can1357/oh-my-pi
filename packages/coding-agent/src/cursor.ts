@@ -67,7 +67,7 @@ import {
 	splitPathAndSelPreferringLiteral,
 } from "./tools/path-utils";
 import { SNAPSHOT_MAX_BYTES } from "./tools/read";
-import { cfgToolInterceptorEnabled, cfgToolInterceptorRules, toolGuardEnabled } from "./tools/settings";
+import { cfgToolInterceptorEnabled, cfgToolInterceptorRules, guardedCwdOf, toolGuardEnabled } from "./tools/settings";
 import { checkToolInterception, formatInterceptionDenyReason } from "./tools/tool-interceptor";
 import type { EditToolDetails } from "./tools/details/edit";
 import type { TodoPhase, TodoStatus } from "./tools/details/todo";
@@ -443,7 +443,7 @@ async function materializeEdit(
 	const internalUrl = isInternalUrlPath(pathArg);
 	const absolutePath = internalUrl ? undefined : resolveToCwd(pathArg, cwd);
 	let before: string | undefined;
-	if (absolutePath !== undefined && !lookupWaitsForGuard(options, pathArg)) {
+	if (absolutePath !== undefined && !frameLookupWaits(options, pathArg)) {
 		try {
 			before = await fs.promises.readFile(absolutePath, "utf8");
 		} catch (error) {
@@ -494,7 +494,7 @@ async function materializeEdit(
 }
 
 /** Whether looking `file` up must wait for the tool guard, which screens the call only once it runs. */
-function lookupWaitsForGuard(options: CursorExecBridgeOptions, file: string): boolean {
+function frameLookupWaits(options: CursorExecBridgeOptions, file: string): boolean {
 	const settings = options.getToolContext?.()?.settings;
 	return (
 		settings !== undefined &&
@@ -535,7 +535,7 @@ async function refuseByWritePolicy(
 	if (approval.policy === "allow") {
 		// The frame names its file only in `pathArg`, so the restriction check keys it here.
 		const cwd = options.getCwd?.() ?? options.cwd;
-		const target = approvalTargetKey(cwd, pathArg);
+		const target = approvalTargetKey(cwd, pathArg, context?.settings && guardedCwdOf(context.settings, cwd));
 		const restriction = restrictedFolderReason(
 			{ name: toolName, approvalCacheTargets: () => (target === undefined ? undefined : [target]) },
 			undefined,
@@ -690,7 +690,7 @@ async function resolveCursorReadOffset(
 	readPath: string,
 	offset?: number,
 ): Promise<number | undefined> {
-	if (offset === undefined || offset >= 0 || lookupWaitsForGuard(options, readPath)) return offset;
+	if (offset === undefined || offset >= 0 || frameLookupWaits(options, readPath)) return offset;
 	try {
 		const cwd = options.getCwd?.() ?? options.cwd;
 		const { path: filePath } = await splitPathAndSelPreferringLiteral(readPath, cwd);
@@ -838,7 +838,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		let options = this.options;
 		if (frame?.editMaterialization) {
 			options = forEditRead(options);
-			if (lookupWaitsForGuard(options, args.path)) {
+			if (frameLookupWaits(options, args.path)) {
 				const text =
 					"StrReplace cannot check this file's size before the tool guard has judged the call. Read a line range and use the edit tool instead.";
 				return createToolResultMessage(toolCallId, "read", { content: [{ type: "text", text }] }, true);

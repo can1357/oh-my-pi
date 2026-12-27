@@ -566,6 +566,14 @@ export function toolGuardEnabled(settings: Settings): boolean {
 	return cfgToolGuardEnabled.get(settings.grantAuthority?.() ?? settings);
 }
 
+/**
+ * `cwd` while the tool guard is on, else undefined: what lookups made before a call is allowed take, so as not to
+ * contact another host (`lookupWaitsForGuard`).
+ */
+export function guardedCwdOf(settings: Settings, cwd: string): string | undefined {
+	return toolGuardEnabled(settings) ? cwd : undefined;
+}
+
 function validateProbability(id: string): (raw: unknown) => void {
 	return raw => {
 		if (raw === undefined) return;
