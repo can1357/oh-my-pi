@@ -378,12 +378,12 @@ describe("todo backend", () => {
 	});
 
 	it.each([
-		["gets the current list at once", undefined],
-		["gets nothing while a runtime layer keeps another one selected", "kept"],
-	])("a backend the user picks in Settings %s", async (_label, runtime) => {
+		["", undefined],
+		[", replacing one a session override selected", "kept"],
+	])("a backend the user picks in Settings gets the current list at once%s", async (_label, runtime) => {
 		const picked = tracker();
 		const kept = tracker("kept");
-		// The panel writes the process's global layer; a runtime layer above it wins.
+		// The panel writes the process's global layer and drops a session override above it.
 		const settings = await Settings.init({
 			inMemory: true,
 			overrides: runtime ? { "todo.backend": runtime } : undefined,
@@ -395,7 +395,8 @@ describe("todo backend", () => {
 		pick(cfgTodoBackend.id, "tracker");
 		await settled(session);
 
-		expect([tasksOf(picked), tasksOf(kept)]).toEqual(runtime ? [[], [["before"]]] : [[["before"]], []]);
+		expect(tasksOf(picked)).toEqual([["before"]]);
+		expect(tasksOf(kept)).toEqual(runtime ? [["before"]] : []);
 	});
 
 	it.each(["forked", "moved to another file"])("a session %s sends the list again under its new id", async how => {

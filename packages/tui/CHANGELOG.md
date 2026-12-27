@@ -6,6 +6,21 @@
 
 - Programs using the native Tern connection can receive remote microphone audio through the `mic-stream` feature ([#24082](https://github.com/can1357/oh-my-pi/pull/24082) by [@Xytronix](https://github.com/Xytronix))
 
+### Fixed
+
+- In Tern, a scroll request on a pane rebuilt in the same update now scrolls it instead of being dropped ([#24211](https://github.com/can1357/oh-my-pi/issues/24211))
+- Inline pictures in terminals using Kitty graphics without placeholders (such as Konsole) no longer disappear when the same picture is shown again, or stay behind when moved or removed ([#24556](https://github.com/can1357/oh-my-pi/issues/24556))
+- Deleting, adding or replacing an emoji next to another one in Tern no longer leaves deleted text showing in the prompt ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).
+
+## [19.8.13] - 2026-12-24
+
+### Fixed
+
+- Terminal Markdown displays punctuation in `marks` labels literally and applies marks with a `from`/`to` range only to that range, even when the same text appears elsewhere. Use `shieldLiteral` to preserve punctuation in labels you style yourself ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix)).
+- In Tern extension views opened with `ctx.ui.custom`, text fields no longer show a caret while the view handles keyboard input. Clicking a field gives it keyboard focus ([#23804](https://github.com/can1357/oh-my-pi/issues/23804)).
+- Code previews now syntax-highlight GLSL shader files, including `.comp`, `.vert`, and `.frag` ([#23853](https://github.com/can1357/oh-my-pi/issues/23853)).
+- Fixed an issue where Tern agent views could open blank when the main chat was very long ([#24032](https://github.com/can1357/oh-my-pi/pull/24032) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

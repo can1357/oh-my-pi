@@ -199,6 +199,8 @@ export interface FileMentionOptions {
 		absolutePath: string,
 		kind: "video" | "audio",
 	) => Promise<{ url: string; filePath: string } | undefined>;
+	/** Told why a mentioned recording or video was not attached; the model reads it in the file's place. */
+	onMediaSkipped?: (message: string) => void;
 	signal?: AbortSignal;
 }
 
@@ -287,6 +289,7 @@ export async function generateFileMentionMessages(
 					});
 				} catch (error) {
 					const reason = error instanceof AudioError ? error.message : "audio attachment failed";
+					if (!options?.signal?.aborted) options?.onMediaSkipped?.(`${resolvedPath} was not attached: ${reason}`);
 					files.push({
 						path: resolvedPath,
 						content: `(skipped auto-read: ${reason})`,
@@ -352,11 +355,13 @@ export async function generateFileMentionMessages(
 								...(meta.height !== undefined ? { height: meta.height } : {}),
 								...(meta.fps !== undefined ? { sourceFps: meta.fps } : {}),
 								hasAudio: meta.audioCodec !== undefined,
+								fileSize: stat.size,
 							},
 						},
 					});
 				} catch (error) {
 					const reason = error instanceof VideoError ? error.message : "video preview failed";
+					if (!options?.signal?.aborted) options?.onMediaSkipped?.(`${resolvedPath} was not attached: ${reason}`);
 					files.push({
 						path: resolvedPath,
 						content: `(skipped auto-read: ${reason})`,

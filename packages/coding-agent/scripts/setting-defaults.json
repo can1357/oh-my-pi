@@ -1,5 +1,4 @@
 {
-	"setupVersion": 3,
 	"defaults": {
 		"act.enabled": "auto",
 		"advisor.continueSeverity": "concern",
@@ -84,8 +83,8 @@
 		"compaction.idleTimeoutSeconds": 300,
 		"compaction.methodOrder": [
 			"remote",
-			"snapcompact",
 			"handoff",
+			"snapcompact",
 			"spotlight",
 			"shake",
 			"smolscan",
@@ -443,7 +442,7 @@
 		"statusLine.showHookStatus": true,
 		"statusLine.transparent": false,
 		"steeringMode": "one-at-a-time",
-		"steeringTarget": "aside",
+		"steeringTarget": "steer",
 		"stream.redactPatterns": [],
 		"stream.serverUrl": "https://live.omp.sh",
 		"stt.enabled": false,
@@ -585,5 +584,9 @@
 		"worktree.clone": true,
 		"worktree.onExit": "keep",
 		"worktree.onStart": "off"
+	},
+	"entryCounts": {
+		"compaction.methodOrder": 1,
+		"steeringTarget": 1
 	}
 }

@@ -12,9 +12,8 @@ import { BTW_INJECT_MESSAGE_TYPE } from "../../../../src/session/messages";
 import { BtwAnswerBody } from "../../../../src/ui/overlays/panels/btw-answer";
 import { BtwHistoryPanel } from "../../../../src/ui/overlays/panels/btw-history-panel";
 import { BtwHistoryModel } from "../../../../src/ui/overlays/panels/btw-history-panel-model";
-import { BtwNote } from "../../../../src/ui/overlays/panels/btw-note";
 import { BtwPanel, BtwPanelState } from "../../../../src/ui/overlays/panels/btw-panel";
-import { BtwAside } from "../../../../src/ui/transcript/btw-aside";
+import { BtwCard, type SideTurnMeta } from "../../../../src/ui/transcript/btw-aside";
 import "../../../../src/ui/styles/messages/index";
 import { nodeText } from "../../../helpers/btw-ui";
 
@@ -75,27 +74,40 @@ function expectMasked(shown: Shown, count: number): void {
 	}
 }
 
+const emptyHost = (inject?: BtwInjectState) => ({
+	menu: () => [],
+	injectState: () => inject,
+	canSteer: () => false,
+	run: () => {},
+});
+
 const note = (value: BtwHistoryRecord, folded: boolean, inject?: BtwInjectState) =>
 	show(() => (
-		<BtwNote
+		<BtwCard
+			name="btw"
 			record={() => value}
 			folded={() => folded}
 			foldKey={() => ""}
-			host={{ menu: () => [], injectState: () => inject, canSteer: () => false, run: () => {} }}
+			host={emptyHost(inject)}
 			obfuscator={obfuscator}
 		/>
 	));
 
-const aside = (answer: string, folded: boolean, status: BtwHistoryRecord["status"] = "complete") =>
+const aside = (
+	answer: string,
+	folded: boolean,
+	status: BtwHistoryRecord["status"] = "complete",
+	question = `Check ${TOKEN}`,
+) =>
 	show(() => (
-		<BtwAside
-			turn={() => ({ question: `Log in with ${TOKEN}`, answer, status })}
-			delivery={() => "sent"}
-			handBack={() => undefined}
+		<BtwCard
+			name="aside"
+			record={() => record(question, answer, { status })}
+			turnMeta={() => new Map<number, SideTurnMeta>([[0, { delivery: "sent", autoSteer: true }]])}
 			folded={() => folded}
 			foldKey={() => ""}
 			native={() => true}
-			toggle={() => {}}
+			host={emptyHost()}
 			obfuscator={obfuscator}
 		/>
 	));
@@ -150,9 +162,9 @@ describe("secret placeholders in /btw", () => {
 	});
 
 	it("show as secrets in a note, open and folded, with its steer", () => {
-		const value = record(`Log in with ${TOKEN}`, `Using ${TOKEN}.\n<inject>Log in with ${TOKEN}</inject>`);
+		const value = record(`Check ${TOKEN}`, `Using ${TOKEN}.\n<inject>Log in with ${TOKEN}</inject>`);
 		expectMasked(note(value, false, "sent"), 3);
-		// Folded: the question and the steer it passed on.
+		// Folded: the question and the distinct steer it passed on.
 		expectMasked(note(value, true, "sent"), 2);
 	});
 
@@ -179,7 +191,7 @@ describe("secret placeholders in /btw", () => {
 	});
 
 	it("are masked when this session cannot name them", () => {
-		const shown = answered("Use $$STAGING_7KQ4M2XZ:M$$ now.");
+		const shown = answered("Use $$STAGING_7KQ4M2XZ9ABC:M$$ now.");
 		expect(shown.native).not.toContain("STAGING");
 		expect(shown.terminal).not.toMatch(/STAGING|7KQ4M2XZ/);
 		expect(shown.terminal).toContain("now.");

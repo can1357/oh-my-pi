@@ -1264,17 +1264,30 @@ export const cfgBtwInject = register({
 	},
 });
 
+export const cfgBtwTernActions = register({
+	id: "btw.ternActions",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "/btw and Aside Tern Actions",
+		description:
+			"In Tern, let /btw and aside answers open new blocks, tabs, sessions and files when you ask. They never launch a command in them, or type into, move or close blocks",
+	},
+});
+
 export const cfgSteeringTarget = register({
 	id: "steeringTarget",
 	type: "enum",
 	values: ["steer", "aside"] as const,
-	default: "aside",
+	default: "steer",
 	ui: {
 		tab: "interaction",
 		group: "Input",
 		label: "Steering Target",
 		description:
-			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on",
+			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on (press Enter twice quickly to send straight to the agent)",
 	},
 });
 
