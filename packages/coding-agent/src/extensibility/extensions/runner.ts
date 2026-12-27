@@ -31,7 +31,7 @@ import { canonicalKeyId, type KeyId } from "../../config/keybindings/key-id";
 import { KeybindingsManager } from "../../config/keybindings/keybindings";
 import { KEYBINDINGS, type Keybinding } from "../../config/keybindings/app-keybindings";
 import { appApproveKeys, appFollowUpKeys } from "../../config/keybindings/matchers";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isProjectTrusted, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
@@ -43,7 +43,7 @@ import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
-import { ApprovalBroker } from "../../tools/approval";
+import { ApprovalBroker, type ApprovalMode } from "../../tools/approval";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -684,6 +684,7 @@ export class ExtensionRunner {
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
 	#hasPendingMessagesFn: () => boolean = () => false;
+	#getApprovalModeFn: () => ApprovalMode | undefined = () => undefined;
 	#getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	#compactFn: (instructionsOrOptions?: string | CompactOptions) => Promise<void> = async () => {};
 	#getSystemPromptFn: () => string[] = () => [];
@@ -889,6 +890,11 @@ export class ExtensionRunner {
 		this.#nativeToolResolver = resolve;
 	}
 
+	/** Wires the session's enforced approval mode into `ctx.getApprovalMode()`. */
+	setApprovalModeReader(read: () => ApprovalMode): void {
+		this.#getApprovalModeFn = read;
+	}
+
 	setToolCallPreflight(preflight: ToolCallPreflight | undefined): void {
 		this.#toolCallPreflight = preflight;
 	}
@@ -1028,6 +1034,11 @@ export class ExtensionRunner {
 	 */
 	get sessionId(): string {
 		return this.sessionManager.getSessionId();
+	}
+
+	/** Whether the live session is still the conversation that had `sessionId` ({@link SessionManager.continuesSession}). */
+	continuesSession(sessionId: string): boolean {
+		return this.sessionManager.continuesSession(sessionId);
 	}
 
 	/**
@@ -2263,6 +2274,7 @@ export class ExtensionRunner {
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
+			getApprovalMode: () => this.#getApprovalModeFn(),
 			getContextUsage: () => this.#getContextUsageFn(),
 			getContextBreakdown: () => this.#getContextBreakdownFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
@@ -2272,7 +2284,7 @@ export class ExtensionRunner {
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
 			modelRegistry: this.modelRegistry,
-			isProjectTrusted: () => true,
+			isProjectTrusted,
 			agent,
 			get model() {
 				return getModel();
