@@ -12,12 +12,12 @@
 //! `LaunchServices`, which attributes it to the host terminal and adds a
 //! duplicate Dock tile per session (issue #12491).
 
-use std::sync::LazyLock;
+use std::{cell::LazyCell, sync::LazyLock};
 
 use anyhow::Context;
 use objc2::rc::Retained;
 use objc2_app_kit::NSSpellChecker;
-use objc2_foundation::{NSArray, NSOrthography, NSRange, NSString, NSTextCheckingType};
+use objc2_foundation::{NSArray, NSOrthography, NSRange, NSString, NSTextCheckingType, ns_string};
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -48,10 +48,62 @@ pub struct SpellingRange {
 	pub length: u32,
 }
 
+struct RegionalDictionary {
+	region: Retained<NSString>,
+}
+
+impl RegionalDictionary {
+	fn new(checker: &NSSpellChecker, automatic: bool, region: Retained<NSString>) -> Option<Self> {
+		// AppKit uses `en` for the base dictionary and `en_AU`, `en_GB`, etc.
+		// for regional English. NSLocale.regionCode requires macOS 14.
+		if automatic || !region.hasPrefix(ns_string!("en_")) {
+			return None;
+		}
+		let available = checker.availableLanguages();
+		if !available.containsObject(ns_string!("en")) || !available.containsObject(&region) {
+			return None;
+		}
+		Some(Self { region })
+	}
+
+	fn applies_to(line: &NSOrthography) -> bool {
+		let Some(language) = line.dominantLanguageForScript(ns_string!("Latn")) else {
+			return false;
+		};
+		&*language == ns_string!("en")
+			|| language.hasPrefix(ns_string!("en-"))
+			|| language.hasPrefix(ns_string!("en_"))
+			|| &*language == ns_string!("und")
+	}
+
+	fn accepts(&self, checker: &NSSpellChecker, text: &NSString, range: NSRange) -> bool {
+		// A dictionary can silently skip another script. Only accept a genuine
+		// disagreement about a word in this dictionary's own script.
+		let word = text.substringWithRange(range);
+		known_in(checker, &word, &self.region)
+			&& !known_in(checker, &word, ns_string!("en"))
+			&& orthography(checker, &word).is_some_and(|o| &*o.dominantScript() == ns_string!("Latn"))
+	}
+}
+
+thread_local! {
+	// Snapshot the shared checker's initial preference before enabling automatic
+	// detection, even if the first request is a completion. The checker retains
+	// that mode for its lifetime; re-reading it would lose the original choice.
+	static CHECKER: (Retained<NSSpellChecker>, Option<RegionalDictionary>) = {
+		let checker = NSSpellChecker::sharedSpellChecker();
+		let regional = RegionalDictionary::new(
+			&checker,
+			checker.automaticallyIdentifiesLanguages(),
+			checker.language(),
+		);
+		checker.setAutomaticallyIdentifiesLanguages(true);
+		(checker, regional)
+	};
+}
+
 fn checker() -> Retained<NSSpellChecker> {
-	let checker = NSSpellChecker::sharedSpellChecker();
-	checker.setAutomaticallyIdentifiesLanguages(true);
-	checker
+	CHECKER.with(|(checker, _)| checker.clone())
 }
 
 fn submit<T: Send + 'static>(
@@ -104,44 +156,77 @@ fn ns_range(start: u32, length: u32) -> anyhow::Result<NSRange> {
 /// # Errors
 /// Returns an error when a range overflows.
 pub fn check(text: &str) -> anyhow::Result<Vec<SpellingRange>> {
-	let checker = checker();
+	CHECKER.with(|(checker, regional)| check_with(checker, text, regional.as_ref()))
+}
+
+fn check_with(
+	checker: &NSSpellChecker,
+	text: &str,
+	regional: Option<&RegionalDictionary>,
+) -> anyhow::Result<Vec<SpellingRange>> {
 	let text = NSString::from_str(text);
+	misspellings(checker, &text, regional, None)
+		.map(|range| {
+			Ok(SpellingRange {
+				start:  u32::try_from(range.location).context("spelling range start is too large")?,
+				length: u32::try_from(range.length).context("spelling range length is too large")?,
+			})
+		})
+		.collect()
+}
+
+/// Check the full line for language identification, but only recheck regional
+/// spellings overlapping `target` when autocorrecting a single word.
+fn misspellings(
+	checker: &NSSpellChecker,
+	text: &NSString,
+	regional: Option<&RegionalDictionary>,
+	target: Option<NSRange>,
+) -> impl Iterator<Item = NSRange> {
+	let mut line = None;
 	let full = NSRange { location: 0, length: text.length() };
 	// `checkString:...` honors `automaticallyIdentifiesLanguages`, selecting
 	// the dictionary per detected run; the legacy `checkSpellingOfString:`
 	// used only the shared checker's single current language (issue #9334).
-	// SAFETY: `options`/`orthography` are nil and `word_count` is null, all
-	// documented as valid; the returned array is retained by objc2.
+	// SAFETY: `line` receives the checked text's orthography when needed.
+	// Nil options and a null word count are permitted.
 	let results = unsafe {
 		checker.checkString_range_types_options_inSpellDocumentWithTag_orthography_wordCount(
-			&text,
+			text,
 			full,
 			NSTextCheckingType::Spelling.bits(),
 			None,
 			0,
-			None,
+			regional.map(|_| &mut line),
 			std::ptr::null_mut(),
 		)
 	};
-	let mut ranges = Vec::new();
-	for result in &results {
-		let range = result.range();
+	// Resolve the line's Latin language once, only if a relevant typo exists.
+	let regional = LazyCell::new(move || {
+		regional.filter(|_| line.as_deref().is_some_and(RegionalDictionary::applies_to))
+	});
+	results.into_iter().filter_map(move |result| {
 		// With `automaticallyIdentifiesLanguages`, `checkString:` also returns
 		// an orthography result spanning the entire string; only spelling
 		// results mark misspellings (rendering them as typo ranges doubled
 		// editor text).
 		if result.resultType() != NSTextCheckingType::Spelling {
-			continue;
+			return None;
 		}
-		if range.length == 0 || range.location >= NS_NOT_FOUND {
-			continue;
+		let range = result.range();
+		if range.length == 0 || range.location.saturating_add(range.length) > full.length {
+			return None;
 		}
-		ranges.push(SpellingRange {
-			start:  u32::try_from(range.location).context("spelling range start is too large")?,
-			length: u32::try_from(range.length).context("spelling range length is too large")?,
-		});
-	}
-	Ok(ranges)
+		if let Some(word) = target
+			&& (range.location >= word.end() || range.end() <= word.location)
+		{
+			return None;
+		}
+		if regional.is_some_and(|dictionary| dictionary.accepts(checker, text, range)) {
+			return None;
+		}
+		Some(range)
+	})
 }
 
 fn strings(values: Option<Retained<NSArray<NSString>>>) -> Vec<String> {
@@ -203,24 +288,6 @@ fn word_language(checker: &NSSpellChecker, text: &NSString, range: NSRange) -> R
 	detected_word_language(checker, text, range).unwrap_or_else(|| checker.language())
 }
 
-/// Whether the spelling pass flags the word at `range`.
-///
-/// Autocorrection may only rewrite a word the typo pass would undercurl.
-/// Word-level language lookup can fall back to the checker's preferred language
-/// (`en_GB`) where the pass judges with the detected dictionary, which
-/// "corrects" `artifacts` to `artefacts` while the pass accepts `artifacts`
-/// (issue #9334).
-fn word_is_misspelled(text: &str, range: NSRange) -> bool {
-	let Ok(flagged) = check(text) else {
-		return false;
-	};
-	let start = u32::try_from(range.location).unwrap_or(u32::MAX);
-	let end = start.saturating_add(u32::try_from(range.length).unwrap_or(u32::MAX));
-	flagged
-		.iter()
-		.any(|flagged| flagged.start < end && flagged.start.saturating_add(flagged.length) > start)
-}
-
 /// Dictionary completions for the partial word at `start..start + length`.
 /// Call on the spelling thread.
 ///
@@ -251,19 +318,23 @@ pub fn is_known_word(text: &str, start: u32, length: u32) -> anyhow::Result<bool
 	let range = ns_range(start, length)?;
 	let language = word_language(&checker, &text, range);
 	let word = text.substringWithRange(range);
+	Ok(known_in(&checker, &word, &language))
+}
+
+fn known_in(checker: &NSSpellChecker, word: &NSString, language: &NSString) -> bool {
 	// SAFETY: `word_count` is null, which AppKit documents as valid; the
 	// string and language are live retained objects for the whole call.
 	let misspelled = unsafe {
 		checker.checkSpellingOfString_startingAt_language_wrap_inSpellDocumentWithTag_wordCount(
-			&word,
+			word,
 			0,
-			Some(&*language),
+			Some(language),
 			false,
 			0,
 			std::ptr::null_mut(),
 		)
 	};
-	Ok(misspelled.length == 0 || misspelled.location >= NS_NOT_FOUND)
+	misspelled.length == 0 || misspelled.location >= NS_NOT_FOUND
 }
 
 /// Replacement guesses for the misspelled word at `start..start + length`.
@@ -292,15 +363,66 @@ pub fn guesses(text: &str, start: u32, length: u32) -> anyhow::Result<Vec<String
 /// # Errors
 /// Returns an error when a range overflows.
 pub fn correction(text: &str, start: u32, length: u32) -> anyhow::Result<Option<String>> {
-	let checker = checker();
+	// Never correct a word the typo pass accepts: the fallback language
+	// alone might otherwise change `artifacts` to `artefacts` (#9334).
 	let source = NSString::from_str(text);
 	let range = ns_range(start, length)?;
-	if !word_is_misspelled(text, range) {
-		return Ok(None);
+	CHECKER.with(|(checker, regional)| {
+		if misspellings(checker, &source, regional.as_ref(), Some(range))
+			.next()
+			.is_none()
+		{
+			return Ok(None);
+		}
+		let language = word_language(checker, &source, range);
+		let value = checker.correctionForWordRange_inString_language_inSpellDocumentWithTag(
+			range, &source, &language, 0,
+		);
+		Ok(value.map(|value| value.to_string()))
+	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn regional_spelling_only_removes_local_variants() -> anyhow::Result<()> {
+		run_blocking(|| {
+			let checker = checker();
+			assert!(RegionalDictionary::new(&checker, true, NSString::from_str("en_AU")).is_none());
+			for language in ["en", "en_XX", "pt_BR", "pt_PT", "de_CH", "fr_CA", "es_MX"] {
+				assert!(
+					RegionalDictionary::new(&checker, false, NSString::from_str(language)).is_none()
+				);
+			}
+			let available = checker.availableLanguages();
+			for language in ["en_AU", "en_GB"] {
+				let region = NSString::from_str(language);
+				if !available.containsObject(&region) {
+					continue;
+				}
+				let dictionary = RegionalDictionary::new(&checker, false, region)
+					.context("installed regional English dictionary was ignored")?;
+				let check = |text| check_with(&checker, text, Some(&dictionary));
+				assert!(check("optimised optimized")?.is_empty());
+				assert_eq!(check("\u{1f4dd} The code was optimised qzxvplmokn")?, [SpellingRange {
+					start:  26,
+					length: 10,
+				}]);
+				// A shared script alone must not override detected French.
+				for text in [
+					"превет",
+					"превет мир",
+					"The code has превет inside",
+					"Bonjour le monde, je suis recu",
+					"Bonjour le monde, je suis optimised",
+					"你好世界",
+				] {
+					assert_eq!(check(text)?, check_with(&checker, text, None)?, "{text}");
+				}
+			}
+			Ok(())
+		})
 	}
-	let language = word_language(&checker, &source, range);
-	let value = checker.correctionForWordRange_inString_language_inSpellDocumentWithTag(
-		range, &source, &language, 0,
-	);
-	Ok(value.map(|value| value.to_string()))
 }

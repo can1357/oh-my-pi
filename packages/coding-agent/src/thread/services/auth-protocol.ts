@@ -68,6 +68,7 @@ import type {
 	ServiceTier,
 	StoredAuthCredential,
 	StoredCredentialBlock,
+	UsageHeaderIngestOptions,
 	UsageHistoryEntry,
 	UsageHistoryQuery,
 	UsageLimitMarkResult,
@@ -169,6 +170,7 @@ export type AuthStorageProtocol = {
 	"credentials.list": RpcMethod<[provider?: string], StoredAuthCredential[]>;
 	"credentials.has": RpcMethod<[provider: string], boolean>;
 	"credentials.hasOAuth": RpcMethod<[provider: string], boolean>;
+	"credentials.isSealed": RpcMethod<[provider: string], boolean>;
 	"credentials.hasSubscription": RpcMethod<[provider: string], boolean>;
 	"credentials.getOAuth": RpcMethod<[provider: string], OAuthCredential | undefined>;
 	"credentials.set": RpcMethod<[provider: string, credential: AuthCredentialEntry], void>;
@@ -249,11 +251,7 @@ export type AuthStorageProtocol = {
 
 	"usage.reports": RpcMethod<[options?: WireUsageReportsOptions], UsageReport[] | null>;
 	"usage.ingestHeaders": RpcMethod<
-		[
-			provider: Provider,
-			headers: Record<string, string>,
-			options?: { sessionId?: string; baseUrl?: string; responseStatus?: number },
-		],
+		[provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions],
 		boolean
 	>;
 	"usage.invalidate": RpcMethod<[provider?: string, signal?: AbortSignal], void>;

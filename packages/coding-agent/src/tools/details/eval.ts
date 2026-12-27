@@ -66,6 +66,8 @@ export interface EvalCellResult {
 export interface EvalToolDetails {
 	cells?: EvalCellResult[];
 	images?: ImageContent[];
+	/** Still-running Bash jobs whose handles were returned to this cell, independent of display history. */
+	backgroundJobs?: readonly { id: string; label: string }[];
 	/**
 	 * Call-level status events, written by older builds beside or instead of `cells`; current results
 	 * keep them on each cell only.

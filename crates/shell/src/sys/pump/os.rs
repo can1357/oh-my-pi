@@ -31,7 +31,7 @@ use std::{
 pub use self::imp::PIPE_PREFIX;
 #[cfg(unix)]
 pub use self::imp::socket_pair;
-pub use self::imp::{OsPipe, Timer, reclaim};
+pub use self::imp::{OsPipe, Timer, reader, reclaim, waiting, writer};
 
 /// A pipe between a pump and a child: our end, and the child's end (`true`
 /// = the child reads).
@@ -228,14 +228,51 @@ mod imp {
 		}
 
 		pub fn available(&self) -> io::Result<usize> {
-			let mut n: libc::c_int = 0;
-			// SAFETY: FIONREAD stores the byte count into `n` for our open
-			// descriptor.
-			if unsafe { libc::ioctl(self.file.as_raw_fd(), libc::FIONREAD as _, &raw mut n) } < 0 {
-				return Err(io::Error::last_os_error());
-			}
-			Ok(usize::try_from(n).unwrap_or(0))
+			waiting(&self.file)
 		}
+	}
+
+	/// Bytes waiting in the pipe whose read end is `read`.
+	pub fn waiting(read: &fs::File) -> io::Result<usize> {
+		let mut n: libc::c_int = 0;
+		// SAFETY: FIONREAD stores the byte count into `n` for our open
+		// descriptor.
+		if unsafe { libc::ioctl(read.as_raw_fd(), libc::FIONREAD as _, &raw mut n) } < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		Ok(usize::try_from(n).unwrap_or(0))
+	}
+
+	/// A second reader of the pipe whose read end is `read`, which never
+	/// waits. Children hold duplicates of `read` and wait in it, so it cannot
+	/// be made non-blocking itself.
+	pub fn reader(read: &fs::File) -> io::Result<fs::File> {
+		reopen(read, fs::OpenOptions::new().read(true))
+	}
+
+	/// A new write end of the pipe whose read end is `read`, once its own is
+	/// closed.
+	pub fn writer(read: &fs::File) -> io::Result<OsPipe> {
+		reopen(read, fs::OpenOptions::new().write(true))
+			.and_then(|file| UnixEnd::new(OwnedFd::from(file)))
+			.map(OsPipe)
+	}
+
+	/// The pipe `read` is an end of, opened anew: an open file description of
+	/// our own.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	fn reopen(read: &fs::File, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+		use std::os::unix::fs::OpenOptionsExt;
+
+		options
+			.custom_flags(libc::O_NONBLOCK)
+			.open(format!("/proc/self/fd/{}", read.as_raw_fd()))
+	}
+
+	/// Not here: elsewhere opening `/dev/fd/N` duplicates the descriptor.
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
+	fn reopen(_read: &fs::File, _options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+		Err(io::ErrorKind::Unsupported.into())
 	}
 
 	/// What a feed's pipe still holds, read through the child's end `read`
@@ -817,6 +854,22 @@ mod imp {
 		let _ = read.read_to_end(&mut back);
 		back.extend_from_slice(&unsent);
 		back
+	}
+
+	/// Not known: a peek at the child's synchronous handle waits for a read
+	/// the child has in progress on it.
+	pub fn waiting(_read: &fs::File) -> io::Result<usize> {
+		Err(io::ErrorKind::Unsupported.into())
+	}
+
+	/// Not here: a pipe instance has one client, whose reads are synchronous.
+	pub fn reader(_read: &fs::File) -> io::Result<fs::File> {
+		Err(io::ErrorKind::Unsupported.into())
+	}
+
+	/// Not here: once closed, an instance is gone.
+	pub fn writer(_read: &fs::File) -> io::Result<OsPipe> {
+		Err(io::ErrorKind::Unsupported.into())
 	}
 
 	impl OsPipe {

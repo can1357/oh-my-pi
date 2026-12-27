@@ -12,6 +12,7 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { emptyUsage as makeEmptyUsage, sseResponse as makeSseResponse } from "./uai5";
 
 /** Bundled `openai/gpt-4o-mini` forced onto the Chat Completions API. */
 export const gpt4oMini = {
@@ -54,14 +55,7 @@ export const genericCompat = completionsModel({
 	baseUrl: "https://example.com/v1",
 }).compat;
 
-export const emptyUsage: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
+export const emptyUsage: Usage = makeEmptyUsage();
 
 export function userContext(text = "hello", extra?: Partial<Context>): Context {
 	return { messages: [{ role: "user", content: text, timestamp: 0 }], ...extra };
@@ -109,9 +103,7 @@ export function deltaChunk(delta: Record<string, unknown>, finishReason?: string
 
 /** SSE response; string events are sent verbatim, objects as JSON. Appends `[DONE]` unless `done` is false. */
 export function sseResponse(events: unknown[], done = true): Response {
-	const frames = events.map(event => `data: ${typeof event === "string" ? event : JSON.stringify(event)}\n\n`);
-	if (done) frames.push("data: [DONE]\n\n");
-	return new Response(frames.join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+	return makeSseResponse(events, { done });
 }
 
 /** Streams `deltas` followed by a finish chunk. */
