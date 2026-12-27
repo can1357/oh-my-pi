@@ -3020,11 +3020,13 @@ export class AcpAgent implements Agent {
 			});
 			return { content: [{ type: "text" as const, text }], details };
 		}
+		// The user may have edited the plan before approving: the agent executes the file as it is now.
+		const approvedContent = await readPlanFile(planFilePath, planFileOptions);
 		// Approved. Set the plan reference so the next turn injects the plan
 		// content as context (the file keeps its agent-chosen name — no rename),
 		session.setPlanReferencePath(planFilePath);
-		// Only what the dialog showed counts as approved, not the lines past its preview.
-		session.recordPlanApproval(preview);
+		// Only what the dialog showed counts as approved: not lines past its preview, nor a file changed meanwhile.
+		if (approvedContent === planContent) session.recordPlanApproval(preview);
 		await this.#applyModeChange(record, ACP_DEFAULT_MODE_ID, planFilePath);
 		let autosaveFailed = false;
 		try {

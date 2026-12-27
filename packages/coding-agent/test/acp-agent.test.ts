@@ -1220,6 +1220,22 @@ describe("ACP agent", () => {
 		expect([configValue(restored, "mode"), configValue(restored, "thinking")]).toEqual(["default", "off"]);
 	});
 
+	it("plan-proposal approval records nothing when the plan changed while the dialog was open", async () => {
+		let planPath = "";
+		const { session, writePlan } = await openPlanSession({
+			elicitationHandler: async () => {
+				await Bun.write(planPath, "# Words Counter\n\nEdited contents.");
+				return { action: "accept", content: { value: "Approve and execute" } };
+			},
+		});
+		planPath = await writePlan("words-counter-plan.md");
+		const result = (await session.planProposalHandler!("words-counter")) as PlanResult;
+
+		expect(result.content[0]?.text).toMatch(/Plan approved/);
+		expect(session.planReferencePath).toBe("local://words-counter-plan.md");
+		expect(session.recordedPlans).toEqual([]);
+	});
+
 	it("plan-proposal without elicitation form does not exit plan mode", async () => {
 		const elicitations: CreateElicitationRequest[] = [];
 		// Explicit empty capabilities: the client advertises no elicitation.form, but the
