@@ -858,7 +858,7 @@ function externalProjects(config: LspConfig, filePath: string): Array<[string, S
 	return projects;
 }
 
-function serverHandlesFile(serverConfig: ServerConfig, filePath: string): boolean {
+export function serverHandlesFile(serverConfig: ServerConfig, filePath: string): boolean {
 	const ext = path.extname(filePath).toLowerCase();
 	const extNoDot = ext.startsWith(".") ? ext.slice(1) : ext;
 	const fileName = path.basename(filePath).toLowerCase();

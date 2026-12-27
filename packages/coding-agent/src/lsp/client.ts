@@ -24,6 +24,7 @@ import {
 	getIdleTimeoutMs,
 	isCurrentServer,
 	isUnsafeLspRoot,
+	serverHandlesFile,
 } from "./config";
 import {
 	applyWorkspaceEdit,
@@ -1297,6 +1298,29 @@ function readyClientsFor(cwd: string): LspClient[] {
 	return Array.from(clients.values()).filter(
 		client => client.status === "ready" && (unsafeCwd || path.resolve(client.cwd) === workspace),
 	);
+}
+
+/**
+ * From an unsafe session `cwd`, the ready clients that serve and handle the files of a rename, besides those
+ * of `servers` at `root`: a server at an enclosing project knows importers outside the files' own project.
+ */
+export async function otherClientsServingRename(
+	cwd: string,
+	pairs: ReadonlyArray<{ oldUri: string; newUri: string }>,
+	servers: ReadonlyArray<[string, ServerConfig]>,
+	root: string,
+): Promise<LspClient[]> {
+	if (!isUnsafeLspRoot(cwd)) return [];
+	const own = new Set(servers.map(([, config]) => clientKey(config, root)));
+	const sources = pairs.map(pair => uriToFile(pair.oldUri));
+	const affected = [...sources, ...pairs.map(pair => uriToFile(pair.newUri))];
+	const others: LspClient[] = [];
+	for (const client of readyClientsFor(cwd)) {
+		if (own.has(client.name) || !affected.some(file => serverHandlesFile(client.config, file))) continue;
+		const served = await Promise.all(sources.map(file => clientServesPath(client, file)));
+		if (served.every(Boolean)) others.push(client);
+	}
+	return others;
 }
 
 /** Reconcile open overlays and file watchers with the ops a workspace edit actually performed. */

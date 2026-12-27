@@ -1267,6 +1267,45 @@ describe("lsp regressions", () => {
 			expect(fs.readFileSync(path.join(project, "lib2", "main.dir-probe"), "utf8")).toBe("lib2/util\n");
 		});
 
+		it("asks and tells the enclosing project's live server about a file renamed in a nested package from a shared cwd", async () => {
+			const ui = path.join(project, "packages", "ui");
+			await Bun.write(path.join(ui, "package.json"), "{}");
+			const file = path.join(ui, "button.omp-root-probe");
+			await Bun.write(file, "probe\n");
+			const importers = [path.join(project, "main.omp-root-probe"), path.join(ui, "sibling.omp-root-probe")];
+			for (const importer of importers) await Bun.write(importer, "button\n");
+			vi.spyOn(lspClient, "waitForProjectLoaded").mockResolvedValue(undefined);
+			const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } };
+			/** A server that rewrites the importers below its root. */
+			const serve = (root: string) =>
+				fakeServer({}, (message, server) => {
+					if (message.method !== "workspace/willRenameFiles") return false;
+					const known = importers.filter(importer => importer.startsWith(root + path.sep));
+					const changes = Object.fromEntries(known.map(name => [fileToUri(name), [{ range, newText: "btn" }]]));
+					server.reply(message, { changes });
+					return true;
+				});
+			const enclosing = serve(project);
+			const client = await lspClient.getOrCreateClient(probeConfig, project, 1_000);
+			await lspClient.ensureFileOpen(client, file);
+			const nested = serve(ui);
+
+			const text = await runLsp({ action: "rename_file", file, new_name: "btn.omp-root-probe" }, os.tmpdir());
+			expect(nested.messages("initialize")[0]?.params).toMatchObject({ rootPath: ui });
+			expect(importers.map(importer => fs.readFileSync(importer, "utf8"))).toEqual(["btn\n", "btn\n"]);
+			// Both servers return the same edit for the sibling: that is agreement, not a conflict.
+			expect(text).not.toContain("discarded");
+			const files = [{ oldUri: fileToUri(file), newUri: fileToUri(path.join(ui, "btn.omp-root-probe")) }];
+			for (const server of [enclosing, nested]) {
+				expect(server.spawnCount).toBe(1);
+				expect(server.messages("workspace/didRenameFiles").map(message => message.params)).toEqual([{ files }]);
+			}
+			expect(documentLifecycle(enclosing, fileToUri(file)).map(message => message.method)).toEqual([
+				"textDocument/didOpen",
+				"textDocument/didClose",
+			]);
+		});
+
 		it.each([
 			{ reload: "a file reload from a shared cwd", shared: true },
 			{ reload: "a workspace reload", shared: false },

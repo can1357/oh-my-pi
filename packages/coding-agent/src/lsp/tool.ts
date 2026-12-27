@@ -33,6 +33,7 @@ import {
 	lacksRustCrate,
 	type LspServerStatus,
 	openEditedDocuments,
+	otherClientsServingRename,
 	realPathOf,
 	reconcileFileFromDisk,
 	reconcileIdleChecker,
@@ -957,6 +958,20 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			}
 			// Read after the lookups above: they activate servers whose root marker is in a nested directory.
 			const servers = getLspServers(config).filter(([name]) => relevantNames.has(name));
+			const targets: Array<{ serverName: string; serverConfig: ServerConfig; connect: () => Promise<LspClient> }> =
+				servers.map(([serverName, serverConfig]) => ({
+					serverName,
+					serverConfig,
+					connect: () => getOrCreateClient(serverConfig, workspaceRoot, undefined, signal),
+				}));
+			for (const client of await otherClientsServingRename(this.session.cwd, pairs, servers, workspaceRoot)) {
+				const root = formatPathRelativeToCwd(client.cwd, this.session.cwd);
+				targets.push({
+					serverName: `${client.config.command} at ${root}`,
+					serverConfig: client.config,
+					connect: async () => client,
+				});
+			}
 			const respondingServers = new Set<string>();
 			const perServerEdits: Array<{ serverName: string; edit: WorkspaceEdit }> = [];
 			const serverNotes: string[] = [];
@@ -969,13 +984,13 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// Relevant servers that do not implement workspace/willRenameFiles: they rewrite no imports.
 			const nonRenamingServers: string[] = [];
 
-			for (const [serverName, serverConfig] of servers) {
+			for (const { serverName, serverConfig, connect } of targets) {
 				throwIfAborted(signal);
 				let client: LspClient;
 				// A server that never received the rename's checkouts answers without them.
 				let folderError: unknown;
 				try {
-					client = await getOrCreateClient(serverConfig, workspaceRoot, undefined, signal);
+					client = await connect();
 					// Per renamed file, both sides, not per directory: a rename can span checkouts.
 					// One file per directory is enough, and one notification adds them all.
 					try {
@@ -1108,7 +1123,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// produces malformed imports. Group all text edits by URI, prefer the
 			// project-primary (project-aware) server on overlap, and apply once
 			// per URI from a single snapshot.
-			const serverConfigByName = new Map(servers);
+			const serverConfigByName = new Map(targets.map(target => [target.serverName, target.serverConfig]));
 			interface AcceptedBucket {
 				primaryServer: string;
 				edits: TextEdit[];
@@ -1120,17 +1135,19 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				const cfg = serverConfigByName.get(serverName);
 				const incomingPrimary = cfg ? isProjectAwareLspServer(cfg) : false;
 				const flat = flattenWorkspaceTextEdits(edit);
-				for (const [uri, edits] of flat) {
+				for (const [uri, returned] of flat) {
 					const existing = acceptedByUri.get(uri);
 					if (!existing) {
 						acceptedByUri.set(uri, {
 							primaryServer: serverName,
-							edits: [...edits],
+							edits: [...returned],
 							discarded: 0,
 							conflictServers: new Set(),
 						});
 						continue;
 					}
+					// An edit two servers agree on is applied once and is no conflict.
+					const edits = returned.filter(edit => !existing.edits.some(other => Bun.deepEquals(edit, other)));
 					const existingCfg = serverConfigByName.get(existing.primaryServer);
 					const existingIsPrimary = existingCfg ? isProjectAwareLspServer(existingCfg) : false;
 					if (incomingPrimary && !existingIsPrimary) {
@@ -1193,9 +1210,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			await applyEditsThenRename(referenceEdits, renameSource, renameDest, this.session.recordFileChange);
 			summary.push(`  Renamed ${sourceLabel} → ${destLabel}`);
 
-			for (const [serverName, serverConfig] of servers) {
+			for (const { serverName, connect } of targets) {
 				try {
-					const client = await getOrCreateClient(serverConfig, workspaceRoot, undefined, signal);
+					const client = await connect();
 					for (const { oldUri } of pairs) {
 						if (client.openFiles.has(oldUri)) {
 							await sendNotification(client, "textDocument/didClose", { textDocument: { uri: oldUri } }, signal);
