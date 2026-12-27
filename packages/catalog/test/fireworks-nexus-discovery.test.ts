@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { fireworksNexusModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 
 const discover = (body: unknown) =>
@@ -46,6 +47,32 @@ it("lists the plan's chat models, with each serving lane and Priority price", as
 			undefined,
 		],
 	]);
+});
+
+it("gives dated snapshots and their lanes the undated model's effort ladder, but not unknown models", async () => {
+	const lane = (model: string, mode: string) =>
+		row(model, mode, "1", { usage_identifier: `accounts/fireworks/routers/${model}-${mode}` });
+	const models = await discover({
+		data: [
+			row("deepseek-v4p1-flash-1017", "standard", "1"),
+			row("deepseek-v4p1-flash-1214", "standard", "1", { display_name: undefined }),
+			lane("deepseek-v4p1-flash-1214", "flex"),
+			lane("deepseek-v4p1-flash-1214", "ultrafast"),
+			lane("deepseek-v4p1-flash-1214", "us"),
+			row("mystery-llm-1214", "standard", "1"),
+		],
+	});
+	const ladder = "low,high,max";
+	expect(models?.map(m => [m.id, m.reasoning, buildModel(m).thinking?.efforts.join()])).toEqual([
+		["deepseek-v4.1-flash-1017", true, ladder],
+		["deepseek-v4.1-flash-1214", true, ladder],
+		["deepseek-v4.1-flash-1214-flex", true, ladder],
+		["deepseek-v4.1-flash-1214-ultrafast", true, ladder],
+		["deepseek-v4.1-flash-1214-us", true, ladder],
+		["mystery-llm-1214", false, undefined],
+	]);
+	// Without a display name, a snapshot must stay distinguishable from its undated model.
+	expect(models?.[1]?.name).toBe("deepseek-v4.1-flash-1214");
 });
 
 it("tells an empty plan from a response without a model list, which must not replace the cache", async () => {
