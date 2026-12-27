@@ -294,6 +294,60 @@ describe("process watch secrets", () => {
 		},
 	);
 
+	const MODES = ["obfuscate", "replace"] as const;
+	const COMBINATIONS = MODES.flatMap(plain => MODES.map(regex => [plain, regex] as const));
+	const URL = "postgres://hunterbilling:hunterpass-9f3k@hunterdb.example/hunterprod";
+	const URL_LEAK = /hunter|postgres|9f3k|example/;
+	const URL_TEXTS: [string, string, (secrets: SecretEntry[]) => Watched, string[]][] = [
+		[
+			"the command, intent and conversation",
+			"a stream",
+			secrets => ({
+				stored: typed(`connect to ${URL} please`),
+				output: "",
+				options: {
+					process: process(`psql ${URL}`),
+					intent: `Connecting to ${URL}`,
+					outputs: streams(`DATABASE_URL=${URL}\n`, secrets),
+				},
+			}),
+			["connect to", "psql", "Connecting to", "DATABASE_URL="],
+		],
+		[
+			"the label and output",
+			"the intent",
+			() => ({ label: `eval ${URL}`, output: `opened ${URL}`, options: { intent: `Set DATABASE_URL=${URL}` } }),
+			["eval", "opened", "Set DATABASE_URL="],
+		],
+		[
+			"the command and a stream",
+			"the conversation",
+			secrets => ({
+				stored: typed(`use DATABASE_URL=${URL}`),
+				output: "",
+				options: { process: process(`psql ${URL}`), outputs: streams(`opened ${URL}\n`, secrets) },
+			}),
+			["use DATABASE_URL=", "psql", "opened"],
+		],
+	];
+	it.each(COMBINATIONS.flatMap(([plain, regex]) => URL_TEXTS.map(texts => [plain, regex, ...texts] as const)))(
+		"never sends a part of a value that holds a plain secret (plain %s, pattern %s): in %s, found in %s",
+		async (plain, regex, _where, _found, watched, kept) => {
+			const secrets: SecretEntry[] = [
+				{ type: "plain", content: "hunterpass-9f3k", mode: plain },
+				{ type: "regex", content: "(?<=DATABASE_URL=)\\S+", mode: regex },
+			];
+			const seen = await look({ secrets, ...watched(secrets) });
+
+			for (const text of kept) expect(seen.request).toContain(text);
+			expect(seen.request).not.toMatch(URL_LEAK);
+			expect(seen.log).toContain("bg1");
+			expect(seen.log).not.toMatch(URL_LEAK);
+			expect(seen.notice).toContain("bg1");
+			expect(seen.notice).not.toMatch(URL_LEAK);
+		},
+	);
+
 	it("never sends the start of a secret the output view cut to its column limit", async () => {
 		await using dir = await TempDir.create("process-watch-long-secret-");
 		await Bun.write(dir.join("key.txt"), `KEY=${LONG_KEY}\n`);

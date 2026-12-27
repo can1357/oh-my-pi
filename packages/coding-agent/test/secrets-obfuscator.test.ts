@@ -2480,6 +2480,47 @@ describe("SecretObfuscator.obfuscateShown", () => {
 		expect(obfuscator.obfuscateShown(longer)).toBe(obfuscator.obfuscate(longer));
 	});
 
+	it.each([
+		["obfuscate", "obfuscate"],
+		["obfuscate", "replace"],
+		["replace", "obfuscate"],
+		["replace", "replace"],
+	] as const)("masks a found value whole around a plain secret in it: plain %s, pattern %s", (plainMode, mode) => {
+		const value = "front-$$-inner-value-back";
+		const entries: SecretEntry[] = [
+			{ type: "plain", content: "inner-value", mode: plainMode },
+			{ type: "regex", content: "(?<=password=)[^ ]+", mode },
+		];
+		const obfuscator = new SecretObfuscator(entries, KEY);
+		const maskedBefore = obfuscator.obfuscate(`login ${value} now`);
+		expect(maskedBefore).toContain("front-");
+		obfuscator.obfuscate(`password=${value}`);
+
+		// As written, and where only the plain secret was masked before the pattern found the value.
+		for (const text of [`login ${value} now`, maskedBefore]) {
+			const shown = obfuscator.obfuscateShown(text);
+			// A replacement for `[^ ]+` is made of characters the pattern does not match: spaces.
+			expect(shown).toMatch(/^login .+ now$/);
+			expect(shown).not.toMatch(/front|inner|back/);
+			expect(obfuscator.obfuscateShown(shown)).toBe(shown);
+			const restored = obfuscator.deobfuscate(shown);
+			// Only two reversible secrets give a placeholder for the text as written; a one-way one never comes back.
+			if (plainMode === "obfuscate" && mode === "obfuscate") expect(restored).toBe(`login ${value} now`);
+			else expect(restored).not.toContain(mode === "replace" ? "front" : "inner");
+		}
+		// Text that can be written back is masked as before.
+		expect(obfuscator.obfuscate(`login ${value} now`)).toBe(maskedBefore);
+	});
+
+	it("leaves a found value of fewer than 8 characters in other texts", () => {
+		const obfuscator = new SecretObfuscator([{ type: "regex", content: "(?<=PIN=)\\d+", mode: "replace" }], KEY);
+		obfuscator.obfuscate("PIN=1234567 PIN=87654321");
+
+		const shown = obfuscator.obfuscateShown("unlock 1234567 or 87654321");
+		expect(shown).toStartWith("unlock 1234567 or ");
+		expect(shown).not.toContain("87654321");
+	});
+
 	it("follows secrets added and removed later", () => {
 		const obfuscator = new SecretObfuscator([plain("unrelated-value")], KEY);
 		const lf = "first-line\nsecond-line";

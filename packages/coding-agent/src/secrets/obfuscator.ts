@@ -104,6 +104,14 @@ interface RegexMatchSpan {
 	end: number;
 }
 
+/** A regex-discovered value `obfuscateShown` masks in every text. */
+interface FoundRegexValue {
+	/** The first entry that matched it. */
+	entry: CompiledRegexEntry;
+	/** What a replace-mode entry without a fixed replacement put in its place. */
+	replacement: string | undefined;
+}
+
 /** A regex-entry match found by `#collectRegexMatches`, with how it relates to placeholders in the text. */
 interface CollectedRegexMatch {
 	start: number;
@@ -340,12 +348,12 @@ export class SecretObfuscator {
 	#mintedSecretValues = new SecretValueSet(undefined, this.#revision);
 
 	/**
-	 * Each value a regex entry masked as a whole → what stood in for it. Outside the class invariant:
+	 * Each value a regex entry matched, with the placeholders in it expanded. Outside the class invariant:
 	 * only {@link obfuscateShown} reads it, and no result of that is reused.
 	 */
-	readonly #foundRegexValues = new Map<string, string>();
-	/** Finds those values and the configured literals; stale once a value or a literal is added. */
-	#foundValueDetector: RegExp | undefined;
+	readonly #foundRegexValues = new Map<string, FoundRegexValue>();
+	/** The texts those values can appear as; stale once a value or a replace-mode literal is added. */
+	#foundNeedles: readonly { needle: string; found: FoundRegexValue }[] | undefined;
 
 	/** Regex values seen in the current obfuscate input, used to keep friendly labels from exposing normalized matches that are discovered later in the same pass. */
 	#currentRegexSecretValues = new SecretValueSet();
@@ -681,7 +689,7 @@ export class SecretObfuscator {
 		this.#streamLiterals = undefined;
 		this.#configuredLiteralDetector = undefined;
 		this.#lineEndForms = undefined;
-		this.#foundValueDetector = undefined;
+		this.#foundNeedles = undefined;
 		this.#literalCachePlainVersion = plainVersion;
 		this.#literalCacheReplaceVersion = replaceVersion;
 	}
@@ -954,7 +962,7 @@ export class SecretObfuscator {
 	 *
 	 * - a plain secret containing CR in its LF form, as the output sink leaves CRLF and lone CR line ends.
 	 *   Its placeholder still stands for the secret as configured;
-	 * - every value a regex entry has matched in any text so far, also where the pattern does not match it.
+	 * - every value a regex entry has matched in any text so far, whole, also where the pattern does not match it.
 	 *   Values shorter than {@link MIN_OBFUSCATE_SECRET_LEN} are left out: they may be ordinary words.
 	 */
 	obfuscateShown(text: string): string {
@@ -968,47 +976,146 @@ export class SecretObfuscator {
 		// First, since it also finds the values in this text.
 		const masked = this.obfuscate(text);
 		const known = this.#maskFoundRegexValues(text);
-		return known === text ? masked : this.obfuscate(known);
+		// Again on the result: a value found in text masked earlier holds the replacements of the secrets in it.
+		return this.#maskFoundRegexValues(known === text ? masked : this.obfuscate(known));
 	}
 
-	/** `text` with every value in `#foundRegexValues` replaced, except where {@link obfuscate} masks more than the value. */
+	/**
+	 * `text` with every value in `#foundRegexValues` replaced, also where secrets inside the value are masked
+	 * already. A value that overlaps other values or a configured secret is masked with them as one, so that no
+	 * rest of either stays; one inside a longer configured secret or a placeholder is left to {@link obfuscate}.
+	 */
 	#maskFoundRegexValues(text: string): string {
-		const values = this.#foundRegexValues;
-		if (values.size === 0) return text;
-		// The masking before this may have resolved the placeholder key, which is a literal too.
-		this.#syncLiteralCaches();
-		// Longest first, configured secrets included: a value inside a longer secret must not break that match.
-		this.#foundValueDetector ??= new RegExp(
-			[...this.#configuredLiterals, ...values.keys()]
-				.sort((a, b) => b.length - a.length)
-				.map(literal => RegExp.escape(literal))
-				.join("|"),
-			"g",
-		);
-		let whole: { start: number; end: number }[] | undefined;
-		return text.replace(this.#foundValueDetector, (found, start: number) => {
-			const replacement = values.get(found);
-			if (replacement === undefined) return found;
-			if (whole === undefined) {
-				const placeholders = this.#knownPlaceholderRanges(text);
-				// A longer match, such as a secret first seen half printed, is masked as one. One that spans a
-				// placeholder is no such match: it is masked around the placeholder, or not at all.
-				whole = this.#regexMatches(text).filter(
-					match => !placeholders.some(range => match.start < range.end && range.start < match.end),
-				);
-				whole.push(...placeholders);
+		if (this.#foundRegexValues.size === 0) return text;
+		const placeholders = text.includes("$$") ? this.#knownPlaceholderRanges(text) : [];
+		const { text: view, segments } = buildReplaceRegexScan(text, placeholders, this.#deobfuscateMap);
+		const spans: { start: number; end: number; found?: FoundRegexValue; placeholder?: boolean }[] = [];
+		const addSpans = (needle: string, found?: FoundRegexValue): void => {
+			if (needle.length === 0) return;
+			for (let at = view.indexOf(needle); at !== -1; at = view.indexOf(needle, at + 1)) {
+				spans.push({ start: at, end: at + needle.length, found });
 			}
-			const end = start + found.length;
-			return whole.some(range => range.start <= start && end <= range.end) ? found : replacement;
+		};
+		for (const { needle, found } of this.#foundValueNeedles()) addSpans(needle, found);
+		if (spans.length === 0) return text;
+		for (const literal of this.#configuredLiterals) addSpans(literal);
+		for (const segment of segments) {
+			if (segment.generatedPlaceholder) {
+				spans.push({ start: segment.scanStart, end: segment.scanEnd, placeholder: true });
+			}
+		}
+		// The widest first among those that start together: it covers the group unless a later one reaches past it.
+		spans.sort((a, b) => a.start - b.start || b.end - a.end);
+		let result = "";
+		let cursor = 0;
+		for (let i = 0; i < spans.length;) {
+			const first = i;
+			const start = spans[i].start;
+			let end = spans[i].end;
+			for (i++; i < spans.length && spans[i].start < end; i++) end = Math.max(end, spans[i].end);
+			const group = spans.slice(first, i);
+			let found: FoundRegexValue | undefined;
+			let foundLength = 0;
+			for (const span of group) {
+				if (span.found === undefined || span.end - span.start <= foundLength) continue;
+				found = span.found;
+				foundLength = span.end - span.start;
+			}
+			if (found === undefined) continue;
+			const holdsPlaceholder = group.some(span => span.placeholder);
+			const covered = group.some(
+				span =>
+					span.start === start &&
+					span.end === end &&
+					(span.placeholder || (span.found === undefined && !holdsPlaceholder)),
+			);
+			if (covered) continue;
+			const value = view.slice(start, end);
+			// A placeholder restores its value, so it must not stand for one that holds a replace-mode match.
+			const oneWay =
+				found.entry.mode === "replace"
+					? found.entry
+					: (group.find(span => span.found?.entry.mode === "replace")?.found?.entry ??
+						this.#replaceEntryMatching(value));
+			const mapped = mapReplaceRegexMatch(segments, start, end);
+			const canonical = this.#withReplacements(value);
+			const replacement =
+				oneWay === undefined
+					? this.#placeholderForRegexChunk(canonical, found.entry.friendlyName, mapped.recursive)
+					: (oneWay.replacement ??
+						this.#foundRegexValues.get(canonical)?.replacement ??
+						this.#generateRegexReplacement(canonical, oneWay.regex, { text: view, start, end }));
+			result += text.slice(cursor, mapped.start) + replacement;
+			cursor = mapped.end;
+		}
+		return cursor === 0 ? text : result + text.slice(cursor);
+	}
+
+	/** Each found value as written, and as it reads once the replace-mode secrets in it are replaced. */
+	#foundValueNeedles(): readonly { needle: string; found: FoundRegexValue }[] {
+		this.#syncLiteralCaches();
+		if (this.#foundNeedles !== undefined) return this.#foundNeedles;
+		const replaced: [string, string][] = [];
+		for (const [value, { entry, replacement = entry.replacement }] of this.#foundRegexValues) {
+			if (replacement !== undefined) replaced.push([value, replacement]);
+		}
+		replaced.sort((a, b) => b[0].length - a[0].length);
+		const needles: { needle: string; found: FoundRegexValue }[] = [];
+		for (const [value, found] of this.#foundRegexValues) {
+			needles.push({ needle: value, found });
+			let masked = this.#withReplacements(value);
+			for (const [inner, replacement] of replaced) {
+				if (inner.length < value.length && masked.includes(inner)) {
+					masked = masked.replaceAll(inner, () => replacement);
+				}
+			}
+			if (masked !== value && masked.length >= MIN_OBFUSCATE_SECRET_LEN) needles.push({ needle: masked, found });
+		}
+		this.#foundNeedles = needles;
+		return needles;
+	}
+
+	/** `value` with the replace-mode literals in it replaced. */
+	#withReplacements(value: string): string {
+		for (const [secret, replacement] of this.#replaceEntries) {
+			if (secret.length > 0 && value.includes(secret)) value = value.replaceAll(secret, () => replacement);
+		}
+		return value;
+	}
+
+	#replaceEntryMatching(value: string): CompiledRegexEntry | undefined {
+		if (!this.#hasReplaceRegex) return undefined;
+		return this.#regexEntries.find(({ mode, regex }) => {
+			if (mode !== "replace") return false;
+			regex.lastIndex = 0;
+			const matches = regex.test(value);
+			regex.lastIndex = 0;
+			return matches;
 		});
 	}
 
-	/** Remember a value a regex entry matched, for {@link obfuscateShown}. */
-	#noteFoundRegexValue({ canonicalValue: value, scanMatchLength }: CollectedRegexMatch, replacement: string): void {
+	/** Remember a value `entry` matched, for {@link obfuscateShown}. */
+	#noteFoundRegexValue(value: string, entry: CompiledRegexEntry, replacement?: string): void {
+		if (value.length < MIN_OBFUSCATE_SECRET_LEN) return;
+		const found = this.#foundRegexValues.get(value);
+		if (found !== undefined) {
+			if (replacement === undefined || found.replacement !== undefined) return;
+			found.replacement = replacement;
+		} else {
+			// The entry matched text masked earlier.
+			if (value === entry.replacement || this.#generatedReplaceChunks.has(value)) return;
+			// Copied: a slice would keep the whole text it was found in.
+			const copy = Buffer.from(value, "utf16le").toString("utf16le");
+			this.#foundRegexValues.set(copy, { entry, replacement });
+		}
+		this.#foundNeedles = undefined;
+	}
+
+	/** {@link #noteFoundRegexValue} for a match in partly masked text. */
+	#noteFoundRegexMatch(match: CollectedRegexMatch, entry: CompiledRegexEntry, replacement?: string): void {
 		// A match clamped beside a placeholder leaves only a fragment of the value.
-		if (value.length < MIN_OBFUSCATE_SECRET_LEN || value.length !== scanMatchLength || value === replacement) return;
-		if (!this.#foundRegexValues.has(value)) this.#foundValueDetector = undefined;
-		this.#foundRegexValues.set(value, replacement);
+		if (match.canonicalValue.length !== match.scanMatchLength) return;
+		this.#noteFoundRegexValue(match.canonicalValue, entry, replacement);
 	}
 
 	#buildLineEndForms(): { detector: RegExp; secrets: ReadonlyMap<string, string> } | null {
@@ -1223,6 +1330,7 @@ export class SecretObfuscator {
 				if (entry.mode === "replace") {
 					if (match.preserveGeneratedPlaceholders) {
 						if (this.#keepsPreservedPlaceholderMatch(match, origin, entry)) continue;
+						this.#noteFoundRegexMatch(match, entry);
 						let replaceEnd = match.end;
 						let span = result.slice(match.start, replaceEnd);
 						if (entry.replacement !== undefined) {
@@ -1261,7 +1369,7 @@ export class SecretObfuscator {
 						if (replacement === undefined) {
 							throw new Error("regex replace match missing a generated replacement");
 						}
-						this.#noteFoundRegexValue(match, replacement);
+						this.#noteFoundRegexMatch(match, entry, replacement);
 						result = replaceRange(result, match.start, match.end, replacement);
 						origin = replaceRange(origin, match.start, match.end, "I".repeat(replacement.length));
 					}
@@ -1291,6 +1399,7 @@ export class SecretObfuscator {
 						) {
 							continue;
 						}
+						this.#noteFoundRegexMatch(match, entry);
 						const span = result.slice(match.start, match.end);
 						const spanOrigin = origin.slice(match.start, match.end);
 						const obfuscated = this.#obfuscateOutsidePlaceholdersTracked(span, spanOrigin, entry.friendlyName);
@@ -1303,7 +1412,7 @@ export class SecretObfuscator {
 						entry.friendlyName,
 						match.recursive,
 					);
-					this.#noteFoundRegexValue(match, placeholder);
+					this.#noteFoundRegexMatch(match, entry);
 					result = replaceRange(result, match.start, match.end, placeholder);
 					origin = replaceRange(origin, match.start, match.end, "F".repeat(placeholder.length));
 				}
@@ -1736,6 +1845,7 @@ export class SecretObfuscator {
 		const entries = probesPossible ? this.#regexEntries : this.#unprobedRegexEntries;
 		if (!entries.length) return EMPTY_SECRET_VALUES;
 		let values: Set<string> | undefined;
+		let placeholders: { start: number; end: number }[] | undefined;
 		const rawHit = probesPossible && this.#rawProbeDetector?.test(text);
 		const caselessHit = probesPossible && this.#caselessProbeDetector?.test(text);
 		const candidates: CompiledRegexEntry[] | undefined =
@@ -1744,6 +1854,7 @@ export class SecretObfuscator {
 			const passes = !entry.scanProbe || ((entry.ignoreCase ? caselessHit : rawHit) && entry.scanProbe.test(text));
 			if (candidates && (entry.probe === null || passes)) candidates.push(entry);
 			if (!passes) continue;
+			let nextPlaceholder = 0;
 			entry.regex.lastIndex = 0;
 			for (;;) {
 				const match = entry.regex.exec(text);
@@ -1753,6 +1864,20 @@ export class SecretObfuscator {
 					continue;
 				}
 				(values ??= new Set()).add(match[0]);
+				// Noted here as written: the redaction phases see the value with the secrets in it already masked.
+				if (!scan) continue;
+				const end = entry.regex.lastIndex;
+				if (scan.hasPlaceholderCandidate) {
+					placeholders ??= this.#knownPlaceholderRanges(text);
+					// Recognizing a placeholder can run this regex.
+					entry.regex.lastIndex = end;
+					while (nextPlaceholder < placeholders.length && placeholders[nextPlaceholder].end < match.index) {
+						nextPlaceholder++;
+					}
+					// A match that holds or stops at a placeholder is only a part of the value written there.
+					if (nextPlaceholder < placeholders.length && placeholders[nextPlaceholder].start <= end) continue;
+				}
+				this.#noteFoundRegexValue(match[0], entry);
 			}
 			entry.regex.lastIndex = 0;
 		}
