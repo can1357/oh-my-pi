@@ -36,12 +36,14 @@ fn open(url: &Url, _: &Context) -> Option<Action> {
 		move |reply, _| {
 			let data = reply.json_value()?;
 			let collection = arr_of(&data, "collection");
-			let paper = match requested_version.as_deref() {
-				Some(version) => collection
-					.iter()
-					.find(|item| str_of(item, "version") == Some(version))?,
-				None => collection.last()?,
-			};
+			let paper = requested_version
+				.as_deref()
+				.and_then(|version| {
+					collection
+						.iter()
+						.find(|item| str_of(item, "version") == Some(version))
+				})
+				.or_else(|| collection.last())?;
 			let server_name = if server == "biorxiv" {
 				"bioRxiv"
 			} else {
@@ -77,8 +79,15 @@ fn markdown(
 	if let Some(category) = str_of(paper, "category") {
 		let _ = writeln!(md, "**Category:** {category}");
 	}
-	if let Some(version) = str_of(paper, "version") {
-		let _ = writeln!(md, "**Version:** {version}");
+	let version = str_of(paper, "version");
+	if let Some(version) = version {
+		// In the body, not a note: a ranged read shows no notes.
+		let missing = requested_version
+			.filter(|requested| *requested != version)
+			.map_or_else(String::new, |requested| {
+				format!(" (v{requested} not found; showing the latest)")
+			});
+		let _ = writeln!(md, "**Version:** {version}{missing}");
 	}
 	if let Some(license) = str_of(paper, "license") {
 		let _ = writeln!(md, "**License:** {license}");
@@ -96,7 +105,7 @@ fn markdown(
 	md.push_str(str_of(paper, "abstract").unwrap_or("No abstract available."));
 	md.push('\n');
 	md.push_str("\n---\n\n## Links\n\n");
-	let content_id = match requested_version {
+	let content_id = match requested_version.and(version) {
 		Some(version) => format!("{paper_doi}v{version}"),
 		None => paper_doi.to_owned(),
 	};
@@ -186,13 +195,14 @@ mod tests {
 	}
 
 	#[test]
-	fn a_missing_requested_version_falls_through() {
-		assert_eq!(
-			run("https://www.biorxiv.org/content/10.1101/2021.10.04.463034v99", |_| {
-				Fetched::json(&api())
-			}),
-			None
-		);
+	fn a_missing_requested_version_shows_the_latest_and_says_so() {
+		let done = run("https://www.biorxiv.org/content/10.1101/2021.10.04.463034v99", |_| {
+			Fetched::json(&api())
+		})
+		.unwrap();
+		let md = &done.markdown;
+		assert!(md.contains("**Version:** 2 (v99 not found; showing the latest)\n"));
+		assert!(md.contains("- [View on bioRxiv](https://www.biorxiv.org/content/10.1101/2021.10.04.463034v2)\n- [PDF](https://www.biorxiv.org/content/10.1101/2021.10.04.463034v2.full.pdf)\n"));
 	}
 
 	#[test]
