@@ -153,8 +153,9 @@ export function createBrokerAuthStorage(store: SqliteAuthCredentialStore): AuthS
 
 /**
  * Registers the OAuth logins of installed extensions' providers (plugins, `extensions/` directories, `--extension`
- * files) as a session registers them, and given the vault `storage` their usage hooks, so this process can list, log in
- * to and refresh those logins and report their usage. Without them the broker fails every refresh of an extension
+ * files) as a session registers them, and given the vault `storage` their usage hooks and ranking strategies, so this
+ * process can list, log in to and refresh those logins, report their usage and clear the usage blocks those reports
+ * disprove by the extension's strategy, not a built-in one. Without them the broker fails every refresh of an extension
  * provider's login ("Unknown OAuth provider"), and its clients lose the provider once the access tokens expire.
  * No model registry: one on the vault would discover catalogs and write the model cache as its credentials change.
  * A broken provider is skipped with a warning and leaves the login and usage hook that were there. A usage key given as a
@@ -195,7 +196,7 @@ export async function loadBrokerExtensionProviders(
 				},
 			);
 		}
-		storage.usage.setProvider(name, config.usage, isCommand ? undefined : config.apiKey);
+		storage.usage.setProvider(name, config.usage, isCommand ? undefined : config.apiKey, config.ranking);
 	}
 }
 
