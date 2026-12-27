@@ -175,6 +175,29 @@ VALUES (?, ?, 'pending', ?, 0, 0)
 `).run(GLOBAL_KIND, globalJobKey(cwd), DEFAULT_RETRY_REMAINING);
 }
 
+/**
+ * Most recently updated thread rows, newest first: the candidates
+ * {@link claimStage1Jobs} considers, which `runPhase1` re-stats first.
+ */
+export function listRecentThreads(db: Database, limit: number): MemoryThread[] {
+	const rows = db
+		.prepare("SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads ORDER BY updated_at DESC LIMIT ?")
+		.all(limit) as Array<{
+		id: string;
+		updated_at: number;
+		rollout_path: string;
+		cwd: string;
+		source_kind: string;
+	}>;
+	return rows.map(row => ({
+		id: row.id,
+		updatedAt: row.updated_at,
+		rolloutPath: row.rollout_path,
+		cwd: row.cwd,
+		sourceKind: row.source_kind,
+	}));
+}
+
 export function claimStage1Jobs(
 	db: Database,
 	params: {
@@ -209,28 +232,20 @@ export function claimStage1Jobs(
 		.get(STAGE1_KIND, nowSec) as { count?: number } | undefined;
 	let runningCount = runningCountRow?.count ?? 0;
 	if (runningCount >= runningConcurrencyCap) return [];
-	const candidateRows = db
-		.prepare("SELECT id, updated_at, rollout_path, cwd, source_kind FROM threads ORDER BY updated_at DESC LIMIT ?")
-		.all(threadScanLimit) as Array<{
-		id: string;
-		updated_at: number;
-		rollout_path: string;
-		cwd: string;
-		source_kind: string;
-	}>;
+	const candidateRows = listRecentThreads(db, threadScanLimit);
 	const claims: Stage1Claim[] = [];
 	const excluded = new Set(excludeThreadIds);
 	for (const row of candidateRows) {
 		if (claims.length >= maxRolloutsPerStartup) break;
 		if (excluded.has(row.id)) continue;
-		if (row.source_kind !== "cli" && row.source_kind !== "app") continue;
-		if (nowSec - row.updated_at > maxAgeSec) continue;
-		if (nowSec - row.updated_at < minIdleSec) continue;
+		if (row.sourceKind !== "cli" && row.sourceKind !== "app") continue;
+		if (nowSec - row.updatedAt > maxAgeSec) continue;
+		if (nowSec - row.updatedAt < minIdleSec) continue;
 		if (runningCount >= runningConcurrencyCap) break;
 		const stage1 = db.prepare("SELECT source_updated_at FROM stage1_outputs WHERE thread_id = ?").get(row.id) as
 			| { source_updated_at?: number }
 			| undefined;
-		if ((stage1?.source_updated_at ?? 0) >= row.updated_at) continue;
+		if ((stage1?.source_updated_at ?? 0) >= row.updatedAt) continue;
 		ensureStage1Job(db, row.id);
 		const ownershipToken = crypto.randomUUID();
 		const leaseUntil = nowSec + leaseSeconds;
@@ -261,24 +276,24 @@ WHERE kind = ? AND job_key = ?
 				ownershipToken,
 				nowSec,
 				leaseUntil,
-				row.updated_at,
+				row.updatedAt,
 				DEFAULT_RETRY_REMAINING,
-				row.updated_at,
+				row.updatedAt,
 				DEFAULT_RETRY_REMAINING,
 				STAGE1_KIND,
 				row.id,
-				row.updated_at,
+				row.updatedAt,
 				nowSec,
-				row.updated_at,
+				row.updatedAt,
 				nowSec,
 			);
 		if (Number(claimed.changes ?? 0) <= 0) continue;
 		claims.push({
 			threadId: row.id,
 			ownershipToken,
-			inputWatermark: row.updated_at,
-			sourceUpdatedAt: row.updated_at,
-			rolloutPath: row.rollout_path,
+			inputWatermark: row.updatedAt,
+			sourceUpdatedAt: row.updatedAt,
+			rolloutPath: row.rolloutPath,
 			cwd: row.cwd,
 		});
 		runningCount += 1;

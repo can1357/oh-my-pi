@@ -2301,6 +2301,9 @@ export interface PlanStatus extends ProtoMessage {
 	overageBalanceMicros: bigint;
 	dailyQuotaResetAtUnix: bigint;
 	weeklyQuotaResetAtUnix: bigint;
+	acuConsumed: number;
+	acuLimit: number;
+	primaryAcuLimit: number;
 }
 
 export const PlanStatusSchema: MessageCodec<PlanStatus> = pb<PlanStatus>("exa.codeium_common_pb.PlanStatus", [
@@ -2322,6 +2325,9 @@ export const PlanStatusSchema: MessageCodec<PlanStatus> = pb<PlanStatus>("exa.co
 	{ no: 16, name: "overageBalanceMicros", kind: "int64" },
 	{ no: 17, name: "dailyQuotaResetAtUnix", kind: "int64" },
 	{ no: 18, name: "weeklyQuotaResetAtUnix", kind: "int64" },
+	{ no: 19, name: "acuConsumed", kind: "double" },
+	{ no: 20, name: "acuLimit", kind: "double" },
+	{ no: 23, name: "primaryAcuLimit", kind: "double" },
 ]);
 
 /** Devin message exa.codeium_common_pb.PromoStatus. */

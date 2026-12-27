@@ -1,6 +1,8 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type {
 	AgentProgress,
 	SingleResult,
@@ -8,10 +10,16 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../../src/async";
+import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
-import { type EvalAgentBridgeOptions, type EvalAgentResult, runEvalAgent } from "../../src/eval/agent-bridge";
+import {
+	type EvalAgentBridgeOptions,
+	type EvalAgentResult,
+	releaseAgentHandles,
+	runEvalAgent,
+} from "../../src/eval/agent-bridge";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../../src/eval/bridge-timeout";
-import { runEvalWait } from "../../src/eval/handle-bridge";
+import { runEvalCancel, runEvalStatus, runEvalWait } from "../../src/eval/handle-bridge";
 import { IdleTimeout } from "../../src/eval/idle-timeout";
 import { disposeAllVmContexts } from "../../src/eval/js/context-manager";
 import { executeJs } from "../../src/eval/js/executor";
@@ -20,7 +28,10 @@ import { AgentProtocolHandler } from "../../src/internal-urls/agent-protocol";
 import { resetRegisteredArtifactDirsForTests } from "../../src/internal-urls/registry-helpers";
 import type { PlanModeState } from "../../src/plan-mode/state";
 import { AgentRegistry } from "../../src/registry/agent-registry";
-import type { AgentSession } from "../../src/session/agent-session";
+import { AgentSession } from "../../src/session/agent-session";
+import { AuthStorage } from "../../src/session/auth-storage";
+import { convertToLlm } from "../../src/session/messages";
+import { SessionManager } from "../../src/session/session-manager";
 import * as taskDiscovery from "../../src/task/discovery";
 import type { ExecutorOptions } from "../../src/task/executor";
 import * as taskExecutor from "../../src/task/executor";
@@ -456,6 +467,257 @@ describe("runEvalAgent", () => {
 		spyRun(options => singleResult(options, { exitCode: 1, output: "", stderr: "", ...result }));
 		await expect(runEvalAgentAndWait({ prompt: "fail" }, { session: makeSession() })).rejects.toThrow(message);
 	});
+
+	it("retains settled agent handles across job eviction for 30 minutes and isolates owners", async () => {
+		mockAgents();
+		const tempDir = TempDir.createSync("omp-eval-agent-retention-");
+		tempDirs.push(tempDir);
+		const sessionFile = path.join(tempDir.path(), "session.jsonl");
+		const artifactsDir = sessionFile.slice(0, -6);
+		await fs.mkdir(artifactsDir, { recursive: true });
+		vi.useFakeTimers();
+
+		const manager = new AsyncJobManager({ consumedResultEvictionMs: 30_000 });
+		jobManagers.add(manager);
+		const deliveredIds = new Set<string>();
+		const deliveriesSettled = Promise.withResolvers<void>();
+		manager.registerDeliverySink("Main", jobId => {
+			deliveredIds.add(jobId);
+		});
+		manager.onDeliverySettled(() => {
+			if (deliveredIds.size === 2) deliveriesSettled.resolve();
+		});
+
+		const session: ToolSession = {
+			...makeSession({
+				cwd: tempDir.path(),
+				sessionFile,
+				artifactsDir,
+				outputManager: new AgentOutputManager(() => artifactsDir),
+			}),
+			asyncJobManager: manager,
+			getAgentId: () => "Main",
+		};
+		const foreignSession: ToolSession = {
+			...session,
+			getAgentId: () => "Other",
+		};
+
+		const cancelStarted = Promise.withResolvers<void>();
+		const secondStarted = Promise.withResolvers<void>();
+		const releaseSecond = Promise.withResolvers<void>();
+		spyRun(async options => {
+			switch (options.assignment) {
+				case "structured-first":
+					return singleResult(options, {
+						output: "narrative not JSON",
+						structuredOutput: {
+							source: "caller",
+							mode: "permissive",
+							status: "valid",
+							data: { status: "ready" },
+						},
+					});
+				case "failed-first":
+					return singleResult(options, {
+						exitCode: 1,
+						output: "",
+						stderr: "first failed",
+						error: "first failed",
+					});
+				case "cancelled-first": {
+					const aborted = Promise.withResolvers<void>();
+					if (options.signal?.aborted) aborted.resolve();
+					else options.signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+					cancelStarted.resolve();
+					await aborted.promise;
+					return singleResult(options, {
+						exitCode: 1,
+						output: "",
+						stderr: "",
+						aborted: true,
+						abortReason: "Cancelled by eval handle",
+					});
+				}
+				default:
+					options.signal?.addEventListener("abort", () => releaseSecond.resolve(), { once: true });
+					secondStarted.resolve();
+					await releaseSecond.promise;
+					return singleResult(options, { output: "second done" });
+			}
+		});
+
+		try {
+			const structured = await runEvalAgent({ prompt: "structured-first", schema: objectSchema }, { session });
+			const failed = await runEvalAgent({ prompt: "failed-first" }, { session });
+			const cancelled = await runEvalAgent({ prompt: "cancelled-first" }, { session });
+			const second = await runEvalAgent({ prompt: "running-second" }, { session });
+
+			await cancelStarted.promise;
+			await secondStarted.promise;
+			expect(runEvalCancel({ item: { kind: "agent", id: cancelled.id } }, { session })).toEqual({
+				cancelled: true,
+			});
+			await manager.getJob(cancelled.id)?.promise;
+			await deliveriesSettled.promise;
+
+			// Auto-delivered jobs evict after consumedResultEvictionMs (30s); unconsumed cancelled jobs evict at 5m.
+			vi.advanceTimersByTime(30_000);
+			expect(manager.getJob(structured.id)).toBeUndefined();
+			expect(manager.getJob(failed.id)).toBeUndefined();
+			vi.advanceTimersByTime(5 * 60 * 1000);
+			expect(manager.getJob(cancelled.id)).toBeUndefined();
+			expect(manager.getJob(second.id)?.status).toBe("running");
+
+			expect(runEvalStatus({ item: { kind: "agent", id: structured.id } }, { session })).toEqual({
+				kind: "agent",
+				id: structured.id,
+				status: "completed",
+				text: "narrative not JSON",
+				data: { status: "ready" },
+			});
+			expect(runEvalStatus({ item: { kind: "agent", id: failed.id } }, { session })).toEqual({
+				kind: "agent",
+				id: failed.id,
+				status: "failed",
+				error: "first failed",
+			});
+			expect(runEvalStatus({ item: { kind: "agent", id: cancelled.id } }, { session })).toEqual({
+				kind: "agent",
+				id: cancelled.id,
+				status: "cancelled",
+				error: "Cancelled by eval handle",
+			});
+			expect(runEvalCancel({ item: { kind: "agent", id: structured.id } }, { session })).toEqual({
+				cancelled: false,
+			});
+			expect(() =>
+				runEvalStatus({ item: { kind: "agent", id: structured.id } }, { session: foreignSession }),
+			).toThrow("unknown agent handle");
+
+			const waitPromise = runEvalWait(
+				{
+					items: [structured, failed, cancelled, second].map(handle => ({
+						kind: "agent" as const,
+						id: handle.id,
+					})),
+				},
+				{ session },
+			);
+			releaseSecond.resolve();
+			const waited = await waitPromise;
+			expect(waited.items).toEqual([
+				{
+					kind: "agent",
+					id: structured.id,
+					status: "completed",
+					text: "narrative not JSON",
+					data: { status: "ready" },
+				},
+				{
+					kind: "agent",
+					id: failed.id,
+					status: "failed",
+					error: "first failed",
+				},
+				{
+					kind: "agent",
+					id: cancelled.id,
+					status: "cancelled",
+					error: "Cancelled by eval handle",
+				},
+				{
+					kind: "agent",
+					id: second.id,
+					status: "completed",
+					text: "second done",
+				},
+			]);
+			expect(manager.isJobResultConsumed(second.id)).toBe(true);
+
+			// Retention expires 30 minutes after each handle's own settlement.
+			vi.advanceTimersByTime(24 * 60 * 1000);
+			expect(runEvalStatus({ item: { kind: "agent", id: structured.id } }, { session }).status).toBe("completed");
+			vi.advanceTimersByTime(30_001);
+			expect(() => runEvalStatus({ item: { kind: "agent", id: structured.id } }, { session })).toThrow(
+				"unknown agent handle",
+			);
+			expect(runEvalStatus({ item: { kind: "agent", id: second.id } }, { session })).toMatchObject({
+				status: "completed",
+				text: "second done",
+			});
+			vi.advanceTimersByTime(6 * 60 * 1000);
+			expect(() => runEvalStatus({ item: { kind: "agent", id: second.id } }, { session })).toThrow(
+				"unknown agent handle",
+			);
+		} finally {
+			releaseSecond.resolve();
+		}
+	});
+
+	it("clears retained agent handles on owning AgentSession reset without affecting other sessions", async () => {
+		mockAgents();
+		spyRun(options => singleResult(options, { output: "done" }));
+
+		const manager = new AsyncJobManager({ retentionMs: 0 });
+		jobManagers.add(manager);
+		const authStorage = await AuthStorage.create(":memory:");
+		const isolatedSettings = settings();
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: isolatedSettings });
+		const makeAgent = () =>
+			new Agent({
+				getApiKey: () => "test-token",
+				initialState: { model: createMockModel(), systemPrompt: ["Test"], tools: [] },
+				convertToLlm,
+				streamFn: createMockModel().stream,
+			});
+		const primarySession = new AgentSession({
+			agent: makeAgent(),
+			sessionManager: SessionManager.inMemory(),
+			settings: isolatedSettings,
+			modelRegistry,
+			agentId: "Main",
+			asyncJobManager: manager,
+		});
+		const secondarySession = new AgentSession({
+			agent: makeAgent(),
+			sessionManager: SessionManager.inMemory(),
+			settings: isolatedSettings,
+			modelRegistry,
+			agentId: "Main",
+		});
+
+		try {
+			const toolSession: ToolSession = {
+				...makeSession({ settings: isolatedSettings }),
+				asyncJobManager: manager,
+				getAgentId: () => primarySession.getAgentId() ?? "Main",
+			};
+			const settled = Promise.withResolvers<void>();
+			manager.onJobSettled(() => settled.resolve());
+			const handle = await runEvalAgent({ prompt: "hello" }, { session: toolSession });
+			await settled.promise;
+			expect(manager.getJob(handle.id)).toBeUndefined();
+			expect(runEvalStatus({ item: { kind: "agent", id: handle.id } }, { session: toolSession }).status).toBe(
+				"completed",
+			);
+
+			// Disposing a secondary session without a scoped manager must not clear the primary session's handles.
+			await secondarySession.dispose();
+			expect(runEvalStatus({ item: { kind: "agent", id: handle.id } }, { session: toolSession }).status).toBe(
+				"completed",
+			);
+
+			await primarySession.newSession();
+			expect(() => runEvalStatus({ item: { kind: "agent", id: handle.id } }, { session: toolSession })).toThrow(
+				"unknown agent handle",
+			);
+		} finally {
+			await secondarySession.dispose();
+			await primarySession.dispose();
+			authStorage.close();
+		}
+	});
 });
 
 describe("agent() through eval runtimes", () => {
@@ -613,6 +875,113 @@ describe("agent() through eval runtimes", () => {
 			].join("\n"),
 		);
 		expect(output).toEqual({ raised: "boom", values: ["ok", "boom"] });
+	});
+
+	it.each([
+		{
+			lang: "js" as const,
+			code: [
+				'const bad = await agent("bad");',
+				'const slow = await agent("slow");',
+				"while (!(await bad.done())) await Bun.sleep(5);",
+				"let timeoutName;",
+				"try {",
+				"    await wait([bad, slow], { timeout: 0.05 });",
+				"} catch (error) {",
+				"    timeoutName = error.name;",
+				"}",
+				"await Bun.sleep(50);",
+				"let waitError;",
+				"try {",
+				"    await wait([bad]);",
+				"} catch (error) {",
+				"    waitError = error.message;",
+				"}",
+				"const collected = await wait([bad], { raiseErrors: false });",
+				"let handleError;",
+				"try {",
+				"    await bad.wait();",
+				"} catch (error) {",
+				"    handleError = error.message;",
+				"}",
+				"return JSON.stringify({ badId: bad.id, timeoutName, waitError, collectedError: collected[0].message, handleError });",
+			].join("\n"),
+		},
+		{
+			lang: "py" as const,
+			code: [
+				"import json, time",
+				'bad = agent("bad")',
+				'slow = agent("slow")',
+				"while not bad.done():",
+				"    time.sleep(0.005)",
+				"try:",
+				"    wait([bad, slow], timeout=0.05)",
+				"except TimeoutError as error:",
+				"    timeout_name = type(error).__name__",
+				"time.sleep(0.05)",
+				"try:",
+				"    wait([bad])",
+				"except Exception as error:",
+				"    wait_error = str(error)",
+				"collected = wait([bad], raise_errors=False)",
+				"try:",
+				"    bad.wait()",
+				"except Exception as error:",
+				"    handle_error = str(error)",
+				'print(json.dumps({"badId": bad.id, "timeoutName": timeout_name, "waitError": wait_error, "collectedError": str(collected[0]), "handleError": handle_error}))',
+			].join("\n"),
+		},
+	])("preserves a settled failure across a timeout and eviction in $lang", async ({ lang, code }) => {
+		const env = evalEnv();
+		const manager = new AsyncJobManager({ retentionMs: 5_000, consumedResultEvictionMs: 0 });
+		jobManagers.add(manager);
+		env.session.asyncJobManager = manager;
+		env.session.getAgentId = () => "Main";
+		const consumedIds: string[] = [];
+		const origConsume = manager.consumeJobResults.bind(manager);
+		vi.spyOn(manager, "consumeJobResults").mockImplementation(ids => {
+			consumedIds.push(...ids);
+			const count = origConsume(ids);
+			releaseAgentHandles("Main", manager);
+			return count;
+		});
+		const slowGate = Promise.withResolvers<void>();
+		mockAgents();
+		spyRun(async options => {
+			if (options.assignment === "bad") {
+				return singleResult(options, { exitCode: 1, output: "", stderr: "boom", error: "boom" });
+			}
+			const onAbort = () => slowGate.resolve();
+			if (options.signal?.aborted) onAbort();
+			else options.signal?.addEventListener("abort", onAbort, { once: true });
+			try {
+				await slowGate.promise;
+			} finally {
+				options.signal?.removeEventListener("abort", onAbort);
+			}
+			return singleResult(options, { output: "slow-done" });
+		});
+		try {
+			const output = (await runCell(lang, code, env)) as
+				| { badId: string; timeoutName: string; waitError: string; collectedError: string; handleError: string }
+				| undefined;
+			if (!output) return;
+			expect(output).toEqual({
+				badId: output.badId,
+				timeoutName: "TimeoutError",
+				waitError: "boom",
+				collectedError: "boom",
+				handleError: "boom",
+			});
+			expect(consumedIds).toContain(output.badId);
+			expect(manager.getJob(output.badId)).toBeUndefined();
+			expect(() => runEvalStatus({ item: { kind: "agent", id: output.badId } }, { session: env.session })).toThrow(
+				"unknown agent handle",
+			);
+		} finally {
+			slowGate.resolve();
+		}
 	});
 
 	it("streams the latest enriched agent progress through onStatus before the cell finishes", async () => {
@@ -774,6 +1143,149 @@ describe("agent() through eval runtimes", () => {
 		expect(order).toEqual(["agent-saw-abort", "agent-returned", "cell-settled"]);
 		expect(result.cancelled).toBe(true);
 	}, 30_000);
+
+	it("preserves settled handles across persistent eval cells after job eviction while siblings still run", async () => {
+		mockAgents();
+		const runAcrossCells = async (lang: "js" | "py") => {
+			const env = evalEnv();
+			const manager = new AsyncJobManager({ retentionMs: 0 });
+			jobManagers.add(manager);
+			env.session.asyncJobManager = manager;
+			env.session.getAgentId = () => "Main";
+
+			const settledIds = new Set<string>();
+			const fastSettled = Promise.withResolvers<void>();
+			const secondStarted = Promise.withResolvers<void>();
+			const releaseSecond = Promise.withResolvers<void>();
+			manager.onJobSettled(() => {
+				if (settledIds.size >= 2) fastSettled.resolve();
+			});
+
+			spyRun(async options => {
+				if (options.assignment === "first") {
+					settledIds.add(options.id);
+					return singleResult(options, {
+						output: "not JSON",
+						structuredOutput: {
+							source: "caller",
+							mode: "permissive",
+							status: "valid",
+							data: { status: "ok" },
+						},
+					});
+				}
+				if (options.assignment === "bad") {
+					settledIds.add(options.id);
+					return singleResult(options, { exitCode: 1, output: "", stderr: "boom", error: "boom" });
+				}
+				options.signal?.addEventListener("abort", () => releaseSecond.resolve(), { once: true });
+				secondStarted.resolve();
+				await releaseSecond.promise;
+				return singleResult(options, { output: "second-ok" });
+			});
+
+			try {
+				const cellSessionId = `agent-bridge-retained-${lang}-${crypto.randomUUID()}`;
+				const firstCell =
+					lang === "js"
+						? await executeJs(
+								[
+									'globalThis.first = await agent("first", { schema: { type: "object" } });',
+									'globalThis.failed = await agent("bad");',
+									'globalThis.second = await agent("second");',
+									"return JSON.stringify({ firstId: globalThis.first.id, failedId: globalThis.failed.id, secondId: globalThis.second.id });",
+								].join("\n"),
+								{
+									cwd: env.cwd,
+									sessionId: cellSessionId,
+									session: env.session,
+									sessionFile: env.sessionFile,
+								},
+							)
+						: await executePython(
+								[
+									"import json",
+									'first = agent("first", schema={"type": "object"})',
+									'failed = agent("bad")',
+									'second = agent("second")',
+									'print(json.dumps({"firstId": first.id, "failedId": failed.id, "secondId": second.id}))',
+								].join("\n"),
+								{
+									cwd: env.cwd,
+									sessionId: cellSessionId,
+									sessionFile: env.sessionFile,
+									kernelMode: "session",
+									toolSession: env.session,
+								},
+							);
+				if (lang === "py" && firstCell.exitCode === undefined && firstCell.cancelled) {
+					return;
+				}
+				expect(firstCell.exitCode).toBe(0);
+				const ids = JSON.parse(firstCell.output.trim()) as {
+					firstId: string;
+					failedId: string;
+					secondId: string;
+				};
+
+				await fastSettled.promise;
+				await secondStarted.promise;
+				expect(manager.getJob(ids.firstId)).toBeUndefined();
+				expect(manager.getJob(ids.failedId)).toBeUndefined();
+				expect(manager.getJob(ids.secondId)?.status).toBe("running");
+
+				const onStatus = (event: { op: string }) => {
+					if (event.op === EVAL_TIMEOUT_PAUSE_OP) releaseSecond.resolve();
+				};
+				const secondCell =
+					lang === "js"
+						? await executeJs(
+								[
+									"const [firstVal, failedErr, secondVal] = await wait([globalThis.first, globalThis.failed, globalThis.second], { raiseErrors: false });",
+									"const firstStatus = await globalThis.first.status();",
+									"const firstCancelled = await globalThis.first.cancel();",
+									"return JSON.stringify({ firstStatus, firstCancelled, firstVal, failedErr: failedErr?.message, secondVal });",
+								].join("\n"),
+								{
+									cwd: env.cwd,
+									sessionId: cellSessionId,
+									session: env.session,
+									sessionFile: env.sessionFile,
+									onStatus,
+								},
+							)
+						: await executePython(
+								[
+									"first_val, failed_err, second_val = wait([first, failed, second], raise_errors=False)",
+									"first_status = first.status",
+									"first_cancelled = first.cancel()",
+									'print(json.dumps({"firstStatus": first_status, "firstCancelled": first_cancelled, "firstVal": first_val, "failedErr": str(failed_err), "secondVal": second_val}))',
+								].join("\n"),
+								{
+									cwd: env.cwd,
+									sessionId: cellSessionId,
+									sessionFile: env.sessionFile,
+									kernelMode: "session",
+									toolSession: env.session,
+									onStatus,
+								},
+							);
+				expect(secondCell.exitCode).toBe(0);
+				expect(JSON.parse(secondCell.output.trim())).toEqual({
+					firstStatus: "completed",
+					firstCancelled: false,
+					firstVal: { status: "ok" },
+					failedErr: "boom",
+					secondVal: "second-ok",
+				});
+			} finally {
+				releaseSecond.resolve();
+			}
+		};
+
+		await runAcrossCells("js");
+		await runAcrossCells("py");
+	});
 });
 
 describe("runEvalAgent isolation", () => {

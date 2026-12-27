@@ -105,6 +105,8 @@ export interface FleetThreadsHost<Block> {
 	act(act: string, ref: string): void;
 	/** Whether agent `id` is a `/tan` tangent: its runs end in cards of their own, not receipts. */
 	isTangent(id: string): boolean;
+	/** Whether agent `id` runs outside this session: its turn cannot be stopped without ending it. */
+	runsElsewhere(id: string): boolean;
 	now(): number;
 }
 
@@ -391,7 +393,7 @@ export class FleetThreads<Block> implements FleetView {
 			reveal,
 			tail: detail.tail,
 			out,
-			live: status !== undefined && isActive(status),
+			stoppable: status !== undefined && isActive(status) && !this.#host.runsElsewhere(id),
 		};
 	}
 

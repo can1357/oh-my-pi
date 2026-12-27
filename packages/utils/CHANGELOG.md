@@ -2,10 +2,37 @@
 
 ## [Unreleased]
 
+
 ### Added
 
-- `prompt.blocks(source)` lists the `{% block %}` and `{% slot %}` anchor names a template declares
 - Added `formatElapsed` to format a running duration as `12.3s`, `4m 05s` or `1h 02m` ([#21509](https://github.com/can1357/oh-my-pi/pull/21509) by [@Xytronix](https://github.com/Xytronix)).
+- Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+
+### Fixed
+
+- Fixed a limited login coming back after a minute, or hours early, when the provider stated its wait in several units, such as `try again in 6m50.832s` or `resets in 9d 7h` ([#24423](https://github.com/can1357/oh-my-pi/pull/24423) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.8.13] - 2026-12-24
+
+### Added
+
+- Exported read-selector and URL-scheme utilities from `@oh-my-pi/pi-utils`: `splitPathAndSel`, `splitInternalUrlSel`, `isAlternateFormReadSelector`, `LINE_RANGE_CHUNK_SOURCE`, `splitUrlScheme`, and the `InternalUrlSelectorSpec` type ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
+
+### Fixed
+
+- Fixed an unhandled promise rejection in `withTimeout` when the supplied signal was already aborted and the wrapped promise rejected later ([#23355](https://github.com/can1357/oh-my-pi/pull/23355) by [@brixtonpham](https://github.com/brixtonpham)).
+
+## [19.8.12] - 2026-12-23
+
+### Fixed
+
+- `materializeString` now keeps ASCII and Latin-1 text 8-bit instead of copying it to UTF-16, halving memory for retained truncated tool output and raw SSE debug lines ([#23526](https://github.com/can1357/oh-my-pi/pull/23526) by [@Samyazz](https://github.com/Samyazz)).
+
+## [19.8.7] - 2026-12-21
+
+### Added
+
+- Added `prompt.blocks(source)` to list the names of all `{% block %}` and `{% slot %}` anchors declared in a template.
 
 ## [19.8.3] - 2026-12-19
 

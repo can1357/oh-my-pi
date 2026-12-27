@@ -6,7 +6,7 @@
  * - Natively (role `omp.working`): a `starburst` spinner (a countdown ring
  *   while a retry waits), the elapsed time, a `·`, the label shimmering, a
  *   spacer, an indeterminate bar while compacting, and the stop control
- *   (`kbd` + Stop/Cancel) whose click sends `interrupt`.
+ *   (Stop/Cancel, after its `kbd` when a key interrupts too) whose click sends `interrupt`.
  * - In a text terminal (`src/ui/styles/dock/working.ts`): a blank row, then
  *   the interrupt key where a spinner would stand (the status line already
  *   spins) and the label shimmering; maintenance runs (compaction, a retry
@@ -64,8 +64,10 @@ export interface WorkingSpec {
 	/** Epoch ms the work started: the elapsed origin and the retry countdown's start. */
 	readonly startedAt: number;
 	readonly variant?: WorkingVariant;
-	/** Key that interrupts (`escape`); undefined hides the stop control and the cancel hint. */
+	/** Key that interrupts (`escape`); undefined hides the key and the cancel hint, and the stop control unless {@link stoppable}. */
 	readonly interruptKey?: string;
+	/** Offer the stop control to the pointer even with no {@link interruptKey}. */
+	readonly stoppable?: boolean;
 	/** The session accent; an accessor follows a rename or an accent toggle mid-run. */
 	readonly accent?: Reactive<WorkingAccent | undefined>;
 	/** Default `classic`. */
@@ -195,16 +197,16 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 			)}
 			<row key="fill" grow={1} />
 			{variant?.kind === "compaction" && <progress key="progress" value={null} />}
-			{spec.interruptKey !== undefined && (
+			{(spec.interruptKey !== undefined || spec.stoppable) && (
 				<row
 					key="stop"
 					role="omp.working.stop"
 					gap="xs"
 					align="center"
-					title={`${verb}  ${formatTooltipKey(spec.interruptKey)}`}
+					title={spec.interruptKey === undefined ? verb : `${verb}  ${formatTooltipKey(spec.interruptKey)}`}
 					actions={{ click: "interrupt" }}
 				>
-					<kbd keys={kbdKeys(spec.interruptKey)} />
+					{spec.interruptKey !== undefined && <kbd keys={kbdKeys(spec.interruptKey)} />}
 					<text text={verb} />
 				</row>
 			)}
