@@ -119,6 +119,8 @@ export class CollabSocket {
 	onClose?: (reason: string, willReconnect: boolean) => void;
 	/** A targeted backlog was discarded to keep the room alive; the peer must resync. Always deferred to a microtask. */
 	onPeerOverload?: (peerId: number) => void;
+	/** Advisories that were admitted made room for other frames and are never sent; the owner sends anew what must arrive. */
+	onAdvisoriesDropped?: () => void;
 
 	readonly #opts: CollabSocketOptions;
 	#ws: WebSocket | null = null;
@@ -297,7 +299,10 @@ export class CollabSocket {
 		});
 	}
 
-	/** Broadcast carrying no replica state; dropped rather than shedding a peer or ending the room. */
+	/**
+	 * Broadcast carrying no replica state; dropped rather than shedding a peer or ending the room, also after it was
+	 * admitted ({@link onAdvisoriesDropped}).
+	 */
 	broadcastAdvisory(frame: CollabFrame | EncodedFrame): boolean {
 		return this.#sendOne(frame, 0, undefined, true);
 	}
@@ -392,7 +397,7 @@ export class CollabSocket {
 		}
 		if (!this.#fits(entry.bytes, true)) {
 			if (entry.advisory) return this.#refuse(entry);
-			this.#discardWhere(pending => pending.advisory);
+			if (this.#discardWhere(pending => pending.advisory) > 0) this.onAdvisoriesDropped?.();
 			while (!this.#fits(entry.bytes, true)) {
 				if (this.#shedHeaviestPeer()) continue;
 				this.#failOverload();

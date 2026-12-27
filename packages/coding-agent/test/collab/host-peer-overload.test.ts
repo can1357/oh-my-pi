@@ -5,11 +5,13 @@
  * Crossing the limit must cost the offending peer its own backlog, not end
  * sharing for everyone.
  */
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, spyOn } from "bun:test";
 import { COLLAB_PROTO } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
+import type { ActiveTime } from "@oh-my-pi/pi-coding-agent/session/active-time-clock";
 import { cleanupCollab, collabEnded, drainUntil, hostFixture, startHost } from "../helpers/ucodingagen12";
 import { FakeWebSocket, installInMemoryRelay } from "./helpers/in-memory-relay";
-import { instrumentRelay, makeSnapshot, waitFor } from "./helpers/throttled-host";
+import { HIGH_WATER_MARK, instrumentRelay, makeSnapshot, waitFor } from "./helpers/throttled-host";
 
 afterEach(cleanupCollab);
 
@@ -82,4 +84,67 @@ it("tells a served peer it never welcomed to resync instead of rejecting it as r
 
 	guest.socket.send({ t: "hello", proto: COLLAB_PROTO, name: "returning", writeToken });
 	await waitFor(() => guest.frames.some(frame => frame.t === "welcome"), "the resync hello was never welcomed");
+}, 20_000);
+
+it("sends the final idle state again when a backed-up queue drops the one it had admitted", async () => {
+	const probe = instrumentRelay(installInMemoryRelay(), { throttle: true });
+	const { ctx, seen, emit, append } = hostFixture();
+	let activeTime: ActiveTime = { ms: 60_000, since: 1_000 };
+	ctx.sessionManager.getActiveTime = () => activeTime;
+	const { join } = await startHost(ctx);
+	const hostWs = probe.hostSocket();
+	const guest = join("guest");
+	const states = () =>
+		guest.frames.flatMap(frame => (frame.t === "state" || frame.t === "welcome" ? [frame.state.activeTime] : []));
+	await drainUntil(hostWs, () => states().length > 0, "the guest never got a state");
+	expect(states().at(-1)).toEqual({ ms: 60_000, since: 1_000 });
+
+	// The uplink stalls, and the run ends behind it: its idle state is queued.
+	hostWs.bufferedAmount = HIGH_WATER_MARK;
+	const admitted: boolean[] = [];
+	const broadcast = CollabSocket.prototype.broadcastAdvisory;
+	const spied = spyOn(CollabSocket.prototype, "broadcastAdvisory").mockImplementation(function (
+		this: CollabSocket,
+		frame,
+	) {
+		const queued = broadcast.call(this, frame);
+		if (typeof frame !== "string" && frame.t === "state") admitted.push(queued);
+		return queued;
+	});
+	try {
+		const text = (id: string, length: number) =>
+			append({
+				type: "message",
+				id,
+				parentId: null,
+				timestamp: "2026-09-08T00:00:00Z",
+				message: { role: "user", content: "x".repeat(length), timestamp: 0 },
+			});
+		text("head", 1);
+		activeTime = { ms: 90_000 };
+		emit({ type: "agent_end", messages: [] });
+		await waitFor(() => admitted.length > 0, "the idle state was never queued");
+		expect(admitted).toEqual([true]);
+		// With this notice the entries exceed the queue's 16 MiB, without it they fit: only advisories go.
+		emit({ type: "notice", level: "info", message: "n".repeat(900_000) });
+		for (let i = 0; i < 16; i++) text(`e${i}`, 1_000_000);
+
+		await drainUntil(
+			hostWs,
+			() => states().at(-1)?.since === undefined,
+			"the guest counts on after the host stopped",
+		);
+		expect(states().at(-1)).toEqual({ ms: 90_000 });
+		const notices = guest.frames.flatMap(frame =>
+			frame.t === "event" && frame.event.type === "notice" ? [frame.event.message] : [],
+		);
+		expect(notices.filter(message => message.startsWith("nnn"))).toEqual([]);
+		expect(collabEnded(seen)).toEqual([]);
+		// Sent again once, not over and over.
+		const sent = admitted.length;
+		await Bun.sleep(300);
+		expect(admitted).toHaveLength(sent);
+	} finally {
+		spied.mockRestore();
+	}
 }, 20_000);

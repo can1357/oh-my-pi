@@ -618,6 +618,12 @@ export class CollabHost {
 		};
 		socket.onRoomRecreated = () => this.#handleRoomRecreated();
 		socket.onPeerOverload = peer => this.#handlePeerOverload(peer);
+		// The last snapshots may be among them, and an unchanged one would not go out again.
+		socket.onAdvisoriesDropped = () => {
+			this.#lastStateJson = "";
+			this.#scheduleStateBroadcast();
+			this.#scheduleAgentsBroadcast();
+		};
 		socket.onFrame = (frame, fromPeer) => this.#handleFrame(frame, fromPeer);
 		socket.onControl = msg => {
 			if (msg.t === "peer-left") this.#handlePeerLeft(msg.peer);
@@ -923,7 +929,7 @@ export class CollabHost {
 
 	/**
 	 * @param advisory the frame carries no replica state, so the queue drops it under
-	 * pressure instead of shedding a peer.
+	 * pressure instead of shedding a peer; {@link CollabSocket.onAdvisoriesDropped} tells of one dropped after its admission.
 	 * @returns whether the queue admitted the frame.
 	 */
 	#broadcast(frame: CollabFrame, advisory = false): boolean {
