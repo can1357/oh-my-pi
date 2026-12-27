@@ -55,6 +55,7 @@ import { $env, isBunTestRuntime, isInteractiveHost } from "@oh-my-pi/pi-utils/en
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
+import { isProjectTrusted } from "@oh-my-pi/pi-utils/project-trust";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -121,6 +122,7 @@ import { LiveImageUrlService } from "./blob-broker/live-service";
 import { resolveProviderFileCredential } from "./blob-broker/provider-file-credential";
 import { wrapStreamFnWithBlobUrlFallback } from "./blob-broker/stream-fallback";
 import { initializeWithSettings } from "./discovery";
+import { clearPluginRootsAndCaches } from "./discovery/helpers";
 import { setInvocationConfiguredExtensions, withOmpExtensionRootScope } from "./discovery/omp-extension-roots";
 import { disposeVmContextsByOwner } from "./eval/js/context-manager";
 import { getEnabledEvalPreludes, type EvalPreludeDefinition } from "./eval/preludes";
@@ -161,8 +163,9 @@ import {
 	type ToolDefinition,
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
-import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
+import { importExtensionModule } from "./extensibility/extensions/loader";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
+import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import {
 	discoverSessionExtensionPaths,
 	type ExtensionDiscoveryOptions,
@@ -249,6 +252,7 @@ import {
 	type PlanYolo,
 	type Prewalk,
 } from "./session/agent-session";
+import type { InheritedContext } from "./session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
 import { isLegacyImageDescription } from "./session/queued-messages";
 import type { AdvisorToolFactory } from "./session/session-advisors";
@@ -262,11 +266,8 @@ import {
 	CREDENTIAL_DISABLED_NOTICE_SOURCE,
 	formatCredentialDisabledNotice,
 } from "./session/credential-disabled-notice";
-import {
-	createSessionDateCwdReminderJournal,
-	type DateCwdReminderJournal,
-	DateCwdReminderInjector,
-} from "./session/date-cwd-reminder";
+import { createSessionDateCwdReminderJournal, DateCwdReminderInjector } from "./session/date-cwd-reminder";
+import { SentImages } from "./session/sent-images";
 import { createInterruptedToolResults, createInterruptedTurnAbortMessage } from "./session/exit-diagnostics";
 import { findInlineSloppyEdit, recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
 import { PersistentThinking } from "./session/persistent-thinking";
@@ -283,19 +284,19 @@ import {
 	clampProviderContextImageBytes,
 	clampProviderContextImages,
 	dropUnreadableContextImages,
-	ImageEvictionMemory,
 } from "./session/provider-image-budget";
 import { clampProviderContextAudio } from "./session/provider-audio-budget";
 import { loadProviderMedia } from "./session/provider-media";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
+	getRetryFallbackRevertPolicy,
 	installRetryFallbackRole,
 	parseRetryFallbackSelector,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
-import { describeUsageFallback } from "./session/retry-fallback-reason";
+import { describeUsageFallback, earliestUsageReset } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
@@ -383,6 +384,7 @@ import { EvalTool } from "./tools/eval";
 import { GlobTool } from "./tools/glob";
 import { GrepTool } from "./tools/grep";
 import { ReadTool } from "./tools/read";
+import { createSideTernTool } from "./tools/side-tern";
 import {
 	BUILTIN_TOOLS,
 	createTools,
@@ -1016,6 +1018,11 @@ export interface CreateAgentSessionOptions {
 	initialSkillVisibility?: SkillVisibilitySnapshot;
 	/** Skill files or directories loaded in addition to `skills`/discovery, even when `skills` is `[]` (`--skill`). */
 	skillPaths?: string[];
+	/**
+	 * @internal Set for a task subagent: picks what it takes from its parent's current context on a reload.
+	 * A returned field replaces the explicit `rules`, `contextFiles` or `skills` this session was created with.
+	 */
+	inheritContext?: (parent: InheritedContext) => InheritedContext;
 	/** Rules. Default: discovered from multiple locations */
 	rules?: Rule[];
 	/** Context files (AGENTS.md content). Default: discovered walking up from cwd */
@@ -2061,6 +2068,7 @@ export function createAutoLearnCaptureRunner(
 							.map(tool => pinned.get(tool.name) ?? tool),
 					],
 					standby: sourceWire.standby.filter(tool => !hostRuns(tool.name) && !capturing.has(tool.name)),
+					superseded: sourceWire.superseded?.filter(tool => !hostRuns(tool.name)),
 				});
 			}
 		}
@@ -2368,7 +2376,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const excludeAgentsMd = options.excludeAgentsMd === true;
 	const contextFileFilter = <T extends { path: string }>(files: T[]): T[] =>
 		excludeAgentsMd ? withoutAgentsMd(files) : files;
-	const pinnedContextFiles = options.contextFiles
+	let pinnedRules = options.rules;
+	let pinnedContextFiles = options.contextFiles
 		? contextFileFilter(options.contextFiles)
 		: options.noContextFiles
 			? []
@@ -2910,7 +2919,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
 	const currentCostGate = (): CostGateApi | undefined => session?.costGate ?? options.costGate;
-	const enableLsp = options.enableLsp ?? !restrictToolNames;
+	// Language servers run project code themselves: build scripts, the workspace's own TypeScript.
+	const enableLsp = (options.enableLsp ?? !restrictToolNames) && isProjectTrusted();
 	const lspReadOnly = options.lspReadOnly ?? restrictToolNames;
 	// Every root owns its jobs and delivery sinks, even when another root is live.
 	// Children use the exact manager passed by their parent; the singleton remains
@@ -3548,6 +3558,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const inlineExtensions: ExtensionFactory[] = [];
 		/** The startup cwd's file custom tools; loaded below as that cwd's custom-tool generation. */
 		let customToolsFactory: ExtensionFactory | undefined;
+		let startupMcpToolsFactory: ExtensionFactory | undefined;
 		if (!restrictToolNames) {
 			// Discover custom tools from `.omp/tools/`, `.claude/tools/`, plugins, etc.
 			// Subagents reuse the parent's scan via `preloadedCustomToolPaths` to skip
@@ -3572,7 +3583,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Discovered MCP tools register through their own extension; the file custom
 			// tools stay a separate per-cwd extension so a cwd change can swap them alone.
 			if (initialMcpManagerTools.length > 0) {
-				inlineExtensions.push(createCustomToolsExtension([...initialMcpManagerTools]));
+				startupMcpToolsFactory = createCustomToolsExtension([...initialMcpManagerTools]);
+				inlineExtensions.push(startupMcpToolsFactory);
 			}
 		}
 		// Forward the path list (NOT the loaded tools) to subagents so they
@@ -3697,6 +3709,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (extension) extensionsResult.extensions.push(extension);
 			customToolGenerations.set(scopeKey, { extension, paths: customToolPaths });
 		}
+		const startupCustomToolExtension = customToolGenerations.get(path.resolve(cwd))?.extension;
+		const reloadInlineExtensions = extensionsResult.extensions.flatMap(
+			({ path, resolvedPath, factory }): PreparedExtension[] =>
+				factory && path !== startupCustomToolExtension?.path ? [{ path, resolvedPath, factory, error: null }] : [],
+		);
 		const deferredExtensionPaths = restrictToolNames ? [] : (options.deferredExtensionPaths ?? []);
 		// Deferred extensions append to the forwarded lists after the session
 		// captured them, so subagents and forks still inherit them.
@@ -3708,6 +3725,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const forwardablePreparedExtensions = new Map(
 			(extensionsResult.preparedExtensions ?? []).map(prepared => [prepared.resolvedPath, prepared]),
 		);
+		// Only file-backed sources enter the import list for callers that supplied an exact set.
+		const pinnedReloadPaths =
+			restrictToolNames ||
+			options.preloadedPreparedExtensions ||
+			options.preloadedExtensionPaths ||
+			(extensionRoots.mode === "explicit-only" && options.preloadedExtensions)
+				? [
+						...new Set([
+							...extensionPaths.map(source => resolvePath(source, cwd)),
+							...[...forwardablePreparedExtensions.keys()].filter(isFilesystemSourcePath),
+							...deferredExtensionPaths.map(source => resolvePath(source, cwd)),
+						]),
+					]
+				: undefined;
 
 		// Process provider registrations queued during extension loading.
 		// This must happen before the runner is created so that models registered by
@@ -3942,8 +3973,26 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			)
 				? availableModels
 				: allEnabledModels;
-			let usageFallbackTriggered = false;
-			let usageFallbackReason: { from: string; reason: string } | undefined;
+			// A role's primary need not be the first selector the preflight skipped.
+			type UsageSkip = {
+				from: string;
+				thinkingLevel: ConfiguredThinkingLevel | undefined;
+				health: ModelUsageHealth;
+			};
+			let usageSkips: Map<string, UsageSkip> | undefined;
+			const noteUsageFallback = (
+				pattern: string,
+				model: Model,
+				thinkingLevel: ConfiguredThinkingLevel | undefined,
+				health: ModelUsageHealth,
+			) => {
+				usageSkips ??= new Map();
+				usageSkips.set(pattern, {
+					from: formatModelSelectorValue(formatModelStringWithRouting(model), thinkingLevel),
+					thinkingLevel,
+					health,
+				});
+			};
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
 				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
@@ -3967,7 +4016,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const usageReservePolicy = cfgRetryUsageReservePolicy.get(settings);
 				const modelFallbackEnabled = cfgRetryModelFallback.get(settings);
 				if (
-					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageFallbackTriggered)) ||
+					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageSkips)) ||
 						usageReservePolicy === "fail-closed") &&
 					cfgRetryUsageAwareFallback.get(settings)
 				) {
@@ -3992,14 +4041,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							);
 						}
 						if (modelFallbackEnabled) {
-							usageFallbackTriggered = true;
-							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
-									formatModelStringWithRouting(primary.model),
-									primary.thinkingLevel,
-								),
-								reason: describeUsageFallback(usageHealth, cfgRetryUsageReservePct.get(settings)),
-							};
+							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
 							continue;
 						}
 					}
@@ -4013,14 +4055,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							modelFallbackEnabled &&
 							(usageReservePolicy === "auto" || (!options.hasUI && !options.deferUsageReserveConfirmation))
 						) {
-							usageFallbackTriggered = true;
-							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
-									formatModelStringWithRouting(primary.model),
-									primary.thinkingLevel,
-								),
-								reason: describeUsageFallback(usageHealth, cfgRetryUsageReservePct.get(settings)),
-							};
+							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
 							continue;
 						}
 					}
@@ -4089,8 +4124,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				model = selectedModel;
+				// Only a skip of the chain's own primary holds; a model skipped later in the chain is not
+				// what the session returns to.
+				const primarySkip = retryFallback && usageSkips?.get(retryFallback.originalSelector);
 				initialRetryFallback =
-					retryFallback && usageFallbackTriggered ? { ...retryFallback, pinned: true } : retryFallback;
+					retryFallback && primarySkip
+						? {
+								...retryFallback,
+								originalSelector: primarySkip.from,
+								originalThinkingLevel: primarySkip.thinkingLevel ?? retryFallback.originalThinkingLevel,
+								usageResetAt: earliestUsageReset(primarySkip.health, Date.now()) ?? null,
+							}
+						: retryFallback;
+				const usageFallbackReason = primarySkip ?? usageSkips?.values().next().value;
 				modelFallbackMessage = undefined;
 				if (selectedExplicitThinkingLevel) {
 					restoredSessionThinkingLevel = selectedThinkingLevel;
@@ -4101,7 +4147,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						formatModelStringWithRouting(selectedModel),
 						effectiveThinkingLevel,
 					);
-					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${usageFallbackReason.reason}`;
+					const reason = describeUsageFallback(
+						usageFallbackReason.health,
+						cfgRetryUsageReservePct.get(settings),
+						primarySkip !== undefined && getRetryFallbackRevertPolicy(settings) === "cooldown-expiry",
+					);
+					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${reason}`;
 				}
 				void prewarmModelConnection(selectedModel);
 				break;
@@ -4975,7 +5026,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					pinnedContextFiles === undefined
 						? logger.time("discoverContextFiles", discoverContextFiles, promptCwd, agentDir, disabledExtensions)
 						: undefined,
-					options.rules ??
+					pinnedRules ??
 						logger
 							.time("rediscoverRules", () =>
 								// Rebuilds run outside the creation-time invocation scope; pass the
@@ -5532,15 +5583,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// With a serving blob broker, frames become lazy URLs: rasterized
 			// only when a provider fetches them, never held as pixels here.
 			blobBroker,
-			// A tool result keeps the form (frames or text) it was sent in until the model's prefix moves.
-			model => session?.sentFormEpochFor(model) ?? 0,
 		);
-		// Images the clamps evicted stay evicted until the model's prefix moves: a request with fewer images
-		// would otherwise bring one back and rewrite the cached prompt from it.
-		const imageEvictions = new ImageEvictionMemory();
+		const sentFormEpoch = (model: Model) => session?.sentFormEpochFor(model) ?? 0;
+		const sentImages = new SentImages({
+			epoch: sentFormEpoch,
+			onPrefixRewrite: model => session?.notePrefixRewrite(model),
+			branch: sessionManager,
+		});
 		// Shared by every conversation, so an image is described once for the session.
 		const imageDescriptions = new ImageDescriptions(() => ({
-			sentFormEpoch: model => session?.sentFormEpochFor(model) ?? 0,
+			sentFormEpoch,
 			modelRegistry,
 			settings,
 			localProtocolOptions,
@@ -5550,10 +5602,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			usageLedger: sessionManager,
 		}));
 		// One transform per conversation: the date/cwd reminder remembers what each
-		// conversation was sent, so the main loop and every advisor get their own.
-		// Only the main loop journals its reminders in the session.
-		const createTransformProviderContext = (journal?: DateCwdReminderJournal) => {
-			const dateCwdReminder = new DateCwdReminderInjector(journal);
+		// conversation was sent, and `sent` what became of its images, so the main loop
+		// and every advisor get their own. Only the main loop journals them in the session.
+		const createTransformProviderContext = (
+			dateCwdReminder = new DateCwdReminderInjector(),
+			sent = new SentImages({ epoch: sentFormEpoch }),
+		) => {
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
@@ -5562,8 +5616,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
-				transformed = await snapcompactInline.transform(transformed, transformModel);
-				const evictedImages = imageEvictions.for(transformModel, session?.sentFormEpochFor(transformModel) ?? 0);
+				transformed = await snapcompactInline.transform(transformed, transformModel, sent);
+				const evictedImages = sent.evictedFor(transformModel);
 				transformed = clampProviderContextImages(
 					transformed,
 					transformModel,
@@ -5587,15 +5641,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// else, and it runs before the blob broker uploads any of these bytes.
 				transformed = await dropUnreadableContextImages(transformed, transformModel);
 				// Switching kept-inline images to references over the byte budget is a sanctioned prefix move.
-				transformed = await blobBroker.decorateContext(
-					transformed,
-					transformModel,
-					session?.sentFormEpochFor(transformModel) ?? 0,
-					() => {
-						session?.notePrefixRewrite(transformModel);
-						return session?.sentFormEpochFor(transformModel) ?? 0;
-					},
-				);
+				transformed = await blobBroker.decorateContext(transformed, transformModel, sent);
 				// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
 				transformed = clampProviderContextImageBytes(
 					transformed,
@@ -5613,9 +5659,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 			};
 		};
-		const transformProviderContext = createTransformProviderContext(
-			createSessionDateCwdReminderJournal(sessionManager),
-		);
+		const mainReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
+		const transformProviderContext = createTransformProviderContext(mainReminder, sentImages);
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
 			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
 		};
@@ -5833,6 +5878,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			deadline: options.deadline,
 			transformContext,
 			transformProviderContext,
+			// `/btw` and asides read the main conversation's cached prompt: its reminders, and its images as sent. What
+			// they add to the images stays theirs.
+			transformSideProviderContext: (context, model, signal) =>
+				createTransformProviderContext(mainReminder, sentImages.fork())(context, model, signal),
 			steeringMode: cfgSteeringMode.get(settings),
 			followUpMode: cfgFollowUpMode.get(settings),
 			interruptMode: cfgInterruptMode.get(settings),
@@ -6338,6 +6387,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			customCommands: customCommandsResult.commands,
 			skills,
 			publishesSkills: bindsProcessState,
+			inheritance: {
+				current: () => ({ rules: toolSession.rules, contextFiles: toolSession.contextFiles }),
+				adopt: parent => {
+					const taken = options.inheritContext?.(parent);
+					// The prompt rebuild that follows buckets the rules and renders both.
+					if (taken?.rules) pinnedRules = taken.rules;
+					if (taken?.contextFiles) {
+						pinnedContextFiles = contextFileFilter(taken.contextFiles);
+						contextFiles = pinnedContextFiles;
+						toolSession.contextFiles = contextFiles;
+						session.setAdvisorContextPrompt(formatAdvisorContextPrompt(contextFiles));
+					}
+					return taken?.skills;
+				},
+			},
 			initialSkillVisibility: options.initialSkillVisibility,
 			explicitSkills,
 			mcpNamespaces,
@@ -6384,6 +6448,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			mcpManagerToolNames: initialMcpManagerToolNames,
 			transformContext,
 			transformProviderContext,
+			sentImages,
 			persistentThinking,
 			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
 			imageDescriptions,
@@ -6448,6 +6513,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			sideTools: {
 				names: advisorTools.names,
 				create: granted => advisorTools.create(granted, sideTurnAgent),
+			},
+			// Wrapped like the slate's tools, so a user's `bash` policy and extension hooks cover it.
+			sideTernTool: actions => {
+				const tool: AgentTool | undefined = createSideTernTool(() => sessionManager.getCwd(), actions);
+				return tool && new ExtensionToolWrapper(tool, extensionRunner, sideTurnAgent);
 			},
 			sideGetToolContext: toolCall => toolContextStore.getContext(toolCall),
 			// The advisor's bridge tools are wrapped for approval, but the wrapper
@@ -6693,6 +6763,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			}
 		}
+		const removeExtensionTool = async (name: string): Promise<void> => {
+			await session.runToolRegistryMutation(async () => {
+				session.setExtensionMCPTool(name, undefined);
+				if (session.hasRpcHostTool(name) || sdkCustomToolNames.has(name) || session.hasMCPManagerTool(name)) return;
+				const enabledTools = session.getEnabledToolNames();
+				const mounted = session.getMountedToolCommandNames();
+				const native = nativeToolsByName.get(name);
+				if (native) {
+					toolRegistry.set(name, new ExtensionToolWrapper(native, extensionRunner));
+					builtInRegistryToolNames.add(name);
+					session.setToolBuiltIn(name, true);
+					await session.setActiveToolPresentation(enabledTools, mounted);
+					return;
+				}
+				toolRegistry.delete(name);
+				await session.setActiveToolPresentation(
+					enabledTools.filter(enabledName => enabledName !== name),
+					mounted.filter(mountedName => mountedName !== name),
+				);
+			});
+		};
 		if (agentKind === "main") {
 			// Live skills/commands discovery settings: rediscover skills and file slash
 			// commands, rebuild the prompt, and notify command pickers (TUI/RPC/ACP).
@@ -6730,22 +6821,32 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 				return new Set(governedPaths.map(extensionPath => resolvePath(extensionPath, scopeCwd)));
 			};
+			const importCustomTools = async (scopeCwd: string, roots: EffectiveExtensionRoots, reload: boolean) => {
+				const paths =
+					options.preloadedCustomToolPaths && path.resolve(scopeCwd) === path.resolve(cwd)
+						? options.preloadedCustomToolPaths
+						: await discoverCustomToolPaths([], scopeCwd, agentDir, {
+								ambient: roots.mode !== "explicit-only",
+								extensionRoots: roots,
+							});
+				const loaded = await loadCustomTools(
+					paths,
+					scopeCwd,
+					builtInToolNames,
+					action => queueResolveHandler(toolSession, action),
+					reload,
+				);
+				for (const { path: toolPath, error } of loaded.errors) {
+					logger.error("Custom tool load failed", { path: toolPath, error });
+				}
+				return { paths, factory: createFileCustomToolsExtension(loaded.tools), errors: loaded.errors };
+			};
 			const loadCustomToolGeneration = async (
 				scopeCwd: string,
 				scopeKey: string,
 				roots: EffectiveExtensionRoots,
 			): Promise<Extension | undefined> => {
-				const paths = await discoverCustomToolPaths([], scopeCwd, agentDir, {
-					ambient: roots.mode !== "explicit-only",
-					extensionRoots: roots,
-				});
-				const loaded = await loadCustomTools(paths, scopeCwd, builtInToolNames, action =>
-					queueResolveHandler(toolSession, action),
-				);
-				for (const { path: toolPath, error } of loaded.errors) {
-					logger.error("Custom tool load failed", { path: toolPath, error });
-				}
-				const factory = createFileCustomToolsExtension(loaded.tools);
+				const { paths, factory } = await importCustomTools(scopeCwd, roots, false);
 				const extension = factory
 					? await loadExtensionFromFactory(
 							factory,
@@ -6784,6 +6885,89 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const generation = customToolGenerations.get(scopeKey);
 				if (generation) toolSession.customToolPaths = generation.paths;
 			};
+			extensionRunner.setExtensionReloader(
+				async () => {
+					const cwdNow = sessionManager.getCwd();
+					const scopeKey = path.resolve(cwdNow);
+					const roots = buildSessionExtensionRoots();
+					// Drops cached real paths too: a symlinked extension may point somewhere new.
+					clearPluginRootsAndCaches();
+					resetCapabilities();
+					const reloadPaths =
+						pinnedReloadPaths ??
+						(await discoverSessionExtensionPaths({ ...options, extensionRoots: () => roots }, cwdNow, settings));
+					const prepared = await Promise.all(reloadPaths.map(file => importExtensionModule(file, cwdNow)));
+					for (const inline of reloadInlineExtensions) {
+						// Startup MCP proxies belong to the live manager and must not replace its refreshed proxies.
+						if (inline.factory !== startupMcpToolsFactory) prepared.push(inline);
+					}
+					const customTools = restrictToolNames ? undefined : await importCustomTools(cwdNow, roots, true);
+					const customToolsSource = customToolsSourceId(scopeKey);
+					if (customTools?.factory) {
+						prepared.push({
+							path: customToolsSource,
+							resolvedPath: customToolsSource,
+							factory: customTools.factory,
+							error: null,
+						});
+					}
+
+					return async () => {
+						const runtime = extensionsResult.runtime;
+						const loaded = await bindPreparedExtensions(
+							prepared,
+							cwdNow,
+							eventBus,
+							undefined,
+							runtime,
+							forwardablePreparedExtensions,
+						);
+						const previousSources = extensionRunner.getLoadedExtensions().map(extension => extension.path);
+						modelRegistry.clearSourceRegistrations(previousSources);
+						for (const { name, config, sourceId } of loaded.runtime.pendingProviderRegistrations) {
+							modelRegistry.registerProvider(name, config, sourceId);
+						}
+						for (const [name, value] of loaded.runtime.flagValues) {
+							if (!runtime.flagValues.has(name)) runtime.flagValues.set(name, value);
+						}
+
+						// Downstream sessions inherit fresh factories, except the inline factories
+						// that were local at startup. Drop cached generations from other cwd scopes.
+						const localSources = new Set(reloadInlineExtensions.map(extension => extension.resolvedPath));
+						for (const source of forwardablePreparedExtensions.keys()) localSources.delete(source);
+						localSources.add(customToolsSource);
+						const pathSources = loaded.extensions
+							.map(extension => extension.resolvedPath)
+							.filter(isFilesystemSourcePath);
+						forwardableExtensionPaths.splice(0, forwardableExtensionPaths.length, ...pathSources);
+						forwardablePreparedExtensions.clear();
+						attemptedExtensionPaths.clear();
+						for (const source of loaded.preparedExtensions ?? []) {
+							attemptedExtensionPaths.add(source.resolvedPath);
+							if (!localSources.has(source.resolvedPath)) {
+								forwardablePreparedExtensions.set(source.resolvedPath, source);
+							}
+						}
+						customToolGenerations.clear();
+						if (customTools) {
+							const extension = loaded.extensions.find(({ path }) => path === customToolsSource);
+							customToolGenerations.set(scopeKey, { extension, paths: customTools.paths });
+							toolSession.customToolPaths = customTools.paths;
+							for (const { path, error } of customTools.errors) loaded.errors.push({ path, error });
+						}
+						extensionPaths.splice(0, extensionPaths.length, ...forwardableExtensionPaths);
+						extensionsResult.preparedExtensions?.splice(
+							0,
+							extensionsResult.preparedExtensions.length,
+							...forwardablePreparedExtensions.values(),
+						);
+						return loaded;
+					};
+				},
+				async names => {
+					for (const name of names) await removeExtensionTool(name);
+				},
+			);
 			const reconcileProjectScope = async (): Promise<void> => {
 				// Startup-deferred sources join first so a cwd change suspends them like the rest.
 				await session.loadDeferredExtensions();
@@ -6890,26 +7074,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						await scheduleToolRegistration(effective);
 						continue;
 					}
-					if (!suspendedToolNames.has(name)) continue;
-					await session.runToolRegistryMutation(async () => {
-						const enabledTools = session.getEnabledToolNames();
-						const mounted = session.getMountedToolCommandNames();
-						const native = nativeToolsByName.get(name);
-						session.setExtensionMCPTool(name, undefined);
-						if (native) {
-							// The suspended extension overrode a built-in: restore the native tool.
-							toolRegistry.set(name, new ExtensionToolWrapper(native, extensionRunner));
-							builtInRegistryToolNames.add(name);
-							session.setToolBuiltIn(name, true);
-							await session.setActiveToolPresentation(enabledTools, mounted);
-							return;
-						}
-						toolRegistry.delete(name);
-						await session.setActiveToolPresentation(
-							enabledTools.filter(enabledName => enabledName !== name),
-							mounted.filter(mountedName => mountedName !== name),
-						);
-					});
+					if (suspendedToolNames.has(name)) await removeExtensionTool(name);
 				}
 			};
 			const queueProjectScopeReconcile = (): Promise<void> => {
@@ -7228,11 +7393,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// The primary's context pipeline (extension `context` handlers included), so the replayed
 					// history reaches the provider in the bytes the primary sent.
 					transformContext,
-					// The primary's chain and reminder placements, so the capture matches its cached prompt.
-					transformProviderContext: createTransformProviderContext({
-						...createSessionDateCwdReminderJournal(sessionManager),
-						record: () => {},
-					}),
+					// The primary's chain, reminder placements and image forms, so the capture matches its cached prompt.
+					transformProviderContext: createTransformProviderContext(
+						new DateCwdReminderInjector({
+							...createSessionDateCwdReminderJournal(sessionManager),
+							record: () => {},
+						}),
+						sentImages.fork(),
+					),
 					temperature: agent.temperature,
 					topP: agent.topP,
 					topK: agent.topK,

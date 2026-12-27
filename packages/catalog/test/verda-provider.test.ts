@@ -55,7 +55,7 @@ describe("Verda provider support", () => {
 		expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
 		expect(model.thinking?.defaultLevel).toBe(Effort.Max);
 		expect(model.compat?.reasoningContentField).toBe("reasoning_content");
-		expect(model.compat?.requiresReasoningContentForToolCalls).toBe(true);
+		expect(model.compat?.replayReasoningContent).toBe(true);
 	});
 
 	test("DeepSeek V4.1 Flash 1017 resolves as Flash 4.1, turns off with `none`, and keeps images", () => {

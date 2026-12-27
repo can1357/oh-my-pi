@@ -489,7 +489,8 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 	}
 	// Configured kinds and lifetimes replace catalog values rather than merging with them.
 	if (spec.kindConfig !== undefined) model.kind = spec.kindConfig;
-	if (spec.inputConfig !== undefined) model.input = [...spec.inputConfig];
+	// An extension may declare `input: null`, which leaves it unset.
+	if (spec.inputConfig) model.input = spec.inputConfig;
 	if (spec.promptCacheConfig !== undefined) model.promptCache = { ...spec.promptCacheConfig };
 	return model;
 }

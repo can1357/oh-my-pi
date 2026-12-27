@@ -54,7 +54,7 @@ export interface AgentAwaitsApi {
 	 */
 	blocksOn(agent: string, target: string, sentAt: number): boolean;
 	/**
-	 * The agents between `agent` and `target` on one chain of blocks when {@link blocksOn} holds
+	 * The agents between `agent` and `target` on the shortest chain of blocks when {@link blocksOn} holds
 	 * (empty when `agent` waits on `target` directly), undefined when it does not.
 	 */
 	blockedVia(agent: string, target: string, sentAt: number): readonly string[] | undefined;
@@ -115,54 +115,56 @@ export class AgentAwaits implements AgentAwaitsApi {
 	}
 
 	blockedVia(agent: string, target: string, sentAt: number): readonly string[] | undefined {
-		for (const hold of this.#holds.get(agent) ?? []) {
-			if (hold.interruptible && hold.since < sentAt) continue;
-			const via = this.#chain(hold, target, new Set([agent]), false);
-			if (via) return via;
-		}
-		return undefined;
+		const stands = (hold: AwaitHold, waiter: string) =>
+			waiter !== agent || !hold.interruptible || hold.since >= sentAt;
+		return this.#waiters(target, stands).get(agent)?.via;
 	}
 
 	waitersOn(target: string): AwaitWaiter[] {
-		const waiters: AwaitWaiter[] = [];
-		for (const [waiter, holds] of this.#holds) {
-			if (waiter === target) continue;
-			for (const hold of holds) {
-				const via = this.#chain(hold, target, new Set([waiter]), true);
-				if (!via) continue;
-				waiters.push({ waiter, since: hold.since, via });
-				break;
-			}
-		}
-		return waiters;
+		// `target` ending its turn releases a hold that waits for it to finish.
+		const stands = (hold: AwaitHold) => hold.message || !hold.awaited.includes(target);
+		return [...this.#waiters(target, stands).values()];
 	}
 
 	/**
-	 * The agents between the holder of `hold` and `target` when only `target`
-	 * can end `hold`: every agent it awaits is `target` or finishes only after
-	 * `target` does. With `messageHop`, a hold that awaits `target` itself must
-	 * wait on a message from it. Undefined when another way out exists.
+	 * The agents that only `target` can unblock, nearest first, each with its
+	 * shortest chain of blocks. A hold that `stands` blocks its agent while
+	 * everyone it awaits is `target` or blocked too, so agents that wait on each
+	 * other in a ring are no way out for one another.
 	 */
-	#chain(hold: AwaitHold, target: string, path: ReadonlySet<string>, messageHop: boolean): string[] | undefined {
-		let first: string[] | undefined;
-		for (const id of hold.awaited) {
-			const via =
-				id === target ? (messageHop && !hold.message ? undefined : []) : this.#via(id, target, path, messageHop);
-			if (!via) return undefined;
-			first ??= via;
+	#waiters(target: string, stands: (hold: AwaitHold, waiter: string) => boolean): Map<string, AwaitWaiter> {
+		const blocked = new Map<string, AwaitHold[]>();
+		for (const [waiter, holds] of this.#holds) {
+			if (waiter !== target)
+				blocked.set(
+					waiter,
+					[...holds].filter(hold => stands(hold, waiter)),
+				);
 		}
-		return first;
-	}
-
-	/** `id` and the agents after it on a chain of blocks that only `target` can end, or undefined. */
-	#via(id: string, target: string, path: ReadonlySet<string>, messageHop: boolean): string[] | undefined {
-		if (path.has(id)) return undefined;
-		const next = new Set(path).add(id);
-		for (const hold of this.#holds.get(id) ?? []) {
-			const rest = this.#chain(hold, target, next, messageHop);
-			if (rest) return [id, ...rest];
+		// Drop the holds with a way out and the agents left without one; each agent dropped may be another's way out.
+		let size: number;
+		do {
+			size = blocked.size;
+			for (const [waiter, holds] of blocked) {
+				const left = holds.filter(({ awaited }) => awaited.every(id => id === target || blocked.has(id)));
+				if (left.length > 0) blocked.set(waiter, left);
+				else blocked.delete(waiter);
+			}
+		} while (blocked.size < size);
+		// Walk outward from `target`. Agents it never reaches block only each other: it cannot free them.
+		const waiters = new Map<string, AwaitWaiter>();
+		const reached = [target];
+		for (const id of reached) {
+			const via = id === target ? [] : [id, ...waiters.get(id)!.via];
+			for (const [waiter, holds] of blocked) {
+				const hold = holds.find(({ awaited }) => awaited.includes(id));
+				if (!hold) continue;
+				blocked.delete(waiter);
+				waiters.set(waiter, { waiter, since: hold.since, via });
+				reached.push(waiter);
+			}
 		}
-		return undefined;
+		return waiters;
 	}
 
 	onChange(listener: () => void): () => void {
