@@ -56,9 +56,11 @@ import {
 	type CompactionResult,
 	calculatePromptTokens,
 	collectEntriesForBranchSummary,
+	DEFAULT_RESERVE_TOKENS,
 	generateBranchSummary,
 	getMessageFromEntry,
 	messageEstimateVersion,
+	resolveThresholdTokens,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AnthropicFallbackCreditHandle,
@@ -382,6 +384,7 @@ import type { AgentDefinition } from "../task/types";
 import type { AgentOutputManager } from "../task/output-manager";
 import { spawnRootSessionId } from "../task/root-session";
 import type { ModelMention } from "./model-mention-syntax";
+import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { ModelMentionRegistry, type ResolvedModelMention, referencedModelAgents } from "./model-mentions";
 import { parseCommandArgs } from "../utils/command-args";
 import type { EditModeSetting } from "../edit/settings";
@@ -621,6 +624,7 @@ import {
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import { buildSessionContext, getRestorableSessionModels, isTranscriptEntry } from "./session-context";
 import { SHAKE_DELTA_TYPE } from "./shake-delta";
+import { fitSideContext, type SideContextBudget } from "./side-context-fit";
 import {
 	type CacheBridgeEstimate,
 	type CacheBridgeOutcome,
@@ -17969,11 +17973,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				`Model ${modelDescription} cannot support tools: false with historical tool calls. Omit tools: false or start from tool-free history.`,
 			);
 		}
+		const roundMessages: Message[] = [];
+		const window = model.contextWindow ?? 0;
+		let budget: SideContextBudget | undefined =
+			window > 0
+				? {
+						limit:
+							window -
+							Math.min(
+								args.maxTokens ?? model.maxTokens ?? Infinity,
+								DEFAULT_RESERVE_TOKENS,
+								Math.floor(window * 0.15),
+							),
+						threshold: resolveThresholdTokens(window, resolveModelCompactionSettings(this.settings, model)),
+					}
+				: undefined;
+		let sentTokens = 0;
 		// Apply after context transforms, without mutating a potentially shared context.
-		let context = obfuscateProviderContext(
-			this.#obfuscator,
-			args.tools === false ? { ...sideContext, tools: [] } : sideContext,
-		);
+		const requestContext = (): Context => {
+			let request: Context = args.tools === false ? { ...sideContext, tools: [] } : sideContext;
+			if (roundMessages.length > 0) request = { ...request, messages: [...request.messages, ...roundMessages] };
+			if (budget) {
+				const fitted = fitSideContext(request, budget, this.agent.tokenizer);
+				if (fitted.context !== request) {
+					logger.debug("Side request trimmed to fit", {
+						purpose: args.purpose,
+						...budget,
+						tokens: fitted.tokens,
+						messages: fitted.context.messages.length,
+						dropped: request.messages.length - fitted.context.messages.length,
+					});
+				}
+				request = fitted.context;
+				sentTokens = fitted.tokens;
+			}
+			return obfuscateProviderContext(this.#obfuscator, request);
+		};
+		let context = requestContext();
 		if (
 			args.maxContextBytes !== undefined &&
 			Buffer.byteLength(JSON.stringify(context), "utf8") > args.maxContextBytes
@@ -18001,12 +18037,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const slate = toolRounds > 0 && toolNames.length > 0 ? this.#sideTools?.create(new Set(toolNames)) : undefined;
 		const sideTools = new Map(slate?.tools.map(tool => [tool.name, tool]));
 		if (ternTool) sideTools.set(ternTool.name, ternTool);
-		const roundMessages: Message[] = [];
+		let trimmedHarder = false;
 		try {
 			for (let round = 0; ; round++) {
 				// Rounds read as one reply: what the model wrote before its calls, then after them.
 				if (round > 0 && providerReplyText && !providerReplyText.endsWith("\n\n")) providerReplyText += "\n\n";
+				const replyBeforeRound = providerReplyText;
 				let roundMessage: AssistantMessage | undefined;
+				let overflowed = false;
 				const source = await this.#sideStreamFn(model, context, options);
 				const stream = obfuscateProviderStream(this.#obfuscator, source);
 				for await (const event of stream) {
@@ -18039,8 +18077,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 					if (event.type === "error") {
 						reportUsage(event.error);
-						throw new Error(event.error.errorMessage || "Ephemeral turn failed");
+						if (!AIError.isContextOverflow(event.error, window)) {
+							throw new Error(event.error.errorMessage || "Ephemeral turn failed");
+						}
+						overflowed = true;
+						break;
 					}
+				}
+				if (overflowed) {
+					// The provider counted more than the estimate: cut well below what it just refused, once.
+					// Text the caller already has cannot be taken back, so a second answer would follow it.
+					const delivered = emittedReplyText.length > replyBeforeRound.length;
+					if (trimmedHarder || delivered || !budget) {
+						throw new Error("The conversation is too long for a side question. Run /compact, then ask again.");
+					}
+					trimmedHarder = true;
+					providerReplyText = replyBeforeRound;
+					const limit = Math.floor(Math.min(sentTokens, budget.limit) * 0.6);
+					budget = { limit, threshold: Math.min(budget.threshold, limit) };
+					assertEphemeralTurnReady();
+					context = requestContext();
+					round--;
+					continue;
 				}
 				assistantMessage = roundMessage;
 				if (!roundMessage || sideTools.size === 0 || round > toolRounds) break;
@@ -18066,10 +18124,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 				roundMessages.push(roundMessage, ...results);
 				assertEphemeralTurnReady();
-				context = obfuscateProviderContext(this.#obfuscator, {
-					...sideContext,
-					messages: [...sideContext.messages, ...roundMessages],
-				});
+				context = requestContext();
 			}
 		} catch (error) {
 			streamAbort.abort();

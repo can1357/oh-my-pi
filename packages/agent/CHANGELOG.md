@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `countPromptTokens()` and `withEstimateMargin()` to estimate a request's prompt tokens before sending it ([#24612](https://github.com/can1357/oh-my-pi/pull/24612) by [@bdbb](https://github.com/bdbb)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Added
