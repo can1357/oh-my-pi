@@ -836,6 +836,16 @@ describe("TernTab screenshots", () => {
 		return tab;
 	}
 
+	it("captures JPEG once unless comparing pixels against a PNG baseline", async () => {
+		using temp = TempDir.createSync("omp-tern-shot-");
+		const tab = await screenshotTab(temp.path());
+		const opts = { format: "jpeg", silent: true, path: "view.jpg" } as const;
+		await tab.screenshot(opts);
+		expect(daemon?.requests.filter(({ op }) => op.op === "capture").map(({ op }) => op.format)).toEqual(["jpeg"]);
+		expect(await tab.screenshot({ ...opts, threshold: 0 })).toMatchObject({ changed: true, revision: 1 });
+		expect(await tab.screenshot({ ifChanged: true })).toEqual({ changed: false, revision: 1, pixelChangeRatio: 0 });
+	});
+
 	it.each(["binary", "base64"] as const)(
 		"writes a page.screenshot() capture and returns the same bytes as %s",
 		async encoding => {

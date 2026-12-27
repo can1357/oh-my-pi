@@ -8,6 +8,7 @@
 
 ### Changed
 
+- `tab.screenshot()` captures JPEG and WebP images in a single pass when you don't request change detection ([#24648](https://github.com/can1357/oh-my-pi/pull/24648) by [@wolfiesch](https://github.com/wolfiesch))
 - `/btw` and mid-turn asides can also look things up with `find`, `ast_grep`, `web_search` and read-only `lsp`, and in Tern list and read blocks. Lookups that do more than read, such as `ssh://` paths, are now refused
 - In Tern, `/btw` and mid-turn asides can open new blocks, tabs, sessions and files when you ask; turn off `btw.ternActions` to stop them
 - Each mid-turn aside now has its own card that stays where you sent its message. Starting another aside folds the previous one in place.
@@ -20,6 +21,7 @@
 
 ### Fixed
 
+- Chromium `tab.screenshot()` now captures the selected element even when scrolling it into view makes it stop matching the selector, including JPEG and WebP captures with change detection ([#24648](https://github.com/can1357/oh-my-pi/pull/24648) by [@wolfiesch](https://github.com/wolfiesch))
 - Switching sessions or working directories during a tool prompt now discards the pending approval instead of applying it in the new context ([#23884](https://github.com/can1357/oh-my-pi/pull/23884) by [@geibos](https://github.com/geibos)).
 - Typing no longer lags more and more while a long-running `bash` loop calls tool commands; its card shows the latest 10 calls and counts the earlier ones
 - An aside or `/btw` follow-up no longer loses the earlier questions and answers of its side conversation after one of them fails or is stopped, or after a restart.
