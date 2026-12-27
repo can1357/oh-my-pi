@@ -14,7 +14,7 @@ pub const SITE: Site = Site { name: "biorxiv", open };
 
 static DOI: LazyLock<Regex> =
 	LazyLock::new(|| Regex::new(r"^/content/(10\.\d{4,}/[^\s?#]+)").unwrap());
-static VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"v\d+$").unwrap());
+static VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"v(\d+)$").unwrap());
 static FULL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.full(\.pdf)?$").unwrap());
 
 fn open(url: &Url, _: &Context) -> Option<Action> {
@@ -24,20 +24,30 @@ fn open(url: &Url, _: &Context) -> Option<Action> {
 		_ => return None,
 	};
 	let path = url.path();
-	let doi = DOI.captures(path)?.get(1)?.as_str().to_owned();
-	let doi = VERSION.replace(&doi, "").into_owned();
-	let doi = FULL.replace(&doi, "").into_owned();
+	let raw_doi = DOI.captures(path)?.get(1)?.as_str();
+	let without_full = FULL.replace(raw_doi, "");
+	let requested_version = VERSION
+		.captures(&without_full)
+		.and_then(|caps| caps.get(1))
+		.map(|m| m.as_str().to_owned());
+	let doi = VERSION.replace(&without_full, "").into_owned();
 	fetch(
 		Fetch::get(format!("https://api.{server}.org/details/{server}/{doi}/na/json")).accept_json(),
 		move |reply, _| {
 			let data = reply.json_value()?;
-			let paper = arr_of(&data, "collection").last()?;
+			let collection = arr_of(&data, "collection");
+			let paper = match requested_version.as_deref() {
+				Some(version) => collection
+					.iter()
+					.find(|item| str_of(item, "version") == Some(version))?,
+				None => collection.last()?,
+			};
 			let server_name = if server == "biorxiv" {
 				"bioRxiv"
 			} else {
 				"medRxiv"
 			};
-			Done::new(markdown(server, server_name, &doi, paper), server)
+			Done::new(markdown(server, server_name, &doi, requested_version.as_deref(), paper), server)
 				.title(str_of(paper, "title").unwrap_or("Untitled Preprint"))
 				.note(format!("Fetched via {server_name} API"))
 				.finish()
@@ -45,7 +55,13 @@ fn open(url: &Url, _: &Context) -> Option<Action> {
 	)
 }
 
-fn markdown(server: &str, server_name: &str, doi: &str, paper: &Value) -> String {
+fn markdown(
+	server: &str,
+	server_name: &str,
+	doi: &str,
+	requested_version: Option<&str>,
+	paper: &Value,
+) -> String {
 	let mut md = format!("# {}\n\n", str_of(paper, "title").unwrap_or("Untitled Preprint"));
 	if let Some(authors) = str_of(paper, "authors") {
 		let _ = writeln!(md, "**Authors:** {authors}");
@@ -80,8 +96,12 @@ fn markdown(server: &str, server_name: &str, doi: &str, paper: &Value) -> String
 	md.push_str(str_of(paper, "abstract").unwrap_or("No abstract available."));
 	md.push('\n');
 	md.push_str("\n---\n\n## Links\n\n");
-	let _ = writeln!(md, "- [View on {server_name}](https://www.{server}.org/content/{paper_doi})");
-	let _ = writeln!(md, "- [PDF](https://www.{server}.org/content/{paper_doi}.full.pdf)");
+	let content_id = match requested_version {
+		Some(version) => format!("{paper_doi}v{version}"),
+		None => paper_doi.to_owned(),
+	};
+	let _ = writeln!(md, "- [View on {server_name}](https://www.{server}.org/content/{content_id})");
+	let _ = writeln!(md, "- [PDF](https://www.{server}.org/content/{content_id}.full.pdf)");
 	if let Some(jatsxml) = str_of(paper, "jatsxml") {
 		let _ = writeln!(md, "- [JATS XML]({jatsxml})");
 	}
@@ -110,9 +130,9 @@ mod tests {
 	}
 
 	#[test]
-	fn a_preprint_reads_the_details_api() {
+	fn an_unversioned_preprint_selects_the_latest_version() {
 		let mut requests = Vec::new();
-		let done = run("https://www.biorxiv.org/content/10.1101/2021.10.04.463034v1", |request| {
+		let done = run("https://www.biorxiv.org/content/10.1101/2021.10.04.463034", |request| {
 			requests.push(request.url.clone());
 			Fetched::json(&api())
 		})
@@ -129,6 +149,50 @@ mod tests {
 		assert!(md.starts_with("# AlphaFold Protein Structure Database (v2)\n\n**Version:** 2\n**DOI:** [10.1101/2021.10.04.463034](https://doi.org/10.1101/2021.10.04.463034)\n**Server:** bioRxiv\n\n---\n\n## Abstract\n\nNo abstract available.\n"));
 		assert!(md.contains("## Links\n\n- [View on bioRxiv](https://www.biorxiv.org/content/10.1101/2021.10.04.463034)\n- [PDF](https://www.biorxiv.org/content/10.1101/2021.10.04.463034.full.pdf)\n"));
 		assert!(!md.contains("JATS XML"));
+	}
+
+	#[test]
+	fn a_versioned_preprint_preserves_the_requested_version() {
+		for url in [
+			"https://www.biorxiv.org/content/10.1101/2021.10.04.463034v1",
+			"https://www.biorxiv.org/content/10.1101/2021.10.04.463034v1.full",
+			"https://www.biorxiv.org/content/10.1101/2021.10.04.463034v1.full.pdf",
+		] {
+			let mut requests = Vec::new();
+			let done = run(url, |request| {
+				requests.push(request.url.clone());
+				Fetched::json(&api())
+			})
+			.unwrap();
+			assert_eq!(requests, [
+				"https://api.biorxiv.org/details/biorxiv/10.1101/2021.10.04.463034/na/json"
+			]);
+			assert_eq!(
+				(done.method, done.title.as_deref()),
+				("biorxiv", Some("AlphaFold Protein Structure Database"))
+			);
+			let md = &done.markdown;
+			assert!(md.contains("**Version:** 1\n"));
+			assert!(md.contains(
+				"**DOI:** [10.1101/2021.10.04.463034](https://doi.org/10.1101/2021.10.04.463034)\n"
+			));
+			assert!(md.contains(
+				"## Abstract\n\nAlphaFold DB provides open access to protein structure predictions.\n"
+			));
+			assert!(md.contains(
+				"## Links\n\n- [View on bioRxiv](https://www.biorxiv.org/content/10.1101/2021.10.04.463034v1)\n- [PDF](https://www.biorxiv.org/content/10.1101/2021.10.04.463034v1.full.pdf)\n- [JATS XML](https://www.biorxiv.org/content/10.1101/2021.10.04.463034v1.full.xml)\n"
+			));
+		}
+	}
+
+	#[test]
+	fn a_missing_requested_version_falls_through() {
+		assert_eq!(
+			run("https://www.biorxiv.org/content/10.1101/2021.10.04.463034v99", |_| {
+				Fetched::json(&api())
+			}),
+			None
+		);
 	}
 
 	#[test]
@@ -157,17 +221,38 @@ mod tests {
 
 	#[test]
 	fn medrxiv_urls_use_the_medrxiv_api() {
+		let medrxiv_api = json!({ "collection": [
+			{
+				"title": "Clinical Trial Preprint",
+				"version": "1",
+				"medrxiv_doi": "10.1101/2021.01.01.21249302",
+				"server": "medRxiv"
+			},
+			{
+				"title": "Clinical Trial Preprint (v2)",
+				"version": "2",
+				"medrxiv_doi": "10.1101/2021.01.01.21249302",
+				"server": "medRxiv"
+			}
+		] });
 		let mut requests = Vec::new();
 		let done = run("https://www.medrxiv.org/content/10.1101/2021.01.01.21249302v1", |request| {
 			requests.push(request.url.clone());
-			Fetched::json(&api())
+			Fetched::json(&medrxiv_api)
 		})
 		.unwrap();
 		assert_eq!(requests, [
 			"https://api.medrxiv.org/details/medrxiv/10.1101/2021.01.01.21249302/na/json"
 		]);
 		assert_eq!(done.method, "medrxiv");
+		assert!(done.markdown.contains("**Version:** 1\n"));
+		assert!(done.markdown.contains(
+			"**DOI:** [10.1101/2021.01.01.21249302](https://doi.org/10.1101/2021.01.01.21249302)\n"
+		));
 		assert!(done.markdown.contains("**Server:** medRxiv"));
+		assert!(done.markdown.contains(
+			"## Links\n\n- [View on medRxiv](https://www.medrxiv.org/content/10.1101/2021.01.01.21249302v1)\n- [PDF](https://www.medrxiv.org/content/10.1101/2021.01.01.21249302v1.full.pdf)\n"
+		));
 		assert_eq!(done.notes, ["Fetched via medRxiv API"]);
 	}
 
