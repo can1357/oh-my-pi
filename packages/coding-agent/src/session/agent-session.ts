@@ -334,7 +334,7 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
-import { resolveApproval } from "../tools/approval";
+import { resolveApproval, resolveToolTier } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
 import {
@@ -365,6 +365,8 @@ import {
 } from "../tools/resolve";
 import { toolCommandDispatches } from "../tools/tool-commands";
 import { PROPOSE_COMMAND_NAME, REJECT_COMMAND_NAME } from "../tools/details/resolve";
+import { resolveTernPane } from "../tools/browser/tern/kind";
+import { sideTernUsages } from "../tools/side-tern";
 import { supportsExternalThinking } from "../tools/think";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
@@ -1819,6 +1821,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#sideStreamFn: StreamFn;
 	/** Fresh tool slates for side turns that may read (`EphemeralTurnOptions.readTools`); shared with advisors. */
 	readonly #sideTools: AdvisorToolFactory | undefined;
+	readonly #sideTernTool: AgentSessionConfig["sideTernTool"];
 	readonly #sideToolContext: AgentSessionConfig["sideGetToolContext"];
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
 	#inheritance: AgentSessionConfig["inheritance"];
@@ -3278,6 +3281,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#persistentThinking = config.persistentThinking;
 		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
 		this.#sideTools = config.sideTools;
+		this.#sideTernTool = config.sideTernTool;
 		this.#sideToolContext = config.sideGetToolContext;
 		this.#onPayload = config.onPayload;
 		this.rawSseDebugBuffer = config.rawSseDebugBuffer ?? new RawSseDebugBuffer();
@@ -14477,6 +14481,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return { steering, followUp };
 	}
 
+	async withdrawQueuedInput(): Promise<RestoredQueuedMessage[]> {
+		const { steering, followUp } = this.clearQueue({ forInterrupt: true });
+		return [...steering, ...followUp];
+	}
+
 	/** Number of messages that can wake a session, plus advisor cards parked for abort replay.
 	 *  Untriggered hidden next-turn context rides with the next prompt, so it is not queued work for
 	 *  hasPendingMessages()/RPC or the empty-submit abort gate. */
@@ -17844,17 +17853,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
 		if (args.readTools && args.tools === false)
 			throw new Error("readTools needs the tool catalog; omit tools: false.");
-		// Only names the factory can build: the reminder never offers a tool that would not run.
+		// Only names the factory can build and main declares: the reminder never offers a tool that would not
+		// run, or whose schema the request does not carry.
 		// Only side turns that may read pay for the factory's name probe.
 		const buildable = new Set(args.readTools ? this.#sideTools?.names() : undefined);
-		const toolNames = (args.readTools?.names ?? []).filter(name => buildable.has(name));
-		const toolRounds =
-			this.#sideTools && toolNames.length > 0 ? (args.readTools?.maxRounds ?? Number.POSITIVE_INFINITY) : 0;
+		const declared = new Set(this.agent.state.tools.map(tool => tool.name));
+		const toolNames = (args.readTools?.names ?? []).filter(name => buildable.has(name) && declared.has(name));
+		const ternActions = args.readTools?.tern === "actions";
+		const ternTool = args.readTools?.tern && declared.has("bash") ? this.#sideTernTool?.(ternActions) : undefined;
+		const toolRounds = toolNames.length > 0 || ternTool ? (args.readTools?.maxRounds ?? Number.POSITIVE_INFINITY) : 0;
 		const reminder =
 			toolRounds > 0
 				? prompt.render(sideChannelReadToolsReminder, {
 						tools: toolNames.join(", "),
 						rounds: Number.isFinite(toolRounds) ? toolRounds : undefined,
+						tern: ternTool ? sideTernUsages(ternActions) : undefined,
+						actions: ternActions,
+						pane: resolveTernPane()?.pane,
 					})
 				: sideChannelNoToolsReminder;
 		const snapshot = this.#buildEphemeralSnapshot(
@@ -17932,8 +17947,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		assertEphemeralTurnReady();
 		// A fresh slate per turn: its tool session, not main's, keeps what the calls record.
-		const slate = toolRounds > 0 ? this.#sideTools?.create(new Set(toolNames)) : undefined;
+		const slate = toolRounds > 0 && toolNames.length > 0 ? this.#sideTools?.create(new Set(toolNames)) : undefined;
 		const sideTools = new Map(slate?.tools.map(tool => [tool.name, tool]));
+		if (ternTool) sideTools.set(ternTool.name, ternTool);
 		const roundMessages: Message[] = [];
 		try {
 			for (let round = 0; ; round++) {
@@ -17976,7 +17992,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				}
 				assistantMessage = roundMessage;
-				if (!roundMessage || !slate || round > toolRounds) break;
+				if (!roundMessage || sideTools.size === 0 || round > toolRounds) break;
 				const calls = roundMessage.content.filter(block => block.type === "toolCall");
 				// The main loop's rules: a call Cursor already resolved in-stream never runs again, and a reply cut
 				// off by the token limit may carry truncated arguments, so neither starts another round.
@@ -18032,8 +18048,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Runs one side-turn tool call from the turn's own slate; a tool outside it is refused. Errors come back as
-	 * the call's result, like the main loop's. Images reach only a model that reads them.
+	 * Runs one side-turn tool call from the turn's own slate; a tool outside it is refused, and so is a call that
+	 * does more than read (an `lsp` rename, a `read` of a URL that acts). Errors come back as the call's result,
+	 * like the main loop's. Images reach only a model that reads them.
 	 */
 	async #runSideTool(
 		call: ToolCall,
@@ -18052,10 +18069,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		try {
 			const context = this.#sideToolContext?.(toolCall);
+			// The side context declares main's tools, `i` included: a harness intent, not an argument.
+			const toolArgs = validateToolCall([tool], {
+				...call,
+				arguments: extractIntent(call.arguments, tool).strippedArgs,
+			});
+			if (resolveToolTier(tool, toolArgs, context) !== "read") {
+				return sideToolResult(call, `This ${call.name} call does more than read; a side turn cannot run it.`);
+			}
 			const result = await tool.execute(
 				call.id,
-				// The side context declares main's tools, `i` included: a harness intent, not an argument.
-				validateToolCall([tool], { ...call, arguments: extractIntent(call.arguments, tool).strippedArgs }),
+				toolArgs,
 				// The caller's cancel (Esc on a /btw answer) stops a running call too, not only the next round.
 				callerSignal ? AbortSignal.any([callerSignal, abort.signal]) : abort.signal,
 				undefined,
