@@ -122,6 +122,8 @@ export interface RetainOptions extends HindsightRequestOptions {
 	documentId?: string;
 	async?: boolean;
 	tags?: string[];
+	/** Extraction strategy override; the bank's default applies when unset. */
+	strategy?: string;
 	updateMode?: UpdateMode;
 }
 
@@ -240,6 +242,16 @@ export interface GetMentalModelOptions extends HindsightRequestOptions {
 	detail?: MentalModelDetail;
 }
 
+/** A bank's resolved configuration; only the fields omp reads are typed. */
+export interface BankConfigResponse {
+	config: {
+		/** Named extraction overrides a retain item may select with `strategy`. */
+		retain_strategies?: Record<string, unknown> | null;
+		[key: string]: unknown;
+	};
+	[key: string]: unknown;
+}
+
 export class HindsightError extends Error {
 	statusCode?: number;
 	details?: unknown;
@@ -269,6 +281,7 @@ export interface HindsightClientApi {
 	recall(bankId: string, query: string, options?: RecallOptions): Promise<RecallResponse>;
 	reflect(bankId: string, query: string, options?: ReflectOptions): Promise<ReflectResponse>;
 	createBank(bankId: string, options?: CreateBankOptions): Promise<BankProfileResponse>;
+	getBankConfig(bankId: string, options?: HindsightRequestOptions): Promise<BankConfigResponse>;
 	listMemories(bankId: string, options?: ListMemoriesOptions): Promise<ListMemoriesResponse>;
 	listDocuments(bankId: string, options?: ListDocumentsOptions): Promise<ListDocumentsResponse>;
 	getDocument(bankId: string, documentId: string): Promise<DocumentResponse | null>;
@@ -328,6 +341,7 @@ export class HindsightApi implements HindsightClientApi {
 			metadata: options?.metadata,
 			documentId: options?.documentId,
 			tags: options?.tags,
+			strategy: options?.strategy,
 			updateMode: options?.updateMode,
 		});
 
@@ -426,6 +440,15 @@ export class HindsightApi implements HindsightClientApi {
 				},
 				signal: options.signal,
 			},
+		);
+	}
+
+	async getBankConfig(bankId: string, options?: HindsightRequestOptions): Promise<BankConfigResponse> {
+		return this.#request<BankConfigResponse>(
+			"GET",
+			`/v1/default/banks/${encodeURIComponent(bankId)}/config`,
+			"getBankConfig",
+			{ signal: options?.signal },
 		);
 	}
 

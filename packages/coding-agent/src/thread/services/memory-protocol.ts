@@ -8,6 +8,7 @@
  */
 import type { RecallResult } from "@oh-my-pi/pi-mnemopi";
 import type {
+	BankConfigResponse,
 	BankProfileResponse,
 	CreateBankOptions,
 	CreateMentalModelOptions,
@@ -66,6 +67,7 @@ export type HindsightClientProtocol = {
 	recall: RpcMethod<[bankId: string, query: string, options?: RecallOptions], RecallResponse>;
 	reflect: RpcMethod<[bankId: string, query: string, options?: ReflectOptions], ReflectResponse>;
 	createBank: RpcMethod<[bankId: string, options?: CreateBankOptions], BankProfileResponse>;
+	getBankConfig: RpcMethod<[bankId: string, options?: HindsightRequestOptions], BankConfigResponse>;
 	listMemories: RpcMethod<[bankId: string, options?: ListMemoriesOptions], ListMemoriesResponse>;
 	listDocuments: RpcMethod<[bankId: string, options?: ListDocumentsOptions], ListDocumentsResponse>;
 	getDocument: RpcMethod<[bankId: string, documentId: string], DocumentResponse | null>;

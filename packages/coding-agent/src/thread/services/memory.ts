@@ -38,6 +38,7 @@ const serveHindsightClient: RpcServe<HindsightApi, HindsightClientProtocol> = {
 	recall: (client, bankId, query, options) => client.recall(bankId, query, options),
 	reflect: (client, bankId, query, options) => client.reflect(bankId, query, options),
 	createBank: (client, bankId, options) => client.createBank(bankId, options),
+	getBankConfig: (client, bankId, options) => client.getBankConfig(bankId, options),
 	listMemories: (client, bankId, options) => client.listMemories(bankId, options),
 	listDocuments: (client, bankId, options) => client.listDocuments(bankId, options),
 	getDocument: (client, bankId, documentId) => client.getDocument(bankId, documentId),

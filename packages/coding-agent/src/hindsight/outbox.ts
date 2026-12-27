@@ -5,6 +5,7 @@ import { isEnoent, logger, sanitizeText, tryAcquireFileLock, withFileLock } from
 import type { MemoryWriteScope } from "../memory-backend/global-scope";
 import { redactMemorySecrets } from "../memory-backend/redact";
 import { writeFileAtomically } from "../utils/atomic-file";
+import { resolveTranscriptStrategy } from "./bank";
 import { type HindsightClientApi, HindsightError, type RetainResponse } from "./client";
 
 const QUARANTINE_DIR = "quarantine";
@@ -426,9 +427,13 @@ export class HindsightOutbox {
 		result.quarantined += await this.#quarantine(invalid);
 		if (groups.size === 0) return;
 		await this.#options.ensureBank();
+		const { client, bankId } = this.#options;
+		const transcriptStrategy = pending.some(({ event }) => event.documentId !== undefined)
+			? await resolveTranscriptStrategy(client, bankId)
+			: undefined;
 		for (const group of groups.values()) {
 			for (let start = 0; start < group.length; start += BATCH_SIZE) {
-				if (!(await this.#deliverBatch(group.slice(start, start + BATCH_SIZE), result))) {
+				if (!(await this.#deliverBatch(group.slice(start, start + BATCH_SIZE), result, transcriptStrategy))) {
 					result.kept = (await eventFiles(this.#dir)).length;
 					return;
 				}
@@ -454,10 +459,10 @@ export class HindsightOutbox {
 	}
 
 	/** Sends the still-current events of `batch`; returns false when a retryable failure should stop this drain. */
-	async #deliverBatch(read: Pending[], result: DrainResult): Promise<boolean> {
+	async #deliverBatch(read: Pending[], result: DrainResult, transcriptStrategy: string | undefined): Promise<boolean> {
 		const batch = await this.#current(read);
 		if (batch.length === 0) return true;
-		const outcome = await this.#send(batch);
+		const outcome = await this.#send(batch, transcriptStrategy);
 		if (typeof outcome !== "string" && "accepted" in outcome) {
 			await this.#options.onAccepted?.(outcome.accepted);
 			await this.#acknowledge(batch);
@@ -474,7 +479,7 @@ export class HindsightOutbox {
 		}
 		// One refused item fails the whole request; resend singly so only refused items are quarantined.
 		for (const pending of batch) {
-			if (!(await this.#deliverBatch([pending], result))) return false;
+			if (!(await this.#deliverBatch([pending], result, transcriptStrategy))) return false;
 		}
 		return true;
 	}
@@ -494,7 +499,7 @@ export class HindsightOutbox {
 		});
 	}
 
-	async #send(batch: Pending[]): Promise<SendOutcome> {
+	async #send(batch: Pending[], transcriptStrategy: string | undefined): Promise<SendOutcome> {
 		try {
 			const response = await this.#options.client.retainBatch(
 				this.#options.bankId,
@@ -505,6 +510,7 @@ export class HindsightOutbox {
 					metadata: { session_id: event.sessionId },
 					tags: event.tags.length > 0 ? event.tags : undefined,
 					documentId: event.documentId ?? event.id,
+					strategy: event.documentId === undefined ? undefined : transcriptStrategy,
 					updateMode: "replace",
 				})),
 				{ async: true },
