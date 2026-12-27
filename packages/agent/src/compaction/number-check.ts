@@ -50,6 +50,11 @@ const LEAD =
 const FENCE = /^(`{3,}(?!.*`)|~{3,})/;
 /** An inline code span. */
 const CODE_SPAN = /(`+)[^`].*?\1/g;
+/**
+ * Digits grouped by spaces or apostrophes (`10 000`, `CHF1'500'000`, `3.141 592`). They may be one number or several
+ * in a row (`run 12 500 times`, `step 3 128 000 rows`), so they are not read at all.
+ */
+const SPACED = /(?<!\p{N}|\d[.,])(?:\d{1,3}|\d+[.,]\d{3})(?:[\p{Zs}'\u2019]\d{3}(?:[.,]\d{3})?)+(?!\d)/gu;
 
 const FIX_OLD = /^\s*OLD:[ \t]?(.*)$/;
 const FIX_NEW = /^\s*NEW:[ \t]?(.*)$/;
@@ -64,7 +69,7 @@ interface NumberToken {
 
 /**
  * The numbers `text` states, in order. Code is quoted, not stated: fenced blocks and inline
- * code spans are skipped, as are list and heading numbering.
+ * code spans are skipped, as are {@link SPACED} digits and list and heading numbering.
  */
 function numberTokens(text: string): NumberToken[] {
 	const tokens: NumberToken[] = [];
@@ -87,9 +92,11 @@ function numberTokens(text: string): NumberToken[] {
 			fence = marker;
 			continue;
 		}
-		const code = [...line.matchAll(CODE_SPAN)].map(span => [span.index, span.index + span[0].length]);
+		const skipped = [CODE_SPAN, SPACED].flatMap(pattern =>
+			[...line.matchAll(pattern)].map(span => [span.index, span.index + span[0].length]),
+		);
 		for (const { index, 0: number } of line.matchAll(STATED)) {
-			if (index < lead || code.some(([start, end]) => index >= start && index < end)) continue;
+			if (index < lead || skipped.some(([start, end]) => index >= start && index < end)) continue;
 			tokens.push({ index: lineStart + index, text: number, line, lineIndex });
 		}
 	}

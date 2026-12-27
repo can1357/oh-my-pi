@@ -411,6 +411,7 @@ What the check does not catch:
 - A wrong sign: `-45` is checked as `45`, since the input may write it as `45 deletions(-)`.
 - A wrong single digit, since the input may spell it out or show that many things.
 - Numbers in or joined to a word (`IPv6`, `v22.1`, `HTTP/2`, `3.13rc1`, commit hashes), and everything after the first number of a ratio, range, time or date written without spaces (`912/917`, `120-126`, `2024–25`, `14:05`, `2026-12-27`).
+- Digits the summary groups by spaces or apostrophes (`10 000`, `1'500'000`), since they may also be separate numbers in a row (`run 12 500 times`).
 - Numbers in fenced code blocks and inline code, and a line's own number (`2. step`, `- [ ] 3. step`, `### 1.2 Scope`).
 - A separator that is wrong or that the input does not have: `4.5` is kept when the input shows `45`, `4/5` or `4-5`, `1.234` when it shows `1,234`, and `12,500` when it shows `run 12 500 times`.
 - A packed list made of numbers the input shows apart.

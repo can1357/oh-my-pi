@@ -482,6 +482,22 @@ describe("compaction.numberCheck", () => {
 		expect(blankUnseenNumbers(summary, new SeenNumbers([input]))).toBe(blanked);
 	});
 
+	test.each([
+		["a space", "max 25000 rows", "max 25 000 rows"],
+		["a narrow no-break space", "max 25000 rows", "max 25\u202f000 rows"],
+		["an apostrophe", "max 25000 rows", "max 25'000 rows"],
+		["a typographic apostrophe", "max 25000 rows", "max 25\u2019000 rows"],
+		["several spaces", "1500000 rows", "1 500 000 rows"],
+		["a space before a decimal comma", "total 10000.50", "total 10 000,50"],
+		["a space at both ends of a range", "from 10000 to 12000", "10 000\u201312 000"],
+		["a space after another number", "step 3 wrote 128000 rows", "step 3 128 000 rows"],
+		["a space at the start of a heading", "1000 requests", "## 1 000 requests"],
+		["a space in its fraction", "ratio 3.141592", "ratio 3.141 592"],
+		["an apostrophe after a currency code", "costs CHF10000", "costs CHF10'000"],
+	])("keeps a number the summary groups by %s and checks the rest of the line", (_label, input, summary) => {
+		expect(blankUnseenNumbers(`${summary}, 4871 pass`, new SeenNumbers([input]))).toBe(`${summary}, ? pass`);
+	});
+
 	test("counts numbers in the definitions of withdrawn and redefined tools", async () => {
 		const tool = (name: string, description: string) => ({ name, description, parameters: Type.Object({}) });
 		const context: Context = {
