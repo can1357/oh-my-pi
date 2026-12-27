@@ -19,8 +19,6 @@ pub const MAX_FEED_PROBES: usize = 2;
 pub const FEED_ITEMS: usize = 10;
 /// A feed body this short holds no items worth reading.
 const MIN_FEED_CHARS: usize = 200;
-/// A wrapper page around a document renders to at most this many lines.
-const WRAPPER_MAX_LINES: usize = 300;
 
 /// First value of a header, by case-insensitive name.
 pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -497,27 +495,6 @@ pub fn usable_markdown(text: &str) -> bool {
 /// A feed body worth rendering.
 pub fn usable_feed(text: &str) -> bool {
 	longer_than(text, MIN_FEED_CHARS)
-}
-
-/// True when most lines are short: a wrapper page around a linked document.
-pub fn is_mostly_short_lines(content: &str) -> bool {
-	let (mut lines, mut short) = (0usize, 0usize);
-	for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
-		lines += 1;
-		if line.chars().nth(39).is_none() {
-			short += 1;
-		}
-	}
-	lines > 10 && short * 10 > lines * 7
-}
-
-/// The linked document a short, short-lined rendering wraps: the first
-/// document link the rendering kept.
-pub fn wrapped_document<'a>(rendered: &str, links: &'a [Url]) -> Option<&'a Url> {
-	if rendered.lines().count() > WRAPPER_MAX_LINES || !is_mostly_short_lines(rendered) {
-		return None;
-	}
-	links.iter().find(|link| rendered.contains(link.as_str()))
 }
 
 #[cfg(test)]

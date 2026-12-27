@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -242,11 +242,11 @@ describe("AgentSession synthetic follow-up marking", () => {
 		await dir.remove();
 	});
 
-	function createSession(delay = 0) {
+	function createSession(onRequest?: () => void) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const mock = createMockModel({
 			handler: async () => {
-				if (delay) await Bun.sleep(delay);
+				onRequest?.();
 				return { content: ["Done"] };
 			},
 		});
@@ -288,8 +288,9 @@ describe("AgentSession synthetic follow-up marking", () => {
 	});
 	it("persists a user-attributed custom prompt with its original submission timestamp", async () => {
 		// Separate the submission instant from the post-provider emission.
-		const { session, sessionManager } = createSession(150);
-		const submittedAt = Date.now();
+		const submittedAt = PROMPT_AT;
+		const { session, sessionManager } = createSession(() => setSystemTime(submittedAt + 150));
+		setSystemTime(submittedAt);
 		try {
 			await session.promptCustomMessage({
 				customType: "collab-prompt",
@@ -301,8 +302,9 @@ describe("AgentSession synthetic follow-up marking", () => {
 			const entry = sessionManager.getEntries().find(entry => entry.type === "custom_message");
 			const entryMs = Date.parse(entry?.timestamp ?? "");
 			// The entry carries the submission instant, not the post-run emission.
-			expect(entryMs - submittedAt).toBeLessThan(50);
+			expect(entryMs).toBe(submittedAt);
 		} finally {
+			setSystemTime();
 			await session.dispose();
 		}
 	});

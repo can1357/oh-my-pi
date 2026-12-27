@@ -1788,6 +1788,29 @@ export function clearInitializationFailure(config: ServerConfig, cwd: string): v
 }
 
 /**
+ * The program to start for `command`. rustup's `rust-analyzer` is a proxy that exports
+ * `RUSTUP_TOOLCHAIN`, which ties every Cargo the server runs to the toolchain of `cwd`: a
+ * checkout that pins another one then fails to load. The program behind it leaves the
+ * choice to each checkout.
+ */
+async function behindRustupProxy(command: string, cwd: string, signal?: AbortSignal): Promise<string> {
+	// A proxy is a link to the `rustup` next to it.
+	const rustup = path.join(path.dirname(command), process.platform === "win32" ? "rustup.exe" : "rustup");
+	const [proxy, target] = await Promise.all(
+		[command, rustup].map(file => fs.stat(file, { bigint: true }).catch(() => undefined)),
+	);
+	if (!proxy || proxy.ino !== target?.ino || proxy.dev !== target.dev) return command;
+	const { exitCode, stdout } = await ptree.exec([rustup, "which", path.basename(command, ".exe")], {
+		cwd,
+		// The proxy itself installs or reports a missing toolchain.
+		env: { ...Bun.env, RUSTUP_AUTO_INSTALL: "0" },
+		signal,
+		allowNonZero: true,
+	});
+	return (exitCode === 0 && stdout.trim()) || command;
+}
+
+/**
  * Environment that activates the Python virtual environment in `dir` (`.venv` or
  * `venv`), as `source <venv>/bin/activate` would. Python servers analyze against the
  * interpreter they find on PATH; pyright does not look for a project venv on its own.
@@ -1868,7 +1891,7 @@ export async function getOrCreateClient(
 	// Create new client with lock
 	const lockToken = Symbol();
 	const clientPromise = (async () => {
-		const baseCommand = config.resolvedCommand ?? config.command;
+		const baseCommand = await behindRustupProxy(config.resolvedCommand ?? config.command, cwd, signal);
 		const baseArgs = config.args ?? [];
 		// Sent in both the daemon open params and `initialize`: a reused shared server
 		// answers `initialize` from cache, so the daemon keys servers on these options.
