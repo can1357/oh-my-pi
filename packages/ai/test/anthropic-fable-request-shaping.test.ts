@@ -367,22 +367,6 @@ describe("Anthropic preserved-thinking request shaping", () => {
 				[["read", READ_TOOL.description, false]],
 			],
 			["without any declared tools", [defined("lookup", "Look up.")], undefined, [["lookup", "Look up.", false]]],
-			[
-				"one with a parameter name Claude refuses is left out",
-				[
-					{
-						type: "tool_addition",
-						name: "odata",
-						definition: {
-							...READ_TOOL,
-							name: "odata",
-							parameters: { type: "object", properties: { $filter: { type: "string" } } },
-						},
-					},
-				],
-				[READ_TOOL],
-				[["read", READ_TOOL.description, false]],
-			],
 		])("fold into the plain list of a custom endpoint: %s", async (_, changes, tools, expected) => {
 			const payload = await send(changes, tools);
 
@@ -412,6 +396,137 @@ describe("Anthropic preserved-thinking request shaping", () => {
 			expect(payload.messages?.at(-1)?.content).toMatchObject([
 				{ type: "tool_addition", tool: { type: "tool_definition", definition: { description: "newer" } } },
 			]);
+		});
+	});
+
+	describe("a caller's tool definition with a parameter name Claude refuses", () => {
+		const schema = { type: "object", properties: {} };
+		const refusedSchema = { type: "object", properties: { $filter: { type: "string" } } };
+		const lookup = { name: "lookup", input_schema: schema, defer_loading: true };
+		const refused = (name: string): AnthropicToolChange => ({
+			type: "tool_addition",
+			name,
+			definition: { name, description: name, parameters: refusedSchema },
+		});
+		const searched = [
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "server_tool_use",
+						id: "srvtoolu_1",
+						name: "tool_search_tool_regex",
+						input: { pattern: "lookup" },
+					},
+					{
+						type: "tool_search_tool_result",
+						tool_use_id: "srvtoolu_1",
+						content: {
+							type: "tool_search_tool_search_result",
+							tool_references: [{ type: "tool_reference", tool_name: "lookup" }],
+						},
+					},
+					{ type: "text", text: "ok" },
+				],
+			},
+			{ role: "user", content: "b" },
+		];
+		const endpoints: Array<[string, Partial<ModelSpec<"anthropic-messages">>, boolean]> = [
+			["the official endpoint", { baseUrl: "https://api.anthropic.com" }, true],
+			["a custom endpoint", { baseUrl: "https://proxy.example" }, false],
+			[
+				"a custom endpoint that takes tool changes",
+				{ baseUrl: "https://proxy.example", compat: { supportsMidConversationToolChanges: true } },
+				true,
+			],
+			[
+				"Cloudflare AI Gateway",
+				{ provider: "cloudflare-ai-gateway", baseUrl: "https://gateway.ai.cloudflare.com/v1/acct/gw/anthropic" },
+				true,
+			],
+		];
+		const send = async (
+			spec: Partial<ModelSpec<"anthropic-messages">>,
+			tools: Array<Record<string, unknown>>,
+			toolChanges: AnthropicToolChange[],
+			history: Array<Record<string, unknown>> = [],
+		) => {
+			const { context } = parseRequest({
+				model: "claude-opus-5-6",
+				max_tokens: 1024,
+				tools,
+				messages: [{ role: "user", content: "a" }, ...history],
+			});
+			context.messages.push({
+				role: "developer",
+				content: [],
+				providerPayload: { type: "anthropicMessage", toolChanges },
+				timestamp: 1,
+			});
+			const payload = await withOfficialEndpoint(() =>
+				capturePayload(
+					makeAnthropicModel("claude-opus-5-6", spec),
+					{ isOAuth: false, toolChoice: "auto" },
+					context,
+				),
+			);
+			expect(JSON.stringify(payload)).not.toContain("$filter");
+			return {
+				tools: payload.tools?.map(tool => [tool.name, tool.defer_loading === true]),
+				last: payload.messages?.at(-1),
+				toolChoice: payload.tool_choice?.type,
+			};
+		};
+
+		it.each(endpoints)("leaves a declared, searched tool as declared on %s", async (_, spec, carried) => {
+			const { tools, last } = await send(
+				spec,
+				[{ name: "read", input_schema: schema }, lookup],
+				[refused("lookup")],
+				searched,
+			);
+
+			// Without the block, the plain list itself makes the tool active.
+			expect(tools).toEqual([
+				["read", false],
+				["lookup", carried],
+			]);
+			expect(last).toMatchObject(
+				carried
+					? {
+							role: "system",
+							content: [{ type: "tool_addition", tool: { type: "tool_reference", name: "lookup" } }],
+						}
+					: { role: "user" },
+			);
+		});
+
+		it.each(endpoints)("is left out with its change when nothing else defines the tool on %s", async (_, spec) => {
+			const { tools, last, toolChoice } = await send(
+				spec,
+				[{ name: "read", input_schema: schema }],
+				[refused("odata"), { type: "tool_removal", name: "odata" }],
+			);
+
+			expect(tools).toEqual([["read", false]]);
+			expect(last?.role).toBe("user");
+			expect(toolChoice).toBe("auto");
+		});
+
+		it.each(endpoints)("leaves no list of only deferred tools on %s", async (_, spec) => {
+			const odata = { name: "odata", input_schema: refusedSchema };
+
+			expect((await send(spec, [odata, lookup], [{ type: "tool_addition", name: "odata" }])).tools).toEqual([
+				["lookup", false],
+			]);
+		});
+
+		it.each(endpoints)("sends no tool_choice when no tool is left on %s", async (_, spec) => {
+			const { tools, last, toolChoice } = await send(spec, [], [refused("odata")]);
+
+			expect(tools ?? []).toEqual([]);
+			expect(last?.role).toBe("user");
+			expect(toolChoice).toBeUndefined();
 		});
 	});
 

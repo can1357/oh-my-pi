@@ -4379,6 +4379,40 @@ function claudeServesTool(tool: Tool): boolean {
 	return served;
 }
 
+/**
+ * `context` without what Claude refuses ({@link claudeServesTool}). A refused definition in a caller's tool change
+ * is ignored: the change refers to the tool as defined before, or goes too when nothing else defines it.
+ */
+function withoutRefusedTools(context: Context, model: Model<"anthropic-messages">): Context {
+	const served = new Set<string>();
+	const refused = new Set<string>();
+	const serves = (tool: Tool): boolean => {
+		const isServed = claudeServesTool(tool);
+		(isServed ? served : refused).add(tool.name);
+		return isServed;
+	};
+	let tools = context.tools?.filter(serves);
+	const inactiveTools = context.inactiveTools?.filter(serves);
+	const messages = context.messages.map(message => {
+		if (message.role !== "developer" || message.providerPayload?.type !== "anthropicMessage") return message;
+		const payload = message.providerPayload;
+		if (!payload.toolChanges) return message;
+		const toolChanges: AnthropicToolChange[] = [];
+		for (const change of payload.toolChanges) {
+			const { type, name } = change;
+			const isRefused = type === "tool_addition" && change.definition !== undefined && !serves(change.definition);
+			if (served.has(name) || !refused.has(name)) toolChanges.push(isRefused ? { type, name } : change);
+		}
+		return toolChanges.length > 0
+			? { ...message, providerPayload: { ...payload, toolChanges } }
+			: withoutCallerToolChanges([message], model)[0]!;
+	});
+	if (refused.size === 0) return context;
+	// The API rejects a declaration whose tools are all deferred.
+	if (tools?.every(tool => tool.deferLoading)) tools = tools.map(tool => ({ ...tool, deferLoading: undefined }));
+	return { ...context, tools: tools ?? [], inactiveTools, messages };
+}
+
 function buildParams(
 	model: Model<"anthropic-messages">,
 	context: Context,
@@ -4405,13 +4439,7 @@ function buildParams(
 		claudeCodeTurn,
 	} = buildOptions;
 	// Other hosts of this API set their own name rules, so only Claude models lose the tool.
-	if (model.identity.class === "anthropic") {
-		context = {
-			...context,
-			tools: context.tools?.filter(claudeServesTool),
-			inactiveTools: context.inactiveTools?.filter(claudeServesTool),
-		};
-	}
+	if (model.identity.class === "anthropic") context = withoutRefusedTools(context, model);
 	const definesInline = toolRedefinition(model) === "any" && !disableInlineTools;
 	// What this request may replay, without mutating the shared model: a session-learned unsigned-thinking
 	// demotion, and tool definitions only where the endpoint takes them.
@@ -4569,18 +4597,15 @@ function buildParams(
 	if (!suppressToolsForNone && !definesInline) {
 		toolPlan.tools = declareCallerDefinitions(toolPlan.tools, context.messages);
 	}
-	let foldedToNone = false;
 	if (toolPlan.tools?.length && !model.compat.supportsMidConversationToolChanges) {
 		toolPlan.tools = foldCallerToolChanges(
-			// A definition the caller sent in a tool change is only declared here.
-			model.identity.class === "anthropic" ? toolPlan.tools.filter(claudeServesTool) : toolPlan.tools,
+			toolPlan.tools,
 			context.messages,
 			experimentalBetasDisabled(model),
 			wireMessages,
 			name =>
 				encodeAnthropicToolName(name, isOAuthToken, model.compat.escapeBuiltinToolNames, useUmansGatewayWebSearch),
 		);
-		foldedToNone = toolPlan.tools.length === 0;
 	}
 	const tools = suppressToolsForNone
 		? undefined
@@ -4683,8 +4708,9 @@ function buildParams(
 	}
 	if (anthropicSendsFastMode(model.provider, model.compat, options?.serviceTier)) params.speed = "fast";
 
-	// `tool_choice` without tools is a 400: folding the caller's removals can leave none.
-	const toolChoice = suppressToolsForNone || foldedToNone ? undefined : options?.toolChoice;
+	// `tool_choice` without tools is a 400: refused tools and the caller's removals can leave none.
+	const leftWithoutTools = toolPlan.tools?.length === 0 && !wireMessages.some(definesToolInline);
+	const toolChoice = suppressToolsForNone || leftWithoutTools ? undefined : options?.toolChoice;
 	if (toolChoice) {
 		if (typeof toolChoice === "string") {
 			params.tool_choice = { type: toolChoice };
