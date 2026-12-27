@@ -529,6 +529,7 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
 			messages,
 			tools: declaredTools(context.tools),
 			inactiveTools: model.api === "anthropic-messages" ? declaredTools(context.inactiveTools) : undefined,
+			supersededTools: declaredTools(context.supersededTools),
 		}),
 	);
 }

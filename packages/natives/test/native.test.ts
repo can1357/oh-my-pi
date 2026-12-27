@@ -591,9 +591,9 @@ try {
 					latestByPath.set(match.path, Math.max(latestByPath.get(match.path) ?? -Infinity, match.mtime ?? 0));
 				},
 			);
-			await Bun.sleep(10);
 			expect(result.matches).toHaveLength(maxResults);
-			expect(latestByPath.size).toBeGreaterThan(0);
+			// Callbacks may land after the scan resolves; one that never lands fails on the test timeout.
+			while (!result.matches.every(match => latestByPath.has(match.path))) await Bun.sleep(1);
 			const reconstructed = [...latestByPath]
 				.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
 				.slice(0, maxResults)

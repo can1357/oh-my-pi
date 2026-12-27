@@ -2821,7 +2821,17 @@ export function kiloModelManagerOptions(config?: ProviderConfig): ModelManagerOp
 		withoutBundledReferences: true,
 		config,
 		skipPublishedEffortLadders: true,
-		mapModel: (entry, defaults) => ({ ...defaults, cost: perTokenPricingCost(entry.pricing) }),
+		mapModel: (entry, defaults) => {
+			const model = { ...defaults, cost: perTokenPricingCost(entry.pricing) };
+			// The list describes only models omp has no window for; bundled rows keep their request budgets.
+			if (getBundledModel("kilo", defaults.id)?.contextWindow) return model;
+			return {
+				...model,
+				input: toInputCapabilities(isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined),
+				contextWindow: toPositiveNumber(entry.context_length, null),
+				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), null),
+			};
+		},
 	});
 }
 
@@ -4698,7 +4708,17 @@ export function nanoGptModelManagerOptions(config?: ProviderConfig): ModelManage
 							defaults,
 							resolveReference(defaults.id),
 						);
-						return { ...mapped, cost: { ...mapped.cost, ...perMillionPricingCost(entry.pricing, mapped.cost) } };
+						// `vision` adds images to a model omp does not bundle; a bundled row keeps its own modalities.
+						const addsImages =
+							isRecord(entry.capabilities) &&
+							entry.capabilities.vision === true &&
+							!mapped.input.includes("image") &&
+							!getBundledModel("nanogpt", defaults.id);
+						return {
+							...mapped,
+							input: addsImages ? [...mapped.input, "image"] : mapped.input,
+							cost: { ...mapped.cost, ...perMillionPricingCost(entry.pricing, mapped.cost) },
+						};
 					},
 					filterModel: (_entry, model) => {
 						const match = NANO_GPT_THINKING_SUFFIX_RE.exec(model.id);
