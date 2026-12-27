@@ -452,6 +452,27 @@ describe("TernTab", () => {
 		]);
 	});
 
+	it("reads the whole page once the document being parsed has a <body>", async () => {
+		let arrived = false;
+		const document = { readyState: "loading", querySelector: () => (arrived ? {} : null) };
+		daemon = await startFakeDaemon(op => {
+			if (op.op === "open") return OPEN;
+			if (op.op === "events") return blankLoad();
+			const source = String(op.function);
+			if (source.includes("__ompTernKit")) return { ok: { value: { value: arrived ? "page" : null } } };
+			if (!source.includes("readyState")) return empty;
+			// The page: the helper's function runs against a stand-in document whose parser reaches `<body>` after it looks.
+			const look: () => unknown = new Function("globalThis", `return (${source});`)({ document });
+			const value = look();
+			arrived = true;
+			return { ok: { value } };
+		});
+		const tab = await openTab(daemon);
+		expect(await tab.text()).toBe("page");
+		arrived = false;
+		expect(await tab.html()).toBe("page");
+	});
+
 	it("closes the PiP of an open that was abandoned before Tern answered", async () => {
 		const opened = Promise.withResolvers<number>();
 		const closed = Promise.withResolvers<unknown>();
