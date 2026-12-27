@@ -80,6 +80,7 @@
 - Killing an `&` job or a subagent now tells the agent once how it ended, with its last output, instead of also listing it as running or completed and sending a completion notice later ([#24422](https://github.com/can1357/oh-my-pi/pull/24422) by [@will-bogusz](https://github.com/will-bogusz))
 - SnapCompact keeps background job results and matching output lines from jobs and services in archived history ([#23394](https://github.com/can1357/oh-my-pi/pull/23394) by [@will-bogusz](https://github.com/will-bogusz))
 - `grep` and `ast_grep` now head matches from web pages with the page's URL instead of a cache file name, and no longer lose matches when two jq filters (`?q=`) read one JSON URL ([#24404](https://github.com/can1357/oh-my-pi/pull/24404) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `commit.draft()` in eval silently drafting the session directory's repository after a cell changed directory into another one; it now names both and asks for an absolute `repo` ([#24463](https://github.com/can1357/oh-my-pi/pull/24463) by [@will-bogusz](https://github.com/will-bogusz))
 ### Added
 
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
