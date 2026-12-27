@@ -21,7 +21,7 @@ import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
-import { loadSkills, type Skill } from "../extensibility/skills";
+import { inheritableSkills, loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
@@ -269,17 +269,25 @@ async function narrowedSkills(
 	discovery: { cwd: string; settings: Settings; extensionRoots: EffectiveExtensionRoots },
 ): Promise<Skill[]> {
 	if (names.length === 0) return [];
-	const kept = new Set(names);
-	const unlisted = new Set(hidden);
 	const { skills } = await loadSkills({
 		...cfgSkills.get(discovery.settings),
 		cwd: discovery.cwd,
 		disabledExtensions: cfgDisabledExtensions.get(discovery.settings),
 		extensionRoots: discovery.extensionRoots,
 	});
-	return skills
-		.filter(skill => kept.has(skill.name))
-		.map(skill => (unlisted.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill));
+	return selectNarrowedSkills(skills, names, hidden);
+}
+
+function selectNarrowedSkills(
+	skills: readonly Skill[],
+	names: readonly string[],
+	hidden: readonly string[] | undefined,
+): Skill[] {
+	const kept = new Set(names);
+	return inheritableSkills(
+		skills.filter(skill => kept.has(skill.name)),
+		new Set(hidden),
+	);
 }
 
 /**
@@ -538,6 +546,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			restrictToolNames: restrictToolNames || undefined,
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
+			// The narrowed skill list is fixed; rules and context files are rediscovered here.
+			inheritContext: parent => ({
+				skills: init.skills && parent.skills && selectNarrowedSkills(parent.skills, init.skills, init.hiddenSkills),
+			}),
 			systemPrompt: () => [...init.systemPrompt],
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.

@@ -337,7 +337,7 @@ Shell loops and bare `sh -c` normally run inside omp’s embedded shell and stop
 
 ### Pipe streams (`proc://<id>/streams`)
 
-`read proc://<id>/streams` lists stdout/stderr (stream 0), captured pipes and redirected files. `read proc://<id>/streams/<n>` reads normalized lines at their absolute offsets. Captured streams retain recent bytes; the source reports lines no longer kept. Redirected streams read the originally opened file. An elapsed `wait` shows the newest complete lines since that reader’s last tail, not a repeatedly sampled log. User-shell and PTY runs are not tapped.
+`read proc://<id>/streams` lists stdout/stderr (stream 0), captured pipes and redirected files. `read proc://<id>/streams/<n>` reads normalized lines at their absolute offsets. Captured streams retain recent bytes; the source reports lines no longer kept. Redirected streams read the originally opened file. An elapsed `wait` shows the newest complete lines since that reader’s last tail, not a repeatedly sampled log. Neither it nor a job's result shows a captured pipe's content; read the stream to see it. User-shell and PTY runs are not tapped.
 
 ### Job widgets
 

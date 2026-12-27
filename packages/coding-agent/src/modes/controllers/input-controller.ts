@@ -409,6 +409,8 @@ export class InputController {
 	#armedBareCommand: { text: string; sessionId: string } | undefined;
 	/** The last Enter, while its message may become an aside: an empty Enter right after it calls `direct` to steer instead. */
 	#asideEnter: { readonly at: number; readonly direct: () => void } | undefined;
+	/** Settles when the last message held as a possible aside may go out; the next one waits for it, so they keep order. */
+	#asideHold: Promise<unknown> = Promise.resolve();
 	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
 	#imagePastes = 0;
 	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
@@ -1803,12 +1805,12 @@ export class InputController {
 				!inputAudios?.length &&
 				!text.startsWith("/") &&
 				!isCommandDraft(text, richText);
-			let doubleEnter: { readonly at: number; readonly pressed: Promise<void> } | undefined;
+			let doubleEnter: { readonly held: Promise<unknown>; readonly pressed: Promise<void> } | undefined;
 			if (canBeAside() && parseQueueShorthand(text) === undefined) {
 				const { promise, resolve } = Promise.withResolvers<void>();
-				const at = Date.now();
-				doubleEnter = { at, pressed: promise };
-				this.#asideEnter = { at, direct: resolve };
+				this.#asideHold = Promise.all([Bun.sleep(DIRECT_DOUBLE_ENTER_MS), this.#asideHold]);
+				doubleEnter = { held: this.#asideHold, pressed: promise };
+				this.#asideEnter = { at: Date.now(), direct: resolve };
 			}
 
 			const runner = this.ctx.session.extensionRunner;
@@ -2052,7 +2054,7 @@ export class InputController {
 					const stage = this.ctx.stageBtwAside?.(spanMessage);
 					const racers: Promise<"direct" | "aside" | "finished" | "stopped">[] = [
 						doubleEnter.pressed.then(() => "direct"),
-						Bun.sleep(Math.max(0, doubleEnter.at + DIRECT_DOUBLE_ENTER_MS - Date.now())).then(() => "aside"),
+						doubleEnter.held.then(() => "aside"),
 					];
 					if (stage) racers.push(stage.runEnded);
 					const outcome = await Promise.race(racers);
@@ -4416,7 +4418,7 @@ export class InputController {
 			// The first registration of a chord wins.
 			if (this.#extensionShortcuts.has(id)) continue;
 			this.#extensionShortcuts.set(id, () => {
-				// Bound once at startup; a live `disabledExtensions` edit may have suspended the owner since.
+				// A live `disabledExtensions` edit may have suspended the owner since.
 				if (!runner.isExtensionActive(shortcut.extensionPath)) return;
 				const ctx = runner.createCommandContext(shortcut.extensionPath);
 				void Promise.try(() => runner.runScoped(() => shortcut.handler(ctx))).catch(err => {
