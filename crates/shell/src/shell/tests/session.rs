@@ -116,7 +116,7 @@ async fn builtins_read_process_substitution_fds() {
 /// reads them. The bytes read ahead for it were missing from what the shell
 /// read meanwhile: `diff - <(…)` compared a stream with a hole in it, and a
 /// loop that starts background commands ended early, both without an error
-/// (#23555). (Outside Linux they still do.)
+/// (#23555).
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_external_that_ignores_its_input_takes_none_of_it() {
@@ -182,6 +182,42 @@ async fn an_external_reads_what_the_shell_left_of_a_shared_input() {
 	.expect("the external reads to the end of its input");
 
 	assert_eq!((result.exit_code, output.as_str()), (Some(0), "a\nb\nc\nd\ne\nf\ng\nh\ni\nsame\n"));
+}
+
+/// The same with Windows programs, whose pipes work differently: `ping` never
+/// reads the input it inherits, `findstr` reads all of it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_externals_share_input_with_the_shell() {
+	let root = std::env::var("SystemRoot")
+		.expect("Windows sets it")
+		.replace('\\', "/");
+	let command = concat!(
+		"idle() { \"$sys/ping.exe\" -n 30 127.0.0.1 <&0 >/dev/null & sleep 0.3; \"$@\"; kill $!; }\n",
+		"count() { local n=0; while read -r x; do n=$((n + 1)); done; echo \"$1 $n\"; }\n",
+		"a=$(seq 60000 | { idle cat; } | cksum)\n",
+		"[ \"$a\" = \"$(seq 60000 | cksum)\" ] && echo same\n",
+		"seq 2000 | { idle count pipe; }\n",
+		"{ idle count here-string; } <<< \"$(seq 2000)\"\n",
+		"seq 60000 | cmp - <(\"$sys/ping.exe\" -n 1 127.0.0.1 >/dev/null; seq 60000) && echo \
+		 identical\n",
+		// The shell takes a line, the external the rest.
+		"printf 'a\\nc\\nb\\n' | { read -r x; echo \"$x\"; \"$sys/findstr.exe\" . | tr -d '\\r'; }\n",
+	);
+	let (result, output) = run_command_capture_within(
+		Duration::from_secs(60),
+		&format!("sys='{root}/System32'\n{command}"),
+		None,
+		None,
+		CancelToken::default(),
+	)
+	.await
+	.expect("the idle externals are killed");
+
+	assert_eq!(
+		(result.exit_code, output.as_str()),
+		(Some(0), "same\npipe 2000\nhere-string 2000\nidentical\na\nc\nb\n")
+	);
 }
 
 /// Every run reads through a cancellable filesystem, and its redirects must
