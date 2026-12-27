@@ -29,6 +29,13 @@ export interface IconPiece {
 	readonly href?: string;
 }
 
+/** How many agents or jobs run: the noun's icon and the count, or words (`3 agents`) when the theme blanks the icon. */
+export interface WorkPiece {
+	readonly noun: "agent" | "job";
+	readonly count: number;
+	readonly s: string;
+}
+
 /** Extension statuses (their SGR kept), joined by a dim dot, in the `s` color. */
 export interface StatusesPiece {
 	readonly statuses: readonly string[];
@@ -51,7 +58,7 @@ export interface BrandPiece {
 }
 
 /** One piece of a segment row. */
-export type LookPiece = TextPiece | IconPiece | StatusesPiece | BrandPiece;
+export type LookPiece = TextPiece | IconPiece | WorkPiece | StatusesPiece | BrandPiece;
 
 /** A segment's terminal look. */
 export type SegLook = {

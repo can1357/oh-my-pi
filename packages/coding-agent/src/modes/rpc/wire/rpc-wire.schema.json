@@ -1274,6 +1274,10 @@
 				"body": {
 					"type": "string",
 					"description": "Message body as the parent wrote it."
+				},
+				"informative": {
+					"type": "boolean",
+					"description": "A progress note or relayed result, not an instruction."
 				}
 			},
 			"required": [

@@ -4,9 +4,10 @@
  * `status` slot.
  *
  * - Natively (role `omp.working`): a `starburst` spinner (a countdown ring
- *   while a retry waits), the elapsed time, a `·`, the label shimmering, a
- *   spacer, an indeterminate bar while compacting, and the stop control
- *   (Stop/Cancel, after its `kbd` when a key interrupts too) whose click sends `interrupt`.
+ *   while a retry waits), the elapsed time (then `· run` and the whole run's
+ *   time when that is given), a `·`, the label shimmering, a spacer, an
+ *   indeterminate bar while compacting, and the stop control (Stop/Cancel,
+ *   after its `kbd` when a key interrupts too) whose click sends `interrupt`.
  * - In a text terminal (`src/ui/styles/dock/working.ts`): a blank row, then
  *   the interrupt key where a spinner would stand (the status line already
  *   spins) and the label shimmering; maintenance runs (compaction, a retry
@@ -14,12 +15,18 @@
  *   right-docked trailer (tok/s, a title) follows when there is room.
  *
  * A function label is live: it is re-read on every terminal frame and once a
- * second natively, and kept to its first line.
+ * second natively, and kept to its first line. A label that draws icons also
+ * brings its words, for the native tooltip, screen readers and anything that
+ * reads the row as plain text. Tern draws the pills' icons in it
+ * (`./working-label.css`), or the theme's symbols when it takes no stylesheets.
  */
 import {
 	type Accessor,
 	computed,
 	type JSXNode,
+	nativeFeature,
+	nativeSupports,
+	nativeTspConnection,
 	onCleanup,
 	type Reactive,
 	read,
@@ -28,10 +35,15 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import type { WorkPart, WorkText } from "../../modes/view-model/overlays/running-subagent-badge";
+import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import "../styles/dock";
 import type { WorkingTerm } from "../styles/dock/working";
 import { kbdKeys } from "@oh-my-pi/pi-tui/theme/keys";
 import { formatTooltipKey } from "../keys/hints";
+import css from "./working-label.css" with { type: "text" };
+
+installNativeStylesheet("omp-working-label", css);
 
 /** A maintenance run in the working row's place: a retry waiting out its delay, or context compaction. */
 export type WorkingVariant =
@@ -60,9 +72,11 @@ export type WorkingShimmer = "classic" | "kitt" | "disabled";
 /** What the working row shows. */
 export interface WorkingSpec {
 	/** The intent (`Working…`), or a live label re-read per frame; compaction's label (`Compacting context…`). Ignored for a retry, which names its attempt. */
-	readonly label: string | (() => string);
+	readonly label: string | (() => string | WorkText);
 	/** Epoch ms the work started: the elapsed origin and the retry countdown's start. */
 	readonly startedAt: number;
+	/** Epoch ms the whole run started, shown as a second time when set. */
+	readonly runStartedAt?: number;
 	readonly variant?: WorkingVariant;
 	/** Key that interrupts (`escape`); undefined hides the key and the cancel hint, and the stop control unless {@link stoppable}. */
 	readonly interruptKey?: string;
@@ -83,6 +97,8 @@ export interface WorkingRowProps {
 	/** Wall clock (ms); the native elapsed age and countdown read it. */
 	readonly now?: () => number;
 	readonly nodeKey?: string;
+	/** Key of the time's node: a new one restarts Tern's count and leaves the rest of the row alone. */
+	readonly timeKey?: string;
 }
 
 /** Native label palette: the default sweep, or the session accent's. */
@@ -92,8 +108,9 @@ const ACCENT_PALETTE = { low: "dim", mid: "accent", high: "accent" } as const;
 const NATIVE_TICK_MS = 500;
 const LIVE_LABEL_MS = 1000;
 
-/** The first line of a label. */
-function oneRow(text: string): string {
+/** The first line of a label, icons drawn. */
+function oneRow(label: string | WorkText): string {
+	const text = typeof label === "string" ? label : label.shown;
 	const end = text.indexOf("\n");
 	return end < 0 ? text : text.slice(0, end);
 }
@@ -132,6 +149,15 @@ export function workingMessage(spec: WorkingSpec, now: number, keyLabel: (key: s
 	return variant?.kind === "compaction" ? `${label}${cancel}` : label;
 }
 
+/** One piece of a drawn label. */
+function labelPart(part: WorkPart, index: number): JSXNode {
+	return typeof part === "string" ? (
+		<el key={`text${index}`} tag="span" text={part} />
+	) : (
+		<icon key={part.icon} name={part.icon} />
+	);
+}
+
 /** See the module docs. */
 export function WorkingRow(props: WorkingRowProps): JSXNode {
 	const spec = props.spec;
@@ -146,11 +172,46 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 		timer.unref?.();
 		onCleanup(() => clearInterval(timer));
 	}
+	// The same text again changes no node: a live label is read every second, and its sweep runs on.
+	// The words count too: a theme may draw agents and jobs alike.
+	const own = computed(
+		() => {
+			tick();
+			return typeof spec.label === "function" ? spec.label() : spec.label;
+		},
+		{
+			equals: (a, b) =>
+				a === b || (typeof a === "object" && typeof b === "object" && a.shown === b.shown && a.words === b.words),
+		},
+	);
 	const label = computed(() => {
+		const text = own();
 		tick();
-		return workingLabel(spec, untrack(now));
+		return workingLabel({ ...spec, label: typeof text === "string" ? text : text.shown }, untrack(now));
 	});
+	const words = computed(() => {
+		const text = own();
+		return typeof text === "string" ? undefined : text.words;
+	});
+	const drawn = computed(() => {
+		const text = own();
+		return typeof text !== "string" && nativeSupports("el") && nativeFeature("styles") ? text.drawn : undefined;
+	});
+	const draws = computed(() => drawn() !== undefined);
+	const drawnClass = (): string => {
+		const still = shimmer === "disabled" || nativeTspConnection()?.reduceMotion() === true;
+		return `omp-working-label${accent() ? " accent" : ""}${still ? "" : ` sweep ${shimmer}`}`;
+	};
 	const age = Math.max(0, untrack(now) - spec.startedAt);
+	const runAge = spec.runStartedAt === undefined ? undefined : Math.max(0, untrack(now) - spec.runStartedAt);
+	// A row of its own: Tern draws an `omp.working.sep` as a line without its text, and on a phone shows only the first time.
+	const run = runAge !== undefined && (
+		<row key="times" gap="sm" align="baseline">
+			<text key="sep" text="·" role="omp.working.sep" />
+			<text key="word" spans={[{ t: "run", s: "muted" }]} wrap="none" />
+			<elapsed key="run-elapsed" age={runAge} format="short" />
+		</row>
+	);
 	const countdown: Accessor<number> = computed(() => {
 		tick();
 		if (variant?.kind !== "retry" || variant.delayMs <= 0) return 0;
@@ -176,6 +237,8 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 		<row
 			key={props.nodeKey}
 			role="omp.working"
+			// On the row: a shimmer names itself after its spans, icon glyphs included.
+			aria={words}
 			align="center"
 			gap="sm"
 			term={term}
@@ -188,13 +251,49 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 			) : (
 				<spinner key="spinner" style="starburst" tone="accent" />
 			)}
-			<elapsed key="elapsed" age={age} format="short" />
+			<elapsed key={props.timeKey ?? "elapsed"} age={age} format="short" />
+			{run &&
+				(() =>
+					nativeSupports("el") && nativeFeature("styles") ? (
+						<el key="run" tag="span" class="omp-working-run">
+							{run}
+						</el>
+					) : (
+						run
+					))}
 			<text key="sep" text="·" role="omp.working.sep" />
-			{shimmer === "disabled" ? (
-				<text key="label" spans={spans} role="omp.working.label" />
-			) : (
-				<shimmer key="label" spans={spans} mode={shimmer} palette={palette} role="omp.working.label" />
-			)}
+			{() =>
+				draws() ? (
+					[
+						// What reads the row as plain text takes the first label: the words.
+						<text key="label" text={words} hidden role="omp.working.label" />,
+						<el
+							key="drawn"
+							tag="span"
+							class={drawnClass}
+							attrs={{ "aria-hidden": "true" }}
+							title={words}
+							role="omp.working.label"
+						>
+							<el key="line" tag="span" class="line">
+								{() => (drawn() ?? []).map(labelPart)}
+							</el>
+						</el>,
+					]
+				) : shimmer === "disabled" ? (
+					<text key="label" text={words} spans={spans} title={words} role="omp.working.label" />
+				) : (
+					<shimmer
+						key="label"
+						text={words}
+						spans={spans}
+						title={words}
+						mode={shimmer}
+						palette={palette}
+						role="omp.working.label"
+					/>
+				)
+			}
 			<row key="fill" grow={1} />
 			{variant?.kind === "compaction" && <progress key="progress" value={null} />}
 			{(spec.interruptKey !== undefined || spec.stoppable) && (

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The working row and Stop button no longer disappear while the host's run waits for background work ([#24551](https://github.com/can1357/oh-my-pi/pull/24551) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

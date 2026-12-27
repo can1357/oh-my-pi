@@ -37,6 +37,7 @@ import {
 	TrayModel,
 	trayKey,
 	WorkingRow,
+	workingMessage,
 	type WorkingSpec,
 } from "../../../src/ui/dock";
 import fixtures from "./native-fixtures.json";
@@ -90,6 +91,21 @@ const working: WorkingSpec = {
 };
 
 describe("working row", () => {
+	test.each(["classic", "disabled"] as const)("a label with icons keeps its words (shimmer %s)", shimmer => {
+		const label = () => ({
+			shown: "Waiting for AG 1, bg 2",
+			words: "Waiting for 1 agent and 2 jobs",
+			drawn: ["Waiting for ", { icon: "users" as const }, "1, ", { icon: "job" as const }, "2"],
+		});
+		const row = described(() => <WorkingRow spec={{ ...working, shimmer, label }} now={() => NOW} />);
+		expect(row.p?.aria).toBe("Waiting for 1 agent and 2 jobs");
+		expect(row.c?.find(node => node.key === "label")?.p).toMatchObject({
+			spans: [{ t: "Waiting for AG 1, bg 2", s: "muted" }],
+			text: "Waiting for 1 agent and 2 jobs",
+			title: "Waiting for 1 agent and 2 jobs",
+		});
+		expect(workingMessage({ ...working, label }, NOW, key => key)).toBe("Waiting for AG 1, bg 2");
+	});
 	const cases: [keyof typeof fixtures, () => JSXNode][] = [
 		["working", () => <WorkingRow spec={working} now={() => NOW} />],
 		[
@@ -466,6 +482,8 @@ describe("todo", () => {
 describe("job lines", () => {
 	const line = (id: string, extra: Partial<JobLine> = {}): JobLine => ({
 		id,
+		generation: 1,
+		live: () => true,
 		name: `${id} name`,
 		label: `${id} label`,
 		tail: `${id} tail`,
@@ -482,7 +500,7 @@ describe("job lines", () => {
 				click: `jobs.open=${id}`,
 				menu: [
 					{ id: `jobs.open=${id}`, label: "Show job details" },
-					{ id: `jobs.cancel=${id}`, label: "Cancel job", danger: true },
+					{ id: `jobs.cancel=1:${id}`, label: "Cancel job", danger: true },
 				],
 			},
 			align: "center",
@@ -559,10 +577,33 @@ describe("job lines", () => {
 				type: "action",
 				key: "",
 				act: "jobs.cancel",
-				value: "queued",
+				value: "1:queued",
 				mods: [],
 			});
 			expect(model.lines().map(job => job.id)).toEqual(["building"]);
+			dispose();
+		});
+	});
+
+	test("a menu left open cancels neither a later job under its id nor one that ended since the lines were drawn", () => {
+		const model = new JobLinesModel();
+		let running = true;
+		const cancelled: string[] = [];
+		model.onCancel = id => cancelled.push(id);
+		model.lines.set([line("pool", { live: () => running })]);
+		createRoot(dispose => {
+			const root = resolveChildren(<JobLines model={model} />)()[0]!;
+			const menu = root.children()[0]!.props() as { actions: { menu: { id: string }[] } };
+			const act = menu.actions.menu.find(entry => entry.id.startsWith("jobs.cancel"))!.id;
+			const pick = () => root.handlers.onAction?.(act, { type: "action", key: "", act, mods: [] });
+			running = false;
+			pick();
+			model.lines.set([line("pool", { generation: 2 })]);
+			pick();
+			expect(cancelled).toEqual([]);
+			model.lines.set([line("pool")]);
+			pick();
+			expect(cancelled).toEqual(["pool"]);
 			dispose();
 		});
 	});

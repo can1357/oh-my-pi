@@ -403,6 +403,8 @@ export class SessionFocusController {
 		});
 		if (generation !== this.#attachGeneration) return undefined;
 		this.ctx.eventController.restorePendingToolResults();
+		// A prompt taken during the replay is drawn by it and its own start dropped: the row's time still follows it.
+		if (this.ctx.working === "turn") this.ctx.ensureWorkingRow();
 
 		// Read and queued in one tick: every event up to `liveRead` runs before the restore, every
 		// later one after it.

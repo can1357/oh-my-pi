@@ -101,7 +101,11 @@ export const messageDefs = {
 	},
 
 	ParentIrc: doc(
-		{ from: doc("string", "Sending parent agent id."), body: doc("string", "Message body as the parent wrote it.") },
+		{
+			from: doc("string", "Sending parent agent id."),
+			body: doc("string", "Message body as the parent wrote it."),
+			"informative?": doc("boolean", "A progress note or relayed result, not an instruction."),
+		},
 		"Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope.",
 	),
 	UserMessage: {

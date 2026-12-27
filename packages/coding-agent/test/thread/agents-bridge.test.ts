@@ -93,11 +93,18 @@ describe("agent bridging across subagent workers", () => {
 		const runStates: string[] = [];
 		remote.subscribeRunState(state => runStates.push(state));
 		const events: string[] = [];
-		remote.subscribe(event => events.push(event.type));
+		const promptTimes: (number | undefined)[] = [];
+		remote.subscribe(event => {
+			events.push(event.type);
+			// The state patch must precede the event: the working row reads the time as it handles the prompt.
+			if (event.type === "message_start" && event.message.role === "user") promptTimes.push(remote.lastPromptAt);
+		});
 
 		const prompting = remote.prompt("hello from main");
 		await waitFor(() => remote.isStreaming && ref.status === "running");
 		expect(remote.runStartedAt).toBeNumber();
+		await waitFor(() => promptTimes.length > 0);
+		expect(promptTimes[0]).toBeGreaterThanOrEqual(remote.runStartedAt!);
 
 		await probe.openGate();
 		expect(await prompting).toBe(true);

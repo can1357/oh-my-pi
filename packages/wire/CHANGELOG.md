@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `runStartedAt` and `lastPromptAt` to the collaboration `SessionState` API, `sentAt` to the `welcome` and `state` frames for reading those times on another clock, and `isTerminal` to the `agent_end` event ([#24551](https://github.com/can1357/oh-my-pi/pull/24551) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

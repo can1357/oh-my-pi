@@ -880,6 +880,24 @@ describe("TermBackend main surface", () => {
 		expect(render()).toEqual(["a", "b"]);
 	});
 
+	it("keeps a bottom sheet's footer and a centered sheet's first row on a screen shorter than the dock", () => {
+		const sheet = ["title", "one", "two", "three", "footer"];
+		const shown = (anchor: "bottom" | "center"): string[] => {
+			const { render, driver } = mount(
+				() => ({
+					dock: <rows lines={["d1", "d2", "d3", "d4", "d5"]} />,
+					layer: <rows term={{ anchor }} lines={sheet} />,
+				}),
+				{ rows: 3 },
+			);
+			return render()
+				.slice(-driver.rows)
+				.map(row => Bun.stripANSI(row).trim());
+		};
+		expect(shown("bottom").at(-1)).toContain("footer");
+		expect(shown("center")[0]).toContain("title");
+	});
+
 	it("anchors a full-width sheet to the screen's bottom rows, under a transcript that leaves room", () => {
 		const open = signal(true);
 		const { driver, render } = mount(() => ({

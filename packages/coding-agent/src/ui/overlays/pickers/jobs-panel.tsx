@@ -1,8 +1,9 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The background jobs sheet: one tab per job, with facts, command and
- * output, and a live widget for the selected job. A tab can cancel its
- * running job without switching to it.
+ * output, and a live widget for the selected job. A tab can stop its running
+ * job without switching to it; the sheet asks first. A subagent's jobs are
+ * listed but only its own session stops them.
  *
  * Until the user picks a source or a command step, the output follows where
  * the command writes now: `just e2e > e2e.log 2>&1` shows `e2e.log` while
@@ -15,7 +16,7 @@
  * The terminal draws the list and the selected job's facts as plain rows
  * (look `omp.jobs.sheet`, `src/ui/styles/pickers/jobs.ts`).
  */
-import { type Accessor, computed, type JSXNode, type KeyEvent, signal, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, batch, computed, type JSXNode, type KeyEvent, signal, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { ShellVisualization } from "@oh-my-pi/pi-natives";
 import type {
@@ -39,17 +40,29 @@ import {
 import { defaultShellVizPreferences, readShellPresentation } from "../../../tools/shell-viz";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import { buildJobTree, type JobTreeAgent, type JobTreeRow } from "../../../modes/view-model/overlays/job-tree";
-import "../../styles/pickers/jobs";
-import type { JobsSheetTerm, JobsTermDetail, JobsTermRow } from "../../styles/pickers/jobs";
+import {
+	type JobsSheetTerm,
+	type JobsTermDetail,
+	type JobsTermRow,
+	type StopAnswer,
+	type StopQuestion,
+	stopAnswerKey,
+	stopQuestion,
+} from "../../styles/pickers/jobs";
+import { shortenEmbeddedPaths } from "../../../utils/render-utils";
 import { JobWidget } from "../../tools/jobs/widget";
 import { stableKey } from "./format";
 import type { SheetAttributes } from "../sheet";
-import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
-import { QuietButton } from "../panels/common";
+import { listKeyId } from "../../../config/keybindings/matchers";
+import { ActionButton, QuietButton } from "../panels/common";
+import { kbdOf } from "../../keys/hints";
+import { countRunningWork, type RunningWork } from "../../../modes/view-model/overlays/running-subagent-badge";
 
 /** One async job as the session snapshots it. */
 export interface JobsPanelJob {
 	readonly id: string;
+	/** Which run this is: a later job can take the id of one that is gone. */
+	readonly generation: number;
 	readonly type: string;
 	readonly status: "running" | "completed" | "failed" | "cancelled";
 	readonly label: string;
@@ -112,6 +125,8 @@ export interface JobsPanelProps {
 	readonly refresh?: Accessor<unknown>;
 	/** Wall clock (ms); default `Date.now`. */
 	readonly now?: () => number;
+	/** Width of the terminal rows the sheet draws; undefined in a native window, which draws its own question. */
+	readonly columns?: Accessor<number | undefined>;
 }
 
 const STATUS_LABEL: Record<JobsPanelJob["status"], string> = {
@@ -141,6 +156,11 @@ function jobAge(job: JobsPanelJob, now: number): number {
 
 function jobTitle(job: JobsPanelJob): string {
 	return job.intent ?? job.label;
+}
+
+/** The job's title on one line, its home paths shortened. */
+function displayTitle(job: JobsPanelJob): string {
+	return shortenEmbeddedPaths(sanitizeDisplaySingleLine(jobTitle(job)));
 }
 
 /** What the output pane shows: the source the user pinned, else the one the command writes now. */
@@ -180,7 +200,7 @@ function shownOutput(sources: readonly OutputSource[], pin: OutputPin | undefine
 interface JobsView {
 	readonly rows: readonly JobTreeRow<JobsPanelJob>[];
 	readonly jobs: readonly JobsPanelJob[];
-	readonly running: number;
+	readonly running: RunningWork;
 }
 
 /** Background jobs opens in a large centered sheet, named for assistive technology. */
@@ -200,6 +220,10 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	let held: JobsPanelJob | undefined;
 	const pin = signal<OutputPin | undefined>(undefined);
 	const preferences = signal<ShellVizPreferences>(defaultShellVizPreferences());
+	/** The job whose stop waits for an answer, as listed when asked: a later run under its id is another job. */
+	const asked = signal<JobsPanelJob | undefined>(undefined);
+	/** The question's highlighted answer, which {@link stopAnswerKey} picks. */
+	const answer = signal<StopAnswer>("keep");
 
 	const snapshot = computed(() => {
 		props.refresh?.();
@@ -210,13 +234,13 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		const { jobs } = snapshot();
 		const selected = selectedId();
 		const listed = [...jobs.running, ...jobs.recent];
-		let running = jobs.running.length;
 		const current = listed.find(job => job.id === selected);
 		if (current) held = current;
-		else if (held && held.id === selected) {
-			listed.push(held);
-			if (held.status === "running") running++;
-		}
+		else if (held && held.id === selected) listed.push(held);
+		const running = countRunningWork(
+			[],
+			listed.filter(job => job.status === "running"),
+		);
 		const rows = buildJobTree(listed, jobs.agents ?? [], jobs.rootId);
 		const selectable: JobsPanelJob[] = [];
 		for (const row of rows) if (row.kind === "job") selectable.push(row.job);
@@ -241,6 +265,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	});
 
 	const select = (id: string | undefined): void => {
+		asked.set(undefined);
 		if (id === undefined || id === selectedId()) return;
 		if (!view().jobs.some(job => job.id === id)) return;
 		held = undefined;
@@ -255,15 +280,58 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		select(next?.id);
 	};
 
-	const cancel = (id: string | undefined): void => {
-		// An evicted job can stay selected for inspection, but cannot be cancelled.
-		if (id !== undefined && snapshot().jobs.running.some(job => job.id === id)) source.cancel?.(id);
+	/** Job `id` when the sheet can stop it: it runs and belongs to the sheet's agent, not to a subagent. */
+	const stoppable = (id: string | undefined): JobsPanelJob | undefined => {
+		if (!source.cancel) return undefined;
+		const { running, rootId } = snapshot().jobs;
+		return running.find(job => job.id === id && (!rootId || job.ownerId === rootId));
+	};
+
+	const question = (id: string): StopQuestion | undefined =>
+		stopQuestion(askedTitle(id), props.columns?.() ?? Number.POSITIVE_INFINITY, answer());
+
+	/** Whether the question about job `id` can be shown: a native window has buttons, terminal rows need the room and the keys. */
+	const askable = (id: string): boolean => props.columns?.() === undefined || question(id) !== undefined;
+
+	/** Id of the {@link asked} job while that run can still be stopped and the question shows which one it is. */
+	const asking = computed(() => {
+		const job = asked();
+		return job && stoppable(job.id)?.generation === job.generation && askable(job.id) ? job.id : undefined;
+	});
+
+	const askStop = (id: string | undefined): void => {
+		batch(() => {
+			answer.set("keep");
+			asked.set(stoppable(id));
+		});
+	};
+
+	const stop = (): void => {
+		const job = asking() === undefined ? undefined : asked();
+		asked.set(undefined);
+		if (!job) return;
+		// The snapshot can be a refresh old and cancelling goes by id: only the run asked about may be stopped.
+		const live = untrack(() => source.load()).running.find(entry => entry.id === job.id);
+		if (!live || live.generation === job.generation) source.cancel?.(job.id);
+	};
+
+	/** Pick the highlighted answer. */
+	const pickAnswer = (): void => {
+		if (answer() === "stop") stop();
+		else asked.set(undefined);
+	};
+
+	const askedTitle = (id: string): string => {
+		const job = view().jobs.find(entry => entry.id === id);
+		return (job && displayTitle(job)) || id;
 	};
 
 	const onAction = (act: string, event: { readonly key: string; readonly value?: unknown }): void => {
 		// The step view's controls arrive as `shell-viz` actions carrying the control's action.
 		if (act === "shell-viz" && typeof event.value === "string") act = event.value;
-		if (act === "close-tab" && typeof event.value === "string") cancel(event.value);
+		if (act === "close-tab" && typeof event.value === "string") askStop(event.value);
+		else if (act === "stop-confirm") stop();
+		else if (act === "stop-cancel") asked.set(undefined);
 		else if (act === "follow") pin.set(undefined);
 		else if (act.startsWith(SOURCE_ACT)) pin.set({ source: act.slice(SOURCE_ACT.length) });
 		else if (act.startsWith(STEP_ACT)) pin.set({ step: act.slice(STEP_ACT.length) });
@@ -271,21 +339,29 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	};
 
 	const onKey = (key: KeyEvent): boolean => {
-		if (matchesSelectCancel(key)) {
-			source.close();
-			return true;
-		}
-		switch (selectKeyId(key)) {
+		switch (listKeyId(key)) {
+			case "escape":
+				if (asking() !== undefined) asked.set(undefined);
+				else source.close();
+				return true;
+			// While the question is open the arrows go to its answer on that side.
 			case "left":
 			case "up":
-				move(-1);
+				if (asking() !== undefined) answer.set("keep");
+				else move(-1);
 				return true;
 			case "right":
 			case "down":
-				move(1);
+				if (asking() !== undefined) answer.set("stop");
+				else move(1);
 				return true;
 			case "x":
-				cancel(selectedId());
+				if (asking() !== undefined && stopAnswerKey() === "x") pickAnswer();
+				else askStop(selectedId());
+				return true;
+			case "enter":
+				if (asking() === undefined) return false;
+				pickAnswer();
 				return true;
 		}
 		return false;
@@ -295,6 +371,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		const { now: at } = snapshot();
 		const { rows, jobs, running } = view();
 		const selected = selectedJob();
+		const stopping = asking();
 		const termRows = rows.map((entry): JobsTermRow => {
 			if (entry.kind === "agent")
 				return { kind: "agent", place: entry, label: sanitizeDisplaySingleLine(entry.agent.id) };
@@ -305,7 +382,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 				status: job.status,
 				type: job.type,
 				age: formatDuration(jobAge(job, at)),
-				label: job.agentId !== undefined && job.intent ? `${job.agentId}: ${job.intent}` : jobTitle(job),
+				label: job.agentId !== undefined && job.intent ? `${job.agentId}: ${displayTitle(job)}` : displayTitle(job),
 			};
 		});
 		return {
@@ -313,15 +390,16 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			running,
 			rows: termRows,
 			selected: selected ? jobs.indexOf(selected) : -1,
+			stoppable:
+				selected !== undefined && stoppable(selected.id) !== undefined && question(selected.id) !== undefined,
+			confirm: stopping === undefined ? undefined : question(stopping),
 			detail: selected ? termDetail(selected, detail(), shown()) : undefined,
 		};
 	});
 
 	const items = computed(() => {
 		const { jobs, now } = snapshot();
-		return view().jobs.map(job =>
-			jobTab(job, now, jobs.rootId, source.cancel !== undefined && jobs.running.includes(job)),
-		);
+		return view().jobs.map(job => jobTab(job, now, jobs.rootId, stoppable(job.id) !== undefined));
 	});
 
 	const shown = computed((): ShownOutput | undefined => {
@@ -360,6 +438,15 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 				)
 			}
 			{() => {
+				const id = asking();
+				if (id === undefined) return null;
+				return (
+					<col key={`confirm-${stableKey(id)}`} role="omp.jobs.detail" reveal="nearest">
+						<StopConfirm title={askedTitle(id)} answer={answer()} />
+					</col>
+				);
+			}}
+			{() => {
 				const job = selectedJob();
 				const output = shown();
 				if (!job || !output) return null;
@@ -371,6 +458,30 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	);
 }
 
+/** The question before a running job is stopped, as `omp ps` asks before a kill. {@link stopAnswerKey} picks the highlighted answer. */
+function StopConfirm(props: { readonly title: string; readonly answer: StopAnswer }): JSXNode {
+	const stopping = props.answer === "stop";
+	const key = stopAnswerKey();
+	const pick = key === undefined ? undefined : kbdOf(key);
+	return (
+		<row key="question" role="omp.app.confirm" tone="error" gap="sm" align="center">
+			<text spans={[{ s: "strong", t: `Stop “${props.title}”?` }]} truncate="end" grow={1} shrink={1} />
+			<ActionButton
+				id="stop-cancel"
+				label="Keep running"
+				tone={stopping ? undefined : "accent"}
+				keys={stopping ? undefined : pick}
+			/>
+			<ActionButton
+				id="stop-confirm"
+				label="Stop"
+				tone={stopping ? "accent" : "error"}
+				keys={stopping ? pick : undefined}
+			/>
+		</row>
+	);
+}
+
 function jobTab(
 	job: JobsPanelJob,
 	now: number,
@@ -378,7 +489,7 @@ function jobTab(
 	cancellable: boolean,
 ): TspTabsProps["items"][number] {
 	const age = formatDuration(jobAge(job, now));
-	const title = sanitizeDisplaySingleLine(jobTitle(job));
+	const title = displayTitle(job);
 	const label = job.ownerId && job.ownerId !== rootId ? `${sanitizeDisplaySingleLine(job.ownerId)}: ${title}` : title;
 	const state = STATUS_LABEL[job.status];
 	return {
@@ -388,8 +499,10 @@ function jobTab(
 		badge: age,
 		tone: STATUS_TONE[job.status],
 		aria: `${label}, ${state}, ${age}`,
-		title: [label, job.caption, `${state} · ${job.type} · ${job.id}`].filter(Boolean).join("\n"),
-		close: cancellable && job.status === "running" ? `Cancel job: ${title}` : undefined,
+		title: [label, job.caption && shortenEmbeddedPaths(job.caption), `${state} · ${job.type} · ${job.id}`]
+			.filter(Boolean)
+			.join("\n"),
+		close: cancellable ? `Stop job: ${title}` : undefined,
 	};
 }
 
@@ -462,7 +575,7 @@ function JobDetail(props: {
 			{facts.length > 0 && <kv role="omp.jobs.facts" layout="inline" items={facts} />}
 			{job.type === "task" && (
 				<col key="about" role="omp.jobs.about" gap="xs">
-					<text role="omp.jobs.title" text={jobTitle(job)} title={jobTitle(job)} wrap="word" />
+					<text role="omp.jobs.title" text={displayTitle(job)} title={displayTitle(job)} wrap="word" />
 					{job.caption && (
 						<text
 							role="omp.jobs.caption"

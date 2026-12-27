@@ -149,6 +149,7 @@ export function emptyMirrorState(): SessionMirrorState {
 	return {
 		isStreaming: false,
 		runStartedAt: undefined,
+		lastPromptAt: undefined,
 		ircWakesPending: false,
 		hasPendingWake: false,
 		ircQueuedFrom: [],
@@ -442,6 +443,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get isStreaming(): boolean {
 		return this.#state.isStreaming;
+	}
+
+	get lastPromptAt(): number | undefined {
+		return this.#state.lastPromptAt;
 	}
 
 	get runStartedAt(): number | undefined {
@@ -1156,6 +1161,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			...this.#state,
 			isStreaming: false,
 			runStartedAt: undefined,
+			lastPromptAt: undefined,
 			pendingWake: false,
 			streamMessage: null,
 		};

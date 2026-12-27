@@ -568,6 +568,7 @@ import {
 	isInterruptReason,
 	titleContextWordCount,
 	isUserAuthoredMessage,
+	isRunPrompt,
 	isUserInterruptAbort,
 	isUserInvokedSkillPrompt,
 	logTurnError,
@@ -1472,6 +1473,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#speculationListeners = new Set<() => void>();
 	/** Epoch ms the current run went `running`; undefined while idle. */
 	#runStartedAt: number | undefined;
+	/** Epoch ms the current run took its last prompt; undefined while idle or when none started it. */
+	#lastPromptAt: number | undefined;
 	/** Bumped at every `agent_start`; lets a late loop end tell it was overtaken by a newer loop. */
 	#runEpoch = 0;
 	/** The last core `agent_end` handed to {@link #endLoop}; a failed maintenance pass ends any other. */
@@ -5347,8 +5350,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#emitRunState(state: "running" | "idle"): void {
-		if (state === "idle") this.#runStartedAt = undefined;
-		else this.#runStartedAt ??= Date.now();
+		if (state === "idle") {
+			this.#runStartedAt = undefined;
+			this.#lastPromptAt = undefined;
+		} else this.#runStartedAt ??= Date.now();
 		for (const listener of this.#runStateListeners) {
 			try {
 				listener(state);
@@ -5738,6 +5743,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!(event.message.role === "user" && (event.message.synthetic || event.message.attribution === "agent"))
 		) {
 			resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
+		}
+		if (
+			event.type === "message_start" &&
+			this.#runStartedAt !== undefined &&
+			isRunPrompt(event.message, this.#agentKind === "sub")
+		) {
+			this.#lastPromptAt = Date.now();
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
@@ -7832,6 +7844,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	get runStartedAt(): number | undefined {
 		return this.#runStartedAt;
+	}
+
+	/** Epoch ms the current run took its last prompt (see {@link isRunPrompt}), not when that was queued. */
+	get lastPromptAt(): number | undefined {
+		return this.#lastPromptAt;
 	}
 
 	/**
@@ -13184,7 +13201,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Set `options.synthetic` to enqueue a hidden developer message (agent-attributed
 	 * by default) instead of a user-attributed follow-up; the plan-approval flow
 	 * uses this to land its execution directive behind a queued user turn without
-	 * flipping advisor auto-resume.
+	 * flipping advisor auto-resume. With `options.userInitiated` as well (a typed
+	 * command's kickoff), it resumes after a user interrupt like a typed follow-up.
 	 */
 	async followUp(text: string, images?: ImageContent[], options?: FollowUpOptions): Promise<void> {
 		if (text.startsWith("/")) {
@@ -13208,10 +13226,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			return;
 		}
-		// Synthetic branch: agent-initiated hidden developer message. Bypass
-		// #queueUserMessage (which clears advisor auto-resume suppression and
-		// enqueues as a user-role message) and place the developer message
-		// directly on the follow-up queue.
+		// Synthetic branch: hidden developer message. Bypass #queueUserMessage (which
+		// clears advisor auto-resume suppression and enqueues as a user-role message)
+		// and place the developer message directly on the follow-up queue. One the user
+		// set off clears what a typed follow-up clears, and no more: #noteUserTurn would
+		// also reset the plan-mode reminder of the turn it queues behind.
+		if (options.userInitiated) {
+			this.#planDecisionAwaitsUser = false;
+			this.#advisors.autoResumeSuppressed = false;
+		}
 		const normalizedImages = await this.#normalizeImagesForModel(images);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text: expand(text) }];
 		if (normalizedImages?.length) {
@@ -13222,11 +13245,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			role: "developer",
 			content,
 			attribution: options.attribution ?? "agent",
-			timestamp: Date.now(),
+			timestamp: submittedAt,
 			// Run-initiating synthetic prompt (e.g. approved-plan execution queued
 			// behind a busy turn): replay uses the marker to clear the preceding
 			// user's prompt anchor, matching the live agent_start clear.
 			synthetic: true,
+			userInitiated: options.userInitiated === true ? true : undefined,
 		};
 		this.agent.followUp(directive);
 		options.onPromptQueued?.([directive]);

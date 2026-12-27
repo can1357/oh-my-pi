@@ -294,9 +294,13 @@ export function buildTimeline(
 	return builder.items;
 }
 
-/** The live verb for the working row and the page tag: the newest running tool, else what the model is doing. */
-export function liveVerb(snapshot: Pick<PanelSnapshot, "activeTools" | "stream" | "streamDone" | "uiRequest">): string {
+/** The snapshot fields that say what a working session is doing. */
+type LiveSnapshot = Pick<PanelSnapshot, "activeTools" | "awaitingWork" | "stream" | "streamDone" | "uiRequest">;
+
+/** The live verb for the working row and the page tag: the newest running tool, else what the run is doing. */
+export function liveVerb(snapshot: LiveSnapshot): string {
 	if (snapshot.uiRequest !== null) return "Waiting for your answer";
+	if (snapshot.awaitingWork) return "Waiting for background work";
 	let newest: ActiveTool | null = null;
 	for (const tool of snapshot.activeTools.values()) {
 		if (newest === null || tool.startedAt >= newest.startedAt) newest = tool;
@@ -315,10 +319,7 @@ export function liveVerb(snapshot: Pick<PanelSnapshot, "activeTools" | "stream" 
  * The working row's label: none while the newest step group is running, whose shimmering step already names the
  * work, else {@link liveVerb}. A pending question always names itself.
  */
-export function workingLabel(
-	items: readonly TimelineItem[],
-	snapshot: Pick<PanelSnapshot, "activeTools" | "stream" | "streamDone" | "uiRequest">,
-): string | null {
+export function workingLabel(items: readonly TimelineItem[], snapshot: LiveSnapshot): string | null {
 	if (snapshot.uiRequest === null) {
 		for (let i = items.length - 1; i >= 0; i--) {
 			const item = items[i];

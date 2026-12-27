@@ -96,8 +96,14 @@ export function StatusHud(props: { readonly model: StatusHudModel; readonly now?
 			{() => {
 				const row = model.current();
 				if (!row) return undefined;
+				// The time is keyed by its start: restarted at the age last sent it would change no prop, and Tern would count on.
 				return row.kind === "working" ? (
-					<WorkingRow spec={row.spec} now={props.now} onInterrupt={() => model.onInterrupt?.()} />
+					<WorkingRow
+						timeKey={`elapsed:${row.spec.startedAt}`}
+						spec={row.spec}
+						now={props.now}
+						onInterrupt={() => model.onInterrupt?.()}
+					/>
 				) : (
 					<RetryHint retryKey={row.retryKey} />
 				);

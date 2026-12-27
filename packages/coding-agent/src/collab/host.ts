@@ -1042,6 +1042,7 @@ export class CollabHost {
 		const welcome = encodeFrame({
 			t: "welcome",
 			proto: COLLAB_PROTO,
+			sentAt: Date.now(),
 			header: snapshot.header,
 			state,
 			agents: this.#snapshotAgents(),
@@ -1314,8 +1315,12 @@ export class CollabHost {
 			return;
 		}
 		const name = peer.name;
-		void this.#ctx.session
-			.abort({ reason: USER_INTERRUPT_LABEL })
+		// A run that only waits for background work ends as the host's own Esc ends it: stopped, not complete.
+		const { eventController, session } = this.#ctx;
+		const stopped = eventController.isAwaitingAsyncWork()
+			? eventController.stopAwaitingAsyncWork()
+			: session.abort({ reason: USER_INTERRUPT_LABEL });
+		void stopped
 			.then(() => {
 				if (!this.#guestTrafficAllowed()) return;
 				this.#ctx.session.emitNotice("info", `${name} interrupted`, "collab");
@@ -1467,6 +1472,8 @@ export class CollabHost {
 			},
 			participants: this.participants,
 			continueShortcuts: [...cfgContinueShortcuts.get(this.#ctx.settings)],
+			runStartedAt: session.runStartedAt,
+			lastPromptAt: session.lastPromptAt,
 		};
 	}
 
@@ -1668,7 +1675,7 @@ export class CollabHost {
 			const json = JSON.stringify(state);
 			if (json !== this.#lastStateJson || compactionSettled || retrySettled) {
 				// A dropped `state` is retried and never becomes the dedupe baseline.
-				if (!this.#broadcast({ t: "state", state }, true)) {
+				if (!this.#broadcast({ t: "state", state, sentAt: Date.now() }, true)) {
 					this.#scheduleStateBroadcast();
 					return;
 				}
