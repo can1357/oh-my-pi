@@ -117,7 +117,7 @@ async fn builtins_read_process_substitution_fds() {
 /// read meanwhile: `diff - <(…)` compared a stream with a hole in it, and a
 /// loop that starts background commands ended early, both without an error
 /// (#23555).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_external_that_ignores_its_input_takes_none_of_it() {
 	// The foreground external gives the background one's feed time to fill.
@@ -158,7 +158,7 @@ async fn an_external_that_ignores_its_input_takes_none_of_it() {
 /// external, which reads once the shell did, finds the rest. So it does when a
 /// builtin reads more than that line and gives the rest back, with a document
 /// the pump had read to its end and with one it had not.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_external_reads_what_the_shell_left_of_a_shared_input() {
 	let root = tempfile::tempdir().expect("scratch directory");
