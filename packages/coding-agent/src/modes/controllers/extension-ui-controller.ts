@@ -1046,6 +1046,7 @@ export class ExtensionUiController {
 						})
 					: undefined;
 			return () => {
+				media.dispose();
 				stopImagePaste?.();
 				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
 				if (signal?.aborted) {
@@ -1099,6 +1100,7 @@ export class ExtensionUiController {
 				() => swipeDeckKeyHints(model),
 			);
 			return () => {
+				media.dispose();
 				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
 				if (signal?.aborted) {
 					const given = givenFormAnswers(form, model.result());

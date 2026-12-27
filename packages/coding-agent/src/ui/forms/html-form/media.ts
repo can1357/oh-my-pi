@@ -6,7 +6,6 @@
  * A card's pictures also decode to a few pixels, which the terminal draws
  * onto the card as characters.
  */
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { signal } from "@oh-my-pi/pi-tui";
@@ -15,6 +14,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { FormBlock, HtmlForm } from "../../../tools/html-form/parse";
 import { decodePixels, type RgbaPixels, readImageHeaderDimensions } from "../../../utils/image-resize";
+import { readBoundedImageFile, readBoundedImageResponse } from "../../../utils/bounded-image-source";
 import {
 	DEFAULT_FIGURE_CELL,
 	type FigureCell,
@@ -68,17 +68,17 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
 	".svg": "image/svg+xml",
 };
 
-async function loadImage(src: string, cwd: string): Promise<{ bytes: Uint8Array; mime: string }> {
+async function loadImage(src: string, cwd: string, signal: AbortSignal): Promise<{ bytes: Uint8Array; mime: string }> {
 	if (/^https?:/i.test(src) || src.startsWith("data:")) {
-		const response = await fetch(src);
+		const response = await fetch(src, { signal });
 		if (!response.ok) throw new Error(`HTTP ${response.status}`);
 		return {
-			bytes: new Uint8Array(await response.arrayBuffer()),
+			bytes: await readBoundedImageResponse(response, signal),
 			mime: response.headers.get("content-type") ?? "image/png",
 		};
 	}
 	const file = src.startsWith("file:") ? new URL(src).pathname : path.resolve(cwd, src);
-	const bytes = new Uint8Array(await fs.readFile(file));
+	const bytes = await readBoundedImageFile(file, signal);
 	return { bytes, mime: MIME_BY_EXT[path.extname(file).toLowerCase()] ?? "image/png" };
 }
 
@@ -106,21 +106,28 @@ export interface FormMediaOptions {
  * the background.
  */
 export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions = {}) {
+	const controller = new AbortController();
+	const loadSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
 	const states = signal<ReadonlyMap<string, MediaState>>(new Map());
 	const set = (key: string, state: MediaState): void => {
+		if (controller.signal.aborted) return;
 		const next = new Map(states.peek());
 		next.set(key, state);
 		states.set(next);
 	};
 	/** Ready `state` gains the pixels of `bytes`; one that does not decode keeps none (the card shows its alt). */
 	const decode = (key: string, state: ReadyMedia, bytes: Uint8Array | undefined): void => {
-		if (!bytes) return;
+		if (!bytes || controller.signal.aborted) return;
 		void trackFigureWork(
 			decodePixels(bytes, CARD_PIXELS).then(
 				pixels => {
-					if (pixels) set(key, { ...state, pixels });
+					if (!controller.signal.aborted && pixels) set(key, { ...state, pixels });
 				},
-				(error: unknown) => logger.debug("Card picture does not decode to pixels", { key, error: String(error) }),
+				(error: unknown) => {
+					if (!controller.signal.aborted) {
+						logger.debug("Card picture does not decode to pixels", { key, error: String(error) });
+					}
+				},
 			),
 		);
 	};
@@ -136,18 +143,22 @@ export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions
 			void trackFigureWork(
 				rasterizeFigure(svg, options.cell ?? DEFAULT_FIGURE_CELL, options.maxRows).then(
 					raster => {
+						if (controller.signal.aborted) return;
 						const rastered = { ...ready, raster };
 						set(key, rastered);
 						if (pixels) decode(key, rastered, getBlob(raster.blob)?.bytes);
 					},
-					() => set(key, { ...ready, raster: null }),
+					() => {
+						if (!controller.signal.aborted) set(key, { ...ready, raster: null });
+					},
 				),
 			);
 		} else if (block.kind === "image") {
 			set(key, { kind: "loading" });
 			void trackFigureWork(
-				loadImage(block.src, cwd).then(
+				loadImage(block.src, cwd, loadSignal).then(
 					({ bytes, mime }) => {
+						if (controller.signal.aborted) return;
 						const size = readImageHeaderDimensions(bytes);
 						const ready: ReadyMedia = {
 							kind: "ready",
@@ -158,8 +169,11 @@ export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions
 						set(key, ready);
 						if (pixels) decode(key, ready, bytes);
 					},
-					(error: unknown) =>
-						set(key, { kind: "failed", message: error instanceof Error ? error.message : String(error) }),
+					(error: unknown) => {
+						if (!controller.signal.aborted) {
+							set(key, { kind: "failed", message: error instanceof Error ? error.message : String(error) });
+						}
+					},
 				),
 			);
 		}
@@ -168,5 +182,5 @@ export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions
 		section.blocks.forEach((block, b) => load(`c${s}.${b}`, block, { pixels: false })),
 	);
 	form.cards.forEach((card, k) => card.blocks.forEach((block, b) => load(`k${k}.${b}`, block, { pixels: true })));
-	return states;
+	return Object.assign(states, { dispose: () => controller.abort() });
 }
