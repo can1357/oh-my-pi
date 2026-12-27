@@ -9,6 +9,7 @@ import {
 	findFreeCdpPort,
 	findReusableCdp,
 	gracefulKillTreeOnce,
+	hasHeadlessSwitch,
 	normalizeAppArgs,
 	ownedChromiumProfile,
 	waitForCdp,
@@ -49,7 +50,7 @@ export type PuppeteerBrowserKind =
 			/** Process-local launch flag; shared browsers use the tab-scoped CDP override instead. */
 			insecure?: boolean;
 	  }
-	| { kind: "spawned"; path: string; args?: string[] }
+	| { kind: "spawned"; path: string; args?: string[]; headed?: boolean }
 	| { kind: "connected"; cdpUrl: string }
 	| RelayKind;
 
@@ -78,6 +79,8 @@ export interface PuppeteerBrowserHandle extends BrowserHandleCommon {
 	/** Lease on the shared Chromium daemon unit this handle uses; released on dispose. */
 	daemonLease?: UnitLease;
 	subprocess?: Subprocess;
+	/** Actual window mode, even when the open that acquired this Chromium did not specify one. */
+	spawnedHeaded?: boolean;
 	stealth: StealthState;
 }
 
@@ -130,6 +133,7 @@ function hasExited(subprocess: Subprocess): boolean {
 interface ParkedSpawnedApp {
 	subprocess: Subprocess;
 	cdpUrl: string;
+	headed?: boolean;
 	ownerId?: string;
 }
 
@@ -183,6 +187,15 @@ export async function killParkedSpawnedApps(ownerId?: string): Promise<number> {
 	return doomed.length;
 }
 
+// Mode constrains reuse, not identity: an open without `headed` must still find the same tab and process.
+function checkSpawnMode(requested: boolean | undefined, running: boolean | undefined): void {
+	if (requested !== undefined && requested !== running) {
+		throw new ToolError(
+			`Chromium is already running ${running ? "with a window" : "headless"} on this profile. Quit it or pass a different --user-data-dir to change window mode.`,
+		);
+	}
+}
+
 /** Adopt the parked app for `key` when it still answers CDP; a dead or unreachable one is killed and dropped. */
 async function adoptParkedSpawnedApp(
 	kind: Extract<PuppeteerBrowserKind, { kind: "spawned" }>,
@@ -190,14 +203,19 @@ async function adoptParkedSpawnedApp(
 ): Promise<PuppeteerBrowserHandle | undefined> {
 	const parked = parkedSpawnedApps.get(key);
 	if (!parked) return undefined;
+	if (hasExited(parked.subprocess)) {
+		parkedSpawnedApps.delete(key);
+		return undefined;
+	}
+	checkSpawnMode(kind.headed, parked.headed);
 	parkedSpawnedApps.delete(key);
-	if (hasExited(parked.subprocess)) return undefined;
 	try {
 		const browser = await connectCdp({ browserURL: parked.cdpUrl });
 		return puppeteerHandle(kind, browser, {
 			cdpUrl: parked.cdpUrl,
 			pid: parked.subprocess.pid,
 			subprocess: parked.subprocess,
+			spawnedHeaded: parked.headed,
 		});
 	} catch (err) {
 		logger.debug("Parked spawned app no longer answers CDP; relaunching", {
@@ -257,7 +275,10 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 	for (;;) {
 		const existing = browsers.get(key);
 		if (existing) {
-			if (isConnected(existing)) return existing;
+			if (isConnected(existing)) {
+				if (kind.kind === "spawned" && "browser" in existing) checkSpawnMode(kind.headed, existing.spawnedHeaded);
+				return existing;
+			}
 			browsers.delete(key);
 			await disposeBrowserHandle(existing, { kill: false });
 			continue;
@@ -412,12 +433,17 @@ async function openSpawnedHandle(
 	let cdpUrl: string;
 	let pid: number;
 	let subprocess: Subprocess | undefined;
+	let spawnedHeaded: boolean | undefined;
 	if (reused) {
+		checkSpawnMode(kind.headed, reused.headed);
+		spawnedHeaded = reused.headed;
 		logger.debug("Reusing existing CDP endpoint for attach", { exe, pid: reused.pid, cdpUrl: reused.cdpUrl });
 		({ cdpUrl, pid } = reused);
 	} else {
 		const port = await findFreeCdpPort();
-		const launchArgs = [...buildSpawnArgs(exe, appArgs), `--remote-debugging-port=${port}`];
+		const launchArgs = buildSpawnArgs(exe, appArgs, kind.headed);
+		launchArgs.push(`--remote-debugging-port=${port}`);
+		spawnedHeaded = !hasHeadlessSwitch(launchArgs);
 		const owned = ownedChromiumProfile(exe, appArgs);
 		if (owned !== null) await seedOwnedProfilePreferences(owned);
 		const child = Bun.spawn([exe, ...launchArgs], {
@@ -445,7 +471,7 @@ async function openSpawnedHandle(
 		if (subprocess) await gracefulKillTreeOnce(subprocess.pid);
 		throw new ToolError(`Connected to ${cdpUrl} but puppeteer.connect failed: ${(err as Error).message}`);
 	}
-	return puppeteerHandle(kind, browser, { cdpUrl, pid, subprocess });
+	return puppeteerHandle(kind, browser, { cdpUrl, pid, subprocess, spawnedHeaded });
 }
 
 async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions): Promise<BrowserHandle> {
@@ -550,7 +576,7 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 		return;
 	}
 	// Left running for reattach, but still omp's: its session's end or process exit terminates it (issue #15953).
-	if (cdpUrl) parkSpawnedApp(handle.key, { subprocess, cdpUrl, ownerId: opts.ownerId });
+	if (cdpUrl) parkSpawnedApp(handle.key, { subprocess, cdpUrl, headed: handle.spawnedHeaded, ownerId: opts.ownerId });
 	else await gracefulKillTreeOnce(subprocess.pid);
 }
 
