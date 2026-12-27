@@ -1010,14 +1010,18 @@ describe("RpcPromptResults with input left queued", () => {
 		const session = fakeSettleSession();
 		const queue = new QueuedMessages(session);
 		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const recorded = new Set<AgentMessage>();
 		const results = new RpcPromptResults(session, frame => frames.push(frame), undefined, {
 			isQueued: (message: AgentMessage) => queue.has(message),
+			isRecordedUnread: (message: AgentMessage) => recorded.has(message),
 			settledWithoutRun: () => void watcher.check(),
 		});
 		return {
 			frames,
 			session,
 			queue,
+			/** Messages that left the queue without a run reading them. */
+			recorded,
 			watcher,
 			results,
 			/** Feeds an event to the prompt results, then to the watcher, as RPC mode does. */
@@ -1143,6 +1147,85 @@ describe("RpcPromptResults with input left queued", () => {
 		results.observe(agentEnd([assistant()]));
 		await flushFrames();
 		expect(frames).toEqual([outcome("Q", "aborted", { sessionSettled: false })]);
+	});
+
+	/** A queued prompt whose end a test drives. */
+	interface QueuedPromptEnd {
+		results: RpcPromptResults;
+		queue: QueuedMessages;
+		recorded: Set<AgentMessage>;
+		ticket: RpcPromptTicket;
+		message: AgentMessage;
+	}
+	/** The run takes the prompt's message off the queue. */
+	const take = ({ results, queue, message }: QueuedPromptEnd): void => {
+		queue.delete(message);
+		results.observe({ type: "message_start", message });
+	};
+	const endings: [string, number, (prompt: QueuedPromptEnd) => void][] = [
+		["a host queue edit takes it back", 1, p => p.results.withdraw(() => p.queue.delete(p.message))],
+		[
+			"it is recorded and no run is coming",
+			1,
+			p => {
+				p.results.settle(p.ticket);
+				take(p);
+				p.recorded.add(p.message);
+				p.results.reportUnread();
+			},
+		],
+		[
+			"a session change drops its message",
+			1,
+			p => {
+				p.results.settle(p.ticket);
+				p.queue.delete(p.message);
+				p.results.abortOpen();
+			},
+		],
+		[
+			"a session change drops its message before it settles",
+			1,
+			p => {
+				p.queue.delete(p.message);
+				p.results.abortOpen();
+			},
+		],
+		["it is dropped before dispatch", 1, p => p.results.dropped(p.ticket)],
+		["it fails before dispatch", 1, p => p.results.fail(p.ticket, "no key")],
+		[
+			"a run reads it and yields",
+			0,
+			p => {
+				p.results.settle(p.ticket);
+				take(p);
+				p.results.observe(agentEnd([assistant()]));
+			},
+		],
+		[
+			"a session change detaches the run that read it",
+			0,
+			p => {
+				p.results.settle(p.ticket);
+				take(p);
+				p.results.abortOpen();
+			},
+		],
+	];
+	test.each(endings)("when %s, a prompt reports once and is given back %i times", async (_name, releases, end) => {
+		const { frames, session, queue, recorded, results, queuePrompt } = createQueueHarness();
+		session.isStreaming = true;
+		const { ticket, message } = queuePrompt("Q");
+		let released = 0;
+		results.onEndedWithoutTurn(ticket, () => released++);
+		end({ results, queue, recorded, ticket, message });
+		// Later endings find the prompt closed.
+		results.settle(ticket);
+		results.dropped(ticket);
+		results.abortOpen();
+		await flushFrames();
+		expect(released).toBe(releases);
+		expect(frames).toHaveLength(1);
 	});
 
 	test("a queued prompt settled on an idle session waits while its message stays queued", async () => {

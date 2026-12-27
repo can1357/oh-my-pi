@@ -1985,11 +1985,13 @@ func (v *InterruptMode) UnmarshalJSON(data []byte) error {
 	return unknownValue("InterruptMode", s)
 }
 
+// How a `prompt` reaches a busy agent: `steer` interrupts the tool batch, `followUp` waits for the run to finish, `aside` joins at the next step boundary without interrupting.
 type StreamingBehavior string
 
 const (
 	StreamingBehaviorSteer    StreamingBehavior = "steer"
 	StreamingBehaviorFollowUp StreamingBehavior = "followUp"
+	StreamingBehaviorAside    StreamingBehavior = "aside"
 )
 
 func (v *StreamingBehavior) UnmarshalJSON(data []byte) error {
@@ -1998,11 +2000,38 @@ func (v *StreamingBehavior) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := StreamingBehavior(s); value {
-	case StreamingBehaviorSteer, StreamingBehaviorFollowUp:
+	case StreamingBehaviorSteer, StreamingBehaviorFollowUp, StreamingBehaviorAside:
 		*v = value
 		return nil
 	}
 	return unknownValue("StreamingBehavior", s)
+}
+
+// Sender of a `prompt` another agent sent through the host: the model reads it as that agent's message, never the user's, and it never runs as a slash command or skill.
+type PromptSource struct {
+	// Id or label of the sending agent, shown to the model as the sender: any non-blank string.
+	From string `json:"from"`
+}
+
+func (v *PromptSource) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "PromptSource", v.decodeFrom)
+}
+
+func (v *PromptSource) decodeFrom(raw map[string]json.RawMessage) error {
+	var out PromptSource
+	d := fieldDecoder{raw: raw, owner: "PromptSource"}
+	d.constant("kind", "agent")
+	d.required("from", &out.From)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v PromptSource) MarshalJSON() ([]byte, error) {
+	type plain PromptSource
+	return encodeObject(plain(v), `"kind":"agent"`, nil)
 }
 
 type QueuedMessageQueue string
@@ -8690,6 +8719,7 @@ type PromptCommand struct {
 	// Images attached to the message.
 	Images            []ImageContent     `json:"images,omitempty"`
 	StreamingBehavior *StreamingBehavior `json:"streamingBehavior,omitempty"`
+	Source            *PromptSource      `json:"source,omitempty"`
 }
 
 // Prompt sends "prompt": Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.
@@ -8774,7 +8804,7 @@ func (c Commands) AbortAndRestoreQueue(ctx context.Context) (AbortAndRestoreQueu
 	return out, err
 }
 
-// AbortAndDeliverQueue sends "abort_and_deliver_queue": Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.
+// AbortAndDeliverQueue sends "abort_and_deliver_queue": Abort the current run and continue it with the queued input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.
 func (c Commands) AbortAndDeliverQueue(ctx context.Context) (AbortAndDeliverQueueResult, error) {
 	var out AbortAndDeliverQueueResult
 	err := c.call(ctx, "abort_and_deliver_queue", nil, 0, &out)

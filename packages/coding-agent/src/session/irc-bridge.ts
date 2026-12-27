@@ -1,4 +1,4 @@
-import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { type IrcMessage } from "../irc/irc-types";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
@@ -39,6 +39,9 @@ export class IrcBridge {
 	 *  they inject at the next step boundary like any record but never cut a `wait` short.
 	 *  A broadcast leg from the recipient's ancestor does interrupt and is not kept here. */
 	readonly #quietRecords = new WeakSet<AgentMessage>();
+	/** Records {@link deliver} built from a bus message, as opposed to agent messages a host queued
+	 *  as asides (an RPC `prompt` with an agent `source`), whose host decides their delivery. */
+	readonly #busMessages = new WeakSet<AgentMessage>();
 
 	readonly #host: IrcBridgeHost;
 	#interrupts: AgentMessage[] = [];
@@ -69,6 +72,11 @@ export class IrcBridge {
 		return this.#peerMessages.has(record);
 	}
 
+	/** Whether `record` arrived over the IRC bus (see {@link #busMessages}). */
+	isBusMessage(record: AgentMessage): boolean {
+		return this.#busMessages.has(record);
+	}
+
 	/** Whether an incoming message can interrupt a wait: anything queued but a peer
 	 *  broadcast or progress note. */
 	hasInterrupts(): boolean {
@@ -92,6 +100,16 @@ export class IrcBridge {
 	/** Whether any undelivered IRC record remains queued. */
 	hasPending(): boolean {
 		return this.hasWakeable() || this.#deferredWakes.length > 0;
+	}
+
+	/** Whether `record` itself is still queued for a turn yet to read it. */
+	isQueued(record: AgentMessage): boolean {
+		return (
+			this.#asides.includes(record) ||
+			this.#idleWakes.includes(record) ||
+			this.#deferredWakes.includes(record) ||
+			this.#interrupts.includes(record)
+		);
 	}
 
 	/** Whether an IRC message from `from` is still queued for a turn yet to run. */
@@ -149,6 +167,44 @@ export class IrcBridge {
 		return records;
 	}
 
+	/**
+	 * Takes records as {@link drainPending} does, for the running loop's aside poll. `onCommit` runs for
+	 * each record the loop puts in its context. A batch the loop gives up before that (an abort or a failed
+	 * follow-up preparation at the stop boundary) returns to the front of its queues.
+	 */
+	takeForRun(options: { keepPeerMessages: boolean }, onCommit: (record: AgentMessage) => void): AgentMessage[] {
+		const interrupts = new Set(this.#interrupts);
+		const taken = this.drainPending(options);
+		const inTransit = new Set(taken);
+		const settle = (record: AgentMessage): void => {
+			inTransit.delete(record);
+			Reflect.deleteProperty(record, ASIDE_MESSAGE_COMMIT);
+			Reflect.deleteProperty(record, ASIDE_MESSAGE_DISCARD);
+		};
+		// The loop discards a batch record by record; the first one returns them all, in order.
+		const discard = (): void => {
+			const records = [...inTransit];
+			for (const record of records) settle(record);
+			this.restorePending({
+				interrupts: records.filter(record => interrupts.has(record)),
+				asides: records.filter(record => !interrupts.has(record)),
+				deferredWakes: [],
+				idleWakes: [],
+			});
+		};
+		for (const record of taken) {
+			const commit = (): void => {
+				settle(record);
+				onCommit(record);
+			};
+			Object.defineProperties(record, {
+				[ASIDE_MESSAGE_COMMIT]: { configurable: true, value: commit },
+				[ASIDE_MESSAGE_DISCARD]: { configurable: true, value: discard },
+			});
+		}
+		return taken;
+	}
+
 	/** Snapshots and discards every queued IRC record — used when a session-boundary transition
 	 *  (new/switch) begins, since an aborted turn skips its final aside poll and would otherwise
 	 *  leak the outgoing transcript's extension/peer content into the next session via the first
@@ -170,7 +226,8 @@ export class IrcBridge {
 		return snapshot;
 	}
 
-	/** Restores a snapshot taken by `clearPending`, for a rolled-back session transition. Merges
+	/** Restores a snapshot taken by `clearPending`, for a rolled-back session transition, or a batch a
+	 *  run gave up ({@link takeForRun}). Merges
 	 *  ahead of whatever queued in the meantime (e.g. an in-flight IRC auto-reply appending while
 	 *  the rolled-back switch's async load/hooks were still running) instead of overwriting it, so
 	 *  those newly arrived records aren't silently discarded — snapshot records precede them since
@@ -300,6 +357,7 @@ export class IrcBridge {
 			attribution: "agent",
 			timestamp: msg.ts,
 		};
+		this.#busMessages.add(record);
 		if (peerMessage) this.#peerMessages.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {

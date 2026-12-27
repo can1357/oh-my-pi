@@ -273,7 +273,7 @@ describe("queued message preparation", () => {
 		for (const view of tracked.views.slice(firstEmpty)) expect(view).toEqual(EMPTY_VIEW);
 	});
 
-	it.each(["abort", "throw", "replace"] as const)(
+	it.each(["abort", "throw", "replace", "edit"] as const)(
 		"restores only owned earlier batches when later preparation ends with %s",
 		async failure => {
 			const { mock, agent } = setup({ steeringMode: "all", followUpMode: "all" });
@@ -302,6 +302,8 @@ describe("queued message preparation", () => {
 			agent.steer(laterSteering);
 			agent.followUp(laterFollowUp);
 			if (failure === "replace") agent.replaceQueues([laterSteering], [laterFollowUp]);
+			// Editing what is still pending leaves the batch the run already took recoverable.
+			if (failure === "edit") agent.replaceQueue("steering", agent.peekSteeringQueue());
 			if (failure !== "throw") agent.abort();
 			release.resolve();
 			await running;

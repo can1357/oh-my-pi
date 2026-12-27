@@ -218,6 +218,18 @@ describe("RPC /loop", () => {
 		expect(await skillTurns(rpc)).toBe(2);
 	}, 30_000);
 
+	test("another agent's prompt never becomes the loop prompt; the user's next one does", async () => {
+		const { rpc } = await start({ script: "idle" });
+		await rpc.promptAndWait("/loop 1");
+		await untilSettled(rpc, "Agent turn", () =>
+			rpc.prompt("status?", undefined, undefined, { kind: "agent", from: "supervisor" }),
+		);
+		expect((await rpc.getState()).loop).toMatchObject({ state: "waiting" });
+
+		await loopEnded(rpc, () => rpc.prompt("task"));
+		expect(await userTexts(rpc)).toEqual(["task", "task"]);
+	}, 30_000);
+
 	test("a prompt its preflight refuses leaves the loop waiting for the next one", async () => {
 		const { rpc } = await start({ script: "idle" });
 		await rpc.promptAndWait("/loop 1");
@@ -359,10 +371,7 @@ describe("RpcLoopController", () => {
 			},
 			begin: async (args, prompt) => {
 				controller.command(args);
-				await controller.capture(prompt, async onReachedAgent => {
-					onReachedAgent();
-					return true;
-				});
+				controller.capture(prompt);
 				controller.observe(agentEnd);
 			},
 		};

@@ -83,6 +83,7 @@ import {
 	assistantTurnProducedOutput,
 	isEmptyAssistantStop,
 	isEmptyErrorTurn,
+	isAgentSourcedPrompt,
 	isUserAuthoredMessage,
 	operatorTitleText,
 } from "./messages";
@@ -237,14 +238,19 @@ function isCutOffAssistant(message: AgentMessage): boolean {
 
 /**
  * The last prompt in `messages[0, end)` that no replayed assistant turn has
- * answered yet: a user prompt, or the operator's `.`/`c` continue directive.
+ * answered yet: a user prompt, one a client sent for another agent, or the
+ * operator's `.`/`c` continue directive.
  */
 function unansweredPrompt(messages: readonly AgentMessage[], end: number): AgentMessage | undefined {
 	for (let index = end - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message.role === "assistant") {
 			if (!isCutOffAssistant(message)) return undefined;
-		} else if (isUserQueuedMessage(message) || (message.role === "developer" && message.userInitiated === true)) {
+		} else if (
+			isUserQueuedMessage(message) ||
+			isAgentSourcedPrompt(message) ||
+			(message.role === "developer" && message.userInitiated === true)
+		) {
 			return message;
 		}
 	}
@@ -4419,7 +4425,8 @@ export class TurnRecovery {
 		const end = conversationEnd(messages);
 		let tail = end;
 		while (tail > 0 && isCutOffAssistant(messages[tail - 1])) tail--;
-		const prompt = unansweredPrompt(messages, tail);
+		// An agent-sourced prompt recorded without a turn trails the conversation, as context does.
+		const prompt = messages.slice(end).findLast(isAgentSourcedPrompt) ?? unansweredPrompt(messages, tail);
 		if (prompt && tail < end) {
 			this.#host.agent.replaceMessages([...messages.slice(0, tail), ...messages.slice(end)]);
 		}

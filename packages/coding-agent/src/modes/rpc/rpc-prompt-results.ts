@@ -39,10 +39,12 @@ interface OpenPrompt {
 	startsAtBegin: number;
 	/** Outcome of the first run started after acceptance, once the agent yielded it. */
 	ownOutcome?: RunOutcome;
-	/** The prompt's own message on the steer or follow-up queue: the last message `onPromptQueued` reported. */
+	/** The prompt's own message on the steer, follow-up or aside queue: the last message `onPromptQueued` reported. */
 	queuedMessage?: AgentMessage;
-	/** Runs when a host queue edit takes {@link queuedMessage} back. */
-	onWithdrawn?: () => void;
+	/** A run took {@link queuedMessage}, or it was recorded in the transcript: its message event was seen. */
+	messageSeen: boolean;
+	/** Undoes what the host took from the prompt (see {@link RpcPromptResults.onEndedWithoutTurn}). */
+	release?: () => void;
 	/** Settled before the yield that carries its work (see {@link RpcPromptResults.observe}). */
 	waiting: boolean;
 	/**
@@ -68,10 +70,12 @@ interface OpenPrompt {
  * A prompt dispatched as a fresh turn owns the first run that starts after it
  * was accepted, so a late `agent_end` from an earlier run never settles it, and
  * it reports that run's yield even while a steer or follow-up stays queued. A
- * prompt queued into a live run (steer/follow-up) resolves while that run
+ * prompt queued into a live run (steer/follow-up/aside) resolves while that run
  * streams and reports at the first yield after its own message left the queue;
  * other queued input does not delay it, and a host queue edit that takes its
- * message back reports it `aborted` (see {@link withdraw}).
+ * message back reports it `aborted` (see {@link withdraw}). A message that left
+ * the queue without a run reading it waits for the run that does, or reports
+ * `aborted` once no run is coming (see {@link reportUnread}).
  */
 export class RpcPromptResults {
 	#agentStarts = 0;
@@ -81,6 +85,7 @@ export class RpcPromptResults {
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
 	readonly #costCapRefusal: (() => CostCapRefusal | undefined) | undefined;
 	readonly #isQueued: ((message: AgentMessage) => boolean) | undefined;
+	readonly #isRecordedUnread: ((message: AgentMessage) => boolean) | undefined;
 	readonly #sessionSettled: (() => boolean) | undefined;
 	readonly #settledWithoutRun: (() => void) | undefined;
 	#refusalAtRunStart: CostCapRefusal | undefined;
@@ -89,8 +94,9 @@ export class RpcPromptResults {
 	 * @param session read for queue state and, at report time, the `sessionSettled` predicate.
 	 * @param scheduledTurn reports a host-scheduled turn not yet admitted (not settled).
 	 * @param hooks.costCapRefusal the session's latest cost-gate refusal; a new one before a prompt's run ends makes its outcome `cost_cap`.
-	 * @param hooks.isQueued whether `message` is still on the steer or follow-up queue; without it, a queued
+	 * @param hooks.isQueued whether `message` is still on the steer, follow-up or aside queue; without it, a queued
 	 *   prompt's own message is not tracked (see {@link queued}).
+	 * @param hooks.isRecordedUnread whether `message` left its queue before any run read it.
 	 * @param hooks.sessionSettled reports whether the session is settled when a `prompt_result` is written,
 	 *   allowing the settle watcher to mark activity when `false` is reported.
 	 * @param hooks.settledWithoutRun a prompt reported without starting a run (refused, aborted before
@@ -104,6 +110,7 @@ export class RpcPromptResults {
 		hooks?: {
 			costCapRefusal?: () => CostCapRefusal | undefined;
 			isQueued?: (message: AgentMessage) => boolean;
+			isRecordedUnread?: (message: AgentMessage) => boolean;
 			sessionSettled?: () => boolean;
 			settledWithoutRun?: () => void;
 		},
@@ -113,6 +120,7 @@ export class RpcPromptResults {
 		this.#scheduledTurn = scheduledTurn;
 		this.#costCapRefusal = hooks?.costCapRefusal;
 		this.#isQueued = hooks?.isQueued;
+		this.#isRecordedUnread = hooks?.isRecordedUnread;
 		this.#sessionSettled = hooks?.sessionSettled;
 		this.#settledWithoutRun = hooks?.settledWithoutRun;
 	}
@@ -124,6 +132,7 @@ export class RpcPromptResults {
 			startsAtBegin: this.#agentStarts,
 			refusalAtBegin: this.#costCapRefusal?.(),
 			waiting: false,
+			messageSeen: false,
 			ownRunStarted: false,
 		});
 		return ticket;
@@ -131,21 +140,26 @@ export class RpcPromptResults {
 
 	/** Drop a ticket whose command was rejected before it was accepted (no `prompt_result` is owed). */
 	discard(ticket: RpcPromptTicket): void {
-		this.#open.delete(ticket);
+		if (this.#open.delete(ticket)) this.#settledWithoutRun?.();
 	}
 
 	/**
-	 * The prompt pushed `messages` onto the steer or follow-up queue (`PromptOptions.onPromptQueued`);
+	 * The prompt pushed `messages` onto the steer, follow-up or aside queue (`PromptOptions.onPromptQueued`);
 	 * its own message is the last. It then reports at the first yield after that message left the
 	 * queue, or `aborted` when {@link withdraw} sees a queue edit take it back.
-	 *
-	 * @param onWithdrawn runs when that edit takes the message back (a loop gives the prompt back)
 	 */
-	queued(ticket: RpcPromptTicket, messages: readonly AgentMessage[], onWithdrawn?: () => void): void {
+	queued(ticket: RpcPromptTicket, messages: readonly AgentMessage[]): void {
 		const open = this.#open.get(ticket);
-		if (!open || !this.#isQueued) return;
-		open.queuedMessage = messages.at(-1);
-		open.onWithdrawn = onWithdrawn;
+		if (open && this.#isQueued) open.queuedMessage = messages.at(-1);
+	}
+
+	/**
+	 * Run `release` once if the prompt ends without a turn that read it, however it ends (a loop that took
+	 * it as its loop prompt gives it back).
+	 */
+	onEndedWithoutTurn(ticket: RpcPromptTicket, release: (() => void) | undefined): void {
+		const open = this.#open.get(ticket);
+		if (open) open.release = release;
 	}
 
 	/**
@@ -160,19 +174,21 @@ export class RpcPromptResults {
 		} else if (
 			this.#session.isStreaming ||
 			this.#agentStarts > open.startsAtBegin ||
-			(open.queuedMessage !== undefined && this.#isQueued?.(open.queuedMessage) === true)
+			(open.queuedMessage !== undefined &&
+				(this.#isQueued?.(open.queuedMessage) === true || this.#isRecordedUnread?.(open.queuedMessage) === true))
 		) {
-			// Queued into a live run, its own run paused for agent-owned follow-up work (e.g. a retry),
-			// or its own message still queued on an idle session (held by an abort).
+			// Queued into a live run, its own run paused for agent-owned follow-up work (e.g. a retry), its
+			// own message still queued on an idle session (held by an abort), or recorded with no run yet.
 			open.waiting = true;
 			open.ownRunStarted = this.#agentStarts > open.startsAtBegin;
 		} else {
 			// Idle with no run since acceptance: the cost gate refused the work, or an
 			// abort won the race before it reached the agent. A prompt that reports its
 			// own drop goes through `dropped()` instead.
-			this.#report(ticket, true, this.#costCapOutcome(open.refusalAtBegin) ?? { status: "aborted" });
-			this.#settledWithoutRun?.();
+			this.#endWithoutTurn(ticket, true, this.#costCapOutcome(open.refusalAtBegin) ?? { status: "aborted" });
 		}
+		// This prompt no longer holds back reportUnread().
+		this.#settledWithoutRun?.();
 	}
 
 	/**
@@ -181,21 +197,17 @@ export class RpcPromptResults {
 	 * that starts or yields later is not its outcome.
 	 */
 	dropped(ticket: RpcPromptTicket, refusal?: CostCapRefusal): void {
-		if (!this.#open.has(ticket)) return;
-		this.#report(ticket, true, refusal === undefined ? { status: "aborted" } : costCapOutcome(refusal));
-		this.#settledWithoutRun?.();
+		this.#endWithoutTurn(ticket, true, refusal === undefined ? { status: "aborted" } : costCapOutcome(refusal));
 	}
 
 	/** The prompt was handled locally without an agent turn. */
 	completeLocal(ticket: RpcPromptTicket): void {
-		this.#report(ticket, false, { status: "completed" });
-		this.#settledWithoutRun?.();
+		this.#endWithoutTurn(ticket, false, { status: "completed" });
 	}
 
 	/** The prompt failed before reaching the agent. */
 	fail(ticket: RpcPromptTicket, message: string): void {
-		this.#report(ticket, false, { status: "error", error: { message, retryable: false } });
-		this.#settledWithoutRun?.();
+		this.#endWithoutTurn(ticket, false, { status: "error", error: { message, retryable: false } });
 	}
 
 	/**
@@ -205,7 +217,9 @@ export class RpcPromptResults {
 	 */
 	abortOpen(): void {
 		for (const [ticket, open] of this.#open) {
-			if (open.waiting) this.#report(ticket, true, { status: "aborted" });
+			// The transition dropped a message no run took; otherwise the run it detached had taken it.
+			if (this.#isUnread(open)) this.#endWithoutTurn(ticket, true, { status: "aborted" });
+			else if (open.waiting) this.#report(ticket, true, { status: "aborted" });
 			// A prompt with no run started since it was accepted was not detached: a
 			// command still running (for example the extension command that made the
 			// change) keeps its ticket for the run it starts in the new session.
@@ -224,15 +238,35 @@ export class RpcPromptResults {
 			if (open.queuedMessage && this.#isQueued?.(open.queuedMessage)) queued.push([ticket, open]);
 		}
 		const result = edit();
-		let withdrawn = false;
 		for (const [ticket, open] of queued) {
-			if (this.#isQueued?.(open.queuedMessage!)) continue;
-			open.onWithdrawn?.();
-			this.#report(ticket, true, { status: "aborted" });
-			withdrawn = true;
+			if (!this.#isQueued?.(open.queuedMessage!)) this.#endWithoutTurn(ticket, true, { status: "aborted" });
 		}
-		if (withdrawn) this.#settledWithoutRun?.();
 		return result;
+	}
+
+	/** Whether an open prompt's own message is still queued, or left its queue with no run having read it yet. */
+	hasUnread(): boolean {
+		for (const { queuedMessage } of this.#open.values()) {
+			if (queuedMessage && (this.#isQueued?.(queuedMessage) || this.#isRecordedUnread?.(queuedMessage))) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * The session is quiet with no run open: every open prompt whose message left its queue without a
+	 * run reading it reports `aborted`. A turn the host scheduled, or an accepted prompt still on its
+	 * way to the agent, may yet read it: nothing reports until that starts a run or is given up.
+	 */
+	reportUnread(): void {
+		if (this.#scheduledTurn?.()) return;
+		const unread: [RpcPromptTicket, OpenPrompt][] = [];
+		for (const [ticket, open] of this.#open) {
+			if (!open.waiting) return;
+			if (open.queuedMessage && this.#isRecordedUnread?.(open.queuedMessage)) unread.push([ticket, open]);
+		}
+		for (const [ticket, open] of unread) {
+			this.#endWithoutTurn(ticket, true, this.#costCapOutcome(open.refusalAtBegin) ?? { status: "aborted" });
+		}
 	}
 
 	/** Track run boundaries; call after the event has been written so `prompt_result` follows its yield. */
@@ -242,6 +276,10 @@ export class RpcPromptResults {
 			this.#refusalAtRunStart = this.#costCapRefusal?.();
 			return;
 		}
+		if (event.type === "message_start") {
+			for (const open of this.#open.values()) if (open.queuedMessage === event.message) open.messageSeen = true;
+			return;
+		}
 		if (this.#open.size === 0) return;
 		if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
@@ -249,6 +287,8 @@ export class RpcPromptResults {
 		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
+			// This yield is an earlier run's: the run that reads the message reports it, or reportUnread() does.
+			if (open.queuedMessage && this.#isRecordedUnread?.(open.queuedMessage)) continue;
 			if (this.#ownsYield(open)) {
 				if (open.waiting) this.#report(ticket, true, outcome);
 				else open.ownOutcome ??= outcome;
@@ -270,11 +310,26 @@ export class RpcPromptResults {
 		return this.#agentStarts > open.startsAtBegin;
 	}
 
+	/** Whether the prompt queued a message that no run took: still queued, recorded without a run, or dropped. */
+	#isUnread({ queuedMessage, messageSeen }: OpenPrompt): boolean {
+		if (!queuedMessage) return false;
+		return (
+			!messageSeen || this.#isQueued?.(queuedMessage) === true || this.#isRecordedUnread?.(queuedMessage) === true
+		);
+	}
+
 	/** The `cost_cap` outcome when the cost gate refused a request after `since`. */
 	#costCapOutcome(since: CostCapRefusal | undefined): RunOutcome | undefined {
 		const refusal = this.#costCapRefusal?.();
 		if (refusal === undefined || refusal === since) return undefined;
 		return costCapOutcome(refusal);
+	}
+
+	/** The one end of a prompt no turn read: gives back what the host took from it, reports it, re-checks settlement. */
+	#endWithoutTurn(ticket: RpcPromptTicket, agentInvoked: boolean, outcome: RunOutcome): void {
+		this.#open.get(ticket)?.release?.();
+		this.#report(ticket, agentInvoked, outcome);
+		this.#settledWithoutRun?.();
 	}
 
 	#report(ticket: RpcPromptTicket, agentInvoked: boolean, outcome: RunOutcome): void {

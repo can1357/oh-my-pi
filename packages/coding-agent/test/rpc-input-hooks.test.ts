@@ -5,7 +5,7 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 
 function userTexts(messages: AgentMessage[]): string[] {
 	return messages.flatMap(message => {
@@ -43,6 +43,26 @@ describe("RPC native input handlers", () => {
 	test("handler-transformed text reaches the agent verbatim", async () => {
 		await client.promptAndWait("transform: raw");
 		expect(userTexts(await client.getMessages())).toEqual(["  transformed by hook\n"]);
+	}, 30_000);
+
+	test("a prompt from an agent source skips the handlers, like a peer agent's message", async () => {
+		const reported = Promise.withResolvers<RpcPromptResultFrame>();
+		const unsubscribe = client.onPromptResult(reported.resolve);
+		try {
+			await client.prompt("consume: status?", undefined, undefined, { kind: "agent", from: "supervisor" });
+			expect(await withTimeout(reported.promise, 10_000, "The prompt never reached the agent")).toMatchObject({
+				agentInvoked: true,
+				status: "completed",
+			});
+		} finally {
+			unsubscribe();
+		}
+		expect(await client.getMessages()).toContainEqual(
+			expect.objectContaining({
+				customType: "irc:incoming",
+				details: { from: "supervisor", message: "consume: status?" },
+			}),
+		);
 	}, 30_000);
 
 	test("a later prompt does not overtake an earlier one whose handler is still running", async () => {

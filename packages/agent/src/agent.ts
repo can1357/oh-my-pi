@@ -1382,12 +1382,15 @@ export class Agent {
 		}
 	}
 
-	#cancelQueuedMessagePreparation(queue: QueuedMessageQueue, restore = false): void {
-		if (!restore) {
-			for (const delivery of this.#queuedMessageDeliveries) {
-				if (delivery.queue === queue) this.#queuedMessageDeliveries.delete(delivery);
-			}
+	/** Forget everything dequeued from `queue`: its live claim, and the batches on their way into the next request. */
+	#discardDequeuedMessages(queue: QueuedMessageQueue): void {
+		for (const delivery of this.#queuedMessageDeliveries) {
+			if (delivery.queue === queue) this.#queuedMessageDeliveries.delete(delivery);
 		}
+		this.#cancelQueuedMessagePreparation(queue);
+	}
+
+	#cancelQueuedMessagePreparation(queue: QueuedMessageQueue, restore = false): void {
 		const claim = this.#queuedMessageClaims[queue];
 		if (!claim) return;
 		delete this.#queuedMessageClaims[queue];
@@ -1698,8 +1701,8 @@ export class Agent {
 	replaceQueues(steering: AgentMessage[], followUp: AgentMessage[]) {
 		this.#steeringQueue = steering.slice();
 		this.#followUpQueue = followUp.slice();
-		this.#cancelQueuedMessagePreparation("steering");
-		this.#cancelQueuedMessagePreparation("followUp");
+		this.#discardDequeuedMessages("steering");
+		this.#discardDequeuedMessages("followUp");
 		this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
 	}
@@ -1710,8 +1713,10 @@ export class Agent {
 	 * The caller's snapshot comes from {@link peekSteeringQueue} /
 	 * {@link peekFollowUpQueue}, which prepend the live claimed batch. Installing
 	 * it while that claim is still live would commit a removed message anyway and
-	 * deliver the surviving claimed prefix twice, so the claim and its pending
-	 * delivery are dropped here exactly as {@link replaceQueues} does.
+	 * deliver the surviving claimed prefix twice, so the claim is dropped here.
+	 * Batches already on their way into the next request are not in that snapshot
+	 * and are still sent, so unlike {@link replaceQueues} this keeps their records
+	 * ({@link peekDeliveringMessages}).
 	 */
 	replaceQueue(queue: "steering" | "followUp", messages: readonly AgentMessage[]): void {
 		if (queue === "steering") {
@@ -1801,14 +1806,14 @@ export class Agent {
 
 	clearSteeringQueue() {
 		this.#steeringQueue = [];
-		this.#cancelQueuedMessagePreparation("steering");
+		this.#discardDequeuedMessages("steering");
 		this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
 	}
 
 	clearFollowUpQueue() {
 		this.#followUpQueue = [];
-		this.#cancelQueuedMessagePreparation("followUp");
+		this.#discardDequeuedMessages("followUp");
 		this.#emitQueueChanged();
 	}
 
@@ -1825,8 +1830,8 @@ export class Agent {
 		this.#steeringQueue = [];
 		this.#followUpQueue = [];
 		this.#liveSteered = [];
-		this.#cancelQueuedMessagePreparation("steering");
-		this.#cancelQueuedMessagePreparation("followUp");
+		this.#discardDequeuedMessages("steering");
+		this.#discardDequeuedMessages("followUp");
 		this.#notifySteeringWaiters();
 		this.clearDeferredToolDirectives();
 		this.#emitQueueChanged();

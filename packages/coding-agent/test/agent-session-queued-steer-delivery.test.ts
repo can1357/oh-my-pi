@@ -456,6 +456,52 @@ describe("AgentSession queued steer delivery", () => {
 		expect(interrupted).toHaveLength(1);
 	});
 
+	const removals: Array<[string, Queue, (session: AgentSession) => unknown]> = [
+		["dequeuing a steer", "steering", s => s.popLastQueuedMessage()],
+		["dequeuing a follow-up", "followUp", s => s.popLastQueuedMessage()],
+		["taking back a queued batch", "steering", s => s.dropQueuedMessages(s.agent.peekSteeringQueue())],
+	];
+	for (const [name, queue, remove] of removals) {
+		it(`${name} keeps the one already on its way to the model listed, and an interrupt gives it back`, async () => {
+			const { session } = createSession([{ content: [PAUSE_CALL] }, "answered", "answered"]);
+			const tool = await pauseTool(session);
+			const delivering = Promise.withResolvers<void>();
+			const releaseDelivery = Promise.withResolvers<void>();
+			// Holds the request that carries the first message after it left the queue, before the request opens.
+			session.agent.addBeforeModelCall(async () => {
+				if (session.agent.peekDeliveringMessages(queue).length === 0) return undefined;
+				delivering.resolve();
+				await releaseDelivery.promise;
+				return undefined;
+			});
+			const run = session.prompt("start");
+			try {
+				await tool.started();
+				const streamingBehavior = queue === "steering" ? "steer" : "followUp";
+				await session.prompt("on its way", { streamingBehavior });
+				await session.prompt("still queued", { streamingBehavior });
+				tool.release();
+				await withTimeout(delivering.promise, 2_000, "the first message was not taken for a request");
+
+				remove(session);
+				const listed = session.getQueuedMessages()[queue];
+				const restored = session.clearQueue({ forInterrupt: true })[queue].map(message => message.text);
+				const aborted = session.abort();
+				releaseDelivery.resolve();
+				await withTimeout(Promise.all([aborted, run]), 2_000, "the interrupted run did not end");
+
+				expect({ listed, restored, recorded: userContents(session) }).toEqual({
+					listed: ["on its way"],
+					restored: ["on its way"],
+					recorded: texts("start"),
+				});
+			} finally {
+				tool.release();
+				releaseDelivery.resolve();
+			}
+		});
+	}
+
 	it("dequeuing an ultrathink prompt mid-stream restores the text and drops its companion notice", async () => {
 		const { session } = createSession(["host answer"]);
 		const { queuedShape, cleared, hasQueuedAfterClear } = await runWithYield(session, async () => {
