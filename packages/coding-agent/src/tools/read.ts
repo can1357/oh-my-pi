@@ -2989,17 +2989,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				}
 			}
 
-			// `bin:main`, `bin:imports`, `bin:main:10-40`: an executable/IDB prefix
-			// routes to a disassembler view; `:raw` keeps the byte-verbatim escape hatch.
-			// Video frame selectors (`:0`) are no line selectors, and a video is no executable.
-			if (question === undefined && !isVideoPath(literalSplit.path)) {
-				const binaryParsed = parseSel(literalSplit.sel);
-				if (!isRawSelector(binaryParsed)) {
-					const binaryView = await resolveBinaryViewPath(this.session, literalSplit.path);
-					if (binaryView) return readBinary(this.session, binaryView, binaryParsed, signal);
-				}
-			}
-
 			const pdfCandidate = literalSplit.sel === undefined ? splitPdfImageReadPath(readPath) : null;
 			pdfImageRead =
 				pdfCandidate && (await probeLiteralPathExists(readPath, this.session.cwd)) === "missing"
@@ -3024,6 +3013,19 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			(isAudioPath(localTarget.path) && parseMediaRange(localTarget.sel) !== null)
 				? { kind: "none" as const }
 				: parseSel(localTarget.sel);
+
+		// `bin:main`, `bin:imports`, `bin:main:10-40`: an executable/IDB prefix
+		// routes to a disassembler view; `:raw` keeps the byte-verbatim escape hatch.
+		if (
+			!rawPathIsLiteral &&
+			!pdfImageRead &&
+			question === undefined &&
+			!isVideoPath(localReadPath) &&
+			!isRawSelector(parsed)
+		) {
+			const binaryView = await resolveBinaryViewPath(this.session, localReadPath);
+			if (binaryView) return readBinary(this.session, binaryView, parsed, signal);
+		}
 
 		let absolutePath = await resolveReadPath(localReadPath, this.session.cwd);
 		let suffixResolution: { from: string; to: string } | undefined;
