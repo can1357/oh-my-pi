@@ -1367,6 +1367,8 @@ async function generateShortSummary(
 	signal?: AbortSignal,
 	options?: SummaryOptions,
 ): Promise<string | undefined> {
+	// Cancellation ends before any request: no short summary starts on an aborted signal.
+	if (signal?.aborted) throw new AIError.AbortError("Short summary aborted", { cause: signal?.reason });
 	const maxTokens = Math.min(512, Math.floor(0.2 * reserveTokens));
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(recentMessages);
 	const conversationText = serializeConversationForSummary(
@@ -2757,6 +2759,8 @@ async function generateTurnPrefixSummary(
 	signal?: AbortSignal,
 	options?: SummaryOptions,
 ): Promise<string> {
+	// Cancellation ends before any request: no turn prefix starts on an aborted signal.
+	if (signal?.aborted) throw new AIError.AbortError("Turn prefix summarization aborted", { cause: signal?.reason });
 	const maxTokens = Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS); // Smaller budget for turn prefix
 
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
