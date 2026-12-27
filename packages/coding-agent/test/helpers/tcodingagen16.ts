@@ -248,6 +248,7 @@ export function createInputContext<C extends object = object, S extends object =
 		handleBtwEscape: vi.fn(() => true),
 		handleTangentEscape: vi.fn(() => false),
 		handleBtwCommand: vi.fn(async (_text: string, _images?: ImageContent[], _display?: string) => true),
+		askBtwWhileWorking: vi.fn(async () => false),
 		handlesBtwBranchKey: vi.fn(() => false),
 		handleBtwBranchKey: vi.fn(async () => true),
 		canBranchBtw: vi.fn(() => false),

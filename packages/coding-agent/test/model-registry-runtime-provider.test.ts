@@ -12,6 +12,9 @@ import {
 	type Model,
 } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
+import { resolveSideTurnCache } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -747,6 +750,34 @@ describe("ModelRegistry runtime provider registration", () => {
 		await expectHeader("anthropic", "X-Source-B-Header", "from-source-b");
 	});
 
+	test("a provider takeover installs the new source's hooks and rules and drops the old source's", () => {
+		const provider = "taken-over-provider";
+		const generateImage: NonNullable<ProviderConfigInput["generateImage"]> = async () => {
+			throw new Error("unused");
+		};
+		const webSearch: NonNullable<ProviderConfigInput["webSearch"]> = async () => {
+			throw new Error("unused");
+		};
+		const config = (extra: ProviderConfigInput) => runtime({ models: [spec("m")], ...extra });
+		const cacheOf = () => resolveSideTurnCache(registry.find(provider, "m")!);
+		register(provider, config({ generateImage, rules: { "side-turn-cache": "turn-end" } }), "ext://a");
+
+		// A rejected takeover leaves the current owner in place.
+		expect(() =>
+			register(provider, config({ stream: streamSimple, rules: { "no-such-directive": 1 } }), "ext://b"),
+		).toThrow("no-such-directive");
+		expect(getProviderHooks(provider)).toEqual({ generateImage });
+		expect(cacheOf()).toBe("turn-end");
+
+		register(provider, config({ stream: streamSimple, webSearch, rules: { "side-turn-cache": "never" } }), "ext://b");
+		expect(getProviderHooks(provider)).toEqual({ stream: streamSimple });
+		expect(registry.getProviderWebSearch(provider)).toBe(webSearch);
+		expect(cacheOf()).toBe("never");
+
+		registry.clearSourceRegistrations("ext://b");
+		expect(getProviderHooks(provider)).toBeUndefined();
+	});
+
 	test("clearSourceRegistrations and syncExtensionSources remove source-scoped API and OAuth providers", () => {
 		const config = oauthConfig("oauth-provider", undefined, { baseUrl: undefined, models: undefined });
 		const expectRegistered = (registered: boolean) => {
@@ -1013,6 +1044,56 @@ describe("ModelRegistry runtime provider registration", () => {
 		if (modelUrl) expect(configured.find("charm-hyper", "glm-5.3")?.baseUrl).toBe(modelUrl);
 		else expect(configured.getAll().some(model => model.provider === "charm-hyper")).toBe(false);
 		expect(configured.getProviderBaseUrl("charm-hyper")).toBe("https://gateway.internal");
+	});
+
+	test("optionalRules skip unknown directives but still reject invalid values", () => {
+		const provider = "optional-rules-provider";
+		const config = (rules: ProviderConfigInput) => runtime({ models: [spec("m")], ...rules });
+		const cacheOf = () => resolveSideTurnCache(registry.find(provider, "m")!);
+
+		register(provider, config({ optionalRules: { "from-a-newer-omp": 1, "side-turn-cache": "never" } }));
+		expect(cacheOf()).toBe("never");
+		register(
+			provider,
+			config({ rules: { "side-turn-cache": "turn-end" }, optionalRules: { "side-turn-cache": "never" } }),
+		);
+		expect(cacheOf()).toBe("turn-end");
+
+		expect(() => register(provider, config({ rules: { "from-a-newer-omp": 1 } }))).toThrow("from-a-newer-omp");
+		expect(() => register(provider, config({ optionalRules: { "side-turn-cache": "sometimes" } }))).toThrow(
+			"sometimes",
+		);
+		registry.unregisterProvider(provider);
+	});
+
+	test("a model's own sideTurnCache and omitMaxOutputTokens beat the provider's rules", () => {
+		const provider = "model-policy-provider";
+		const policies = (target: ModelRegistry) =>
+			getProviderModels(target, provider).map(model => [
+				model.id,
+				resolveSideTurnCache(model),
+				supportsOutputTokenLimit(model),
+			]);
+		const models = [spec("a"), spec("b", { sideTurnCache: "always", omitMaxOutputTokens: false })];
+		const rules = { "side-turn-cache": "never", "omit-max-output-tokens": true };
+		register(provider, runtime({ models, rules }));
+		expect(policies(registry)).toEqual([
+			["a", "never", false],
+			["b", "always", true],
+		]);
+		registry.unregisterProvider(provider);
+
+		const configured = withConfig({
+			[provider]: {
+				...runtime(),
+				models: [spec("a"), spec("b", { sideTurnCache: "turn-end" })],
+				modelOverrides: { a: { sideTurnCache: "never" } },
+			},
+		});
+		expect(policies(configured)).toEqual([
+			["a", "never", true],
+			["b", "turn-end", true],
+		]);
 	});
 
 	describe("auth-gated discovery and the model cache", () => {
