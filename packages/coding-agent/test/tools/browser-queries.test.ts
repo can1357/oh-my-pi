@@ -371,6 +371,14 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 				\`<p>Arrives Friday</p><p hidden>Return label</p>
 				<details><summary>More</summary><b>Customs fee</b></details>\`,
 			);
+			// Deep enough to run a recursive walk out of stack.
+			let deep = outer.shadowRoot;
+			for (let depth = 0; depth < 10_000; depth++) {
+				const wrapper = document.createElement("div");
+				wrapper.style.display = "contents";
+				deep.append(wrapper);
+				deep = wrapper;
+			}
 		}); return null`);
 		// cmux runs the same page script over its socket; answer it from this page.
 		const client = new CmuxSocketClient({ socketPath: "/tmp/unused-shadow-text.sock" });
@@ -384,16 +392,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 		// A slot and a component each show a word in the middle of the first two; the next two are hidden. The pattern
 		// asks for a page without "Hello", which one element of a component alone would satisfy.
 		const absent = ['"Payment successful"', '"Refund sent"', '"Return label"', '"Customs fee"', "/^(?!.*Hello)/s"];
-		const found = await run(`const found = [];
+		const outcomes = await run(`const outcomes = [];
 			for (const text of [${absent.join()}]) {
-				await tab.waitForText(text, { timeout: 200 }).then(() => found.push(String(text)), () => {});
+				outcomes.push(await tab.waitForText(text, { timeout: 200 }).then(() => "found", error => error.message));
 			}
-			return found`);
-		expect(found).toEqual([]);
+			return outcomes`);
+		expect(outcomes).toEqual(absent.map(text => expect.stringContaining(`tab.waitForText(${text}) timed out`)));
 		// In cmux the script shares the page's globals; one that replaces a DOM class costs the shadow read, not the wait.
 		await call("evaluate", ["window.Node = {}; 0"]);
 		expect(await rejectionOf(cmux.waitForText("Payment successful", { timeout: 200 }))).toMatchObject({
-			message: expect.stringContaining("timed out"),
+			message: 'tab.waitForText("Payment successful") timed out after 200ms',
 		});
 	}, 60_000);
 });

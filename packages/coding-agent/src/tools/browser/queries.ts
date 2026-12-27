@@ -182,14 +182,14 @@ export function waitTextLabel(text: string | RegExp): string {
  */
 export function textMatches(element: Element | null, source: string, flags: string, inShadow: boolean): boolean {
 	type PageNode = { innerText?: string; textContent: string | null };
-	type Walker = { firstChild(): PageNode | null; nextSibling(): PageNode | null; nextNode(): PageNode | null };
+	type Walker = { nextNode(): PageNode | null; nextSibling(): PageNode | null; parentNode(): PageNode | null };
 	// cmux runs this in the page's own world, where a page may have reused the name of a DOM class.
 	type PageClass<T = object> = { new (): object; prototype?: Partial<T> } | undefined;
 	const page = globalThis as unknown as {
 		document: { body: PageNode | null };
 		Document: PageClass<{ createTreeWalker(root: PageNode, show: number): Walker }>;
 		Node: PageClass;
-		Element: PageClass<{ checkVisibility(): boolean; getClientRects(): { length: number } }>;
+		Element: PageClass<{ getClientRects(): { length: number } }>;
 		HTMLElement: PageClass;
 	};
 	const target: PageNode | null = element ?? page.document.body;
@@ -203,9 +203,9 @@ export function textMatches(element: Element | null, source: string, flags: stri
 	const localName = getter(page.Element, "localName");
 	const parentNode = getter(page.Node, "parentNode");
 	const innerText = getter(page.HTMLElement, "innerText");
-	const { checkVisibility, getClientRects } = page.Element?.prototype ?? {};
+	const getClientRects = page.Element?.prototype?.getClientRects;
 	const createTreeWalker = page.Document?.prototype?.createTreeWalker;
-	if (!page.Element || !shadowRoot || !localName || !checkVisibility || !getClientRects) return false;
+	if (!page.Element || !shadowRoot || !localName || !getClientRects) return false;
 	if (!page.HTMLElement || !innerText || !parentNode || !createTreeWalker) return false;
 	const { Element: PageElement, HTMLElement: PageHtmlElement } = page;
 	// An xpath `text()` selector finds a Text node, which holds no elements.
@@ -214,34 +214,36 @@ export function textMatches(element: Element | null, source: string, flags: stri
 	const elementsIn = (root: PageNode) => createTreeWalker.call(page.document, root, 1);
 	// Slots, components (a closed root cannot be seen, so any custom element counts), and every element around one.
 	const interrupted = new Set<PageNode>();
-	const visit = (node: PageNode): boolean => {
-		const root: PageNode | null = shadowRoot.call(node);
-		const name: string = localName.call(node);
-		if (root || name === "slot" || name.includes("-")) {
+	// Grows while it is walked: `target`, then every open root below it. No recursion, so depth cannot end the wait.
+	const scopes: PageNode[] = [target];
+	for (const scope of scopes) {
+		const elements = elementsIn(scope);
+		for (let node = scope === target ? target : elements.nextNode(); node; node = elements.nextNode()) {
+			const root: PageNode | null = shadowRoot.call(node);
+			const name: string = localName.call(node);
+			if (root) scopes.push(root);
+			if (!root && name !== "slot" && !name.includes("-")) continue;
 			for (let up = node; up && !interrupted.has(up); up = parentNode.call(up)) interrupted.add(up);
 		}
-		return !!root && (visitAll(root) || shows(root));
-	};
-	const visitAll = (parent: PageNode): boolean => {
-		const elements = elementsIn(parent);
-		for (let node = elements.nextNode(); node; node = elements.nextNode()) if (visit(node)) return true;
-		return false;
-	};
-	const shows = (parent: PageNode): boolean => {
-		const children = elementsIn(parent);
-		for (let child = children.firstChild(); child; child = children.nextSibling()) {
-			// The `innerText` of an element that is not rendered is its `textContent`, hidden text and all. WebKit's
-			// `checkVisibility` is true for one that no slot takes in; that one has no box.
+	}
+	for (const root of scopes.slice(1)) {
+		const elements = elementsIn(root);
+		for (let node = elements.nextNode(); node;) {
+			// The `innerText` of an element without a box (hidden, or taken in by no slot) is its `textContent`, hidden text
+			// and all. `checkVisibility` would not do: WebKit has none before Safari 17.4, and calls an unslotted one visible.
 			const whole =
-				!interrupted.has(child) &&
-				child instanceof PageHtmlElement &&
-				checkVisibility.call(child) &&
-				getClientRects.call(child).length > 0;
-			if (whole ? matches(innerText.call(child)) : shows(child)) return true;
+				!interrupted.has(node) && node instanceof PageHtmlElement && getClientRects.call(node).length > 0;
+			if (!whole) {
+				node = elements.nextNode();
+				continue;
+			}
+			if (matches(innerText.call(node))) return true;
+			// On to the next element that is not inside this one.
+			node = elements.nextSibling();
+			while (!node && elements.parentNode()) node = elements.nextSibling();
 		}
-		return false;
-	};
-	return visit(target) || visitAll(target);
+	}
+	return false;
 }
 
 /** Wait until text appears in the document body or a scoped element. */
