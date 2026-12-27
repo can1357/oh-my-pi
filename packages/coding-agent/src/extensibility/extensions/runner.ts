@@ -60,6 +60,7 @@ import { readonlySkillCopy, type Skill } from "../skills";
 import { startExtensionAgent } from "./agent-run";
 import { startExtensionJob } from "./async-jobs";
 import { aggregateExtensionFlags } from "./flags";
+import { ToolError } from "../../tools/tool-errors";
 import { foundFilesJudge, judgesFoundFiles } from "./found-files";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
@@ -1042,8 +1043,17 @@ export class ExtensionRunner {
 		const findsFiles = judgesFoundFiles(resolved.tool);
 		if (findsFiles || findsTargets(resolved.tool)) {
 			const { origin, toolCall, toolSecrets: secrets, toolGuard } = context;
-			const check = (guarded: ToolGuardCall) =>
-				toolGuard ? toolGuard.check(guarded, options?.signal) : this.runToolGuard(guarded, options?.signal);
+			const { sessionId, cwd } = this;
+			const check = async (guarded: ToolGuardCall) => {
+				const refused = toolGuard
+					? await toolGuard.check(guarded, options?.signal)
+					: await this.runToolGuard(guarded, options?.signal);
+				// As in `ExtensionToolWrapper`: what the gates allowed in one session or directory never runs in another.
+				if (refused === undefined && (!this.continuesSession(sessionId) || cwd !== this.cwd)) {
+					throw new ToolError("Session or working directory changed before the tool could run");
+				}
+				return refused;
+			};
 			const call: ToolGuardCall = {
 				toolCallId,
 				tool: resolved.tool,
@@ -1063,7 +1073,7 @@ export class ExtensionRunner {
 			};
 			const refusal = await check(call);
 			if (refusal !== undefined) throw new Error(refusal);
-			if (findsFiles) context = { ...context, judgeFiles: foundFilesJudge(call, context, this.cwd, check) };
+			if (findsFiles) context = { ...context, judgeFiles: foundFilesJudge(call, context, cwd, check) };
 		}
 		return (await resolved.tool.execute(
 			toolCallId,
@@ -1126,6 +1136,11 @@ export class ExtensionRunner {
 	 */
 	get sessionId(): string {
 		return this.sessionManager.getSessionId();
+	}
+
+	/** Whether the live session is still the conversation that had `sessionId` ({@link SessionManager.continuesSession}). */
+	continuesSession(sessionId: string): boolean {
+		return this.sessionManager.continuesSession(sessionId);
 	}
 
 	/**

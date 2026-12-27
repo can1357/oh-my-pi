@@ -37,6 +37,7 @@ import { checkToolInterception, formatInterceptionDenyReason } from "../../tools
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
+import { ToolError } from "../../tools/tool-errors";
 import { foundFilesJudge, judgesFoundFiles } from "./found-files";
 import type { ExtensionRunner, ToolGuardCall } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, SourceInfo, ToolCallEventResult } from "./types";
@@ -351,6 +352,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// re-resolves against the (possibly revised) input so a handler cannot rewrite into a denied or
 		// newly prompt-gated command and have it run unapproved.
 		const approvalSettings = context?.settings ?? this.runner.sessionSettings;
+		const approvalSession = this.runner.sessionId;
+		const approvalCwd = this.runner.cwd;
 		const { approvalMode, userPolicies } = resolveApprovalFromContext(
 			context ?? (approvalSettings ? { settings: approvalSettings } : undefined),
 		);
@@ -358,9 +361,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// and the record after an approval.
 		const approvalGrants =
 			approvalMode === "always-ask-cached"
-				? getApprovalGrants(approvalSettings?.getAgentDir(), this.runner.sessionId)
+				? getApprovalGrants(approvalSettings?.getAgentDir(), approvalSession)
 				: undefined;
-		const restrictions = approvalRestrictions(approvalSettings, this.runner.cwd);
+		const restrictions = approvalRestrictions(approvalSettings, approvalCwd);
 		const secrets = context?.toolSecrets;
 		const toolName = this.tool.name;
 		const prepare = (input: typeof params): typeof params =>
@@ -507,6 +510,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			reason:
 				resolved.reason === undefined ? undefined : (secrets?.sanitizeText(resolved.reason) ?? resolved.reason),
 		};
+		const checkApprovalContext = () => {
+			if (!this.runner.continuesSession(approvalSession) || approvalCwd !== this.runner.cwd) {
+				// A `ToolError`, which a tool judging the files it finds passes on instead of reporting as its own failure.
+				throw new ToolError("Session or working directory changed before the tool could run");
+			}
+		};
 		const interceptorEnabled = approvalSettings ? cfgToolInterceptorEnabled.get(approvalSettings) : false;
 		if (interceptorEnabled && approvalSettings && !acpBypass) {
 			const aliases = [resolved.policyKey, this.tool.customWireName].filter(
@@ -514,6 +523,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			);
 			let interception: InterceptionResult;
 			try {
+				checkApprovalContext();
 				interception = await untilAborted(signal, () =>
 					checkToolInterception(this.tool.name, resolvedArgs, {
 						availableTools: context?.toolNames ?? [],
@@ -550,19 +560,27 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 
 		// Only the user's own answer in a prompt shows the call was asked for; an extension's answer does not.
 		let userApproved = false;
-		if (approvalCheck.required) {
-			if (context?.approvalUnavailable) {
-				cancelPreflight();
-				throw new Error(`Tool "${this.tool.name}" requires approval, but ${context.approvalUnavailable}.`);
+		try {
+			checkApprovalContext();
+			if (approvalCheck.required) {
+				if (context?.approvalUnavailable) {
+					throw new Error(`Tool "${this.tool.name}" requires approval, but ${context.approvalUnavailable}.`);
+				}
+				const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
+				if (
+					scheduledCall?.id === toolCallId &&
+					(scheduledCall.name === this.tool.name || scheduledCall.name === this.tool.customWireName)
+				) {
+					await untilAborted(signal, () => this.runner.waitForToolApprovalPreview(toolCallId));
+					checkApprovalContext();
+				}
 			}
-			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
-			if (
-				scheduledCall?.id === toolCallId &&
-				(scheduledCall.name === this.tool.name || scheduledCall.name === this.tool.customWireName)
-			) {
-				await untilAborted(signal, () => this.runner.waitForToolApprovalPreview(toolCallId));
-			}
+		} catch (error) {
+			cancelPreflight();
+			throw error;
+		}
 
+		if (approvalCheck.required) {
 			const safetyChecks = pendingSafetyChecks.length > 0;
 			// Cached grants (folder and persistent choices), restricted folders and provider safety checks have
 			// no ACP permission options; they keep the session UI path.
@@ -577,11 +595,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			let outcome: ApprovalOutcome;
 			let releaseApprovalWait: (() => void) | undefined;
 			try {
-				const askBroker = (ui: ApprovalUI | undefined, brokerSignal: AbortSignal | undefined) =>
-					this.runner.approvalBroker.request(
+				const askBroker = (ui: ApprovalUI | undefined, brokerSignal: AbortSignal | undefined) => {
+					if (acpApprovals) checkApprovalContext();
+					return this.runner.approvalBroker.request(
 						ui,
-						() =>
-							buildApprovalPrompt(this.tool, privateApproval ? observableArgs : resolvedArgs, {
+						() => {
+							checkApprovalContext();
+							return buildApprovalPrompt(this.tool, privateApproval ? observableArgs : resolvedArgs, {
 								reason: approvalCheck.reason,
 								sanitizeText: secrets?.sanitizeText,
 								appendix: safetyChecks
@@ -592,7 +612,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 									: [],
 								sessionSubject: sessionScope?.subject,
 								grants: cacheTargets,
-							}),
+							});
+						},
 						{
 							subject: {
 								sessionId: context?.sessionManager?.getSessionId() ?? "",
@@ -607,19 +628,22 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
 							...(brokerSignal ? { signal: brokerSignal } : {}),
 							...(secrets && { sanitizeText: secrets.sanitizeText }),
+							checkApproved: checkApprovalContext,
 							onDialog: () => {
+								checkApprovalContext();
 								context?.onApprovalPrompt?.();
 								releaseApprovalWait = context?.awaitingApproval?.();
 							},
 						},
 					);
+				};
 				outcome = acpApprovals
 					? await acpApprovals.request(
 							{
 								tool: this.tool,
 								toolCallId,
 								args: observableArgs,
-								cwd: this.runner.cwd,
+								cwd: approvalCwd,
 								loopDispatched: loopDispatchedToolCall && !inheritedLoopDispatch,
 								replacedInput: replacementInputProvided,
 								sessionGrant: sessionScope !== undefined,
@@ -631,6 +655,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							askBroker,
 						)
 					: await askBroker(hasUI ? this.runner.getUIContext() : undefined, signal);
+				if (outcome.answer !== "deny") checkApprovalContext();
 			} catch (err) {
 				cancelPreflight();
 				throw err;
@@ -719,10 +744,14 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				},
 			};
 			// An advisor or side loop brings its own guard: its refusals neither count for nor stop this session's agent.
-			const check = async (call: ToolGuardCall) =>
-				context?.toolGuard
+			const check = async (call: ToolGuardCall) => {
+				const refused = context?.toolGuard
 					? await context.toolGuard.check(call, signal)
 					: await this.runner.runToolGuard?.(call, signal);
+				// The gates and the judge took time: what they allowed in one session or directory never runs in another.
+				if (refused === undefined) checkApprovalContext();
+				return refused;
+			};
 			refusal = await check(guarded);
 			if (refusal === undefined && judgesFoundFiles(this.tool)) {
 				runContext = {

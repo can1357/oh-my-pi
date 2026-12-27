@@ -97,6 +97,10 @@ export class ToolContextSessionView implements ReadonlySessionManager {
 		return this.#wire.sessionId;
 	}
 
+	continuesSession(sessionId: string): boolean {
+		return sessionId === this.#wire.sessionId;
+	}
+
 	getSessionFile(): string | undefined {
 		return this.#wire.sessionFile;
 	}
