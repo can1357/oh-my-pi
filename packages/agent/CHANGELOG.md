@@ -6,6 +6,7 @@
 
 - `Agent.carryWireTools()` redefines declared tools where the provider supports it, keeping the declared specs in `WireTools.superseded`
 - Added `transformSideProviderContext`, a provider-context transform for requests built outside the loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+- Added `Agent.peekNextBatch()` and `Agent.peekContinuationBatch()` to see which queued messages are delivered next; before-dequeue hooks now receive the queue ([#21468](https://github.com/can1357/oh-my-pi/pull/21468) by [@Xytronix](https://github.com/Xytronix))
 - Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
 ### Fixed

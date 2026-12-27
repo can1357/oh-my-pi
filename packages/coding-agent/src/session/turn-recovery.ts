@@ -343,6 +343,12 @@ function isSchemaEnforcementFailure({ stopDetails }: AssistantMessage): boolean 
 	return stopDetails?.type === "schema_enforcement_failed" || stopDetails?.category === "schema_enforcement_failed";
 }
 
+/**
+ * Whether a later step still sets the `auto` level of the next request on `model`, the model a fallback switched to:
+ * classifying the prompt, or a `chillax` that this model honors. Read at the switch, whose notice then says `auto`.
+ */
+export type AutoEffortPending = (model: Model) => boolean;
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
 	agent: Agent;
@@ -362,6 +368,8 @@ export interface TurnRecoveryHost {
 	thinkingLevel(): ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
+	/** Whether the steering batch delivered next sets the `auto` level on `model`. */
+	steeringSetsAutoEffort(model: Model): boolean;
 	/** Hard per-session effort ceiling on `model`; fallback recovery must never raise thinking above it. */
 	thinkingLevelCeiling(model: Model): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
@@ -1097,16 +1105,13 @@ export class TurnRecovery {
 		if (at !== undefined) this.#usageLimitResetAt.set(provider, at);
 	}
 
-	/**
-	 * Applies model fallback policy from live usage health before a model call. `awaitsClassification`:
-	 * see {@link applyRetryFallbackCandidate}.
-	 */
+	/** Applies model fallback policy from live usage health before a model call. */
 	maybeApplyUsageAwareFallback(
 		signal: AbortSignal,
 		confirmer: UsageFallbackConfirmer | undefined,
-		awaitsClassification: boolean,
+		autoEffortPending: AutoEffortPending | undefined,
 	): Promise<boolean> {
-		return this.#maybeApplyUsageAwareFallback(signal, confirmer, awaitsClassification);
+		return this.#maybeApplyUsageAwareFallback(signal, confirmer, autoEffortPending);
 	}
 
 	/** Applies automatic retry, credential rotation, and model fallback policy. */
@@ -2592,7 +2597,7 @@ export class TurnRecovery {
 	async #maybeApplyUsageAwareFallback(
 		signal: AbortSignal,
 		confirmer: UsageFallbackConfirmer | undefined,
-		awaitsClassification: boolean,
+		autoEffortPending: AutoEffortPending | undefined,
 	): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
@@ -2687,7 +2692,7 @@ export class TurnRecovery {
 			usageResetAt: earliestUsageReset(health, Date.now()) ?? null,
 			apiKey: fallback.apiKey,
 			signal,
-			awaitsClassification,
+			autoEffortPending,
 			cause: {
 				trigger: "usage-preflight",
 				reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings), returns),
@@ -2698,9 +2703,9 @@ export class TurnRecovery {
 	/**
 	 * Switches off a model whose provider has no usable credential onto the first
 	 * keyed fallback candidate. Unpinned, so the primary is restored once its
-	 * credential returns. `awaitsClassification`: see {@link applyRetryFallbackCandidate}.
+	 * credential returns.
 	 */
-	async applyMissingCredentialFallback(signal: AbortSignal, awaitsClassification: boolean): Promise<boolean> {
+	async applyMissingCredentialFallback(signal: AbortSignal, autoEffortPending: AutoEffortPending): Promise<boolean> {
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
@@ -2710,7 +2715,7 @@ export class TurnRecovery {
 		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, source, {
 			apiKey: fallback.apiKey,
 			signal,
-			awaitsClassification,
+			autoEffortPending,
 			cause: { trigger: "missing-credential", reason: `no credential for ${currentModel.provider}` },
 		});
 	}
@@ -2818,8 +2823,7 @@ export class TurnRecovery {
 			usageResetAt?: number | null;
 			apiKey?: string;
 			signal?: AbortSignal;
-			/** A prompt is being set up whose `auto` level is still to be classified: the notice says `auto`. */
-			awaitsClassification?: boolean;
+			autoEffortPending?: AutoEffortPending;
 			cause: RetryFallbackCause;
 		},
 	): Promise<boolean> {
@@ -2890,7 +2894,7 @@ export class TurnRecovery {
 		const appliedLevel = this.#host.thinkingLevel();
 		const toLabel = formatModelSelectorLabel(
 			candidateSelector,
-			appliedLevel !== undefined && options.awaitsClassification
+			appliedLevel !== undefined && options.autoEffortPending?.(candidate)
 				? this.#host.configuredThinkingLevel()
 				: appliedLevel,
 		);
@@ -3085,6 +3089,8 @@ export class TurnRecovery {
 				const previousWireTools = this.#host.agent.wireTools?.tools;
 				const applied = await this.applyRetryFallbackCandidate(role, selector, source, {
 					...options,
+					// The retry's first request also carries the steering queued by then.
+					autoEffortPending: model => this.#host.steeringSetsAutoEffort(model),
 					cause: failedTurnFallbackCause(failedMessage),
 				});
 				// Redemption replays the refused request's frozen `system` and `tools`. If the

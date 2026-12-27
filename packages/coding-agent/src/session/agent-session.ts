@@ -603,7 +603,9 @@ import {
 	isUserQueuedMessage,
 	queueChipRichText,
 	queueChipText,
+	queuedChillaxText,
 	queuedSubmissionQuery,
+	queuedUserInput,
 	readMessageRichText,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
@@ -720,7 +722,7 @@ import {
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import { type AutoEffortPending, type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -3166,6 +3168,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevel: () => this.thinkingLevel,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
+			steeringSetsAutoEffort: model => this.#deliverySetsAutoEffort(this.agent.peekNextBatch("steering"), model),
 			thinkingLevelCeiling: model => this.#models.thinkingLevelCeilingFor(model),
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			isDisposed: () => this.#isDisposed,
@@ -3211,14 +3214,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			deferFallbackChainValidation: this.#fallbackChainValidationDeferred,
 			unexpectedStopJudgeTimeoutMs: config.unexpectedStopJudgeTimeoutMs,
 		});
-		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
+		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async (signal, queue) => {
 			if (
 				!cfgRetryUsageAwareFallback.get(this.settings) ||
 				(this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.model)
 			) {
 				return;
 			}
-			if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
+			if (!(await this.#runQueuedUsageAwarePreflight(signal, () => this.agent.peekNextBatch(queue)))) {
 				signal?.throwIfAborted();
 				throw new DOMException("Usage preflight cancelled", "AbortError");
 			}
@@ -7129,7 +7132,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
-				if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
+				const nextBatch = () => this.agent.peekContinuationBatch(request.options);
+				if (!(await this.#runQueuedUsageAwarePreflight(signal, nextBatch))) {
 					return { status: "skipped", reason: "session-unavailable" };
 				}
 			}
@@ -9626,10 +9630,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #runQueuedUsageAwarePreflight(signal?: AbortSignal): Promise<boolean> {
+	/** Whether delivering the queued `batch` sets the `auto` level on `model`, as its `chillax` does. */
+	#deliverySetsAutoEffort(batch: readonly AgentMessage[], model: Model): boolean {
+		const input = queuedUserInput(batch);
+		return (
+			input !== undefined && this.#models.chillaxEffort(queuedChillaxText(batch, input.text), model) !== undefined
+		);
+	}
+
+	/** `nextBatch` reads the queued batch the next model call delivers. */
+	async #runQueuedUsageAwarePreflight(
+		signal: AbortSignal | undefined,
+		nextBatch: () => readonly AgentMessage[],
+	): Promise<boolean> {
 		const generation = this.#promptGeneration;
 		try {
-			const allowed = await this.#runUsageAwarePreflight(signal);
+			const allowed = await this.#runUsageAwarePreflight(signal, model =>
+				this.#deliverySetsAutoEffort(nextBatch(), model),
+			);
 			// An interrupted preflight is not a usage denial. Its queue is still
 			// owned by the next turn, so it must not block the post-abort drain.
 			if (signal?.aborted || this.#promptGeneration !== generation) return false;
@@ -9645,15 +9663,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** `awaitsClassification`: the prompt being set up is a user turn, whose `auto` level is classified later. */
-	async #runUsageAwarePreflightForNextModelCall(awaitsClassification: boolean): Promise<boolean> {
-		const allowed = await this.#runUsageAwarePreflight(undefined, awaitsClassification);
+	async #runUsageAwarePreflightForNextModelCall(autoEffortPending: AutoEffortPending): Promise<boolean> {
+		const allowed = await this.#runUsageAwarePreflight(undefined, autoEffortPending);
 		this.#usagePreflightReadyForNextModelCall = allowed;
 		this.#usagePreflightReadyModel = allowed ? this.model : undefined;
 		return allowed;
 	}
 
-	async #runUsageAwarePreflight(signal?: AbortSignal, awaitsClassification = false): Promise<boolean> {
+	async #runUsageAwarePreflight(signal?: AbortSignal, autoEffortPending?: AutoEffortPending): Promise<boolean> {
 		if (signal?.aborted) return false;
 		const generation = this.#promptGeneration;
 
@@ -9668,7 +9685,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const fallbackCommitted = await this.#recovery.maybeApplyUsageAwareFallback(
 						controller.signal,
 						this.#usageFallbackConfirmer,
-						awaitsClassification,
+						autoEffortPending,
 					);
 					if (fallbackCommitted) return true;
 					if (controller.signal.aborted || this.#promptGeneration !== generation) return false;
@@ -12251,32 +12268,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		signal: AbortSignal,
 		queue: QueuedMessageQueue,
 	): Promise<QueuedMessagePreparation> | undefined => {
-		const userMessages = messages.filter(isUserAuthoredQueuedMessage);
-		const first = userMessages[0];
-		if (!first) return undefined;
-		const text: string[] = [];
-		const images: ImageContent[] = [];
-		for (const message of userMessages) {
-			if (!("content" in message)) continue;
-			if (typeof message.content === "string") {
-				text.push(message.content);
-				continue;
-			}
-			const parts: string[] = [];
-			for (const part of message.content) {
-				if (part.type === "text") parts.push(part.text);
-				else if (part.type === "image") images.push(part);
-			}
-			text.push(parts.join(""));
-		}
-		const promptText = text.join("\n\n");
-		const preparationImages = images.length > 0 ? images : undefined;
+		const input = queuedUserInput(messages);
+		if (!input) return undefined;
+		const { text, images } = input;
+		const first = input.messages[0];
 		// Steering amends the running task; only a follow-up starts a new one worth routing.
 		const preparation =
-			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
-				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
-				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
-		return this.#commitOnDelivery(preparation, messages, promptText);
+			queue === "followUp" && input.messages.some(message => this.#isUserTask(message))
+				? this.#prepareQueuedUserTask(first, text, images, signal)
+				: this.#prepareAgentStart(first, text, images, this.#promptGeneration, signal, "queued");
+		return this.#commitOnDelivery(preparation, messages, text);
 	};
 
 	/**
@@ -12312,9 +12313,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
-				// A rewritten request may have lost the word that its notice still carries.
-				const noticed = messages.some(m => m.role === "custom" && m.customType === "chillax-notice");
-				this.#models.applyChillax(noticed ? "chillax" : promptText);
+				this.#models.applyChillax(queuedChillaxText(messages, promptText));
 				if (referenced.size === 0) return additional;
 				const notice = this.#tools.takeSessionAgentNotice(
 					[...this.agent.peekUndeliveredQueuedMessages(), ...messages, ...additional],
@@ -12567,11 +12566,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
 			// A rewrite of what the user typed is not classified, but the original's keywords still set its effort.
 			const effortText = isUserTurn ? expandedText : options?.keywordSource;
-			const setsEffort = (keyword: "ultrathink" | "chillax"): boolean =>
-				effortText !== undefined && this.#magicKeywordEnabled(keyword) && containsMagicKeyword(effortText, keyword);
-			const awaitsClassification = isUserTurn || setsEffort("ultrathink") || setsEffort("chillax");
+			const classifiesEffort =
+				isUserTurn ||
+				(effortText !== undefined &&
+					this.#magicKeywordEnabled("ultrathink") &&
+					containsMagicKeyword(effortText, "ultrathink"));
+			// The run's first request also carries the steering queued by then.
+			const autoEffortPending: AutoEffortPending = model =>
+				classifiesEffort ||
+				(effortText !== undefined && this.#models.chillaxEffort(effortText, model) !== undefined) ||
+				this.#deliverySetsAutoEffort(this.agent.peekNextBatch("steering"), model);
 			const preflightAllowed = await logger.time("prompt:usagePreflight", () =>
-				this.#runUsageAwarePreflightForNextModelCall(awaitsClassification),
+				this.#runUsageAwarePreflightForNextModelCall(autoEffortPending),
 			);
 			if (!preflightAllowed) return false;
 			// Flush any pending bash messages before the new prompt
@@ -12611,10 +12617,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			// Validate API key; a provider without one walks the retry fallback chain first.
 			const apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
-			if (
-				!apiKey &&
-				!(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal, awaitsClassification))
-			) {
+			if (!apiKey && !(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal, autoEffortPending))) {
 				if (setupAbort.signal.aborted) return false;
 				throw new PromptPreflightError(
 					this.#modelRegistry.authStorage.credentials.isSealed(model.provider)
@@ -12721,7 +12724,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// back to a concrete level inside the helper.
 			// `chillax` settles the turn's effort itself, so classification is skipped.
 			const relaxed = effortText !== undefined && this.#models.applyChillax(effortText);
-			if (this.isAutoThinking && effortText !== undefined && !relaxed && (isUserTurn || setsEffort("ultrathink"))) {
+			if (this.isAutoThinking && effortText !== undefined && !relaxed && classifiesEffort) {
 				await this.#models.applyAutoThinkingLevel(effortText, generation, options?.solutionSpace);
 				if (this.#promptGeneration !== generation) {
 					return false;
@@ -13951,7 +13954,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let observation: TurnObservation | undefined;
 		try {
-			if (!(await this.#runUsageAwarePreflightForNextModelCall(false))) return false;
+			const autoEffortPending: AutoEffortPending = model =>
+				this.#deliverySetsAutoEffort(this.agent.peekNextBatch("steering"), model);
+			if (!(await this.#runUsageAwarePreflightForNextModelCall(autoEffortPending))) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();

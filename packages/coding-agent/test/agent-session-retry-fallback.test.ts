@@ -815,28 +815,118 @@ describe("AgentSession retry fallback", () => {
 		expect(firstLine(events("retry_fallback_applied")[0])).toEndWith("-> openai/gpt-5.5 · auto");
 	});
 
-	it.each(["ultrathink", "chillax"])(
-		"names auto when a usage fallback switches before a rewritten request's %s sets the level",
-		async keyword => {
+	/** Takes effort per message, so `chillax` lowers it; gpt-5.5 does not and ignores the word. */
+	const ASTRA = "openai-codex/gpt-6-astra";
+
+	/** Passes on an aside whose original text had `keyword`, which the rewrite lost. */
+	const passOn = (
+		session: AgentSession,
+		keyword: string,
+		options?: { queueOnly?: boolean; streamingBehavior: "steer" | "followUp" },
+	) =>
+		session.promptCustomMessage(
+			{ customType: BTW_INJECT_MESSAGE_TYPE, content: "handle the edge cases", display: true, attribution: "user" },
+			{ ...options, keywordSource: `${keyword} the edge cases` },
+		);
+
+	it.each([
+		{ keyword: "ultrathink", to: "openai/gpt-5.5", names: "auto", runs: Effort.XHigh },
+		{ keyword: "chillax", to: ASTRA, names: "auto", runs: Effort.Low },
+		{ keyword: "chillax", to: "openai/gpt-5.5", names: "high", runs: Effort.High },
+	])(
+		"names $names when a usage fallback to $to switches before a rewritten request's $keyword",
+		async ({ keyword, to, names, runs }) => {
 			spyReserveForModel(h, bundled(SONNET).id);
-			const { session, events } = h.fallback({ chains: ["openai/gpt-5.5"], settings: RESERVE_AUTO });
+			const { session, events } = h.fallback({ chains: [to], settings: RESERVE_AUTO });
 			session.setThinkingLevel("auto");
 
-			await session.promptCustomMessage(
-				{
-					customType: BTW_INJECT_MESSAGE_TYPE,
-					content: "handle the edge cases",
-					display: true,
-					attribution: "user",
-				},
-				{ keywordSource: `${keyword} the edge cases` },
-			);
+			await passOn(session, keyword);
 			await session.waitForIdle();
 
-			expect(sel(session.model!)).toBe("openai/gpt-5.5");
-			expect(firstLine(events("retry_fallback_applied")[0])).toEndWith("-> openai/gpt-5.5 · auto");
+			expect(sel(session.model!)).toBe(to);
+			expect(session.thinkingLevel).toBe(runs);
+			expect(firstLine(events("retry_fallback_applied")[0])).toEndWith(`-> ${to} · ${names}`);
 		},
 	);
+
+	it.each([
+		{ to: ASTRA, names: "auto", runs: Effort.Low },
+		{ to: "openai/gpt-5.5", names: "high", runs: Effort.High },
+	])(
+		"names $names when a usage fallback to $to switches before a queued chillax is delivered",
+		async ({ to, names, runs }) => {
+			vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+			let reserve = false;
+			stubAnthropicUsage(h.registry, () => usageHealthReport(reserve));
+			let queued: Promise<boolean> | undefined;
+			const { tool } = clockTool(() => {
+				reserve = true;
+				queued = passOn(run.session, "chillax", { streamingBehavior: "steer" });
+			});
+			const levels: Array<string | undefined> = [];
+			const run: FallbackRun = h.fallback({
+				chains: [to],
+				settings: RESERVE_AUTO,
+				agent: { state: { tools: [tool] } },
+				session: { toolRegistry: registryOf([tool]) },
+				respond: model => {
+					levels.push(run.session.thinkingLevel);
+					return { content: sel(model) === SONNET ? [waitCall(1)] : ["done"] };
+				},
+			});
+			run.session.setThinkingLevel("auto");
+
+			await turn(run.session);
+			await queued;
+
+			expect(run.requested).toEqual([SONNET, to]);
+			expect(levels).toEqual([Effort.Medium, runs]);
+			expect(firstLine(run.events("retry_fallback_applied")[0])).toEndWith(`-> ${to} · ${names}`);
+		},
+	);
+
+	it("names auto when a usage fallback switches before an idle session's queued chillax follow-up", async () => {
+		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+		let reserve = false;
+		stubAnthropicUsage(h.registry, () => usageHealthReport(reserve));
+		const { session, events, requested } = h.fallback({ chains: [ASTRA], settings: RESERVE_AUTO });
+		session.setThinkingLevel("auto");
+		await turn(session);
+		reserve = true;
+
+		await passOn(session, "chillax", { queueOnly: true, streamingBehavior: "followUp" });
+		await session.waitForIdle();
+
+		expect(requested).toEqual([SONNET, ASTRA]);
+		expect(session.thinkingLevel).toBe(Effort.Low);
+		expect(firstLine(events("retry_fallback_applied")[0])).toEndWith(`-> ${ASTRA} · auto`);
+	});
+
+	it("names auto when a failed turn's fallback retries with a queued chillax steer", async () => {
+		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+		const run: FallbackRun = h.fallback({
+			chains: [ASTRA],
+			respond: model => {
+				if (sel(model) !== SONNET) return { content: ["done"] };
+				const stream = new AssistantMessageEventStream();
+				void passOn(run.session, "chillax", { streamingBehavior: "steer" }).then(async () => {
+					const failure = errorStream(model, {
+						errorStatus: 503,
+						errorMessage: "503 service unavailable: overloaded",
+					});
+					for await (const event of failure) stream.push(event);
+				});
+				return stream;
+			},
+		});
+		run.session.setThinkingLevel("auto");
+
+		await turn(run.session);
+
+		expect(run.requested).toEqual([SONNET, ASTRA]);
+		expect(run.session.thinkingLevel).toBe(Effort.Low);
+		expect(firstLine(run.events("retry_fallback_applied")[0])).toEndWith(`-> ${ASTRA} · auto`);
+	});
 
 	it("names the level the rest of the run uses when a usage fallback switches between its model calls", async () => {
 		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);

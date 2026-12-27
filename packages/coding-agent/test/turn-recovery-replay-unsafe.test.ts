@@ -157,6 +157,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
 		setThinkingLevel: () => {},
+		steeringSetsAutoEffort: () => false,
 		thinkingLevelCeiling: () => undefined,
 		isDisposed: () => false,
 		isStreaming: () => false,

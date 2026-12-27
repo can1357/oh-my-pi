@@ -90,6 +90,41 @@ export function queuedSubmissionQuery(messages: readonly AgentMessage[]): string
 	return submitted ? texts.join("\n\n") : undefined;
 }
 
+/** The user's own prompts in a queued batch, with their joined text and their images. */
+export interface QueuedUserInput {
+	messages: readonly [AgentMessage, ...AgentMessage[]];
+	text: string;
+	images: ImageContent[] | undefined;
+}
+
+/** What the user wrote in a queued batch; `undefined` when it holds no user-authored prompt. */
+export function queuedUserInput(batch: readonly AgentMessage[]): QueuedUserInput | undefined {
+	const [first, ...rest] = batch.filter(isUserAuthoredQueuedMessage);
+	if (!first) return undefined;
+	const messages: QueuedUserInput["messages"] = [first, ...rest];
+	const text: string[] = [];
+	const images: ImageContent[] = [];
+	for (const message of messages) {
+		if (!("content" in message)) continue;
+		if (typeof message.content === "string") {
+			text.push(message.content);
+			continue;
+		}
+		const parts: string[] = [];
+		for (const part of message.content) {
+			if (part.type === "text") parts.push(part.text);
+			else if (part.type === "image") images.push(part);
+		}
+		text.push(parts.join(""));
+	}
+	return { messages, text: text.join("\n\n"), images: images.length > 0 ? images : undefined };
+}
+
+/** The text a queued batch's `chillax` is read from: a rewritten request may have lost the word its notice still carries. */
+export function queuedChillaxText(batch: readonly AgentMessage[], promptText: string): string {
+	return batch.some(m => m.role === "custom" && m.customType === "chillax-notice") ? "chillax" : promptText;
+}
+
 /** Hidden magic-keyword notice types (`<id>-notice`) queued alongside a user prompt. */
 const MAGIC_KEYWORD_NOTICE_TYPES: ReadonlySet<string> = new Set(MAGIC_KEYWORDS.map(keyword => `${keyword.id}-notice`));
 

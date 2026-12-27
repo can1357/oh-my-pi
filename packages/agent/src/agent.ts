@@ -388,6 +388,11 @@ export interface AgentContinueOptions {
 	firstRequestEffort?: { model: Model; effort: Effort };
 }
 
+/** Whether a continuation from `tail` starts with queued input instead of a model call on the existing context. */
+function continuesFromQueue(tail: AgentMessage | undefined, options: AgentContinueOptions | undefined): boolean {
+	return options?.queuedOnly === true || !tail || tail.role === "assistant";
+}
+
 /** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
 interface CursorToolResultEntry {
 	toolResult: ToolResultMessage;
@@ -542,7 +547,9 @@ export class Agent {
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
 	#telemetry?: AgentLoopConfig["telemetry"];
-	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
+	#beforeQueuedMessageDequeueHooks = new Set<
+		(signal: AbortSignal | undefined, queue: QueuedMessageQueue) => Promise<void> | void
+	>();
 	#beforeModelCallHooks = new Set<(signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void>();
 
 	/**
@@ -1293,9 +1300,11 @@ export class Agent {
 		return () => this.#pauseListeners.delete(listener);
 	}
 
-	/** Register an independently removable hook that runs before queued messages are consumed. */
-	addBeforeQueuedMessageDequeueHook(hook: (signal?: AbortSignal) => Promise<void> | void): () => void {
-		const registration = (signal?: AbortSignal) => hook(signal);
+	/** Register an independently removable hook that runs before the next batch of `queue` is consumed. */
+	addBeforeQueuedMessageDequeueHook(
+		hook: (signal: AbortSignal | undefined, queue: QueuedMessageQueue) => Promise<void> | void,
+	): () => void {
+		const registration = (signal: AbortSignal | undefined, queue: QueuedMessageQueue) => hook(signal, queue);
 		this.#beforeQueuedMessageDequeueHooks.add(registration);
 		return () => this.#beforeQueuedMessageDequeueHooks.delete(registration);
 	}
@@ -1314,8 +1323,8 @@ export class Agent {
 		for (const hook of this.#beforeModelCallHooks) await hook(signal, context);
 	}
 
-	async #runBeforeQueuedMessageDequeueHooks(signal?: AbortSignal): Promise<void> {
-		for (const hook of this.#beforeQueuedMessageDequeueHooks) await hook(signal);
+	async #runBeforeQueuedMessageDequeueHooks(signal: AbortSignal, queue: QueuedMessageQueue): Promise<void> {
+		for (const hook of this.#beforeQueuedMessageDequeueHooks) await hook(signal, queue);
 	}
 
 	/**
@@ -1326,7 +1335,7 @@ export class Agent {
 		const pending = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
 		if (signal.aborted || pending.length === 0) return [];
 		const laps = new Laps();
-		await this.#runBeforeQueuedMessageDequeueHooks(signal);
+		await this.#runBeforeQueuedMessageDequeueHooks(signal, queue);
 		laps.lap("hooksMs");
 		if (signal.aborted) return [];
 		const messages = await this.#prepareQueuedMessageBatch(queue, signal);
@@ -1891,6 +1900,22 @@ export class Agent {
 		return claim ? [...claim.messages, ...this.#followUpQueue] : this.#followUpQueue;
 	}
 
+	/** Non-consuming view of the batch `queue` delivers next, before a {@link queuedMessageGate} drops any of it. */
+	peekNextBatch(queue: QueuedMessageQueue): AgentMessage[] {
+		return queue === "steering"
+			? this.#dequeueMessages(this.#steeringQueue, this.#steeringMode)
+			: this.#dequeueMessages(this.#followUpQueue, this.#followUpMode);
+	}
+
+	/** The batch a {@link continue} called now delivers with its first model request; empty when it carries none. */
+	peekContinuationBatch(options?: AgentContinueOptions): readonly AgentMessage[] {
+		if (this.#steeringQueue.length > 0) return this.peekNextBatch("steering");
+		const tail = lastContextMessage(this.#state.messages);
+		return continuesFromQueue(tail, options) && !(tail && unpairedToolCallTail([tail]))
+			? this.peekNextBatch("followUp")
+			: [];
+	}
+
 	/** Nonblocking snapshot of the latest results, including provisional payloads while transforms are pending. */
 	getPendingToolResults(): readonly ToolResultMessage[] {
 		const results = this.#cursorToolResultDrain?.map(({ toolResult }) => toolResult) ?? [];
@@ -1925,8 +1950,7 @@ export class Agent {
 	 * longer holds are released again.
 	 */
 	#nextDeliveryBatch(queue: QueuedMessageQueue): AgentMessage[] {
-		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
-		let batch = this.#dequeueMessages(queue === "steering" ? this.#steeringQueue : this.#followUpQueue, mode);
+		let batch = this.peekNextBatch(queue);
 		const gate = this.queuedMessageGate;
 		if (!gate || batch.length === 0) return batch;
 		let claimedEarlier: AgentMessage[] | undefined;
@@ -1942,7 +1966,7 @@ export class Agent {
 			if (queue === "steering") this.#steeringQueue = kept;
 			else this.#followUpQueue = kept;
 			dropped = true;
-			batch = this.#dequeueMessages(kept, mode);
+			batch = this.peekNextBatch(queue);
 		}
 		if (claimedEarlier) {
 			const final = new Set(batch);
@@ -2175,7 +2199,7 @@ export class Agent {
 			// model sees. A queued steer/follow-up is delivered as if they were absent; with nothing queued,
 			// continue from them as before and leave the tail to the caller's recovery.
 			const tail = lastContextMessage(messages);
-			if (options?.queuedOnly || !tail || tail.role === "assistant") {
+			if (continuesFromQueue(tail, options)) {
 				// Unanswered tool calls must run before queued messages to preserve tool/result pairing.
 				if (tail?.role === "assistant" && unpairedToolCallTail([tail])) {
 					await this.#runLoop(undefined, undefined, signal, true);

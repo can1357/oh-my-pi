@@ -812,6 +812,13 @@ export class ModelControls {
 		this.#resolveAutoThinkingLevel(effort);
 	}
 
+	/** The effort a `chillax` keyword in `promptText` drops `model` to; undefined when either does not qualify. */
+	chillaxEffort(promptText: string, model: Model | undefined): Effort | undefined {
+		if (!this.#host.magicKeywordEnabled("chillax") || !containsMagicKeyword(promptText, "chillax")) return undefined;
+		if (!model?.reasoning || !takesPerMessageEffort(model)) return undefined;
+		return minimumSupportedEffort(model);
+	}
+
 	/**
 	 * Apply a `chillax` keyword in `promptText`: drop effort to the model's
 	 * lowest supported level from the next request on. Only models that take
@@ -822,10 +829,7 @@ export class ModelControls {
 	 * @returns Whether the keyword applied, so auto classification must not run for the turn.
 	 */
 	applyChillax(promptText: string): boolean {
-		if (!this.#host.magicKeywordEnabled("chillax") || !containsMagicKeyword(promptText, "chillax")) return false;
-		const model = this.#model;
-		if (!model?.reasoning || !takesPerMessageEffort(model)) return false;
-		const floor = minimumSupportedEffort(model);
+		const floor = this.chillaxEffort(promptText, this.#model);
 		if (floor === undefined) return false;
 		if (this.#autoThinking) {
 			this.#resolveAutoThinkingLevel(floor);
