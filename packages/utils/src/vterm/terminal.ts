@@ -550,13 +550,13 @@ export class Terminal {
 			const followedBottom = this.#active.viewportY === this.#active.baseY;
 			const capacity = this.rows + this.#scrollback;
 			const shift = Math.min(count, capacity);
-			if (shift === capacity) {
-				for (let row = 0; row < lines.length; row++) lines[row] = new BufferLine(this.cols, this.#attrs);
-				while (lines.length < capacity) lines.push(new BufferLine(this.cols, this.#attrs));
-			} else {
-				for (let index = 0; index < shift; index++) lines.push(new BufferLine(this.cols, this.#attrs));
-				if (lines.length > capacity) lines.splice(0, lines.length - capacity);
+			const overflow = lines.length + shift - capacity;
+			if (overflow > 0) {
+				const keep = capacity - shift;
+				for (let row = 0; row < keep; row++) lines[row] = lines[row + overflow]!;
+				lines.length = keep;
 			}
+			for (let index = 0; index < shift; index++) lines.push(new BufferLine(this.cols, this.#attrs));
 			this.#active.baseY = Math.max(0, lines.length - this.rows);
 			if (followedBottom) this.#active.viewportY = this.#active.baseY;
 			else this.#active.viewportY = Math.min(this.#active.viewportY, this.#active.baseY);

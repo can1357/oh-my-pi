@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import * as path from "node:path";
 import { Terminal } from "../src/vterm";
 
 interface Snapshot {
@@ -157,5 +158,80 @@ describe("vterm xterm-compatible golden streams", () => {
 		terminal.resize(5, 2);
 		Reflect.set(retained.cells[0]!, "chars", "X");
 		expect(terminal.buffer.active.getLine(0)!.translateToString(true)).toBe("\u00e9\u00e9\u00e9\u00e9");
+	});
+
+	test("discards oversized CSI bodies across writes and recovers on final byte or ESC", async () => {
+		const finalExit = new Terminal({ cols: 20, rows: 3 });
+		await write(finalExit, "hi");
+		// Fill to the 1024-unit CSI limit with bold+padding, then cross it in a later write.
+		await write(finalExit, `\x1b[1;${"0".repeat(1022)}`);
+		await write(finalExit, "999");
+		await write(finalExit, "31m!\x1b[1;34m*");
+		expect(snapshot(finalExit)).toEqual(screen(["hi!*", "", ""], 4, 0));
+		const lineA = finalExit.buffer.active.getLine(0)!;
+		expect(lineA.getCell(2)!.isBold()).toBe(0);
+		expect(lineA.getCell(2)!.isFgPalette()).toBe(false);
+		expect(lineA.getCell(3)!.isBold()).toBe(1);
+		expect(lineA.getCell(3)!.isFgPalette()).toBe(true);
+		expect(lineA.getCell(3)!.getFgColor()).toBe(4);
+
+		const escapeExit = new Terminal({ cols: 20, rows: 3 });
+		await write(escapeExit, "hi");
+		await write(escapeExit, `\x1b[1;${"0".repeat(1022)}`);
+		await write(escapeExit, "999");
+		await write(escapeExit, "\x1b[31m*");
+		expect(snapshot(escapeExit)).toEqual(screen(["hi*", "", ""], 3, 0));
+		const lineB = escapeExit.buffer.active.getLine(0)!;
+		expect(lineB.getCell(2)!.isBold()).toBe(0);
+		expect(lineB.getCell(2)!.isFgPalette()).toBe(true);
+		expect(lineB.getCell(2)!.getFgColor()).toBe(1);
+	});
+
+	test("scrolls with S/T while retaining history and leaving rows outside DEC regions untouched", async () => {
+		const normal = new Terminal({ cols: 8, rows: 3, scrollback: 2 });
+		await write(normal, "r1\r\nr2\r\nr3\r\nr4\r\nr5");
+		// Full normal screen S retains scrollback; T shifts only the viewport.
+		await write(normal, "\x1b[2S");
+		expect(snapshot(normal)).toEqual(screen(["r3", "r4", "r5", "", ""], 2, 2, [], 2));
+		await write(normal, "\x1b[1;1Haa\x1b[2;1Hbb\x1b[3;1Hcc\x1b[2T");
+		expect(snapshot(normal)).toEqual(screen(["r3", "r4", "", "", "aa"], 2, 2, [], 2));
+		// Scrolling by capacity - 1 keeps the newest line when evicting a full buffer.
+		await write(normal, "\x1b[4S");
+		expect(snapshot(normal)).toEqual(screen(["aa", "", "", "", ""], 2, 2, [], 2));
+
+		const region = new Terminal({ cols: 8, rows: 5, scrollback: 2 });
+		await write(region, "h1\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5\x1b[2;4r");
+		await write(region, "\x1b[2S");
+		expect(snapshot(region)).toEqual(screen(["h1", "r1", "r4", "", "", "r5"], 0, 0, [], 1));
+		await write(region, "\x1b[3;1Hxx\x1b[4;1Hyy\x1b[2T");
+		expect(snapshot(region)).toEqual(screen(["h1", "r1", "", "", "r4", "r5"], 2, 3, [], 1));
+		await write(region, "\x1b[9999S");
+		expect(snapshot(region)).toEqual(screen(["h1", "r1", "", "", "", "r5"], 2, 3, [], 1));
+		await write(region, "\x1b[2;1Ha\x1b[3;1Hb\x1b[4;1Hc\x1b[9999T");
+		expect(snapshot(region)).toEqual(screen(["h1", "r1", "", "", "", "r5"], 1, 3, [], 1));
+	});
+
+	test("handles 309-digit S and T counts without hanging", () => {
+		const entry = path.join(import.meta.dir, "../src/vterm.ts");
+		const script = [
+			`import { Terminal } from ${JSON.stringify(entry)};`,
+			`const count = "9".repeat(309);`,
+			`for (const dir of ["S", "T"]) {`,
+			`  const term = new Terminal({ cols: 8, rows: 3, scrollback: 2 });`,
+			`  term.write("a\\r\\nb\\r\\nc\\r\\nd\\r\\ne");`,
+			`  term.write("\\x1b[" + count + dir + "\\rdone");`,
+			`  const buf = term.buffer.active;`,
+			`  const rows = Array.from({ length: buf.length }, (_, i) => buf.getLine(i)?.translateToString(true) ?? "");`,
+			`  if (dir === "S" && rows.join("|") !== "||||done") throw new Error("S:" + rows.join("|"));`,
+			`  if (dir === "T" && rows.join("|") !== "a|b|||done") throw new Error("T:" + rows.join("|"));`,
+			`}`,
+		].join("\n");
+		const proc = Bun.spawnSync([process.execPath, "--no-install", "-e", script], {
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: 5_000,
+		});
+		expect(proc.exitedDueToTimeout, "subprocess timed out").not.toBe(true);
+		expect(proc.exitCode, proc.stderr.toString()).toBe(0);
 	});
 });
