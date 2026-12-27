@@ -131,6 +131,7 @@ import {
 	isInteractiveHost,
 	isRecord,
 	Laps,
+	isProjectTrusted,
 	logger,
 	normalizePathForComparison,
 	postmortem,
@@ -12973,7 +12974,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			cwd: this.sessionManager.getCwd(),
 			sessionManager: this.sessionManager,
 			modelRegistry: this.#modelRegistry,
-			isProjectTrusted: () => true,
+			isProjectTrusted,
 			// Used only when the session has no extension runner. `createAgentSession` always builds
 			// one (carrying the real identity), so only hand-constructed sessions land here.
 			agent: TOP_LEVEL_AGENT,

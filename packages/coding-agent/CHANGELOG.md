@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `--untrusted-project` ignores all configuration, prompts and code a project supplies to omp and turns off LSP, for working on code you do not trust; start omp outside the project and pass `--cwd`
+
 ### Removed
 
 - Removed the `aside.holdLatest` setting: mid-turn asides and Tern `/btw` notes no longer stick to the bottom of the transcript.
