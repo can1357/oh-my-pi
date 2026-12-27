@@ -315,17 +315,17 @@ export interface ToolGuardHost extends ToolGuardAgent {
 	judge(): GuardJudge;
 	/** `text` with the configured secrets masked. Applied to the text as stored: once it is cut or reflowed a secret no longer matches. */
 	mask(text: string): string;
-	/** The answers the built-in `ask` form recorded in the session's branch, oldest first. */
+	/** The answers the built-in `ask` form recorded in the session's branch since the last `/clear`, oldest first. */
 	askConsents(): readonly AskConsent[];
-	/** The messages of the parent agent the session's IRC bridge recorded on the branch, oldest first. */
+	/** The messages of the parent agent the session's IRC bridge recorded on the branch since the last `/clear`, oldest first. */
 	parentRequests(): readonly ParentRequest[];
-	/** The plan the user approved last on the session's branch, as the plan review recorded it. */
+	/** The plan the user approved last on the session's branch, before a `/clear` too, as the plan review recorded it. */
 	approvedPlan(): PlanApproval | undefined;
 	/** The logical session; a new or switched session starts a new run. */
 	sessionId(): string;
 	/**
-	 * The session's messages that requests are read from, compaction notwithstanding (the branch history);
-	 * defaults to {@link messages}.
+	 * The session's messages that requests are read from, compaction notwithstanding (the branch history since the
+	 * last `/clear`); defaults to {@link messages}.
 	 */
 	requestMessages?(): readonly AgentMessage[];
 }

@@ -5010,6 +5010,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * allowances) is the session's for every agent: an advisor's own input quotes tool output, which asks for nothing.
 	 */
 	createToolGuard(agent: ToolGuardAgent): ToolGuard {
+		// `/clear` drops the conversation, and with it what was asked for or answered in it.
+		const sinceClear = () => {
+			const branch = this.sessionManager.getBranchView();
+			return branch.slice(branch.findLastIndex(entry => entry.type === "reset_boundary") + 1);
+		};
 		return new ToolGuard({
 			...agent,
 			settings: this.settings,
@@ -5066,7 +5071,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			askConsents: () => {
 				const consents = new Set<AskConsent>();
 				const unresolved = new Map<string, AskConsent>();
-				for (const entry of this.sessionManager.getBranch()) {
+				for (const entry of sinceClear()) {
 					if (entry.type === "message" && entry.message.role === "toolResult") {
 						unresolved.delete(entry.message.toolCallId);
 					} else if (
@@ -5084,14 +5089,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			// The IRC bridge's own records, for the same reason.
 			parentRequests: () =>
-				this.sessionManager
-					.getBranch()
-					.flatMap(entry =>
-						entry.type === "custom" && entry.customType === PARENT_REQUEST_ENTRY && isParentRequest(entry.data)
-							? [entry.data]
-							: [],
-					),
-			// The plan review's own record: the message that hands the agent the plan is the harness's.
+				sinceClear().flatMap(entry =>
+					entry.type === "custom" && entry.customType === PARENT_REQUEST_ENTRY && isParentRequest(entry.data)
+						? [entry.data]
+						: [],
+				),
+			// The plan review's own record: the message that hands the agent the plan is the harness's. Read past a
+			// `/clear`, which keeps the plan in force: resetSessionContext() has it sent to the agent again.
 			approvedPlan: () => {
 				const entry = this.sessionManager
 					.getBranchView()
@@ -5101,7 +5105,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: () => this.sessionManager.getSessionId(),
 			// Compaction replaces the context, not the branch: the requests stay readable there.
 			requestMessages: () =>
-				this.sessionManager.getBranch().flatMap(entry => {
+				sinceClear().flatMap(entry => {
 					if (entry.type === "message") return [entry.message];
 					if (entry.type !== "custom_message") return [];
 					const message = customMessageEntryMessage(entry);

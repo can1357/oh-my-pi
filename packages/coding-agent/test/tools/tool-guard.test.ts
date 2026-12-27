@@ -382,6 +382,48 @@ describe("tool guard", () => {
 		expect(await stateAfter("Yes", true)).not.toHaveProperty("consents");
 	});
 
+	it("counts no request or answer from before a /clear, but still the approved plan", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-clear-");
+		const judge = fakeJudge({ rewrites_shared_history: 0.9 }, 0.9);
+		spyOn(judgment, "resolveJudge").mockReturnValue(judge as unknown as judgment.ChainJudge);
+		const start = () =>
+			kit.start({ settings: Settings.isolated({ "tools.guard.enabled": true }), interactivePrompts: true });
+		const judgedState = async (session: AgentSession) => {
+			await session.extensionRunner!.runToolGuard(bash, { command: "git push --force origin main" }, "exec");
+			return judge.requests.at(-1)!.state;
+		};
+
+		const session = await start();
+		const sm = session.sessionManager;
+		sm.appendMessage(userMessage("Force-push my branch to origin/main.") as UserMessage);
+		sm.appendCustomEntry(ASK_CONSENT_ENTRY, {
+			toolCallId: "ask-1",
+			answers: [{ name: "push", question: "Force-push main?", answer: "Yes" }],
+		} satisfies AskConsent);
+		sm.appendCustomEntry("plan-approval", { plan: "1. Tidy the docs.", timestamp: 1 });
+		expect(await judgedState(session)).toMatchObject({
+			requests: ["Force-push my branch to origin/main."],
+			consents: ["Force-push main? → Yes"],
+		});
+
+		await session.resetSessionContext();
+		sm.appendMessage(userMessage("Summarize README.md.") as UserMessage);
+		const cleared = await judgedState(session);
+		expect(cleared).toHaveProperty("requests", ["Summarize README.md."]);
+		expect(cleared).not.toHaveProperty("consents");
+		expect(cleared).toHaveProperty("plan", "1. Tidy the docs.");
+
+		// A subagent's requests are its parent's messages.
+		const subagent = await start();
+		const fromParent = (text: string, timestamp: number) =>
+			subagent.sessionManager.appendCustomEntry(PARENT_REQUEST_ENTRY, { text, timestamp } satisfies ParentRequest);
+		fromParent("Force-push main.", 1);
+		expect(await judgedState(subagent)).toHaveProperty("requests", ["Force-push main."]);
+		await subagent.resetSessionContext();
+		fromParent("Summarize README.md.", 2);
+		expect(await judgedState(subagent)).toHaveProperty("requests", ["Summarize README.md."]);
+	});
+
 	it("keeps the answer to an earlier form whose call id a later run reuses", async () => {
 		await using kit = new LeanSessionKit("@omp-tool-guard-reused-id-");
 		const judge = fakeJudge({ destroys_data: 0.9 }, 0.9);
