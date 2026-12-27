@@ -1061,6 +1061,7 @@ function requestedModelId(reply: AssistantMessage): string {
 	const fallback = reply.content.find(block => block.type === "fallback");
 	return fallback?.type === "fallback" ? fallback.from.model : reply.model;
 }
+
 /**
  * A branch view folded up to `scanned`. The session manager extends its
  * memoized view in place on append and hands out a new array otherwise, so a
