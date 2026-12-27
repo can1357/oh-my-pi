@@ -237,6 +237,38 @@ describe("process watch secrets", () => {
 		expect(job.id).not.toMatch(LEAK);
 	});
 
+	it("masks a vibe worker's activity before it is cut to the progress text the watch reads", async () => {
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: TOKEN }]);
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			options.onProgress?.({
+				index: options.index,
+				id: options.id,
+				agent: options.agent.name,
+				agentSource: options.agent.source,
+				status: "running",
+				task: options.task,
+				lastIntent: `${"d".repeat(85)} ${TOKEN}`,
+				recentTools: [],
+				recentOutput: [],
+				toolCount: 1,
+				requests: 1,
+				tokens: 0,
+				cost: 0,
+				durationMs: 0,
+			});
+			return finishedVibeRun(options);
+		});
+		manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const parent = vibeParent(manager, { getAgentId: () => "Lead", obfuscate: text => obfuscator.obfuscate(text) });
+
+		const spawned = await VibeSessionRegistry.global().spawn(parent, { cli: "fast", prompt: "Check the login" });
+		const job = manager.getJob(spawned.jobId)!;
+		await job.promise;
+
+		expect(job.progressText).toContain("dddd");
+		expect(job.progressText).not.toMatch(LEAK);
+	});
+
 	it("masks an extension job's label and intent before they are cut to one line", () => {
 		const registered: { label: string; intent?: string }[] = [];
 		const obfuscator = new SecretObfuscator([
