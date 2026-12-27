@@ -11,7 +11,11 @@ const PAGES: Record<string, string> = {
 	"/unload": `<title>Unload</title><h1>Unload page</h1><a href="/next">Leave</a>
 		<script>addEventListener("beforeunload", event => { event.preventDefault(); event.returnValue = ""; });</script>`,
 	"/statements": `<title>Statements</title><a href="/held">Statement</a>`,
-	"/framed": `<title>Framed</title><h1>Outer page</h1><iframe name="inner" src="/held"></iframe>`,
+	"/asked": "",
+	"/answer": "",
+	"/late": `<title>Late</title><h1>Late page</h1>`,
+	"/taker": `<script>fetch("/asked").then(() => { top.location = document.referrer + "late"; });</script>`,
+	"/framed": `<title>Framed</title><h1>Outer page</h1><a href="/no-content">Export</a><iframe name="inner" src="/held"></iframe>`,
 };
 
 /** Sends the rest of the last `/held` page, whose response stops before its `<body>`. */
@@ -33,15 +37,30 @@ function heldPage(): Response {
 	return new Response(body, { headers: { "content-type": "text/html" } });
 }
 
+/** `/unanswered` was asked for; `/answer` lets `/late` be sent. */
+const asked = Promise.withResolvers<void>();
+const answered = Promise.withResolvers<void>();
+
 const server = Bun.serve({
 	port: 0,
-	fetch(request) {
+	// Bun's 10 s idle cut would end a held page's load, and with it a wait that must not depend on it.
+	idleTimeout: 0,
+	async fetch(request) {
 		const { pathname } = new URL(request.url);
 		if (pathname === "/held") return heldPage();
 		if (pathname === "/release") {
 			releaseHeld();
 			return new Response("released");
 		}
+		if (pathname === "/no-content") return new Response(null, { status: 204 });
+		if (pathname === "/unanswered") {
+			asked.resolve();
+			await answered.promise;
+			return new Response(null, { status: 204 });
+		}
+		if (pathname === "/asked") await asked.promise;
+		if (pathname === "/answer") answered.resolve();
+		if (pathname === "/late") await answered.promise;
 		if (pathname === "/drawing.svg") {
 			return new Response(`<svg xmlns="http://www.w3.org/2000/svg"/>`, {
 				headers: { "content-type": "image/svg+xml" },
@@ -91,6 +110,55 @@ describe("browser calls after a click that navigates", () => {
 				return await tab.text("h1");
 			`);
 			expect(heading).toBe("Unload page");
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"read a page that is still loading once its link turns out to lead to no page",
+		async () => {
+			const heading = await runOnPage(`
+				await tab.goto("${origin}/framed", { waitUntil: "domcontentloaded" });
+				await tab.click("text/Export");
+				const now = Date.now;
+				const held = now();
+				// With the clock held, a read that waits for the next page never gives up on it.
+				Date.now = () => held;
+				try {
+					return await tab.text("h1").catch(error => error.message);
+				} finally {
+					Date.now = now;
+					await fetch("${origin}/release");
+				}
+			`);
+			expect(heading).toBe("Outer page");
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"wait for the page a cross-site frame brings in place of the clicked one",
+		async () => {
+			const urls = await runOnPage(`
+				await tab.evaluate(taker => {
+					document.body.innerHTML = '<a href="/unanswered">Export</a><iframe src="' + taker + '"></iframe>';
+				}, "http://localhost:${server.port}/taker");
+				const replaced = page.waitForRequest(request => request.url().endsWith("/late"));
+				const clicked = tab.click("text/Export");
+				await replaced;
+				const now = performance.now;
+				// Any time after the clicked navigation was aborted, its replacement is still on its way.
+				performance.now = () => now.call(performance) + 60_000;
+				try {
+					const frames = tab.frames();
+					await fetch("${origin}/answer");
+					await clicked;
+					return (await frames).map(frame => frame.url);
+				} finally {
+					performance.now = now;
+				}
+			`);
+			expect(urls).toEqual([`${origin}/late`]);
 		},
 		45_000,
 	);

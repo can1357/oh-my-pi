@@ -95,6 +95,7 @@
 - On Chromium tabs, `text/` now finds a button by the label omp lists for it, such as `NOT NOW` for a "Not now" that CSS uppercases, or a label with no-break spaces ([#24497](https://github.com/can1357/oh-my-pi/pull/24497) by [@will-bogusz](https://github.com/will-bogusz))
 - On Chromium and cmux tabs, `tab.waitForText` without `exact` now also finds a string that a single element inside an open shadow root shows whole, with no slot or other component in that element ([#24625](https://github.com/can1357/oh-my-pi/pull/24625) by [@will-bogusz](https://github.com/will-bogusz))
 - Browser `fill` and `type` no longer report a failure when a card, phone, date or amount field adds its own formatting to the value; the cell says that it did ([#24495](https://github.com/can1357/oh-my-pi/pull/24495) by [@will-bogusz](https://github.com/will-bogusz))
+- On Chromium, following a download, `mailto:` or other link that opens no page no longer makes the next browser call take 5 seconds when the current page is still loading
 ### Added
 
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
