@@ -17,6 +17,7 @@ import {
 	USER_AGENT,
 } from "@oh-my-pi/pi-utils";
 import type { SseEventObserver } from "@oh-my-pi/pi-utils";
+import { NO_AUTH_SENTINEL } from "../auth-retry";
 import * as AIError from "../error";
 import { requestGoogleAiUltraReconsent } from "../registry/oauth/google-ai-ultra-consent";
 import type {
@@ -884,7 +885,7 @@ const streamGoogleInteractionsOnce = (
 				...options.headers,
 				// Google attributes plan traffic by this exact `omp/<semver>`; no header override may replace it.
 				"User-Agent": USER_AGENT,
-				Authorization: `Bearer ${apiKey}`,
+				...(apiKey === NO_AUTH_SENTINEL ? {} : { Authorization: `Bearer ${apiKey}` }),
 				"Content-Type": "application/json",
 				Accept: "text/event-stream",
 			};
