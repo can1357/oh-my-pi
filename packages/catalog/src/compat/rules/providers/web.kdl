@@ -183,6 +183,16 @@ provider "web" {
 			limits
 			supports-tools #false
 		}
+		// Vertical engine: GitHub issues, merged PRs, READMEs and curated docs
+		// only, so it stays out of the `web` role defaults and runs only when a
+		// role, fallback chain, or request names it.
+		model "firecrawl-dev" name="Firecrawl Developer Index" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
 	}
 
 	models "*" {

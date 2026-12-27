@@ -722,6 +722,11 @@ export function matchesSite(url: string, site: string): boolean {
 	return true;
 }
 
+/** {@link matchesSite} for a source, under its own URL or the address the query knows it by. */
+function sourceMatchesSite(source: SearchSource, site: string): boolean {
+	return matchesSite(source.url, site) || (source.aliasUrl !== undefined && matchesSite(source.aliasUrl, site));
+}
+
 /** `filetype:` matcher: URL pathname ends with `.ext`. */
 function matchesFiletype(url: string, ext: string): boolean {
 	const parsed = hostAndPath(url);
@@ -797,14 +802,14 @@ function constraintDimensions(q: StructuredQuery): ConstraintDimension[] {
 		dims.push({
 			label: q.sites.map(s => `site:${s}`).join(" OR "),
 			scope: true,
-			pred: src => q.sites.some(site => matchesSite(src.url, site)),
+			pred: src => q.sites.some(site => sourceMatchesSite(src, site)),
 		});
 	}
 	if (q.excludedSites.length > 0) {
 		dims.push({
 			label: q.excludedSites.map(s => `-site:${s}`).join(" "),
 			scope: true,
-			pred: src => !q.excludedSites.some(site => matchesSite(src.url, site)),
+			pred: src => !q.excludedSites.some(site => sourceMatchesSite(src, site)),
 		});
 	}
 	if (q.inUrl.length > 0) {

@@ -12,7 +12,7 @@ import { SearchProviderError, type SearchResponse, type SearchSource } from "../
 import { clampNumResults, dateToAgeSeconds, recencyAfterDate } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
-import { classifyProviderHttpError, normalizeSearchText, readLimitedText, withHardTimeout } from "./utils";
+import { classifyProviderHttpError, mergeHalves, normalizeSearchText, readLimitedText, withHardTimeout } from "./utils";
 
 /** Relevance-ranked endpoint; ties break on points, then comment count. */
 const HN_SEARCH_URL = "https://hn.algolia.com/api/v1/search";
@@ -155,12 +155,6 @@ function toSource(hit: HNHit, kind: HNKind): SearchSource | undefined {
 	};
 }
 
-/** Stories lead and take half the slots, comments the rest; either kind backfills the other's shortfall. */
-function mergeSources(stories: SearchSource[], comments: SearchSource[], count: number): SearchSource[] {
-	const picked = stories.slice(0, Math.max(Math.ceil(count / 2), count - comments.length));
-	return [...picked, ...comments.slice(0, count - picked.length)];
-}
-
 /**
  * Search Hacker News stories and comments by relevance.
  *
@@ -189,7 +183,7 @@ export async function searchHackerNews(params: SearchParams): Promise<SearchResp
 	// Stories and comments rank on separate scales, so each kind gets its own
 	// request. Comments carry no score: a keyword-less listing is stories only.
 	const [stories, comments] = await Promise.all([search("story"), keywords ? search("comment") : []]);
-	return { provider: "hackernews", sources: mergeSources(stories, comments, count) };
+	return { provider: "hackernews", sources: mergeHalves(stories, comments, count) };
 }
 
 /** Search provider for Hacker News stories and comments (HN Search API, no API key). */

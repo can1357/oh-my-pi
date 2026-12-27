@@ -8,11 +8,23 @@ import { getEnvApiKey } from "@oh-my-pi/pi-ai";
 import type { AgentStorageApi } from "../session/agent-storage";
 import { findCredential } from "./search/providers/utils";
 
-const FIRECRAWL_DEFAULT_BASE_URL = "https://api.firecrawl.dev/v2";
+/** The hosted Firecrawl API base. The Developer Index is hosted-only: a curated content index a self-hosted scrape server does not serve. */
+export const FIRECRAWL_DEFAULT_BASE_URL = "https://api.firecrawl.dev/v2";
 
 /** Self-hosted Firecrawl base URL from `FIRECRAWL_BASE_URL` (or its `FIRECRAWL_API_URL` alias), if configured. */
 export function configuredFirecrawlBaseUrl(): string | undefined {
 	return (process.env.FIRECRAWL_BASE_URL ?? process.env.FIRECRAWL_API_URL)?.trim() || undefined;
+}
+
+/**
+ * Whether the configured base URL names a server other than the hosted API, so
+ * the configured credential belongs to that server. Only the exact hosted origin
+ * counts as hosted: another scheme, port or host name, or an unparsable base,
+ * must not hand its credential to the hosted API.
+ */
+export function isFirecrawlSelfHosted(): boolean {
+	const configured = configuredFirecrawlBaseUrl();
+	return configured !== undefined && URL.parse(configured)?.origin !== new URL(FIRECRAWL_DEFAULT_BASE_URL).origin;
 }
 
 /**
