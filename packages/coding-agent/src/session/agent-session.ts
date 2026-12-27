@@ -563,6 +563,7 @@ import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	TAN_RESULT_MESSAGE_TYPE,
 	RESTORED_SUBAGENTS_MESSAGE_TYPE,
+	invalidateConvertToLlmArrayCache,
 	isEmptyErrorTurn,
 	isInterruptReason,
 	titleContextWordCount,
@@ -4019,6 +4020,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.addBeforeModelCallHook((_signal, context) =>
 				this.#maintenance.renderArchiveForModel(context.messages),
 			),
+		);
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook((_signal, context) => this.#restoreModeContext(context.messages)),
 		);
 		// Every model call folds held head drift when that has become free (cold cache, forced event, model switch).
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#tools.reconcileHead()));
@@ -10923,6 +10927,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 	}
 
+	/**
+	 * Puts back the plan and Vibe rules a history rewrite dropped, before a model call reads `activeMessages` (the
+	 * running loop's context). They are never persisted, so history rebuilt from the session (compaction, shake,
+	 * prune, rewind) lacks them, and only an assembled prompt brings them along: a run that goes on after the
+	 * rewrite would continue without them (#24610).
+	 */
+	async #restoreModeContext(activeMessages: AgentMessage[]): Promise<void> {
+		const lacks = (customType: string): boolean =>
+			!activeMessages.some(message => message.role === "custom" && message.customType === customType);
+		const lacksPlan = this.#planModeState?.enabled === true && lacks(PLAN_MODE_CONTEXT_MESSAGE_TYPE);
+		const lacksVibe = this.#vibeModeState?.enabled === true && lacks(VIBE_MODE_CONTEXT_MESSAGE_TYPE);
+		if (!lacksPlan && !lacksVibe) return;
+		// Let the agent record the finished turn, so its history ends where this call's new input starts. The rules
+		// go in between, in both lists, as an assembled prompt orders them.
+		await Bun.sleep(0);
+		// Built after the wait: a mode that ended meanwhile builds nothing.
+		const missing = [
+			lacksPlan ? this.#buildPlanModeMessage() : null,
+			lacksVibe ? this.#buildVibeModeMessage() : null,
+		].filter(message => message !== null);
+		const recorded = this.agent.state.messages.at(-1);
+		const recordedIndex = recorded ? activeMessages.lastIndexOf(recorded) : -1;
+		activeMessages.splice(recordedIndex < 0 ? activeMessages.length : recordedIndex + 1, 0, ...missing);
+		invalidateConvertToLlmArrayCache(activeMessages);
+		for (const message of missing) this.agent.appendMessage(message);
+	}
+
 	#assertVibeSessionTransitionAllowed(action: string): void {
 		if (this.#vibeModeState?.enabled) {
 			throw new Error(`Cannot ${action} while vibe mode is active. Exit vibe mode first.`);
@@ -11071,7 +11102,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Inject the plan mode context message into the conversation history.
 	 */
 	async sendPlanModeContext(options?: { deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" }): Promise<void> {
-		const message = await this.#buildPlanModeMessage();
+		const message = this.#buildPlanModeMessage();
 		if (!message) return;
 		await this.sendCustomMessage(
 			{
@@ -11192,7 +11223,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#scoutAllowedBySpawnPolicy && !cfgTaskDisabledAgents.get(this.settings).includes("scout");
 	}
 
-	async #buildPlanModeMessage(): Promise<CustomMessage | null> {
+	#buildPlanModeMessage(): CustomMessage | null {
 		const state = this.#planModeState;
 		if (!state?.enabled) return null;
 		const sessionPlanUrl = "local://PLAN.md";
@@ -12630,7 +12661,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (planReferenceMessage) {
 				messages.push(planReferenceMessage);
 			}
-			const planModeMessage = await this.#buildPlanModeMessage();
+			const planModeMessage = this.#buildPlanModeMessage();
 			if (planModeMessage) {
 				messages.push(planModeMessage);
 			}
