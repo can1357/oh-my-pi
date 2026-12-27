@@ -8,7 +8,7 @@
 
 ### Changed
 
-- Reading or mentioning an audio file no longer decodes an unused waveform, and a recording refused for length or size no longer leaves a copy in the session ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Reading or mentioning an audio file no longer decodes an unused waveform, and a recording refused for length or size no longer leaves a copy in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat))
 - `/btw` and mid-turn asides can also look things up with `find`, `ast_grep`, `web_search` and read-only `lsp`, and in Tern list and read blocks. Lookups that do more than read, such as `ssh://` paths, are now refused
 - In Tern, `/btw` and mid-turn asides can open new blocks, tabs, sessions and files when you ask; turn off `btw.ternActions` to stop them
 - Each mid-turn aside now has its own card that stays where you sent its message. Starting another aside folds the previous one in place.
