@@ -1,6 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
 import { setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
+import "../../../../src/ui/styles/messages";
 import { replaysPromptMarks } from "@oh-my-pi/pi-tui/driver/caps/identity";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";

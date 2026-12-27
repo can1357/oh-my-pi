@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { buildModel } from "../src/build";
 import { getBundledModelReferenceIndex } from "../src/identity/bundled";
 import { buildModelReferenceIndex, inheritReferenceThinking, resolveModelReference } from "../src/identity/reference";
+import { getBundledModel } from "../src/models";
 import { spec } from "./helpers/ucatalog2";
 
 const index = getBundledModelReferenceIndex();
@@ -11,6 +12,13 @@ describe("Bundled model references", () => {
 		const reference = resolveModelReference("glm-5.3-flash", index);
 		expect(reference).toBeDefined();
 		expect(reference?.provider).not.toBe("cline-pass");
+	});
+
+	test("standalone search engines resolve by provider, not as proxy references", () => {
+		expect(getBundledModel("web", "deepseek")?.api).toBe("web-search");
+		for (const id of ["deepseek", "proxy/deepseek-search", "google"]) {
+			expect(resolveModelReference(id, index)?.api).not.toBe("web-search");
+		}
 	});
 
 	test("Portkey @modal ids do not fuzzy-match bundled catalog entries", () => {

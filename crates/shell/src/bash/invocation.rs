@@ -680,6 +680,17 @@ impl ShellArgs {
 		self.dollar0.clone()
 	}
 
+	/// Whether a script operand missing from the cwd is looked up in `PATH`:
+	/// always in bash, in zsh under `pathscript` (on in its emulations).
+	pub(crate) fn pathscript(&self) -> bool {
+		self
+			.zsh_options
+			.iter()
+			.rev()
+			.find(|(opt, _)| *opt == ZshOpt::Pathscript)
+			.map_or(self.mode != ModeId::Zsh, |&(_, on)| on)
+	}
+
 	/// Every option the new shell starts with, in the order bash applies
 	/// them: the flags and `-o` names, `-O` names, then the options named by
 	/// an imported `SHELLOPTS` and `BASHOPTS` (which only turn options on),
