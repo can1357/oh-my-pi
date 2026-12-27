@@ -10,6 +10,10 @@
 
 - In terminals that confirm OSC 7501 program status, the terminal title no longer carries the run-state separator or spinner, since the terminal shows that state itself ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
 
+### Fixed
+
+- Reading several PDF pages at once no longer sometimes times out after 30 seconds when omp falls back to Chromium to render them
+
 ## [19.8.15] - 2026-12-27
 
 ### Added
