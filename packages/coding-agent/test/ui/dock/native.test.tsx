@@ -482,6 +482,8 @@ describe("todo", () => {
 describe("job lines", () => {
 	const line = (id: string, extra: Partial<JobLine> = {}): JobLine => ({
 		id,
+		generation: 1,
+		live: () => true,
 		name: `${id} name`,
 		label: `${id} label`,
 		tail: `${id} tail`,
@@ -498,7 +500,7 @@ describe("job lines", () => {
 				click: `jobs.open=${id}`,
 				menu: [
 					{ id: `jobs.open=${id}`, label: "Show job details" },
-					{ id: `jobs.cancel=${id}`, label: "Cancel job", danger: true },
+					{ id: `jobs.cancel=1:${id}`, label: "Cancel job", danger: true },
 				],
 			},
 			align: "center",
@@ -575,10 +577,33 @@ describe("job lines", () => {
 				type: "action",
 				key: "",
 				act: "jobs.cancel",
-				value: "queued",
+				value: "1:queued",
 				mods: [],
 			});
 			expect(model.lines().map(job => job.id)).toEqual(["building"]);
+			dispose();
+		});
+	});
+
+	test("a menu left open cancels neither a later job under its id nor one that ended since the lines were drawn", () => {
+		const model = new JobLinesModel();
+		let running = true;
+		const cancelled: string[] = [];
+		model.onCancel = id => cancelled.push(id);
+		model.lines.set([line("pool", { live: () => running })]);
+		createRoot(dispose => {
+			const root = resolveChildren(<JobLines model={model} />)()[0]!;
+			const menu = root.children()[0]!.props() as { actions: { menu: { id: string }[] } };
+			const act = menu.actions.menu.find(entry => entry.id.startsWith("jobs.cancel"))!.id;
+			const pick = () => root.handlers.onAction?.(act, { type: "action", key: "", act, mods: [] });
+			running = false;
+			pick();
+			model.lines.set([line("pool", { generation: 2 })]);
+			pick();
+			expect(cancelled).toEqual([]);
+			model.lines.set([line("pool")]);
+			pick();
+			expect(cancelled).toEqual(["pool"]);
 			dispose();
 		});
 	});

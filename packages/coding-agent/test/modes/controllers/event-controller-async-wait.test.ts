@@ -13,6 +13,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AsyncJobSnapshot } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -74,6 +75,18 @@ function makeAwaitingContext(jobIds: string[], agentIds: string[] = [], detached
 					recent: [],
 					delivery: { queued: 0, inFlight: 0, deliveredRecently: 0 },
 				}) as unknown as AsyncJobSnapshot,
+			getAsyncJobTree: () => ({
+				running: [...jobs, ...detached].map((id, generation) => ({
+					id,
+					generation,
+					type: "bash" as const,
+					status: "running" as const,
+					label: `job ${id}`,
+					startTime: 0,
+				})),
+				recent: [],
+				agents: [],
+			}),
 			abort,
 		},
 	});
@@ -150,6 +163,32 @@ describe("EventController — run paused on outside work", () => {
 		end();
 		await emit(agentEnd([assistantMessage()]));
 		expect(ctx.showStatus).toHaveBeenCalledWith("Stopped waiting · 2 jobs still running (/jobs)");
+	});
+
+	it.each([
+		["only an agent no job runs", [], "1 agent still running (/hub)"],
+		["such an agent and a job", ["bg_1"], "1 agent and 1 job still running (/jobs)"],
+	])("points at the list that shows what still runs: %s", async (_name, jobs, hint) => {
+		const registry = AgentRegistry.global();
+		const ref = registry.register({
+			id: "Scout",
+			displayName: "task",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			status: "running",
+		});
+		try {
+			const { ctx, controller, end, emit } = makeAwaitingContext(jobs, ["Scout"]);
+			controller.subscribeToAgent();
+			await emit(yieldedPause());
+			await controller.stopAwaitingAsyncWork();
+			end();
+			await emit(agentEnd([assistantMessage()]));
+			expect(ctx.showStatus).toHaveBeenCalledWith(`Stopped waiting · ${hint}`);
+		} finally {
+			registry.unregister(ref.id, ref);
+		}
 	});
 
 	it("drops a job cancelled without a wake from the row on the next tick", async () => {

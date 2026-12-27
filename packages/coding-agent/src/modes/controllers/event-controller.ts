@@ -3286,7 +3286,11 @@ export class EventController {
 		if (stoppedWaiting) {
 			await this.#finishAgentEnd(event, { interrupted: true });
 			const running = describeRunningWork(this.#runningWork());
-			if (running) this.ctx.showStatus(`Stopped waiting · ${running} still running (/jobs)`);
+			if (running) {
+				// The sheet lists jobs: an agent that runs without one shows only in the Agent Hub.
+				const listed = this.ctx.session.getAsyncJobTree({ recentLimit: 0 })?.running.length;
+				this.ctx.showStatus(`Stopped waiting · ${running} still running (${listed ? "/jobs" : "/hub"})`);
+			}
 		} else {
 			await this.#finishAgentEnd(event);
 		}

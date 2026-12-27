@@ -7,6 +7,10 @@ import { bubbleEvent, bubbleKey, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { AsyncJobManager } from "../../../../src/async/job-manager";
+import type { KeybindingsConfig } from "../../../../src/config/keybindings/config-file";
+import { KeybindingsManager, setKeybindings } from "../../../../src/config/keybindings/keybindings";
+import { asyncJobTree, cancelOwnedAsyncJob } from "../../../../src/session/async-job-views";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import {
@@ -16,6 +20,7 @@ import {
 	type JobsPanelSource,
 } from "../../../../src/ui/overlays/pickers/jobs-panel";
 import type { ShellStream } from "../../../../src/tools/shell-steps";
+import { keyGlyph } from "../../../../src/ui/styles/panels/common";
 import { keyFromRaw, nodeAtKeypath } from "../harness";
 
 // The capture's own clock (its cases ran in order: `jobs` moved it 1.5s for the rest).
@@ -28,10 +33,27 @@ const GROUPED_JOBS: JobsPanelSnapshot = {
 		{ id: "Audit", parentId: "root" },
 	],
 	running: [
-		{ id: "main", type: "bash", status: "running", label: "run suite", startTime: NOW - 10_000, ownerId: "root" },
-		{ id: "verify", type: "bash", status: "running", label: "check diff", startTime: NOW - 7_000, ownerId: "Verify" },
+		{
+			id: "main",
+			generation: 1,
+			type: "bash",
+			status: "running",
+			label: "run suite",
+			startTime: NOW - 10_000,
+			ownerId: "root",
+		},
+		{
+			id: "verify",
+			generation: 2,
+			type: "bash",
+			status: "running",
+			label: "check diff",
+			startTime: NOW - 7_000,
+			ownerId: "Verify",
+		},
 		{
 			id: "audit-1",
+			generation: 5,
 			type: "bash",
 			status: "running",
 			label: "read ledger",
@@ -40,6 +62,7 @@ const GROUPED_JOBS: JobsPanelSnapshot = {
 		},
 		{
 			id: "audit-2",
+			generation: 6,
 			type: "bash",
 			status: "running",
 			label: "sort ledger",
@@ -197,12 +220,14 @@ test("asks which job to stop and keeps it running on Escape, a tab switch or onc
 test("asks again, on Keep running, before stopping a later run of a job that settled while asked about", () => {
 	createRoot(dispose => {
 		try {
-			const run = (startTime: number): JobsPanelSnapshot => ({
-				running: [{ id: "Scout", type: "task", status: "running", label: "scan", startTime, ownerId: "root" }],
+			const run = (startTime: number, generation: number): JobsPanelSnapshot => ({
+				running: [
+					{ id: "Scout", generation, type: "task", status: "running", label: "scan", startTime, ownerId: "root" },
+				],
 				recent: [],
 				rootId: "root",
 			});
-			const jobs = signal(run(NOW - 9_000));
+			const jobs = signal(run(NOW - 9_000, 1));
 			const cancelled: string[] = [];
 			const source: JobsPanelSource = {
 				load: () => jobs(),
@@ -222,14 +247,14 @@ test("asks again, on Keep running, before stopping a later run of a job that set
 			expect(heading()).toContain("Stop “scan”?");
 			jobs.set({ running: [], recent: [], rootId: "root" });
 			expect(heading()).not.toContain("Stop “");
-			jobs.set(run(NOW - 5_000));
+			jobs.set(run(NOW - 5_000, 2));
 			expect(heading()).not.toContain("Stop “");
 			type("\r");
 			expect(cancelled).toEqual([]);
 
 			// The next run replaces the asked one between two reads of the session.
 			type("x", DOWN);
-			jobs.set(run(NOW - 1_000));
+			jobs.set(run(NOW - 1_000, 3));
 			expect(heading()).not.toContain("Stop “");
 			type("\r");
 			expect(cancelled).toEqual([]);
@@ -303,7 +328,16 @@ test("shows the stop question for a job that started after the sheet opened empt
 			const [root] = resolveChildren(<JobsPanel source={source} now={() => NOW} />)();
 			if (!root) throw new Error("missing jobs panel");
 			jobs.set({
-				running: [{ id: "bg_1", type: "bash", status: "running", label: "run suite", startTime: NOW - 1_000 }],
+				running: [
+					{
+						id: "bg_1",
+						generation: 1,
+						type: "bash",
+						status: "running",
+						label: "run suite",
+						startTime: NOW - 1_000,
+					},
+				],
 				recent: [],
 			});
 			const strip = pathTo([root], nodeAtKeypath(root, TABS_PATH)!);
@@ -320,6 +354,102 @@ test("shows the stop question for a job that started after the sheet opened empt
 			dispose();
 		}
 	});
+});
+
+test("never stops a job that took the asked one's id between two refreshes, even one started in the same millisecond", async () => {
+	const manager = new AsyncJobManager({ retentionMs: 0 });
+	const start = (gate: PromiseWithResolvers<string>): string =>
+		manager.register("task", "scan", () => gate.promise, { id: "Scout", ownerId: "root", startTime: NOW });
+	const gates = [Promise.withResolvers<string>(), Promise.withResolvers<string>()] as const;
+	start(gates[0]);
+	const root = createRoot(dispose => {
+		const refresh = signal(0);
+		const source: JobsPanelSource = {
+			load: () => asyncJobTree(manager, "root"),
+			inspect: () => undefined,
+			cancel: id => void cancelOwnedAsyncJob(manager, "root", id),
+			close() {},
+		};
+		const nodes = resolveChildren(<JobsPanel source={source} refresh={refresh} now={() => NOW} />)();
+		return { dispose, refresh, nodes };
+	});
+	try {
+		const type = (...keys: string[]) => keys.forEach(key => bubbleKey(root.nodes, keyFromRaw(key)));
+		const heading = () => stripEscapes(paintNode(staticEnvironment(currentTheme()), root.nodes[0]!, 80).rows[0]!);
+		type("x", "\x1b[B");
+		expect(heading()).toContain("Stop “scan”?");
+
+		const asked = manager.getJob("Scout")!;
+		gates[0].resolve("done");
+		await asked.promise;
+		expect(start(gates[1])).toBe("Scout");
+		type("\r");
+		expect(manager.getJob("Scout")?.status).toBe("running");
+		expect(heading()).not.toContain("Stop “");
+
+		// Asked about after a refresh, the new run stops.
+		root.refresh.set(1);
+		type("x", "\x1b[B", "\r");
+		expect(manager.getJob("Scout")?.status).toBe("cancelled");
+	} finally {
+		root.dispose();
+		for (const gate of gates) gate.resolve("done");
+		await manager.dispose();
+	}
+});
+
+test.each<[string, KeybindingsConfig, string, string]>([
+	["confirm unbound", { "tui.select.confirm": [] }, "x", "\r"],
+	["confirm moved", { "tui.select.confirm": "ctrl+y" }, "\x19", "\r"],
+])("the stop question names the key that answers it: %s", (_name, bindings, pick, dead) => {
+	setKeybindings(KeybindingsManager.inMemory(bindings));
+	try {
+		withGroupedJobs((root, _tabs, cancelled) => {
+			const theme = loadThemeSync("dark", { symbolPreset: "ascii" });
+			const heading = () => stripEscapes(paintNode(staticEnvironment(theme), root, 80).rows[0]!);
+			const type = (...keys: string[]) => keys.forEach(key => bubbleKey([root], keyFromRaw(key)));
+			const strip = pathTo([root], nodeAtKeypath(root, TABS_PATH)!);
+			bubbleEvent(strip, { type: "select", key: TABS_PATH, item: "main" });
+			const named = keyGlyph(keyFromRaw(pick).id);
+
+			type("x");
+			expect(heading()).toContain(`[${named} keep running]`);
+			type(dead);
+			expect(heading()).toContain(`[${named} keep running]`);
+			type(pick);
+			expect(heading()).not.toContain("Stop “");
+			expect(cancelled).toEqual([]);
+
+			type("x", "\x1b[B");
+			expect(heading()).toContain(`[${named} stop]`);
+			type(dead);
+			expect(cancelled).toEqual([]);
+			type(pick);
+			expect(cancelled).toEqual(["main"]);
+		});
+	} finally {
+		setKeybindings(KeybindingsManager.inMemory());
+	}
+});
+
+test("names the other keys that reach an answer when the arrows and cancel are unbound", () => {
+	setKeybindings(KeybindingsManager.inMemory({ "tui.select.up": [], "tui.select.down": [], "tui.select.cancel": [] }));
+	try {
+		withGroupedJobs((root, _tabs, cancelled) => {
+			const heading = () => stripEscapes(paintNode(staticEnvironment(currentTheme()), root, 80).rows[0]!);
+			const type = (...keys: string[]) => keys.forEach(key => bubbleKey([root], keyFromRaw(key)));
+			const strip = pathTo([root], nodeAtKeypath(root, TABS_PATH)!);
+			bubbleEvent(strip, { type: "select", key: TABS_PATH, item: "main" });
+			type("x");
+			expect(heading()).toContain(`${keyGlyph("right")} stop`);
+			type("\x1b[C");
+			expect(heading()).toContain(`${keyGlyph("left")} keep running`);
+			type("\x1b[D", "\r");
+			expect(cancelled).toEqual([]);
+		});
+	} finally {
+		setKeybindings(KeybindingsManager.inMemory());
+	}
 });
 
 test("offers no stop for a subagent's job, which the sheet cannot cancel", () => {
@@ -345,6 +475,7 @@ test("follows the log a running command redirects into until its own output take
 			let logModified = NOW - 100;
 			const job: JobsPanelJob = {
 				id: "e2e",
+				generation: 7,
 				type: "bash",
 				status: "running",
 				label: "just e2e >/tmp/e2e.log 2>&1",
