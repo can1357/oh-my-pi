@@ -53,7 +53,7 @@ import {
 import { type BrowserFrameInfo, noFrameError } from "../frames";
 import type { InProcessRunContext, InProcessRunTab } from "../in-process-run";
 import { loadedKnownDevices, loadPuppeteer } from "../launch";
-import { parseUrlPattern, pushStateInPage, sameAddress } from "../navigation";
+import { endedWithoutBodyInPage, parseUrlPattern, pushStateInPage, sameAddress } from "../navigation";
 import type {
 	HarContentPolicy,
 	NetworkPattern,
@@ -65,7 +65,13 @@ import type {
 	NetworkRouteOptions,
 } from "../network";
 import { normalizeAllowedDomains, urlMatcher } from "../network";
-import { clickOpTimeout, resolveOpTimeouts, resolveWaitTimeout, ZERO_MATCH_FAIL_FAST_MS } from "../op-timeouts";
+import {
+	clickOpTimeout,
+	REQUESTED_NAVIGATION_WAIT_MS,
+	resolveOpTimeouts,
+	resolveWaitTimeout,
+	ZERO_MATCH_FAIL_FAST_MS,
+} from "../op-timeouts";
 import { formatSelectorMatchHint } from "../selector-wait";
 import { PdfConverter } from "../../../markit/converters/pdf";
 import { PAGE_DIALOGS_EXPRESSION, type PageDialog } from "../page-dialogs";
@@ -207,7 +213,7 @@ import {
 } from "./page-kit";
 import { parseTernSelector, type TernSelector } from "./selectors";
 import { listTernBlocks, type TernBlockEntry } from "./blocks";
-import { TernError, type TernSocketClient } from "./wire";
+import { TernError, TernPageUnfinishedError, type TernSocketClient } from "./wire";
 
 type WaitUntil = "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
 type DragTarget = string | { readonly x: number; readonly y: number; readonly css?: boolean };
@@ -236,10 +242,6 @@ export interface TernOpenOptions {
 	name: string;
 	/** Pane that owns the PiP (`TERN_PANE`). */
 	pane: number;
-	/** First real navigation after configuration. */
-	url?: string;
-	/** Lifecycle the first navigation awaits. */
-	waitUntil?: WaitUntil;
 	/** Page layout size. */
 	viewport: ViewportOptions;
 	/** Budget of the whole open. */
@@ -313,6 +315,8 @@ type CaptureEntry = BrowserConsoleEntry | BrowserErrorEntry;
 const EVENT_LOG_LIMIT = 4_000;
 const CONSOLE_LIMIT = 500;
 const NAVIGATION_IDLE_MS = 500;
+/** How long a load that may have been cut off is watched for the redirect that did it. */
+const CUT_OFF_LOAD_MS = 50;
 /** The address a PiP opens at, and the one a stale or substituted load reports. */
 const BLANK_URL = "about:blank";
 class UnreachableKitElementError extends ToolError {}
@@ -464,6 +468,22 @@ function kitErrorText(error: TernError): string {
 	return (pageErrorText(error).split("\n", 1)[0] ?? "").replace(/^Error: /, "");
 }
 
+/**
+ * The latest request for a document among the events since the last commit, which only a host with `network` reports,
+ * and whether it has ended without one: a download, a 204, a cancel.
+ */
+function nextDocument(ofDocument: readonly TernEvent[]): { seq: number; ended: boolean } | undefined {
+	const asked = ofDocument.findLast(event => event.type === "request" && event.main === true);
+	if (!asked) return undefined;
+	const ended = ofDocument.some(
+		event =>
+			event.seq > asked.seq &&
+			(event.type === "failed" ||
+				((event.type === "requestFinished" || event.type === "requestFailed") && event.id === asked.id)),
+	);
+	return { seq: asked.seq, ended };
+}
+
 function numberOr(value: unknown, fallback: number): number {
 	return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
@@ -543,6 +563,8 @@ export class TernTab implements InProcessRunTab {
 	#shown: boolean | undefined;
 	#viewport: ViewportOptions;
 	#cursor = 0;
+	/** First event read after the host last dropped some; 0 before it ever did. */
+	#lostBefore = 0;
 	readonly #events: TernEvent[] = [];
 	#pulling: Promise<void> | undefined;
 	#runContext: InProcessRunContext | undefined;
@@ -630,9 +652,9 @@ export class TernTab implements InProcessRunTab {
 
 	/**
 	 * Open a PiP over pane `opts.pane` at `about:blank`, wait for that load to
-	 * report, configure the PiP (dialog policy, allowlist, agent, TLS, downloads,
-	 * scripts) and only then make the first real navigation. The PiP closes
-	 * again when configuration fails, and when the open was abandoned
+	 * report and configure the PiP (dialog policy, allowlist, agent, TLS,
+	 * downloads, scripts); the first real navigation is the caller's. The PiP
+	 * closes again when configuration fails, and when the open was abandoned
 	 * (timeout/abort) but Tern answered late.
 	 */
 	static async open(client: TernSocketClient, opts: TernOpenOptions): Promise<TernTab> {
@@ -661,10 +683,6 @@ export class TernTab implements InProcessRunTab {
 		const tab = new TernTab({ client, block: opened.block, name: opts.name, viewport: opts.viewport });
 		try {
 			await tab.#configure(opts, remainingMs());
-			// The PiP already shows about:blank, and a Tern web view never reloads an unchanged address.
-			if (opts.url && opts.url !== "about:blank") {
-				await tab.goto(opts.url, { waitUntil: opts.waitUntil ?? "load", timeoutMs: remainingMs() });
-			}
 		} catch (error) {
 			await tab.close({ timeoutMs: 5_000 }).catch(() => undefined);
 			throw error;
@@ -676,12 +694,10 @@ export class TernTab implements InProcessRunTab {
 	 * Drive the user's existing browser block `opts.block` (docked or PiP)
 	 * without opening anything: skip the events it reported before, apply only
 	 * the page settings the caller gave (plus omp's document-start scripts,
-	 * installed into the current document too), and navigate only when `url`
-	 * is given. A failure releases the block again; it is never closed.
+	 * installed into the current document too). A failure releases the block
+	 * again; it is never closed.
 	 */
 	static async adopt(client: TernSocketClient, opts: TernAdoptOptions): Promise<TernTab> {
-		const startedAt = Date.now();
-		const remainingMs = (): number => Math.max(1, opts.timeoutMs - (Date.now() - startedAt));
 		const tab = new TernTab({
 			client,
 			block: opts.block.block,
@@ -690,7 +706,7 @@ export class TernTab implements InProcessRunTab {
 			adopted: opts.block,
 		});
 		try {
-			const answer = await tab.#op("events", { after: 0 }, remainingMs());
+			const answer = await tab.#op("events", { after: 0 }, opts.timeoutMs);
 			if (isRecord(answer) && typeof answer.next === "number") tab.#cursor = answer.next;
 			// The address the block shows: a `goto` to it must become a reload (see `gotoResponse`).
 			await tab.#refreshState();
@@ -698,9 +714,6 @@ export class TernTab implements InProcessRunTab {
 			await tab.#applySettings(opts);
 			if (opts.viewport && opts.block.owner !== null) await tab.setViewport(opts.viewport);
 			await tab.#applyCapture();
-			if (opts.url) {
-				await tab.goto(opts.url, { waitUntil: opts.waitUntil ?? "load", timeoutMs: remainingMs() });
-			}
 		} catch (error) {
 			await tab.close({ timeoutMs: 5_000 }).catch(() => undefined);
 			throw error;
@@ -1162,6 +1175,7 @@ export class TernTab implements InProcessRunTab {
 	/** Apply an `events` answer: the events after the cursor, in order. */
 	#ingestEvents(answer: unknown): void {
 		if (!isRecord(answer) || !Array.isArray(answer.events)) return;
+		const read = this.#cursor;
 		for (const raw of answer.events) {
 			if (!isRecord(raw) || typeof raw.seq !== "number" || typeof raw.type !== "string") continue;
 			if (raw.seq <= this.#cursor) continue;
@@ -1170,10 +1184,17 @@ export class TernTab implements InProcessRunTab {
 			this.#events.push(event);
 			this.#ingest(event);
 		}
-		if (this.#events.length > EVENT_LOG_LIMIT) this.#events.splice(0, this.#events.length - EVENT_LOG_LIMIT);
+		if (this.#events.length > EVENT_LOG_LIMIT) {
+			const dropped = this.#events.splice(0, this.#events.length - EVENT_LOG_LIMIT);
+			// A page with thousands of requests is still loading then: its load is told by its commit.
+			const isCommit = (event: TernEvent): boolean => event.type === "committed";
+			const commit = dropped.findLast(isCommit);
+			if (commit && !this.#events.some(isCommit)) this.#events.unshift(commit);
+		}
 		if (typeof answer.dropped === "number" && answer.dropped > 0) {
 			logger.debug("Tern dropped browser events before omp read them", { dropped: answer.dropped });
 			this.#network.forgetInflight();
+			this.#lostBefore = this.#events.find(event => event.seq > read)?.seq ?? numberOr(answer.next, read) + 1;
 		}
 	}
 
@@ -1376,13 +1397,16 @@ export class TernTab implements InProcessRunTab {
 	 * Poll `check` until it yields a value (not `undefined`), backing off
 	 * 25→100 ms. `pull` also refreshes browser events before each check;
 	 * `"wait"` wakes early on hosts with a blocking events call.
-	 * `timeoutNote` says what the poll last saw in its timeout error.
+	 * `timeoutNote` says what the poll last saw in its timeout error, which
+	 * `timeoutError` builds when the caller tells timeouts apart.
 	 */
 	async #poll<T>(
 		label: string,
 		timeoutMs: number,
 		check: () => T | undefined | Promise<T | undefined>,
-		opts: { pull: boolean | "wait"; timeoutNote?: () => string } = { pull: false },
+		opts: { pull: boolean | "wait"; timeoutNote?: () => string; timeoutError?: (message: string) => ToolError } = {
+			pull: false,
+		},
 	): Promise<T> {
 		const deadline = Date.now() + timeoutMs;
 		const waitForEvents = opts.pull === "wait" && this.#client.waitsForEvents;
@@ -1394,7 +1418,8 @@ export class TernTab implements InProcessRunTab {
 			const left = deadline - Date.now();
 			if (left <= 0) {
 				const note = opts.timeoutNote ? `: ${opts.timeoutNote()}` : "";
-				throw new ToolError(`${label} timed out after ${timeoutMs}ms${note}`);
+				const message = `${label} timed out after ${timeoutMs}ms${note}`;
+				throw opts.timeoutError?.(message) ?? new ToolError(message);
 			}
 			const interval = Math.min(delay, left);
 			if (waitForEvents) {
@@ -1590,10 +1615,20 @@ export class TernTab implements InProcessRunTab {
 		timeoutMs: number,
 		opts: { requireChange: boolean; startUrl: string; leavesBlank: boolean },
 	): Promise<TernRequestEntry | null> {
+		const deadline = Date.now() + timeoutMs;
+		/** The host's id of the response the document shown came with. */
+		let arrivedId: unknown;
+		/**
+		 * The load of the document committed at `commit` that a redirect may have cut off: when it first looked
+		 * finished, and since when no request for another document has been in flight.
+		 */
+		let cutOff: { commit: number; since: number; quietSince?: number } | undefined;
 		let iteration = 0;
 		let idleSince: number | undefined;
 		let settledByState = false;
 		let sawBlank = false;
+		// Not `#url`: a page that then heads for an address that never answers has already changed that.
+		let committedUrl: string | undefined;
 		await this.#poll(
 			label,
 			timeoutMs,
@@ -1607,15 +1642,34 @@ export class TernTab implements InProcessRunTab {
 					if (blank) sawBlank = true;
 					return !blank;
 				});
-				const failed = events.find(event => event.type === "failed");
+				// Once its page has arrived, a failure may be of the next address that page asked for, such as a download.
+				const arrival = events.find(event => event.type === "committed");
+				const asked =
+					arrival &&
+					events.find(event => event.seq > arrival.seq && event.type === "request" && event.main === true);
+				const failed = events.find(event => event.type === "failed" && !(asked && event.seq > asked.seq));
 				if (failed) throw new ToolError(`${label} failed: ${stringOr(failed.message, "load failed")}`);
 				const blocked = events.find(event => event.type === "blocked");
 				if (blocked) {
 					throw new ToolError(`${label} was blocked by allowed_domains: ${stringOr(blocked.url, "")}`);
 				}
-				const committed = events.some(event => event.type === "committed");
-				const changed = committed || events.some(event => event.type === "url");
-				let loaded = events.some(event => event.type === "loaded");
+				const commitIndex = events.findLastIndex(event => event.type === "committed");
+				const commit = events[commitIndex];
+				const changed = commit !== undefined || events.some(event => event.type === "url");
+				// Leaving a page, by this navigation or its own redirect, cuts off its unfinished frames, which ends
+				// its load: that `loaded` comes before the next page's commit, whose own `loaded` follows it.
+				// A host that dropped events may have dropped the commit: then any `loaded` since has to do.
+				const lost = this.#lostBefore > since;
+				const ofDocument = commit ? events.slice(commitIndex) : lost ? events : [];
+				const next = nextDocument(commit ? ofDocument : events);
+				const leaving = next !== undefined && !next.ended && next.seq >= this.#lostBefore;
+				if (commit) {
+					committedUrl = stringOr(commit.url, this.#url);
+					const answered = (event: TernEvent): boolean => event.type === "response" && event.main === true;
+					arrivedId = events.slice(0, commitIndex).findLast(answered)?.id;
+				}
+				const loadEvent = ofDocument.some(event => event.type === "loaded");
+				let loaded = loadEvent;
 				if (!loaded && iteration % 4 === 0) {
 					const state = await this.#refreshState();
 					// Tern's `state` names the address a goto asked for before its web view starts the load,
@@ -1627,16 +1681,35 @@ export class TernTab implements InProcessRunTab {
 					if (
 						state.loading === false &&
 						arrived &&
+						// Without a commit, a request in flight is the goto's own: the end is that of the page it leaves.
+						(commit || !leaving) &&
 						(changed || (!opts.requireChange && this.#url !== opts.startUrl))
 					) {
 						loaded = true;
 						settledByState = true;
 					}
 				}
+				const document = ofDocument[0];
+				// The end of a cut-off load shows just before the redirect's request: in `state` before anything else,
+				// and as `loaded` after the failure of what was cut off. The next document then gets a while to arrive.
+				if (loaded && document && (!loadEvent || ofDocument.some(event => event.type === "requestFailed"))) {
+					const now = Date.now();
+					if (cutOff?.commit !== document.seq) cutOff = { commit: document.seq, since: now };
+					// At most half of what is left, so that a page which has arrived never runs into the timeout.
+					const bounded = (start: number, ms: number): boolean =>
+						now - start >= Math.min(ms, (deadline - start) / 2);
+					if (leaving) {
+						cutOff.quietSince = undefined;
+						loaded = bounded(cutOff.since, REQUESTED_NAVIGATION_WAIT_MS);
+					} else {
+						cutOff.quietSince ??= now;
+						loaded = bounded(cutOff.quietSince, CUT_OFF_LOAD_MS);
+					}
+				}
 				if (opts.requireChange && !changed && !settledByState) return undefined;
 				if (waitUntil === "domcontentloaded") {
 					if (loaded) return true;
-					if (!committed) return undefined;
+					if (!commit) return undefined;
 					const ready = await this.#eval("function () { return document.readyState; }", [], "page", null).catch(
 						() => "loading",
 					);
@@ -1668,15 +1741,26 @@ export class TernTab implements InProcessRunTab {
 				timeoutNote: () =>
 					sawBlank
 						? `${this.product} reported an about:blank load since the goto, not the requested page`
-						: waitUntil !== "domcontentloaded" && this.#url !== BLANK_URL && this.#url !== opts.startUrl
-							? `the page is at ${this.#url} but never finished loading (a script or a hung subresource); its document is usable: read it now, or pass waitUntil: "domcontentloaded" to goto (wait_until on open)`
-							: `the page is at ${this.#url}`,
+						: committedUrl === undefined
+							? // A route change inside the page commits nothing but moves the address.
+								opts.startUrl !== BLANK_URL && this.#url !== opts.startUrl
+								? `no new page arrived; the tab's address is now ${this.#url}`
+								: "no new page arrived"
+							: waitUntil === "domcontentloaded"
+								? `the page is at ${committedUrl}`
+								: `the page is at ${committedUrl} but never finished loading (a script or a hung subresource); its document is usable: read it now, or pass waitUntil: "domcontentloaded" to goto (wait_until on open)`,
+				timeoutError: message =>
+					committedUrl === undefined ? new ToolError(message) : new TernPageUnfinishedError(message, committedUrl),
 			},
 		);
 		const mainResponses = this.#network
 			.settledAfter(0)
 			.filter(record => record.resourceType === "document" && record.status !== undefined);
-		const response = mainResponses.at(-1) ?? null;
+		// Not one of a later address the page asked for that never became a page.
+		const response =
+			mainResponses.findLast(record => arrivedId !== undefined && record.nativeId === arrivedId) ??
+			mainResponses.at(-1) ??
+			null;
 		await this.#refreshState().catch(() => undefined);
 		return response;
 	}
@@ -2914,22 +2998,49 @@ export class TernTab implements InProcessRunTab {
 		);
 	}
 
+	/**
+	 * Run `read`, again while it finds no page `<body>` and the document has not ended without one. Only that wait has
+	 * the quick-read deadline; the first look keeps the read's own. A frame is read once: WebKit never answers script
+	 * sent to a frame whose document has no `<body>` yet.
+	 */
+	async #readBody<T>(
+		label: string,
+		selector: string | TernSelector,
+		frame: FramePath,
+		read: () => Promise<T | null>,
+	): Promise<T | null> {
+		if (selector !== "body" || frame !== null) return await read();
+		const look = async (): Promise<T | null | undefined> => {
+			const value = await read();
+			if (value !== null) return value;
+			const ended = await this.#eval(endedWithoutBodyInPage.toString(), [], "isolated", null);
+			return ended === false ? undefined : null;
+		};
+		const found = await look();
+		if (found !== undefined) return found;
+		return await this.#quickRead(label, () => this.#poll(label, resolveOpTimeouts(this.#cellMs).quickOpMs, look));
+	}
+
 	/** The element's rendered text (the page `<body>` without a selector), or null. */
 	async text(selector: string | TernSelector = "body", frame: FramePath = null): Promise<string | null> {
-		if (this.#native) {
-			const node = await this.#first(this.#spec(selector), frame, ["text"]);
-			return node ? (node.text ?? "").trim() : null;
-		}
-		return await this.#read<string>(selector, "text", undefined, frame);
+		return await this.#readBody("tab.text()", selector, frame, async () => {
+			if (this.#native) {
+				const node = await this.#first(this.#spec(selector), frame, ["text"]);
+				return node ? (node.text ?? "").trim() : null;
+			}
+			return await this.#read<string>(selector, "text", undefined, frame);
+		});
 	}
 
 	/** The element's inner HTML (the page `<body>` without a selector), or null. */
 	async html(selector: string | TernSelector = "body", frame: FramePath = null): Promise<string | null> {
-		if (this.#native) {
-			const node = await this.#first(this.#spec(selector), frame, ["html"]);
-			return node ? innerHtmlOf(node.html ?? "", node.tag ?? "") : null;
-		}
-		return await this.#read<string>(selector, "html", undefined, frame);
+		return await this.#readBody("tab.html()", selector, frame, async () => {
+			if (this.#native) {
+				const node = await this.#first(this.#spec(selector), frame, ["html"]);
+				return node ? innerHtmlOf(node.html ?? "", node.tag ?? "") : null;
+			}
+			return await this.#read<string>(selector, "html", undefined, frame);
+		});
 	}
 
 	/** The form element's value, or null. */
@@ -3160,7 +3271,7 @@ export class TernTab implements InProcessRunTab {
 		return new TernElementHandle(this, spec, null);
 	}
 
-	/** Handle for ARIA snapshot ref `eN` (from the last `ariaSnapshot()`); its methods work before it is awaited. */
+	/** Handle for ARIA snapshot ref `eN`; its methods work before it is awaited. */
 	ref(id: string): PendingElement<TernElementHandle> {
 		return pendingElement(this.#ref(id));
 	}
@@ -3171,7 +3282,7 @@ export class TernTab implements InProcessRunTab {
 		const held = this.#native ? await this.#refThroughKit(spec, null) : null;
 		if (this.#native ? held === null : (await this.#kit<number>("count", [spec])) === 0) {
 			throw new ToolError(
-				`Unknown ARIA ref ${JSON.stringify(ref)}. Run tab.ariaSnapshot() to refresh refs (they renumber each snapshot).`,
+				`Unknown ARIA ref ${JSON.stringify(ref)}: no element on the page has it now. Run tab.ariaSnapshot() for current refs.`,
 			);
 		}
 		return new TernElementHandle(this, held === null ? spec : { engine: "ref", ref: held }, null);
@@ -3370,15 +3481,19 @@ export class TernTab implements InProcessRunTab {
 	async extract(formatArg?: ReadableFormat | ExtractOptions | null, optsArg?: ExtractOptions): Promise<string> {
 		const { format, opts } = extractArgs(formatArg, optsArg);
 		const content = await this.#quickRead("tab.extract()", async () => {
-			const html = await this.#eval(
-				`function () {
-					const type = document.contentType;
-					return type === "application/pdf" || type === "text/pdf" ? null : document.documentElement.outerHTML;
-				}`,
-				[],
-				"isolated",
-				null,
-			);
+			const { html } = await this.#poll("tab.extract()", resolveOpTimeouts(this.#cellMs).quickOpMs, async () => {
+				const read = await this.#eval(
+					`function () {
+						if (document.readyState === "loading" && !document.querySelector("body")) return false;
+						const type = document.contentType;
+						return type === "application/pdf" || type === "text/pdf" ? null : document.documentElement.outerHTML;
+					}`,
+					[],
+					"isolated",
+					null,
+				);
+				return read === false ? undefined : { html: read };
+			});
 			if (html === null) return null;
 			const readable = await extractReadableFromHtml(typeof html === "string" ? html : "", this.#url, format, opts);
 			if (!readable)
@@ -3624,22 +3739,21 @@ export class TernTab implements InProcessRunTab {
 				legend.push({ ...box, role: element?.role ?? "generic", name: element?.name });
 			}
 		}
-		let comparison: Buffer;
+		let comparison: Buffer | undefined;
 		let buffer: Buffer;
 		const scale = this.#viewport.deviceScaleFactor ?? 1;
 		try {
 			const capture = { selector: opts.selector, fullPage: opts.fullPage, scale };
-			comparison = await this.captureBytes({ ...capture, format: "png" }, frame);
-			buffer =
-				format === "png"
-					? comparison
-					: await this.captureBytes({ ...capture, format, quality: opts.quality }, frame);
+			if (changeDetection && format !== "png") {
+				comparison = await this.captureBytes({ ...capture, format: "png" }, frame);
+			}
+			buffer = await this.captureBytes({ ...capture, format, quality: opts.quality }, frame);
 		} finally {
 			if (annotation) await this.#kit("removeOverlay", [annotation.token]).catch(() => undefined);
 		}
 		let change: ScreenshotChangeResult | undefined;
 		if (changeDetection) {
-			change = await this.#screenshotHistory.record(screenshotScope(opts), comparison, threshold);
+			change = await this.#screenshotHistory.record(screenshotScope(opts), comparison ?? buffer, threshold);
 			if (!change.changed) return change;
 		}
 		const dest = await emitScreenshot(

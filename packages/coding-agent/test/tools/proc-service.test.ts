@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import { adaptSchemaForStrict, isJsonSchemaValueValid, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { procmgr } from "@oh-my-pi/pi-utils";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import { Settings } from "../../src/config/settings";
+import { resetSettingsForTest, Settings } from "../../src/config/settings";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ProcProtocolHandler } from "../../src/internal-urls/proc-protocol";
 import { parseInternalUrl } from "../../src/internal-urls/parse";
@@ -17,6 +17,13 @@ import { WriteTool } from "../../src/tools/write";
 import { sharedBrowserDaemonName } from "../../src/tools/browser/shared-daemon";
 import type { ToolSession } from "../../src/tools";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
+
+// Without a global instance, a shell run loads the developer's own config, whose theme then stays for later files.
+beforeAll(async () => {
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true });
+});
+afterAll(resetSettingsForTest);
 
 /** A `proc` unit in the current project with the given board fields. */
 function serviceUnit(key: string, fields: Partial<UnitSnapshot> = {}): UnitSnapshot {
@@ -221,7 +228,83 @@ describe("proc:// background jobs", () => {
 			const settled = await protocol.resolve(parseProc(settledId), { session });
 			expect(settled.content).toContain("DONE");
 			expect(manager.isJobResultConsumed(settledId)).toBeFalse();
+			const lateKill = await protocol.write(parseProc(`${settledId}/kill`), "", { session });
+			const lateText = lateKill.content[0]?.type === "text" ? lateKill.content[0].text : "";
+			expect(lateText).toContain(`Background job ${settledId} is already completed.`);
+			expect(lateText).toContain("## Completed (1)");
+			expect(lateText).not.toContain("## Cancelled");
 		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it("keeps an agent's finished result as completed when its run ends before the kill reaches it", async () => {
+		const manager = new AsyncJobManager({});
+		const registry = new AgentRegistry();
+		registry.register({ id: "Quick", displayName: "Quick", kind: "sub", parentId: "Main", session: null });
+		const run = Promise.withResolvers<string>();
+		const id = manager.register("task", "Quick", () => run.promise, {
+			id: "Quick",
+			agentId: "Quick",
+			ownerId: "Main",
+		});
+		const daemonSpy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(
+			stubClient(async () => {
+				run.resolve("the answer");
+				await manager.getJob(id)?.promise;
+				return { units: [] };
+			}),
+		);
+		const session = toolSession(undefined, manager);
+		session.agentRegistry = registry;
+		try {
+			const killed = await new ProcProtocolHandler().write(parseProc(`${id}/kill`), "", { session });
+			const text = killed.content[0]?.type === "text" ? killed.content[0].text : "";
+			expect(text).toContain("Killed agent Quick");
+			expect(text).toContain("### Quick [task] — completed");
+			expect(text).toContain("the answer");
+		} finally {
+			daemonSpy.mockRestore();
+			await manager.dispose();
+		}
+	});
+
+	it("reports a shell job that outlives its kill as running, then delivers its end", async () => {
+		vi.useFakeTimers();
+		const manager = new AsyncJobManager({});
+		const delivered: string[] = [];
+		manager.registerDeliverySink("Main", async (_jobId, text) => {
+			delivered.push(text);
+		});
+		const exit = Promise.withResolvers<string>();
+		const id = manager.register("bash", "stuck", () => exit.promise, { origin: "shellChild", ownerId: "Main" });
+		const session = toolSession(undefined, manager, { launch: false });
+		const killPastDeadline = async () => {
+			const killing = new ProcProtocolHandler().write(parseProc(`${id}/kill`), "", { session });
+			for (let turn = 0; turn < 1_000 && vi.getTimerCount() === 0; turn++) await Promise.resolve();
+			expect(vi.getTimerCount()).toBe(1);
+			vi.advanceTimersByTime(10_000);
+			const killed = await killing;
+			expect(killed.details?.proc).toMatchObject({ jobs: [{ id, status: "running" }] });
+			return killed.content[0]?.type === "text" ? killed.content[0].text : "";
+		};
+		try {
+			const first = await killPastDeadline();
+			expect(first).toContain(
+				`Kill sent to background job ${id}, but it is still running; its end will be delivered.`,
+			);
+			expect(first).toContain("## Still Running (1)");
+			expect(first).not.toContain("## Cancelled");
+			const second = await killPastDeadline();
+			expect(second).toContain(`An earlier kill of background job ${id} is still in progress`);
+			expect(second).not.toContain("already cancelled");
+			exit.resolve("exit 0");
+			await manager.getJob(id)?.promise;
+			await manager.drainDeliveries();
+			expect(delivered).toEqual(["exit 0"]);
+		} finally {
+			vi.useRealTimers();
+			exit.resolve("");
 			await manager.dispose();
 		}
 	});
@@ -595,6 +678,56 @@ describe("bash services via proc://", () => {
 					),
 				),
 			).toContain("Invalid readiness regex");
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it.each([
+		{
+			when: "failed before readiness",
+			unit: { state: "failed", exitCode: 7 },
+			ready: { log: "READY" },
+			log: "missing config",
+			isError: true,
+		},
+		{
+			when: "failed after readiness",
+			unit: { state: "failed", exitCode: 7, readyAt: 1 },
+			ready: { log: "READY" },
+			log: "READY",
+			isError: false,
+		},
+		{
+			when: "exited cleanly before readiness",
+			unit: { state: "exited", exitCode: 0 },
+			ready: { log: "READY" },
+			log: "forked",
+			isError: false,
+		},
+		{
+			when: "failed with no ready check",
+			unit: { state: "failed" },
+			ready: undefined,
+			log: "spawn failed",
+			isError: false,
+		},
+	] as const)("reports a service that $when with isError $isError", async row => {
+		const unit = serviceUnit("brief", row.unit);
+		const client = stubClient(async operation => {
+			if (operation.op === "open") return { unit, lease: "lease-1", created: true };
+			if (operation.op === "logs") return { text: `${row.log}\n`, terminalOutput: "", cursor: 6, unit };
+			throw new Error(`Unexpected daemon op ${operation.op}`);
+		});
+		const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
+		try {
+			const result = await new BashTool(toolSession()).execute("brief", {
+				name: "brief",
+				command: "./serve",
+				ready: row.ready,
+			});
+			expect(result.isError === true).toBe(row.isError);
+			expect(result.content[0]?.type === "text" ? result.content[0].text : "").toContain(row.log);
 		} finally {
 			spy.mockRestore();
 		}
