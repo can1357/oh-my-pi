@@ -21,21 +21,35 @@ unset omp_resume_token
 omp_resume_token=${OSC7577_TOKEN-}
 unset OSC7577_TOKEN
 
-# Name this launcher as invoked, before resolving symlinks, so `/restart` and a
-# terminal's session restore follow a repointed symlink to its current build
-# (`resolveRestartCmd`). A terminal may restore with a minimal PATH that has no
-# bun, so name it only when the search below then finds the bun used now.
+# A terminal may drop PATH entries on restore. If that could expose a different
+# bun, keep the direct command with its absolute runtime path. Avoid splitting
+# directory names on spaces or expanding globs in PATH.
+same_bun_on_restore() {
+	remaining=${PATH-}:/usr/bin:/bin:
+	while [ -n "$remaining" ]; do
+		candidate=${remaining%%:*}
+		remaining=${remaining#*:}
+		case $candidate in
+		/*) ;;
+		*) return 1 ;;
+		esac
+		[ -f "$candidate/bun" ] && [ -x "$candidate/bun" ] || continue
+		[ "$candidate/bun" -ef "$1" ] || return 1
+	done
+}
+
+# Name the launcher before resolving links. If PATH has no bun at all on
+# restore, the first executable below must also be the one used now.
 bun=bun
 unset OMP_DEV_LAUNCHER
 case $0 in
 /*)
 	for dir in "${HOME}/.bun/bin" "${0%/*}" /opt/homebrew/bin /usr/local/bin /usr/bin; do
 		[ -f "$dir/bun" ] && [ -x "$dir/bun" ] || continue
-		if path_bun=$(command -v bun); then
-			[ "$dir/bun" -ef "$path_bun" ] || break
-		else
+		if ! command -v bun >/dev/null; then
 			bun=$dir/bun
 		fi
+		same_bun_on_restore "$dir/bun" || break
 		OMP_DEV_LAUNCHER=$0
 		export OMP_DEV_LAUNCHER
 		break

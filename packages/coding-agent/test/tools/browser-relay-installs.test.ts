@@ -24,11 +24,7 @@ import {
 	readRelayInstalls,
 	syncRelayInstalls,
 } from "../../src/tools/browser/relay/installs";
-import {
-	refreshRelayNativeHost,
-	relayLauncherHeldByAnother,
-	writeRelayNativeHost,
-} from "../../src/tools/browser/relay/native-host-manifest";
+import { refreshRelayNativeHost, writeRelayNativeHost } from "../../src/tools/browser/relay/native-host-manifest";
 import { type RelayServer, startRelayServer } from "../../src/tools/browser/relay/server";
 
 const OLD = "1.2.3";
@@ -384,28 +380,6 @@ describe("Chrome native host install", () => {
 			// An explicit install writes exactly the installing environment, so unsetting a variable takes effect.
 			await writeRelayNativeHost([], { ...options, env: {} });
 			expect(await runHost()).toEqual({ natives: null, data: null, config: null });
-		},
-	);
-
-	it.skipIf(process.platform === "win32")(
-		"names a source run's own checkout, not the dev launcher it was started through",
-		async () => {
-			const devLauncher = home.join("bin", "omp");
-			await Bun.write(devLauncher, "#!/bin/sh\n");
-			await fs.chmod(devLauncher, 0o755);
-			const key = Symbol.for("omp.devLauncher");
-			const store = globalThis as Record<symbol, unknown>;
-			store[key] = devLauncher;
-			try {
-				const options = { home: home.path(), dir: home.join("relay") };
-				await writeRelayNativeHost([], options);
-				const text = await Bun.file(path.join(options.dir, "native-host")).text();
-				expect(text).toContain("cli.ts");
-				expect(text).not.toContain(devLauncher);
-				expect(await relayLauncherHeldByAnother(options.dir)).toBe(false);
-			} finally {
-				delete store[key];
-			}
 		},
 	);
 

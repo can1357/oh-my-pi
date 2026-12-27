@@ -10,7 +10,7 @@
  * imports run, so it restores the user's real working directory in time for
  * import-time snapshots (e.g. `getProjectDir()` in `@oh-my-pi/pi-utils/dirs`).
  */
-import { unsetEnv } from "@oh-my-pi/pi-utils/unset-env";
+import { captureDevLauncher } from "@oh-my-pi/pi-coding-agent/subprocess/dev-launcher";
 
 const launchCwd = process.env.OMP_LAUNCH_CWD;
 if (launchCwd) {
@@ -20,10 +20,4 @@ if (launchCwd) {
 	} catch {}
 }
 
-// The launcher as invoked, for `resolveRestartCmd`; removed before omp spawns
-// anything, since it names only this process's launcher.
-const devLauncher = process.env.OMP_DEV_LAUNCHER;
-if (devLauncher) {
-	unsetEnv(["OMP_DEV_LAUNCHER"]);
-	(globalThis as Record<symbol, unknown>)[Symbol.for("omp.devLauncher")] = devLauncher;
-}
+captureDevLauncher();

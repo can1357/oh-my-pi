@@ -149,8 +149,13 @@ process.stdout.write(Bun.spawnSync([exe, "-e", "console.log('running build')"]).
 			// Stands in for the CLI: reports what /restart would run and what a program omp starts inherits.
 			const probe = `import * as fs from "node:fs";
 import { resolveCliEntryCmd, resolveRestartCmd } from ${JSON.stringify(path.join(import.meta.dir, "../src/subprocess/worker-client"))};
+import { relayLauncherHeldByAnother, writeRelayNativeHost } from ${JSON.stringify(path.join(import.meta.dir, "../src/tools/browser/relay/native-host-manifest"))};
 if (process.env.OSC7577_TOKEN !== "test-resume") throw Error("missing resume token");
 const restart = resolveRestartCmd();
+const options = { home: process.env.HOME, dir: process.env.HOME + "/relay" };
+await writeRelayNativeHost([], options);
+const host = await Bun.file(options.dir + "/native-host").text();
+if (!host.includes("cli.ts") || await relayLauncherHeldByAnother(options.dir)) throw Error("wrong native host command");
 const printEnv = "process.stdout.write(JSON.stringify([process.env.OMP_DEV_LAUNCHER ?? null, process.env.PATH]))";
 const child = JSON.parse(Bun.spawnSync([process.execPath, "-e", printEnv], { env: Bun.env }).stdout.toString());
 fs.rmSync(${JSON.stringify(devLauncher)});
@@ -192,9 +197,21 @@ console.log(JSON.stringify({ build: import.meta.path.split("/").at(-3), restart,
 				withoutLauncher: true,
 			});
 
-			// A minimal PATH would start another bun than this one, so the launcher is not named.
+			// Dropping the first PATH entry would expose an older Bun. The saved
+			// direct command must still run on the original Bun with that reduced PATH.
 			const otherBun = path.join(dir.path(), "other", "bun");
 			fs.mkdirSync(path.dirname(otherBun));
+			fs.writeFileSync(otherBun, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+			const reduced = `${path.dirname(otherBun)}:/usr/bin:/bin`;
+			const ambiguous = launch("old", [devLauncher], `${path.dirname(bun)}:${reduced}`);
+			expect(ambiguous.restart.at(-1)).toBe(resolveCliEntryCmd().at(-1));
+			const restored = Bun.spawnSync([...ambiguous.restart, "--version"], {
+				cwd: home,
+				env: { HOME: home, PATH: reduced },
+			});
+			expect(restored.exitCode).toBe(0);
+
+			// Inverse case: a PATH with no bun would pick a different fallback.
 			fs.renameSync(bun, otherBun);
 			fs.writeFileSync(bun, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
 			const mixed = launch("old", [devLauncher], `${path.dirname(otherBun)}:/usr/bin:/bin`);

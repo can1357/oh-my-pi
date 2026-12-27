@@ -19,6 +19,7 @@ import {
 import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
 import { restartLauncherArgv0 } from "../cli/restart-supervisor";
+import { devLauncher } from "./dev-launcher";
 
 /**
  * Shared lifecycle scaffolding for the ONNX inference subprocess clients
@@ -143,9 +144,6 @@ export function resolveCliEntryCmd(): string[] {
 	return [executable, path.resolve(import.meta.dir, "..", "cli.ts")];
 }
 
-/** Where the dev launcher's preload shim (`scripts/omp.ts`) keeps the launcher path as invoked. */
-const DEV_LAUNCHER = Symbol.for("omp.devLauncher");
-
 /**
  * Resolve the command that relaunches omp later: `/restart` re-execs it, and
  * OSC 7577 reports it as the resume command a terminal may run after a reboot.
@@ -169,9 +167,8 @@ const DEV_LAUNCHER = Symbol.for("omp.devLauncher");
  */
 export function resolveRestartCmd(): string[] {
 	if (!isCompiledBinary()) {
-		const launcher = (globalThis as Record<symbol, unknown>)[DEV_LAUNCHER];
-		return process.platform !== "win32" && typeof launcher === "string" && isExecutable(launcher)
-			? [launcher]
+		return process.platform !== "win32" && devLauncher && isExecutable(devLauncher)
+			? [devLauncher]
 			: resolveCliEntryCmd();
 	}
 	const argv0 = stripWindowsExtendedLengthPathPrefix(restartLauncherArgv0());
