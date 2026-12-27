@@ -91,9 +91,28 @@ type RegionId = (typeof REGION_IDS)[number];
 const NO_RECORDS: readonly Rec[] = Object.freeze([]);
 const NO_HOISTS: readonly Hoist[] = Object.freeze([]);
 
+/** The `age` of a queued `elapsed`: its start time until the op is encoded, then the milliseconds since. */
+class AgeSince {
+	constructor(readonly at: number) {}
+
+	toJSON(): number {
+		return Math.max(0, Date.now() - this.at);
+	}
+}
+
 /** Encode an op when the backend is ready to send it. */
 export function stringifyTspOp(op: TspOp): string {
 	return stringifyTspJson(op);
+}
+
+function nodeAges(node: TspNode): boolean {
+	return (node.p as Props | undefined)?.age instanceof AgeSince || (node.c?.some(nodeAges) ?? false);
+}
+
+/** Whether `op` encodes differently as time passes, so its JSON is good only for the frame it was made for. */
+export function tspOpAges(op: TspOp): boolean {
+	if (op[0] === "add") return nodeAges(op[4]);
+	return op[0] === "set" && op[2].age instanceof AgeSince;
 }
 
 /** A described node has no prop to clear: `null` (the `set` spelling of "remove") is left out. */
@@ -103,10 +122,21 @@ function describedProps(props: Props): Props | undefined {
 	return sent;
 }
 
+/**
+ * An `elapsed`'s start time `at` as its age when sent. Records keep `at`, so an unchanged start compares equal;
+ * only what goes out carries the age.
+ */
+function agedProps(kind: TspKind, props: Props): Props {
+	if (kind !== "elapsed" || typeof props.at !== "number") return props;
+	const age = new AgeSince(props.at);
+	const { at: _at, ...rest } = props;
+	return { ...rest, age };
+}
+
 /** A record's wire node with `props` and `children`. */
 function wireNode(rec: Rec, props: Props, children: TspNode[]): TspNode {
 	const wire: Record<string, unknown> = { id: rec.id, k: rec.kind };
-	const sent = describedProps(props);
+	const sent = describedProps(agedProps(rec.kind, props));
 	if (sent) wire.p = sent;
 	if (children.length > 0) wire.c = children;
 	return wire as TspNode;
@@ -807,7 +837,7 @@ export class Reconciler {
 				if (!(name in next)) (changed ??= {})[name] = null;
 			}
 			if (changed) {
-				this.#ops.push(["set", rec.id, changed]);
+				this.#ops.push(["set", rec.id, agedProps(rec.kind, changed)]);
 				collectBlobs(changed, this.#blobs);
 			}
 			if (textual) {

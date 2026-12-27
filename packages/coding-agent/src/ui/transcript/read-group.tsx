@@ -20,12 +20,23 @@
  * Terminal look: `read-group` (`src/ui/styles/transcript/read-group.ts`), fed by {@link ReadGroupTerm}.
  */
 import * as path from "node:path";
-import { type Accessor, batch, computed, type JSXNode, type Signal, signal, structural } from "@oh-my-pi/pi-tui";
+import {
+	type Accessor,
+	batch,
+	computed,
+	getOwner,
+	type JSXNode,
+	pinnedNativeFeature,
+	runWithOwner,
+	type Signal,
+	signal,
+	structural,
+} from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isUrlLikePath, sanitizeText, splitUrlScheme } from "@oh-my-pi/pi-utils";
 import type { TspCardStatus, TspPropNode, TspSpan, TspText, TspTone, TspToolProps } from "@oh-my-pi/pi-wire";
 import type { RequestUsage } from "../../modes/view-model/overlays/usage-row";
-import { usageMetrics } from "../overlays/panels/usage-row";
+import { stamped, usageMetrics } from "../overlays/panels/usage-row";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import type { ReadToolDetails } from "../../tools/details/read";
 import { shortenPath } from "../../utils/render-utils";
@@ -922,10 +933,22 @@ function rowPeek(row: SummaryRow): TspPropNode | undefined {
 	return undefined;
 }
 
-function UsageText(props: { readonly usage: ReadUsageRow; readonly nodeKey: string }): JSXNode {
-	return (
-		<text propKey={props.nodeKey} spans={[{ s: "dim", t: usageLine(props.usage) }]} wrap="word" role="omp.usage" />
-	);
+/** Whether the terminal draws a usage line's time itself, in the viewer's zone: decided when the line is first drawn. */
+type UsageAgo = (usage: ReadUsageRow) => boolean;
+
+function UsageText(props: { readonly usage: ReadUsageRow; readonly nodeKey: string; readonly ago: UsageAgo }): JSXNode {
+	const { usage, nodeKey } = props;
+	return () => {
+		if (!stamped(usage) || !props.ago(usage))
+			return <text propKey={nodeKey} spans={[{ s: "dim", t: usageLine(usage) }]} wrap="word" role="omp.usage" />;
+		const rest = usageLine({ ...usage, timestamp: undefined });
+		return (
+			<row propKey={nodeKey} role="omp.usage" gap="sm" align="baseline">
+				<elapsed key="ago" at={usage.timestamp} format="ago" />
+				{rest && <text key="line" spans={[{ s: "dim", t: rest }]} wrap="word" />}
+			</row>
+		);
+	};
 }
 
 /** One read's content: rendered Markdown in its own folding card, else numbered code clamped while folded. */
@@ -975,6 +998,7 @@ interface GroupNodeProps {
 	readonly compact?: Accessor<CompactRow | undefined>;
 	/** The (single) read's concise row. */
 	readonly activityLine?: Accessor<HubRecentLine | undefined>;
+	readonly ago: UsageAgo;
 	readonly onToggle: (collapsed: boolean) => void;
 }
 
@@ -1006,7 +1030,7 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 	const { group } = props;
 	const view = computed(() => {
 		group.track();
-		return groupView(group, props.entries(), props.compact?.(), props.activityLine?.(), props.hidden?.());
+		return groupView(group, props.entries(), props.compact?.(), props.activityLine?.(), props.hidden?.(), props.ago);
 	});
 	const prop =
 		<K extends keyof GroupToolProps>(name: K): Accessor<GroupToolProps[K]> =>
@@ -1047,6 +1071,7 @@ function groupView(
 	compact: CompactRow | undefined,
 	activityLine: HubRecentLine | undefined,
 	hidden: boolean | undefined,
+	ago: UsageAgo,
 ): { props: GroupToolProps; body: JSXNode } {
 	const rows = group.rows(entries);
 	const status = group.status(entries);
@@ -1104,7 +1129,7 @@ function groupView(
 		}
 		for (const entry of previews) body.push(<Preview entry={entry} group={group} />);
 		(group.usageFor(rows).get(0) ?? []).forEach((usage, i) => {
-			body.push(<UsageText usage={usage} nodeKey={`u${i}`} />);
+			body.push(<UsageText usage={usage} nodeKey={`u${i}`} ago={ago} />);
 		});
 	} else {
 		head = { target: fileNames(rows.map(row => shortenPath(rowSplit(row).path))), targetKind: "text" };
@@ -1113,7 +1138,7 @@ function groupView(
 		listed.forEach((row, index) => {
 			body.push(<FileRow row={row} />);
 			(usage.get(index) ?? []).forEach((item, i) => {
-				body.push(<UsageText usage={item} nodeKey={`u${index}.${i}`} />);
+				body.push(<UsageText usage={item} nodeKey={`u${index}.${i}`} ago={ago} />);
 			});
 		});
 		for (const entry of previews) {
@@ -1130,7 +1155,7 @@ function groupView(
 				</section>,
 			);
 			const own = group.usageOf(entry.id);
-			if (own) body.push(<UsageText usage={own} nodeKey={`u${entry.id}`} />);
+			if (own) body.push(<UsageText usage={own} nodeKey={`u${entry.id}`} ago={ago} />);
 		}
 	}
 	const term = groupTerm(group, entries, compact, activityLine);
@@ -1302,6 +1327,18 @@ export function ReadGroupBlock(props: { readonly group: ReadGroup }): Accessor<J
 	const toggle = (key: string) => (collapsed: boolean) => group.toggle(key, collapsed);
 	const full = computed(() => group.entries().filter((_, i) => shown()[i] === "full"));
 	const hidden = (): boolean | undefined => (!group.activityVisible() ? true : undefined);
+	// By anchor read, for as long as the block lives: its nodes and lines are rebuilt on every update.
+	const owner = getOwner();
+	const pins = new Map<string, Accessor<boolean>>();
+	const ago: UsageAgo = usage => {
+		const anchor = usage.ids[usage.ids.length - 1]!;
+		let pin = pins.get(anchor);
+		if (!pin) {
+			pin = runWithOwner(owner, () => pinnedNativeFeature("ago"));
+			pins.set(anchor, pin);
+		}
+		return pin();
+	};
 	return structural(() => {
 		const plan = layout();
 		if (plan.kind === "group")
@@ -1310,12 +1347,13 @@ export function ReadGroupBlock(props: { readonly group: ReadGroup }): Accessor<J
 					group={group}
 					entries={group.entries}
 					hidden={plan.hidden ? () => true : hidden}
+					ago={ago}
 					onToggle={toggle("")}
 				/>
 			);
 		const children = plan.slots.map(slot => {
 			if (slot.kind === "full")
-				return <GroupNode group={group} entries={full} nodeKey="full" onToggle={toggle("full")} />;
+				return <GroupNode group={group} entries={full} nodeKey="full" ago={ago} onToggle={toggle("full")} />;
 			// Undefined once the read left the group: the next layout drops this node.
 			const presentation = (): ToolPresentation | undefined =>
 				shown()[group.entries().findIndex(entry => entry.id === slot.id)];
@@ -1334,6 +1372,7 @@ export function ReadGroupBlock(props: { readonly group: ReadGroup }): Accessor<J
 						const entry = entries()[0];
 						return entry && presentation() === "concise" ? readActivityLine(group, entry) : undefined;
 					}}
+					ago={ago}
 					onToggle={toggle(`c${slot.id}`)}
 				/>
 			);

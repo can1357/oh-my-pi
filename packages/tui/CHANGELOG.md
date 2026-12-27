@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `<elapsed>` accepts `at`, the time it started, in place of `age`, and `pinnedNativeFeature(name)` reads a Tern feature once per connection so a row keeps the form it was first drawn in. ([#24568](https://github.com/can1357/oh-my-pi/pull/24568) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - In Tern, a scroll request on a pane rebuilt in the same update now scrolls it instead of being dropped ([#24211](https://github.com/can1357/oh-my-pi/issues/24211))

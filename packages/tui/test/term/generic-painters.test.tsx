@@ -1,5 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { DEFAULT_SPINNER_INTERVAL_MS, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import "@oh-my-pi/pi-tui/term/painters/index";
@@ -165,4 +165,17 @@ test("elapsed counts on from the age it first painted", () => {
 	expect(paint(<elapsed age={4200} />, 10, { now: 1000 })).toEqual(["4.2s"]);
 	expect(paint(<elapsed age={0} stopped={65_000} format="clock" />, 10)).toEqual(["1:05"]);
 	expect(formatDuration(3_725_000)).toBe("1h 2m");
+});
+
+test("elapsed counts from its start time `at`, whatever the paint clock counts from", () => {
+	setSystemTime(1_000_000);
+	try {
+		const started = <elapsed at={995_000} />;
+		expect(paint(started, 10, { now: 40 })).toEqual(["5.0s"]);
+		// The paint clock carries it on; the wall clock is read once per start time.
+		setSystemTime(1_500_000);
+		expect(paint(started, 10, { now: 2040 })).toEqual(["7.0s"]);
+	} finally {
+		setSystemTime();
+	}
 });

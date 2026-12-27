@@ -8,9 +8,11 @@
 
 import { expect, test } from "bun:test";
 import { createRoot, isUiNode, type JSXNode, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import type { RequestUsage } from "../../../src/modes/view-model/overlays/usage-row";
 import "../../../src/ui/styles/tools";
 import "../../../src/ui/styles/transcript/read-group";
 import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../../src/ui/transcript/read-group";
+import { hostZone } from "../../../src/utils/host-time";
 import { nativeShell } from "../../helpers/native-shell";
 function result(text: string, details?: Record<string, unknown>, isError = false): ReadResult {
 	return { content: [{ type: "text", text }], details, isError };
@@ -72,5 +74,42 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		ui.send({ ev: "toggle", sf: ui.sf, id: second.id, collapsed: false });
 		expect(ui.node("card", "mb").p.collapsed).toBe(false);
 		expect(ui.node("card", "ma").p.collapsed).toBe(true);
+	});
+
+	test("a usage line leaves its time to a terminal that draws past moments, and keeps that form", async () => {
+		const timestamp = new Date(2026, 0, 2, 3, 4, 5).getTime();
+		const request: RequestUsage = {
+			usage: { input: 10, output: 20, cacheRead: 0, cacheWrite: 0 },
+			timestamp,
+			items: new Set(["request.stamp", "request.output"]),
+		};
+		const group = new ReadGroup();
+		const read = (id: string) => {
+			group.updateArgs({ path: `${id}.ts` }, id);
+			group.updateResult(result("ok"), false, id);
+			group.attachUsage([id], request);
+		};
+		await using ui = await nativeShell(undefined, { features: ["ago"] });
+		ui.shell.transcript.append(() => ReadGroupBlock({ group }));
+		const lines = () =>
+			ui
+				.children(ui.node("tool"))
+				.filter(node => node.p.role === "omp.usage")
+				.map(node => JSON.stringify(ui.tree(node.id)));
+
+		read("a");
+		const [first] = lines();
+		expect(first).toContain('"format":"ago"');
+		expect(first).toContain(' 20"');
+		expect(first).not.toContain("03:04");
+
+		// An older window joins: only the line added after it names the host's time.
+		ui.send({ ev: "features", features: ["aside", "settle"] });
+		read("b");
+		const [kept, added] = lines();
+		expect(kept).toContain('"format":"ago"');
+		expect(kept).not.toContain("03:04");
+		expect(added).toContain(`2026-01-02 03:04:05 ${hostZone(timestamp)}`);
+		expect(added).not.toContain("elapsed");
 	});
 }

@@ -1,7 +1,8 @@
 /**
  * `elapsed`: a running duration. `age` is what had elapsed when the node was
- * written; the terminal counts on from the clock time it first saw that age
- * (as a Tern terminal counts from the frame's arrival) until `stopped`.
+ * written, or `at` the epoch time it started; the terminal counts on from the
+ * clock time it first saw that value (as a Tern terminal counts from the
+ * frame's arrival) until `stopped`.
  */
 import type { TspElapsedProps, TspTone } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "../../node";
@@ -25,23 +26,30 @@ export function formatDuration(ms: number, format: TspElapsedProps["format"] = "
 	return `${Math.floor(total / 3600)}h ${Math.floor((total % 3600) / 60)}m`;
 }
 
-/** Clock time a node's current `age` was first painted at. */
+/** The age a node's current `age` or `at` stood for, and the clock time it was first painted at. */
 const kAnchor = Symbol("pi-tui.term.elapsed-anchor");
 
 interface AnchoredNode {
-	[kAnchor]?: { readonly age: number; readonly at: number };
+	[kAnchor]?: {
+		readonly age: number | undefined;
+		readonly at: number | undefined;
+		readonly from: number;
+		readonly seen: number;
+	};
 }
 
 /** Milliseconds an `elapsed` node shows at `now`. */
-export function elapsedAt(node: UiNode, props: TspElapsedProps, now: number): number {
+export function elapsedAt(node: UiNode, props: TspElapsedProps & { readonly at?: number }, now: number): number {
 	if (props.stopped !== undefined) return props.stopped;
+	const { age, at } = props;
 	const holder = node as AnchoredNode;
 	let anchor = holder[kAnchor];
-	if (!anchor || anchor.age !== props.age) {
-		anchor = { age: props.age, at: now };
+	if (!anchor || anchor.age !== age || anchor.at !== at) {
+		// `now` is the paint clock, which need not count from the epoch as `at` does.
+		anchor = { age, at, from: at === undefined ? age : Math.max(0, Date.now() - at), seen: now };
 		holder[kAnchor] = anchor;
 	}
-	return anchor.age + Math.max(0, now - anchor.at);
+	return anchor.from + Math.max(0, now - anchor.seen);
 }
 
 definePainter("elapsed", (node, cx) => {
