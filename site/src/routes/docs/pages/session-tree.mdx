@@ -15,12 +15,12 @@ To inspect and jump anywhere inside the current session file, run:
 
 ## Rewind, branch, tree, or fork?
 
-Choose the command based on whether you want a fresh session file or an in-file branch:
+`/rewind` and `/tree` stay in this session and keep the path you leave as a branch. `/fork` copies the session into a new one:
 
 | You want to… | Use | What happens |
 | --- | --- | --- |
-| Rewind to an earlier turn in a **new session**, leaving this one unchanged | `/rewind` (alias `/branch`), or `Escape` twice on an empty composer | Opens the fullscreen transcript rewind selector; creates a new session up to your pick, restores a picked user prompt to the editor, and offers an **Undo** toast. |
-| Switch paths or try an alternative **inside the same session file** | `/tree` | Opens the tree navigator; moves the active endpoint in place while keeping every branch in one map. |
+| Go back to an earlier turn **in this session** | `/rewind` (alias `/branch`), or `Escape` twice on an empty composer | Opens the fullscreen transcript rewind selector; moves back to your pick, keeps the path you leave as a branch, and restores a picked user prompt to the editor. |
+| Jump to any entry on any branch **in this session** | `/tree` | Opens the tree navigator; makes the same move as `/rewind` from a map of every branch. |
 | Clone the entire current session right now as a checkpoint | `/fork` | Duplicates the current session (tree and artifacts) into a new session and switches to it immediately. |
 | Open a fork side by side in a new terminal pane or window | `/fork pane`, `/fork window`, or `/fork tab` | Forks the current session and launches the copy in a new multiplexer or [Tern](/docs/tern) pane/window. |
 
@@ -35,11 +35,11 @@ Run `/rewind` (or `/branch`), or press `Escape` twice with an empty composer. Th
 - `Ctrl+O`: expand or collapse tool cards in place.
 - `f`: filter turns by keyword (loads full branch history).
 - `a`: load all earlier history (long branches open on the newest ~600 entries).
-- `Enter`: create a new session from the highlighted point.
+- `Enter`: rewind this session to the highlighted point.
 
-Selecting a **user prompt** keeps everything **before** that prompt in the new session and restores the prompt (with its image attachments) into the composer so you can revise and resend it. Selecting an **assistant reply** lands right after that reply with an empty composer.
+Selecting a **user prompt** rewinds to just before that prompt and restores the prompt (with its image attachments) into the composer so you can revise and resend it. Selecting an **assistant reply** lands right after that reply with an empty composer.
 
-If the original session is saved on disk, the rewind confirmation toast offers an **Undo** action to jump straight back to it. You can also reopen the original session later with `/resume`.
+Rewinding does not start a new session. The path you leave stays in this session as a branch; to return to it, run `/tree` and pick its last entry. If omp is still working when you rewind, it stops first.
 
 ## Navigate branches in place (`/tree`)
 
@@ -67,13 +67,13 @@ If the original session is saved on disk, the rewind confirmation toast offers a
 
 ### Carry context across a branch switch
 
-When `branchSummary.enabled` is `true` (default `false`), pressing `Enter` in `/tree` asks how to handle the path you are leaving:
+When `branchSummary.enabled` is `true` (default `false`), pressing `Enter` in `/tree` or in the rewind selector asks how to handle the path you are leaving:
 
 - **No summary**: continue with only the context on the selected path.
 - **Summarize**: attach a generated recap of the abandoned path to the new branch.
 - **Summarize with custom prompt**: tell omp what the recap should preserve.
 
-Press `Shift+Enter` to summarize and switch immediately without waiting for the prompt (works even when `branchSummary.enabled` is `false`). Press `Escape` while summarization runs to cancel and return to the tree.
+In `/tree`, press `Shift+Enter` to summarize and switch immediately without waiting for the prompt (works even when `branchSummary.enabled` is `false`). Press `Escape` while summarization runs to cancel and return to the picker.
 
 ### Tree navigation keys and filters
 
@@ -120,7 +120,7 @@ If you jump to the wrong point in `/tree`, nothing is lost:
 | --- | --- | --- |
 | `doubleEscapeAction` | `rewind` | What pressing `Escape` twice on an empty composer opens: `rewind`, `tree`, or `none`. |
 | `treeFilterMode` | `default` | Initial filter when opening `/tree` (`default`, `no-tools`, `user-only`, `labeled-only`, `all`). |
-| `branchSummary.enabled` | `false` | Prompts whether to summarize the abandoned branch when switching with `Enter` in `/tree`. |
+| `branchSummary.enabled` | `false` | Prompts whether to summarize the abandoned branch when switching with `Enter` in `/tree` or the rewind selector. |
 
 ## Related
 
