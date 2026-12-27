@@ -49,10 +49,19 @@ const LIVE_ROSTER = [
 ];
 
 describe("StepFun provider support", () => {
-	test("pay-as-you-go keys do not enable the separately billed Step Plan providers", () => {
+	test("pay-as-you-go and Step Plan keys do not enable each other's providers", () => {
+		const envKeys = () => DEPLOYMENTS.map(({ id }) => getEnvApiKey(id));
+		delete Bun.env.STEPFUN_PLAN_API_KEY;
+		delete Bun.env.STEPFUN_PLAN_CN_API_KEY;
 		Bun.env.STEPFUN_API_KEY = "global-key";
 		Bun.env.STEPFUN_CN_API_KEY = "china-key";
-		expect(DEPLOYMENTS.map(({ id }) => getEnvApiKey(id))).toEqual(["global-key", "china-key", undefined, undefined]);
+		expect(envKeys()).toEqual(["global-key", "china-key", undefined, undefined]);
+
+		delete Bun.env.STEPFUN_API_KEY;
+		delete Bun.env.STEPFUN_CN_API_KEY;
+		Bun.env.STEPFUN_PLAN_API_KEY = "plan-key";
+		Bun.env.STEPFUN_PLAN_CN_API_KEY = "plan-cn-key";
+		expect(envKeys()).toEqual([undefined, undefined, "plan-key", "plan-cn-key"]);
 	});
 
 	test.each(DEPLOYMENTS)("$id login probes its own endpoint and stores only an accepted key", async deployment => {
