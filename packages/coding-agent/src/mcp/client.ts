@@ -10,7 +10,7 @@
 import * as path from "node:path";
 import * as url from "node:url";
 import { type } from "@oh-my-pi/omptype";
-import { getProjectDir, isRecord, logger, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
+import { configBaseDir, getProjectDir, isRecord, logger, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { MCPTransportError } from "./errors";
 import {
@@ -72,7 +72,9 @@ export function projectRoots(cwd: string): MCPRoot[] {
 /**
  * Everything the host needs to reach the server of `config`, whose `env` and
  * `headers` must already be resolved. A relative or absent `cwd` resolves
- * against `cwd`, else the project directory.
+ * against `cwd`, else the project directory. In an untrusted project both are
+ * replaced by the agent directory: `npx`, `bun` and `python -m` servers load
+ * code from where they start. The server still learns the project from its roots.
  *
  * @throws on a server type omp does not know.
  */
@@ -87,7 +89,7 @@ export function buildServerSpec(config: MCPServerConfig, cwd?: string): McpServe
 				transport: "stdio",
 				command: config.command,
 				args: config.args ?? [],
-				cwd: path.resolve(cwd ?? getProjectDir(), config.cwd ?? ""),
+				cwd: path.resolve(configBaseDir(cwd ?? getProjectDir()), config.cwd ?? ""),
 				env,
 				spawnEnv: workerEnvFromParent(env),
 				requestIdFormat,
