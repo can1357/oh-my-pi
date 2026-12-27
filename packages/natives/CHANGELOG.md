@@ -8,15 +8,6 @@
 - Fixed Linux `ax()` and `find()` waiting for all of an element's answers before asking about the next: reading a Chrome window now takes about 15% less time, and a gedit window about 8% ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed a PTY run whose cancellation or timeout fired during PTY setup, before the child started, rejecting with a setup error instead of resolving with `cancelled` or `timedOut` like a mid-run cancellation ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
 - Fixed built-in `pgrep` omitting the calling host process when ancestors are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
-
-## [19.8.15] - 2026-12-27
-
-### Changed
-
-- The `computer` tool’s `find()` is about one-third faster in macOS windows with long lists ([#24512](https://github.com/can1357/oh-my-pi/pull/24512) by [@will-bogusz](https://github.com/will-bogusz)).
-
-### Fixed
-
 - A backgrounded `timeout` keeps running its operand in the embedded shell, so builtins, shell functions, and `scheme://` paths work as they do in the foreground ([#23455](https://github.com/can1357/oh-my-pi/pull/23455) by [@eggpeat](https://github.com/eggpeat))
 - Fixed bash tool commands taking longer to start, and the UI stalling at each start, the more memory a session holds on Linux ([#24014](https://github.com/can1357/oh-my-pi/pull/24014) by [@revofusion](https://github.com/revofusion)).
 - The built-in `perl` no longer garbles other non-ASCII text in a file when it inserts an environment variable ([#24094](https://github.com/can1357/oh-my-pi/pull/24094) by [@alphastorm](https://github.com/alphastorm)).
@@ -42,6 +33,15 @@
 - Fixed cancelled or timed-out macOS computer calls still pressing, raising or writing once a slow app answered ([#24382](https://github.com/can1357/oh-my-pi/pull/24382) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed macOS `el.press()` in Electron 35 to 44 apps reporting success while the page received nothing: it now sends the element's click ([#24426](https://github.com/can1357/oh-my-pi/pull/24426) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed macOS `el.click()` on a control scrolled out of view in a Chromium page reporting success after clicking nothing, or whatever was drawn at the view's edge: it is scrolled into view first ([#24426](https://github.com/can1357/oh-my-pi/pull/24426) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.8.15] - 2026-12-27
+
+### Changed
+
+- The `computer` tool’s `find()` is about one-third faster in macOS windows with long lists ([#24512](https://github.com/can1357/oh-my-pi/pull/24512) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
 - Fixed `computer.ax()` incorrectly reporting elements in macOS Contacts rows as unreadable ([#24512](https://github.com/can1357/oh-my-pi/pull/24512) by [@will-bogusz](https://github.com/will-bogusz)).
 - Fixed macOS takeover clicks and mouse holds being ignored in Blender and other apps that rely on the last pointer position ([#24509](https://github.com/can1357/oh-my-pi/pull/24509) by [@will-bogusz](https://github.com/will-bogusz)).
 - The embedded shell’s `env NAME=VALUE command` now preserves non-UTF-8 bytes in environment values passed to the command ([#24638](https://github.com/can1357/oh-my-pi/issues/24638)).
