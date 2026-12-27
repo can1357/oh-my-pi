@@ -8,6 +8,8 @@
 
 ### Changed
 
+- `/btw` and mid-turn asides can also look things up with `find`, `ast_grep`, `web_search` and read-only `lsp`, and in Tern list and read blocks. Lookups that do more than read, such as `ssh://` paths, are now refused
+- In Tern, `/btw` and mid-turn asides can open new blocks, tabs, sessions and files when you ask; turn off `btw.ternActions` to stop them
 - Each mid-turn aside now has its own card that stays where you sent its message. Starting another aside folds the previous one in place.
 - `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
 - `/reload` and `/reload keep` also pick up edited, added and removed standalone custom tools and extension shortcuts; an extension or tool that fails to load keeps running its previous version

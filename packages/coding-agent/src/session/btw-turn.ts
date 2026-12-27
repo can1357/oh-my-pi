@@ -19,8 +19,12 @@ export interface BtwTurnStart {
 	conversationKey: string;
 }
 
-/** What a `/btw` turn may look at on its own: read-only tools, as many rounds as it needs (Esc cancels). */
-const BTW_READ_TOOLS = { names: ["read", "grep", "glob"] } as const;
+/**
+ * What a `/btw` turn may look at on its own: read-only tools, as many rounds as it needs (Esc cancels).
+ * Listed, not derived from the `read` approval tier: `todo`, `memory_edit` and others change session state at
+ * that tier.
+ */
+const BTW_READ_TOOLS = ["read", "grep", "glob", "find", "ast_grep", "lsp", "web_search"] as const;
 
 /** The message that steers the main session with a topic's conversation (`formatBtwConversation`'s text). */
 export function renderBtwSteerPrompt(conversation: string): string {
@@ -72,6 +76,8 @@ interface BtwPromptFlags {
 	 * decides whether the message must reach the agent, in an `<inject>` block that steers it once closed.
 	 */
 	working?: boolean;
+	/** Inside Tern, let the turn open blocks, tabs and files (the `btw.ternActions` setting). */
+	ternActions?: boolean;
 }
 
 /** A `/btw` question as the side turn's prompt message: what a later turn replays ahead of its answer. */
@@ -86,7 +92,12 @@ export function btwPromptMessage(
 		content: [
 			{
 				type: "text",
-				text: prompt.render(btwUserPrompt, { question, inject: flags.inject, working: flags.working }),
+				text: prompt.render(btwUserPrompt, {
+					question,
+					inject: flags.inject,
+					working: flags.working,
+					ternActions: flags.ternActions,
+				}),
 			},
 			...(images ?? []),
 		],
@@ -157,6 +168,7 @@ export function runBtwTurn(
 			question: args.question,
 			inject: args.inject,
 			working: args.working,
+			ternActions: args.ternActions,
 		}),
 		promptImages: args.images,
 		history,
@@ -164,7 +176,7 @@ export function runBtwTurn(
 		// /btw answers are read in full and saved to history: keep the
 		// repeated-line collapse, but not the 4 KiB cap meant for one-liners.
 		replyMaxBytes: Number.POSITIVE_INFINITY,
-		readTools: BTW_READ_TOOLS,
+		readTools: { names: BTW_READ_TOOLS, tern: args.ternActions ? "actions" : "look" },
 		purpose: "btw",
 		onTextDelta: args.onTextDelta,
 		signal: args.signal,
