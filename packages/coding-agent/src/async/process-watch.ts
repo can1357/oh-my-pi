@@ -68,6 +68,8 @@ const DUE_SLACK = 0.1;
  * settles. A look that runs out is aborted and the next comes on schedule.
  */
 const LOOK_TIMEOUT_MS = 30_000;
+/** Aborts the look in flight when the setting is turned off. */
+const TURNED_OFF = new Error("the process watch was turned off");
 
 /** Trailing output lines shown to the judge and in the notice. */
 const LAST_OUTPUT_LINES = 3;
@@ -157,7 +159,7 @@ export class ProcessWatch {
 		if (this.#disposed) return;
 		if (!this.#inFlight) this.#arm();
 		else if (!cfgAsyncProcessWatchEnabled.get(this.#host.settings)) {
-			this.#inFlight.abort(new Error("the process watch was turned off"));
+			this.#inFlight.abort(TURNED_OFF);
 		}
 	}
 
@@ -252,10 +254,12 @@ export class ProcessWatch {
 			clearTimeout(deadline);
 			if (this.#inFlight === controller) this.#inFlight = undefined;
 			if (!this.#disposed) {
-				// Count the look only for the jobs it judged: a job that started while
-				// it was in flight keeps its own schedule.
-				const running = new Set(this.#running().map(job => job.generation));
-				this.#recordLook(jobs.filter(job => running.has(job.generation)));
+				// Count the look only for the jobs it judged: a job that started while it was in flight keeps its
+				// own schedule. A look the setting cut short judged none, so its jobs are still due.
+				if (controller.signal.reason !== TURNED_OFF) {
+					const running = new Set(this.#running().map(job => job.generation));
+					this.#recordLook(jobs.filter(job => running.has(job.generation)));
+				}
 				this.#arm();
 			}
 		}

@@ -641,6 +641,23 @@ describe("ProcessWatch", () => {
 		expect(drain(queue)).toHaveLength(0);
 	});
 
+	it("looks at a job at once when the watch turned off during its look is turned on again", async () => {
+		jobs = [job("bg1", "sleep 1000")];
+		judge.hang = true;
+		start();
+		await advance(30);
+		expect(judge.requests).toHaveLength(1);
+
+		cfgAsyncProcessWatchEnabled.override(settings, false);
+		watch.poke();
+		await flush();
+		judge.hang = false;
+		cfgAsyncProcessWatchEnabled.override(settings, true);
+		watch.poke();
+		await advance(1);
+		expect(judge.requests).toHaveLength(2);
+	});
+
 	it("asks nothing while the setting is off", async () => {
 		jobs = [job("bg1", "sleep 100")];
 		start({ "async.processWatch.enabled": false });
