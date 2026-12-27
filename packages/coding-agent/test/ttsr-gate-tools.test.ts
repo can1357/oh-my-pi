@@ -802,6 +802,7 @@ describe("a gate on the files a language server changes", () => {
 			judge,
 			guard,
 			toolCallId = "call-1",
+			sessionManager = SessionManager.inMemory(cwd),
 		}: {
 			signal?: AbortSignal;
 			onJudged?: (call: GatedCall) => void | Promise<void>;
@@ -810,6 +811,7 @@ describe("a gate on the files a language server changes", () => {
 			/** Checks the calls in place of a gate made for this one, and counts what it refuses. */
 			guard?: ToolGuard;
 			toolCallId?: string;
+			sessionManager?: SessionManager;
 		} = {},
 	) => {
 		await serve(responses);
@@ -830,7 +832,7 @@ describe("a gate on the files a language server changes", () => {
 			new EventBus(),
 			runtime,
 		);
-		const runner = new ExtensionRunner([extension], runtime, cwd, SessionManager.inMemory(cwd), {} as ModelRegistry);
+		const runner = new ExtensionRunner([extension], runtime, cwd, sessionManager, {} as ModelRegistry);
 		const native = lsp();
 		runner.setNativeToolResolver(name =>
 			name === "lsp" ? { tool: native, makeContext: () => ({ settings }) as AgentToolContext } : undefined,
@@ -914,6 +916,35 @@ describe("a gate on the files a language server changes", () => {
 		const delegated = { action: "rename_file", file: SECRET, new_name: `src/open/b${EXT}` };
 		await expect(run({ action: "move" }, {}, undefined, { delegated })).rejects.toThrow(refused);
 		expect(await textOf(SECRET)).toBe("target()\n");
+	});
+
+	// The gate allows each call; the session or directory changes while it judges.
+	it.each([
+		["a call", "session"],
+		["a call", "working directory"],
+		["the files a call changes", "session"],
+		["the files a call changes", "working directory"],
+		["a delegated call", "session"],
+		["a delegated call", "working directory"],
+	])("[gate-190] writes nothing when it judges %s before a change of %s", async (judged, change) => {
+		const [args, responses] = cases.rename;
+		const sessionManager = SessionManager.inMemory(cwd);
+		let moves = 0;
+		const onJudged = async ({ toolCallId, findJudged }: GatedCall) => {
+			const reached =
+				judged === "a delegated call"
+					? toolCallId !== "call-1"
+					: (judged === "a call") === (findJudged === undefined);
+			if (!reached || moves++ > 0) return;
+			if (change === "session") await sessionManager.newSession();
+			else await sessionManager.moveTo(path.join(cwd, "src"));
+		};
+		const delegated = judged === "a delegated call" ? args : undefined;
+		await expect(
+			run(args, responses(edit(OPEN)), undefined, { sessionManager, onJudged, delegated }),
+		).rejects.toThrow("changed before the tool could run");
+		expect(moves).toBe(1);
+		expect(await textOf(OPEN)).toBe("target()\n");
 	});
 
 	it("[gate-128] covers a directory move by the guarded files in it", async () => {

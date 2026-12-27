@@ -12,6 +12,7 @@ import type {
 	ExtensionUIDialogOptions,
 	ExtensionUISelectItem,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { AskTool, recoverAskHtml } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import { ASK_CONSENT_ENTRY } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
@@ -229,6 +230,31 @@ describe("AskTool form dialog", () => {
 		expect(entries).toEqual([
 			{ customType: ASK_CONSENT_ENTRY, data: { toolCallId: "ask-7", answers: result.details?.answers } },
 		]);
+	});
+
+	it("records no consent in a session that took over while the form was open", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const tool = new AskTool(createSession({ sessionManager }));
+		const run = (whileOpen?: () => Promise<unknown>) =>
+			tool.execute(
+				"ask-7",
+				{ html: DB_FORM },
+				undefined,
+				undefined,
+				createContext({
+					formDialog: async () => {
+						await whileOpen?.();
+						return { data: { store: "sqlite", ttl: 30 } };
+					},
+				}),
+			);
+		const consents = () =>
+			sessionManager.getEntries().filter(entry => entry.type === "custom" && entry.customType === ASK_CONSENT_ENTRY);
+
+		await run(() => sessionManager.newSession());
+		expect(consents()).toEqual([]);
+		await run();
+		expect(consents()).toHaveLength(1);
 	});
 
 	it("records a submission with configured secrets masked", async () => {

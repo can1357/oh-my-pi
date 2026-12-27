@@ -707,6 +707,47 @@ describe("TTSR gate command probes", () => {
 		expect(earlierSettled).not.toHaveBeenCalled();
 	});
 
+	it.each(["session", "working directory"])(
+		"[probe-24] does not run a call whose command allows it after a change of %s",
+		async change => {
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			// The command allows the call, once the session or directory has changed.
+			const rule = probeRule("no-rm", "touch started; until [ -e moved ]; do sleep 0.02; done", {
+				onJudgeError: "block",
+			});
+			const { coordinator } = probeSetup([rule], settings);
+			const sessionManager = SessionManager.inMemory(dir);
+			const runner = new ExtensionRunner([], new ExtensionRuntime(), dir, sessionManager, {} as ModelRegistry);
+			const execute = vi.fn(bash.execute);
+			const wrapped = new ExtensionToolWrapper(
+				{ ...bash, execute } as AgentTool,
+				runner,
+			) as ExtensionToolWrapper<any>;
+			const run = (id: string) =>
+				wrapped.execute(id, RM, undefined, undefined, {
+					settings,
+					toolGuard: {
+						check: async (call: ToolGuardCall, signal?: AbortSignal) =>
+							(await coordinator.gateToolCall(call, signal)).refusal,
+					},
+				} as unknown as AgentToolContext);
+
+			const pending = run("pending").then(
+				() => "ran",
+				error => String(error),
+			);
+			while (!fs.existsSync(path.join(dir, "started"))) await Bun.sleep(5);
+			if (change === "session") await sessionManager.newSession();
+			else await sessionManager.moveTo(fs.mkdtempSync(path.join(dir, "next-")));
+			fs.writeFileSync(path.join(dir, "moved"), "");
+
+			expect(await pending).toContain("changed before the tool could run");
+			expect(execute).not.toHaveBeenCalled();
+			await run("retry");
+			expect(execute).toHaveBeenCalledTimes(1);
+		},
+	);
+
 	it("[probe-19] judges an edit an extension delegates on the file the calls before it leave", async () => {
 		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
 		const rule = judgedRule("no-ts", {

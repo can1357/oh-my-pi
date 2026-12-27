@@ -241,7 +241,7 @@ import { type FormSummary, summarizeForms } from "./forms";
 import { listPageDialogs, type PageDialog, PageDialogWatcher, pageDialogNotice } from "./page-dialogs";
 import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "./select-options";
 import {
-	captureScreenshotBuffer,
+	captureScreenshotBuffers,
 	emitScreenshotDiff,
 	type DiffScreenshotOptions,
 	type DiffScreenshotResult,
@@ -254,7 +254,6 @@ import {
 	ScreenshotHistory,
 	type ScreenshotOptions,
 	type ScreenshotRun,
-	type PageCapture,
 	screenshotArea,
 	staleCaptureNotice,
 	screenshotMime,
@@ -4364,7 +4363,6 @@ export class WorkerCore {
 		validateScreenshotOptions(opts);
 		screenshotQuality(opts);
 		const threshold = screenshotThreshold(opts.threshold);
-		const changeDetection = opts.ifChanged === true || opts.threshold !== undefined;
 		const captureFormat = opts.format ?? "png";
 		const captureMime = screenshotMime(captureFormat);
 		const annotationTargets: ScreenshotAnnotationTarget[] = [];
@@ -4391,26 +4389,19 @@ export class WorkerCore {
 			: async (): Promise<void> => {};
 		const resolveSelector = async (selector: string): Promise<ElementHandle | null> =>
 			parseAriaRefSelector(selector) !== null
-				? await this.#resolveAriaRef(selector)
-				: asElementHandle(await untilAborted(signal, () => page.$(normalizeSelector(selector))));
-		let captured: { comparison: PageCapture; image: PageCapture };
-		try {
-			captured = await whileDrawing(page, signal, async () => {
-				const comparison = await captureScreenshotBuffer(page, opts, signal, resolveSelector, "png");
-				const image =
-					captureFormat === "png"
-						? comparison
-						: await captureScreenshotBuffer(page, opts, signal, resolveSelector, captureFormat);
-				return { comparison, image };
-			});
-		} finally {
-			await cleanupAnnotations();
-		}
-		const { comparison, image } = captured;
+				? await this.#resolveAriaRef(selector, signal)
+				: asElementHandle(
+						await untilAbortedOrReleased(signal, page.$(normalizeSelector(selector)), async late => {
+							await late?.dispose().catch(() => undefined);
+						}),
+					);
+		const { image, comparison } = await whileDrawing(page, signal, () =>
+			captureScreenshotBuffers(page, opts, signal, resolveSelector),
+		).finally(cleanupAnnotations);
 		const area = screenshotArea(opts);
 		if (image.stale) this.#notice(staleCaptureNotice(area));
 		let changeResult: ScreenshotChangeResult | undefined;
-		if (changeDetection) {
+		if (comparison) {
 			// A stale capture shows the viewport, so it is compared with captures of that.
 			const scope = screenshotScope(comparison.stale ? {} : opts);
 			changeResult = await this.#screenshotHistory.record(scope, comparison.bytes, threshold);
@@ -4444,11 +4435,11 @@ export class WorkerCore {
 	): Promise<DiffScreenshotResult> {
 		const page = this.#requirePage();
 		return await emitScreenshotDiff(baselinePath, opts, { session, output, screenshots, signal }, async () => {
-			const { bytes, stale } = await whileDrawing(page, signal, () =>
-				captureScreenshotBuffer(page, {}, signal, async () => null, "png"),
+			const { image } = await whileDrawing(page, signal, () =>
+				captureScreenshotBuffers(page, {}, signal, async () => null),
 			);
-			if (stale) this.#notice(staleCaptureNotice("viewport"));
-			return bytes;
+			if (image.stale) this.#notice(staleCaptureNotice("viewport"));
+			return image.bytes;
 		});
 	}
 

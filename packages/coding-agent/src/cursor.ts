@@ -638,6 +638,22 @@ interface FrameTarget {
 	writesText: boolean;
 }
 
+/**
+ * Pins the session and working directory a native frame starts in. The returned check throws once either changed: what
+ * policy and the tool guard allowed in one never runs in another, as in `ExtensionToolWrapper`.
+ */
+function pinFrameContext(options: CursorExecBridgeOptions): () => void {
+	const sessions = options.getToolContext?.()?.sessionManager;
+	const sessionId = sessions?.getSessionId();
+	const cwd = options.getCwd?.() ?? options.cwd;
+	return () => {
+		const sameSession = sessionId === undefined || sessions?.continuesSession(sessionId);
+		if (!sameSession || cwd !== (options.getCwd?.() ?? options.cwd)) {
+			throw new Error("Session or working directory changed before the tool could run");
+		}
+	};
+}
+
 /** What the native frames that mutate the filesystem directly do, as the tool guard's judge reads them. */
 const NATIVE_WRITE_DESCRIPTIONS: Readonly<Record<string, string>> = {
 	delete: nativeDeleteDescription,
@@ -661,6 +677,7 @@ async function executeDelete(
 	// `allowDirectFileMutation` answers "was a mutating tool granted", which is a
 	// different question from "does the user's policy allow this call" — without
 	// this, a configured `deny` or an `always-ask` session still lost the file.
+	const checkContext = pinFrameContext(options);
 	const location = () => resolveToCwd(pathArg, options.getCwd?.() ?? options.cwd);
 	const target: FrameTarget = { location, destination: removalDestination, writesText: false };
 	const { refusal, judged } = await refuseByWritePolicy(options, toolCallId, toolName, pathArg, target, frame);
@@ -691,6 +708,7 @@ async function executeDelete(
 		if (frame?.signal?.aborted) {
 			throw new Error("Delete operation cancelled");
 		}
+		checkContext();
 
 		fs.rmSync(absolutePath);
 		const sizeText = fileStat.size ? ` (${fileStat.size} bytes)` : "";
@@ -1265,6 +1283,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		frame?: CursorExecFrameContext,
 	): Promise<CursorMcpResourceContent | null> {
 		let judged: EditTarget[] | undefined;
+		const checkContext = pinFrameContext(this.options);
 		if (downloadPath) {
 			if (!allowsDirectFileMutation(this.options)) {
 				throw new Error('Tool "write" not available: this session cannot download resources to disk.');
@@ -1319,6 +1338,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			if (frame?.signal?.aborted) {
 				throw new Error("Resource download cancelled");
 			}
+			checkContext();
 			await writeWithoutFollowingLinks(absolutePath, payload);
 			// The path echoed back is the one the frame asked for; the model
 			// addresses it the same relative way.
