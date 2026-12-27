@@ -350,6 +350,16 @@ describe("live call started mid-session", () => {
 		]);
 	});
 
+	test.each([
+		["start", `${"a".repeat(297)}😀${"b".repeat(2000)}`, `${"a".repeat(297)} … ${"b".repeat(298)}`],
+		["end", `${"a".repeat(2000)}😀${"b".repeat(297)}`, `${"a".repeat(298)} … ${"b".repeat(297)}`],
+	])("a long message is shortened around an emoji at the %s cut", async (_cut, content, clipped) => {
+		const call = await startCall([{ role: "user", content, attribution: "user", timestamp: ++clock }]);
+		await call.controller.stop();
+
+		expect(call.transportOptions()?.initialItems?.map(item => item.content[0].text)).toEqual([clipped]);
+	});
+
 	test("an empty session starts with no history", async () => {
 		const call = await startCall();
 		await call.controller.stop();

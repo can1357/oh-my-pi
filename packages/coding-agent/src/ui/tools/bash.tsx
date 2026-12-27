@@ -18,6 +18,7 @@ import { stripOutputNotice, stripTrailingNotice } from "../../tools/output-meta-
 import {
 	type BashAccess,
 	formatChangesOmitted,
+	formatToolCommandsOmitted,
 	formatExitCodeNotice,
 	formatWallTimeNotice,
 } from "../../tools/details/bash";
@@ -56,6 +57,8 @@ export interface BashDetails {
 	readonly cwd?: string;
 	readonly cdSeparator?: ";";
 	readonly toolCommands?: readonly ToolCommandDispatch[];
+	/** Tool commands the run made before `toolCommands`, left out of a card update. */
+	readonly toolCommandsOmitted?: number;
 	/** What the run did through the shell's filesystem. */
 	readonly access?: BashAccess;
 	/** Files the run changed, as `edit` (existed before) and `write` (created) dispatches. */
@@ -331,6 +334,8 @@ function footerStats(
 ): BashStat[] {
 	const stats: BashStat[] = [];
 	if (details?.access) stats.push({ text: details.access });
+	const earlier = details?.toolCommandsOmitted;
+	if (earlier) stats.push({ text: formatToolCommandsOmitted(earlier) });
 	const omitted = changesOmitted(details);
 	if (omitted) stats.push({ text: omitted });
 	if (details?.async?.state === "running") stats.push({ icon: "icon.job", text: details.async.jobId });
@@ -388,6 +393,8 @@ function footFacts(details: BashDetails | undefined, artifactId: string | undefi
 	}
 	if (artifactId) facts.push(`Artifact ${artifactId}`);
 	if (details?.meta?.minimized) facts.push(`Minimized ${formatMinimized(details.meta.minimized)}`);
+	const earlier = details?.toolCommandsOmitted;
+	if (earlier) facts.push(formatToolCommandsOmitted(earlier));
 	const omitted = changesOmitted(details);
 	if (omitted) facts.push(omitted);
 	return facts;
@@ -552,6 +559,8 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					: (details?.wallTimeMs ?? state.elapsedMs);
 			const meta = details?.meta;
 			const dispatches = details?.toolCommands ?? [];
+			// Keys count from the run's first call, so a row keeps its node as older ones drop out.
+			const firstDispatch = details?.toolCommandsOmitted ?? 0;
 			const only = dispatches.length === 1 ? dispatches[0] : undefined;
 			const sole = only?.mode === "execute" && isSoleInvocation(config.command(args), only.tool);
 			const commandNodes = dispatches.map((dispatch, index) => {
@@ -565,7 +574,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 				};
 				return (
 					<ToolCommandNode
-						nodeKey={`tool-command-${index}`}
+						nodeKey={`tool-command-${firstDispatch + index}`}
 						input={{ dispatch, ...(sole ? { output } : {}), resolveMounted: context?.resolveToolCommandMounted }}
 						state={nested}
 					/>

@@ -1,11 +1,11 @@
 /**
  * Records in the runtime dir that keep clients from launching redundant
  * daemons: the handover record of a daemon re-exec'ing in place, and the
- * launch claim that admits one client's spawn at a time.
+ * launch claim that admits one starting daemon at a time.
  */
 import * as fs from "node:fs/promises";
 import { errorMessage, type FileLockHandle, isEnoent, isRecord, logger, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
-import { isSameProcess } from "./children";
+import { isSameProcess, processStartTime } from "./children";
 import { daemonHandoverPath, daemonLaunchClaimPath } from "./paths";
 
 /** Attempts at the launch-claim lock, {@link CLAIM_LOCK_RETRY_MS} apart, before deferring to its holder. */
@@ -44,10 +44,38 @@ export async function liveHandover(): Promise<Handover | undefined> {
 }
 
 /**
+ * Name the daemon just launched in the claim, which then holds until that
+ * daemon starts (it removes the claim) or exits.
+ */
+export async function noteLaunchedDaemon(pid: number): Promise<void> {
+	const startedAt = processStartTime(pid);
+	// Exited already, or unidentifiable: a reused pid must not hold the claim.
+	if (startedAt === undefined) return;
+	try {
+		await fs.writeFile(daemonLaunchClaimPath(), JSON.stringify({ pid, startedAt }), { mode: 0o600 });
+	} catch (error) {
+		logger.debug("Could not name the launched daemon in the launch claim", { error: errorMessage(error) });
+	}
+}
+
+/** Pid of the launched daemon that is alive but has not started yet, if any. */
+export async function startingDaemon(): Promise<number | undefined> {
+	try {
+		const value: unknown = await Bun.file(daemonLaunchClaimPath()).json();
+		if (!isRecord(value) || typeof value.pid !== "number" || typeof value.startedAt !== "number") return undefined;
+		return isSameProcess(value.pid, value.startedAt) ? value.pid : undefined;
+	} catch {
+		// No claim, or one being written.
+		return undefined;
+	}
+}
+
+/**
  * Claim the right to launch the daemon for `holdMs`. Every spawning client
  * shares the claim, so a daemon exit or a cold start launches one candidate
- * rather than one per attached client. A claim older than `holdMs` is stale:
- * its launch failed or lost the lock, and the next caller takes over.
+ * rather than one per attached client. A claim older than `holdMs` is stale
+ * unless the daemon it names is still starting: its launch failed or lost the
+ * lock, and the next caller takes over.
  */
 export async function claimDaemonLaunch(holdMs: number): Promise<boolean> {
 	const file = daemonLaunchClaimPath();
@@ -78,7 +106,7 @@ export async function claimDaemonLaunch(holdMs: number): Promise<boolean> {
 		}
 		// The mtime may run a fraction of a millisecond ahead of `Date.now()`; a claim
 		// further in the future than `holdMs` (the clock stepped back) is stale as well.
-		if (age !== undefined && Math.abs(age) < holdMs) return false;
+		if (age !== undefined && (Math.abs(age) < holdMs || (await startingDaemon()) !== undefined)) return false;
 		await fs.writeFile(file, String(process.pid), { mode: 0o600 });
 		return true;
 	} catch (error) {
