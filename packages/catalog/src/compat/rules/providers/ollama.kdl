@@ -25,4 +25,17 @@ provider "ollama" priority=-1 {
 	// Ollama continues a trailing assistant turn verbatim on /api/chat and
 	// /v1/responses alike; callers use it to commit an output prefix.
 	supports-assistant-prefill #true
+	// `:cloud` tags pass through the local server to Ollama Cloud, whose image
+	// limits apply (`ollama-cloud.kdl`); local models have no count or pixel cap.
+	on-api "ollama-systemone" {
+		models "*:cloud" "*-cloud" {
+			judgment-image-input {
+				mime-types "image/png,image/jpeg,image/webp"
+				max-count 4
+				max-bytes 4194304
+				max-total-bytes 8388608
+				max-pixels 16000000
+			}
+		}
+	}
 }

@@ -639,11 +639,13 @@ function codexPatchCall(input: string | undefined): NativeCall | undefined {
 		result: result => {
 			const ended = codexShellOutcome(result);
 			const failed = ended?.exitCode !== undefined && ended.exitCode !== 0;
-			const details = failed || result.isError ? undefined : editDetails(codexPatchFiles(result.extra));
+			const files = failed || result.isError ? [] : codexPatchFiles(result.extra);
+			const details = editDetails(files);
 			if (!ended && !details) return undefined;
+			const editedPaths = files.flatMap(file => (file.sourcePath ? [file.sourcePath, file.path] : [file.path]));
 			return {
 				...(ended ? { content: [{ type: "text", text: ended.output }], isError: result.isError || failed } : {}),
-				...(details ? { details } : {}),
+				...(details ? { details: { ...details, editedPaths } } : {}),
 			};
 		},
 	};

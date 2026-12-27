@@ -96,7 +96,7 @@ function codeSpan(env: InlineEnvironment, code: string): string {
 	return env.styles.link(glyph ? `${glyph}\u00a0${code}` : code);
 }
 
-/** Plain text with marks applied. */
+/** Plain text with marks applied: the first match, the longest of those that start there. */
 function markedText(env: InlineEnvironment, ctx: InlineContext, text: string): string {
 	const marks = env.marks;
 	if (!marks || marks.length === 0) return ctx.text(text);
@@ -104,7 +104,8 @@ function markedText(env: InlineEnvironment, ctx: InlineContext, text: string): s
 	for (const mark of marks) {
 		if (mark.t === "") continue;
 		const at = text.indexOf(mark.t);
-		if (at !== -1 && (best === undefined || at < best.at)) best = { at, mark };
+		if (at === -1) continue;
+		if (!best || at < best.at || (at === best.at && mark.t.length > best.mark.t.length)) best = { at, mark };
 	}
 	if (!best) return ctx.text(text);
 	const before = text.slice(0, best.at);

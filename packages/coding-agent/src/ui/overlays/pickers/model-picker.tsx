@@ -10,12 +10,13 @@
  * again goes back to all), the Recent block heads the list. Keys are the
  * program's: ↑/↓ and paging move, ←/→ step the slider, Enter picks, Esc
  * clears the query then closes. The catalog is read at once and refreshed
- * in the background when stale; a refresh error shows in the head.
+ * in the background when stale, each provider's models showing as they land;
+ * a refresh error shows in the head.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { batch, computed, effect, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { batch, computed, effect, type JSXNode, type KeyEvent, onCleanup, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -48,6 +49,7 @@ import {
 	type ThinkingSlider,
 	thinkingSlider,
 } from "../../../modes/view-model/overlays/model-picker";
+import { describePreferredModel } from "../../../session/retry-fallback-reason";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import "../../styles/pickers/model-picker";
 import { segmentPalette } from "../../styles/pickers/model-browser";
@@ -62,6 +64,8 @@ import { bindingGlyph, keyGlyph, selectNavGlyphs } from "../../styles/panels/com
 export interface ModelPickerRegistry extends ModelBrowserRegistry {
 	/** Bring the catalog up to date without rebuilding a current one; true when it moved. */
 	refreshIfStale(): Promise<boolean>;
+	/** Follow discovered models as they land; returns the unsubscribe function. */
+	onCatalogLanded(listener: () => void): () => void;
 }
 
 export interface ModelPickerProps {
@@ -459,15 +463,19 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	syncFromRegistry();
 	if (options.currentSelector) browser.selectSelector(options.currentSelector);
 	// Re-read only when the catalog moved (discovery landing, a models.yml edit).
+	const resync = async (): Promise<void> => {
+		const scope = await callbacks.onCatalogRefreshed?.();
+		if (scope) scopedModels = scope;
+		syncFromRegistry();
+	};
+	const showError = (error: unknown): void => configError.set(error instanceof Error ? error.message : String(error));
+	const stopFollowing = registry.onCatalogLanded(() => void resync().catch(showError));
+	onCleanup(stopFollowing);
 	registry
 		.refreshIfStale()
-		.then(async changed => {
-			if (!changed) return;
-			const scope = await callbacks.onCatalogRefreshed?.();
-			if (scope) scopedModels = scope;
-			syncFromRegistry();
-		})
-		.catch(error => configError.set(error instanceof Error ? error.message : String(error)));
+		.then(changed => (changed ? resync() : undefined))
+		.catch(showError)
+		.finally(stopFollowing);
 
 	effect(() => {
 		const rows = Math.max(16, props.terminalRows?.() ?? 40);
@@ -564,8 +572,13 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 		return hint;
 	};
 
+	/** The session-mode head while a usage fallback stands in for another model. */
+	const standIn = (): string | undefined =>
+		options.preferred && mode() === "session" ? describePreferredModel(options.preferred, Date.now()) : undefined;
+
 	const term = (): ModelPickerLookTerm => {
 		const error = pickError() ?? configError();
+		const note = standIn();
 		const shown = slider();
 		const theme = currentTheme();
 		return {
@@ -583,7 +596,9 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 				? { text: error, tone: "error" }
 				: taskMode()
 					? { text: TASK_HINT, tone: "error" }
-					: { text: roleMode() ? QUICK_ROLE_HINT : STATUS_HINT, tone: "muted" },
+					: roleMode()
+						? { text: QUICK_ROLE_HINT, tone: "muted" }
+						: { text: note ?? STATUS_HINT, tone: note ? "warning" : "muted" },
 			...(shown
 				? {
 						thinking: shown.disabled
@@ -623,10 +638,12 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			current={() => rows().current}
 			total={() => rows().total}
 			level={level}
-			title={() => (pickError() || configError() ? "Switch model" : undefined)}
+			title={() => (pickError() || configError() || standIn() ? "Switch model" : undefined)}
 			subtitle={() => {
 				const error = pickError() ?? configError();
-				return error ? [{ s: "error", t: error }] : undefined;
+				if (error) return [{ s: "error", t: error }];
+				const note = standIn();
+				return note ? [{ s: "warning", t: note }] : undefined;
 			}}
 			empty={() => (mode() === "role" ? `No quick roles in the ${cycleKey} cycle` : "No models available")}
 			actions={() =>

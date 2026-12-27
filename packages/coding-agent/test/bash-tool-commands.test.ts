@@ -2,9 +2,9 @@
  * Mounted tools as bare commands of the bash tool's embedded engine, end to end
  * through `BashTool.execute` (and the eval `sh()` bridge): output, dispatch
  * records, images, precedence over the session's functions and aliases, and the
- * runners that never see tool commands (pty, client terminals).
+ * runners that never see tool commands (pty).
  */
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,7 +16,6 @@ import type { JsStatusEvent } from "@oh-my-pi/pi-coding-agent/eval/js/shared/typ
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
-import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -368,38 +367,6 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		await expect(
 			tool.execute("bash-tool-commands-o2ctl", { command: "sleep 0; o2ctl services list", ...params }),
 		).rejects.toThrow("runs only in the embedded shell");
-	});
-
-	it("keeps a tool-command line on the embedded engine when the client advertises a terminal", async () => {
-		const handle: ClientBridgeTerminalHandle = {
-			terminalId: "term-tool-commands",
-			waitForExit: async () => ({ exitCode: 0, signal: null }),
-			currentOutput: async () => ({ output: "from-client-terminal\n", truncated: false }),
-			kill: async () => {},
-			release: async () => {},
-		};
-		const bridge: ClientBridge = {
-			capabilities: { terminal: true },
-			createTerminal: async () => handle,
-		};
-		const createTerminal = spyOn(bridge, "createTerminal");
-		// The client route resolves the configured shell; any existing file stands in for it.
-		const shellPath = path.join(cwd, "bash");
-		await Bun.write(shellPath, "");
-		const tool = new BashTool(
-			bashSession([flagTool("fake")], {
-				settings: Settings.isolated({ shellPath }),
-				getClientBridge: () => bridge,
-			}),
-		);
-
-		// Control: a plain line does go to the client terminal.
-		expect((await run(tool, "echo plain")).text).toContain("from-client-terminal");
-		expect(createTerminal).toHaveBeenCalledTimes(1);
-
-		const { text } = await run(tool, "fake --flag v");
-		expect(text).toContain("fake:v");
-		expect(createTerminal).toHaveBeenCalledTimes(1);
 	});
 
 	it("waits on a plan proposal's verdict in the foreground past the auto-background threshold (#21296)", async () => {

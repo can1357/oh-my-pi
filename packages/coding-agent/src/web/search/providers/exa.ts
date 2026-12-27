@@ -162,11 +162,10 @@ function parseOptionalField(section: string, label: string): string | null | und
 	return value.length > 0 ? value : null;
 }
 
-function parseTextField(section: string): string | null | undefined {
-	const match = section.match(/(?:^|\n)Text:\s*([\s\S]*)$/);
-	if (!match) return undefined;
-	const value = match[1].trim();
-	return value.length > 0 ? value : null;
+/** Author and date lines: the public MCP prints `N/A` when the value is absent. */
+function parseMetadataField(header: string, label: string): string | null | undefined {
+	const value = parseOptionalField(header, label);
+	return value === "N/A" ? null : value;
 }
 
 function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
@@ -188,17 +187,21 @@ function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
 
 	const sections = textBlocks
 		.join("\n\n")
-		.split(/\n{2,}(?=Title:\s*[^\n]*(?:\n(?:URL|Author|Published Date|Text):))/)
+		.split(/\n{2,}(?=Title:\s*[^\n]*\nURL:)/)
 		.map(section => section.trim())
 		.filter(section => section.startsWith("Title:"));
 
 	const results: ExaSearchResult[] = [];
 	for (const section of sections) {
-		const title = parseOptionalField(section, "Title");
-		const url = parseOptionalField(section, "URL");
-		const author = parseOptionalField(section, "Author");
-		const publishedDate = parseOptionalField(section, "Published Date");
-		const text = parseTextField(section);
+		// The body is `Highlights:` in the current public MCP format, `Text:` in the older one. Metadata
+		// lines precede it; page text inside it must not be read as metadata.
+		const body = /\n(?:Highlights|Text):\s*([\s\S]*)$/.exec(section);
+		const header = body ? section.slice(0, body.index) : section;
+		const title = parseOptionalField(header, "Title");
+		const url = parseOptionalField(header, "URL");
+		const author = parseMetadataField(header, "Author");
+		const publishedDate = parseMetadataField(header, "Published Date") ?? parseMetadataField(header, "Published");
+		const text = body?.[1].trim();
 
 		if (!title && !url && !text) continue;
 
@@ -207,7 +210,7 @@ function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
 			url: url ?? undefined,
 			author: author ?? undefined,
 			publishedDate: publishedDate ?? undefined,
-			text: text ?? undefined,
+			text: text || undefined,
 		});
 	}
 

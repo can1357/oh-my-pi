@@ -35,7 +35,25 @@ describe("parseSearchQuery", () => {
 			"site: arxiv.org transformer scaling",
 			{ sites: ["arxiv.org"], text: "transformer scaling" },
 		],
-		["does not adopt operators as space-separated values", "site: OR site:example.com", { sites: ["example.com"] }],
+		[
+			"does not adopt operators as space-separated values",
+			"site: OR site:example.com",
+			{ sites: ["example.com"], text: "" },
+		],
+		[
+			"keeps prose as text when a space-separated site value is not a domain",
+			"Agent host: tgrep keeps a 9 GB index per clone",
+			{ sites: [], text: "Agent host: tgrep keeps a 9 GB index per clone", hasConstraints: false },
+		],
+		[
+			"keeps prose as text when a dotted site value is not a hostname",
+			'Remote host: unreachable. Check host: /etc/hosts.allow or host: "see foo.ts/bar for details"',
+			{
+				sites: [],
+				text: 'Remote host: unreachable. Check host: /etc/hosts.allow or host: "see foo.ts/bar for details"',
+				hasConstraints: false,
+			},
+		],
 		[
 			"parses inurl/intitle/intext variants including quoted values",
 			'inurl:docs intitle:"getting started" -intitle:deprecated inbody:websocket handshake',
@@ -109,6 +127,10 @@ describe("parseSearchQuery", () => {
 		expect(q.before).toBeUndefined();
 		expect(q.hasConstraints).toBe(false);
 		expect(q.terms.map(t => t.text)).toEqual(["release", "before:soon"]);
+		// A space-separated word that is not a date stays in the query instead of being dropped.
+		const spaced = parseSearchQuery("Retry after: 5 seconds");
+		expect(spaced.after).toBeUndefined();
+		expect(spaced.terms.map(t => t.text)).toEqual(["Retry", "after:", "5", "seconds"]);
 	});
 
 	it("groups OR/pipe alternatives, treats AND as conjunction and NOT as negation", () => {

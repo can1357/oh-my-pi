@@ -3,8 +3,9 @@ use std::{
 	sync::atomic::{self, AtomicUsize},
 };
 
+use omp_vfs::testing::MemFs;
+
 use super::*;
-use crate::testing::MemFs;
 
 struct TempTree {
 	root: PathBuf,
