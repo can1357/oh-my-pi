@@ -9,6 +9,14 @@
 - Fixed Claude turns on Stencil being rejected and resent when the tools, system prompt, or earlier messages had changed since Claude's last thinking.
 - Claude on Stencil now keeps its prompt cache when you change the thinking level or enable and disable tools mid-conversation, and can show thinking titles, or progress updates between tool calls.
 
+### Added
+
+- Added StepFun China (`stepfun-cn`) and Step Plan (`stepfun-plan`, `stepfun-plan-cn`) providers, and `step-5` and `deepseek-v4.1-flash` on `stepfun` ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332))
+
+### Changed
+
+- Step 5 Preview on `stepfun` now reports its documented 64K output limit and 0.1 cache-read price ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332))
+
 ## [19.8.15] - 2026-12-27
 
 ### Added
