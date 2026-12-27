@@ -8804,11 +8804,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return inheritedKey === this.agent.promptCacheKey ? inheritedKey : undefined;
 	}
 
-	/** What the inherited prompt-cache key depends on: the routed model and the configured thinking selection. */
+	/** What the inherited prompt-cache key depends on: the routed model and the effective thinking level. */
 	#requestShape(): string {
 		const model = this.model;
 		const route = model ? `${wireModelKey(model)}\u0000${model.api}\u0000${model.baseUrl ?? ""}` : "";
-		return `${route}\u0000${this.configuredThinkingLevel() ?? ""}`;
+		return `${route}\u0000${this.thinkingLevel ?? ""}`;
 	}
 
 	/** Called before a model or thinking change lands: remembers the shape the inherited key still matches. */
