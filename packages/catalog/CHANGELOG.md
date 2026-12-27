@@ -7,6 +7,7 @@
 - Codex consumers can distinguish a missing cache-read count from a cache miss with `Usage.cacheReadMissing` ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz))
 - Custom chat endpoints named `local`, `web`, `cloudflare-workers-ai`, `liquid`, `nace`, or `typesafe` in `models.yml` now appear in chat model listings instead of being classified as non-chat runners ([#23825](https://github.com/can1357/oh-my-pi/issues/23825), [#24484](https://github.com/can1357/oh-my-pi/pull/24484) by [@baisiqi6](https://github.com/baisiqi6)).
 - Fixed Claude turns on Stencil being rejected and resent when the tools, system prompt, or earlier messages had changed since Claude's last thinking.
+- Claude on Stencil now keeps its prompt cache when you change the thinking level or enable and disable tools mid-conversation, and can show progress updates between tool calls.
 
 ## [19.8.15] - 2026-12-27
 
