@@ -26,6 +26,13 @@ class "kimi" {
     // Code's bare `k3.1-pro*` ids reach no class matcher without these.
     override id="kimi-k3-1-pro" glob="*k3.1-pro" class="kimi" family="k3" revision="3.1" rationale="K3.1 Pro is a post-trained K3 sharing K3's parameter contract" provenance="https://platform.kimi.ai/docs/api/models-overview"
     override id="kimi-k3-1-pro-highspeed" glob="*k3.1-pro-highspeed" class="kimi" family="k3" revision="3.1" rationale="K3.1 Pro Highspeed serves K3.1 Pro faster with identical parameter constraints" provenance="https://platform.kimi.ai/docs/api/models-overview"
+    // Serving lanes of the same weights. Exact ids, not globs: a shared revision
+    // lets reasoning replay natively, so a fine-tune must never match.
+    override id="kimi-k3-1-pro-ultrafast" model="kimi-k3.1-pro-ultrafast" class="kimi" family="k3" revision="3.1" rationale="Fireworks Ultrafast lane of K3.1 Pro" provenance="https://docs.fireworks.ai/serverless/serving-paths"
+    // Saved Nexus Auto turns recorded the wire spelling of the model that served them.
+    override id="fireworks-kimi-k3p1-pro" model="kimi-k3p1-pro" class="kimi" family="k3" revision="3.1" rationale="Fireworks wire spelling of K3.1 Pro" provenance="https://docs.fireworks.ai/nexus/auto#supported-models"
+    override id="kimi-k3-1-pro-us" model="kimi-k3.1-pro-us" class="kimi" family="k3" revision="3.1" rationale="US-region lane of K3.1 Pro on Fireworks and Wafer" provenance="https://docs.fireworks.ai/serverless/pricing"
+    override id="kimi-k3-1-pro-fast" model="kimi-k3.1-pro-fast" class="kimi" family="k3" revision="3.1" rationale="OpenCode Fast lane of K3.1 Pro" provenance="packages/catalog/src/models.json (opencode-zen, opencode-go)"
     override id="kimi-code-k3-1-pro" provider="kimi-code" model="k3.1-pro" logical="kimi-k3.1-pro" class="kimi" family="k3" revision="3.1" rationale="Kimi Code's bare k3.1-pro id serves Kimi K3.1 Pro" provenance="https://www.kimi.com/code/docs/en/kimi-code/models"
     override id="kimi-code-global-k3-1-pro" provider="kimi-code-global" model="k3.1-pro" logical="kimi-k3.1-pro" class="kimi" family="k3" revision="3.1" rationale="Kimi Code's bare k3.1-pro id serves Kimi K3.1 Pro" provenance="https://www.kimi.com/code/docs/en/kimi-code/models"
     // K3.2 Flash keeps K3's parameter and reasoning wire contract (`low`/`high`/`max`,

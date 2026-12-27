@@ -110,7 +110,7 @@ describe("BF16 provider support", () => {
 		const kimi = getBundledModel<"openai-completions">("bf16", "moonshotai/kimi-k3.1-pro-uncensored");
 		expect(kimi?.identity).toMatchObject({ class: "kimi", family: "k3", revision: "3.1.0" });
 		expect(kimi?.compat?.reasoningContentField).toBe("reasoning_content");
-		expect(kimi?.compat?.requiresReasoningContentForToolCalls).toBe(true);
+		expect(kimi?.compat?.replayReasoningContent).toBe(true);
 
 		const deepseek = getBundledModel<"openai-completions">("bf16", "deepseek/deepseek-v4.1-flash-uncensored");
 		expect(deepseek?.identity).toMatchObject({ class: "deepseek", family: "flash", revision: "4.1.0" });

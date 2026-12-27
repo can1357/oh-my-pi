@@ -372,7 +372,7 @@ Notes: ...
    - table list cap `500`
    - render width `120`, column width `40`
    - busy timeout `3000` ms
-- URL read result shown to the model is truncated to `300` lines and `50 KiB` in `executeReadUrl()`; full cached output can be attached as an artifact.
+- URL read result shown to the model is truncated to `300` lines and `50 KiB` in `readUrlEntryResult()`; full cached output can be attached as an artifact. A program's read (eval's `read()` and `tool.read()`) skips these preview limits and the footer naming the next range, but not the `50 MiB` download cap. A page cut by that cap says so in the `Notes:` line of a plain read's header; `:raw` and line-range text does not, so check `details.truncated` and `details.notes` from `tool.read()`.
 - Inline fetched URL images:
    - source bytes cap `20 MiB`
    - post-resize inline output cap `300 KiB`
