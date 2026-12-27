@@ -3634,7 +3634,7 @@ export class AcpAgent implements Agent {
 				newSession: async options => {
 					const success = await record.session.newSession({ parentSession: options?.parentSession });
 					if (success && options?.setup) {
-						await options.setup(record.session.sessionManager);
+						await record.session.sessionManager.runExtensionSetup(options.setup);
 					}
 					return { cancelled: !success };
 				},

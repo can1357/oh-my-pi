@@ -55,6 +55,8 @@ interface InvokeSkillCommandOptions {
 	 * If the skill fails before reaching the session, it goes back to the editor with them as one list.
 	 */
 	followUps?: DroppedPrompt["followUps"];
+	/** An extension wrote the invocation. See `PromptOptions.fromExtension`. */
+	fromExtension?: boolean;
 }
 
 /** Built custom-message payload and delivery options for a `/skill:` command. */
@@ -192,7 +194,11 @@ export async function invokeSkillCommandFromText(
 		}
 		const promptOptions = options?.queueOnly
 			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued }
-			: { ...built.options, followUps: options?.followUps };
+			: {
+					...built.options,
+					followUps: options?.followUps,
+					...(options?.fromExtension && { fromExtension: true }),
+				};
 		optimistic = options?.optimistic === true && !options?.queueOnly && !ctx.session.isStreaming;
 		if (optimistic) {
 			ctx.renderOptimisticSkillMessage(

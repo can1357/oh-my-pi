@@ -1153,7 +1153,13 @@ type PromptDispatchOutcome = { sessionClaimed: boolean };
 
 type CustomPromptOptions = Pick<
 	PromptOptions,
-	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptQueued" | "followUps" | "throwOnDrop"
+	| "streamingBehavior"
+	| "toolChoice"
+	| "onPromptAdmitted"
+	| "onPromptQueued"
+	| "followUps"
+	| "throwOnDrop"
+	| "fromExtension"
 > & {
 	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
 	keywordSource?: string;
@@ -2323,6 +2329,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				row.attribution,
 				row.timestamp,
 				true,
+				undefined,
+				row.fromExtension,
 			);
 		}
 	}
@@ -6125,6 +6133,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					message.timestamp,
 					message.role === "custom" ? message.excludeFromContext : undefined,
 					this.#promptPreludes.get(message),
+					message.role === "custom" ? message.fromExtension : undefined,
 				);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -12002,6 +12011,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
+				fromExtension: options?.fromExtension,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -12083,6 +12093,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, imagesWithKeptVideos, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
+				fromExtension: options?.fromExtension,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -12116,6 +12127,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					role: "user" as const,
 					content: userContent,
 					...(input.richText && { richText: input.richText }),
+					...(options?.fromExtension && { fromExtension: true as const }),
 					attribution: promptAttribution,
 					timestamp: submittedAt,
 				};
@@ -12297,6 +12309,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
+				fromExtension: options?.fromExtension,
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
@@ -12318,6 +12331,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			display: message.display,
 			details: message.details,
 			attribution: message.attribution ?? "agent",
+			...(options?.fromExtension && { fromExtension: true as const }),
 			timestamp: Date.now(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(customMessage);
@@ -12349,6 +12363,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
+				fromExtension: options?.fromExtension,
 				preprocessed: { content: preparedMessage.content },
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -12610,6 +12625,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						attribution: explicitAttribution
 							? normalized.attribution
 							: (attribution ?? (message.role === "user" ? "user" : "agent")),
+						fromExtension: true,
 						timestamp: Date.now(),
 					}),
 				);
@@ -13142,7 +13158,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return { cancelled: true };
 				}
 				if (options?.setup) {
-					await options.setup(this.sessionManager);
+					await this.sessionManager.runExtensionSetup(options.setup);
 				}
 				return { cancelled: false };
 			},
@@ -13482,6 +13498,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution?: MessageAttribution;
 			/** See {@link SteerOptions.liveControl}. */
 			liveControl?: boolean;
+			/** See {@link PromptOptions.fromExtension}. */
+			fromExtension?: boolean;
 			prependMessages?: readonly CustomMessage[];
 			/** Text the caller originally submitted, before slash/custom-command
 			 *  rewriting, prompt-template expansion, or `^model` mention substitution.
@@ -13608,6 +13626,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				role: "user",
 				content,
 				...(richText && { richText }),
+				...(options?.fromExtension && { fromExtension: true as const }),
 				attribution,
 				timestamp: timestamp ?? Date.now(),
 			};
@@ -13633,7 +13652,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp ?? Date.now(),
 			rawText,
 			richText,
-			options?.liveControl,
+			options,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -13658,7 +13677,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		timestamp: number,
 		rawText: string,
 		richText?: readonly RichTextPart[],
-		liveControl?: boolean,
+		sender?: { liveControl?: boolean; fromExtension?: boolean },
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage = {
@@ -13666,7 +13685,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			content,
 			...(richText && { richText }),
 			...(mode === "steer" && { steering: true }),
-			...(liveControl && { liveControl: true as const }),
+			...(sender?.liveControl && { liveControl: true as const }),
+			...(sender?.fromExtension && { fromExtension: true as const }),
 			attribution,
 			timestamp,
 		};
@@ -14170,6 +14190,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		deliverAs: "steer" | "followUp" | "aside",
 		options?: {
 			queueChipText?: string;
+			/** See {@link PromptOptions.fromExtension}. */
+			fromExtension?: boolean;
 			/** Content already normalized by the caller; skips re-normalizing. */
 			preprocessed?: { content: CustomMessage<T>["content"] };
 			/** Hidden notices published immediately before this message, in the same synchronous group. */
@@ -14199,6 +14221,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			display: message.display,
 			details,
 			attribution: message.attribution ?? "agent",
+			...(options?.fromExtension && { fromExtension: true as const }),
 			timestamp: Date.now(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
@@ -14250,6 +14273,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * - `excludeFromContext`: never starts or extends a turn (`triggerTurn` and `aside` are ignored);
 	 *   while streaming, including prompt setup, it is queued like a `!!` bash row and drawn and
 	 *   saved when the run ends, the next prompt starts, or the session changes
+	 * - `fromExtension`: an extension sent it, so the tool guard never takes it as a request
 	 *
 	 * @returns true iff this call synchronously started a new turn (awaited
 	 * `agent.prompt`); false when the message was queued/appended without a turn
@@ -14264,6 +14288,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 			queueChipText?: string;
 			acceptTerminalEmptyStop?: boolean;
+			fromExtension?: boolean;
 		},
 	): Promise<boolean> {
 		return this.#admitSubmission(() => this.#sendCustomMessage(message, options));
@@ -14282,6 +14307,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// queued matches the entry to them by it.
 			message.timestamp,
 			message.excludeFromContext,
+			undefined,
+			message.fromExtension,
 		);
 	}
 
@@ -14292,6 +14319,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 			queueChipText?: string;
 			acceptTerminalEmptyStop?: boolean;
+			fromExtension?: boolean;
 		},
 	): Promise<boolean> {
 		// An extension command parked on a manual compaction may fire this
@@ -14318,6 +14346,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 					queueChipText?: string;
 					acceptTerminalEmptyStop?: boolean;
+					fromExtension?: boolean;
 			  }
 			| undefined,
 		outcome: PromptDispatchOutcome,
@@ -14367,6 +14396,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			details,
 			attribution: normalizedPayload.attribution,
 			excludeFromContext: normalizedPayload.excludeFromContext,
+			...(options?.fromExtension && { fromExtension: true as const }),
 			timestamp: Date.now(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
@@ -14532,6 +14562,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				!(await this.#queueUserMessage(text, images, queueMode, {
 					attribution: options?.attribution,
+					fromExtension: options?.fromExtension,
 					rawText: text,
 				}))
 			) {
@@ -14552,6 +14583,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// tool-batch-aborting steer.
 		await this.prompt(text, {
 			attribution: options?.attribution,
+			fromExtension: options?.fromExtension,
 			expandPromptTemplates: false,
 			images,
 			streamingBehavior: deliveredAsAside ? "aside" : "steer",

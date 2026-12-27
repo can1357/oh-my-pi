@@ -1777,6 +1777,8 @@ export interface UserMessage {
 	mcpNotification?: true;
 	/** A `/live` voice server's steer or follow-up: no proof the user asked for it. Never sent to the provider. */
 	liveControl?: true;
+	/** Text an extension sent: no proof the user asked for it. Never sent to the provider. */
+	fromExtension?: true;
 	/** True when the provider delivered this steer into the response it was streaming (`response.steer`). Display-only; never sent. */
 	liveSteered?: boolean;
 	/** Timestamp of a client-side history rewrite represented by this message. */

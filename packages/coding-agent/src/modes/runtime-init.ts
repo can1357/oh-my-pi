@@ -164,7 +164,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					async () => {
 						const success = await session.newSession({ parentSession: newOptions?.parentSession });
 						if (success && newOptions?.setup) {
-							await newOptions.setup(session.sessionManager);
+							await session.sessionManager.runExtensionSetup(newOptions.setup);
 						}
 						return { cancelled: !success };
 					},

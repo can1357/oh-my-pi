@@ -495,6 +495,7 @@ export async function submitInteractiveInput(
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
+				...(input.fromExtension && { fromExtension: true }),
 			});
 		} else {
 			let forwarded = false;
@@ -506,6 +507,7 @@ export async function submitInteractiveInput(
 					audios: input.audios,
 					streamingBehavior,
 					followUps: input.followUps,
+					...(input.fromExtension && { fromExtension: true }),
 				});
 			} catch (error: unknown) {
 				mode.showError(unknownErrorMessage(error));

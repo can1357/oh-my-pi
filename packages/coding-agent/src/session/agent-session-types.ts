@@ -610,6 +610,8 @@ export interface PromptOptions {
 	userInitiated?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** An extension wrote this text, not the user: the tool guard never takes it as a request. */
+	fromExtension?: boolean;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
@@ -714,6 +716,8 @@ export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** See {@link PromptOptions.fromExtension}. Set for every `pi.sendUserMessage`, whatever the extension passes. */
+	fromExtension?: boolean;
 }
 
 /** Result from cycleModel(). */

@@ -26,6 +26,8 @@ export interface CustomMessage<T = unknown> {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** An extension sent this, whatever its type and attribution say: no proof the user asked for it. */
+	fromExtension?: true;
 	timestamp: number;
 }
 

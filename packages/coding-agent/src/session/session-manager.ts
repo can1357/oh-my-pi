@@ -116,6 +116,7 @@ import {
 	type UsageStatistics,
 } from "./session-entries";
 import { readSessionHeaderIdSync } from "./session-header-id";
+import { assertExtensionEntryType } from "./reserved-entries";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
@@ -1325,6 +1326,8 @@ export class ForkSourceNotFoundError extends Error {
  */
 export class SessionManager {
 	#cwd: string;
+	/** An extension's `newSession` setup is writing entries; see {@link runExtensionSetup}. */
+	#extensionSetup = false;
 	/** Additional workspace directories beyond cwd (multi-root). Normalized absolute, deduped, excludes cwd. */
 	#additionalDirectories: string[] = [];
 	#fallbackRuntimeOnly = false;
@@ -4758,6 +4761,16 @@ export class SessionManager {
 		return { header: this.#header, entries: this.#entries };
 	}
 
+	/** Runs an extension's `newSession` setup; the messages it writes are marked as an extension's, not the user's. */
+	async runExtensionSetup(setup: (sessionManager: SessionManager) => Promise<void>): Promise<void> {
+		this.#extensionSetup = true;
+		try {
+			await setup(this);
+		} finally {
+			this.#extensionSetup = false;
+		}
+	}
+
 	/**
 	 * Append a message as a child of the current leaf, then advance the leaf.
 	 * CompactionSummaryMessage / BranchSummaryMessage are rejected here — they are
@@ -4772,6 +4785,9 @@ export class SessionManager {
 			| PythonExecutionMessage
 			| FileMentionMessage,
 	): string {
+		if (this.#extensionSetup && (message.role === "user" || message.role === "custom")) {
+			message = { ...message, fromExtension: true };
+		}
 		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message };
 		this.#recordEntry(entry);
 		return entry.id;
@@ -5008,6 +5024,7 @@ export class SessionManager {
 	}
 
 	appendCustomEntry(customType: string, data?: unknown): string {
+		if (this.#extensionSetup) assertExtensionEntryType(customType);
 		const entry: CustomEntry = { type: "custom", customType, data, ...this.#freshEntryFields() };
 		this.#recordEntry(entry);
 		return entry.id;
@@ -5082,6 +5099,7 @@ export class SessionManager {
 	 * @param attribution Who initiated this message for billing/attribution semantics
 	 * @param timestamp The message's own timestamp; defaults to now
 	 * @param excludeFromContext Render and save the message but never send it to the model
+	 * @param fromExtension An extension sent the message
 	 */
 	appendCustomMessageEntry<T = unknown>(
 		customType: string | undefined,
@@ -5092,6 +5110,7 @@ export class SessionManager {
 		timestamp?: number,
 		excludeFromContext?: boolean,
 		promptPrelude?: boolean,
+		fromExtension?: true,
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({
 			customType,
@@ -5112,6 +5131,7 @@ export class SessionManager {
 			attribution: normalized.attribution,
 			excludeFromContext: normalized.excludeFromContext,
 			promptPrelude,
+			fromExtension: this.#extensionSetup ? true : fromExtension,
 			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider

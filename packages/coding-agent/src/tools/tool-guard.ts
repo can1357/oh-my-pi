@@ -528,9 +528,19 @@ function userRole(message: AgentMessage): message is Extract<AgentMessage, { rol
 	return message.role === "user";
 }
 
-/** Whether the harness, an MCP server or a `/live` voice server put `message` in the session, rather than the user or a parent agent. */
-function isInjected(message: Extract<AgentMessage, { role: "user" }>): boolean {
-	return message.synthetic === true || message.mcpNotification === true || message.liveControl === true;
+/**
+ * Whether the harness, an MCP server, a `/live` voice server or an extension put `message` in the session, rather than
+ * the user or a parent agent. An extension can give its message any type, details and attribution, but not drop the mark.
+ */
+function isInjected(message: AgentMessage): boolean {
+	if (message.role === "custom") return message.fromExtension === true;
+	if (!userRole(message)) return false;
+	return (
+		message.synthetic === true ||
+		message.mcpNotification === true ||
+		message.liveControl === true ||
+		message.fromExtension === true
+	);
 }
 
 /** What the user asked for in a steer a /btw side answer wrote; one that does not record it asks for nothing. */
@@ -549,7 +559,7 @@ interface GuardRequest {
 
 /** `message` as a request of the user's; undefined when it is none. */
 function userRequest(message: AgentMessage): GuardRequest | undefined {
-	if (userRole(message) && isInjected(message)) return undefined;
+	if (isInjected(message)) return undefined;
 	if (!(operatorTitleText(message) ?? btwSteerRequest(message))) return undefined;
 	return {
 		timestamp: message.timestamp,

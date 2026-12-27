@@ -438,7 +438,9 @@ interrupt still holds already-queued follow-ups until explicit input resumes
 the session. `"aside"` injects at the next step boundary while a run is live
 and starts a turn when idle. The message is recorded with `attribution: "user"` unless you pass
 `attribution: "agent"`; use `"agent"` for text the extension generated or relayed
-from another agent.
+from another agent. Whatever the attribution, omp records that an extension sent the
+message (`fromExtension`), and the [tool guard](./approval-mode.md#tool-guard) never
+counts it as the user's request.
 
 Payloads passed to `pi.sendMessage` are normalized before delivery
 (`normalizeCustomMessagePayload` in `packages/coding-agent/src/session/transcript/messages.ts`,

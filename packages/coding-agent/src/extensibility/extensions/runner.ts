@@ -2293,7 +2293,8 @@ export class ExtensionRunner {
 		const runEphemeralTurn = this.#runEphemeralTurnFn;
 		const createAnnotations = this.#createAnnotations;
 		const sendUserMessage = (text: string, options?: SendUserMessageOptions): void => {
-			void this.runtime.sendUserMessage(text, options);
+			// The extension picks the annotated text and may write the notes, so the feedback is not the user's words.
+			void this.runtime.sendUserMessage(text, { ...options, fromExtension: true });
 		};
 		const getSessionModes = () => this.#sessionModes;
 		const getSkills = () => this.#skillsView();

@@ -584,6 +584,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<
 	excludeFromContext?: boolean;
 	/** True for prompt preludes; false for a companion type delivered AFTER its owner. */
 	promptPrelude?: boolean;
+	/** See {@link CustomMessage.fromExtension}. */
+	fromExtension?: true;
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */

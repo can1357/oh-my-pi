@@ -722,7 +722,8 @@ describe("InteractiveMode plan review rendering", () => {
 
 		expect(await second.resolved).toMatchObject({ choice: "refine", by: "extension" });
 		expect(accepted).toBe(true);
-		expect(prompt).toHaveBeenCalledWith("  split step 2\n");
+		// The extension wrote it, so the tool guard must not take it for the user's words.
+		expect(prompt).toHaveBeenCalledWith("  split step 2\n", { fromExtension: true });
 		expect(second.events.map(event => event.type)).toEqual(["plan_review_requested", "plan_review_resolved"]);
 	});
 
@@ -775,7 +776,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 
 		expect(answers).toEqual([true, false]);
-		expect(prompt).toHaveBeenCalledWith("FIRST choice");
+		expect(prompt).toHaveBeenCalledWith("FIRST choice", { fromExtension: true });
 		expect(prompt).not.toHaveBeenCalledWith("SECOND choice");
 		const resolved = events.filter(event => event.type === "plan_review_resolved");
 		expect(resolved).toHaveLength(1);
@@ -996,7 +997,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 		await approve();
 
-		expect(prompt).toHaveBeenCalledWith(REFINE_FEEDBACK);
+		expect(prompt).toHaveBeenCalledWith(REFINE_FEEDBACK, { fromExtension: false });
 		expect(restored).toEqual([undefined, undefined]);
 	});
 

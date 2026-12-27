@@ -878,6 +878,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	loopModeEnabled = false;
 	loopModePaused = false;
 	loopPrompt: string | undefined = undefined;
+	/** Whether an extension wrote {@link loopPrompt}. */
+	#loopPromptFromExtension = false;
 	loopLimit: LoopLimitRuntime | undefined = undefined;
 	loopCondition: LoopConditionConfig | undefined = undefined;
 	/** Last state reported through `mode_changed`; starts inactive so a restored session's modes are reported too. */
@@ -3173,7 +3175,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#deferLoopAutoSubmit(() => this.#submitLoopPromptWhenReady(prompt));
 			return;
 		}
-		this.onInputCallback(this.startPendingSubmission({ text: prompt }));
+		this.onInputCallback(this.startPendingSubmission({ text: prompt, fromExtension: this.#loopPromptFromExtension }));
 	}
 
 	/** One loop iteration; while it runs, idle maintenance treats the loop's next turn as scheduled. */
@@ -3291,11 +3293,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	setLoopPrompt(prompt: string): void {
+	setLoopPrompt(prompt: string, options?: { fromExtension?: boolean }): void {
 		if (!this.loopModeEnabled) return;
 		// A manual submit supersedes the pending gate, which was checking the previous iteration.
 		this.#abortLoopCondition();
 		this.loopPrompt = prompt;
+		this.#loopPromptFromExtension = options?.fromExtension === true;
 		this.loopModePaused = false;
 		this.#syncLoopModeStatus();
 	}
@@ -3541,7 +3544,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						return invalid("Loop mode is already active; exit it before changing its bounds.");
 					}
 					if (prompt !== undefined && (prompt !== this.loopPrompt || this.loopModePaused)) {
-						return async () => this.setLoopPrompt(prompt);
+						return async () => this.setLoopPrompt(prompt, { fromExtension: true });
 					}
 					if (!this.loopModePaused) return undefined;
 					// A paused loop resumes waiting: the next prompt becomes its body again.
@@ -3552,7 +3555,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				}
 				return async () => {
 					this.#enableLoopMode(limit, condition);
-					if (prompt !== undefined) this.setLoopPrompt(prompt);
+					if (prompt !== undefined) this.setLoopPrompt(prompt, { fromExtension: true });
 				};
 			}
 		}
@@ -3675,6 +3678,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
+			fromExtension?: boolean;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput {
@@ -3689,6 +3693,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
 			followUps: input.followUps,
+			...(input.fromExtension && { fromExtension: true }),
 			cancelled: false,
 			started: false,
 		};
@@ -6659,11 +6664,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			const refinement = remote?.choice === "refine" ? (remote.feedback ?? "") : feedback;
 			try {
 				if (this.onInputCallback) {
-					const input = this.startPendingSubmission({ text: refinement });
+					const input = this.startPendingSubmission({ text: refinement, fromExtension: remote !== undefined });
 					this.#planReviewAnnotationStateBySubmission.set(input, annotationStateKey);
 					this.onInputCallback(input);
 				} else {
-					await this.session.prompt(refinement);
+					await this.session.prompt(refinement, { fromExtension: remote !== undefined });
 					this.#planReviewAnnotationState.delete(annotationStateKey);
 				}
 			} catch (error) {
