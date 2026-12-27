@@ -59,7 +59,7 @@ export const launchHelp = {
 		"allow-home": Flags.boolean({ description: "Allow starting in ~ without auto-switching to a temp dir" }),
 		"untrusted-project": Flags.boolean({
 			description:
-				"Ignore all configuration, prompts and code the project supplies to omp, and disable LSP; start outside the project and pass --cwd",
+				"Ignore all configuration, prompts and code the project supplies to omp, and disable LSP; start outside the project and pass --cwd. Relative --config and --extension paths resolve against the agent directory (~/.omp/agent), so prefer absolute ones",
 		}),
 		profile: Flags.string({ description: "Use an isolated profile for auth, sessions, settings, and caches" }),
 		alias: Flags.string({ description: "Create a shell shortcut for the selected profile and exit" }),
