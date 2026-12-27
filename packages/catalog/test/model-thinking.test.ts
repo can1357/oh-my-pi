@@ -401,6 +401,7 @@ describe("thinking-related compat", () => {
 				supportsTurnScopedSystem: true,
 				supportsMidConversationToolChanges: true,
 				supportsPerMessageEffort: true,
+				supportsThinkingDisplayTitles: true,
 				toolRedefinition: undefined,
 			},
 		]),

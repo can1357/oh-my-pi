@@ -419,7 +419,7 @@ class "anthropic" {
 	// `thinking.display: "titles"` (beta thinking-display-titles-2026-12-01).
 	// Claude 4 and later; Vertex and Bedrock stay off until verified.
 	// https://platform.claude.com/docs/en/build-with-claude/thinking/titles
-	on "anthropic" "cloudflare-ai-gateway" {
+	on "anthropic" "cloudflare-ai-gateway" "stencil" {
 		revision ">=4" {
 			supports-thinking-display-titles #true
 		}
