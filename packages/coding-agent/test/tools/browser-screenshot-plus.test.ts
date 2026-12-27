@@ -129,6 +129,33 @@ addEventListener("scroll", () => { target.className = "seen"; }, { once: true })
 		}
 	}, 30_000);
 
+	for (const options of [
+		{ format: "jpeg", ifChanged: true },
+		{ format: "webp", threshold: 0 },
+	] as const) {
+		test(`keeps the same element for ${options.format} change detection when scrolling changes the selector`, async () => {
+			const tab = browserHarness().tab(`scroll-${crypto.randomUUID()}`);
+			await tab.open(
+				htmlUrl(`<!doctype html><div id="change" style="margin-top:3000px;width:80px;height:60px;background:red"></div>
+<script>addEventListener("scroll", () => document.querySelector("#change").className = "seen", { once: true })</script>`),
+			);
+			try {
+				const result = browserValue<{ changed: boolean; path: string }>(
+					await tab.call("screenshot", { ...options, selector: "#change:not(.seen)", silent: true }),
+				);
+				expect(result.changed).toBe(true);
+				expect(browserValue(await tab.call("evaluate", `document.querySelector("#change").className`))).toBe(
+					"seen",
+				);
+				const bytes = await fs.readFile(result.path);
+				if (options.format === "jpeg") expect([...bytes.subarray(0, 2)]).toEqual([0xff, 0xd8]);
+				else expect(bytes.toString("ascii", 8, 12)).toBe("WEBP");
+			} finally {
+				await tab.close();
+			}
+		}, 30_000);
+	}
+
 	/** A page whose 40px button at (`left`, `top`) titles the document "hit"; a click anywhere else titles it "miss x,y". */
 	function targetPage(left: number, top: number): string {
 		const html = `<!doctype html><html><head><style>
