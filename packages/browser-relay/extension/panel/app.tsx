@@ -23,7 +23,7 @@ import { Composer, type ComposerCommand, type ComposerHandle, type Outgoing, typ
 import { type Attached, Header, hostTitle, type PastSessions } from "./header";
 import { imageSize } from "./images";
 import { useModelList } from "./model-picker";
-import type { PanelSession, PanelSnapshot } from "./session";
+import { type PanelSession, type PanelSnapshot, replyAfter } from "./session";
 import { openCollabSession, openRpcSession } from "./sessions/index";
 import { SettingsSheet } from "./sheets/settings";
 import { type ShortcutDraft, ShortcutSheet } from "./sheets/shortcut";
@@ -110,41 +110,6 @@ function useSnapshot(session: PanelSession | null): PanelSnapshot | null {
 	);
 	const getSnapshot = useCallback(() => (session === null ? null : session.getSnapshot()), [session]);
 	return useSyncExternalStore(subscribe, getSnapshot);
-}
-
-/** Resolves with the text of the reply to a prompt sent after entry `from`, once that turn has ended. */
-function replyAfter(session: PanelSession, from: number): Promise<string> {
-	return new Promise<string>((resolve, reject) => {
-		let sawWork = false;
-		const finish = (settle: () => void): void => {
-			window.clearTimeout(timer);
-			unsubscribe();
-			settle();
-		};
-		const check = (): void => {
-			const snapshot = session.getSnapshot();
-			if (snapshot.phase === "ended")
-				return finish(() => reject(new Error(snapshot.endedReason ?? "The session ended")));
-			if (snapshot.working) {
-				sawWork = true;
-				return;
-			}
-			if (!sawWork) return;
-			let text = "";
-			for (const entry of snapshot.entries.slice(from)) {
-				if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-				const message = entry.message;
-				if (message.stopReason === "error" || message.stopReason === "aborted")
-					return finish(() => reject(new Error(message.errorMessage ?? "The turn was stopped")));
-				for (const block of message.content)
-					if (block.type === "text" && block.text.trim() !== "") text = block.text;
-			}
-			// The turn's entries can land a beat after `working` clears; wait for them.
-			if (text !== "") finish(() => resolve(text));
-		};
-		const timer = window.setTimeout(() => finish(() => reject(new Error("omp did not answer in time"))), 300_000);
-		const unsubscribe = session.subscribe(check);
-	});
 }
 
 /** A reply that is only a prompt, without the code fence models like to wrap it in. */
