@@ -68,6 +68,7 @@
 - `grep` and `ast_grep` now head matches from web pages with the page's URL instead of a cache file name, and no longer lose matches when two jq filters (`?q=`) read one JSON URL ([#24404](https://github.com/can1357/oh-my-pi/pull/24404) by [@will-bogusz](https://github.com/will-bogusz))
 ### Added
 
+- `ctx.startAsyncJob` takes `options.deliveryGroup` and `ctx.startAgent` takes `spec.deliveryGroup`: jobs in one group deliver their results together once the last settles, like a `task` wave ([#23415](https://github.com/can1357/oh-my-pi/pull/23415) by [@Xytronix](https://github.com/Xytronix)).
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
