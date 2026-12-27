@@ -8,6 +8,7 @@
 
 ### Changed
 
+- The TODO HUD's collapsed state is a compact status line now — the stage the plan is on, the `closed/total` fraction (`closed` counts completed and abandoned alike), and that task — instead of a truncated preview of its task list. `/todo collapse` and `Alt+T` (`app.todo.toggle`) show the same state; `/todo expand` still shows every stage and task.
 - Each mid-turn aside now has its own card that stays where you sent its message. Starting another aside folds the previous one in place.
 - `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
 - `/reload` and `/reload keep` also pick up edited, added and removed standalone custom tools and extension shortcuts; an extension or tool that fails to load keeps running its previous version

@@ -8,6 +8,9 @@
  * task updates.
  */
 import { describe, expect, it, vi } from "bun:test";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { KEYBINDINGS } from "@oh-my-pi/pi-coding-agent/config/keybindings/app-keybindings";
 import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
@@ -17,11 +20,12 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { TodoPhase, TodoStatus } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { TodoHudModel } from "../../../src/ui/dock";
+import { todoCollapsedRows, todoHudRows } from "../../../src/ui/styles/dock/todo";
 import { hotkeyGroups } from "../../../src/ui/keys/hotkeys";
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { createInputContext } from "../../helpers/tcodingagen16";
 
-/** The plan the HUD renders: six stages, so the bounded preview and the expanded view differ. */
+/** The plan the model holds: six stages, so the collapsed window and the expanded view differ. */
 const PHASES: TodoPhase[] = [
 	{ name: "Investigate", tasks: [{ content: "Read greet.ts", status: "completed" }] },
 	{ name: "Change", tasks: [{ content: "Rename it", status: "in_progress" }] },
@@ -174,7 +178,7 @@ describe("TODO HUD expansion state", () => {
 		expect(model.window()?.total).toBe(6);
 	});
 
-	it("bounds the preview when collapsed and shows every stage when expanded", () => {
+	it("bounds the model window when collapsed and returns every stage when expanded", () => {
 		const model = new TodoHudModel();
 		model.phases.set(PHASES);
 		model.expanded.set(false);
@@ -190,7 +194,7 @@ describe("TODO HUD expansion state", () => {
 		expect(expanded.hiddenStages).toBe(0);
 	});
 
-	it("folds the stages past the preview into a summary row", () => {
+	it("reports the stages past the window in the model when collapsed", () => {
 		const many: TodoPhase[] = Array.from({ length: 9 }, (_, index) => ({
 			name: `Stage ${index + 1}`,
 			tasks: [{ content: `Task ${index + 1}`, status: "pending" }],
@@ -249,5 +253,277 @@ describe("TODO HUD expansion state", () => {
 		const window = model.window()!;
 		expect(window.closed).toBe(2);
 		expect(window.total).toBe(2);
+	});
+});
+
+describe("TODO HUD collapsed stage and task agreement", () => {
+	const theme = loadThemeSync("dark");
+	const plain = (rows: readonly string[]): string => stripEscapes(rows.join("\n"));
+	const header = (rows: readonly string[]): string => rows.find(row => row.includes("TODO")) ?? "";
+
+	it("names the stage of the running task, not an earlier stage that still has pending work", () => {
+		// `TodoWindow`'s active stage is the first phase with any open work, so it picks
+		// Investigation here; the running task lives in Implementation. Both lines must agree.
+		const model = new TodoHudModel();
+		model.phases.set([
+			{ name: "Investigation", tasks: [{ content: "Review source", status: "pending" satisfies TodoStatus }] },
+			{
+				name: "Implementation",
+				tasks: [{ content: "Build application", status: "in_progress" satisfies TodoStatus }],
+			},
+		]);
+		const rows = todoCollapsedRows(theme, model.window()!, 80);
+		expect(header(rows)).toContain("II. Implementation");
+		expect(header(rows)).not.toContain("Investigation");
+		expect(plain(rows)).toContain("Build application");
+	});
+
+	it("counts the other running tasks without moving the stage off the first one", () => {
+		const model = new TodoHudModel();
+		model.phases.set([
+			{ name: "Investigation", tasks: [{ content: "Review source", status: "in_progress" satisfies TodoStatus }] },
+			{
+				name: "Implementation",
+				tasks: [{ content: "Build application", status: "in_progress" satisfies TodoStatus }],
+			},
+		]);
+		const rows = todoCollapsedRows(theme, model.window()!, 80);
+		expect(header(rows)).toContain("I. Investigation");
+		expect(plain(rows)).toContain("Review source");
+		expect(plain(rows)).toContain("+1 running");
+	});
+
+	it("pairs the first pending task with its own stage", () => {
+		const model = new TodoHudModel();
+		model.phases.set([
+			{ name: "Investigation", tasks: [{ content: "Review source", status: "pending" satisfies TodoStatus }] },
+			{
+				name: "Implementation",
+				tasks: [{ content: "Build application", status: "pending" satisfies TodoStatus }],
+			},
+		]);
+		const rows = todoCollapsedRows(theme, model.window()!, 80);
+		expect(header(rows)).toContain("I. Investigation");
+		expect(plain(rows)).toContain("Review source");
+		expect(plain(rows)).not.toContain("Build application");
+	});
+
+	it("pairs the last completed task with its own stage", () => {
+		const model = new TodoHudModel();
+		model.phases.set([
+			{ name: "Investigation", tasks: [{ content: "Review source", status: "completed" satisfies TodoStatus }] },
+			{
+				name: "Implementation",
+				tasks: [{ content: "Build application", status: "completed" satisfies TodoStatus }],
+			},
+		]);
+		const rows = todoCollapsedRows(theme, model.window()!, 80);
+		expect(header(rows)).toContain("II. Implementation");
+		expect(plain(rows)).toContain("Build application");
+		expect(plain(rows)).not.toContain("Review source");
+	});
+
+	it("pairs the last abandoned task with its own stage when nothing else is open", () => {
+		const model = new TodoHudModel();
+		model.phases.set([
+			{ name: "Investigation", tasks: [{ content: "Review source", status: "abandoned" satisfies TodoStatus }] },
+			{
+				name: "Implementation",
+				tasks: [{ content: "Build application", status: "abandoned" satisfies TodoStatus }],
+			},
+		]);
+		const rows = todoCollapsedRows(theme, model.window()!, 80);
+		expect(header(rows)).toContain("II. Implementation");
+		expect(plain(rows)).toContain("Build application");
+	});
+
+	it("prefers a completed task over a later abandoned one", () => {
+		const model = new TodoHudModel();
+		model.phases.set([
+			{ name: "Investigation", tasks: [{ content: "Review source", status: "completed" satisfies TodoStatus }] },
+			{
+				name: "Implementation",
+				tasks: [{ content: "Build application", status: "abandoned" satisfies TodoStatus }],
+			},
+		]);
+		const rows = todoCollapsedRows(theme, model.window()!, 80);
+		expect(header(rows)).toContain("I. Investigation");
+		expect(plain(rows)).toContain("Review source");
+	});
+});
+
+describe("TODO HUD rendering", () => {
+	const theme = loadThemeSync("dark");
+	const plain = (rows: readonly string[]): string => stripEscapes(rows.join("\n"));
+
+	/** Eight tasks, one closed and one running: the collapsed status has something to report. */
+	const EIGHT: readonly TodoPhase[] = [
+		{
+			name: "Execute long task",
+			tasks: [
+				{ content: "Stack detection", status: "completed" satisfies TodoStatus },
+				{ content: "Build gate: bun check", status: "in_progress" satisfies TodoStatus },
+				{ content: "Test gate: run test suite", status: "pending" satisfies TodoStatus },
+				{ content: "Dependency hygiene", status: "pending" satisfies TodoStatus },
+				{ content: "Docs pass", status: "pending" satisfies TodoStatus },
+				{ content: "Changelog entry", status: "pending" satisfies TodoStatus },
+				{ content: "Typecheck", status: "pending" satisfies TodoStatus },
+				{ content: "Lint", status: "pending" satisfies TodoStatus },
+			],
+		},
+	];
+
+	it("collapses to a status line rather than the task tree", () => {
+		const model = new TodoHudModel();
+		model.phases.set(EIGHT);
+		const collapsed = plain(todoCollapsedRows(theme, model.window()!, 80));
+		expect(collapsed).toContain("TODO");
+		expect(collapsed).toContain("Execute long task");
+		expect(collapsed).toContain("1/8");
+		expect(collapsed).toContain("8 tasks");
+		// The task the plan is on, and nothing else from the list.
+		expect(collapsed).toContain("Build gate: bun check");
+		expect(collapsed).not.toContain("Test gate");
+		expect(collapsed).not.toContain("Docs pass");
+	});
+
+	it("keeps the collapsed HUD to a few rows", () => {
+		const model = new TodoHudModel();
+		model.phases.set(EIGHT);
+		const rows = todoCollapsedRows(theme, model.window()!, 80);
+		expect(rows).toHaveLength(4);
+	});
+
+	it("expands back to every stage and task", () => {
+		const model = new TodoHudModel();
+		model.phases.set(EIGHT);
+		model.expanded.set(true);
+		const expanded = plain(todoHudRows(theme, model.window()!, 80));
+		expect(expanded).toContain("Test gate: run test suite");
+		expect(expanded).toContain("Docs pass");
+		expect(expanded).toContain("Lint");
+		expect(expanded).toContain("1/8");
+	});
+
+	it("reports a finished plan through its last closed task", () => {
+		const model = new TodoHudModel();
+		model.phases.set([
+			{
+				name: "Only",
+				tasks: [
+					{ content: "One", status: "completed" satisfies TodoStatus },
+					{ content: "Two", status: "completed" satisfies TodoStatus },
+				],
+			},
+		]);
+		const collapsed = plain(todoCollapsedRows(theme, model.window()!, 80));
+		expect(collapsed).toContain("2/2");
+		expect(collapsed).toContain("Two");
+		expect(collapsed).not.toContain("One");
+	});
+
+	it("counts the tasks a plan has abandoned among the closed", () => {
+		const model = new TodoHudModel();
+		model.phases.set([
+			{
+				name: "Only",
+				tasks: [
+					{ content: "Done one", status: "completed" satisfies TodoStatus },
+					{ content: "Dropped one", status: "abandoned" satisfies TodoStatus },
+				],
+			},
+		]);
+		const collapsed = plain(todoCollapsedRows(theme, model.window()!, 80));
+		// Abandoned counts as closed in the fraction; the last completed task is what it reports.
+		expect(collapsed).toContain("2/2");
+		expect(collapsed).toContain("Done one");
+		expect(collapsed).not.toContain("Dropped one");
+	});
+
+	it("names one running task but counts several instead of hiding them", () => {
+		const model = new TodoHudModel();
+		model.phases.set([
+			{
+				name: "Only",
+				tasks: [
+					{ content: "First running", status: "in_progress" satisfies TodoStatus },
+					{ content: "Second running", status: "in_progress" satisfies TodoStatus },
+					{ content: "Third running", status: "in_progress" satisfies TodoStatus },
+					{ content: "Waiting", status: "pending" satisfies TodoStatus },
+				],
+			},
+		]);
+		const collapsed = plain(todoCollapsedRows(theme, model.window()!, 80));
+		expect(collapsed).toContain("First running");
+		expect(collapsed).toContain("+2 running");
+		expect(collapsed).not.toContain("Second running");
+	});
+
+	it("falls back to the next pending task when nothing is running", () => {
+		const model = new TodoHudModel();
+		model.phases.set([
+			{
+				name: "Only",
+				tasks: [
+					{ content: "Finished", status: "completed" satisfies TodoStatus },
+					{ content: "Up next", status: "pending" satisfies TodoStatus },
+				],
+			},
+		]);
+		const collapsed = plain(todoCollapsedRows(theme, model.window()!, 80));
+		expect(collapsed).toContain("Up next");
+		expect(collapsed).not.toContain("Finished");
+	});
+
+	it("draws nothing while the plan is empty", () => {
+		const model = new TodoHudModel();
+		model.phases.set([]);
+		expect(model.window()).toBeUndefined();
+	});
+
+	it("wraps a long task description to the width it is given", () => {
+		const model = new TodoHudModel();
+		model.phases.set([
+			{
+				name: "Only",
+				tasks: [
+					{
+						content: "Verify the gateway enforces the per-tenant quota before routing any request upstream",
+						status: "in_progress" satisfies TodoStatus,
+					},
+				],
+			},
+		]);
+		const rows = todoCollapsedRows(theme, model.window()!, 40);
+		for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(40);
+		expect(plain(rows)).toContain("gateway");
+	});
+
+	it("follows task status updates without an expanded redraw", () => {
+		const model = new TodoHudModel();
+		model.phases.set([
+			{
+				name: "Only",
+				tasks: [
+					{ content: "Starting", status: "pending" satisfies TodoStatus },
+					{ content: "Later", status: "pending" satisfies TodoStatus },
+				],
+			},
+		]);
+		expect(plain(todoCollapsedRows(theme, model.window()!, 80))).toContain("Starting");
+		// The live session pushes a new snapshot rather than re-rendering the HUD.
+		model.phases.set([
+			{
+				name: "Only",
+				tasks: [
+					{ content: "Starting", status: "completed" satisfies TodoStatus },
+					{ content: "Later", status: "in_progress" satisfies TodoStatus },
+				],
+			},
+		]);
+		const after = plain(todoCollapsedRows(theme, model.window()!, 80));
+		expect(after).toContain("1/2");
+		expect(after).toContain("Later");
+		expect(after).not.toContain("Starting");
 	});
 });

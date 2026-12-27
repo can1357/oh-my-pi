@@ -2,10 +2,10 @@
 /**
  * The todo HUD: the session's plan, docked above the composer.
  *
- * Both renderers show one stage window. Collapsed: the active stage (its
- * open tasks, at most five, the last closed ones leading and a summary row
- * for the rest) and up to four following stages as their titles, then
- * `… n more stages`. Expanded (`/todo expand`): every stage with every task.
+ * The terminal HUD draws one stage window when expanded, and the plan's
+ * status when collapsed (`todoCollapsedRows` in `src/ui/styles/dock/todo.ts`):
+ * `TODO · <stage of the selected task>`, the `closed/total` fraction, and that
+ * task. Expanded (`/todo expand`): every stage with every task.
  *
  * - Terminal (`todo` slot, `src/ui/styles/dock/todo.ts`): a blank row, `TODO`,
  *   then the window on a spine (`├─` per stage, `│` between) that ends in a
