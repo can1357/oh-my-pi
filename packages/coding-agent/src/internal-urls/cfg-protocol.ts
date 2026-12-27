@@ -26,6 +26,7 @@ import { type CfgWriteDetails, type CfgWriteOutcome } from "../tools/details/cfg
 import { CFG_SAVE_SEGMENT, CFG_URL_PREFIX, parseCfgUrl } from "./cfg-url";
 import { type AnySetting, all, type Setting } from "../config/registry";
 import { PROVENANCE_LABELS, type SettingProvenance, type Settings } from "../config/settings";
+import { acknowledgeDefaultIfTracked } from "../modes/default-changes";
 import cfgPromptDoc from "../prompts/internal-urls/cfg.md" with { type: "text" };
 import cfgEnvShadowedTemplate from "../prompts/tools/cfg-env-shadowed.md" with { type: "text" };
 import cfgApprovalTimeoutTemplate from "../prompts/tools/cfg-approval-timeout.md" with { type: "text" };
@@ -570,7 +571,10 @@ export class CfgProtocolHandler implements ProtocolHandler {
 		} else {
 			leaf.set(persistent, value);
 		}
-		await persistent.flush();
+		await Promise.all([
+			persistent.flush(),
+			diverted?.entries !== true ? acknowledgeDefaultIfTracked(persistent, leaf) : Promise.resolve(),
+		]);
 		// A session sharing the persistent instance drops its override so the saved value takes effect,
 		// unless a patch keeps that override's other entries; a separate instance never reloads from disk,
 		// so mirror it.

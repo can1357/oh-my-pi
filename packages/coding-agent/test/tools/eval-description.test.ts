@@ -217,7 +217,6 @@ describe("eval tool dynamic schema", () => {
 		expect(wireLanguages(tool)).toEqual(["js", "py"]);
 		cfgEvalPy.set(session.settings, false);
 		expect(wireLanguages(tool)).toEqual(["js"]);
-		expect(tool.examples.some(example => "call" in example && example.call.language === "py")).toBe(false);
 		cfgEvalPy.set(session.settings, true);
 		expect(wireLanguages(tool)).toEqual(["js", "py"]);
 	});

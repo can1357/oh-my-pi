@@ -43,6 +43,7 @@ const serveHindsightClient: RpcServe<HindsightApi, HindsightClientProtocol> = {
 	getDocument: (client, bankId, documentId) => client.getDocument(bankId, documentId),
 	updateDocument: (client, bankId, documentId, options) => client.updateDocument(bankId, documentId, options),
 	deleteDocument: (client, bankId, documentId) => client.deleteDocument(bankId, documentId),
+	getOperation: (client, bankId, operationId, options) => client.getOperation(bankId, operationId, options),
 	listMentalModels: (client, bankId, options) => client.listMentalModels(bankId, options),
 	getMentalModel: (client, bankId, mentalModelId, options) => client.getMentalModel(bankId, mentalModelId, options),
 	createMentalModel: (client, bankId, name, sourceQuery, options) =>

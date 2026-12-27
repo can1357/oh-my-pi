@@ -1790,7 +1790,12 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model,
 		);
 		const grammar = replyCallGrammar(model, options?.textToolCalls);
 		return grammar
-			? wrapLeakedThinkingStream(stream, { toolCallPattern: grammar.pattern, callsRun: grammar.runs, context: wire })
+			? wrapLeakedThinkingStream(stream, {
+					toolCallPattern: grammar.pattern,
+					callsRun: grammar.runs,
+					textCallLacksIntent: options?.textCallLacksIntent,
+					context: wire,
+				})
 			: stream;
 	});
 };

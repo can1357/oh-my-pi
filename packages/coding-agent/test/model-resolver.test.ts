@@ -148,8 +148,11 @@ describe("pickDefaultAvailableModel", () => {
 	});
 
 	test("prefers Codex OAuth for the shared GPT default but keeps earlier provider defaults ahead", () => {
-		expect(route(pickDefaultAvailableModel(gpt55Models))).toBe("openai-codex/gpt-5.5");
-		expect(pickDefaultAvailableModel([anthropicDefault, ...gpt55Models])).toBe(anthropicDefault);
+		const shared = ["openai", "github-copilot", "openai-codex"].map(provider =>
+			mk(provider, DEFAULT_MODEL_PER_PROVIDER[provider], think("effort", LOW_XHIGH)),
+		);
+		expect(pickDefaultAvailableModel(shared)?.provider).toBe("openai-codex");
+		expect(pickDefaultAvailableModel([anthropicDefault, ...shared])).toBe(anthropicDefault);
 	});
 
 	test("uses the Zhipu Coding Plan login-validated model before newer z.ai defaults", () => {

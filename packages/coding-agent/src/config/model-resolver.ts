@@ -197,12 +197,13 @@ export function findScopedModelIndex(scoped: ReadonlyArray<{ model: Model }>, mo
  */
 export function splitCliModelSpeed(
 	selector: string,
-	models: readonly Model<Api>[],
+	models: readonly Model<Api>[] | (() => readonly Model<Api>[]),
 ): { base: string; speed?: ModelSpeed } {
 	const split = splitSpeedSuffix(selector);
 	if (!split.speed) return split;
+	const list = typeof models === "function" ? models() : models;
 	const lowered = selector.toLowerCase();
-	const literal = models.some(
+	const literal = list.some(
 		model => model.id.toLowerCase() === lowered || formatModelString(model).toLowerCase() === lowered,
 	);
 	return literal ? { base: selector } : split;
