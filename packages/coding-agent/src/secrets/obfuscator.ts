@@ -356,6 +356,8 @@ export class SecretObfuscator {
 	#cleanDetector: ((text: string) => boolean) | undefined;
 	/** Configured literals only, excluding the placeholder sentinel. */
 	#configuredLiteralDetector: RegExp | null | undefined;
+	/** Finds plain secrets containing CR in text whose line ends became LF; null when no secret has a CR. */
+	#lineEndForms: { detector: RegExp; secrets: ReadonlyMap<string, string> } | null | undefined;
 	#literalCachePlainVersion = -1;
 	#literalCacheReplaceVersion = -1;
 
@@ -670,6 +672,7 @@ export class SecretObfuscator {
 		this.#cleanDetector = undefined;
 		this.#streamLiterals = undefined;
 		this.#configuredLiteralDetector = undefined;
+		this.#lineEndForms = undefined;
 		this.#literalCachePlainVersion = plainVersion;
 		this.#literalCacheReplaceVersion = replaceVersion;
 	}
@@ -935,6 +938,35 @@ export class SecretObfuscator {
 			scan.outputEpoch = epoch;
 		}
 		return result;
+	}
+
+	/**
+	 * {@link obfuscate} for text whose CRLF and lone CR line ends may have become LF, as the output sink
+	 * leaves them: a plain secret containing CR is also masked in its LF form. Its placeholder still stands
+	 * for the secret as configured, so this is for text that is shown, never for text that is written back.
+	 */
+	obfuscateWithLineEnds(text: string): string {
+		if (!this.obfuscates()) return text;
+		this.#syncLiteralCaches();
+		if (this.#lineEndForms === undefined) this.#lineEndForms = this.#buildLineEndForms();
+		if (this.#lineEndForms === null) return this.obfuscate(text);
+		const { detector, secrets } = this.#lineEndForms;
+		return this.obfuscate(text.replace(detector, found => secrets.get(found) ?? found));
+	}
+
+	#buildLineEndForms(): { detector: RegExp; secrets: ReadonlyMap<string, string> } | null {
+		const literals = this.#configuredLiterals;
+		const configured = new Set(literals);
+		const secrets = new Map<string, string>();
+		for (const literal of literals) {
+			if (!literal.includes("\r")) continue;
+			const form = literal.replace(/\r\n?/g, "\n");
+			if (!configured.has(form)) secrets.set(form, literal);
+		}
+		if (secrets.size === 0) return null;
+		// Longest first, configured secrets included: a form inside a longer secret must not break that match.
+		const found = [...literals, ...secrets.keys()].sort((a, b) => b.length - a.length);
+		return { detector: new RegExp(found.map(literal => RegExp.escape(literal)).join("|"), "g"), secrets };
 	}
 
 	/**

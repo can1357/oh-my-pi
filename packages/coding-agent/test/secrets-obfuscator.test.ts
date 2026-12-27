@@ -2421,6 +2421,35 @@ describe("native replay secret obfuscation", () => {
 	});
 });
 
+describe("SecretObfuscator.obfuscateWithLineEnds", () => {
+	it("masks a secret containing CR in its LF form as the same secret, and only there", () => {
+		const secret = "first-line\r\nsecond-line\rthird-line";
+		const obfuscator = new SecretObfuscator([plain(secret)], KEY);
+		const lf = "key first-line\nsecond-line\nthird-line end";
+
+		expect(obfuscator.obfuscateWithLineEnds(lf)).toBe(obfuscator.obfuscate(`key ${secret} end`));
+		expect(obfuscator.obfuscateWithLineEnds(`key ${secret} end`)).toBe(obfuscator.obfuscate(`key ${secret} end`));
+		expect(obfuscator.obfuscate(lf)).toBe(lf);
+	});
+
+	it("keeps a longer secret whole when it contains the LF form of another", () => {
+		const longer = "head-part\nfirst-line\nsecond-line\ntail-part";
+		const obfuscator = new SecretObfuscator([plain("first-line\r\nsecond-line"), plain(longer)], KEY);
+
+		expect(obfuscator.obfuscateWithLineEnds(longer)).toBe(obfuscator.obfuscate(longer));
+	});
+
+	it("follows secrets added and removed later", () => {
+		const obfuscator = new SecretObfuscator([plain("unrelated-value")], KEY);
+		const lf = "first-line\nsecond-line";
+		expect(obfuscator.obfuscateWithLineEnds(lf)).toBe(lf);
+		const placeholder = obfuscator.registerNamedSecret("pem", "first-line\r\nsecond-line");
+		expect(obfuscator.obfuscateWithLineEnds(lf)).toBe(placeholder);
+		obfuscator.removeNamedSecret("pem");
+		expect(obfuscator.obfuscateWithLineEnds(lf)).toBe(lf);
+	});
+});
+
 describe("masked secret rendering", () => {
 	it("renders named, ephemeral, and scanner echoes as chips, not values or keyed tokens", () => {
 		const scannerValue = "scanner-secret";

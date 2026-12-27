@@ -4519,8 +4519,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						deliveringDetails = undefined;
 					}
 				},
-				sanitizeText: text =>
-					redactOutput ? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)) : text,
+				sanitizeText: (text, lineEnds) =>
+					redactOutput
+						? obfuscator.withOutputRedaction(() =>
+								lineEnds ? obfuscator.obfuscateWithLineEnds(text) : obfuscator.obfuscate(text),
+							)
+						: text,
 			};
 		};
 		const getSessionContext = () => ({

@@ -3714,7 +3714,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Process watch (`async.processWatch.*`): the judge looks at this agent's running
 			// jobs on a schedule and its notices ride this session's yield queue.
 			const ownerId = this.#agentId;
-			const mask = (text: string) => this.#obfuscateTextForProvider(text) ?? text;
+			// A command's or eval cell's output reaches the watch with LF line ends.
+			const mask = (text: string) => this.#obfuscator?.obfuscateWithLineEnds(text) ?? text;
 			this.#processWatch = new ProcessWatch({
 				settings: this.settings,
 				runningJobs: () => manager.getRunningJobs({ ownerId }),

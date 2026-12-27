@@ -18,6 +18,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { PROCESS_WATCH_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -32,6 +33,7 @@ import { type } from "@oh-my-pi/omptype";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockDiscovery, taskResult, taskSession, testAgent } from "./helpers/Ucodingagen10";
 import { finishedVibeRun, vibeParent } from "./helpers/Ucodingagen20";
+import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const TOKEN = "hunterfront-hunterback-pw";
@@ -273,6 +275,91 @@ describe("process watch secrets", () => {
 		expect(seen.log).not.toMatch(LEAK);
 		expect(seen.notice).toContain("KEY=");
 		expect(seen.notice).not.toMatch(LEAK);
+	});
+
+	const printing = {
+		// `sleep` only keeps the job running until the session stops it; nothing waits for it.
+		bash: { command: "cat key.txt; echo tail $((1 + 1)); sleep 30", timeout: 60 },
+		eval: {
+			language: "js",
+			code: 'console.log(await Bun.file("key.txt").text() + "tail " + (1 + 1)); await new Promise(() => {});',
+			timeout: 60,
+		},
+	};
+	it.each([
+		["bash", "with CRLF line ends", CRLF_KEY],
+		["bash", "without CR", KEY],
+		["eval", "with CRLF line ends", CRLF_KEY],
+		["eval", "without CR", KEY],
+	] as const)("never sends what a backgrounded %s call prints of a secret %s", async (toolName, _which, key) => {
+		await using dir = await TempDir.create("process-watch-line-ends-");
+		await Bun.write(dir.join("key.txt"), `${key}\n`);
+		await Bun.write(
+			dir.join("agent", "secrets.yml"),
+			// One line of each key is a secret of its own: masked first, it would hide the key around it.
+			[CRLF_KEY, KEY, "middlekeypart"]
+				.map(content => `- type: plain\n  content: ${JSON.stringify(content)}\n`)
+				.join(""),
+		);
+		const asked = Promise.withResolvers<JudgmentRequest>();
+		const noticed = Promise.withResolvers<unknown>();
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(async request => {
+			asked.resolve(request);
+			const answer = { type: "choice", choice: "stalled", probabilities: { stalled: 1 }, confidence: 1 };
+			const answers = { p0: answer } as never;
+			return { api: "fake", provider: "fake", model: "judge", answers, usage: tokenUsage(0, 0) };
+		});
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "t1", name: toolName, arguments: printing[toolName] }] },
+				...Array.from({ length: 4 }, () => ({ content: ["Waiting."] })),
+			],
+		});
+		const settings = Settings.isolated({
+			"secrets.enabled": "on",
+			"compaction.enabled": false,
+			"bashInterceptor.enabled": false,
+			"async.processWatch.enabled": true,
+			"async.processWatch.schedule": [0.01],
+			"async.processWatch.everySeconds": 3600,
+		});
+		auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime("anthropic", "test-key");
+		const opened = await createAgentSession({
+			...bareSessionOptions(),
+			cwd: dir.path(),
+			agentDir: dir.join("agent"),
+			sessionManager: SessionManager.inMemory(dir.path()),
+			authStorage: auth,
+			modelRegistry: new ModelRegistry(auth, dir.join("models.yml"), { settings }),
+			settings,
+			model: MODEL,
+			toolNames: [toolName],
+		});
+		session = opened.session;
+		session.agent.streamFn = mock.stream;
+		const { yieldQueue } = session;
+		const enqueue = yieldQueue.enqueue.bind(yieldQueue);
+		vi.spyOn(yieldQueue, "enqueue").mockImplementation((kind, ...rest) => {
+			if (kind === PROCESS_WATCH_MESSAGE_TYPE) noticed.resolve(rest[0]);
+			return enqueue(kind, ...rest);
+		});
+		let steered = false;
+		session.subscribe(event => {
+			// A message sent meanwhile moves the call to the background, once its output is in.
+			if (steered || event.type !== "tool_execution_update") return;
+			if (!JSON.stringify(event.partialResult.content).includes("tail 2")) return;
+			steered = true;
+			void session?.steer("carry on");
+		});
+		await session.prompt("start it");
+		const { processes } = (await asked.promise).state as { processes: { last_output?: string }[] };
+		const notice = JSON.stringify(await noticed.promise);
+
+		expect(processes[0]?.last_output).toContain("tail 2");
+		expect(processes[0]?.last_output).not.toMatch(LEAK);
+		expect(notice).toContain("tail 2");
+		expect(notice).not.toMatch(LEAK);
 	});
 
 	it("looks at a job that starts after the session's last tool call ended", async () => {

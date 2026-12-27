@@ -64,7 +64,8 @@ export interface JobResultTail {
 export const RESULT_TAIL_LINES = 20;
 const RETAINED_BYTES = 1024 * 1024;
 
-type Sanitizer = (text: string) => string;
+/** `lineEnds`: CRLF in the text may have become LF, so a secret containing CR is masked in that form too. */
+type Sanitizer = (text: string, lineEnds?: "normalized") => string;
 
 /** One raw output line as it is shown: no escapes, overwritten text or control characters, and tabs as spaces. */
 export function normalizeOutputLine(text: string, sanitize?: Sanitizer): string {
@@ -279,7 +280,7 @@ export class LineJournal {
 
 function outputTail(data: Buffer, cut: boolean, sanitize: Sanitizer | undefined): JobOutputTail {
 	const text = data.toString();
-	return { text: sanitize ? sanitize(text) : text, cut };
+	return { text: sanitize ? sanitize(text, "normalized") : text, cut };
 }
 
 function streamInfo(info: PipeStreamInfo, sanitize?: Sanitizer): JobOutputStreamInfo {
