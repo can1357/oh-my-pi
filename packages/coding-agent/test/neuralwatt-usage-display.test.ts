@@ -1,0 +1,60 @@
+import { beforeAll, expect, it } from "bun:test";
+import { stripVTControlCharacters } from "node:util";
+import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
+import { formatUsageBreakdown } from "@oh-my-pi/pi-coding-agent/cli/usage-cli";
+import { renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { initTheme } from "../src/ui/theme/service";
+
+beforeAll(() => initTheme());
+
+function render(provider: string, label: string, amount: UsageLimit["amount"]) {
+	const limit: UsageLimit = { id: label, label, scope: { provider }, amount, status: "ok" };
+	const report: UsageReport = { provider, fetchedAt: Date.now(), limits: [limit] };
+	return {
+		cli: stripVTControlCharacters(formatUsageBreakdown([report], [], Date.now())),
+		tui: stripVTControlCharacters(renderUsageReports([report], currentTheme(), Date.now(), 100)),
+	};
+}
+
+it("shows what is left of Neuralwatt energy and credits in omp usage and /usage", () => {
+	const energy = render("neuralwatt", "Daily free", {
+		used: 0.0421,
+		limit: 0.15,
+		remaining: 0.1079,
+		usedFraction: 0.28,
+		unit: "kwh",
+	});
+	const credits = render("neuralwatt", "API credits", {
+		used: 2.8,
+		limit: 12,
+		remaining: 9.2,
+		usedFraction: 0.23,
+		unit: "usd",
+	});
+	const plan = render("neuralwatt", "Subscription", {
+		used: 1.2,
+		limit: 4,
+		remaining: 2.8,
+		usedFraction: 0.3,
+		unit: "kwh",
+	});
+	for (const view of ["cli", "tui"] as const) {
+		expect(energy[view]).toContain("0.0421 / 0.15 kWh · 0.1079 kWh left");
+		expect(credits[view]).toContain("$2.80 / $12.00 · $9.20 left");
+		expect(plan[view]).toContain("1.2 / 4 kWh · 2.8 kWh left");
+	}
+});
+
+it("shows an overdrawn dollar balance as debt for any provider", () => {
+	for (const provider of ["neuralwatt", "venice"]) {
+		const { cli, tui } = render(provider, "Balance", { remaining: -1.5, unit: "usd" });
+		expect(cli).toContain("$1.50 debt");
+		expect(tui).toContain("$1.50 debt");
+	}
+});
+
+it("keeps other providers' dollar limits on used and percentage", () => {
+	const { cli } = render("cursor", "Plan", { used: 3, limit: 12, remaining: 9, usedFraction: 0.25, unit: "usd" });
+	expect(cli).toContain("$3.00 / $12.00 · 25.0% used");
+});

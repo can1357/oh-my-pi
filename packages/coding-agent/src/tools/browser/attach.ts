@@ -306,29 +306,42 @@ async function probeCdpAt(port: number, signal?: AbortSignal): Promise<boolean> 
 /**
  * Resolve a distro wrapper script to its exec target (e.g.
  * /opt/google/chrome/google-chrome is bash ending in
- * `exec -a "$0" "$HERE/chrome" "$@"` with $HERE = dirname of the wrapper).
- * Scans line-by-line for the final `exec ... $HERE/...` command so helper
- * invocations are never mistaken for the application. Returns null for
- * binaries and wrappers without an exec command. Size-guarded so real
+ * `exec -a "$0" "$HERE/chrome" "$@"` with $HERE = dirname of the wrapper, and
+ * /usr/bin/google-chrome-stable execs the absolute /opt/google/chrome/google-chrome).
+ * Scans line-by-line for the final `exec ...` command so helper invocations are never
+ * mistaken for the application, then follows wrappers up the chain. An absolute target
+ * is followed only when it names a Chromium browser, never `env` or `flatpak`. Returns null for
+ * binaries and wrappers without a resolvable exec command. Size-guarded so real
  * binaries are never read into memory.
  */
 async function resolveWrapperTarget(wrapperPath: string): Promise<string | null> {
 	if (process.platform !== "linux") return null;
-	const stat = await fs.stat(wrapperPath).catch(() => null);
-	if (!stat || !stat.isFile() || stat.size > 65_536) return null;
-	const content = await Bun.file(wrapperPath)
-		.text()
-		.catch(() => null);
-	if (!content || content.charCodeAt(0) === 0x7f) return null;
+	const execRegex =
+		/^\s*exec\s+(?:-a\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?(?:"([^"]+)"|'([^']+)'|((?:\$\{HERE\}|[^\s"'`;}])+))/;
+	let current = wrapperPath;
 	let target: string | null = null;
-	const execRegex = /^\s*exec\s+(?:-a\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?["']?\$(?:HERE|\{HERE\})\/([^\s"'`;}]+)/;
-	for (const line of content.split("\n")) {
-		const match = execRegex.exec(line);
-		if (match?.[1]) target = match[1];
+	for (let hop = 0; hop < 4; hop++) {
+		const stat = await fs.stat(current).catch(() => null);
+		if (!stat || !stat.isFile() || stat.size > 65_536) break;
+		const content = await Bun.file(current)
+			.text()
+			.catch(() => null);
+		if (!content || content.charCodeAt(0) === 0x7f) break;
+		// The last eligible target wins, so a fallback `exec` of another program never replaces the browser.
+		const next = content.split("\n").reduce<string | null>((found, line) => {
+			const match = execRegex.exec(line);
+			const word = match?.[1] ?? match?.[2] ?? match?.[3];
+			if (!word) return found;
+			const relative = /^\$(?:\{HERE\}|HERE)\/(.+)$/.exec(word)?.[1];
+			if (relative) return relative;
+			return word.startsWith("/") && isChromiumBrowserExecutable(word) ? word : found;
+		}, null);
+		if (!next) break;
+		const resolved = next.startsWith("/") ? next : path.join(path.dirname(current), next);
+		target = await fs.realpath(resolved).catch(() => resolved);
+		current = target;
 	}
-	if (!target) return null;
-	const joined = path.join(path.dirname(wrapperPath), target);
-	return fs.realpath(joined).catch(() => joined);
+	return target;
 }
 
 /**

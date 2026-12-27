@@ -134,7 +134,7 @@ Core methods:
 - `getSessionName`, `setSessionName`
 - `setModel`, `getThinkingLevel`, `setThinkingLevel` (`getThinkingLevel()` returns `undefined` when no concrete effort applies, e.g. a model limited to off/auto with `auto` selected — not only before the session is initialized)
 - `getServiceTiers`, `setServiceTier`
-- `registerProvider`, `unregisterProvider`
+- `registerProvider`, `unregisterProvider`, `supportsCatalogRule`
 - `registerFileWriteFallback`, `registerFileDeleteFallback`
 - `registerTodoBackend`
 - `events` (shared event bus)
@@ -242,9 +242,18 @@ Four fields let an extension replace parts of an existing provider without redef
 
 - `stream(model, context, options)`: handles every request to the provider's models instead of the built-in adapter for their api. `options` are already mapped for that api (for example `GoogleOptions`) and carry the provider's key.
 - `generateImage(model, request, options)`: handles image generation for the provider's image models.
-- `webSearch(params)`: runs the grounded search request for the provider's models. Availability checks and labels still come from the model's grounding backend.
+- `webSearch(params)`: runs the grounded search request for the provider's models. For a grounded model it runs wherever the provider has a credential, whatever api the model's grounding backend serves; a standalone engine (`web/*`) keeps the engine's own availability check. Labels still come from the backend.
 - `discoverModels({ accounts, baseUrl, fetch })`: fetches the provider's model list in place of its built-in discovery request. It runs once with all signed-in accounts (a configured key counts as one account). Return `null` to keep the cached catalog. The built-in discovery still caches the rows, merges them, and applies policy.
 - `rules`: KDL rule directives for every model of the provider, keyed by directive name, as a `provider "<id>" { … }` block would set them (`{ "requires-native-tools": true }`). Unknown directives and invalid values fail `registerProvider`. A runtime rule wins ties with a bundled rule but still loses to a more specific one, such as a model-scoped rule.
+- `optionalRules`: like `rules`, but directives this omp version does not know are skipped, so an extension can use a new directive and still load on older versions. Versions without `optionalRules` ignore the whole field. Invalid values of known directives still fail, and `rules` wins where both name a directive.
+
+`pi.supportsCatalogRule?.(name)` reports whether this omp version knows a directive, for extensions that need to act on the answer.
+
+Entries in `models` can set `sideTurnCache` and `omitMaxOutputTokens` to override the matching rules for one model.
+
+Requests with `options.oneOff` set (compaction and branch summaries, titles, commit messages) are standalone, even when `sessionId` names the live conversation. A provider backed by a stateful agent must answer them on a throwaway session, or they land in the user's conversation.
+
+A provider backed by a stateful agent can set `"handoff-session": "live"` so threshold handoffs between turns run on the conversation's own `sessionId` with `toolChoice: "none"`, reading its warm cache. The backend must enforce `toolChoice: "none"`. Set it only if the backend treats each request's `context` as the truth. omp never includes the handoff turn in later requests, and may cancel it mid-reply, so the backend must compare `context` with the conversation it holds and rebuild when they differ.
 
 ```ts
 pi.registerProvider("google-generative-ai", {
@@ -272,7 +281,7 @@ pi.registerProvider("openai-codex", {
 
 - omp never persists a lent login, never sends it to an auth broker, and never refreshes it: the row holds no refresh token. When its access token is within the provider's refresh window, or the provider rejects it, omp calls `fetch(key)` and uses the token returned. If the source fails, returns the same token, or returns an expired one, omp keeps an unexpired token in service and otherwise skips the login for a while. A source failure never disables a login.
 - `list()` runs at registration, every `pollMs` (default 60 s), and on credential revalidation. Logins it stops listing leave the pool. A failed listing keeps the logins it listed before. Startup does not wait for the first listing, so a provider whose only logins are lent has none for the first moments, and a credential-scoped catalog such as `openai-codex` is only discovered once a login exists.
-- `key` names the login within the source. Row ids derive from it, so session pins and rate-limit blocks survive re-lists.
+- `key` names the login within the source. Row ids derive from it, so session pins and rate-limit blocks survive re-lists. If the account behind a key can change, fill `accountId`, or `email` when the provider has no account ids: otherwise a new account looks like a new token, and `omp auth-gateway` can keep serving the old account's models until their cache expires.
 - A lent login for an account omp already holds is hidden behind the stored one. Fill `email` and the provider's org or account fields the way its `/login` would, so the accounts match (`openai-codex`: `accountId` and `orgId` set to the ChatGPT account id; `anthropic`: `accountId`, `orgId` set to the organization UUID, `orgName`).
 - Disabling a lent login, or logging out of its provider, hides it until its source lends a different access token. Its rate-limit blocks stay in memory.
 - Usage for lent logins is probed from this machine, never through the broker; `omp usage` and the status line show them beside the broker's accounts.
@@ -729,7 +738,7 @@ Cancellation stops the host from waiting but cannot stop extension code or undo 
 - `input`
 - `before_agent_start`
 - `before_provider_request` — receives `{ payload }`; return the replacement payload itself (not `{ payload }`). Handlers chain. Provider transports must invoke `onPayload`; `devin-agent` does not.
-- `after_provider_response` — notification before response-body consumption: `{ status, headers, requestId?, metadata? }`. Provider request/response handlers receive the model used for that request in `ctx.model`.
+- `after_provider_response` — notification before response-body consumption: `{ status, headers, requestId?, metadata?, credentialId? }`. When known, `credentialId` identifies the stored credential that signed the request. Provider request/response handlers receive the model used for that request in `ctx.model`.
 - `context` — receives conversation messages and may return `{ messages }`; replacements chain without rewriting persisted history
 - `agent_start` / `agent_end` — agent loop lifecycle notification; `agent_end` remains notification-only.
   For extensions, `agent_end.messages` contains the active session context at the loop's end, not just

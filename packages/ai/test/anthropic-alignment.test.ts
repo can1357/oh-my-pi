@@ -102,6 +102,8 @@ const OPUS_47 = model({ id: "claude-opus-4-7", thinking: ADAPTIVE });
 const VERTEX_URL =
 	"https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/anthropic/models";
 const OPUS_55 = model({ id: "claude-opus-5-5", thinking: ADAPTIVE });
+const OPUS_56 = model({ id: "claude-opus-5-6" });
+const SONNET_56 = model({ id: "claude-sonnet-5-6" });
 /**
  * Claude Code 2.1.336's captured main-request betas for Opus 5.5 with a 1h cache, plus omp's
  * fallback credit. Deferred tools add `advanced-tool-use-2025-11-20` per request.
@@ -382,17 +384,46 @@ describe("Anthropic request fingerprint alignment", () => {
 	});
 
 	it.each([
-		["Opus 5.5", OPUS_55, "updates", true],
-		["Opus 4.7, which writes no progress updates", OPUS_47, "summarized", false],
-	] as const)("asks %s for progress updates only where it writes them", async (_, m, display, beta) => {
+		["progress updates on Opus 5.5", OPUS_55, "updates", "updates", ["thinking-display-updates-2026-08-18"]],
+		["progress updates on Opus 4.7, which writes none", OPUS_47, "updates", "summarized", []],
+		["titles on Opus 4.7", OPUS_47, "titles", "titles", ["thinking-display-titles-2026-12-01"]],
+		[
+			"titles on a gateway not known to accept them",
+			model({
+				id: "claude-opus-4-7",
+				thinking: ADAPTIVE,
+				provider: "my-gateway",
+				baseUrl: "http://localhost:4000/v1",
+			}),
+			"titles",
+			"summarized",
+			[],
+		],
+	] as const)("requests %s only where supported", async (_, m, thinkingDisplay, display, displayBetas) => {
 		const { body, beta: betas } = await send(m, ctx(), {
 			apiKey: "sk-ant-api-test",
 			thinkingEnabled: true,
-			thinkingDisplay: "updates",
+			thinkingDisplay,
 		});
 
 		expect(body.thinking?.display).toBe(display);
-		expect(betas.includes("thinking-display-updates-2026-08-18")).toBe(beta);
+		expect(betas.split(",").filter(beta => beta.startsWith("thinking-display-"))).toEqual([...displayBetas]);
+	});
+
+	it.each([
+		["Opus 5.6", OPUS_56],
+		["Sonnet 5.6", SONNET_56],
+	] as const)("runs %s at its lowest effort when thinking is turned off", async (_, m) => {
+		const { promise, resolve } = Promise.withResolvers<Payload>();
+		streamSimple(m, ctx(), {
+			apiKey: "sk-ant-api-test",
+			disableReasoning: true,
+			signal: AbortSignal.abort(),
+			onPayload: payload => resolve(payload as Payload),
+		});
+		const body = await promise;
+		expect(body.thinking?.type).toBe("adaptive");
+		expect(body.output_config).toMatchObject({ effort: "low" });
 	});
 
 	it("omits the legacy redact-thinking beta from Claude Code requests", () => {
@@ -1114,6 +1145,22 @@ describe("Anthropic request fingerprint alignment", () => {
 			expect(counts.optionalCount).toBe(copies === 11 ? 23 : 24);
 		}
 		expect(JSON.stringify(payloads[0].tools)).toBe(JSON.stringify(payloads[1].tools));
+	});
+
+	it.each([
+		["claude-opus-5-5", 6],
+		["claude-opus-5-6", 0],
+	])("on %s forces %p of 30 optional strict parameters to be required", async (id, forced) => {
+		const properties = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`p${i}`, { type: "string" }]));
+		const edit = tool("edit", { parameters: schema(properties, []) });
+		const payload = await capture(
+			model({ id, thinking: ADAPTIVE }),
+			{ messages: [user("Hi")], tools: [edit] },
+			{ isOAuth: false },
+		);
+
+		expect(payload.tools?.[0]?.strict).toBe(true);
+		expect(payload.tools?.[0]?.input_schema?.required).toHaveLength(forced);
 	});
 
 	it.each([16, 17])("charges union parameters for all %p occurrences of a shared schema", async copies => {

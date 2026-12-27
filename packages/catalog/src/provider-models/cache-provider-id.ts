@@ -21,6 +21,7 @@ export interface ModelCacheProviderIdOptions {
 
 const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = {
 	arkanecloud: true,
+	neuralwatt: true,
 	"opencode-go": true,
 	"opencode-zen": true,
 	"github-copilot": true,
@@ -63,6 +64,9 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// account rates, and discovery is authoritative.
 	refuseless: true,
 	verda: true,
+	// A Nexus key's roster is the models its plan includes (Pro/Team vs Ultra/Enterprise),
+	// and discovery is authoritative.
+	"fireworks-nexus": true,
 };
 
 function stencilCacheScope(baseUrl: string, apiKey: string | undefined): string {
@@ -229,6 +233,14 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		}
 		case "stencil":
 			return `stencil:models-v2:${stencilCacheScope(normalizeStencilCloudOrigin(options.baseUrl), options.apiKey)}`;
+		case "sarvam": {
+			// Authoritative discovery against a public `/v2/models`: the roster does
+			// not vary by key (and `sarvam` is not credential-scoped, so the registry
+			// resolves this namespace without one), but a configured proxy publishes
+			// its own, so the namespace follows the endpoint alone.
+			const baseUrl = (options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!).trim().replace(/\/+$/, "");
+			return `sarvam:models-v1:${Bun.hash(baseUrl).toString(36)}`;
+		}
 		case "kimi-code":
 		case "kimi-code-global": {
 			// The `/coding/v1/models` roster depends on the subscription plan behind
@@ -251,9 +263,11 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "muse-code":
 		case "otari":
 		case "arkanecloud":
+		case "neuralwatt":
 		case "bifrost":
 		case "refuseless":
-		case "verda": {
+		case "verda":
+		case "fireworks-nexus": {
 			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
