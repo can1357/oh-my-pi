@@ -10,7 +10,10 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { PROCESS_WATCH_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import {
+	PROCESS_WATCH_MESSAGE_TYPE,
+	type ProcessWatchNotice,
+} from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const MOCK_API_SOURCE = "test/process-watch-boundary";
@@ -138,6 +141,37 @@ it("drops a pending notice about a job handed to the parent, whose own watch jud
 	await helper.session.prompt("go on");
 	await helper.session.waitForIdle();
 	expect(helper.sawNotice()).not.toContain(true);
+});
+
+it("tells the agent about its own job only, not about the user's /tan or a tangent's later turn", async () => {
+	const { session } = await start(() => ({ content: ["unused"] }), { backgroundLifecycle: "interactive" });
+	const manager = session.asyncJobManager!;
+	const ownerId = session.getAgentId()!;
+	manager.register("task", "/tan check the docs", async () => "Checked.", {
+		ownerId,
+		agentId: "Docs",
+		request: "check the docs",
+	});
+	await manager.waitForOwnerJobs(ownerId);
+	await manager.drainDeliveries({ filter: { ownerId } });
+
+	// The user messaged the finished tangent: that turn's job carries no request.
+	manager.register("task", "Docs", () => release.promise, { id: "Docs", ownerId, agentId: "Docs" });
+	manager.register("task", "/tan refactor the uploader", () => release.promise, {
+		id: "tan-uploader",
+		ownerId,
+		agentId: "Uploader",
+		request: "refactor the uploader",
+	});
+	leaveRunning(manager, ownerId);
+	await noticeQueued(session);
+
+	const told = session.yieldQueue.drainLazy().flatMap(entry => {
+		const message = entry();
+		if (message?.role !== "custom" || message.customType !== PROCESS_WATCH_MESSAGE_TYPE) return [];
+		return (message.details as ProcessWatchNotice).jobs.map(job => job.jobId);
+	});
+	expect(told).toEqual(["bg1"]);
 });
 
 it("drops a pending notice for good when the setting is turned off", async () => {

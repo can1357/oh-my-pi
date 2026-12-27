@@ -3718,7 +3718,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const mask = (text: string) => this.#obfuscator?.obfuscateWithLineEnds(text) ?? text;
 			this.#processWatch = new ProcessWatch({
 				settings: this.settings,
-				runningJobs: () => manager.getRunningJobs({ ownerId }),
+				// A `/tan` and its later turns are the user's work: this agent is not told to check on or stop them.
+				runningJobs: () =>
+					manager
+						.getRunningJobs({ ownerId })
+						.filter(
+							job => job.request === undefined && (job.agentId === undefined || !this.#isTangent(job.agentId)),
+						),
 				// A job can start in another agent's async context: the look belongs to this session's.
 				onJobStarted: listener => manager.onJobStarted(ownerId, () => this.#inLogContext(listener)),
 				judge: () => {

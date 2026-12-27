@@ -106,7 +106,7 @@ export interface ProcessWatchVerdictRecord {
 
 export interface ProcessWatchHost {
 	settings: Settings;
-	/** The session's unsettled background jobs, queued ones included. */
+	/** The session's own unsettled background jobs, queued ones included; a `/tan` is the user's, not the session's. */
 	runningJobs(): AsyncJob[];
 	/** Calls `listener` whenever one of the session's jobs starts to run in the background; returns the unsubscribe. */
 	onJobStarted(listener: () => void): () => void;
@@ -394,8 +394,7 @@ function describe(
 	now: number,
 	mask: (text: string) => string,
 ): ShownJob {
-	// A `/tan` label is a cut preview of its request, so the request is what shows the work whole.
-	const source = job.process?.command ?? (job.request === undefined ? job.label : `/tan ${job.request}`);
+	const source = job.process?.command ?? job.label;
 	// Masked as written, and once more without the terminal escapes that can hide a secret they split.
 	const command = truncate(
 		mask(sanitizeText(mask(source)))

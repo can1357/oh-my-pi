@@ -178,11 +178,6 @@ describe("process watch secrets", () => {
 		],
 		["in the intent", { options: { intent: `Logging in with ${TOKEN}` } }, "Logging in"],
 		["in the label", { label: `eval ${TOKEN}` }, "eval"],
-		[
-			"in the request a label previews",
-			{ label: "/tan use hunterfro…", options: { request: `use ${TOKEN}` } },
-			"/tan use",
-		],
 		["in the output", { output: `token ${TOKEN}` }, "token"],
 		["on two output lines, one above the last three", { output: `key\n${KEY}\ntail one` }, "tail one"],
 		["at the cut of an output line", { output: `${"b".repeat(188)} ${TOKEN} c` }, "bbbb"],
