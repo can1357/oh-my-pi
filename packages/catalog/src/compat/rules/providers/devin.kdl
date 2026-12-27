@@ -114,25 +114,15 @@ provider "devin" {
 		}
 	}
 
-	// SWE-2 Flash: enterprise promo is 25% off until 2026-11-18 18:00 UTC.
-	// All three variants then use the same list price. Discovery exposes the
-	// family as `swe-2-flash`, distinct from SWE-2.
+	// SWE-2 Flash: all three variants use the same list price. Discovery
+	// exposes the family as `swe-2-flash`, distinct from SWE-2.
 	// residue: the logical id plus its raw effort uids, as for SWE-2 above.
 	models "swe-2-flash" "swe-2-flash-medium" "swe-2-flash-high" "swe-2-flash-max" {
 		cost-fallback {
-			input 0.075
-			output 0.375
-			cache-read 0.0075
-			cache-write 0.09375
-			effective-rates {
-				list-price {
-					effective-from "2026-11-18T18:00:00Z"
-					input 0.1
-					output 0.5
-					cache-read 0.01
-					cache-write 0.125
-				}
-			}
+			input 0.1
+			output 0.5
+			cache-read 0.01
+			cache-write 0.125
 		}
 	}
 
