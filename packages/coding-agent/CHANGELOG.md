@@ -13,8 +13,8 @@
 ### Changed
 
 - In terminals that confirm OSC 7501 program status, the terminal title no longer carries the run-state separator or spinner, since the terminal shows that state itself ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- When a remote Tern viewer hosting a `/live` call disconnects or its audio ends, the call now ends with the reason instead of continuing on this machine’s microphone ([#24681](https://github.com/can1357/oh-my-pi/pull/24681) by [@highly-proteus-helper](https://github.com/highly-proteus-helper))
 - Reading or mentioning an audio file no longer decodes an unused waveform, and a recording refused for length or size no longer leaves a copy in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat))
-- When a remote Tern viewer hosting a `/live` call disconnects or its audio ends, the call now ends with the reason instead of continuing on this machine’s microphone
 
 ### Fixed
 
@@ -27,6 +27,7 @@
 - A text-only retry fallback is no longer skipped as too small when its window holds a snapcompact archive's text but not the image frames the failed model was billed for ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz))
 - Session ownership checks report sessions as unknown instead of free when the daemon stalls while enrolling an offline claim ([#24659](https://github.com/can1357/oh-my-pi/pull/24659) by [@eggpeat](https://github.com/eggpeat))
 - Rejected sloppy edits that overlap an earlier operation in the same call now keep the overlap note on the rejection instead of dropping it or repeating it above the rejection notice ([#24534](https://github.com/can1357/oh-my-pi/pull/24534) by [@eggpeat](https://github.com/eggpeat))
+- A `/live` call that ends with an error no longer hides the working row of a request still running beside it ([#24681](https://github.com/can1357/oh-my-pi/pull/24681) by [@highly-proteus-helper](https://github.com/highly-proteus-helper))
 - Fixed `read` returning a newer bioRxiv or medRxiv preprint revision and unversioned article and PDF links when a specific version was requested; a version that does not exist shows the latest and says so ([#24528](https://github.com/can1357/oh-my-pi/pull/24528) by [@gudkovWay](https://github.com/gudkovWay))
 - Starting `/live` in the middle of a chat no longer fails with "Bad Request" when a long earlier message is shortened in the middle of an emoji or icon ([#24515](https://github.com/can1357/oh-my-pi/pull/24515) by [@camjac251](https://github.com/camjac251))
 - Fixed `tab.waitForText` matching case-sensitively on non-native Tern tabs when `exact` is not set ([#24482](https://github.com/can1357/oh-my-pi/pull/24482) by [@eggpeat](https://github.com/eggpeat))
@@ -37,7 +38,6 @@
 - Explicit user effort changes on a subagent, such as `/effort`, cycling, or the effort picker, can now raise it above `task.capEffortAtParent` and `task.maxEffort` and survive a revive; only automatic and agent-originated effort stays capped.
 - Task effort caps now follow the child model's reasoning-effort aliases before limiting a subagent, so a `medium` cap on a low/high/max host clamps to its `high` alias instead of dropping to `low`.
 - Effort aliases now resolve to their served tier in model selectors, `/effort`, and model mentions, so an alias that maps to `max` is applied and shown as `max`.
-- A `/live` call that ends with an error no longer hides the working row of a request still running beside it
 
 ## [19.8.15] - 2026-12-27
 
