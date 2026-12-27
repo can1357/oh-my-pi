@@ -13,7 +13,7 @@ import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { runtimeThreadService } from "../../src/thread/services/runtime";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { EventBus } from "../../src/utils/event-bus";
-import { spawnLinkedWorker } from "../helpers/t-coding-agen-34";
+import { spawnLinkedWorker, waitFor } from "../helpers/t-coding-agen-34";
 
 /** Main-side view of the fixture's probe: every call is async across the link. */
 type Probe = (op: string, ...args: unknown[]) => Promise<unknown>;
@@ -192,6 +192,86 @@ describe("runtime thread services: async jobs", () => {
 				{ kind: "agent", id: second, status: "completed", text: "second done" },
 			],
 		});
+	});
+
+	it("releases a dead worker's eval wait watches so its settled and reaped rows expire", async () => {
+		const manager = new AsyncJobManager({ retentionMs: 50 });
+		managers.push(manager);
+		const probe = await startWorker();
+		await probe("sink", manager, "Worker");
+		const first = await jobId(probe, manager, "Worker");
+		const second = await jobId(probe, manager, "Worker");
+
+		const waited = probe("evalWait", manager, "Worker", first, second);
+		void waited.catch(() => {});
+		await probe("awaitWaitStart", first);
+		await probe("finish", first, "first done");
+		await manager.getJob(first)?.promise;
+
+		const entry = started[0];
+		if (!entry) throw new Error("no worker");
+		entry.worker.terminate();
+		entry.peer.link.close("crash");
+		for (const service of SERVICES) service.onWorkerExit?.(entry.peer, "crash");
+
+		const reap = await manager.cancelAndReapOwnerJobs("Worker", Date.now() + 1_000);
+		expect(reap.settled).toBe(true);
+		await Bun.sleep(200);
+		expect(manager.getAllJobs({ ownerId: "Worker" })).toEqual([]);
+	});
+
+	it("keeps another waiter's watch when a dead worker's watched job id was reused", async () => {
+		const manager = new AsyncJobManager({ retentionMs: 25 });
+		managers.push(manager);
+		const probe = await startWorker();
+		const firstBody = Promise.withResolvers<string>();
+		const first = manager.register("task", "first", () => firstBody.promise, {
+			id: "shared-watch",
+			ownerId: "Main",
+		});
+		await probe("watch", manager, [first], { holdEviction: false });
+		firstBody.resolve("first done");
+		await manager.getJob(first)?.promise;
+		await waitFor(() => manager.getJob(first) === undefined, 1_000);
+
+		const replacement = manager.register("task", "replacement", async () => "replacement done", {
+			id: first,
+			ownerId: "Main",
+		});
+		expect(replacement).toBe(first);
+		manager.watchJobs([replacement]);
+
+		const entry = started[0];
+		if (!entry) throw new Error("no worker");
+		entry.worker.terminate();
+		entry.peer.link.close("crash");
+		for (const service of SERVICES) service.onWorkerExit?.(entry.peer, "crash");
+
+		expect(manager.isDeliverySuppressed(replacement)).toBe(true);
+		manager.unwatchJobs([replacement]);
+		await manager.getJob(replacement)?.promise;
+	});
+
+	it("does not repeat a worker's normal unwatch when the worker later exits", async () => {
+		const manager = new AsyncJobManager({ retentionMs: 25 });
+		managers.push(manager);
+		const probe = await startWorker();
+		const body = Promise.withResolvers<string>();
+		const id = manager.register("task", "watched", () => body.promise, { id: "paired-watch", ownerId: "Main" });
+		await probe("watch", manager, [id], { holdEviction: false });
+		await probe("unwatch", manager, [id], { holdEviction: false });
+		manager.watchJobs([id]);
+
+		const entry = started[0];
+		if (!entry) throw new Error("no worker");
+		entry.worker.terminate();
+		entry.peer.link.close("crash");
+		for (const service of SERVICES) service.onWorkerExit?.(entry.peer, "crash");
+
+		expect(manager.isDeliverySuppressed(id)).toBe(true);
+		manager.unwatchJobs([id]);
+		body.resolve("done");
+		await manager.getJob(id)?.promise;
 	});
 
 	it("cancels the worker body from main and keeps the shutdown reason a symbol", async () => {

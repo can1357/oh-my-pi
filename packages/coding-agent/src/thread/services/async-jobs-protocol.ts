@@ -26,6 +26,7 @@ import {
 	type AsyncJobReapResult,
 	type AsyncJobRunResult,
 	type AsyncJobType,
+	type AsyncJobWatchOptions,
 	type EvictedJob,
 	type JobNotify,
 } from "../../async/job-manager";
@@ -209,8 +210,8 @@ export type AsyncJobManagerProtocol = {
 	setForegroundWindowSpent: RpcMethod<[jobId: string, generation: number, spent: boolean | undefined], void>;
 	getDeliveryState: RpcMethod<[filter: AsyncJobFilter | undefined, holdingOnly?: boolean], AsyncJobDeliveryState>;
 	hasPendingDeliveries: RpcMethod<[filter: AsyncJobFilter | undefined], boolean>;
-	watchJobs: RpcMethod<[jobIds: string[]], number>;
-	unwatchJobs: RpcMethod<[jobIds: string[]], number>;
+	watchJobs: RpcMethod<[jobIds: string[], options?: AsyncJobWatchOptions], number>;
+	unwatchJobs: RpcMethod<[jobIds: string[], options?: AsyncJobWatchOptions], number>;
 	acknowledgeDeliveries: RpcMethod<[jobIds: string[]], number>;
 	consumeJobResults: RpcMethod<[jobIds: string[]], number>;
 	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;

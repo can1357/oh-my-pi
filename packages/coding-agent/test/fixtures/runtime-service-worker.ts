@@ -3,6 +3,7 @@ import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
 	type AsyncJobManagerApi,
 	type AsyncJobRunResult,
+	type AsyncJobWatchOptions,
 } from "../../src/async/job-manager";
 import { LineJournal, runJobOutputs } from "../../src/async/job-output";
 import { Settings } from "../../src/config/settings";
@@ -168,6 +169,17 @@ const probe: RuntimeProbe = async (op, ...args) => {
 		}
 		case "awaitWaitStart": {
 			await waitStart(String(args[0])).promise;
+			return true;
+		}
+		case "watch":
+		case "unwatch": {
+			const ids = args[1];
+			if (!Array.isArray(ids)) throw new Error(`${op} expects an id array`);
+			const jobs = manager(args[0]);
+			const jobIds = ids.map(String);
+			const options = args[2] as AsyncJobWatchOptions | undefined;
+			if (op === "watch") jobs.watchJobs(jobIds, options);
+			else jobs.unwatchJobs(jobIds, options);
 			return true;
 		}
 		case "evalWait":

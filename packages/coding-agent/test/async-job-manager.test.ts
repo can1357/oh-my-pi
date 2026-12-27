@@ -579,6 +579,39 @@ describe("AsyncJobManager", () => {
 			await manager.dispose();
 		}));
 
+	test.each([
+		{ name: "unspilled proc:// tail stays on full retention", spilled: false, survivesShortGrace: true },
+		{ name: "spilled local:// tail uses the consumed grace", spilled: true, survivesShortGrace: false },
+	])("after unwatching a consumed shell child, $name", ({ spilled, survivesShortGrace }) =>
+		withFakeTimers(async () => {
+			const manager = new AsyncJobManager({ retentionMs: 60_000, consumedResultEvictionMs: 25 });
+			const done = Promise.withResolvers<string>();
+			const jobId = manager.register("bash", "seq 1 300 &", () => done.promise, {
+				origin: "shellChild",
+				quietEligible: true,
+			});
+			manager.watchJobs([jobId]);
+			done.resolve("exit 0");
+			await settle(manager);
+			const job = manager.getJob(jobId);
+			if (!job) throw new Error("expected job row");
+			job.resultTail = spilled
+				? { streamId: 0, uri: "local://7.log", from: 281, lines: ["281"], spilled: true }
+				: { streamId: 0, uri: `proc://${jobId}/streams/0`, from: 281, lines: ["281"] };
+
+			expect(manager.consumeJobResults([jobId])).toBe(1);
+			expect(manager.unwatchJobs([jobId])).toBe(1);
+
+			vi.advanceTimersByTime(25);
+			if (survivesShortGrace) {
+				expect(manager.getJob(jobId)).toBeDefined();
+				vi.advanceTimersByTime(60_000);
+			}
+			expect(manager.getJob(jobId)).toBeUndefined();
+			await manager.dispose();
+		}),
+	);
+
 	test("keeps an unconsumed dead-lettered row inspectable until a snapshot consumes it", () =>
 		withFakeTimers(async () => {
 			// No sink at all: the delivery dead-letters, so the result is never consumed.
@@ -622,6 +655,30 @@ describe("AsyncJobManager", () => {
 				await manager.dispose();
 			}),
 	);
+
+	test("keeps a row a watcher takes while its eviction waits on a failed delivery attempt", () =>
+		withFakeTimers(async () => {
+			// Retention already elapsed behind a parked push the foreground consumed; a watch that begins before
+			// that attempt settles must still find its row, and the release of the watch must expire it.
+			const { manager, gate } = parkedMainManager({ retentionMs: 60_000, consumedResultEvictionMs: 25 });
+			const jobId = manager.register("task", "parked", async () => "done", { ownerId: "Main" });
+			await manager.waitForAll();
+			await waitForCondition(() => manager.getDeliveryState({ ownerId: "Main" }).delivering);
+
+			expect(manager.consumeJobResults([jobId])).toBe(1);
+			vi.advanceTimersByTime(120_000);
+			manager.watchJobs([jobId]);
+
+			gate.reject(new Error("sink failed"));
+			await scheduler.yield();
+
+			expect(manager.getJob(jobId)?.status).toBe("completed");
+
+			expect(manager.unwatchJobs([jobId])).toBe(1);
+			vi.advanceTimersByTime(25);
+			expect(manager.getJob(jobId)).toBeUndefined();
+			await manager.dispose();
+		}));
 
 	test("still evicts an unconsumed row on retention while its delivery hangs", () =>
 		withFakeTimers(async () => {
