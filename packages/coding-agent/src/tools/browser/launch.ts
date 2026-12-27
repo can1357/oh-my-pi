@@ -10,6 +10,8 @@ import {
 	isEnoent,
 	isRecord,
 	logger,
+	postmortem,
+	removeSyncWithRetries,
 	removeWithRetries,
 	toError,
 	untilAborted,
@@ -1052,11 +1054,12 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 	// treat the profile as non-temporary, so `ChromeLauncher.cleanUserDataDir`
 	// becomes a no-op and can no longer reject its eager process-exit hook with an
 	// unhandled EBUSY when Chromium still holds the profile lock on Windows
-	// (issue #7058). `removeUserDataDir` cleans it up on our terms instead.
+	// (issue #7058). `closeLaunchedBrowser` removes it on our terms instead.
+	let browser: Browser | undefined;
 	let userDataDir: string | undefined;
 	let profileDir = findUserDataDirInArgs(launchArgs);
 	if (!profileDir) {
-		userDataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-chrome-profile-"));
+		userDataDir = await createOwnedProfile("omp-chrome-profile-", () => browser);
 		profileDir = userDataDir;
 		launchArgs.push(`--user-data-dir=${userDataDir}`);
 	}
@@ -1090,7 +1093,6 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 				],
 				protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
 			});
-		let browser: Browser;
 		try {
 			browser = await launch(executablePath);
 		} catch (error) {
@@ -1098,24 +1100,21 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 			if (executablePath === undefined || (await Bun.file(executablePath).exists())) throw error;
 			browser = await launch(await ensureChromiumExecutable());
 		}
-		try {
-			const wsEndpoint = pipe ? await activePortEndpoint(activePortFile, staleActivePort) : browser.wsEndpoint();
-			return { browser, wsEndpoint, userDataDir };
-		} catch (error) {
-			await closeLaunchedBrowser({ browser, userDataDir });
-			throw error;
-		}
+		const wsEndpoint = pipe ? await activePortEndpoint(activePortFile, staleActivePort) : browser.wsEndpoint();
+		return { browser, wsEndpoint, userDataDir };
 	} catch (error) {
-		if (userDataDir) await removeUserDataDir(userDataDir);
+		if (browser) await closeLaunchedBrowser({ browser, userDataDir });
+		else if (userDataDir) await removeUserDataDir(userDataDir);
 		throw error;
 	}
 }
 
 /**
- * Close a browser {@link launchHeadlessBrowser} started.
+ * Close a browser {@link launchHeadlessBrowser} started, and remove its profile
+ * folder when omp owns it.
  *
- * With an omp-owned `userDataDir` (deleted next) a graceful shutdown saves
- * nothing that survives, so the process tree is killed outright. That also
+ * With an omp-owned `userDataDir` a graceful shutdown saves nothing that
+ * survives, so the process tree is killed outright. That also
  * spares builds whose graceful shutdown never finishes (observed: Chrome for
  * Testing 150 on macOS 27 outlives both `Browser.close` and SIGTERM) the close
  * timeout plus the SIGTERM grace on every close. A caller-supplied profile
@@ -1127,8 +1126,9 @@ export async function closeLaunchedBrowser({
 	userDataDir,
 }: Pick<LaunchHeadlessResult, "browser" | "userDataDir">): Promise<void> {
 	const pid = browser.process()?.pid;
-	if (userDataDir !== undefined && pid !== undefined) {
-		await killTreeOnce(pid).catch(() => undefined);
+	if (userDataDir !== undefined) {
+		if (pid !== undefined) await killTreeOnce(pid).catch(() => undefined);
+		await removeUserDataDir(userDataDir);
 		return;
 	}
 	try {
@@ -1273,23 +1273,56 @@ export async function resolveSharedBrowserLaunchSpec(opts: {
 	};
 }
 
+/** Cancels the exit cleanup of each temporary profile this process has not removed yet, by path. */
+const profileExitCleanups = new Map<string, () => void>();
+
+/**
+ * Create a temporary Chromium profile directory. {@link removeUserDataDir} removes
+ * it once its browser is closed; a process that exits before then removes it on
+ * the way out, killing the browser `running` returns.
+ */
+export async function createOwnedProfile(prefix: string, running: () => Browser | undefined): Promise<string> {
+	const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), prefix));
+	const removeAtExit = (): void => {
+		try {
+			// An exit handler cannot wait for Chromium to close, and a running one writes its profile back. One that
+			// already exited is left alone: the OS may have given its pid to another process.
+			const child = running()?.process();
+			if (child?.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+				Process.fromPid(child.pid)?.killTree();
+			}
+			removeSyncWithRetries(dir);
+		} catch (error) {
+			warnProfileLeft(dir, error);
+		}
+	};
+	profileExitCleanups.set(dir, postmortem.register("browser-profile", removeAtExit, { exitOnly: true }));
+	return dir;
+}
+
 /**
  * Remove an OMP-owned headless Chromium profile directory, tolerating the brief
  * window on Windows in which Chromium (or an orphaned browser subprocess) still
  * holds the profile lock. The shared temp remover centralizes retry handling
  * for EBUSY/EPERM/ENOTEMPTY; if the directory is still busy afterwards we warn
- * and leave it for a later cleanup pass rather than throwing — a shutdown cleanup
+ * and leave it for the exit cleanup rather than throwing — a shutdown cleanup
  * failure must never crash the process (issue #7058).
  */
 export async function removeUserDataDir(dir: string): Promise<void> {
 	try {
 		await removeWithRetries(dir);
+		profileExitCleanups.get(dir)?.();
+		profileExitCleanups.delete(dir);
 	} catch (error) {
-		logger.warn("Left Chromium profile directory in place after cleanup failure", {
-			dir,
-			error: error instanceof Error ? error.message : String(error),
-		});
+		warnProfileLeft(dir, error);
 	}
+}
+
+function warnProfileLeft(dir: string, error: unknown): void {
+	logger.warn("Left Chromium profile directory in place after cleanup failure", {
+		dir,
+		error: error instanceof Error ? error.message : String(error),
+	});
 }
 
 export async function applyViewport(page: Page, viewport?: Viewport): Promise<void> {

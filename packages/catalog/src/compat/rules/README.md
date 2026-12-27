@@ -257,7 +257,7 @@ One object axis carries a computed form: `long-context-cost` accepts either the 
 
 `remote-image-urls #false` marks a provider that rejects remote https image URLs and accepts only inline base64 data URLs. The coding agent's image broker reads it through `rejectsRemoteImageUrls` and never attaches mirror URLs for that provider. Unassigned means the API shape decides.
 
-`prompt-cache-persistent #true` marks a provider whose own endpoint keeps prompt-cache entries indefinitely (logged-in Codex accounts). The coding agent reads it through `isPromptCachePersistent` and skips idle compaction, which would only discard a prefix that stays warm; a custom `baseUrl` reusing the provider id does not qualify. Unassigned means entries expire.
+`prompt-cache-persistent #true` leaves expiry to the provider on its own endpoint (logged-in Codex accounts). The coding agent reads it through `isPromptCachePersistent` and skips timer-based expiry and idle compaction. This does not guarantee a cache hit. A custom `baseUrl` reusing the provider id does not qualify.
 
 `side-turn-cache` declares when a forked `:side:` turn shares the live conversation's prompt cache (`"always"`, `"turn-end"`, or `"never"`; unassigned defaults to `"always"`). Read through `compat/side-turn-cache.ts` (`resolveSideTurnCache`, `canCacheMidTurnSideTurn`, `canCacheTurnEndSideTurn`). `"turn-end"` gates mid-turn automatic forks (`title-fork`, completion probes, speculative/bridge `handoff`); `"never"` additionally gates turn-end automatic forks (composer/precise predictions, idle recaps, idle-timer `handoff`). User-explicit turns (`/btw`, `/omfg`) are unaffected.
 
@@ -434,6 +434,7 @@ auth "anthropic" {
     result "api-key"                             // OAuth login persists only credentials.access as a plain API key
     allows-missing-api-key #true
     org-scoped-identity #true                   // qualify credential/report identity by org (one email can have multiple subscriptions)
+    grant-ttl-ms 2592000000                     // OAuth grant dies this long after the interactive login, however often it refreshes
     oauth-token-env "PROVIDER_OAUTH_TOKEN"      // dedicated OAuth bearer env vars, excluding borrowed API-key aliases in provider env
     native-auth-api "bedrock-converse-stream"     // provider transport resolves auth; scan plans pin this API without secrets
     available #false
