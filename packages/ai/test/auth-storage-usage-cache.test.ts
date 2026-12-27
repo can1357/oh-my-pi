@@ -510,6 +510,222 @@ describe("AuthStorage usage cache: explicit invalidation", () => {
 		expect(calls).toBe(2);
 	});
 
+	/** Storage over `rows` whose store deletes by prefix (SQLite) or clears key by key. */
+	async function openOver(sqlite: boolean, provider: UsageProvider, rows: StoredAuthCredential[]) {
+		if (!sqlite) return (await setup({ provider }, rows)).storage;
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		for (const { credential } of rows) {
+			if (credential.type !== "oauth") throw new Error("expected an OAuth login");
+			await store.saveOAuth(provider.id, credential);
+		}
+		return open(store, { provider });
+	}
+
+	describe.each([
+		["a store that deletes by prefix", true],
+		["a store that clears key by key", false],
+	])("while a 429 holds the endpoint (%s)", (_name, sqlite) => {
+		it("keeps a report through invalidation, then probes once the hold ends", async () => {
+			let now = 1_800_000_000_000;
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			let calls = 0;
+			const provider = fakeProvider("anthropic", async (_params, ctx) => {
+				if (++calls !== 2) return makeReport("a@example.com");
+				ctx.onRateLimit?.("3600");
+				return null;
+			});
+			const storage = await openOver(sqlite, provider, [oauthRow(1, "a@example.com", now + 86_400_000)]);
+
+			const first = await storage.usage.reports();
+			expect(first).toHaveLength(1);
+			// The report goes stale and its refresh is rate limited for an hour.
+			now += 10 * 60_000;
+			expect(await storage.usage.reports()).toEqual(first);
+			expect(calls).toBe(2);
+
+			// A refresh inside the hold cannot probe, so it leaves the report alone.
+			await storage.usage.invalidate();
+			expect(await storage.usage.reports()).toEqual(first);
+			await storage.usage.invalidate(provider.id);
+			expect(await storage.usage.reports()).toEqual(first);
+			expect(calls).toBe(2);
+
+			// Once the hold ends the next read probes again.
+			now += 3_600_000;
+			const fresh = await storage.usage.reports();
+			expect(calls).toBe(3);
+			expect(fresh?.[0]?.fetchedAt).toBe(now);
+		});
+
+		it("does not replay the kept report when the probe after the hold fails", async () => {
+			let now = 1_800_000_000_000;
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			let calls = 0;
+			const provider = fakeProvider("anthropic", async (_params, ctx) => {
+				if (++calls === 1) return makeReport("a@example.com");
+				if (calls === 2) ctx.onRateLimit?.("3600");
+				return null;
+			});
+			const storage = await openOver(sqlite, provider, [oauthRow(1, "a@example.com", now + 86_400_000)]);
+			const first = await storage.usage.reports();
+			now += 10 * 60_000;
+			await storage.usage.reports();
+			await storage.usage.invalidate();
+			expect(await storage.usage.reports()).toEqual(first);
+
+			now += 3_600_000;
+			expect(await storage.usage.reports()).toEqual([]);
+			expect(calls).toBe(3);
+			// The failure cooldown that follows has nothing to fall back on either.
+			expect(await storage.usage.reports()).toEqual([]);
+			expect(calls).toBe(3);
+		});
+
+		it("with polling off, keeps the refresh owed until the hold ends", async () => {
+			let now = 1_800_000_000_000;
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			let calls = 0;
+			const provider = fakeProvider("anthropic", async (_params, ctx) => {
+				if (++calls !== 2) return makeReport("a@example.com");
+				ctx.onRateLimit?.("3600");
+				return null;
+			});
+			const storage = await openOver(sqlite, provider, [oauthRow(1, "a@example.com", now + 86_400_000)]);
+			const first = await storage.usage.reports();
+			now += 10 * 60_000;
+			await storage.usage.reports();
+			expect(calls).toBe(2);
+
+			storage.usage.setRefreshInterval(null);
+			// Past the failed probe's own cooldown, so the kept report reads as stale.
+			now += 60_000;
+			await storage.usage.invalidate();
+			// Reads inside the hold cannot probe and must not use up the refresh.
+			expect(await storage.usage.reports()).toEqual(first);
+			expect(await storage.usage.reports()).toEqual(first);
+			expect(calls).toBe(2);
+
+			now += 3_600_000;
+			const fresh = await storage.usage.reports();
+			expect(calls).toBe(3);
+			expect(fresh?.[0]?.fetchedAt).toBe(now);
+		});
+
+		it("refreshes an account whose report was still fresh when the hold began", async () => {
+			let now = 1_800_000_000_000;
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			const calls: Record<string, number> = { "a@example.com": 0, "b@example.com": 0 };
+			let limited = false;
+			const provider = fakeProvider("anthropic", async (params, ctx) => {
+				const email = params.credential.email ?? "";
+				calls[email] += 1;
+				if (limited) {
+					ctx.onRateLimit?.("60");
+					return null;
+				}
+				// B asks to be polled less often, so its report outlives A's.
+				return makeReport(email, email === "b@example.com" ? { pollAfterMs: 8 * 60_000 } : {});
+			});
+			const storage = await openOver(sqlite, provider, [
+				oauthRow(1, "a@example.com", now + 86_400_000),
+				oauthRow(2, "b@example.com", now + 86_400_000),
+			]);
+			const first = await storage.usage.reports();
+			expect(first).toHaveLength(2);
+
+			// A is stale and gets a one-minute hold; B is fresh for two more minutes.
+			now += 6 * 60_000;
+			limited = true;
+			expect(await storage.usage.reports()).toEqual(first);
+			expect(calls).toEqual({ "a@example.com": 2, "b@example.com": 1 });
+			limited = false;
+
+			await storage.usage.invalidate();
+			expect(await storage.usage.reports()).toEqual(first);
+			expect(calls).toEqual({ "a@example.com": 2, "b@example.com": 1 });
+
+			// The hold is over while B's report has not expired: both are refreshed.
+			now += 61_000;
+			const fresh = await storage.usage.reports();
+			expect(calls).toEqual({ "a@example.com": 3, "b@example.com": 2 });
+			expect(fresh?.map(report => report.fetchedAt)).toEqual([now, now]);
+		});
+
+		it("keeps a report cached under a configured base URL", async () => {
+			let now = 1_800_000_000_000;
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			let calls = 0;
+			const provider = fakeProvider("anthropic", async (_params, ctx) => {
+				if (++calls !== 2) return makeReport("a@example.com");
+				ctx.onRateLimit?.("3600");
+				return null;
+			});
+			const storage = await openOver(sqlite, provider, [oauthRow(1, "a@example.com", now + 86_400_000)]);
+			const options = { baseUrlResolver: () => "https://gateway.example:8443" };
+			const first = await storage.usage.reports(options);
+			expect(first).toHaveLength(1);
+			now += 10 * 60_000;
+			await storage.usage.reports(options);
+			expect(calls).toBe(2);
+
+			await storage.usage.invalidate();
+			expect(await storage.usage.reports(options)).toEqual(first);
+			expect(calls).toBe(2);
+		});
+	});
+
+	it("drops the reports of an endpoint that shares a held endpoint's host", async () => {
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		let limited = false;
+		let calls = 0;
+		const provider = fakeProvider("anthropic", async (_params, ctx) => {
+			calls += 1;
+			if (!limited) return makeReport("a@example.com");
+			ctx.onRateLimit?.("3600");
+			return null;
+		});
+		const storage = await openOver(true, provider, [oauthRow(1, "a@example.com", now + 86_400_000)]);
+		const host = { baseUrlResolver: () => "https://gateway.example" };
+		const port = { baseUrlResolver: () => "https://gateway.example:8443" };
+		await storage.usage.reports(host);
+		await storage.usage.reports(port);
+		now += 10 * 60_000;
+		limited = true;
+		await storage.usage.reports(host);
+		limited = false;
+		expect(calls).toBe(3);
+
+		// Only the bare host is held; the other endpoint is refreshed as asked.
+		await storage.usage.invalidate();
+		const fresh = await storage.usage.reports(port);
+		expect(calls).toBe(4);
+		expect(fresh?.[0]?.fetchedAt).toBe(now);
+	});
+
+	it("leaves a held endpoint's report rows unwritten, so a concurrent reset is not undone", async () => {
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		let calls = 0;
+		const provider = fakeProvider("anthropic", async (_params, ctx) => {
+			if (++calls !== 2) return makeReport("a@example.com");
+			ctx.onRateLimit?.("3600");
+			return null;
+		});
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const { credential } = oauthRow(1, "a@example.com", now + 86_400_000);
+		if (credential.type !== "oauth") throw new Error("expected an OAuth login");
+		await store.saveOAuth(provider.id, credential);
+		const storage = await open(store, { provider });
+		await storage.usage.reports();
+		now += 10 * 60_000;
+		await storage.usage.reports();
+
+		const written = vi.spyOn(store, "setCache");
+		await storage.usage.invalidate();
+		expect(written.mock.calls.map(([key]) => key).filter(key => key.startsWith("usage_cache:report:"))).toEqual([]);
+	});
+
 	it("retains a referenced row's auth rejection across storage recreation until the failed probe recovers", async () => {
 		let rejecting = true;
 		let calls = 0;

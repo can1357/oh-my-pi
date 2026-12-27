@@ -4,6 +4,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import { completeSimple } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamAntigravityCli } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import * as agyBinary from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
@@ -19,6 +21,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
+import * as builtins from "@oh-my-pi/pi-ai/providers/register-builtins";
 import type {
 	AssistantMessage,
 	Context,
@@ -31,12 +34,13 @@ import type {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type {
-	ContentBlock,
-	PromptRequest,
-	PromptResponse,
-	SessionConfigOption,
-	Usage as AgyUsage,
+import {
+	type ContentBlock,
+	type PromptRequest,
+	type PromptResponse,
+	RequestError,
+	type SessionConfigOption,
+	type Usage as AgyUsage,
 } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
@@ -314,6 +318,98 @@ describe("implicit host retention", () => {
 		vi.advanceTimersByTime(60 * 60_000);
 		await fake.exited;
 	});
+
+	it("mints a session id uniformly and disposes one-off hosts and their files even with an explicit sessionId", async () => {
+		const ordinaryState = await fixture();
+		const oneOffMintedState = await fixture();
+		const oneOffExplicitState = await fixture();
+		let root = ordinaryState.dir;
+		mockImplicitHosts(() => root, ordinaryState.host, oneOffMintedState.host, oneOffExplicitState.host);
+		vi.useFakeTimers();
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+		const streamSpy = vi.spyOn(builtins, "streamAntigravityCli");
+		const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+		const waitForDispose = async (disposeSpy: { mock: { results: { value: unknown }[] } }) => {
+			for (let i = 0; i < 1000; i++) {
+				if (disposeSpy.mock.results.length > 0) {
+					await disposeSpy.mock.results[0]?.value;
+					return;
+				}
+				await Promise.resolve();
+			}
+			throw new Error("Expected AgyHost.dispose() to be called");
+		};
+
+		const ordinaryCall = completeSimple(model, { messages: [user("hello")] }, { apiKey: "test-token" });
+		const ordinaryFake = await ordinaryState.started.next();
+		const ordinaryPrompt = await ordinaryFake.prompts.next();
+		const ordinaryStore = conversationStorePath(ordinaryState.dir, ordinaryFake.currentId);
+		await Bun.write(ordinaryStore, "ordinary conversation");
+		ordinaryFake.text("answer");
+		ordinaryPrompt.response.resolve({ stopReason: "end_turn" });
+		expect((await ordinaryCall).stopReason).toBe("stop");
+		const ordinaryOptions = streamSpy.mock.calls[0]?.[2];
+		expect(ordinaryOptions?.sessionId).toMatch(uuidPattern);
+		expect(ordinaryOptions?.oneOff).toBeUndefined();
+		await waitForIdleTimer(setTimeoutSpy, 1, "Ordinary host idle timer was not armed");
+		expect(ordinaryFake.closed).toBe(false);
+		expect(await Bun.file(ordinaryStore).exists()).toBe(true);
+
+		root = oneOffMintedState.dir;
+		const mintedDispose = vi.spyOn(oneOffMintedState.host, "dispose");
+		const mintedCall = completeSimple(
+			model,
+			{ messages: [user("summarize")] },
+			{ apiKey: "test-token", oneOff: true },
+		);
+		const mintedFake = await oneOffMintedState.started.next();
+		const mintedPrompt = await mintedFake.prompts.next();
+		const mintedStore = conversationStorePath(oneOffMintedState.dir, mintedFake.currentId);
+		const mintedArtifacts = [
+			mintedStore,
+			`${mintedStore}.checkpoints`,
+			path.join(oneOffMintedState.dir, "antigravity-cli", "brain", mintedFake.currentId, "artifact"),
+			path.join(oneOffMintedState.dir, "antigravity-cli", "annotations", `${mintedFake.currentId}.pbtxt`),
+		];
+		for (const artifact of mintedArtifacts) await Bun.write(artifact, "one-off artifact");
+		mintedFake.text("summary");
+		mintedPrompt.response.resolve({ stopReason: "end_turn" });
+		expect((await mintedCall).stopReason).toBe("stop");
+		const mintedOptions = streamSpy.mock.calls[1]?.[2];
+		expect(mintedOptions?.sessionId).toMatch(uuidPattern);
+		expect(mintedOptions?.oneOff).toBe(true);
+		await waitForDispose(mintedDispose);
+		expect(mintedFake.closed).toBe(true);
+		for (const artifact of mintedArtifacts) expect(await Bun.file(artifact).exists()).toBe(false);
+
+		root = oneOffExplicitState.dir;
+		const explicitDispose = vi.spyOn(oneOffExplicitState.host, "dispose");
+		const explicitCall = completeSimple(
+			model,
+			{ messages: [user("title")] },
+			{ apiKey: "test-token", sessionId: ordinaryOptions!.sessionId, oneOff: true },
+		);
+		const explicitFake = await oneOffExplicitState.started.next();
+		const explicitPrompt = await explicitFake.prompts.next();
+		const explicitStore = conversationStorePath(oneOffExplicitState.dir, explicitFake.currentId);
+		await Bun.write(explicitStore, "explicit-session one-off");
+		explicitFake.text("session title");
+		explicitPrompt.response.resolve({ stopReason: "end_turn" });
+		expect((await explicitCall).stopReason).toBe("stop");
+		const explicitOptions = streamSpy.mock.calls[2]?.[2];
+		expect(explicitOptions?.sessionId).toBe(ordinaryOptions?.sessionId);
+		expect(explicitOptions?.oneOff).toBe(true);
+		await waitForDispose(explicitDispose);
+		expect(explicitFake.closed).toBe(true);
+		expect(await Bun.file(explicitStore).exists()).toBe(false);
+		expect(setTimeoutSpy.mock.calls.filter(call => call[1] === IDLE_MS)).toHaveLength(1);
+
+		expect(ordinaryFake.closed).toBe(false);
+		expect(await Bun.file(ordinaryStore).exists()).toBe(true);
+		vi.advanceTimersByTime(60 * 60_000);
+		await ordinaryFake.exited;
+		expect(await Bun.file(ordinaryStore).exists()).toBe(true);
+	});
 });
 
 interface FakeTimer {
@@ -444,6 +540,28 @@ it("prices a turn's reported usage at the model's list rates", () => {
 	expect(cost.output).toBeCloseTo(0.004455, 9);
 	expect(cost.cacheRead).toBeCloseTo(0.0015, 9);
 	expect(cost.total).toBeCloseTo(0.071508, 9);
+});
+
+it("reports a rejected agy sign-in as a retryable 401", async () => {
+	const state = await fixture({
+		startTransport: async input => {
+			const fake = new FakeAgy(input);
+			fake.connection.newSession = async () => {
+				throw RequestError.internalError(undefined, "Authentication required");
+			};
+			return fake;
+		},
+	});
+	const error = await state.host
+		.step(
+			model,
+			{ messages: [user("hello")] },
+			{ geminiDir: state.dir, credentialVersion: "v1" },
+			new StepWriter(model, new AssistantMessageEventStream()),
+		)
+		.catch((caught: unknown) => caught);
+	expect(AIError.status(error)).toBe(401);
+	expect(AIError.isAuthRetryableError(error)).toBe(true);
 });
 
 describe("AgyHost idle stop", () => {
@@ -1188,7 +1306,7 @@ describe("AgyHost on-disk conversations", () => {
 	});
 
 	/** Turn-end loop whose SQLite store carries all four tables `readConversationCheckpoint` hashes. */
-	function checkpointedLoop(harness: Harness, prompts: ContentBlock[][]) {
+	function checkpointedLoop(harness: Harness, prompts: ContentBlock[][], replyText?: (turn: number) => string) {
 		const createCheckpointedStore = (geminiDir: string, id: string): void => {
 			const file = conversationStorePath(geminiDir, id);
 			fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1232,7 +1350,11 @@ describe("AgyHost on-disk conversations", () => {
 					} finally {
 						db.close();
 					}
-					harness.emitText(options, params.sessionId, `reply ${prompts.length}`);
+					harness.emitText(
+						options,
+						params.sessionId,
+						replyText ? replyText(prompts.length) : `reply ${prompts.length}`,
+					);
 					return { stopReason: "end_turn" };
 				},
 				cancel: async () => undefined,
@@ -1336,8 +1458,13 @@ describe("AgyHost on-disk conversations", () => {
 				rotated.close();
 			}
 
-			// Dirty trailing rows after a tip checkpoint still force a rewind fork for the same ownerId.
-			const dirtyMessages: Message[] = [user("clean 1")];
+			// Dirty trailing rows after a tip checkpoint still force a rewind fork for the same ownerId,
+			// even when an earlier message was locally elided before reopening.
+			const dirtyMessages: Message[] = [
+				user("clean 1"),
+				assistantMessage([{ type: "toolCall", id: "t-dirty", name: "read", arguments: { path: "note" } }]),
+				toolResultMessage("t-dirty", "original dirty tool body", { toolName: "read" }),
+			];
 			const dirtyTurn = await run(dirtyFirst, harness, dirtyMessages, accountA, "a");
 			dirtyFirst.close();
 			const dirtyId = harness.sessions[1]!;
@@ -1347,16 +1474,75 @@ describe("AgyHost on-disk conversations", () => {
 			} finally {
 				db.close();
 			}
+			dirtyMessages[2] = toolResultMessage("t-dirty", "[Uneventful result elided]", {
+				toolName: "read",
+				prunedAt: 1,
+			});
 			dirtyMessages.push(dirtyTurn.output, user("clean 2"));
-			await run(dirtyResumed, harness, dirtyMessages, accountA, "a");
-			expect(harness.loadSessions[3]).not.toBe(dirtyId);
-			expect(storedSteps(accountA, harness.loadSessions[3]!)).toEqual(["clean 1", "clean 2"]);
+			const dirtyAnswer = await run(dirtyResumed, harness, dirtyMessages, accountA, "a");
+			expect(dirtyAnswer.output.stopReason).toBe("stop");
+			const dirtyForkId = harness.loadSessions[3]!;
+			expect(dirtyForkId).not.toBe(dirtyId);
+			const dirtySteps = storedSteps(accountA, dirtyForkId);
+			expect(dirtySteps).toHaveLength(2);
+			expect(dirtySteps[0]).toContain("original dirty tool body");
+			expect(dirtySteps[1]).toBe("clean 2");
 			expect(branched.output.stopReason).toBe("stop");
 		} finally {
 			first.close();
 			resumed.close();
 			dirtyFirst.close();
 			dirtyResumed.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("restores a checkpoint across local tool-result pruning after a fallback turn instead of a full replay", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const filler = "z".repeat(24_000);
+		const host = new AgyHost({
+			schedule: harness.schedule,
+			startTransport: checkpointedLoop(harness, prompts, turn => `${filler}-${turn}`),
+		});
+		try {
+			// A 30 KB tool result and eight 24 KB replies: too long to replay whole.
+			const toolBody = "x".repeat(30_000);
+			const messages: Message[] = [
+				user("read the file"),
+				assistantMessage([{ type: "toolCall", id: "t0", name: "read", arguments: { path: "big" } }]),
+				toolResultMessage("t0", toolBody, { toolName: "read" }),
+			];
+			for (let turn = 0; turn < 8; turn++) {
+				const step = await run(host, harness, messages, harness.geminiDir, "v1");
+				messages.push(step.output);
+				if (turn < 7) messages.push(user(`continue ${turn}`));
+			}
+			const originalConversation = harness.sessions[0]!;
+			expect(harness.sessions).toHaveLength(1);
+
+			messages[2] = toolResultMessage("t0", "[Uneventful result elided]", { toolName: "read", prunedAt: 1 });
+			messages.push(
+				assistantMessage([{ type: "text", text: "answer from a fallback model" }], { stopReason: "stop" }),
+				user("short follow-up"),
+			);
+
+			const answer = await run(host, harness, messages, harness.geminiDir, "v1");
+
+			expect(answer.output.stopReason).toBe("stop");
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(1);
+			const forkId = harness.loadSessions[0]!;
+			expect(forkId).not.toBe(originalConversation);
+			const steps = storedSteps(harness.geminiDir, forkId);
+			expect(steps).toHaveLength(9);
+			// The forked checkpoint still holds agy's original tool result; only the suffix was replayed.
+			expect(steps[0]).toContain(toolBody);
+			expect(steps[8]).toContain("answer from a fallback model");
+			expect(steps[8]).toContain("short follow-up");
+			expect(steps[8]!.length).toBeLessThan(1_000);
+		} finally {
+			host.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 		}
 	});

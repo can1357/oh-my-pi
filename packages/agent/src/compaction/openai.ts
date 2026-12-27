@@ -1104,6 +1104,8 @@ export async function requestOpenAiRemoteCompaction(
 		 * the child conversation id.
 		 */
 		promptCacheKey?: string;
+		/** Codex cache route of a fork; see `SummaryOptions.cacheAffinitySessionId`. */
+		cacheAffinitySessionId?: string;
 		providerSessionState?: Map<string, ProviderSessionState>;
 		codexCompaction?: CodexCompactionContext;
 		/** Forwarded to {@link trimRemoteCompactionInputToContextWindow}. */
@@ -1201,6 +1203,7 @@ export async function requestOpenAiRemoteCompaction(
 			headers,
 			createOpenAICodexCompatibilityMetadata({
 				sessionId: opts?.sessionId,
+				cacheAffinitySessionId: opts?.cacheAffinitySessionId,
 				providerSessionState: opts?.providerSessionState,
 				requestKind: "compaction",
 				compaction: createOpenAICodexCompactionRequestContext({

@@ -2,6 +2,7 @@ import type { Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import type { Shape } from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
+import type { SentImages } from "../session/sent-images";
 import type { ProviderFileCredentialResolver } from "./provider-file-credential";
 import type * as Broker from "./service";
 import type { ImageUrlService, SnapcompactFrameSink } from "./service";
@@ -44,15 +45,10 @@ export class LiveImageUrlService implements SnapcompactFrameSink {
 		return service ? service.frameSink.framesFor(text, shape, maxFrames) : null;
 	}
 
-	/** Decorate `context` through the current service; identity when disabled. See the service for `sentFormEpoch`. */
-	async decorateContext(
-		context: Context,
-		model: Model,
-		sentFormEpoch?: number,
-		onSentFormsMoved?: () => number,
-	): Promise<Context> {
+	/** Decorate `context` through the current service; identity when disabled. See the service for `sent`. */
+	async decorateContext(context: Context, model: Model, sent?: SentImages): Promise<Context> {
 		const service = this.#current;
-		return service ? service.decorateContext(context, model, sentFormEpoch, onSentFormsMoved) : context;
+		return service ? service.decorateContext(context, model, sent) : context;
 	}
 
 	/** Stop observing settings and shut down the current service. */
