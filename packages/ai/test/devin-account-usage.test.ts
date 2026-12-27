@@ -449,6 +449,125 @@ describe("Devin account usage", () => {
 		expect(uncappedLimit.status).toBe("unknown");
 	});
 
+	test("reports dollar spend limits for enterprise accounts with plan-period USD caps", async () => {
+		const report = await devinUsageProvider.fetchUsage(params("raw-token"), {
+			fetch: mockFetch(
+				userStatusPayload(
+					{ planName: "Devin Enterprise", billingStrategy: BillingStrategy.ACU },
+					{
+						userId: "user-usd",
+						dollarsConsumed: 1250.5,
+						dollarsLimit: 5000,
+						primaryDollarsLimit: 5000,
+					},
+				),
+				{},
+			),
+		});
+		if (!report) throw new Error("expected dollar spend report");
+		expect(report.limits.map(limit => limit.id)).toEqual(["devin:dollars"]);
+		const dollars = limitById(report, "devin:dollars");
+		expect(dollars.label).toBe("Spend");
+		expect(dollars.window).toEqual({
+			id: "monthly",
+			label: "Plan Period",
+			durationMs: PLAN_END_MS - PLAN_START_MS,
+			resetsAt: PLAN_END_MS,
+		});
+		expect(dollars.amount).toEqual({
+			used: 1250.5,
+			limit: 5000,
+			remaining: 3749.5,
+			usedFraction: 1250.5 / 5000,
+			remainingFraction: 3749.5 / 5000,
+			unit: "usd",
+		});
+		expect(dollars.status).toBe("ok");
+
+		const primaryOnly = await devinUsageProvider.fetchUsage(params("raw-token"), {
+			fetch: mockFetch(
+				userStatusPayload(
+					{ planName: "Devin Enterprise", billingStrategy: BillingStrategy.ACU },
+					{ userId: "user-usd-primary", dollarsConsumed: 0, dollarsLimit: 0, primaryDollarsLimit: 2500 },
+				),
+				{},
+			),
+		});
+		if (!primaryOnly) throw new Error("expected primaryDollarsLimit report");
+		expect(limitById(primaryOnly, "devin:dollars").amount).toEqual({
+			used: 0,
+			limit: 2500,
+			remaining: 2500,
+			usedFraction: 0,
+			remainingFraction: 1,
+			unit: "usd",
+		});
+
+		const exhausted = await devinUsageProvider.fetchUsage(params("raw-token"), {
+			fetch: mockFetch(
+				userStatusPayload(
+					{ planName: "Devin Enterprise", billingStrategy: BillingStrategy.ACU },
+					{ userId: "user-usd-spent", dollarsConsumed: 6000, dollarsLimit: 5000 },
+				),
+				{},
+			),
+		});
+		if (!exhausted) throw new Error("expected exhausted dollar report");
+		const exhaustedLimit = limitById(exhausted, "devin:dollars");
+		expect(exhaustedLimit.amount.remaining).toBe(0);
+		expect(exhaustedLimit.amount.usedFraction).toBe(1);
+		expect(exhaustedLimit.status).toBe("exhausted");
+
+		const funded = await devinUsageProvider.fetchUsage(params("raw-token"), {
+			fetch: mockFetch(
+				userStatusPayload(
+					{ planName: "Devin Enterprise", billingStrategy: BillingStrategy.ACU },
+					{
+						userId: "user-usd-funded",
+						dollarsConsumed: 5000,
+						dollarsLimit: 5000,
+						overageBalanceMicros: 5_000_000n,
+					},
+				),
+				{},
+			),
+		});
+		if (!funded) throw new Error("expected funded dollar report");
+		expect(limitById(funded, "devin:dollars").status).toBe("warning");
+
+		const uncapped = await devinUsageProvider.fetchUsage(params("raw-token"), {
+			fetch: mockFetch(
+				userStatusPayload(
+					{ planName: "Devin Enterprise", billingStrategy: BillingStrategy.ACU },
+					{ userId: "user-usd-uncapped", dollarsConsumed: 42.5, dollarsLimit: 0, primaryDollarsLimit: 0 },
+				),
+				{},
+			),
+		});
+		if (!uncapped) throw new Error("expected uncapped dollar report");
+		const uncappedLimit = limitById(uncapped, "devin:dollars");
+		expect(uncappedLimit.amount).toEqual({ used: 42.5, unit: "usd" });
+		expect(uncappedLimit.status).toBe("unknown");
+
+		const both = await devinUsageProvider.fetchUsage(params("raw-token"), {
+			fetch: mockFetch(
+				userStatusPayload(
+					{ planName: "Devin Enterprise", billingStrategy: BillingStrategy.ACU },
+					{
+						userId: "user-both",
+						acuConsumed: 100,
+						acuLimit: 500,
+						dollarsConsumed: 200,
+						dollarsLimit: 1000,
+					},
+				),
+				{},
+			),
+		});
+		if (!both) throw new Error("expected combined ACU + dollar report");
+		expect(both.limits.map(limit => limit.id)).toEqual(["devin:acu", "devin:dollars"]);
+	});
+
 	test("supports only devin credentials that carry a session token", () => {
 		expect(devinUsageProvider.supports?.(params("raw-token"))).toBe(true);
 		expect(devinUsageProvider.supports?.(params("raw-token", "api_key"))).toBe(true);
