@@ -1050,6 +1050,9 @@ impl Mpx {
 	/// again each time: a keyboard plugged in since may have reset it.
 	fn lock_group(&mut self, group: u8) -> CoreResult<()> {
 		if group != 0 || self.group != 0 {
+			// Not the first until confirmed, so that a failure locks again next
+			// time.
+			self.group = group.max(1);
 			lock_group(&self.conn, self.master_keyboard, group)?;
 			self.group = group;
 		}
