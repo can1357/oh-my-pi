@@ -330,6 +330,36 @@ describe("calls to a tool redefined during the session", () => {
 		expect(harness.runs).toEqual([]);
 	});
 
+	it("runs a field that comes back while the reply streams, if validation kept it", async () => {
+		const harness = await redefined(GUARDED, UNGUARDED);
+		harness.onNextReply(async () => {
+			harness.session.agent.setTools([{ ...harness.tool, ...definitionOf(GUARDED) }]);
+		});
+
+		await harness.call(STALE);
+
+		expect(harness.runs).toEqual([STALE]);
+	});
+
+	it.each([
+		["as it was", GUARDED],
+		["in a reference", { type: "object", $ref: "#/$defs/Guarded", $defs: { Guarded: GUARDED } }],
+	])("refuses a field that comes back %s while the reply streams, if validation dropped it", async (_name, back) => {
+		const harness = await redefined(GUARDED, { ...UNGUARDED, additionalProperties: false });
+		harness.onNextReply(async () => {
+			harness.session.agent.setTools([{ ...harness.tool, ...definitionOf(back) }]);
+		});
+
+		const [result] = await harness.call(STALE);
+
+		expect(result!.refused).toBe(true);
+		expect(result!.text).toContain('"dryRun"');
+		expect(harness.runs).toEqual([]);
+
+		await harness.call(STALE);
+		expect(harness.runs).toEqual([STALE]);
+	});
+
 	it("refuses a removed field that ran into the array before it", async () => {
 		const targets = { type: "array", items: text };
 		const { call, runs } = await redefined(object({ targets, dryRun: flag }), object({ targets }));

@@ -58,22 +58,26 @@ function containersOf(schema: unknown, isRoot = false): Schema {
 	};
 }
 
+const callOf = (tool: AgentTool, args: unknown) => ({
+	type: "toolCall" as const,
+	id: "",
+	name: tool.name,
+	arguments: args as Schema,
+});
+
 /**
  * `args`, and also what validation by `tool` recovers from one of them that swallowed the ones after it. Only that
- * validation tells such an argument from one whose text just looks like it.
+ * validation tells such an argument from one whose text just looks like it. `validated` is what `tool` runs with.
  */
-function sentForms(tool: AgentTool, args: unknown): unknown[] {
+function sentForms(tool: AgentTool, args: unknown): { forms: unknown[]; validated?: unknown } {
 	const forms = [args];
 	try {
-		validateToolArguments(
-			tool,
-			{ type: "toolCall", id: "", name: tool.name, arguments: args as Schema },
-			{ onArgSpillHealed: healed => forms.push(healed) },
-		);
+		const validated = validateToolArguments(tool, callOf(tool, args), { onArgSpillHealed: form => forms.push(form) });
+		return { forms, validated };
 	} catch {
 		// The call's own validation reports this.
+		return { forms };
 	}
-	return forms;
 }
 
 /** `args` in the shape argument repair gives them, with every field kept. */
@@ -143,10 +147,19 @@ function* shownDefinitions(branch: readonly SessionEntry[], name: string): Gener
 
 const refusalOf = (name: string): string => `Tool "${name}" was not run: its definition changed`;
 
+/** The definition by which calls to `tool` are checked: its server's own, if that is plain. */
+function checkedBy(tool: AgentTool): Schema | undefined {
+	if (!mcpToolRoute(tool) || !("mcpInputSchema" in tool)) return undefined;
+	return isPlain(tool.mcpInputSchema) ? tool.mcpInputSchema : undefined;
+}
+
+const quoted = (paths: Iterable<string>): string => [...paths].map(path => JSON.stringify(path)).join(", ");
+
 /**
  * Why `args`, as the model sent them, must not run: they have fields the MCP tool `tool` no longer has. Earlier
  * definitions count whatever kind of tool they came from; only `tool` decides which fields are accepted. `validatedBy`
- * is the definition that validates the call, when `tool` has replaced it since.
+ * is the definition that validates and runs the call, when `tool` has replaced it since. It may have dropped a field
+ * that `tool` has again.
  */
 export function staleCallRefusal(
 	branch: readonly SessionEntry[],
@@ -154,20 +167,32 @@ export function staleCallRefusal(
 	args: unknown,
 	validatedBy = tool,
 ): string | undefined {
-	if (!mcpToolRoute(tool) || !("mcpInputSchema" in tool)) return undefined;
-	const now = tool.mcpInputSchema;
-	if (!isPlain(now)) return undefined;
-	const stale = new Set<string>();
-	const sent = sentForms(validatedBy, args).map(form => repaired(tool.name, form, now));
-	for (const shown of shownDefinitions(branch, tool.name)) {
-		for (const form of sent) findRemoved(form, shown, now, stale);
+	const now = checkedBy(tool);
+	const replaced = validatedBy === tool ? undefined : checkedBy(validatedBy);
+	if (!now && !replaced) return undefined;
+	const shown = [...shownDefinitions(branch, tool.name)];
+	if (shown.length === 0) return undefined;
+	const { forms, validated } = sentForms(validatedBy, args);
+	const removedBy = (schema: Schema, sent: unknown[]) => {
+		const found = new Set<string>();
+		for (const form of sent) {
+			const value = repaired(tool.name, form, schema);
+			for (const earlier of shown) findRemoved(value, earlier, schema, found);
+		}
+		return found;
+	};
+	const stale = now && removedBy(now, forms);
+	if (now && stale?.size) {
+		const required = [now.required ?? []].flat();
+		const listed = [...new Set([...Object.keys(declaredBy(now) as Schema), ...required])]
+			.map(name => (required.includes(name) ? `${name} (required)` : name))
+			.join(", ");
+		return `${refusalOf(tool.name)} during this session, and it no longer has ${quoted(stale)}.${listed ? EXPECTED + listed : " It takes no parameters."}`;
 	}
-	if (stale.size === 0) return undefined;
-	const required = [now.required ?? []].flat();
-	const listed = [...new Set([...Object.keys(declaredBy(now) as Schema), ...required])]
-		.map(name => (required.includes(name) ? `${name} (required)` : name))
-		.join(", ");
-	return `${refusalOf(tool.name)} during this session, and it no longer has ${[...stale]
-		.map(path => JSON.stringify(path))
-		.join(", ")}.${listed ? EXPECTED + listed : " It takes no parameters."}`;
+	if (!replaced || replaced === now) return undefined;
+	// An open definition keeps the fields it does not declare, so they still reach the server.
+	const kept = removedBy(replaced, [validated]);
+	const lost = [...removedBy(replaced, forms)].filter(path => !kept.has(path));
+	if (lost.length === 0) return undefined;
+	return `${refusalOf(tool.name)} while it was being called, and it would have run without ${quoted(lost)}. Call it again.`;
 }
