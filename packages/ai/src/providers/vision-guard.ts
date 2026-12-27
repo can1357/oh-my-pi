@@ -1,40 +1,56 @@
 import { $env } from "@oh-my-pi/pi-utils";
-import type { Api, AudioContent, ImageContent, Model, TextContent, UserContentBlock } from "../types";
+import type {
+	Api,
+	AudioContent,
+	ImageContent,
+	Model,
+	TextContent,
+	UserContentBlock,
+	VideoReferenceContent,
+} from "../types";
+import { isUnresolvedBlobRef } from "../utils/blob-ref";
+import { reachesBudgetedHost } from "./anthropic-state";
+import { resolveInlineMediaByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
 
 export const NON_VISION_IMAGE_PLACEHOLDER = "[image omitted: model does not support vision]";
 export const NON_AUDIO_PLACEHOLDER = "[audio omitted: model does not support audio]";
 export const NON_VIDEO_PLACEHOLDER = "[video omitted: model does not support video]";
 
+/** A video whose bytes this request carries. */
+export type InlineVideo = VideoReferenceContent & { data: string };
+
+/** Which inline media a request carries besides images. */
+export interface InlineMedia {
+	audio?: boolean;
+	video?: boolean;
+}
+
 /**
- * Replace unsupported media with fallbacks: video degrades to a contact sheet
- * when available, and audio degrades to a note unless the caller handles it.
- * Returns the original array if no blocks need replacing.
+ * Replace media the request does not carry with fallbacks: a video becomes its
+ * contact sheet, or a note without one, and audio becomes a note. Returns the
+ * original array if no blocks need replacing.
  */
 export function flattenFallbackMediaBlocks(
 	content: ReadonlyArray<UserContentBlock>,
 ): ReadonlyArray<TextContent | ImageContent>;
 export function flattenFallbackMediaBlocks(
 	content: ReadonlyArray<UserContentBlock>,
-	preserveAudio: true,
-): ReadonlyArray<TextContent | ImageContent | AudioContent>;
+	keep: InlineMedia,
+): ReadonlyArray<TextContent | ImageContent | AudioContent | InlineVideo>;
 export function flattenFallbackMediaBlocks(
 	content: ReadonlyArray<UserContentBlock>,
-	preserveAudio = false,
-): ReadonlyArray<TextContent | ImageContent | AudioContent> {
-	if (!content.some(block => block.type === "video" || (!preserveAudio && block.type === "audio"))) {
-		return content as ReadonlyArray<TextContent | ImageContent | AudioContent>;
-	}
-	const out: Array<TextContent | ImageContent | AudioContent> = [];
-	for (const block of content) {
-		if (block.type === "video") {
-			out.push(block.preview ?? { type: "text", text: NON_VIDEO_PLACEHOLDER });
-		} else if (block.type === "audio" && !preserveAudio) {
-			out.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
-		} else {
-			out.push(block);
+	keep: InlineMedia = {},
+): ReadonlyArray<UserContentBlock> {
+	const fallback = (block: UserContentBlock): UserContentBlock => {
+		if (block.type === "video" && !(keep.video && block.data)) {
+			return block.preview ?? { type: "text", text: NON_VIDEO_PLACEHOLDER };
 		}
-	}
-	return out;
+		if (block.type === "audio" && !(keep.audio && !isUnresolvedBlobRef(block.data))) {
+			return { type: "text", text: NON_AUDIO_PLACEHOLDER };
+		}
+		return block;
+	};
+	return content.some(block => fallback(block) !== block) ? content.map(fallback) : content;
 }
 
 export function partitionVisionContent(
@@ -101,4 +117,39 @@ export function sendsImageInputOnWire(model: Model<Api>): boolean {
 function isGuardedCompletionsTransport(model: Model<Api>): model is Model<"openai-completions" | "openrouter"> {
 	if (model.api === "openai-completions") return true;
 	return model.api === "openrouter" && $env.PI_OPENROUTER_RESPONSES === "0";
+}
+
+const INLINE_MEDIA_APIS: Partial<Record<Api, true>> = {
+	"google-generative-ai": true,
+	"google-vertex": true,
+	"google-interactions": true,
+	"openai-completions": true,
+};
+
+/** Whether the transport carrying `model` sends inline audio. */
+export function sendsAudioInputOnWire(model: Model<Api>): boolean {
+	return model.input.includes("audio") && (INLINE_MEDIA_APIS[model.api] ?? takesResponsesAudio(model.api));
+}
+
+/** Whether `api` is an OpenAI Responses API, which takes M4A, Ogg and WebM audio besides MP3 and WAV. */
+export function takesResponsesAudio(api: Api): boolean {
+	return api === "openai-responses" || api === "openai-codex-responses" || api === "azure-openai-responses";
+}
+
+/** Whether the transport carrying `model` sends inline video. */
+export function sendsVideoInputOnWire(model: Model<Api>): boolean {
+	return model.input.includes("video") && INLINE_MEDIA_APIS[model.api] === true;
+}
+
+/** Inline audio and video one request carries when no rule names a limit; Gemini takes 20 MiB requests. */
+const DEFAULT_MEDIA_BUDGET = 20 * 1024 * 1024;
+
+/** Most base64 characters of inline audio and video one request to `model` carries. */
+export function inlineMediaBudget(model: Model<Api>): number {
+	return resolveInlineMediaByteBudget(model, reachesBudgetedHost(model)) ?? DEFAULT_MEDIA_BUDGET;
+}
+
+/** Base64 characters `bytes` bytes encode to. */
+export function base64Length(bytes: number): number {
+	return Math.ceil(bytes / 3) * 4;
 }

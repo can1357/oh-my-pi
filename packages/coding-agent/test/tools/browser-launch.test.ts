@@ -125,6 +125,20 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("process-local headless launch", () => {
 		30_000,
 	);
 
+	it("leaves no profile folder when the process that launched it exits with the browser open", async () => {
+		const owner = Bun.spawn([process.execPath, HEADLESS_OWNER], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+		onTestFinished(() => owner.kill("SIGKILL"));
+		const first = await readJsonl<OwnerReport>(owner.stdout).next();
+		if (first.done) throw new Error("The owner exited before reporting its browser");
+		const { userDataDir } = first.value;
+		onTestFinished(() => removeUserDataDir(userDataDir));
+		expect(fs.existsSync(userDataDir)).toBe(true);
+		owner.stdin.write("exit\n");
+		await owner.stdin.flush();
+		expect(await owner.exited).toBe(0);
+		expect(fs.existsSync(userDataDir)).toBe(false);
+	}, 30_000);
+
 	it("serves the tab-worker endpoint on a debugging port the caller picked", async () => {
 		const port = await findFreeCdpPort();
 		const { browser, wsEndpoint, userDataDir } = await launchHeadlessBrowser({
@@ -139,8 +153,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("process-local headless launch", () => {
 			worker.disconnect();
 		} finally {
 			await closeLaunchedBrowser({ browser, userDataDir });
-			if (userDataDir) await removeUserDataDir(userDataDir);
 		}
+		expect(fs.existsSync(userDataDir!)).toBe(false);
 	}, 30_000);
 });
 

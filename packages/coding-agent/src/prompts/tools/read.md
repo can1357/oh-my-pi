@@ -27,4 +27,4 @@ Sources:
 - Videos (local, YouTube, X/TikTok/Reddit post URL) take ?q=<question>: a Gemini model watches and answers in text. Transcript (plain URL read) first; ?q= for what is shown, not said.
 - PDF/DOCX/PPTX/XLSX/EPUB: extracted text; notebooks: editable cells; images: decoded inline.
 - Also, with selectors in help://read/sources (read it before first use):
-  - SQLite, archives (ZIP, TAR, 7z, RAR and more), JSON/JSONL by jq filter, executable metadata, video, SVG as image, merge conflicts.
+  - SQLite, archives (ZIP, TAR, 7z, RAR and more), JSON/JSONL by jq filter, executable metadata, audio, video (whole or a :start-end clip), SVG as image, merge conflicts.

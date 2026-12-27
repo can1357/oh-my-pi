@@ -1,12 +1,11 @@
 import type { Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageFetchContext, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { claudeUsageProvider } from "@oh-my-pi/pi-ai/usage/claude";
+import { jsonResponse, sseResponse as makeSseResponse } from "./uai5";
+
+export { jsonResponse };
 
 export const CANONICAL_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
-
-export function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}): Response {
-	return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
-}
 
 /** Fetch that records every requested URL and answers through `handler`. */
 export function recordingFetch(handler: (url: string, init?: RequestInit) => Response): {
@@ -78,8 +77,7 @@ export function bodyFetch(respond: (body: Body, attempt: number) => Response): {
 }
 
 export function sseResponse(events: unknown[]): Response {
-	const data = events.map(event => `data: ${typeof event === "string" ? event : JSON.stringify(event)}`);
-	return new Response(`${data.join("\n\n")}\n\n`, { headers: { "content-type": "text/event-stream" } });
+	return makeSseResponse(events);
 }
 
 /** A Chat Completions stream that answers `text` and stops. */

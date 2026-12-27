@@ -166,6 +166,29 @@ switch (Bun.env.PROBE_SCENARIO) {
 		await settle();
 		break;
 	}
+	case "naming": {
+		// Registered filename listeners: idle, while the relay names downloads, and once it stopped.
+		const counts: number[] = [];
+		const count = () => counts.push(probe.listeners.downloadsOnDeterminingFilename?.length ?? 0);
+		count();
+		relaySays({ t: "rpc", id: 1, op: "nameDownloads", active: true });
+		await settle();
+		count();
+		// A page download while the relay names them: Chrome's choice waits for the relay's answer.
+		const suggested: unknown[] = [];
+		report.filenameHeld = probe.listeners.downloadsOnDeterminingFilename?.map(listener =>
+			(listener as (...values: unknown[]) => unknown)(
+				{ id: 8, url: "https://example.com/a.pdf", filename: "/tmp/a.pdf" },
+				(suggestion?: unknown) => suggested.push(suggestion ?? null),
+			),
+		);
+		relaySays({ t: "rpc", id: 2, op: "nameDownloads", active: false });
+		await settle();
+		count();
+		report.filenameListeners = counts;
+		report.filenameSuggested = suggested;
+		break;
+	}
 	case "reconnect": {
 		const timers = holdReconnects();
 		const panel = await openPanel();
@@ -233,16 +256,8 @@ switch (Bun.env.PROBE_SCENARIO) {
 				exists: true,
 			};
 			fire("downloadsOnCreated", item);
-			// Nobody names downloads: Chrome's filename choice is never held.
-			const suggested: unknown[] = [];
-			const held = probe.listeners.downloadsOnDeterminingFilename?.map(listener =>
-				(listener as (...values: unknown[]) => unknown)(
-					{ ...item, filename: "/tmp/report.pdf" },
-					(suggestion?: unknown) => suggested.push(suggestion ?? null),
-				),
-			);
-			report.filenameHeld = held;
-			report.filenameSuggested = suggested;
+			// Nobody names downloads: Chrome's filename choice is left to Chrome and other extensions.
+			report.filenameListeners = probe.listeners.downloadsOnDeterminingFilename?.length ?? 0;
 			probe.searchResult = [
 				{ ...item, filename: "/tmp/report.pdf", state: "complete", fileSize: 4, bytesReceived: 4 },
 			];

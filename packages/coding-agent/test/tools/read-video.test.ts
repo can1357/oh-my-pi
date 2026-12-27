@@ -164,9 +164,9 @@ describe.skipIf(!hasFfmpeg)("read video", () => {
 		expect(hasImage(suffixed)).toBe(true);
 	});
 
-	it("rejects line ranges with a video-specific hint, and clip ranges without a question", async () => {
-		expect(await errorOf(tool.execute("call", { path: `${clipPath}:50-200` }))).toContain(":<frame>");
-		expect(await errorOf(tool.execute("call", { path: `${clipPath}:2s-5s` }))).toContain("bounds a video question");
+	it("rejects open-ended ranges without a question", async () => {
+		expect(await errorOf(tool.execute("call", { path: `${clipPath}:50-` }))).toContain(":<frame>");
+		expect(await errorOf(tool.execute("call", { path: `${clipPath}:2s-` }))).toContain("bounds a video question");
 	});
 
 	it("answers ?q= on a clip range with the video itself attached inline", async () => {

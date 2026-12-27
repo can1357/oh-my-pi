@@ -1,14 +1,14 @@
 //! SPDX (`spdx.org/licenses/<id>`). The license list's JSON carries the
 //! metadata, cross references and full license text in one request.
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 
 use serde_json::Value;
 use url::Url;
 
 use super::{
-	Action, Context, Done, Fetch, Site, arr_of, fetch, html_to_markdown, i64_of, segment, str_of,
-	strs_of,
+	Action, Context, Done, Fetch, Site, arr_of, decode_segment, fetch, html_to_markdown, i64_of,
+	segment, str_of, strs_of,
 };
 
 /// Registry entry.
@@ -26,7 +26,9 @@ fn open(url: &Url, _: &Context) -> Option<Action> {
 	if encoded.is_empty() || encoded.contains('/') {
 		return None;
 	}
-	let license_id = percent_decode(encoded).filter(|id| !id.is_empty())?;
+	let license_id = decode_segment(encoded)
+		.map(Cow::into_owned)
+		.filter(|id| !id.is_empty())?;
 	let api = format!("https://spdx.org/licenses/{}.json", segment(&license_id));
 	fetch(Fetch::get(api).accept_json(), move |reply, _| {
 		let license = reply.json_value()?;
@@ -102,25 +104,6 @@ fn cross_references(license: &Value) -> Vec<String> {
 		}
 	}
 	references
-}
-
-/// Percent-decode a path segment (`decodeURIComponent`); `None` on a malformed
-/// escape.
-fn percent_decode(text: &str) -> Option<String> {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut index = 0;
-	while index < bytes.len() {
-		if bytes[index] == b'%' {
-			let hex = bytes.get(index + 1..index + 3)?;
-			out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
-			index += 3;
-		} else {
-			out.push(bytes[index]);
-			index += 1;
-		}
-	}
-	Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 #[cfg(test)]

@@ -14,8 +14,8 @@
   - Line ranges apply after the view (bin:main:10-40); bin:@x86_64:main analyzes a chosen universal slice.
   - For edits and Python scripting, use eval's `dsm` namespace → help://eval/dsm.
 {% endif %}
-- Video requires ffmpeg/ffprobe: bare preview grid+metadata, :412 frame, :1h5m42s/:90s/:01:23 time.
-  - ?q=<question> asks a Gemini model that watches it and returns text; :10m-12m?q= a clip, :<time>?q= one frame.
+- Audio/video requires ffmpeg/ffprobe: bare sends it to models that take it, else metadata, plus a preview grid for video; :90-150/:1:30-2:30 clip, use for long files. Video also :412 frame, :1h5m42s/:90s/:01:23 time.
+  - Video ?q=<question> asks a Gemini model that watches it and returns text; :10m-12m?q= a clip, :<time>?q= one frame.
   - YouTube: watch?v=ID&q=<question> or youtu.be/ID?q=<question>; t=/end= bound the clip.
   - X/Twitter, TikTok, Reddit post URL + ?q=<question>: downloads the post video; no clip window. TikTok needs yt-dlp.
   - Fetch the URL (its transcript) first when speech answers the question; ask ?q= for slides, code, UI, diagrams or anything shown rather than said, with a clip window around the transcript timestamp.

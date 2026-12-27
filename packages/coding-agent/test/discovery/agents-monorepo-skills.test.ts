@@ -57,3 +57,15 @@ test("project walk-up skips the home directory when there is no repo root (#1116
 	expect(candidates).not.toContain(path.join(home, ".agents", "skills"));
 	expect(await projectSkillNames(ctx)).toEqual(["local-skill"]);
 });
+
+test("project walk-up skips a home reached through a symlink (#23128)", async () => {
+	// `/home -> /var/home`: os.homedir() is the link, cwd is canonical.
+	const home = await fs.realpath(path.join(tempDir, "repo"));
+	const link = path.join(tempDir, "home-link");
+	await fs.symlink(home, link, "dir");
+	const ctx: LoadContext = { cwd: path.join(home, "packages", "my-app"), home: link, repoRoot: null };
+	const candidates = getProjectPathCandidates(ctx, "skills");
+	expect(candidates).not.toContain(path.join(home, ".agents", "skills"));
+	expect(candidates).not.toContain(path.join(path.dirname(home), ".agents", "skills"));
+	expect(await projectSkillNames(ctx)).toEqual(["local-skill"]);
+});
