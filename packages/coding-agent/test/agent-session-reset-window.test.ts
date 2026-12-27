@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Context, completeSimple, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
@@ -1839,6 +1840,126 @@ describe("AgentSession run starts inside a session reset", () => {
 			AgentRegistry.resetGlobalForTests();
 		}
 	});
+
+	it.each([false, true])(
+		"keeps a peer wake deferred across /clear until the last nested hold is released (plan mode: %p)",
+		async planMode => {
+			AgentRegistry.global().register({
+				id: "Sub",
+				displayName: "Sub",
+				kind: "sub",
+				parentId: "Main",
+				session: null,
+			});
+			const marker = "PEER_AFTER_NESTED_CLEAR";
+			const oldContext = "BEFORE_NESTED_CLEAR";
+			const originalWait = scheduler.wait.bind(scheduler);
+			const pendingWindows = new Set<() => void>();
+			let parkWindows = false;
+			const clock = vi.spyOn(scheduler, "wait").mockImplementation((delay, options) => {
+				if (delay !== 1_000) return originalWait(delay, options);
+				if (!parkWindows) return originalWait(0, options);
+				const pending = Promise.withResolvers<void>();
+				const signal = options?.signal;
+				const abort = (): void => pending.reject(signal?.reason);
+				const release = (): void => {
+					signal?.removeEventListener("abort", abort);
+					pending.resolve();
+				};
+				pendingWindows.add(release);
+				if (signal?.aborted) abort();
+				else signal?.addEventListener("abort", abort, { once: true });
+				return pending.promise.finally(() => pendingWindows.delete(release));
+			});
+			let releaseOuter: (() => void) | undefined;
+			let releaseInner: (() => void) | undefined;
+			try {
+				const { session, sessionManager, mock } = await createSession({ persisted: true });
+				await session.prompt(oldContext);
+				await session.waitForIdle();
+				await sessionManager.flush();
+				const callsBefore = mock.calls.length;
+				const file = sessionManager.getSessionFile();
+				releaseOuter = session.holdIrcWakes();
+				releaseInner = session.holdIrcWakes();
+				const deferred = Promise.withResolvers<void>();
+				const queueDeferredWake = IrcBridge.prototype.queueDeferredWake;
+				vi.spyOn(IrcBridge.prototype, "queueDeferredWake").mockImplementation(function (
+					this: IrcBridge,
+					records: AgentMessage[],
+				) {
+					queueDeferredWake.call(this, records);
+					if (messagesWith(records, marker) > 0) deferred.resolve();
+				});
+				await session.deliverIrcMessage({
+					id: "irc-nested",
+					from: "Peer",
+					to: "Sub",
+					body: marker,
+					ts: Date.now(),
+				});
+				await deferred.promise;
+				await session.waitForIdle();
+				parkWindows = true;
+				if (planMode) session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+				releaseInner();
+				expect(mock.calls).toHaveLength(callsBefore);
+				await session.settleInFlightMessagePersistence();
+				await sessionManager.flush();
+				const prematureLive = messagesWith(session.agent.state.messages, marker);
+				const prematureSaved = messagesWith(await rebuiltFromFile(file), marker);
+				await session.resetSessionContext();
+				expect(mock.calls).toHaveLength(callsBefore);
+				await session.settleInFlightMessagePersistence();
+				await sessionManager.flush();
+				const heldLive = messagesWith(session.agent.state.messages, marker);
+				const heldSaved = messagesWith(await rebuiltFromFile(file), marker);
+				releaseOuter();
+				if (!planMode) {
+					const entered = Promise.withResolvers<void>();
+					const unsubscribe = session.subscribe(event => {
+						if (event.type === "message_start" && event.message.role === "user") entered.resolve();
+					});
+					const prompting = session.prompt("question after nested holds");
+					await entered.promise;
+					unsubscribe();
+					for (const release of pendingWindows) release();
+					await prompting;
+				} else {
+					for (const release of pendingWindows) release();
+				}
+				await session.waitForIdle();
+				await session.settleInFlightMessagePersistence();
+				await sessionManager.flush();
+				const reopened = await SessionManager.open(file!);
+				const saved = reopened.buildSessionContext().messages;
+				const incoming = (messages: readonly AgentMessage[]): CustomMessage[] =>
+					noticesOf(messages, "irc:incoming").filter(message => JSON.stringify(message).includes(marker));
+				expect(incoming(saved)).toHaveLength(1);
+				expect(incoming(session.agent.state.messages)).toHaveLength(1);
+				expect(incoming(saved)[0].details).toMatchObject({ id: "irc-nested", from: "Peer", message: marker });
+				expect(sessionManager.getSessionFile()).toBe(file);
+				expect(JSON.stringify(saved)).not.toContain(oldContext);
+				expect([prematureLive, prematureSaved, heldLive, heldSaved]).toEqual([0, 0, 0, 0]);
+				const entries = reopened.getEntries();
+				const boundary = entries.findLastIndex(entry => entry.type === "reset_boundary");
+				const received = entries.findIndex(entry => JSON.stringify(entry).includes(marker));
+				expect(boundary).toBeGreaterThanOrEqual(0);
+				expect(received).toBeGreaterThan(boundary);
+				expect(mock.calls).toHaveLength(callsBefore + (planMode ? 0 : 1));
+				if (!planMode) {
+					expect(JSON.stringify(mock.calls.at(-1)!.context.messages)).toContain(marker);
+					expect(JSON.stringify(mock.calls.at(-1)!.context.messages)).not.toContain(oldContext);
+				}
+			} finally {
+				releaseInner?.();
+				releaseOuter?.();
+				for (const release of pendingWindows) release();
+				clock.mockRestore();
+				AgentRegistry.resetGlobalForTests();
+			}
+		},
+	);
 
 	it("rebuilds exactly one roster and mount notice after reset removes their prior context", async () => {
 		{

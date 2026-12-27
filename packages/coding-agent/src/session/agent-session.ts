@@ -2337,7 +2337,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#canAutoContinueForFollowUp() && this.agent.hasQueuedMessages()) return;
 		// Parked and windowed wake records resume alongside ordinary stranded asides;
 		// they were already decided wake-intended when queued.
-		const records = [...this.#irc.drainDeferredWakes(), ...this.#irc.drainPending(), ...this.#irc.drainIdleWakes()];
+		const records = this.#parkHeldPeerWakes([
+			...this.#irc.drainDeferredWakes(),
+			...this.#irc.drainPending(),
+			...this.#irc.drainIdleWakes(),
+		]);
 		if (this.#planModeState?.enabled) {
 			// Plan mode: fold stranded IRC asides into context without waking an
 			// autonomous turn. Convergence to ask/resolve stays user-driven.
