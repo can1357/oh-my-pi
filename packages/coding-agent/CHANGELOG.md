@@ -8,7 +8,7 @@
 
 ### Changed
 
-- When you ask omp to keep working, it looks for the next useful step within scope after a check passes ([#24604](https://github.com/can1357/oh-my-pi/pull/24604) by [@wolfiesch](https://github.com/wolfiesch))
+- The default prompt now distinguishes “keep working, start with X” from a request to fix just X ([#24604](https://github.com/can1357/oh-my-pi/pull/24604) by [@wolfiesch](https://github.com/wolfiesch))
 - `/btw` and mid-turn asides can also look things up with `find`, `ast_grep`, `web_search` and read-only `lsp`, and in Tern list and read blocks. Lookups that do more than read, such as `ssh://` paths, are now refused
 - In Tern, `/btw` and mid-turn asides can open new blocks, tabs, sessions and files when you ask; turn off `btw.ternActions` to stop them
 - Each mid-turn aside now has its own card that stays where you sent its message. Starting another aside folds the previous one in place.
