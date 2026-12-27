@@ -1920,7 +1920,7 @@ export class InputController {
 			// Handle built-in slash commands
 			if (text) {
 				this.#recordSlashCommandUsage(text);
-				const input = { richText, images: inputImages, imageLinks: inputImageLinks };
+				const input = { richText, images: inputImages, imageLinks: inputImageLinks, audios: inputAudios };
 				let slashResult: string | boolean;
 				try {
 					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
@@ -3071,7 +3071,7 @@ export class InputController {
 
 		if (text) {
 			try {
-				const input = { richText, images, imageLinks };
+				const input = { richText, images, imageLinks, audios };
 				const slashResult = await executeBuiltinSlashCommand(text, {
 					ctx: this.ctx,
 					input,

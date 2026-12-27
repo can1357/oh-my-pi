@@ -52,6 +52,61 @@ describe("Enter while main works", () => {
 		}
 	});
 
+	it.each(["aside", "steer"] as const)("steers main with only the /steer message under %s", async target => {
+		const t = streaming({ steeringTarget: target });
+		await t.submit("/steer   also add new arrivals");
+		expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+		expect(t.session.prompt).toHaveBeenCalledTimes(1);
+		expect(t.session.prompt.mock.calls[0]![0]).toBe("also add new arrivals");
+		expect(t.session.prompt.mock.calls[0]![1]).toMatchObject({
+			streamingBehavior: "steer",
+			richText: ["also add new arrivals"],
+		});
+	});
+
+	it("sends a recording with /steer, and gives it back when no turn is active", async () => {
+		for (const isStreaming of [true, false]) {
+			const t = streaming();
+			t.session.isStreaming = isStreaming;
+			const audio = { type: "audio" as const, data: "UklGRg==", mimeType: "audio/wav" };
+			t.editor.insertRichText(["/steer listen to ", { type: "audio", n: 1 }], undefined, undefined, [audio]);
+			const text = t.editor.text();
+			const draft = t.editor.richText();
+			t.editor.setText("");
+			await t.editor.onSubmit?.(text, draft);
+			if (isStreaming) {
+				expect(t.session.prompt.mock.calls[0]![1]).toMatchObject({ streamingBehavior: "steer", audios: [audio] });
+				expect(t.editor.pendingAudios).toEqual([]);
+			} else {
+				expect(t.session.prompt).not.toHaveBeenCalled();
+				expect(t.fn.showStatus).toHaveBeenCalledWith("No active turn to steer");
+				expect(t.editor.richText()).toEqual(draft);
+				expect(t.editor.pendingAudios).toEqual([audio]);
+			}
+		}
+	});
+
+	it("queues the /steer message for after a blocking compaction, with or without a stream", async () => {
+		for (const isStreaming of [true, false]) {
+			const t = streaming();
+			const queueCompactionMessage = vi.fn();
+			Object.assign(t.session, { isStreaming, isCompacting: true });
+			Object.assign(t.ctx, { queueCompactionMessage });
+			await t.submit("/steer also add new arrivals");
+			expect(queueCompactionMessage).toHaveBeenCalledWith("also add new arrivals", "steer", undefined, {
+				richText: ["also add new arrivals"],
+			});
+			expect(t.session.prompt).not.toHaveBeenCalled();
+		}
+	});
+
+	it("shows usage instead of sending a whitespace-only /steer", async () => {
+		const t = streaming();
+		await t.submit("/steer   ");
+		expect(t.fn.showStatus).toHaveBeenCalledWith("Usage: /steer <message>");
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
 	it("steers once, without asking the side conversation, on a quick second Enter", async () => {
 		const t = streaming();
 		const first = t.submit("also add new arrivals");

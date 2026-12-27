@@ -4,7 +4,7 @@ import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { clearApprovalGrants } from "../tools/approval-cache";
 import { VibeSessionRegistry } from "../vibe/runtime";
-import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
+import { clearSubmittedText, restoreDetachedDraft } from "./helpers/draft";
 import { shutdownHandlerTui } from "./builtin-lifecycle";
 import { commandConsumed, usage } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
@@ -12,7 +12,6 @@ import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { InteractiveModeContext } from "../modes/types";
 import { formatCoarseDuration } from "../modes/view-model/chrome/format";
-import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import type { PauseWorkStatus } from "../modes/view-model/overlays/pause-screen";
 import { presentFullscreen } from "../ui/apps/fullscreen";
 import { PAUSE_SHEET, PauseScreen } from "../ui/overlays/panels/pause-screen";
@@ -97,28 +96,18 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Steer the running main turn directly",
 		inlineHint: "<message>",
 		allowArgs: true,
-		handleTui: (command, runtime) =>
-			runWithDetachedDraft(
-				command,
-				runtime,
-				async () => {
-					const { ctx, input } = runtime;
-					const { args: message, text } = command;
-					if (!message || !ctx.session.isStreaming) {
-						ctx.showStatus(message ? "No active turn to steer" : "Usage: /steer <message>");
-						return false;
-					}
-					const images = input?.images;
-					const richText = stripDraftPrefix(input?.richText, text.length - message.length);
-					await ctx.withLocalSubmission(message, () => ctx.session.steer(message, images, { richText }), {
-						imageCount: images?.length,
-						richText,
-					});
-					ctx.updatePendingMessagesDisplay();
-					return true;
-				},
-				{ restoreText: true },
-			),
+		// The returned message continues through Enter's own path; only aside routing is skipped.
+		handleTui: (command, { ctx, input }) => {
+			if (command.args && (ctx.session.isStreaming || ctx.session.isCompacting)) return { prompt: command.args };
+			restoreDetachedDraft(
+				ctx.composer,
+				input?.richText ?? command.text,
+				input?.images,
+				input?.imageLinks,
+				input?.audios,
+			);
+			ctx.showStatus(command.args ? "No active turn to steer" : "Usage: /steer <message>");
+		},
 	},
 	{
 		name: "force",
