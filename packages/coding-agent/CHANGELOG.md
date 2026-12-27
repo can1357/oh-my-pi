@@ -28,6 +28,7 @@
 - `help://read` and its topics now work in `omp read` and through `read`, `grep`, and `bash` when a `read` override delegates without providing its own docs ([#24436](https://github.com/can1357/oh-my-pi/pull/24436) by [@DragonFSKY](https://github.com/DragonFSKY))
 - Hindsight mental models whose last refresh failed no longer go stale unnoticed: after the models load (at startup, in a new session or on `/memory mm reload`), a warning names them and how to refresh them, and `/memory mm list` marks them ([#24407](https://github.com/can1357/oh-my-pi/pull/24407) by [@rgeraskin](https://github.com/rgeraskin)).
 - On Linux, omp no longer gets suspended at startup (`suspended (tty input)`) when the update check runs an `ldd` wrapper on `PATH` that takes over the terminal ([#24605](https://github.com/can1357/oh-my-pi/issues/24605))
+- An extension aside sent to an idle session starts a turn again after you pressed Enter to interrupt the agent and send your queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597))
 
 ## [19.8.15] - 2026-12-27
 

@@ -15602,7 +15602,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
-		/** Force queued user follow-ups into the continuation after a user interrupt. */
+		/**
+		 * Force queued user follow-ups into the continuation after a user interrupt. Delivering
+		 * queued input resumes the session, so it lifts the interrupt's auto-resume suppression.
+		 */
 		deliverQueuedMessages?: boolean;
 		/**
 		 * Let running tools that can (auto-background bash/eval) move into background jobs instead
@@ -15726,6 +15729,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		} finally {
 			this.#abortInProgress = false;
+			// Sending the queue is a deliberate resume, like a typed prompt. Lifted only now so
+			// advice and completions arriving during the unwind still count as after a stop; with
+			// nothing left to send, the interrupt is a plain stop and keeps its suppression.
+			if (forceQueuedDelivery && this.agent.peekSteeringQueue().length > 0) {
+				this.#advisors.autoResumeSuppressed = false;
+			}
 			this.#drainStrandedQueuedMessages();
 			if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount--;
 			this.#abortUnwinds.delete(unwind.promise);
