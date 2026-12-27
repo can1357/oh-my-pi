@@ -1,6 +1,6 @@
 import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
-import { type ApiKey, withAuth } from "../auth-retry";
+import { type ApiKey, NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type {
@@ -139,7 +139,11 @@ async function authenticatedFetch(
 		async key => {
 			const response = await fetchImpl(`${videoBaseUrl(model)}${path}`, {
 				...init,
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json", ...init?.headers },
+				headers: {
+					...(key === NO_AUTH_SENTINEL ? {} : { Authorization: `Bearer ${key}` }),
+					Accept: "application/json",
+					...init?.headers,
+				},
 				signal: options.signal,
 			});
 			if (!response.ok) throw await responseError(response, model);
