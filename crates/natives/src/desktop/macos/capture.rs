@@ -2,6 +2,7 @@ mod scoped;
 mod screen_capture_kit;
 
 use std::{
+	cell::LazyCell,
 	collections::HashMap,
 	ffi::c_void,
 	mem,
@@ -146,9 +147,14 @@ impl MacCapture {
 		&self.selector
 	}
 
-	#[allow(clippy::unused_self, reason = "keeps discovery on the backend capture object")]
 	pub(super) fn displays(&self) -> CoreResult<Vec<DesktopDisplay>> {
 		require_capture_permission()?;
+		self.layout()
+	}
+
+	/// The display geometry alone, which needs no Screen Recording permission.
+	#[allow(clippy::unused_self, reason = "keeps discovery on the backend capture object")]
+	pub(super) fn layout(&self) -> CoreResult<Vec<DesktopDisplay>> {
 		let active = active_displays()?;
 		let mut displays = Vec::with_capacity(active.len());
 		for display_id in active {
@@ -393,12 +399,12 @@ fn window_snapshot(target: Option<u32>, owner: Option<u32>) -> CoreResult<Vec<De
 	// `NSWorkspace.frontmostApplication` is updated only by an AppKit run loop,
 	// which this process does not run, so it would name an app left long ago.
 	let active_pid = skylight::front_pid().and_then(|pid| u32::try_from(pid).ok());
-	let capture_granted = capture_permission();
+	let capture_granted = LazyCell::new(capture_permission);
 	let mut result = Vec::with_capacity(snapshot.len());
 	let mut active = Vec::new();
 	// SAFETY: This copy-rule snapshot remains alive and is never mutated.
 	for dictionary in unsafe { snapshot.iter_unchecked() } {
-		if !shared(dictionary, capture_granted) {
+		if !shared(dictionary, || *capture_granted) {
 			continue;
 		}
 		let Some((id, window)) = window_metadata(dictionary) else {
@@ -696,18 +702,19 @@ pub(super) fn window_frame(id: u32) -> Option<CGRect> {
 
 /// Whether capture sees the record. Without Screen Recording permission,
 /// macOS reports every window's sharing state as none, so the state leaves
-/// windows out only once capture is granted.
-fn shared(dictionary: &WindowDictionary, capture_granted: bool) -> bool {
+/// windows out only once capture is granted. Asking takes longer than listing
+/// every window, so only a window reported unshared asks.
+fn shared(dictionary: &WindowDictionary, capture_granted: impl FnOnce() -> bool) -> bool {
 	// SAFETY: The CoreGraphics key constant is process-lived.
 	let sharing = window_number(dictionary, unsafe { kCGWindowSharingState });
-	!(capture_granted && matches!(sharing, None | Some(0)))
+	!(matches!(sharing, None | Some(0)) && capture_granted())
 }
 
 /// Whether `listWindows` reports the record, whose `title` and `app` the
 /// caller has read already: the window roster marks its rows with this.
 pub(super) fn listed(
 	dictionary: &WindowDictionary,
-	capture_granted: bool,
+	capture_granted: impl FnOnce() -> bool,
 	title: &str,
 	app: &str,
 ) -> bool {
@@ -926,10 +933,10 @@ mod tests {
 			let dictionary = dictionary(record);
 			for (capture_granted, want) in [(true, granted), (false, ungranted)] {
 				let captured =
-					shared(&dictionary, capture_granted) && window_metadata(&dictionary).is_some();
+					shared(&dictionary, || capture_granted) && window_metadata(&dictionary).is_some();
 				assert_eq!(captured, want, "capture rule, granted={capture_granted}, {}", record.title);
 				assert_eq!(
-					listed(&dictionary, capture_granted, record.title, record.app),
+					listed(&dictionary, || capture_granted, record.title, record.app),
 					captured,
 					"roster rule, granted={capture_granted}, {}",
 					record.title,
@@ -947,6 +954,11 @@ mod tests {
 	fn key_window_falls_back_to_the_frontmost_window_without_accessibility() {
 		assert_eq!(key_window(&[41, 42], None), Some(41));
 		assert_eq!(key_window(&[], None), None);
+	}
+
+	#[test]
+	fn a_window_macos_reports_shared_is_kept_without_asking_for_the_permission() {
+		assert!(shared(&dictionary(&ORDINARY), || panic!("asked for the permission")));
 	}
 
 	#[test]

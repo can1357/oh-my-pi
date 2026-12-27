@@ -369,7 +369,7 @@ export class CredentialHealth implements HealthApi {
 			const providerImpl = this.#deps.usage.providerFor(row.provider as Provider);
 			if (!providerImpl) {
 				base.reason = `no usage probe configured for provider ${row.provider}`;
-			} else if (providerImpl.supports && !providerImpl.supports(initialRequest)) {
+			} else if (!this.#deps.usage.supports(providerImpl, initialRequest)) {
 				base.reason = `usage probe does not support ${cred.type} credentials for ${row.provider}`;
 			} else if (providerImpl.validatesCredentials === false) {
 				base.reason = `usage probe for ${row.provider} does not validate credentials`;

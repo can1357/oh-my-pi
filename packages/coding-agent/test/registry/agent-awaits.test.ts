@@ -18,6 +18,16 @@ describe("AgentAwaits", () => {
 		expect(awaits.blocksOn("B", "A", 0)).toBe(true);
 	});
 
+	it("agents waiting on each other are no way out for one another, nor blocked on an agent outside their ring", () => {
+		const awaits = new AgentAwaits();
+		awaits.hold("A", ["B"], { interruptible: true, message: true });
+		awaits.hold("B", ["A"], { interruptible: true, message: true });
+		expect(awaits.blocksOn("A", "T", 0)).toBe(false);
+		// Neither A nor B can answer D, which leaves only T.
+		awaits.hold("D", ["A", "T"], { interruptible: true, message: true });
+		expect(awaits.blockedVia("D", "T", 0)).toEqual([]);
+	});
+
 	it("counts as waiting on an agent only the blocks its turn ending leaves in place", () => {
 		const awaits = new AgentAwaits();
 		// A reply wait on A, and a wait on it in turn.
