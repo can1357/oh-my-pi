@@ -1117,7 +1117,10 @@ export class SecretObfuscator {
 		let form: string;
 		try {
 			// Between spaces, as in a command: a pattern may match only at the start or end of a text.
-			const masked = this.obfuscate(` ${value} `);
+			const text = ` ${value} `;
+			const masked = this.obfuscate(text);
+			// Scanned without recording: the same text seen later must be scanned again.
+			this.#standaloneScans.delete(text);
 			const { text: view } = buildReplaceRegexScan(
 				masked,
 				this.#knownPlaceholderRanges(masked),

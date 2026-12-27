@@ -6,6 +6,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager, type AsyncJobRegisterOptions } from "@oh-my-pi/pi-coding-agent/async";
 import { LineJournal, runJobOutputs } from "@oh-my-pi/pi-coding-agent/async/job-output";
+import { ProcessWatch } from "@oh-my-pi/pi-coding-agent/async/process-watch";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { startExtensionJob } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/async-jobs";
@@ -72,6 +73,12 @@ interface Watched {
 	label?: string;
 	output?: string;
 	options?: AsyncJobRegisterOptions;
+	/** The session's obfuscator, for a job whose output it masks itself, as in production. */
+	obfuscator?: SecretObfuscator;
+	/** Jobs that run beside the one above, registered after it. */
+	others?: AsyncJobRegisterOptions[];
+	/** The agent that starts the job and hands it to this one. */
+	startedBy?: string;
 	/** Turns the watch on only once the turn has ended. */
 	turnedOn?: boolean;
 	/** Starts the job once the turn has ended, as a woken subagent does, rather than in a tool call. */
@@ -90,6 +97,9 @@ async function look({
 	turnedOn,
 	late,
 	start,
+	others = [],
+	startedBy,
+	obfuscator = new SecretObfuscator(secrets),
 }: Watched) {
 	const asked = Promise.withResolvers<JudgmentRequest>();
 	const logged = Promise.withResolvers<unknown>();
@@ -101,13 +111,13 @@ async function look({
 	vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(async request => {
 		asked.resolve(request);
 		const answer = { type: "choice", choice: "stalled", probabilities: { stalled: 1 }, confidence: 1 };
-		const answers = { p0: answer } as never;
+		const answers = Object.fromEntries(Object.keys(request.questions).map(id => [id, answer])) as never;
 		return { api: "fake", provider: "fake", model: "judge", answers, usage: tokenUsage(0, 0) };
 	});
 
 	manager = new AsyncJobManager({ onJobComplete: async () => {} });
 	const jobs = manager;
-	const startJob = () =>
+	const register = (options: AsyncJobRegisterOptions) =>
 		jobs.register(
 			"bash",
 			label,
@@ -117,8 +127,13 @@ async function look({
 				signal.addEventListener("abort", () => ended.resolve("stopped"), { once: true });
 				return await ended.promise;
 			},
-			{ id: "bg1", ownerId: "Lead", ...options },
+			options,
 		);
+	const startJob = () => {
+		register({ id: "bg1", ownerId: startedBy ?? "Lead", ...options });
+		if (startedBy) jobs.transferJobs(startedBy, "Lead");
+		for (const [i, other] of others.entries()) register({ id: `bg${i + 2}`, ownerId: "Lead", ...other });
+	};
 	const wait: AgentTool = {
 		name: "hold",
 		label: "Hold",
@@ -138,7 +153,6 @@ async function look({
 		"async.processWatch.schedule": [0.01],
 		"async.processWatch.everySeconds": 3600,
 	});
-	const obfuscator = new SecretObfuscator(secrets);
 	const mock = createMockModel({
 		responses: [
 			{ content: [{ type: "toolCall", id: "t1", name: "hold", arguments: {} }] },
@@ -181,6 +195,14 @@ function streams(text: string, secrets: SecretEntry[] = SECRETS) {
 	journal.push(text);
 	const obfuscator = new SecretObfuscator(secrets);
 	return runJobOutputs(journal, undefined, output => obfuscator.obfuscate(output));
+}
+/** Output streams holding `text`, masked by `obfuscator` as a session masks its own jobs' output. */
+function maskedStreams(text: string, obfuscator: SecretObfuscator) {
+	const journal = new LineJournal();
+	journal.push(text);
+	return runJobOutputs(journal, undefined, (output, use) =>
+		use === "shown" ? obfuscator.obfuscateShown(output) : obfuscator.obfuscate(output),
+	);
 }
 const process = (command: string) => ({ command, cwd: "/repo", pids: () => [] });
 
@@ -389,6 +411,124 @@ describe("process watch secrets", () => {
 			expect(seen.notice).not.toMatch(URL_LEAK);
 		},
 	);
+
+	// The host pattern replaces a part of the URL wherever the URL itself is not recognized yet.
+	const DB_URL = "postgres://hunterbilling:hunterpass-9f3k@db.internal/hunterorders";
+	const PARTLY: SecretEntry[] = [
+		{ type: "plain", content: "db.internal", mode: "replace" },
+		{ type: "regex", content: "(?<=DATABASE_URL=)\\S+", mode: "replace", replacement: "[url]" },
+		{ type: "regex", content: "[a-z0-9.-]+\\.internal", mode: "replace", replacement: "***" },
+	];
+	const migrate = (obfuscator: SecretObfuscator) => ({
+		process: process("./migrate"),
+		outputs: maskedStreams(`connecting to ${DB_URL}\n`, obfuscator),
+	});
+	const serve = (obfuscator: SecretObfuscator) => ({
+		process: process("./serve"),
+		outputs: maskedStreams(`DATABASE_URL=${DB_URL}\n`, obfuscator),
+	});
+	it.each<[string, (obfuscator: SecretObfuscator) => Watched]>([
+		["a later job's output", own => ({ options: migrate(own), others: [serve(own)] })],
+		["an earlier job's output", own => ({ options: serve(own), others: [migrate(own)] })],
+		["the conversation", own => ({ stored: typed(`use DATABASE_URL=${DB_URL}`), options: migrate(own) })],
+	])("never sends a part of a value from output read before %s showed it", async (_where, watched) => {
+		const obfuscator = new SecretObfuscator(PARTLY);
+		const seen = await look({ output: "", obfuscator, ...watched(obfuscator) });
+
+		expect(seen.request).toContain("connecting to ");
+		expect(seen.request).toContain("DATABASE_URL=[url]");
+		expect(seen.request).not.toMatch(URL_LEAK);
+		expect(seen.log).not.toMatch(URL_LEAK);
+		expect(seen.notice).toContain("connecting to ");
+		expect(seen.notice).not.toMatch(URL_LEAK);
+	});
+
+	it.each<[string, SecretEntry[], SecretEntry[]]>([
+		["only this agent knows", PARTLY, [PARTLY[2]!]],
+		["only the agent that started it knows", [PARTLY[2]!], [{ type: "plain", content: DB_URL }]],
+	])("never sends a value in the output of a job handed over that %s", async (_who, own, starter) => {
+		const seen = await look({
+			secrets: own,
+			stored: typed(own === PARTLY ? `use DATABASE_URL=${DB_URL}` : "go on"),
+			output: "",
+			startedBy: "Helper",
+			options: migrate(new SecretObfuscator(starter)),
+		});
+
+		expect(seen.request).toContain("connecting to ");
+		expect(seen.request).not.toMatch(URL_LEAK);
+		expect(seen.log).not.toMatch(URL_LEAK);
+		expect(seen.notice).toContain("connecting to ");
+		expect(seen.notice).not.toMatch(URL_LEAK);
+	});
+
+	it("never sends 8 characters of a found value, whatever else matches a part of it", async () => {
+		const pattern = (content: string, mode: (typeof MODES)[number], replacement?: string): SecretEntry => ({
+			type: "regex",
+			content,
+			mode,
+			...(replacement && mode === "replace" ? { replacement } : {}),
+		});
+		const configs: SecretEntry[][] = [];
+		for (const inner of ["db.internal", "hunterpass-9f3k", "hunterbilling", "/hunterorders"])
+			for (const part of ["[a-z0-9.-]+\\.internal", "hunterbilling:[^@ ]+", "@[^/ ]+/", "[a-z]+://[a-z]+"])
+				for (const plainMode of MODES)
+					for (const partMode of MODES)
+						for (const urlMode of MODES)
+							for (const replacement of [undefined, "***"]) {
+								const plain: SecretEntry = { type: "plain", content: inner, mode: plainMode };
+								const url = pattern("(?<=DATABASE_URL=)\\S+", urlMode, replacement && "[url]");
+								const other = pattern(part, partMode, replacement);
+								configs.push([plain, url, other], [other, plain, url]);
+							}
+		const pieces = Array.from({ length: DB_URL.length - 7 }, (_, i) => DB_URL.slice(i, i + 8));
+		const settings = Settings.isolated({
+			"async.processWatch.enabled": true,
+			"async.processWatch.schedule": [0.01],
+			"async.processWatch.everySeconds": 3600,
+		});
+		const jobs = new AsyncJobManager({ onJobComplete: async () => {}, maxRunningJobs: configs.length * 2 });
+		manager = jobs;
+		const leaks = await Promise.all(
+			configs.map(async (secrets, i) => {
+				const obfuscator = new SecretObfuscator(secrets, "k".repeat(32));
+				obfuscator.setRecordingFoundValues(true);
+				const ownerId = `Lead${i}`;
+				for (const { process, outputs } of [migrate(obfuscator), serve(obfuscator)]) {
+					const stopped = Promise.withResolvers<string>();
+					const run = async ({ signal }: { signal: AbortSignal }) => {
+						signal.addEventListener("abort", () => stopped.resolve("stopped"), { once: true });
+						return await stopped.promise;
+					};
+					jobs.register("bash", "job", run, { ownerId, process, outputs });
+				}
+				const asked = Promise.withResolvers<string>();
+				const watch = new ProcessWatch({
+					settings,
+					runningJobs: () => jobs.getRunningJobs({ ownerId }),
+					onJobStarted: () => () => {},
+					judge: () => ({
+						label: "fake",
+						judge: async request => {
+							asked.resolve(JSON.stringify(request.state));
+							throw new Error("no answer");
+						},
+					}),
+					recent: () => [],
+					mask: text => obfuscator.obfuscateShown(text),
+					notify: () => {},
+				});
+				watch.poke();
+				const state = await asked.promise;
+				watch.dispose();
+				// A replacement for `\S+` can be all spaces: trimmed in one masking, it takes the word before it along.
+				expect(state).toContain("connecting ");
+				return pieces.some(piece => state.includes(piece)) ? [{ secrets, state }] : [];
+			}),
+		);
+
+		expect(leaks.flat()).toEqual([]);
+	});
 
 	it("never sends the start of a secret the output view cut to its column limit", async () => {
 		await using dir = await TempDir.create("process-watch-long-secret-");

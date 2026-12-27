@@ -310,7 +310,8 @@ export class ProcessWatch {
 			recent: this.#host.recent(),
 			shown: jobs.map((job, i) => describe(job, outputs[i], now, mask)),
 		});
-		// Twice: a secret pattern may match a value in one text only, and the first pass finds it for all of them.
+		// Twice, from the same texts: a secret pattern may match a value in one text only, and the first pass finds
+		// it for all of them.
 		describeAll();
 		const { recent, shown } = describeAll();
 		const questions: Record<string, (typeof QUESTIONS)["check"]> = {};
@@ -447,17 +448,33 @@ function describe(
 }
 
 /**
- * The last non-blank lines of a job's output, an unfinished one included, each clipped. Masked as
- * written, since tidying changes tabs and line ends inside a secret, and once more after it, since
- * escapes within a secret hid it until then.
+ * The last non-blank lines of a job's output, an unfinished one included, each clipped. Masked from the
+ * output as the job wrote it: `text` was masked when it was read, before the look knew every value, and a
+ * value masked in part by then is no longer recognized. A job handed over by a subagent was masked with
+ * that agent's secrets, which this session may not know, so only what both maskings leave is shown.
  */
 function lastLines({ text, raw, cut }: JobOutputTail, mask: (text: string) => string): string | undefined {
-	// Masked for the values found in it, which the command may show too; the result is not used.
-	if (raw !== undefined) mask(raw);
+	let lines = maskedLines(text, cut, mask);
+	if (raw !== undefined) {
+		const own = maskedLines(raw, cut, mask);
+		// From the end: a secret on several lines can be one line in the other.
+		const count = Math.min(own.length, lines.length);
+		const theirs = lines.slice(lines.length - count);
+		lines = own.slice(own.length - count).map((line, i) => commonText(line, theirs[i]!));
+	}
+	if (lines.length === 0) return undefined;
+	return lines.map(line => truncate(line, LAST_OUTPUT_LINE_CHARS)).join("\n");
+}
+
+/**
+ * The last non-blank lines of `text`, masked as written, since tidying changes tabs and line ends inside a
+ * secret, and once more after it, since escapes within a secret hid it until then.
+ */
+function maskedLines(text: string, cut: boolean, mask: (text: string) => string): string[] {
 	let written = mask(text);
 	// The rest of a line that began before the text may be the rest of a secret.
 	if (cut) written = written.slice(written.search(/[\r\n]|$/));
-	const lines = mask(
+	return mask(
 		written
 			.split("\n")
 			.map(line => normalizeOutputLine(line))
@@ -465,12 +482,22 @@ function lastLines({ text, raw, cut }: JobOutputTail, mask: (text: string) => st
 	)
 		.split("\n")
 		.map(line => line.trimEnd())
-		.filter(line => line.length > 0);
-	if (lines.length === 0) return undefined;
-	return lines
-		.slice(-LAST_OUTPUT_LINES)
-		.map(line => truncate(line, LAST_OUTPUT_LINE_CHARS))
-		.join("\n");
+		.filter(line => line.length > 0)
+		.slice(-LAST_OUTPUT_LINES);
+}
+
+/** What `a` and `b` both start and end with, and a marker for what differs between them. */
+function commonText(a: string, b: string): string {
+	if (a === b) return a;
+	const length = Math.min(a.length, b.length);
+	let start = 0;
+	while (start < length && a[start] === b[start]) start++;
+	let end = 0;
+	while (end < length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+	// Whole words and placeholders only: a replacement can begin or end like the value it stands for.
+	while (start > 0 && /[\w$:]/.test(a[start - 1]!)) start--;
+	while (end > 0 && /[\w$:]/.test(a[a.length - end]!)) end--;
+	return `${a.slice(0, start)}[masked]${a.slice(a.length - end)}`;
 }
 
 /**

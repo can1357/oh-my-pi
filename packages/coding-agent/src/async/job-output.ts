@@ -38,8 +38,8 @@ export interface JobOutputTail {
 	/** Masked by the job's sanitizer as one text: a secret can span lines, tabs and line ends. */
 	readonly text: string;
 	/**
-	 * The same output unmasked, when masking changed it. Only for finding which values are secret: the
-	 * reader's session may not know a value the job's own sanitizer found, as with a job handed to a parent.
+	 * The same output unmasked, when masking changed it, for a reader that knows more secret values than the
+	 * job's sanitizer did when it read this. Never to be shown, logged or kept.
 	 */
 	readonly raw?: string;
 	/** Older output precedes `text`, so its first line may be the rest of a longer one. */

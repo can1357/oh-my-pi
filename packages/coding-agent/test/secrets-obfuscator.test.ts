@@ -2559,6 +2559,23 @@ describe("SecretObfuscator.obfuscateShown", () => {
 		expect(obfuscator.deobfuscate(shown)).not.toMatch(leak);
 	});
 
+	it("finds the values of a text it scanned itself before, to see how it masks another value", () => {
+		// Long enough that its scan is cached.
+		const value = `tokabcdefgh${"-".repeat(1200)}`;
+		const obfuscator = new SecretObfuscator(
+			[
+				{ type: "regex", content: "(?<=KEY=)\\S+" },
+				{ type: "regex", content: "(?<=^ )tok[a-z]{8}", mode: "replace", replacement: "***" },
+			],
+			KEY,
+		);
+		obfuscator.setRecordingFoundValues(true);
+		obfuscator.obfuscateShown(`KEY=${value}`);
+		obfuscator.obfuscateShown(` ${value} `);
+
+		expect(obfuscator.obfuscateShown("login tokabcdefgh now")).toBe("login *** now");
+	});
+
 	it("leaves a found value of fewer than 8 characters in other texts", () => {
 		const obfuscator = new SecretObfuscator([{ type: "regex", content: "(?<=PIN=)\\d+", mode: "replace" }], KEY);
 		obfuscator.setRecordingFoundValues(true);
