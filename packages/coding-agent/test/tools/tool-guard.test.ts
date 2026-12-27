@@ -12,7 +12,8 @@ import type {
 	ToolCallContext,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import type { JudgmentRequest, Questions, UserMessage } from "@oh-my-pi/pi-ai";
+import type { JudgmentRequest, Message, Questions, UserMessage } from "@oh-my-pi/pi-ai";
+import { resolveClaudeCodeTurn } from "@oh-my-pi/pi-ai/providers/claude-code-turn";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -1558,6 +1559,10 @@ describe("tool guard", () => {
 		const notices = session.yieldQueue.drainLazy().flatMap(build => build() ?? []);
 		expect(notices).toHaveLength(1);
 		expect(guardRequests(notices, [], text => text)).toEqual([]);
+		// The mark survives the session file.
+		expect(guardRequests(JSON.parse(JSON.stringify(notices)), [], text => text)).toEqual([]);
+		// Other code reads the notice as before the guard: a peer's message, not an automatic continuation.
+		expect(resolveClaudeCodeTurn(notices as Message[], { agentRequest: true }).turnOrigin).toBe("peer");
 	});
 
 	it("judges a path too long to split instead of splitting it", () => {

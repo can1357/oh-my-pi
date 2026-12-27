@@ -1773,6 +1773,8 @@ export interface UserMessage {
 	steering?: boolean;
 	/** The user wrote this input during a live voice call; it does not return the answer to the screen. */
 	duringLiveCall?: true;
+	/** An MCP server's resource notification: nobody's request. Never sent to the provider. */
+	mcpNotification?: true;
 	/** True when the provider delivered this steer into the response it was streaming (`response.steer`). Display-only; never sent. */
 	liveSteered?: boolean;
 	/** Timestamp of a client-side history rewrite represented by this message. */
