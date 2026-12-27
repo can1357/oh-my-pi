@@ -238,9 +238,9 @@ const SYNC_RENEW_BYTES = 16 * 1024;
  * to drain it: half a frame, so typing stays smooth while history fills.
  */
 const FILL_SLICE_MS = 8;
-/** Fewest bytes a fill chunk carries, so a slow link still makes progress. */
+/** Smallest budget of a fill chunk, so a slow link still makes progress. */
 const FILL_MIN_BYTES = 4 * 1024;
-/** Most bytes a fill chunk carries: within the driver's backlog hold, so live frames never wait behind one. */
+/** Largest budget of a fill chunk, and the most history one carries. */
 const FILL_MAX_BYTES = 64 * 1024;
 /** Drain rate (bytes per ms) assumed before the first measurement: a 16 KiB first chunk. */
 const FILL_INITIAL_RATE = 2 * 1024;
@@ -1194,14 +1194,18 @@ export class FrameWriter {
 	}
 
 	/**
-	 * Write the next chunk: the oldest queued rows within the budget, never
-	 * ending inside an anchored image's rows, with at most one kitty image the
-	 * screen does not show (its decode is terminal time drain timing misses).
+	 * Write the next chunk: the oldest queued rows within what the budget
+	 * leaves beside the screen, never ending inside an anchored image's rows,
+	 * with at most one kitty image the screen does not show (its decode is
+	 * terminal time drain timing misses). A chunk redraws the whole screen, so
+	 * it carries at least as much history (up to {@link FILL_MAX_BYTES}): a
+	 * screen near or past the budget would otherwise be redrawn for every row.
 	 */
 	#fillChunk(fill: Fill): void {
-		const budget = this.#fillBudget();
+		let screenBytes = 0;
+		for (const row of fill.screen) screenBytes += row.length;
+		const budget = Math.min(FILL_MAX_BYTES, Math.max(this.#fillBudget() - screenBytes, screenBytes));
 		let bytes = 0;
-		for (const row of fill.screen) bytes += row.length;
 		const shown = new Set(kittyReferences(fill.screen).keys());
 		const images = new Set<number>();
 		let end = fill.head;
@@ -1269,8 +1273,8 @@ export class FrameWriter {
 	 * Run the next chunk once the sink drained (and a macrotask later, so
 	 * input and resizes go first). `written`: the chunk just written, whose
 	 * drain time updates the rate. Paused while the normal screen is not the
-	 * fill's to write (alternate screen, resize, anchor probe): the next
-	 * inline frame resumes it.
+	 * fill's to write (alternate screen, resize, anchor probe) or a live frame
+	 * waits for the drain ({@link hold}): the next inline frame resumes it.
 	 */
 	#scheduleFill(fill: Fill, written?: { readonly bytes: number; readonly started: number }): void {
 		if (fill.scheduled) return;
@@ -1285,7 +1289,7 @@ export class FrameWriter {
 				(this.#options.schedule ?? schedule)(() => {
 					if (this.#fill !== fill || !this.#started) return;
 					fill.scheduled = false;
-					if (this.#alt || this.#resize || this.#anchoring) return;
+					if (this.#alt || this.#resize || this.#anchoring || this.#deferred) return;
 					this.#fillChunk(fill);
 				}, 0);
 			},
