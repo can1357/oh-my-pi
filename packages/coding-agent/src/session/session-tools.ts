@@ -87,6 +87,7 @@ import {
 	listUngroupedToolCommands,
 	mountedMCPCommands,
 	planToolCommandPromptDocs,
+	resolveMountedToolCommand,
 	type ToolCommandState,
 	toolCommandDocsFor,
 	toolCommandEntries,
@@ -530,7 +531,7 @@ interface CommittedHead {
 	readonly signature: string | undefined;
 	readonly toolCommandNames: ReadonlySet<string>;
 	readonly routedToolCommandNames: ReadonlySet<string>;
-	/** Active tool names the head declares. */
+	/** Tool names the head declares as callable: the active tools, and on Cursor the commands mounted beside them. */
 	readonly activeToolNames: readonly string[];
 	/** {@link parameterHash} of each declared tool's live schema when it was declared. */
 	readonly parameterHashes: ReadonlyMap<string, string>;
@@ -2135,7 +2136,9 @@ export class SessionTools {
 				// A withdrawn tool stays declared: its hash is kept for when it comes back reshaped.
 				parameterHashes: new Map([
 					...previous.parameterHashes,
-					...this.#liveParameterHashes(name => (redefines(name) ? undefined : previous.parameterHashes.get(name))),
+					...this.#liveParameterHashes(wire, name =>
+						redefines(name) ? undefined : previous.parameterHashes.get(name),
+					),
 				]),
 				toolsHash,
 			};
@@ -2175,9 +2178,22 @@ export class SessionTools {
 		this.#host.onHeadFolded({ ...this.#foldOf(head), changed, cause });
 	}
 
-	/** {@link parameterHash} of each live tool; a name `kept` answers for keeps the hash it was declared with. */
-	#liveParameterHashes(kept?: (name: string) => string | undefined): Map<string, string> {
-		return new Map(this.#host.agent.state.tools.map(tool => [tool.name, kept?.(tool.name) ?? parameterHash(tool)]));
+	/**
+	 * {@link parameterHash} of each live tool, and of each mounted command `wire` declares beside them
+	 * (Cursor); a name `kept` answers for keeps the hash it was declared with.
+	 */
+	#liveParameterHashes(wire: WireTools | undefined, kept?: (name: string) => string | undefined): Map<string, string> {
+		const hashes = new Map(
+			this.#host.agent.state.tools.map(tool => [tool.name, kept?.(tool.name) ?? parameterHash(tool)]),
+		);
+		const commands = this.#toolCommands;
+		if (!commands || !wire) return hashes;
+		for (const { name } of wire.tools) {
+			if (hashes.has(name)) continue;
+			const tool = resolveMountedToolCommand(commands, name);
+			if (tool) hashes.set(name, kept?.(name) ?? parameterHash(tool));
+		}
+		return hashes;
 	}
 
 	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {
@@ -2214,11 +2230,11 @@ export class SessionTools {
 			signature: this.#headSignature,
 			toolCommandNames: this.#basePromptToolCommandNames,
 			routedToolCommandNames: this.#basePromptRoutedToolCommandNames,
-			activeToolNames: [...activeToolNames],
+			activeToolNames: [...new Set([...activeToolNames, ...(wire?.tools.map(tool => tool.name) ?? [])])],
 			// Older entries did not persist the declared schemas: the live ones are the best guess.
 			parameterHashes: restored?.parameterHashes
 				? new Map(Object.entries(restored.parameterHashes))
-				: this.#liveParameterHashes(),
+				: this.#liveParameterHashes(wire),
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
@@ -2510,26 +2526,29 @@ export class SessionTools {
 	takePendingToolRosterNotice(): CustomMessage<ToolRosterNoticeDetails> | undefined {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		if (!head) return undefined;
-		// Held drift a fold may now absorb (a forced event since, a cold cache) folds before this
-		// request's model call: it declares the live roster itself, so there is nothing to tell.
-		if (this.#headDrift && this.#headFoldAllowed(false)) return undefined;
+		// A head no request has sent, or held drift a fold may now absorb (a forced event since, a cold cache),
+		// is renewed before this request's model call: it declares the live roster itself, so there is nothing to tell.
+		if (!this.#headSent(head) || (this.#headDrift && this.#headFoldAllowed(false))) return undefined;
 		const declared = new Set(head.activeToolNames);
-		const liveTools = this.#host.agent.state.tools;
-		const live = liveTools.map(tool => tool.name);
-		const liveSet = new Set(live);
-		const added = live.filter(name => !declared.has(name));
+		const live = new Map(this.#host.agent.state.tools.map(tool => [tool.name, tool]));
+		const commands = this.#toolCommands;
+		// A mounted command runs when called by its tool name. Read now, not when the head was adopted: MCP
+		// tools can mount later.
+		const callable = (name: string): AgentTool | undefined =>
+			live.get(name) ?? (commands && resolveMountedToolCommand(commands, name));
+		const reshaped = (name: string): boolean => {
+			const declaredHash = head.parameterHashes.get(name);
+			const tool = callable(name);
+			return tool !== undefined && declaredHash !== undefined && declaredHash !== parameterHash(tool);
+		};
+		const added = [...live.keys()].filter(name => !declared.has(name));
 		// Calls are checked against the live schema while the model still sees the declared one.
-		const changed = liveTools
-			.filter(tool => {
-				const declaredHash = head.parameterHashes.get(tool.name);
-				return declaredHash !== undefined && declaredHash !== parameterHash(tool);
-			})
-			.map(tool => tool.name);
+		const changed = head.activeToolNames.filter(reshaped);
 		const advertised = this.#rosterAdvertised;
 		// A tool announced as enabled and disabled again before a fold is withdrawn like a declared one.
 		const removed = [
-			...head.activeToolNames.filter(name => !liveSet.has(name)),
-			...advertised.added.filter(name => !liveSet.has(name) && !declared.has(name)),
+			...head.activeToolNames.filter(name => !callable(name)),
+			...advertised.added.filter(name => !callable(name) && !declared.has(name)),
 		];
 		if (
 			samePromptBlocks(added, advertised.added) &&
@@ -2538,10 +2557,9 @@ export class SessionTools {
 		) {
 			return undefined;
 		}
-		const changedSet = new Set(changed);
 		const restored = [...advertised.removed, ...advertised.changed].filter(
 			(name, index, names) =>
-				names.indexOf(name) === index && declared.has(name) && liveSet.has(name) && !changedSet.has(name),
+				names.indexOf(name) === index && declared.has(name) && callable(name) !== undefined && !reshaped(name),
 		);
 		this.#rosterAdvertised = { added, removed, changed };
 		if (added.length === 0 && removed.length === 0 && changed.length === 0 && restored.length === 0) {
