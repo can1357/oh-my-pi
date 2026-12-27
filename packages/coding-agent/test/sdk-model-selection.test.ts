@@ -449,6 +449,224 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		if (row.contextWindow) expect(session.model?.contextWindow).toBe(row.contextWindow);
 	});
 
+	test("fails rather than substituting the parent for an out-of-scope subagent model registered after preflight", async () => {
+		// Separate provider so the forbidden selector is a distinct exact model: with `runtime-provider`
+		// alone the fuzzy matcher would rebind it onto the allowed fallback and prove nothing.
+		const outOfScopeExtension: ExtensionFactory = pi => {
+			pi.registerProvider("runtime-blocked-provider", {
+				baseUrl: "https://runtime.example.com/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				models: [inlineModel("runtime-model")],
+			});
+		};
+		const { session, modelFallbackMessage } = await deferred("runtime-blocked-provider/runtime-model", {
+			extensions: [providerExtension, outOfScopeExtension],
+			taskDepth: 1,
+			settings: Settings.isolated({ enabledModels: [RUNTIME_FALLBACK] }),
+			// The parent's model is inside the scope: substituting it would run an excluded selection.
+			modelPatternParentFallback: RUNTIME_FALLBACK,
+		});
+		expect(session.model).toBeUndefined();
+		expect(modelFallbackMessage).toContain("outside enabledModels");
+	});
+
+	test.each(["blocked", "allowed"])(
+		"binds a deferred bare subagent selector to its in-scope match (%s provider registered first)",
+		async first => {
+			const sharedProvider =
+				(name: string): ExtensionFactory =>
+				pi => {
+					pi.registerProvider(`${name}-provider`, {
+						baseUrl: "https://runtime.example.com/v1",
+						apiKey: "RUNTIME_KEY",
+						api: "openai-completions",
+						models: [inlineModel("shared-model")],
+					});
+				};
+			const order = first === "blocked" ? ["blocked", "allowed"] : ["allowed", "blocked"];
+			const { session } = await deferred("shared-model", {
+				extensions: order.map(sharedProvider),
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels: ["allowed-provider/shared-model"] }),
+			});
+			expect(modelKey(session.model)).toBe("allowed-provider/shared-model");
+		},
+	);
+
+	test.each([
+		{ name: "deferred subagent candidates skip a forbidden model", taskDepth: 1, model: RUNTIME_FALLBACK },
+		{ name: "explicit top-level deferred selectors ignore the model cycling scope", taskDepth: 0, model: RUNTIME },
+	])("$name", async ({ taskDepth, model }) => {
+		const { session } = await deferred([RUNTIME, RUNTIME_FALLBACK], {
+			taskDepth,
+			settings: Settings.isolated({ enabledModels: [RUNTIME_FALLBACK] }),
+		});
+		expect(modelKey(session.model)).toBe(model);
+	});
+
+	test("does not restore a child's saved model that enabledModels no longer allows", async () => {
+		const reopen = async (enabledModels: string[]) =>
+			start({
+				authStorage: fixtureAuthStorage,
+				modelRegistry: fixtureModelRegistry,
+				extensions: [providerExtension],
+				sessionManager: await openSaved([RUNTIME]),
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels }),
+			});
+		expect(modelKey((await reopen([RUNTIME])).session.model)).toBe(RUNTIME);
+		await expect(reopen([RUNTIME_FALLBACK])).rejects.toThrow(`Could not restore model ${RUNTIME}`);
+	});
+
+	test("does not revive a child on an explicit model that enabledModels no longer allows", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled anthropic model");
+		const revive = (enabledModels: string[]) =>
+			start({ ...authed(["anthropic"]), model, taskDepth: 1, settings: Settings.isolated({ enabledModels }) });
+		expect(modelKey((await revive([SONNET])).session.model)).toBe(SONNET);
+		await expect(revive(["openai/gpt-4o-mini"])).rejects.toThrow(`Could not restore model ${SONNET}`);
+	});
+
+	test("revives a child on a scoped model that authenticates only through a cross-provider env alias", async () => {
+		const id = DEFAULT_MODEL_PER_PROVIDER["xai-oauth"];
+		const model = getBundledModel("xai-oauth", id);
+		if (!model) throw new Error("Expected bundled xai-oauth model");
+		const saved = { XAI_API_KEY: Bun.env.XAI_API_KEY, XAI_OAUTH_TOKEN: Bun.env.XAI_OAUTH_TOKEN };
+		Bun.env.XAI_API_KEY = "xai-env-key";
+		delete Bun.env.XAI_OAUTH_TOKEN;
+		try {
+			const revive = (enabledModels: string[]) =>
+				start({ ...authed(), model, taskDepth: 1, settings: Settings.isolated({ enabledModels }) });
+			for (const scope of ["xai-oauth/*", `xai-oauth/${id}`]) {
+				expect(modelKey((await revive([scope])).session.model)).toBe(`xai-oauth/${id}`);
+			}
+			const prewalked = await start({
+				...authed(["anthropic"]),
+				model: sonnet(),
+				prewalk: { target: model },
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels: [SONNET, "xai-oauth/*"] }),
+			});
+			expect(modelKey(prewalked.session.getPrewalkState()?.target)).toBe(`xai-oauth/${id}`);
+			// A bare entry keeps naming the route default selection uses, not the alias one.
+			await expect(revive([id])).rejects.toThrow(`Could not restore model xai-oauth/${id}`);
+			await expect(revive(["xai/*"])).rejects.toThrow(`Could not restore model xai-oauth/${id}`);
+		} finally {
+			for (const key in saved) {
+				const value = saved[key as keyof typeof saved];
+				if (value === undefined) delete Bun.env[key];
+				else Bun.env[key] = value;
+			}
+		}
+	});
+
+	test("accepts a scoped child model whose credentials come only from the caller's getApiKey", async () => {
+		const startWith = (enabledModels: string[]) =>
+			start({
+				...authed(),
+				model: sonnet(),
+				getApiKey: async () => "caller-key",
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels }),
+			});
+		expect(modelKey((await startWith([SONNET])).session.model)).toBe(SONNET);
+		await expect(startWith(["openai/gpt-4o-mini"])).rejects.toThrow(`Could not restore model ${SONNET}`);
+	});
+
+	test("revives a child on an explicit scoped model only live extension discovery supplies", async () => {
+		const id = "runtime-provider/cached-runtime-model";
+		const model = cachedModel("runtime-provider", "cached-runtime-model", "https://runtime.example.com/v1");
+		const revive = (enabledModels: string[]) =>
+			start({
+				...authed(),
+				model,
+				extensions: [dynamicOnlyProviderExtension],
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels }),
+			});
+		expect(modelKey((await revive([id])).session.model)).toBe(id);
+		await expect(revive([RUNTIME])).rejects.toThrow(`Could not restore model ${id}`);
+	});
+
+	test("rechecks a child's early-restored model once extension providers change the scope", async () => {
+		await Bun.write(
+			modelsPath(),
+			JSON.stringify({
+				providers: {
+					"saved-provider": {
+						baseUrl: "https://saved.example.com/v1",
+						apiKey: "SAVED_KEY",
+						api: "openai-completions",
+						models: [inlineModel("shared-model")],
+					},
+				},
+			}),
+		);
+		const preferred: ExtensionFactory = pi => {
+			pi.registerProvider("preferred-provider", {
+				baseUrl: "https://preferred.example.com/v1",
+				apiKey: "PREFERRED_KEY",
+				api: "openai-completions",
+				models: [inlineModel("shared-model")],
+			});
+		};
+		const reopen = async (saved: string[], extensions: ExtensionFactory[]) =>
+			start({
+				...authed(),
+				extensions,
+				sessionManager: await openSaved(saved),
+				taskDepth: 1,
+				settings: Settings.isolated({
+					enabledModels: ["shared-model"],
+					modelProviderOrder: ["preferred-provider", "saved-provider"],
+				}),
+			});
+		const saved = "saved-provider/shared-model";
+		expect(modelKey((await reopen([saved], [])).session.model)).toBe(saved);
+		await expect(reopen([saved], [preferred])).rejects.toThrow(`Could not restore model ${saved}`);
+	});
+
+	test("disarms a revived child's prewalk target that enabledModels no longer allows", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const target = getBundledModel("anthropic", "claude-opus-4-5");
+		if (!model || !target) throw new Error("Expected bundled anthropic models");
+		const revive = (enabledModels: string[]) =>
+			start({
+				...authed(["anthropic"]),
+				model,
+				prewalk: { target },
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels }),
+			});
+		const allowed = await revive([SONNET, "anthropic/claude-opus-4-5"]);
+		expect(modelKey(allowed.session.getPrewalkState()?.target)).toBe("anthropic/claude-opus-4-5");
+		expect((await revive([SONNET])).session.getPrewalkState()).toBeUndefined();
+	});
+
+	test("does not restore a child's saved model that only contains a bare enabledModels id", async () => {
+		// The bare `runtime-model` scope is its exact-id hit; the saved sibling merely contains that id.
+		const siblingExtension: ExtensionFactory = pi => {
+			pi.registerProvider("runtime-provider", {
+				baseUrl: "https://runtime.example.com/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				models: [inlineModel("runtime-model"), inlineModel("runtime-model-codex")],
+			});
+		};
+		const reopen = async (saved: string) =>
+			start({
+				...authed(),
+				extensions: [siblingExtension],
+				sessionManager: await openSaved([saved]),
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels: ["runtime-model"] }),
+			});
+		expect(modelKey((await reopen(RUNTIME)).session.model)).toBe(RUNTIME);
+		const sibling = "runtime-provider/runtime-model-codex";
+		await expect(reopen(sibling)).rejects.toThrow(`Could not restore model ${sibling}`);
+	});
+
 	test("lets a child task spawn a model agent inherited from its parent", async () => {
 		const bundledTask = getBundledAgent("task");
 		if (!bundledTask) throw new Error("Expected bundled task agent");
@@ -682,19 +900,26 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	test("advances past a disabled first selector to an enabled discovery-backed model", async () => {
-		// The disabled model sits in the static catalog; matching it must not short-circuit the
-		// deferred discovery refresh that makes the second selector reachable.
-		const { fetch, calls } = await discoveryProviders({ gateway: ["http://127.0.0.1:9995", "dynamic-model"] });
-		const { session, modelFallbackMessage } = await start({
-			...authed([], { fetch }),
-			settings: Settings.isolated({ disabledProviders: ["anthropic"] }),
-			modelPattern: [SONNET, "gateway/dynamic-model"],
-		});
-		expect(calls.gateway).toBeGreaterThan(0);
-		expect(modelKey(session.model)).toBe("gateway/dynamic-model");
-		expect(modelFallbackMessage).toBeUndefined();
-	});
+	test.each([
+		{ exclusion: "a disabled provider", values: { disabledProviders: ["anthropic"] }, taskDepth: 0 },
+		{ exclusion: "the enabledModels scope", values: { enabledModels: ["gateway/dynamic-model"] }, taskDepth: 1 },
+	])(
+		"advances past a first selector excluded by $exclusion to an enabled discovery-backed model",
+		async ({ values, taskDepth }) => {
+			// The excluded model sits in the static catalog; matching it must not short-circuit the
+			// deferred discovery refresh that makes the second selector reachable.
+			const { fetch, calls } = await discoveryProviders({ gateway: ["http://127.0.0.1:9995", "dynamic-model"] });
+			const { session, modelFallbackMessage } = await start({
+				...authed([], { fetch }),
+				settings: Settings.isolated(values),
+				taskDepth,
+				modelPattern: [SONNET, "gateway/dynamic-model"],
+			});
+			expect(calls.gateway).toBeGreaterThan(0);
+			expect(modelKey(session.model)).toBe("gateway/dynamic-model");
+			expect(modelFallbackMessage).toBeUndefined();
+		},
+	);
 
 	test.each([
 		{
