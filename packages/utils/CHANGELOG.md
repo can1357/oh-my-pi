@@ -5,6 +5,7 @@
 
 ### Added
 
+- Added `isProjectTrusted()`, `distrustProject()` and `configBaseDir()`
 - Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed

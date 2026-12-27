@@ -1343,6 +1343,8 @@ export class SessionManager {
 	#recapJournalPath: string | undefined;
 
 	#sessionId = "";
+	/** Ids this conversation had before {@link #moveOffSessionFile} gave it a new one; see {@link continuesSession}. */
+	#movedOffSessionIds: string[] = [];
 	/**
 	 * Parent-derived sibling family candidate stashed by the Task executor once
 	 * the child session exists. Session-scoped and non-persisted: the header
@@ -1867,6 +1869,7 @@ export class SessionManager {
 		const from = this.#sessionFile as string;
 		const previousSessionId = this.#sessionId;
 		const timestamp = nowIso();
+		this.#movedOffSessionIds.push(previousSessionId);
 		this.#sessionId = mintSessionId();
 		this.#taskSiblingCandidate = undefined;
 		const to = path.join(path.dirname(from), `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
@@ -2754,6 +2757,7 @@ export class SessionManager {
 			this.#rememberSessionStorageDir(this.#sessionDir);
 		}
 		this.#sessionId = options?.sessionId ?? mintSessionId();
+		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = undefined;
 		this.#titleSource = undefined;
@@ -2817,6 +2821,7 @@ export class SessionManager {
 		this.#header = header;
 		this.#entries = entries;
 		this.#cold = undefined;
+		if (header.id !== this.#sessionId) this.#movedOffSessionIds = [];
 		this.#sessionId = header.id;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
@@ -3469,6 +3474,7 @@ export class SessionManager {
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
+		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		this.#expectedDiskSize = null;
@@ -4370,6 +4376,14 @@ export class SessionManager {
 
 	getSessionId(): string {
 		return this.#sessionId;
+	}
+
+	/**
+	 * Whether this is still the conversation that had `sessionId`: the id is current, or a write conflict moved
+	 * the conversation to a new file and id since. False after a new, switched, forked or branched session.
+	 */
+	continuesSession(sessionId: string): boolean {
+		return sessionId === this.#sessionId || this.#movedOffSessionIds.includes(sessionId);
 	}
 
 	/**
@@ -5564,6 +5578,7 @@ export class SessionManager {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
 		}
 		this.#sessionId = newSessionId;
+		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;

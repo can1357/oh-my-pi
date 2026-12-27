@@ -40,6 +40,7 @@ import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
+import { LIVE_IDLE_RATIO, LIVE_MAX_MS } from "./live-frames";
 import {
 	hasShellJobTransport,
 	shellJobController,
@@ -245,10 +246,6 @@ const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 /** First `onTrace` poll of an embedded run, and the floor of its cadence. */
 const TRACE_POLL_MS = 80;
-/** Ceiling of the `onTrace` cadence; a live card still presents the native run between snapshots. */
-const TRACE_POLL_MAX_MS = 1_000;
-/** Idle time after a forwarded snapshot per unit of the time it took: keeps a growing trace near a 10% duty cycle. */
-const TRACE_POLL_IDLE_RATIO = 9;
 /** Distinguishes embedded shell runs that share an enclosing tool call ID. */
 let touchStepSeq = 0;
 
@@ -308,8 +305,9 @@ function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): Trac
  * bound to the run so a card presents the run itself; `stop()` takes the final one.
  *
  * Only changed units and journal records cross napi, but consumers can still
- * redact and publish the whole frame. Wait {@link TRACE_POLL_IDLE_RATIO} times
- * as long as forwarding took, between {@link TRACE_POLL_MS} and {@link TRACE_POLL_MAX_MS}.
+ * redact and publish the whole frame. Wait {@link LIVE_IDLE_RATIO} times
+ * as long as forwarding took, between {@link TRACE_POLL_MS} and {@link LIVE_MAX_MS}
+ * (a live card still presents the native run between snapshots).
  * When the trace is unchanged, double the interval up to the same ceiling.
  *
  * An invalid snapshot is logged once and skipped: the poll runs from a timer,
@@ -351,8 +349,8 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 				forward(version);
 			}
 		} finally {
-			const nextDelay = started === undefined ? delay * 2 : (performance.now() - started) * TRACE_POLL_IDLE_RATIO;
-			delay = Math.min(TRACE_POLL_MAX_MS, Math.max(TRACE_POLL_MS, nextDelay));
+			const nextDelay = started === undefined ? delay * 2 : (performance.now() - started) * LIVE_IDLE_RATIO;
+			delay = Math.min(LIVE_MAX_MS, Math.max(TRACE_POLL_MS, nextDelay));
 			timer = setTimeout(poll, delay);
 		}
 	};
