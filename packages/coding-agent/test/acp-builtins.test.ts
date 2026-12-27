@@ -176,6 +176,7 @@ function codexReport(now: number): UsageReport {
 
 const job = (id: string, label: string, extra: Partial<AsyncJobSnapshotItem> = {}): AsyncJobSnapshotItem => ({
 	id,
+	generation: 1,
 	type: "bash",
 	status: "running",
 	label,
