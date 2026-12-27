@@ -31,6 +31,8 @@ export async function generateTextReviewContextSummary(
 			disableReasoning: true,
 			maxTokens: 512,
 			signal: requestSignal,
+			// A one-off summary, not a turn of the live chat.
+			oneOff: true,
 		},
 	);
 	journal?.(message, sourceText);

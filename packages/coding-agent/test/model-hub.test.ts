@@ -123,6 +123,7 @@ function makeRegistry(models: () => Model[], overrides: RegistryOverrides = {}):
 	const getAll = overrides.getAll ?? models;
 	return {
 		refreshIfStale: overrides.refreshIfStale ?? (async () => false),
+		onCatalogLanded: () => () => {},
 		refreshProvider: overrides.refreshProvider ?? (async () => {}),
 		getError: () => undefined,
 		getAvailable: overrides.getAvailable ?? models,

@@ -52,7 +52,10 @@ export class DownloadAttributor {
 	readonly #now: () => number;
 	readonly #tabs = new Map<string, TabView>();
 	readonly #armed = new Map<string, Arming>();
-	readonly #owners = new Map<string, { owner: DownloadOwner; urls: string[]; finishedAt?: number }>();
+	readonly #owners = new Map<
+		string,
+		{ owner: DownloadOwner; urls: string[]; ended?: "interrupted" | "complete"; finishedAt?: number }
+	>();
 
 	constructor(now: () => number = Date.now) {
 		this.#now = now;
@@ -85,6 +88,11 @@ export class DownloadAttributor {
 		} else if (arming.holders.delete(holder) && arming.holders.size === 0) {
 			arming.idleSince = this.#now();
 		}
+	}
+
+	/** Whether `holder` keeps `tabKey` armed now: a wait or a run of its in flight. */
+	holds(tabKey: string, holder: number): boolean {
+		return this.#armed.get(tabKey)?.holders.has(holder) ?? false;
 	}
 
 	/** `holder` went away: it arms nothing any more. */
@@ -141,10 +149,19 @@ export class DownloadAttributor {
 		return false;
 	}
 
-	/** Item `itemKey` stopped running; its owner is kept a while for Chrome's late changes. */
-	finished(itemKey: string): void {
+	/**
+	 * Item `itemKey` changed to `state`. False for a change that tells its tab nothing new: any change of a completed
+	 * download (Chrome resends its size or end time), or a repeated interruption. Chrome can resume an interrupted
+	 * download, and the extension reads the item after Chrome reports the change, so a short resume may first show as
+	 * complete. The owner of an ended item is kept a while for Chrome's late changes.
+	 */
+	changed(itemKey: string, state: RelayDownloadItem["state"]): boolean {
 		const entry = this.#owners.get(itemKey);
-		if (entry && entry.finishedAt === undefined) entry.finishedAt = this.#now();
+		if (!entry) return true;
+		if (entry.ended === "complete" || entry.ended === state) return false;
+		entry.ended = state === "in_progress" ? undefined : state;
+		entry.finishedAt = entry.ended === undefined ? undefined : this.#now();
+		return true;
 	}
 
 	/**

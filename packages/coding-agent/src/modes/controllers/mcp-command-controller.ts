@@ -8,6 +8,7 @@ import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import type { SourceMeta } from "../../capability/types";
 import {
 	analyzeAuthError,
+	applyExaApiKeyEnv,
 	discoverOAuthEndpoints,
 	fetchResourceMetadataScopes,
 	loadAllMCPConfigs,
@@ -135,7 +136,7 @@ function describeServerRuntime(runtime: McpUpstreamStatus | undefined): string {
 /**
  * Sorted union of every known MCP server name: user and project config plus runtime-discovered servers.
  * `includeDisabledOnly` covers names only in `userConfig.disabledServers` (and built-in drops);
- * `includeDisabledConfigured` covers config entries with `enabled: false`. `preloaded` skips the config re-read.
+ * `includeDisabledConfigured` covers configured servers that are off. `preloaded` skips the config re-read.
  */
 export async function collectMcpServerNames(
 	ctx: InteractiveModeContext,
@@ -155,12 +156,13 @@ export async function collectMcpServerNames(
 		]);
 	}
 
-	const names = new Set<string>(includeDisabledOnly ? (userConfig.disabledServers ?? []) : []);
+	const overrideLists = mcpServerOverrideLists(userConfig);
+	const names = new Set<string>(includeDisabledOnly ? overrideLists.disabledServers : []);
 	for (const config of [userConfig, projectConfig]) {
 		const servers = config.mcpServers ?? {};
 		for (const name in servers) {
 			const server = servers[name];
-			if (server && (includeDisabledConfigured || server.enabled !== false)) names.add(name);
+			if (server && (includeDisabledConfigured || isMcpServerEnabled(name, server, overrideLists))) names.add(name);
 		}
 	}
 	if (ctx.mcpManager) {
@@ -693,7 +695,8 @@ export class MCPCommandController {
 			{ label: "Project level", path: projectPath, servers: projectConfig.mcpServers ?? {} },
 		];
 		const configServerNames = new Set(configured.flatMap(c => Object.keys(c.servers)));
-		const disabledServerNames = new Set(userConfig.disabledServers ?? []);
+		const overrideLists = mcpServerOverrideLists(userConfig);
+		const disabledServerNames = overrideLists.disabledServers;
 
 		const manager = this.#ctx.mcpManager;
 		// Servers `o2ctl mcp mount` connected for this process
@@ -739,7 +742,9 @@ export class MCPCommandController {
 
 		for (const { label, path, servers } of configured) {
 			const rows = Object.entries(servers).map(([name, config]) => {
-				const status = config.enabled === false ? fg("warning", " ◌ inactive") : statusOf(name);
+				const status = isMcpServerEnabled(name, config, overrideLists)
+					? statusOf(name)
+					: fg("warning", " ◌ inactive");
 				return `  ${fg("accent", name)}${status} ${fg("dim", `[${config.type ?? "stdio"}]`)}`;
 			});
 			section(label, ` (${shortenPath(path)}):`, rows);
@@ -839,7 +844,7 @@ export class MCPCommandController {
 				return;
 			}
 			const { config } = found;
-			if (config.enabled === false) {
+			if (found.disabled) {
 				this.#ctx.showError(`Server "${name}" is disabled. Run /mcp enable ${name} first.`);
 				return;
 			}
@@ -999,7 +1004,7 @@ export class MCPCommandController {
 				if (!options.silent) this.#ctx.showError(`Server "${name}" not found.`);
 				return;
 			}
-			if (found.config.enabled === false) {
+			if (found.disabled) {
 				if (!options.silent) this.#ctx.showError(`Server "${name}" is disabled. Run /mcp enable ${name} first.`);
 				return;
 			}
@@ -1078,10 +1083,14 @@ export class MCPCommandController {
 	async #connectEnabledMCPServer(name: string): Promise<void> {
 		const manager = this.#ctx.mcpManager;
 		if (!manager) return;
-		const { configs, sources } = await loadAllMCPConfigs(getProjectDir(), {
+		const { configs, sources, exaApiKeys } = await loadAllMCPConfigs(getProjectDir(), {
+			enableProjectConfig: cfgMcpEnableProjectConfig.get(this.#ctx.settings),
 			extensionRoots: this.#ctx.session.effectiveExtensionRoots,
 			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
+			settings: this.#ctx.settings,
+			authStorage: this.#ctx.session.modelRegistry.authStorage,
 		});
+		applyExaApiKeyEnv(exaApiKeys);
 		const config = configs[name];
 		if (!config) {
 			await this.#ctx.session.refreshMCPTools(manager.getTools());
@@ -1120,6 +1129,7 @@ export class MCPCommandController {
 			}),
 			extensionRoots: session.effectiveExtensionRoots,
 			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
+			settings: this.#ctx.settings,
 		});
 		this.#showMCPConnectionErrors(result.errors);
 	}
