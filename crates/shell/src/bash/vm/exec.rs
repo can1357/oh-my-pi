@@ -4549,7 +4549,7 @@ pub(super) fn inherited_jobs(vp: &Vproc, subshell: bool) -> super::proc::JobTabl
 	jobs.chld = 0;
 	jobs.subshell = subshell;
 	for job in &mut jobs.list {
-		if job.own() {
+		if job.origin == super::proc::JobOrigin::Own {
 			job.origin = super::proc::JobOrigin::Parent;
 		}
 	}

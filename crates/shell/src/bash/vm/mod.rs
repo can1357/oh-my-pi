@@ -1857,14 +1857,13 @@ impl Shell {
 			.map(|j| LiveJob { vpid: j.vpid, end: ends.entry(j.vpid).or_default().0.clone() })
 	}
 
-	/// The job `vpid` ended with `status` in the shell this one was forked
-	/// from: here it is now a finished job of its own.
+	/// The job `vpid` ended with `status` in the sibling shell that ran it:
+	/// here it is now a finished job to report and collect.
 	pub(crate) fn source_job_ended(&mut self, store: &mut dyn StateStore, vpid: Vpid, status: i32) {
 		let root = &mut self.procs[0];
 		if let Some(job) = root.jobs.by_vpid_mut(vpid)
-			&& job.origin == proc::JobOrigin::Source
+			&& job.in_sibling()
 		{
-			job.origin = proc::JobOrigin::Own;
 			job.state = proc::JobState::Done(status);
 			job.notified = false;
 			self.k.proc_exited(store, vpid, Some(root.vpid), status);

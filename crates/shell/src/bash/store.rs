@@ -616,9 +616,28 @@ impl Job {
 		}
 	}
 
-	/// It is a child of the shell that lists it.
+	/// The shell that lists it can collect it: a child of its own, or a
+	/// sibling's that ended and left its status here.
 	pub const fn own(&self) -> bool {
-		matches!(self.origin, JobOrigin::Own)
+		match self.origin {
+			JobOrigin::Own => true,
+			JobOrigin::Parent => false,
+			JobOrigin::Sibling => matches!(self.state, JobState::Done(_)),
+		}
+	}
+
+	/// It has not ended in the sibling shell that runs it: no vproc here to
+	/// wait for or to signal.
+	pub const fn in_sibling(&self) -> bool {
+		matches!(self.origin, JobOrigin::Sibling) && !self.own()
+	}
+
+	/// What a listing adds to a job that is not this shell's doing.
+	pub const fn owner_note(&self) -> &'static str {
+		match self.origin {
+			JobOrigin::Sibling => "  (sibling shell)",
+			JobOrigin::Own | JobOrigin::Parent => "",
+		}
 	}
 
 	/// `pid` names this job: its virtual pid or its program's OS pid.
@@ -1089,10 +1108,10 @@ pub enum JobOrigin {
 	/// The parent's: copied into a command substitution (or a `jobs` pipeline
 	/// stage). Never in the root shell's table.
 	Parent,
-	/// The shell's this one was forked from
-	/// ([`RestoreOpts::fork`](crate::bash::RestoreOpts::fork)): no vproc runs
-	/// it here.
-	Source,
+	/// A sibling's: the shell this one was forked from
+	/// ([`RestoreOpts::fork`](crate::bash::RestoreOpts::fork)) lists or runs
+	/// it.
+	Sibling,
 }
 
 /// A job's state (bash `JOB_STATE`).

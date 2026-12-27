@@ -9,9 +9,7 @@ use strum::IntoEnumIterator;
 
 use super::{Ctx, R, done};
 use crate::bash::{
-	ControlHandle, Platform, SigTarget, Signal, Vpid,
-	diag::Diag,
-	vm::proc::{JobOrigin, JobState},
+	ControlHandle, Platform, SigTarget, Signal, Vpid, diag::Diag, vm::proc::JobState,
 };
 
 /// What `kill` sends.
@@ -164,7 +162,7 @@ pub(super) fn target(
 			) {
 			return Err(TargetError::NoSuchJob);
 		}
-		if job.origin == JobOrigin::Source {
+		if job.in_sibling() {
 			let pid = job.pid().to_string();
 			return target(ctx, pid.as_bytes(), send, zsh);
 		}
@@ -189,12 +187,7 @@ pub(super) fn target(
 		.filter(|&p| p > 0)
 		.map(|p| ctx.k.pid_owner(p).unwrap_or_else(|| ctx.vp.vpid_of(p)))
 		// No vproc runs such a job here: the pid is its program's own.
-		.filter(|&v| {
-			ctx.vp
-				.jobs
-				.by_vpid(v)
-				.is_none_or(|j| j.origin != JobOrigin::Source)
-		});
+		.filter(|&v| ctx.vp.jobs.by_vpid(v).is_none_or(|j| !j.in_sibling()));
 	let live = named.filter(|&v| {
 		let st = ctx.k.proc_state(ctx.cx.store, v);
 		// `$!` of a job disowned before the scheduler adopted it is known

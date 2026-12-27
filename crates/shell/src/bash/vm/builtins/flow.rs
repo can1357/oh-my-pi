@@ -585,7 +585,7 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			} else {
 				// zsh `bin_fg`: silent under `posixbuiltins`.
 				if !zsh || !ctx.zsh_option(crate::bash::zshopt::ZshOpt::Posixbuiltins)? {
-					ctx.usage(format!("pid {pid} is not a child of this shell"));
+					not_a_child(ctx, pid);
 				}
 				status = 127;
 			}
@@ -593,10 +593,10 @@ pub fn wait(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			match super::jobs::spec(ctx, a) {
 				Ok(n) => {
 					if let Some(job) = ctx.vp.jobs.get(n)
-						&& job.origin == JobOrigin::Source
+						&& job.in_sibling()
 					{
 						let pid = job.pid();
-						ctx.usage(format!("pid {pid} is not a child of this shell"));
+						not_a_child(ctx, pid);
 						status = 127;
 						continue;
 					}
@@ -640,7 +640,7 @@ fn zsh_wait_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<Option<Vpid>, supe
 			.jobs
 			.get(n)
 			.filter(|j| !matches!(j.state, crate::bash::vm::proc::JobState::Done(_)))
-			.filter(|j| j.origin != JobOrigin::Source)
+			.filter(|j| !j.in_sibling())
 			.map(|j| j.vpid),
 		_ => None,
 	};
@@ -662,6 +662,17 @@ fn zsh_wait_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<Option<Vpid>, supe
 		}
 	}
 	Ok(found)
+}
+
+/// `wait` refuses `pid`: another shell's child, which that shell collects.
+fn not_a_child(ctx: &mut Ctx<'_, '_>, pid: u32) {
+	let sibling = ctx.vp.jobs.by_pid(pid).is_some_and(|j| j.in_sibling());
+	let owner = if sibling {
+		"; a sibling shell runs it"
+	} else {
+		""
+	};
+	ctx.usage(format!("pid {pid} is not a child of this shell{owner}"));
 }
 
 /// Whether `pid` is a child this shell can wait for: a job of its own, a
@@ -772,7 +783,7 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 				None => super::jobs::spec(ctx, a)
 					.ok()
 					.and_then(|n| ctx.vp.jobs.get(n))
-					.filter(|j| j.origin != JobOrigin::Source)
+					.filter(|j| !j.in_sibling())
 					.map(|j| j.vpid),
 			};
 			match found {

@@ -224,6 +224,7 @@ pub fn format_job(vp: &Vproc, number: u32, how: JobLine, platform: Platform) -> 
 	}
 	line.extend_from_slice(format!("{word:<w$}", w = len + 2).as_bytes());
 	line.extend_from_slice(&job.text);
+	line.extend_from_slice(job.owner_note().as_bytes());
 	line.push(b'\n');
 	Some(line)
 }

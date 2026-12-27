@@ -1100,7 +1100,7 @@ impl Shell {
 			} else if status.is_none() {
 				let job = self.procs[0].jobs.by_vpid_mut(vpid);
 				if fork && let Some(job) = job {
-					job.origin = JobOrigin::Source;
+					job.origin = JobOrigin::Sibling;
 					self.k.root.write(cx.store, Change::Del(Key::Proc(vpid)));
 					continue;
 				}

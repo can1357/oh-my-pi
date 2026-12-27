@@ -1499,7 +1499,10 @@ async fn fork_lists_the_jobs_the_busy_shell_still_runs() {
 	run_ok(&shell, "serve() { sleep 60; }; serve api & /bin/sleep 60 &").await;
 	let owner = run_held(&shell, ":", &gate).await;
 	for (command, expected) in [
-		("jobs | grep -c Running", "2\n"),
+		("jobs | grep -c 'Running .* &  (sibling shell)$'", "2\n"),
+		("emulate zsh; jobs | grep -c 'running .*  (sibling shell)$'", "2\n"),
+		("sleep 0 & jobs %3 | grep -q sibling; echo $?", "1\n"),
+		("m=$(wait %1 2>&1; wait $! 2>&1); echo \"$m\" | grep -c 'a sibling shell runs it$'", "2\n"),
 		("wait %1 2> /dev/null; echo $?", "127\n"),
 		("wait $! 2> /dev/null; echo $?", "127\n"),
 		("wait -n %1 2> /dev/null; echo $?", "127\n"),
@@ -1562,7 +1565,13 @@ async fn nested_fork_follows_the_shell_that_runs_the_job() {
 	let dir = tempfile::tempdir().unwrap();
 	let shell = Shell::new(None);
 	let cwd = quote_arg(&dir.path().to_string_lossy());
-	run_ok(&shell, &format!("cd {cwd}; (while [ ! -e go ]; do sleep 0.01; done; exit 3) &")).await;
+	run_ok(
+		&shell,
+		&format!(
+			"cd {cwd}; serve() {{ while [ ! -e go ]; do sleep 0.01; done; return 3; }}; serve &"
+		),
+	)
+	.await;
 	let fork = shell.fork();
 	assert_eq!(run_ok(&fork, "jobs | grep -c Running").await, "1\n");
 	let nested = fork.fork();
@@ -1570,13 +1579,13 @@ async fn nested_fork_follows_the_shell_that_runs_the_job() {
 		Duration::from_secs(5),
 		run_ok(
 			&nested,
-			"jobs | grep -c Running; : > go; while jobs | grep -q Running; do sleep 0.01; done; wait \
-			 %1; echo $?",
+			"jobs | grep -c Running; : > go; while jobs | grep -q Running; do sleep 0.01; done; jobs \
+			 | grep -c 'Exit 3 .*  (sibling shell)$'; wait %1; echo $?",
 		),
 	)
 	.await
 	.expect("the job never ended for the nested fork");
-	assert_eq!(seen, "1\n3\n");
+	assert_eq!(seen, "1\n1\n3\n");
 	assert_eq!(run_ok(&shell, "wait %1; echo $?").await, "3\n");
 }
 

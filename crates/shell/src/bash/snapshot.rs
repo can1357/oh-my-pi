@@ -67,7 +67,7 @@ pub struct RestoreOpts {
 	/// image next to each other would otherwise draw the same numbers.
 	pub reseed_random: bool,
 	/// The shell the image came from still runs its jobs: list them as
-	/// [`JobOrigin::Source`](crate::bash::store::JobOrigin::Source) instead of
+	/// [`JobOrigin::Sibling`](crate::bash::store::JobOrigin::Sibling) instead of
 	/// losing them.
 	pub fork:          bool,
 }

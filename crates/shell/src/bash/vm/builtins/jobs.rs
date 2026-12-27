@@ -19,7 +19,7 @@ use crate::bash::{
 		exec::push_script,
 		expand::Stop,
 		jobctl,
-		proc::{Job, JobLookup, JobOrigin, JobState, LastBg, ScriptKind},
+		proc::{Job, JobLookup, JobState, LastBg, ScriptKind},
 		quote,
 	},
 };
@@ -157,6 +157,7 @@ fn print_job(ctx: &mut Ctx<'_, '_>, number: u32, form: Form, show: &Show<'_>) {
 		line.extend_from_slice(&dirstack::polite(show.home, &job.wd, false));
 		line.push(b')');
 	}
+	line.extend_from_slice(job.owner_note().as_bytes());
 	line.push(b'\n');
 	ctx.out(&line);
 	if let Some(job) = ctx.vp.jobs.get_mut(number) {
@@ -223,7 +224,7 @@ pub fn jobs(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 				Some(true) => matches!(j.state, JobState::Stopped(_)),
 				Some(false) => j.state == JobState::Running,
 			})
-			.filter(|j| !(waitable && j.origin == JobOrigin::Source))
+			.filter(|j| !(waitable && j.in_sibling()))
 			.map(|j| j.number)
 			.collect();
 		if matches!(form, Form::Long | Form::Pids) {
