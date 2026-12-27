@@ -91,11 +91,8 @@ function activityRows(): AgentActivityRow[] {
 	}));
 }
 
-test("Clear search restores the roster and activity results on their respective tabs", async () => {
-	await using ui = await nativeShell();
-	const agents = roster();
-	const activity = activityRows();
-	ui.shell.overlays.show(() => (
+function hub(agents: AgentRecordLike[], activity: AgentActivityRow[]) {
+	return (
 		<AgentHub
 			registry={{ list: () => agents, get: id => agents.find(agent => agent.id === id), onChange: () => () => {} }}
 			observers={{ getSessions: () => [], getSession: () => undefined, onChange: () => () => {} }}
@@ -112,7 +109,14 @@ test("Clear search restores the roster and activity results on their respective 
 			rows={() => 30}
 			onDone={() => {}}
 		/>
-	));
+	);
+}
+
+test("Clear search restores the roster and activity results on their respective tabs", async () => {
+	await using ui = await nativeShell();
+	const agents = roster();
+	const activity = activityRows();
+	ui.shell.overlays.show(() => hub(agents, activity));
 	const picker = ui.node("picker");
 	const shown = (): TspPickerProps => ui.node("picker").p;
 	for (const tab of ["agents", "activity"]) {
@@ -126,4 +130,19 @@ test("Clear search restores the roster and activity results on their respective 
 		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "clear" });
 		expect(shown().items!.map(item => item.id)).toEqual(initial);
 	}
+});
+
+test("The agents filter takes 1 and 2 as text, and they switch sections again once it closes", async () => {
+	await using ui = await nativeShell();
+	const agents = ["Worker-10", "Worker-20", "Worker-12"].map(id => agent(id));
+	ui.shell.overlays.show(() => hub(agents, []));
+	const shown = (): TspPickerProps => ui.node("picker").p;
+	ui.type("/");
+	for (const char of "Worker-12") ui.type(char);
+	expect(shown().tab).toBe("agents");
+	expect(shown().query).toBe("Worker-12");
+	expect(shown().items!.map(item => item.id)).toEqual(["Worker-12"]);
+	ui.type("\r");
+	ui.type("2");
+	expect(shown().tab).toBe("activity");
 });

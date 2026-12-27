@@ -742,7 +742,6 @@ export function AgentHub<T extends AgentRecordLike>(
 	};
 
 	const onAgentsKey = (key: KeyEvent): boolean => {
-		if (filter.editing) return onFilterKey(key);
 		if (matchesSelectCancel(key)) {
 			if (filter.text) {
 				filter.text = "";
@@ -822,6 +821,7 @@ export function AgentHub<T extends AgentRecordLike>(
 			return true;
 		}
 		if (section === "activity" && search.editing) return onSearchKey(key);
+		if (section === "agents" && filter.editing) return onFilterKey(key);
 		if (key.id === "1") {
 			switchSection("agents");
 			return true;
