@@ -1,0 +1,5 @@
+// Antigravity CLI checkpoints only at completed turn ends (`executions > 0`), so
+// mid-turn forks cannot restore a checkpoint and always fall back to cold replay.
+on-api "antigravity-acp" {
+	side-turn-cache "turn-end"
+}

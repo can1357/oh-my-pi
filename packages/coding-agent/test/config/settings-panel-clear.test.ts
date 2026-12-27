@@ -2,6 +2,7 @@ import { afterAll, expect, it } from "bun:test";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
 import { createPluginSettingsHost } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/settings-host";
+import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -46,4 +47,20 @@ it("clearing a settings-panel text field removes the key from config.yml so its 
 	expect(cfgSearxngEndpoint.get(settings)).toBe("https://env.example");
 	await settings.flush();
 	expect(await readYaml(box.configPath)).toEqual({ temperature: 0.4 });
+});
+
+it("a value saved or reset in the settings panel replaces a session override", async () => {
+	await writeYaml(box.configPath, { temperature: 0.4 });
+	await Settings.init({ cwd: box.cwd, agentDir: box.agentDir });
+	const host = createSettingsHost();
+
+	cfgExtendedContext.override(settings, false);
+	host.set("extendedContext", true);
+	expect(cfgExtendedContext.get(settings)).toBe(true);
+	await settings.flush();
+	expect(await readYaml(box.configPath)).toEqual({ temperature: 0.4, extendedContext: true });
+
+	cfgExtendedContext.override(settings, true);
+	host.unset("extendedContext");
+	expect(cfgExtendedContext.get(settings)).toBe(false);
 });

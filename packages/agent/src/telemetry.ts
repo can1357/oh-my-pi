@@ -1951,7 +1951,11 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 				// Clear first so a previous attempt's `retry-after` can never be
 				// reused for a later failure that arrived without headers.
 				capturedHeaders = undefined;
-				const message = await complete(model, ctx, { ...options, onResponse: captureOnResponse });
+				const message = await complete(model, ctx, {
+					...options,
+					oneOff: options.oneOff ?? true,
+					onResponse: captureOnResponse,
+				});
 				onAttempt?.(message);
 				return message;
 			};
@@ -2075,7 +2079,9 @@ export function finishExecuteToolSpan(
 		errorType = status === "error" && error ? errorName || "Error" : STATUS_ERROR_TYPE[status];
 		span.setAttribute(GenAIAttr.ErrorType, errorType);
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);
-		const msg = errorMessage ?? options.errorMessage ?? errorType;
+		// The fallback message can be the tool's entire first result block, not an exception.
+		const msg =
+			errorMessage ?? (telemetry?.contentCapture === "full" ? options.errorMessage : undefined) ?? errorType;
 		span.setStatus({ code: SPAN_STATUS_ERROR, message: msg });
 	} else {
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);

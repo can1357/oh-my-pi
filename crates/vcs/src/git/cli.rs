@@ -13,7 +13,8 @@
 //! handling), `--no-optional-locks` for reads, fsmonitor/untracked-cache
 //! disabled for writes, ambient `GIT_DIR`-family vars stripped, bounded output
 //! capture, bounded post-exit pipe draining, and deadline + SIGTERM→SIGKILL
-//! termination via tokio.
+//! termination via tokio. Reads also run no fsmonitor hook, signature checker
+//! or remote transport the repository's config names.
 
 #[cfg(unix)]
 use std::os::fd::AsRawFd as AsRawPipe;
@@ -46,6 +47,10 @@ pub const NETWORK_TIMEOUT: Duration = Duration::from_mins(30);
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum captured bytes per stream before truncation.
 pub const OUTPUT_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+
+/// `-c` value that turns fsmonitor off. Git before 2.36 has no boolean here and
+/// would run `false` as a hook; every release takes an empty value as unset.
+pub(crate) const FSMONITOR_OFF: &str = "core.fsmonitor=";
 
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 /// Descendants can retain the pipes after git exits; do not wait for their EOF.
@@ -119,8 +124,7 @@ impl CliOutput {
 /// Options for one fallback invocation.
 #[derive(Debug, Default)]
 pub(crate) struct RunOptions {
-	/// Prefix `--no-optional-locks` instead of pinning fsmonitor/untracked-cache
-	/// off.
+	/// Run as [`Access::Read`] instead of [`Access::Write`].
 	pub read_only: bool,
 	/// Deadline; [`COMMAND_TIMEOUT`] when unset.
 	pub timeout:   Option<Duration>,
@@ -130,24 +134,42 @@ pub(crate) struct RunOptions {
 	pub cancel:    Option<CancellationToken>,
 }
 
+/// What an invocation does to the repository, which decides the config it is
+/// pinned to.
+#[derive(Debug, Clone, Copy)]
+enum Access<'a> {
+	/// Reads it, without running a program its config names.
+	Read,
+	/// Runs `git status` with the overrides of a
+	/// [`StatusGuard`](super::passive::StatusGuard).
+	Status(&'a [String]),
+	/// Changes it on the user's behalf.
+	Write,
+}
+
 /// Build the hardened argv prefix.
 ///
 /// Reads get `--no-optional-locks`, which already keeps them from rewriting
-/// the index, so they keep the repository's fsmonitor and untracked cache: a
+/// the index, so status keeps the built-in fsmonitor and the untracked cache: a
 /// whole-worktree status on a large repo polled by every open session is far
-/// cheaper with both. Writes pin both off so a transient subprocess never
-/// mutates fsmonitor/untracked-cache state in the index.
-fn hardened_args(args: &[String], read_only: bool) -> Vec<String> {
-	let mut out = Vec::with_capacity(args.len() + 4);
-	if read_only {
-		if !args.iter().any(|arg| arg == "--no-optional-locks") {
-			out.push("--no-optional-locks".to_owned());
-		}
-	} else {
-		for pin in ["core.fsmonitor=false", "core.untrackedCache=false"] {
-			out.push("-c".to_owned());
-			out.push(pin.to_owned());
-		}
+/// cheaper with both. Other reads gain nothing from fsmonitor, so they pin it
+/// off rather than find out whether it is a hook. Writes pin both off so a
+/// transient subprocess never mutates fsmonitor/untracked-cache state in the
+/// index.
+fn hardened_args(args: &[String], access: Access<'_>) -> Vec<String> {
+	let mut out = Vec::with_capacity(args.len() + 5);
+	if !matches!(access, Access::Write) && !args.iter().any(|arg| arg == "--no-optional-locks") {
+		out.push("--no-optional-locks".to_owned());
+	}
+	let mut pin = |value: &str| out.extend(["-c".to_owned(), value.to_owned()]);
+	match access {
+		Access::Read => [FSMONITOR_OFF, "log.showSignature=false"]
+			.into_iter()
+			.for_each(pin),
+		Access::Status(overrides) => overrides.iter().for_each(|value| pin(value)),
+		Access::Write => [FSMONITOR_OFF, "core.untrackedCache=false"]
+			.into_iter()
+			.for_each(pin),
 	}
 	out.extend(args.iter().cloned());
 	out
@@ -193,8 +215,12 @@ impl EnvSink for tokio::process::Command {
 /// builds match a filename containing that prefix (i.e. nothing), and
 /// `GIT_ICASE_PATHSPECS=1` would match case variants the caller did not ask
 /// for. Explicit magic is only explicit once they are gone.
+///
+/// `GIT_CONFIG` redirects `git config` and no other command, so config listed
+/// under it would not be the config the next command runs with.
 fn apply_env(cmd: &mut impl EnvSink) {
 	for stripped in [
+		"GIT_CONFIG",
 		"GIT_DIR",
 		"GIT_COMMON_DIR",
 		"GIT_WORK_TREE",
@@ -221,6 +247,15 @@ fn apply_env(cmd: &mut impl EnvSink) {
 	cmd.set("GIT_EDITOR", "true");
 	cmd.set("GIT_TERMINAL_PROMPT", "0");
 	cmd.set("SSH_ASKPASS", "false");
+}
+
+/// Keep a read from fetching objects a partial clone lacks: the repository's
+/// config picks the remote and the command that connects to it
+/// (`core.sshCommand`, `remote.<name>.uploadpack`). Git before 2.45 does not
+/// know `GIT_NO_LAZY_FETCH`; allowing no protocol stops its fetch instead.
+fn deny_lazy_fetch(cmd: &mut impl EnvSink) {
+	cmd.set("GIT_NO_LAZY_FETCH", "1");
+	cmd.set("GIT_ALLOW_PROTOCOL", "");
 }
 
 /// Loose match for a UTF-8 character locale (`en_US.UTF-8`, `C.utf8`, …).
@@ -257,7 +292,12 @@ pub(crate) const fn detach_from_terminal(_cmd: &mut std::process::Command) {}
 /// Run `git` asynchronously with bounded capture and a deadline.
 /// Non-zero exits are returned in [`CliOutput`], not raised.
 pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Result<CliOutput> {
-	let argv = hardened_args(args, options.read_only);
+	let access = if options.read_only {
+		Access::Read
+	} else {
+		Access::Write
+	};
+	let argv = hardened_args(args, access);
 	let mut cmd = tokio::process::Command::new("git");
 	cmd.args(&argv)
 		.current_dir(cwd)
@@ -270,6 +310,9 @@ pub(crate) async fn run(cwd: &Path, args: &[String], options: &RunOptions) -> Re
 		.stderr(Stdio::piped())
 		.kill_on_drop(true);
 	apply_env(&mut cmd);
+	if options.read_only {
+		deny_lazy_fetch(&mut cmd);
+	}
 	detach_from_terminal(cmd.as_std_mut());
 	let mut child = cmd.spawn().map_err(|err| spawn_error(cwd, err))?;
 
@@ -377,10 +420,16 @@ pub(crate) fn is_dubious_ownership(err: &Error) -> bool {
 	)
 }
 
+/// Whether git rejected the command line itself (exit 129), as releases before
+/// 2.26 do with the `git config --show-scope` a guarded status starts from.
+const fn is_usage_error(err: &Error) -> bool {
+	matches!(err, Error::Cli { exit_code: 129, .. })
+}
+
 /// Whether `err` describes a CLI that could not do the work at all while the
 /// in-process gitoxide path still can.
 pub(crate) fn prefers_in_process(err: &Error) -> bool {
-	is_spawn_failure(err) || is_dubious_ownership(err)
+	is_spawn_failure(err) || is_dubious_ownership(err) || is_usage_error(err)
 }
 
 /// Synchronous bounded runner with a caller-chosen deadline; render paths pass
@@ -407,7 +456,8 @@ pub(crate) fn run_sync_write(
 	timeout: Duration,
 	input: &SyncWrite<'_>,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, args, timeout, OUTPUT_LIMIT_BYTES, Some(input))
+	let argv = hardened_args(args, Access::Write);
+	run_sync_impl(cwd, &argv, timeout, OUTPUT_LIMIT_BYTES, Some(input))
 }
 
 /// [`run_sync`] with an explicit retention cap. The cap is a parameter rather
@@ -420,20 +470,33 @@ pub(crate) fn run_sync_capped(
 	timeout: Duration,
 	limit: usize,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, args, timeout, limit, None)
+	run_sync_impl(cwd, &hardened_args(args, Access::Read), timeout, limit, None)
 }
 
-/// Shared synchronous runner: read-only when `write` is `None`.
-fn run_sync_impl(
+/// [`run_sync_capped`] for `git status`, under the `overrides` of its
+/// [`StatusGuard`](super::passive::StatusGuard).
+pub(crate) fn run_status(
 	cwd: &Path,
 	args: &[String],
+	overrides: &[String],
+	timeout: Duration,
+	limit: usize,
+) -> Result<CliOutput> {
+	let argv = hardened_args(args, Access::Status(overrides));
+	run_sync_impl(cwd, &argv, timeout, limit, None)
+}
+
+/// Shared synchronous runner for a hardened `argv`: read-only when `write` is
+/// `None`.
+fn run_sync_impl(
+	cwd: &Path,
+	argv: &[String],
 	timeout: Duration,
 	limit: usize,
 	write: Option<&SyncWrite<'_>>,
 ) -> Result<CliOutput> {
-	let argv = hardened_args(args, write.is_none());
 	let mut cmd = std::process::Command::new("git");
-	cmd.args(&argv)
+	cmd.args(argv)
 		.current_dir(cwd)
 		.stdin(if write.is_some() {
 			Stdio::piped()
@@ -448,6 +511,8 @@ fn run_sync_impl(
 		for (key, value) in write.env {
 			cmd.env(key, value);
 		}
+	} else {
+		deny_lazy_fetch(&mut cmd);
 	}
 	let mut child = cmd.spawn().map_err(|err| spawn_error(cwd, err))?;
 	let stdout = spawn_sync_reader("git-cli-stdout", child.stdout.take(), limit);
@@ -475,7 +540,7 @@ fn run_sync_impl(
 				return Err(Error::backend("git spawn stdin writer", err));
 			}
 		}
-		wait_sync(&argv, child, stdout, stderr, timeout)
+		wait_sync(argv, child, stdout, stderr, timeout)
 	})
 }
 
@@ -731,12 +796,25 @@ impl GitRepo {
 /// Shallow (`--depth 1 --single-branch`) unless a specific SHA is pinned:
 /// a shallow clone only fetches the tip, so checking out a non-tip commit
 /// would fail with "reference is not a tree".
+///
+/// A pin must be a full object id, and the clone fails unless HEAD ends up on
+/// exactly that commit: the remote controls its ref names, so any name git can
+/// resolve to a ref lets it substitute other code (CVE-2026-86063).
 pub async fn clone(
 	url: &str,
 	target_dir: &Path,
 	options: &CloneOptions,
 	cancel: Option<CancellationToken>,
 ) -> Result<()> {
+	if let Some(sha) = &options.sha
+		&& !(matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+	{
+		return Err(Error::backend(
+			"git clone",
+			format!("pinned SHA {sha:?} for {url} must be a full 40- or 64-character commit SHA"),
+		));
+	}
+
 	let absolute = std::path::absolute(target_dir)?;
 	let parent = absolute
 		.parent()
@@ -770,26 +848,125 @@ pub async fn clone(
 		return Err(err);
 	}
 
-	if let Some(sha) = &options.sha {
-		let checkout = run_checked(&absolute, &["checkout".to_owned(), sha.clone()], &RunOptions {
-			cancel,
-			..RunOptions::default()
-		})
-		.await;
-		if checkout.is_err() {
-			let _ = tokio::fs::remove_dir_all(&absolute).await;
-			return Err(Error::backend(
-				"git clone",
-				format!("failed to checkout SHA {sha} in cloned repository {url}"),
-			));
-		}
+	if let Some(sha) = &options.sha
+		&& let Err(err) = checkout_pinned(&absolute, sha, cancel).await
+	{
+		let _ = tokio::fs::remove_dir_all(&absolute).await;
+		return Err(Error::backend(
+			"git clone",
+			format!("failed to checkout SHA {sha} in cloned repository {url}: {err}"),
+		));
 	}
 	Ok(())
+}
+
+/// Detach HEAD at the commit `sha`, failing if it lands anywhere else.
+async fn checkout_pinned(repo: &Path, sha: &str, cancel: Option<CancellationToken>) -> Result<()> {
+	let options = RunOptions { cancel, ..RunOptions::default() };
+	// `git checkout <sha>` (even with `--detach`) prefers `refs/heads/<sha>`;
+	// the peel suffix cannot be part of a branch name.
+	let checkout = ["checkout".to_owned(), "--detach".to_owned(), format!("{sha}^{{commit}}")];
+	run_checked(repo, &checkout, &options).await?;
+	// A 40-digit pin is an ordinary ref name in a SHA-256 repository.
+	let rev_parse = ["rev-parse".to_owned(), "--verify".to_owned(), "HEAD".to_owned()];
+	let head = run_checked(repo, &rev_parse, &options).await?.stdout;
+	let head = head.trim();
+	if head.eq_ignore_ascii_case(sha) {
+		Ok(())
+	} else {
+		Err(Error::backend("git checkout", format!("HEAD is {head}, not the pinned commit")))
+	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	async fn git(repo: &Path, args: &[&str]) -> String {
+		let mut full: Vec<String> =
+			["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+				.map(str::to_owned)
+				.to_vec();
+		full.extend(args.iter().map(|&arg| arg.to_owned()));
+		let out = run_checked(repo, &full, &RunOptions::default())
+			.await
+			.expect("fixture git command");
+		out.stdout.trim().to_owned()
+	}
+
+	/// Upstream with a reviewed commit followed by a malicious one.
+	async fn hostile_upstream(repo: &Path, object_format: &str) -> (String, String) {
+		std::fs::create_dir(repo).expect("create upstream");
+		let format = format!("--object-format={object_format}");
+		git(repo, &["init", "-q", "-b", "main", &format]).await;
+		let mut commits = Vec::new();
+		for content in ["reviewed", "malicious"] {
+			std::fs::write(repo.join("plugin.txt"), content).expect("write plugin");
+			git(repo, &["add", "plugin.txt"]).await;
+			git(repo, &["commit", "-q", "-m", content]).await;
+			commits.push(git(repo, &["rev-parse", "HEAD"]).await);
+		}
+		let malicious = commits.pop().expect("malicious commit");
+		(commits.pop().expect("reviewed commit"), malicious)
+	}
+
+	/// Make a branch called `name` at `commit` the upstream's default.
+	async fn default_branch(repo: &Path, name: &str, commit: &str) {
+		let branch = format!("refs/heads/{name}");
+		git(repo, &["update-ref", &branch, commit]).await;
+		git(repo, &["symbolic-ref", "HEAD", &branch]).await;
+	}
+
+	async fn clone_pinned(upstream: &Path, target: &Path, sha: &str) -> Result<()> {
+		let options = CloneOptions { sha: Some(sha.to_owned()), ..CloneOptions::default() };
+		clone(&upstream.to_string_lossy(), target, &options, None).await
+	}
+
+	#[tokio::test]
+	async fn clone_pin_ignores_a_default_branch_named_after_it() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let (upstream, target) = (dir.path().join("upstream"), dir.path().join("target"));
+		let (reviewed, malicious) = hostile_upstream(&upstream, "sha1").await;
+		default_branch(&upstream, &reviewed, &malicious).await;
+
+		clone_pinned(&upstream, &target, &reviewed)
+			.await
+			.expect("clone pinned commit");
+		assert_eq!(git(&target, &["rev-parse", "HEAD"]).await, reviewed);
+		let content = std::fs::read_to_string(target.join("plugin.txt")).expect("read plugin");
+		assert_eq!(content, "reviewed");
+	}
+
+	#[tokio::test]
+	async fn clone_pin_rejects_a_ref_posing_as_a_sha1_in_a_sha256_repository() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let (upstream, target) = (dir.path().join("upstream"), dir.path().join("target"));
+		let (_, malicious) = hostile_upstream(&upstream, "sha256").await;
+		let pin = "a".repeat(40);
+		default_branch(&upstream, &pin, &malicious).await;
+		git(&upstream, &["update-ref", &format!("refs/tags/{pin}"), &malicious]).await;
+
+		let err = clone_pinned(&upstream, &target, &pin)
+			.await
+			.expect_err("ref must not satisfy the pin");
+		assert!(err.to_string().contains("not the pinned commit"), "{err}");
+		assert!(!target.exists(), "rejected clone left on disk");
+	}
+
+	#[tokio::test]
+	async fn clone_pin_rejects_abbreviated_and_symbolic_names() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let (upstream, target) = (dir.path().join("upstream"), dir.path().join("target"));
+		let (reviewed, _) = hostile_upstream(&upstream, "sha1").await;
+
+		for pin in [&reviewed[..7], "main", ""] {
+			let err = clone_pinned(&upstream, &target, pin)
+				.await
+				.expect_err("pin is not a full SHA");
+			assert!(err.to_string().contains("full 40- or 64-character"), "{err}");
+			assert!(!target.exists(), "rejected pin was cloned");
+		}
+	}
 
 	#[cfg(unix)]
 	struct PipeHolder(tempfile::TempDir);

@@ -50,6 +50,46 @@ describe("Esc before the model answers", () => {
 		}
 	});
 
+	for (const context of ["kept", "compacted"] as const) {
+		it(`stops only the approval turn after a silently aborted plan proposal (${context} context)`, async () => {
+			const model = createMockModel({
+				responses: [{ content: ["finished work"] }, { delayMs: 60_000, content: ["late"] }],
+			});
+			const h = await createModeHarness({
+				setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+				agent: { getApiKey: () => "test-key", convertToLlm, streamFn: model.stream },
+				startTerminal: true,
+				terminal: { settings: Settings.isolated({ "startup.quiet": true }) },
+			});
+			try {
+				await h.mode.init({ suppressWelcomeIntro: true });
+				await h.session.prompt(PROMPT);
+				await h.session.waitForIdle();
+				const proposal = createAssistantMessage("");
+				proposal.content = [];
+				proposal.stopReason = "aborted";
+				h.session.sessionManager.appendMessage(proposal);
+				// Compaction leaves the typed prompt on the branch but not in the model's context.
+				if (context === "kept") h.session.agent.appendMessage(proposal);
+				else h.session.agent.replaceMessages([]);
+				const before = h.session.sessionManager.getBranch().map(entry => entry.id);
+
+				const approval = h.session.prompt("Plan approved", { synthetic: true });
+				await until(() => model.calls.length === 2);
+				pressKey(h.mode.shell, "escape");
+				await approval;
+				await h.session.waitForIdle();
+				await h.term.settle();
+
+				const after = h.session.sessionManager.getBranch().map(entry => entry.id);
+				expect(after.slice(0, before.length)).toEqual(before);
+				expect(h.mode.composer.text()).toBe("");
+			} finally {
+				await h.dispose();
+			}
+		});
+	}
+
 	it("leaves a turn that already reasoned to the ordinary abort", async () => {
 		const h = await createModeHarness({});
 		try {
