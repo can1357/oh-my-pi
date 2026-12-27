@@ -6,7 +6,7 @@ use bstr::BString;
 use serde::{Deserialize, Serialize};
 
 use super::state::Scope;
-pub use crate::bash::store::{Job, JobState};
+pub use crate::bash::store::{Job, JobOrigin, JobState};
 use crate::bash::{
 	Image,
 	event::{OriginChain, ResolvedKind, WaitKey},
@@ -485,7 +485,7 @@ impl JobTable {
 			control,
 			notified: false,
 			nohup: false,
-			inherited: false,
+			origin: JobOrigin::Own,
 			wd,
 			os_pid: None,
 		});
