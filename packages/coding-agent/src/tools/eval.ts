@@ -63,9 +63,11 @@ import { hasWaitTool } from "./wait";
 import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import { docTopicsReadable } from "./doc-topics";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { FileChanges } from "./file-changes";
-import { sessionLocalProtocolOptions } from "../internal-urls/context";
-import { resolveLocalUrlToPath } from "../internal-urls/local-protocol";
+import { InternalUrlRouter } from "../internal-urls";
+import { sessionResolveContext } from "../internal-urls/context";
 import { maybeWriteSnapshotHeader } from "./write-content";
 
 import { cfgEvalAutoProvision, cfgEvalToolsEnabled } from "../eval/settings";
@@ -139,34 +141,59 @@ const LIVE_UPDATE_INTERVAL_MS = 50;
 /** Minimum line count for auto-saving a failed inline eval cell to `local://` for patch-and-rerun. */
 const FAILED_EVAL_SAVE_MIN_LINES = 40;
 
-function countSourceLines(source: string): number {
-	if (source.length === 0) return 0;
-	const trimmed = source.endsWith("\n") ? source.slice(0, -1) : source;
-	return trimmed.split("\n").length;
+function hasAtLeastLines(source: string, minLines: number): boolean {
+	if (minLines <= 1) return source.length > 0;
+	const end = source.endsWith("\n") ? source.length - 1 : source.length;
+	let lines = 1;
+	for (let i = 0; i < end; i++) {
+		if (source.charCodeAt(i) === 10 && ++lines >= minLines) return true;
+	}
+	return false;
 }
+
+const FAILED_EVAL_SAVE_MAX_ATTEMPTS = 3;
 
 /**
  * Save a failed inline eval cell at or above {@link FAILED_EVAL_SAVE_MIN_LINES} to session-scoped `local://`
- * and pre-seed `EditStore` when in hashline mode so the model can patch and re-run via `%load`.
+ * via the normal `local://` locate checks and exclusive creation, pre-seeding `EditStore` in hashline mode
+ * so the model can patch and re-run via `%load`.
  */
 async function saveFailedEvalCell(
 	session: ToolSession,
 	language: EvalLanguage,
 	code: string,
 ): Promise<string | undefined> {
-	if (countSourceLines(code) < FAILED_EVAL_SAVE_MIN_LINES) return undefined;
+	if (!hasAtLeastLines(code, FAILED_EVAL_SAVE_MIN_LINES)) return undefined;
 	const ext = language === "python" ? "py" : "js";
-	const displayUrl = `local://eval-failed-${crypto.randomUUID().slice(0, 8)}.${ext}`;
-	try {
-		const absPath = resolveLocalUrlToPath(displayUrl, sessionLocalProtocolOptions(session));
-		await Bun.write(absPath, code);
-		const snapshotHeader = maybeWriteSnapshotHeader(session, absPath, code, displayUrl);
-		const target = snapshotHeader ?? displayUrl;
-		return `[saved to ${target} — fix with edit and re-run %load ${displayUrl}]`;
-	} catch (error) {
-		logger.debug("Failed to auto-save failed eval cell", { displayUrl, error });
-		return undefined;
+	const router = InternalUrlRouter.instance();
+	const resolveContext = sessionResolveContext(session);
+	for (let attempt = 0; attempt < FAILED_EVAL_SAVE_MAX_ATTEMPTS; attempt++) {
+		const displayUrl = `local://eval-failed-${crypto.randomUUID().slice(0, 8)}.${ext}`;
+		try {
+			const absPath = await router.locate(displayUrl, resolveContext, { create: true });
+			if (!absPath) return undefined;
+			await fs.mkdir(path.dirname(absPath), { recursive: true });
+			let handle: fs.FileHandle;
+			try {
+				handle = await fs.open(absPath, "wx");
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+				throw error;
+			}
+			try {
+				await handle.writeFile(code, "utf-8");
+			} finally {
+				await handle.close();
+			}
+			const snapshotHeader = maybeWriteSnapshotHeader(session, absPath, code, displayUrl);
+			const target = snapshotHeader ?? displayUrl;
+			return `[saved to ${target} — fix with edit and re-run %load ${displayUrl}]`;
+		} catch (error) {
+			logger.debug("Failed to auto-save failed eval cell", { displayUrl, error });
+			return undefined;
+		}
 	}
+	return undefined;
 }
 
 /** Model-facing eval description: core kernel surface plus one pointer per linked doc topic. */
@@ -210,6 +237,7 @@ interface ResolvedEvalCell extends PreparedEvalSource {
 	/** Timeout-clamp notice prefixed to every frame and the result. */
 	notice: string | undefined;
 	excludeWebP: boolean | undefined;
+	programmatic: boolean;
 	/** Aborts the run when the session tears down its eval executions. */
 	sessionAbort: AbortController;
 }
@@ -458,6 +486,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			backend,
 			notice,
 			excludeWebP,
+			programmatic: ctx?.programmatic === true,
 			sessionAbort: sessionAbortController,
 		};
 		const emitToolUpdate: EmitUpdate | undefined = onUpdate
@@ -835,7 +864,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			for (const promoted of shellNotices) {
 				if (!outputText.includes(promoted)) outputText += `\n\n${promoted}`;
 			}
-			if (failed && !aborted && cell.filename === undefined) {
+			if (failed && !aborted && !cell.programmatic && !cell.loadedFromFile) {
 				const savedHint = await saveFailedEvalCell(session, backend.id, cell.code);
 				if (savedHint) outputText += `\n\n${savedHint}`;
 			}

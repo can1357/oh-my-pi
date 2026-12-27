@@ -4,11 +4,7 @@
 
 ### Added
 
-- Failed inline `eval` cells with 40 or more lines are now automatically saved to `local://eval-failed-<id>.{py,js}` (with a pre-seeded `EditStore` snapshot tag in hashline mode) and include a one-line hint to fix with `edit` and re-run via `%load`. ([#24636](https://github.com/can1357/oh-my-pi/pull/24636) by [@Shra1V32](https://github.com/Shra1V32))
-
-### Removed
-
-- Removed the `aside.holdLatest` setting: mid-turn asides and Tern `/btw` notes no longer stick to the bottom of the transcript.
+- Failed inline `eval` cells with 40 or more lines are now automatically saved to `local://eval-failed-<id>.{py,js}` with a one-line hint so you can edit and rerun them via `%load` without reading first in hashline mode. ([#24636](https://github.com/can1357/oh-my-pi/pull/24636) by [@Shra1V32](https://github.com/Shra1V32))
 
 ### Changed
 
