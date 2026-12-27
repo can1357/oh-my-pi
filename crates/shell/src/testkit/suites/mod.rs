@@ -2,6 +2,43 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::{
+	bash::{ModeId, Script, ShellInit},
+	testkit::{FakeHost, Fault, MemFs, Rig, fault::skeleton_init, run_script},
+};
+
+/// Run `src` in zsh mode on `host` and return `(stdout, stderr, status)`.
+fn zsh_on(host: FakeHost, src: &str) -> (String, String, i32) {
+	let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+	let mut rig = Rig::new(host, init);
+	let status = rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
+	(
+		String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned(),
+		String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned(),
+		status,
+	)
+}
+
+/// Run `src` in zsh mode on a fresh [`FakeHost`].
+fn zsh(src: &str) -> (String, String, i32) {
+	zsh_on(FakeHost::new(), src)
+}
+
+/// Run `src` in zsh mode on a [`FakeHost`] backed by an empty [`MemFs`].
+fn zsh_mem(src: &str) -> (String, String, i32) {
+	zsh_on(FakeHost::new().with_fs(MemFs::new()), src)
+}
+
+/// Run `src` in default bash mode on a fresh [`FakeHost`].
+fn run(src: &str) -> (String, String, i32) {
+	let out = run_script(FakeHost::new(), src.as_bytes(), &[], Fault::None);
+	(
+		String::from_utf8_lossy(&out.stdout).into_owned(),
+		String::from_utf8_lossy(&out.stderr).into_owned(),
+		out.status,
+	)
+}
+
 /// The testkit fixture directory `sub` (`events`, `skeleton`): under the
 /// crate root for Cargo, the workspace-relative runfile for Bazel.
 fn fixtures(sub: &str) -> PathBuf {

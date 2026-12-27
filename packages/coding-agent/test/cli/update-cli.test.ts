@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { $ } from "bun";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -158,6 +159,110 @@ describe("runUpdateCommand version source", () => {
 			expect(run.urls).not.toContain("https://r2.test/omp");
 			expect(run.binary).toBe(run.installed);
 			expect(run.logs.some(line => line.includes("Not downgrading to 0.0.1"))).toBe(true);
+		},
+	);
+
+	// `active` is the tool `mise which omp --plugin` reports. A direct install on PATH
+	// can belong to another tool than the active one; a shim always runs the active one.
+	it.skipIf(process.platform === "win32").each([
+		["installs/oh-my-pi/latest", "oh-my-pi", "github:can1357/oh-my-pi"],
+		["installs/github-can1357-oh-my-pi/latest", "github:can1357/oh-my-pi", "oh-my-pi"],
+		[
+			"installs/npm-oh-my-pi-pi-coding-agent/latest",
+			"npm:@oh-my-pi/pi-coding-agent",
+			"npm:@oh-my-pi/pi-coding-agent",
+		],
+		["shims", "oh-my-pi", "oh-my-pi"],
+		["shims", "github:can1357/oh-my-pi", "github:can1357/oh-my-pi"],
+		["shims", "npm:@oh-my-pi/pi-coding-agent", "npm:@oh-my-pi/pi-coding-agent"],
+	])("updates %s/omp through mise using %s (active: %s)", async (dir, tool, active) => {
+		const root = await isolatePath();
+		const bin = path.join(root, dir);
+		const omp = path.join(bin, "omp");
+		const mise = path.join(root, "mise");
+		await Bun.write(omp, "#!/bin/sh\necho omp/1.0.0\n");
+		await fs.chmod(omp, 0o755);
+		await Bun.write(
+			mise,
+			`#!/bin/sh
+case "$*" in
+	"bin-paths oh-my-pi") echo "${root}/installs/oh-my-pi/latest" ;;
+	"bin-paths github:can1357/oh-my-pi") echo "${root}/installs/github-can1357-oh-my-pi/latest" ;;
+	"bin-paths npm:@oh-my-pi/pi-coding-agent") echo "${root}/installs/npm-oh-my-pi-pi-coding-agent/latest" ;;
+	"which omp --plugin") echo "${active}" ;;
+	"upgrade --help") echo --before ;;
+	"upgrade ${tool} --bump --before 0s") ;;
+	"install --force ${tool}@999.0.0") printf '#!/bin/sh\\necho omp/999.0.0\\n' > "${omp}" ;;
+	*) exit 1 ;;
+esac
+`,
+		);
+		await fs.chmod(mise, 0o755);
+		process.env.MISE_DATA_DIR = root;
+		delete process.env.MISE_INSTALLS_DIR;
+		process.env.PATH = `${bin}${path.delimiter}${root}`;
+		quiet();
+		const requests = stubFetch(() => Response.json({ version: "999.0.0" }));
+
+		const outcome = await runUpdateCommand({ force: true, check: false });
+
+		expect(outcome).toEqual({ kind: "installed", version: "999.0.0" });
+		expect((await $`${omp} --version`.quiet()).text().trim()).toBe("omp/999.0.0");
+		expect(requests.some(request => request.url.startsWith("https://build.test/"))).toBe(false);
+	});
+
+	// mise reports its `node` tool as the provider of every global package npm puts in that Node.
+	it.skipIf(process.platform === "win32").each(["installs/node/lts/bin", "shims"])(
+		"updates a global npm install under mise's Node through npm with %s on PATH",
+		async dir => {
+			const root = await isolatePath();
+			const prefix = path.join(root, "installs/node/26.15.1");
+			const cli = path.join(prefix, "lib/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js");
+			const mise = path.join(root, "mise");
+			const npm = path.join(prefix, "bin/npm");
+			const calls = path.join(root, "calls");
+			await Bun.write(cli, "#!/bin/sh\necho omp/1.0.0\n");
+			await Bun.write(
+				npm,
+				`#!/bin/sh
+case "$1" in
+	prefix) echo "${prefix}" ;;
+	install) echo "npm $*" >> "${calls}"; printf '#!/bin/sh\\necho omp/999.0.0\\n' > "${cli}" ;;
+esac
+`,
+			);
+			await Bun.write(
+				mise,
+				`#!/bin/sh
+case "$*" in
+	"which omp") echo "${root}/installs/node/lts/bin/omp" ;;
+	"which omp --plugin") echo node ;;
+	"bin-paths node") echo "${root}/installs/node/lts/bin" ;;
+	upgrade*|install*) echo "mise $*" >> "${calls}" ;;
+	*) exit 1 ;;
+esac
+`,
+			);
+			await Promise.all([cli, npm, mise].map(file => fs.chmod(file, 0o755)));
+			await fs.symlink("26.15.1", path.join(root, "installs/node/lts"));
+			await fs.symlink("../lib/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js", path.join(prefix, "bin/omp"));
+			await fs.mkdir(path.join(root, "shims"));
+			await fs.symlink(mise, path.join(root, "shims/omp"));
+			await fs.symlink(npm, path.join(root, "shims/npm"));
+			process.env.MISE_DATA_DIR = root;
+			delete process.env.MISE_INSTALLS_DIR;
+			process.env.PATH = [path.join(root, dir), root].join(path.delimiter);
+			const logs = quiet();
+			stubFetch(() => Response.json({ version: "999.0.0", omp: { dist: "npm" } }));
+
+			const outcome = await runUpdateCommand({ force: false, check: false });
+
+			expect(outcome).toEqual({ kind: "installed", version: "999.0.0" });
+			const ran = (await Bun.file(calls).text()).trim().split("\n");
+			expect(ran).toHaveLength(1);
+			expect(ran[0]).toStartWith("npm install -g");
+			expect(ran[0]).toContain("@oh-my-pi/pi-coding-agent@999.0.0");
+			expect(logs.some(line => line.includes(`Updated to 999.0.0 at ${cli}`))).toBe(true);
 		},
 	);
 });

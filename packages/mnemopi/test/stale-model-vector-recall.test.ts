@@ -8,8 +8,7 @@ import { currentEmbeddingModel, denseMinCosineForModel } from "@oh-my-pi/pi-mnem
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { PolyphonicRecallEngine } from "@oh-my-pi/pi-mnemopi/core/polyphonic-recall";
 import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
-import { environment } from "./helpers/Umnemopi1";
-import { beamState, closing } from "./helpers/Umnemopi2";
+import { beamState, owned as closing, environment } from "./helpers/Umnemopi1";
 import { withMnemopiRuntimeOptions } from "../src/core/runtime-options";
 
 const OLD_MODEL = "BAAI/bge-small-en-v1.5";
@@ -38,7 +37,7 @@ describe("stale-model vectors are excluded from dense recall", () => {
 	it("linear and polyphonic recall exclude stale-model vectors", async () => {
 		using db = closing(openDatabase(":memory:"));
 		initBeam(db);
-		const beam = beamState(db, "test-session");
+		const beam = beamState("test-session", db);
 		for (const [id, model] of [
 			["fresh", ACTIVE_MODEL],
 			["stale", "some-other-model"],
@@ -109,7 +108,7 @@ async function bandRecall(model: string, denseMinCosine?: number) {
 	using _isolated = environment({ MNEMOPI_DENSE_MIN_COSINE: undefined, MNEMOPI_VOICE_VECTOR: undefined });
 	using db = closing(openDatabase(":memory:"));
 	initBeam(db);
-	const beam = beamState(db, "test-session");
+	const beam = beamState("test-session", db);
 	seedBand(db, beam, model);
 	return await withMnemopiRuntimeOptions({ embeddings: { model, denseMinCosine } }, async () => {
 		const results = await recall(beam, "xylophone", 5, { queryEmbedding: [1, 0], updateRecallCounts: false });
@@ -154,7 +153,7 @@ describe("per-model dense cosine floor (#21805)", () => {
 	it("constructor plumbing: embeddings.denseMinCosine reaches recall through Mnemopi options", async () => {
 		using db = closing(new Database(":memory:"));
 		initBeam(db);
-		const beam = beamState(db, "test-session");
+		const beam = beamState("test-session", db);
 		seedBand(db, beam, OLD_MODEL);
 		const provider = async function* embed(texts: readonly string[]) {
 			yield texts.map(() => [1, 0]);
