@@ -22,7 +22,7 @@ const SEED_IDS = [
 	"zai-org/glm-5.4-uncensored",
 ];
 
-/** Rows mirror `GET https://api.bf16.ai/v1/models` (2026-12-25). */
+/** Rows mirror `GET https://api.bf16.ai/v1/models` (2026-12-27). */
 const DEEPSEEK_ROW = {
 	id: "deepseek/deepseek-v4.1-flash-uncensored",
 	name: "DeepSeek V4.1 Flash 1214 (Uncensored)",
@@ -32,7 +32,20 @@ const DEEPSEEK_ROW = {
 	supports_reasoning: true,
 	supports_vision: true,
 	bf16: {
-		pricing_usd_per_1m: { input: "0.14", cached_input: "0.045", output: "0.55" },
+		pricing_usd_per_1m: { input: "0.0765", cached_input: "0.03", output: "0.342" },
+	},
+};
+
+const DEEPSEEK_FAST_ROW = {
+	id: "deepseek/deepseek-v4.1-flash-uncensored-fast",
+	name: "DeepSeek V4.1 Flash 1214 Fast (Uncensored)",
+	context_window: 1048576,
+	max_output_tokens: 131072,
+	input_modalities: ["text", "image"],
+	supports_reasoning: true,
+	supports_vision: true,
+	bf16: {
+		pricing_usd_per_1m: { input: "0.108", cached_input: "0.05", output: "0.405" },
 	},
 };
 
@@ -119,7 +132,15 @@ describe("BF16 provider support", () => {
 		expect(deepseek?.compat?.stripImageInput).not.toBe(true);
 		expect(deepseek?.contextWindow).toBe(1048576);
 		expect(deepseek?.maxTokens).toBe(131072);
-		expect(deepseek?.cost).toEqual({ input: 0.14, output: 0.55, cacheRead: 0.045, cacheWrite: 0 });
+		expect(deepseek?.cost).toEqual({ input: 0.0765, output: 0.342, cacheRead: 0.03, cacheWrite: 0 });
+
+		const deepseekFast = getBundledModel<"openai-completions">(
+			"bf16",
+			"deepseek/deepseek-v4.1-flash-uncensored-fast",
+		);
+		expect(deepseekFast?.contextWindow).toBe(1048576);
+		expect(deepseekFast?.maxTokens).toBe(131072);
+		expect(deepseekFast?.cost).toEqual({ input: 0.108, output: 0.405, cacheRead: 0.05, cacheWrite: 0 });
 
 		const glm54 = getBundledModel<"openai-completions">("bf16", "zai-org/glm-5.4-uncensored");
 		expect(glm54?.identity).toMatchObject({ class: "glm", revision: "5.4.0" });
@@ -133,6 +154,7 @@ describe("BF16 provider support", () => {
 		const { fetch, calls } = listFetch([
 			AUTO_ROUTER_ROW,
 			DEEPSEEK_ROW,
+			DEEPSEEK_FAST_ROW,
 			GLM_FLAGSHIP_ROW,
 			GLM_54_ROW,
 			KIMI_ROW,
@@ -160,7 +182,16 @@ describe("BF16 provider support", () => {
 			reasoning: true,
 			contextWindow: 1048576,
 			maxTokens: 131072,
-			cost: { input: 0.14, output: 0.55, cacheRead: 0.045, cacheWrite: 0 },
+			cost: { input: 0.0765, output: 0.342, cacheRead: 0.03, cacheWrite: 0 },
+		});
+
+		expect(models.get(DEEPSEEK_FAST_ROW.id)).toMatchObject({
+			name: "DeepSeek V4.1 Flash 1214 Fast (Uncensored)",
+			input: ["text", "image"],
+			reasoning: true,
+			contextWindow: 1048576,
+			maxTokens: 131072,
+			cost: { input: 0.108, output: 0.405, cacheRead: 0.05, cacheWrite: 0 },
 		});
 
 		expect(models.get(GLM_FLAGSHIP_ROW.id)).toMatchObject({
@@ -227,7 +258,7 @@ describe("BF16 provider support", () => {
 		const specs = (await bf16ModelManagerOptions({ apiKey: "test-key", fetch }).fetchDynamicModels?.()) ?? [];
 		const models = new Map(specs.map(spec => [spec.id, buildModel(spec)]));
 
-		expect(models.get(DEEPSEEK_ROW.id)?.cost).toEqual({ input: 0.5, output: 0.55, cacheRead: 0, cacheWrite: 0 });
+		expect(models.get(DEEPSEEK_ROW.id)?.cost).toEqual({ input: 0.5, output: 0.342, cacheRead: 0, cacheWrite: 0 });
 		expect(models.get(GLM_FLAGSHIP_ROW.id)?.cost).toEqual({ input: 0, output: 3.5, cacheRead: 0.25, cacheWrite: 0 });
 	});
 

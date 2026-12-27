@@ -40,13 +40,13 @@ provider "bf16" {
 		model "deepseek/deepseek-v4.1-flash-uncensored" name="DeepSeek V4.1 Flash 1214 (Uncensored)" {
 			reasoning #true
 			input "text" "image"
-			cost input=0.14 output=0.55 cache-read=0.045 cache-write=0
+			cost input=0.0765 output=0.342 cache-read=0.03 cache-write=0
 			limits context=1048576 max-tokens=131072
 		}
 		model "deepseek/deepseek-v4.1-flash-uncensored-fast" name="DeepSeek V4.1 Flash 1214 Fast (Uncensored)" {
 			reasoning #true
 			input "text" "image"
-			cost input=0.28 output=1.12 cache-read=0.055 cache-write=0
+			cost input=0.108 output=0.405 cache-read=0.05 cache-write=0
 			limits context=1048576 max-tokens=131072
 		}
 		model "zai-org/glm-5.3-flash-uncensored" name="GLM-5.3 Flash Vision (Uncensored)" {
