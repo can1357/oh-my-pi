@@ -73,8 +73,10 @@ export interface GuestSnapshot {
 	stream: AssistantMessage | null;
 	streamDone: boolean;
 	activeTools: ReadonlyMap<string, ActiveTool>;
-	/** agent_start..agent_end, reconciled by state.isStreaming. */
+	/** The host's run is open: a model loop runs, or the run waits for background work between two loops. */
 	working: boolean;
+	/** A model loop runs: agent_start..agent_end, reconciled by state.isStreaming. */
+	loopActive: boolean;
 	/** True when this guest joined through a read-only (view) link. */
 	readOnly: boolean;
 	/** Pending host-side UI request (`ask` select/editor) this guest can answer. */
@@ -168,6 +170,7 @@ export class GuestClient {
 	#streamDone = false;
 	#activeTools: ReadonlyMap<string, ActiveTool> = new Map();
 	#working = false;
+	#loopActive = false;
 	#readOnly = false;
 	#uiRequest: CollabUiRequest | null = null;
 	#uiRequestQueue: CollabUiRequest[] = [];
@@ -437,6 +440,7 @@ export class GuestClient {
 				this.#lifecycle = new Map();
 				this.#unlistedBusIds.clear();
 				this.#working = working;
+				this.#loopActive = frame.state.isStreaming;
 				this.#compactionRecord = undefined;
 				this.#readOnly = frame.readOnly === true;
 				this.#clearUiRequests();
@@ -509,6 +513,7 @@ export class GuestClient {
 				// This covers a connected guest that misses the discrete `agent_start`
 				// without receiving a new `welcome` (for example, mid-stream).
 				this.#working = hasOpenRun(frame.state);
+				this.#loopActive = frame.state.isStreaming;
 				if (!frame.state.isStreaming) {
 					// No model loop implies no tool can be running, so clear any card
 					// pinned by a dropped `tool_execution_end` off this signal.
@@ -667,8 +672,10 @@ export class GuestClient {
 			}
 			case "agent_start":
 				this.#working = true;
+				this.#loopActive = true;
 				break;
 			case "agent_end":
+				this.#loopActive = false;
 				// A loop that stops inside a run leaves the run open.
 				if (event.isTerminal !== false) this.#working = false;
 				break;
@@ -730,6 +737,7 @@ export class GuestClient {
 			streamDone: this.#streamDone,
 			activeTools: this.#activeTools,
 			working: this.#working,
+			loopActive: this.#loopActive,
 			readOnly: this.#readOnly,
 			uiRequest: this.#uiRequest,
 			notices: this.#notices,

@@ -43,6 +43,7 @@ type PanelTranscript = Pick<
 	| "streamDone"
 	| "activeTools"
 	| "working"
+	| "loopActive"
 	| "readOnly"
 	| "uiRequest"
 	| "notices"
@@ -115,7 +116,10 @@ export interface PanelSession {
 /** How long {@link replyAfter} waits for the answer before giving up. */
 const REPLY_TIMEOUT_MS = 300_000;
 
-/** Resolves with the text of the reply to a prompt sent after entry `from`, once that turn has ended. */
+/**
+ * Resolves with the text of the reply to a prompt sent after entry `from`, once that turn has ended. It follows
+ * `loopActive`, not `working`: a run that then waits for background work stays open, and its later turns answer that work.
+ */
 export function replyAfter(session: Pick<PanelSession, "getSnapshot" | "subscribe">, from: number): Promise<string> {
 	const { promise, resolve, reject } = Promise.withResolvers<string>();
 	let sawWork = false;
@@ -128,7 +132,7 @@ export function replyAfter(session: Pick<PanelSession, "getSnapshot" | "subscrib
 		const snapshot = session.getSnapshot();
 		if (snapshot.phase === "ended")
 			return finish(() => reject(new Error(snapshot.endedReason ?? "The session ended")));
-		if (snapshot.working) {
+		if (snapshot.loopActive) {
 			sawWork = true;
 			return;
 		}
@@ -142,7 +146,7 @@ export function replyAfter(session: Pick<PanelSession, "getSnapshot" | "subscrib
 			for (const block of message.content)
 				if (block.type === "text" && block.text.trim() !== "") text = block.text;
 		}
-		// The turn's entries can land a beat after `working` clears; wait for them.
+		// The turn's entries can land a beat after `loopActive` clears; wait for them.
 		if (text !== "") finish(() => resolve(text));
 	};
 	const timer = setTimeout(() => finish(() => reject(new Error("omp did not answer in time"))), REPLY_TIMEOUT_MS);
