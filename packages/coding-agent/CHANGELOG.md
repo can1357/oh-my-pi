@@ -14,6 +14,7 @@
 
 - Reading several PDF pages at once no longer sometimes times out after 30 seconds when omp falls back to Chromium to render them
 - On Chromium, following a download, `mailto:` or other link that opens no page no longer makes the next browser call take 5 seconds when the current page is still loading ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz))
+- Reduced memory use when compacting or resuming a long session and when browsing `/tree`, `/copy` or `/rewind` ([#23095](https://github.com/can1357/oh-my-pi/pull/23095) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.15] - 2026-12-27
 
