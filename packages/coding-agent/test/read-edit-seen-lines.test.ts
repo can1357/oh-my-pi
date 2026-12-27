@@ -2,16 +2,20 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { generateFileMentionMessages } from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { $ } from "bun";
+import { rejectionOf } from "./helpers/rejection";
 
 const NEVER_DISPLAYED = "never displayed";
 const textOutput = (result: AgentToolResult<unknown>) =>
@@ -57,6 +61,19 @@ const put = async (header: string, line: number, text: string) =>
 	textOutput(await editTool.execute("edit", { input: `${header}\nPUT ${line}.=${line}:\n+${text}\n` }));
 const grep = async (pattern: string, selector: string, options?: { contextBefore: number; contextAfter: number }) =>
 	textOutput(await new GrepTool(session, options).execute("grep", { pattern, path: selector }));
+/** Runs `tool` through the wrapper every session tool has, which spills a long result to an artifact. */
+const wrapped = async (tool: Tool, params: Record<string, unknown>, signal?: AbortSignal) => {
+	const context = { settings: session.settings, sessionManager: { saveArtifact: async () => "1" } };
+	return textOutput(
+		await wrapToolWithMetaNotice(tool).execute(
+			"call",
+			params,
+			signal,
+			undefined,
+			context as unknown as AgentToolContext,
+		),
+	);
+};
 const numberedRows = (output: string) => output.split("\n").filter(row => /^[ *]\d+:/.test(row));
 const rowLine = (row: string | undefined) => Number(/\d+/.exec(row ?? "")?.[0]);
 
@@ -157,6 +174,91 @@ describe("grep → edit seen-line guard", () => {
 		lines[1] = "  b0 = 0";
 		expect(await Bun.file(file).text()).toBe(`${lines.join("\n")}\n`);
 	});
+});
+
+// Regression: `read` and `ast_grep` counted every row they built as seen, and the tool wrapper then kept only the
+// first and last 20 KiB of a longer result, so edits landed on rows that only the saved artifact held.
+it.each([
+	["read of several files", "read", { path: "a.ts:1-300;b.ts:1-300;c.ts:1-300" }],
+	["raw read of several files", "read", { path: "a.ts:raw;b.ts:raw;c.ts:raw" }],
+	["ast_grep", "ast_grep", { pat: "function $_() { $$$ }", path: "." }],
+])("a %s too long to show whole leaves its hidden rows unseen", async (_label, name, params) => {
+	const row = (file: string, line: number) => `\tuse("${file}${line}${"x".repeat(80)}");`;
+	const source = (file: string) => {
+		const body = Array.from({ length: 298 }, (_, i) => row(file, i + 2));
+		return `function ${file}() {\n${body.join("\n")}\n}\n`;
+	};
+	for (const file of ["a", "b", "c"]) await write(`${file}.ts`, source(file));
+	const output = await wrapped(name === "read" ? new ReadTool(session) : new AstGrepTool(session), params);
+	expect(output).not.toContain(row("b", 150));
+	expect(output).toContain(row("c", 290));
+
+	// The cut can drop a file's header, and raw rows print none: a one-line read supplies the tag.
+	const hidden = headerOf(await read("b.ts:1-1"));
+	expect(await put(hidden, 150, "\tuse(0);")).toContain(NEVER_DISPLAYED);
+	expect(await Bun.file(path.join(cwd, "b.ts")).text()).toBe(source("b"));
+	await put(headerOf(await read("c.ts:1-1")), 290, "\tuse(0);");
+	expect(await Bun.file(path.join(cwd, "c.ts")).text()).toBe(source("c").replace(row("c", 290), "\tuse(0);"));
+});
+
+it("ast_grep captures that span lines leave later files' rows in place", async () => {
+	const row = (file: string, line: number) => `\t${file}${line}: "${"x".repeat(30)}",`;
+	const source = (file: string) => {
+		const body = Array.from({ length: 334 }, (_, i) => row(file, i + 2));
+		return `const ${file} = {\n${body.join("\n")}\n};\n`;
+	};
+	for (const file of ["a", "b", "c"]) await write(`${file}.ts`, source(file));
+	const output = await wrapped(new AstGrepTool(session), { pat: "const $NAME = $VALUE", path: "." });
+	// Each match prints its rows and then the captured value again, so look for the numbered row.
+	expect(output).not.toContain(` 97:${row("b", 97)}`);
+	expect(output).toContain(` 330:${row("c", 330)}`);
+
+	expect(await put(headerOf(await read("b.ts:1-1")), 97, "\tz: 0,")).toContain(NEVER_DISPLAYED);
+	expect(await Bun.file(path.join(cwd, "b.ts")).text()).toBe(source("b"));
+	await put(headerOf(await read("c.ts:1-1")), 330, "\tz: 0,");
+	expect(await Bun.file(path.join(cwd, "c.ts")).text()).toBe(source("c").replace(row("c", 330), "\tz: 0,"));
+});
+
+it("a working-copy line hidden beside the same text from HEAD stays unseen", async () => {
+	const committed = Array.from({ length: 320 }, (_, i) => `use("${i + 1}${"x".repeat(80)}");`);
+	const file = await write("a.ts", `${committed.join("\n")}\n`);
+	await $`git init -q && git add a.ts && git -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -qm a`
+		.cwd(cwd)
+		.quiet();
+	const source = `// one\n// two\n// three\n${committed.join("\n")}\n`;
+	await Bun.write(file, source);
+	const output = await wrapped(new ReadTool(session), { path: "git://show/HEAD:a.ts:raw;a.ts:raw" });
+	// HEAD's line 17 is the working copy's line 20, which the cut hid.
+	expect(output).toContain(committed[16]!);
+	expect(output).not.toContain("// two");
+	expect(await put(headerOf(await read("a.ts:1-1")), 20, "use(0);")).toContain(NEVER_DISPLAYED);
+	expect(await Bun.file(file).text()).toBe(source);
+});
+
+// A snapshot with no seen lines at all is unrestricted, and a changed file inherits what its last snapshot allowed.
+it("a list read aborted midway leaves the files it had read restricted", async () => {
+	const lines = lineCount(300);
+	const file = await write("a.ts", `${lines.join("\n")}\n`);
+	const requested = Promise.withResolvers<void>();
+	using server = Bun.serve({
+		port: 0,
+		fetch: () => {
+			requested.resolve();
+			return Promise.withResolvers<Response>().promise;
+		},
+	});
+	const abort = new AbortController();
+	const path = `a.ts:1-5;http://127.0.0.1:${server.port}/slow.txt`;
+	const aborted = rejectionOf(wrapped(new ReadTool(session), { path }, abort.signal));
+	await requested.promise;
+	abort.abort();
+	await aborted;
+
+	lines[0] = "changed";
+	const source = `${lines.join("\n")}\n`;
+	await Bun.write(file, source);
+	expect(await put(headerOf(await read("a.ts:1-1")), 200, "line 0")).toContain(NEVER_DISPLAYED);
+	expect(await Bun.file(file).text()).toBe(source);
 });
 
 // Regression: an edit under a stale tag skipped the seen-line check during snapshot recovery, so a header copied
