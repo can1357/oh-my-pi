@@ -1610,6 +1610,18 @@ async function waitForRustAnalyzerWorkspace(client: LspClient, signal?: AbortSig
 	}
 }
 
+/** Whether rust-analyzer says that no crate it loaded contains `uri`; `false` when it does not answer in time. */
+export async function lacksRustCrate(client: LspClient, uri: string, signal?: AbortSignal): Promise<boolean> {
+	const status = await sendRequest(
+		client,
+		"rust-analyzer/analyzerStatus",
+		{ textDocument: { uri } },
+		signal,
+		client.config.workspaceReadyTimings?.statusRequestTimeoutMs ?? RUST_ANALYZER_STATUS_REQUEST_TIMEOUT_MS,
+	).catch(() => undefined);
+	return typeof status === "string" && status.includes("Does not belong to any crate");
+}
+
 const PROJECT_LOAD_TIMEOUT_MS = 15_000;
 
 /**
