@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as http2 from "node:http2";
 import { type CursorOptions, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
@@ -119,7 +119,7 @@ async function startServer(): Promise<string> {
 	});
 	server.on("stream", (stream: http2.ServerHttp2Stream) => {
 		let pending: Buffer = Buffer.alloc(0);
-		const onData = async (chunk: Buffer): Promise<void> => {
+		const onData = (chunk: Buffer): void => {
 			pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
 			if (pending.length < 5) return;
 			const length = pending.readUInt32BE(1);
@@ -134,9 +134,8 @@ async function startServer(): Promise<string> {
 				return;
 			}
 
-			// This HTTP/2 integration fixture verifies reported performance.now()
-			// latency; fake timers would also stall the transport events under test.
-			if (response.delayMs) await Bun.sleep(response.delayMs);
+			// Requires fake timers: only the clock moves, the HTTP/2 transport stays real.
+			if (response.delayMs) vi.advanceTimersByTime(response.delayMs);
 			stream.respond({
 				":status": 200,
 				"content-type": "application/connect+proto",
@@ -288,12 +287,17 @@ describe("Cursor discovered effort wire fallback", () => {
 			{ kind: "error", code: "not_found", message: "Error", delayMs: 40 },
 			{ kind: "success", text: "OK", delayMs: 20 },
 		];
-		const { result } = await runStream();
+		vi.useFakeTimers();
+		try {
+			const { result } = await runStream();
 
-		expect(result.stopReason).toBe("stop");
-		expect(result.duration).toBeGreaterThanOrEqual(50);
-		expect(result.ttft).toBeGreaterThanOrEqual(50);
-		expect(requests).toHaveLength(2);
+			expect(result.stopReason).toBe("stop");
+			expect(result.duration).toBe(60);
+			expect(result.ttft).toBe(60);
+			expect(requests).toHaveLength(2);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it.each([

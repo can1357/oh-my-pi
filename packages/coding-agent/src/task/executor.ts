@@ -107,7 +107,7 @@ import {
 	PromptDroppedError,
 	type PromptOptions,
 } from "../session/agent-session";
-import { isLocalAgentSession } from "../session/agent-session-handle";
+import { type InheritedContext, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-session-types";
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
@@ -5516,7 +5516,9 @@ export function runSubagentRunRequest(request: SubagentRunRequest): Promise<Sing
  * one, the skills it admits plus each autoloaded skill it excludes, added hidden (`hide`) so the injected body's
  * `skill://` references still resolve.
  */
-function subagentSkills(options: ExecutorOptions): ExecutorOptions["skills"] {
+function subagentSkills(
+	options: Pick<ExecutorOptions, "skills" | "agent" | "autoloadSkills">,
+): ExecutorOptions["skills"] {
 	const { skills, agent, autoloadSkills } = options;
 	if (skills === undefined || agent.skills === undefined) return skills;
 	const allowed = filterSkillsByAllowlist(skills, agent.skills);
@@ -5524,6 +5526,29 @@ function subagentSkills(options: ExecutorOptions): ExecutorOptions["skills"] {
 		.filter(skill => !allowed.some(kept => kept.name === skill.name))
 		.map(skill => (skill.hide === true ? skill : { ...skill, hide: true }));
 	return unlisted.length === 0 ? allowed : [...allowed, ...unlisted];
+}
+
+/**
+ * How a live child takes its parent's context on a reload: only what its spawn handed it, narrowed as at the
+ * spawn. The spec keeps the result, so a warm revive starts from it too; a cold revive restores an allowlisted
+ * child's skills by the names `session_init` recorded at the spawn.
+ */
+function trackInheritedContext(spec: SubagentSessionSpec, run: ExecutorOptions): void {
+	const { agent } = run;
+	const autoload = new Set(run.autoloadSkills?.map(skill => skill.name));
+	spec.options.inheritContext = parent => {
+		const { options } = spec;
+		const autoloadSkills = parent.skills?.filter(skill => autoload.has(skill.name));
+		const taken: InheritedContext = {
+			rules: options.rules && parent.rules,
+			contextFiles: options.contextFiles && parent.contextFiles,
+			skills: options.skills && subagentSkills({ skills: parent.skills, agent, autoloadSkills }),
+		};
+		options.rules = taken.rules ?? options.rules;
+		options.contextFiles = taken.contextFiles ?? options.contextFiles;
+		options.skills = taken.skills ?? options.skills;
+		return taken;
+	};
 }
 
 /**
@@ -6254,6 +6279,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					reviving: false,
 				},
 			};
+
+			trackInheritedContext(sessionSpec, options);
 
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
 			if (options.parentArtifactManager) {

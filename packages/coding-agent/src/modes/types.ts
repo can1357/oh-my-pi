@@ -1207,7 +1207,7 @@ export interface InteractiveModeContext {
 	handleBtwFoldKey(): boolean;
 	/** Tab on an empty draft: fold the newest open mid-turn aside (`steeringTarget: aside`); false when Tab is the composer's. */
 	handleBtwTabKey(): boolean;
-	/** Fold the run's latest mid-turn aside once answered (as an ask or approval prompt opens). */
+	/** Fold the run's answered mid-turn asides (as an ask or approval prompt opens). */
 	foldAnsweredAside?(): void;
 	handleBtwBranch(
 		question: string,
