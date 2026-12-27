@@ -131,6 +131,7 @@ import {
 	isInteractiveHost,
 	isRecord,
 	Laps,
+	isProjectTrusted,
 	logger,
 	normalizePathForComparison,
 	postmortem,
@@ -12973,7 +12974,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			cwd: this.sessionManager.getCwd(),
 			sessionManager: this.sessionManager,
 			modelRegistry: this.#modelRegistry,
-			isProjectTrusted: () => true,
+			isProjectTrusted,
 			// Used only when the session has no extension runner. `createAgentSession` always builds
 			// one (carrying the real identity), so only hand-constructed sessions land here.
 			agent: TOP_LEVEL_AGENT,
@@ -14479,6 +14480,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.replaceQueues(steeringAll.filter(keep), followUpAll.filter(keep));
 		this.#reconcileQueuedMessageDrain();
 		return { steering, followUp };
+	}
+
+	async withdrawQueuedInput(): Promise<RestoredQueuedMessage[]> {
+		const { steering, followUp } = this.clearQueue({ forInterrupt: true });
+		return [...steering, ...followUp];
 	}
 
 	/** Number of messages that can wake a session, plus advisor cards parked for abort replay.

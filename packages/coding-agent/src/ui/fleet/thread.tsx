@@ -45,11 +45,11 @@ export function FleetButtons(props: { readonly buttons: readonly FleetButton[]; 
 	);
 }
 
-/** Agent `id`'s thread actions: View (its own chat), Stop turn while under way, Kill, Fold (Esc). */
-export function agentThreadButtons(id: string, live: boolean): FleetButton[] {
+/** Agent `id`'s thread actions: View (its own chat), Stop turn while it has one to stop, Kill, Fold (Esc). */
+export function agentThreadButtons(id: string, stoppable: boolean): FleetButton[] {
 	return [
 		{ key: "view", text: "View", act: `tray.open=${id}`, variant: "primary" },
-		...(live ? [{ key: "stop", text: "Stop turn", act: `tray.stop=${id}` }] : []),
+		...(stoppable ? [{ key: "stop", text: "Stop turn", act: `tray.stop=${id}` }] : []),
 		{ key: "kill", text: "Kill", act: `tray.kill=${id}` },
 		{ key: "fold", text: "Fold", act: `agent.fold=${id}`, variant: "quiet", keys: ["escape"] },
 	];
@@ -77,7 +77,7 @@ export function AgentThreadNodes(props: { readonly id: string; readonly thread: 
 				))}
 			</col>
 		),
-		<FleetButtons buttons={agentThreadButtons(id, thread.live)} role="omp.agent.acts" />,
+		<FleetButtons buttons={agentThreadButtons(id, thread.stoppable)} role="omp.agent.acts" />,
 	];
 }
 
