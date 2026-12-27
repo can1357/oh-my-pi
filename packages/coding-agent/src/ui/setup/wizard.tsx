@@ -32,6 +32,7 @@ import { glyphScene } from "./scenes/glyph";
 import { modelScene } from "./scenes/model";
 import { signInScene } from "./scenes/sign-in";
 import { themeScene } from "./scenes/theme";
+import { localModelsScene } from "./scenes/local-models";
 import { updatesScene } from "./scenes/updates";
 import { isSkipKey, SPLASH_MS, SplashView } from "./splash";
 import type { SceneResult, SceneView, SetupHost, SetupScene } from "./types";
@@ -46,6 +47,7 @@ export const ALL_SCENES: readonly SetupScene[] = [
 	glyphScene,
 	composerScene,
 	themeScene,
+	localModelsScene,
 	updatesScene,
 ];
 

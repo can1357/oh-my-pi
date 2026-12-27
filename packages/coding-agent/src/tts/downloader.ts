@@ -1,5 +1,4 @@
-import { pinnedHubFilesReady } from "../downloads/pinned-hub-files";
-import { getTtsModelDir } from "./checkpoint";
+import { ttsCheckpointReady } from "./checkpoint";
 import { getTtsLocalModelSpec } from "./models";
 import { ttsClient } from "./tts-client";
 
@@ -13,7 +12,7 @@ export interface TtsDownloadProgress {
 export async function isTtsModelCached(modelKey: string): Promise<boolean> {
 	const spec = getTtsLocalModelSpec(modelKey);
 	if (!spec) return false;
-	return pinnedHubFilesReady(getTtsModelDir(spec), spec.files);
+	return ttsCheckpointReady(spec);
 }
 
 /**

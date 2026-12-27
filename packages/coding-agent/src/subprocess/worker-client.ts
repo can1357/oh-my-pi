@@ -5,6 +5,7 @@ import {
 	$env,
 	$which,
 	directoryIsEnterableSync,
+	getAgentDir,
 	getSafeProjectCwd,
 	isBunTestRuntime,
 	isCompiledBinary,
@@ -270,12 +271,18 @@ export function nativeLibraryPathOverlay(
 
 /**
  * Env for an ONNX inference worker: the parent env plus the native library
- * path. Only these workers get it — the daemon spawns user PTY sessions
+ * path, with a relative `PI_CODING_AGENT_DIR` made absolute: the worker runs in
+ * another directory and must use the parent's model cache.
+ * Only these workers get the library path — the daemon spawns user PTY sessions
  * and eval kernels through {@link workerEnvFromParent}, and rewriting the
  * loader search path of arbitrary user commands risks a `GLIBCXX` mismatch.
  */
 export function inferenceWorkerEnv(overlay?: Record<string, string>): Record<string, string> {
-	return workerEnvFromParent({ ...nativeLibraryPathOverlay($env, process.platform), ...overlay });
+	return workerEnvFromParent({
+		...nativeLibraryPathOverlay($env, process.platform),
+		...($env.PI_CODING_AGENT_DIR ? { PI_CODING_AGENT_DIR: getAgentDir() } : {}),
+		...overlay,
+	});
 }
 
 /**

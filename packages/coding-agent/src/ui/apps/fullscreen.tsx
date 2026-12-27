@@ -11,6 +11,7 @@
  */
 import { type Accessor, type JSXNode, type PageProps, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
+import { holdMissingLocalModels } from "../../downloads/missing-model";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { sheetView, type SheetAttributes } from "../overlays/sheet";
 import { Shell } from "../shell/shell";
@@ -104,13 +105,22 @@ export async function withStandaloneShell<T>(
 ): Promise<T> {
 	ensureTheme();
 	const shell = new Shell();
+	const releaseModelHints = holdMissingLocalModels();
 	// Every program's surface is a session surface to Tern, as its styles expect.
-	await shell.start({ theme: currentTheme, role: "omp.session", ...(options.title ? { title: options.title } : {}) });
 	try {
-		return await run(shell);
+		await shell.start({
+			theme: currentTheme,
+			role: "omp.session",
+			...(options.title ? { title: options.title } : {}),
+		});
+		try {
+			return await run(shell);
+		} finally {
+			await shell.stop();
+			shell.surface.dispose();
+		}
 	} finally {
-		await shell.stop();
-		shell.surface.dispose();
+		releaseModelHints();
 	}
 }
 

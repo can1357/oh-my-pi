@@ -523,8 +523,8 @@ async function resolveMnemopiProviderOptions(
 			// Mnemopi asks these policy checks synchronously on the store worker; `rpcSync`
 			// lets it block on this thread's answer.
 			allowLocal: rpcSync(() => !cfgOffline.get(settings) || session.model?.api === "local-inference"),
-			// Initializing fastembed can download missing or corrupt files, even when
-			// the cache initially appears complete. Reuse only an already loaded model.
+			// Initializing fastembed can install its runtime from the network even when
+			// the model is cached. Reuse only an already loaded model.
 			allowLocalLoad: rpcSync(() => !cfgOffline.get(settings)),
 			allowRemote: rpcSync((baseUrl: string) => {
 				if (!cfgOffline.get(settings)) return true;
@@ -608,7 +608,7 @@ async function resolveMnemopiProviderOptions(
 				if (cfgOffline.get(settings) && session.model?.provider !== model.provider) continue;
 				try {
 					if (model.api === "local-inference") {
-						// The tiny worker may download its runtime or model on first use.
+						// The tiny worker may install its runtime on first use.
 						if (cfgOffline.get(settings)) continue;
 						const started = performance.now();
 						const result = await tinyModelClient.complete(model.id, request.prompt, {

@@ -9,6 +9,8 @@ import {
 	resolveRuntimeModule,
 	runAsBun,
 } from "@oh-my-pi/pi-utils";
+import { modelDownloadsAllowed } from "../downloads/consent";
+import { LocalModelMissingError } from "../downloads/missing-model";
 import type { ProgressInfo } from "./transformers-types";
 
 /**
@@ -41,6 +43,8 @@ const LINUX_X64_ONNX_RUNTIME_CUDA_PROVIDER_DIR = path.join("bin", "napi-v6", "li
 // ── Error serialization ─────────────────────────────────────────────
 
 export function errorText(error: unknown): string {
+	// Expected condition with its own user-facing text; a stack only hides it.
+	if (error instanceof LocalModelMissingError) return error.message;
 	return error instanceof Error ? (error.stack ?? error.message) : String(error);
 }
 
@@ -249,8 +253,14 @@ async function prepareInstalledRuntime(runtimeDir: string, packageName: string):
 // ── Transformers runtime loader ─────────────────────────────────────
 
 /** The subset of the Transformers.js module surface {@link configureTransformers} touches. */
-interface ConfigurableTransformers {
-	env: { cacheDir?: string; allowLocalModels?: boolean; logLevel?: unknown };
+export interface ConfigurableTransformers {
+	env: {
+		cacheDir?: string;
+		localModelPath?: string;
+		allowLocalModels?: boolean;
+		allowRemoteModels?: boolean;
+		logLevel?: unknown;
+	};
 	LogLevel: { ERROR: unknown };
 }
 
@@ -362,9 +372,18 @@ export async function formatOnnxRuntimeCudaDiagnostics(
 	return lines.join("\n");
 }
 
-function configureTransformers<T extends ConfigurableTransformers>(transformers: T): T {
+/** Point the runtime at the model cache and tie Hub access to {@link modelDownloadsAllowed}. */
+export function configureTransformers<T extends ConfigurableTransformers>(transformers: T): T {
 	transformers.env.cacheDir = getTinyModelsCacheDir();
-	transformers.env.allowLocalModels = false;
+	transformers.env.localModelPath = getTinyModelsCacheDir();
+	// Hub access follows the request being served: the runtime is shared by every
+	// load in this worker, and only an explicit download may reach the network.
+	// Transformers.js refuses to read even its cache with both sources off, so
+	// other loads use the cache as their local model directory.
+	Object.defineProperties(transformers.env, {
+		allowRemoteModels: { configurable: true, enumerable: true, get: modelDownloadsAllowed },
+		allowLocalModels: { configurable: true, enumerable: true, get: () => !modelDownloadsAllowed() },
+	});
 	transformers.env.logLevel = transformers.LogLevel.ERROR;
 	return transformers;
 }

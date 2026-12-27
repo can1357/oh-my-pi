@@ -30,6 +30,7 @@ import {
 	WordCompletionProvider,
 	type WordPredictionBackend,
 } from "../modes/view-model/prompt/word-completion";
+import { onMissingLocalModel } from "../downloads/missing-model";
 import { closeTextPrediction, requestTextPrediction } from "../predict/client";
 import type { TextPredictMethod } from "../predict/protocol";
 import { runStandalone } from "../ui/apps/fullscreen";
@@ -197,6 +198,8 @@ function ActionButton(props: {
 
 function PredictPage(props: {
 	readonly page: PredictCompare;
+	/** Why an engine is not running, when its model is not downloaded. */
+	readonly hint: Accessor<string | undefined>;
 	readonly native: Accessor<boolean>;
 	readonly inputRef: (node: UiNode) => void;
 }): JSXNode {
@@ -264,6 +267,10 @@ function PredictPage(props: {
 				]}
 				rows={rows}
 			/>
+			{() => {
+				const hint = props.hint();
+				return hint !== undefined && <text key="hint" wrap="word" spans={[{ s: "warning", t: hint }]} />;
+			}}
 			<row key="actions" role="omp.actions" gap="sm" align="center">
 				<ActionButton act="accept" label={`Accept ${ENGINES[0]}`} keys="tab" tone="accent" native={native} />
 				<ActionButton act="clear" label="Clear" keys="enter" native={native} />
@@ -279,11 +286,17 @@ export async function runPredictCompare(): Promise<void> {
 	try {
 		await runStandalone({ title: "omp predict" }, screen => {
 			const page = new PredictCompare();
+			const hint = signal<string | undefined>(undefined);
+			// Subscribed after the standalone shell, whose own listener holds hints back until exit.
+			const unsubscribe = onMissingLocalModel(message => hint.set(message));
 			let input: UiNode | undefined;
 			return {
-				view: () => <PredictPage page={page} native={screen.shell.native} inputRef={node => (input = node)} />,
+				view: () => (
+					<PredictPage page={page} hint={hint} native={screen.shell.native} inputRef={node => (input = node)} />
+				),
 				focus: root => input ?? root,
 				done: page.done,
+				dispose: unsubscribe,
 			};
 		});
 	} finally {

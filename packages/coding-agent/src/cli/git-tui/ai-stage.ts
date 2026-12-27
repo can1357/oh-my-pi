@@ -18,6 +18,7 @@ import type { VcsHunkSelection } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import { parseFileDiffs, parseFileHunks } from "../../commit/git/diff";
+import { LocalModelMissingError } from "../../downloads/missing-model";
 import { openStandaloneJudge } from "../../judgment/standalone";
 import questionFile from "../../prompts/judge/git-stage.json" with { type: "json" };
 import { mapWithConcurrencyLimitAllSettled } from "../../task/parallel";
@@ -384,7 +385,9 @@ function verdicts(results: readonly (PromiseSettledResult<number> | undefined)[]
 		return 0;
 	});
 	if (results.length > 0 && failures === results.length) {
-		throw toError(firstError);
+		const error = toError(firstError);
+		// The app's status line is the only place that can say which model to download.
+		throw error.cause instanceof LocalModelMissingError ? error.cause : error;
 	}
 	return out;
 }

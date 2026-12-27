@@ -16,6 +16,7 @@ import {
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { EmbeddingModel, FlagEmbedding } from "fastembed";
 import { loadFastembed, withEmbedSessionBudget } from "./fastembed-runtime";
+import { isFastembedModelCached } from "./fastembed-model-cache";
 import {
 	type EmbeddingOutput,
 	getMnemopiRuntimeOptions,
@@ -56,6 +57,12 @@ export type LocalModelInitOptions = {
 	model: StandardEmbeddingModel;
 	cacheDir?: string;
 	showDownloadProgress?: boolean;
+	/**
+	 * Whether files missing from the cache may be downloaded (default true). With
+	 * `false`, a model that is not fully cached rejects with
+	 * {@link EmbeddingModelMissingError} before the fastembed runtime is touched.
+	 */
+	allowDownload?: boolean;
 };
 export type LocalModelInitializer = (options: LocalModelInitOptions) => Promise<LocalEmbeddingModel>;
 
@@ -108,12 +115,22 @@ export async function quarantineCorruptModelFile(message: string, cacheDir?: str
 	return true;
 }
 
+/** A local embedding model that is not fully cached was needed while downloads were not allowed. */
+export class EmbeddingModelMissingError extends Error {
+	override readonly name = "EmbeddingModelMissingError";
+
+	constructor(model: string) {
+		super(`Local embedding model ${model.replace(/^fast-/, "")} is not downloaded`);
+	}
+}
+
 /**
  * Shared local-model initializer: FlagEmbedding.init with a corrupt-cache heal.
  * A corrupt model blob (Protobuf parse failure) quarantines the file and
  * retries once; fastembed re-downloads any file missing from the model's
- * cache directory. Also the initializer the embed worker uses in its
- * subprocess; the in-process seam stays {@link setLocalModelInitializer}.
+ * cache directory, unless `allowDownload` is false. Also the initializer the
+ * embed worker uses in its subprocess; the in-process seam stays
+ * {@link setLocalModelInitializer}.
  *
  * The ONNX sessions fastembed builds here from the model cache carry the
  * embedding thread budget ({@link withEmbedSessionBudget}); it is off again by
@@ -122,7 +139,11 @@ export async function quarantineCorruptModelFile(message: string, cacheDir?: str
  */
 export async function defaultLocalModelInitializer(options: LocalModelInitOptions): Promise<LocalEmbeddingModel> {
 	const cacheDir = options.cacheDir ?? getFastembedCacheDir();
-	const initOptions = options.cacheDir === undefined ? { ...options, cacheDir } : options;
+	const { allowDownload = true, ...fastembedOptions } = options;
+	const initOptions = { ...fastembedOptions, cacheDir };
+	if (!allowDownload && !(await isFastembedModelCached(options.model, cacheDir))) {
+		throw new EmbeddingModelMissingError(options.model);
+	}
 	const { FlagEmbedding } = await loadFastembed();
 	const encoder = await withEmbedSessionBudget(cacheDir, async () => {
 		try {
@@ -130,6 +151,7 @@ export async function defaultLocalModelInitializer(options: LocalModelInitOption
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "";
 			if (/Protobuf parsing failed/i.test(message) && (await quarantineCorruptModelFile(message, cacheDir))) {
+				if (!allowDownload) throw new EmbeddingModelMissingError(options.model);
 				return FlagEmbedding.init(initOptions);
 			}
 			throw error;

@@ -21,8 +21,10 @@ import { roleCandidatePool } from "../config/model-roles";
 import { settings, type Settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import ttsDescription from "../prompts/tools/tts.md" with { type: "text" };
-import { DEFAULT_TTS_VOICE, TTS_LOCAL_VOICES } from "../tts/models";
+import { DEFAULT_TTS_VOICE, getTtsLocalModelSpec, TTS_LOCAL_VOICES } from "../tts/models";
 import { cfgTtsLocalSpeed, cfgTtsLocalVoice } from "../tts/settings";
+import { LocalModelMissingError } from "../downloads/missing-model";
+import { missingTtsModel, ttsCheckpointReady } from "../tts/checkpoint";
 import { ttsClient } from "../tts/tts-client";
 import { encodeWav } from "../tts/wav";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
@@ -143,8 +145,12 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 			const speed = cfgTtsLocalSpeed.get(settingsInstance);
 			const audio = await ttsClient.synthesize(model.id, params.text, { voice, speed, signal });
 			if (!audio) {
+				const spec = getTtsLocalModelSpec(model.id);
+				if (spec && !(await ttsCheckpointReady(spec))) {
+					throw new LocalModelMissingError(missingTtsModel(spec));
+				}
 				return textResult(
-					`Local TTS synthesis failed (model=${model.id}). The on-device worker may be unavailable or the model download was interrupted.`,
+					`Local TTS synthesis failed (model=${model.id}). The on-device worker may be unavailable.`,
 				);
 			}
 			const wavPath = resolveCodecPath(outputPath, "wav");
@@ -215,9 +221,11 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 				}
 				return await synthesizeCloud(model, modelCodec, model.api);
 			} catch (error) {
-				if (signal?.aborted || !(error instanceof MissingApiKeyError || error instanceof ProviderHttpError)) {
-					throw error;
-				}
+				const tryNext =
+					error instanceof MissingApiKeyError ||
+					error instanceof ProviderHttpError ||
+					error instanceof LocalModelMissingError;
+				if (signal?.aborted || !tryNext) throw error;
 				failures.push(`${label}: ${error.message}`);
 			}
 		}

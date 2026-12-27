@@ -1,7 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getTinyModelsCacheDir, logger } from "@oh-my-pi/pi-utils";
-import { withDownload } from "../downloads/activity";
+import { getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
+import { allowModelDownloads } from "../downloads/consent";
+import { reportMissingLocalModel } from "../downloads/missing-model";
 import { installPinnedHubFiles, type PinnedHubFile, pinnedHubFilesReady } from "../downloads/pinned-hub-files";
 
 /**
@@ -22,10 +23,9 @@ import { installPinnedHubFiles, type PinnedHubFile, pinnedHubFilesReady } from "
  * installed through {@link installPinnedHubFiles}, so an install of other
  * files (e.g. the bf16 weights) reads as not ready.
  *
- * Only interactive processes download (the composer on first use through
- * {@link prefetchSmolLmWeights}, shown in the download HUD, or
- * `omp tiny-models download smollm`); the prediction daemon just checks
- * {@link smolLmWeightsReady} and serves ngram until then.
+ * Only an explicit request downloads (`omp tiny-models download smollm`, or
+ * the setup wizard). The composer and the prediction daemon check
+ * {@link smolLmWeightsReady}; the daemon serves ngram until then.
  */
 
 /** Human label for the weights (HUD, CLI). */
@@ -88,7 +88,7 @@ export interface EnsureSmolLmWeightsOptions {
 }
 
 /**
- * Ensure the pinned SmolLM2-135M files are present and verified, downloading
+ * Explicit download: ensure the pinned SmolLM2-135M files are present and verified, downloading
  * any that are missing or corrupt, and return the model directory to pass as
  * `TextPredictorOptions.modelDir`. Cross-process safe via an OS file lock.
  *
@@ -99,51 +99,31 @@ export async function ensureSmolLmWeights(options: EnsureSmolLmWeightsOptions = 
 	const { signal, onProgress } = options;
 	const dir = getSmolLmModelDir();
 	if (await pinnedHubFilesReady(dir, SMOLLM_FILES)) return dir;
-	await installPinnedHubFiles(dir, SMOLLM_FILES, {
-		signal,
-		onProgress: progress => onProgress?.(progress.totalLoaded, progress.target),
-	});
+	await allowModelDownloads(() =>
+		installPinnedHubFiles(dir, SMOLLM_FILES, {
+			signal,
+			onProgress: progress => onProgress?.(progress.totalLoaded, progress.target),
+		}),
+	);
 	onProgress?.(SMOLLM_TOTAL_BYTES, "verified");
 	// Engines read their weights at load, so a running one is unaffected.
 	for (const name of OBSOLETE_FILES) await fs.rm(path.join(dir, name), { force: true });
 	return dir;
 }
 
-/** After a failed background fetch, wait this long before the next attempt. */
-const PREFETCH_RETRY_MS = 10 * 60_000;
-let prefetching = false;
-let prefetchRetryAt = 0;
 let weightsReady = false;
 
 /**
- * Start fetching the weights in the background, shown in the download HUD,
- * unless they are ready, already downloading, or a failure is backing off.
- * Called by the composer's word-completion backend on each `smollm`
- * request, so the fetch starts on first use; cheap after that.
+ * Tell the user, once per process, when the selected SmolLM engine has no
+ * weights on disk. Called on each `smollm` request; cheap once they are ready.
  */
-export function prefetchSmolLmWeights(): void {
-	if (weightsReady || prefetching || Date.now() < prefetchRetryAt) return;
-	prefetching = true;
-	void (async () => {
-		if (await smolLmWeightsReady()) return;
-		await withDownload(
-			SMOLLM_LABEL,
-			tracker => ensureSmolLmWeights({ onProgress: (loaded, file) => tracker.update({ loaded, detail: file }) }),
-			{ loaded: 0, total: SMOLLM_TOTAL_BYTES, detail: "word completion model" },
-		);
-	})()
-		.then(
-			() => {
-				weightsReady = true;
-			},
-			(error: unknown) => {
-				prefetchRetryAt = Date.now() + PREFETCH_RETRY_MS;
-				logger.warn("smollm weights: download failed; word completion stays on n-gram", {
-					error: String(error),
-				});
-			},
-		)
-		.finally(() => {
-			prefetching = false;
-		});
+export async function reportSmolLmMissing(): Promise<void> {
+	if (weightsReady) return;
+	weightsReady = await smolLmWeightsReady();
+	if (weightsReady) return;
+	reportMissingLocalModel({
+		id: "smollm",
+		label: `Word completion model ${SMOLLM_LABEL}`,
+		command: "omp tiny-models download smollm",
+	});
 }

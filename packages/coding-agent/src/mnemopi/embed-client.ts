@@ -6,9 +6,8 @@
  * shares the unit with every omp process, reaps a wedged child (120 s embed
  * bound), and stops it once idle.
  */
-import * as path from "node:path";
 import { isFastembedModelCached } from "@oh-my-pi/pi-mnemopi/core/fastembed-model-cache";
-import { $env, getFastembedCacheDir, logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { $env, formatDuration, getFastembedCacheDir, logger } from "@oh-my-pi/pi-utils";
 import {
 	INFER_CONNECTION_CLOSED,
 	INFER_EMBED_INIT_TIMEOUT_MS,
@@ -17,7 +16,10 @@ import {
 	smokeTestInferWorker,
 } from "../daemon/modules/infer";
 import { trackDownload } from "../downloads/activity";
+import { reportMissingLocalModel } from "../downloads/missing-model";
+import { modelCacheKey } from "../downloads/model-files";
 import { inferenceWorkerEnv, resolveWorkerSpawnCmd, SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
+import { missingEmbeddingModel } from "./embedding-models";
 import {
 	MNEMOPI_EMBED_IDLE_MS_ENV,
 	MNEMOPI_EMBED_WORKER_ARG,
@@ -29,12 +31,15 @@ import {
 type EmbedConnection = InferConnection<MnemopiEmbedCall | { type: "ping"; id: string }, MnemopiEmbedWorkerOutbound>;
 
 type PendingRequest =
-	| { kind: "init"; key: string; resolve: (error: string | undefined) => void }
+	| { kind: "init"; key: string; resolve: (error: string | undefined) => void; timer: NodeJS.Timeout }
 	| { kind: "embed"; key: string; resolve: (vectors: number[][] | Error) => void };
 
-/** Unit key of one (model, cache dir): the model id plus a hash of the resolved cache dir. */
+/**
+ * Unit key of one (model, cache dir): the model id plus a hash of the resolved cache dir. `v2` workers
+ * download only on an explicit request; a worker an older omp started must not be reused.
+ */
 export function mnemopiEmbedUnitKey(model: MnemopiEmbedModelId, cacheDir: string): string {
-	return `embed:${model}:${Bun.hash.crc32(path.resolve(cacheDir)).toString(16).padStart(8, "0")}`;
+	return `embed:v2:${model}:${modelCacheKey(cacheDir)}`;
 }
 
 /** Daemon open spec for the embedding worker serving (model, cacheDir). */
@@ -74,59 +79,71 @@ export class MnemopiEmbedClient {
 	#nextRequestId = 0;
 
 	/**
-	 * Load the named fastembed model, tracking a first-use download in the
-	 * download HUD. Resolves to a thin wrapper whose `embed()` round-trips
-	 * through the same unit, or `null` when the model cannot be loaded
-	 * (missing peer, native load failure, unreachable daemon, etc.).
+	 * Load the named fastembed model from disk. Resolves to a thin wrapper whose
+	 * `embed()` round-trips through the same unit, or `null` when the model
+	 * cannot be loaded (not downloaded, missing peer, native load failure,
+	 * unreachable daemon, etc.). A model that is not downloaded is reported to
+	 * the user, never fetched.
 	 */
 	async initialize(
 		model: MnemopiEmbedModelId,
 		cacheDir: string | undefined,
 	): Promise<MnemopiSubprocessEmbeddingModel | null> {
-		// fastembed exposes no byte progress; any missing model file means this
-		// init downloads it.
-		const cached = await isFastembedModelCached(model, cacheDir ?? getFastembedCacheDir());
-		const tracker = cached ? undefined : trackDownload(model.replace(/^fast-/, ""), { detail: "downloading" });
+		if (!(await isFastembedModelCached(model, cacheDir ?? getFastembedCacheDir()))) {
+			reportMissingLocalModel(missingEmbeddingModel(model));
+			return null;
+		}
 		const error = await this.load(model, cacheDir);
 		if (error !== undefined) {
-			tracker?.fail(error);
 			logger.debug("mnemopi-embed: init failed", { model, error });
 			return null;
 		}
-		tracker?.done();
 		return { embed: (texts, batchSize) => this.#streamEmbed(model, cacheDir, texts, batchSize) };
+	}
+
+	/** Explicit download: fetch the model's missing files and load it, shown in the download HUD. */
+	async download(model: MnemopiEmbedModelId): Promise<{ ok: boolean; error?: string }> {
+		// fastembed exposes no byte progress.
+		const tracker = trackDownload(model.replace(/^fast-/, ""), { detail: "downloading" });
+		const error = await this.load(model, undefined, INFER_EMBED_INIT_TIMEOUT_MS, true);
+		if (error !== undefined) {
+			tracker.fail(error);
+			return { ok: false, error };
+		}
+		tracker.done();
+		return { ok: true };
 	}
 
 	/** Load the model; resolves `undefined` once ready, else the failure text (including a timed-out wait). */
 	async load(
 		model: MnemopiEmbedModelId,
 		cacheDir: string | undefined,
-		// Past the daemon's own init bound the worker is wedged (issue #12276): the caller falls back to
+		// Counted from the last download progress. Past the daemon's own init bound the worker is wedged (issue #12276): the caller falls back to
 		// keyword-only memory instead of waiting forever on a turn or on shutdown.
 		timeoutMs: number = INFER_EMBED_INIT_TIMEOUT_MS,
+		download = false,
 	): Promise<string | undefined> {
 		const id = String(++this.#nextRequestId);
 		const { promise, resolve } = Promise.withResolvers<string | undefined>();
-		let key: string;
-		let connection: EmbedConnection;
-		try {
-			({ key, connection } = this.#ensureConnection(model, cacheDir));
-			this.#pending.set(id, { kind: "init", key, resolve });
-			connection.send({ type: "init", id, model, cacheDir });
-		} catch (error) {
-			this.#pending.delete(id);
-			return error instanceof Error ? error.message : String(error);
-		}
-		try {
-			return await withTimeout(promise, timeoutMs, `mnemopi embed worker did not finish init within ${timeoutMs}ms`);
-		} catch (error) {
-			const reason = error instanceof Error ? error.message : String(error);
+		const { key, connection } = this.#ensureConnection(model, cacheDir);
+		const timer = setTimeout(() => {
+			const reason = download
+				? `the download made no progress for ${formatDuration(timeoutMs)}`
+				: `mnemopi embed worker did not finish init within ${timeoutMs}ms`;
 			// The worker is wedged on `init`: stop waiting on it (releasing the keep-alive and the
 			// lease) and drop the tunnel, so the next load opens a fresh one instead of queueing
 			// behind the wedge. Requests still riding this tunnel would never be answered either.
 			this.#dropConnection(key, connection, reason);
-			return reason;
+			resolve(reason);
+		}, timeoutMs);
+		try {
+			this.#pending.set(id, { kind: "init", key, resolve, timer });
+			connection.send({ type: "init", id, model, cacheDir, ...(download ? { download } : {}) });
+			return await promise;
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
 		} finally {
+			clearTimeout(timer);
 			this.#pending.delete(id);
 		}
 	}
@@ -198,6 +215,10 @@ export class MnemopiEmbedClient {
 		if (message.type === "log" || message.type === "pong") return;
 		const pending = this.#pending.get(message.id);
 		if (!pending) return;
+		if (message.type === "progress") {
+			if (pending.kind === "init") pending.timer.refresh();
+			return;
+		}
 		this.#pending.delete(message.id);
 		if (message.type === "ready") {
 			if (pending.kind === "init") pending.resolve(undefined);

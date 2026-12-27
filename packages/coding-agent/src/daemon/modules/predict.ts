@@ -52,7 +52,7 @@ const PERSIST_MAX_DIRTY_MS = 15 * 60_000;
 const INGEST_BATCH = 1_000;
 /** After an engine fails, requests for it fail fast for this long before a retry. */
 const ENGINE_RETRY_MS = 60_000;
-/** While SmolLM weights are missing (composer still fetching), recheck the marker at most this often. */
+/** While SmolLM weights are missing (the user may be downloading them), recheck the marker at most this often. */
 const WEIGHTS_RECHECK_MS = 5_000;
 const CURSOR_FILE = "cursor.json";
 
@@ -110,9 +110,7 @@ async function readCursor(stateDir: string): Promise<number | undefined> {
 /** SmolLM was requested before its weights exist; not a load failure, so no retry backoff. */
 class SmolLmWeightsMissingError extends Error {
 	constructor() {
-		super(
-			"SmolLM weights are not downloaded yet (the editor fetches them on first use, or run `omp tiny-models download smollm`)",
-		);
+		super("SmolLM weights are not downloaded (run `omp tiny-models download smollm`)");
 	}
 }
 
@@ -417,7 +415,7 @@ class PredictUnit implements ModuleUnit {
 		this.#engines.set(method, pending);
 		pending.catch(error => {
 			if (error instanceof SmolLmWeightsMissingError) {
-				// Rechecked after WEIGHTS_RECHECK_MS: the composer is fetching them.
+				// Rechecked after WEIGHTS_RECHECK_MS: the user may download them meanwhile.
 				this.#missingAt.set(method, Date.now());
 				return;
 			}

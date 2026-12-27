@@ -1,3 +1,5 @@
+import type { MissingLocalModel } from "../downloads/missing-model";
+
 /** Local model the `tiny-models` CLI downloads when none is named. */
 export const DEFAULT_TINY_TITLE_LOCAL_MODEL_KEY = "lfm2.5-230m";
 
@@ -11,6 +13,8 @@ export interface TinyTitleLocalModelSpec {
 	label: string;
 	description: string;
 	contextNote: string;
+	/** Approximate download size at the default precision (UI hint): the ONNX files, or MLX where ONNX cannot run the model. */
+	sizeHint: string;
 	/** Model family emits hidden reasoning unless the chat template disables it. */
 	reasoning?: boolean;
 	/** Reason the ONNX backend refuses this model before loading the runtime; the MLX backend ignores it. */
@@ -26,6 +30,7 @@ export const TINY_TITLE_LOCAL_MODELS = [
 		label: "LFM2.5 230M",
 		description: "Recommended local model; fastest LFM2.5 option, about 214 MB cached.",
 		contextNote: "Best balance among the current compact title models.",
+		sizeHint: "~214 MB",
 	},
 	{
 		key: "lfm2.5-350m",
@@ -35,6 +40,7 @@ export const TINY_TITLE_LOCAL_MODELS = [
 		label: "LFM2.5 350M",
 		description: "Larger LFM2.5 option, about 292 MB cached; tends toward terse titles.",
 		contextNote: "Use when compact labels are preferred over descriptive titles.",
+		sizeHint: "~292 MB",
 	},
 	{
 		key: "falcon-h1-90m",
@@ -44,6 +50,7 @@ export const TINY_TITLE_LOCAL_MODELS = [
 		label: "Falcon H1 Tiny 90M",
 		description: "Smallest option, about 147 MB cached; lower fidelity on complex prompts.",
 		contextNote: "Use on constrained machines where download size matters most.",
+		sizeHint: "~147 MB",
 	},
 ] as const satisfies readonly TinyTitleLocalModelSpec[];
 
@@ -69,6 +76,7 @@ export const TINY_MEMORY_LOCAL_MODELS = [
 		description:
 			"MLX only (providers.tinyModelDevice=mlx): onnxruntime-node cannot run this ONNX export's RotaryEmbedding cache updates.",
 		contextNote: "Blocked on the ONNX backend to avoid the unsupported RotaryEmbedding runtime path.",
+		sizeHint: "~984 MB",
 		reasoning: true,
 		onnxUnsupportedReason:
 			"onnxruntime-node does not support Qwen3 RotaryEmbedding cache updates in onnx-community/Qwen3-1.7B-ONNX",
@@ -82,6 +90,7 @@ export const TINY_MEMORY_LOCAL_MODELS = [
 		description:
 			"Larger Llama 3.2 option for local memory/classifier tasks; higher quality potential at higher disk/RAM/latency cost.",
 		contextNote: "Use when larger model capacity is preferred over faster load times.",
+		sizeHint: "~3.4 GB",
 	},
 	{
 		key: "gemma-3-1b",
@@ -91,6 +100,7 @@ export const TINY_MEMORY_LOCAL_MODELS = [
 		label: "Gemma 3 1B",
 		description: "Best consolidation/dedup; lighter footprint, but leaks small talk during extraction.",
 		contextNote: "Use when consolidation quality and size matter most.",
+		sizeHint: "~880 MB",
 	},
 	{
 		key: "qwen2.5-1.5b",
@@ -100,6 +110,7 @@ export const TINY_MEMORY_LOCAL_MODELS = [
 		label: "Qwen2.5 1.5B",
 		description: "Best extraction granularity (atomic facts); weaker consolidation.",
 		contextNote: "Use when fine-grained, deduplicatable facts matter more than summaries.",
+		sizeHint: "~1.8 GB",
 	},
 	{
 		key: "lfm2-1.2b",
@@ -109,6 +120,7 @@ export const TINY_MEMORY_LOCAL_MODELS = [
 		label: "LFM2 1.2B",
 		description: "Fastest load; solid all-rounder, slightly noisier extraction labels.",
 		contextNote: "Use when local startup cost is the priority.",
+		sizeHint: "~850 MB",
 	},
 ] as const satisfies readonly TinyTitleLocalModelSpec[];
 
@@ -123,6 +135,11 @@ export function getTinyLocalModelSpec(key: string): TinyTitleLocalModelSpec | un
 		TINY_TITLE_LOCAL_MODELS.find(model => model.key === key) ??
 		TINY_MEMORY_LOCAL_MODELS.find(model => model.key === key)
 	);
+}
+
+/** The hint for a tiny text model that is not on disk. */
+export function missingTinyModel(spec: TinyTitleLocalModelSpec): MissingLocalModel {
+	return { id: `tiny:${spec.key}`, label: spec.label, command: `omp tiny-models download ${spec.key}` };
 }
 
 export function isTinyLocalModelKey(value: string): value is TinyLocalModelKey {

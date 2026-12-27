@@ -47,6 +47,7 @@ import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/thinking
 import { isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { resolveRoleSelection } from "../src/config/model-resolver";
 import { roleCandidatePool } from "../src/config/model-roles";
+import { printMissingLocalModels } from "../src/downloads/missing-model";
 import { createAgentSession } from "../src/sdk";
 import type { AgentSession } from "../src/session/agent-session";
 import { loadEntriesFromFile } from "../src/session/session-loader";
@@ -749,6 +750,8 @@ async function main(): Promise<void> {
 	const config = parseArgs(Bun.argv.slice(2));
 	// The baseline is requested explicitly; keep skill prompts from starting a second one.
 	Bun.env.PI_NO_TITLE = "1";
+	// A baseline whose local title model is not downloaded has no titles; say why.
+	printMissingLocalModels();
 	await fs.mkdir(config.dir, { recursive: true });
 	const sample = await loadOrDrawSample(config);
 	const promptName = path.basename(config.promptPath, ".md");

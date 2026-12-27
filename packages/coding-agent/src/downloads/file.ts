@@ -66,6 +66,8 @@ export interface DownloadFileOptions {
 	signal?: AbortSignal;
 	/** Bound on the whole transfer (default 2 minutes; raise it for large model weights). */
 	timeoutMs?: number;
+	/** Bound on the time without a received byte. Replaces `timeoutMs`, so a slow transfer can finish. */
+	idleTimeoutMs?: number;
 	/** Bytes written so far and the `Content-Length` total (undefined when the server omits it). */
 	onProgress?: (loaded: number, total: number | undefined) => void;
 }
@@ -75,8 +77,13 @@ export interface DownloadFileOptions {
  * Transient failures (5xx, 408, 429, network errors) are retried within `timeoutMs`.
  */
 export async function downloadFile(url: string, dest: string, options: DownloadFileOptions = {}): Promise<void> {
-	const { signal, timeoutMs = TOOL_DOWNLOAD_TIMEOUT_MS, onProgress } = options;
-	const downloadSignal = ptree.combineSignals(signal, timeoutMs);
+	const { signal, timeoutMs = TOOL_DOWNLOAD_TIMEOUT_MS, idleTimeoutMs, onProgress } = options;
+	const idle = new AbortController();
+	const idleTimer =
+		idleTimeoutMs === undefined
+			? undefined
+			: setTimeout(() => idle.abort(new DOMException("The download stalled.", "TimeoutError")), idleTimeoutMs);
+	const downloadSignal = ptree.combineSignals(signal, idleTimer ? idle.signal : timeoutMs);
 	let response: Response;
 	try {
 		response = await fetchWithRetry(url, { signal: downloadSignal, maxAttempts: 4, maxDelayMs: 8_000 });
@@ -88,20 +95,17 @@ export async function downloadFile(url: string, dest: string, options: DownloadF
 		const length = Number(response.headers.get("content-length"));
 		const total = Number.isFinite(length) && length > 0 ? length : undefined;
 		let loaded = 0;
-		await writeResponseBody(
-			dest,
-			response.body,
-			downloadSignal,
-			onProgress &&
-				(bytes => {
-					loaded += bytes;
-					onProgress(loaded, total);
-				}),
-		);
+		await writeResponseBody(dest, response.body, downloadSignal, bytes => {
+			idleTimer?.refresh();
+			loaded += bytes;
+			onProgress?.(loaded, total);
+		});
 	} catch (err) {
 		if (isAbortLikeError(err) || downloadSignal?.aborted) {
 			throw new Error(`Download timed out: ${url}`);
 		}
 		throw err;
+	} finally {
+		clearTimeout(idleTimer);
 	}
 }

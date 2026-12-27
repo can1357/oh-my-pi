@@ -1,19 +1,10 @@
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
+import { normalizeTinyModelDtype } from "../tiny/dtype";
+import { tinyWorkerEnv } from "../tiny/title-client";
 import { sttClient } from "./asr-client";
 import type { SttProgressStatus } from "./asr-protocol";
-import { resolveSttModelSpec, sttModelCacheDir } from "./models";
-
-export interface DownloadProgress {
-	stage: string;
-	percent?: number;
-}
-
-export interface EnsureOptions {
-	modelId?: string;
-	signal?: AbortSignal;
-	onProgress?: (progress: DownloadProgress) => void;
-}
+import type { MissingLocalModel } from "../downloads/missing-model";
+import { missingSttModel, sttModelPresent } from "./model-files";
+import { resolveSttModelSpec } from "./models";
 
 // ── ONNX Whisper model ─────────────────────────────────────────────
 
@@ -37,43 +28,25 @@ export interface SttDownloadProgress {
 }
 
 /**
- * Whether the selected model is fully present in the local cache. For
- * transformers.js Whisper tiers a complete download leaves `config.json` plus
- * matching `encoder*.onnx` and `decoder*.onnx` shards under `onnx/` (a partial
- * fetch with only one shard, or a bare `config.json`, reads as not-cached); for
- * sherpa-onnx tiers every model file (encoder/decoder/joiner + tokens, plus any
- * external-data weights) must be present (`.part` sidecars from an interrupted
- * fetch are ignored).
+ * Whether the selected model is fully present in the local cache, at the
+ * configured precision and with the voice activity detector its live sessions
+ * need. A partial download reads as not cached.
  */
 export async function isSttModelCached(key: string): Promise<boolean> {
+	return sttModelPresent(resolveSttModelSpec(key), normalizeTinyModelDtype(tinyWorkerEnv().PI_TINY_DTYPE));
+}
+
+/** What {@link isSttModelCached} found missing, for the hint. */
+export function missingSttFiles(key: string): Promise<MissingLocalModel> {
+	return missingSttModel(resolveSttModelSpec(key), normalizeTinyModelDtype(tinyWorkerEnv().PI_TINY_DTYPE));
+}
+
+/** Load a cached speech model into the worker. Never downloads; rejects when the load fails. */
+export async function loadSttModel(key: string, options?: { signal?: AbortSignal }): Promise<void> {
 	const spec = resolveSttModelSpec(key);
-	const repoDir = sttModelCacheDir(spec);
-	if (spec.engine === "sherpa") {
-		try {
-			const root = new Set(await fs.readdir(repoDir));
-			for (const role in spec.files) {
-				if (!root.has(spec.files[role as keyof typeof spec.files])) return false;
-			}
-			return spec.externalData.every(file => root.has(file));
-		} catch {
-			return false;
-		}
-	}
-	try {
-		const root = await fs.readdir(repoDir);
-		if (!root.includes("config.json")) return false;
-		// Whisper tiers are encoder-decoder: a complete download leaves both an
-		// `encoder*.onnx` and a `decoder*.onnx` (the dtype suffix varies). Require
-		// both rather than any single `.onnx`, so an interrupted fetch that landed
-		// only one shard reads as not-cached and the caller takes the foreground
-		// download path with progress instead of silently fetching mid-recording.
-		const onnxFiles = await fs.readdir(path.join(repoDir, "onnx")).catch(() => [] as string[]);
-		const hasEncoder = onnxFiles.some(file => file.startsWith("encoder") && file.endsWith(".onnx"));
-		const hasDecoder = onnxFiles.some(file => file.startsWith("decoder") && file.endsWith(".onnx"));
-		return hasEncoder && hasDecoder;
-	} catch {
-		return false;
-	}
+	const result = await sttClient.loadModel(spec.key, { signal: options?.signal });
+	if (!result.ok)
+		throw new Error(`Failed to load speech model ${spec.label}: ${result.error ?? "worker unavailable"}`);
 }
 
 /**
@@ -123,20 +96,4 @@ export async function downloadSttModel(
 	if (!(await isSttModelCached(spec.key))) {
 		throw new Error(`Speech model download finished without required files (${spec.repo}).`);
 	}
-}
-
-// ── Public API ─────────────────────────────────────────────────────
-
-export async function ensureSTTDependencies(options?: EnsureOptions): Promise<void> {
-	await downloadSttModel(
-		resolveSttModelSpec(options?.modelId).key,
-		progress => {
-			const stage =
-				progress.status === "ready" || progress.status === "done"
-					? `Speech model ${progress.label} ready`
-					: `Downloading speech model ${progress.label}`;
-			options?.onProgress?.({ stage, percent: progress.percent });
-		},
-		{ signal: options?.signal },
-	);
 }

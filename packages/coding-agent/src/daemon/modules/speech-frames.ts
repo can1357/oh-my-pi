@@ -11,6 +11,7 @@
  * Samples are always little-endian on the wire: copied through a `DataView` on
  * a big-endian host, passed through as-is on a little-endian one.
  */
+import { modelCacheKey } from "../../downloads/model-files";
 import { startParentWatchdog } from "../../subprocess/parent-watchdog";
 import type { WorkerSpawnCommand } from "../../subprocess/worker-client";
 
@@ -19,6 +20,8 @@ export const FRAME_PCM = 1;
 
 /** Unit kind of the daemon speech module. */
 export const SPEECH_MODULE_KIND = "speech";
+/** Protocol version in the daemon's caps. 2 forwards `load`; 1 drops it without an answer. */
+export const SPEECH_MODULE_VERSION = 2;
 
 /** Header field naming the message property carried as the PCM payload. */
 const PCM_FIELD = "$pcm";
@@ -42,9 +45,12 @@ export interface SpeechUnitParams {
 /** Which speech worker a unit runs. */
 export type SpeechFlavor = "stt" | "tts";
 
-/** Unit key: the worker flavor plus the effective tiny-model device/dtype it was started under. */
-export function speechUnitKey(flavor: SpeechFlavor, env: Record<string, string>): string {
-	return `${flavor}:${env.PI_TINY_DEVICE || "auto"}:${env.PI_TINY_DTYPE || "auto"}`;
+/**
+ * Unit key: the worker flavor plus the effective tiny-model device/dtype and model cache it was started under.
+ * `v2` workers download only on a `download` request; a worker an older omp started must not be reused.
+ */
+export function speechUnitKey(flavor: SpeechFlavor, env: Record<string, string>, cacheDir: string): string {
+	return `${flavor}:v2:${env.PI_TINY_DEVICE || "auto"}:${env.PI_TINY_DTYPE || "auto"}:${modelCacheKey(cacheDir)}`;
 }
 
 /** Build {@link SpeechUnitParams} from a worker spawn command and env; `fallbackCwd` when the command has none. */

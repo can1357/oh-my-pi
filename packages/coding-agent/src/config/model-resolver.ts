@@ -25,7 +25,7 @@ import type { ModelSpeed } from "./service-tier";
  */
 
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
+import type { ModelBrowserRegistry, ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
@@ -63,6 +63,7 @@ import {
 	MODEL_ROLE_ALIAS_PREFIX,
 	MODEL_ROLE_IDS,
 	type ModelRole,
+	roleCandidatePool,
 } from "./model-roles";
 import type { Settings } from "./settings";
 
@@ -1872,6 +1873,17 @@ export function resolveRoleChain(role: string, settings: Settings, pool: Model<A
 		candidates.push(candidate);
 	}
 	return candidates;
+}
+
+/** The local models of `role`: its attempt order, built-in fallbacks included, then the rest of its own list. */
+export function localCandidateIds(role: string, settings: Settings, registry: ModelBrowserRegistry): string[] {
+	const pool = roleCandidatePool(role, settings, registry);
+	const chain = resolveRoleChain(role, settings, pool).map(candidate => candidate.model);
+	// A list of models resolves to its first usable entry only.
+	const listed = resolveConfiguredModelPatterns(settings.getModelRole(role), settings).map(
+		pattern => resolveModelRoleValue(pattern, pool, { settings }).model,
+	);
+	return [...chain, ...listed].flatMap(model => (model?.provider === "local" ? [model.id] : []));
 }
 
 /**

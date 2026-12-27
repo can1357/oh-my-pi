@@ -74,7 +74,7 @@ describe("STTController submit trigger integration", () => {
 		settings.setModelRole("dictation", "local/whisper-base");
 		cfgSttSubmitTrigger.set(settings, "never");
 		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
-		vi.spyOn(downloader, "downloadSttModel").mockResolvedValue(undefined);
+		vi.spyOn(downloader, "loadSttModel").mockResolvedValue(undefined);
 	});
 
 	afterEach(() => {

@@ -74,17 +74,17 @@ export const cfgMnemopiEmbeddingVariant = register({
 		group: "Mnemopi",
 		label: "Embedding variant",
 		description:
-			"Local embedding model family. en = stronger English model; multilingual = cross-language model. Changing this rebuilds existing memory embeddings on next start.",
+			"Local embedding model family. en = stronger English model; multilingual = cross-language model. Neither downloads by itself: run `omp tiny-models download <model>`. Changing this rebuilds existing memory embeddings on next start.",
 		options: [
 			{
 				value: "en",
 				label: "English (bge-base-en-v1.5)",
-				description: "BAAI/bge-base-en-v1.5 (768d), English-only",
+				description: "BAAI/bge-base-en-v1.5 (768d), English-only, 219 MB download",
 			},
 			{
 				value: "multilingual",
 				label: "Multilingual (multilingual-e5-large)",
-				description: "intfloat/multilingual-e5-large (1024d), cross-language recall",
+				description: "intfloat/multilingual-e5-large (1024d), cross-language recall, 2.3 GB download",
 			},
 		],
 		condition: "mnemopiActive",

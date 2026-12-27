@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as modelFiles from "../src/downloads/model-files";
 import { MemoizedRuntime } from "../src/subprocess/worker-runtime";
 import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "../src/stt/asr-protocol";
 import { startSttWorker } from "../src/stt/asr-worker";
@@ -452,6 +453,7 @@ describe("accelerated device fallback", () => {
 		mock.restore();
 		spyOn(fs, "mkdir").mockResolvedValue(undefined);
 		spyOn(fs, "stat").mockResolvedValue(presentFile);
+		spyOn(modelFiles, "transformersModelPresent").mockResolvedValue(true);
 		spyOn(runtime, "loadSherpaRuntime").mockResolvedValue(nativeRuntime);
 		spyOn(device, "tinyModelDeviceLoadOrder").mockReturnValue(["cuda", "cpu"]);
 		const transformers = {
@@ -556,6 +558,7 @@ describe("Whisper language detection in live sessions", () => {
 	beforeEach(() => {
 		// A fresh key per test: the worker keeps loaded models warm.
 		whisperKey = `whisper-worker-test-${nextKey}` as registry.SttModelKey;
+		spyOn(modelFiles, "transformersModelPresent").mockResolvedValue(true);
 		spyOn(registry, "getSttModelSpec").mockImplementation(requested =>
 			requested === whisperKey ? whisperSpec : undefined,
 		);

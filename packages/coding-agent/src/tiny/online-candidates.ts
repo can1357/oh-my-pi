@@ -11,6 +11,9 @@ import {
 
 import { cfgRetryFallbackChains, cfgRetryModelFallback } from "../session/settings";
 
+/** Roles whose models write session titles, in order. */
+export const TITLE_MODEL_ROLES = ["tiny", "commit", "smol"] as const;
+
 /** Role-resolved model used by online tiny tasks (auto-thinking, titles). */
 export interface OnlineTinyCandidate {
 	role: string;

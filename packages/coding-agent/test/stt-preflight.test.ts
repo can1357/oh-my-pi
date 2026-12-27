@@ -4,8 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgProvidersTinyModelDtype, cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
+import { resetMissingLocalModelsForTests } from "@oh-my-pi/pi-coding-agent/downloads/missing-model";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
+import { missingSttModel } from "@oh-my-pi/pi-coding-agent/stt/model-files";
+import { resolveSttModelSpec } from "@oh-my-pi/pi-coding-agent/stt/models";
 import { STTController, type STTControllerDependencies } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
 import { getTinyModelsCacheDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -16,6 +20,7 @@ const ONLINE = "nemotron-streaming-en-0.6b";
 const DICTATION_MODELS = (["whisper-base", "whisper-large-v3-turbo", ONLINE] as const).map(id =>
 	getBundledModel("local", id),
 );
+const CLOUD = getBundledModel("openai", "whisper-1");
 const registry: STTControllerDependencies["registry"] = {
 	getError: () => undefined,
 	getAvailable: () => DICTATION_MODELS,
@@ -23,7 +28,17 @@ const registry: STTControllerDependencies["registry"] = {
 	resolver: () => () => "test-key",
 };
 
-const touch = (file: string) => Bun.write(file, "x");
+const WHISPER_BASE_FILES = [
+	"config.json",
+	"generation_config.json",
+	"preprocessor_config.json",
+	"tokenizer.json",
+	"tokenizer_config.json",
+	"onnx/encoder_model_quantized.onnx",
+	"onnx/decoder_model_merged_quantized.onnx",
+];
+
+const touch = (file: string) => Bun.write(file, "{}");
 
 describe("isSttModelCached completeness", () => {
 	let state: SettingsTestState | undefined;
@@ -46,7 +61,7 @@ describe("isSttModelCached completeness", () => {
 		{
 			model: "whisper-base",
 			repo: WHISPER_BASE_REPO,
-			files: ["config.json", "onnx/encoder_model.onnx", "onnx/decoder_model_merged.onnx"],
+			files: [...WHISPER_BASE_FILES, "../../istupakov/silero-vad-onnx/silero_vad.onnx"],
 		},
 		{
 			model: ONLINE,
@@ -58,12 +73,68 @@ describe("isSttModelCached completeness", () => {
 		for (const file of files) await touch(path.join(dir, file));
 		expect(await downloader.isSttModelCached(model)).toBe(true);
 		for (const file of files) {
-			if (file === "config.json") continue;
 			const cached = path.join(dir, file);
 			await fs.rename(cached, `${cached}.part`);
 			expect(await downloader.isSttModelCached(model)).toBe(false);
 			await fs.rename(`${cached}.part`, cached);
 		}
+	});
+
+	// The Node runtime refuses `wasm`, so the worker falls back to the CPU and its precision there too.
+	it.each(["cpu", "wasm"])("needs the precision `auto` loads on %s, not any cached one", async device => {
+		process.env.PI_TINY_DEVICE = device;
+		process.env.PI_TINY_DTYPE = "auto";
+		const dir = path.join(cacheDir, WHISPER_BASE_REPO);
+		for (const file of [...WHISPER_BASE_FILES, "../../istupakov/silero-vad-onnx/silero_vad.onnx"]) {
+			await touch(path.join(dir, file));
+		}
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(false);
+		await touch(path.join(dir, "onnx/encoder_model.onnx"));
+		await touch(path.join(dir, "onnx/decoder_model_merged.onnx"));
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(true);
+	});
+
+	it("follows the precision a model's config names for `auto`", async () => {
+		process.env.PI_TINY_DTYPE = "auto";
+		const dir = path.join(cacheDir, WHISPER_BASE_REPO);
+		for (const file of [...WHISPER_BASE_FILES, "../../istupakov/silero-vad-onnx/silero_vad.onnx"]) {
+			await touch(path.join(dir, file));
+		}
+		const dtype = { encoder_model: "fp16", decoder_model_merged: "q8" };
+		await Bun.write(path.join(dir, "config.json"), JSON.stringify({ "transformers.js_config": { dtype } }));
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(false);
+		await touch(path.join(dir, "onnx/encoder_model_fp16.onnx"));
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(true);
+	});
+});
+
+describe("missingSttModel", () => {
+	let state: SettingsTestState | undefined;
+	let tmp = "";
+
+	beforeEach(async () => {
+		state = beginSettingsTest();
+		tmp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stt-missing-"));
+		setAgentDir(tmp);
+	});
+
+	afterEach(async () => {
+		restoreSettingsTestState(state);
+		await removeWithRetries(tmp);
+	});
+
+	it("names the voice activity detector when it is the only missing file", async () => {
+		const repo = path.join(getTinyModelsCacheDir(), WHISPER_BASE_REPO);
+		const spec = resolveSttModelSpec("whisper-base");
+		const absent = await missingSttModel(spec, undefined);
+		expect(absent.label).toBe(spec.label);
+		for (const file of WHISPER_BASE_FILES) await touch(path.join(repo, file));
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(false);
+		const missing = await missingSttModel(spec, undefined);
+		expect(missing.label).toContain("oice activity detector");
+		expect(missing.label).not.toContain(spec.label);
+		expect(missing.id).not.toBe(absent.id);
+		expect(missing.command).toBe("omp setup speech");
 	});
 });
 
@@ -106,11 +177,11 @@ describe("STTController preflight", () => {
 	function warmup() {
 		const called = Promise.withResolvers<void>();
 		const ready = Promise.withResolvers<void>();
-		const download = vi.spyOn(downloader, "downloadSttModel").mockImplementation(() => {
+		const load = vi.spyOn(downloader, "loadSttModel").mockImplementation(() => {
 			called.resolve();
 			return ready.promise;
 		});
-		return { called: called.promise, ready: ready.resolve, download };
+		return { called: called.promise, ready: ready.resolve, load };
 	}
 
 	beforeEach(async () => {
@@ -133,22 +204,21 @@ describe("STTController preflight", () => {
 
 	it("starts cached offline recording even while its background warmup is unresolved", async () => {
 		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
-		const { download } = warmup();
+		const { load } = warmup();
 		const { target, toggle, notifications } = setup();
 		await toggle();
 		expect(target.state).toBe("recording");
 		expect(asrClient.sttClient.startStream).toHaveBeenCalledWith("whisper-base", expect.anything());
-		expect(download).toHaveBeenCalledTimes(1);
+		expect(load).toHaveBeenCalledTimes(1);
 		expect(notifications.showStatus).not.toHaveBeenCalled();
 	});
 
 	it.each([
-		{ model: ONLINE, cached: true, dispose: false },
-		{ model: ONLINE, cached: true, dispose: true },
-		{ model: "whisper-base", cached: false, dispose: false },
-	])("waits before recording $model (cached=$cached, disposed=$dispose)", async ({ model, cached, dispose }) => {
+		{ model: ONLINE, dispose: false },
+		{ model: ONLINE, dispose: true },
+	])("waits before recording $model (disposed=$dispose)", async ({ model, dispose }) => {
 		settings.setModelRole("dictation", `local/${model}`);
-		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(cached);
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
 		const { called, ready } = warmup();
 		const { target, toggle, capture } = setup();
 		const toggling = toggle();
@@ -167,11 +237,12 @@ describe("STTController preflight", () => {
 
 	it("cancels a pending load without a warning, then preflights again", async () => {
 		settings.setModelRole("dictation", `local/${ONLINE}`);
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
 		const called = Promise.withResolvers<void>();
-		const download = vi.spyOn(downloader, "downloadSttModel").mockImplementation((_key, _progress, options) => {
+		const load = vi.spyOn(downloader, "loadSttModel").mockImplementation((_key, options) => {
 			called.resolve();
 			const { promise, reject } = Promise.withResolvers<void>();
-			options?.signal?.addEventListener("abort", () => reject(new Error("Failed to download speech model")));
+			options?.signal?.addEventListener("abort", () => reject(new Error("Failed to load speech model")));
 			return promise;
 		});
 		const { target, start, capture, notifications } = setup();
@@ -183,15 +254,32 @@ describe("STTController preflight", () => {
 		expect(capture).not.toHaveBeenCalled();
 		expect(asrClient.sttClient.startStream).not.toHaveBeenCalled();
 		expect(notifications.showWarning).not.toHaveBeenCalled();
-		download.mockResolvedValue();
+		load.mockResolvedValue();
 		await start();
-		expect(download).toHaveBeenCalledTimes(2);
+		expect(load).toHaveBeenCalledTimes(2);
 		expect(target.state).toBe("recording");
 	});
 
+	it("does not record or download when the model is missing, and names the command once", async () => {
+		resetMissingLocalModelsForTests();
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(false);
+		const download = vi.spyOn(downloader, "downloadSttModel").mockResolvedValue();
+		const load = vi.spyOn(downloader, "loadSttModel").mockResolvedValue();
+		const { target, toggle, capture, notifications } = setup();
+		await toggle();
+		await toggle();
+		expect(target.state).toBe("idle");
+		expect(capture).not.toHaveBeenCalled();
+		expect(download).not.toHaveBeenCalled();
+		expect(load).not.toHaveBeenCalled();
+		const warnings = notifications.showWarning.mock.calls.map(([message]) => String(message));
+		expect(warnings).toHaveLength(2);
+		expect(warnings.filter(message => message.includes("omp setup speech"))).toHaveLength(1);
+	});
+
 	it("re-runs preflight only when the role model changes", async () => {
-		const cached = vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
-		warmup();
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
+		const { load } = warmup();
 		const { target, toggle } = setup();
 		await toggle();
 		expect(target.state).toBe("recording");
@@ -202,8 +290,72 @@ describe("STTController preflight", () => {
 			await toggle();
 			expect(target.state).toBe("recording");
 		}
-		expect(cached.mock.calls.map(([model]) => model)).toEqual(["whisper-base", "whisper-large-v3-turbo"]);
+		expect(load.mock.calls.map(([model]) => model)).toEqual(["whisper-base", "whisper-large-v3-turbo"]);
 		expect(asrClient.sttClient.startStream).toHaveBeenLastCalledWith("whisper-large-v3-turbo", expect.anything());
+	});
+
+	describe("after a first dictation with the model on disk", () => {
+		let tmp = "";
+
+		beforeEach(async () => {
+			resetMissingLocalModelsForTests();
+			tmp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stt-session-"));
+			setAgentDir(tmp);
+			const cache = getTinyModelsCacheDir();
+			for (const file of WHISPER_BASE_FILES) await touch(path.join(cache, WHISPER_BASE_REPO, file));
+			await touch(path.join(cache, "istupakov/silero-vad-onnx/silero_vad.onnx"));
+			vi.spyOn(downloader, "loadSttModel").mockResolvedValue();
+		});
+
+		afterEach(() => removeWithRetries(tmp));
+
+		const losses = [
+			{ loss: "the precision setting changes", lose: async () => cfgProvidersTinyModelDtype.set(settings, "fp16") },
+			{ loss: "the model cache is cleared", lose: () => removeWithRetries(getTinyModelsCacheDir()) },
+		];
+
+		it.each(losses)("records with the configured fallback once $loss", async ({ lose }) => {
+			cfgRetryFallbackChains.set(settings, { dictation: [`${CLOUD.provider}/${CLOUD.id}`] });
+			const models = [...DICTATION_MODELS, CLOUD];
+			const { target, toggle, capture } = setup({ ...registry, getAvailable: () => models, getAll: () => models });
+			await toggle();
+			await toggle();
+			expect(asrClient.sttClient.startStream).toHaveBeenCalledTimes(1);
+
+			await lose();
+			await toggle();
+			expect(target.state).toBe("recording");
+			expect(capture).toHaveBeenCalledTimes(2);
+			// The local worker would refuse the model and lose the recording.
+			expect(asrClient.sttClient.startStream).toHaveBeenCalledTimes(1);
+		});
+
+		it.each(losses)("keeps the microphone closed without a fallback once $loss", async ({ lose }) => {
+			const { target, toggle, capture, notifications } = setup();
+			await toggle();
+			await toggle();
+
+			await lose();
+			await toggle();
+			expect(target.state).toBe("idle");
+			expect(capture).toHaveBeenCalledTimes(1);
+			expect(notifications.showWarning).toHaveBeenCalledWith(expect.stringContaining("omp setup speech"));
+		});
+
+		it("loads the model again after the worker refused it during a recording", async () => {
+			const { target, toggle, notifications } = setup();
+			vi.spyOn(asrClient.sttClient, "startStream").mockReturnValueOnce({
+				pushAudio: vi.fn(),
+				stop: vi.fn().mockRejectedValue(new Error("Fast is not downloaded.")),
+				cancel: vi.fn(),
+			});
+			await toggle();
+			await toggle();
+			expect(notifications.showWarning).toHaveBeenCalledWith("Fast is not downloaded.");
+			await toggle();
+			expect(target.state).toBe("recording");
+			expect(downloader.loadSttModel).toHaveBeenCalledTimes(2);
+		});
 	});
 
 	it("falls back to the built-in default when the dictation chain is empty", async () => {

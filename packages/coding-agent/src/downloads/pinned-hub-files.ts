@@ -10,7 +10,9 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
 import { sha256File } from "../utils/file-hash";
+import { assertModelDownloadsAllowed } from "./consent";
 import { downloadFile } from "./file";
+import { modelFilesPresent } from "./model-files";
 
 /** One file fetched from `repo` at `revision` into the install directory. */
 export interface PinnedHubFile {
@@ -40,8 +42,8 @@ export interface InstallPinnedHubFilesOptions {
 
 const HF_RESOLVE_BASE = "https://huggingface.co";
 const READY_MARKER = ".omp-ready";
-/** Whole-file transfer bound, sized for weight files of a few hundred MB. */
-const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
+/** A transfer that receives nothing for this long is stalled; a slow one may take as long as it needs. */
+const DOWNLOAD_IDLE_TIMEOUT_MS = 2 * 60_000;
 
 /** Ready-marker content: changes whenever a pinned file does. */
 function readyStamp(files: readonly PinnedHubFile[]): string {
@@ -81,7 +83,7 @@ async function fetchVerified(
 	logger.debug("pinned hub files: downloading", { url, bytes: file.size });
 	await fs.mkdir(path.dirname(target), { recursive: true });
 	try {
-		await downloadFile(url, part, { signal, timeoutMs: DOWNLOAD_TIMEOUT_MS, onProgress: onBytes });
+		await downloadFile(url, part, { signal, idleTimeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS, onProgress: onBytes });
 		const { size } = await fs.stat(part);
 		if (size !== file.size) throw new Error(`${file.target}: expected ${file.size} bytes, received ${size}`);
 		const digest = await sha256File(part);
@@ -98,16 +100,23 @@ async function fetchVerified(
 	});
 }
 
-/** Whether every file of `files` is installed and verified in `dir` (one small file read). */
+/** Whether every file of `files` was verified when it was installed in `dir`, and is still there. */
 export async function pinnedHubFilesReady(dir: string, files: readonly PinnedHubFile[]): Promise<boolean> {
-	return (await readReadyMarker(dir)) === readyStamp(files);
+	return (
+		(await readReadyMarker(dir)) === readyStamp(files) &&
+		(await modelFilesPresent(
+			dir,
+			files.map(file => file.target),
+		))
+	);
 }
 
 /**
  * Ensure every file of `files` is present and verified in `dir`, downloading
  * any that are missing or corrupt. Cross-process safe via an OS file lock.
+ * Missing files are only fetched inside `allowModelDownloads`.
  *
- * @throws when a download fails, is aborted through `signal`, or does not
+ * @throws when files are missing and no download was requested, or when a download fails, is aborted through `signal`, or does not
  * match its pinned size/digest.
  */
 export async function installPinnedHubFiles(
@@ -116,11 +125,11 @@ export async function installPinnedHubFiles(
 	options: InstallPinnedHubFilesOptions = {},
 ): Promise<void> {
 	const { signal, onProgress } = options;
-	const stamp = readyStamp(files);
-	if ((await readReadyMarker(dir)) === stamp) return;
+	if (await pinnedHubFilesReady(dir, files)) return;
+	assertModelDownloadsAllowed(files[0]?.repo ?? dir);
 	await fs.mkdir(dir, { recursive: true });
 	await withFileLock(`${dir}.install`, async () => {
-		if ((await readReadyMarker(dir)) === stamp) return;
+		if (await pinnedHubFilesReady(dir, files)) return;
 		let finished = 0;
 		for (const file of files) {
 			signal?.throwIfAborted();
@@ -131,7 +140,7 @@ export async function installPinnedHubFiles(
 			finished += file.size;
 			report(file.size);
 		}
-		await Bun.write(path.join(dir, READY_MARKER), `${stamp}\n`);
+		await Bun.write(path.join(dir, READY_MARKER), `${readyStamp(files)}\n`);
 		logger.debug("pinned hub files: ready", { dir, files: files.map(file => file.target) });
 	});
 }

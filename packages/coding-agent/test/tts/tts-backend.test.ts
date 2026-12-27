@@ -9,6 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resolveSpeechCandidates, ttsTool } from "@oh-my-pi/pi-coding-agent/tools/tts";
+import * as checkpoint from "@oh-my-pi/pi-coding-agent/tts/checkpoint";
 import { ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
 
 function requireModel(provider: GeneratedProvider, id: string): Model {
@@ -168,6 +169,41 @@ describe("tts speech chain execution", () => {
 			signal: undefined,
 		});
 		expect([exists("voice.wav"), exists("voice.mp3")]).toEqual([true, false]);
+	});
+});
+
+describe("a local speech model that is not downloaded", () => {
+	beforeEach(() => {
+		spyOn(ttsClient, "synthesize").mockResolvedValue(null);
+		spyOn(checkpoint, "ttsCheckpointReady").mockResolvedValue(false);
+	});
+
+	test("moves on to an available cloud model for WAV output", async () => {
+		await authStorage.credentials.set("xai", [{ type: "api_key", key: "xai-test-key" }]);
+		const { result } = await speak(Settings.isolated(), { text: "Hello", output_path: "voice.wav" });
+		expect(result.details).toMatchObject({ backend: "xai-tts", codec: "wav" });
+		expect(exists("voice.wav")).toBe(true);
+	});
+
+	test("moves on to the configured fallback of an explicit local speech role", async () => {
+		await authStorage.credentials.set("deepinfra", [{ type: "api_key", key: "deepinfra-test-key" }]);
+		const settings = pinned("local/phonon-31m", [`${deepInfra.provider}/${deepInfra.id}`]);
+		const { result, bodies } = await speak(settings, { text: "Hello", output_path: "voice.wav" });
+		expect(result.details).toMatchObject({ backend: "openai-speech" });
+		expect(bodies.map(body => body.model)).toEqual([deepInfra.id]);
+	});
+
+	test("names the download command and every failure when nothing else works", async () => {
+		await authStorage.credentials.set("xai", [{ type: "api_key", key: "xai-test-key" }]);
+		const { result } = await speak(
+			Settings.isolated(),
+			{ text: "Hello", output_path: "voice.wav" },
+			() => new Response("rate limited", { status: 429 }),
+		);
+		expect(result.isError).toBe(true);
+		const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+		expect(text).toContain("`omp setup speech`");
+		expect(text).toContain("xai/grok-tts");
 	});
 });
 

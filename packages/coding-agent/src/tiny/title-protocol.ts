@@ -60,9 +60,12 @@ export interface TinyChatMessage {
 
 export type TinyWorkerRequest =
 	| { type: "ping"; id: string }
-	/** Download (if needed) and load the worker's model, streaming `progress` then `loaded`. */
+	/** Explicit download: fetch missing model files, then load the model, streaming `progress` then `loaded`. */
 	| { type: "load"; id: string }
-	/** One greedy generation; loads the model first when it is not resident. Replies with generated text only. */
+	/**
+	 * One greedy generation; loads the model from disk first when it is not resident and fails when
+	 * its files are missing. Replies with generated text only.
+	 */
 	| {
 			type: "chat";
 			id: string;
@@ -79,4 +82,5 @@ export type TinyWorkerResponse =
 	| { type: "progress"; id: string; event: TinyTitleProgressEvent }
 	| { type: "loaded"; id: string }
 	| { type: "text"; id: string; text: string }
-	| { type: "error"; id: string; error: string };
+	/** `missing`: the model is not on disk and the request may not download it. */
+	| { type: "error"; id: string; error: string; missing?: true };

@@ -5,7 +5,7 @@
  * sentence-sized chunks ({@link SpeakableStream}) and synthesized through the
  * streaming TTS worker, so arbitrarily long text starts playing after its first
  * sentence and plays gaplessly. --out concatenates the streamed segments into
- * one WAV. The first run downloads the configured local model into the cache.
+ * one WAV. The local model must be downloaded first (`omp setup speech`).
  */
 
 import { getProjectDir } from "@oh-my-pi/pi-utils";
@@ -14,8 +14,10 @@ import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { sayHelp as commandHelp } from "../cli/command-help";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
+import { LocalModelMissingError } from "../downloads/missing-model";
 import { discoverAuthStorage } from "../sdk";
-import { TTS_LOCAL_VOICE_VALUES } from "../tts/models";
+import { missingTtsModel, ttsCheckpointReady } from "../tts/checkpoint";
+import { getTtsLocalModelSpec, TTS_LOCAL_VOICE_VALUES } from "../tts/models";
 import { SpeakableStream } from "../tts/speakable";
 import { StreamingAudioPlayer } from "../tts/streaming-player";
 import { shutdownTtsClient, ttsClient } from "../tts/tts-client";
@@ -61,16 +63,6 @@ export default class Say extends Command {
 		}
 
 		let exitCode = 0;
-		const unsubscribe = ttsClient.onProgress(event => {
-			if (event.status === "progress" && typeof event.progress === "number") {
-				process.stderr.write(
-					`\r${chalk.dim(`downloading ${event.file ?? model}: ${Math.round(event.progress)}%`)}`,
-				);
-			} else if (event.status === "done" || event.status === "ready") {
-				// Clear the progress line once the download finishes.
-				process.stderr.write("\r\x1b[K");
-			}
-		});
 
 		try {
 			const text = flags.file ? await Bun.file(flags.file).text() : (args.text ?? "");
@@ -81,6 +73,10 @@ export default class Say extends Command {
 				exitCode = 1;
 				return;
 			}
+
+			// Checked here: the client would report the model as well, next to this command's own error.
+			const spec = getTtsLocalModelSpec(model);
+			if (spec && !(await ttsCheckpointReady(spec))) throw new LocalModelMissingError(missingTtsModel(spec));
 
 			const stream = ttsClient.synthesizeStream(model, { voice, speed });
 			for (const segment of segments) stream.push(segment);
@@ -139,7 +135,6 @@ export default class Say extends Command {
 			process.stderr.write(chalk.red(`error: ${err instanceof Error ? err.message : String(err)}\n`));
 			exitCode = 1;
 		} finally {
-			unsubscribe();
 			await shutdownTtsClient();
 		}
 

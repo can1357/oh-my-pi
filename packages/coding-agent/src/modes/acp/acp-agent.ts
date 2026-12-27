@@ -60,6 +60,7 @@ import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
+import { onMissingLocalModel } from "../../downloads/missing-model";
 import {
 	type ExtensionFormDialogResult,
 	type ExtensionFormDismissal,
@@ -1079,6 +1080,9 @@ export class AcpAgent implements Agent {
 	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
 	#cleanupRegistered = false;
+	#stopModelHints: (() => void) | undefined;
+	/** Missing-model hints reported before the client knew any session. */
+	#pendingModelHints: string[] = [];
 	#clientCapabilities: ClientCapabilities | undefined;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
@@ -1966,6 +1970,7 @@ export class AcpAgent implements Agent {
 			return;
 		}
 		this.#cleanupRegistered = true;
+		this.#stopModelHints = onMissingLocalModel(message => this.#showModelHint(message));
 		this.#connection.signal.addEventListener(
 			"abort",
 			() => {
@@ -2237,12 +2242,39 @@ export class AcpAgent implements Agent {
 		);
 	}
 
+	/**
+	 * Show a missing-model hint, which is reported once per process, as a message in the
+	 * session running a prompt, else the newest one; held back until the client knows one.
+	 */
+	#showModelHint(message: string): void {
+		const known = [...this.#sessions.values()].filter(record => record.lifetimeUpdatesReady);
+		const record = known.findLast(candidate => isPromptTurnInFlight(candidate.promptTurn)) ?? known.at(-1);
+		if (!record) {
+			this.#pendingModelHints.push(message);
+			return;
+		}
+		this.#trackLifetimeDelivery(
+			record,
+			"missing_local_model",
+			this.#connection.sessionUpdate({
+				sessionId: record.protocolSessionId,
+				update: {
+					sessionUpdate: "agent_message_chunk",
+					// Clients that join chunks into one message must not run it into the reply's text.
+					content: { type: "text", text: `\n\n${message}\n\n` },
+					messageId: crypto.randomUUID(),
+				},
+			}),
+		);
+	}
+
 	#activateLifetimeUpdates(record: ManagedSessionRecord): void {
 		if (record.lifetimeUpdatesReady) return;
 		record.lifetimeUpdatesReady = true;
 		const pending = record.pendingLifetimeNotifications;
 		record.pendingLifetimeNotifications = undefined;
 		for (const notification of pending ?? []) this.#deliverLifetimeNotification(record, notification);
+		for (const message of this.#pendingModelHints.splice(0)) this.#showModelHint(message);
 	}
 
 	#trackLifetimeDelivery(record: ManagedSessionRecord, eventType: string, delivery: Promise<void>): void {
@@ -3861,6 +3893,7 @@ export class AcpAgent implements Agent {
 			return;
 		}
 
+		this.#stopModelHints?.();
 		this.#disposePromise = (async () => {
 			const records = Array.from(this.#sessions.entries());
 			this.#sessions.clear();

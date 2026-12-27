@@ -103,6 +103,8 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
 		},
 		refreshProvider: async provider => void events.push(`refreshProvider ${provider}`),
 		openInBrowser: url => void events.push(`openInBrowser ${url}`),
+		listLocalModels: async () => [],
+		downloadLocalModels: ids => void events.push(`downloadLocalModels ${ids.join(",")}`),
 	};
 }
 

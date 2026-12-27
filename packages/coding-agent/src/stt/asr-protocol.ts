@@ -23,7 +23,10 @@ export interface SttProgressEvent {
 export type SttWorkerInbound =
 	| { type: "ping"; id: string }
 	| { type: "transcribe"; id: string; modelKey: SttModelKey; audio: Float32Array; language?: string }
+	// `download` is the only request that may fetch model files; `load` warms a
+	// model from disk. Both answer `downloaded` once the model is resident.
 	| { type: "download"; id: string; modelKey: SttModelKey }
+	| { type: "load"; id: string; modelKey: SttModelKey }
 	// ── Live streaming session ──
 	// `stream_start` warms the model and opens a session; `stream_audio` feeds
 	// 16 kHz mono float frames as they arrive from the recorder; `stream_stop`
