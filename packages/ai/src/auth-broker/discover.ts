@@ -30,6 +30,7 @@ import {
 	SqliteAuthCredentialStore,
 } from "../auth-storage";
 import type { CredentialEncryption } from "../auth/sqlite-credential-store";
+import { parseMaxUsedPct } from "../auth/usage-caps";
 import * as AIError from "../error";
 import { AuthBrokerClient, type FetchSnapshotResult } from "./client";
 import { HybridAuthCredentialStore } from "./hybrid-store";
@@ -178,7 +179,8 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 				key !== "account" &&
 				key !== "priority" &&
 				key !== "reservePct" &&
-				key !== "reclaimAbovePct",
+				key !== "reclaimAbovePct" &&
+				key !== "maxUsedPct",
 		);
 		if (unknownPolicyFields.length > 0) {
 			throw new AIError.ConfigurationError(`${path} has unknown fields: ${unknownPolicyFields.join(", ")}`);
@@ -233,6 +235,7 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 		) {
 			throw new AIError.ConfigurationError(`${path}.reclaimAbovePct must be a finite number`);
 		}
+		const maxUsedPct = parseMaxUsedPct(policy.maxUsedPct, `${path}.maxUsedPct`);
 
 		return {
 			provider,
@@ -245,6 +248,7 @@ function parseAuthAccountPolicies(value: unknown): AuthAccountPolicies {
 			...(typeof policy.priority === "number" ? { priority: policy.priority } : {}),
 			...(typeof policy.reservePct === "number" ? { reservePct: policy.reservePct } : {}),
 			...(typeof policy.reclaimAbovePct === "number" ? { reclaimAbovePct: policy.reclaimAbovePct } : {}),
+			...(maxUsedPct === undefined ? {} : { maxUsedPct }),
 		};
 	});
 }
