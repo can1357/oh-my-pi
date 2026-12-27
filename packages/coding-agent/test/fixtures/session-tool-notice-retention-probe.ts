@@ -85,7 +85,10 @@ async function churn(): Promise<void> {
 	for (let index = 0; index < 16; index++) {
 		const name = ["mcp__retirement__command", String(index), "historical"].join("_");
 		const command: CustomTool = {
-			...tool(name),
+			name,
+			label: name,
+			description: "Command fixture",
+			parameters: type({ q: "string" }),
 			mcpServerName: "retirement",
 			mcpToolName: `command_${index}`,
 			async execute() {
