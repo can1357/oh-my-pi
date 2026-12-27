@@ -188,10 +188,21 @@ export async function killParkedSpawnedApps(ownerId?: string): Promise<number> {
 }
 
 // Mode constrains reuse, not identity: an open without `headed` must still find the same tab and process.
-function checkSpawnMode(requested: boolean | undefined, running: boolean | undefined, pid: number | undefined): void {
+function checkSpawnMode(
+	requested: boolean | undefined,
+	running: boolean | undefined,
+	pid: number | undefined,
+	ownership: "active" | "parked" | "borrowed",
+): void {
 	if (requested !== undefined && requested !== running) {
+		const recovery = {
+			active: "Close its last tab with browser.close({ name, kill: true }).",
+			parked:
+				"Reopen without headed and close with kill: true, or use browser.close({ all: true, kill: true }) to close all tabs and parked apps.",
+			borrowed: "Quit it before reopening in another mode.",
+		};
 		throw new ToolError(
-			`Chromium (pid ${pid}) is already running ${running ? "with a window" : "headless"} on this profile. Quit it or pass a different --user-data-dir to change window mode.`,
+			`Chromium (pid ${pid}) is already running ${running ? "with a window" : "headless"} on this profile. ${recovery[ownership]} Alternatively, pass a different --user-data-dir.`,
 		);
 	}
 }
@@ -224,7 +235,7 @@ async function adoptParkedSpawnedApp(
 	}
 	// Only a live app can conflict. Keep it parked under its original owner on refusal.
 	try {
-		checkSpawnMode(kind.headed, parked.headed, parked.subprocess.pid);
+		checkSpawnMode(kind.headed, parked.headed, parked.subprocess.pid, "parked");
 	} catch (error) {
 		disconnect(handle, "spawned");
 		parkSpawnedApp(key, parked);
@@ -283,7 +294,12 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 		if (existing) {
 			if (isConnected(existing)) {
 				if (kind.kind === "spawned" && "browser" in existing) {
-					checkSpawnMode(kind.headed, existing.spawnedHeaded, existing.pid);
+					checkSpawnMode(
+						kind.headed,
+						existing.spawnedHeaded,
+						existing.pid,
+						existing.subprocess ? "active" : "borrowed",
+					);
 				}
 				return existing;
 			}
@@ -443,7 +459,7 @@ async function openSpawnedHandle(
 	let subprocess: Subprocess | undefined;
 	let spawnedHeaded: boolean | undefined;
 	if (reused) {
-		checkSpawnMode(kind.headed, reused.headed, reused.pid);
+		checkSpawnMode(kind.headed, reused.headed, reused.pid, "borrowed");
 		spawnedHeaded = reused.headed;
 		logger.debug("Reusing existing CDP endpoint for attach", { exe, pid: reused.pid, cdpUrl: reused.cdpUrl });
 		({ cdpUrl, pid } = reused);

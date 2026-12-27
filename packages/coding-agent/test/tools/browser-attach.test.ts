@@ -826,12 +826,12 @@ describe("pickElectronTarget", () => {
 			expect(Process.fromPid(spawned.pid)?.args()).toContain("--headless=new");
 			expect(await openTab()).toBe(spawned);
 			expect(await rejectionOf(openTab({ headed: true }))).toMatchObject({
-				message: expect.stringContaining("already running headless"),
+				message: expect.stringContaining("browser.close({ name, kill: true })"),
 			});
 			await prelude.invoke({ action: "close", name });
 			expect(spawned.exitCode).toBeNull();
 			expect(await rejectionOf(openTab({ headed: true }))).toMatchObject({
-				message: expect.stringContaining("already running headless"),
+				message: expect.stringContaining("browser.close({ all: true, kill: true })"),
 			});
 			// Reopening adopts the still-running app as omp's, not as a borrowed CDP endpoint.
 			expect(await openTab()).toBe(spawned);
@@ -1163,9 +1163,11 @@ describe("spawned app arguments", () => {
 			await using child = await spawnReady(app, [profile, `--remote-debugging-port=${cdp.port}`, ...flags]);
 			const kind = await resolveBrowserKind({ action: "open", app, argv: [profile], headed }, session, {});
 			const mode = headed ? "headless" : "with a window";
-			expect(await rejectionOf(acquireBrowser(kind, { cwd: session.cwd }))).toMatchObject({
+			const refusal = await rejectionOf(acquireBrowser(kind, { cwd: session.cwd }));
+			expect(refusal).toMatchObject({
 				message: expect.stringContaining(`(pid ${child.pid}) is already running ${mode}`),
 			});
+			expect(refusal).toMatchObject({ message: expect.not.stringContaining("kill: true") });
 			expect(Process.fromPid(child.pid)?.status()).toBe(ProcessStatus.Running);
 		}
 	});
