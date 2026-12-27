@@ -4,7 +4,14 @@
  * Primary provider for OMP native configs. Supports all capabilities.
  */
 import * as path from "node:path";
-import { getAgentDir, logger, normalizePathForComparison, parseFrontmatter, tryParseJson } from "@oh-my-pi/pi-utils";
+import {
+	configBaseDir,
+	getAgentDir,
+	logger,
+	normalizePathForComparison,
+	parseFrontmatter,
+	tryParseJson,
+} from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { getManagedSkillsDir, MANAGED_SKILLS_PROVIDER_ID } from "../autolearn/managed-skills";
 import { registerProvider } from "../capability";
@@ -510,7 +517,7 @@ async function loadExtensionModules(ctx: LoadContext): Promise<LoadResult<Extens
 		if (path.isAbsolute(expanded)) {
 			return expanded;
 		}
-		return path.resolve(ctx.cwd, expanded);
+		return path.resolve(configBaseDir(ctx.cwd), expanded);
 	};
 
 	const createExtensionModule = (extPath: string, level: "user" | "project"): ExtensionModule => ({
