@@ -8,6 +8,7 @@ import {
 	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
+import { compactShakeText, shakeCompactFooter } from "@oh-my-pi/pi-utils/shake-text";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
 function user(content: string | (TextContent | ImageContent)[]): UserMessage {
@@ -214,6 +215,26 @@ describe("antigravity-cli planTurn", () => {
 		const ledger = { entries: ledgerEntries(messages) };
 		messages[0] = user("[shaken ~20 tokens]");
 		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+
+		messages[0] = user("[shaken ~600 tokens]");
+		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("resumes after shake shortens or elides a whole prose reply, but not after an edit to it", () => {
+		const prose = Array.from(
+			{ length: 60 },
+			(_, i) => `Line ${i}: notes on legacy parser internals and tradeoffs.`,
+		).join("\n");
+		const compacted = compactShakeText(prose, { footer: omitted => shakeCompactFooter(omitted, 900, 1, "4") })!;
+		const reply = (text: string) => assistantMessage([{ type: "text", text }], { stopReason: "stop" });
+		const next = user("continue");
+		const ledger = { entries: ledgerEntries([user("start"), reply(prose)]) };
+		const planFor = (text: string) => planTurn([user("start"), reply(text), next], ledger);
+
+		const resumed = { kind: "resume" as const, toolResult: undefined, input: [next] };
+		expect(planFor(compacted)).toEqual(resumed);
+		expect(planFor("[shaken ~900 tokens — recover: local://4.log (region 1)]")).toEqual(resumed);
+		expect(planFor(compacted.replace("Line 0", "Edited 0")).kind).toBe("fresh");
 	});
 
 	it("reseeds when dropping thinking also changes a tool call", () => {
@@ -298,6 +319,66 @@ describe("antigravity-cli planTurn", () => {
 		const ledger = { entries: ledgerEntries(messages) };
 		messages[0] = user(replacement);
 		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("restores the newest checkpoint across local elisions from that conversation's recorded ledger", () => {
+		const messages: Message[] = [
+			user([{ type: "text", text: "Analyze\n```ts\nconst oldSource = true;\n```" }, img("A")]),
+			assistantMessage(
+				[
+					{ type: "thinking", thinking: "old reasoning" },
+					{ type: "text", text: "Original answer\n```ts\nconst oldSource = true;\n```\nKeep this" },
+				],
+				{ stopReason: "stop" },
+			),
+			toolResultMessage("agy_1", "x".repeat(200)),
+		];
+		recordCheckpoint(messages, "conv-a");
+		messages.push(user("second question"));
+		const second = recordCheckpoint(messages, "conv-a");
+		const recorded = { entries: ledgerEntries(messages) };
+
+		messages[0] = user([
+			{ type: "text", text: "Analyze\n[shaken ~10 tokens]" },
+			{ type: "text", text: "[1 image omitted: provider image limit]" },
+		]);
+		messages[1] = assistantMessage([{ type: "text", text: "Original answer\n[shaken ~10 tokens]\nKeep this" }], {
+			stopReason: "stop",
+		});
+		messages[2] = toolResultMessage("agy_1", "[Uneventful result elided]", { prunedAt: 1 });
+		const next = user("after elisions");
+		messages.push(next);
+
+		expect(planTurn(messages, undefined)).toEqual({ kind: "fresh", replay: messages });
+		expect(planTurn(messages, undefined, id => (id === "conv-a" ? recorded : undefined))).toEqual({
+			kind: "restore",
+			conversationId: "conv-a",
+			digest: second.digest,
+			checkpoint: second.checkpoint,
+			replay: [next],
+		});
+	});
+
+	it("trusts a recorded ledger only as far as it reaches, and never across an edit", () => {
+		const messages = turn();
+		const first = recordCheckpoint(messages, "conv-a");
+		messages.push(user("next turn"));
+		recordCheckpoint(messages, "conv-a");
+		const recorded = { entries: ledgerEntries(messages) };
+		messages[2] = toolResultMessage("agy_1", "[Uneventful result elided]", { prunedAt: 1 });
+		messages.push(user("after"));
+
+		const throughFirst = { entries: recorded.entries.slice(0, 5) };
+		expect(planTurn(messages, undefined, () => throughFirst)).toEqual({
+			kind: "restore",
+			conversationId: "conv-a",
+			digest: first.digest,
+			checkpoint: first.checkpoint,
+			replay: messages.slice(5),
+		});
+
+		const edited = [user("a completely rewritten first prompt"), ...messages.slice(1)];
+		expect(planTurn(edited, undefined, () => recorded)).toEqual({ kind: "fresh", replay: edited });
 	});
 });
 

@@ -111,7 +111,6 @@ async function withWorker(body: (worker: WorkerHarness) => Promise<void>): Promi
 		receive({ type: "close" });
 		await closed.promise;
 		await launch.closeLaunchedBrowser({ browser, userDataDir });
-		if (userDataDir) await launch.removeUserDataDir(userDataDir);
 	}
 }
 

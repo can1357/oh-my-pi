@@ -2,9 +2,15 @@
 
 ## [Unreleased]
 
+
 ### Added
 
 - URL schemes can now use `selectorStart` to keep a prefix such as `show/HEAD:` out of read selector parsing ([#24050](https://github.com/can1357/oh-my-pi/pull/24050) by [@wufei-png](https://github.com/wufei-png)).
+- Added `LRUCache.entries()` ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
+
+### Fixed
+
+- Fixed a limited login coming back after a minute, or hours early, when the provider stated its wait in several units, such as `try again in 6m50.832s` or `resets in 9d 7h` ([#24423](https://github.com/can1357/oh-my-pi/pull/24423) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.13] - 2026-12-24
 
