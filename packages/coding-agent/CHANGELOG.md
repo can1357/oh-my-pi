@@ -57,6 +57,7 @@
 - `tab.text()`, `tab.html()` and `tab.extract()` no longer return `null` or fail when called before a new page's `<body>` has arrived (Chromium, WebKit and Tern; frames in Chromium only) ([#24451](https://github.com/can1357/oh-my-pi/pull/24451) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `browser.open` on omp's WebKit browser closing a page that had arrived but never finished loading (a hung image, script or iframe): the tab now stays open to read, as on Chromium ([#24449](https://github.com/can1357/oh-my-pi/pull/24449) by [@will-bogusz](https://github.com/will-bogusz))
 - On omp's WebKit browser and in Tern, `tab.goto` and a reopened tab no longer return the previous page as the new one when a frame on it had not finished loading ([#24493](https://github.com/can1357/oh-my-pi/pull/24493) by [@will-bogusz](https://github.com/will-bogusz))
+- On Chromium, `tab.screenshot()` of a page that can't draw yet, such as one whose stylesheet never arrives, no longer breaks every later screenshot in that tab, and its error names the cause ([#24492](https://github.com/can1357/oh-my-pi/pull/24492) by [@will-bogusz](https://github.com/will-bogusz))
 ### Added
 
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it

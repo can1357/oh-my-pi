@@ -449,10 +449,10 @@ const STALLED_CAPTURE_MS = 5_000;
  * Let pending style and layout changes paint before a capture. A hidden page (a
  * background tab, a minimized or fully covered window) runs no animation frames,
  * so the wait ends at once there, or as soon as the page turns hidden mid-wait.
- * Resolves `false` when a visible page drew no frame within {@link RENDER_FRAME_WAIT_MS}:
+ * Resolves `false` when a visible page drew no frame within `waitMs`:
  * its compositor has stalled, and a capture that waits for a fresh frame would hang.
  */
-async function waitForRenderFrame(page: Page, signal: AbortSignal | undefined): Promise<boolean> {
+async function waitForRenderFrame(page: Page, signal: AbortSignal | undefined, waitMs: number): Promise<boolean> {
 	return await untilAborted(signal, () =>
 		page.evaluate(
 			(waitMs: number) =>
@@ -477,23 +477,54 @@ async function waitForRenderFrame(page: Page, signal: AbortSignal | undefined): 
 					pageGlobal.requestAnimationFrame(done);
 					pageGlobal.setTimeout(() => finish(false), waitMs);
 				}),
-			RENDER_FRAME_WAIT_MS,
+			waitMs,
 		),
 	);
 }
 
 /**
- * Capture once the page has drawn a frame. A renderer that drew none gets a capture
- * from the view (`fromSurface: false`), which needs no new frame, bounded so a dead
- * compositor fails fast with a named error instead of the op timeout.
+ * Why `page` cannot draw yet, when it has never painted: a stylesheet or script in its head holds back every
+ * frame, and stopping the load before the parser reached the body leaves nothing to draw.
+ */
+async function describeUnpainted(page: Page, signal: AbortSignal | undefined): Promise<string | undefined> {
+	const state = await untilAborted(signal, () =>
+		page.evaluate(() => {
+			const { document, performance } = globalThis as unknown as {
+				document: { readyState: string; body: unknown };
+				performance: { getEntriesByType(type: string): unknown[] };
+			};
+			if (performance.getEntriesByType("paint").length > 0) return "painted";
+			return document.body ? document.readyState : "bodiless";
+		}),
+	);
+	if (state === "painted" || state === "complete") return undefined;
+	return state === "bodiless"
+		? "the page has no body to draw: a stylesheet or script in its head has not arrived, and nothing after it was parsed. Stopping the load does not help."
+		: "the page has drawn nothing yet because it is still loading, most likely a stylesheet or script that has not arrived. DOM helpers work. To capture it without what is missing, first stop the load: await tab.evaluate(() => window.stop()).";
+}
+
+/**
+ * Capture once the page has drawn a frame. One that has yet to paint for the first time
+ * gets longer to do so. Any other renderer that drew none gets a capture from the view
+ * (`fromSurface: false`), which needs no new frame, bounded so a dead compositor fails
+ * fast with a named error instead of the op timeout. That capture has its own session:
+ * Puppeteer keeps every later screenshot of the tab behind one that does not finish.
  */
 async function captureAfterFrame(
 	page: Page,
 	signal: AbortSignal | undefined,
-	capture: (fromSurface: boolean | undefined) => Promise<Uint8Array>,
+	format: ScreenshotFormat,
+	quality: number | undefined,
+	capture: () => Promise<Uint8Array>,
 ): Promise<Uint8Array> {
-	if (await waitForRenderFrame(page, signal)) return await untilAborted(signal, () => capture(undefined));
+	if (await waitForRenderFrame(page, signal, RENDER_FRAME_WAIT_MS)) return await untilAborted(signal, capture);
+	const unpainted = await describeUnpainted(page, signal);
+	if (unpainted) {
+		if (await waitForRenderFrame(page, signal, STALLED_CAPTURE_MS)) return await untilAborted(signal, capture);
+		throw new ToolError(`Screenshot failed: ${unpainted}`);
+	}
 	logger.debug("Browser screenshot: page drew no animation frame; capturing from the view");
+	const session = await untilAbortedOrReleased(signal, page.createCDPSession(), late => late.detach());
 	const { promise: stalled, reject } = Promise.withResolvers<never>();
 	const timer = setTimeout(
 		() =>
@@ -505,9 +536,13 @@ async function captureAfterFrame(
 		STALLED_CAPTURE_MS,
 	);
 	try {
-		return await untilAborted(signal, () => Promise.race([capture(false), stalled]));
+		const { data } = await untilAborted(signal, () =>
+			Promise.race([session.send("Page.captureScreenshot", { format, quality, fromSurface: false }), stalled]),
+		);
+		return Uint8Array.fromBase64(data);
 	} finally {
 		clearTimeout(timer);
+		await session.detach().catch(() => undefined);
 	}
 }
 
@@ -570,16 +605,14 @@ export async function captureScreenshotBuffer(
 					target.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
 				}),
 			).catch(() => undefined);
-			return await captureAfterFrame(page, signal, fromSurface => {
-				const shotOptions: ElementScreenshotOptions = { type: format, quality, scrollIntoView: false, fromSurface };
-				return handle.screenshot(shotOptions);
-			});
+			const shotOptions: ElementScreenshotOptions = { type: format, quality, scrollIntoView: false };
+			return await captureAfterFrame(page, signal, format, quality, () => handle.screenshot(shotOptions));
 		} finally {
 			await handle.dispose().catch(() => undefined);
 		}
 	}
-	return await captureAfterFrame(page, signal, fromSurface =>
-		page.screenshot({ type: format, quality, fullPage: opts.fullPage ?? false, fromSurface }),
+	return await captureAfterFrame(page, signal, format, quality, () =>
+		page.screenshot({ type: format, quality, fullPage: opts.fullPage ?? false }),
 	);
 }
 
