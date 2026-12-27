@@ -598,7 +598,7 @@ describe("btw mode chip", () => {
 			role: "omp.composer.mode",
 			tone: "accent",
 			title: "Asking the side question · back to the chat  esc",
-			actions: { click: "interrupt" },
+			actions: { click: "composer.back" },
 		});
 		expect(chip?.children()).toHaveLength(1);
 		expect(chip?.children()[0]?.kind).toBe("icon");
