@@ -2,12 +2,6 @@
 
 ## [Unreleased]
 
-## [19.8.15] - 2026-12-27
-
-### Changed
-
-- The `computer` tool’s `find()` is about one-third faster in macOS windows with long lists ([#24512](https://github.com/can1357/oh-my-pi/pull/24512) by [@will-bogusz](https://github.com/will-bogusz)).
-
 ### Fixed
 
 - Fixed concurrent `commitCreate` calls overwriting the shared `.git/COMMIT_EDITMSG` that a `commit-msg` hook reads, so a legacy hook could validate another call's message ([#20626](https://github.com/can1357/oh-my-pi/pull/20626) by [@eggpeat](https://github.com/eggpeat))
@@ -20,6 +14,15 @@
 - Fixed the `computer` tool's background clicks on macOS 27 stretching a resizable window to the screen's top-left corner, and background drags pressing the control a second time ([#24508](https://github.com/can1357/oh-my-pi/pull/24508) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed macOS computer use reporting a press as failed after the app had carried it out, as on a Contacts card's Company box: `press()`, `perform()` and `raise()` now throw `AxUnconfirmed` ([#24510](https://github.com/can1357/oh-my-pi/pull/24510) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed slow macOS `computer` screenshots, zooms and window lookups, which repeated a Screen Recording permission check that takes longer than listing every window ([#24511](https://github.com/can1357/oh-my-pi/pull/24511) by [@will-bogusz](https://github.com/will-bogusz)).
+
+## [19.8.15] - 2026-12-27
+
+### Changed
+
+- The `computer` tool’s `find()` is about one-third faster in macOS windows with long lists ([#24512](https://github.com/can1357/oh-my-pi/pull/24512) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
 - Fixed `computer.ax()` incorrectly reporting elements in macOS Contacts rows as unreadable ([#24512](https://github.com/can1357/oh-my-pi/pull/24512) by [@will-bogusz](https://github.com/will-bogusz)).
 - Fixed macOS takeover clicks and mouse holds being ignored in Blender and other apps that rely on the last pointer position ([#24509](https://github.com/can1357/oh-my-pi/pull/24509) by [@will-bogusz](https://github.com/will-bogusz)).
 - The embedded shell’s `env NAME=VALUE command` now preserves non-UTF-8 bytes in environment values passed to the command ([#24638](https://github.com/can1357/oh-my-pi/issues/24638)).
