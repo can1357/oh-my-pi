@@ -2,6 +2,7 @@
 
 provider "kimi-code" {
 	default-model "kimi-for-coding"
+	native-tool-calls #true
 	dynamic-models-authoritative #true
 	// KIMI_API_KEY sits on the provider (not inside `discovery`) so runtime
 	// credential resolution and usage probing see it; discovery still inherits
@@ -96,6 +97,16 @@ provider "kimi-code" {
 			output 20.0
 			cache-read 0.2
 			cache-write 4.0
+		}
+	}
+	// Official K3.2 Flash rates (5m cache-write tier, omp's default).
+	// https://www.kimi.ai/blog/kimi-k3-2-flash
+	models "k3.2-flash" {
+		cost-fallback {
+			input 0.3
+			output 1.2
+			cache-read 0.006
+			cache-write 0.3
 		}
 	}
 	models "kimi-for-coding" {

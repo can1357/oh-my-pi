@@ -6,7 +6,6 @@
  */
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import type { TspTone } from "@oh-my-pi/pi-wire";
 import type {
 	GlPipelineWatchFailedLogDetails,
 	GlPipelineWatchJobDetails,
@@ -17,7 +16,7 @@ import { sanitizeDisplayLines, sanitizeDisplayWarning, shortenEmbeddedPaths } fr
 import type { ToolPresenter, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
 import type { GithubState, GithubTerm, GithubTermFailedLog, GithubTermJob, GithubTermRun } from "./github";
-import { forgeOpTitle, label, outputLines, seconds } from "./github";
+import { forgeOpTitle, label, outputLines, seconds, STATE_TONE } from "./github";
 import { registerToolPresenter } from "./registry";
 
 export interface GitlabArgs {
@@ -64,13 +63,6 @@ const WORD_TITLES: Readonly<Record<string, string>> = { mr: "MR", mrs: "MRs", ci
 const SUCCESS_STATUSES = new Set(["success", "skipped", "manual"]);
 const FAILURE_STATUSES = new Set(["failed", "canceled"]);
 const RUNNING_STATUSES = new Set(["running"]);
-
-const STATE_TONE: Readonly<Record<GithubState, TspTone>> = {
-	success: "success",
-	running: "warning",
-	failure: "error",
-	pending: "muted",
-};
 
 /** `GitLab`, `GitLab MR Discussions`. */
 export function gitlabTitle(op: string | undefined): string {

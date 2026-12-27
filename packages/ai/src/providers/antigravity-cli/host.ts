@@ -5,14 +5,13 @@
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
 import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
-import {
-	type ContentBlock,
-	type ClientSideConnection,
-	type PromptResponse,
-	RequestError,
-	type SessionConfigOption,
-	type SessionNotification,
-	type Usage as AgyUsage,
+import type {
+	ContentBlock,
+	ClientSideConnection,
+	PromptResponse,
+	SessionConfigOption,
+	SessionNotification,
+	Usage as AgyUsage,
 } from "@oh-my-pi/pi-utils/acp";
 import type {
 	AntigravityCliCheckpoint,
@@ -28,6 +27,7 @@ import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../
 import {
 	type AgyAcpProcess,
 	FINAL_NOTICE,
+	mapAgyError,
 	quotaNotice,
 	rateLimitError,
 	spawnAgyAcp,
@@ -40,6 +40,7 @@ import {
 	conversationStorePath,
 	deleteConversation,
 	forkConversation,
+	isConversationAtCheckpoint,
 	locateConversation,
 	readConversationCheckpoint,
 	readLedger,
@@ -205,6 +206,8 @@ export interface AgyHostSession {
 	id: string;
 	key: string;
 	states: Map<string, ProviderSessionState>;
+	/** Explicit caller-supplied session id; omitted when `id` is a fallback like `"default"`. */
+	ownerId?: string;
 }
 
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
@@ -214,6 +217,8 @@ export class AgyHost implements ProviderSessionState {
 	readonly #session: AgyHostSession | undefined;
 	/** Conversations this host created, by the account directory holding them. */
 	readonly #ownedConversations = new Map<string, string>();
+	/** Pre-existing stores belonging to this session that may reload in place (never deleted by dispose). */
+	readonly #resumedConversations = new Map<string, string>();
 	readonly #exits = new Set<Promise<number>>();
 	#process: AgyProcess | undefined;
 	#conversation: Conversation | undefined;
@@ -320,13 +325,27 @@ export class AgyHost implements ProviderSessionState {
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
-			const reattached = !this.#ledger && this.#reattach(context.messages);
-			let plan = planTurn(context.messages, this.#ledger);
+			const reattached = !this.#ledger ? this.#reattach(context.messages) : undefined;
+			const recordedLedger = (id: string): Ledger | undefined => this.#recordedLedger(id)?.ledger;
+			let plan = planTurn(context.messages, this.#ledger, recordedLedger);
 			if (reattached && plan.kind === "resume") {
 				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
-				const exact = planTurn(context.messages, undefined);
+				// When this session owns the store in the current account directory and no rows follow the checkpoint,
+				// resuming in place preserves the conversation id (and prompt cache) without a fork.
+				const exact = planTurn(context.messages, undefined, recordedLedger);
 				if (exact.kind === "restore" && exact.replay.length === plan.input.length + (plan.toolResult ? 1 : 0)) {
-					plan = exact;
+					if (
+						reattached.ownerMatches &&
+						exact.conversationId === reattached.conversationId &&
+						isConversationAtCheckpoint(this.#geminiDir, exact.conversationId, {
+							checkpoint: exact.checkpoint,
+							digest: exact.digest,
+						})
+					) {
+						this.#resumedConversations.set(exact.conversationId, this.#geminiDir);
+					} else {
+						plan = exact;
+					}
 				}
 			}
 			const parkedTurnMoves =
@@ -341,7 +360,7 @@ export class AgyHost implements ProviderSessionState {
 				plan.kind === "resume" &&
 				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending && this.#conversation.loaded))
 			) {
-				plan = planTurn(context.messages, undefined);
+				plan = planTurn(context.messages, undefined, recordedLedger);
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
@@ -470,6 +489,7 @@ export class AgyHost implements ProviderSessionState {
 		);
 		await Promise.all([...this.#ownedConversations].map(([id, dir]) => deleteConversation(dir, id)));
 		this.#ownedConversations.clear();
+		this.#resumedConversations.clear();
 	}
 
 	async #setup<T>(operation: Promise<T>): Promise<T> {
@@ -631,38 +651,48 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
+	/** The ledger recorded for conversation `id` and the account directory that holds it; undefined when unreadable. */
+	#recordedLedger(id: string): { from: string; ledger: Ledger } | undefined {
+		try {
+			const from = locateConversation(this.#geminiDir, id);
+			const ledger = from ? readLedger(from, id) : undefined;
+			return from && ledger ? { from, ledger } : undefined;
+		} catch (error) {
+			logger.debug("Antigravity CLI conversation ledger is unreadable", { error: String(error) });
+			return undefined;
+		}
+	}
+
 	/**
 	 * Without a live ledger, take up the on-disk conversation the newest step ran in, as its
 	 * recorded ledger describes it; `planTurn` resumes it only while that ledger still holds.
 	 * The store may also hold the input of a prompt that failed after the ledger was recorded;
 	 * resuming then delivers that input again.
 	 */
-	#reattach(messages: readonly Message[]): boolean {
+	#reattach(messages: readonly Message[]): { conversationId: string; ownerMatches: boolean } | undefined {
 		const id = latestConversationId(messages);
 		// Only another live conversation keeps the host. A stopped one yields, such as a fork whose first
 		// step failed before any published step named it.
-		if (!id || (this.#conversation?.loaded && this.#conversation.id !== id)) return false;
-		let ledger: Ledger | undefined;
-		try {
-			const from = locateConversation(this.#geminiDir, id);
-			ledger = from ? readLedger(from, id) : undefined;
-		} catch (error) {
-			logger.debug("Antigravity CLI conversation is not reattachable", { error: String(error) });
-		}
-		if (!ledger) return false;
+		if (!id || (this.#conversation?.loaded && this.#conversation.id !== id)) return undefined;
+		const recorded = this.#recordedLedger(id);
+		if (!recorded) return undefined;
+		const { from, ledger } = recorded;
+		const ownerId = this.#session?.ownerId;
+		const ownerMatches = from === this.#geminiDir && ownerId !== undefined && ledger.ownerSessionId === ownerId;
 		if (this.#conversation?.id !== id) this.#conversation = { id, systemKey: "", loaded: false };
 		this.#ledger = ledger;
 		this.#recorded = { conversationId: id, entries: ledger.entries.length };
-		return true;
+		return { conversationId: id, ownerMatches };
 	}
 
 	/**
-	 * The conversation to load for `id`. Only a conversation this host created in the current account
-	 * directory loads in place; any other copy is forked in whole, so a rotated account or another session
-	 * sharing the transcript never writes the same store.
+	 * The conversation to load for `id`. A conversation this host created — or resumed for the same omp
+	 * session — in the current account directory loads in place, preserving its `cascade_id` and prompt
+	 * cache; a rotated account or another session sharing the transcript forks its own copy.
 	 */
 	#claim(id: string): string {
 		if (this.#ownedConversations.get(id) === this.#geminiDir) return id;
+		if (this.#resumedConversations.get(id) === this.#geminiDir) return id;
 		const from = locateConversation(this.#geminiDir, id);
 		if (!from) throw new Error("Antigravity CLI conversation store is missing");
 		return this.#own(forkConversation(from, id, this.#geminiDir));
@@ -675,7 +705,12 @@ export class AgyHost implements ProviderSessionState {
 
 	/** Hold `transcript` as the conversation's content and record what is new in its on-disk ledger. */
 	#commitLedger(conversationId: string, transcript: readonly Message[], pendingToolCallId?: string): void {
-		const ledger: Ledger = { entries: ledgerEntries(transcript), pendingToolCallId };
+		const ownerId = this.#session?.ownerId;
+		const ledger: Ledger = {
+			entries: ledgerEntries(transcript),
+			pendingToolCallId,
+			...(ownerId !== undefined ? { ownerSessionId: ownerId } : {}),
+		};
 		this.#ledger = ledger;
 		const recorded = this.#recorded?.conversationId === conversationId ? this.#recorded.entries : 0;
 		try {
@@ -1285,13 +1320,6 @@ export function describeToolArguments(
 	}
 	const message = `Invalid arguments for tool ${name}: ${problem}. Expected schema: ${boundedSchema}`;
 	return message.length > MAX_DIAGNOSTIC_MESSAGE ? `${message.slice(0, MAX_DIAGNOSTIC_MESSAGE)}...` : message;
-}
-
-function mapAgyError(error: unknown): Error {
-	if (error instanceof RequestError && /not logged in|unauthenticated|authentication required/i.test(error.message)) {
-		return new Error("Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.");
-	}
-	return error instanceof Error ? error : new Error(String(error));
 }
 
 function scheduleTimer(delayMs: number, callback: () => void): AgyTimer {

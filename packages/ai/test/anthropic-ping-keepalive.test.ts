@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { streamAnthropic } from "../src/providers/anthropic";
 import { waitForDelayOrAbort } from "./helpers";
 import {
@@ -33,8 +34,16 @@ async function drainMicrotasks(count = 30): Promise<void> {
 	for (let i = 0; i < count; i++) await Promise.resolve();
 }
 
-/** Streams `script` under a 1s idle budget, advancing the fake clock `stepMs` at a time until settled. */
-async function runScript(script: ScriptStep[], { stepMs, maxSteps }: { stepMs: number; maxSteps: number }) {
+/** Streams `script` under an `idleMs` idle budget, advancing the fake clock `stepMs` at a time until settled. */
+async function runScript(
+	script: ScriptStep[],
+	{
+		stepMs,
+		maxSteps,
+		idleMs = 1_000,
+		model = anthropicSonnet,
+	}: { stepMs: number; maxSteps: number; idleMs?: number; model?: typeof anthropicSonnet },
+) {
 	let pings = 0;
 	let started = false;
 	const controller = new AbortController();
@@ -64,13 +73,13 @@ async function runScript(script: ScriptStep[], { stepMs, maxSteps }: { stepMs: n
 	const providerRetryWait = vi.fn(async () => {});
 	let settled = false;
 	const resultPromise = streamAnthropic(
-		anthropicSonnet,
+		model,
 		{ messages: [{ role: "user", content: "write a file", timestamp: 0 }] },
 		{
 			client: { messages: { create } } as never,
 			signal: controller.signal,
-			streamFirstEventTimeoutMs: 1_000,
-			streamIdleTimeoutMs: 1_000,
+			streamFirstEventTimeoutMs: idleMs,
+			streamIdleTimeoutMs: idleMs,
 			providerRetryWait,
 		},
 	)
@@ -104,6 +113,49 @@ beforeEach(() => {
 afterEach(() => {
 	vi.useRealTimers();
 	vi.restoreAllMocks();
+});
+
+describe("empty thinking deltas during silent reasoning", () => {
+	const opus56 = getBundledModel<"anthropic-messages">("anthropic", "claude-opus-5-6");
+	const thinkingDelta = (thinking: string): AnthropicEvent => ({
+		type: "content_block_delta",
+		index: 0,
+		delta: { type: "thinking_delta", thinking },
+	});
+	const thinkingOpen = [
+		messageStart("msg_heartbeat"),
+		{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+	];
+	const heartbeats = (count: number, waitMs: number): ScriptStep[] =>
+		Array.from({ length: count }, () => ({ waitMs, event: thinkingDelta("") }));
+	const summary = [thinkingDelta("Compared both."), { type: "content_block_stop", index: 0 }, ...messageEnd()];
+
+	it.each([
+		["keep Opus 5.6 alive until its summary arrives", opus56, "stop"],
+		["do not hide a stall on a model that streams its summaries", anthropicSonnet, "error"],
+	] as const)("%s", async (_label, model, stopReason) => {
+		// 6s of silence: past the 3x idle window pings alone would get.
+		const { result } = await runScript([...now(thinkingOpen), ...heartbeats(12, 500), ...now(summary)], {
+			stepMs: 500,
+			maxSteps: 20,
+			model,
+		});
+		expect(result.stopReason).toBe(stopReason);
+		if (stopReason === "stop") expect(contentOf(result)).toMatchObject([{ thinking: "Compared both." }]);
+		else expect(result.errorMessage).toBe(STALLED);
+	});
+
+	it("stop counting after an hour without any other event", async () => {
+		const minute = 60_000;
+		const { result, steps } = await runScript([...now(thinkingOpen), ...heartbeats(20, 20 * minute)], {
+			stepMs: 20 * minute,
+			maxSteps: 10,
+			idleMs: 30 * minute,
+			model: opus56,
+		});
+		expect(steps).toBeLessThanOrEqual(5);
+		expect(result.errorMessage).toBe(STALLED);
+	});
 });
 
 describe("anthropic ping keepalive idle cap", () => {

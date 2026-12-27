@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import { adaptSchemaForStrict, isJsonSchemaValueValid, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { procmgr } from "@oh-my-pi/pi-utils";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import { Settings } from "../../src/config/settings";
+import { resetSettingsForTest, Settings } from "../../src/config/settings";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ProcProtocolHandler } from "../../src/internal-urls/proc-protocol";
 import { parseInternalUrl } from "../../src/internal-urls/parse";
@@ -17,6 +17,13 @@ import { WriteTool } from "../../src/tools/write";
 import { sharedBrowserDaemonName } from "../../src/tools/browser/shared-daemon";
 import type { ToolSession } from "../../src/tools";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
+
+// Without a global instance, a shell run loads the developer's own config, whose theme then stays for later files.
+beforeAll(async () => {
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true });
+});
+afterAll(resetSettingsForTest);
 
 /** A `proc` unit in the current project with the given board fields. */
 function serviceUnit(key: string, fields: Partial<UnitSnapshot> = {}): UnitSnapshot {
@@ -595,6 +602,56 @@ describe("bash services via proc://", () => {
 					),
 				),
 			).toContain("Invalid readiness regex");
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it.each([
+		{
+			when: "failed before readiness",
+			unit: { state: "failed", exitCode: 7 },
+			ready: { log: "READY" },
+			log: "missing config",
+			isError: true,
+		},
+		{
+			when: "failed after readiness",
+			unit: { state: "failed", exitCode: 7, readyAt: 1 },
+			ready: { log: "READY" },
+			log: "READY",
+			isError: false,
+		},
+		{
+			when: "exited cleanly before readiness",
+			unit: { state: "exited", exitCode: 0 },
+			ready: { log: "READY" },
+			log: "forked",
+			isError: false,
+		},
+		{
+			when: "failed with no ready check",
+			unit: { state: "failed" },
+			ready: undefined,
+			log: "spawn failed",
+			isError: false,
+		},
+	] as const)("reports a service that $when with isError $isError", async row => {
+		const unit = serviceUnit("brief", row.unit);
+		const client = stubClient(async operation => {
+			if (operation.op === "open") return { unit, lease: "lease-1", created: true };
+			if (operation.op === "logs") return { text: `${row.log}\n`, terminalOutput: "", cursor: 6, unit };
+			throw new Error(`Unexpected daemon op ${operation.op}`);
+		});
+		const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
+		try {
+			const result = await new BashTool(toolSession()).execute("brief", {
+				name: "brief",
+				command: "./serve",
+				ready: row.ready,
+			});
+			expect(result.isError === true).toBe(row.isError);
+			expect(result.content[0]?.type === "text" ? result.content[0].text : "").toContain(row.log);
 		} finally {
 			spy.mockRestore();
 		}

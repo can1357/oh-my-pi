@@ -100,6 +100,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"useless",
 		"noop",
 		"prunedAt",
+		"compactedAt",
 		"exitCode",
 		"cancelled",
 		"truncated",
