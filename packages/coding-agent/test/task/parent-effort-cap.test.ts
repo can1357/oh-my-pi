@@ -1,9 +1,9 @@
 /**
  * A subagent never thinks harder than the session that spawned it: the parent's effective effort caps the
  * child's `auto` level and agent-originated effort changes (including `agent://` writes), also after a revive
- * from its stored session; an explicit user selection can raise it above the cap; a parent thinking `off`
- * spawns the child with thinking off; a child model whose floor is above the parent's effort runs at that
- * floor instead of failing.
+ * from its stored session; an explicit user selection can raise it above the cap and that override survives a
+ * revive; a parent thinking `off` spawns the child with thinking off; a child model whose floor is above the
+ * parent's effort runs at that floor instead of failing.
  */
 import { afterEach, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -122,6 +122,20 @@ it("keeps the parent's cap after a revive from the stored session", async () => 
 
 	const applied = await revived.applyAgentModelChange({ effort: ThinkingLevel.High });
 
+	expect(applied.effort).toBe(Effort.Low);
+}, 30_000);
+
+it("keeps a user's effort override above the cap across a revive while still capping agent changes", async () => {
+	const run = await spawn("UserRaised", { parent: ThinkingLevel.Low, level: AUTO_THINKING });
+	expect(run.live.thinkingLevel).toBe(Effort.Low);
+	run.live.setThinkingLevel(ThinkingLevel.High);
+	expect(run.live.thinkingLevel).toBe(Effort.High);
+
+	const revived = await run.reviveFromStoredSession();
+	expect(revived.configuredThinkingLevel()).toBe(Effort.High);
+	expect(revived.thinkingLevel).toBe(Effort.High);
+	// The parent cap still bounds later agent-originated changes after the revive.
+	const applied = await revived.applyAgentModelChange({ effort: ThinkingLevel.High });
 	expect(applied.effort).toBe(Effort.Low);
 }, 30_000);
 

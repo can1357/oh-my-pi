@@ -241,7 +241,11 @@ export class ModelControls {
 		return this.#serviceTierByFamily;
 	}
 
-	/** Restores thinking state from a transcript without persisting a new entry. */
+	/**
+	 * Restores thinking state from a transcript without persisting a new entry.
+	 * A saved concrete level is restored as-is so an explicit user override
+	 * survives a revive; `auto` still clamps its provisional level to the ceiling.
+	 */
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
 		this.#autoThinking = level === AUTO_THINKING;
 		this.#autoResolvedLevel = undefined;
@@ -252,10 +256,7 @@ export class ModelControls {
 						resolveProvisionalAutoLevel(this.#model),
 						this.thinkingLevelCeilingFor(this.#model),
 					)
-				: resolveThinkingLevelForModel(
-						this.#model,
-						clampThinkingLevelToCeiling(this.#model, level, this.thinkingLevelCeilingFor(this.#model)),
-					);
+				: resolveThinkingLevelForModel(this.#model, level);
 		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
 	}
 
