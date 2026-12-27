@@ -856,6 +856,7 @@ export class RpcPanelSession implements PanelSession {
 			working: this.#working,
 			// Rpc sessions follow the run as a whole, not its loops.
 			loopActive: this.#working,
+			awaitingWork: false,
 			readOnly: false,
 			uiRequest: this.#uiRequests[0]?.request ?? null,
 			notices: this.#notices,

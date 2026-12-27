@@ -1,5 +1,7 @@
 import { expect, it } from "bun:test";
-import type { SessionEntry } from "@oh-my-pi/pi-wire";
+import { GuestClient } from "@oh-my-pi/collab-web/src/lib/client";
+import { COLLAB_PROTO, encodeBase64Url } from "@oh-my-pi/collab-web/src/lib/link";
+import type { SessionEntry, SessionState } from "@oh-my-pi/pi-wire";
 import type { TabContext } from "../extension/messages";
 import { describeStep, type StepDescription } from "../extension/panel/describe";
 import { parseTime } from "../extension/panel/schedule";
@@ -156,7 +158,9 @@ it("groups steps across messages and thoughts, without duplicating a streamed st
 			{ id: "c3", running: true },
 		],
 	});
-	expect(liveVerb({ activeTools, stream, streamDone: false, uiRequest: null })).toBe("Running `bun test`");
+	expect(liveVerb({ activeTools, awaitingWork: false, stream, streamDone: false, uiRequest: null })).toBe(
+		"Running `bun test`",
+	);
 
 	const final = entry("a4", assistant([{ type: "text", text: "Done." }, call("c4")]));
 	const landed = build([...entries, entry("a3", stream), result("c3"), final], { stream, streamDone: true });
@@ -169,7 +173,7 @@ it("leaves the working row unlabeled while a running step already names the work
 	const activeTools = new Map([
 		["c2", { toolCallId: "c2", toolName: "bash", args: { command: "bun test" }, startedAt: 1 }],
 	]);
-	const running = { activeTools, stream: null, streamDone: false, uiRequest: null };
+	const running = { activeTools, awaitingWork: false, stream: null, streamDone: false, uiRequest: null };
 	const entries = [
 		entry("u", { role: "user", content: "go", timestamp: 0 }),
 		entry("a1", assistant([call("c1")])),
@@ -179,8 +183,49 @@ it("leaves the working row unlabeled while a running step already names the work
 	expect(workingLabel(build(entries, running), running)).toBeNull();
 
 	// Between steps, nothing in the transcript says what the model is doing.
-	const idle = { activeTools: new Map(), stream: null, streamDone: false, uiRequest: null };
+	const idle = { activeTools: new Map(), awaitingWork: false, stream: null, streamDone: false, uiRequest: null };
 	expect(workingLabel(build([...entries, result("c2")], idle), idle)).toBe("Thinking");
+});
+
+it("names the wait for background work only while no turn runs or is about to", () => {
+	const streaming: SessionState = {
+		isStreaming: true,
+		queuedMessageCount: 0,
+		cwd: "/work",
+		participants: [],
+		runStartedAt: 1,
+	};
+	const waiting = { ...streaming, isStreaming: false };
+	const client = new GuestClient(`roomroomroom1234#${encodeBase64Url(new Uint8Array(32))}`, "tester");
+	/** The labels of the working row and of the page tag. */
+	const labels = () => {
+		const snapshot = client.getSnapshot();
+		return [workingLabel(build([...snapshot.entries], snapshot), snapshot), liveVerb(snapshot)];
+	};
+	try {
+		client.applyFrameForTest({
+			t: "welcome",
+			proto: COLLAB_PROTO,
+			header: { type: "session", id: "s1", timestamp: "2026-01-01T00:00:00Z", cwd: "/work" },
+			state: streaming,
+			agents: [],
+			entryCount: 0,
+		});
+		const reply = entry("a1", assistant([{ type: "text", text: "Started the build." }], "stop"));
+		client.applyFrameForTest({ t: "entry", entry: reply });
+		// The host may go straight on to its next turn: only its state tells that it waits.
+		client.applyFrameForTest({ t: "event", event: { type: "agent_end", isTerminal: false } });
+		expect(labels()).toEqual(["Thinking", "Thinking"]);
+		client.applyFrameForTest({ t: "state", state: waiting });
+		expect(labels()).toEqual(["Waiting for background work", "Waiting for background work"]);
+		client.applyFrameForTest({ t: "event", event: { type: "agent_start" } });
+		expect(labels()).toEqual(["Thinking", "Thinking"]);
+		client.applyFrameForTest({ t: "event", event: { type: "agent_end", isTerminal: false } });
+		client.applyFrameForTest({ t: "state", state: { ...waiting, isRetrying: true } });
+		expect(labels()).toEqual(["Thinking", "Thinking"]);
+	} finally {
+		client.close();
+	}
 });
 
 it.each([

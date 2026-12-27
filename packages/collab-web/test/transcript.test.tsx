@@ -43,6 +43,12 @@ it("uses active args for a single running card, replacing the working shimmer", 
 	expect(render({ working: true })).toContain("thinking…");
 });
 
+it("says a run waits for background work instead of thinking", () => {
+	const html = render({ working: true, awaitingWork: true });
+	expect(html).toContain("waiting for background work…");
+	expect(html).not.toContain("thinking…");
+});
+
 it("renders both host strings and guest text blocks as user Markdown", () => {
 	const html = render({
 		entries: [

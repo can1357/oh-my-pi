@@ -44,6 +44,7 @@ type PanelTranscript = Pick<
 	| "activeTools"
 	| "working"
 	| "loopActive"
+	| "awaitingWork"
 	| "readOnly"
 	| "uiRequest"
 	| "notices"

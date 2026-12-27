@@ -77,6 +77,8 @@ export interface GuestSnapshot {
 	working: boolean;
 	/** A model loop runs: agent_start..agent_end, reconciled by state.isStreaming. */
 	loopActive: boolean;
+	/** The open run only waits for background work: no model loop runs, and the host is not about to continue one. */
+	awaitingWork: boolean;
 	/** True when this guest joined through a read-only (view) link. */
 	readOnly: boolean;
 	/** Pending host-side UI request (`ask` select/editor) this guest can answer. */
@@ -720,6 +722,7 @@ export class GuestClient {
 	}
 
 	#buildSnapshot(): GuestSnapshot {
+		const state = this.#state;
 		return {
 			phase: this.#phase,
 			endedReason: this.#endedReason,
@@ -729,7 +732,7 @@ export class GuestClient {
 			// (streaming updates, state, bus) don't invalidate entry-identity
 			// consumers per token.
 			entries: this.#publishedEntries,
-			state: this.#state,
+			state,
 			agents: this.#agents,
 			progress: this.#progress,
 			lifecycle: this.#lifecycle,
@@ -738,6 +741,9 @@ export class GuestClient {
 			activeTools: this.#activeTools,
 			working: this.#working,
 			loopActive: this.#loopActive,
+			// Between two loops, and while a retry backs off, the host still reports itself streaming or retrying.
+			awaitingWork:
+				this.#working && !this.#loopActive && state !== null && !state.isStreaming && state.isRetrying !== true,
 			readOnly: this.#readOnly,
 			uiRequest: this.#uiRequest,
 			notices: this.#notices,

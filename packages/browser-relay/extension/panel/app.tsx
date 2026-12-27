@@ -82,6 +82,7 @@ const EMPTY_SNAPSHOT: PanelSnapshot = {
 	activeTools: new Map(),
 	working: false,
 	loopActive: false,
+	awaitingWork: false,
 	readOnly: false,
 	uiRequest: null,
 	notices: [],
