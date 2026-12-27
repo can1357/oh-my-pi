@@ -14,9 +14,10 @@ function usage(respond: () => Response) {
 }
 
 describe("neuralwatt", () => {
-	it("validates a login key against the authenticated quota endpoint", async () => {
-		const { login, requests } = loginAttempt("neuralwatt", " nw-key ", () => Response.json({}));
+	it("opens the key page and validates a login key against the authenticated quota endpoint", async () => {
+		const { login, requests, auth } = loginAttempt("neuralwatt", " nw-key ", () => Response.json({}));
 		expect(await login()).toBe("nw-key");
+		expect(auth.map(info => info.url)).toEqual(["https://portal.neuralwatt.com/dashboard/keys"]);
 		expectBearerProbe(requests, QUOTA_URL, "nw-key");
 
 		const rejected = loginAttempt("neuralwatt", "bad", () => new Response("no", { status: 401 }));

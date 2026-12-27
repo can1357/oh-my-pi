@@ -9,7 +9,7 @@
  * references, both of which would be wrong for canonical coalescing.
  */
 import { collapseVocabulary, discoveryVocabulary, frontierMarkerPlain } from "../compat/taxonomy";
-import type { Api, Model, ThinkingConfig } from "../types";
+import type { Api, InputModality, Model, ThinkingConfig } from "../types";
 import { getBracketStrippedModelIdCandidates, getModelLikeIdSegments, getScopedIdSuffixAlias } from "./id";
 export interface ModelReferenceIndex {
 	exact: Map<string, Model<Api>>;
@@ -184,6 +184,18 @@ export function inheritReferenceThinking(
 	if (!reference?.thinking) return undefined;
 	if (reference.provider !== provider) return undefined;
 	return reference.thinking;
+}
+
+/**
+ * The input modalities a model served by `provider` may borrow from `reference`. Whether a host
+ * forwards audio and video is its own contract, so only a same-provider reference lends them.
+ */
+export function inheritReferenceInput(
+	reference: { provider: string; input: InputModality[] },
+	provider: string,
+): InputModality[] {
+	if (reference.provider === provider) return reference.input;
+	return reference.input.filter(modality => modality !== "audio" && modality !== "video");
 }
 
 /**

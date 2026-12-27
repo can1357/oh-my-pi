@@ -4,9 +4,6 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
-import type { KeyId } from "../../../../src/config/keybindings/key-id";
-import type { ModelPickerOptions, ResolvedRoleModel } from "../../../../src/modes/view-model/overlays/model-picker";
-import type { ConfiguredThinkingLevel } from "../../../../src/utils/render-utils";
 import { ModelPicker, type ModelPickerRegistry } from "../../../../src/ui/overlays/pickers/model-picker";
 import { mountOverlay } from "../../../helpers/overlay-terminal";
 import { model, MODELS, source } from "./model-fixtures";
@@ -66,8 +63,3 @@ test("agent picker keeps suffix queries searchable and applies both modifiers wi
 	}
 });
 
-const quickRoles: ResolvedRoleModel[] = [
-	{ role: "default", model: MODELS[2]!, explicitThinkingLevel: false },
-	{ role: "smol", model: MODELS[5]!, explicitThinkingLevel: true, thinkingLevel: "low" as ConfiguredThinkingLevel },
-	{ role: "slow", model: MODELS[1]!, explicitThinkingLevel: false },
-];

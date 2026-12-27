@@ -223,7 +223,7 @@ store.[^experimental-context-history]
 
 ### Shake method
 
-Including `shake` in `compaction.methodOrder` performs an inline, local reduction instead of calling a summarization model. It replaces eligible tool results and large fenced/XML blocks with recoverable `local://N.log` spill references and drops older reasoning blocks (their text goes to the same spill), using a protected recent-token window and minimum-savings threshold. Reasoning the current provider still replays natively is kept, as with `/shake thinking`. Automatic shake emits the normal auto-compaction events with `action: "shake"`.
+Including `shake` in `compaction.methodOrder` performs an inline, local reduction instead of calling a summarization model. It replaces eligible tool results and large fenced/XML blocks with recoverable `local://N.log` spill references and drops older reasoning blocks (their text goes to the same spill), using a protected recent-token window and minimum-savings threshold. Loaded skills and answered `ask` forms are never replaced. Reasoning the current provider still replays natively is kept, as with `/shake thinking`. Automatic shake emits the normal auto-compaction events with `action: "shake"`.
 
 Threshold, incomplete-output, and overflow recovery advance to the next configured method when shake cannot reclaim enough context to get below the recovery band; this prevents repeated no-op shake loops. Idle shake does not use that fallback because the idle timer rechecks usage before running again. Manual `/shake` is a separate, more aggressive command that can target all eligible history.
 
@@ -237,6 +237,7 @@ Including `snapcompact` in `compaction.methodOrder` replaces the LLM summarizati
 
 - The discarded history is serialized, whitespace-collapsed, and printed onto model-aware PNG frames with one installed font for the entire transcript. The reader determines the spacing and frame width, and height hugs the printed rows. Auto uses the `cjk16-bw` grid with 16×22 cells for CJK-heavy text. If no installed face covers the whole transcript, the normal compaction chain uses text instead. An explicit `/compact snapcompact` never sends history to a summarizer.
 - Serialization keeps the archive conversation-dense: tool results are truncated head+tail (default 2,000 chars at a 0.6 head ratio), tool-call argument values are capped per value (500) and per call (2,000), and tool output is printed in dim gray ink so conversation reads louder than tool noise. All budgets and the dimming are configurable via `SerializeOptions` (`toolResultMaxChars`, `toolArgMaxChars`, `toolCallMaxChars`, `truncateHeadRatio`, `dimToolResults`).
+- Delivered background results and `notify` matches get the same allowance per job or service, without the live notice wrapper. Older notices without source metadata share one allowance for the whole delivery.
 - The snapcompact archive persists under `CompactionEntry.preserveData.snapcompact` as bounded source text plus rendered frames. On each context rebuild it is reconstructed into ordered compaction blocks: plain text at the oldest edge, an imaged middle, then plain text at the newest edge. Beside those blocks, the rebuild keeps the user-written prompts of the summarized span as one plain text block in its own `retainedPrompts` field, newest first under `compaction.v2RetainedMessageBudget`; the converter sends it after the summary and before the blocks, and a text-only reader swaps the archive for its text view while keeping that field. The block is rendered through `prompts/system/retained-prompts.md`, which says the prompts are earlier user instructions and warns when the first prompt was cut or older ones were left out, so an overflowing frame archive cannot drop them; a prompt the text edges also show can appear twice. The entry's `summary` is just the short resume lead-in plus the usual file-operation list.
 - Later compactions re-render from that bounded source text (`Archive.text`), not by carrying old PNGs forward blindly. `maxFrames` now defaults to `MAX_FRAMES_DEFAULT` (80) and acts only as an upper limit; when the imaged middle is large it foveates internally (HQ/LQ/HQ), while both chronological edges stay verbatim text.
 - No model, API key, or network is involved, so snapcompact is also safe for overflow recovery. It requires a vision-capable current model (`model.input` includes `"image"`); otherwise automatic maintenance skips it and advances to the next configured method. Manual `/compact` honors the method order unless custom instructions are given (those imply a directed LLM summary).
@@ -267,7 +268,7 @@ Default prune policy:
 - Protect newest `40_000` tool-output tokens.
 - Require at least `20_000` total estimated savings.
 - Never blank a result below `50` tokens (`MIN_PRUNE_TOKENS`): the `[Output truncated - N tokens]` placeholder costs ~8 tokens, so pruning a sub-floor result would grow the context and churn the prompt cache for nothing. (Superseded and useless results keep their own rules — the useless collector already drops no-savings candidates; superseded reads prune for correctness regardless of size.)
-- Never prune `skill` tool results, `read` results of `skill://` paths, or reads of the active plan reference file (added via `AgentSession`'s plan protection).
+- Never prune `skill` tool results, `ask` answers, `read` results of `skill://` paths, or reads of the active plan reference file (added via `AgentSession`'s plan protection).
 
 Pruned tool results are replaced with:
 
@@ -396,11 +397,11 @@ When `compaction.handoffSaveToDisk` is enabled, an **automatically triggered** h
 
 ### File-operation context in summaries
 
-Compaction tracks cumulative file activity using assistant tool calls:
+Compaction tracks cumulative file activity using tool calls, resolved through the file targets (`ToolFileTargets`) their results record:
 
 - `read(path)` → read set
 - `write(path)` → modified set
-- `edit(path)` → modified set
+- `edit` → `details.editedPaths` enters the modified set: the files the edit changed, including deleted files and both ends of a move, even when other operations in the same call failed. A result without it falls back to `path`
 
 Cumulative behavior:
 
