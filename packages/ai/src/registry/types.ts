@@ -93,6 +93,8 @@ export interface ProviderDefinition {
 		signal?: AbortSignal,
 		reason?: OAuthRefreshReason,
 	) => Promise<OAuthCredentials>;
+	/** `refreshToken` only normalizes the stored grant locally (`refresh hook=… local=#true`): it never asks the provider. */
+	readonly refreshIsLocal?: boolean;
 	readonly getApiKey?: (credentials: OAuthCredentials) => string;
 	/** Forget a removed login's secrets kept outside `agent.db` and revoke it upstream (`sign-out hook=`). */
 	readonly signOut?: SignOutHook;
