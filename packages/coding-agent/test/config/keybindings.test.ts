@@ -119,6 +119,7 @@ describe("default keymap", () => {
 	it("drops a default a user remap claims, except the Ctrl+L live toggle, explicit assignments and unknown actions", () => {
 		expectKeys(inMemory({ "app.model.select": "ctrl+l" }), { "app.live.toggle": ["ctrl+l"] });
 		expectKeys(inMemory({ "app.session.new": "shift+up" }), { "app.message.dequeue": ["alt+up"] });
+		expectKeys(inMemory({ "app.message.followUp": "f8" }), { "app.message.hardSteer": [] });
 		// #1903
 		expectKeys(inMemory({ "unknown.action": "ctrl+q" }), { "app.message.followUp": ["ctrl+q", "ctrl+enter"] });
 		expectKeys(inMemory({ "app.message.followUp": "ctrl+q" }), { "app.message.followUp": ["ctrl+q"] });

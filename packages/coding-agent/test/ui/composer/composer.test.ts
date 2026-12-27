@@ -86,6 +86,7 @@ describe("editing chords", () => {
 		const { composer, type, sent } = make({ text: "speaking", dictating: busy });
 		type("\r");
 		composer.field.handlers.onSend?.("other", { type: "send", key: "input", text: "other" });
+		composer.submit("steer");
 		expect(composer.text()).toBe("speaking");
 		expect(sent).toEqual([]);
 		composer.submit();
@@ -598,7 +599,7 @@ describe("btw mode chip", () => {
 			role: "omp.composer.mode",
 			tone: "accent",
 			title: "Asking the side question · back to the chat  esc",
-			actions: { click: "interrupt" },
+			actions: { click: "composer.back" },
 		});
 		expect(chip?.children()).toHaveLength(1);
 		expect(chip?.children()[0]?.kind).toBe("icon");

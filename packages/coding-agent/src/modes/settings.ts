@@ -613,7 +613,7 @@ export const cfgTerminalProgramStatus = register({
 		group: "Display",
 		label: "Program Status (OSC 7501)",
 		description:
-			"Report whether the agent is working, waiting on you, done, or failed over OSC 7501, for terminal tab indicators and agent inboxes",
+			"Report over OSC 7501 whether the agent is working and on what, waiting on you, done, or failed, and which background jobs run, for terminal tab indicators and agent inboxes",
 	},
 });
 
@@ -762,7 +762,7 @@ export const cfgTuiTitleState = register({
 		group: "Display",
 		label: "Terminal Title Run State",
 		description:
-			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you",
+			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you. Left out in terminals that show the run state themselves over OSC 7501",
 	},
 });
 
@@ -1264,6 +1264,19 @@ export const cfgBtwInject = register({
 	},
 });
 
+export const cfgBtwTernActions = register({
+	id: "btw.ternActions",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "/btw and Aside Tern Actions",
+		description:
+			"In Tern, let /btw and aside answers open new blocks, tabs, sessions and files when you ask. They never launch a command in them, or type into, move or close blocks",
+	},
+});
+
 export const cfgSteeringTarget = register({
 	id: "steeringTarget",
 	type: "enum",
@@ -1274,27 +1287,7 @@ export const cfgSteeringTarget = register({
 		group: "Input",
 		label: "Steering Target",
 		description:
-			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on",
-	},
-});
-
-export const cfgAsideArmDelayMs = register({
-	id: "aside.armDelayMs",
-	type: "number",
-	default: 20_000,
-	ui: {
-		tab: "interaction",
-		group: "Input",
-		label: "Aside Arming Delay (ms)",
-		description:
-			"With Steering Target: aside, how long after a run starts Enter still steers the agent, so a quick follow-up reaches it directly. Set to 0 to answer every message as an aside",
-		options: [
-			{ value: "0", label: "Off" },
-			{ value: "10000", label: "10 seconds" },
-			{ value: "20000", label: "20 seconds" },
-			{ value: "30000", label: "30 seconds" },
-			{ value: "60000", label: "1 minute" },
-		],
+			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on (press Enter twice quickly to send straight to the agent)",
 	},
 });
 

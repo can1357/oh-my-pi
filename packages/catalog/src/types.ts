@@ -40,6 +40,9 @@ export const MODEL_KINDS = [
 ] as const;
 /** Technical capability of a catalog model; absent model kinds mean chat. */
 export type ModelKind = (typeof MODEL_KINDS)[number];
+/** What a chat model takes as input. */
+export const INPUT_MODALITIES = ["text", "image", "audio", "video"] as const;
+export type InputModality = (typeof INPUT_MODALITIES)[number];
 /** Kinds a provider maps to a runner transport through `kind-apis` in its KDL; discovery drops rows of these kinds when the provider declares no API. */
 export const KIND_API_KINDS = ["image", "tts", "stt", "embedding", "rerank", "video"] as const;
 export type KindApiKind = (typeof KIND_API_KINDS)[number];
@@ -239,6 +242,8 @@ export interface Usage {
 	output: number;
 	/** Conversation tokens read from the prompt cache. */
 	cacheRead: number;
+	/** The provider omitted its cache counter; `cacheRead` is zero for accounting, not an observed miss. */
+	cacheReadMissing?: boolean;
 	/** Conversation tokens written to the prompt cache (cache creation). */
 	cacheWrite: number;
 	/** Sum of input + output + cacheRead + cacheWrite plus provider-side orchestration tokens when reported. */
@@ -579,13 +584,18 @@ export interface OpenAICompat {
 	 * keywords) for Gemini models behind an OpenAI-compatible host (GitHub
 	 * Copilot), which 400s on JSON Schema `type` arrays.
 	 *
+	 * `"typed-root"` declares `type: "object"` on a root that omits it (a bare
+	 * `anyOf` of objects) and sends that tool non-strict, because Stencil's DeepSeek
+	 * route 400s with `schema must be a JSON Schema of 'type: "object"'` (issue #24278).
+	 * Chat completions only. xAI must not use it: it rejects a typed root union.
+	 *
 	 * Default: auto-detected — `"moonshot-mfjs"` on Moonshot native hosts
 	 * (api.moonshot.ai / api.kimi.com) and Kimi-family model ids on any host,
 	 * since proxies (OpenRouter, custom gateways) forward schemas to Moonshot
 	 * verbatim; `"grammar"` on local OpenAI-compatible backends. Set `"none"`
 	 * to opt a host out.
 	 */
-	toolSchemaFlavor?: "moonshot-mfjs" | "grammar" | "google" | "none";
+	toolSchemaFlavor?: "moonshot-mfjs" | "grammar" | "google" | "typed-root" | "none";
 	/**
 	 * Stream-watchdog first-event timeout in ms.
 	 * Set to `0` to allow unbounded prompt processing. Default: auto-detected
@@ -789,6 +799,12 @@ export interface AnthropicCompat {
 	supportsTurnScopedSystem?: boolean;
 	/** Whether tool availability can change through system-message tool references. */
 	supportsMidConversationToolChanges?: boolean;
+	/**
+	 * Which tools a mid-conversation tool change may define again under the same name: any, or only
+	 * those an earlier change `added` (the model ignores a new definition of a top-level one). Unset:
+	 * none, so a declared tool keeps its definition until the head folds.
+	 */
+	toolRedefinition?: "any" | "added";
 	/** Whether effort can change through a per-message `output_config`. */
 	supportsPerMessageEffort?: boolean;
 	/**
@@ -1322,6 +1338,8 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	 * endpoints only.
 	 */
 	supportsAdditionalTools: boolean;
+	/** Which tools an `additional_tools` item may define again; see {@link AnthropicCompat.toolRedefinition}. */
+	toolRedefinition?: AnthropicCompat["toolRedefinition"];
 	/** Inject the `# Juice: 0 !important` developer item when reasoning is forced off (gpt-5.6+). */
 	requiresReasoningOffJuiceInstruction: boolean;
 	/**
@@ -1395,6 +1413,7 @@ export type ResolvedAnthropicCompat = Required<
 		| "streamIdleTimeoutMs"
 		| "bedrockMessagesApi"
 		| "disabledThinking"
+		| "toolRedefinition"
 		| "stripThinkingHistory"
 		| "fastMode"
 		| "additiveSessionHeader"
@@ -1405,6 +1424,8 @@ export type ResolvedAnthropicCompat = Required<
 > & {
 	/** Disabled-thinking wire form; undefined keeps the direct-provider behavior. */
 	disabledThinking?: AnthropicCompat["disabledThinking"];
+	/** Which declared tools a mid-conversation change may define again; undefined means none. */
+	toolRedefinition?: AnthropicCompat["toolRedefinition"];
 	/** Strip thinking history on non-thinking-led and disabled-thinking turns; undefined behaves as false. */
 	stripThinkingHistory?: AnthropicCompat["stripThinkingHistory"];
 	/** Fast-mode SKU; undefined behaves as false. */
@@ -1797,6 +1818,8 @@ export interface Model<TApi extends Api = Api> {
 	 * rebuild, so a configured runner keeps its role.
 	 */
 	kindConfig?: ModelKind;
+	/** Input modalities the user configured; they outrank catalog `input-modalities` rules in every rebuild. */
+	inputConfig?: InputModality[];
 	/** Grounding transport supported by this chat model. */
 	webSearch?: WebSearchGrounding;
 	/** Cheaper same-provider model to run hosted web search in this model's place (model id or provider/id). */
@@ -1872,7 +1895,7 @@ export interface Model<TApi extends Api = Api> {
 	 * the consumer's fallback policy.
 	 */
 	tokenizer?: ModelTokenizer;
-	input: ("text" | "image" | "audio")[];
+	input: InputModality[];
 	/**
 	 * Decoder family used for image inputs when it has narrower format support
 	 * than OMP's general image pipeline. `stb` local backends reject WebP.

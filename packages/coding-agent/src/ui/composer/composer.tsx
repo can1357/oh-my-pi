@@ -149,6 +149,9 @@ import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
  */
 export const FOCUS_ACTION = "focus:";
 
+/** Action of the mode chips that lead back to the chat (a `/btw` note's, a tangent's): what the interrupt key does there. */
+export const BACK_ACTION = "composer.back";
+
 /** Action that cancels the pending compaction: Backspace at offset 0, or a click on Tern's context-meter mark. */
 export const CANCEL_COMPACTION_ACTION = "compaction.cancel";
 
@@ -2842,7 +2845,7 @@ export class Composer {
 
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(target?: "steer"): void {
-		if (this.#disableSubmit()) return;
+		if (this.#disableSubmit() || (target && this.#options.dictating?.())) return;
 		// Sent with its attachments: one still loading holds the submission until it is in.
 		if (this.afterAttachments(() => this.submit(target))) return;
 		const raw = this.#text();
@@ -3182,7 +3185,7 @@ export class Composer {
 						align="center"
 						gap="xs"
 						title={`Asking the side question · back to the chat  ${key}`}
-						actions={{ click: "interrupt" }}
+						actions={{ click: BACK_ACTION }}
 					>
 						<icon key="icon" name="question" />
 					</row>
@@ -3199,7 +3202,7 @@ export class Composer {
 						align="center"
 						gap="xs"
 						title={`Messaging tangent ${tangent} · back to Main  ${key}`}
-						actions={{ click: "interrupt" }}
+						actions={{ click: BACK_ACTION }}
 					>
 						<icon key="icon" name="branch" />
 						<text key="label" spans={[{ s: "accent strong", t: tangent }]} wrap="none" />
@@ -3309,7 +3312,8 @@ export class Composer {
 					actions={{ click: "interrupt" }}
 					role="omp.composer.stop"
 					text="Stop"
-					title="Stop  esc"
+					// Esc leaves a viewed subagent instead of stopping it: there the title names the agent, not the key.
+					title={this.#state().viewing ? `Stop ${this.#state().viewing?.at(-1)}` : "Stop  esc"}
 					tone="error"
 				/>
 			) : (
