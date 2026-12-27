@@ -796,6 +796,7 @@ function agentItem(
 		duration: remembered.duration,
 		openable: ref !== undefined && input.canOpen(ref),
 		switchModel: status !== "stopped" && input.canSwitchModel(id),
+		runsElsewhere: ref?.runsElsewhere === true,
 		look: agentHasLook(memory, id, session, doing.text),
 	};
 }

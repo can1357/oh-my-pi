@@ -18,6 +18,8 @@ import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-execut
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { BashToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/bash";
+import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp/tool";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
@@ -188,9 +190,64 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		]);
 	});
 
+	it.each(["foreground", "managed"])("bounds the card updates of a %s loop but returns every call", async mode => {
+		const manager = mode === "managed" ? new AsyncJobManager({}) : undefined;
+		// The last call returns once a card update showed all those before it.
+		const caughtUp = Promise.withResolvers<void>();
+		const gate: Tool = {
+			...flagTool("gate"),
+			execute: async () => {
+				await caughtUp.promise;
+				return { content: [{ type: "text", text: "open" }] };
+			},
+		};
+		const tool = new BashTool(
+			bashSession([flagTool("fake"), gate], {
+				settings: Settings.isolated(),
+				...(manager && { asyncJobManager: manager }),
+			}),
+		);
+		const updates: BashToolDetails[] = [];
+		try {
+			const result = await tool.execute(
+				"bash-tool-commands-loop",
+				{ command: "for i in $(seq 40); do fake --flag $i; done; gate --flag last", timeout: 30 },
+				undefined,
+				update => {
+					if (!update.details) return;
+					updates.push(update.details);
+					if (update.details.toolCommandsOmitted === 30) caughtUp.resolve();
+				},
+			);
+			expect(result.details?.toolCommands).toHaveLength(41);
+			expect(result.details?.toolCommandsOmitted).toBeUndefined();
+			for (const { toolCommands = [], toolCommandsOmitted = 0 } of updates) {
+				expect(toolCommands.length).toBeLessThanOrEqual(10);
+				// What is shown is the tail right after what is counted.
+				if (toolCommandsOmitted > 0) {
+					expect(toolCommands[0]).toMatchObject({ args: { flag: String(toolCommandsOmitted + 1) } });
+				}
+			}
+		} finally {
+			await manager?.dispose();
+		}
+	});
+
 	it("pipes a tool's stdout into the next command", async () => {
 		const { text } = await run(new BashTool(bashSession([flagTool("fake")])), "fake --flag piped | tr a-z A-Z");
 		expect(text).toContain("FAKE:PIPED");
+	});
+
+	it("fails a failed lsp lookup like any command: exit 1, text on stderr, no && continuation", async () => {
+		const bash = new BashTool(bashSession([new LspTool(bashSession([]))]));
+		const lookup = "lsp references --file a.unhandled --line 1 --symbol x";
+
+		const { text } = await run(bash, `${lookup} > out 2> err; echo "exit=$?"; ${lookup} && echo continued`);
+
+		expect(text).toContain("exit=1");
+		expect(text).not.toContain("continued");
+		expect(await Bun.file(path.join(cwd, "out")).text()).toBe("");
+		expect(await Bun.file(path.join(cwd, "err")).text()).toContain("No language server handles .unhandled files");
 	});
 
 	it("redirects a large result whole, not its display spill (#21396)", async () => {
