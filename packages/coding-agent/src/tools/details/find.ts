@@ -33,10 +33,11 @@ export interface FindLexicalMatch {
 }
 
 /**
- * How much of a search the judge actually covered. `unavailable`: every judge
- * request failed, so an empty result is not evidence of absence. `partial`:
- * some requests failed, or a time limit interrupted scanning or judging.
- * `complete`: none failed (or none were needed).
+ * How much of a search the judge actually covered. `unavailable`: no judge
+ * request answered and at least one failed outright, so an empty result is not
+ * evidence of absence. `partial`: some requests failed or ran out of time, or a
+ * time limit interrupted scanning or judging. `complete`: none failed (or none
+ * were needed).
  */
 export type FindCoverage = "complete" | "partial" | "unavailable";
 
@@ -53,6 +54,8 @@ export interface FindStats {
 	requests: number;
 	/** Judge requests that failed outright; decides {@link FindCoverage}. */
 	failed: number;
+	/** Judge requests a wave's time share cut off before they answered: a slow judge, not a failing one. */
+	expired: number;
 	/** Questions a successful response left without a usable answer. */
 	unanswered: number;
 	/** Entries judged by name. */

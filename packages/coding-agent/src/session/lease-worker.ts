@@ -1,10 +1,13 @@
 import { parentPort } from "node:worker_threads";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
-import { DaemonRejectedError, probeDaemon } from "../daemon/client";
+import { DaemonRejectedError, DaemonRestartingError, probeDaemon } from "../daemon/client";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient, type DaemonTunnel } from "../daemon/protocol";
 import { JsonLineDecoder } from "../mcp/host/contract";
 import type { LeaseReply, LeaseRequest, LeaseWorkerEvent, LeaseWorkerInput } from "./lease-client";
 import { type MoveControl, SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND } from "./move-control";
+
+/** How long a probe that found no usable daemon holds back the next one. */
+const PROBE_RETRY_MS = 1_000;
 
 if (!parentPort) throw new Error("Session lease worker requires a parent port");
 const host = parentPort;
@@ -15,8 +18,9 @@ let listener: DaemonTunnel | undefined;
 let lost = false;
 let nextProbeAt = 0;
 
-// A dead control channel invalidates *all* claims from this connection. The
-// host tests the shared flag before each managed append, even mid-event-loop.
+// A dead control channel ends *all* claims from this connection; the daemon keeps
+// them for this process a while. The host tests the shared flag before each managed
+// append, even mid-event-loop, and claims them again through a new bridge.
 function disconnect(error: unknown): void {
 	if (lost) return;
 	lost = true;
@@ -37,10 +41,18 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 			strict: true,
 			capability: SESSION_LEASES_CAPABILITY,
 			onHandoff: waitMs => Atomics.store(state, 2, waitMs),
+			// Waiting out a restart outlasts the host's synchronous wait, and the successor would
+			// not know this connection's listener anyway.
+			awaitRestart: false,
 		});
+		// The host closed the bridge while this connected.
+		if (lost) {
+			daemon?.close();
+			throw new Error("Session lease daemon connection was lost");
+		}
 		if (!daemon) {
 			// A legacy daemon can stay up for hours; don't handshake on every append.
-			nextProbeAt = performance.now() + 1_000;
+			nextProbeAt = performance.now() + PROBE_RETRY_MS;
 			return null;
 		}
 	}
@@ -73,19 +85,37 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 	throw new Error(`Invalid daemon session lease ${request.method} reply`);
 }
 
-async function request(message: LeaseRequest): Promise<void> {
-	let reply: LeaseReply;
+async function answer(message: LeaseRequest): Promise<LeaseReply> {
 	try {
-		reply = { result: await call(message) };
+		return { result: await call(message) };
 	} catch (error) {
-		reply = { error: error instanceof Error ? error.message : String(error) };
+		if (error instanceof DaemonRestartingError) {
+			// The daemon refused this request on its way out (re-exec or shutdown) and granted nothing:
+			// answer as if no daemon ran. Claims need a listener; its transport closing reports them
+			// lost. A connection without one holds none: drop it and probe the successor later.
+			if (!listener) {
+				daemon?.close();
+				daemon = undefined;
+				nextProbeAt = performance.now() + PROBE_RETRY_MS;
+			}
+			return { result: null };
+		}
 		// A refused claim/probe grants nothing; a transport failure can leave
 		// an unanswered claim live until the connection is closed.
 		if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);
+		return { error: error instanceof Error ? error.message : String(error) };
 	}
-	replies.postMessage(reply);
+}
+
+// One request at a time: they share the connection and listener the first of them sets up, and
+// the host matches replies to requests by order.
+let queue: Promise<void> = Promise.resolve();
+async function serve(message: Extract<LeaseWorkerInput, { type: "request" }>): Promise<void> {
+	Atomics.store(state, 2, 0);
+	replies.postMessage(await answer(message));
 	Atomics.add(state, 0, 1);
 	Atomics.notify(state, 0);
+	if (message.posted) host.postMessage({ type: "replied" } satisfies LeaseWorkerEvent);
 }
 
 function receive(data: unknown): void {
@@ -99,7 +129,12 @@ function receive(data: unknown): void {
 			else delete process.env[DAEMON_TCP_ENV];
 			return;
 		case "request":
-			void request(message);
+			queue = queue.then(() => serve(message));
+			return;
+		case "close":
+			disconnect(new Error("Session lease bridge closed"));
+			// A request still connecting closes its own socket before it settles.
+			void queue.then(() => host.postMessage({ type: "closed" } satisfies LeaseWorkerEvent));
 			return;
 		case "ack":
 			if (!lost) {

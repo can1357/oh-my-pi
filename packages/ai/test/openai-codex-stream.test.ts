@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
+import { type } from "@oh-my-pi/omptype";
 import { completeSimple, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as codexAttestation from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
@@ -24,6 +25,7 @@ import type {
 	CodexCompactionRequestContext,
 	Context,
 	Model,
+	Tool,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -96,9 +98,9 @@ const argsDelta = (item_id: string | undefined, delta: string, output_index?: nu
 });
 
 /** Streams `events` as one SSE response per request and collects the emitted stream events. */
-async function runCodexSseEvents(events: unknown[]) {
+async function runCodexSseEvents(events: unknown[], context = createCodexTestContext()) {
 	const fetchImpl = captureFetch(() => sseResponse(toSse(events)));
-	const stream = streamOpenAICodexResponses(createSseTestModel(), createCodexTestContext(), {
+	const stream = streamOpenAICodexResponses(createSseTestModel(), context, {
 		apiKey: createCodexTestToken(),
 		fetch: fetchImpl,
 	});
@@ -506,6 +508,47 @@ describe("openai-codex streaming", () => {
 			expect(result.stopReason).toBe("error");
 			expect(extractProviderRetryHint("openai-codex", result.errorMessage)).toBe(expectedDelay);
 		});
+
+		it.each([
+			{ header: 30, expected: 3600 },
+			{ header: 7200, expected: 7200 },
+		])("honors the later quota deadline with Retry-After: $header", async ({ header, expected }) => {
+			const now = Math.floor(Date.now() / 1000);
+			vi.spyOn(Date, "now").mockReturnValue(now * 1000);
+			const failure = {
+				type: "response.failed",
+				response: {
+					status: "failed",
+					error: {
+						code: "usage_limit_reached",
+						message: `Your limit will reset at ${new Date((now + 120) * 1000).toISOString()}`,
+						resets_at: now + 3600,
+					},
+				},
+				headers: { "Retry-After": String(header) },
+			};
+			const result =
+				transport === "sse" ? (await runCodexSseEvents([failure])).result : await runCodexWebSocketEvent(failure);
+			expect(result.stopReason).toBe("error");
+			expect(extractProviderRetryHint("openai-codex", result.errorMessage)).toBe(expected * 1000);
+		});
+
+		it("does not turn a capacity error into an account quota wait", async () => {
+			const failure = {
+				type: "error",
+				error: {
+					code: "turn_rate_limit_exceeded",
+					message: "Codex is at capacity, please try again later",
+					resets_at: Math.floor(Date.now() / 1000) + 3600,
+				},
+				headers: { "Retry-After": "30" },
+			};
+			const result =
+				transport === "sse" ? (await runCodexSseEvents([failure])).result : await runCodexWebSocketEvent(failure);
+			expect(result.stopReason).toBe("error");
+			expect(AIError.is(result.errorId, AIError.Flag.UsageLimit)).toBe(false);
+			expect(extractProviderRetryHint("openai-codex", result.errorMessage)).toBe(30_000);
+		});
 	});
 
 	it("surfaces result-bearing native images with stale generating status", async () => {
@@ -852,6 +895,58 @@ describe("openai-codex streaming", () => {
 		expect(toolcallEndIndexes(emitted)).toEqual({ task: 0, apply_patch: 1 });
 	});
 
+	it("reads custom calls through their format: drops an admitted closer, keeps an owned one", async () => {
+		const parameters = type({ input: "string" });
+		const tools: Tool[] = [
+			{ name: "edit", description: "", parameters, customFormat: { syntax: "lark", definition: "start: /.+/s" } },
+			{
+				name: "apply_patch",
+				description: "",
+				parameters,
+				customFormat: { syntax: "lark", definition: 'start: "*** Begin Patch\\n*** End Patch"' },
+			},
+		];
+		const patchInput = "*** Begin Patch\n*** End Patch";
+		const edit = { type: "custom_tool_call", call_id: "call_edit", name: "edit", input: "" };
+		const patch = { type: "custom_tool_call", call_id: "call_patch", name: "apply_patch", input: "" };
+		const { result } = await runCodexSseEvents(
+			[
+				itemAdded(edit, 0),
+				itemAdded(patch, 1),
+				itemDone({ ...edit, input: "@@:open a.ts\n*** End Patch\n" }, 0),
+				itemDone({ ...patch, input: patchInput }, 1),
+				completed(),
+			],
+			{ ...createCodexTestContext(), tools },
+		);
+		const calls = toolCallsByName(result.content);
+		expect(calls.get("edit")?.arguments).toEqual({ input: "@@:open a.ts\n" });
+		expect(calls.get("apply_patch")?.arguments).toEqual({ input: patchInput });
+	});
+
+	it("keeps an interior closer but drops a split trailing closer from streamed custom input", async () => {
+		const edit = { type: "custom_tool_call", id: "ctc_edit", call_id: "call_edit", name: "edit", input: "" };
+		const tool: Tool = {
+			name: edit.name,
+			description: "",
+			parameters: type({ input: "string" }),
+			customFormat: { syntax: "lark", definition: "start: /.+/s // End Patch is optional on the wire" },
+		};
+		const deltas = ["@@:open a.ts\n*** End Patch", "\nmore\n*** End", " Patch\n"];
+		const { result } = await runCodexSseEvents(
+			[
+				itemAdded(edit),
+				...deltas.map(delta => ({ type: "response.custom_tool_call_input.delta", item_id: edit.id, delta })),
+				itemDone(edit),
+				completed(),
+			],
+			{ ...createCodexTestContext(), tools: [tool] },
+		);
+		expect(toolCallsByName(result.content).get(edit.name)?.arguments).toEqual({
+			input: "@@:open a.ts\n*** End Patch\nmore\n",
+		});
+	});
+
 	it("routes fully keyless deltas/done to the latest open item via currentEntry", async () => {
 		// Legacy/proxy stream: no item id and no output_index anywhere.
 		const taskArgs = '{"tasks":[{"assignment":"keyless"}]}';
@@ -887,11 +982,15 @@ describe("openai-codex streaming", () => {
 
 	it("waits for caller abort when SSE streams only no-progress status events", async () => {
 		const controller = new AbortController();
-		setTimeout(() => controller.abort(), 30);
-		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
+		const stream = streamOpenAICodexResponses(createSseTestModel(), createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
 			fetch: captureFetch(request => createNoProgressCodexSse(request.signal)),
 			signal: controller.signal,
 		});
+		for await (const event of stream) {
+			if (event.type === "toolcall_start") controller.abort();
+		}
+		const result = await stream.result();
 
 		expect(result.stopReason).toBe("aborted");
 		expect(result.errorMessage).not.toBe("OpenAI Codex SSE stream stalled while waiting for the next event");
@@ -1314,6 +1413,14 @@ describe("openai-codex streaming", () => {
 			"proxied Python HTTP/1.1 interruption",
 			{ type: "response.failed", response: { error: { type: "api_error", message: INCOMPLETE_CHUNKED_READ } } },
 		],
+		[
+			"gateway upstream truncation",
+			{
+				type: "error",
+				code: "upstream_stream_truncated",
+				message: "upstream stream ended before a completion event; this turn may be incomplete",
+			},
+		],
 	])("completeSimple retries transient %s SSE events before surfacing an error", async (_label, errorEvent) => {
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = captureFetch((_request, index) =>
@@ -1368,6 +1475,34 @@ describe("openai-codex streaming", () => {
 			expect(eventTypes).toContain(deliveredType);
 			expect(eventTypes.at(-1)).toBe("error");
 			expect(result.errorMessage).toContain("incomplete chunked read");
+		},
+	);
+
+	it.each([
+		["whitespace text", "text_delta", codexResponseEvents({ text: " " }).slice(0, 3)],
+		[
+			"thinking",
+			"thinking_delta",
+			[
+				itemAdded({ type: "reasoning", id: "rs_partial", summary: [] }),
+				{ type: "response.reasoning_summary_text.delta", item_id: "rs_partial", summary_index: 0, delta: "think" },
+			],
+		],
+	] as const)(
+		"hands a gateway truncation after delivered %s to the session retry without replaying it",
+		async (_label, deliveredType, events) => {
+			const { result, emitted, requests } = await runCodexSseEvents([
+				...events,
+				{
+					type: "error",
+					code: "upstream_stream_truncated",
+					message: "upstream stream ended before a completion event",
+				},
+			]);
+			expect(requests).toHaveLength(1);
+			expect(emitted.filter(event => event.type === deliveredType)).toHaveLength(1);
+			expect(result.stopReason).toBe("error");
+			expect(AIError.retriable(result.errorId)).toBe(true);
 		},
 	);
 
@@ -1699,14 +1834,19 @@ describe("openai-codex streaming", () => {
 	/** Opens a websocket compaction stream and resolves the error its first read rejects with. */
 	async function compactionError(
 		model: Model<"openai-codex-responses">,
-		options: OpenAICodexCompactionStreamOptions,
+		options: Omit<OpenAICodexCompactionStreamOptions, "isolateCompactionTransport" | "responsesLite"> &
+			Partial<Pick<OpenAICodexCompactionStreamOptions, "isolateCompactionTransport" | "responsesLite">>,
 		beforeRead?: () => void,
 	): Promise<unknown> {
 		try {
 			const events = await openCodexCompactionEventStream(
 				model,
 				{ model: model.id, input: [{ type: "compaction_trigger" }] },
-				options,
+				{
+					...options,
+					isolateCompactionTransport: options.isolateCompactionTransport ?? false,
+					responsesLite: options.responsesLite ?? false,
+				},
 			);
 			beforeRead?.();
 			await events.next();
@@ -2412,16 +2552,19 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("waits for caller abort when a prewarmed websocket is silent before its first event", async () => {
-		const ws = installScriptedWebSocket(() => {});
-		const fetchMock = captureFetch();
 		const controller = new AbortController();
+		// Abort once the request is out and the client is waiting for its first event.
+		const ws = installScriptedWebSocket(() => {
+			setImmediate(() => controller.abort());
+		});
+		const fetchMock = captureFetch();
 		using options = wsSession("ws-idle-timeout-session", { fetch: fetchMock });
 		const model = createCodexTestModel(CHATGPT_BACKEND);
 		await prewarmOpenAICodexResponses(model, options);
-		setTimeout(() => controller.abort(), 30);
+		expect(ws.requests).toHaveLength(0);
 		const result = await runCodex(model, createCodexTestContext(), { ...options, signal: controller.signal });
 
-		expect(ws.requests.length).toBeGreaterThanOrEqual(1);
+		expect(ws.requests).toHaveLength(1);
 		expect(result.stopReason).toBe("aborted");
 		expect(fetchMock.requests).toHaveLength(0);
 	});
@@ -2502,7 +2645,7 @@ describe("openai-codex streaming", () => {
 			using options = wsSession(`ws-whitespace-${itemId}`);
 			const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
 
-			// One initial attempt + CODEX_WHITESPACE_LOOP_RETRY_LIMIT (2) bounded retries.
+			// One initial attempt + CODEX_DEGENERATE_TOOL_CALL_RETRY_LIMIT (2) bounded retries.
 			expect(ws.requests).toHaveLength(3);
 			expect(ws.sockets.some(socket => socket.readyState === MockWebSocket.CLOSED)).toBe(true);
 			expect(result.stopReason).toBe("error");
@@ -2510,6 +2653,35 @@ describe("openai-codex streaming", () => {
 			expect(result.errorMessage).toContain(itemId);
 		},
 	);
+
+	it("aborts, retries, then surfaces an error, when a custom tool input cycles through the same rows", async () => {
+		// The observed grammar trap: an edit call stuck in a find body, token by token.
+		const cycle = ["***", " End", " Patch", "\n", "@@", ":", "end", " \n", " .\n"];
+		const ws = installScriptedWebSocket(socket => {
+			socket.sendJson(
+				itemAdded({ type: "custom_tool_call", id: "ctc_rows", call_id: "call_ctc_rows", name: "edit", input: "" }),
+			);
+			let sequence = 0;
+			const send = (delta: string) =>
+				socket.sendJson({
+					type: "response.custom_tool_call_input.delta",
+					delta,
+					item_id: "ctc_rows",
+					output_index: 0,
+					sequence_number: (sequence += 1),
+				});
+			send("@@:open a.rs\n@@:find\nfn main() {\n");
+			for (let round = 0; round < 400; round += 1) for (const delta of cycle) send(delta);
+		});
+		using options = wsSession("ws-row-loop");
+		const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
+
+		expect(ws.requests).toHaveLength(3);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("repeated a 3-line block");
+		expect(result.errorMessage).toContain("ctc_rows");
+		expect(result.content.some(block => block.type === "toolCall")).toBe(false);
+	});
 
 	it("drops the degenerate tool call and recovers when a retried websocket stream completes", async () => {
 		const args = '{"ops":[{"op":"start","task":"x"}]}';
@@ -3119,6 +3291,51 @@ describe("openai-codex streaming", () => {
 			release: () => release(),
 		};
 	}
+
+	it("replaces a prewarmed child route when the request needs the parent's cache, keeping the child's identity", async () => {
+		const ws = installScriptedWebSocket();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("child", { promptCacheKey: "shared-prefix" });
+		await prewarmOpenAICodexResponses(model, options);
+		const context = createCodexTestContext();
+		const first = await runCodex(model, context, { ...options, parentSessionId: "parent" });
+		expect(first.stopReason).toBe("stop");
+		expect(ws.headers(0)?.["session-id"]).toBe("child");
+		expect(ws.headers(1)).toMatchObject({ "session-id": "parent", "x-client-request-id": "child" });
+		expect(ws.requests[0]).toMatchObject({
+			prompt_cache_key: "shared-prefix",
+			client_metadata: { session_id: "child" },
+		});
+
+		// Dropping affinity must also replace an appendable connection; its response belongs to the old route.
+		await runCodex(model, nextTurn(context, first, "Next"), {
+			...options,
+			parentSessionId: "parent",
+			cacheRetention: "none",
+		});
+		expect(ws.headers(2)?.["session-id"]).toBe("child");
+		expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+		expect(JSON.stringify(ws.requests[1]?.input)).toContain("Answer 1");
+	});
+
+	it("sends a competing turn over SSE when the reserved socket belongs to another cache route", async () => {
+		const ws = installScriptedWebSocket();
+		const fetch = captureFetch(() => sseResponse(createStatefulCodexSse("Independent", "resp_independent")));
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("child", { fetch, cacheAffinitySessionId: "parent" });
+		const first = await runCodex(model, createCodexTestContext("First"), {
+			...options,
+			onPayload: async () => {
+				await runCodex(model, createCodexTestContext("Independent"), { ...options, cacheRetention: "none" });
+				return undefined;
+			},
+		});
+		expect(first.stopReason).toBe("stop");
+		expect(fetch.requests[0]?.headers.get("session-id")).toBe("child");
+		expect(ws.headers(0)?.["session-id"]).toBe("parent");
+		expect(ws.requests).toHaveLength(1);
+		expect(JSON.stringify(ws.requests[0]?.input)).toContain("First");
+	});
 
 	it("replaces a prewarmed websocket when the first turn changes routing hint and skips late prewarm on a busy socket", async () => {
 		const ws = installClosingWebSocket({ holdReply: true });

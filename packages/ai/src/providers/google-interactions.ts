@@ -21,6 +21,7 @@ import * as AIError from "../error";
 import { requestGoogleAiUltraReconsent } from "../registry/oauth/google-ai-ultra-consent";
 import type {
 	AssistantMessage,
+	AudioContent,
 	Context,
 	ImageContent,
 	Model,
@@ -54,7 +55,14 @@ import {
 	startTextOrThinkingBlock,
 } from "./google-shared";
 import { transformMessages } from "./transform-messages";
-import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import {
+	flattenFallbackMediaBlocks,
+	type InlineMedia,
+	type InlineVideo,
+	NON_VISION_IMAGE_PLACEHOLDER,
+	sendsAudioInputOnWire,
+	sendsVideoInputOnWire,
+} from "./vision-guard";
 
 /** Default base URL; the model row's `baseUrl` (which includes the API version) wins. */
 export const GOOGLE_INTERACTIONS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
@@ -78,7 +86,8 @@ export interface GoogleInteractionsOptions extends StreamOptions {
 
 type InteractionText = { type: "text"; text: string };
 type InteractionImage = { type: "image"; mime_type: string; data: string };
-type InteractionContent = InteractionText | InteractionImage;
+type InteractionClip = { type: "audio" | "video"; mime_type: string; data: string };
+type InteractionContent = InteractionText | InteractionImage | InteractionClip;
 
 export type InteractionStep =
 	| { type: "user_input"; content: InteractionContent[] }
@@ -107,6 +116,7 @@ export interface InteractionsRequest {
 		max_output_tokens?: number;
 		stop_sequences?: string[];
 		tool_choice?: InteractionToolChoice;
+		stream_function_call_arguments?: boolean;
 	};
 	input: InteractionStep[];
 }
@@ -161,7 +171,7 @@ interface InteractionEvent {
 	index?: number;
 	step?: StreamedStep;
 	delta?: StreamedDelta;
-	interaction?: { status?: string; usage?: InteractionUsage };
+	interaction?: { status?: string; usage?: InteractionUsage; errors?: InteractionError[] };
 	error?: InteractionError;
 }
 
@@ -169,17 +179,27 @@ interface InteractionEvent {
 // Request
 // ---------------------------------------------------------------------------
 
-function userContent(content: string | readonly UserContentBlock[], supportsImages: boolean): InteractionContent[] {
+function clipContent(clip: AudioContent | InlineVideo): InteractionClip {
+	return { type: clip.type, mime_type: clip.mimeType, data: clip.data };
+}
+
+function userContent(
+	content: string | readonly UserContentBlock[],
+	supportsImages: boolean,
+	inlineMedia: InlineMedia,
+): InteractionContent[] {
 	if (typeof content === "string") {
 		const text = content.toWellFormed();
 		return text.trim() ? [{ type: "text", text }] : [];
 	}
 	const parts: InteractionContent[] = [];
 	let omittedImages = false;
-	for (const item of flattenFallbackMediaBlocks(content)) {
+	for (const item of flattenFallbackMediaBlocks(content, inlineMedia)) {
 		if (item.type === "text") {
 			const text = item.text.toWellFormed();
 			if (text.trim()) parts.push({ type: "text", text });
+		} else if (item.type !== "image") {
+			parts.push(clipContent(item));
 		} else if (supportsImages) {
 			parts.push({ type: "image", mime_type: item.mimeType, data: item.data });
 		} else {
@@ -191,13 +211,12 @@ function userContent(content: string | readonly UserContentBlock[], supportsImag
 }
 
 function toolResultValue(content: readonly UserContentBlock[], supportsImages: boolean): string | InteractionContent[] {
-	const flattened = flattenFallbackMediaBlocks(content);
-	const text = flattened
+	const text = content
 		.filter((item): item is TextContent => item.type === "text")
 		.map(item => item.text)
 		.join("\n")
 		.toWellFormed();
-	const images = flattened.filter((item): item is ImageContent => item.type === "image");
+	const images = content.filter((item): item is ImageContent => item.type === "image");
 	if (images.length === 0) return text;
 	if (!supportsImages) return text ? `${text}\n${NON_VISION_IMAGE_PLACEHOLDER}` : NON_VISION_IMAGE_PLACEHOLDER;
 	const parts: InteractionContent[] = text ? [{ type: "text", text }] : [];
@@ -216,19 +235,31 @@ function toolResultValue(content: readonly UserContentBlock[], supportsImages: b
  */
 export function convertInteractionSteps(model: Model<"google-interactions">, context: Context): InteractionStep[] {
 	const supportsImages = model.input.includes("image");
+	const inlineMedia = { audio: sendsAudioInputOnWire(model), video: sendsVideoInputOnWire(model) };
 	const steps: InteractionStep[] = [];
+	// Audio and video of a batch of tool results follow it in one user step.
+	let clips: InteractionContent[] = [];
+	const flushClips = () => {
+		if (clips.length > 0)
+			steps.push({ type: "user_input", content: [{ type: "text", text: "Tool result media:" }, ...clips] });
+		clips = [];
+	};
 	for (const msg of transformMessages(context.messages, model, id => normalizeToolCallId(id))) {
+		if (msg.role !== "toolResult") flushClips();
 		if (msg.role === "user" || msg.role === "developer") {
-			const content = userContent(msg.content, supportsImages);
+			const content = userContent(msg.content, supportsImages, inlineMedia);
 			if (content.length > 0) steps.push({ type: "user_input", content });
 			continue;
 		}
 		if (msg.role === "toolResult") {
+			const content = flattenFallbackMediaBlocks(msg.content, inlineMedia);
+			const attached = content.filter(item => item.type === "audio" || item.type === "video");
+			clips.push(...attached.map(clipContent));
 			steps.push({
 				type: "function_result",
 				call_id: msg.toolCallId,
 				name: msg.toolName,
-				result: toolResultValue(msg.content, supportsImages),
+				result: toolResultValue(content, supportsImages) || (attached.length > 0 ? "(see attached media)" : ""),
 				is_error: msg.isError,
 			});
 			continue;
@@ -265,6 +296,7 @@ export function convertInteractionSteps(model: Model<"google-interactions">, con
 			}
 		}
 	}
+	flushClips();
 	return steps;
 }
 
@@ -289,6 +321,8 @@ export function buildInteractionsRequest(
 			}))
 		: undefined;
 	const toolChoice = tools ? mapToolChoice(options.toolChoice) : undefined;
+	const streamCallArguments =
+		tools && toolChoice !== "none" && options.streamFunctionCallArguments && model.compat.streamFunctionCallArguments;
 	return {
 		model: model.id,
 		store: false,
@@ -301,6 +335,7 @@ export function buildInteractionsRequest(
 			...(options.maxTokens !== undefined ? { max_output_tokens: options.maxTokens } : {}),
 			...(options.stopSequences?.length ? { stop_sequences: [...options.stopSequences] } : {}),
 			...(toolChoice ? { tool_choice: toolChoice } : {}),
+			...(streamCallArguments ? { stream_function_call_arguments: true } : {}),
 		},
 		input: convertInteractionSteps(model, context),
 	};
@@ -500,6 +535,10 @@ function httpError(
 			"Your Google AI Ultra plan is off for this Google account (declined at sign-in or turned off at https://myaccount.google.com/connections). Run /login google-ai-ultra to turn it on.",
 		);
 	}
+	// Google's text carries the verification link, the only action that restores access.
+	if (status === 403 && AIError.isGeminiVerificationRequiredText(detail)) {
+		return fail(`Google requires account verification before Gemini can be used: ${detail}`);
+	}
 	// Every other 403 is the plan-eligibility refusal: no Ultra plan, or it lapsed during the grant.
 	if (status === 403 && !PERMISSION_PROPAGATION_PATTERN.test(detail)) {
 		return fail(
@@ -548,6 +587,27 @@ function streamError(error: InteractionError | undefined, provider: string): Err
 	return status !== undefined
 		? new AIError.GoogleApiError(text, status)
 		: new AIError.ProviderResponseError(text, { provider, kind: "output" });
+}
+
+/**
+ * Error for an interaction that completed with a non-success status. The
+ * interaction's own `errors` (e.g. `malformed_tool_call`) go into the message
+ * so the shared classifiers can tell a retryable failure from a terminal one.
+ */
+function interactionStatusError(
+	status: string,
+	errors: readonly InteractionError[] | undefined,
+	provider: string,
+): AIError.ProviderResponseError {
+	const details = (errors ?? []).map(({ message, code }) => {
+		const text = message?.trim() || "unknown error";
+		return code === undefined ? text : `${text} (${code})`;
+	});
+	const suffix = details.length > 0 ? `: ${details.join("; ")}` : "";
+	return new AIError.ProviderResponseError(`Gemini interaction ended with status ${status}${suffix}`, {
+		provider,
+		kind: "output",
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -601,6 +661,7 @@ class InteractionStepFolder {
 	readonly #onProgress: () => void;
 	readonly #open = new Map<number, OpenStep>();
 	#completedStatus: string | undefined;
+	#completedErrors: InteractionError[] | undefined;
 
 	constructor(output: AssistantMessage, stream: AssistantMessageEventStream, onProgress: () => void) {
 		this.#output = output;
@@ -611,6 +672,11 @@ class InteractionStepFolder {
 	/** The final `interaction.status`, once `interaction.completed` arrived. */
 	get completedStatus(): string | undefined {
 		return this.#completedStatus;
+	}
+
+	/** The final `interaction.errors`, reported alongside a failed status. */
+	get completedErrors(): readonly InteractionError[] | undefined {
+		return this.#completedErrors;
 	}
 
 	handle(event: InteractionEvent, model: Model<"google-interactions">): void {
@@ -628,6 +694,7 @@ class InteractionStepFolder {
 				this.closeAll();
 				const interaction = event.interaction;
 				this.#completedStatus = interaction?.status ?? "unknown";
+				this.#completedErrors = interaction?.errors;
 				const usage = interaction?.usage;
 				if (usage) {
 					this.#output.usage = mapGoogleUsage({
@@ -906,10 +973,7 @@ const streamGoogleInteractionsOnce = (
 			}
 			output.stopReason = mapStatus(status, output);
 			if (output.stopReason === "error") {
-				throw new AIError.ProviderResponseError(`Gemini interaction ended with status ${status}`, {
-					provider: model.provider,
-					kind: "output",
-				});
+				throw interactionStatusError(status, folder.completedErrors, model.provider);
 			}
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;

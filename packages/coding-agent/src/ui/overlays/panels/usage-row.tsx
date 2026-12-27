@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * A request's usage under its answer: natively one quiet line (`18:02 · Δ 6.2s · in 18K · out 640 · cache 12K ·
- * ttft 0.9s`, throughput as a `rate`); in the terminal a dim metric strip with icons (`⤵ 18K  ⤴ 640  💾 12K`).
+ * ttft 0.9s · 42.1 tok/s`); in the terminal a dim metric strip with icons (`⤵ 18K  ⤴ 640  💾 12K`).
  * A step caption (`display.stepSummaries`) takes its own line above the metrics once it lands.
  */
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
@@ -17,6 +17,7 @@ import {
 	type RequestUsage,
 } from "../../../modes/view-model/overlays/usage-row";
 import { outputRate } from "../../../utils/token-rate";
+import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
 import "../../styles/panels/usage-row";
 
 export interface UsageRowProps extends RequestUsage {
@@ -66,6 +67,8 @@ function sharedMetrics(props: RequestUsage): (UsageMetric & { readonly label?: s
 	const metrics: (UsageMetric & { readonly label?: string })[] = [];
 	if (items.has("request.delta") && turnElapsedMs !== undefined && turnElapsedMs > 0)
 		metrics.push({ value: `Δ ${formatDuration(Math.round(turnElapsedMs))}` });
+	if (items.has("request.duration") && props.durationMs !== undefined && props.durationMs > 0)
+		metrics.push({ value: `took ${formatDuration(Math.round(props.durationMs))}` });
 	if (items.has("request.input"))
 		metrics.push({ label: "in", icon: "icon.input", value: formatNumber(billedInput(usage)) });
 	if (items.has("request.output"))
@@ -75,6 +78,8 @@ function sharedMetrics(props: RequestUsage): (UsageMetric & { readonly label?: s
 		metrics.push({ label: "cache", icon: "icon.cache", value: formatNumber(cacheRead) });
 	if (items.has("request.ttft") && ttftMs && ttftMs > 0)
 		metrics.push({ label: "ttft", icon: "icon.time", value: `${(ttftMs / 1000).toFixed(1)}s` });
+	const cost = usage.cost?.total;
+	if (items.has("request.cost") && cost !== undefined && cost > 0) metrics.push({ value: formatCost(cost) });
 	return metrics;
 }
 
@@ -119,6 +124,8 @@ function MetricsRow(props: UsageRowProps): JSXNode {
 					: stamp(props.timestamp, false).slice(11, 16),
 			);
 		}
+		// Keep throughput in the same wrapping text run as TTFT, not a competing baseline widget.
+		if (rate !== undefined) parts.push(`${rate.toFixed(1)} tok/s`);
 		return parts.join(" · ");
 	};
 	return (
@@ -130,10 +137,6 @@ function MetricsRow(props: UsageRowProps): JSXNode {
 			term={{ metrics }}
 		>
 			<text spans={() => [{ s: "dim", t: line() }]} />
-			{rate !== undefined && [
-				(shared.length > 0 || stamped(props)) && <text spans={[{ s: "dim", t: " · " }]} />,
-				<rate value={Math.round(rate * 10) / 10} unit="tok/s" />,
-			]}
 		</row>
 	);
 }

@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { __providerInFlightForTesting, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Context } from "@oh-my-pi/pi-ai/types";
 import {
 	__physicalTargetSegmentsForTesting,
@@ -40,7 +40,6 @@ import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings"
 import {
 	cfgProvidersMaxInFlightRequests,
 	cfgRetryFallbackChains,
-	cfgProviderAppendOnlyContext,
 	cfgDefaultThinkingLevel,
 	cfgInlineToolDescriptors,
 	cfgRetryModelFallback,
@@ -132,6 +131,11 @@ const migrationCases: MigrationCase[] = [
 	[{ spelling: { autocomplete: false } }, { "spelling.autocomplete": "off" }],
 	[{ compaction: { strategy: "context-full", remoteEnabled: false } }, { "compaction.methodOrder": ["soft"] }],
 	[{ inspect_image: { mode: "on", timeoutMs: 42 } }, { "images.questionTimeoutMs": 42 }, { inspect_image: undefined }],
+	[
+		{ provider: { appendOnlyContext: "on" }, ask: { timeout: 2000 } },
+		{ "ask.timeout": 2000 },
+		{ provider: undefined },
+	],
 	// Full-size images are an opt-in under the new key: an old `autoResize: false` must not carry over.
 	[{ images: { autoResize: false } }, { "images.noAutoResize": false }, { images: { autoResize: undefined } }],
 	[{ "images.autoResize": false }, { "images.noAutoResize": false }, { "images.autoResize": undefined }],
@@ -170,6 +174,13 @@ const migrationCases: MigrationCase[] = [
 		{ "computer.takeover": "fallback" },
 		{ computer: { enabled: true } },
 	],
+	[
+		{ providers: { stencilDeltaTunnel: false } },
+		{ "providers.deltaTunnel": false },
+		{ providers: { deltaTunnel: false } },
+	],
+	['"providers.stencilDeltaTunnel": false\n', { "providers.deltaTunnel": false }],
+	[{ providers: { stencilDeltaTunnel: false, deltaTunnel: true } }, { "providers.deltaTunnel": true }],
 	[{ providers: { tinyModel: "lfm2-350m" } }, tinyRole, { ...tinyRole, providers: undefined }],
 	[
 		'"providers.tinyModel": lfm2-350m\n',
@@ -225,7 +236,15 @@ const migrationCases: MigrationCase[] = [
 	// The turn footer always showed; the old toggles added the request row's metrics and its Δ.
 	[
 		{ display: { showTokenUsage: true, showTurnTime: true } },
-		{ "display.usage.items": [...USAGE_ITEMS.filter(item => item !== "request.delta"), "request.delta"] },
+		// Request cost and duration never showed before, so they do not migrate on.
+		{
+			"display.usage.items": [
+				...USAGE_ITEMS.filter(
+					item => item !== "request.delta" && item !== "request.cost" && item !== "request.duration",
+				),
+				"request.delta",
+			],
+		},
 	],
 	[{ display: { showTokenUsage: false, showTurnTime: true } }, { "display.usage.items": [...DEFAULT_USAGE_ITEMS] }],
 	// Quoted-dotted `false` too: it must still override a lower layer's migrated `true`.
@@ -1061,14 +1080,14 @@ describe("Settings", () => {
 	it("isolates a throwing listener so the rest still receive the value", async () => {
 		const isolated = Settings.isolated();
 		const received: string[] = [];
-		cfgProviderAppendOnlyContext.listen(isolated, () => {
+		cfgInlineToolDescriptors.listen(isolated, () => {
 			throw new Error("boom");
 		});
-		cfgProviderAppendOnlyContext.listen(isolated, value => {
+		cfgInlineToolDescriptors.listen(isolated, value => {
 			received.push(value);
 		});
 
-		cfgProviderAppendOnlyContext.set(isolated, "on");
+		cfgInlineToolDescriptors.set(isolated, "on");
 		await tick();
 		expect(received).toEqual(["on"]);
 	});
@@ -1111,20 +1130,20 @@ describe("Settings", () => {
 		});
 
 		it("reapplies runtime hooks when a later external edit wins", async () => {
-			await writeSettings({ provider: { appendOnlyContext: "auto" } });
+			await writeSettings({ inlineToolDescriptors: "auto" });
 			const settings = await init();
 			const received: string[] = [];
-			cfgProviderAppendOnlyContext.listen(settings, value => {
+			cfgInlineToolDescriptors.listen(settings, value => {
 				received.push(value);
 			});
 
-			cfgProviderAppendOnlyContext.set(settings, "on");
+			cfgInlineToolDescriptors.set(settings, "on");
 			await tick();
-			await writeSettings({ provider: { appendOnlyContext: "off" } });
+			await writeSettings({ inlineToolDescriptors: "off" });
 			await settings.flush();
 			await tick();
 
-			expect(cfgProviderAppendOnlyContext.get(settings)).toBe("off");
+			expect(cfgInlineToolDescriptors.get(settings)).toBe("off");
 			expect(received).toEqual(["on", "off"]);
 		});
 	});
@@ -1525,6 +1544,8 @@ describe("Settings", () => {
 			registerMockApi();
 			const firstStarted = Promise.withResolvers<void>();
 			const releaseFirst = Promise.withResolvers<void>();
+			// The second request either queues behind the limit or, if the limit is ignored, reaches the provider.
+			const secondArrived = Promise.withResolvers<"queued" | "dispatched">();
 			let active = 0;
 			let maxActive = 0;
 			let calls = 0;
@@ -1536,7 +1557,7 @@ describe("Settings", () => {
 					if (call === 1) {
 						firstStarted.resolve();
 						await releaseFirst.promise;
-					}
+					} else secondArrived.resolve("dispatched");
 					active--;
 					return { content: [`reply ${call}`] };
 				},
@@ -1547,15 +1568,20 @@ describe("Settings", () => {
 
 			const firstResult = streamSimple(mock.model, context).result();
 			await firstStarted.promise;
-			const second = streamSimple(mock.model, context);
-			await Bun.sleep(20);
+			__providerInFlightForTesting.setWaitObserver(() => secondArrived.resolve("queued"));
+			try {
+				const second = streamSimple(mock.model, context);
 
-			expect(cfgProvidersMaxInFlightRequests.get(settings)).toEqual({ openai: 1 });
-			expect(mock.calls).toHaveLength(1);
+				expect(await secondArrived.promise).toBe("queued");
+				expect(cfgProvidersMaxInFlightRequests.get(settings)).toEqual({ openai: 1 });
+				expect(mock.calls).toHaveLength(1);
 
-			releaseFirst.resolve();
-			await Promise.all([firstResult, second.result()]);
-			expect(maxActive).toBe(1);
+				releaseFirst.resolve();
+				await Promise.all([firstResult, second.result()]);
+				expect(maxActive).toBe(1);
+			} finally {
+				__providerInFlightForTesting.setWaitObserver(undefined);
+			}
 		});
 
 		it.each([

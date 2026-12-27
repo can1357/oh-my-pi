@@ -6,9 +6,9 @@ import * as path from "node:path";
 import { Effort, type FetchImpl, type Model, type OpenAICompat, type ThinkingConfig } from "@oh-my-pi/pi-ai";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
-import { factoryDroidRegistry, resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { getBundledModelReferenceIndex, resolveModelReference } from "@oh-my-pi/pi-catalog/identity";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -1304,6 +1304,37 @@ describe("ModelRegistry", () => {
 			expect(registry.find("ollama", glm.id)).toMatchObject({ omitMaxOutputTokens: true, maxTokens: 202752 });
 		});
 
+		test("an authored maxTokens, not the 64k OpenAI-compatible clamp, caps the request", async () => {
+			const groqId = "llama-3.1-8b-instant";
+			const registry = create({
+				radiance: customProvider("openai-completions", PROXY, { id: "qwen-next", maxTokens: 131_072 }),
+				groq: { modelOverrides: { [groqId]: { maxTokens: 100_000 } } },
+			});
+			const catalogRow = getBundledModels("groq").find(model => model.id === groqId);
+			const sentMaxTokens = async (model: Model | undefined) => {
+				if (!model) throw new Error("expected model");
+				let body: Record<string, unknown> = {};
+				const fetch: FetchImpl = async (_input, init) => {
+					body = JSON.parse(String(init?.body));
+					const chunk = { id: "c", object: "chat.completion.chunk", created: 0, model: "m" };
+					const events = [
+						{ ...chunk, choices: [{ index: 0, delta: { content: "OK" } }] },
+						{ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+					];
+					const payload = `${events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`;
+					return new Response(payload, { headers: { "Content-Type": "text/event-stream" } });
+				};
+				const context = { messages: [{ role: "user" as const, content: "Reply OK.", timestamp: 0 }] };
+				await streamSimple(model, context, { apiKey: "k", fetch }).result();
+				return body.max_completion_tokens ?? body.max_tokens;
+			};
+			expect(await sentMaxTokens(registry.find("radiance", "qwen-next"))).toBe(131_072);
+			expect(await sentMaxTokens(registry.find("groq", groqId))).toBe(100_000);
+			// The catalog's own 131072 stays clamped: only config-authored limits are trusted.
+			expect(catalogRow?.maxTokens).toBe(131_072);
+			expect(await sentMaxTokens(catalogRow)).toBe(64_000);
+		});
+
 		test("custom models borrow reasoning-effort pins only from a same-provider reference", () => {
 			const id = "kimi-k2.7-code";
 			const reference = resolveModelReference(id, getBundledModelReferenceIndex());
@@ -1332,9 +1363,11 @@ describe("ModelRegistry", () => {
 					{ id, provider: "my-gateway", api: "openai-completions", baseUrl: "https://gateway.example/v1" },
 					{ useDefaults: true },
 				).cost;
-			// Only the base model's row matches: its price is not the route's.
-			expect(cost("kimi-k3.1-pro:tee").input).toBe(0);
-			expect(cost("deepseek-v4-flash-maas").input).toBe(0);
+			// Closed weights never gain a bundled marked route, so only the base model's row matches:
+			// its price is not the route's.
+			expect(cost("claude-opus-4-5").input).toBeGreaterThan(0);
+			expect(cost("claude-opus-4-5:tee").input).toBe(0);
+			expect(cost("claude-opus-4-5-maas").input).toBe(0);
 			// A bundled row on the same route still prices it.
 			expect(cost("glm-5.1:tee").input).toBeGreaterThan(0);
 		});
@@ -1525,47 +1558,83 @@ describe("ModelRegistry", () => {
 				await registry.awaitBackgroundRefresh();
 			}
 		});
+	});
 
-		test("Factory Droid uses the selected token's region instead of a sibling account's region", async () => {
-			await authStorage.credentials.set("factory-droid", [
-				oauth("factory-global-token", { region: "global" }),
-				oauth("factory-eu-token", { region: "eu" }),
+	describe("discovery proxy routing", () => {
+		const PROVIDER_PROXY = "http://provider-proxy.example.com:8080";
+		let restoreProxyEnv: () => void;
+
+		beforeEach(() => {
+			restoreProxyEnv = clearEnv([
+				"PI_PROXY",
+				"PI_PROXY_ANTHROPIC",
+				"PI_PROXY_DEEPINFRA",
+				"PI_PROXY_DISCOVERY_PROVIDER",
 			]);
-			authStorage.keys.setRuntime("factory-droid", "factory-eu-token");
-			const eu = "https://api.eu.factory.ai/api";
-			const { fetch, requests, urls } = routes({
-				[`${eu}/feature-flags`]: { flags: {} },
-				[`${eu}/organization/managed-settings`]: { settings: { modelPolicy: { allowAllFactoryModels: true } } },
-			});
-			const registry = create(undefined, { fetch });
-			await registry.refreshProvider("factory-droid", "online");
-
-			expect(urls()).toEqual(expect.arrayContaining([`${eu}/feature-flags`, `${eu}/organization/managed-settings`]));
-			for (const request of requests) expect(request.headers.get("Authorization")).toBe("Bearer factory-eu-token");
-			expect(registry.find("factory-droid", "gpt-5.4")?.baseUrl).toBe(`${eu}/llm/o/v1`);
-			expect(registry.find("factory-droid", "kimi-k3")).toBeUndefined();
+			__resetProxyCache();
 		});
 
-		test("Factory Droid preserves native capacity despite reference-price and direct-host heuristics", async () => {
-			authStorage.keys.setRuntime("factory-droid", "factory-token");
-			const flags = Object.fromEntries(
-				factoryDroidRegistry().flatMap(({ policy }) =>
-					policy.entitlement.featureFlag ? [[policy.entitlement.featureFlag, true]] : [],
-				),
+		afterEach(() => {
+			restoreProxyEnv();
+			__resetProxyCache();
+		});
+
+		/** Records each request's URL with the `proxy` its init carried, answering `/models` listings. */
+		function recordProxies() {
+			const calls: Array<{ url: string; proxy: unknown }> = [];
+			const fetch: FetchImpl = async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				calls.push({ url, proxy: (init as { proxy?: unknown } | undefined)?.proxy });
+				return Response.json(listing("discovered-model"));
+			};
+			return { fetch, calls };
+		}
+
+		function deepinfraProxies(calls: Array<{ url: string; proxy: unknown }>): unknown[] {
+			return calls.filter(call => new URL(call.url).hostname === "api.deepinfra.com").map(call => call.proxy);
+		}
+
+		test("routes built-in provider discovery through PI_PROXY_<PROVIDER>", async () => {
+			Bun.env.PI_PROXY_DEEPINFRA = PROVIDER_PROXY;
+			authStorage.keys.setRuntime("deepinfra", "deepinfra-test-key");
+			const { fetch, calls } = recordProxies();
+			await create(undefined, { fetch }).refreshProvider("deepinfra", "online");
+			const proxies = deepinfraProxies(calls);
+			expect(proxies.length).toBeGreaterThan(0);
+			expect(proxies).toEqual(proxies.map(() => PROVIDER_PROXY));
+		});
+
+		test("routes configured provider discovery through PI_PROXY_<PROVIDER>", async () => {
+			Bun.env.PI_PROXY_DISCOVERY_PROVIDER = PROVIDER_PROXY;
+			const { fetch, calls } = recordProxies();
+			const registry = create(
+				{ "discovery-provider": discoveryProvider("openai-models-list", "https://discovery.example.com/v1") },
+				{ fetch },
 			);
-			const managed = { settings: { modelPolicy: { allowAllFactoryModels: true } } };
-			const registry = create(undefined, {
-				settings: extendedSettings(false),
-				fetch: async input => Response.json(String(input).endsWith("/api/feature-flags") ? { flags } : managed),
-			});
-			await registry.refreshProvider("factory-droid", "online");
-			// Reference-price tiers cannot shrink subscription capacity, and
-			// direct-host capacity heuristics cannot inflate the native input limit.
-			for (const id of ["gpt-6-astra", "grok-4.7", "gpt-5.4"]) {
-				expect(registry.find("factory-droid", id)?.contextWindow).toBe(
-					resolveFactoryDroidPolicy({ id })?.limits.contextWindow,
-				);
-			}
+			await registry.refreshProvider("discovery-provider", "online");
+			expect(calls).toContainEqual({ url: "https://discovery.example.com/v1/models", proxy: PROVIDER_PROXY });
+		});
+
+		test("keeps shared catalog requests off PI_PROXY_<PROVIDER>", async () => {
+			Bun.env.PI_PROXY_ANTHROPIC = PROVIDER_PROXY;
+			authStorage.keys.setRuntime("anthropic", "sk-ant-test-key");
+			const { fetch, calls } = recordProxies();
+			await create(undefined, { fetch }).refreshProvider("anthropic", "online");
+			const catalog = calls.filter(call => new URL(call.url).hostname === "catalog.stencil.so");
+			const listing = calls.filter(call => new URL(call.url).hostname === "api.anthropic.com");
+			expect(catalog.length).toBeGreaterThan(0);
+			expect(catalog.map(call => call.proxy)).toEqual(catalog.map(() => undefined));
+			expect(listing.length).toBeGreaterThan(0);
+			expect(listing.map(call => call.proxy)).toEqual(listing.map(() => PROVIDER_PROXY));
+		});
+
+		test("leaves discovery unproxied when no proxy is set for the provider", async () => {
+			authStorage.keys.setRuntime("deepinfra", "deepinfra-test-key");
+			const { fetch, calls } = recordProxies();
+			await create(undefined, { fetch }).refreshProvider("deepinfra", "online");
+			const proxies = deepinfraProxies(calls);
+			expect(proxies.length).toBeGreaterThan(0);
+			expect(proxies.every(proxy => proxy === undefined)).toBe(true);
 		});
 	});
 

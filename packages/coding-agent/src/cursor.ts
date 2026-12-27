@@ -34,6 +34,7 @@ import {
 	piLimit,
 	piLsPath,
 	piReadPath,
+	piReadPathHasRange,
 	piTimeout,
 	shellDeadlineSeconds,
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
@@ -60,6 +61,7 @@ import {
 	resolveToCwd,
 	splitPathAndSelPreferringLiteral,
 } from "./tools/path-utils";
+import { SNAPSHOT_MAX_BYTES } from "./tools/read";
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "./tools/settings";
 import { checkToolInterception, formatInterceptionDenyReason } from "./tools/tool-interceptor";
 import type { EditToolDetails } from "./tools/details/edit";
@@ -264,7 +266,12 @@ function createToolResultMessage(
  * the caller's context only, because a missing context is what lets the
  * extension wrapper fall back to the session's approval settings.
  */
-function createBridgeToolContext(options: CursorExecBridgeOptions): {
+function createBridgeToolContext(
+	options: CursorExecBridgeOptions,
+	id: string,
+	name: string,
+	resolvedName: string,
+): {
 	context: AgentToolContext | undefined;
 	attach(message: ToolResultMessage): ToolResultMessage;
 } {
@@ -273,6 +280,7 @@ function createBridgeToolContext(options: CursorExecBridgeOptions): {
 	return {
 		context: base && {
 			...base,
+			cursorToolCall: { id, name, resolvedName },
 			rawImages: true,
 			addAdditionalContext: (value: string) => {
 				reported.push(value);
@@ -380,7 +388,7 @@ async function executeTool(
 			}
 		: undefined;
 
-	const bridgeContext = createBridgeToolContext(options);
+	const bridgeContext = createBridgeToolContext(options, toolCallId, toolName, tool.name);
 	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
@@ -401,6 +409,17 @@ function sanitizedContent(content: ToolResultMessage["content"]): ToolResultMess
 /** Bridge options whose tool runs surface no call of their own. */
 function withoutEvents(options: CursorExecBridgeOptions): CursorExecBridgeOptions {
 	return { ...options, emitEvent: undefined };
+}
+
+/** Bridge options for the read behind StrReplace, which writes the bytes back: Spotlight must not cut or record it. */
+function forEditRead(options: CursorExecBridgeOptions): CursorExecBridgeOptions {
+	return {
+		...withoutEvents(options),
+		getToolContext: () => {
+			const context = options.getToolContext?.();
+			return context && { ...context, programmatic: true };
+		},
+	};
 }
 
 /**
@@ -743,7 +762,23 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		if (composed === null) {
 			return createToolResultMessage(toolCallId, "read", { content: [{ type: "text", text: "" }] }, false);
 		}
-		const options = frame?.editMaterialization ? withoutEvents(this.options) : this.options;
+		let options = this.options;
+		if (frame?.editMaterialization) {
+			options = forEditRead(options);
+			if (!isInternalUrlPath(args.path) && !piReadPathHasRange(composed)) {
+				const cwd = options.getCwd?.() ?? options.cwd;
+				const { path: target } = await splitPathAndSelPreferringLiteral(composed, cwd);
+				const file = await resolveReadPath(target, cwd);
+				const size = await fs.promises.stat(file).then(
+					stat => stat.size,
+					() => 0, // A missing file or a URL is the read's to report.
+				);
+				if (size > SNAPSHOT_MAX_BYTES) {
+					const text = `File exceeds ${SNAPSHOT_MAX_BYTES} bytes; StrReplace cannot load it whole. Use a line-range read and a targeted edit instead.`;
+					return createToolResultMessage(toolCallId, "read", { content: [{ type: "text", text }] }, true);
+				}
+			}
+		}
 		return await executeTool(options, "read", toolCallId, { path: composed });
 	}
 
@@ -880,7 +915,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			canStreamSanitizedDelta = false;
 		};
 
-		const bridgeContext = createBridgeToolContext(this.options);
+		const bridgeContext = createBridgeToolContext(this.options, toolCallId, toolName, tool.name);
 		const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 		const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 

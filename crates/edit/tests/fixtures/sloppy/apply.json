@@ -1,14 +1,14 @@
 {
  "cases": [
   {
-   "name": "an interior End Patch ends a replacement row, not the whole input",
+   "name": "an interior End Patch is a replacement row, not the end of the input",
    "files": {
     "a.txt": "@@:open decoy.txt\n\\@@:find\n",
     "café all": "red\nred\n",
     "decoy.txt": "untouched\n"
    },
    "args": {
-    "input": "@@:open a.txt\n@@:find\n\\@@:open decoy.txt\n\\\\@@:find\n@@:rep\n*** Edit File: decoy.txt\n*** Find\n @@:open decoy.txt\n@@:Find\n\\@@:opener\n*** End Patch\n@@:open \"caf\\u00e9 all\"\n@@:find\nred\n@@:repn\nblue\n*** End Patch\n"
+    "input": "@@:open a.txt\n@@:find\n\\@@:open decoy.txt\n\\\\@@:find\n@@:rep\n*** Edit File: decoy.txt\n*** Find\n @@:open decoy.txt\n\\@@:Find\n\\\\@@:opener\n*** End Patch\n@@:open \"caf\\u00e9 all\"\n@@:find\nred\n@@:repn\nblue\n"
    },
    "expect": {
     "files": {
@@ -582,7 +582,7 @@
    }
   },
   {
-   "name": "accepts a small fragment typo only when the fuzzy tuple is unique",
+   "name": "never fuzzy-matches a misspelled identifier",
    "files": {
     "a.ts": "const result = calculateValue(input);\nreport(result);\n"
    },
@@ -591,8 +591,9 @@
    },
    "expect": {
     "files": {
-     "a.ts": "const result = calculateFast(input);\nreport(result);\n"
-    }
+     "a.ts": "const result = calculateValue(input);\nreport(result);\n"
+    },
+    "error": "did not match a.ts"
    }
   },
   {
@@ -908,20 +909,6 @@
    }
   },
   {
-   "name": "optional @@:begin is ignored while applying the edit",
-   "files": {
-    "a.ts": "old();\n"
-   },
-   "args": {
-    "input": "@@:begin\n@@:open a.ts\n@@:find\nold();\n@@:rep\nnew();\n@@:end"
-   },
-   "expect": {
-    "files": {
-     "a.ts": "new();\n"
-    }
-   }
-  },
-  {
    "name": "empty replacements delete before another anchor and at EOF",
    "files": {
     "a.ts": "first();\nsecond();\nthird();\n"
@@ -1156,6 +1143,36 @@
    }
   },
   {
+   "name": "blank rows ending a replacement past its Find's are spacing",
+   "files": {
+    "a.rs": "fn a() {}\nfn b() {}\nfn c() {}\n",
+    "b.toml": "[old]\nkey = 1\n"
+   },
+   "args": {
+    "input": "@@:open a.rs\n@@:find\nfn a() {}\n@@:rep\nfn a2() {}\n\n@@:find\nfn c() {}\n@@:rep\nfn c2() {}\n\n\n@@:open b.toml\n@@:find\n[old]\n@@:rep\n[new]\n\n"
+   },
+   "expect": {
+    "files": {
+     "a.rs": "fn a2() {}\nfn b() {}\nfn c2() {}\n",
+     "b.toml": "[new]\nkey = 1\n"
+    }
+   }
+  },
+  {
+   "name": "blank rows ending a replacement stay when they are all it changes or holds",
+   "files": {
+    "a.rs": "fn a() {}\nfn b() {}\nold();\nfn c() {}\n"
+   },
+   "args": {
+    "input": "@@:open a.rs\n@@:find\nfn a() {}\n@@:rep\nfn a() {}\n\n@@:find\nold();\n@@:rep\n\n\n@@:find\nfn c() {}\n@@:rep\nfn c2() {}\n"
+   },
+   "expect": {
+    "files": {
+     "a.rs": "fn a() {}\n\nfn b() {}\n\nfn c2() {}\n"
+    }
+   }
+  },
+  {
    "name": "a range's last line may be the tail of a file line it occurs in once",
    "files": {
     "r.md": "### 2e. old\n\ntext\n\n### 2f. heading here\n\nsome text that ends for words other than \"more\".\n\n### 2g. next\n"
@@ -1237,6 +1254,222 @@
     "textContains": [
      "Note: operation 1 is already applied"
     ]
+   }
+  },
+  {
+   "name": "a fuzzy match never takes characters from the line before it",
+   "files": {
+    "a.ts": "import a\nfunction foo() {\n  return 1;\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n-function foo() {\n@@:rep\nfunction bar() {\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "import a\nfunction bar() {\n  return 1;\n}\n"
+    }
+   }
+  },
+  {
+   "name": "a deletion inside a line says it kept the rest of the line",
+   "files": {
+    "a.ts": "const a = foo(bar);\nother();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfoo(bar);\n@@:rep\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const a = \nother();\n"
+    },
+    "textContains": [
+     "operation 1 matched only part of line 1, so it deleted that text and kept the rest of the line"
+    ]
+   }
+  },
+  {
+   "name": "a CJK double ellipsis the file holds is literal text",
+   "files": {
+    "a.md": "他说……好吧，我们走\n"
+   },
+   "args": {
+    "input": "@@:open a.md\n@@:find\n他说……好吧，我们走\n@@:rep\n他说……行\n"
+   },
+   "expect": {
+    "files": {
+     "a.md": "他说……行\n"
+    }
+   }
+  },
+  {
+   "name": "a trailing prose ellipsis the file holds is replaced with its line",
+   "files": {
+    "a.md": "say hello…\nnext\n"
+   },
+   "args": {
+    "input": "@@:open a.md\n@@:find\nsay hello…\n@@:rep\nsay hello...\n"
+   },
+   "expect": {
+    "files": {
+     "a.md": "say hello...\nnext\n"
+    }
+   }
+  },
+  {
+   "name": "an ambiguous Find names the longer line it covers only part of",
+   "files": {
+    "a.py": "a = x = 1\nb = x = 10\n"
+   },
+   "args": {
+    "input": "@@:open a.py\n@@:find\nx = 1\n@@:rep\nx = 2\n"
+   },
+   "expect": {
+    "error": "Near line 2 (part of the line \"b = x = 10\"):"
+   }
+  },
+  {
+   "name": "a rewrite restating its Find never rewrites a fuzzy match",
+   "files": {
+    "a.md": "The cat sat on the mat, quietly.\nnext\n"
+   },
+   "args": {
+    "input": "@@:open a.md\n@@:find\nThe cat sat on the mat quietly.\n@@:rep\nThe cat sat on the mat quietly.\n"
+   },
+   "expect": {
+    "error": "makes no change"
+   }
+  },
+  {
+   "name": "prefers the one match spanning whole lines over longer lines sharing its text",
+   "files": {
+    "a.py": "x = 1\nx = 10\n"
+   },
+   "args": {
+    "input": "@@:open a.py\n@@:find\nx = 1\n@@:rep\nx = 2\n"
+   },
+   "expect": {
+    "files": {
+     "a.py": "x = 2\nx = 10\n"
+    }
+   }
+  },
+  {
+   "name": "prefers the one match at the Find's typed indentation",
+   "files": {
+    "a.py": "def f():\n        run()\n            run()\n"
+   },
+   "args": {
+    "input": "@@:open a.py\n@@:find\n        run()\n@@:rep\n        stop()\n"
+   },
+   "expect": {
+    "files": {
+     "a.py": "def f():\n        stop()\n            run()\n"
+    }
+   }
+  },
+  {
+   "name": "notes a replacement inside a longer line",
+   "files": {
+    "a.ts": "call({ timeout: 1000 });\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\ntimeout: 1000\n@@:rep\ntimeout: 5000\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "call({ timeout: 5000 });\n"
+    },
+    "textContains": [
+     "operation 1 replaced only part of line 1"
+    ]
+   }
+  },
+  {
+   "name": "a punctuation-only fuzzy match applies with a note",
+   "files": {
+    "a.ts": "const total = sum(a, b);\nnext();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nconst total = sum(a b);\n@@:rep\nconst total = sum(a, c);\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const total = sum(a, c);\nnext();\n"
+    },
+    "textContains": [
+     "operation 1 matched line 1 only approximately"
+    ]
+   }
+  },
+  {
+   "name": "strips diff row prefixes when the prefixed Find is not in the file",
+   "files": {
+    "a.ts": "import a\nfunction foo() {\n  return 1;\n}\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\n-function foo() {\n-  return 1;\n@@:rep\n+function bar() {\n+  return 2;\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "import a\nfunction bar() {\n  return 2;\n}\n"
+    }
+   }
+  },
+  {
+   "name": "keeps Markdown list rows that look like diff rows",
+   "files": {
+    "a.md": "# Title\n- item one\n- item two\n"
+   },
+   "args": {
+    "input": "@@:open a.md\n@@:find\n- item one\n- item two\n@@:rep\n- item 1\n+ item 2\n"
+   },
+   "expect": {
+    "files": {
+     "a.md": "# Title\n- item 1\n+ item 2\n"
+    }
+   }
+  },
+  {
+   "name": "a withheld overlapping op never matches text the earlier op wrote",
+   "files": {
+    "a.ts": "foo();\nbar();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nfoo();\n@@:rep\nx.foo(1);\n@@:find\nfoo\n@@:repn\nx.foo\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "x.foo(1);\nbar();\n"
+    },
+    "textContains": [
+     "matches only text an earlier operation of this call wrote"
+    ]
+   }
+  },
+  {
+   "name": "an unknown header row in a body is a parse error",
+   "files": {
+    "a.ts": "a();\nb();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nb();\n@@:rep\nB();\n@@:mv c.ts\n"
+   },
+   "expect": {
+    "error": "Unknown header row \"@@:mv c.ts\""
+   }
+  },
+  {
+   "name": "an escaped unknown header row is file text",
+   "files": {
+    "a.ts": "a();\nb();\n"
+   },
+   "args": {
+    "input": "@@:open a.ts\n@@:find\nb();\n@@:rep\nB();\n\\@@:\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "a();\nB();\n@@:\n"
+    }
    }
   }
  ]

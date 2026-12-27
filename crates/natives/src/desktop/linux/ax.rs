@@ -940,6 +940,7 @@ impl AtSpiAx {
 			title: title.ok().filter(|s| !s.is_empty()),
 			value,
 			description: description.ok().filter(|s| !s.is_empty()),
+			url: None,
 			enabled: state.is_some_and(state_enabled),
 			focused: state
 				.as_ref()
@@ -951,8 +952,8 @@ impl AtSpiAx {
 			partial: false,
 			label_complete: false,
 			selected: state
-				.as_ref()
-				.is_some_and(|states| states.contains(State::Selected)),
+				.filter(|states| states.contains(State::Selectable) || states.contains(State::Selected))
+				.map(|states| states.contains(State::Selected)),
 			role_name: None,
 			unread_children,
 		};
@@ -1752,6 +1753,10 @@ async fn resolve_action(
 }
 
 impl AxBackend for AtSpiAx {
+	fn paste_bus(&self) -> Option<(&tokio::runtime::Runtime, &atspi::zbus::Connection)> {
+		Some((&self.rt, &self.connection))
+	}
+
 	fn window_root(&mut self, win: &DesktopWindow) -> CoreResult<AxHandle> {
 		self.frames = FrameCache::default();
 		let failed = |err: String| DesktopError::ax_failed(format!("AT-SPI window root: {err}"));
@@ -5379,10 +5384,10 @@ mod tests {
 								.unwrap();
 						},
 						"GetState" => {
-							let state = if path == "/button" {
-								State::Selected as u64
-							} else {
-								0
+							let state = match path.as_str() {
+								"/button" => State::Selected as u64,
+								"/text" => State::Selectable as u64,
+								_ => 0,
 							};
 							server
 								.reply(&header, &vec![state as u32, (state >> 32) as u32])
@@ -5538,12 +5543,12 @@ mod tests {
 			(role.to_owned(), Some(title.to_owned()), value.map(str::to_owned), actions, selected)
 		};
 		assert_eq!(reads, [
-			read("textfield", "notes.txt", Some("hello"), &[], false),
-			read("button", "New", None, &["press"], true),
-			read("textfield", "notes.txt", Some("hello"), &["press"], false),
-			read("button", "New", None, &["press"], true),
-			read("textfield", "notes.txt", None, &["press"], false),
-			read("slider", "New", Some("37.5"), &[], false),
+			read("textfield", "notes.txt", Some("hello"), &[], Some(false)),
+			read("button", "New", None, &["press"], Some(true)),
+			read("textfield", "notes.txt", Some("hello"), &["press"], None),
+			read("button", "New", None, &["press"], Some(true)),
+			read("textfield", "notes.txt", None, &["press"], None),
+			read("slider", "New", Some("37.5"), &[], None),
 		]);
 		assert_eq!(batches.into_inner().unwrap(), expected);
 	}

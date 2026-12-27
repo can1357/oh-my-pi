@@ -15,6 +15,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
+	type ShellFsDirEntry,
+	ShellFsFileType,
 	type VcsCommitDetails,
 	type VcsDiffOptions,
 	type VcsGitRepo,
@@ -1032,6 +1034,14 @@ async function resolveTag(
 	return buildResource(url, lines.join("\n"), { immutable: false });
 }
 
+async function resolveShowRev(repo: VcsGitRepo, rev: string, signal: AbortSignal | undefined): Promise<string> {
+	// Reftable repositories resolve through `git rev-parse`, where a leading `-` reads as an option.
+	if (rev.startsWith("-")) throw new Error(`Invalid git revision: ${rev}`);
+	const sha = await repo.resolveRef(rev, signal);
+	if (!sha) throw new Error(`Git revision not found: ${rev}`);
+	return sha;
+}
+
 /**
  * Resolves `git://show/<rev>:<path>`: one tree entry as of `<rev>`, without checking it out. UTF-8 files
  * resolve to text; other blobs (and every PDF) resolve to bytes, which `read` decodes like a local file.
@@ -1046,10 +1056,7 @@ async function resolveShow(
 	url: InternalUrl,
 	signal: AbortSignal | undefined,
 ): Promise<InternalResource<string | Buffer>> {
-	// Reftable repositories resolve through `git rev-parse`, where a leading `-` reads as an option.
-	if (rev.startsWith("-")) throw new Error(`Invalid git revision: ${rev}`);
-	const sha = await repo.resolveRef(rev, signal);
-	if (!sha) throw new Error(`Git revision not found: ${rev}`);
+	const sha = await resolveShowRev(repo, rev, signal);
 	const shown = entryPath || ".";
 	const entry = await repo.treeEntryInfo(sha, entryPath, signal);
 	if (!entry) throw new Error(`Path not found at git revision ${rev}: ${shown}`);
@@ -1068,7 +1075,9 @@ async function resolveShow(
 			const listing = formatDirectoryListing(
 				entries.map(item => ({ name: item.name, isDirectory: item.kind === VcsTreeNodeKind.Tree })),
 			);
-			return resource(listing, "text/plain");
+			const directory = resource(listing, "text/plain");
+			directory.isDirectory = true;
+			return directory;
 		}
 		case VcsTreeNodeKind.Submodule:
 			return resource(`Submodule (gitlink) at ${shown} (${rev})`, "text/plain");
@@ -1139,6 +1148,22 @@ export class GitProtocolHandler implements ProtocolHandler {
 			case "show":
 				return resolveShow(repo, parsed.rev, parsed.path, url, signal);
 		}
+	}
+
+	/** Lists a `git://show/<rev>:<dir>` tree for shell traversal; symlinks and submodules read as files. */
+	async readDirectory(url: InternalUrl, context?: ResolveContext): Promise<ShellFsDirEntry[]> {
+		const parsed = parseGitUrl(url);
+		if (parsed.kind !== "show") throw new Error(`Not a directory: ${url.rawHref ?? url.href}`);
+		const cwd = resolveCwd(context);
+		const repo = vcs.git(cwd);
+		if (!repo) throw new Error(`git:// requires a git repository (not found from '${cwd}')`);
+		const signal = context?.signal;
+		const sha = await resolveShowRev(repo, parsed.rev, signal);
+		const entries = await repo.readTreeDir(sha, parsed.path, signal);
+		return entries.map(item => ({
+			name: item.name,
+			fileType: item.kind === VcsTreeNodeKind.Tree ? ShellFsFileType.Dir : ShellFsFileType.File,
+		}));
 	}
 
 	async complete(query = "", context?: ResolveContext): Promise<UrlCompletion[]> {

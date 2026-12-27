@@ -113,10 +113,17 @@ describe("AgentSession refusal fallback response settlement", () => {
 				requestedModels,
 			),
 		});
-		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			toolRegistry: new Map([[tool.name, tool]]),
+		});
 
 		await session.prompt("Inspect the fixture");
 
+		expect(cfgRetryRefusalFallbackRevertPolicy.get(settings)).toBe("default");
 		expect(requestedModels).toEqual([primary, fallback, primary]);
 		expect(session.model?.id).toBe(primaryModel.id);
 	});
@@ -171,7 +178,13 @@ describe("AgentSession refusal fallback response settlement", () => {
 					requestedModels,
 				),
 			});
-			session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				modelRegistry,
+				toolRegistry: new Map([[tool.name, tool]]),
+			});
 
 			await session.prompt("Inspect the fixture and report the result");
 			await session.waitForIdle();
@@ -517,7 +530,14 @@ describe("AgentSession refusal fallback response settlement", () => {
 				requestedModels,
 			),
 		});
-		session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry, extensionRunner });
+		session = new AgentSession({
+			agent,
+			sessionManager: manager,
+			settings,
+			modelRegistry,
+			extensionRunner,
+			toolRegistry: new Map([[tool.name, tool]]),
+		});
 
 		const prompt = session.prompt("Inspect the fixture");
 		try {
@@ -635,7 +655,13 @@ describe("AgentSession refusal fallback response settlement", () => {
 			if (requestScoped) restorationBoundary.resolve();
 			return requestScoped;
 		});
-		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			toolRegistry: new Map([[tool.name, tool]]),
+		});
 
 		const prompt = session.prompt("Inspect the fixture");
 		try {

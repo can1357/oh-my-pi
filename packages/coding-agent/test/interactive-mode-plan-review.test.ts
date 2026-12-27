@@ -362,7 +362,9 @@ describe("InteractiveMode plan review rendering", () => {
 		await mode.handlePlanModeCommand();
 
 		expect(confirm.mock.calls).toEqual(
-			confirms ? [["Exit plan mode?", "This exits plan mode without approving a plan."]] : [],
+			confirms
+				? [["Exit plan mode?", "This exits plan mode without approving a plan.", undefined, { kind: "user" }]]
+				: [],
 		);
 		expect(mode.planModeEnabled).toBe(confirms);
 	});
@@ -1078,7 +1080,9 @@ describe("InteractiveMode plan review rendering", () => {
 				},
 			);
 			// The review lays out its sections once painted.
-			await term.settle();
+			await term.waitFor(screen =>
+				["Rollout", "Verify", "Approve and execute"].every(text => screen.some(row => row.includes(text))),
+			);
 			const key = (id: string) => pressKey(mode.shell, id);
 			key("tab"); // -> toc (Rollout)
 			key("a");

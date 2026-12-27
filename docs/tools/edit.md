@@ -152,7 +152,7 @@ MV lib/welcome.py
 
 ### Sloppy mode (default)
 
-`@@:find` takes literal source text. `@@:rep` replaces one unambiguous match; `@@:repn` replaces every match, matching whole words for a bare identifier. Both bodies are raw text: indentation and leading `+` or `-` are part of the source. An empty replacement deletes; one blank body row replaces with a blank line. Include surrounding text on both sides to distinguish duplicate matches. A `…` row in the anchor captures omitted text; the replacement can re-emit it with `…`.
+`@@:find` takes literal source text. `@@:rep` replaces one unambiguous match; `@@:repn` replaces every match, matching whole words for a bare identifier. Both bodies are raw text: indentation and leading `+` or `-` are part of the source. An empty replacement deletes; one blank body row replaces with a blank line. Blank rows after new text are spacing, so blank lines between operations are fine; to end a replacement with a blank line, extend both sides through the next line. Include surrounding text on both sides to distinguish duplicate matches. A `…` row in the anchor captures omitted text; the replacement can re-emit it with `…`.
 
 ```text
 @@:open jobs.ts
@@ -181,6 +181,17 @@ fuzzy settings for other modes. Repeated context binds to the first match at
 or after the previous hunk; unmatched context rejects the entire envelope
 before any writes. Numeric prefixes in old and new lines remain literal text,
 not recovered line-number annotations.
+Hunk rows are content after exactly one leading space, `-`, or `+`, even when
+the remaining text resembles a diff header. The one exception is a unified-diff
+file header (`--- a/…` and/or `+++ b/…`, after any `diff --git`/`index` rows)
+that opens the update body; it is dropped directly before a unified range header
+(`@@ -l,s +l,s @@`), and before a bare or context `@@` when it names the updated
+file. Any other such rows are a header-less first hunk.
+
+When a hunk misses, the error names it by number (`hunk 2 of 4`) if the update
+has several, and shows how many lines of the closest block differ with up to
+three of them, or the line where the hunk matches above the search start. The
+closest block is never edited.
 
 An `*** Update File` followed only by `*** Move to:` renames a UTF-8 file
 without changing its bytes or permissions. An empty update without a move

@@ -611,7 +611,10 @@ describe("PR 3: tool-card spinners, clocks, and historical replay", () => {
 				content: [{ type: "text", text: "Waiting" }],
 				details: {
 					op: "wait",
-					jobs: [{ id: "job-1", type: "bash", label: "sleep 10", status: "running", durationMs: 2500 }],
+					jobs: [
+						{ id: "job-1", type: "bash", label: "sleep 10", status: "running", durationMs: 2500 },
+						{ id: "job-2", type: "eval", label: "Check results", status: "completed", durationMs: 1000 },
+					],
 				},
 			},
 			{

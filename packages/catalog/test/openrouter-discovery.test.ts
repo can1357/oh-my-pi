@@ -64,6 +64,7 @@ function host(routes: Record<string, object[] | Error>, apiKey?: string) {
 
 it("discovers endpoint-specific kinds and lets the image listing win chat id collisions", async () => {
 	const judge = "typesafe/jev-1.14";
+	const jev116 = "typesafe/jev-1.16";
 	const types = {
 		[chat]: [
 			chatRow("openrouter/auto"),
@@ -78,6 +79,7 @@ it("discovers endpoint-specific kinds and lets the image listing win chat id col
 		[decisions]: [
 			metered(alias, "decisions", 32_000, 28_800, "0.000000042"),
 			metered(judge, "decisions", 32_000, 28_800, "0"),
+			metered(jev116, "decisions", 262_144, 235_929, "0.000000021"),
 		],
 		[rerank]: [metered("cohere/rerank-v3.5", "rerank", 4096, 3686, "0")],
 		[videos]: [
@@ -109,7 +111,7 @@ it("discovers endpoint-specific kinds and lets the image listing win chat id col
 		contextWindow: 32_000,
 		maxTokens: 28_800,
 	});
-	for (const spec of [get(judge), seedModels("openrouter").find(model => model.id === alias)]) {
+	for (const spec of [get(judge), get(jev116), seedModels("openrouter").find(model => model.id === alias)]) {
 		if (!spec) throw new Error("Missing Jev model");
 		expect(spec.input).toEqual(["text"]);
 		expect(buildModel(spec).input).toEqual(["text", "image"]);

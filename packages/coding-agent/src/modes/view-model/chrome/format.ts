@@ -1,24 +1,3 @@
-import { providerConnectedName } from "@oh-my-pi/pi-catalog/compat/auth";
-
-/**
- * What a surface about a linked account calls `provider`: its declared
- * `connected-name` (`Acme Pro plan`), else `fallback` (the bare id).
- */
-export function connectedProviderName(provider: string, fallback: string = provider): string {
-	return providerConnectedName(provider) ?? fallback;
-}
-
-/** A provider's display name: its connected name, else its id title-cased (`openai-codex` → `Openai Codex`). */
-export function formatProviderName(provider: string): string {
-	return connectedProviderName(
-		provider,
-		provider
-			.split(/[-_]/g)
-			.map(part => (part ? part[0].toUpperCase() + part.slice(1) : ""))
-			.join(" "),
-	);
-}
-
 /** Format a millisecond duration as a coarse-grained human label. */
 export function formatCoarseDuration(ms: number): string {
 	const seconds = Math.max(0, Math.round(ms / 1000));
@@ -33,7 +12,8 @@ export function formatCoarseDuration(ms: number): string {
 
 /**
  * A plain-text progress bar with an optional percent label (`[██████░░░░] 60%`).
- * `fraction` is clamped to `[0, 1]`; `undefined` draws a dotted placeholder without a label.
+ * The bar is full from `1` on while the label keeps counting (`120%`); `undefined` draws a dotted
+ * placeholder without a label.
  */
 export function renderAsciiBar(
 	fraction: number | undefined,
@@ -41,8 +21,8 @@ export function renderAsciiBar(
 ): string {
 	const cells = Math.max(0, Math.trunc(options?.width ?? 24));
 	if (fraction === undefined || !Number.isFinite(fraction)) return `[${"·".repeat(cells)}]`;
-	const value = Math.min(1, Math.max(0, fraction));
-	const filled = Math.round(value * cells);
+	const value = Math.max(0, fraction);
+	const filled = Math.round(Math.min(1, value) * cells);
 	const bar = `[${"█".repeat(filled)}${"░".repeat(cells - filled)}]`;
 	return options?.showPercent === false ? bar : `${bar} ${Math.round(value * 100)}%`;
 }

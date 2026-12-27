@@ -28,7 +28,7 @@ import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
-import type { AgentViewSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, hasOpenRun } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
 import {
@@ -107,6 +107,7 @@ export interface StatusModes {
 	plan?: boolean;
 	goal?: { enabled: boolean; paused: boolean };
 	vibe?: boolean;
+	precise?: boolean;
 	loop?: { state: "waiting" | "running" | "paused"; limit?: LoopLimitRuntime; condition?: LoopConditionConfig };
 	vim?: StatusFacts["vim"];
 	stream?: { viewers: number };
@@ -498,7 +499,7 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#session = session;
 			this.#startupContext = undefined;
 			const existing = this.#meters.get(session);
-			if (existing?.since !== undefined && session.runStartedAt === undefined && !session.isStreaming) {
+			if (existing?.since !== undefined && !hasOpenRun(session)) {
 				this.#clearOpenMeterWatcher(session);
 				existing.activeMs += Math.max(0, Date.now() - existing.since);
 				existing.since = undefined;
@@ -524,6 +525,7 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Merge mode and badge facts the app owns. */
 	setModes(update: Partial<StatusModes>): void {
 		this.#modes.set({ ...this.#modes.peek(), ...update });
+		this.#syncClock();
 	}
 
 	setAutoCompactEnabled(enabled: boolean): void {
@@ -816,6 +818,7 @@ export class SessionStatusLine implements StatusLineModel {
 					}
 				: {}),
 			...(modes.vibe ? { vibe: true } : {}),
+			...(modes.precise ? { precise: true } : {}),
 			...(modes.loop ? { loop: modes.loop } : {}),
 			...(modes.vim ? { vim: modes.vim } : {}),
 			...(collab ? { collab: { role: collab.role, participantCount: collab.participantCount } } : {}),
@@ -826,7 +829,9 @@ export class SessionStatusLine implements StatusLineModel {
 			...(turnStartedAt !== undefined ? { turnStartedAt } : {}),
 			...(this.#brandEdgeAt !== undefined ? { brandEdgeAt: this.#brandEdgeAt } : {}),
 			...(this.#awaiting() ? { awaitingAnswer: true } : {}),
-			...(this.#focusedAgentId === undefined ? { treePosition: this.#treePosition() } : {}),
+			...(this.#focusedAgentId === undefined && segments.includes("tree")
+				? { treePosition: this.#treePosition() }
+				: {}),
 			...(this.#quota() ? { quota: this.#quota() } : {}),
 			hooks: [...this.#hooks()].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
 		};

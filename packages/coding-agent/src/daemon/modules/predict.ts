@@ -260,6 +260,8 @@ class PredictUnit implements ModuleUnit {
 	readonly #failedAt = new Map<TextPredictMethod, number>();
 	/** Engines whose weights were missing, keyed to when that was observed. */
 	readonly #missingAt = new Map<TextPredictMethod, number>();
+	/** Engines `#blend` dropped whose persist/close is still running; `stop` waits for them. */
+	readonly #retiring = new Set<Promise<void>>();
 	readonly #persistCadence = new PersistCadence(
 		PERSIST_DEBOUNCE_MS,
 		PERSIST_MAX_DIRTY_MS,
@@ -299,8 +301,15 @@ class PredictUnit implements ModuleUnit {
 		this.#stopped = true;
 		this.#persistCadence.cancel();
 		await this.#persistAll();
+		// Native engines (SmolLM holds ~500 MB) are invisible to JS GC: free them
+		// now, or each restarted unit stacks another engine in the daemon.
+		const pending = [...this.#engines.values()];
 		this.#engines.clear();
-		this.#resolveExited({ reason });
+		try {
+			await Promise.all([...pending.map(engine => engine.then(retireEngine, () => undefined)), ...this.#retiring]);
+		} finally {
+			this.#resolveExited({ reason });
+		}
 	}
 
 	/**
@@ -375,7 +384,11 @@ class PredictUnit implements ModuleUnit {
 					return await engine.predictor.complete(before, prefix);
 				} catch (error) {
 					// Concurrent requests can fail on the same worker; retire it only once.
-					if (this.#engines.get("smollm") === pending) this.#cacheEngine("smollm", Promise.reject(error));
+					if (this.#engines.get("smollm") === pending) {
+						this.#cacheEngine("smollm", Promise.reject(error));
+						const retiring = retireEngine(engine).finally(() => this.#retiring.delete(retiring));
+						this.#retiring.add(retiring);
+					}
 					return null;
 				}
 			},
@@ -428,20 +441,35 @@ class PredictUnit implements ModuleUnit {
 		let predictor = new TextPredictor({ method, stateDir, modelDir, showThreshold });
 		let cursor: number | undefined;
 		try {
-			await predictor.ready();
-			cursor = await readCursor(stateDir);
+			try {
+				await predictor.ready();
+				cursor = await readCursor(stateDir);
+			} catch (error) {
+				// Unloadable state (corrupt, or from an incompatible engine version):
+				// start over and rebuild it like a fresh install.
+				logger.warn("text-predict: engine state failed to load; rebuilding", {
+					method,
+					error: String(error),
+				});
+				await predictor.close();
+				await fs.rm(stateDir, { recursive: true, force: true });
+				await fs.mkdir(stateDir, { recursive: true });
+				predictor = new TextPredictor({ method, stateDir, modelDir, showThreshold });
+				await predictor.ready();
+				cursor = undefined;
+			}
 		} catch (error) {
-			// Unloadable state (corrupt, or from an incompatible engine version):
-			// start over and rebuild it like a fresh install.
-			logger.warn("text-predict: engine state failed to load; rebuilding", { method, error: String(error) });
-			await fs.rm(stateDir, { recursive: true, force: true });
-			await fs.mkdir(stateDir, { recursive: true });
-			predictor = new TextPredictor({ method, stateDir, modelDir, showThreshold });
-			await predictor.ready();
-			cursor = undefined;
+			await predictor.close();
+			throw error;
 		}
 		const engine = new Engine(method, stateDir, predictor, cursor);
-		const ingested = await engine.ingest(this.#params.historyDbPath);
+		let ingested: number;
+		try {
+			ingested = await engine.ingest(this.#params.historyDbPath);
+		} catch (error) {
+			await predictor.close();
+			throw error;
+		}
 		if (ingested > 0) this.#persistCadence.touch();
 		logger.debug("text-predict: engine ready", {
 			method,
@@ -462,6 +490,16 @@ class PredictUnit implements ModuleUnit {
 			}
 		}
 	}
+}
+
+/** Persist (best effort) and free a native engine the unit no longer serves. */
+async function retireEngine(engine: Engine): Promise<void> {
+	try {
+		await engine.persist();
+	} catch (error) {
+		logger.warn("text-predict: persist failed", { method: engine.method, error: String(error) });
+	}
+	await engine.predictor.close();
 }
 
 /** Text prediction, one global unit per agent directory (key: `textPredictKey`). */

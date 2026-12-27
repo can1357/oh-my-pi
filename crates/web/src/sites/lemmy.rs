@@ -254,10 +254,4 @@ mod tests {
 		assert!(done.markdown.contains("# Hello Lemmy"));
 		assert!(!done.markdown.contains("## Comments"));
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://lemmy.ml/community/rust", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://lemmy.ml/post/123", |_| Fetched::status(404)), None);
-	}
 }

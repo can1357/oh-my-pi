@@ -73,4 +73,40 @@ describe("Persistent turn controls", () => {
 		const unsupported = getBundledModel("openai-codex", "gpt-6.2-astra");
 		expect(mode.transform(first, unsupported, persistent, start, start)).toBe(first);
 	});
+
+	it("resends the sent controls when the conversation continues as a fork, a cut fork, or a clone", () => {
+		const mode = new PersistentThinking({ root: true });
+		mode.transform(first, model, persistent, start, start);
+		const sent = mode.transform(extended, model, persistent, start, start + hour);
+		const followUp: Context = { messages: [...extended.messages, user(start + 2 * hour)] };
+		const prefix = (context: Context) => context.messages.slice(0, sent.messages.length);
+
+		// A fork continues the transcript under a new provider session id.
+		const forked = new PersistentThinking({ root: true });
+		forked.inherit(mode, "root");
+		forked.rekey("root", "fork");
+		expect(
+			prefix(forked.transform(followUp, model, { ...persistent, sessionId: "fork" }, start, start + 2 * hour)),
+		).toEqual(sent.messages);
+
+		// A clone (`/tan`) starts from the source's controls under its own id.
+		const clone = new PersistentThinking({ root: true });
+		clone.inherit(mode, "clone");
+		expect(
+			prefix(clone.transform(followUp, model, { ...persistent, sessionId: "clone" }, start, start + 2 * hour)),
+		).toEqual(sent.messages);
+
+		// A side request after a branch switch, before the next main turn, replays the still-anchored controls.
+		const switched: Context = { messages: [first.messages[0]!, user(start + 7_000), user(start + 8_000)] };
+		const side = mode.replaySideTurn(switched, 2, model, "root");
+		expect(side.messages.slice(0, 2)).toEqual([first.messages[0]!, sent.messages[1]!]);
+
+		// A cut fork keeps the controls its remaining history still anchors.
+		const cut = new PersistentThinking({ root: true });
+		cut.inherit(mode, "root");
+		const rewritten: Context = { messages: [first.messages[0]!, user(start + 5_000)] };
+		const afterCut = cut.transform(rewritten, model, persistent, start, start + 3 * hour);
+		const firstControl = sent.messages[1]!;
+		expect(afterCut.messages.slice(0, 2)).toEqual([first.messages[0]!, firstControl]);
+	});
 });

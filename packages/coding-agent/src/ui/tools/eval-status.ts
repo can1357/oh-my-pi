@@ -7,10 +7,16 @@
  * (a session tool, an older build's helper) reads as its name, its `detail`
  * or `path`, and its scalar fields.
  */
-import { formatBytes, formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
+import {
+	formatBytes,
+	formatDuration,
+	formatNumber,
+	pluralize,
+	sanitizeText,
+	splitPathAndSel,
+} from "@oh-my-pi/pi-utils";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { EvalStatusEvent } from "../../tools/details/eval";
-import { splitPathAndSel } from "../../tools/details/read";
 import { shortenPath } from "../../utils/render-utils";
 
 /**
@@ -276,12 +282,20 @@ function failure(event: EvalStatusEvent): string | undefined {
 	return event.hasError === true ? "failed" : undefined;
 }
 
+/**
+ * Theme icon name of `op`: an eval op, or a session tool called by name (eval cells, bash tool commands);
+ * the extension tool icon for any other.
+ */
+export function opIcon(op: string): string {
+	return OP_ICONS[op] ?? (op.startsWith("mcp__") ? "mcp" : "icon.extensionTool");
+}
+
 /** The face of `event`. */
 export function statusFace(event: EvalStatusEvent): StatusFace {
 	const { op } = event;
 	const error = failure(event);
 	const face: StatusFace = {
-		icon: OP_ICONS[op] ?? (op.startsWith("mcp__") ? "mcp" : "icon.extensionTool"),
+		icon: opIcon(op),
 		verb: op,
 		target: [],
 		facts: [],

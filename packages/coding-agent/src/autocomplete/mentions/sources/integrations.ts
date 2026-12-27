@@ -10,6 +10,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { MENTIONABLE_PRELUDES, preludeMentionUrl } from "../../../eval/mentionable-preludes";
 import { MCPManager, type MCPManagerApi } from "../../../mcp/manager";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
+import { MENTION_STYLES } from "../style";
 import {
 	MATCH_TIER,
 	type MatchTier,
@@ -29,7 +30,6 @@ export interface IntegrationsMentionHost {
 
 /** One rankable row: an MCP resource or a mentionable prelude. */
 interface IntegrationEntry {
-	readonly kind: "mcp" | "prelude";
 	/** Native picker row id. */
 	readonly id: string;
 	/** Mention URL written on accept. */
@@ -44,11 +44,12 @@ interface IntegrationEntry {
 	readonly server?: string;
 	/** Native icon name. */
 	readonly icon: string;
+	/** Theme symbol key of its terminal glyph. */
+	readonly symbol: string;
 }
 
 /** Preludes lead every listing, ahead of MCP resources at equal match strength. */
 const PRELUDE_ENTRIES: readonly IntegrationEntry[] = MENTIONABLE_PRELUDES.map(prelude => ({
-	kind: "prelude",
 	id: `prelude:${prelude.name}`,
 	url: preludeMentionUrl(prelude),
 	label: prelude.label,
@@ -56,6 +57,7 @@ const PRELUDE_ENTRIES: readonly IntegrationEntry[] = MENTIONABLE_PRELUDES.map(pr
 	detail: prelude.description,
 	description: prelude.description,
 	icon: prelude.icon,
+	symbol: prelude.symbol,
 }));
 
 function buildIntegrationItem(entry: IntegrationEntry, tier: MatchTier): MentionItem {
@@ -70,7 +72,7 @@ function buildIntegrationItem(entry: IntegrationEntry, tier: MatchTier): Mention
 		description: entry.detail,
 		nativeDetail: entry.detail,
 		...(entry.server ? { state: entry.server } : {}),
-		icon: entry.kind === "mcp" ? symbols.symbol("mention.integration") : symbols.icon(entry.icon),
+		icon: symbols.symbol(entry.symbol),
 		iconName: entry.icon,
 		pickerItem: {
 			id: entry.id,
@@ -112,7 +114,6 @@ export class IntegrationsMentionSource implements MentionSource {
 				const label = (resource.title ?? resource.name ?? resource.uri).trim() || resource.uri;
 				const description = (resource.description ?? "").replace(/\s+/g, " ").trim();
 				entries.push({
-					kind: "mcp",
 					id: `mcp:${server}:${resource.uri}`,
 					url: `mcp://${resource.uri}`,
 					label,
@@ -120,7 +121,8 @@ export class IntegrationsMentionSource implements MentionSource {
 					detail: label === resource.uri ? description : resource.uri,
 					description,
 					server,
-					icon: "mcp",
+					icon: "link",
+					symbol: MENTION_STYLES.integrations.symbol,
 				});
 			}
 		}

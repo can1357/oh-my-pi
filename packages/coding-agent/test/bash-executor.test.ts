@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import {
 	applyDirenvPreflight,
 	type BashExecutorOptions,
@@ -15,8 +16,15 @@ import {
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import {
+	cfgToolsArtifactHeadBytes,
+	cfgToolsArtifactSpillThreshold,
+	cfgToolsArtifactTailBytes,
+	cfgToolsArtifactTailLines,
+} from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { evaluateLoopCondition } from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
 import {
+	attachedShellVisualization,
 	defaultShellVizPreferences,
 	persistedShellTrace,
 	readShellPresentation,
@@ -28,7 +36,8 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { isShellTrace } from "@oh-my-pi/pi-wire";
+import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
+import { fileToolSession } from "./helpers/Ucodingagen24";
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
 const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
@@ -129,19 +138,21 @@ const nativeResult = (over: Partial<ShellRunResult> = {}): ShellRunResult => ({
 	...over,
 });
 
-// Killed-vs-orphaned proof: the command blocks on a `release` file the test creates only
-// after the cancel landed. A killed process never writes `marker`; an orphan polling every
-// ~10ms would write it within the react window.
+/** Shell script that waits for the test to create the `release` file. */
 const awaitRelease = (release: string, started?: string) =>
 	`${started ? `touch ${shellQuote(started)}; ` : ""}while [ ! -f ${shellQuote(release)} ]; do sleep 0.01; done`;
-const releaseGuardedWrite = (marker: string, release: string, started?: string) =>
-	`${awaitRelease(release, started)}; echo done > ${shellQuote(marker)}`;
 
-async function expectMarkerNeverWritten(marker: string, release: string): Promise<void> {
-	await Bun.sleep(25);
-	fs.writeFileSync(release, "");
-	await Bun.sleep(50);
-	expect(fs.existsSync(marker)).toBe(false);
+/** Resolves once nothing holds the FIFO that `fd` reads (opened non-blocking) open for writing. */
+async function writersGone(fd: number): Promise<void> {
+	const byte = Buffer.alloc(1);
+	for (;;) {
+		try {
+			if (fs.readSync(fd, byte) === 0) return;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EAGAIN") throw error;
+		}
+		await Bun.sleep(2);
+	}
 }
 
 function savedImagePaths(output: string): string[] {
@@ -166,6 +177,60 @@ describe("executeBash", () => {
 		resetSettingsForTest();
 		vi.restoreAllMocks();
 		if (fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
+	});
+
+	it("does not resend a snapshot newer than the polled revision", async () => {
+		const release = path.join(tempDir, "release");
+		const nativeVersion = piNatives.RunTrace.prototype.version;
+		let probed = -1;
+		let landed = false;
+		vi.spyOn(piNatives.RunTrace.prototype, "version").mockImplementation(function (this: piNatives.RunTrace) {
+			const seq = nativeVersion.call(this);
+			if (landed) {
+				queueMicrotask(() => fs.writeFileSync(release, ""));
+				return seq;
+			}
+			// Simulate a native event landing right after a probe. Revisions never go back, so it must be a new one.
+			landed = seq - 1 > probed;
+			probed = landed ? seq - 1 : seq;
+			return probed;
+		});
+		const frames: ShellTrace[] = [];
+		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release))}`, {
+			onTrace: trace => frames.push(trace),
+		});
+		expect(result.exitCode).toBe(0);
+		expect(frames.some(frame => frame.status === undefined)).toBe(true);
+		expect(new Set(frames.map(frame => frame.seq)).size).toBe(frames.length);
+		expect(frames.at(-1)).toBe(result.trace);
+		expect(result.trace?.status).toBe(0);
+	});
+
+	it("keeps live replay frames exact and independent across coalesced output and journal eviction", async () => {
+		const releases = ["one", "two", "three"].map(name => path.join(tempDir, name));
+		const first = `printf first; ${awaitRelease(releases[0]!)}; printf second; ${awaitRelease(releases[1]!)}`;
+		const next = `printf third; ${awaitRelease(releases[2]!)}`;
+		const frames: { trace: ShellTrace; full: string | undefined }[] = [];
+		const result = await run(
+			`for i in $(seq 1 3400); do echo "$i"; done; /bin/sh -c ${shellQuote(first)}; /bin/sh -c ${shellQuote(next)}`,
+			{
+				minimize: false,
+				onTrace: trace => {
+					const tail = trace.history?.at(-1);
+					if (tail?.kind !== "Output" || tail.text !== ["first", "firstsecond", "third"][frames.length]) return;
+					// The shell is blocked on this release, so the full model is at the same revision.
+					const full = attachedShellVisualization(trace)?.snapshot();
+					fs.writeFileSync(releases[frames.length]!, "");
+					frames.push({ trace, full });
+				},
+			},
+		);
+		expect(result.exitCode).toBe(0);
+		expect(result.trace?.historyTruncated).toBe(true);
+		expect(frames).toHaveLength(3);
+		for (const { trace, full } of frames) {
+			expect(JSON.parse(JSON.stringify(trace))).toEqual(JSON.parse(full!));
+		}
 	});
 
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {
@@ -250,6 +315,15 @@ describe("executeBash", () => {
 		expect(result.outputIncomplete).toBe(true);
 		expect(result.output).toStartWith("[output incomplete:");
 		expect(result.output).toContain("first");
+
+		const session = { ...fileToolSession(tempDir, Settings.isolated({})), getSessionId: () => tempDir };
+		try {
+			const cell = await runEvalShell({ command: "printf 'first\\n'; sleep 1; printf 'last\\n'" }, { session });
+			expect(cell.exitCode).toBe(0);
+			expect(cell.output).toBe(result.output);
+		} finally {
+			releaseShellSessions(tempDir);
+		}
 	});
 
 	it("omits minimizer options when the feature is disabled", () => {
@@ -322,6 +396,30 @@ describe("executeBash", () => {
 		expect(fs.existsSync(saved[0])).toBe(true);
 		removeSyncWithRetries(saved[0]);
 		expect(result.output).not.toContain("\x1bP");
+	});
+
+	it("keeps binary output that contains graphics introducers as text, without phantom images", async () => {
+		// A binary dump (e.g. a PNG written to stdout) contains `ESC P … q` and `ESC _ G`
+		// with non-ASCII bytes before the next ST; the Sixel decoder turned such bodies into images.
+		const binPath = path.join(tempDir, "dump.bin");
+		const ascii = (text: string) => [...text].map(char => char.charCodeAt(0));
+		await Bun.write(
+			binPath,
+			new Uint8Array([
+				...ascii("before\x1bP1q"),
+				0xff,
+				0xfe,
+				...ascii("~~~~~~\x1b\\middle\x1b_Ga=T,f=100;"),
+				0x80,
+				...ascii("AAAA\x1b\\after"),
+			]),
+		);
+		const result = await run(`cat ${shellQuote(binPath)}`);
+		expect(result.images).toBeUndefined();
+		expect(savedImagePaths(result.output)).toEqual([]);
+		expect(result.output).toContain("before");
+		expect(result.output).toContain("middle");
+		expect(result.output).toContain("after");
 	});
 
 	it("keeps images emitted before a timeout", async () => {
@@ -878,6 +976,24 @@ describe("executeBash", () => {
 		15_000,
 	);
 
+	itUnix("bounds spilled output to the configured inline windows (#23172)", async () => {
+		cfgToolsArtifactSpillThreshold.set(Settings.instance, 12);
+		cfgToolsArtifactHeadBytes.set(Settings.instance, 4);
+		cfgToolsArtifactTailBytes.set(Settings.instance, 6);
+		cfgToolsArtifactTailLines.set(Settings.instance, 50);
+		const result = await run(`seq 1 3000 | awk '{print "line " $1 " xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}'`, {
+			timeout: 10_000,
+		});
+		// The 4 KiB head and 6 KiB tail are each held to 50 lines, around the elision marker.
+		const lines = result.output.trimEnd().split("\n");
+		expect(lines).toHaveLength(101);
+		expect(lines[0]).toStartWith("line 1 ");
+		expect(lines[49]).toStartWith("line 50 ");
+		expect(lines[50]).toContain("elided");
+		expect(lines[51]).toStartWith("line 2951 ");
+		expect(lines[100]).toStartWith("line 3000 ");
+	});
+
 	it.skipIf(!unix || !fs.existsSync(snapshotBash))(
 		"sources snapshot env vars and compound aliases across session commands (#3234)",
 		async () => {
@@ -938,32 +1054,54 @@ describe("executeBash", () => {
 		expect(raced).toMatchObject({ cancelled: false, exitCode: 0, output: expect.stringContaining("immediate") });
 	});
 
-	it.skipIf(!unix).each([
+	const endings = [
 		["timeout", "foreground"],
 		["timeout", "background"],
 		["abort", "foreground"],
 		["abort", "background"],
-	] as const)("kills (not orphans) the %s-ended %s process before follow-up output", async (ending, where) => {
-		const marker = path.join(tempDir, "marker.txt");
-		const release = path.join(tempDir, "marker.release");
-		const started = path.join(tempDir, "marker.started");
-		const guarded = releaseGuardedWrite(marker, release, ending === "abort" ? started : undefined);
-		// Backgrounded writers survive the foreground `sleep` unless the whole group is killed.
-		const command =
-			where === "background" ? `{ ${guarded}; } & sleep 10; echo follow-up` : `${guarded}; echo follow-up`;
-		const controller = new AbortController();
-		const promise = run(command, { timeout: ending === "timeout" ? 50 : 10_000, signal: controller.signal });
-		if (ending === "abort") {
-			await pollUntil(() => fs.existsSync(started));
-			expect(fs.existsSync(started)).toBe(true);
-			controller.abort();
-		}
-		const result = await promise;
-		expect(result.cancelled).toBe(true);
-		expect(result.output).toContain(ending === "timeout" ? "timed out" : "[cancelled]");
-		expect(result.output).not.toContain("follow-up");
-		await expectMarkerNeverWritten(marker, release);
-	});
+	] as const;
+	// Only an orphan needs the longer timeout: giving up on its cleanup takes 5s, and the marker is checked after that.
+	itUnix.each(endings)(
+		"kills (not orphans) the %s-ended %s process before follow-up output",
+		async (ending, where) => {
+			const marker = path.join(tempDir, "marker.txt");
+			const release = path.join(tempDir, "marker.release");
+			const started = path.join(tempDir, "marker.started");
+			// The writer holds this FIFO open for as long as it lives, so its end of file proves the writer gone.
+			const lifeline = path.join(tempDir, "marker.lifeline");
+			expect(Bun.spawnSync(["mkfifo", lifeline]).exitCode).toBe(0);
+			const lifelineFd = fs.openSync(lifeline, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+			const writer = `{ ${awaitRelease(release, started)}; echo done > ${shellQuote(marker)}; } 9> ${shellQuote(lifeline)}`;
+			// Backgrounded writers survive the foreground `sleep` unless the whole group is killed.
+			const command = where === "background" ? `${writer} & sleep 10; echo follow-up` : `${writer}; echo follow-up`;
+			const controller = new AbortController();
+			const sessionKey = crypto.randomUUID();
+			const timeout = ending === "timeout" ? 50 : 10_000;
+			// The clock starts once the writer runs; otherwise a slow start would time out with nothing to orphan.
+			const deadline = new piNatives.ShellDeadline(timeout);
+			deadline.pause();
+			try {
+				const promise = run(command, { timeout, deadline, signal: controller.signal, sessionKey });
+				while (!fs.existsSync(started)) await Bun.sleep(2);
+				if (ending === "abort") controller.abort();
+				else deadline.resume();
+				const result = await promise;
+				expect(result.cancelled).toBe(true);
+				expect(result.output).toContain(ending === "timeout" ? "timed out" : "[cancelled]");
+				expect(result.output).not.toContain("follow-up");
+				const gone = writersGone(lifelineFd);
+				// An aborted run returns before its kill has landed. An orphan outlives that cleanup, then writes the marker.
+				await Promise.race([gone, drainAbortedShells(sessionKey)]);
+				fs.writeFileSync(release, "");
+				await gone;
+				expect(fs.existsSync(marker)).toBe(false);
+			} finally {
+				fs.closeSync(lifelineFd);
+				releaseShellSessions(sessionKey);
+			}
+		},
+		15_000,
+	);
 
 	it.skipIf(!unix).each(["timeout", "abort"] as const)(
 		"keeps the session's variables and background jobs when a later command ends by %s, as Ctrl+C does",

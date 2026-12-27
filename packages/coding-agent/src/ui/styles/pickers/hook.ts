@@ -4,7 +4,8 @@
  * (markers, inline markdown, descriptions; the cursor option on the
  * selection band), a search/count line once the list scrolls or filters,
  * and the key hints. Drawn for the `picker` sheet (`term.look = "omp.hook"`)
- * and for the card variant (role `omp.overlay.hook-select`).
+ * and for the card variants (roles `omp.overlay.hook-select` and
+ * `omp.overlay.hook-confirm`, whose options the terminal lists all the same).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { defineRolePainter, type Block, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
@@ -21,6 +22,18 @@ export interface HookLookOption {
 	readonly description?: string;
 	readonly disabled: boolean;
 	readonly marker?: { readonly kind: "radio" | "checkbox"; readonly checked: boolean };
+	/** Glyph before the label, in a two-cell slot. */
+	readonly icon?: string;
+	/** A typed answer in the option's place (its `label` unused): the caret shows while it is the cursor option. */
+	readonly field?: HookLookField;
+}
+
+/** An option's text field: what is typed, else the placeholder in italics; `error` replaces the description. */
+export interface HookLookField {
+	readonly text: string;
+	readonly cursor: number;
+	readonly placeholder: string;
+	readonly error?: string;
 }
 
 /** The look's term facts (on the picker or the card). */
@@ -46,6 +59,12 @@ export type HookLookTerm = PickerTerm & {
 	readonly searchable: boolean;
 	readonly query: { readonly text: string; readonly cursor: number };
 	readonly help?: string;
+	/** The search hint while nothing is typed (default "Type to search"); its row then always shows. */
+	readonly placeholder?: string;
+	/** Shown in place of an empty list (default "No matching options"). */
+	readonly empty?: string;
+	/** A line under the list: a fetch in flight (`dim`) or one that failed (`error`). */
+	readonly status?: { readonly text: string; readonly tone: "dim" | "error" };
 };
 
 /** Segment colors by position (the status line's chip palette). */
@@ -93,7 +112,6 @@ function optionLines(
 	width: number,
 ): string[] {
 	const textColor = option.disabled ? "dim" : selected ? "accent" : "text";
-	const label = inlineMarkdown(theme, option.label, textColor);
 	let prefix: string;
 	if (option.marker?.kind === "radio") {
 		const color = option.disabled ? "dim" : selected ? "accent" : "dim";
@@ -108,22 +126,45 @@ function optionLines(
 	} else {
 		prefix = "  ";
 	}
+	if (option.icon)
+		prefix += theme.style(option.disabled ? "dim" : selected ? "accent" : "muted", `${padTo(option.icon, 2)} `);
+	// Wrapped label rows and the description hang under the label.
+	const hang = " ".repeat(option.icon ? visibleWidth(prefix) : 2);
 	const inner = Math.max(1, width - 2);
-	const lines = hangingWrap(prefix, "  ", replaceTabs(label), inner);
-	if (option.description && descRows !== 0) {
+	const field = option.field;
+	const label = field
+		? fieldLabel(theme, field, selected, Math.max(1, inner - visibleWidth(prefix)))
+		: replaceTabs(inlineMarkdown(theme, option.label, textColor));
+	const lines = hangingWrap(prefix, hang, label, inner);
+	const indent = option.icon ? hang : "    ";
+	if (field?.error) lines.push(...hangingWrap(indent, indent, theme.style("error", replaceTabs(field.error)), inner));
+	else if (option.description && descRows !== 0) {
 		const color = option.disabled ? "dim" : "muted";
 		const description = inlineMarkdown(theme, option.description, color);
-		if (descRows === "full") lines.push(...hangingWrap("    ", "    ", replaceTabs(description), inner));
+		if (descRows === "full") lines.push(...hangingWrap(indent, indent, replaceTabs(description), inner));
 		else {
-			const body = Math.max(1, width - 2 - 4);
+			const body = Math.max(1, width - 2 - indent.length);
 			const wrapped = wrap(description, body);
 			const kept = wrapped.slice(0, descRows);
 			if (wrapped.length > descRows && descRows > 0)
 				kept[descRows - 1] = truncate(wrapped.slice(descRows - 1).join(" "), body, theme.symbols.ellipsis);
-			for (const row of kept) lines.push(`    ${row}`);
+			for (const row of kept) lines.push(`${indent}${row}`);
 		}
 	}
 	return lines;
+}
+
+/** A field option's text in `width` cells: the caret while it is the cursor option, the placeholder in dim italics while empty. */
+function fieldLabel(theme: Theme, field: HookLookField, selected: boolean, width: number): string {
+	const text = replaceTabs(field.text);
+	if (text)
+		return selected
+			? caretField(theme, "", text, field.cursor, width)
+			: truncate(text, width, theme.symbols.ellipsis);
+	const placeholder = truncate(replaceTabs(field.placeholder), width, theme.symbols.ellipsis);
+	if (!selected) return theme.style("dim em", placeholder);
+	const first = placeholder.slice(0, 1) || " ";
+	return `${theme.style("inverse", first)}${theme.style("dim em", placeholder.slice(first.length))}`;
 }
 
 /** Rows a line takes in the list (wrapped inside the list's padding, or the outline keeping indents). */
@@ -179,9 +220,11 @@ function listRows(theme: Theme, term: HookLookTerm, width: number): { text: stri
 		for (const text of optionLines(theme, option, selected, mode, width))
 			rows.push({ text, highlight: selected && !option.disabled });
 	}
-	if (options.length === 0) rows.push({ text: theme.style("dim", "  No matching options"), highlight: false });
+	if (options.length === 0 && !term.status)
+		rows.push({ text: theme.style("dim", `  ${term.empty ?? "No matching options"}`), highlight: false });
+	if (term.status) rows.push({ text: theme.style(term.status.tone, `  ${term.status.text}`), highlight: false });
 	const searching = term.query.text.length > 0;
-	if (start > 0 || end < options.length || compact || searching) {
+	if (start > 0 || end < options.length || compact || searching || term.placeholder !== undefined) {
 		const shown = options.length === 0 ? 0 : term.cursor + 1;
 		const total =
 			term.query.text.trim() && options.length !== term.total
@@ -190,7 +233,7 @@ function listRows(theme: Theme, term: HookLookTerm, width: number): { text: stri
 		rows.push({
 			text: term.query.text.trim()
 				? `${theme.style("dim", `  (${total})  Search: `)}${caretField(theme, "", term.query.text, term.query.cursor, visibleWidth(term.query.text) + 1)}`
-				: theme.style("dim", `  (${total})  Type to search`),
+				: theme.style("dim", `  (${total})  ${term.placeholder ?? "Type to search"}`),
 			highlight: false,
 		});
 	}
@@ -249,4 +292,5 @@ function paintHook(node: UiNode, cx: PaintContext): Block {
 }
 
 definePickerLook("omp.hook", paintHook);
-defineRolePainter("card", "omp.overlay.hook-select", paintHook);
+defineRolePainter("col", "omp.overlay.hook-select", paintHook);
+defineRolePainter("col", "omp.overlay.hook-confirm", paintHook);

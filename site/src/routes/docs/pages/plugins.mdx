@@ -26,10 +26,10 @@ To install by name instead:
 
 ```text
 /marketplace install code-review@claude-plugins-official
-/reload-plugins
+/reload keep
 ```
 
-Plugins are always named `name@marketplace`. After `/reload-plugins`, the plugin's skills and commands are available in the current session.
+Plugins are always named `name@marketplace`. After `/reload keep`, the plugin's skills and commands are available in the current session.
 
 The same steps work from your shell:
 
@@ -138,7 +138,7 @@ Updating a marketplace and upgrading a plugin are separate steps. The first fetc
 ```text
 /marketplace update
 /marketplace upgrade
-/reload-plugins
+/reload keep
 ```
 
 `/marketplace upgrade` upgrades every marketplace plugin with a newer version in its catalog. Pass `name@marketplace` to upgrade one. From your shell, `omp update --plugins` does the same, and `omp update --plugins --check` lists what would change.
@@ -181,11 +181,11 @@ Changes to plugins do not always reach a session that is already running.
 
 | You changed | Do this |
 |---|---|
-| Skills, slash commands, subagents, or MCP servers | Run `/reload-plugins`. |
+| Skills, slash commands, subagents, or MCP servers | Run `/reload keep`. |
 | Hooks, custom tools, or extension code | Restart omp. |
-| Anything, from your shell | Run `/reload-plugins` in open sessions, or restart them. |
+| Anything, from your shell | Run `/reload keep` in open sessions, or restart them. |
 
-`/reload-plugins` reports **Reloaded skills, slash commands, task agents, and MCP servers. Extension hooks and tools are unchanged; restart omp to apply their changes.** When in doubt, restart.
+`/reload keep` reloads skills, slash commands, task agents, and MCP servers without breaking the prompt cache; the model sees the changes at its next prompt refresh, or right away with `/reload`. Extension hooks and tools are unchanged until you restart omp. When in doubt, restart.
 
 ## Check a plugin before you install it
 
@@ -200,7 +200,7 @@ Changes to plugins do not always reach a session that is already running.
 |---|---|
 | A marketplace adds, but no plugins appear | Run `/marketplace update <name>`, then `/marketplace discover <name>`. Use the name the catalog declares, which can differ from the repository name. |
 | The catalog cannot be found | The repository needs `.omp-plugin/marketplace.json` or `.claude-plugin/marketplace.json` at its root. Start a relative local path with `./`. |
-| An installed plugin does nothing | Run `/marketplace installed` to confirm the name and scope, then `/reload-plugins`. Restart omp if the plugin adds hooks or tools. |
+| An installed plugin does nothing | Run `/marketplace installed` to confirm the name and scope, then `/reload keep`. Restart omp if the plugin adds hooks or tools. |
 | `/marketplace update` did not change the plugin | It only fetches the catalog. Run `/marketplace upgrade name@marketplace`. |
 | `omp plugin install name@marketplace` looks for an npm package | Add the marketplace first with `omp plugin marketplace add`. Check the name with `omp plugin marketplace list`. |
 | An npm plugin fails to load | Run `omp plugin doctor` to check the plugin directory and installed packages. Add `--fix` to let it repair what it can. |

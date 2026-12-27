@@ -45,7 +45,8 @@ function isImageBearing(message: Message): message is ImageBearingMessage {
 	return message.role === "user" || message.role === "developer" || message.role === "toolResult";
 }
 
-function mapContextImages(context: Context, mapBlock: (block: ImageContent) => ImageContent): Context {
+/** Maps every image block of the image-bearing messages, keeping untouched messages and arrays by identity. */
+export function mapContextImages(context: Context, mapBlock: (block: ImageContent) => ImageContent): Context {
 	let messagesChanged = false;
 	const messages = context.messages.map(message => {
 		if (!isImageBearing(message) || !Array.isArray(message.content)) return message;

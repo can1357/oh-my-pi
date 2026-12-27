@@ -498,7 +498,7 @@ describe("recentOutput event-sequence equivalence (deferred reconstruction)", ()
 		},
 		{ input: "*** Begin Patch\n*** Update File: src/one.ts\n*** Move to: src/two.ts\n@@\n-old\n+new\n*** End Patch" },
 		{
-			input: "@@:begin\n@@:open src/one.ts\n@@:find\n[draft]\n@@:rep\nprivate body\n@@:open src/two.ts\n@@:find\nold\n@@:rep\nnew\n@@:end",
+			input: "@@:open src/one.ts\n@@:find\n[draft]\n@@:rep\nprivate body\n@@:open src/two.ts\n@@:find\nold\n@@:rep\nnew\n*** End Patch",
 		},
 		{ path: "src/one.ts", edits: [{ op: "update", rename: "src/two.ts", diff: "@@\n-old\n+new" }] },
 	])("extracts source and destination paths across edit modes (%#)", async args => {

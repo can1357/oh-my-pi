@@ -166,7 +166,7 @@ const LOCAL_REASONING_MAX_TOKENS = 1024;
 
 /**
  * How long a candidate stays skipped after a rejection that may clear on the
- * route's side: a 404 for a model the route no longer serves, or a gateway's
+ * route's side: a 404 (or a 400 naming the model as unserved) for a model the route no longer serves, or a gateway's
  * 502 `upstream_credentials_exhausted`. Every judgment rebuilds the chain,
  * so without this each call re-pays the rejected request (plus a
  * credential-rotation round trip) before reaching the next candidate.
@@ -741,7 +741,7 @@ export class ChainJudge implements Judge {
 				const timedOut =
 					timeout !== undefined && (timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
 				if (!timedOut && isAbortOrTimeout(error)) throw error;
-				const rejected = rejectionOf(error);
+				const rejected = rejectionOf(error, candidate.model);
 				if (rejected) {
 					const fresh = !rejections.has(identity);
 					rejections.set(identity, { until: Date.now() + rejected.cooldownMs, reason: rejected.reason });
@@ -1167,15 +1167,20 @@ interface CandidateRejection {
 /**
  * A rejection the route keeps answering until something changes out of band, with how long to skip the
  * candidate: a credential or billing rejection of the account and a regional block (451) for the rest of
- * the process; a 404 for a model the route does not serve, or a gateway 502 saying every upstream key for
- * the model failed, for {@link CANDIDATE_REJECTION_COOLDOWN_MS}. Else `undefined`.
+ * the process; a 404 (or a 400 naming `model` as unserved, {@link deniesServingModel}) for a model the
+ * route does not serve, or a gateway 502 saying every upstream key for the model failed, for
+ * {@link CANDIDATE_REJECTION_COOLDOWN_MS}. Else `undefined`.
  */
-function rejectionOf(error: unknown): { reason: string; cooldownMs: number } | undefined {
+function rejectionOf(error: unknown, model: Model): { reason: string; cooldownMs: number } | undefined {
 	if (isGatewayCredentialsExhausted(error)) {
 		return { reason: "had no usable gateway credentials", cooldownMs: CANDIDATE_REJECTION_COOLDOWN_MS };
 	}
 	const status = AIError.status(error);
 	switch (status) {
+		case 400:
+			return deniesServingModel(error, model)
+				? { reason: "did not serve the model (400)", cooldownMs: CANDIDATE_REJECTION_COOLDOWN_MS }
+				: undefined;
 		case 401:
 		case 402:
 		case 403:
@@ -1187,6 +1192,30 @@ function rejectionOf(error: unknown): { reason: string; cooldownMs: number } | u
 		default:
 			return undefined;
 	}
+}
+
+/** Wording a route uses for a model it does not serve at all, as opposed to one request it refuses. */
+const MODEL_NOT_SERVED_PATTERN =
+	/\bis not a (?:valid |supported )?model\b|\bmodel\b[^\n]{0,80}?\bnot found\b|\bdoes not exist\b|\b(?:unknown|invalid|unsupported) model\b|\bno such model\b|\bmodel_not_found\b/i;
+
+/**
+ * Whether a 400 says the route does not serve `model`: not-served wording that also names the model's
+ * wire id, whole, or with leading routing segments dropped (gateways echo `acct/v_model/x` as `v_model/x`).
+ * Provider-controlled text naming another model never skips this one.
+ */
+function deniesServingModel(error: unknown, model: Model): boolean {
+	const message = error instanceof Error ? error.message : String(error);
+	if (!MODEL_NOT_SERVED_PATTERN.test(message)) return false;
+	const wire = model.requestModelId ?? model.id;
+	const ids = [wire];
+	for (let slash = wire.indexOf("/"); slash >= 0; slash = wire.indexOf("/", slash + 1))
+		ids.push(wire.slice(slash + 1));
+	// Whole ids only: `jev-1` must not match `jev-1.14`, though a sentence may end right after one.
+	const named = new RegExp(
+		`(?<![\\w.:@/-])(?:${ids.map(id => RegExp.escape(id)).join("|")})(?![\\w:@/-]|\\.[\\w])`,
+		"i",
+	);
+	return named.test(message);
 }
 
 function isAbortOrTimeout(error: unknown): boolean {

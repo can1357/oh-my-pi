@@ -6,20 +6,49 @@ import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-
 import { noFrameError } from "@oh-my-pi/pi-coding-agent/tools/browser/frames";
 import { loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { navigateMainFrame } from "@oh-my-pi/pi-coding-agent/tools/browser/navigation";
-import { getBrowsersMapForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
-import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import {
+	acquireBrowser,
+	getBrowsersMapForTest,
+	releaseBrowser,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
+import {
+	acquireTab,
+	releaseAllTabs,
+	releaseTab,
+	runInTab,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { Page, WaitForOptions } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumHost } from "../helpers/Ucodingagen3";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
+const busy = Promise.withResolvers<void>();
+const busyUntil = Promise.withResolvers<void>();
 const server = Bun.serve({
 	port: 0,
 	// `/never-ends` must outlive the run budget instead of Bun's 10s idle cut.
 	idleTimeout: 0,
-	fetch(request) {
+	async fetch(request) {
 		const { pathname } = new URL(request.url);
+		if (pathname === "/is-busy") {
+			await busy.promise;
+			return new Response("yes");
+		}
+		if (pathname === "/busy-until") {
+			busy.resolve();
+			await busyUntil.promise;
+			return new Response("done");
+		}
+		if (pathname === "/busy") {
+			// A synchronous request holds the page's only thread, as a long script would.
+			return new Response(
+				`<p>Busy page</p><script>addEventListener("load", () => setTimeout(() => { const wait = new XMLHttpRequest(); wait.open("GET", "/busy-until", false); wait.send(); }, 0));</script>`,
+				{ headers: { "content-type": "text/html" } },
+			);
+		}
 		if (pathname === "/never-ends") {
 			// A frame document whose body never closes, like an ad or chat widget that keeps streaming.
 			return new Response(
@@ -29,6 +58,17 @@ const server = Bun.serve({
 					},
 				}),
 				{ headers: { "content-type": "text/html" } },
+			);
+		}
+		if (pathname === "/green") {
+			return new Response(`<body style="background:green">`, { headers: { "content-type": "text/html" } });
+		}
+		if (pathname === "/unstyled") {
+			return new Response(
+				`<!doctype html><head><link rel="stylesheet" href="/never-ends"><script>window.config = 1;</script></head><body>Unstyled</body>`,
+				{
+					headers: { "content-type": "text/html" },
+				},
 			);
 		}
 		if (pathname === "/stuck-frame") {
@@ -175,6 +215,55 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		expect(await tab.run(loads)).toBe(before + 1);
 	}, 30_000);
 
+	test("keeps a tab's screenshots working after a page whose stylesheet never arrives", async () => {
+		const tab = await open("unstyled", "one");
+		// The script waits for the stylesheet, so a goto that gives up leaves a page with no body.
+		await rejectionOf(tab.run(`await tab.goto(${JSON.stringify(url("unstyled"))});`, 2));
+		await rejectionOf(tab.call("screenshot", { silent: true }));
+		await tab.call("goto", url("green"));
+		const { pixels } = await decodePng(
+			await Bun.file(await tab.call<string>("screenshot", { silent: true })).bytes(),
+		);
+		expect([...pixels.subarray(0, 3)]).toEqual([0, 128, 0]);
+	}, 30_000);
+
+	test("says that a screenshot of a page that stopped drawing is stale and not cut to the element", async () => {
+		const browser = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
+		const name = `stale-${crypto.randomUUID()}`;
+		try {
+			await acquireTab(name, browser, { url: url("one"), timeoutMs: 20_000 });
+			const notices: string[] = [];
+			const { returnValue } = await runInTab(name, {
+				// omp waits for a frame in its isolated world; there, none ever comes.
+				code: `const poll = () => tab.screenshot({ selector: "#f", silent: true, ifChanged: true });
+await poll();
+const realm = page.mainFrame().isolatedRealm();
+await realm.evaluate(() => { globalThis.draw = requestAnimationFrame; globalThis.requestAnimationFrame = () => 0; });
+const { path } = await poll();
+await realm.evaluate(() => { globalThis.requestAnimationFrame = globalThis.draw; });
+const { width, height } = page.viewport();
+return { width, height, path, changedAfter: (await poll()).changed };`,
+				timeoutMs: 20_000,
+				session: {
+					cwd: process.cwd(),
+					hasUI: false,
+					settings: Settings.isolated(),
+					getSessionFile: () => null,
+				} as never,
+				onNotice: text => notices.push(text),
+			});
+			const shot = returnValue as { width: number; height: number; path: string; changedAfter: boolean };
+			const { width, height } = await decodePng(await Bun.file(shot.path).bytes());
+			expect(width / height).toBeCloseTo(shot.width / shot.height, 2);
+			expect(notices.join("\n")).toMatch(/may be out of date.*whole viewport, not only the element/);
+			// The element's own history never saw the stale capture.
+			expect(shot.changedAfter).toBe(false);
+		} finally {
+			await releaseTab(name, { kill: true });
+			await releaseBrowser(browser, { kill: true });
+		}
+	}, 30_000);
+
 	test("navigates while a child frame never finishes loading", async () => {
 		const tab = await open("stuck", "one");
 		expect(
@@ -191,6 +280,18 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 				10,
 			),
 		).toEqual([url("stuck-frame"), "interactive"]);
+	}, 30_000);
+
+	test("answers a finished call and keeps the tab while the page is busy", async () => {
+		const tab = await open("busy", "one");
+		// The run ends once the page's request holds its thread.
+		const run = `await tab.goto(${JSON.stringify(url("busy"))}); return await (await fetch(${JSON.stringify(url("is-busy"))})).text();`;
+		try {
+			expect(await tab.run<string>(run, 3)).toBe("yes");
+		} finally {
+			busyUntil.resolve();
+		}
+		expect(await tab.call("text")).toBe("Busy page");
 	}, 30_000);
 
 	test("passes Playwright-style and array waitUntil values to Puppeteer for validation", async () => {

@@ -1,4 +1,5 @@
-import type { CompactionSummaryMessage, IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
+import type { CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import {
 	formatIdleCompactionLabel,
 	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,

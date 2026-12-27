@@ -101,6 +101,19 @@ describe("html form model", () => {
 		expect(onSubmit).toHaveBeenCalledWith({ data: { name: "", code: "abc" } });
 	});
 
+	it("submits a note on an unchecked option, marked unchosen, with its line breaks", () => {
+		const { model, press } = dialog(`<form><fieldset><legend>Next steps</legend>
+<label><input type="checkbox" name="steps" value="tests"> Add tests</label>
+<label><input type="checkbox" name="steps" value="docs"> Write docs</label>
+</fieldset></form>`);
+		press("n", '"too broad"', "shift+enter", '"split it"', "enter");
+		expect(model.answer(0).checked.has(0)).toBe(false);
+		expect(model.notes()).toEqual([
+			expect.objectContaining({ name: "steps", option: "Add tests", unchosen: true, text: "too broad\nsplit it" }),
+		]);
+		expect(model.notes()[0]).not.toHaveProperty("value");
+	});
+
 	describe("text paste", () => {
 		it("preserves normalized newlines in a textarea", () => {
 			const { model } = dialog(textarea);

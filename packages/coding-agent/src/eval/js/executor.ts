@@ -1,11 +1,11 @@
-import { type ArtifactAllocator, DEFAULT_MAX_BYTES, OutputSink } from "../../tools/streaming-output";
+import { type ArtifactAllocator, OutputSink } from "../../tools/streaming-output";
 import type { ToolSession } from "../../tools";
 import { formatTimeoutNotice } from "../../tools/details/bash";
 import { PAGE_ONLY_GLOBAL_RE } from "../../tools/browser/tab-protocol";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
-	resolveOutputSinkHeadBytes,
+	resolveOutputSinkWindows,
 } from "../../tools/output-meta";
 import { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from "../bridge-timeout";
 import { DisplayOutputCollector, type EvalCellResult } from "../executor-base";
@@ -32,8 +32,6 @@ export interface JsExecutorOptions {
 	idleTimeoutMs?: number;
 	onChunk?: (chunk: string) => Promise<void> | void;
 	onStatus?: (event: JsStatusEvent) => void;
-	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
-	onReply?: (text: string) => void;
 	/** Each file the cell's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
 	signal?: AbortSignal;
@@ -96,8 +94,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 	const displayOutputs = display.outputs;
 	const outputSink = new OutputSink({
 		allocateArtifact: options.allocateArtifact,
-		spillThreshold: DEFAULT_MAX_BYTES,
-		headBytes: resolveOutputSinkHeadBytes(options.session.settings),
+		...resolveOutputSinkWindows(options.session.settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(options.session.settings),
 		maxColumns: resolveOutputMaxColumns(options.session.settings),
 		onChunk: chunk => options.onChunk?.(chunk),
@@ -175,7 +172,6 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			},
 			runState: {
 				signal,
-				onReply: options.onReply,
 				onFileChange: options.onFileChange,
 				touchLog,
 				parentToolCallId: options.parentToolCallId,

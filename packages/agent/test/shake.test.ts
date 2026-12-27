@@ -7,6 +7,7 @@ import {
 	applyShakeRegions,
 	collectAllShakeRegions,
 	collectShakeRegions,
+	DEFAULT_SHAKE_CONFIG,
 	planProgressiveShake,
 	RESCUE_SHAKE_CONFIG,
 	shakeRegionKey,
@@ -231,6 +232,84 @@ describe("planProgressiveShake", () => {
 		expect(plan.tokensAfter).toBeLessThanOrEqual(targetTokens);
 	});
 
+	test.each([
+		["outside", 0],
+		["inside", 1_000_000],
+	] as const)("sheds thinking %s the protect tail before touching files ranked below it", (_where, protectTokens) => {
+		const reasoning = "weighing the stale plan again ".repeat(300);
+		const thinkingTokens = tokenizer.countTokens(reasoning);
+		const entries = [
+			createAssistantMessage([
+				{ type: "thinking", thinking: reasoning },
+				{ type: "toolCall", id: "r1", name: "read", arguments: { path: "src/a.ts" } },
+			]),
+			toolResult("read", multilineOutput("a-ts"), { toolCallId: "r1" }),
+			createAssistantMessage([{ type: "toolCall", id: "r2", name: "read", arguments: { path: "src/b.ts" } }]),
+			toolResult("read", multilineOutput("b-ts"), { toolCallId: "r2" }),
+			assistantText("done"),
+		].map(messageEntry);
+		const total = entries.reduce((sum, entry) => sum + tokenizer.countMessage(entry.message), 0);
+		const targetTokens = total - Math.floor(thinkingTokens / 2);
+		const config = cfg({ protectTokens, targetTokens, thinkingSavings: () => thinkingTokens });
+		// A contextual ranker that prizes the stale reasoning above the files it led to.
+		const scores = new Map(
+			collectAllShakeRegions(entries, tokenizer, config).map(r => [
+				shakeRegionKey(r),
+				r.kind === "thinking" ? 0.99 : 0.9,
+			]),
+		);
+
+		const plan = planProgressiveShake(entries, tokenizer, config, { scores, artifactId: "art-think" });
+
+		expect(plan.items.map(item => [item.region.kind, item.level])).toEqual([["thinking", "elide"]]);
+		expect(plan.tokensAfter).toBeLessThanOrEqual(targetTokens);
+	});
+
+	test.each([
+		[
+			"drops zero-savings thinking only from the turns it rewrites",
+			0,
+			[["text"], ["toolCall"], ["thinking", "text"]],
+		],
+		[
+			"keeps natively replayed thinking on the turns it rewrites",
+			undefined,
+			[
+				["thinking", "text"],
+				["thinking", "toolCall"],
+				["thinking", "text"],
+			],
+		],
+	])("%s", (_case, savings, expected) => {
+		const signedEmpty = { type: "thinking" as const, thinking: "", thinkingSignature: "sig" };
+		const entries = [
+			createAssistantMessage([
+				signedEmpty,
+				{ type: "text", text: "Long explanation about legacy parser internals. ".repeat(100) },
+			]),
+			createAssistantMessage([
+				signedEmpty,
+				{ type: "toolCall", id: "w1", name: "write", arguments: { path: "a.ts", content: "x = 1;\n".repeat(400) } },
+			]),
+			toolResult("write", "ok", { toolCallId: "w1" }),
+			createAssistantMessage([signedEmpty, { type: "text", text: "short reply" }]),
+			{ role: "user" as const, content: "next", timestamp: Date.now() },
+			assistantText("latest"),
+		].map(messageEntry);
+
+		const plan = planProgressiveShake(
+			entries,
+			tokenizer,
+			cfg({ targetTokens: 1, proseMinTokens: 200, thinkingSavings: () => savings }),
+		);
+		applyShakeRegions(plan.items);
+
+		expect(plan.proseCompacted + plan.proseDropped).toBe(1);
+		expect(plan.toolResultsDropped).toBe(1);
+		const turns = [entries[0], entries[1], entries[3]].map(entry => entry.message as AssistantMessage);
+		expect(turns.map(turn => turn.content.map((block): string => block.type))).toEqual(expected);
+	});
+
 	test("uses Stage 2 structural compaction before Stage 3 elision and preserves high-ranked regions verbatim", () => {
 		const r1 = toolResult("bash", multilineOutput("turn1", 90, "ERROR: connection refused on port 5432"));
 		const r2 = toolResult("bash", multilineOutput("turn2", 90, "export function keepMeRelevant(): void"));
@@ -257,12 +336,13 @@ describe("planProgressiveShake", () => {
 		expect(compactedItem.replacement).toContain("compacted (~");
 		expect(compactedItem.replacement).toContain("local://art-2.log");
 
-		// Compacted tool result does NOT stamp prunedAt, so a tighter second pass can still elide it.
+		// Compacted tool result stamps compactedAt without prunedAt, so a tighter second pass can still elide it.
 		applyShakeRegions(plan.items);
 		expect(compactedItem.region.kind).toBe("toolResult");
 		if (compactedItem.region.kind !== "toolResult") throw new Error("expected toolResult");
 		const mutated = compactedItem.region.entry.message;
 		expect(mutated.role === "toolResult" ? mutated.prunedAt : "not-tool").toBeUndefined();
+		expect(mutated.role === "toolResult" ? mutated.compactedAt : 0).toBeGreaterThan(0);
 	});
 
 	test("escalates to Stage 4 prose trim on tight budgets without colliding with inner fenced blocks", () => {
@@ -341,6 +421,31 @@ describe("planProgressiveShake", () => {
 		// A small input stays verbatim even when its output is elided.
 		const bash = bashCall.content[0];
 		expect(bash.type === "toolCall" && bash.arguments).toEqual({ command: "bun test" });
+	});
+
+	test.each([
+		["auto-shake", DEFAULT_SHAKE_CONFIG],
+		["overflow rescue", RESCUE_SHAKE_CONFIG],
+	])("keeps an answered ask form under a budget %s cannot meet", (_preset, preset) => {
+		const html = multilineOutput("<label>option</label>", 40);
+		const answer = multilineOutput("answer", 40);
+		const exchange = (id: string, name: string, args: Record<string, unknown>, output: string) => [
+			createAssistantMessage([{ type: "toolCall", id, name, arguments: args }]),
+			toolResult(name, output, { toolCallId: id }),
+		];
+		const entries = [
+			...exchange("ask-1", "ask", { html }, answer),
+			...exchange("b-1", "bash", { command: "old" }, multilineOutput("old", 3_000)),
+			...exchange("b-2", "bash", { command: "new" }, multilineOutput("new", 3_000)),
+		].map(messageEntry);
+
+		const plan = planProgressiveShake(entries, tokenizer, { ...preset, targetTokens: 1 }, { artifactId: "7" });
+		applyShakeRegions(plan.items);
+
+		expect(plan.items.length).toBeGreaterThan(0);
+		const [call, result] = entries.slice(0, 2).map(entry => convertMessageToLlm(entry.message));
+		expect(call?.content).toEqual([{ type: "toolCall", id: "ask-1", name: "ask", arguments: { html } }]);
+		expect(result?.content).toEqual([{ type: "text", text: answer }]);
 	});
 
 	test("collapses low-relevance paired (toolCall, toolResult) exchanges atomically to protect high-relevance turns", () => {

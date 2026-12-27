@@ -11,7 +11,7 @@ import { signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { UnavailableUsageAccount } from "../../../modes/view-model/overlays/usage-dashboard";
-import { formatProviderName } from "../../../modes/view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
 import {
 	bindExhaustedUsageWindows,
@@ -240,7 +240,7 @@ export function buildProviderCards(
 		);
 		const card: ProviderCard = {
 			provider,
-			name: formatProviderName(provider),
+			name: providerDisplayName(provider),
 			accounts: providerReports.length + missing.length,
 			unavailableAccounts: missing,
 			windows,

@@ -1,7 +1,7 @@
 import type { RichTextAtom, RichTextPart } from "@oh-my-pi/pi-wire";
 import { mentionedPrelude } from "../eval/mentionable-preludes";
 import { allowsSkillTokens, isLocalExecutionDraft, SKILL_TOKEN_RE } from "../extensibility/skill-tokens";
-import { MODEL_MENTION_RE, resolveModelMentionToken } from "../session/model-mention-syntax";
+import { MODEL_MENTION_RE, resolveModelMentionToken, trimTokenPunctuation } from "../session/model-mention-syntax";
 import { splitCardTitle } from "../utils/title-card";
 
 type SecretAtom = Extract<RichTextAtom, { type: "secret" }>;
@@ -101,7 +101,7 @@ function mentionAtom(url: string, host: MentionChipHost): MentionAtom | undefine
 		}
 		case "help": {
 			const prelude = mentionedPrelude(url);
-			return prelude && make("integrations", prelude.name);
+			return prelude && make("integrations", prelude.label);
 		}
 		case "ssh": {
 			const slash = rest.indexOf("/");
@@ -128,7 +128,7 @@ export function mentionAtomRanges(
 	const ranges: RichTextAtomRange[] = [];
 	if (!text.includes("://") || isLocalExecutionDraft(text)) return ranges;
 	for (const match of text.matchAll(MENTION_URL_RE)) {
-		const url = match[2]!.replace(/[.,;:!?]+$/, "");
+		const url = trimTokenPunctuation(match[2]!);
 		const atom = resolve ? resolve(url) : mentionAtom(url, host);
 		if (!atom) continue;
 		const from = match.index + match[1]!.length;

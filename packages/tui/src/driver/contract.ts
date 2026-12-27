@@ -77,26 +77,28 @@ export interface HistoryRowMark {
 	readonly after: string;
 }
 
+/**
+ * Rows to append to terminal history exactly once, with a monotonic id the
+ * writer acknowledges once it owns them (`replay` replaces history after a
+ * clear, see the renderer contract in docs/tui-core-renderer.md).
+ */
+export interface HistoryBatch {
+	readonly id: number;
+	readonly rows: readonly string[];
+	readonly kind?: "append" | "replay";
+	/** Original strings at indexes where a cut image was replaced; lets the writer recognize rows a resize already pushed. */
+	readonly originalRows?: readonly (string | undefined)[];
+	/**
+	 * Marks for rows this batch writes to history. A replay may mark its copy of old rows again,
+	 * because the clear before it erased the old marks or because it appends a second copy.
+	 * A viewport repaint never carries marks.
+	 */
+	readonly marks?: readonly HistoryRowMark[];
+}
+
 /** A frame the terminal backend asks the writer to show. */
 export interface FramePlan {
-	/**
-	 * Rows to append to terminal history exactly once, with a monotonic id the
-	 * writer acknowledges after writing (`replay` replaces history after a
-	 * clear, see the renderer contract in docs/tui-core-renderer.md).
-	 */
-	readonly history?: {
-		readonly id: number;
-		readonly rows: readonly string[];
-		readonly kind?: "append" | "replay";
-		/** Original strings at indexes where a cut image was replaced; lets the writer recognize rows a resize already pushed. */
-		readonly originalRows?: readonly (string | undefined)[];
-		/**
-		 * Marks for rows this batch writes to history. A replay may mark its copy of old rows again,
-		 * because the clear before it erased the old marks or because it appends a second copy.
-		 * A viewport repaint never carries marks.
-		 */
-		readonly marks?: readonly HistoryRowMark[];
-	};
+	readonly history?: HistoryBatch;
 	/** The complete mutable screen image anchored below history (no row wider than the screen). */
 	readonly viewport: readonly string[];
 	/** Hardware cursor inside the viewport, or null to hide it. */
@@ -132,6 +134,8 @@ export interface TerminalDriver {
 	viewportRow?(screenRow: number): number | null;
 	/** Write raw bytes (protocol messages, images); bypasses frame diffing. */
 	writeRaw(data: string): void;
+	/** If output is backlogged, call `resume` once it drains and return true. Otherwise return false. */
+	deferOutput?(resume: () => void): boolean;
 	onInput(listener: (event: InputEvent) => void): () => void;
 	onResize(listener: (columns: number, rows: number) => void): () => void;
 	/** Capabilities changed (late probe replies, appearance switch). */

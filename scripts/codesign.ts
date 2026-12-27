@@ -742,8 +742,10 @@ class Asn1 {
 
 /**
  * Stencil Labs, Inc.'s code signing certificate chain and its key (Cloud KMS, HSM, RSA 3072), plus the workload
- * identity provider and service account GitHub Actions signs through (only stencil-hq/monorepo and
- * can1357/oh-my-pi may use them). Replace the chain at renewal; a new key also needs a new `keyVersion`.
+ * identity provider and service account GitHub Actions signs through. The provider's attribute condition admits
+ * can1357/oh-my-pi's `ci.yml` on main or `v*` tags run by can1357 or H4vC, and the release-tag workflows of
+ * stencil-hq/tern, abkit, and ovnfs run by can1357; any other run gets STS's "rejected by the attribute condition".
+ * Replace the chain at renewal; a new key also needs a new `keyVersion`.
  */
 const STENCIL = {
 	chain: path.join(import.meta.dir, "codesign-chain.pem"),

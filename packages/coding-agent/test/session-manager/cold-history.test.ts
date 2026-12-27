@@ -1,8 +1,9 @@
 import { afterEach, expect, it } from "bun:test";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
-import { liveAfterGc } from "../helpers/gc";
+import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
 import { makeAssistantMessage } from "./helpers";
 
 const managers: SessionManager[] = [];
@@ -24,17 +25,20 @@ function toolResult(id: string, output: string): ToolResultMessage {
 }
 
 /** A file-backed session whose first tool result falls behind a compaction's kept point; returns that result's entry id. */
-function compactedSession(dir: TempDir): { manager: SessionManager; oldId: string; detailsRef: WeakRef<object> } {
+function compactedSession(dir: TempDir) {
 	const manager = SessionManager.create(dir.path(), dir.path());
 	managers.push(manager);
 	manager.appendMessage({ role: "user", content: "run it", timestamp: 1 });
 	manager.appendMessage(makeAssistantMessage());
-	const oldId = manager.appendMessage(toolResult("old", "x".repeat(20_000)));
+	const old = toolResult("old", "x".repeat(20_000));
+	const oldId = manager.appendMessage(old);
+	const contentRef = new WeakRef(old.content);
 	const detailsRef = new WeakRef(detailsOf(manager, oldId));
+	convertToLlm([old]);
 	const keptId = manager.appendMessage({ role: "user", content: "next", timestamp: 3 });
 	manager.appendMessage(makeAssistantMessage());
 	manager.appendCompaction("summary", undefined, keptId, 1000);
-	return { manager, oldId, detailsRef };
+	return { manager, oldId, contentRef, detailsRef };
 }
 
 function detailsOf(manager: SessionManager, id: string): Record<string, unknown> {
@@ -50,19 +54,24 @@ function messageJson(manager: SessionManager, id: string): string {
 	return JSON.stringify(entry.message);
 }
 
-it("releases a compacted-away tool result from memory while it reads and persists unchanged", async () => {
-	using dir = TempDir.createSync("omp-cold-history-");
-	const original = JSON.stringify(toolResult("old", "x".repeat(20_000)));
-	const { manager, oldId, detailsRef } = compactedSession(dir);
+it(
+	"releases a compacted-away tool result from memory while it reads and persists unchanged",
+	async () => {
+		using dir = TempDir.createSync("omp-cold-history-");
+		const original = JSON.stringify(toolResult("old", "x".repeat(20_000)));
+		const { manager, oldId, contentRef, detailsRef } = compactedSession(dir);
 
-	expect(await liveAfterGc([detailsRef])).toBe(0);
-	await manager.rewriteEntries();
-	expect(messageJson(manager, oldId)).toBe(original);
+		expect(await collected(contentRef, COLLECT_DEADLINE_MS)).toBe(true);
+		expect(await collected(detailsRef, COLLECT_DEADLINE_MS)).toBe(true);
+		await manager.rewriteEntries();
+		expect(messageJson(manager, oldId)).toBe(original);
 
-	const reopened = await SessionManager.open(manager.getSessionFile()!, dir.path());
-	managers.push(reopened);
-	expect(messageJson(reopened, oldId)).toBe(original);
-});
+		const reopened = await SessionManager.open(manager.getSessionFile()!, dir.path());
+		managers.push(reopened);
+		expect(messageJson(reopened, oldId)).toBe(original);
+	},
+	2 * COLLECT_DEADLINE_MS + 5_000,
+);
 
 it("persists an in-place edit of a compacted-away tool result", async () => {
 	using dir = TempDir.createSync("omp-cold-history-");

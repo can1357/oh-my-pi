@@ -86,6 +86,7 @@ export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {
 				// `omp read` has no Eval prelude, so browser MCP remains available.
 				filterBrowser: false,
 				allowedServers: cfgMcpAllowedServers.get(settings),
+				settings,
 				authStorage,
 			});
 			mcpManager = result.manager;
@@ -93,15 +94,19 @@ export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {
 			return mcpManager;
 		});
 
-		// `read <image>?q=<question>` delegates to a vision model, and X URLs read
-		// through Grok's X tools; both need a model registry to resolve models and
-		// fetch credentials. The lightweight session above omits it (other reads
-		// never touch a model), so build one on demand — otherwise image questions
-		// abort with "Model registry is unavailable for image questions." before
-		// resolving anything (issue #11338), and X reads report missing xAI
-		// credentials.
+		// `read <image>?q=<question>` delegates to a vision model, `:transcript` to one
+		// that takes audio, and X URLs read through Grok's X tools; all need a model
+		// registry to resolve models and fetch credentials. The lightweight session
+		// above omits it (other reads never touch a model), so build one on demand —
+		// otherwise image questions abort with "Model registry is unavailable for
+		// image questions." before resolving anything (issue #11338), and X reads
+		// report missing xAI credentials.
 		const urlTarget = parseReadUrlTarget(cmd.path);
-		if (splitImageQuestionTarget(cmd.path).question || (urlTarget && parseXUrl(urlTarget.path))) {
+		if (
+			splitImageQuestionTarget(cmd.path).question ||
+			cmd.path.includes(":transcript") ||
+			(urlTarget && parseXUrl(urlTarget.path))
+		) {
 			authStorage ??= await discoverAuthStorage(undefined, { settings });
 			const modelRegistry = new ModelRegistry(authStorage);
 			await modelRegistry.hydrateCredentialScopedModelCaches();

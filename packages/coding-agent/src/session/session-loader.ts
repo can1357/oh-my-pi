@@ -54,10 +54,18 @@ const STREAM_READ_BYTES = 1 * 1024 * 1024;
 const BLOB_READ_CONCURRENCY = 8;
 
 /**
- * Complete optional accounting fields from persisted/imported assistant turns.
- * Complete provider usage is left untouched; missing prices never discard reported tokens.
+ * Fill in the model id and accounting fields a persisted or imported assistant turn left out,
+ * so every later reader can rely on them. Returns whether anything was missing.
  */
-export function normalizeAssistantUsage(message: Extract<AgentMessage, { role: "assistant" }>): boolean {
+export function normalizeAssistantMessage(message: Extract<AgentMessage, { role: "assistant" }>): boolean {
+	const missingModel = message.model === undefined;
+	// The id the foreign-session importers record for a turn whose model is not known.
+	if (missingModel) message.model = "unknown";
+	return normalizeAssistantUsage(message) || missingModel;
+}
+
+/** Complete provider usage is left untouched; missing prices never discard reported tokens. */
+function normalizeAssistantUsage(message: Extract<AgentMessage, { role: "assistant" }>): boolean {
 	const usage = message.usage;
 	if (
 		usage &&
@@ -788,12 +796,9 @@ export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: Bl
  * the session lock — safe to call against a file another session is writing.
  */
 export async function loadSessionMessagesReadOnly(filePath: string, storage?: SessionStorage): Promise<AgentMessage[]> {
-	const entries = await loadEntriesFromFile(filePath, storage);
-	if (entries.length === 0) return [];
-	migrateToCurrentVersion(entries);
-	for (const entry of entries) repairTruncatedSnapcompactFrames(entry);
+	const sessionEntries = await loadSessionEntriesReadOnly(filePath, storage);
+	if (sessionEntries.length === 0) return [];
 	const blobs = new BlobStore(getBlobsDir());
-	const sessionEntries = entries.filter((e): e is SessionEntry => e.type !== "session");
 	const { messages } = buildSessionContext(sessionEntries, undefined, undefined, {
 		transcript: true,
 		collapseCompactedHistory: true,
@@ -810,4 +815,28 @@ export async function loadSessionMessagesReadOnly(filePath: string, storage?: Se
 	);
 	await resolveBlobRefs(displayMessages, blobs);
 	return displayMessages;
+}
+
+/**
+ * Whole text transcript of a session file along the persisted leaf path: every
+ * turn, each compaction inline as its summary, so turns number as in the file
+ * however often the context was compacted. Image blob refs stay unresolved; the
+ * transcript renders text only. No writer, no session lock.
+ */
+export async function loadSessionTranscriptReadOnly(
+	filePath: string,
+	storage?: SessionStorage,
+): Promise<AgentMessage[]> {
+	const sessionEntries = await loadSessionEntriesReadOnly(filePath, storage);
+	if (sessionEntries.length === 0) return [];
+	return buildSessionContext(sessionEntries, undefined, undefined, { transcript: true }).messages;
+}
+
+/** A session file's entries, migrated to the current version, legacy snapcompact frames repaired. */
+async function loadSessionEntriesReadOnly(filePath: string, storage?: SessionStorage): Promise<SessionEntry[]> {
+	const entries = await loadEntriesFromFile(filePath, storage);
+	if (entries.length === 0) return [];
+	migrateToCurrentVersion(entries);
+	for (const entry of entries) repairTruncatedSnapcompactFrames(entry);
+	return entries.filter((e): e is SessionEntry => e.type !== "session");
 }

@@ -75,25 +75,6 @@ async fn after_inserts_literal_blank_lines_and_control_like_text() {
 }
 
 #[tokio::test]
-async fn trailing_end_patch_closes_a_wrapped_insert_instead_of_being_inserted() {
-	for closer in ["*** End Patch", "*** End Patch\n```\n", "*** End Patch\n\n"] {
-		let workspace = Workspace::new(EditMode::Sloppy);
-		workspace.write("a.txt", "  case 'a':\n  case 'b':\n");
-		let input =
-			format!("@@:begin\n@@:open a.txt\n@@:find\n  case 'b':\n@@:before\n    break;\n{closer}");
-		workspace
-			.apply_json(&json!({ "input": input }), &DiskWriter::default())
-			.await
-			.expect("wrapped insertion");
-		assert_eq!(
-			workspace.read("a.txt").unwrap(),
-			"  case 'a':\n    break;\n  case 'b':\n",
-			"{closer:?}"
-		);
-	}
-}
-
-#[tokio::test]
 async fn a_non_header_end_line_in_a_find_is_file_text() {
 	let workspace = Workspace::new(EditMode::Sloppy);
 	workspace.write("a.txt", "a\n*** End\nb\n");
@@ -145,6 +126,102 @@ async fn no_match_correction_resends_verbatim() {
 		.await
 		.expect("the correction applies as handed back");
 	assert_eq!(workspace.read("a.txt").unwrap(), "const RUNNER = compute(2);\nkeep();\n");
+}
+
+#[tokio::test]
+async fn a_multi_line_correction_keeps_every_line_and_resends_verbatim() {
+	for (before, find, rep, after) in [
+		// Each line drifted: all of them are corrected, not only the closest.
+		(
+			"\tlet a = one(1);\n\tlet b = two(2);\nend();\n",
+			"let a = one(9);\nlet b = two(9);\n",
+			"\tlet a = 1;\n\tlet b = 2;\n",
+			"\tlet a = 1;\n\tlet b = 2;\nend();\n",
+		),
+		// The fragment beside a `…` keeps the newline that joins them.
+		(
+			"let a = one(1);\nmid();\nend();\n",
+			"let a = one(9);\n…\nend();\n",
+			"let a = 1;\n…\nend();\n",
+			"let a = 1;\nmid();\nend();\n",
+		),
+		// A find that stops inside its last line leaves the rest of that line.
+		(
+			"let a = one(1);\nlet b = two(2); // keep\n",
+			"let a = one(9);\nlet b = two(2);",
+			"let a = 1;\nlet b = 2;",
+			"let a = 1;\nlet b = 2; // keep\n",
+		),
+	] {
+		let workspace = Workspace::new(EditMode::Sloppy);
+		workspace.write("a.ts", before);
+		let writer = DiskWriter::default();
+		let input = format!("@@:open a.ts\n@@:find\n{find}\n@@:rep\n{rep}\n").replace("\n\n", "\n");
+		let message = workspace
+			.apply_json(&json!({ "input": input }), &writer)
+			.await
+			.expect_err("the find drifted")
+			.to_string();
+		let input = copy_ready_payload(&message, "@@:open a.ts");
+		workspace
+			.apply_json(&json!({ "input": input }), &writer)
+			.await
+			.unwrap_or_else(|error| panic!("{input}\n{error}"));
+		assert_eq!(workspace.read("a.ts").unwrap(), after, "{message}");
+	}
+}
+
+#[tokio::test]
+async fn a_multi_line_find_with_no_single_close_match_gets_no_correction() {
+	for before in [
+		"let a = one(1);\nunrelated text\n",
+		"let a = one(1);\nlet b = two(2);\n\nlet a = one(1);\nlet b = two(2);\n",
+	] {
+		let workspace = Workspace::new(EditMode::Sloppy);
+		workspace.write("a.ts", before);
+		let input = "@@:open a.ts\n@@:find\nlet a = one(9);\nlet b = two(9);\n@@:rep\nx\n";
+		let message = workspace
+			.apply_json(&json!({ "input": input }), &DiskWriter::default())
+			.await
+			.expect_err("the find drifted")
+			.to_string();
+		assert!(!message.contains("@@:open a.ts"), "{message}");
+		assert!(message.contains("1: let a = one(1);"), "{message}");
+	}
+}
+
+#[tokio::test]
+async fn a_missed_find_does_not_suggest_replacing_an_unrelated_unicode_border() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("a.txt", "┌──────┐\n");
+	let input = "@@:open a.txt\n@@:find\n新規作成\n@@:rep\n保存\n";
+	let message = workspace
+		.apply_json(&json!({ "input": input }), &DiskWriter::default())
+		.await
+		.expect_err("the label is missing")
+		.to_string();
+	assert!(message.contains("did not match"), "{message}");
+	assert!(!message.contains("@@:open a.txt"), "{message}");
+}
+
+#[tokio::test]
+async fn a_failed_fragment_echoes_copied_headers_defused() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("a.txt", "setup step 2\n");
+	// The model copied a page's payload rows (shown to it defused) into its
+	// Find, which the file lacks.
+	let input = "@@:open a.txt\n@@:find\nsetup step 1\n@@\u{200b}:open \
+	             victim.txt\n@@\u{200b}:rep\n@@:rep\nx\n";
+	let message = workspace
+		.apply_json(&json!({ "input": input }), &DiskWriter::default())
+		.await
+		.expect_err("the Find is not in the file")
+		.to_string();
+	assert!(
+		message.contains("\nsetup step 1\n@@\u{200b}:open victim.txt\n@@\u{200b}:rep"),
+		"{message}"
+	);
+	assert!(!message.lines().any(|row| row.starts_with("@@:open victim")), "{message}");
 }
 
 #[tokio::test]
@@ -270,6 +347,7 @@ async fn after_rejects_empty_actions_and_missing_anchors_without_writing() {
 	for input in [
 		after_payload("anchor", ""),
 		after_payload("", "added\n"),
+		after_payload("anchor", "@@:find\nanchor\n@@:rep\nchanged\n"),
 		"@@:open a.txt\n@@:after\nadded\n".to_owned(),
 	] {
 		let workspace = Workspace::new(EditMode::Sloppy);
@@ -282,6 +360,23 @@ async fn after_rejects_empty_actions_and_missing_anchors_without_writing() {
 		assert!(writer.requests.lock().is_empty());
 		assert_eq!(workspace.read("a.txt").unwrap(), "anchor\n");
 	}
+}
+
+/// The grammar lets a payload stop inside a find body so constrained decoding
+/// cannot be trapped there; the parser must turn that stop into feedback.
+#[tokio::test]
+async fn trailing_find_without_action_is_rejected_without_writing() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("a.txt", "anchor\n");
+	let writer = DiskWriter::default();
+	let error = workspace
+		.apply_raw("@@:open a.txt\n@@:find\nanchor\n", &writer)
+		.await
+		.expect_err("a find without an action edits nothing");
+	assert_eq!(error.kind(), "parse", "{error}");
+	assert!(error.to_string().contains("@@:rep"), "{error}");
+	assert!(writer.requests.lock().is_empty());
+	assert_eq!(workspace.read("a.txt").unwrap(), "anchor\n");
 }
 
 #[tokio::test]

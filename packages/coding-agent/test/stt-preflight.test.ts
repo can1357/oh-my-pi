@@ -74,7 +74,7 @@ describe("STTController preflight", () => {
 	function setup(reg = registry) {
 		const stop = vi.fn();
 		let onAudio: ((error: Error | null, samples: Float32Array) => void) | undefined;
-		const capture = vi.fn((callback: NonNullable<typeof onAudio>) => {
+		const capture = vi.fn(async (callback: NonNullable<typeof onAudio>) => {
 			onAudio = callback;
 			return { stop };
 		});

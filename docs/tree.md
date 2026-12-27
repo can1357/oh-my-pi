@@ -28,7 +28,7 @@ Any of the following opens the same selector:
 - `/tree`
 - configured keybinding for the `app.session.tree` action
 
-Double-escape on an empty editor follows `doubleEscapeAction`: `rewind` (default) opens the fullscreen transcript rewind selector, `tree` opens this tree selector, and `none` disables the shortcut. Transcript rewind (also `/branch` or `/rewind`) is the same move as `/tree` through a linear picker: both stop running work, call `navigateTree`, keep the path they leave as a branch of this session file, offer the summary prompt below, and reopen a past `ask` form. A turn's Edit and Retry actions rewind the same way without the summary prompt. The status toast offers an **Undo** action that moves the leaf back (also restoring the pre-rewind editor draft for user-request targets).
+Double-escape on an empty editor follows `doubleEscapeAction`: `rewind` (default) opens the fullscreen transcript rewind selector, `tree` opens this tree selector, and `none` disables the shortcut. Transcript rewind (also `/branch` or `/rewind`) is the same move as `/tree` through a linear picker: both stop running work, call `navigateTree`, keep the path they leave as a branch of this session file, offer the summary prompt below, and reopen a past `ask` form. A turn's Edit and Retry actions rewind the same way without the summary prompt.
 
 Rewind opens on the latest ~600 entries, keeping whole user turns (which may exceed the limit). Press `a` for all earlier history without changing the selected point or branch.
 Press `f` to filter the replayed transcript (loading the whole branch); Left/Right navigate the rewind selector's sibling-branch strip within the current session tree when available. These controls belong to transcript rewind, not the tree selector below.
@@ -152,7 +152,7 @@ Assistant messages that contain only tool calls (no canonical text) are hidden i
 - New leaf becomes the selected entry’s `parentId`
 - Root user message resets leaf to root
 - Text and image attachments are reconstructed as an editable draft
-- The draft replaces the editor text; the rewind's Undo brings the previous draft back
+- The draft replaces the editor text
 
 ### Selecting `custom_message`
 
@@ -169,7 +169,7 @@ Assistant messages that contain only tool calls (no canonical text) are hidden i
 
 ### Selecting other nodes
 
-- New leaf becomes the selected node, extended through the recorded tool results of the assistant tool-call batch it sits in, so the branch never ends on tool calls that were already answered
+- New leaf becomes the selected node, extended through the batch's recorded tool results on the active branch (up to the active leaf), or through the newest recorded results when off the active branch, without crossing reset, compaction, or branch-summary boundaries
 - Editor is not prefilled
 
 ### Selecting current leaf

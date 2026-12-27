@@ -2,6 +2,7 @@ import type { Mock } from "bun:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
+import { refreshProviderOAuthToken } from "@oh-my-pi/pi-ai/registry/oauth";
 import * as nativeSchemeCallback from "@oh-my-pi/pi-ai/registry/oauth/native-scheme-callback";
 import type { OAuthCredentials, OAuthController } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
@@ -42,18 +43,25 @@ async function loginZai(fetch?: FetchImpl, options: OAuthController = {}): Promi
 	return credentials;
 }
 
+// `zai-coding-plan` stores its credential as `zai`, so the stored provider owns refresh.
+async function refreshZai(credentials: OAuthCredentials, signal?: AbortSignal): Promise<OAuthCredentials> {
+	return refreshProviderOAuthToken("zai", credentials, signal);
+}
+
 function makeBizFetch(
 	options: {
 		existingKeys?: Array<Record<string, unknown>>;
 		tokenResponse?: Response;
 		businessResponse?: Response;
 		customerResponse?: Response;
+		keyListResponse?: Response;
 	} = {},
 ) {
 	const requests: RecordedRequest[] = [];
 	const fetchMock: FetchImpl = async (input, init) => {
 		const url = input instanceof Request ? input.url : String(input);
 		const method = init?.method ?? "GET";
+		init?.signal?.throwIfAborted();
 		const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) : undefined;
 		requests.push({ url, method, body, authorization: new Headers(init?.headers).get("Authorization") });
 		switch (url) {
@@ -78,14 +86,16 @@ function makeBizFetch(
 					})
 				);
 			case KEYS_URL:
-				if (method === "GET") return bizEnvelope(options.existingKeys ?? []);
+				if (method === "GET") return options.keyListResponse ?? bizEnvelope(options.existingKeys ?? []);
 				if (method === "POST")
-					return bizEnvelope({ name: "oh-my-pi", apiKey: "created-key", secretKey: "inline-ignored" });
+					return bizEnvelope({ name: "oh-my-pi", apiKey: "created-key", secretKey: "created-secret" });
 				break;
 		}
-		const prefix = `${KEYS_URL}/copy/`;
-		if (url.startsWith(prefix))
-			return bizEnvelope({ apiKey: decodeURIComponent(url.slice(prefix.length)), secretKey: "real-secret" });
+		const suffix = "/access_tokens";
+		if (url.startsWith(`${KEYS_URL}/`) && url.endsWith(suffix) && method === "POST") {
+			const apiKeyId = decodeURIComponent(url.slice(`${KEYS_URL}/`.length, -suffix.length));
+			return bizEnvelope({ accessToken: `pat-for-${apiKeyId}`, tokenType: "Bearer", expiresIn: 3600 });
+		}
 		throw new Error(`unexpected fetch: ${method} ${url}`);
 	};
 	return { fetchMock, requests };
@@ -174,7 +184,7 @@ describe("zai oauth flow", () => {
 		const progress: string[] = [];
 		nativeReceiverSpy.mockRejectedValueOnce(new Error("registration denied"));
 		const credentials = await loginZai(fetchMock, { onProgress: message => progress.push(message) });
-		expect(credentials.access).toBe("created-key.real-secret");
+		expect(credentials.access).toBe("pat-for-created-key");
 		expect(progress).toContain(
 			"Native OAuth callback setup failed; paste the authorization code instead: registration denied",
 		);
@@ -186,7 +196,7 @@ describe("zai oauth flow", () => {
 		const options = captureNative(() => {}, events);
 		const manual = vi.fn(waitForAbort(() => events.push("manual-abort")));
 		const credentials = await loginZai(fetchMock, { ...options, onManualCodeInput: manual });
-		expect(credentials.access).toBe("created-key.real-secret");
+		expect(credentials.access).toBe("pat-for-created-key");
 		expect(events.filter(event => event !== "manual-abort")).toEqual(["listen:zcode", "auth", "callback", "dispose"]);
 		expect(events).toContain("manual-abort");
 		expect(manual).toHaveBeenCalledTimes(1);
@@ -202,7 +212,7 @@ describe("zai oauth flow", () => {
 			}),
 		});
 		const credentials = await loginZai(fetchMock);
-		expect(credentials.access).toBe("created-key.real-secret");
+		expect(credentials.access).toBe("pat-for-created-key");
 		expect(aborted).toBe(true);
 		expect(requests[0]?.body).toMatchObject({ code: "auth-code" });
 	});
@@ -249,7 +259,7 @@ describe("zai oauth flow", () => {
 			expect(error).toBeInstanceOf(AIError.OAuthError);
 			expect(error).toHaveProperty("message", expect.stringContaining("token rejected"));
 		} else {
-			expect((await result).access).toBe("created-key.real-secret");
+			expect((await result).access).toBe("pat-for-created-key");
 		}
 		expect(counts).toEqual([failed ? 1 : 6]);
 		expect(progress).toContain(
@@ -257,25 +267,27 @@ describe("zai oauth flow", () => {
 		);
 	});
 
-	it("exchanges the code, does business-login, then mints an id.secret key (create path)", async () => {
+	it("exchanges the code, does business-login, then issues a project token for a new key", async () => {
 		const { fetchMock, requests } = makeBizFetch();
 
+		const before = Date.now();
 		const creds = await loginZai(fetchMock);
 
 		expect(creds).toMatchObject({
-			access: "created-key.real-secret",
-			refresh: "",
-			expires: 8.64e15,
+			access: "pat-for-created-key",
+			refresh: "biz-token",
 			email: "user@example.com",
 			accountId: "user-42",
 		});
+		expect(creds.expires).toBeGreaterThanOrEqual(before + 3600_000);
+		expect(creds.expires).toBeLessThanOrEqual(Date.now() + 3600_000);
 		expect(requests.map(r => `${r.method} ${r.url}`)).toEqual([
 			`POST ${TOKEN_URL}`,
 			`POST ${BUSINESS_LOGIN_URL}`,
 			`GET ${CUSTOMER_URL}`,
 			`GET ${KEYS_URL}`,
 			`POST ${KEYS_URL}`,
-			`GET ${KEYS_URL}/copy/created-key`,
+			`POST ${KEYS_URL}/created-key/access_tokens`,
 		]);
 
 		// Token exchange body is ZCode's non-RFC JSON shape.
@@ -289,10 +301,11 @@ describe("zai oauth flow", () => {
 		for (const bizReq of requests.slice(2)) {
 			expect(bizReq.authorization).toBe("Bearer biz-token");
 		}
-		expect(requests[4]?.body).toEqual({ name: "oh-my-pi" });
+		expect(requests[4]?.body).toEqual({ name: "oh-my-pi", usageScene: 1 });
+		expect(requests[5]?.body).toEqual({ clientType: "zcode", clientVersion: expect.any(String) });
 	});
 
-	it("reuses an existing key and takes the full secret from copy, not the masked list value", async () => {
+	it("reuses OMP's existing key instead of ZCode's or creating another", async () => {
 		const { fetchMock, requests } = makeBizFetch({
 			existingKeys: [
 				{ name: "zcode-api-key", apiKey: "zcode-key", secretKey: "*****aaaa" },
@@ -302,10 +315,91 @@ describe("zai oauth flow", () => {
 
 		const creds = await loginZai(fetchMock);
 
-		// Must use the copy secret ("real-secret"), NOT the masked list secret ("*****pz5Y").
-		expect(creds.access).toBe("existing-key.real-secret");
+		expect(creds.access).toBe("pat-for-existing-key");
 		expect(requests.some(r => r.method === "POST" && r.url === KEYS_URL)).toBe(false);
-		expect(requests.at(-1)).toMatchObject({ method: "GET", url: `${KEYS_URL}/copy/existing-key` });
+		expect(requests.at(-1)).toMatchObject({ method: "POST", url: `${KEYS_URL}/existing-key/access_tokens` });
+	});
+
+	describe("refresh", () => {
+		const stored: OAuthCredentials = {
+			access: "pat-expired",
+			refresh: "biz-token",
+			expires: 0,
+			email: "user@example.com",
+			accountId: "user-42",
+		};
+
+		it("issues a new project token from the stored biz token without signing in again", async () => {
+			const { fetchMock, requests } = makeBizFetch({ existingKeys: [{ name: "oh-my-pi", apiKey: "existing-key" }] });
+			vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
+
+			const before = Date.now();
+			const refreshed = await refreshZai(stored);
+
+			expect(refreshed).toMatchObject({
+				access: "pat-for-existing-key",
+				refresh: "biz-token",
+				email: "user@example.com",
+			});
+			expect(refreshed.expires).toBeGreaterThanOrEqual(before + 3600_000);
+			expect(refreshed.expires).toBeLessThanOrEqual(Date.now() + 3600_000);
+			expect(requests.map(r => `${r.method} ${r.url}`)).toEqual([
+				`GET ${CUSTOMER_URL}`,
+				`GET ${KEYS_URL}`,
+				`POST ${KEYS_URL}/existing-key/access_tokens`,
+			]);
+			expect(requests.every(r => r.authorization === "Bearer biz-token")).toBe(true);
+		});
+
+		it.each([
+			["an HTTP 200 envelope with code 401", () => Response.json({ code: 401, msg: "service unavailable" })],
+			["HTTP 401", () => new Response("token expired, service temporarily unavailable", { status: 401 })],
+		])(
+			"reports an expired biz token (%s) as a dead grant even when its message reads as transient",
+			async (_, reject) => {
+				const { fetchMock } = makeBizFetch({ keyListResponse: reject() });
+				vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
+
+				const error = await refreshZai(stored).catch((caught: unknown) => caught);
+
+				expect(error).toBeInstanceOf(AIError.OAuthError);
+				expect(error).toHaveProperty("kind", "token-refresh");
+				expect(AIError.isDefinitiveOAuthFailure(error)).toBe(true);
+			},
+		);
+
+		it("fails on an OMP-named key without an ID instead of creating a duplicate", async () => {
+			const { fetchMock, requests } = makeBizFetch({ existingKeys: [{ name: "oh-my-pi" }] });
+			vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
+
+			await expect(refreshZai(stored)).rejects.toThrow("returned no apiKey");
+			expect(requests.map(r => `${r.method} ${r.url}`)).toEqual([`GET ${CUSTOMER_URL}`, `GET ${KEYS_URL}`]);
+		});
+
+		it("stops issuing requests once the refresh is aborted", async () => {
+			const { fetchMock, requests } = makeBizFetch();
+			const controller = new AbortController();
+			vi.spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+				const response = await fetchMock(input, init);
+				controller.abort();
+				return response;
+			}) as typeof fetch);
+
+			await expect(refreshZai(stored, controller.signal)).rejects.toThrow();
+			expect(requests.map(r => r.url)).toEqual([CUSTOMER_URL]);
+		});
+
+		it("asks for a new sign-in when the stored login predates project tokens", async () => {
+			const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+			const error = await refreshZai({ access: "legacy-key.secret", refresh: "", expires: 8.64e15 }).catch(
+				(caught: unknown) => caught,
+			);
+
+			expect(error).toBeInstanceOf(AIError.OAuthError);
+			expect(AIError.isDefinitiveOAuthFailure(error)).toBe(true);
+			expect(fetchSpy).not.toHaveBeenCalled();
+		});
 	});
 
 	it("resolves the default organization and project from the nested customer response", async () => {

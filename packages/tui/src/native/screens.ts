@@ -33,7 +33,7 @@ import type { UiNode } from "../node";
 import { type Accessor, computed, createRoot, effect } from "../reactive";
 import type { Surface } from "../surface";
 import type { PageProps } from "../types";
-import { NativeBackend } from "./backend";
+import { NativeBackend, type NativeBackendOptions } from "./backend";
 import type { TspConnection } from "./connection";
 
 /** Options of {@link NativeSurfaces}. */
@@ -49,6 +49,8 @@ export interface NativeSurfacesOptions {
 	readonly intercept?: (event: InputEvent) => boolean;
 	/** Sees every frame after it is sent. */
 	readonly onFrame?: (frame: TspFrame) => void;
+	/** Every surface sends no frame until {@link NativeSurfaces.release} ({@link NativeBackendOptions.held}). */
+	readonly held?: boolean;
 }
 
 interface Page {
@@ -109,9 +111,11 @@ export class NativeSurfaces {
 	#screen: { readonly backend: NativeBackend; readonly role: string | undefined; readonly page: boolean } | undefined;
 	#connection: TspConnection | undefined;
 	#unwatch: (() => void) | undefined;
+	#held: boolean;
 
 	constructor(options: NativeSurfacesOptions) {
 		this.#options = options;
+		this.#held = options.held === true;
 		const surface = options.surface;
 		const page = computed(() => topPage(surface.layer()), { equals: samePage });
 		this.#page = page;
@@ -146,14 +150,22 @@ export class NativeSurfaces {
 		};
 	}
 
-	#shared(): Pick<NativeSurfacesOptions, "title" | "onKey" | "intercept" | "onFrame"> {
+	#shared(): Pick<NativeBackendOptions, "title" | "onKey" | "intercept" | "onFrame" | "held"> {
 		const { title, onKey, intercept, onFrame } = this.#options;
 		return {
 			...(title === undefined ? {} : { title }),
 			...(onKey ? { onKey } : {}),
 			...(intercept ? { intercept } : {}),
 			...(onFrame ? { onFrame } : {}),
+			...(this.#held ? { held: true } : {}),
 		};
+	}
+
+	/** Let every surface send its frames ({@link NativeSurfacesOptions.held}). */
+	release(): void {
+		this.#held = false;
+		this.#inline.release();
+		this.#screen?.backend.release();
 	}
 
 	/** Open the inline surface on `connection`, and the page's screen surface when a page is open. */
@@ -192,6 +204,11 @@ export class NativeSurfaces {
 	redescribe(node: UiNode): void {
 		this.#inline.redescribe(node);
 		this.#screen?.backend.redescribe(node);
+	}
+
+	/** Describe again the evicted blocks of the inline surface (see {@link Host.restoreEvicted}). */
+	restoreEvicted(): void {
+		this.#inline.restoreEvicted();
 	}
 
 	/** Send what changed on every open surface now instead of at its frame timer (see {@link Host.presentNow}). */

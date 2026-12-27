@@ -15,9 +15,8 @@ import {
 	type OAuthProviderInfo,
 	PASTE_CODE_LOGIN_PROVIDERS,
 } from "@oh-my-pi/pi-ai";
-import { providerLoginNotice, providerManageUrl } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName, providerLoginNotice, providerManageUrl } from "@oh-my-pi/pi-catalog/compat/auth";
 import { APP_NAME } from "@oh-my-pi/pi-utils";
-import { connectedProviderName } from "../modes/view-model/chrome/format";
 import { openPath } from "../utils/open";
 
 /**
@@ -225,7 +224,7 @@ export function loginFollowUps(
 	if (identity.accessOff) {
 		lines.push({
 			tone: "warning",
-			text: `${connectedProviderName(providerId)} is off: the sign-in did not grant it. Run ${loginCommand} to turn it on.`,
+			text: `${providerDisplayName(providerId)} is off: the sign-in did not grant it. Run ${loginCommand} to turn it on.`,
 		});
 	} else if (notice) {
 		// The terms a sign-in agrees to: shown once, so it must not read as boilerplate.
