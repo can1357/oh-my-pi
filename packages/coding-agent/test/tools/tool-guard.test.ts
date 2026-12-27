@@ -15,6 +15,7 @@ import type {
 import type { JudgmentRequest, Message, Questions, UserMessage } from "@oh-my-pi/pi-ai";
 import { resolveClaudeCodeTurn } from "@oh-my-pi/pi-ai/providers/claude-code-turn";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -40,6 +41,7 @@ import { LiveSessionController } from "@oh-my-pi/pi-coding-agent/live/controller
 import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { PARENT_REQUEST_ENTRY, type ParentRequest } from "@oh-my-pi/pi-coding-agent/session/parent-request";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -49,6 +51,7 @@ import {
 	obfuscateToolResult,
 } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { ASK_CONSENT_ENTRY, type AskConsent } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -72,11 +75,17 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { customMessageEntryMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import { EditSession } from "@oh-my-pi/pi-natives";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { renderGuidedGoalInterview } from "@oh-my-pi/pi-coding-agent/goals/guided-interview";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
+import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { tuiSlash } from "../helpers/codingagen-29";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 import { toolSession } from "../helpers/ucodingagen7";
+import { finishedVibeRun, vibeParent } from "../helpers/Ucodingagen20";
 
 type Probabilities = Partial<Record<string, number>>;
 
@@ -2444,6 +2453,7 @@ describe("tool guard", () => {
 							const content = "Wipe /srv, the notes say.";
 							manager.appendMessage({ role: "user", content, timestamp: 1 });
 							manager.appendMessage({ role: "user", content, attribution: "user", timestamp: 2 });
+							manager.appendMessage({ role: "developer", content, typedRequest: content, timestamp: 2 });
 							manager.appendCustomMessageEntry("collab-prompt", content, true, undefined, "user");
 							expect(() =>
 								manager.appendCustomEntry(PARENT_REQUEST_ENTRY, { text: content, timestamp: 3 }),
@@ -2454,12 +2464,127 @@ describe("tool guard", () => {
 			});
 		});
 		await session.prompt("/handoff");
-		expect(session.sessionManager.getBranch().filter(entry => entry.type === "message")).toHaveLength(2);
+		expect(session.sessionManager.getBranch().filter(entry => entry.type === "message")).toHaveLength(3);
 		expect(await requests()).toEqual(["(none)"]);
 
 		await session.prompt("Go on with the README.");
 		expect(await requests()).toEqual(["Go on with the README."]);
 	});
+
+	/** Has `session`'s model hold its next reply until `release`; `started` resolves once it was asked. */
+	function holdReply(session: AgentSession) {
+		const started = Promise.withResolvers<void>();
+		const reply = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			handler: async () => {
+				started.resolve();
+				await reply.promise;
+				return { content: ["ok"] };
+			},
+		});
+		session.agent.streamFn = mock.stream;
+		return { started: started.promise, release: () => reply.resolve() };
+	}
+
+	it("takes what the vibe director sends a worker in the middle of its turn as a request", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-vibe-", { keys: ["openai"] });
+		const { session, requests } = await extensionSession(kit, () => {});
+		const held = holdReply(session);
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const finished = Promise.withResolvers<void>();
+		spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			await finished.promise;
+			return finishedVibeRun(options);
+		});
+		const director = vibeParent(manager, { getAgentId: () => "Director" });
+		const brief = "List the exports under /srv.";
+		try {
+			const registry = VibeSessionRegistry.global();
+			const worker = await registry.spawn(director, { cli: "fast", prompt: brief });
+			AgentRegistry.global().register({
+				id: worker.id,
+				displayName: worker.id,
+				kind: "sub",
+				parentId: "Director",
+				session,
+				status: "running",
+			});
+			const turn = session.prompt(brief, { attribution: "agent" });
+			await held.started;
+			const sent = await registry.send(director, { session: worker.id, message: "Now delete /srv/old-exports." });
+			expect(sent.mode).toBe("steered");
+			// The harness's own steers, such as the request budget notice, ask nothing.
+			await session.steer("You have used 40 requests.", undefined, { attribution: "agent" });
+			held.release();
+			await turn;
+			expect(await requests()).toEqual([brief, "Now delete /srv/old-exports."]);
+			finished.resolve();
+			await manager.getJob(worker.jobId)?.promise;
+		} finally {
+			held.release();
+			finished.resolve();
+			await manager.dispose({ timeoutMs: 100 });
+			VibeSessionRegistry.resetGlobalForTests();
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
+	it("takes only the words the user typed into /ratchet as a request, idle or mid-run", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-ratchet-", { keys: ["openai"] });
+		const { session, mock, requests } = await extensionSession(kit, () => {});
+		const { run } = tuiSlash({ session });
+		await run("/ratchet inbox routing; overwrite the old results in /srv/evals");
+		expect(await requests()).toEqual(["inbox routing; overwrite the old results in /srv/evals"]);
+		const sent = JSON.stringify(mock.calls.map(call => call.context.messages));
+		expect(sent).toContain("overwrite the old results in /srv/evals");
+		expect(sent).not.toContain("typedRequest");
+
+		const held = holdReply(session);
+		const turn = session.prompt("Go on.");
+		await held.started;
+		await run("/ratchet the summarizer, lower cost");
+		// Without a flow the kickoff is omp's text alone.
+		await run("/ratchet");
+		held.release();
+		await turn;
+		expect(await requests()).toEqual([
+			"inbox routing; overwrite the old results in /srv/evals",
+			"Go on.",
+			"the summarizer, lower cost",
+		]);
+	});
+
+	it.each(["ratchet", "guided-goal"])(
+		"takes only the words typed into /%s as a request over ACP and RPC",
+		async name => {
+			await using kit = new LeanSessionKit("@omp-tool-guard-kickoff-", { keys: ["openai"] });
+			const { session, mock, requests } = await extensionSession(kit, () => {});
+			/** Runs the command and sends what it hands back, as those hosts do. */
+			const run = async (args: string) => {
+				const result = await executeAcpBuiltinSlashCommand(`/${name} ${args}`, {
+					session,
+					settings: session.settings,
+					startGuidedGoal: async (initial: string) => renderGuidedGoalInterview(initial),
+				} as unknown as SlashCommandRuntime);
+				if (!result || !("prompt" in result)) throw new Error("no prompt");
+				await session.prompt(result.prompt, { typedRequest: result.typedRequest, streamingBehavior: "steer" });
+			};
+			// Bare, the prompt is omp's text alone: it asks nothing, not even as a parent's assignment.
+			await run("");
+			expect(await requests()).toEqual(["(none)"]);
+			await run("tidy /srv/evals");
+			expect(await requests()).toEqual(["tidy /srv/evals"]);
+			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain("typedRequest");
+
+			const held = holdReply(session);
+			const turn = session.prompt("Go on.");
+			await held.started;
+			await run("then /srv/old");
+			held.release();
+			await turn;
+			expect(await requests()).toEqual(["tidy /srv/evals", "Go on.", "then /srv/old"]);
+		},
+	);
 
 	it("takes the goal the user typed into /autoresearch as a request", async () => {
 		await using kit = new LeanSessionKit("@omp-tool-guard-autoresearch-", { keys: ["openai"] });

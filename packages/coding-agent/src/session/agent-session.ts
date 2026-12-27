@@ -346,7 +346,7 @@ import {
 	isAskConsent,
 	maskAskConsent,
 } from "../tools/details/ask";
-import { isParentRequest, PARENT_REQUEST_ENTRY } from "./parent-request";
+import { isParentRequest, PARENT_REQUEST_ENTRY, type ParentRequest } from "./parent-request";
 import { recoverAskHtml } from "../tools/ask";
 import {
 	armIdleCloseForOwner,
@@ -5108,7 +5108,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return [...consents];
 			},
-			// The IRC bridge's own records, for the same reason.
+			// The harness's own records, for the same reason.
 			parentRequests: () =>
 				sinceClear().flatMap(entry =>
 					entry.type === "custom" && entry.customType === PARENT_REQUEST_ENTRY && isParentRequest(entry.data)
@@ -12077,6 +12077,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
 				fromExtension: options?.fromExtension,
+				typedRequest: options?.typedRequest,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -12159,6 +12160,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
 				fromExtension: options?.fromExtension,
+				typedRequest: options?.typedRequest,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -12179,6 +12181,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				now: true,
 			});
 		}
+		const typedRequest = this.#providerBoundary.obfuscateText(options?.typedRequest);
 		const message = options?.synthetic
 			? {
 					role: "developer" as const,
@@ -12186,12 +12189,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					attribution: promptAttribution,
 					timestamp: submittedAt,
 					synthetic: true,
+					...(typedRequest && { typedRequest }),
 					userInitiated: options?.userInitiated === true ? true : undefined,
 				}
 			: {
 					role: "user" as const,
 					content: userContent,
 					...(input.richText && { richText: input.richText }),
+					...(typedRequest !== undefined && { typedRequest }),
 					...(options?.fromExtension && { fromExtension: true as const }),
 					attribution: promptAttribution,
 					timestamp: submittedAt,
@@ -13354,7 +13359,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			richText: expanded.richText,
 			audios: options?.audios,
 			rawText: text,
-			onPromptQueued: options?.onPromptQueued,
+			onPromptQueued: queued => {
+				if (options?.parentRequest) {
+					const request: ParentRequest = {
+						text: this.#providerBoundary.obfuscateText(expanded.text) ?? expanded.text,
+						timestamp: submittedAt,
+					};
+					this.sessionManager.appendCustomEntry(PARENT_REQUEST_ENTRY, request);
+				}
+				options?.onPromptQueued?.(queued);
+			},
 		});
 		const tracked = preparing.then(
 			() => {},
@@ -13436,6 +13450,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			content.push(...normalizedImages);
 		}
 		this.#allowQueuedMessageDrainRetry();
+		const typedRequest = this.#providerBoundary.obfuscateText(options.typedRequest);
 		const directive: AgentMessage = {
 			role: "developer",
 			content,
@@ -13445,6 +13460,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// behind a busy turn): replay uses the marker to clear the preceding
 			// user's prompt anchor, matching the live agent_start clear.
 			synthetic: true,
+			...(typedRequest && { typedRequest }),
 		};
 		this.agent.followUp(directive);
 		options.onPromptQueued?.([directive]);
@@ -13567,6 +13583,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			liveControl?: boolean;
 			/** See {@link PromptOptions.fromExtension}. */
 			fromExtension?: boolean;
+			/** See {@link PromptOptions.typedRequest}. */
+			typedRequest?: string;
 			prependMessages?: readonly CustomMessage[];
 			/** Text the caller originally submitted, before slash/custom-command
 			 *  rewriting, prompt-template expansion, or `^model` mention substitution.
@@ -13744,9 +13762,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		timestamp: number,
 		rawText: string,
 		richText?: readonly RichTextPart[],
-		sender?: { liveControl?: boolean; fromExtension?: boolean },
+		sender?: { liveControl?: boolean; fromExtension?: boolean; typedRequest?: string },
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
+		const typedRequest = this.#providerBoundary.obfuscateText(sender?.typedRequest);
 		const userMessage: AgentMessage = {
 			role: "user",
 			content,
@@ -13754,6 +13773,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...(mode === "steer" && { steering: true }),
 			...(sender?.liveControl && { liveControl: true as const }),
 			...(sender?.fromExtension && { fromExtension: true as const }),
+			...(typedRequest !== undefined && { typedRequest }),
 			attribution,
 			timestamp,
 		};

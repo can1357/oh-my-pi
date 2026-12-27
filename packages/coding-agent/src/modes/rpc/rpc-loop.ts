@@ -64,9 +64,10 @@ export interface RpcLoopHooks {
 	 *
 	 * @param prompt the loop prompt
 	 * @param stale tells whether the loop left this iteration behind (off, abort, new prompt, session change)
+	 * @param typedRequest what of the prompt the user typed, when the rest is a command's template
 	 * @returns the send, or `null` when the build stopped because the iteration went stale
 	 */
-	prepare(prompt: string, stale: () => boolean): Promise<RpcLoopSend | null>;
+	prepare(prompt: string, stale: () => boolean, typedRequest?: string): Promise<RpcLoopSend | null>;
 }
 
 const LIMIT_REACHED = "Loop limit reached. Loop mode disabled.";
@@ -80,6 +81,8 @@ export class RpcLoopController {
 	#enabled = false;
 	#paused = false;
 	#prompt: string | undefined;
+	/** See `PromptOptions.typedRequest`; belongs to {@link #prompt}. */
+	#typedRequest: string | undefined;
 	#limit: LoopLimitRuntime | undefined;
 	#condition: LoopConditionConfig | undefined;
 	/** Transcript the loop belongs to; another transcript ends the loop. */
@@ -173,11 +176,13 @@ export class RpcLoopController {
 	 * @param text the prompt text, as the loop will re-send it
 	 * @param start starts the prompt; it calls `onReachedAgent` when the prompt reaches the agent, and `giveBack`
 	 *   when the host takes the prompt back from a queue after that
+	 * @param typedRequest what of `text` the user typed, when the rest is a command's template
 	 * @returns the prompt's own result
 	 */
 	capture(
 		text: string,
 		start: (onReachedAgent: () => void, giveBack: () => void) => Promise<boolean>,
+		typedRequest?: string,
 	): Promise<boolean> {
 		let undo: (() => void) | undefined;
 		const giveBack = (): void => {
@@ -185,7 +190,7 @@ export class RpcLoopController {
 			undo = undefined;
 		};
 		return start(() => {
-			undo = this.#capture(text);
+			undo = this.#capture(text, typedRequest);
 		}, giveBack).catch((error: unknown) => {
 			giveBack();
 			throw error;
@@ -253,10 +258,10 @@ export class RpcLoopController {
 	 * @param text the prompt that reached the agent
 	 * @returns how to give it back, or nothing when the loop did not take it
 	 */
-	#capture(text: string): (() => void) | undefined {
+	#capture(text: string, typedRequest: string | undefined): (() => void) | undefined {
 		if (!this.#enabled || this.#prompt !== undefined) return undefined;
 		const paused = this.#paused;
-		this.#setPrompt(text);
+		this.#setPrompt(text, typedRequest);
 		const generation = this.#generation;
 		return () => {
 			// Only while nothing changed the loop since it took the prompt.
@@ -268,8 +273,9 @@ export class RpcLoopController {
 		};
 	}
 
-	#setPrompt(prompt: string): void {
+	#setPrompt(prompt: string, typedRequest?: string): void {
 		this.#prompt = prompt;
+		this.#typedRequest = typedRequest;
 		this.#paused = false;
 		this.#sessionId = this.#session.sessionManager.getSessionId();
 		this.#invalidate();
@@ -416,7 +422,7 @@ export class RpcLoopController {
 		// Build the prompt (a skill reads its file), then send it once nothing else runs.
 		let send: RpcLoopSend | null;
 		try {
-			send = await this.#hooks.prepare(this.#prompt!, stale);
+			send = await this.#hooks.prepare(this.#prompt!, stale, this.#typedRequest);
 		} catch (error) {
 			// A failure of a build the loop already left behind (abort, new prompt, off) must not end the loop it is now.
 			if (stale()) return this.#drop(generation);

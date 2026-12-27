@@ -1,9 +1,10 @@
 import { assertExtensionEntryType } from "./reserved-entries";
 import type { SessionManager } from "./session-manager";
 
-/** `message` marked as an extension's when it is of a kind the tool guard could take for the user's request. */
+/** `message` as the tool guard cannot take it for the user's request: marked an extension's, or without the typed words. */
 function marked<T extends { role: string }>(message: T): T {
-	return message.role === "user" || message.role === "custom" ? { ...message, fromExtension: true } : message;
+	if (message.role === "user" || message.role === "custom") return { ...message, fromExtension: true };
+	return message.role === "developer" ? { ...message, typedRequest: undefined } : message;
 }
 
 /**

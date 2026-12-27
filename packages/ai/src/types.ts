@@ -1779,6 +1779,11 @@ export interface UserMessage {
 	liveControl?: true;
 	/** Text an extension sent: no proof the user asked for it. Never sent to the provider. */
 	fromExtension?: true;
+	/**
+	 * What the user typed into the slash command that built this message (`/ratchet`, `/guided-goal`); the rest of the
+	 * content is omp's template. Never sent to the provider.
+	 */
+	typedRequest?: string;
 	/** True when the provider delivered this steer into the response it was streaming (`response.steer`). Display-only; never sent. */
 	liveSteered?: boolean;
 	/** Timestamp of a client-side history rewrite represented by this message. */
@@ -1799,6 +1804,8 @@ export interface DeveloperMessage {
 	synthetic?: boolean;
 	/** True when the synthetic prompt was a deliberate operator action (`.`, `c` continue shortcut) rather than an automatic continuation — its timestamp is the turn's prompt time. */
 	userInitiated?: boolean;
+	/** See {@link UserMessage.typedRequest}. */
+	typedRequest?: string;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	/**

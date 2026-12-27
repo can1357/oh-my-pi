@@ -803,7 +803,8 @@ describe("InteractiveMode goal mode integration", () => {
 
 			expect(prompt).toHaveBeenCalledTimes(1);
 			const [text, promptOptions] = prompt.mock.calls[0]!;
-			expect(promptOptions).toEqual({ synthetic: true, images });
+			// The tool guard counts only the user's words as the request, not the template around them.
+			expect(promptOptions).toEqual({ synthetic: true, typedRequest: "automate flaky test triage", images });
 			// The rough objective rides inside the kickoff, which tells the agent to finish via `goal` op create.
 			expect(text).toContain("automate flaky test triage");
 			expect(text).toContain('op: "create"');
@@ -831,7 +832,7 @@ describe("InteractiveMode goal mode integration", () => {
 
 			expect(prompt).toHaveBeenCalledTimes(streaming ? 0 : 1);
 			expect(followUp).toHaveBeenCalledTimes(1);
-			expect(followUp.mock.calls[0]?.[2]).toEqual({ synthetic: true });
+			expect(followUp.mock.calls[0]?.[2]).toEqual({ synthetic: true, typedRequest: "ship it" });
 		});
 
 		it("refuses to start while goal mode is active, paused, or disabled", async () => {

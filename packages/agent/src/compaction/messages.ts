@@ -298,11 +298,13 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 
 	switch (message.role) {
 		case "user": {
-			const { richText: _richText, ...user } = message;
+			const { richText: _richText, typedRequest: _typedRequest, ...user } = message;
 			return { ...user, attribution: user.attribution ?? "user" };
 		}
-		case "developer":
-			return { ...message, attribution: message.attribution ?? "agent" };
+		case "developer": {
+			const { typedRequest: _typedRequest, ...developer } = message;
+			return { ...developer, attribution: developer.attribution ?? "agent" };
+		}
 		case "assistant":
 			return message;
 		case "toolResult": {

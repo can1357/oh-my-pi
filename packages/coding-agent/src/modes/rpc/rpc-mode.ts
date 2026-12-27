@@ -1838,11 +1838,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 		onNotice: (level, message) => output({ type: "notice", level, message, source: "loop" }),
 		onIterationDropped: () => void settleWatcher.check(),
-		prepare: async (prompt, stale) => {
+		prepare: async (prompt, stale, typedRequest) => {
 			// A skill loop prompt is built (its file read) before the send, so the send itself admits at once.
 			const invocation = resolveRpcSkillInvocation(session, prompt);
 			// A drop rejects, so the loop sees that no turn will follow.
-			if (!invocation) return () => session.prompt(prompt, { throwOnDrop: true });
+			if (!invocation) return () => session.prompt(prompt, { throwOnDrop: true, typedRequest });
 			// A build the loop left behind stops before rendering, which can write to the transcript.
 			const built = await buildRpcSkillPrompt(session, invocation, () => !stale());
 			if (built === "cancelled") return null;
@@ -2339,6 +2339,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			let images = command.images;
 			// The slash invocation a builtin rewrote into its prompt; queued-message matching keeps using it.
 			let typedText: string | undefined;
+			let typedRequest: string | undefined;
 			// Set when `/goal` holds goal continuation back for the first turn this prompt carries; released once
 			// that prompt is admitted or fails, or when no prompt follows.
 			let releaseGoalFirstTurn: (() => void) | undefined;
@@ -2465,6 +2466,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							}
 							typedText = text;
 							text = builtinResult.prompt;
+							typedRequest = builtinResult.typedRequest;
 						}
 					} finally {
 						releaseSettle();
@@ -2485,17 +2487,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					// A loop waiting for its prompt takes this one only once it reaches the agent:
 					// a prompt an extension or custom command handles locally is never repeated.
 					startPrompt: onPromptAdmitted =>
-						loopController.capture(text, (onPromptReachedAgent, giveBack) =>
-							session.prompt(text, {
-								images,
-								typedText,
-								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
-								onPromptAdmitted,
-								onPromptReachedAgent,
-								// A queued prompt the host takes back is no longer the loop prompt.
-								onPromptQueued: queued => promptResults.queued(ticket, queued, giveBack),
-								throwOnDrop: true,
-							}),
+						loopController.capture(
+							text,
+							(onPromptReachedAgent, giveBack) =>
+								session.prompt(text, {
+									images,
+									typedText,
+									typedRequest,
+									...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
+									onPromptAdmitted,
+									onPromptReachedAgent,
+									// A queued prompt the host takes back is no longer the loop prompt.
+									onPromptQueued: queued => promptResults.queued(ticket, queued, giveBack),
+									throwOnDrop: true,
+								}),
+							typedRequest,
 						),
 					results: promptResults,
 					onError: onPromptError(command.id, command.type),

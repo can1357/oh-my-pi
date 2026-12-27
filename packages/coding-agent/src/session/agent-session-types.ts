@@ -606,6 +606,8 @@ export interface PromptOptions {
 	toolChoice?: ToolChoice;
 	/** Send as a developer/system message instead of user. */
 	synthetic?: boolean;
+	/** The words of the text the user typed, where the rest is omp's template: the tool guard takes only these as a request. */
+	typedRequest?: string;
 	/** Whether this prompt is a deliberate user action. */
 	userInitiated?: boolean;
 	/** Explicit billing/initiator attribution. */
@@ -686,6 +688,8 @@ export interface FollowUpOptions {
 	audios?: AudioContent[];
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
+	/** See {@link PromptOptions.typedRequest}. */
+	typedRequest?: string;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/** Explicit billing/initiator attribution. */
@@ -706,6 +710,8 @@ export interface SteerOptions {
 	attribution?: MessageAttribution;
 	/** The `/live` voice server sent this text, not the user: the tool guard never takes it as a request. */
 	liveControl?: boolean;
+	/** The session's own parent agent sent this text: recorded for the tool guard as its request ({@link ParentRequest}). */
+	parentRequest?: boolean;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }

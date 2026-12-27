@@ -353,6 +353,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"error",
 		"question",
 		"customInput",
+		"typedRequest",
 		"preview",
 		"assignment",
 		"log",

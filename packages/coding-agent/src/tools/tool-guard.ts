@@ -340,7 +340,7 @@ export interface ToolGuardHost extends ToolGuardAgent {
 	mask(text: string): string;
 	/** The answers the built-in `ask` form recorded in the session's branch since the last `/clear`, oldest first. */
 	askConsents(): readonly AskConsent[];
-	/** The messages of the parent agent the session's IRC bridge recorded on the branch since the last `/clear`, oldest first. */
+	/** The messages of the parent agent the harness recorded on the session's branch since the last `/clear`, oldest first. */
 	parentRequests(): readonly ParentRequest[];
 	/** The plan the user approved last on the session's branch, before a `/clear` too, as the plan review recorded it. */
 	approvedPlan(): PlanApproval | undefined;
@@ -639,9 +639,21 @@ interface GuardRequest {
 	text(mask: Mask): string;
 }
 
+/**
+ * What the user typed of a command's kickoff (`/ratchet`), whose other text is omp's template: empty when they typed
+ * nothing, undefined for any other message.
+ */
+function typedRequest(message: AgentMessage): string | undefined {
+	return message.role === "user" || message.role === "developer" ? message.typedRequest : undefined;
+}
+
 /** `message` as a request of the user's; undefined when it is none. */
 function userRequest(message: AgentMessage): GuardRequest | undefined {
 	if (isInjected(message)) return undefined;
+	const typed = typedRequest(message);
+	if (typed !== undefined) {
+		return typed ? { timestamp: message.timestamp, text: mask => mask(typed) } : undefined;
+	}
 	if (!(operatorTitleText(message) ?? btwSteerRequest(message))) return undefined;
 	return {
 		timestamp: message.timestamp,
@@ -659,10 +671,11 @@ function userRequest(message: AgentMessage): GuardRequest | undefined {
 }
 
 /**
- * What the session asked for, oldest first: the user's own messages and the /btw steers the user sent; in a session with none (a
- * subagent), the assignment and step prompts its parent sent, and `parentRequests`, the bridge's records of the
- * parent's later messages. Harness-injected messages never count, nor steers sent into a subagent's run: its request
- * budget notice is one, and an extension can shape a message like a parent's.
+ * What the session asked for, oldest first: the user's own messages, the words typed into a command that sends a
+ * kickoff and the /btw steers the user sent; in a session with none (a subagent), the assignment and step prompts its
+ * parent sent, and `parentRequests`, the harness's records of the parent's later messages. Harness-injected messages
+ * never count, nor steers sent into a subagent's run: its request budget notice is one, and an extension can shape a
+ * message like a parent's.
  */
 function sessionRequests(
 	messages: readonly AgentMessage[],
@@ -671,7 +684,9 @@ function sessionRequests(
 	const own = messages.flatMap(message => userRequest(message) ?? []);
 	if (own.length > 0) return own;
 	const assigned = messages.flatMap((message): GuardRequest[] => {
-		if (!userRole(message) || isInjected(message) || message.steering || !textFromContent(message.content)) return [];
+		if (!userRole(message) || isInjected(message) || message.steering || typedRequest(message) !== undefined)
+			return [];
+		if (!textFromContent(message.content)) return [];
 		return [{ timestamp: message.timestamp, text: mask => maskedText(message.content, mask) }];
 	});
 	const later = parentRequests.map(({ text, timestamp }) => ({ timestamp, text: (mask: Mask) => mask(text) }));
@@ -709,7 +724,8 @@ function sessionEntry(message: AgentMessage, mask: Mask): string | undefined {
 	switch (message.role) {
 		case "user": {
 			if (isInjected(message)) return undefined;
-			const text = maskedText(message.content, mask);
+			const typed = typedRequest(message);
+			const text = typed === undefined ? maskedText(message.content, mask) : mask(typed);
 			if (!text) return undefined;
 			return `${message.attribution === "user" ? "user" : "agent message"}: ${clip(text, SESSION_USER_CHARS)}`;
 		}

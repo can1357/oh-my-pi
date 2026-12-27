@@ -493,7 +493,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handle: async (command, runtime) => {
 			if (!runtime.startGuidedGoal) return usage("Goal mode is not available in this mode.", runtime);
 			try {
-				return { prompt: await runtime.startGuidedGoal(command.args) };
+				return { prompt: await runtime.startGuidedGoal(command.args), typedRequest: command.args.trim() };
 			} catch (error) {
 				return usage(errorMessage(error), runtime);
 			}
@@ -747,7 +747,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handle: (command, runtime) => {
 			const armed = prepareRatchet(runtime.session, command.args);
 			if ("error" in armed) return usage(armed.error, runtime);
-			return { prompt: armed.kickoff };
+			return { prompt: armed.kickoff, typedRequest: command.args.trim() };
 		},
 		handleTui: async (command, runtime) => {
 			const { session } = runtime.ctx;
@@ -760,15 +760,16 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			// Same delivery as /guided-goal: the kickoff is a hidden developer message queued behind
 			// any in-flight run; the agent's batched `ask` is the first thing the user sees.
 			const images = runtime.input?.images?.length ? runtime.input.images : undefined;
+			const options = { synthetic: true, typedRequest: command.args.trim() };
 			if (session.isStreaming) {
-				await session.followUp(armed.kickoff, images, { synthetic: true });
+				await session.followUp(armed.kickoff, images, options);
 				return;
 			}
 			try {
-				await session.prompt(armed.kickoff, images ? { synthetic: true, images } : { synthetic: true });
+				await session.prompt(armed.kickoff, images ? { ...options, images } : options);
 			} catch (error) {
 				if (!(error instanceof AgentBusyError)) throw error;
-				await session.followUp(armed.kickoff, images, { synthetic: true });
+				await session.followUp(armed.kickoff, images, options);
 			}
 		},
 	},

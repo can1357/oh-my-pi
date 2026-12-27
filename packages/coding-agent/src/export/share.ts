@@ -405,6 +405,8 @@ function redactShareMessage(
 			return {
 				...message,
 				providerPayload: undefined,
+				// Its words are in the content too, redacted there.
+				typedRequest: undefined,
 				content: redactShareContent(o, message.content, sharedRegexSecretValues),
 			} as AgentMessage;
 		case "custom":
