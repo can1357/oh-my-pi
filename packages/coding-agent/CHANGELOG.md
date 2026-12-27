@@ -5,6 +5,7 @@
 ### Added
 
 - Extensions can veto the effective tool input after rewrites and host approval with `tool_call_final` ([#23878](https://github.com/can1357/oh-my-pi/pull/23878) by [@geibos](https://github.com/geibos)).
+
 ### Removed
 
 - Removed the `aside.holdLatest` setting: mid-turn asides and Tern `/btw` notes no longer stick to the bottom of the transcript.
