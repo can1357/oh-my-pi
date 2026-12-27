@@ -2511,21 +2511,28 @@ def _start_parent_watchdog() -> None:
     state. Poll ``os.getppid()`` instead and ``os._exit`` the moment we get
     reparented \u2014 covers POSIX hosts. Windows has no reliable ppid
     equivalent; there we still bail out on the next stdin read.
+
+    Cells run in this process and may monkeypatch shared modules, so the loop
+    waits on a private ``threading.Event`` and binds ``os.getppid`` and
+    ``os._exit`` once: a patched ``time.sleep`` (e.g. a no-op) would otherwise
+    turn the poll into a busy loop pinning a core.
     """
     if os.name != "posix":
         return
-    original_ppid = os.getppid()
+    getppid = os.getppid
+    exit_now = os._exit
+    original_ppid = getppid()
     if original_ppid <= 1:
         return
+    stop = threading.Event()  # never set; only a timer the user's cells cannot reach
 
     def watch() -> None:
-        while True:
+        while not stop.wait(10):
             try:
-                if os.getppid() != original_ppid:
-                    os._exit(0)
+                if getppid() != original_ppid:
+                    exit_now(0)
             except Exception:
                 return
-            time.sleep(10)
 
     thread = threading.Thread(target=watch, name="omp-parent-watchdog", daemon=True)
     thread.start()

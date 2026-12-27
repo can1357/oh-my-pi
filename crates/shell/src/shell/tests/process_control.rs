@@ -5,6 +5,17 @@ use super::*;
 #[cfg(unix)]
 use crate::sys::proc::{self, ProcInfo, ProcState};
 
+/// The system awk passes the full value to exit. Both `&&` and `wait`
+/// must see only its low byte.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn external_exit_status_uses_the_low_byte() {
+	let script =
+		"/usr/bin/awk 'BEGIN {exit 256}' && echo ok; /usr/bin/awk 'BEGIN {exit 264}' & wait $!";
+	let (result, output) = run_command_capture(script, None, None, CancelToken::default()).await;
+	assert_eq!((result.exit_code, output.as_str()), (Some(8), "ok\n"));
+}
+
 /// Every program a run starts, its children and each stage of a pipeline
 /// are the out-of-memory killer's first pick from their first instruction:
 /// none is left at the host's score, however fast it forks.

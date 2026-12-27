@@ -1,4 +1,4 @@
-import { batch } from "@oh-my-pi/pi-tui";
+import { batch, type JSXNode } from "@oh-my-pi/pi-tui";
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { LiveSessionController, type LiveSessionControllerOptions, type LiveTranscript } from "../../live/controller";
 import { spokenAssistantMessage } from "../../session/transcript/transcript-render-helpers";
@@ -11,12 +11,16 @@ import { canonicalKeyId } from "../../config/keybindings/key-id";
 import type { ExtensionLiveSession, ExtensionLiveStartOptions } from "../../extensibility/extensions/types";
 import {
 	cfgLiveInputDevice,
+	cfgLiveModel,
 	cfgLiveOutputDevice,
+	cfgLiveProvider,
 	cfgLiveSleepPrevention,
 	liveHostDeviceChoice,
 	resolveLiveVoice,
 } from "../../live/settings";
 import { listHostAudioDevices } from "../../live/devices";
+import { LIVE_VOICE_MODELS, liveModelPickerItems, type LiveVoiceModel } from "../../live/models";
+import { LIVE_MODEL } from "../../live/protocol";
 import { remoteAudioEndpoints } from "../../live/remote-audio";
 import {
 	type HostAudioDevices,
@@ -25,7 +29,10 @@ import {
 	liveDevicePickerItems,
 	liveRouteChange,
 } from "../../live/routes";
+import { hasCodexLogin } from "../../live/transport";
+import { peekStencilAuth } from "../../stencil/credential";
 import { LiveDevicePicker } from "../../ui/apps/live-visualizer/device-picker";
+import { LiveModelPicker } from "../../ui/apps/live-visualizer/model-picker";
 import type { LiveCallDevices } from "../../ui/apps/live-visualizer";
 import { bottomSheetView, firstOfKind } from "./selector-views";
 import { type PowerAssertionHandle, startPowerAssertion } from "../../session/power-assertion-backend";
@@ -198,6 +205,10 @@ export class LiveCommandController {
 					if (this.#visualizer !== visualizer) return;
 					visualizer.setDevices(routeDevices(route, listHostAudioDevices()));
 				},
+				onVoiceModel: model => {
+					if (this.#visualizer !== visualizer) return;
+					visualizer.setVoiceModel(LIVE_VOICE_MODELS[model].label);
+				},
 			},
 		};
 		let session: LiveSessionController;
@@ -282,6 +293,7 @@ export class LiveCommandController {
 				},
 				onToggleMute: () => this.#session?.toggleMute(),
 				onPickDevice: kind => this.#showDevicePicker(kind),
+				onPickModel: () => this.#showModelPicker(),
 				stopKeys,
 			}),
 		);
@@ -303,22 +315,80 @@ export class LiveCommandController {
 		}
 		const remote = remoteAudioEndpoints.state();
 		const { items, current } = liveDevicePickerItems(kind, listHostAudioDevices(), remote, route);
+		this.#showPicker("live-device", close =>
+			LiveDevicePicker({
+				kind,
+				items,
+				current,
+				onPick: id => {
+					close();
+					this.#pickDevice(session, kind, id);
+				},
+				onCancel: close,
+			}),
+		);
+	}
+
+	/** The live bar's voice model picker; a pick continues the call on that model. */
+	#showModelPicker(): void {
+		const session = this.#session;
+		const current = session?.voiceModel;
+		// No model to pick: the call is not up yet, or its server picks (the panel shows no button then).
+		if (!session || !current) return;
+		const { route } = session;
+		if (!route) {
+			this.#ctx.showStatus("This call's audio runs on the app that started it");
+			return;
+		}
+		const { authStorage } = this.#ctx.session.modelRegistry;
+		const items = liveModelPickerItems(route, {
+			codex: hasCodexLogin(authStorage),
+			stencil: peekStencilAuth(authStorage).status !== "missing",
+		});
+		this.#showPicker("live-model", close =>
+			LiveModelPicker({
+				items,
+				current,
+				onPick: model => {
+					close();
+					void this.#switchModel(session, model);
+				},
+				onCancel: close,
+			}),
+		);
+	}
+
+	/** Shows a live-bar picker: Tern places its own sheet, the terminal gets a bottom one. */
+	#showPicker(key: string, picker: (close: () => void) => JSXNode): void {
 		const handle = this.#ctx.shell.overlays.show(
 			() => {
-				const picker = LiveDevicePicker({
-					kind,
-					items,
-					current,
-					onPick: id => {
-						handle.close();
-						this.#pickDevice(session, kind, id);
-					},
-					onCancel: () => handle.close(),
-				});
-				return this.#ctx.shell.native() ? picker : bottomSheetView("live-device", picker);
+				const view = picker(() => handle.close());
+				return this.#ctx.shell.native() ? view : bottomSheetView(key, view);
 			},
 			{ focus: root => firstOfKind(root, "picker") },
 		);
+	}
+
+	/** Continues the call on `model`; later calls of this omp session start on it, the saved settings staying. */
+	async #switchModel(session: LiveSessionController, model: LiveVoiceModel): Promise<void> {
+		if (session.voiceModel === model) return;
+		try {
+			await session.switchModel(model);
+		} catch (cause) {
+			this.#showRefusal(session, cause);
+			return;
+		}
+		// Ended while it switched.
+		if (this.#session !== session) return;
+		const { provider, label } = LIVE_VOICE_MODELS[model];
+		cfgLiveProvider.override(this.#ctx.settings, provider);
+		if (model !== LIVE_MODEL) cfgLiveModel.override(this.#ctx.settings, model);
+		this.#ctx.showStatus(`Session-only voice model: ${label}. Set live.provider and live.model to keep it.`);
+	}
+
+	/** Shows why `session` refused a switch; a failed reconnect ended the call, whose end showed the error. */
+	#showRefusal(session: LiveSessionController, cause: unknown): void {
+		if (this.#session === session) this.#ctx.showError(toError(cause).message);
 	}
 
 	#pickDevice(session: LiveSessionController, kind: LiveDeviceKind, id: string): void {
@@ -334,8 +404,7 @@ export class LiveCommandController {
 		if (change.device !== undefined) {
 			(kind === "input" ? cfgLiveInputDevice : cfgLiveOutputDevice).set(this.#ctx.settings, change.device);
 		}
-		// A failed switch ends the call through onTerminal, which shows its error.
-		if (change.route) void session.switchRoute(change.route).catch(() => {});
+		if (change.route) void session.switchRoute(change.route).catch(cause => this.#showRefusal(session, cause));
 	}
 
 	#finish(session: LiveSessionController, error?: Error): void {

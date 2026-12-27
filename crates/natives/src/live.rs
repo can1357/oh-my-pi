@@ -1,23 +1,41 @@
-//! N-API bindings for the Codex live WebRTC peer.
+//! N-API bindings for live voice calls: the WebRTC peer, and the audio of a
+//! call the host carries over its own socket.
 //!
-//! The TypeScript host owns authenticated signaling and the sideband protocol;
+//! The TypeScript host owns authenticated signaling and the control protocol;
 //! the realtime peer, Opus media, and speaker playback live in
-//! `omp_voice::live`. This class adapts its callbacks to non-blocking
-//! threadsafe functions. The peer owns the microphone itself.
+//! `omp_voice::live`. These classes adapt its callbacks to non-blocking
+//! threadsafe functions. Both own the microphone themselves.
 
 use std::{path::PathBuf, sync::Arc};
 
 use napi::{
-	bindgen_prelude::Result,
+	bindgen_prelude::{Buffer, Result},
 	threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue},
 };
 use napi_derive::napi;
 use omp_voice::live::{
-	AudioProcessing, DEFAULT_OPEN_TIMEOUT_MS, LiveCallbacks, LiveOptions, LivePeerCore, OpusTocStats,
+	AudioProcessing, DEFAULT_OPEN_TIMEOUT_MS, LiveCallbacks, LiveOptions, LivePeerCore,
+	OpusTocStats, SocketAudioCallbacks, SocketAudioCore, SocketAudioOptions,
 };
 
 type StringCallback = ThreadsafeFunction<String, UnknownReturnValue>;
 type LevelsCallback = ThreadsafeFunction<LiveLevels, UnknownReturnValue>;
+type PacketCallback = ThreadsafeFunction<Buffer, UnknownReturnValue>;
+
+/// Processing stages from optional per-stage switches; unset keeps the
+/// default.
+fn audio_processing(
+	echo_cancellation: Option<bool>,
+	noise_suppression: Option<bool>,
+	auto_gain: Option<bool>,
+) -> AudioProcessing {
+	let defaults = AudioProcessing::default();
+	AudioProcessing {
+		echo_cancellation: echo_cancellation.unwrap_or(defaults.echo_cancellation),
+		noise_suppression: noise_suppression.unwrap_or(defaults.noise_suppression),
+		auto_gain:         auto_gain.unwrap_or(defaults.auto_gain),
+	}
+}
 
 /// One level report: RMS in `[0, 1]` over a 50 ms window.
 #[napi(object)]
@@ -284,22 +302,15 @@ impl LiveWebRtcPeer {
 		on_failure: StringCallback,
 		options: Option<LiveWebRtcPeerOptions>,
 	) -> Self {
-		let options = options.map_or_else(LiveOptions::default, |options| {
-			let defaults = AudioProcessing::default();
-			LiveOptions {
-				audio_dump_dir: options.audio_dump_dir.map(PathBuf::from),
-				input_device:   options.input_device_id,
-				output_device:  options.output_device_id,
-				processing:     AudioProcessing {
-					echo_cancellation: options
-						.echo_cancellation
-						.unwrap_or(defaults.echo_cancellation),
-					noise_suppression: options
-						.noise_suppression
-						.unwrap_or(defaults.noise_suppression),
-					auto_gain:         options.auto_gain.unwrap_or(defaults.auto_gain),
-				},
-			}
+		let options = options.map_or_else(LiveOptions::default, |options| LiveOptions {
+			audio_dump_dir: options.audio_dump_dir.map(PathBuf::from),
+			input_device:   options.input_device_id,
+			output_device:  options.output_device_id,
+			processing:     audio_processing(
+				options.echo_cancellation,
+				options.noise_suppression,
+				options.auto_gain,
+			),
 		});
 		Self {
 			inner: Arc::new(LivePeerCore::new(
@@ -382,5 +393,127 @@ impl Drop for LiveWebRtcPeer {
 				inner.close().await;
 			});
 		}
+	}
+}
+
+/// Optional `LiveSocketAudio` behavior.
+#[napi(object)]
+pub struct LiveSocketAudioOptions {
+	/// Speaker id from `listAudioDevices().outputs`; unset plays to the
+	/// system default. An unknown id fails `open` with an error naming it.
+	pub output_device_id:  Option<String>,
+	/// Microphone id from `listAudioDevices().inputs`; unset captures from
+	/// the system default. An unknown id fails `open` with an error naming it.
+	pub input_device_id:   Option<String>,
+	/// Cancel the speaker's echo in the microphone (AEC3). Default true.
+	pub echo_cancellation: Option<bool>,
+	/// Suppress stationary background noise. Default true.
+	pub noise_suppression: Option<bool>,
+	/// Adapt the microphone's digital gain toward a speech target (AGC2).
+	/// Default true.
+	pub auto_gain:         Option<bool>,
+}
+
+/// Microphone and speaker of a live call whose Opus packets travel over the
+/// host's own socket.
+///
+/// The microphone is processed as in `LiveWebRtcPeer` (echo cancellation,
+/// noise suppression, auto gain); received packets may arrive faster than
+/// real time and queue ahead of the speaker.
+#[napi]
+pub struct LiveSocketAudio {
+	inner: Arc<SocketAudioCore>,
+}
+
+#[napi]
+impl LiveSocketAudio {
+	/// Create idle call audio and register its callbacks, plus devices and
+	/// microphone processing. `onPacket` receives one 20 ms Opus packet
+	/// (48 kHz mono) of the processed microphone at a time, silence while
+	/// muted; `onLevels` reports as in `LiveWebRtcPeer`; `onFailure` fires at
+	/// most once, when the audio broke and only `close` is left to do.
+	#[napi(constructor)]
+	pub fn new(
+		#[napi(ts_arg_type = "(error: Error | null, packet: Buffer) => void")]
+		on_packet: PacketCallback,
+		#[napi(ts_arg_type = "(error: Error | null, levels: LiveLevels) => void")]
+		on_levels: LevelsCallback,
+		#[napi(ts_arg_type = "(error: Error | null, message: string) => void")]
+		on_failure: StringCallback,
+		options: Option<LiveSocketAudioOptions>,
+	) -> Self {
+		let options =
+			options.map_or_else(SocketAudioOptions::default, |options| SocketAudioOptions {
+				input_device:  options.input_device_id,
+				output_device: options.output_device_id,
+				processing:    audio_processing(
+					options.echo_cancellation,
+					options.noise_suppression,
+					options.auto_gain,
+				),
+			});
+		Self {
+			inner: Arc::new(SocketAudioCore::new(
+				SocketAudioCallbacks {
+					packet:  Box::new(move |packet| {
+						on_packet.call(Ok(Buffer::from(packet)), ThreadsafeFunctionCallMode::NonBlocking);
+					}),
+					levels:  Box::new(move |input, output| {
+						on_levels.call(
+							Ok(LiveLevels { input, output }),
+							ThreadsafeFunctionCallMode::NonBlocking,
+						);
+					}),
+					failure: Box::new(move |message| {
+						on_failure.call(Ok(message), ThreadsafeFunctionCallMode::NonBlocking);
+					}),
+				},
+				options,
+			)),
+		}
+	}
+
+	/// Open the microphone, then the speaker. Waits while the OS asks for
+	/// microphone permission; `close` cancels that wait. Rejects when a
+	/// device cannot be opened, when already open, and after `close`.
+	#[napi]
+	pub async fn open(&self) -> Result<()> {
+		self.inner.open().await.map_err(napi::Error::from_reason)
+	}
+
+	/// Decode one mono Opus packet of any duration and queue it for the
+	/// speaker. A malformed packet is skipped; packets before `open` resolves
+	/// and after `close` are ignored.
+	#[napi]
+	pub fn play(&self, packet: &[u8]) {
+		self.inner.play(packet);
+	}
+
+	/// Drop everything queued and not yet played, so the speaker goes quiet,
+	/// and return how many ms were dropped. The next packet starts a new
+	/// stream with a fresh decoder.
+	#[napi]
+	pub fn clear(&self) -> f64 {
+		self.inner.clear()
+	}
+
+	/// Audio queued and not yet played, in ms.
+	#[napi(getter)]
+	pub fn queued_ms(&self) -> f64 {
+		self.inner.queued_ms()
+	}
+
+	/// Send silence instead of the microphone while `muted`; capture and
+	/// echo cancellation keep running.
+	#[napi]
+	pub fn set_muted(&self, muted: bool) {
+		self.inner.set_muted(muted);
+	}
+
+	/// Stop and release the microphone and the speaker. Idempotent, and safe
+	/// before and during `open`, which then rejects.
+	#[napi]
+	pub async fn close(&self) {
+		self.inner.close().await;
 	}
 }
