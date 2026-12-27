@@ -108,6 +108,15 @@ function foldFloatingRejections(active: ActiveRun, result: RunResult, hooks: Run
 	return folded;
 }
 
+/** The process directory, or `undefined` once it is deleted. */
+function processCwd(): string | undefined {
+	try {
+		return process.cwd();
+	} catch {
+		return undefined;
+	}
+}
+
 export class WorkerCore {
 	#transport: Transport;
 	#runtime: JsRuntime | null = null;
@@ -277,6 +286,9 @@ export class WorkerCore {
 			sessionId: snapshot.sessionId,
 			localRoots: snapshot.localRoots,
 			packageRoot: snapshot.packageRoot,
+			// Only here does the process directory belong to the cells; elsewhere it is the host's.
+			extraGlobals:
+				this.#options.mode === "isolated" && this.#options.chdir ? { __omp_process_cwd__: processCwd } : undefined,
 		});
 		return this.#runtime;
 	}
