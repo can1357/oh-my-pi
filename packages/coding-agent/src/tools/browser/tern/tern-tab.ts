@@ -3739,22 +3739,21 @@ export class TernTab implements InProcessRunTab {
 				legend.push({ ...box, role: element?.role ?? "generic", name: element?.name });
 			}
 		}
-		let comparison: Buffer;
+		let comparison: Buffer | undefined;
 		let buffer: Buffer;
 		const scale = this.#viewport.deviceScaleFactor ?? 1;
 		try {
 			const capture = { selector: opts.selector, fullPage: opts.fullPage, scale };
-			comparison = await this.captureBytes({ ...capture, format: "png" }, frame);
-			buffer =
-				format === "png"
-					? comparison
-					: await this.captureBytes({ ...capture, format, quality: opts.quality }, frame);
+			if (changeDetection && format !== "png") {
+				comparison = await this.captureBytes({ ...capture, format: "png" }, frame);
+			}
+			buffer = await this.captureBytes({ ...capture, format, quality: opts.quality }, frame);
 		} finally {
 			if (annotation) await this.#kit("removeOverlay", [annotation.token]).catch(() => undefined);
 		}
 		let change: ScreenshotChangeResult | undefined;
 		if (changeDetection) {
-			change = await this.#screenshotHistory.record(screenshotScope(opts), comparison, threshold);
+			change = await this.#screenshotHistory.record(screenshotScope(opts), comparison ?? buffer, threshold);
 			if (!change.changed) return change;
 		}
 		const dest = await emitScreenshot(

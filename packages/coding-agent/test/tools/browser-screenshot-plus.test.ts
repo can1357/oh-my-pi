@@ -69,6 +69,10 @@ button { margin: 80px; width: 180px; height: 60px; }
 			);
 			expect(first).toMatchObject({ changed: true, revision: 1 });
 			expect(staticCapture).toEqual({ changed: false, revision: 1, pixelChangeRatio: 0 });
+			const unchangedJpeg = browserValue<ChangeResult>(
+				await tab.call("screenshot", { format: "jpeg", threshold: 0, silent: true }),
+			);
+			expect(unchangedJpeg).toEqual(staticCapture);
 			const baselinePath = browserValue<string>(await tab.call("screenshot", { format: "png", silent: true }));
 
 			await tab.call("evaluate", "document.querySelector('#change').style.background = '#e62929'");
@@ -102,9 +106,17 @@ button { margin: 80px; width: 180px; height: 60px; }
 			expect(suppressed.pixelChangeRatio).toBeGreaterThan(0);
 			expect(suppressed.pixelChangeRatio).toBeLessThan(0.1);
 
-			const jpegPath = browserValue<string>(
-				await tab.call("screenshot", { format: "jpeg", quality: 75, silent: true }),
+			// Scrolling can invalidate the selector without detaching the element being captured.
+			await tab.call(
+				"evaluate",
+				`const target = document.querySelector("#change");
+target.style.top = "3000px";
+addEventListener("scroll", () => { target.className = "seen"; }, { once: true });`,
 			);
+			const jpegPath = browserValue<string>(
+				await tab.call("screenshot", { selector: "#change:not(.seen)", format: "jpeg", quality: 75, silent: true }),
+			);
+			expect(browserValue(await tab.call("evaluate", `document.querySelector("#change").className`))).toBe("seen");
 			expect(jpegPath.endsWith(".jpg")).toBe(true);
 			const jpeg = await fs.readFile(jpegPath);
 			expect([...jpeg.subarray(0, 2)]).toEqual([0xff, 0xd8]);

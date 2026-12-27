@@ -4393,27 +4393,26 @@ export class WorkerCore {
 			parseAriaRefSelector(selector) !== null
 				? await this.#resolveAriaRef(selector)
 				: asElementHandle(await untilAborted(signal, () => page.$(normalizeSelector(selector))));
-		let captured: { comparison: PageCapture; image: PageCapture };
+		let comparison: PageCapture | undefined;
+		let image: PageCapture;
 		try {
-			captured = await whileDrawing(page, signal, async () => {
-				const comparison = await captureScreenshotBuffer(page, opts, signal, resolveSelector, "png");
-				const image =
-					captureFormat === "png"
-						? comparison
-						: await captureScreenshotBuffer(page, opts, signal, resolveSelector, captureFormat);
-				return { comparison, image };
+			image = await whileDrawing(page, signal, async () => {
+				if (changeDetection && captureFormat !== "png") {
+					comparison = await captureScreenshotBuffer(page, opts, signal, resolveSelector, "png");
+				}
+				return captureScreenshotBuffer(page, opts, signal, resolveSelector, captureFormat);
 			});
 		} finally {
 			await cleanupAnnotations();
 		}
-		const { comparison, image } = captured;
 		const area = screenshotArea(opts);
 		if (image.stale) this.#notice(staleCaptureNotice(area));
 		let changeResult: ScreenshotChangeResult | undefined;
 		if (changeDetection) {
+			const png = comparison ?? image;
 			// A stale capture shows the viewport, so it is compared with captures of that.
-			const scope = screenshotScope(comparison.stale ? {} : opts);
-			changeResult = await this.#screenshotHistory.record(scope, comparison.bytes, threshold);
+			const scope = screenshotScope(png.stale ? {} : opts);
+			changeResult = await this.#screenshotHistory.record(scope, png.bytes, threshold);
 			if (!changeResult.changed) return changeResult;
 		}
 		const dest = await emitScreenshot(
