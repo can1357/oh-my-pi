@@ -125,10 +125,10 @@ import {
 	AUTO_THINKING,
 	assertModelFitsTaskEffortCeiling,
 	capEffortCeilingAtParent,
-	clampThinkingLevelToCeiling,
 	effortCeilingFor,
 	prewalkWouldBeNoop,
 	resolveTaskEffortLevel,
+	resolveThinkingLevelForModelWithinCeiling,
 	type TaskEffort,
 	type ThinkingLevelCeiling,
 } from "../thinking/levels";
@@ -5993,9 +5993,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				options.effort !== undefined && !perCallLevel
 					? resolveTaskEffortLevel(model, options.effort, modelEffortCeiling)
 					: undefined;
+			const resolveSpawnLevel = (level: ConfiguredThinkingLevel | undefined) =>
+				resolveThinkingLevelForModelWithinCeiling(model, level, modelEffortCeiling) ?? level;
 			const explicitLevel =
 				explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING
-					? clampThinkingLevelToCeiling(model, resolvedThinkingLevel, modelEffortCeiling)
+					? resolveSpawnLevel(resolvedThinkingLevel)
 					: resolvedThinkingLevel;
 			if (model) {
 				const displayLevel = effortLevel ?? (explicitThinkingLevel ? explicitLevel : undefined);
@@ -6015,9 +6017,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					? ThinkingLevel.Off
 					: (effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel)));
 			const effectiveThinkingLevel =
-				selectedThinkingLevel === AUTO_THINKING
-					? selectedThinkingLevel
-					: clampThinkingLevelToCeiling(model, selectedThinkingLevel, modelEffortCeiling);
+				selectedThinkingLevel === AUTO_THINKING ? selectedThinkingLevel : resolveSpawnLevel(selectedThinkingLevel);
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
 			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening
