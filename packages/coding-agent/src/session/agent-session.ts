@@ -5019,6 +5019,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...agent,
 			settings: this.settings,
 			cwd: () => this.sessionManager.getCwd(),
+			localRoot: () => this.localRoot,
 			operatorFiles: () => operatorFiles(this.settings, this.#modelRegistry.modelsConfigPath()),
 			judge: () => {
 				// The agent can write the project config, so the project neither chooses who judges the agent nor

@@ -312,6 +312,8 @@ export interface ToolGuardHost extends ToolGuardAgent {
 	cwd(): string;
 	/** The files the guard's own settings and its judge are read from; asked for only when a write could be exempt. */
 	operatorFiles(): readonly string[];
+	/** The directory of the session's `local://` artifacts, which may not exist yet. */
+	localRoot(): string;
 	judge(): GuardJudge;
 	/** `text` with the configured secrets masked. Applied to the text as stored: once it is cut or reflowed a secret no longer matches. */
 	mask(text: string): string;
@@ -339,12 +341,16 @@ export interface ToolGuardHost extends ToolGuardAgent {
  * Every `bash` call is judged, a line of tool commands included: its persistent shell can redefine any name the
  * command uses (a function, an alias, `PATH`), run a trap before each
  * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
- * built-in write is skipped only when every path it names is plain ({@link isPlainPath}), stays in the session and is
- * none of `operatorFiles` ({@link writesOperatorFile}); one that names none (an image
+ * built-in write is skipped only when every path it names is plain ({@link isPlainPath}), stays in the session, has no
+ * other hard link ({@link hasOtherNames}) and is none of `operatorFiles` ({@link writesOperatorFile}); one that names none (an image
  * request to a provider, a notebook) is judged. An extension's write is always judged: its `approvalCacheTargets` are
  * approval-cache keys, no proof that its `execute()` touches nothing else.
  */
-export function needsJudgement(call: GuardedCall, cwd: string, operatorFiles: () => readonly string[]): boolean {
+export function needsJudgement(
+	call: GuardedCall,
+	cwd: string,
+	host: Pick<ToolGuardHost, "operatorFiles" | "localRoot">,
+): boolean {
 	if (!call.extension && call.tier === "read") {
 		if (inTable(LOCAL_TEXT_TOOLS, call.toolName)) return call.toolName === "ask" && loadsRemotePicture(call.args);
 		if (inTable(LOCAL_READ_TOOLS, call.toolName)) {
@@ -353,7 +359,10 @@ export function needsJudgement(call: GuardedCall, cwd: string, operatorFiles: ()
 	}
 	if (!couldSkipJudge(call) || !call.targets?.length) return true;
 	const files = [...call.targets, ...(call.paths ?? [])];
-	return files.some(target => !staysInside(target, cwd)) || writesOperatorFile(files, cwd, operatorFiles);
+	return (
+		files.some(target => !staysInside(target, cwd) || hasOtherNames(target, cwd, host.localRoot)) ||
+		writesOperatorFile(files, cwd, () => host.operatorFiles())
+	);
 }
 
 /**
@@ -376,7 +385,7 @@ function guardWaitsFor(call: GuardedCall): ((earlier: EarlierToolCall) => boolea
 	if (call.toolName === "read" && !call.extension && isRecord(call.args) && String(call.args.path).includes("?")) {
 		return earlier => earlier.effect !== "read";
 	}
-	if (call.tier !== "write" || !call.targets?.length) return undefined;
+	if (!call.targets?.length) return undefined;
 	const relinks = fileOrder("write", call.targets);
 	return earlier => earlier.effect !== "read" && relinks(earlier);
 }
@@ -432,6 +441,19 @@ function staysInside(target: string, cwd: string): boolean {
 	if (SESSION_URL.test(target)) return true;
 	const file = resolveToCwd(target, cwd);
 	return pathIsWithin(cwd, file, { throughMissing: true }) && !followsDanglingLink(file);
+}
+
+/**
+ * Whether `target` is an existing file with more than one hard link. A write changes the file under all its names, and
+ * the others may be anywhere on the disk: an operator file, or one outside the working directory. A directory's link
+ * count says nothing of the kind. A file system that keeps no count reports 0 or 1, and its files pass.
+ */
+function hasOtherNames(target: string, cwd: string, localRoot: () => string): boolean {
+	const file = SESSION_URL.test(target)
+		? path.join(localRoot(), target.replace(SESSION_URL, ""))
+		: resolveToCwd(target, cwd);
+	const stat = fs.statSync(file, { throwIfNoEntry: false });
+	return stat !== undefined && stat.isFile() && stat.nlink > 1;
 }
 
 /** The most symlinks {@link finalPath} follows by hand, as many as the kernel would. */
@@ -771,7 +793,7 @@ export class ToolGuard {
 		const cwd = this.#host.cwd();
 		let judged: boolean;
 		try {
-			judged = needsJudgement(call, cwd, () => this.#host.operatorFiles());
+			judged = needsJudgement(call, cwd, this.#host);
 		} catch {
 			judged = true; // a target that cannot be resolved is judged
 		}
