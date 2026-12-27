@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- The snapcompact adapter omits the unused additional-focus block instead of sending raw template tags in benchmark handoffs ([#24353](https://github.com/can1357/oh-my-pi/issues/24353)).
+- Fixed an issue where raw template tags appeared in snapcompact benchmark handoffs when no additional focus was specified ([#24353](https://github.com/can1357/oh-my-pi/issues/24353)).
 
 ## [19.8.9] - 2026-12-22
 
