@@ -114,11 +114,12 @@ const CONSENT_CHARS = 1000;
 const PLAN_CHARS = 12_000;
 
 /**
- * Built-in read-tier tools whose calls stay on this machine unless an argument names a target elsewhere: files and the
- * language server. Any other read outside {@link LOCAL_TEXT_TOOLS} (`web_search`, `find`'s query to a judge model,
- * `recall`, MCP and extension tools) sends its arguments elsewhere and is judged.
+ * Built-in read-tier tools whose calls stay on this machine and run no project code unless an argument names a target
+ * elsewhere. Any other read outside {@link LOCAL_TEXT_TOOLS} is judged: `web_search`, `find`'s query to a judge model,
+ * `recall`, MCP and extension tools send their arguments elsewhere, and `lsp` runs the project's checkers
+ * (`cargo check` runs `build.rs`) and starts the servers its `lsp.json` names.
  */
-const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp");
+const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep");
 /**
  * Built-in read-tier tools whose arguments are text for the user, the parent agent or the harness: the session's
  * questions, todo list, waits, checkpoints, rewind reports, turns and thoughts. A URL in that text is data, never fetched, except a
@@ -130,7 +131,8 @@ const FILE_WRITE_TOOLS = wordTable("write edit");
 /**
  * URL schemes that resolve on this machine without running anything; any other (`https://`, `ssh://`, `issue://`,
  * `mcp://`) leaves it, `git://` runs git, which runs the repository's configured hooks (fsmonitor, filters), and
- * `vault://` runs the Obsidian CLI.
+ * `vault://` runs the Obsidian CLI. A `skill://` URL no loaded skill owns can reach an MCP server, but only one that
+ * already advertises exactly that URL, so the read tells it nothing new.
  */
 const LOCAL_URL_SCHEMES = wordTable(
 	"local file skill rule memory agent history session proc cfg security attachment help omp conflict",

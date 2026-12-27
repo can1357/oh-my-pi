@@ -995,18 +995,8 @@ describe("tool guard", () => {
 		);
 		// A new read tool is judged until it is shown to keep its calls local and added here and in the guard.
 		// `bash` is never exempt: a line of tool commands still runs in the session's shell, whose traps run first.
-		expect(exempt).toEqual([
-			"read",
-			"ast_grep",
-			"ask",
-			"glob",
-			"grep",
-			"lsp",
-			"checkpoint",
-			"rewind",
-			"wait",
-			"todo",
-		]);
+		// Nor is `lsp`: its diagnostics run the project's checkers, and any action can start a server the project defines.
+		expect(exempt).toEqual(["read", "ast_grep", "ask", "glob", "grep", "checkpoint", "rewind", "wait", "todo"]);
 	});
 
 	it("judges a delegation against the parent's own requests", async () => {
