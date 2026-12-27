@@ -18452,7 +18452,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// A run still open is closed only once the target is loaded; its time so far belongs to this session,
 			// also after a rollback.
-			if (this.sessionManager.saveActiveTime()) await this.sessionManager.flush();
+			this.sessionManager.saveActiveTime();
+			await this.sessionManager.flush();
 			previousSessionState = this.sessionManager.captureState();
 			// The file may be reloaded at the same path with a different latest contract (or the
 			// switch rolled back via restoreState); re-read it on the next model call either way.
