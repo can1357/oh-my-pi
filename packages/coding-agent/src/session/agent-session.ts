@@ -8021,7 +8021,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// armed request; the branch now on screen says what its own replies cached.
 		const live = confirmed !== undefined && change?.kind !== "history";
 		// The warmer sees only its own requests and the conversation's; side turns are read off the branch.
-		const observed = live ? this.#branchPromptCacheObservation() : undefined;
+		// The branch records no upstream, so its side turns speak only for the newest entry, not `own`.
+		const observed = live && !own ? this.#branchPromptCacheObservation() : undefined;
 		const sideReadAt =
 			observed?.reply.provider === confirmed?.model.provider && observed?.reply.model === confirmed?.model.id
 				? (observed?.warmedAt ?? 0)

@@ -356,6 +356,28 @@ describe("AgentSession prompt-cache status", () => {
 			expect(session.sessionManager.getEntries().some(entry => entry.type === "model_usage")).toBe(false);
 		});
 
+		it("keeps a model's own entry expiring after a side turn on another upstream of it", () => {
+			const pinned = (upstream: string) => {
+				const base = getBundledModel("openrouter", "anthropic/claude-sonnet-4.5") as Model<"openai-completions">;
+				const compat = { ...base.compat, openRouterRouting: { only: [upstream] } };
+				return { ...base, promptCache: { short: 300 }, compat } as Model;
+			};
+			const turn = (upstream: string) => {
+				model = pinned(upstream);
+				session.agent.setModel(model);
+				append(usage({ cacheWrite: 50_000 }));
+				return send();
+			};
+			const sentAt = turn("anthropic");
+			vi.advanceTimersByTime(60_000);
+			turn("amazon-bedrock");
+			vi.advanceTimersByTime(180_000);
+			recordSideTurn(usage({ cacheRead: 50_000 }));
+
+			session.agent.setModel(pinned("anthropic"));
+			expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
+		});
+
 		it("reports a model's own entry after a switch to another model and back", () => {
 			const sentAt = send();
 			vi.advanceTimersByTime(10_000);
