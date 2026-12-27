@@ -2475,17 +2475,24 @@ impl Shell {
 		true
 	}
 
-	/// Add to `hits` (indices of signalled vprocs, left sorted) the nested
-	/// shells that hit vprocs stand for ([`stands_for_nested`]), and return
-	/// those vprocs' indices with their shells: a signal aimed at one (`kill
-	/// $!` of `bash -c … &`) is its shell's, as a signal to a process is
-	/// what it `exec`'d's.
-	fn nested_stand_ins(&self, hits: &mut Vec<usize>) -> Vec<(usize, Vpid)> {
+	/// Add the shells represented by signalled vprocs to `hits` and return
+	/// the wrapper indices with their shell pids. A numeric signal also
+	/// follows the wrapper of `( … ) &`; job signals already reach the body.
+	fn signal_stand_ins(&self, hits: &mut Vec<usize>, target: SigTarget) -> Vec<(usize, Vpid)> {
+		let numeric = matches!(target, SigTarget::Vpid(_));
 		let mut stand_ins = Vec::new();
 		let mut at = 0;
 		while let Some(&i) = hits.get(at) {
 			at += 1;
-			if let Some(shell) = stands_for_nested(&self.procs[i])
+			let p = &self.procs[i];
+			let shell = stands_for_nested(p).or_else(|| {
+				if numeric {
+					stands_for_async_subshell(p)
+				} else {
+					None
+				}
+			});
+			if let Some(shell) = shell
 				&& let Some(j) = self.procs.iter().position(|p| p.vpid == shell)
 			{
 				if !hits.contains(&j) {
@@ -2675,7 +2682,7 @@ impl Shell {
 		if unit.is_none() {
 			self.callout_trees(&mut hits);
 		}
-		let stand_ins = self.nested_stand_ins(&mut hits);
+		let stand_ins = self.signal_stand_ins(&mut hits, target);
 		// Vprocs this signal stopped or continued (job states follow).
 		let mut changed: Vec<(Vpid, Option<Signal>)> = Vec::new();
 		for &i in hits.iter().rev() {
@@ -3159,6 +3166,55 @@ fn transparent(p: &Vproc, children: bool) -> Option<bool> {
 		},
 		_ => None,
 	}
+}
+
+/// The explicit subshell of `( … ) &`. Bash forks once here; the engine's
+/// async wrapper has the job PID, but the foreground child runs its code.
+/// A subshell within a larger async body is a separate process, not an alias.
+fn stands_for_async_subshell(p: &Vproc) -> Option<Vpid> {
+	use ir::{Opcode, SpawnKind};
+
+	let [frame] = p.frames.as_slice() else {
+		return None;
+	};
+	let unit = frame.unit.as_ref()?;
+	let &[(child, None)] = frame.scratch.as_ref()?.children.as_slice() else {
+		return None;
+	};
+	let (op, prefix) = unit.ops.get(..=frame.pc as usize)?.split_last()?;
+	if op.code != Opcode::Spawn {
+		return None;
+	}
+	let subshell = unit.spawns.get(op.a as usize)?;
+	if subshell.kind != SpawnKind::Subshell {
+		return None;
+	}
+	// The wrapper must start at `[TimeStart] [Redir] Enter Spawn`. In
+	// particular, another command or an enclosing brace group adds ops.
+	let (enter, mut prefix) = prefix.split_last()?;
+	if enter.code != Opcode::Enter {
+		return None;
+	}
+	for code in [Opcode::Redir, Opcode::TimeStart] {
+		if let Some((op, rest)) = prefix.split_last()
+			&& op.code == code
+		{
+			prefix = rest;
+		}
+	}
+	let background = prefix.last().filter(|op| op.code == Opcode::Spawn)?;
+	let background = unit.spawns.get(background.a as usize)?;
+	if background.kind != SpawnKind::Background {
+		return None;
+	}
+	// Only cleanup and pipeline modifiers may follow the subshell body.
+	let tail = unit
+		.ops
+		.get(subshell.end as usize..background.end as usize - 1)?;
+	tail
+		.iter()
+		.all(|op| matches!(op.code, Opcode::Leave | Opcode::PopRedir | Opcode::Not | Opcode::TimeEnd))
+		.then_some(child)
 }
 
 /// The nested shell `p` stands for, when a terminating signal to `p` is that

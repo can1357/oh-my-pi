@@ -9,7 +9,9 @@ use strum::IntoEnumIterator;
 
 use super::{Ctx, R, done};
 use crate::bash::{
-	ControlHandle, Platform, SigTarget, Signal, Vpid, diag::Diag, vm::proc::JobState,
+	ControlHandle, Platform, SigTarget, Signal, Vpid,
+	diag::Diag,
+	vm::{ProcState, proc::JobState},
 };
 
 /// What `kill` sends.
@@ -156,10 +158,8 @@ pub(super) fn target(
 		};
 		let job = ctx.vp.jobs.get_mut(number).ok_or(TargetError::NoSuchJob)?;
 		if matches!(job.state, JobState::Done(_))
-			|| matches!(
-				ctx.k.proc_state(ctx.cx.store, job.vpid),
-				Some(crate::bash::vm::ProcState::Exited(_))
-			) {
+			|| matches!(ctx.k.proc_state(ctx.cx.store, job.vpid), Some(ProcState::Exited(_)))
+		{
 			return Err(TargetError::NoSuchJob);
 		}
 		// bash `kill_pid`: continuing a stopped job by `kill` acts like `bg`
@@ -182,14 +182,12 @@ pub(super) fn target(
 		.ok()
 		.filter(|&p| p > 0)
 		.map(|p| ctx.k.pid_owner(p).unwrap_or_else(|| ctx.vp.vpid_of(p)));
-	let live = named.filter(|&v| {
-		let st = ctx.k.proc_state(ctx.cx.store, v);
-		// `$!` of a job disowned before the scheduler adopted it is known
-		// only by `$!` (as `wait`'s `is_child`).
-		(ctx.vp.jobs.by_vpid(v).is_some()
-			|| st == Some(crate::bash::vm::ProcState::Running)
-			|| (st.is_none() && ctx.vp.last_bg.is(v)))
-			&& !matches!(st, Some(crate::bash::vm::ProcState::Exited(_)))
+	let live = named.filter(|&v| match ctx.k.proc_state(ctx.cx.store, v) {
+		Some(ProcState::Running) => true,
+		Some(ProcState::Exited(_)) => false,
+		// `$!` can name a job before the scheduler adopts it, but it can
+		// also outlive the proc record after `wait` collects the status.
+		None => ctx.k.spawned.iter().any(|p| p.vpid == v),
 	});
 	match u32::try_from(pid) {
 		Ok(p) if p > 0 && p == ctx.k.shell_pid => Ok(Some(SigTarget::Vpid(Vpid(base)))),

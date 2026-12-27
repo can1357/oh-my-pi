@@ -102,6 +102,50 @@ fn kill_numbered_job_terminates_its_pipeline_after_snapshot() {
 	}
 }
 
+// Killing the wrapper alone reports the right wait status while the body
+// of the subshell continues to execute.
+#[test]
+fn kill_by_pid_stops_a_running_background_subshell() {
+	for (signal, status) in [("", 143), ("-KILL", 137)] {
+		let mut host = FakeHost::new();
+		host.countdown("hold", 100, 0);
+		host.countdown("delay", 4, 0);
+		host.countdown("finish", 200, 0);
+		let script = format!(
+			"( echo ready; hold; echo leaked ) & p=$!; delay;
+			kill -0 \"$p\" && kill {signal} \"$p\" || exit 1
+			wait \"$p\"; echo wait=$?
+			kill \"$p\"; echo retry=$?
+			finish"
+		);
+		let result = run_script(host, script.as_bytes(), &[], Fault::None);
+		assert_eq!(result.status, 0, "{signal}: {:?}", result.stderr);
+		assert_eq!(result.stdout, format!("ready\nwait={status}\nretry=1\n").as_bytes());
+		assert!(String::from_utf8_lossy(&result.stderr).contains("No such process"));
+	}
+}
+
+// A foreground subshell inside a compound job has a PID of its own in
+// Bash. Killing the parent PID must not also kill that child.
+#[test]
+fn kill_by_pid_does_not_target_a_separate_subshell() {
+	let mut host = FakeHost::new();
+	host.countdown("hold", 100, 0);
+	host.countdown("delay", 4, 0);
+	host.countdown("finish", 200, 0);
+	let result = run_script(
+		host,
+		b"{ ( echo ready; hold; echo survived ); } & p=$!; delay
+		kill \"$p\" || exit
+		wait \"$p\"; echo wait=$?
+		finish",
+		&[],
+		Fault::None,
+	);
+	assert_eq!(result.status, 0);
+	assert_eq!(result.stdout, b"ready\nwait=143\nsurvived\n");
+}
+
 #[test]
 fn kill_signals_root_from_a_background_vproc() {
 	let result = run_script(
