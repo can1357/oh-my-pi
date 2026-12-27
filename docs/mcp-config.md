@@ -518,6 +518,8 @@ omp --only-mcp cauldron,project
 
 The list matches server names after discovery, so a same-named entry from a higher-priority source still wins. `disabledServers`, `enabled: false`, and `mcp.enableProjectConfig: false` still apply to the named servers. A name no source defines is skipped silently. Mounted servers (`o2ctl mcp mount`) are not affected, and servers added with `/mcp add` during a scoped session load only if their name is listed.
 
+`--no-mcp` turns MCP off for the whole run: no discovered, ACP client-declared, or `mcp.acpServers` servers connect, and the `mcp://` guidance stays out of the system prompt. It cannot be combined with `--only-mcp`.
+
 ## On-disk servers in ACP sessions
 
 `omp acp` sessions load only the MCP servers the ACP host passes in `session/new.mcpServers`; on-disk configs are not discovered. To use on-disk servers with a host that cannot pass them, name them in `mcp.acpServers`, for example in a `--config` overlay the host's launch command passes:

@@ -175,7 +175,9 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 	};
 }
 
-type InitContract = Partial<Omit<SessionInitEntry, keyof SessionEntryBase | "type" | "systemPrompt">>;
+type InitContract = Partial<Omit<SessionInitEntry, keyof SessionEntryBase | "type" | "systemPrompt">> & {
+	systemPrompt?: string[];
+};
 
 async function createPersistedSession(cwd: string, init: InitContract = {}): Promise<string> {
 	const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
@@ -194,6 +196,7 @@ async function createPersistedSession(cwd: string, init: InitContract = {}): Pro
 }
 
 interface ReviveOwnerOptions {
+	enableMCP?: boolean;
 	extensionRoots?: () => EffectiveExtensionRoots;
 	preparedExtensions?: readonly PreparedExtension[];
 	/** The root's `allowRestrictedExtensionTools` policy. */
@@ -230,6 +233,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 		modelRegistry: owner.modelRegistry ?? ({ authStorage: {} } as ModelRegistry),
 		settings: owner.settings ?? Settings.isolated(),
 		enableLsp: true,
+		enableMCP: owner.enableMCP,
 		eventBus: owner.eventBus,
 	});
 }
@@ -549,6 +553,32 @@ describe("persisted subagent revival", () => {
 		await revivePersisted({ mcpServers: ["alpha"] });
 		expect(scoped.options).toMatchObject({ enableMCP: true, mcpServers: ["alpha"] });
 		expect(scoped.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__alpha_read"]);
+	});
+
+	it("respects the current run's --no-mcp even when the saved child had MCP access", async () => {
+		MCPManager.setInstance(fakeMcpManager(() => [{ name: "mcp__alpha_read", label: "alpha/read" }]));
+		const revived = stubCreate();
+		await revivePersisted({}, { enableMCP: false });
+		expect(revived.options?.enableMCP).toBe(false);
+		expect([revived.options?.mcpManager, revived.options?.mcpTools]).toEqual([undefined, undefined]);
+	});
+
+	it("drops saved mcp:// guidance from a cold-revived prompt under --no-mcp", async () => {
+		const prompt =
+			"# Internal URLs\n- file:// files\n- mcp://<uri>: MCP resource. Bare mcp:// lists every connected server's resources and URI templates.";
+		const systemPromptText = (options?: CreateAgentSessionOptions): string => {
+			const supplied = options?.systemPrompt;
+			const raw = typeof supplied === "function" ? supplied([]) : supplied;
+			const blocks: string[] = Array.isArray(raw) ? raw : raw ? [raw] : [];
+			return blocks.join("\n");
+		};
+		const disabled = stubCreate();
+		await revivePersisted({ systemPrompt: [prompt] }, { enableMCP: false });
+		expect(systemPromptText(disabled.options)).toContain("file:// files");
+		expect(systemPromptText(disabled.options)).not.toContain("mcp://");
+		const enabled = stubCreate();
+		await revivePersisted({ systemPrompt: [prompt] });
+		expect(systemPromptText(enabled.options)).toContain("mcp://");
 	});
 
 	it("cold-revives an `mcp: none` subagent without any MCP manager", async () => {

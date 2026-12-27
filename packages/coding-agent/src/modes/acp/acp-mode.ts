@@ -10,6 +10,8 @@ import { AcpAgent } from "./acp-agent";
 export interface AcpSessionHandle {
 	session: AgentSession;
 	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
+	/** The launch disabled MCP (`--no-mcp`); ACP must not connect client- or disk-provided servers. */
+	mcpDisabled?: boolean;
 }
 
 /**

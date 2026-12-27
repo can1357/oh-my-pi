@@ -303,6 +303,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 	if (result.noTools && (extensionCount > 0 || trustedFlagCount > 0)) {
 		throw new CliUsageError("--no-tools cannot be combined with --extension, -e, --hook, or --trusted-extension");
 	}
+	if (result.noMcp && result.onlyMcp !== undefined) {
+		throw new CliUsageError("--no-mcp cannot be combined with --only-mcp");
+	}
 	if (result.systemPrompt !== undefined && result.systemPromptTemplate !== undefined) {
 		throw new CliUsageError("--system-prompt and --system-prompt-template cannot be combined");
 	}
