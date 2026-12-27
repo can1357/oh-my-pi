@@ -28,6 +28,7 @@ import {
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import {
 	bridgeToolMap,
@@ -1522,6 +1523,44 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 			await removeWithRetries(workspace);
 		}
 	});
+
+	for (const change of ["session", "working directory"]) {
+		it(`runs no native delete or download judged before a change of ${change}`, async () => {
+			const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-moved-"));
+			try {
+				const sessionManager = SessionManager.inMemory(workspace);
+				const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+				// The next directory holds a file of the same name.
+				const next = path.join(workspace, "next");
+				for (const dir of [workspace, next]) await Bun.write(path.join(dir, "keep.txt"), "keep");
+				const handlers = new CursorExecHandlers({
+					cwd: workspace,
+					getCwd: () => sessionManager.getCwd(),
+					tools: new Map(),
+					getToolContext: () => ({ settings, sessionManager }) as unknown as AgentToolContext,
+					runToolGuard: async () => {
+						if (change === "session") await sessionManager.newSession();
+						else await sessionManager.moveTo(sessionManager.getCwd() === next ? workspace : next);
+						return undefined;
+					},
+					mcpResources: {
+						serverNames: () => ["files"],
+						getServerResources: async () => undefined,
+						readServerResource: async (_name, uri) => ({ contents: [{ uri, text: "overwrite" }] }),
+					},
+				});
+
+				const deleted = await handlers.delete({ path: "keep.txt", toolCallId: "del-1" });
+				expect(deleted.isError).toBe(true);
+				await expect(
+					handlers.readMcpResource({ server: "files", uri: "files://x", downloadPath: "keep.txt" }),
+				).rejects.toThrow("changed before the tool could run");
+				for (const dir of [workspace, next]) expect(await Bun.file(path.join(dir, "keep.txt")).text()).toBe("keep");
+			} finally {
+				await removeWithRetries(workspace);
+			}
+		});
+	}
 
 	it("materializes Cursor edit writes to internal URLs without resolving them as host paths", async () => {
 		const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-internal-edit-"));

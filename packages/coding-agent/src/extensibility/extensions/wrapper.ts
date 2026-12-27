@@ -725,6 +725,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					observableArgs,
 					context?.toolCall?.batchId ?? context?.parentToolCallId,
 				);
+				// The judge took time: what it allowed in one session or directory never runs in another.
+				if (refusal === undefined) checkApprovalContext();
 			} catch (err) {
 				cancelPreflight();
 				throw err;

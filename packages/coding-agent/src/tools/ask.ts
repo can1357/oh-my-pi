@@ -579,6 +579,8 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<AskToolDetails>> {
+		const { sessionManager } = this.session;
+		const askedIn = sessionManager?.getSessionId?.();
 		const earlier = earlierCalls(context, signal, everyCall);
 		if (earlier) await earlier;
 		// Headless fallback
@@ -727,18 +729,16 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		};
 		// The user's own submission, recorded here rather than read back from the result, which a `tool_result` hook
 		// can rewrite: the tool guard counts only these as consents. A form the timeout submitted is no answer. The
-		// record goes to the session file and the judge model, so configured secrets are masked in it.
-		if (!answered.timedOut) {
+		// record goes to the session file and the judge model, so configured secrets are masked in it. An answer given
+		// after another session took over is no consent there.
+		if (!answered.timedOut && (askedIn === undefined || sessionManager?.continuesSession?.(askedIn))) {
 			const consent: AskConsent = {
 				toolCallId,
 				answers: details.answers,
 				...(details.notes ? { notes: details.notes } : {}),
 			};
 			const { obfuscate } = this.session;
-			this.session.sessionManager?.appendCustomEntry(
-				ASK_CONSENT_ENTRY,
-				obfuscate ? maskAskConsent(consent, obfuscate) : consent,
-			);
+			sessionManager?.appendCustomEntry(ASK_CONSENT_ENTRY, obfuscate ? maskAskConsent(consent, obfuscate) : consent);
 		}
 		const text = prompt.render(askResultTemplate, {
 			timedOut: answered.timedOut,

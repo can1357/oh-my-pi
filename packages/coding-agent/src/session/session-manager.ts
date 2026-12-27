@@ -1065,6 +1065,7 @@ export class SessionEntryIndex {
 export type ReadonlySessionManager = Pick<
 	SessionManager,
 	| "getCwd"
+	| "continuesSession"
 	| "getRecordedCwd"
 	| "getSessionDir"
 	| "getSessionId"

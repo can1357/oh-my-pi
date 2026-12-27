@@ -721,6 +721,85 @@ describe("tool guard", () => {
 		expect(await refusal).toContain("`destroys_data`");
 	});
 
+	for (const change of ["session", "working directory"]) {
+		/** A wrapped `bash` in a session of its own, which `move` leaves for another session or directory. */
+		const movable = (guard: ToolGuard, settings: Settings) => {
+			const sessionManager = SessionManager.inMemory(cwd);
+			const runner = new ExtensionRunner([], new ExtensionRuntime(), cwd, sessionManager, {} as ModelRegistry);
+			const cancel = vi.fn();
+			runner.setToolGuard(guard);
+			runner.setToolCallPreflight({ cancel });
+			const ran: string[] = [];
+			const tool = {
+				...bash,
+				execute: async (id: string) => {
+					ran.push(id);
+					return { content: [{ type: "text" as const, text: "ran" }] };
+				},
+			} as AgentTool;
+			const wrapped = new ExtensionToolWrapper(tool, runner) as ExtensionToolWrapper<any>;
+			const run = (id: string, mode = settings) =>
+				wrapped.execute(id, { command: "deploy" }, undefined, undefined, {
+					settings: mode,
+					sessionManager,
+				} as unknown as AgentToolContext);
+			const move = async () => {
+				if (change === "session") await sessionManager.newSession();
+				else await sessionManager.moveTo(fs.mkdtempSync(path.join(cwd, "moved-")));
+			};
+			return { runner, run, ran, cancel, move };
+		};
+
+		it(`does not run a call judged before a change of ${change}`, async () => {
+			const judge = fakeJudge({}, 1);
+			let leave: (() => Promise<void>) | undefined;
+			const { guard, settings } = guardWith(
+				{
+					judge: async (request, options) => {
+						const answer = await judge.judge(request, options);
+						await leave?.();
+						return answer;
+					},
+				} as GuardJudge,
+				{ "tools.guard.enabled": true, "tools.approvalMode": "yolo" },
+			);
+			const { run, ran, cancel, move } = movable(guard, settings);
+			leave = move;
+			await expect(run("pending")).rejects.toThrow("changed before the tool could run");
+			expect(ran).toEqual([]);
+			expect(cancel.mock.calls).toEqual([["pending"]]);
+
+			leave = undefined;
+			await run("retry");
+			expect(ran).toEqual(["retry"]);
+			expect(judge.requests).toHaveLength(2);
+		});
+
+		it(`judges the next call after an approval discarded by a change of ${change}`, async () => {
+			const judge = fakeJudge({ affects_others: 1 }, 0);
+			const { guard, settings } = guardWith(judge, {
+				"tools.guard.enabled": true,
+				"tools.approvalMode": "always-ask",
+			});
+			const { runner, run, ran, cancel, move } = movable(guard, settings);
+			spyOn(runner, "hasUI").mockReturnValue(true);
+			spyOn(runner, "getUIContext").mockReturnValue({
+				select: async () => {
+					await move();
+					return "Approve";
+				},
+			} as unknown as ReturnType<ExtensionRunner["getUIContext"]>);
+			await expect(run("discarded")).rejects.toThrow("changed before the tool could run");
+			expect(judge.requests).toHaveLength(0);
+			expect(cancel.mock.calls).toEqual([["discarded"]]);
+
+			const yolo = Settings.isolated({ "tools.approvalMode": "yolo" });
+			await expect(run("next", yolo)).rejects.toThrow("`affects_others`");
+			expect(judge.requests).toHaveLength(1);
+			expect(ran).toEqual([]);
+		});
+	}
+
 	it("waits before judging only for the earlier calls that can change what it reads", async () => {
 		const runner = new ExtensionRunner(
 			[],
