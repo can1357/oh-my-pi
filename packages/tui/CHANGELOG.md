@@ -4,7 +4,7 @@
 
 ### Added
 
-- Set `MarkdownOptions.sourceListNumbers` to number ordered lists in terminal Markdown as the source does instead of counting up from the first item
+- Set `MarkdownOptions.sourceListNumbers` to number ordered lists in terminal Markdown as the source does instead of counting up from the first item ([#24656](https://github.com/can1357/oh-my-pi/pull/24656) by [@utkudarilmaz](https://github.com/utkudarilmaz))
 
 ### Fixed
 
