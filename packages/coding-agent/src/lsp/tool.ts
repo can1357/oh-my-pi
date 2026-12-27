@@ -30,6 +30,7 @@ import {
 	getClientForFile,
 	getOrCreateClient,
 	isRustAnalyzerClient,
+	lacksRustCrate,
 	type LspServerStatus,
 	openEditedDocuments,
 	realPathOf,
@@ -1602,6 +1603,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// it. Clean diagnostics runs are NOT useless — they are verification
 			// evidence.
 			let useless = false;
+			// A symbol lookup found nothing, whether or not a note explains it.
+			let emptyLookup = false;
 
 			if (needsProjectIndex && !isRustAnalyzerServer) {
 				await waitForProjectLoaded(client, signal);
@@ -1638,7 +1641,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 					if (locations.length === 0) {
 						output = "No definition found";
-						useless = true;
+						useless = emptyLookup = true;
 					} else {
 						answer = locations;
 						const lines = await Promise.all(
@@ -1665,7 +1668,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 					if (locations.length === 0) {
 						output = "No type definition found";
-						useless = true;
+						useless = emptyLookup = true;
 					} else {
 						answer = locations;
 						const lines = await Promise.all(
@@ -1691,7 +1694,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 					if (locations.length === 0) {
 						output = "No implementation found";
-						useless = true;
+						useless = emptyLookup = true;
 					} else {
 						answer = locations;
 						const lines = await Promise.all(
@@ -1730,6 +1733,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 					if (!result || result.length === 0) {
 						output = "No references found";
+						emptyLookup = true;
 						const missing = symbolName
 							? await missingOccurrencesNote(symbolName, client, targetFile!, [], this.session.cwd, signal)
 							: undefined;
@@ -2043,6 +2047,14 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			if (located) output = `${symbol} at line ${located.line}:\n${output}`;
 			if (isCrossFile && client.activeProgressTokens.size > 0) {
 				output += `\nnote: ${serverName} is still indexing; results may be incomplete`;
+			} else if (isRustAnalyzerServer && emptyLookup) {
+				if (await lacksRustCrate(client, uri, signal)) {
+					output +=
+						"\nnote: rust-analyzer loaded no crate that contains this file, so it cannot resolve its symbols; check `cargo metadata` in its checkout and whether a `mod` declares the file";
+					useless = false;
+				}
+				// The call's own deadline only costs the note: the lookup is already done.
+				throwIfAborted(callerSignal);
 			}
 			if (targetFile && isCrossFile) {
 				const checkout = await unservedCheckout(client, targetFile);
