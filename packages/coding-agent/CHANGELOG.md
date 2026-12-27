@@ -5,6 +5,7 @@
 ### Added
 
 - An opt-in tool guard (`tools.guard.enabled`) asks the judge model about risky tool calls and refuses those the user did not ask for ([#19903](https://github.com/can1357/oh-my-pi/pull/19903) by [@Xytronix](https://github.com/Xytronix)).
+- Extensions can veto the effective tool input after rewrites and host approval with `tool_call_final` ([#23878](https://github.com/can1357/oh-my-pi/pull/23878) by [@geibos](https://github.com/geibos)).
 - Extensions can read the effective session approval mode with `ctx.getApprovalMode()` without waiting for a prompt ([#23883](https://github.com/can1357/oh-my-pi/pull/23883) by [@geibos](https://github.com/geibos)).
 - Terminals that show program status over OSC 7501, such as Rex, now show what the agent is working on (the current tool's intent or thinking title, or the background jobs and agents a paused run waits on) and list each running background job or agent as its own entry ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
 - In Spotlight experiment sessions, `web_search` shows the most relevant passages of each long source snippet instead of its first 240 characters while the result stays short, so evidence deep in a snippet reaches the model ([#23424](https://github.com/can1357/oh-my-pi/pull/23424) by [@will-bogusz](https://github.com/will-bogusz))
@@ -17,6 +18,8 @@
 
 ### Fixed
 
+- With secret masking switched off, the value of a secret used in a tool call no longer reaches the model that ranks results in Spotlight experiment sessions ([#23878](https://github.com/can1357/oh-my-pi/pull/23878))
+- An extension that suspends itself while handling `tool_call` no longer makes OMP skip the next extension's block ([#23878](https://github.com/can1357/oh-my-pi/pull/23878))
 - Reading several PDF pages at once no longer sometimes times out after 30 seconds when omp falls back to Chromium to render them
 - On Chromium, following a download, `mailto:` or other link that opens no page no longer makes the next browser call take 5 seconds when the current page is still loading ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed browser clicks and `tab.check()` on Chromium tabs timing out on a checkbox or radio the page hides behind its label (moved off-screen, zero-size or `pointer-events:none`) without saying what to click; the timeout now names a selector for that label when one matches it alone ([#21724](https://github.com/can1357/oh-my-pi/pull/21724) by [@will-bogusz](https://github.com/will-bogusz))
@@ -31,6 +34,9 @@
 - Hindsight mental models whose last refresh failed no longer go stale unnoticed: after the models load (at startup, in a new session or on `/memory mm reload`), a warning names them and how to refresh them, and `/memory mm list` marks them ([#24407](https://github.com/can1357/oh-my-pi/pull/24407) by [@rgeraskin](https://github.com/rgeraskin)).
 - On Linux, omp no longer gets suspended at startup (`suspended (tty input)`) when the update check runs an `ldd` wrapper on `PATH` that takes over the terminal ([#24605](https://github.com/can1357/oh-my-pi/issues/24605))
 - An extension aside sent to an idle session starts a turn again after you pressed Enter to interrupt the agent and send your queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597))
+- Explicit user effort changes on a subagent, such as `/effort`, cycling, or the effort picker, can now raise it above `task.capEffortAtParent` and `task.maxEffort` and survive a revive; only automatic and agent-originated effort stays capped.
+- Task effort caps now follow the child model's reasoning-effort aliases before limiting a subagent, so a `medium` cap on a low/high/max host clamps to its `high` alias instead of dropping to `low`.
+- Effort aliases now resolve to their served tier in model selectors, `/effort`, and model mentions, so an alias that maps to `max` is applied and shown as `max`.
 
 ## [19.8.15] - 2026-12-27
 

@@ -4507,7 +4507,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					if (prepared !== args) redactOutput = true;
 					return prepared;
 				},
-				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+				sanitizeArguments: args =>
+					redactOutput
+						? obfuscator.withOutputRedaction(() => obfuscateToolArguments(obfuscator, args))
+						: obfuscateToolArguments(obfuscator, args),
 				transformResult: result =>
 					redactOutput ? obfuscator.withOutputRedaction(() => obfuscateToolResult(obfuscator, result)) : result,
 				deliverUpdate: (update, _toolName, deliver) => {
