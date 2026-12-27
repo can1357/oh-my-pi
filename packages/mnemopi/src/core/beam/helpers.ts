@@ -141,72 +141,64 @@ export function recordRefusedEmbeddings(db: Database, items: readonly EmbedItem[
 }
 
 async function runEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]): Promise<void> {
-	try {
-		const matrix = await embed(items.map(item => item.content));
-		if (matrix === null) return;
-		// Persisting the vectors runs synchronously on the caller's event loop; label it so a
-		// stall is attributable. The embedding itself is awaited above, outside the label.
-		withLoopPhase("mnemopi.embed-persist", () => {
-			const model = currentEmbeddingModel();
-			const staged: StagedEmbedding[] = [];
-			const refused: EmbedItem[] = [];
-			for (let i = 0; i < items.length; i += 1) {
-				const vector = matrix[i];
-				const item = items[i];
-				if (vector === undefined || item === undefined) continue;
-				if (vector === null) {
-					refused.push(item);
-					continue;
-				}
-				staged.push({
-					memoryId: item.memoryId,
-					content: item.content,
-					json: JSON.stringify(Array.from(vector)),
-				});
+	const matrix = await embed(items.map(item => item.content));
+	if (matrix === null) return;
+	// Persisting the vectors runs synchronously on the caller's event loop; label it so a
+	// stall is attributable. The embedding itself is awaited above, outside the label.
+	withLoopPhase("mnemopi.embed-persist", () => {
+		const model = currentEmbeddingModel();
+		const staged: StagedEmbedding[] = [];
+		const refused: EmbedItem[] = [];
+		for (let i = 0; i < items.length; i += 1) {
+			const vector = matrix[i];
+			const item = items[i];
+			if (vector === undefined || item === undefined) continue;
+			if (vector === null) {
+				refused.push(item);
+				continue;
 			}
-			const committed = beam.db.transaction(() => {
-				recordRefusedEmbeddings(beam.db, refused, model);
-				return insertLiveEmbeddings(beam.db, staged, model);
-			})();
-			// A recall taken while these vectors were still generating cached an FTS-only ranking, and
-			// committing vectors changes what recall returns -- so that cache must be dropped, or the
-			// pre-embedding order keeps being served for the whole cache TTL. Gated on `committed`: a
-			// batch whose provider returned a short or empty matrix inserts nothing, and a row whose
-			// memory was updated or deleted while its vector was in flight is discarded instead of
-			// written; neither changes a ranking, and invalidating there would only discard a
-			// still-valid cache. Only the query cache is affected; the polyphonic subject dictionary
-			// is built from facts/gists, which an embedding batch never touches.
-			if (committed > 0) beam.caches.queryCache?.invalidate();
-		});
-	} catch (error) {
-		// Background embedding generation is best-effort: a failing provider, a closed DB
-		// during shutdown, or a transient API error must never disrupt the synchronous
-		// remember()/consolidate() that scheduled it. Production recall silently degrades
-		// to FTS-only for the affected rows, which is the same shape as a misconfigured
-		// provider. Log so the failure is diagnosable (#2322).
-		logger[mnemopiDebugEnabled() ? "warn" : "debug"]("mnemopi: background embedding failed", {
-			itemCount: items.length,
-			error: String(error),
-		});
-	}
+			staged.push({
+				memoryId: item.memoryId,
+				content: item.content,
+				json: JSON.stringify(Array.from(vector)),
+			});
+		}
+		const committed = beam.db.transaction(() => {
+			recordRefusedEmbeddings(beam.db, refused, model);
+			return insertLiveEmbeddings(beam.db, staged, model);
+		})();
+		// Only a committed vector changes recall rankings; leave the query cache intact on no-op writes.
+		if (committed > 0) beam.caches.queryCache?.invalidate();
+	});
 }
 
 /**
- * Schedule background embedding generation for one or more freshly stored memories.
- *
- * Mirrors the `scheduleFactExtraction` pattern in `beam/store.ts`: `remember()`,
- * `rememberBatch()`, and `consolidateToEpisodic()` are synchronous, but `embed()` is
- * async (it may hit an HTTP provider), so the task is fired-and-forgotten and tracked
- * on `beam.pendingExtractions` so tests and graceful shutdown can drain it via
- * `flushExtractions()`. The active runtime options (provider, model, API URL/key) are
- * captured here and re-entered inside the task because the `AsyncLocalStorage` scope
- * set by `Mnemopi.#withRuntimeOptions` has already exited by the time the task runs.
+ * Schedule embedding and persistence for live memories under the caller's runtime options.
+ * When `commitBatchSize` is set, finish each batch before submitting the next. Track
+ * the entire task so `flushExtractions()` drains all batches, not just the current one.
  */
-export function scheduleEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]): void {
+export function scheduleEmbedding(
+	beam: BeamMemoryState,
+	items: readonly EmbedItem[],
+	{ commitBatchSize = items.length }: { commitBatchSize?: number } = {},
+): void {
 	const cleaned = items.filter(item => item.content.trim() !== "");
 	if (cleaned.length === 0) return;
-	const runtimeOptions = getMnemopiRuntimeOptions();
-	const task = withMnemopiRuntimeOptions(runtimeOptions, () => runEmbedding(beam, cleaned));
+	const task = withMnemopiRuntimeOptions(getMnemopiRuntimeOptions(), async () => {
+		for (let offset = 0; offset < cleaned.length; offset += commitBatchSize) {
+			const batch = cleaned.length <= commitBatchSize ? cleaned : cleaned.slice(offset, offset + commitBatchSize);
+			try {
+				await runEmbedding(beam, batch);
+			} catch (error) {
+				// Stop if persistence fails (e.g. the store closed). The next open finds the missing rows.
+				logger[mnemopiDebugEnabled() ? "warn" : "debug"]("mnemopi: background embedding failed", {
+					itemCount: batch.length,
+					error: String(error),
+				});
+				return;
+			}
+		}
+	});
 	const pending = beam.pendingExtractions;
 	if (pending !== undefined) {
 		pending.add(task);

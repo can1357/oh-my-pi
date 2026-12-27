@@ -31,7 +31,7 @@ import type { GeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
 /** Default 3-model panel when the caller does not pin a model. */
-const DEFAULT_MODELS = ["fireworks/kimi-k2.7-code", "anthropic/claude-opus-4-8", "openai/gpt-5.5"];
+const DEFAULT_MODELS = ["fireworks/kimi-k2.7-code", "anthropic/claude-opus-5-6", "openai/gpt-5.5"];
 const DEFAULT_SAMPLES = 3;
 
 const SYSTEM_PROMPT = [

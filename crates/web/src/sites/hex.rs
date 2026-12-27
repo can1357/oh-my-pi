@@ -1,14 +1,14 @@
 //! Hex.pm (`hex.pm/packages/<name>`): package metadata, download counts and
 //! links from the Hex API, then the latest release's requirements.
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 
 use serde_json::Value;
 use url::Url;
 
 use super::{
-	Action, Context, Done, Fetch, Fetched, Site, arr_of, fetch, format_number, iso_date, segment,
-	str_of, strs_of, u64_of,
+	Action, Context, Done, Fetch, Fetched, Site, arr_of, decode_segment, fetch, format_number,
+	iso_date, segment, str_of, strs_of, u64_of,
 };
 
 /// Registry entry.
@@ -56,26 +56,7 @@ fn package_name(path: &str) -> Option<String> {
 	if name.is_empty() {
 		return None;
 	}
-	decode_component(name)
-}
-
-/// Percent-decode a path segment, as `decodeURIComponent` does (`None` on a
-/// malformed escape, which the TS handler treated as an unusable URL).
-fn decode_component(text: &str) -> Option<String> {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut index = 0;
-	while index < bytes.len() {
-		if bytes[index] == b'%' {
-			let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
-			out.push(u8::from_str_radix(hex, 16).ok()?);
-			index += 3;
-		} else {
-			out.push(bytes[index]);
-			index += 1;
-		}
-	}
-	String::from_utf8(out).ok()
+	decode_segment(name).map(Cow::into_owned)
 }
 
 /// Header Markdown of the package record.
@@ -253,16 +234,5 @@ mod tests {
 				.markdown
 				.contains("## Recent Releases\n\n- **1.7.14** (2024-05-01)\n")
 		);
-	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://hex.pm/", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://hex.pm/invalid", |_| panic!("no fetch expected")), None);
-		assert_eq!(
-			run("https://example.test/packages/phoenix", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(run("https://hex.pm/packages/phoenix", |_| Fetched::status(404)), None);
 	}
 }

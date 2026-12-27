@@ -6,13 +6,14 @@
  * asserts the budget. No network: a capturing fetch answers 400.
  */
 import { describe, expect, it } from "bun:test";
-import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { type AnthropicOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams, TextBlockParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { claudeBillingHeaderPrefix } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
 import type { AssistantMessage, CacheRetention, Context, Message, Model, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { assistantMessage, toolResult } from "./helpers/tai8";
 
 const MODEL_SPEC: ModelSpec<"anthropic-messages"> = {
@@ -96,10 +97,16 @@ async function capture(
 }
 
 /** One OAuth request aborted once built; `message.requestControls` go on the next turn's reply. */
-async function captureTurn(model: Model<"anthropic-messages">, context: Context, sessionId: string) {
+async function captureTurn(
+	model: Model<"anthropic-messages">,
+	context: Context,
+	sessionId: string,
+	options?: AnthropicOptions,
+) {
 	const controller = new AbortController();
 	let body: MessageCreateParams | undefined;
 	const message = await streamAnthropic(model, context, {
+		...options,
 		apiKey: "sk-ant-api-test",
 		signal: controller.signal,
 		isOAuth: true,
@@ -309,6 +316,27 @@ describe("anthropic head caching (general API-key path)", () => {
 		const last = body.messages.length - 1;
 		expect(cachedMessages(body)).toContain(last - 1);
 		expect(cachedMessages(body)).not.toContain(last);
+	});
+
+	// A composer prediction lowers its effort through an empty `system` control between its own messages.
+	// From user turn 30 on there are enough checkpoints to fill the message budget without the reply.
+	it("anchors a minimized-effort side request on the persisted reply", async () => {
+		const model = oauthModel("claude-fable-5-1");
+		const options: AnthropicOptions = { thinkingEnabled: true, reasoning: Effort.High };
+		const asked = [...turns(31), user("user 32")];
+		const main = await captureTurn(model, { ...CONTEXT, messages: asked }, "main", options);
+		const persisted = [...asked, reply("done", { requestControls: main.message.requestControls })];
+		const sidePrompt = user("Predict the next user message", { attribution: "agent" });
+		markPerCallContextMessage(sidePrompt);
+		const { body } = await captureTurn(
+			model,
+			{ ...CONTEXT, messages: [...persisted, perCall("No tools"), sidePrompt] },
+			"main:side:1",
+			{ ...options, minimizeEffort: true },
+		);
+
+		expect(body.messages.some(message => message.role === "system" && message.content.length === 0)).toBe(true);
+		expect(Math.max(...cachedMessages(body))).toBe(persisted.length - 1);
 	});
 
 	// 2 OAuth identity blocks + 2 stable blocks + 1 recall suffix: the anchor is the last

@@ -11,7 +11,7 @@ use url::Url;
 
 use super::{
 	Action, Context, Done, Fetch, Fetched, Site, f64_of, fetch, format_number, html_to_markdown,
-	segment, str_of, u64_of,
+	percent_decode as decode, segment, str_of, u64_of,
 };
 
 /// Registry entry.
@@ -161,35 +161,6 @@ fn scalar(value: &Value) -> String {
 	value
 		.as_str()
 		.map_or_else(|| value.to_string(), str::to_owned)
-}
-
-/// Percent-decode a URL path segment.
-fn decode(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut index = 0;
-	while index < bytes.len() {
-		if bytes[index] == b'%'
-			&& index + 2 < bytes.len()
-			&& let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
-		{
-			out.push(high << 4 | low);
-			index += 3;
-			continue;
-		}
-		out.push(bytes[index]);
-		index += 1;
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
-const fn hex(byte: u8) -> Option<u8> {
-	match byte {
-		b'0'..=b'9' => Some(byte - b'0'),
-		b'a'..=b'f' => Some(byte - b'a' + 10),
-		b'A'..=b'F' => Some(byte - b'A' + 10),
-		_ => None,
-	}
 }
 
 #[cfg(test)]
