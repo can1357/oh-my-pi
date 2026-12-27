@@ -452,6 +452,49 @@ describe("ProcessWatch", () => {
 		expect(drain(queue)[0]!.content).toContain("port in use");
 	});
 
+	it("counts a job whose output streams hold nothing as quiet since it started", async () => {
+		jobs = [{ ...job("bg1", "./wait-for-lock.sh &"), outputs: runJobOutputs(new LineJournal(), undefined) }];
+		judge.answer = () => ({ stalled: 1 });
+		start();
+
+		await advance(30);
+		expect(judge.requests[0]!.questions.p0!.instructions).toContain("nothing new written for 30.0s");
+		expect(judge.requests[0]!.state).toMatchObject({ processes: [{ running_for: "30.0s", quiet_for: "30.0s" }] });
+		expect(drain(queue)[0]!.details?.jobs[0]?.quietMs).toBe(30_000);
+	});
+
+	it("claims no quiet time for a job whose output it cannot see", async () => {
+		const unreadable: PipeStreamInfo = {
+			id: 1,
+			kind: "file",
+			producer: "make",
+			consumer: "/repo/build.log",
+			lines: 1,
+			partial: false,
+			firstKeptLine: 1,
+			total: 20,
+			binary: false,
+			open: true,
+			modified: 0,
+		};
+		const native = (list: PipeStreamInfo[]): PipeStreams => ({
+			list: () => list,
+			scan: async () => list,
+			read: () => null,
+			readLines: async () => null,
+		});
+		jobs = [
+			job("tan", "/tan check the docs"),
+			{ ...job("released", "make &"), outputs: runJobOutputs(undefined, native([])) },
+			{ ...job("unreadable", "make > build.log &"), outputs: runJobOutputs(undefined, native([unreadable])) },
+		];
+		start();
+
+		await advance(30);
+		expect(JSON.stringify(judge.requests[0]!.state)).toContain("build.log");
+		expect(JSON.stringify(judge.requests[0]!.state)).not.toContain("quiet_for");
+	});
+
 	it("shows an unfinished last line, such as a prompt a job started with `cmd &` waits at", async () => {
 		const journal = new LineJournal();
 		jobs = [{ ...job("bg1", "./install.sh &"), outputs: runJobOutputs(journal, undefined) }];

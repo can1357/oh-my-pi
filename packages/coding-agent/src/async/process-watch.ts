@@ -359,6 +359,8 @@ function startedAt(job: AsyncJob): number {
 interface StreamOutput {
 	tail?: JobOutputTail;
 	modified?: number;
+	/** The streams were read and the job has written nothing to any of them. */
+	empty: boolean;
 }
 
 /** Reads a job's streams: when each was last written, and the newest text of the one that shows the job best. */
@@ -368,7 +370,12 @@ async function readStreams(job: AsyncJob): Promise<StreamOutput> {
 	for (const source of sources) {
 		if (source.modified !== undefined) modified = Math.max(modified ?? source.modified, source.modified);
 	}
-	return { tail: await tailOutputSource(sources)?.readTail(OUTPUT_READ_BYTES), modified };
+	return {
+		tail: await tailOutputSource(sources)?.readTail(OUTPUT_READ_BYTES),
+		modified,
+		// A released job lists no streams at all, which says nothing about what it wrote.
+		empty: sources.length > 0 && sources.every(source => source.bytes === 0),
+	};
 }
 
 function describe(
@@ -392,7 +399,9 @@ function describe(
 	const lastOutput = output && lastLines(output, mask);
 	// A job can write to a file or pipe long after its last progress, and the other way round.
 	const lastOutputAt =
-		streams?.modified === undefined ? job.lastProgressAt : Math.max(streams.modified, job.lastProgressAt ?? 0);
+		streams?.modified === undefined
+			? (job.lastProgressAt ?? (streams?.empty ? startedAt(job) : undefined))
+			: Math.max(streams.modified, job.lastProgressAt ?? 0);
 	return {
 		job,
 		id: mask(job.id),
