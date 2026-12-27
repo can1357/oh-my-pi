@@ -1021,10 +1021,13 @@ describe("an MCP server's sign-in while a run is open", () => {
 	});
 
 	const waiting = () => h.session.userWaits?.since !== undefined;
+	/** Holds back the answer to an anonymous connection, so a sign-in stays in its discovery. */
+	let held: Promise<void> | undefined;
 
 	/** A server that connects anyone and refuses its one tool until the user signs in; `discovery` tells where. */
 	async function connect(discovery: boolean) {
 		probed = [];
+		held = undefined;
 		server = Bun.serve({
 			port: 0,
 			hostname: "127.0.0.1",
@@ -1035,7 +1038,10 @@ describe("an MCP server's sign-in while a run is open", () => {
 				if (method === "tools/call") {
 					return new Response("{}", { status: 403, headers: { "WWW-Authenticate": CHALLENGE } });
 				}
-				if (method === "initialize") probed.push(waiting());
+				if (method === "initialize") {
+					probed.push(waiting());
+					await held;
+				}
 				const result =
 					method === "initialize"
 						? {
@@ -1096,10 +1102,10 @@ describe("an MCP server's sign-in while a run is open", () => {
 	}
 
 	/** The run's own call of the tool the server refuses. */
-	const callTool = async () => {
+	const callTool = async (signal?: AbortSignal) => {
 		const [tool] = createMCPProxyTools(manager, "child");
 		const context = { waitForUser: (dialog: () => Promise<void>) => h.session.waitForUser(dialog) };
-		await tool!.execute!("call", {}, undefined, context as never, undefined);
+		await tool!.execute!("call", {}, undefined, context as never, signal);
 	};
 
 	/** Answers the sign-in page the app opens; `shown` tells whether the run waited for the user while it was open. */
@@ -1145,6 +1151,43 @@ describe("an MCP server's sign-in while a run is open", () => {
 		expect(await duringRun(callTool)).toBe(false);
 		expect(probed[0]).toBe(false);
 		expect(shown).toEqual([true]);
+	});
+
+	it("is no wait of the next run when its call was interrupted before it is shown", async () => {
+		await connect(true);
+		const { shown } = answerSignIn(finish);
+		const discovery = Promise.withResolvers<void>();
+		held = discovery.promise;
+		const call = new AbortController();
+		await duringRun(async () => {
+			const calling = callTool(call.signal);
+			await waitFor(() => probed.length > 0, "the sign-in never began");
+			call.abort();
+			await expect(calling).rejects.toThrow();
+		});
+		const waits = await duringRun(async () => {
+			discovery.resolve();
+			await waitFor(() => shown.length > 0, "the sign-in was never shown");
+		});
+		expect(shown).toEqual([false]);
+		expect(waits).toBe(false);
+	});
+
+	it("stops being a wait once its call is interrupted, though its page is still open", async () => {
+		await connect(true);
+		const call = new AbortController();
+		let page: URL | undefined;
+		const { shown } = answerSignIn(redirect => {
+			page = redirect;
+			call.abort();
+		});
+		const waits = await duringRun(async () => {
+			await expect(callTool(call.signal)).rejects.toThrow();
+			await waitFor(() => !waiting(), "the run still waits for the interrupted call's sign-in");
+		});
+		expect(shown).toEqual([true]);
+		expect(waits).toBe(false);
+		await finish(page!);
 	});
 
 	describe("that a subagent's tool call needs", () => {

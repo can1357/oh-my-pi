@@ -627,13 +627,28 @@ function rethrowIfAborted(error: unknown, signal?: AbortSignal): void {
 	if (signal?.aborted) throw new ToolAbortError();
 }
 
+/** `waitForUser` for one call: a sign-in shown or still open once `signal` interrupted the call is no wait of its session. */
+function waitDuringCall(waitForUser: WaitForUser, signal: AbortSignal): WaitForUser {
+	return async dialog => {
+		if (signal.aborted) return;
+		try {
+			await waitForUser(() => untilAborted(signal, dialog));
+		} catch (error) {
+			if (!signal.aborted) throw error;
+		}
+	};
+}
+
 async function reconnectWithAbort(
 	reconnect: MCPReconnect,
-	signal?: AbortSignal,
-	options?: MCPReconnectOptions,
+	signal: AbortSignal | undefined,
+	options: MCPReconnectOptions,
 ): Promise<MCPServerConnection | null> {
+	const { waitForUser } = options;
+	const callOptions =
+		signal && waitForUser ? { ...options, waitForUser: waitDuringCall(waitForUser, signal) } : options;
 	try {
-		return await untilAborted(signal, () => reconnect(options));
+		return await untilAborted(signal, () => reconnect(callOptions));
 	} catch (error) {
 		rethrowIfAborted(error, signal);
 		return null;
