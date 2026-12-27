@@ -26,6 +26,7 @@
 - A login that another process was still refreshing when its lease lapsed now retries instead of reporting a missing API key ([#24358](https://github.com/can1357/oh-my-pi/pull/24358) by [@eggpeat](https://github.com/eggpeat))
 - A session started while the login keychain was locked no longer loses its logins when another session refreshes them: once the keychain is unlocked, its next request picks them up without a restart ([#24328](https://github.com/can1357/oh-my-pi/issues/24328))
 - Fixed composer predictions on Claude models with per-message effort re-billing much of the conversation as uncached input in sessions of 30 or more user turns ([#24491](https://github.com/can1357/oh-my-pi/issues/24491))
+- Fixed keyless providers receiving a `N/A` credential on chat, transcription, embeddings, speech, image, video, and judgment requests: a provider configured without a key no longer serializes `N/A` as a credential header; an auth header explicitly configured for the model is still sent ([#25234](https://github.com/can1357/oh-my-pi/pull/25234) by [@sampotaas-hub](https://github.com/sampotaas-hub))
 
 ## [19.8.13] - 2026-12-24
 
