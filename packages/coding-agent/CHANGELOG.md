@@ -17,7 +17,7 @@
 - Stopping a running job in Background jobs (`x` or the tab's ×) now asks first, with Keep running preselected ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
 - In Tern, the time beside `Working…` counts from the last prompt the run took instead of the run's start, and adds the run's own time (`run 2h 23m`) once that is at least a minute older ([#24551](https://github.com/can1357/oh-my-pi/pull/24551) by [@Xytronix](https://github.com/Xytronix))
 - While a question to you is open during a run (a tool approval, a question, a plan review), the working row says `Waiting for you` and, in Tern, shows how long; the time since your last prompt leaves that wait out, even if work goes on beside the question, and the run's own time keeps it ([#24651](https://github.com/can1357/oh-my-pi/pull/24651) by [@Xytronix](https://github.com/Xytronix))
-- The status line's Time spent goes on from its earlier total when you resume a session, and leaves out the time omp waits for your answer; sessions with replies from older versions show it as a minimum (`≥ 12m`)
+- The status line's Time spent goes on from its earlier total when you resume a session, and leaves out the time omp waits for your answer; sessions with replies from older versions show it as a minimum (`≥ 12m`) ([#24669](https://github.com/can1357/oh-my-pi/pull/24669) by [@Xytronix](https://github.com/Xytronix))
 - Replies to `/guided-goal` and `/ratchet` show their turn time in the usage line, counted from when you sent the command ([#24551](https://github.com/can1357/oh-my-pi/pull/24551) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
