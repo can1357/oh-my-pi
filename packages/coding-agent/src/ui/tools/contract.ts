@@ -70,6 +70,8 @@ export interface ToolView {
 	readonly preview?: TspPreview | { readonly tail: number } | "none" | "children";
 	/** Starts expanded whatever the transcript's expand state. */
 	readonly open?: boolean;
+	/** Expanded in full presentation unless the user explicitly folds this card. */
+	readonly openByDefault?: boolean;
 	/** Starts collapsed whatever the transcript's expand state. */
 	readonly folded?: boolean;
 	/** Frameless: a head line plus a disclosed body. */
@@ -114,4 +116,9 @@ export interface ToolPresenter<TArgs = unknown, TDetails = unknown> {
 	readonly streamsBody?: boolean;
 	figure?(args: TArgs, result: ToolResult<TDetails> | undefined, state: ToolViewState): ToolFigure | undefined;
 	activity?(args: TArgs, state: ToolViewState): ToolActivity;
+	/**
+	 * The card is the point of this call (a tutor level step), so it stays a card when
+	 * `display.toolActivity` would fold the call to one row.
+	 */
+	keepsCard?(args: TArgs): boolean;
 }

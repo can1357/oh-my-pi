@@ -19,6 +19,7 @@ export type DockSlot =
 	| "pendingShell"
 	| "pendingMessages"
 	| "todo"
+	| "tutor"
 	| "subagents"
 	| "btw"
 	/** A docked command report (`/changelog`, …); Esc clears it. */
@@ -56,6 +57,7 @@ export const TERMINAL_DOCK: readonly DockSlot[] = [
 	"pendingShell",
 	"pendingMessages",
 	"todo",
+	"tutor",
 	"subagents",
 	"btw",
 	"report",
@@ -85,6 +87,7 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 	"modelCycle",
 	"deferredCommand",
 	"pendingMessages",
+	"tutor",
 	"progress",
 	"widgetsAbove",
 	"status",
