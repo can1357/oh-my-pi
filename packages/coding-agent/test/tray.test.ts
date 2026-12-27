@@ -1363,6 +1363,26 @@ describe("fleet", () => {
 		});
 	});
 
+	it("offers an agent that runs elsewhere Kill and no Stop turn, on its card and in its closer look", () => {
+		const f = fixture();
+		f.sessions.push(
+			observed("Remote", "active", { currentTool: "read" }),
+			observed("Local", "active", { currentTool: "read" }),
+		);
+		f.refs.push({ ...ref("Remote", "running", 1), runsElsewhere: true }, ref("Local", "running", 2));
+		const { tray } = fleetHost(f);
+		tray.describe();
+		/** The stop and kill acts of agent `id`'s card (its menu), then of its closer look (its buttons). */
+		const offered = (id: string) => {
+			tray.act("tray.peek", id);
+			const root = tray.describe();
+			const look = children(root).find(node => role(node) === "omp.tray.peek")!;
+			return [card(root, id), look].map(node => JSON.stringify(node).match(/tray\.(stop|kill)=\w+/g));
+		};
+		expect(offered("Remote")).toEqual([["tray.kill=Remote"], ["tray.kill=Remote"]]);
+		expect(offered("Local")).toEqual([["tray.stop=Local", "tray.kill=Local"], ["tray.stop=Local"]]);
+	});
+
 	it("routes retry, stop, kill and thread by item and state", () => {
 		const f = fixture();
 		f.sessions.push(observed("Live", "active"), observed("Broke", "failed"), observed("Fine", "completed"));
