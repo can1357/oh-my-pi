@@ -1410,8 +1410,8 @@ describe("runGcCommand stale state", () => {
 });
 
 // Test roots live under the temp dir, so its filesystem decides which backend tests run. The volume type alone
-// does not prove the tool stores files compressed (macOS 27 `ditto --hfsCompression` writes plain copies, #16244),
-// so tests that need a file to end up compressed on disk require the same probe `gc --compress --apply` runs.
+// does not prove the tool stores files compressed (policy can disable NTFS compression), so tests that need a
+// file to end up compressed on disk require the same probe `gc --compress --apply` runs.
 const method = await gcCompress.compressMethod(os.tmpdir());
 const supported = method !== undefined;
 const compresses = method !== undefined && (await gcCompress.compressionWorks(os.tmpdir(), method));
@@ -1478,6 +1478,11 @@ describe("runGcCommand session compression", () => {
 
 		expect(result.compress).toMatchObject({ supported: false, scanned: 0, compressed: 0, errors: [] });
 		expect(await snapshot(file)).toEqual(before);
+	});
+
+	// The tests below skip when the probe fails, which would hide `ditto` cloning instead of compressing (#24760).
+	test.skipIf(method !== "apfs")("files on an APFS volume are stored compressed", () => {
+		expect(compresses).toBe(true);
 	});
 
 	test.skipIf(!compresses)("--apply stores an idle session compressed with identical bytes and mtimes", async () => {

@@ -189,7 +189,7 @@ export interface CompressGcResult {
 	method?: CompressMethod;
 	/**
 	 * With `--apply`, why a probe file showed the filesystem does not actually
-	 * compress (e.g. macOS 27 `ditto`); set means no session was scanned.
+	 * compress (e.g. NTFS compression disabled by policy); set means no session was scanned.
 	 */
 	probeFailure?: string;
 	scanned: number;
