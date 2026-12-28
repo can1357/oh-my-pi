@@ -18392,7 +18392,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const switchingToDifferentSession = previousSessionFile !== this.sessionManager.resolveSessionFile(sessionPath);
 		if (!options?.preserveLocalCwd && !options?.onCwdChange) {
 			const recordedCwd = await this.sessionManager.readSessionFileCwd(sessionPath);
-			if (recordedCwd && path.resolve(recordedCwd) !== path.resolve(this.sessionManager.getCwd())) return false;
+			// Compared through the filesystem, as after the load: a symlink spelling of the same directory is no move.
+			if (
+				recordedCwd &&
+				normalizePathForComparison(recordedCwd) !== normalizePathForComparison(this.sessionManager.getCwd())
+			) {
+				return false;
+			}
 		}
 		if (options?.beforeTeardown) await options.beforeTeardown();
 		// Emit session_before_switch event (can be cancelled)

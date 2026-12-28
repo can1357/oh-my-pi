@@ -132,6 +132,21 @@ describe("openRpcSession", () => {
 		}
 	});
 
+	it("opens a file recorded under a symlink of the current cwd", async () => {
+		const link = dir.join("linked-cwd");
+		// A junction needs no privilege on Windows; the type is ignored elsewhere.
+		await fs.symlink(cwd, link, "junction");
+		const saved = SessionManager.create(link, threadDir, undefined, { sessionId: ID });
+		saved.appendMessage({ role: "user", content: "linked question", timestamp: 1 });
+		await saved.ensureOnDisk();
+		await saved.close();
+		const manager = SessionManager.create(cwd);
+		const { session } = createTestSession({ sessionManager: manager });
+		expect(await open(session, { sessionDir: threadDir })).toMatchObject({ cancelled: false, resumed: true });
+		expect(manager.getSessionId()).toBe(ID);
+		expect(manager.getCwd()).toBe(cwd);
+	});
+
 	describe("by sessionId", () => {
 		/** A saved, answered session under `ID` in another project's default directory. */
 		async function saveElsewhere(): Promise<string> {
