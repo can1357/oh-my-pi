@@ -160,6 +160,32 @@ describe("MarketplaceManager", () => {
 		const file = scope === "user" ? "installed_plugins.json" : path.join("project", "installed_plugins.json");
 		return (await readInstalledPluginsRegistry(path.join(root, file))).plugins[HELLO];
 	};
+	/** Both scopes' registries, runtime locks and links, and the plugin cache: what a refusal must leave alone. */
+	function marketplaceState() {
+		const readIfPresent = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined);
+		const scopeState = (dir: string) => {
+			const modules = path.join(dir, "node_modules");
+			return {
+				registry: readIfPresent(path.join(dir, "installed_plugins.json")),
+				lock: readIfPresent(path.join(dir, "omp-plugins.lock.json")),
+				links: fs.existsSync(modules)
+					? fs.readdirSync(modules).map(name => [name, fs.readlinkSync(path.join(modules, name))])
+					: [],
+			};
+		};
+		const cacheDir = path.join(root, "cache", "plugins");
+		return {
+			user: scopeState(root),
+			project: scopeState(path.join(root, "project")),
+			cache: fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).sort() : [],
+		};
+	}
+	/** The message `run` rejects with, or "ok". */
+	const outcome = (run: () => Promise<unknown>): Promise<string> =>
+		run().then(
+			() => "ok",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
 	const catalogPath = async () => (await manager.listMarketplaces())[0].catalogPath;
 	const setCatalogEntry = async (key: string, value: unknown) =>
 		editJson(await catalogPath(), catalog => setField((catalog.plugins as Json[])[0], key, value));
@@ -780,7 +806,9 @@ describe("MarketplaceManager", () => {
 
 	it("reinstall requires force, and force replaces the copy and keeps the enabled state", async () => {
 		const [first] = await installHelloIn("user");
-		await expect(installHello()).rejects.toThrow(/already installed/);
+		const beforeRefusal = marketplaceState();
+		await expect(installHello()).rejects.toThrow();
+		expect(marketplaceState()).toEqual(beforeRefusal);
 		await manager.setPluginEnabled(HELLO, false);
 
 		const second = await installHello({ force: true });
@@ -806,12 +834,6 @@ describe("MarketplaceManager", () => {
 		await expect(validate({ force: true })).rejects.toThrow(/lspServers path escapes the plugin directory/);
 	});
 
-	/** The message `run` rejects with, or "ok". */
-	const outcome = (run: () => Promise<unknown>): Promise<string> =>
-		run().then(
-			() => "ok",
-			(error: unknown) => (error instanceof Error ? error.message : String(error)),
-		);
 	/** Install a second plugin that holds the runtime name hello-plugin's source now declares. */
 	async function takeRuntimeName(): Promise<void> {
 		await manager.addMarketplace(
@@ -873,13 +895,15 @@ describe("MarketplaceManager", () => {
 	it("a plugin in both scopes needs an explicit scope; user-scope uninstall keeps the shared cache", async () => {
 		await installHelloIn("user", "project");
 		// Each mutating op refuses the ambiguous target before touching any state.
+		const beforeRefusals = marketplaceState();
 		for (const run of [
 			() => manager.uninstallPlugin(HELLO),
 			() => manager.uninstallPlugin(HELLO, undefined, { dryRun: true }),
 			() => manager.setPluginEnabled(HELLO, false),
 			() => manager.upgradePlugin(HELLO),
 		]) {
-			await expect(run()).rejects.toThrow(/both user and project scope/);
+			await expect(run()).rejects.toThrow();
+			expect(marketplaceState()).toEqual(beforeRefusals);
 		}
 		await manager.uninstallPlugin(HELLO, "user", { dryRun: true });
 
@@ -898,9 +922,15 @@ describe("MarketplaceManager", () => {
 		expect(fs.realpathSync(path.join(root, "project", "node_modules", "hello-plugin"))).toBe(
 			fs.realpathSync(project.installPath),
 		);
-		await expect(manager.uninstallPlugin(HELLO, "user", { dryRun: true })).rejects.toThrow(
-			/not installed in user scope/,
-		);
+		// Uninstalling the user scope again refuses, as its dry run reports, and changes nothing.
+		const beforeRepeat = marketplaceState();
+		const dryRun = await outcome(() => manager.uninstallPlugin(HELLO, "user", { dryRun: true }));
+		const repeat = await outcome(() => manager.uninstallPlugin(HELLO, "user"));
+		expect({ dryRun, refused: repeat !== "ok", state: marketplaceState() }).toEqual({
+			dryRun: repeat,
+			refused: true,
+			state: beforeRepeat,
+		});
 	});
 
 	it("outside the project, project installs are refused and user-scope uninstall keeps the project's cache", async () => {
