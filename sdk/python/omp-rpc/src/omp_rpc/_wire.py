@@ -1328,6 +1328,8 @@ class AutoRetryStartEvent:
     max_attempts: int
     delay_ms: int
     error_message: str
+    saga: int | None = None
+    """The retry saga this attempt belongs to; its `auto_retry_end` carries the same number. Absent from older servers."""
     error_id: int | None = None
 
 
@@ -1336,6 +1338,8 @@ class AutoRetryEndEvent:
     type: Literal["auto_retry_end"] = "auto_retry_end"
     success: bool
     attempt: int
+    saga: int | None = None
+    """The retry saga that ended; it can end after a newer saga started. An empty-stop cap that ends no retry saga carries a number no start named. Absent from older servers."""
     final_error: str | None = None
     retry_errors: tuple[JsonObject, ...] = ()
     """Persisted retry errors whose presentation changed when the retry settled."""
@@ -3011,6 +3015,7 @@ def parse_auto_retry_start_event(value: object, path: str = "AutoRetryStartEvent
         max_attempts=required(payload, "maxAttempts", decode_int, path),
         delay_ms=required(payload, "delayMs", decode_int, path),
         error_message=required(payload, "errorMessage", decode_str, path),
+        saga=optional(payload, "saga", decode_int, path),
         error_id=optional(payload, "errorId", decode_int, path),
     )
 
@@ -3021,6 +3026,7 @@ def parse_auto_retry_end_event(value: object, path: str = "AutoRetryEndEvent") -
     return AutoRetryEndEvent(
         success=required(payload, "success", decode_bool, path),
         attempt=required(payload, "attempt", decode_int, path),
+        saga=optional(payload, "saga", decode_int, path),
         final_error=optional(payload, "finalError", decode_str, path),
         retry_errors=defaulted(payload, "retryErrors", array(decode_json_object), path, ()),
     )

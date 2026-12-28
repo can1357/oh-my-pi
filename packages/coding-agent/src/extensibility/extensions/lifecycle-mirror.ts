@@ -196,6 +196,7 @@ export function extensionEventFromSessionEvent(
 		case "auto_retry_start":
 			return {
 				type: "auto_retry_start",
+				saga: event.saga,
 				attempt: event.attempt,
 				maxAttempts: event.maxAttempts,
 				delayMs: event.delayMs,
@@ -205,6 +206,7 @@ export function extensionEventFromSessionEvent(
 		case "auto_retry_end":
 			return {
 				type: "auto_retry_end",
+				saga: event.saga,
 				success: event.success,
 				attempt: event.attempt,
 				finalError: event.finalError,

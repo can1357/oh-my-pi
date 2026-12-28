@@ -72,16 +72,19 @@ Non-retryable hard errors may consult a configured fallback chain when switching
 
 Malformed-function failures that cannot replay their committed text preserve the turn and append a corrective developer reminder, capped at three continuations per prompt. These terminal-stop continuations are separate from the standard retry lifecycle.
 
-Retry state is owned by `TurnRecovery`:
+Retry state is owned by `TurnRecovery`. A retry saga is one record that lives from a first failure to its end:
 
-- retry attempt counter (`0` means idle)
-- retry lifecycle promise and resolver
-- retry backoff abort controller
+- its number, which its `auto_retry_start` and `auto_retry_end` carry as `saga`
+- its attempt counter; with no open saga the session's count is `0`
+- the wait an in-flight `prompt()` holds on it
+- the abort controller of its current backoff
+
+At most one saga is open. The path that ends a saga takes it out of that place before its first await, so a failure that arrives while the end is still being recorded or published opens a new saga.
 
 Flow (`#handleRetryableError`):
 
 1. Read the `retry` settings group and stop when retry is disabled (except the intrinsic one-shot Fireworks Fast-to-base fallback).
-2. Increment the retry attempt and create the shared retry lifecycle promise on the first attempt.
+2. Open a saga if none is open, and count the attempt on it.
 3. Calculate whether the current model's retry budget is exhausted.
 4. Classify the error, parse retry timing, and compute capped jittered backoff: `min(retry.baseDelayMs * 2^(attempt-1), 8000ms) * (75–100% jitter)`. Stale OpenAI Responses replay errors reset the provider session and use delay `0`.
 5. For usage limits, apply a successful credential switch or banked Claude/Codex reset immediately when the corresponding reset policy permits it; otherwise wait for the earlier of the provider hint and the next temporarily blocked sibling credential.
@@ -94,7 +97,7 @@ Flow (`#handleRetryableError`):
 
 ### What resets retry counters
 
-`#retryAttempt` resets to `0` in these cases:
+The saga ends, and with it the count, in these cases:
 
 - first successful non-error, non-aborted assistant message after retries started (emits `auto_retry_end { success: true }`)
 - retry cancellation during backoff sleep
@@ -103,7 +106,7 @@ Flow (`#handleRetryableError`):
 - classifier refusal or hard error with no fallback model applied
 - a later error settles without retry or compaction continuation
 
-The retry promise resolves and clears whenever the chain ends.
+An ended saga leaves the retry promise only when its records are written and its `auto_retry_end` is delivered.
 
 ## Backoff and max-attempt semantics
 
@@ -119,7 +122,7 @@ Attempt numbering:
 
 - attempt counter is incremented before max-check
 - start events use current attempt (1-based)
-- max-exceeded end event reports `attempt: this.#retryAttempt - 1` (last attempted retry count)
+- max-exceeded end event reports the last attempted retry: one less than the counter
 
 Backoff sequence with default settings, before jitter:
 
@@ -141,15 +144,15 @@ Usage-limit waits run to a wall-clock deadline, so time the machine spends aslee
 
 ### Explicit retry abort
 
-`abortRetry()`:
+`abortRetry()` acts on the open saga:
 
-- aborts `#retryAbortController` (if present)
-- resolves retry promise (`#resolveRetry()`) so awaiters are unblocked
+- aborts its current backoff, if it is in one
+- marks it cancelled, so no further attempt of it starts
+- releases its wait, so awaiters are unblocked
 
-If abort hits while sleeping, catch path emits:
+If abort hits while sleeping, the policy call that slept ends the saga and emits:
 
 - `auto_retry_end { success: false, finalError: "Retry cancelled" }`
-- resets attempt/controller
 
 ### Global operation abort interaction
 
@@ -170,9 +173,9 @@ On `auto_retry_end` (`#handleAutoRetryEnd`), it stops and clears the `retryLoade
 
 `prompt()` ultimately waits on `#waitForPostPromptRecovery()` after `agent.prompt(...)` returns; that loop awaits the retry lifecycle promise alongside TTSR resume and deferred post-prompt tasks.
 
-The retry lifecycle promise belongs to the logical prompt execution, but its resolution is not a persistence or event-delivery barrier. Core event subscribers run asynchronously: successful retry recovery can still be rewriting persisted error annotations before it emits `auto_retry_end`, even after the retry promise resolves.
+The retry promise covers the open saga and every saga that is still ending. After a recovery, `prompt()` therefore returns only once the persisted error annotations are rewritten and `auto_retry_end` has been delivered to extensions. A session abort is the exception: it stops waiting for extensions that hear the end, and their delivery goes on by itself.
 
-Headless callers that detach listeners or dispose the session after a prompt should wait for session settlement first:
+That covers retries only. Headless callers that detach listeners or dispose the session after a prompt should wait for session settlement first:
 
 ```ts
 await session.prompt(input);
@@ -209,7 +212,7 @@ Programmatic toggles in session:
 
 - `setAutoRetryEnabled(enabled, persist = false)` applies a session-scoped `retry.enabled` override; pass `true` as the second argument to write the global setting
 - `autoRetryEnabled` reads `retry.enabled`
-- `isRetrying` reports whether retry lifecycle promise is active
+- `isRetrying` reports whether an open saga holds a wait. It turns false when a reply answers the retry, before that saga's records are written, so `isBusyForSnapshot` and a project move check the retry promise instead
 
 ### RPC controls
 
@@ -227,10 +230,12 @@ Client helpers:
 
 Session-level retry events:
 
-- `auto_retry_start { attempt, maxAttempts, delayMs, errorMessage, errorId? }`
-- `auto_retry_end { success, attempt, finalError?, retryErrors? }`
+- `auto_retry_start { saga?, attempt, maxAttempts, delayMs, errorMessage, errorId? }`
+- `auto_retry_end { saga?, success, attempt, finalError?, retryErrors? }`
 - `retry_fallback_applied { from, to, role, reason? }`
 - `retry_fallback_succeeded { model, role }`
+
+A saga's end can arrive after a newer saga's start, so match them by `saga`. The field is absent only from a server or collab host that predates it. An empty-stop cap that ends no saga carries a number that no start named.
 
 `from`, `to`, and `role` retain their existing selector semantics.
 The optional `reason` explains the decision using the triggering health snapshot
@@ -268,12 +273,12 @@ Final failure surfacing:
 
 ACP delivers retry progress through JSON-RPC extension notifications.
 
-| Method             | Params                                                           |
-| ------------------ | ---------------------------------------------------------------- |
-| `_omp/retry/start` | `sessionId`, `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
-| `_omp/retry/end`   | `sessionId`, `attempt`, `success`, optional `finalError`         |
+| Method             | Params                                                                   |
+| ------------------ | ------------------------------------------------------------------------ |
+| `_omp/retry/start` | `sessionId`, `saga`, `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
+| `_omp/retry/end`   | `sessionId`, `saga`, `attempt`, `success`, optional `finalError`         |
 
-`sessionId` is the ACP session handle. A start reports the scheduled retry attempt and its wait in milliseconds. An end reports the result of the retry sequence. `success: false` covers failure and cancellation. For a cancelled prompt, the `session/prompt` response carries `stopReason: "cancelled"`.
+`sessionId` is the ACP session handle. `saga` is the number of the retry: match an end to its start by it, because a newer retry can start before an older one's end arrives. A start reports the scheduled retry attempt and its wait in milliseconds. An end reports the result of the retry sequence. `success: false` covers failure and cancellation. For a cancelled prompt, the `session/prompt` response carries `stopReason: "cancelled"`.
 
 Error messages omit local HTTP request diagnostics. The agent buffers these live notifications until the client knows the session. Session replay reads the stored transcript.
 

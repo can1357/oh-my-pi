@@ -13,11 +13,12 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { type RetrySagaEvent, retrySagaViolations, trackRetrySagas } from "./helpers/retry-saga-invariants";
 
 type RetryStart = Extract<AgentSessionEvent, { type: "auto_retry_start" }>;
 type RetryEnd = Extract<AgentSessionEvent, { type: "auto_retry_end" }>;
 
-const activeSessions: AgentSession[] = [];
+const activeSessions: { session: AgentSession; sagaEvents: RetrySagaEvent[] }[] = [];
 const sharedDir = TempDir.createSync("pi-empty-stop-guard-shared-");
 const sharedAuthStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
 const sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedDir.path(), "models.yml"));
@@ -28,8 +29,21 @@ afterAll(() => {
 });
 
 afterEach(async () => {
-	for (const session of activeSessions.splice(0)) await session.dispose();
-	vi.restoreAllMocks();
+	const tracked = activeSessions.splice(0);
+	try {
+		// Every row ends idle with each published retry start ended once, nothing started after its end, and no retry
+		// outstanding: an idle wait settles only once no saga holds a wait or awaits its end.
+		for (const { session, sagaEvents } of tracked) {
+			await withTimeout(session.waitForIdle(), 1_000, "Expected the session to settle");
+			expect({ retrying: session.isRetrying, violations: retrySagaViolations(sagaEvents) }).toEqual({
+				retrying: false,
+				violations: [],
+			});
+		}
+	} finally {
+		for (const { session } of tracked) await session.dispose();
+		vi.restoreAllMocks();
+	}
 });
 
 const recordTool: AgentTool = {
@@ -100,7 +114,7 @@ async function createHarness(
 		agentId: options.ownedAsyncJobManager ? "Main" : undefined,
 		ownedAsyncJobManager: options.ownedAsyncJobManager,
 	});
-	activeSessions.push(session);
+	activeSessions.push({ session, sagaEvents: trackRetrySagas(session) });
 	const retryStarts: RetryStart[] = [];
 	const retryEnds: RetryEnd[] = [];
 	session.subscribe(event => {
@@ -192,8 +206,9 @@ describe("AgentSession empty stop guard", () => {
 		// The marker durably selects the discarded turn's parent, so reload cannot reactivate it.
 		expect(h.session.sessionManager.getEntries().at(-1)).toMatchObject(discardMarker);
 		expect(h.session.getContextUsage()?.tokens).toBeLessThan(10_000);
+		// The cap's end is the empty-stop series' own: it carries a saga number that no start named.
 		expect(h.retryStarts).toEqual([]);
-		expect(h.retryEnds).toEqual([expect.objectContaining({ success: false, attempt: 3 })]);
+		expect(h.retryEnds).toEqual([expect.objectContaining({ saga: 1, success: false, attempt: 3 })]);
 		expect(h.retryEnds[0]?.finalError).toContain(finalError);
 		expect([h.session.isRetrying, h.session.retryAttempt]).toEqual([false, 0]);
 

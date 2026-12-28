@@ -1735,6 +1735,7 @@ function createCustomToolsExtension(tools: CustomTool[], sourcePaths?: ReadonlyM
 			runOnSession(
 				{
 					reason: "auto_retry_start",
+					saga: event.saga,
 					attempt: event.attempt,
 					maxAttempts: event.maxAttempts,
 					delayMs: event.delayMs,
@@ -1748,6 +1749,7 @@ function createCustomToolsExtension(tools: CustomTool[], sourcePaths?: ReadonlyM
 			runOnSession(
 				{
 					reason: "auto_retry_end",
+					saga: event.saga,
 					success: event.success,
 					attempt: event.attempt,
 					finalError: event.finalError,

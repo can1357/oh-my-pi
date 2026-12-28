@@ -2873,7 +2873,9 @@ describe("AgentSession retry fallback", () => {
 
 		expect(requested).toEqual([SONNET, SONNET]);
 		expect(events("auto_retry_start")).toMatchObject([{ attempt: 1 }]);
-		expect(events("auto_retry_end")).toEqual([{ type: "auto_retry_end", success: false, attempt: 1, finalError }]);
+		expect(events("auto_retry_end")).toEqual([
+			{ type: "auto_retry_end", saga: 1, success: false, attempt: 1, finalError },
+		]);
 	});
 
 	interface SameModelRetryCase {

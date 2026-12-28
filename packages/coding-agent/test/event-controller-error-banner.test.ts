@@ -230,6 +230,221 @@ describe("EventController error banner", () => {
 		expect(showError).toHaveBeenCalledWith(`Retry failed after 3 attempts: ${finalError}`);
 	});
 
+	// Failure mode: an empty-stop cap that capped no retry saga ends while another run's retry is outstanding. Its end,
+	// whose number no start named, closes that retry's window: the retry row goes away while the retry still runs.
+	it("shows the failure of a retry end no start named and keeps another retry's row", async () => {
+		const { controller, ctx, showError } = createFixture();
+		await emit(controller, "auto_retry_start", {
+			saga: 1,
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 500,
+			errorMessage: "429 rate limited",
+		});
+		const finalError = "Assistant returned empty stop after retry cap";
+		await emit(controller, "auto_retry_end", { saga: 2, success: false, attempt: 3, finalError });
+
+		expect({ working: ctx.working, errors: showError.mock.calls }).toEqual({
+			working: "retry",
+			errors: [[`Retry failed after 3 attempts: ${finalError}`]],
+		});
+	});
+
+	// Failure mode: an older retry fails after a newer retry started (its close was still being recorded). Its end shows
+	// neither its "Retry failed" error nor the error of the attempt it did not account for; or it shows the newer
+	// retry's hidden attempt as well, or removes the newer retry's row.
+	it("shows an older retry's failure and its own hidden attempt while a newer retry runs", async () => {
+		const { controller, ctx, showError } = createFixture();
+		const failedReply = async (errorMessage: string) => {
+			const message = transientError(errorMessage);
+			await emit(controller, "message_start", { message });
+			const view = ctx.streaming!;
+			await emit(controller, "message_end", { message });
+			return vi.spyOn(view.errorPinned, "set");
+		};
+		const older = await failedReply("503 before the tool");
+		await emit(controller, "auto_retry_start", {
+			saga: 1,
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 0,
+			errorMessage: "503 before the tool",
+		});
+		const newer = await failedReply("503 after the tool");
+		await emit(controller, "auto_retry_start", {
+			saga: 2,
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 500,
+			errorMessage: "503 after the tool",
+		});
+		older.mockClear();
+		newer.mockClear();
+		const finalError = "Retry continuation failed locally: local hook failed";
+		await emit(controller, "auto_retry_end", { saga: 1, success: false, attempt: 1, finalError });
+
+		expect({
+			working: ctx.working,
+			olderErrorPinned: older.mock.calls,
+			newerErrorPinned: newer.mock.calls,
+			errors: showError.mock.calls,
+		}).toEqual({
+			working: "retry",
+			olderErrorPinned: [[false]],
+			newerErrorPinned: [],
+			errors: [[`Retry failed after 1 attempts: ${finalError}`]],
+		});
+	});
+
+	// Failure mode: while a retry runs, its attempt's error is pinned. A late failed end of another retry (an older one,
+	// or an empty-stop cap's) unpins that banner, so the running retry's own failed end shows a plain error instead of
+	// pinning its "Retry failed" banner.
+	it.each([
+		["an older retry's", 1],
+		["an empty-stop cap's", 3],
+	])("keeps the running retry's pinned error through %s failed end", async (_name, saga) => {
+		const { controller, ctx, showError, showPinnedError, clearPinnedError } = createFixture();
+		await emit(controller, "auto_retry_start", {
+			saga: 1,
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 0,
+			errorMessage: "503 before the tool",
+		});
+		await emit(controller, "auto_retry_start", {
+			saga: 2,
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 0,
+			errorMessage: "503 after the tool",
+		});
+		const message = transientError("503 after the tool");
+		await emit(controller, "message_start", { message });
+		const running = ctx.streaming!;
+		await emit(controller, "message_end", { message });
+		const runningErrorPinned = vi.spyOn(running.errorPinned, "set");
+		showPinnedError.mockClear();
+		clearPinnedError.mockClear();
+		await emit(controller, "auto_retry_end", { saga, success: false, attempt: 1, finalError: "write failed" });
+		const clearedByOtherEnd = clearPinnedError.mock.calls.length;
+		await emit(controller, "auto_retry_end", {
+			saga: 2,
+			success: false,
+			attempt: 1,
+			finalError: "503 after the tool",
+		});
+
+		expect({
+			clearedByOtherEnd,
+			unpinned: runningErrorPinned.mock.calls,
+			pinned: showPinnedError.mock.calls,
+			errors: showError.mock.calls,
+		}).toEqual({
+			clearedByOtherEnd: 0,
+			unpinned: [],
+			pinned: [["Retry failed after 1 attempts: 503 after the tool"]],
+			errors: [["Retry failed after 1 attempts: write failed"]],
+		});
+	});
+
+	// Failure mode: an older retry's end arrives after the newer retry ended and pinned its "Retry failed" banner, so no
+	// window is open any more. The older end clears that banner (recovered, with its retry errors) or unpins it (failed).
+	it.each([
+		[
+			"a recovered",
+			{
+				success: true,
+				attempt: 1,
+				retryErrors: [
+					{
+						entryId: "older-entry",
+						persistenceKey: "older-persistence-key",
+						note: "error; retried",
+						retryRecovery: {
+							kind: "auto-retry",
+							status: "recovered",
+							attempt: 1,
+							recovery: "plain",
+							note: "error; retried",
+						} as const,
+					},
+				],
+			},
+			[],
+		],
+		[
+			"a failed",
+			{ success: false, attempt: 1, finalError: "write failed" },
+			["Retry failed after 1 attempts: write failed"],
+		],
+	])(
+		"keeps a finished retry's pinned failure through %s older end that arrives after it",
+		async (_name, olderEnd, errors) => {
+			const { controller, ctx, showError, showPinnedError, clearPinnedError } = createFixture();
+			await emit(controller, "auto_retry_start", {
+				saga: 1,
+				attempt: 1,
+				maxAttempts: 1,
+				delayMs: 0,
+				errorMessage: "503 before the tool",
+			});
+			await emit(controller, "auto_retry_start", {
+				saga: 2,
+				attempt: 1,
+				maxAttempts: 1,
+				delayMs: 0,
+				errorMessage: "503 after the tool",
+			});
+			const message = transientError("503 after the tool");
+			await emit(controller, "message_start", { message });
+			const failed = ctx.streaming!;
+			await emit(controller, "message_end", { message });
+			await emit(controller, "auto_retry_end", {
+				saga: 2,
+				success: false,
+				attempt: 1,
+				finalError: "503 after the tool",
+			});
+			const failedErrorPinned = vi.spyOn(failed.errorPinned, "set");
+			showPinnedError.mockClear();
+			clearPinnedError.mockClear();
+			await emit(controller, "auto_retry_end", { saga: 1, ...olderEnd });
+
+			expect({
+				cleared: clearPinnedError.mock.calls.length,
+				unpinned: failedErrorPinned.mock.calls,
+				errors: showError.mock.calls.map(([error]) => error),
+			}).toEqual({ cleared: 0, unpinned: [], errors });
+		},
+	);
+
+	// Failure mode: a view change keeps the replies the old view hid at an `auto_retry_start`. A focused session numbers
+	// its retries from 1 too, so a later failed end with the same number shows the old view's hidden reply.
+	it("forgets the old view's hidden replies when the view changes", async () => {
+		const { controller, ctx } = createFixture();
+		const message = transientError("503 in the old view");
+		await emit(controller, "message_start", { message });
+		const oldReply = ctx.streaming!;
+		await emit(controller, "message_end", { message });
+		await emit(controller, "auto_retry_start", {
+			saga: 1,
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 500,
+			errorMessage: "503 in the old view",
+		});
+		const oldErrorPinned = vi.spyOn(oldReply.errorPinned, "set");
+		controller.resetTranscriptAnchors();
+		await emit(controller, "auto_retry_end", {
+			saga: 1,
+			success: false,
+			attempt: 1,
+			finalError: "503 in the new view",
+		});
+
+		expect(oldErrorPinned.mock.calls).toEqual([]);
+	});
+
 	it("keeps a recovered attempt's error out of the banner and transcript", async () => {
 		const errorMessage = "The socket connection was closed unexpectedly before the response completed";
 		const message = transientError(errorMessage);
