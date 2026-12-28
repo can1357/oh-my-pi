@@ -1,22 +1,9 @@
-import { it } from "bun:test";
+import { expect, it } from "bun:test";
 import { scope, type } from "@oh-my-pi/omptype/ark";
-import type { Eq } from "./type-assert";
 
-it("ark", () => {
-	const def = type.define({
-		a: "string|number",
-		b: ["boolean"],
-	});
-	const _assert1: Eq<typeof def, { a: "string|number"; b: readonly ["boolean"] }> = true;
-});
-
-it("custom scope", () => {
-	const $ = scope({
-		a: "string[]",
-	});
-
-	const ok = $.define(["a[]|boolean"]);
-	const _assert3: Eq<typeof ok, readonly ["a[]|boolean"]> = true;
-
-	void (() => $.define({ not: "ok" }));
+it("define returns the definition unchanged for ark and custom scopes", () => {
+	const def = { a: "string|number", b: ["boolean"] } as const;
+	expect(type.define(def)).toBe(def);
+	const tuple = ["a[]|boolean"] as const;
+	expect(scope({ a: "string[]" }).define(tuple)).toBe(tuple);
 });

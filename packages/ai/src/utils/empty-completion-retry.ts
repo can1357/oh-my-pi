@@ -14,9 +14,17 @@
  * classifier and are separately bounded by the caller's policy.
  */
 import * as AIError from "../error";
-import type { AssistantMessage, AssistantMessageEvent, Context } from "../types";
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	DiscardedAttemptReason,
+	Model,
+	StreamOptions,
+} from "../types";
 import { AssistantMessageEventStream } from "./event-stream";
-import { waitForRetry } from "./retry-wait";
+import { notifyProviderRetry, waitForRetry } from "./retry-wait";
 
 export const MAX_EMPTY_COMPLETION_RETRIES = 2;
 export const EMPTY_COMPLETION_BASE_DELAY_MS = 500;
@@ -57,11 +65,22 @@ function isMeaningfulCompletionEvent(event: AssistantMessageEvent): boolean {
 	}
 }
 
-interface StreamRetryOptions {
+export interface StreamRetryOptions {
 	signal?: AbortSignal;
+	onProviderRetry?: StreamOptions["onProviderRetry"];
 	providerRetryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 	acceptEmptyResponse?: boolean;
+	onDiscardedAttempt?: (message: AssistantMessage, reason: DiscardedAttemptReason) => void;
 }
+
+/**
+ * Error messages whose transient HTTP status (408, 429, 5xx) the transport
+ * owned: it either spent its retry budget on it or declined to retry it
+ * (`x-should-retry: false`, a zero-limit 429). A replay would multiply or
+ * override that decision, so the provider marks them. In-band errors inside a
+ * 200 stream are not marked and keep their one replay.
+ */
+export const transportExhaustedMessages = new WeakSet<AssistantMessage>();
 
 /** Controls which replay-safe provider results may issue a fresh request. */
 export interface ReplaySafeStreamRetryPolicy {
@@ -75,11 +94,13 @@ export interface ReplaySafeStreamRetryPolicy {
 
 class FinalizedProviderStreamError extends Error {
 	readonly status?: number;
+	readonly errorId?: number;
 
-	constructor(message: string, status: number | undefined) {
+	constructor(message: string, status: number | undefined, errorId?: number) {
 		super(message);
 		this.name = "FinalizedProviderStreamError";
 		this.status = status;
+		this.errorId = errorId;
 	}
 }
 
@@ -88,7 +109,7 @@ class FinalizedProviderStreamError extends Error {
  * replay-safe. Buffered pre-output events from discarded attempts never reach
  * consumers.
  */
-export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
+export function withReplaySafeStreamRetry<M extends Model<Api>, O extends StreamRetryOptions>(
 	model: M,
 	context: Context,
 	options: O | undefined,
@@ -156,8 +177,13 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 				failedMessage?.stopReason === "error" &&
 				failedMessage.errorMessage !== undefined &&
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
+				!transportExhaustedMessages.has(failedMessage) &&
 				AIError.isProviderRetryableError(
-					new FinalizedProviderStreamError(failedMessage.errorMessage, failedMessage.errorStatus),
+					new FinalizedProviderStreamError(
+						failedMessage.errorMessage,
+						failedMessage.errorStatus,
+						failedMessage.errorId,
+					),
 				);
 
 			let delayMs: number | undefined;
@@ -170,6 +196,24 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 			}
 
 			if (delayMs !== undefined && !signal?.aborted) {
+				notifyProviderRetry(
+					options,
+					model,
+					retryEmpty
+						? {
+								attempt: emptyRetries,
+								maxAttempts: MAX_EMPTY_COMPLETION_RETRIES + 1,
+								reason: "empty completion",
+								delayMs,
+							}
+						: {
+								attempt: providerErrorRetries,
+								maxAttempts: (policy.maxProviderErrorRetries ?? 0) + 1,
+								status: failedMessage?.errorStatus,
+								reason: failedMessage?.errorMessage,
+								delayMs,
+							},
+				);
 				try {
 					await waitForRetry(options?.providerRetryWait, delayMs, signal);
 				} catch (waitError) {
@@ -181,6 +225,14 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 					}
 					return;
 				}
+				// The discarded attempt reached the provider and may be billed; report it before replacing
+				// it. One that carried no token and no billing frame (a bare 429 or 5xx) billed nothing.
+				// Accounting never fails the request it accounts for.
+				const discarded = retryEmpty ? completedMessage : failedMessage;
+				try {
+					if (discarded && ((discarded.usage?.totalTokens ?? 0) > 0 || discarded.usage?.aiu !== undefined))
+						options?.onDiscardedAttempt?.(discarded, retryEmpty ? "empty-completion" : "provider-error");
+				} catch {}
 				continue;
 			}
 

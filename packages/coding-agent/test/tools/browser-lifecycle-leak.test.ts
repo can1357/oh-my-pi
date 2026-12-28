@@ -17,44 +17,35 @@
  */
 
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import * as harness from "../helpers/t-agent-session-7";
 import type { CmuxKind } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/rpc";
 import { CmuxSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/socket-client";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { acquireBrowser, getBrowsersMapForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import {
 	acquireTab,
+	demotePersistTabsForOwner,
 	getTabsMapForTest,
+	isIdleCloseCandidate,
 	releaseTab,
 	releaseTabsForOwner,
+	type TabSession,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { rejectionOf } from "../helpers/rejection";
+import { browserHarness, browserSession, resultText, toolSession } from "../helpers/Ucodingagen5";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
-function makeSession(ownerId?: string): ToolSession {
-	return {
-		cwd: "/tmp",
-		hasUI: true,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		getEvalKernelOwnerId: ownerId ? () => ownerId : undefined,
-		settings: Settings.isolated({ "browser.enabled": true }),
-	};
-}
-
-function mockCmuxClient(): void {
-	spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
-	spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
+function mockCmuxClient(close?: () => Promise<Record<string, unknown>>) {
 	let openCount = 0;
-	spyOn(CmuxSocketClient.prototype, "request").mockImplementation(
-		async (method: string): Promise<Record<string, unknown>> => {
-			if (method === "browser.open_split") {
-				openCount++;
-				return { surface_id: `surface-${openCount}`, url: "about:blank" };
-			}
-			return {};
-		},
-	);
+	const connect = spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
+	const disconnect = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
+	spyOn(CmuxSocketClient.prototype, "request").mockImplementation(async method => {
+		if (method === "browser.open_split") return { surface_id: `surface-${++openCount}`, url: "about:blank" };
+		if (method === "surface.close" && close) return close();
+		return {};
+	});
+	return { connect, disconnect };
 }
 
 function makeKind(socketSuffix: string): CmuxKind {
@@ -68,84 +59,31 @@ async function drainAllTabs(): Promise<void> {
 	}
 }
 
-describe("browser lifecycle — aborted open must not leak a browser handle", () => {
-	afterEach(async () => {
-		await drainAllTabs();
-	});
+afterEach(async () => {
+	await drainAllTabs();
+	await harness.disposeTestSessions();
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+});
 
-	it("disposes a cmux browser whose launch resolved after the caller aborted", async () => {
-		const gate = Promise.withResolvers<void>();
-		const connectSpy = spyOn(CmuxSocketClient.prototype, "connect").mockImplementation(async () => {
-			await gate.promise;
-		});
-		const closeSpy = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
-
-		try {
-			const kind = makeKind("abort-orphan");
-			const controller = new AbortController();
-			const pending = acquireBrowser(kind, { cwd: "/tmp", signal: controller.signal });
-			// The reporter's scenario: abort fires while the launch is in flight.
-			controller.abort();
-			// The launch resolves *after* the abort has been observed by the caller.
-			gate.resolve();
-
-			await expect(pending).rejects.toBeInstanceOf(ToolAbortError);
-			expect(connectSpy).toHaveBeenCalledTimes(1);
-			// The freshly-launched browser MUST be torn down before publication so it
-			// does not sit at refCount:0 in the global map, leaking a live cmux socket
-			// (or, for headless, a live Chromium process) that no `releaseAllTabs`
-			// / `dropHeadlessTabs` walk would ever reap.
-			expect(closeSpy).toHaveBeenCalledTimes(1);
-			expect(getBrowsersMapForTest().size).toBe(0);
-		} finally {
-			connectSpy.mockRestore();
-			closeSpy.mockRestore();
-		}
-	});
-
-	it("does not launch at all when the signal was already aborted", async () => {
-		const connectSpy = spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
-		const closeSpy = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
-		try {
-			const kind = makeKind("preaborted");
-			const controller = new AbortController();
-			controller.abort();
-			await expect(acquireBrowser(kind, { cwd: "/tmp", signal: controller.signal })).rejects.toBeInstanceOf(
-				ToolAbortError,
-			);
-			// Not called: pre-abort short-circuit fires before openBrowserHandle.
-			expect(connectSpy).not.toHaveBeenCalled();
-			expect(closeSpy).not.toHaveBeenCalled();
-			expect(getBrowsersMapForTest().size).toBe(0);
-		} finally {
-			connectSpy.mockRestore();
-			closeSpy.mockRestore();
-		}
-	});
+it.each([true, false])("rejects aborted open without leaving a browser (already aborted: %p)", async already => {
+	const gate = Promise.withResolvers<void>();
+	const { connect, disconnect } = mockCmuxClient();
+	connect.mockImplementation(() => gate.promise);
+	const controller = new AbortController();
+	if (already) controller.abort();
+	const pending = acquireBrowser(makeKind("abort"), { cwd: "/tmp", signal: controller.signal });
+	controller.abort();
+	gate.resolve();
+	await expect(pending).rejects.toBeInstanceOf(ToolAbortError);
+	expect(connect).toHaveBeenCalledTimes(already ? 0 : 1);
+	expect(disconnect).toHaveBeenCalledTimes(already ? 0 : 1);
+	expect(getBrowsersMapForTest().size).toBe(0);
 });
 
 describe("browser lifecycle — session-scoped teardown reaps owned tabs", () => {
-	afterEach(async () => {
-		await drainAllTabs();
-	});
-
 	it("acquireTab records ownerSessionId and releaseTabsForOwner tears down only that session's tabs", async () => {
-		spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
-		spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
-		let openCount = 0;
-		spyOn(CmuxSocketClient.prototype, "request").mockImplementation(
-			async (method: string): Promise<Record<string, unknown>> => {
-				if (method === "browser.open_split") {
-					openCount++;
-					return { surface_id: `surface-${openCount}`, url: "about:blank" };
-				}
-				if (method === "browser.wait") return {};
-				if (method === "surface.close") return {};
-				if (method === "browser.snapshot" || method === "browser.geometry") return {};
-				if (method === "browser.eval") return {};
-				return {};
-			},
-		);
+		mockCmuxClient();
 
 		const kindA = makeKind("owner-a");
 		const kindB = makeKind("owner-b");
@@ -172,20 +110,23 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 	});
 
 	it("acquireTab reusing an existing tab preserves the original owner", async () => {
-		spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
-		spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
-		spyOn(CmuxSocketClient.prototype, "request").mockImplementation(
-			async (method: string): Promise<Record<string, unknown>> => {
-				if (method === "browser.open_split") return { surface_id: "surface-reuse", url: "about:blank" };
-				return {};
-			},
-		);
+		mockCmuxClient();
 
 		const kind = makeKind("reuse");
 		const browser = await acquireBrowser(kind, { cwd: "/tmp" });
 
-		const first = await acquireTab("reuse-tab", browser, { timeoutMs: 1_000, ownerSessionId: "session-A" });
-		const second = await acquireTab("reuse-tab", browser, { timeoutMs: 1_000, ownerSessionId: "session-B" });
+		const first = await acquireTab("reuse-tab", browser, {
+			timeoutMs: 1_000,
+			ownerSessionId: "session-A",
+			ownerAgentKey: "key-A",
+		});
+		// A subagent of the agent that opened the tab takes it over by name.
+		const second = await acquireTab("reuse-tab", browser, {
+			timeoutMs: 1_000,
+			ownerSessionId: "session-B",
+			ownerAgentKey: "key-B",
+			ancestorAgentKeys: ["key-A"],
+		});
 
 		expect(first.tab).toBe(second.tab);
 		expect(second.created).toBe(false);
@@ -203,76 +144,202 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 		expect(getTabsMapForTest().has("reuse-tab")).toBe(false);
 	});
 
-	it("browser.close({ all: true }) releases only the calling agent's tabs (#15975)", async () => {
+	// Each open is queued behind the first for the same name, past any check made before the name was taken.
+	it.each([
+		// A differing dialog policy would close the tab and reopen it for the caller.
+		["a sibling's open with another dialog policy", "key-Main", "sibling", { dialogs: "accept" }, "another agent"],
+		["a subagent's open with another dialog policy", "key-Lister", "sibling", { dialogs: "accept" }, "descends"],
+		["a subagent's open on another browser", "key-Lister", "other-browser", {}, "descends"],
+		// Worker-init options, which the open recycles a tab for before it is queued.
+		["a subagent's open with a user agent", "key-Lister", "sibling", { userAgent: "probe" }, "descends"],
+	] as const)("refuses %s and leaves the tab to its owner", async (_, parentKey, kindName, options, expected) => {
 		mockCmuxClient();
-
-		const kind = makeKind("subagent-close-all");
-		const browser = await acquireBrowser(kind, { cwd: "/tmp" });
-
-		await acquireTab("parent-tab", browser, {
+		const browser = await acquireBrowser(makeKind("sibling"), { cwd: "/tmp" });
+		const first = await acquireTab("ssa", browser, {
 			timeoutMs: 1_000,
-			ownerSessionId: "agent-parent",
-			persist: true,
+			ownerSessionId: "kernel-A",
+			ownerAgentId: "Lister",
+			ownerAgentKey: "key-Lister",
+			ancestorAgentKeys: ["key-Main"],
 		});
-		await acquireTab("subagent-tab", browser, {
-			timeoutMs: 1_000,
-			ownerSessionId: "agent-subagent",
-		});
-
-		const subagentSession = makeSession("agent-subagent");
-		const result = await createBrowserPrelude(subagentSession).invoke(
-			{ action: "close", all: true },
-			{ session: subagentSession, toolCallId: "test-subagent-close" },
+		const error = await rejectionOf(
+			acquireTab("ssa", await acquireBrowser(makeKind(kindName), { cwd: "/tmp" }), {
+				timeoutMs: 1_000,
+				...options,
+				ownerSessionId: "kernel-B",
+				ownerAgentId: "Packer",
+				ownerAgentKey: "key-Packer",
+				ancestorAgentKeys: [parentKey],
+			}),
 		);
-
-		expect(result.content).toEqual([{ type: "text", text: "Released 1 managed tab" }]);
-		expect(getTabsMapForTest().has("subagent-tab")).toBe(false);
-		expect(getTabsMapForTest().has("parent-tab")).toBe(true);
+		expect(error).toBeInstanceOf(ToolError);
+		expect(error).toMatchObject({ message: expect.stringContaining(expected) });
+		expect(getTabsMapForTest().get("ssa")).toBe(first.tab);
+		expect(first.tab.state).toBe("alive");
 	});
 
-	it("browser.close({ all: true }) from a caller with no owner id releases every tab", async () => {
+	it.each([
+		["a sibling", "Packer", "open in another agent (Lister); open your own tab under another name"],
+		// Without transcripts: its live spawner's key.
+		["its subagent", "Checker", "reopen it with the app and options it was opened with to reuse it"],
+		// No live spawner key (restored, or its parent parked or revived), but its transcript is in the opener's tree.
+		["a restored subagent", "Restored", "reopen it with the app and options it was opened with to reuse it"],
+		// Holds a registry id whose agent ended; the agent now under that id did not spawn it.
+		[
+			"an agent of a reused parent id",
+			"Orphan",
+			"open in another agent (Lister); open your own tab under another name",
+		],
+	])("tells %s opening the tab on another browser not to close it", async (_, caller, expected) => {
 		mockCmuxClient();
-
-		const kind = makeKind("unowned-close-all");
-		const browser = await acquireBrowser(kind, { cwd: "/tmp" });
-
-		await acquireTab("tab-1", browser, {
+		const registry = new AgentRegistry();
+		const keys = new Map<string, string>();
+		const register = (id: string, parentId: string, parentSessionKey: string | undefined) => {
+			const { session } = harness.createTestSession(id === "Lister" ? { sessionManager: "persisted" } : {});
+			keys.set(id, session.instanceKey);
+			registry.register({ id, displayName: id, kind: "sub", parentId, parentSessionKey, session });
+			return session;
+		};
+		const listerFile = register("Lister", "Main", "key-Main").sessionFile!;
+		register("Packer", "Main", "key-Main");
+		register("Checker", "Lister", keys.get("Lister"));
+		register("Restored", "Lister", undefined);
+		register("Orphan", "Lister", "key-earlier-Lister");
+		const transcripts: Record<string, string> = {
+			Packer: "/tmp/omp-tabs/Main/Packer.jsonl",
+			Restored: `${listerFile.slice(0, -".jsonl".length)}/Restored.jsonl`,
+			Orphan: "/tmp/omp-tabs/Main/Earlier/Orphan.jsonl",
+		};
+		const browser = await acquireBrowser(makeKind("other-kind"), { cwd: "/tmp" });
+		const first = await acquireTab("ssa", browser, {
 			timeoutMs: 1_000,
-			ownerSessionId: "session-1",
+			ownerSessionId: "kernel-Lister",
+			ownerAgentId: "Lister",
+			ownerAgentKey: keys.get("Lister"),
 		});
-		await acquireTab("tab-2", browser, {
-			timeoutMs: 1_000,
-			ownerSessionId: "session-2",
-		});
-
-		const unownedSession = makeSession();
-		const result = await createBrowserPrelude(unownedSession).invoke(
-			{ action: "close", all: true },
-			{ session: unownedSession, toolCallId: "test-unowned-close" },
+		const { invoke } = browserHarness(
+			browserSession(
+				{},
+				{
+					getEvalKernelOwnerId: () => `kernel-${caller}`,
+					getSessionFile: () => transcripts[caller] ?? null,
+					getAgentId: () => caller,
+					getAgentSession: () => registry.get(caller)?.session ?? undefined,
+					agentRegistry: registry,
+				},
+			),
 		);
+		const error = await rejectionOf(invoke({ action: "open", name: "ssa" }));
+		expect(error).toMatchObject({ message: expect.stringContaining(expected) });
+		expect(getTabsMapForTest().get("ssa")).toBe(first.tab);
+	});
 
-		expect(result.content).toEqual([{ type: "text", text: "Released 2 managed tabs" }]);
-		expect(getTabsMapForTest().size).toBe(0);
+	it("lets another agent open a name whose tab is being closed", async () => {
+		const closing = Promise.withResolvers<Record<string, unknown>>();
+		mockCmuxClient(() => closing.promise);
+		const browser = await acquireBrowser(makeKind("closing"), { cwd: "/tmp" });
+		await acquireTab("ssa", browser, { timeoutMs: 1_000, ownerSessionId: "kernel-A", ownerAgentId: "Lister" });
+		const close = releaseTab("ssa", { kill: false });
+		const open = acquireTab("ssa", browser, { timeoutMs: 1_000, ownerSessionId: "kernel-B", ownerAgentId: "Packer" });
+		closing.resolve({});
+		await close;
+		expect((await open).tab.ownerSessionId).toBe("kernel-B");
+	});
+
+	it.each(["agent-subagent", undefined])(
+		"releases owned tabs for browser.close(all), owner %p (#15975)",
+		async owner => {
+			mockCmuxClient();
+			const browser = await acquireBrowser(makeKind("close-all"), { cwd: "/tmp" });
+			await acquireTab("parent-tab", browser, { timeoutMs: 1_000, ownerSessionId: "agent-parent", persist: true });
+			await acquireTab("subagent-tab", browser, { timeoutMs: 1_000, ownerSessionId: "agent-subagent" });
+			const session = toolSession("/tmp", {
+				hasUI: true,
+				getEvalKernelOwnerId: owner ? () => owner : undefined,
+				settings: Settings.isolated({ "browser.enabled": true }),
+			});
+			const { invoke } = browserHarness(session);
+			const result = await invoke({ action: "close", all: true });
+			expect(resultText(result)).toBe(owner ? "Released 1 managed tab" : "Released 2 managed tabs");
+			expect([...getTabsMapForTest().keys()]).toEqual(owner ? ["parent-tab"] : []);
+		},
+	);
+});
+
+describe("browser lifecycle — persist is scoped to its conversation", () => {
+	function stubTab(name: string, overrides: Record<string, unknown> = {}): TabSession {
+		return {
+			name,
+			backend: "webkit",
+			kindTag: "webkit",
+			state: "alive",
+			pending: new Map(),
+			ownerSessionId: "session-A",
+			persist: true,
+			lastActivityAt: 0,
+			...overrides,
+		} as unknown as TabSession;
+	}
+
+	// Contract: leaving a conversation hands its persist tabs to idle close; continuing it keeps them.
+	it("keeps persist tabs across a fork and releases them on /clear and /new", async () => {
+		const owner = "persist-scope-owner";
+		const { session, sessionManager } = harness.createTestSession({
+			sessionManager: "persisted",
+			config: { evalKernelOwnerId: owner },
+		});
+		sessionManager.appendMessage({ role: "user", content: "open the admin page", timestamp: 1 });
+		await sessionManager.ensureOnDisk();
+		const tab = stubTab("persist-scope", { ownerSessionId: owner });
+		getTabsMapForTest().set(tab.name, tab);
+		try {
+			expect(await session.fork()).toBe(true);
+			expect(tab.persist).toBe(true);
+			await session.resetSessionContext();
+			expect(tab.persist).toBe(false);
+			tab.persist = true;
+			expect(await session.newSession()).toBe(true);
+			expect(tab.persist).toBe(false);
+		} finally {
+			getTabsMapForTest().delete(tab.name);
+			await harness.disposeTestSessions();
+		}
+	});
+
+	it("demotes omp-launched persist tabs on a conversation boundary, keeping relay pages", () => {
+		const tabs = getTabsMapForTest();
+		const owned = stubTab("persist-owned");
+		const relay = stubTab("persist-relay", { kindTag: "relay" });
+		const adopted = stubTab("persist-tern", {
+			backend: "tern",
+			kindTag: "tern",
+			ternTab: { adopted: { block: 3 } },
+		});
+		const otherOwner = stubTab("persist-other", { ownerSessionId: "session-B" });
+		const plain = stubTab("persist-plain", { persist: false });
+		for (const tab of [owned, relay, adopted, otherOwner, plain]) tabs.set(tab.name, tab);
+		try {
+			expect(demotePersistTabsForOwner("session-A")).toBe(1);
+			expect(owned.persist).toBe(false);
+			expect(relay.persist).toBe(true);
+			expect(adopted.persist).toBe(true);
+			expect(otherOwner.persist).toBe(true);
+			expect(plain.persist).toBe(false);
+			expect(demotePersistTabsForOwner("")).toBe(0);
+			// A demoted tab returns to the idle-close sweep instead of staying exempt.
+			expect(isIdleCloseCandidate(owned, "session-A", 60_000, 30_000)).toBe(true);
+			expect(isIdleCloseCandidate(relay, "session-A", 60_000, 30_000)).toBe(false);
+		} finally {
+			for (const tab of [owned, relay, adopted, otherOwner, plain]) tabs.delete(tab.name);
+		}
 	});
 });
 
 describe("browser lifecycle — close deadlines", () => {
-	afterEach(async () => {
-		vi.useRealTimers();
-		vi.restoreAllMocks();
-		await drainAllTabs();
-	});
-
 	it("rejects a stuck close with the backend, tab, and pending resource", async () => {
 		vi.useFakeTimers();
-		spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
-		spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
 		const stuck = Promise.withResolvers<Record<string, unknown>>();
-		spyOn(CmuxSocketClient.prototype, "request").mockImplementation(async method => {
-			if (method === "browser.open_split") return { surface_id: "probe-surface", url: "about:blank" };
-			if (method === "surface.close") return await stuck.promise;
-			return {};
-		});
+		mockCmuxClient(() => stuck.promise);
 
 		const kind: CmuxKind = { kind: "cmux", socketPath: "/tmp/omp-close-deadline.sock" };
 		const browser = await acquireBrowser(kind, { cwd: "/tmp" });
@@ -282,7 +349,7 @@ describe("browser lifecycle — close deadlines", () => {
 		vi.advanceTimersByTime(100);
 
 		await expect(close).rejects.toThrow(
-			'Timed out after 100ms closing cmux browser tab "probe"; pending resource: cmux surface "probe-surface" (surface.close)',
+			'Timed out after 100ms closing cmux browser tab "probe"; pending resource: cmux surface "surface-1" (surface.close)',
 		);
 		expect(getTabsMapForTest().has("probe")).toBe(false);
 		expect(getBrowsersMapForTest().size).toBe(0);

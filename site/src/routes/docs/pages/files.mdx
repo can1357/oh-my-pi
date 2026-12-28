@@ -1,0 +1,189 @@
+---
+group: Tools & capabilities
+slug: files
+title: Files & shell
+lede: Have omp read any file in your project, search it by text or by meaning, and run commands without flooding the session.
+---
+
+omp works on your real project, not on pasted snippets. It has four file tools (`read`, `grep`, `glob`, `find`) and one shell tool (`bash`). You do not call them yourself: you describe what you want, and omp picks the tool. This page explains what each one can do so you know what to ask for and how to read the result.
+
+To change files, see [Editing code](/docs/editing).
+
+## Start with a question
+
+```sh
+cd my-project
+omp
+```
+
+```text
+Find where refresh tokens are created. Explain the flow and cite the files. Do not edit anything.
+```
+
+omp searches the project, opens the relevant parts of the files it finds, and answers with paths and line numbers. Every tool call appears in the transcript as a card you can expand.
+
+| You want | omp uses |
+|---|---|
+| The contents of a file, folder, document, database, or URL | `read` |
+| Every place a string or regex appears | `grep` |
+| Files by name or pattern | `glob` |
+| The code that implements a behavior you can only describe | `find` |
+| Tests, builds, git, package managers, anything else | `bash` |
+
+## Read part of a file
+
+omp reads large files in pieces. A source file of 100 lines or more first comes back as an outline: declarations are kept and long bodies are folded. omp then re-reads the ranges it needs. If an answer looks like it was based on an outline, ask for the exact function or line range.
+
+You can use the same line selectors in a prompt when you want to point at a precise place:
+
+| Selector | Reads |
+|---|---|
+| `src/app.ts:50-200` | Lines 50 to 200 |
+| `src/app.ts:50+150` | 150 lines starting at line 50 |
+| `src/app.ts:50-` | Line 50 to the end |
+| `src/app.ts:-60` | The last 60 lines |
+| `src/app.ts:5-16,960-973` | Several ranges at once |
+| `src/app.ts:raw` | The file verbatim, with no outline |
+
+To see exactly what omp gets for a path, run `omp read <path>` in your shell.
+
+## Read documents, data, and other formats
+
+`read` understands more than text. Name the file and say what you want from it.
+
+| Source | What omp gets | Example |
+|---|---|---|
+| Folder | A tree two levels deep, newest first, with sizes | `src/` |
+| PDF, `.docx`, `.pptx`, `.xlsx`, `.epub` | The text, converted to Markdown | `report.pdf:50-100` |
+| PDF page as an image | A rendered page, for scans and layouts | `report.pdf:page2.png` |
+| Jupyter notebook | Editable cells instead of raw JSON | `analysis.ipynb` |
+| Image | The picture itself, or an answer to a question about it | `shot.png?q=what error is shown` |
+| SVG as an image | A rasterized render | `logo.svg:img` |
+| Video | Metadata and a preview sheet; single frames by index or time | `demo.mp4:90s` |
+| SQLite database | Tables, schema, rows, or a query result | `cache.db:sessions?limit=5` |
+| JSON or JSONL | The result of a `jq` filter | `data.json?q=.items[0]` |
+| Archive | A listing, or one file inside it | `release.tar.zst:config/prod.yml` |
+| Executable | File metadata (format, architecture) | `build/server` |
+| Web page | The page as clean text | `https://example.com/docs` |
+| Remote file over SSH | A UTF-8 file or folder on a configured host | `ssh://staging/etc/nginx/nginx.conf` |
+
+### SQLite
+
+Files ending in `.sqlite`, `.sqlite3`, `.db`, or `.db3` open as databases. Reading never modifies them.
+
+| Path | Returns |
+|---|---|
+| `app.db` | Tables with row counts |
+| `app.db:users` | The table schema and five sample rows |
+| `app.db:users:42` | The row with primary key 42 |
+| `app.db:users?where=active=1&order=created:desc&limit=20` | Filtered rows, 20 by default, 500 at most |
+| `app.db?q=SELECT count(*) FROM users` | The result of a query |
+
+### Archives
+
+omp lists and reads inside ZIP-based files (`.zip`, `.jar`, `.apk`, `.whl`, and similar), tar archives (plain, gzip, bzip2, xz, zstd), `.7z`, `.rar`, `.iso`, `.deb`, `.rpm`, `.asar`, and single compressed streams such as `.gz` and `.zst`. Nothing is unpacked into your project. Line selectors and `jq` filters work on files inside an archive too.
+
+### Images and video
+
+Images up to 20 MiB are accepted. If the active model cannot see images, omp can route an image question to a vision-capable model. Video needs `ffmpeg` and `ffprobe` on your `PATH`.
+
+## Search the project
+
+| Tool | Finds | Good prompt |
+|---|---|---|
+| `grep` | Lines matching a regex. Respects `.gitignore`. | "Find every call to `legacyAuth(`." |
+| `glob` | Files and folders by pattern, newest first. | "List all `*.test.ts` files under `packages/api`." |
+| `find` | Files and line ranges that match a plain-language description, each with a relevance score. | "Where is the retry delay computed?" |
+
+`find` is semantic search. It ranks candidates with the `judge` model role, so it is on only when that role resolves to a model built for judgments; set `find.enabled` to `on` to use it with any judge model. Scores below about 0.4 are weak evidence. The same search is available from your shell:
+
+```sh
+omp find "where the retry delay is computed" src/
+```
+
+Searches skip ignored and hidden files by default. If the answer lives in build output, fixtures, or a dotfile, name the path and say that ignored files are in scope.
+
+## Run commands
+
+omp runs shell commands with the `bash` tool: tests, builds, linters, git, package managers, and one-off scripts. Commands run in a built-in bash engine with common utilities included, so the same commands work on macOS, Linux, and Windows. Each command starts in the session's working directory.
+
+```text
+Run the unit tests for the parser package and fix the first failure.
+```
+
+To run a command yourself without asking omp, type `!` followed by the command in the prompt.
+
+### Long-running commands
+
+| Situation | What happens |
+|---|---|
+| A command finishes quickly | omp waits and reads the output. |
+| A command is still running after 60 seconds | In most cases the call returns a job ID, and the command keeps running. |
+| You want to start a job in the background | Use `cmd &`. Each job still running when the command returns gets its own `proc://` ID, even with `nohup cmd &` or `disown`. Use `wait` for its result. |
+| A dev server or watcher | Use `name` to start a supervised service and `ready` to wait for startup. Named services work in every mode when `launch.enabled` is on. |
+| A command needs your input | omp opens it in an interactive **Console** overlay. You type into it directly. Press `Esc` to end it. |
+
+Run finite commands directly. The default 300-second timeout applies to the command itself, not to shell jobs it leaves running. Set an explicit timeout if a background job needs a deadline. Use `notify` to receive matching output lines once a call is in the background; it does not put the call there.
+
+Run `/jobs` to list background jobs and `/jobs kill <id>` to cancel one. Interactive sessions stop unregistered background processes at session end, even with `nohup`. Print, JSON, RPC, and ACP do not do this cleanup and do not provide `o2ctl services`. A shell builtin still running in the background ends when omp exits. See [Subagents](/docs/subagents) for more about waiting on background work.
+
+### What a bash card shows
+
+- The command, including a leading `cd` when it ran in another folder.
+- Live output while it runs, then the final output and a non-zero exit code as `[exit code N]`.
+- Whether the call read files, wrote files, or ran an outside program.
+- Each file the command changed, under the output: a diff for a file that existed, the new content for a file it created.
+
+Verbose output from tools such as git, npm, and cargo is condensed before the model sees it. Very large output is cut to its beginning and end; the full text is saved with the session, and omp can page through it when it needs more.
+
+### Control what the shell may do
+
+Shell commands follow your approval mode. You can also write rules that allow, ask for, or deny specific commands with `bash.patterns`, and turn on `bash.gitGuard` to refuse git commands that discard or move work in your main checkout. See [Tool approvals](/docs/approvals).
+
+## Settings
+
+Change these in `/settings` or a config file. See [Settings](/docs/settings).
+
+| Setting | Default | What it does |
+|---|---|---|
+| `read.summarize.enabled` | `true` | Returns outlines for large source files read without a selector. |
+| `read.summarize.minTotalLines` | `100` | Files shorter than this are read in full. |
+| `read.defaultLimit` | `300` | Lines returned by an open-ended read. |
+| `grep.contextBefore`, `grep.contextAfter` | `0` | Lines of context around each match. |
+| `find.enabled` | `auto` | `auto`, `on`, or `off` for semantic search. |
+| `find.timeoutMs` | `20000` | Time budget for one `find` call. |
+| `bash.enabled` | `true` | Gives omp the shell tool. |
+| `launch.enabled` | `true` | Allows named services. |
+| `bash.direnv` | `auto` | Loads an allowed `.envrc` for commands. `off` disables it. |
+| `shellMinimizer.enabled` | `true` | Condenses verbose command output. |
+| `tools.maxTimeout` | `0` | Upper limit in seconds for any tool timeout. `0` means no limit. |
+| `pty.notify` | `on` | Notifies you when an interactive console waits for input. |
+
+## Limits
+
+- Images larger than 20 MiB are rejected.
+- Remote reads over `ssh://` are limited to 1 MiB and need a POSIX host.
+- Older Office formats (`.doc`, `.ppt`, `.xls`) and `.rtf` are not converted. Save them as a modern format or PDF first.
+- Folder listings show two levels and 12 entries per subfolder. Ask for a subfolder to see more.
+- Search results are capped. Narrow by folder or file type instead of asking for everything.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| omp cannot find a file | Paths resolve from the folder where omp started. Start omp in the project root or give a full path. |
+| A file in an ignored folder is missing from search results | Name the folder and say ignored files are in scope. |
+| An answer misses code inside a function | omp read an outline. Ask for the named function or a line range, or use `:raw`. |
+| `find` is not available | The `judge` role has no suitable model. Set `find.enabled` to `on`, or use `grep`. See [Models & roles](/docs/roles). |
+| `find` times out | Name a smaller folder, or raise `find.timeoutMs`. |
+| A PDF returns almost no text | It is a scan. Ask omp to read a page as an image, for example `report.pdf:page3.png`. |
+| A command was cut off | It hit its time limit. Ask omp to run it with a longer timeout. |
+| A background process is still running after the task | Run `/jobs`, then `/jobs kill <id>` or `/jobs kill all`. |
+| A web page comes back empty | It needs JavaScript or a login. Ask omp to open it in the browser. See [Web & browser](/docs/web). |
+
+## Related
+
+- [Editing code](/docs/editing): how omp changes the files it reads
+- [Tool approvals](/docs/approvals): decide which reads, writes, and commands need your OK
+- [Built-in tools](/docs/tools): every tool and how to turn it on or off
+- [Subagents](/docs/subagents): background jobs and parallel work

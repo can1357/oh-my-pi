@@ -1,18 +1,16 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { inspectPayload, modelFixture } from "./helpers/uai9";
 
-const MODEL = buildModel({
+const MODEL = modelFixture({
 	id: "claude-haiku-5-5",
-	name: "Claude Haiku 5.5",
 	api: "anthropic-messages",
 	provider: "anthropic",
 	baseUrl: "https://api.anthropic.com",
 	reasoning: true,
 	input: ["text", "image"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 1_000_000,
 	maxTokens: 128_000,
 });
@@ -35,29 +33,19 @@ function reply(turn: AssistantMessage): AssistantMessage {
 	};
 }
 
-/** Builds one request through the real param path; `reasoning` undefined is thinking Off. */
-async function capture(
-	messages: Message[],
-	reasoning: Effort | undefined,
-): Promise<{ payload: Payload; message: AssistantMessage }> {
-	let payload: Payload | undefined;
-	const controller = new AbortController();
-	controller.abort();
-	const message = await streamAnthropic(
-		MODEL,
-		{ messages },
-		{
-			apiKey: "sk-ant-api-test",
-			signal: controller.signal,
-			thinkingEnabled: reasoning !== undefined,
-			reasoning,
-			onPayload: captured => {
-				payload = captured as Payload;
+function capture(messages: Message[], reasoning: Effort | undefined) {
+	return inspectPayload<Payload>(observer =>
+		streamAnthropic(
+			MODEL,
+			{ messages },
+			{
+				...observer,
+				apiKey: "sk-ant-api-test",
+				thinkingEnabled: reasoning !== undefined,
+				reasoning,
 			},
-		},
-	).result();
-	if (!payload) throw new Error("expected a built payload");
-	return { payload, message };
+		),
+	);
 }
 
 /** Runs adaptive turns at `efforts`, then one Off turn, returning the Off payload. */
@@ -70,34 +58,19 @@ async function offAfter(efforts: Effort[]): Promise<Payload> {
 	return (await capture(messages, undefined)).payload;
 }
 
-const perMessageControls = (payload: Payload) => payload.messages.filter(message => message.output_config).length;
-
-describe("Anthropic Claude Haiku 5.5 thinking Off", () => {
-	it("sends disabled thinking instead of omitted (adaptive) thinking", async () => {
-		const payload = await offAfter([]);
-		expect(payload.thinking).toEqual({ type: "disabled" });
-		expect(perMessageControls(payload)).toBe(0);
-	});
-
-	it("keeps disabled after adaptive turns at one effort", async () => {
-		const payload = await offAfter([Effort.Medium, Effort.Medium]);
-		expect(payload.thinking).toEqual({ type: "disabled" });
-		expect(payload.output_config?.effort).toBe("medium");
-		expect(perMessageControls(payload)).toBe(0);
-	});
-
-	// `disabled` is a 400 above `high`, and the stable top-level effort outlives the toggle.
-	it("falls back to lowest-effort adaptive when an xhigh top-level effort is in force", async () => {
-		const payload = await offAfter([Effort.XHigh]);
-		expect(payload.thinking?.type).toBe("adaptive");
-		expect(payload.output_config?.effort).toBe("xhigh");
-		expect(payload.messages.map(message => message.output_config).filter(Boolean)).toEqual([{ effort: "low" }]);
-	});
-
-	// A per-message effort control is a 400 with thinking off.
-	it("falls back to lowest-effort adaptive when history replays per-message effort controls", async () => {
-		const payload = await offAfter([Effort.Medium, Effort.High]);
-		expect(payload.thinking?.type).toBe("adaptive");
-		expect(perMessageControls(payload)).toBeGreaterThan(0);
-	});
+// Anthropic rejects disabled thinking with an xhigh top-level effort or per-message effort controls.
+it.each([
+	[[], "disabled", undefined, false],
+	[[Effort.Medium, Effort.Medium], "disabled", "medium", false],
+	[[Effort.XHigh], "adaptive", "xhigh", true],
+	[[Effort.Medium, Effort.High], "adaptive", "medium", true],
+] as const)("serializes thinking Off after adaptive history %j", async (efforts, type, effort, needsControls) => {
+	const payload = await offAfter([...efforts]);
+	if (type === "disabled") expect(payload.thinking).toEqual({ type });
+	else expect(payload.thinking?.type).toBe(type);
+	if (effort !== undefined) expect(payload.output_config?.effort).toBe(effort);
+	const controls = payload.messages.flatMap(message => (message.output_config ? [message.output_config] : []));
+	if (!needsControls) expect(controls).toEqual([]);
+	else if (effort === "xhigh") expect(controls).toEqual([{ effort: "low" }]);
+	else expect(controls.length).toBeGreaterThan(0);
 });

@@ -1,25 +1,12 @@
-import { describe, expect, it } from "bun:test";
-import { type RequestBody, transformRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
+import { expect, it } from "bun:test";
+import { transformRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import { createCodexModel } from "./helpers";
 
-describe("openai-codex include handling", () => {
-	it("always includes reasoning.encrypted_content when caller include is custom", async () => {
-		const body: RequestBody = {
-			model: "gpt-5.1-codex",
-		};
-
-		const transformed = await transformRequestBody(body, createCodexModel(body.model), { include: ["foo"] });
+it.each([[["foo"]], [["foo", "reasoning.encrypted_content"]]])(
+	"keeps a custom include and adds reasoning.encrypted_content exactly once (%j)",
+	async include => {
+		const model = createCodexModel("gpt-5.1-codex");
+		const transformed = await transformRequestBody({ model: model.id }, model, { include });
 		expect(transformed.include).toEqual(["foo", "reasoning.encrypted_content"]);
-	});
-
-	it("does not duplicate reasoning.encrypted_content", async () => {
-		const body: RequestBody = {
-			model: "gpt-5.1-codex",
-		};
-
-		const transformed = await transformRequestBody(body, createCodexModel(body.model), {
-			include: ["foo", "reasoning.encrypted_content"],
-		});
-		expect(transformed.include).toEqual(["foo", "reasoning.encrypted_content"]);
-	});
-});
+	},
+);

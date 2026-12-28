@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AnnotationOverlay } from "@oh-my-pi/pi-tui/overlays/annotation-overlay";
-import type { AnnotationOverlayDraft } from "@oh-my-pi/pi-tui/overlays/annotation-types";
+import type { AnnotationReviewModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/annotation-review-model";
+import type { AnnotationOverlayDraft } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/annotation-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	annotationDraftKey,
@@ -10,6 +10,10 @@ import {
 	openAnnotationDraft,
 } from "../../../src/extensibility/custom-commands/bundled/annotate/draft-store";
 import { createResolvedReviewTarget } from "../../../src/extensibility/custom-commands/bundled/review/target";
+
+function sessionIn(dir: TempDir) {
+	return { getArtifactsDir: () => dir.path(), getSessionId: () => "s1", ensureOnDisk: vi.fn() };
+}
 
 const DIFF = `diff --git a/src/value.ts b/src/value.ts
 --- a/src/value.ts
@@ -21,8 +25,8 @@ const DIFF = `diff --git a/src/value.ts b/src/value.ts
 
 describe("annotation drafts", () => {
 	it("keeps a closed diff draft without its parsed snapshot, restores it, and drops it once sent for review", async () => {
-		using tempDir = TempDir.createSync("@pi-annotation-drafts-");
-		const session = { getArtifactsDir: () => tempDir.path(), getSessionId: () => "s1", ensureOnDisk: vi.fn() };
+		using tempDir = TempDir.createSync("pi-annotation-drafts-");
+		const session = sessionIn(tempDir);
 		const target = createResolvedReviewTarget("uncommitted", "Uncommitted changes", DIFF, "No changes");
 		const state: AnnotationOverlayDraft = {
 			kind: "diff",
@@ -30,15 +34,14 @@ describe("annotation drafts", () => {
 			editor: { fileIndex: 0, sourceIndex: 1, scope: "line", text: "unfinished" },
 		};
 		const overlay = (restoreDraft = vi.fn()) =>
-			({ getDraft: () => state, restoreDraft }) as unknown as AnnotationOverlay;
+			({ getDraft: () => state, restoreDraft }) as unknown as AnnotationReviewModel;
 
 		const first = await openAnnotationDraft(session, { kind: "diff", target });
 		first.restore(overlay());
 		await first.close(undefined);
-		expect(session.ensureOnDisk).toHaveBeenCalled();
 		const directory = path.join(tempDir.path(), "annotation-drafts", "s1");
 		const [file] = await fs.readdir(directory);
-		expect(JSON.parse(await fs.readFile(path.join(directory, file!), "utf8")).source.target.snapshot).toBeUndefined();
+		expect((await Bun.file(path.join(directory, file!)).json()).source.target.snapshot).toBeUndefined();
 		expect((await loadAnnotationDrafts(session))[0]?.source).toEqual({ kind: "diff", target });
 
 		const restoreDraft = vi.fn();
@@ -50,8 +53,8 @@ describe("annotation drafts", () => {
 	});
 
 	it("skips a draft whose state cannot be replayed", async () => {
-		using tempDir = TempDir.createSync("@pi-annotation-drafts-");
-		const session = { getArtifactsDir: () => tempDir.path(), getSessionId: () => "s1", ensureOnDisk: vi.fn() };
+		using tempDir = TempDir.createSync("pi-annotation-drafts-");
+		const session = sessionIn(tempDir);
 		const source = { kind: "text", source: { id: "p", kind: "prompt", label: "P", text: "x" } } as const;
 		const key = annotationDraftKey(source);
 		const file = path.join(tempDir.path(), "annotation-drafts", "s1", `draft-${key}.json`);

@@ -1,11 +1,4 @@
-/**
- * Tests for plan mode thinking level propagation.
- *
- * Bug: When entering plan mode, the thinking level configured on the plan role
- * (e.g., "anthropic/claude-sonnet-4-5:xhigh") is discarded. resolveRoleModel()
- * calls resolveModelRoleValue() but only returns .model, dropping the thinking level.
- * #applyPlanModeModel() therefore has no thinking level to apply.
- */
+// The plan role's explicit effort must survive model resolution.
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -44,49 +37,21 @@ describe("plan mode thinking level", () => {
 		authStorage.close();
 	});
 
-	function configureRoles(modelRoles: Record<string, string>): AgentSession {
-		cfgModelRoles.override(sessionSettings, modelRoles);
-		return session;
-	}
+	const sonnet = "anthropic/claude-sonnet-4-5";
+	it.each([
+		["plan", `${sonnet}:xhigh`, ThinkingLevel.XHigh],
+		["plan", sonnet, undefined],
+		["default", `${sonnet}:medium`, ThinkingLevel.Medium],
+	] as const)("resolves the %s role's model and explicit effort from %s", (role, selector, thinking) => {
+		cfgModelRoles.override(sessionSettings, { [role]: selector });
+		const result = session.resolveRoleModelWithThinking(role);
+		expect(result.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-5" });
+		expect(result.explicitThinkingLevel).toBe(thinking !== undefined);
+		if (thinking !== undefined) expect(result.thinkingLevel).toBe(thinking);
+	});
 
-	describe("resolveRoleModelWithThinking", () => {
-		it("returns thinking level when plan role includes a thinking suffix", () => {
-			configureRoles({ plan: "anthropic/claude-sonnet-4-5:xhigh" });
-
-			const result = session.resolveRoleModelWithThinking("plan");
-
-			expect(result.model).toBeDefined();
-			expect(result.model!.provider).toBe("anthropic");
-			expect(result.model!.id).toBe("claude-sonnet-4-5");
-			expect(result.thinkingLevel).toBe(ThinkingLevel.XHigh);
-			expect(result.explicitThinkingLevel).toBe(true);
-		});
-
-		it("returns no explicit thinking level when plan role has no thinking suffix", () => {
-			configureRoles({ plan: "anthropic/claude-sonnet-4-5" });
-
-			const result = session.resolveRoleModelWithThinking("plan");
-
-			expect(result.model).toBeDefined();
-			expect(result.model!.id).toBe("claude-sonnet-4-5");
-			expect(result.explicitThinkingLevel).toBe(false);
-		});
-
-		it("returns no model when no plan role is configured", () => {
-			configureRoles({});
-
-			const result = session.resolveRoleModelWithThinking("plan");
-
-			expect(result.model).toBeUndefined();
-		});
-
-		it("works with the default role", () => {
-			configureRoles({ default: "anthropic/claude-sonnet-4-5:medium" });
-
-			const result = session.resolveRoleModelWithThinking("default");
-			expect(result.model!.id).toBe("claude-sonnet-4-5");
-			expect(result.thinkingLevel).toBe(ThinkingLevel.Medium);
-			expect(result.explicitThinkingLevel).toBe(true);
-		});
+	it("returns no model for an unconfigured plan role", () => {
+		cfgModelRoles.override(sessionSettings, {});
+		expect(session.resolveRoleModelWithThinking("plan").model).toBeUndefined();
 	});
 });

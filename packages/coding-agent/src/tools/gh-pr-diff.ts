@@ -9,7 +9,7 @@ import {
 	retainCachedGeneration,
 	resolveGithubCacheAuthKey,
 } from "./github-cache";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 
 export const PR_DIFF_FILES_PAGE_SIZE = 100;
 export const PR_DIFF_FILES_MAX = 3000;
@@ -434,7 +434,7 @@ export async function fetchPrDiffFresh(
 	appendRepoFlag(args, repo, String(number));
 	let text: string;
 	try {
-		text = await github.text(cwd, args, signal, { repoProvided: true, trimOutput: false });
+		text = await github.text(cwd, args, signal, { repoProvided: true, trimOutput: false, readOnly: true });
 	} catch (err) {
 		if (!isPrDiffTooLargeError(err)) throw err;
 		logger.debug("gh pr diff exceeded GitHub's aggregate line limit; falling back to per-file API", {
@@ -449,6 +449,27 @@ export async function fetchPrDiffFresh(
 	// the cache row stores a potentially huge diff once instead of twice.
 	// `getOrFetchPrDiff` rehydrates `unified` from `rendered`.
 	return { rendered: text, sourceUrl: undefined, payload: { unified: "", files: payload.files } };
+}
+
+interface GhPrRevision {
+	baseRefOid?: string;
+	headRefOid?: string;
+}
+
+async function fetchPrRevision(
+	cwd: string,
+	repo: string,
+	number: number,
+	signal: AbortSignal | undefined,
+): Promise<string | undefined> {
+	const args = ["pr", "view", String(number), "--json", "baseRefOid,headRefOid"];
+	appendRepoFlag(args, repo, String(number));
+	const revision = await github.json<GhPrRevision>(cwd, args, signal, { repoProvided: true });
+	const { baseRefOid, headRefOid } = revision;
+	if (typeof baseRefOid !== "string" || !baseRefOid || typeof headRefOid !== "string" || !headRefOid) {
+		return undefined;
+	}
+	return `${baseRefOid}:${headRefOid}`;
 }
 
 /**
@@ -468,6 +489,7 @@ export async function getOrFetchPrDiff(options: PrDiffLookupOptions): Promise<Vi
 		settings: options.settings,
 		authKey,
 		fetchFresh: doFetch,
+		fetchRevision: () => fetchPrRevision(options.cwd, options.repo, options.number, options.signal),
 	});
 	return {
 		rendered: lookup.rendered,

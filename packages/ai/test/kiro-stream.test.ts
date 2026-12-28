@@ -3,9 +3,12 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { crc32 } from "@oh-my-pi/pi-ai/providers/aws-eventstream";
 import { type KiroOptions, streamKiro } from "@oh-my-pi/pi-ai/providers/kiro/stream";
 import type { KiroRequest } from "@oh-my-pi/pi-ai/providers/kiro/transform";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
+import { testModel } from "./helpers/uai2";
 
 const MODEL_ENDPOINT = "https://runtime.us-east-1.kiro.dev/";
 const API_KEY = encodeKiroCredential({ kind: "api_key", token: "ksk_kiro-token" });
@@ -13,18 +16,7 @@ const CONTEXT: Context = { messages: [{ role: "user", content: "Say hello", time
 const encoder = new TextEncoder();
 const CAPACITY = "INSUFFICIENT_MODEL_CAPACITY";
 
-const MODEL: Model<"kiro-api"> = buildModel({
-	id: "m",
-	name: "m",
-	api: "kiro-api",
-	provider: "kiro",
-	baseUrl: MODEL_ENDPOINT,
-	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 32_000,
-	maxTokens: 2_048,
-});
+const MODEL = testModel("kiro-api", "kiro", "m", { baseUrl: MODEL_ENDPOINT, contextWindow: 32_000, maxTokens: 2_048 });
 
 /** Encodes one AWS event-stream frame with string headers and a JSON payload. */
 function encodeFrame(headerValues: Record<string, string>, payload: unknown): Uint8Array {
@@ -117,13 +109,33 @@ test("streams reasoning, text, and tool calls in order with usage from token met
 	);
 	expect(result.stopReason).toBe("toolUse");
 	expect(result.content).toEqual([
-		{ type: "thinking", thinking: "thinking", thinkingSignature: "sig-1" },
+		{ type: "thinking", thinking: "thinking", thinkingSignature: "sig-1", duration: expect.any(Number) },
 		{ type: "text", text: "before tool" },
 		{ type: "toolCall", id: "a", name: "first", arguments: { x: 1 } },
 		{ type: "toolCall", id: "b", name: "second", arguments: { value: 2 } },
 	]);
 	// 37.5% of the 32,000-token window.
 	expect(result.usage).toMatchObject({ input: 11, output: 7, cacheRead: 13, totalTokens: 31, contextTokens: 12_000 });
+});
+
+test("records billed credits and marks token counts unknown when the runtime sends no tokenUsage (#22200)", async () => {
+	const { result } = await run(() =>
+		eventsResponse([
+			["assistantResponseEvent", { content: "ok" }],
+			["metadataEvent", { stopReason: "END_TURN" }],
+			["contextUsageEvent", { contextUsagePercentage: 25 }],
+			["meteringEvent", { unit: "credit", unitPlural: "credits", usage: 0.065 }],
+		]),
+	);
+	expect(result.stopReason).toBe("stop");
+	expect(result.usage.credits).toEqual({ cost: 0.065 });
+	expect(result.usage.tokensMissing).toBe(true);
+	expect(result.usage.contextTokens).toBe(8_000);
+
+	// A request refused before any output billed nothing: its counts are zero, not missing.
+	const refused = await run(() => Response.json({ __type: "AccessDeniedException", message: "no" }, { status: 403 }));
+	expect(refused.result.stopReason).toBe("error");
+	expect(refused.result.usage.tokensMissing).toBeUndefined();
 });
 
 test("retries one pre-output capacity throttle with the identical frozen body and per-attempt CLI headers", async () => {
@@ -246,6 +258,18 @@ test("maps HTTP context overflow responses", async () => {
 	for (const respond of [
 		json(400, "ValidationException", "input exceeds the context window"),
 		() => new Response(null, { status: 413 }),
+		// Kiro's own wording: the Kiro CLI reads it as a context overflow on any status, 429 included.
+		json(400, "ValidationException", "Input is too long."),
+		json(429, "ThrottlingException", "Input is too long."),
+		() =>
+			Response.json(
+				{
+					__type: "com.amazon.kiro.runtimeservice#ValidationException",
+					message: "Input content length exceeds threshold.",
+					reason: "CONTENT_LENGTH_EXCEEDS_THRESHOLD",
+				},
+				{ status: 400 },
+			),
 	]) {
 		const { result } = await run(respond);
 		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(true);
@@ -265,5 +289,38 @@ test("routes to the credential's region with its profile ARN, else to the discov
 	expect(sent.map(([url, body]) => [url, body.profileArn, body.conversationState.conversationId])).toEqual([
 		["https://runtime.eu-central-1.kiro.dev/", profileArn, "session-a"],
 		[MODEL_ENDPOINT, undefined, expect.any(String)],
+	]);
+});
+
+test("thinking off reaches Kiro as the advertised off value, else as the lowest effort, never the schema default", async () => {
+	const sent: KiroRequest[] = [];
+	const fetch: FetchImpl = async (_input, init) => {
+		sent.push(JSON.parse(String(init?.body)) as KiroRequest);
+		return recovered();
+	};
+	const adaptive = (off: { suppressWhenOff: true } | { requiresEffort: true }): Model<"kiro-api"> =>
+		buildModel({
+			...MODEL,
+			thinking: {
+				mode: "anthropic-adaptive",
+				efforts: [Effort.Low, Effort.High],
+				defaultLevel: Effort.High,
+				...off,
+			},
+		});
+	const switchable = adaptive({ suppressWhenOff: true });
+	await streamSimple(switchable, CONTEXT, { apiKey: API_KEY, fetch }).result();
+	// An external scratchpad replaces native reasoning even when an effort is selected.
+	await streamSimple(switchable, CONTEXT, {
+		apiKey: API_KEY,
+		fetch,
+		reasoning: Effort.High,
+		forceReasoningOff: true,
+	}).result();
+	await streamSimple(adaptive({ requiresEffort: true }), CONTEXT, { apiKey: API_KEY, fetch }).result();
+	expect(sent.map(body => body.additionalModelRequestFields)).toEqual([
+		{ thinking: { type: "disabled" } },
+		{ thinking: { type: "disabled" } },
+		{ thinking: { type: "adaptive", display: "summarized" }, output_config: { effort: "low" }, max_tokens: 2_048 },
 	]);
 });

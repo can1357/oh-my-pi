@@ -1,243 +1,140 @@
 /**
- * Regression tests for issue #12543.
- *
- * When the provider event iterator completes without ever yielding a
- * `done`/`error` event, `streamAssistantResponse` finalizes via the trailing
- * path. With zero events received (`addedPartial === false`), the trailing
- * message must still be appended to `context.messages` and announced with
- * `message_start`/`message_end` — symmetric with the done/error-event path.
+ * Trailing finalization: the provider stream settles via `end(result)` without a `done`/`error`
+ * event. The trailing message must still be appended, announced and replayed (#12543).
  */
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
-import type { AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core/types";
-import type { AssistantMessage, AssistantMessageEvent, Context, Message } from "@oh-my-pi/pi-ai";
+import type { AgentContext, AgentEvent, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core/types";
+import type { AssistantMessage, Context, Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createAssistantMessage, createUserMessage } from "./helpers";
 
-function identityConverter(messages: AgentMessage[]): Message[] {
-	return messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
+/** A stream that ends at once with `result`: zero events. */
+function zeroEventStream(result: AssistantMessage): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	stream.end(result);
+	return stream;
 }
 
-/** A provider stream that ends immediately: zero events, but result() resolves. */
-function makeZeroEventStreamFn(trailing: AssistantMessage) {
-	return (): AssistantMessageEventStream => {
-		return {
-			result: async () => trailing,
-			[Symbol.asyncIterator]: () => ({
-				next: async (): Promise<IteratorResult<AssistantMessageEvent>> => ({ done: true, value: undefined }),
-			}),
-		} as AssistantMessageEventStream;
-	};
+/** A normal turn that ends the loop with a done event. */
+function wrapUpStream(): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	const message = createAssistantMessage([{ type: "text", text: "wrapped up" }], "stop");
+	stream.push({ type: "start", partial: message });
+	stream.push({ type: "done", reason: "stop", message });
+	return stream;
 }
+
+/**
+ * Runs the loop with a `ping` tool; provider call N is answered by `turns[N]`, later calls wrap up.
+ * Returns the loop's messages, emitted events, executed tool calls and each provider call's context.
+ */
+async function runLoop(turns: (() => AssistantMessageEventStream)[]) {
+	const executed: string[] = [];
+	const contexts: Context[] = [];
+	const events: AgentEvent[] = [];
+	const tool: AgentTool = {
+		name: "ping",
+		label: "Ping",
+		description: "Records executed tool calls",
+		parameters: type({}) as unknown as AgentTool["parameters"],
+		async execute(toolCallId) {
+			executed.push(toolCallId);
+			return { content: [{ type: "text", text: "pong" }], details: {} };
+		},
+	};
+	const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+	const streamFn = (_model: unknown, llmContext: Context) => {
+		contexts.push(llmContext);
+		return (turns[contexts.length - 1] ?? wrapUpStream)();
+	};
+	const stream = agentLoop(
+		[createUserMessage("run the tool")],
+		context,
+		{
+			model: createMockModel({ responses: [] }).model,
+			convertToLlm: (messages: AgentMessage[]) =>
+				messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[],
+		},
+		undefined,
+		streamFn as never,
+	);
+	for await (const event of stream) events.push(event);
+	return { messages: await stream.result(), events, executed, contexts };
+}
+
+const pingCall = (id: string) => ({ type: "toolCall" as const, id, name: "ping", arguments: {} });
 
 describe("trailing finalization without done/error events (#12543)", () => {
-	it("emits message_start and message_end for a zero-event trailing turn", async () => {
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+	it("appends and announces a zero-event trailing turn", async () => {
 		const trailing = createAssistantMessage([{ type: "text", text: "final answer" }], "stop");
-		const config: AgentLoopConfig = {
-			model: createMockModel({ responses: [] }).model,
-			convertToLlm: identityConverter,
-		};
+		const { messages, events } = await runLoop([() => zeroEventStream(trailing)]);
 
-		const events: AgentEvent[] = [];
-		const stream = agentLoop(
-			[createUserMessage("hello")],
-			context,
-			config,
-			undefined,
-			makeZeroEventStreamFn(trailing) as never,
+		expect(messages.map(m => m.role)).toEqual(["user", "assistant"]);
+		const assistantEvents = events.filter(
+			e => (e.type === "message_start" || e.type === "message_end") && e.message.role === "assistant",
 		);
-		for await (const event of stream) {
-			events.push(event);
-		}
-		const messages = await stream.result();
-
-		// The caller still receives the trailing message.
-		expect(messages.some(m => m.role === "assistant")).toBe(true);
-
-		// Subscribers must see the full lifecycle for that turn.
-		const assistantStart = events.find(
-			e => e.type === "message_start" && (e.message as AssistantMessage).role === "assistant",
-		);
-		const assistantEnd = events.find(
-			e => e.type === "message_end" && (e.message as AssistantMessage).role === "assistant",
-		);
-		expect(assistantStart).toBeDefined();
-		expect(assistantEnd).toBeDefined();
+		expect(assistantEvents.map(e => e.type)).toEqual(["message_start", "message_end"]);
 	});
 
 	it("keeps the zero-event trailing turn in the provider-replay context", async () => {
-		const toolSchema = type({});
-		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema> = {
-			name: "ping",
-			label: "Ping",
-			description: "Records the replayed history",
-			parameters: toolSchema,
-			async execute(toolCallId) {
-				executed.push(toolCallId);
-				return { content: [{ type: "text", text: "pong" }], details: {} };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const trailing = createAssistantMessage(
-			[{ type: "toolCall", id: "call-1", name: "ping", arguments: {} }],
-			"toolUse",
-		);
-
-		// Capture the wire history each provider call receives.
-		const seenContexts: Context[] = [];
-		let calls = 0;
-		const streamFn = (_model: unknown, llmContext: Context): AssistantMessageEventStream => {
-			calls += 1;
-			seenContexts.push(llmContext);
-			if (calls === 1) {
-				return {
-					result: async () => trailing,
-					[Symbol.asyncIterator]: () => ({
-						next: async (): Promise<IteratorResult<AssistantMessageEvent>> => ({ done: true, value: undefined }),
-					}),
-				} as AssistantMessageEventStream;
-			}
-			// Second call: a normal done-event turn that ends the loop.
-			const finalMessage = createAssistantMessage([{ type: "text", text: "wrapped up" }], "stop");
-			return {
-				result: async () => finalMessage,
-				[Symbol.asyncIterator]: () => {
-					let yielded = false;
-					return {
-						next: async (): Promise<IteratorResult<AssistantMessageEvent>> => {
-							if (!yielded) {
-								yielded = true;
-								return { done: false, value: { type: "done", reason: "stop", message: finalMessage } };
-							}
-							return { done: true, value: undefined };
-						},
-					};
-				},
-			} as AssistantMessageEventStream;
-		};
-
-		const config: AgentLoopConfig = {
-			model: createMockModel({ responses: [] }).model,
-			convertToLlm: identityConverter,
-		};
-		const stream = agentLoop([createUserMessage("run the tool")], context, config, undefined, streamFn as never);
-		for await (const _event of stream) {
-			// drain
-		}
-		await stream.result();
+		const trailing = createAssistantMessage([pingCall("call-1")], "toolUse");
+		const { executed, contexts } = await runLoop([() => zeroEventStream(trailing)]);
 
 		expect(executed).toEqual(["call-1"]);
-		expect(calls).toBe(2);
-
-		// The second provider call replays history that must include the
-		// assistant toolUse turn before its tool result — otherwise the
-		// tool_use/tool_result pairing is broken for the next request.
-		const replayRoles = seenContexts[1]!.messages.map(m => m.role);
-		const toolResultIndex = replayRoles.indexOf("toolResult" as never);
+		expect(contexts).toHaveLength(2);
+		// The replay must pair the assistant toolUse turn before its tool result.
+		const replayRoles = contexts[1].messages.map(m => m.role);
+		const toolResultIndex = replayRoles.indexOf("toolResult");
 		expect(toolResultIndex).toBeGreaterThan(-1);
-		const assistantBeforeToolResult = seenContexts[1]!.messages
-			.slice(0, toolResultIndex === -1 ? undefined : toolResultIndex)
-			.some(m => m.role === "assistant");
-		expect(assistantBeforeToolResult).toBe(true);
+		expect(replayRoles.slice(0, toolResultIndex)).toContain("assistant");
 	});
 });
 
 describe("trailing finalization of a transient stream error after completed tool calls", () => {
-	const STREAM_READ_ERROR = "Error Code stream_read_error: stream_read_error";
-
-	function createPingHarness() {
-		const toolSchema = type({});
-		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema> = {
-			name: "ping",
-			label: "Ping",
-			description: "Records executed tool calls",
-			parameters: toolSchema,
-			async execute(toolCallId) {
-				executed.push(toolCallId);
-				return { content: [{ type: "text", text: "pong" }], details: {} };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		return { context, executed };
-	}
-
 	/**
-	 * First call streams `ping` tool calls, then settles the stream via
-	 * `end(result)` with a transient stream-read error and no terminal
-	 * `done`/`error` event. Calls listed in `unfinished` get `toolcall_start`
-	 * but never `toolcall_end`. The second call ends the loop normally.
+	 * Streams `ping` calls, then settles via `end(result)` with a transient stream-read error and
+	 * no terminal event. Calls in `unfinished` get `toolcall_start` but never `toolcall_end`.
 	 */
-	function makeResultOnlyErrorStreamFn(finished: string[], unfinished: string[] = []) {
-		let calls = 0;
-		const streamFn = (): AssistantMessageEventStream => {
-			calls += 1;
+	function erroredToolTurn(finished: string[], unfinished: string[] = []) {
+		return () => {
 			const stream = new AssistantMessageEventStream();
-			if (calls > 1) {
-				const finalMessage = createAssistantMessage([{ type: "text", text: "wrapped up" }], "stop");
-				stream.push({ type: "start", partial: finalMessage });
-				stream.push({ type: "done", reason: "stop", message: finalMessage });
-				return stream;
-			}
 			const output = createAssistantMessage([], "toolUse");
 			stream.push({ type: "start", partial: output });
 			for (const id of [...finished, ...unfinished]) {
-				const toolCall = { type: "toolCall" as const, id, name: "ping", arguments: {} };
+				const toolCall = pingCall(id);
 				output.content.push(toolCall);
 				const contentIndex = output.content.length - 1;
 				stream.push({ type: "toolcall_start", contentIndex, partial: output });
 				if (finished.includes(id)) stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
 			}
 			output.stopReason = "error";
-			output.errorMessage = STREAM_READ_ERROR;
+			output.errorMessage = "Error Code stream_read_error: stream_read_error";
 			stream.end(output);
 			return stream;
 		};
-		return { streamFn, callCount: () => calls };
-	}
-
-	async function runLoop(context: AgentContext, streamFn: () => AssistantMessageEventStream) {
-		const config: AgentLoopConfig = {
-			model: createMockModel({ responses: [] }).model,
-			convertToLlm: identityConverter,
-		};
-		const stream = agentLoop([createUserMessage("run the tool")], context, config, undefined, streamFn as never);
-		for await (const _event of stream) {
-			// drain
-		}
-		return stream.result();
 	}
 
 	it("dispatches completed tool calls like the done/error-event path", async () => {
-		const { context, executed } = createPingHarness();
-		const provider = makeResultOnlyErrorStreamFn(["call-1"]);
-
-		const messages = await runLoop(context, provider.streamFn);
+		const { messages, executed, contexts } = await runLoop([erroredToolTurn(["call-1"])]);
 
 		expect(executed).toEqual(["call-1"]);
-		expect(provider.callCount()).toBe(2);
+		expect(contexts).toHaveLength(2);
 		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
-		const recoveredTurn = messages[1] as AssistantMessage;
-		expect(recoveredTurn.stopReason).toBe("toolUse");
-		expect(recoveredTurn.errorMessage).toBeUndefined();
-		expect(recoveredTurn.stopDetails?.type).toBe("stream_interrupted_after_content");
+		expect(messages[1]).toMatchObject({
+			stopReason: "toolUse",
+			errorMessage: undefined,
+			stopDetails: { type: "stream_interrupted_after_content" },
+		});
 	});
 
 	it("drops a tool call that never finished streaming instead of dispatching it", async () => {
-		const { context, executed } = createPingHarness();
-		const provider = makeResultOnlyErrorStreamFn(["call-1"], ["call-2"]);
-
-		const messages = await runLoop(context, provider.streamFn);
+		const { messages, executed } = await runLoop([erroredToolTurn(["call-1"], ["call-2"])]);
 
 		expect(executed).toEqual(["call-1"]);
-		const recoveredTurn = messages[1] as AssistantMessage;
-		expect(recoveredTurn.content.filter(block => block.type === "toolCall").map(block => block.id)).toEqual([
-			"call-1",
-		]);
+		const recovered = messages[1] as AssistantMessage;
+		expect(recovered.content.filter(block => block.type === "toolCall").map(block => block.id)).toEqual(["call-1"]);
 	});
 });

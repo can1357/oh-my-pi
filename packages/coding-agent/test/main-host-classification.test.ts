@@ -5,6 +5,7 @@ import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings"
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { getDbBusyTimeoutMs, setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 
 // `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
 afterEach(() => {
@@ -39,7 +40,7 @@ it("classifies an interactive host before opening auth storage", async () => {
 });
 
 it("standalone auth discovery routes by PI_CONFIG_FILES policy over main config", async () => {
-	using tempDir = TempDir.createSync("@omp-standalone-policy-");
+	using tempDir = TempDir.createSync("omp-standalone-policy-");
 	const overlayPath = tempDir.join("policy.yml");
 	await Bun.write(
 		tempDir.join("config.yml"),
@@ -47,17 +48,13 @@ it("standalone auth discovery routes by PI_CONFIG_FILES policy over main config"
 	);
 	await Bun.write(
 		overlayPath,
-		[
-			"auth:",
-			"  accountPolicies:",
-			"    - provider: test-provider",
-			"      account:",
-			"        email: preferred@example.test",
-			"      priority: 70",
-			"retry:",
-			"  usageReservePct: 17",
-			"",
-		].join("\n"),
+		`auth:
+  accountPolicies:
+    - provider: test-provider
+      account:
+        email: preferred@example.test
+      priority: 70
+`,
 	);
 	const previousOverlay = process.env.PI_CONFIG_FILES;
 	process.env.PI_CONFIG_FILES = overlayPath;
@@ -65,29 +62,22 @@ it("standalone auth discovery routes by PI_CONFIG_FILES policy over main config"
 	try {
 		const storage = await discoverAuthStorage(tempDir.path(), { cwd: tempDir.path() });
 		try {
-			await storage.credentials.set("test-provider", [
-				{
+			await storage.credentials.set(
+				"test-provider",
+				["other", "preferred"].map(name => ({
 					type: "oauth",
-					access: "other-token",
-					refresh: "other-refresh",
+					access: `${name}-token`,
+					refresh: `${name}-refresh`,
 					expires: Date.now() + 3_600_000,
-					email: "other@example.test",
-				},
-				{
-					type: "oauth",
-					access: "preferred-token",
-					refresh: "preferred-refresh",
-					expires: Date.now() + 3_600_000,
-					email: "preferred@example.test",
-				},
-			]);
+					email: `${name}@example.test`,
+				})),
+			);
 			expect(await storage.keys.get("test-provider", "standalone-policy-session")).toBe("preferred-token");
 		} finally {
 			storage.close();
 		}
 	} finally {
-		if (previousOverlay === undefined) delete process.env.PI_CONFIG_FILES;
-		else process.env.PI_CONFIG_FILES = previousOverlay;
+		restoreEnvValue("PI_CONFIG_FILES", previousOverlay);
 		resetSettingsForTest();
 	}
 });

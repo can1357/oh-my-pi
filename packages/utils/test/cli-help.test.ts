@@ -1,4 +1,4 @@
-import { describe, expect, it, spyOn } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import { Args, Command, type CommandEntry, Flags, run } from "../src/cli";
 
 class GoodCommand extends Command {
@@ -22,166 +22,94 @@ class BenchLikeCommand extends Command {
 	}
 }
 
-describe("run() per-command help", () => {
-	// Contract: `omp <cmd> --help` must load only the requested command module.
-	// Loading the whole table would let any unrelated command whose import
-	// hangs or crashes take down every per-command help invocation.
-	it("loads only the requested command", async () => {
-		let brokenLoads = 0;
-		const commands: CommandEntry[] = [
-			{ name: "good", load: async () => GoodCommand },
-			{
-				name: "broken",
-				load: async () => {
-					brokenLoads++;
-					throw new Error("import-time crash");
-				},
-			},
-		];
-		const writes: string[] = [];
-		const stdoutSpy = spyOn(process.stdout, "write").mockImplementation(chunk => {
-			writes.push(String(chunk));
-			return true;
-		});
-		try {
-			await run({ bin: "omp", version: "0.0.0", argv: ["good", "--help"], commands });
-		} finally {
-			stdoutSpy.mockRestore();
-		}
-		expect(brokenLoads).toBe(0);
-		expect(writes.join("")).toContain("prints good things");
-		expect(writes.join("")).toContain("--verbose");
+const bench = [{ name: "bench", load: async () => BenchLikeCommand }];
+const usage = "$ omp bench MODELS... [FLAGS]";
+
+async function runCli(argv: string[], commands: CommandEntry[], channel: "stdout" | "stderr" = "stdout") {
+	const output: string[] = [];
+	const exitCode = process.exitCode;
+	const spy = spyOn(process[channel], "write").mockImplementation(chunk => {
+		output.push(String(chunk));
+		return true;
 	});
+	try {
+		await run({ bin: "omp", version: "0.0.0", argv, commands });
+		return { text: output.join(""), exitCode: process.exitCode };
+	} finally {
+		spy.mockRestore();
+		process.exitCode = exitCode ?? 0;
+	}
+}
+
+it("loads only the requested command for per-command help", async () => {
+	let unrelatedLoaded = false;
+	const broken = async () => {
+		unrelatedLoaded = true;
+		throw new Error("unrelated command loaded");
+	};
+	const { text } = await runCli(
+		["good", "--help"],
+		[
+			{ name: "good", load: async () => GoodCommand },
+			{ name: "broken", load: broken },
+		],
+	);
+	expect(unrelatedLoaded).toBe(false);
+	expect(text).toContain("prints good things");
+	expect(text).toContain("--verbose");
 });
 
-describe("run() root help", () => {
-	// Contract: root help renders registered metadata without importing command
-	// implementations. Heavy or unavailable optional commands must not make
-	// `omp --help` slow or crash.
-	it("renders static metadata without loading command modules", async () => {
-		let loads = 0;
-		const commands: CommandEntry[] = [
+it("renders static root help without loading command modules", async () => {
+	let loads = 0;
+	const load = async () => {
+		loads++;
+		throw new Error("runtime graph loaded");
+	};
+	const { text } = await runCli(
+		["--help"],
+		[
 			{
 				name: "launch",
-				load: async () => {
-					loads++;
-					throw new Error("runtime graph loaded");
-				},
-				help: {
-					hidden: true,
-					flags: { model: Flags.string({ description: "model selector" }) },
-				},
+				load,
+				help: { hidden: true, flags: { model: Flags.string({ description: "model selector" }) } },
 			},
-			{
-				name: "good",
-				load: async () => {
-					loads++;
-					throw new Error("runtime graph loaded");
-				},
-				help: { description: "prints good things" },
-			},
-		];
-		const writes: string[] = [];
-		const stdoutSpy = spyOn(process.stdout, "write").mockImplementation(chunk => {
-			writes.push(String(chunk));
-			return true;
-		});
-		try {
-			await run({ bin: "omp", version: "0.0.0", argv: ["--help"], commands });
-		} finally {
-			stdoutSpy.mockRestore();
-		}
-		const output = writes.join("");
-		expect(loads).toBe(0);
-		expect(output).toContain("--model=<value>");
-		expect(output).toContain("good  prints good things");
-	});
-
-	it("preserves constructable commands for existing custom help callbacks", async () => {
-		const commands: CommandEntry[] = [
-			{ name: "good", load: async () => GoodCommand, help: { description: "static summary" } },
-		];
-		let receivedConstructor = false;
-
-		await run({
-			bin: "omp",
-			version: "0.0.0",
-			argv: ["--help"],
-			commands,
-			help: config => {
-				const Command = config.commands.get("good");
-				expect(Command).toBe(GoodCommand);
-				if (Command) {
-					receivedConstructor = new Command([], config) instanceof GoodCommand;
-				}
-			},
-		});
-
-		expect(receivedConstructor).toBe(true);
-	});
+			{ name: "good", load, help: { description: "prints good things" } },
+		],
+	);
+	expect(loads).toBe(0);
+	expect(text).toContain("--model=<value>");
+	expect(text).toContain("good  prints good things");
 });
 
-describe("run() usage errors", () => {
-	// Contract: a missing required arg prints a concise `error:` + USAGE line to
-	// stderr and exits 1 — it must NOT throw past run() (which would dump a
-	// minified `dist/cli.js` code frame). Regression for #5369.
-	it("prints a concise usage error instead of throwing on a missing required arg", async () => {
-		const commands: CommandEntry[] = [{ name: "bench", load: async () => BenchLikeCommand }];
-		const errs: string[] = [];
-		const stderrSpy = spyOn(process.stderr, "write").mockImplementation(chunk => {
-			errs.push(String(chunk));
-			return true;
-		});
-		const prevExitCode = process.exitCode;
-		try {
-			await expect(run({ bin: "omp", version: "0.0.0", argv: ["bench"], commands })).resolves.toBeUndefined();
-		} finally {
-			stderrSpy.mockRestore();
-			process.exitCode = prevExitCode ?? 0;
-		}
-		const out = errs.join("");
-		expect(out).toContain("error: Missing required argument: models");
-		expect(out).toContain("$ omp bench MODELS... [FLAGS]");
-		expect(out).not.toContain("dist/cli.js");
+it("preserves constructable commands for custom help callbacks", async () => {
+	const commands = [{ name: "good", load: async () => GoodCommand, help: { description: "static summary" } }];
+	let received: Command | undefined;
+	await run({
+		bin: "omp",
+		version: "0.0.0",
+		argv: ["--help"],
+		commands,
+		help: config => {
+			const Good = config.commands.get("good");
+			if (Good) received = new Good([], config);
+		},
 	});
+	expect(received).toBeInstanceOf(GoodCommand);
+});
 
-	// Contract: `--help` USAGE renders a required variadic as `MODELS...`, never
-	// the misleading optional `[MODELS]`. Regression for #5369.
-	it("renders a required variadic arg without optional brackets", async () => {
-		const commands: CommandEntry[] = [{ name: "bench", load: async () => BenchLikeCommand }];
-		const writes: string[] = [];
-		const stdoutSpy = spyOn(process.stdout, "write").mockImplementation(chunk => {
-			writes.push(String(chunk));
-			return true;
-		});
-		try {
-			await run({ bin: "omp", version: "0.0.0", argv: ["bench", "--help"], commands });
-		} finally {
-			stdoutSpy.mockRestore();
-		}
-		const out = writes.join("");
-		expect(out).toContain("$ omp bench MODELS... [FLAGS]");
-		expect(out).not.toContain("[MODELS]");
-	});
+it.each([
+	[[], "Missing required argument: models"],
+	[["--unknown"], "Unknown option '--unknown'"],
+] as const)("prints a concise usage error for %j (#5369)", async (args, error) => {
+	const result = await runCli(["bench", ...args], bench, "stderr");
+	expect(result.exitCode).toBe(1);
+	expect(result.text).toContain(`error: ${error}`);
+	expect(result.text).toContain(usage);
+	expect(result.text).not.toContain("dist/cli.js");
+});
 
-	it("prints a concise usage error for an unknown flag", async () => {
-		const commands: CommandEntry[] = [{ name: "bench", load: async () => BenchLikeCommand }];
-		const errs: string[] = [];
-		const stderrSpy = spyOn(process.stderr, "write").mockImplementation(chunk => {
-			errs.push(String(chunk));
-			return true;
-		});
-		const prevExitCode = process.exitCode;
-		try {
-			await expect(
-				run({ bin: "omp", version: "0.0.0", argv: ["bench", "--unknown"], commands }),
-			).resolves.toBeUndefined();
-		} finally {
-			stderrSpy.mockRestore();
-			process.exitCode = prevExitCode ?? 0;
-		}
-		const out = errs.join("");
-		expect(out).toContain("error: Unknown option '--unknown'");
-		expect(out).toContain("$ omp bench MODELS... [FLAGS]");
-	});
+it("renders a required variadic arg without optional brackets (#5369)", async () => {
+	const { text } = await runCli(["bench", "--help"], bench);
+	expect(text).toContain(usage);
+	expect(text).not.toContain("[MODELS]");
 });

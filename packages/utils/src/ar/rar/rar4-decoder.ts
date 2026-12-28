@@ -2,8 +2,10 @@
  * Decompression structure adapted from unrar5j by Stephane Bury
  * (Copyright 2025, Apache License 2.0).
  */
+import { readInt32LE, writeUInt32LE } from "../bytes";
 import { crc32 } from "../checksums";
 import { ArchiveError } from "../error";
+import { RarBits } from "./bit-reader";
 
 const MAIN_SIZE = 299;
 const DIST_SIZE = 60;
@@ -28,41 +30,6 @@ const DIST_BITS = new Uint8Array(DIST_SIZE);
 			DIST_BITS[slot] = bits;
 			distance += 2 ** bits;
 			slot++;
-		}
-	}
-}
-
-class Bits {
-	readonly bytes: Uint8Array;
-	pos = 0;
-	bit = 0;
-
-	constructor(packed: Uint8Array) {
-		this.bytes = new Uint8Array(packed.byteLength + 4);
-		this.bytes.set(packed);
-	}
-
-	read(count: number): number {
-		if (count === 0) return 0;
-		let value = 0;
-		for (let left = count; left > 0;) {
-			if (this.pos >= this.bytes.byteLength - 4) corrupt("truncated compressed data");
-			const take = Math.min(left, 8 - this.bit);
-			value = value * 2 ** take + ((this.bytes[this.pos]! >>> (8 - this.bit - take)) & (2 ** take - 1));
-			this.bit += take;
-			left -= take;
-			if (this.bit === 8) {
-				this.bit = 0;
-				this.pos++;
-			}
-		}
-		return value;
-	}
-
-	align(): void {
-		if (this.bit !== 0) {
-			this.pos++;
-			this.bit = 0;
 		}
 	}
 }
@@ -100,7 +67,7 @@ class Huffman {
 		this.#ready = symbolPosition !== 0;
 	}
 
-	decode(bits: Bits): number {
+	decode(bits: RarBits): number {
 		if (!this.#ready) corrupt("empty Huffman table");
 		let code = 0;
 		for (let length = 1; length <= 15; length++) {
@@ -164,7 +131,7 @@ export class Rar4Decoder {
 		const outputStart = prior.byteLength;
 		const outputEnd = outputStart + unpackedSize;
 		let outputPosition = outputStart;
-		const bits = new Bits(packed);
+		const bits = new RarBits(packed, 4, 0, "RAR4");
 		const main = new Huffman(MAIN_SIZE);
 		const distanceDecoder = new Huffman(DIST_SIZE);
 		const lowDistanceDecoder = new Huffman(LOW_DIST_SIZE);
@@ -252,6 +219,8 @@ export class Rar4Decoder {
 				throw new ArchiveError(`Unsupported RAR4 RarVM filter type ${type || "unknown"}`);
 			}
 			if (start < 0 || blockSize < 0 || start + blockSize > unpackedSize) corrupt("invalid RarVM filter range");
+			// unrar's MAX3_UNPACK_CHANNELS: a forged count of 2^31 spins the delta loop for seconds per filter.
+			if (type === 6 && (registers[0]! < 1 || registers[0]! > 1024)) corrupt("invalid delta filter channel count");
 			filters.push({ type, start, size: blockSize, channels: registers[0]!, fileOffset: registers[6]! });
 		};
 
@@ -397,29 +366,18 @@ function applyFilters(output: Uint8Array, filters: PendingFilter[]): void {
 			const opcode = data[position++]!;
 			if (opcode !== 0xe8 && opcode !== compareOpcode) continue;
 			const offset = position + (filter.fileOffset >>> 0);
-			const address = readInt32(data, position);
+			const address = readInt32LE(data, position);
 			if (address < 0) {
-				if (address + offset >= 0) writeInt32(data, position, address + 0x1000000);
+				if (address + offset >= 0) writeUInt32LE(data, position, address + 0x1000000);
 			} else if (address - 0x1000000 < 0) {
-				writeInt32(data, position, address - offset);
+				writeUInt32LE(data, position, address - offset);
 			}
 			position += 4;
 		}
 	}
 }
 
-function readInt32(bytes: Uint8Array, offset: number): number {
-	return bytes[offset]! | (bytes[offset + 1]! << 8) | (bytes[offset + 2]! << 16) | (bytes[offset + 3]! << 24);
-}
-
-function writeInt32(bytes: Uint8Array, offset: number, value: number): void {
-	bytes[offset] = value;
-	bytes[offset + 1] = value >>> 8;
-	bytes[offset + 2] = value >>> 16;
-	bytes[offset + 3] = value >>> 24;
-}
-
-function readLengthTable(bits: Bits, previous: Uint8Array, size: number): Uint8Array {
+function readLengthTable(bits: RarBits, previous: Uint8Array, size: number): Uint8Array {
 	const preLengths = new Uint8Array(20);
 	for (let index = 0; index < 20; index++) {
 		const length = bits.read(4);

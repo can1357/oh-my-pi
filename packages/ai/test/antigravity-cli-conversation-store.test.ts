@@ -1,120 +1,182 @@
-import { Database } from "bun:sqlite";
+import { constants, Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
+	appendLedger,
+	configureAgyConversationSweep,
 	conversationStorePath,
-	deleteConversation,
 	forkConversation,
+	isConversationAtCheckpoint,
 	readConversationCheckpoint,
-} from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
+	readLedger,
+	sweepConversations,
+} from "../src/providers/antigravity-cli/conversation-store";
 
 const digest = "a".repeat(64);
-const cleanup: (() => Promise<void>)[] = [];
-afterEach(async () => {
-	for (const dispose of cleanup.splice(0).reverse()) await dispose();
+const dirs: string[] = [];
+
+afterEach(() => {
+	for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-async function store(empty = false) {
-	const dir = await mkdtemp(path.join(tmpdir(), "agy-store-test-"));
+/** An open agy-shaped WAL store, as while agy runs. */
+function liveStore(): { dir: string; id: string; file: string; db: Database } {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-store-"));
+	dirs.push(dir);
 	const id = crypto.randomUUID();
 	const file = conversationStorePath(dir, id);
-	await mkdir(path.dirname(file), { recursive: true });
+	fs.mkdirSync(path.dirname(file), { recursive: true });
 	const db = new Database(file);
-	db.run("PRAGMA journal_mode = WAL");
-	db.run("PRAGMA wal_autocheckpoint = 0");
-	for (const table of ["steps", "gen_metadata", "executor_metadata", "parent_references"])
-		db.run(`CREATE TABLE ${table} (idx INTEGER PRIMARY KEY, data TEXT)`);
+	db.run("PRAGMA journal_mode = wal");
 	db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
-	db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [id, crypto.randomUUID()]);
-	if (!empty) {
-		db.run("INSERT INTO steps VALUES (0, 'user'), (1, 'answer 41')");
-		db.run("INSERT INTO gen_metadata VALUES (0, 'generation')");
-		db.run("INSERT INTO executor_metadata VALUES (0, 'execution')");
-		db.run("INSERT INTO parent_references VALUES (1, 'parent')");
+	for (const table of ["steps", "parent_references", "gen_metadata", "executor_metadata"]) {
+		db.run(`CREATE TABLE ${table} (idx INTEGER PRIMARY KEY, data TEXT)`);
+		db.run(`INSERT INTO ${table} VALUES (0, '${table} 0'), (1, '${table} 1')`);
 	}
-	cleanup.push(async () => {
-		db.close();
-		await rm(dir, { recursive: true, force: true });
-	});
-	return { dir, id, db, file };
+	db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [id, crypto.randomUUID()]);
+	return { dir, id, file, db };
 }
 
-describe("agy conversation checkpoints", () => {
-	it("copies committed WAL rows and truncates only a new fork at recorded high-water marks", async () => {
-		const state = await store();
+/** Close the store as agy does on exit: SQLite checkpoints and unlinks `-wal`/`-shm`. */
+function exitAgy(state: { file: string; db: Database }): void {
+	// Apple's system SQLite keeps the sidecars by default; agy's does not.
+	state.db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+	state.db.close();
+	expect(fs.existsSync(`${state.file}-wal`)).toBe(false);
+	expect(fs.existsSync(`${state.file}-shm`)).toBe(false);
+}
+
+describe("agy conversation store after agy exits", () => {
+	it("records a checkpoint without the WAL sidecars", () => {
+		const state = liveStore();
+		exitAgy(state);
+
+		expect(readConversationCheckpoint(state.dir, state.id, digest)).toEqual({
+			steps: 2,
+			generations: 2,
+			executions: 2,
+		});
+	});
+
+	it("forks a checkpoint recorded while agy ran, without the WAL sidecars", () => {
+		const state = liveStore();
 		const checkpoint = readConversationCheckpoint(state.dir, state.id, digest);
-		expect(checkpoint).toEqual({ steps: 2, generations: 1, executions: 1 });
-		state.db.run("INSERT INTO steps VALUES (2, 'user'), (3, 'answer 77')");
-		state.db.run("INSERT INTO gen_metadata VALUES (1, 'later generation')");
-		state.db.run("INSERT INTO executor_metadata VALUES (1, 'later execution')");
-		state.db.run("INSERT INTO parent_references VALUES (3, 'later parent')");
-		const forkId = forkConversation(state.dir, state.id, checkpoint, digest);
-		expect(forkId).not.toBe(state.id);
+		exitAgy(state);
+
+		const forkId = forkConversation(state.dir, state.id, state.dir, { checkpoint, digest });
+
 		const fork = new Database(conversationStorePath(state.dir, forkId), { readonly: true });
 		try {
 			expect(fork.query("SELECT data FROM steps ORDER BY idx").all()).toEqual([
-				{ data: "user" },
-				{ data: "answer 41" },
+				{ data: "steps 0" },
+				{ data: "steps 1" },
 			]);
-			expect(fork.query("SELECT count(*) AS count FROM gen_metadata").get()).toEqual({ count: 1 });
-			expect(fork.query("SELECT count(*) AS count FROM executor_metadata").get()).toEqual({ count: 1 });
-			expect(fork.query("SELECT idx FROM parent_references").all()).toEqual([{ idx: 1 }]);
 			expect(fork.query("SELECT cascade_id FROM trajectory_meta").get()).toEqual({ cascade_id: forkId });
-			expect(state.db.query("SELECT data FROM steps ORDER BY idx").all()).toHaveLength(4);
-			expect(state.db.query("SELECT cascade_id FROM trajectory_meta").get()).toEqual({ cascade_id: state.id });
 		} finally {
 			fork.close();
 		}
-		await deleteConversation(state.dir, forkId);
-		expect(existsSync(state.file)).toBe(true);
+	});
+});
+
+describe("agy conversation ledger", () => {
+	const entry = (digest: string) => ({ digest, role: "user" as const });
+
+	it("keeps reading records appended after a torn one", () => {
+		const state = liveStore();
+		exitAgy(state);
+		appendLedger(state.dir, state.id, { entries: [entry("a")] }, 0);
+		// An append interrupted mid-write, then a full re-record after it.
+		fs.appendFileSync(`${state.file}.ledger`, '{"at":1,"entries":[{"digest":"x"');
+		appendLedger(state.dir, state.id, { entries: [entry("a"), entry("b")] }, 0);
+		appendLedger(
+			state.dir,
+			state.id,
+			{ entries: [entry("a"), entry("b"), entry("c")], pendingToolCallId: "call" },
+			2,
+		);
+
+		expect(readLedger(state.dir, state.id)).toEqual({
+			entries: [entry("a"), entry("b"), entry("c")],
+			pendingToolCallId: "call",
+		});
 	});
 
-	it("records index high-water marks rather than row counts", async () => {
-		const state = await store();
-		state.db.run("INSERT INTO steps VALUES (7, 'sparse step')");
-		expect(readConversationCheckpoint(state.dir, state.id, digest).steps).toBe(8);
+	it("round-trips ownerSessionId across incremental appends and resets on an ownerless at=0 rewrite", () => {
+		const state = liveStore();
+		exitAgy(state);
+		appendLedger(state.dir, state.id, { entries: [entry("a")], ownerSessionId: "sess-1" }, 0);
+		appendLedger(state.dir, state.id, { entries: [entry("a"), entry("b")], ownerSessionId: "sess-1" }, 1);
+
+		expect(readLedger(state.dir, state.id)).toEqual({
+			entries: [entry("a"), entry("b")],
+			pendingToolCallId: undefined,
+			ownerSessionId: "sess-1",
+		});
+
+		appendLedger(state.dir, state.id, { entries: [entry("c")] }, 0);
+		expect(readLedger(state.dir, state.id)).toEqual({
+			entries: [entry("c")],
+			pendingToolCallId: undefined,
+		});
 	});
 
-	it("does not create missing stores or count blank databases as successful checkpoints", async () => {
-		const state = await store(true);
-		expect(() => readConversationCheckpoint(state.dir, state.id, digest)).toThrow("completed conversation rows");
-		expect(existsSync(`${state.file}.checkpoints`)).toBe(false);
-		const absent = crypto.randomUUID();
-		expect(() => readConversationCheckpoint(state.dir, absent, digest)).toThrow();
-		expect(existsSync(conversationStorePath(state.dir, absent))).toBe(false);
-	});
-
-	it("rejects traversal ids, unsafe counts, wrong transcripts and unrecorded marks", async () => {
-		const state = await store();
+	it("detects whether a store still sits cleanly at a recorded checkpoint", () => {
+		const state = liveStore();
 		const checkpoint = readConversationCheckpoint(state.dir, state.id, digest);
-		for (const id of ["../escape", "x/y", "not-a-uuid", "00000000-0000-0000-0000-000000000000"]) {
-			expect(() => conversationStorePath(state.dir, id)).toThrow("Invalid");
-		}
-		for (const steps of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Infinity]) {
-			expect(() => forkConversation(state.dir, state.id, { ...checkpoint, steps }, digest)).toThrow();
-		}
-		expect(() => forkConversation(state.dir, state.id, checkpoint, "b".repeat(64))).toThrow("not recorded");
-		expect(() => forkConversation(state.dir, state.id, { ...checkpoint, steps: 3 }, digest)).toThrow("not recorded");
+		expect(isConversationAtCheckpoint(state.dir, state.id, { checkpoint, digest })).toBe(true);
+
+		// A trailing row written by a later or failed prompt invalidates in-place reuse.
+		state.db.run("INSERT INTO steps VALUES (2, 'dirty failed input')");
+		exitAgy(state);
+		expect(isConversationAtCheckpoint(state.dir, state.id, { checkpoint, digest })).toBe(false);
+	});
+});
+
+describe("agy conversation sweep", () => {
+	const DAY_MS = 24 * 60 * 60 * 1000;
+
+	function store(geminiDir: string, ageMs: number, now: number): string {
+		const id = crypto.randomUUID();
+		const file = conversationStorePath(geminiDir, id);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		new Database(file).close();
+		fs.writeFileSync(`${file}.ledger`, "");
+		const time = new Date(now - ageMs);
+		fs.utimesSync(file, time, time);
+		fs.utimesSync(`${file}.ledger`, time, time);
+		return file;
+	}
+
+	it("deletes conversations idle for 14 days in every account, at most once a day", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sweep-"));
+		dirs.push(root);
+		const now = Date.now();
+		const idle = store(path.join(root, "a"), 15 * DAY_MS, now);
+		const recent = store(path.join(root, "b"), 13.5 * DAY_MS, now);
+
+		await sweepConversations(root, now);
+		expect(fs.existsSync(idle)).toBe(false);
+		expect(fs.existsSync(`${idle}.ledger`)).toBe(false);
+		expect(fs.existsSync(recent)).toBe(true);
+
+		// Idle past 14 days by now, but the day since the last sweep has not passed.
+		await sweepConversations(root, now + 0.75 * DAY_MS);
+		expect(fs.existsSync(recent)).toBe(true);
 	});
 
-	it("rejects changed or shortened recorded history and cleans the unsuccessful fork", async () => {
-		const state = await store();
-		const checkpoint = readConversationCheckpoint(state.dir, state.id, digest);
-		state.db.run("UPDATE steps SET data = 'edited answer' WHERE idx = 1");
-		expect(() => forkConversation(state.dir, state.id, checkpoint, digest)).toThrow("no longer matches");
-		expect((await readdir(path.dirname(state.file))).filter(name => name.endsWith(".db"))).toEqual([
-			`${state.id}.db`,
-		]);
-		state.db.run("DELETE FROM steps WHERE idx = 1");
-		expect(() => forkConversation(state.dir, state.id, checkpoint, digest)).toThrow("exceeds");
-	});
-
-	it("rejects a mismatched source identity", async () => {
-		const state = await store();
-		state.db.run("UPDATE trajectory_meta SET cascade_id = ?", [crypto.randomUUID()]);
-		expect(() => readConversationCheckpoint(state.dir, state.id, digest)).toThrow("identity mismatch");
+	it("keeps every conversation while the sweep is turned off", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sweep-"));
+		dirs.push(root);
+		const now = Date.now();
+		const idle = store(path.join(root, "a"), 15 * DAY_MS, now);
+		configureAgyConversationSweep(false);
+		try {
+			await sweepConversations(root, now);
+		} finally {
+			configureAgyConversationSweep(true);
+		}
+		expect(fs.existsSync(idle)).toBe(true);
 	});
 });

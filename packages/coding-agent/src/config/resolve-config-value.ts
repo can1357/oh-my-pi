@@ -6,6 +6,7 @@ const commandResultCache = new Map<string, string>();
 const commandFailureRetryAt = new Map<string, number>();
 const commandInFlight = new Map<string, Promise<string | undefined>>();
 const commandGeneration = new Map<string, number>();
+let commandValuesEnabled = true;
 
 /** Materialize request headers for models and discovery without property-access side effects. */
 export type ConfigHeaderResolver = (signal?: AbortSignal) => Promise<Record<string, string> | undefined>;
@@ -98,11 +99,20 @@ async function executeCommand(valueConfig: string): Promise<string | undefined> 
 }
 
 /**
+ * Allow or forbid executing `!command` values in this process. Metadata-only
+ * callers (`omp models ls`) disable it so listing never runs secret helpers;
+ * disabled command values resolve to `undefined`.
+ */
+export function setCommandConfigValuesEnabled(enabled: boolean): void {
+	commandValuesEnabled = enabled;
+}
+
+/**
  * Resolve a configuration value. Command values execute asynchronously and
  * successful stdout is cached; environment-backed and literal values stay live.
  */
 export async function resolveConfigValue(valueConfig: string): Promise<string | undefined> {
-	if (isCommandConfigValue(valueConfig)) return await executeCommand(valueConfig);
+	if (isCommandConfigValue(valueConfig)) return commandValuesEnabled ? await executeCommand(valueConfig) : undefined;
 	const envValue = $envExact(valueConfig);
 	return envValue || valueConfig;
 }
@@ -200,10 +210,4 @@ export function createConfigHeaderResolver(
 		}
 		return hasResolved ? resolved : undefined;
 	};
-}
-
-/** Clear all command state. Exported for focused resolver tests. */
-export function clearConfigValueCache(): void {
-	invalidateAllCommandConfigs();
-	commandInFlight.clear();
 }

@@ -1,270 +1,283 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
-import type { AgentContext, AgentLoopConfig, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core/types";
+import type { AgentLoopConfig, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, Context, Message, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { withDefusedToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { createUserMessage } from "./helpers";
-
-function identityConverter(messages: AgentMessage[]): Message[] {
-	return messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
-}
+import { toLlm, withEnv } from "./helpers/uagent2";
 
 function wireText(message: Message): string {
 	if (typeof message.content === "string") return message.content;
-	return (message.content as (TextContent | { type: string })[])
-		.map(b => (b.type === "text" ? (b as TextContent).text : ""))
-		.join("");
+	return message.content.map(b => (b.type === "text" ? (b as TextContent).text : "")).join("");
+}
+
+/** Runs the loop with an `echo` tool; the model answers each reply in turn, then "done". */
+async function runEcho(
+	replies: string[],
+	config: Partial<AgentLoopConfig> = {},
+	ownsIntent = false,
+	extra: Pick<AgentTool, "speculation"> = {},
+) {
+	const echoed: Array<{ msg: string }> = [];
+	const message = { msg: type("string").describe("the message to echo") };
+	const schema = ownsIntent ? type({ ...message, "i?": "string" }) : type(message);
+	const echo: AgentTool<typeof schema, { msg: string }> = {
+		name: "echo",
+		label: "Echo",
+		description: "Echo a message back",
+		parameters: schema,
+		...extra,
+		async execute(_toolCallId, params) {
+			echoed.push(params);
+			return { content: [{ type: "text", text: `echoed:${params.msg}` }], details: params };
+		},
+	};
+	const captured: Context[] = [];
+	const mock = createMockModel({
+		responses: [...replies, "done"].map(text => (context: Context) => {
+			captured.push(context);
+			return { content: [text] };
+		}),
+	});
+	const messages = await agentLoop(
+		[createUserMessage("say hi")],
+		{ systemPrompt: ["BASE PROMPT"], messages: [], tools: [echo] },
+		{ model: mock.model, convertToLlm: toLlm, textToolCalls: true, ...config },
+		undefined,
+		mock.stream,
+	).result();
+	return {
+		echoed,
+		captured,
+		messages,
+		prompt: (captured[0]?.systemPrompt ?? []).join("\n"),
+		toolResponses: () =>
+			captured[1].messages
+				.filter(m => m.role === "user")
+				.map(wireText)
+				.join("\n"),
+	};
 }
 
 describe("agentLoop with owned in-band tool calls", () => {
-	it("executes <tool_call> text, strips native tools from the wire, and re-encodes history as text", async () => {
-		const echoArgs: Array<{ msg: string }> = [];
-		const toolSchema = type({ msg: "string" });
-		const echoTool: AgentTool<typeof toolSchema, { msg: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo a message back",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				echoArgs.push(params);
-				return { content: [{ type: "text", text: `echoed:${params.msg}` }], details: params };
-			},
-		};
+	describe("a call without an intent", () => {
+		const call = (intent?: string) =>
+			`<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>hi</arg_value>\n${intent === undefined ? "" : `<arg_key>i</arg_key>\n<arg_value>${intent}</arg_value>\n`}</tool_call>`;
 
-		const captured: Context[] = [];
-		const mock = createMockModel({
-			responses: [
-				context => {
-					captured.push(context);
-					return {
-						content: [
-							"on it\n<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>hello world</arg_value>\n</tool_call>",
-						],
-					};
-				},
-				context => {
-					captured.push(context);
-					return { content: ["all done"] };
-				},
-			],
+		it.each([
+			["is refused when absent", call(), true, false, 0],
+			["is refused when blank", call(" . "), true, false, 0],
+			["runs when present", call("Greeting"), true, false, 1],
+			["runs with intent tracing off", call(), false, false, 1],
+			["runs when the tool declares `i` itself", call(), true, true, 1],
+		])("%s", async (_name, reply, intentTracing, ownsIntent, runs) => {
+			const run = await runEcho([reply], { dialect: "glm", intentTracing }, ownsIntent);
+			expect(run.echoed).toHaveLength(runs);
 		});
 
-		const context: AgentContext = { systemPrompt: ["BASE PROMPT"], messages: [], tools: [echoTool] };
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter, dialect: "glm" };
+		it("is refused under an alias that was never sent, too", async () => {
+			const config: Partial<AgentLoopConfig> = {
+				dialect: "glm",
+				intentTracing: true,
+				resolveFallbackTool: (_name, tools) => tools[0],
+			};
+			const alias = (reply: string) => [reply.replace("<tool_call>echo", "<tool_call>say")];
+			expect((await runEcho(alias(call()), config)).echoed).toEqual([]);
+			expect((await runEcho(alias(call("Greeting")), config)).echoed).toHaveLength(1);
+		});
 
-		const messages = await agentLoop([createUserMessage("say hi")], context, config, undefined, mock.stream).result();
+		it("starts no early work before it is refused", async () => {
+			let opened = 0;
+			const speculation: AgentTool["speculation"] = {
+				stream: {
+					open: () => {
+						opened++;
+						return undefined as never;
+					},
+				},
+			};
+			const config = { dialect: "glm", intentTracing: true, speculativeToolExecution: { enabled: true } } as const;
+			await runEcho([call()], config, false, { speculation });
+			expect(opened).toBe(0);
+		});
+	});
 
-		// The tool was actually executed with the parsed (verbatim) argument.
-		expect(echoArgs).toEqual([{ msg: "hello world" }]);
+	it("leaves a configured dialect unused and its call syntax as text unless text tool calls are allowed", async () => {
+		const run = await runEcho(
+			["on it\n<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>hello world</arg_value>\n</tool_call>"],
+			{ dialect: "glm", textToolCalls: false },
+		);
+		expect(run.echoed).toEqual([]);
+		expect(run.captured).toHaveLength(1);
+		expect(run.captured[0].tools?.map(tool => tool.name)).toEqual(["echo"]);
+	});
+
+	it("sends a model without native tool calling no tools while text tool calls are refused", async () => {
+		const model = { ...createMockModel().model, supportsTools: false };
+		const refused = await runEcho([], { model, dialect: "glm", textToolCalls: false });
+		expect(refused.captured[0].tools).toBeUndefined();
+		expect(refused.prompt).not.toContain("<tools>");
+		// No dialect set for it: the user says its host does take native tools.
+		const native = await runEcho([], { model, textToolCalls: false });
+		expect(native.captured[0].tools?.map(tool => tool.name)).toEqual(["echo"]);
+	});
+
+	it("executes <tool_call> text, strips native tools from the wire, and re-encodes history as text", async () => {
+		const run = await runEcho(
+			["on it\n<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>hello world</arg_value>\n</tool_call>"],
+			{ dialect: "glm" },
+		);
+		const { captured, messages } = run;
+
+		expect(run.echoed).toEqual([{ msg: "hello world" }]);
 		expect(captured).toHaveLength(2);
 
-		// First request: no native tools on the wire; catalog + grammar injected.
+		// First request: no native tools on the wire; catalog + grammar injected after the base prompt.
 		expect(captured[0].tools).toBeUndefined();
-		const sys0 = captured[0].systemPrompt ?? [];
-		expect(sys0[0]).toBe("BASE PROMPT");
-		const promptSection = sys0.join("\n");
-		expect(promptSection).toContain("<tools>");
-		expect(promptSection).toContain('"name":"echo"');
-		expect(promptSection).toContain("<arg_key>name</arg_key>");
+		expect(captured[0].systemPrompt?.[0]).toBe("BASE PROMPT");
+		expect(run.prompt).toContain("<tools>");
+		expect(run.prompt).toContain('"name":"echo"');
+		expect(run.prompt).toContain("<arg_key>name</arg_key>");
 
-		// Second request: the wire carries NO native tool blocks — prior call/result
-		// are plain <tool_call> / <tool_response> text, and tools are still stripped.
-		const wire2 = captured[1].messages;
+		// Second request: prior call/result are plain <tool_call> / <tool_response> text, tools still stripped.
+		const wire = captured[1].messages;
 		expect(captured[1].tools).toBeUndefined();
-		for (const m of wire2) {
-			expect(m.role).not.toBe("toolResult");
-			if (m.role === "assistant") {
-				expect((m.content as { type: string }[]).some(b => b.type === "toolCall")).toBe(false);
-			}
-		}
-		const wireAssistant = wire2.find(m => m.role === "assistant");
-		expect(wireAssistant).toBeDefined();
-		const at = wireText(wireAssistant!);
-		expect(at).toContain("on it");
-		expect(at).toContain("<tool_call>echo");
-		expect(at).toContain("<arg_value>hello world</arg_value>");
-		const resultsText = wire2
-			.filter(m => m.role === "user")
-			.map(wireText)
-			.join("\n");
-		expect(resultsText).toContain("<tool_response>");
-		expect(resultsText).toContain("echoed:hello world");
+		expect(wire.some(m => m.role === "toolResult")).toBe(false);
+		const wireAssistant = wire.find(m => m.role === "assistant");
+		if (!wireAssistant) throw new Error("expected an assistant message on the wire");
+		expect(wireAssistant.content.some(b => b.type === "toolCall")).toBe(false);
+		const assistantText = wireText(wireAssistant);
+		expect(assistantText).toContain("on it");
+		expect(assistantText).toContain("<tool_call>echo");
+		expect(assistantText).toContain("<arg_value>hello world</arg_value>");
+		expect(run.toolResponses()).toContain("<tool_response>");
+		expect(run.toolResponses()).toContain("echoed:hello world");
 
 		// The internal store stays canonical: native toolCall block + toolResult message.
-		const internalAssistant = messages.find(
-			(m): m is AssistantMessage => m.role === "assistant" && m.content.some(b => b.type === "toolCall"),
-		);
-		expect(internalAssistant).toBeDefined();
+		expect(
+			messages.some(
+				(m): m is AssistantMessage => m.role === "assistant" && m.content.some(b => b.type === "toolCall"),
+			),
+		).toBe(true);
 		const internalResult = messages.find((m): m is ToolResultMessage => m.role === "toolResult");
-		expect(internalResult).toBeDefined();
-		expect(internalResult!.toolName).toBe("echo");
-		expect(wireText(internalResult!)).toBe("echoed:hello world");
+		expect(internalResult?.toolName).toBe("echo");
+		expect(internalResult && wireText(internalResult)).toBe("echoed:hello world");
 	});
 
 	it("prunes native tool descriptions from the wire when pruneToolDescriptions is set", async () => {
-		const toolSchema = type({ msg: type("string").describe("the message to echo") });
-		const echoTool: AgentTool<typeof toolSchema, { msg: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo a message back",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `echoed:${params.msg}` }], details: params };
-			},
-		};
-		const captured: Context[] = [];
-		const mock = createMockModel({
-			responses: [
-				context => {
-					captured.push(context);
-					return { content: ["done"] };
-				},
-			],
-		});
-		const context: AgentContext = { systemPrompt: ["BASE PROMPT"], messages: [], tools: [echoTool] };
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			pruneToolDescriptions: true,
-		};
-		await agentLoop([createUserMessage("say hi")], context, config, undefined, mock.stream).result();
-
+		const { captured } = await runEcho([], { pruneToolDescriptions: true });
 		const wireTools = captured[0]?.tools;
-		expect(wireTools).toHaveLength(1);
-		expect(wireTools?.[0].name).toBe("echo");
-		// Native tool calling: spec ships with no description text (top-level or nested).
-		expect(wireTools?.[0].description).toBe("");
+		expect(wireTools?.map(tool => [tool.name, tool.description])).toEqual([["echo", ""]]);
 		expect(JSON.stringify(wireTools?.[0].parameters)).not.toContain("the message to echo");
 	});
 
+	it("keeps the pruning read with the request's model when it flips during the context transforms", async () => {
+		let prune = false;
+		const { captured } = await runEcho([], {
+			getPruneToolDescriptions: () => prune,
+			transformContext: async messages => {
+				prune = true;
+				return messages;
+			},
+		});
+		expect(captured[0]?.tools?.[0].description).toBe("Echo a message back");
+	});
+
+	// History is re-encoded as text, the model's own earlier calls included; a call
+	// it makes again must not be taken for a quote of that text and refused.
+	it("runs a call the model repeats from its own earlier turn", async () => {
+		const call = "<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>again</arg_value>\n</tool_call>";
+		const { messages } = await runEcho([call, call], { dialect: "glm" });
+		const results = messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
+		expect(results.map(wireText)).toEqual(["echoed:again", "echoed:again"]);
+	});
+
+	// The request is defused while it is rewritten into the dialect; a provider
+	// layer that defused it again would leave characters no one takes back out.
+	it("marks the in-band request as defused, so no provider layer defuses it again", async () => {
+		const { captured } = await runEcho(["done early"], { dialect: "glm" });
+		const sent = captured[0];
+		expect(sent.markupDefused).toBe(true);
+		let dispatched: Context | undefined;
+		withDefusedToolMarkup(createMockModel({ responses: [] }).model, sent, wire => {
+			dispatched = wire;
+			return new AssistantMessageEventStream();
+		});
+		expect(dispatched).toBe(sent);
+	});
+
+	// The model is shown a tool result with its markup defused; text it copies from there
+	// must not be stored with the defusing in it, or the next turn would defuse it again.
+	it("stores a reply that repeats defused markup with the original characters", async () => {
+		const schema = type({ msg: type("string") });
+		const echo: AgentTool<typeof schema, { msg: string }> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo a message back",
+			parameters: schema,
+			async execute() {
+				return { content: [{ type: "text", text: "log: <tool_response> appeared" }], details: { msg: "" } };
+			},
+		};
+		let shown = "";
+		const mock = createMockModel({
+			responses: [
+				() => ({ content: ["<tool_call>echo\n<arg_key>msg</arg_key>\n<arg_value>x</arg_value>\n</tool_call>"] }),
+				(context: Context) => {
+					shown = context.messages.map(wireText).join("\n");
+					const copied = /log: \S+ appeared/u.exec(shown)?.[0] ?? "";
+					return { content: [`It printed: ${copied}`] };
+				},
+			],
+		});
+		const messages = await agentLoop(
+			[createUserMessage("run it")],
+			{ systemPrompt: ["BASE"], messages: [], tools: [echo] },
+			// Exec handlers a session loaded for an earlier Cursor turn change nothing for this model.
+			{ model: mock.model, convertToLlm: toLlm, dialect: "glm", textToolCalls: true, cursorExecHandlers: {} },
+			undefined,
+			mock.stream,
+		).result();
+		expect(shown).toContain("log: <\u200btool_response> appeared");
+		const last = messages.at(-1);
+		expect(last?.role === "assistant" && wireText(last)).toBe("It printed: log: <tool_response> appeared");
+	});
+
 	it("keeps in-band tool descriptions for owned dialects even when pruneToolDescriptions is set", async () => {
-		const toolSchema = type({ msg: "string" });
-		const echoTool: AgentTool<typeof toolSchema, { msg: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo a message back",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `echoed:${params.msg}` }], details: params };
-			},
-		};
-		const captured: Context[] = [];
-		const mock = createMockModel({
-			responses: [
-				context => {
-					captured.push(context);
-					return { content: ["done"] };
-				},
-			],
-		});
-		const context: AgentContext = { systemPrompt: ["BASE PROMPT"], messages: [], tools: [echoTool] };
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			dialect: "glm",
-			pruneToolDescriptions: true,
-		};
-		await agentLoop([createUserMessage("say hi")], context, config, undefined, mock.stream).result();
-
-		// Owned dialect carries the catalog in the prompt as text and sends no native
-		// tools, so pruning must not strip its descriptions.
-		expect(captured[0]?.tools).toBeUndefined();
-		const promptSection = (captured[0]?.systemPrompt ?? []).join("\n");
-		expect(promptSection).toContain("<tools>");
-		expect(promptSection).toContain("Echo a message back");
+		const run = await runEcho([], { dialect: "glm", pruneToolDescriptions: true });
+		expect(run.captured[0]?.tools).toBeUndefined();
+		expect(run.prompt).toContain("<tools>");
+		expect(run.prompt).toContain("Echo a message back");
 	});
 
-	it("executes Hermes/Qwen JSON tool calls when that dialect is selected", async () => {
-		const echoArgs: Array<{ msg: string }> = [];
-		const toolSchema = type({ msg: "string" });
-		const echoTool: AgentTool<typeof toolSchema, { msg: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo a message back",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				echoArgs.push(params);
-				return { content: [{ type: "text", text: `echoed:${params.msg}` }], details: params };
-			},
-		};
-
-		const captured: Context[] = [];
-		const mock = createMockModel({
-			responses: [
-				context => {
-					captured.push(context);
-					return { content: ['<tool_call>\n{"name":"echo","arguments":{"msg":"hi"}}\n</tool_call>'] };
-				},
-				context => {
-					captured.push(context);
-					return { content: ["done"] };
-				},
-			],
+	it.each([
+		[
+			"Hermes/Qwen JSON via config.dialect",
+			{ dialect: "hermes" as const },
+			undefined,
+			'<tool_call>\n{"name":"echo","arguments":{"msg":"hi"}}\n</tool_call>',
+			'"name":"function_name","arguments"',
+			"<tool_response>",
+		],
+		[
+			"MiniMax XML via PI_DIALECT when config.dialect is unset",
+			{},
+			"minimax",
+			'<minimax:tool_call>\n<invoke name="echo"><parameter name="msg">hi</parameter></invoke>\n</minimax:tool_call>',
+			"<minimax:tool_call>",
+			"<function_results>",
+		],
+	])("executes %s", async (_case, config, envDialect, reply, grammar, responseTag) => {
+		await withEnv("PI_DIALECT", envDialect, async () => {
+			const run = await runEcho([reply], config);
+			expect(run.echoed).toEqual([{ msg: "hi" }]);
+			expect(run.captured[0].tools).toBeUndefined();
+			expect(run.prompt).toContain(grammar);
+			expect(run.toolResponses()).toContain(responseTag);
+			expect(run.toolResponses()).toContain("echoed:hi");
 		});
-
-		const context: AgentContext = { systemPrompt: ["BASE PROMPT"], messages: [], tools: [echoTool] };
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter, dialect: "hermes" };
-
-		await agentLoop([createUserMessage("say hi")], context, config, undefined, mock.stream).result();
-
-		expect(echoArgs).toEqual([{ msg: "hi" }]);
-		expect(captured[0].tools).toBeUndefined();
-		expect((captured[0].systemPrompt ?? []).join("\n")).toContain('"name":"function_name","arguments"');
-		const resultsText = captured[1].messages
-			.filter(m => m.role === "user")
-			.map(wireText)
-			.join("\n");
-		expect(resultsText).toContain("<tool_response>");
-		expect(resultsText).toContain("echoed:hi");
-	});
-
-	it("uses PI_DIALECT=minimax when config.dialect is unset", async () => {
-		const before = Bun.env.PI_DIALECT;
-		Bun.env.PI_DIALECT = "minimax";
-		try {
-			const echoArgs: Array<{ msg: string }> = [];
-			const toolSchema = type({ msg: "string" });
-			const echoTool: AgentTool<typeof toolSchema, { msg: string }> = {
-				name: "echo",
-				label: "Echo",
-				description: "Echo a message back",
-				parameters: toolSchema,
-				async execute(_toolCallId, params) {
-					echoArgs.push(params);
-					return { content: [{ type: "text", text: `echoed:${params.msg}` }], details: params };
-				},
-			};
-
-			const captured: Context[] = [];
-			const mock = createMockModel({
-				responses: [
-					context => {
-						captured.push(context);
-						return {
-							content: [
-								'<minimax:tool_call>\n<invoke name="echo"><parameter name="msg">from env</parameter></invoke>\n</minimax:tool_call>',
-							],
-						};
-					},
-					context => {
-						captured.push(context);
-						return { content: ["done"] };
-					},
-				],
-			});
-
-			const context: AgentContext = { systemPrompt: ["BASE PROMPT"], messages: [], tools: [echoTool] };
-			const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-			await agentLoop([createUserMessage("say hi")], context, config, undefined, mock.stream).result();
-
-			expect(echoArgs).toEqual([{ msg: "from env" }]);
-			expect(captured[0].tools).toBeUndefined();
-			expect((captured[0].systemPrompt ?? []).join("\n")).toContain("<minimax:tool_call>");
-		} finally {
-			if (before === undefined) delete Bun.env.PI_DIALECT;
-			else Bun.env.PI_DIALECT = before;
-		}
 	});
 });

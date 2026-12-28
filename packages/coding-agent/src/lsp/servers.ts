@@ -5,6 +5,7 @@ import {
 	getActiveOrPendingClient,
 	getOrCreateClient,
 	isRustAnalyzerClient,
+	isTypeScriptLanguageServerClient,
 	listCargoManifests,
 	type LspServerStatus,
 	notifySaved,
@@ -15,7 +16,7 @@ import {
 	syncContent,
 	WARMUP_TIMEOUT_MS,
 } from "./client";
-import { getServersForFile, type LspConfig, loadConfig } from "./config";
+import { getConfig, getServersForFile, type LspConfig, type LspSourcePolicy } from "./config";
 import type { LspClient, ServerConfig } from "./types";
 
 /**
@@ -55,9 +56,10 @@ export interface LspWarmupOptions {
 
 export function discoverStartupLspServers(
 	cwd: string,
+	sourcePolicy: LspSourcePolicy,
 	status: LspStartupServerInfo["status"] = "connecting",
 ): LspStartupServerInfo[] {
-	const config = loadConfig(cwd);
+	const config = getConfig(cwd, sourcePolicy);
 	return getLspServers(config).map(([name, serverConfig]) => ({
 		name,
 		status,
@@ -73,8 +75,12 @@ export function discoverStartupLspServers(
  * @param options - Optional callbacks for progress reporting
  * @returns Status of each server that was started
  */
-export async function warmupLspServers(cwd: string, options?: LspWarmupOptions): Promise<LspWarmupResult> {
-	const config = loadConfig(cwd);
+export async function warmupLspServers(
+	cwd: string,
+	sourcePolicy: LspSourcePolicy,
+	options?: LspWarmupOptions,
+): Promise<LspWarmupResult> {
+	const config = getConfig(cwd, sourcePolicy);
 	const servers: LspWarmupResult["servers"] = [];
 	const lspServers = getLspServers(config);
 
@@ -140,22 +146,10 @@ export async function syncFileContent(
 	signal?: AbortSignal,
 	createMissing = true,
 ): Promise<void> {
-	throwIfAborted(signal);
-	await Promise.allSettled(
-		servers.map(async ([_serverName, serverConfig]) => {
-			throwIfAborted(signal);
-			if (serverConfig.createClient) {
-				return;
-			}
-			const client = createMissing
-				? await getOrCreateClient(serverConfig, cwd, undefined, signal)
-				: await getActiveOrPendingClient(serverConfig, cwd, signal);
-			if (!client) return;
-			throwIfAborted(signal);
-			await syncContent(client, absolutePath, content, signal);
-		}),
-	);
-	throwIfAborted(signal);
+	await forEachServerClient(servers, cwd, signal, createMissing, async client => {
+		throwIfAborted(signal);
+		await syncContent(client, absolutePath, content, signal);
+	});
 }
 
 /**
@@ -173,6 +167,20 @@ export async function notifyFileSaved(
 	signal?: AbortSignal,
 	createMissing = true,
 ): Promise<void> {
+	await forEachServerClient(servers, cwd, signal, createMissing, client => notifySaved(client, absolutePath, signal));
+}
+
+/**
+ * Runs `action` on every LSP server's client, settling all of them: custom linters are
+ * skipped, and without `createMissing` only already running or starting clients are used.
+ */
+async function forEachServerClient(
+	servers: Array<[string, ServerConfig]>,
+	cwd: string,
+	signal: AbortSignal | undefined,
+	createMissing: boolean,
+	action: (client: LspClient) => Promise<void>,
+): Promise<void> {
 	throwIfAborted(signal);
 	await Promise.allSettled(
 		servers.map(async ([_serverName, serverConfig]) => {
@@ -184,7 +192,7 @@ export async function notifyFileSaved(
 				? await getOrCreateClient(serverConfig, cwd, undefined, signal)
 				: await getActiveOrPendingClient(serverConfig, cwd, signal);
 			if (!client) return;
-			await notifySaved(client, absolutePath, signal);
+			await action(client);
 		}),
 	);
 	throwIfAborted(signal);
@@ -258,6 +266,11 @@ export function reloadConfigurationParams(config: ServerConfig): { settings: Rec
 
 export async function reloadServer(client: LspClient, serverName: string, signal?: AbortSignal): Promise<string> {
 	throwIfAborted(signal);
+	if (serverName === "typescript-language-server" || isTypeScriptLanguageServerClient(client)) {
+		// The wrapper can still acknowledge writes after its tsserver child dies.
+		// Replacing the wrapper, not refreshing its settings, recovers that child.
+		return restartServer(client, serverName);
+	}
 	// Gate on the binary: some servers (Roslyn) crash on an unknown method (#8571).
 	if (isRustAnalyzerClient(client) || serverName === "rust-analyzer") {
 		// reloadWorkspace refreshes only the projects found at initialize; a new crate needs a restart.

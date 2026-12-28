@@ -3,13 +3,12 @@
  * correctness, compile unique schemas, cold compile plus two calls, and hot calls.
  */
 import type { Candidate } from "./candidate";
-import { arktypeCandidate } from "./candidates/arktype";
 import { omptypeCandidate } from "./candidates/omptype";
 import { typeboxCandidate } from "./candidates/typebox";
 import { FIXTURES, generateUniqueDefs } from "./fixtures";
 import type { Def } from "./ir";
 
-const registry: Candidate[] = [omptypeCandidate, arktypeCandidate, typeboxCandidate];
+const registry: Candidate[] = [omptypeCandidate, typeboxCandidate];
 const filter = process.argv.slice(2);
 const candidates = filter.length ? registry.filter(candidate => filter.includes(candidate.name)) : registry;
 
@@ -116,47 +115,47 @@ function rewriteUnique(
 	return JSON.parse(json.replaceAll("alpha_", `alpha${tag}_`).replaceAll("mode_", `mode${tag}_`));
 }
 
-{
-	const count = 400;
+/**
+ * Best of 5 runs, per schema, of `use` over `count` freshly generated schemas; `tag` makes
+ * every run's names unique so no candidate can reuse a cached compile.
+ */
+function measureUniqueSchemas(
+	count: number,
+	tag: string,
+	use: (candidate: Candidate, definition: { def: Def; valid: unknown; invalid: unknown }) => void,
+): Row[] {
 	const rows: Row[] = [];
 	for (const candidate of candidates) {
 		Bun.gc(true);
 		const repetitions: number[] = [];
 		for (let repetition = 0; repetition < 5; repetition++) {
 			const definitions = generateUniqueDefs(count).map((entry, index) =>
-				rewriteUnique(entry, `r${repetition}_${index}`),
+				rewriteUnique(entry, `${tag}${repetition}_${index}`),
 			);
 			const start = Bun.nanoseconds();
-			for (const definition of definitions) candidate.type(definition.def);
+			for (const definition of definitions) use(candidate, definition);
 			repetitions.push((Bun.nanoseconds() - start) / count);
 		}
 		rows.push({ candidate: candidate.name, perOperation: Math.min(...repetitions) });
 	}
-	report(`compile: type() for ${count} unique object schemas`, rows);
+	return rows;
 }
 
-{
-	const count = 400;
-	const rows: Row[] = [];
-	for (const candidate of candidates) {
-		Bun.gc(true);
-		const repetitions: number[] = [];
-		for (let repetition = 0; repetition < 5; repetition++) {
-			const definitions = generateUniqueDefs(count).map((entry, index) =>
-				rewriteUnique(entry, `c${repetition}_${index}`),
-			);
-			const start = Bun.nanoseconds();
-			for (const definition of definitions) {
-				const schema = candidate.type(definition.def);
-				schema(definition.valid);
-				schema(definition.invalid);
-			}
-			repetitions.push((Bun.nanoseconds() - start) / count);
-		}
-		rows.push({ candidate: candidate.name, perOperation: Math.min(...repetitions) });
-	}
-	report("cold: type() + 2 validations", rows);
-}
+report(
+	"compile: type() for 400 unique object schemas",
+	measureUniqueSchemas(400, "r", (candidate, definition) => {
+		candidate.type(definition.def);
+	}),
+);
+
+report(
+	"cold: type() + 2 validations",
+	measureUniqueSchemas(400, "c", (candidate, definition) => {
+		const schema = candidate.type(definition.def);
+		schema(definition.valid);
+		schema(definition.invalid);
+	}),
+);
 
 {
 	const iterations = 200_000;

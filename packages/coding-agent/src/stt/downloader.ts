@@ -1,9 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
 import { sttClient } from "./asr-client";
 import type { SttProgressStatus } from "./asr-protocol";
-import { resolveSttModelSpec } from "./models";
+import { resolveSttModelSpec, sttModelCacheDir } from "./models";
 
 export interface DownloadProgress {
 	stage: string;
@@ -42,19 +41,20 @@ export interface SttDownloadProgress {
  * transformers.js Whisper tiers a complete download leaves `config.json` plus
  * matching `encoder*.onnx` and `decoder*.onnx` shards under `onnx/` (a partial
  * fetch with only one shard, or a bare `config.json`, reads as not-cached); for
- * sherpa-onnx tiers every model file (encoder/decoder/joiner + tokens) must be
- * present (`.part` sidecars from an interrupted fetch are ignored).
+ * sherpa-onnx tiers every model file (encoder/decoder/joiner + tokens, plus any
+ * external-data weights) must be present (`.part` sidecars from an interrupted
+ * fetch are ignored).
  */
 export async function isSttModelCached(key: string): Promise<boolean> {
 	const spec = resolveSttModelSpec(key);
-	const repoDir = path.join(getTinyModelsCacheDir(), spec.repo);
+	const repoDir = sttModelCacheDir(spec);
 	if (spec.engine === "sherpa") {
 		try {
 			const root = new Set(await fs.readdir(repoDir));
 			for (const role in spec.files) {
 				if (!root.has(spec.files[role as keyof typeof spec.files])) return false;
 			}
-			return true;
+			return spec.externalData.every(file => root.has(file));
 		} catch {
 			return false;
 		}

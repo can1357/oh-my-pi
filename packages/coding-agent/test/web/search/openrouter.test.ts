@@ -1,19 +1,31 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { OpenAICompat } from "@oh-my-pi/pi-catalog/types";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { searchOpenRouterGrounded } from "@oh-my-pi/pi-coding-agent/web/search/providers/openrouter";
+import { APP_NAME, APP_URL } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
-function createFixture() {
+const KEY = "selected-openrouter-key";
+const storages: Array<{ close(): void }> = [];
+
+afterEach(() => {
+	for (const storage of storages.splice(0)) storage.close();
+});
+
+function search(fetch: FetchImpl, compat?: OpenAICompat, headers?: Record<string, string>) {
 	const authStorage = createInMemoryAuthStorage();
-	authStorage.keys.setRuntime("openrouter", "selected-openrouter-key");
+	storages.push(authStorage);
+	authStorage.keys.setRuntime("openrouter", KEY);
 	const modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
 	const model = buildModel({
 		id: "vendor/selected-grounding-model",
 		name: "Selected OpenRouter Grounding",
 		api: "openrouter",
 		provider: "openrouter",
+		compat,
+		headers,
 		baseUrl: "https://openrouter-grounding.example.test/api/v1",
 		reasoning: false,
 		input: ["text"],
@@ -21,97 +33,109 @@ function createFixture() {
 		contextWindow: 128_000,
 		maxTokens: 16_384,
 	});
-	return { authStorage, modelRegistry, model };
+	return searchOpenRouterGrounded({
+		query: "ground this answer",
+		systemPrompt: "Use web search.",
+		numSearchResults: 7,
+		authStorage,
+		modelRegistry,
+		model,
+		fetch,
+	});
 }
 
 describe("OpenRouter grounded search", () => {
 	it("sends the selected catalog model through the web plugin and maps url citations", async () => {
-		const fixture = createFixture();
-		let requestUrl: string | undefined;
-		let requestHeaders: Headers | undefined;
-		let requestBody: Record<string, unknown> | undefined;
-		const fetch: FetchImpl = async (input, init) => {
-			requestUrl = String(input);
-			requestHeaders = new Headers(init?.headers);
-			requestBody = JSON.parse(String(init?.body));
-			return new Response(
-				JSON.stringify({
-					id: "or-grounded-response",
-					model: "vendor/selected-grounding-model",
-					choices: [
-						{
-							message: {
-								content: "The selected model returned a grounded answer.",
-								annotations: [
-									{
-										type: "url_citation",
-										url_citation: {
-											url: "https://example.com/source",
-											title: "Grounded source",
-											content: "Evidence returned by the OpenRouter web plugin.",
-										},
-									},
-								],
-							},
-						},
-					],
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
+		const seen: { url?: string; headers?: Headers; body?: unknown } = {};
+		const source = { url: "https://example.com/source", title: "Grounded source" };
+		const evidence = "Evidence returned by the OpenRouter web plugin.";
+		const result = await search(async (input, init) => {
+			seen.url = String(input);
+			seen.headers = new Headers(init?.headers);
+			seen.body = JSON.parse(String(init?.body));
+			const annotations = [{ type: "url_citation", url_citation: { ...source, content: evidence } }];
+			return Response.json({
+				id: "or-grounded-response",
+				model: "vendor/selected-grounding-model",
+				choices: [{ message: { content: "The selected model returned a grounded answer.", annotations } }],
+			});
+		});
+
+		expect(seen.url).toBe("https://openrouter-grounding.example.test/api/v1/chat/completions");
+		expect(seen.headers?.get("authorization")).toBe(`Bearer ${KEY}`);
+		expect(seen.headers?.get("HTTP-Referer")).toBe(APP_URL);
+		expect(seen.headers?.get("X-OpenRouter-Title")).toBe(APP_NAME);
+		expect(seen.headers?.has("X-OpenRouter-Cache")).toBe(false);
+		expect(seen.headers?.has("X-OpenRouter-Cache-TTL")).toBe(false);
+		expect(seen.body).toEqual({
+			model: "vendor/selected-grounding-model",
+			plugins: [{ id: "web", max_results: 7 }],
+			messages: [{ role: "user", content: "ground this answer" }],
+		});
+		expect(result.sources).toEqual([{ ...source, snippet: evidence }]);
+		expect(result.citations).toEqual([{ ...source, citedText: evidence }]);
+	});
+
+	it("forwards provider routing unless extraBody replaces it with explicit restrictions", async () => {
+		const openRouterRouting = { only: ["host-a", "host-b"], order: ["host-b", "host-a"] };
+		const pin = { only: ["host-a"], allow_fallbacks: false, data_collection: "deny" };
+		const providers: unknown[] = [];
+		const capture: FetchImpl = async (_, init) => {
+			providers.push(JSON.parse(String(init?.body)).provider);
+			return Response.json({ choices: [{ message: { content: "Grounded answer" } }] });
 		};
 
-		try {
-			const result = await searchOpenRouterGrounded({
-				query: "ground this answer",
-				systemPrompt: "Use web search.",
-				numSearchResults: 7,
-				authStorage: fixture.authStorage,
-				modelRegistry: fixture.modelRegistry,
-				model: fixture.model,
-				fetch,
-			});
+		await search(capture, { openRouterRouting });
+		await search(capture, { openRouterRouting, extraBody: { provider: pin } });
+		expect(providers).toEqual([openRouterRouting, pin]);
+	});
 
-			expect(requestUrl).toBe("https://openrouter-grounding.example.test/api/v1/chat/completions");
-			expect(requestHeaders?.get("authorization")).toBe("Bearer selected-openrouter-key");
-			expect(requestBody).toEqual({
-				model: "vendor/selected-grounding-model",
-				plugins: [{ id: "web", max_results: 7 }],
-				messages: [{ role: "user", content: "ground this answer" }],
-			});
-			expect(result.sources).toEqual([
-				{
-					title: "Grounded source",
-					url: "https://example.com/source",
-					snippet: "Evidence returned by the OpenRouter web plugin.",
-				},
-			]);
-			expect(result.citations).toEqual([
-				{
-					title: "Grounded source",
-					url: "https://example.com/source",
-					citedText: "Evidence returned by the OpenRouter web plugin.",
-				},
-			]);
-		} finally {
-			fixture.authStorage.close();
-		}
+	it("ignores non-provider chat overrides without losing search routing or grounding", async () => {
+		const openRouterRouting = { only: ["host-a"] };
+		const extraBody = {
+			model: "other/model",
+			models: ["fallback/model"],
+			temperature: 0.5,
+			messages: [{ role: "user", content: "other query" }],
+			plugins: [{ id: "response-healing" }],
+			stream: true,
+			stream_options: { include_usage: true },
+		};
+		await search(
+			async (_, init) => {
+				expect(JSON.parse(String(init?.body))).toEqual({
+					model: "vendor/selected-grounding-model",
+					messages: [{ role: "user", content: "ground this answer" }],
+					plugins: [{ id: "web", max_results: 7 }],
+					provider: openRouterRouting,
+				});
+				return Response.json({ choices: [{ message: { content: "Grounded answer" } }] });
+			},
+			{ openRouterRouting, extraBody },
+		);
+	});
+
+	it("honors case-insensitive app header overrides and explicit cache opt-in", async () => {
+		const headers = {
+			"x-openrouter-title": "Custom App",
+			"X-OpenRouter-Cache": "true",
+			"X-OpenRouter-Cache-TTL": "30",
+		};
+		await search(
+			async (_, init) => {
+				const sent = new Headers(init?.headers);
+				for (const [key, value] of Object.entries(headers)) expect(sent.get(key)).toBe(value);
+				return Response.json({ choices: [{ message: { content: "Grounded answer" } }] });
+			},
+			undefined,
+			headers,
+		);
 	});
 
 	it("surfaces HTTP failures from the plugin transport", async () => {
-		const fixture = createFixture();
-		try {
-			await expect(
-				searchOpenRouterGrounded({
-					query: "ground this answer",
-					systemPrompt: "Use web search.",
-					authStorage: fixture.authStorage,
-					modelRegistry: fixture.modelRegistry,
-					model: fixture.model,
-					fetch: async () => new Response("upstream unavailable", { status: 503 }),
-				}),
-			).rejects.toMatchObject({ provider: "openrouter", status: 503 });
-		} finally {
-			fixture.authStorage.close();
-		}
+		await expect(search(async () => new Response("upstream unavailable", { status: 503 }))).rejects.toMatchObject({
+			provider: "openrouter",
+			status: 503,
+		});
 	});
 });

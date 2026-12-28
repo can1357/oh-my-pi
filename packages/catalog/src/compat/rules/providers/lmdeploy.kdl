@@ -1,0 +1,18 @@
+// Provider-wire compat for the "lmdeploy" serving engine (`lmdeploy serve
+// api_server`). Rules-only: custom providers select it with models.yml
+// `type: lmdeploy`.
+
+provider "lmdeploy" {
+	endpoint-type "engine" {
+		detect owned-by="lmdeploy"
+	}
+	// Model load and prompt prefill stream nothing for minutes: no first-event deadline.
+	stream-first-event-timeout-ms 0
+	on-api "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+		// `chat_template_kwargs` reach the Jinja template verbatim (unknown keys
+		// are ignored), so both `thinking` and `enable_thinking` are sent for
+		// DeepSeek- and Qwen-style templates alike.
+		thinking-format "chat-template"
+	}
+}

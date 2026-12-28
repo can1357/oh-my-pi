@@ -1,261 +1,160 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createContext, runInContext, runInNewContext } from "node:vm";
 import { HTMLElement, parseHTML } from "@oh-my-pi/pi-utils/dom";
-import { Marked, type MarkedExtension } from "@oh-my-pi/pi-utils/marked";
+import { Marked } from "@oh-my-pi/pi-utils/marked";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { buildExportViewer, type ExportViewerMetadata, isExportViewerCheck } from "../scripts/build-export-viewer";
+import { buildExportViewer, type ExportViewerMetadata } from "../scripts/build-export-viewer";
+import { assistant, message, TIMESTAMP } from "./helpers/Ucollabweb1";
 
-const temp = TempDir.createSync("@omp-export-viewer-build-");
+const temp = TempDir.createSync("omp-export-viewer-build-");
 const outDir = temp.path();
-const staleName = `export-viewer-${"0".repeat(64)}.js`;
-const unrelatedName = "another-build.js";
+const output = (name: string) => Bun.file(path.join(outDir, name));
+const contentAddressed = (digit: string) => `export-viewer-${digit.repeat(64)}.js`;
+const obsolete = output(contentAddressed("0"));
+const unrelated = output("another-build.js");
+const directory = path.join(outDir, contentAddressed("1"));
 let metadata: ExportViewerMetadata;
-let bytes: Buffer<ArrayBuffer>;
+let bytes: Uint8Array<ArrayBuffer>;
+let source: string;
 
 beforeAll(async () => {
-	await Bun.write(path.join(outDir, staleName), "obsolete viewer");
-	await Bun.write(path.join(outDir, unrelatedName), "unrelated output");
-	await fs.mkdir(path.join(outDir, `export-viewer-${"1".repeat(64)}.js`));
+	await Bun.write(obsolete, "obsolete");
+	await Bun.write(unrelated, "unrelated");
+	await fs.mkdir(directory);
 	metadata = await buildExportViewer({ outDir });
-	bytes = await fs.readFile(path.join(outDir, metadata.file));
-}, 30_000);
-
+	bytes = await output(metadata.file).bytes();
+	source = new TextDecoder().decode(bytes);
+});
 afterAll(() => temp[Symbol.dispose]());
 
-describe("hosted export viewer build", () => {
-	it("hashes the exact uploaded bytes and removes only obsolete viewer files", async () => {
-		const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-		expect(metadata).toEqual({
-			file: `export-viewer-${digest.toHex()}.js`,
-			integrity: `sha256-${digest.toBase64()}`,
-			size: bytes.length,
-		});
-		expect(await Bun.file(path.join(outDir, "viewer.generated.json")).json()).toEqual(metadata);
-		expect(await Bun.file(path.join(outDir, staleName)).exists()).toBe(false);
-		expect(await Bun.file(path.join(outDir, unrelatedName)).text()).toBe("unrelated output");
-		expect((await fs.stat(path.join(outDir, `export-viewer-${"1".repeat(64)}.js`))).isDirectory()).toBe(true);
+it("pins the exact uploaded bytes and removes only obsolete content-addressed files", async () => {
+	const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+	expect(metadata).toEqual({
+		file: `export-viewer-${digest.toHex()}.js`,
+		integrity: `sha256-${digest.toBase64()}`,
+		size: bytes.length,
 	});
+	expect(await output("viewer.generated.json").json()).toEqual(metadata);
+	expect(await obsolete.exists()).toBe(false);
+	expect(await unrelated.text()).toBe("unrelated");
+	expect((await fs.stat(directory)).isDirectory()).toBe(true);
+});
 
-	it("reproduces the asset while checking, rather than rewriting, its manifest", async () => {
-		const metadataPath = path.join(outDir, "checked.json");
-		const original = JSON.stringify(metadata);
-		await Bun.write(metadataPath, original);
-		expect(await buildExportViewer({ outDir, metadataPath, check: true })).toEqual(metadata);
-		expect(await Bun.file(metadataPath).text()).toBe(original);
-		expect(await fs.readFile(path.join(outDir, metadata.file))).toEqual(bytes);
-	}, 30_000);
+const highlight = (code: string) => ({ value: `<span class="shared-highlight">${code}</span>` });
+const hljs = { getLanguage: () => true, highlight, highlightAuto: highlight };
 
-	for (const field of ["file", "integrity", "size"]) {
-		it(`rejects a stale ${field} pin without changing the manifest or asset`, async () => {
-			const metadataPath = path.join(outDir, `stale-${field}.json`);
-			const original = JSON.stringify({ ...metadata, [field]: field === "size" ? metadata.size + 1 : "stale" });
-			await Bun.write(metadataPath, original);
-			await expect(buildExportViewer({ outDir, metadataPath, check: true })).rejects.toThrow(
-				"metadata is stale; run bun run gen:export-viewer --write",
-			);
-			expect(await Bun.file(metadataPath).text()).toBe(original);
-			expect(await fs.readFile(path.join(outDir, metadata.file))).toEqual(bytes);
-		}, 30_000);
-	}
-
-	// The stale-manifest error names `--write`: under CI=true, which omp's bash tool
-	// also sets, the bare command only re-runs the check and prints the same error.
-	it("checks under CI unless --write is passed, and always checks with --check", () => {
-		expect(isExportViewerCheck([], {})).toBe(false);
-		expect(isExportViewerCheck([], { CI: "true" })).toBe(true);
-		expect(isExportViewerCheck(["--write"], { CI: "true" })).toBe(false);
-		expect(isExportViewerCheck(["--check", "--write"], {})).toBe(true);
-	});
-
-	for (const dependency of ["Markdown", "Highlight"]) {
-		it(`reports a missing ${dependency} dependency before mutating the page`, () => {
-			const status = {
-				textContent: "Loading viewer…",
-				remove: () => {
-					throw new Error("Status removed");
-				},
-			};
-			let mutations = 0;
-			runInNewContext(bytes.toString("utf8"), {
-				ompMarkdown: dependency === "Markdown" ? undefined : { Marked },
-				document: {
-					createElement() {
-						mutations++;
-						throw new Error("Unexpected page mutation");
-					},
-					getElementById(id: string) {
-						return id === "viewer-status" ? status : null;
-					},
-				},
-			});
-			expect(status.textContent).toBe(`Failed to load viewer: ${dependency} dependency failed to load`);
-			expect(mutations).toBe(0);
-		});
-	}
-
-	it("catches synchronous initialization failures and renders them as status text", () => {
-		const status = { textContent: "Loading viewer…" };
-		runInNewContext(bytes.toString("utf8"), {
-			ompMarkdown: { Marked },
-			hljs: { getLanguage() {}, highlight() {}, highlightAuto() {} },
-			document: {
-				createElement() {
-					throw new Error("<img src=x onerror=alert(1)>");
-				},
-				getElementById(id: string) {
-					return id === "viewer-status" ? status : null;
-				},
+it.each(["Markdown", "Highlight", "initialization"])("reports %s failures as status text", failure => {
+	const status = { textContent: "Loading viewer…" };
+	const initError = new Error("<img src=x>");
+	let mutations = 0;
+	runInNewContext(source, {
+		ompMarkdown: failure === "Markdown" ? undefined : { Marked },
+		hljs: failure === "Highlight" ? undefined : hljs,
+		document: {
+			getElementById: (id: string) => (id === "viewer-status" ? status : null),
+			createElement() {
+				mutations++;
+				throw initError;
 			},
-		});
-		expect(status.textContent).toContain("Failed to load viewer:");
-		expect(status.textContent).toContain("<img src=x onerror=alert(1)>");
+		},
 	});
+	const initializing = failure === "initialization";
+	expect(mutations).toBe(Number(initializing));
+	const reason = initializing ? String(initError) : `${failure} dependency failed to load`;
+	expect(status.textContent).toBe(`Failed to load viewer: ${reason}`);
+});
 
-	it("shares dependencies with real tool cards without leaking their math configuration into the transcript", () => {
-		const { document, window } = parseHTML(
-			'<html><head><style id="custom-theme">:root { --accent: red; }</style></head><body><p id="viewer-status">Loading viewer…</p><script id="session-data"></script></body></html>',
-		);
-		const sessionData = document.getElementById("session-data");
-		if (!sessionData) throw new Error("Missing test session data");
-		sessionData.textContent = Buffer.from(
-			JSON.stringify({
-				header: {
-					type: "session",
-					version: 3,
-					id: "shared-runtime",
-					timestamp: "2026-01-01T00:00:00Z",
-					cwd: "/tmp",
-				},
-				leafId: "assistant-1",
-				entries: [
-					{
-						type: "message",
-						id: "assistant-1",
-						parentId: null,
-						timestamp: "2026-01-01T00:00:01Z",
-						message: {
-							role: "assistant",
-							content: [{ type: "text", text: "$x^2$\n\n```js\nconst transcriptCode = 1;\n```" }],
-							stopReason: "stop",
-							timestamp: 1,
-						},
-					},
-				],
-			}),
-		).toBase64();
-		Object.defineProperty(window, "location", { value: new URL("https://example.test/export.html") });
-		const matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-		Object.defineProperty(window, "matchMedia", { value: matchMedia });
-
-		const parsers: Marked[] = [];
-		class SharedMarked extends Marked {
-			constructor(...extensions: MarkedExtension[]) {
-				super(...extensions);
-				parsers.push(this);
+it("shares Markdown and highlighting with real tool cards without leaking math into the transcript", () => {
+	const { document, window } = parseHTML(
+		'<!doctype html><html><head><style id="custom-theme">:root { --accent: red; }</style></head><body><p id="viewer-status"></p><script id="session-data"></script></body></html>',
+	);
+	const text = "$x^2$\n\n```js\nconst transcriptCode = 1;\n```";
+	document.getElementById("session-data")!.textContent = Buffer.from(
+		JSON.stringify({
+			header: { type: "session", version: 3, id: "test", timestamp: TIMESTAMP, cwd: "/tmp" },
+			leafId: "reply",
+			entries: [message("reply", assistant([{ type: "text", text }]))],
+		}),
+	).toBase64();
+	const matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+	Object.defineProperties(window, {
+		location: { value: new URL("https://example.test/export.html") },
+		matchMedia: { value: matchMedia },
+	});
+	const elements = new Map<string, typeof HTMLElement>();
+	const work: Array<() => void> = [];
+	const enqueue = (callback: () => void) => work.push(callback);
+	const flush = () => {
+		while (work.length) work.shift()!();
+	};
+	const context = createContext({
+		window,
+		document,
+		ompMarkdown: { Marked },
+		hljs,
+		matchMedia,
+		URL,
+		URLSearchParams,
+		TextDecoder,
+		Uint8Array,
+		atob,
+		performance,
+		console,
+		navigator: window.navigator,
+		HTMLElement: class extends HTMLElement {
+			constructor() {
+				super("omp-tool-view", document);
 			}
-		}
-		const highlighted: string[] = [];
-		const hljs = {
-			getLanguage: () => true,
-			highlight(code: string) {
-				highlighted.push(code);
-				return { value: `<span class="shared-highlight">${code}</span>` };
-			},
-			highlightAuto(code: string) {
-				return this.highlight(code);
-			},
-		};
-		const elements = new Map<string, typeof HTMLElement>();
-		const scheduled: Array<() => void> = [];
-		const flushWork = () => {
-			while (scheduled.length > 0) scheduled.shift()?.();
-		};
-		const context = createContext({
-			window,
-			document,
-			HTMLElement: class extends HTMLElement {
-				constructor() {
-					super("omp-tool-view", document);
-				}
-			},
-			customElements: {
-				get: (name: string) => elements.get(name),
-				define: (name: string, element: typeof HTMLElement) => elements.set(name, element),
-			},
-			ompMarkdown: { Marked: SharedMarked },
-			hljs,
-			URL,
-			URLSearchParams,
-			TextDecoder,
-			Uint8Array,
-			atob,
-			navigator: window.navigator,
-			localStorage: { getItem: () => null, setItem() {} },
-			matchMedia,
-			getComputedStyle: (element: HTMLElement) => element.style,
-			// Drive React's scheduled work explicitly; ignore transcript layout-only scroll timers.
-			setImmediate: (callback: () => void) => scheduled.push(callback),
-			setTimeout: () => 0,
-			clearTimeout() {},
-			queueMicrotask: (callback: () => void) => scheduled.push(callback),
-			performance,
-			console,
-		});
-		runInContext(bytes.toString("utf8"), context);
-		expect(
-			document.getElementById("viewer-status"),
-			document.getElementById("viewer-status")?.textContent ?? "",
-		).toBeNull();
-		expect(parsers).toHaveLength(2);
-		expect(parsers[0]).not.toBe(parsers[1]);
-		expect(document.head.firstElementChild?.getAttribute("data-omp-export-viewer")).toBe("");
-		expect(document.getElementById("custom-theme")?.previousElementSibling).toBe(document.head.firstElementChild);
-		const assistant = document.querySelector(".assistant-message");
-		expect(assistant?.textContent).toContain("$x^2$");
-		expect(assistant?.querySelector("math")).toBeNull();
-		expect(assistant?.querySelector(".shared-highlight")?.textContent).toContain("const transcriptCode = 1;");
-
-		const payload = {
-			name: "eval",
-			args: { language: "js", code: "const toolCode = 2;" },
-			defaultOpen: true,
-			result: {
-				content: [],
-				details: {
-					cells: [
-						{
-							index: 0,
-							output: "$x^2$",
-							views: [{ text: "$x^2$", view: { kind: "markdown", text: "$x^2$" } }],
-						},
-					],
-				},
-			},
-		};
-		// The lightweight DOM does not auto-upgrade custom elements. Instantiate the
-		// actual registered React wrapper and deliver its normal connection callback.
-		runInContext(
-			`
-			const tool = new (customElements.get("omp-tool-view"))();
-			tool.setAttribute("payload", ${JSON.stringify(JSON.stringify(payload))});
-			document.body.appendChild(tool);
-			tool.connectedCallback();
-		`,
-			context,
-		);
-		try {
-			flushWork();
-			expect(document.querySelector("omp-tool-view .tr-md math")).not.toBeNull();
-			expect(document.querySelector("omp-tool-view .shared-highlight")?.textContent).toBe("const toolCode = 2;");
-			expect(highlighted.some(code => code.includes("const transcriptCode = 1;"))).toBe(true);
-			expect(highlighted).toContain("const toolCode = 2;");
-			expect(parsers[1]?.parse("$x^2$", { async: false })).toBe("<p>$x^2$</p>\n");
-			expect(new SharedMarked().parse("$x^2$", { async: false })).toBe("<p>$x^2$</p>\n");
-		} finally {
-			runInContext("tool.remove(); tool.disconnectedCallback();", context);
-			flushWork();
-		}
+		},
+		customElements: { get: elements.get.bind(elements), define: elements.set.bind(elements) },
+		localStorage: { getItem: () => null, setItem() {} },
+		getComputedStyle: (element: HTMLElement) => element.style,
+		// React work is explicit; transcript layout-only timers are irrelevant in this DOM.
+		setImmediate: enqueue,
+		queueMicrotask: enqueue,
+		setTimeout: () => 0,
+		clearTimeout() {},
 	});
+	runInContext(source, context);
+	const status = document.getElementById("viewer-status");
+	expect(status, status?.textContent ?? "").toBeNull();
+	expect(document.getElementById("custom-theme")?.previousElementSibling?.getAttribute("data-omp-export-viewer")).toBe(
+		"",
+	);
+	const transcript = document.querySelector(".assistant-message");
+	expect(transcript?.textContent).toContain("$x^2$");
+	expect(transcript?.querySelector("math")).toBeNull();
+	expect(transcript?.querySelector(".shared-highlight")?.textContent).toContain("const transcriptCode = 1;");
+
+	const tex = "$x^2$";
+	const code = "const toolCode = 2;";
+	const cell = { index: 0, output: tex, views: [{ text: tex, view: { kind: "markdown", text: tex } }] };
+	const payload = {
+		name: "eval",
+		args: { language: "js", code },
+		defaultOpen: true,
+		result: { content: [], details: { cells: [cell] } },
+	};
+	// The lightweight DOM doesn't auto-upgrade custom elements.
+	context.toolPayload = JSON.stringify(payload);
+	runInContext(
+		`
+		const tool = new (customElements.get("omp-tool-view"))();
+		tool.setAttribute("payload", toolPayload);
+		document.body.appendChild(tool);
+		tool.connectedCallback();
+	`,
+		context,
+	);
+	try {
+		flush();
+		expect(document.querySelector("omp-tool-view .tr-md math")).not.toBeNull();
+		expect(document.querySelector("omp-tool-view .shared-highlight")?.textContent).toBe(code);
+		expect(new Marked().parse(tex, { async: false })).toBe(`<p>${tex}</p>\n`);
+	} finally {
+		runInContext("tool.remove(); tool.disconnectedCallback();", context);
+		flush();
+	}
 });

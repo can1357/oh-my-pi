@@ -1,6 +1,7 @@
 /**
- * Anthropic (Claude Pro/Max) sign-in residue. The OAuth flow itself is
- * declared in `rules/auth/anthropic.kdl`; this module supplies the
+ * Anthropic (Claude Pro/Max) sign-in residue. The OAuth flows themselves are
+ * declared in `rules/auth/anthropic.kdl` and its 1-year sibling
+ * `anthropic-long-lived.kdl`; this module supplies the shared
  * `anthropic-identity` after-exchange hook that recovers account /
  * organization identity from `/api/claude_cli/bootstrap` when the token
  * response omits it.
@@ -14,8 +15,6 @@ import type { OAuthCredentials } from "./types";
 
 const BOOTSTRAP_URL = "https://api.anthropic.com/api/claude_cli/bootstrap";
 const CLAUDE_CODE_BOOTSTRAP_MODEL = "claude-opus-4-8";
-
-export { ANTHROPIC_OAUTH_GRANT_TTL_MS } from "./anthropic-constants";
 
 interface AnthropicBootstrapResponse {
 	oauth_account?: {

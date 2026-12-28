@@ -3,8 +3,8 @@ import { clearAwsCredentialCache } from "@oh-my-pi/pi-ai/providers/aws-credentia
 import type { AnthropicOptions } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { stream } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, ModelSpec, TJsonSchema } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { withEnv, withOfficialAnthropicEndpoint } from "./helpers";
+import { captureRequests, testModel, userMessage } from "./helpers/uai7";
 
 const RUNTIME_URL = "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic";
 const SESSION_ID = "01a0d8ae-cf8c-74ee-b93b-d12f887b3488";
@@ -12,7 +12,7 @@ const JSON_USER_ID = JSON.stringify({ session_id: SESSION_ID });
 
 const context: Context = {
 	systemPrompt: ["Stay concise."],
-	messages: [{ role: "user", content: "Hi", timestamp: 0 }],
+	messages: [userMessage("Hi")],
 	tools: [
 		{
 			name: "edit",
@@ -32,20 +32,18 @@ function claude(
 	baseUrl: string,
 	compat?: ModelSpec<"anthropic-messages">["compat"],
 ): Model<"anthropic-messages"> {
-	const spec: ModelSpec<"anthropic-messages"> = {
+	return testModel({
 		id,
 		name: "Claude Opus 5.5",
 		api: "anthropic-messages",
 		provider,
 		baseUrl,
 		reasoning: true,
-		input: ["text"],
 		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
 		contextWindow: 1_000_000,
 		maxTokens: 128_000,
 		compat,
-	};
-	return buildModel(spec);
+	});
 }
 
 const runtime = claude("amazon-bedrock", "us.anthropic.claude-opus-5-5", RUNTIME_URL);
@@ -58,25 +56,30 @@ const official = claude("anthropic", "claude-opus-5-5", "https://api.anthropic.c
 
 type WirePayload = { metadata?: { user_id?: string }; tools?: Array<{ name: string; strict?: unknown }> };
 
-/** Send through stream dispatch so the Bedrock providers' request hooks run, as in a live turn. */
-async function sentPayload(model: Model<"anthropic-messages">, options: AnthropicOptions = {}): Promise<WirePayload> {
-	let payload: WirePayload | undefined;
-	const fetchMock: typeof fetch = Object.assign(
-		async (_input: string | URL | Request, init?: RequestInit) => {
-			payload = JSON.parse(String(init?.body ?? "{}")) as WirePayload;
-			return new Response(
-				JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "x" } }),
-				{
-					status: 400,
-					headers: { "Content-Type": "application/json" },
-				},
-			);
-		},
-		{ preconnect: fetch.preconnect },
+const callerMetadata = { user_id: JSON_USER_ID };
+const mantledUrl = "https://bedrock-mantle.{region}.api.aws/anthropic";
+const templateModel = claude("bedrock-mantle", mantle.id, mantledUrl);
+
+async function send(model: Model<"anthropic-messages">, options: AnthropicOptions = {}) {
+	const { fetch, requests } = captureRequests(() =>
+		Response.json({ type: "error", error: { type: "invalid_request_error", message: "x" } }, { status: 400 }),
 	);
-	await stream(model, context, { apiKey: "bedrock-api-key", ...options, fetch: fetchMock }).result();
-	if (!payload) throw new Error("request was not sent");
-	return payload;
+	await stream(model, context, {
+		apiKey: "bedrock-api-key",
+		isOAuth: false,
+		metadata: callerMetadata,
+		...options,
+		fetch,
+	}).result();
+	const request = requests[0];
+	if (!request) throw new Error("Expected a request");
+	return {
+		...request,
+		get payload(): WirePayload {
+			const body = request.body;
+			return JSON.parse(body instanceof Uint8Array ? new TextDecoder().decode(body) : String(body));
+		},
+	};
 }
 
 function expectBedrockShape(payload: WirePayload): void {
@@ -89,56 +92,25 @@ function expectBedrockShape(payload: WirePayload): void {
 withOfficialAnthropicEndpoint();
 
 describe("Amazon Bedrock /anthropic requests", () => {
-	it("resolves strict-tool rejection into catalog compat for Bedrock routes only", () => {
-		expect(runtime.compat.disableStrictTools).toBe(true);
-		expect(mantle.compat.disableStrictTools).toBe(true);
-		expect(
-			claude("bedrock-mantle", "anthropic.claude-opus-5-5", "https://bedrock-mantle.{region}.api.aws/anthropic")
-				.compat.disableStrictTools,
-		).toBe(true);
-		// Converse root and a proxy path embedding the Bedrock host are not the `/anthropic` route.
-		expect(
-			claude("amazon-bedrock", "us.anthropic.claude-opus-5-5", "https://bedrock-runtime.us-east-1.amazonaws.com")
-				.compat.disableStrictTools,
-		).toBe(false);
-		expect(
-			claude(
-				"custom",
-				"claude-opus-5-5",
-				"https://proxy.example.com/bedrock-runtime.us-east-1.amazonaws.com/anthropic",
-			).compat.disableStrictTools,
-		).toBe(false);
-		expect(official.compat.disableStrictTools).toBe(false);
+	it.each([
+		["Runtime", runtime, true],
+		["Mantle", mantle, true],
+		["a Mantle region template", templateModel, true],
+		["Converse root", claude("amazon-bedrock", runtime.id, "https://bedrock-runtime.us-east-1.amazonaws.com"), false],
+		[
+			"a proxy path embedding a Bedrock host",
+			claude("custom", official.id, `https://proxy.example.com/${new URL(RUNTIME_URL).host}/anthropic`),
+			false,
+		],
+		["Claude API", official, false],
+	] as const)("selects catalog strict-tool compat for %s", (_name, target, disable) => {
+		expect(target.compat.disableStrictTools).toBe(disable);
 	});
 
 	it("resolves a Mantle region template before sending an Anthropic Messages request", async () => {
-		const templateModel = claude(
-			"bedrock-mantle",
-			"anthropic.claude-opus-5-5",
-			"https://bedrock-mantle.{region}.api.aws/anthropic",
-		);
-		let request: { url: string; payload: WirePayload } | undefined;
-		const fetchMock: typeof fetch = Object.assign(
-			async (input: string | URL | Request, init?: RequestInit) => {
-				request = {
-					url: String(input instanceof Request ? input.url : input),
-					payload: JSON.parse(String(init?.body ?? "{}")) as WirePayload,
-				};
-				return new Response(
-					JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "x" } }),
-					{ status: 400, headers: { "Content-Type": "application/json" } },
-				);
-			},
-			{ preconnect: fetch.preconnect },
-		);
-		await stream(templateModel, context, {
-			apiKey: "bedrock-api-key",
-			providerOptions: { region: "us-east-2" },
-			metadata: { user_id: JSON_USER_ID },
-			fetch: fetchMock,
-		}).result();
-		expect(request?.url).toBe("https://bedrock-mantle.us-east-2.api.aws/anthropic/v1/messages");
-		expectBedrockShape(request?.payload ?? {});
+		const { url, payload } = await send(templateModel, { providerOptions: { region: "us-east-2" } });
+		expect(url).toBe("https://bedrock-mantle.us-east-2.api.aws/anthropic/v1/messages");
+		expectBedrockShape(payload);
 	});
 
 	it.each([
@@ -169,12 +141,11 @@ describe("Amazon Bedrock /anthropic requests", () => {
 			),
 		],
 	])("drops strict tools and sends the session id from caller metadata on %s", async (_route, model) => {
-		expectBedrockShape(await sentPayload(model, { isOAuth: false, metadata: { user_id: JSON_USER_ID } }));
+		expectBedrockShape((await send(model)).payload);
 	});
 
 	it("reshapes strict tools and metadata that an onPayload hook restores", async () => {
-		const payload = await sentPayload(runtime, {
-			isOAuth: false,
+		const { payload } = await send(runtime, {
 			onPayload: params => {
 				const built = params as { tools?: Array<Record<string, unknown>> };
 				return {
@@ -187,64 +158,41 @@ describe("Amazon Bedrock /anthropic requests", () => {
 		expectBedrockShape(payload);
 	});
 
-	it("leaves the first-party Anthropic provider's request unchanged when rerouted to a Bedrock route", async () => {
+	it.each([false, true])("respects Bedrock opt-in when the first-party provider reroutes (opt in=%j)", async optIn => {
+		const target = optIn
+			? claude("anthropic", official.id, official.baseUrl, { bedrockMessagesApi: true })
+			: official;
 		await withEnv({ ANTHROPIC_BASE_URL: RUNTIME_URL }, async () => {
-			const payload = await sentPayload(official, { isOAuth: false, metadata: { user_id: JSON_USER_ID } });
-			expect(payload.tools?.find(tool => tool.name === "edit")?.strict).toBe(true);
-			expect(payload.metadata?.user_id).toBe(JSON_USER_ID);
-		});
-	});
-
-	it("shapes a rerouted first-party request when compat.bedrockMessagesApi opts in", async () => {
-		const optedIn = claude("anthropic", "claude-opus-5-5", "https://api.anthropic.com", { bedrockMessagesApi: true });
-		await withEnv({ ANTHROPIC_BASE_URL: RUNTIME_URL }, async () => {
-			expectBedrockShape(await sentPayload(optedIn, { isOAuth: false, metadata: { user_id: JSON_USER_ID } }));
+			const { payload } = await send(target);
+			if (optIn) expectBedrockShape(payload);
+			else {
+				expect(payload.tools?.find(tool => tool.name === "edit")?.strict).toBe(true);
+				expect(payload.metadata).toEqual(callerMetadata);
+			}
 		});
 	});
 
 	it("shapes a custom provider id on a Bedrock route", async () => {
-		const custom = claude("my-bedrock", "us.anthropic.claude-opus-5-5", RUNTIME_URL);
-		expectBedrockShape(await sentPayload(custom, { isOAuth: false, metadata: { user_id: JSON_USER_ID } }));
+		expectBedrockShape((await send(claude("my-bedrock", runtime.id, RUNTIME_URL))).payload);
 	});
 
 	it("keeps caller metadata when compat.bedrockMessagesApi opts a Bedrock route out", async () => {
-		const optedOut = claude("amazon-bedrock", "us.anthropic.claude-opus-5-5", RUNTIME_URL, {
-			bedrockMessagesApi: false,
-		});
-		const payload = await sentPayload(optedOut, { isOAuth: false, metadata: { user_id: JSON_USER_ID } });
-		expect(payload.metadata?.user_id).toBe(JSON_USER_ID);
+		const target = claude("amazon-bedrock", runtime.id, RUNTIME_URL, { bedrockMessagesApi: false });
+		expect((await send(target)).payload.metadata).toEqual(callerMetadata);
 	});
 
 	it("omits metadata whose user id cannot fit Bedrock's pattern", async () => {
-		const payload = await sentPayload(runtime, { isOAuth: false, metadata: { user_id: "user{with}braces" } });
+		const { payload } = await send(runtime, { metadata: { user_id: "user{with}braces" } });
 		expect(payload.metadata).toBeUndefined();
 	});
 
 	it("keeps strict tools and caller metadata on the Claude API", async () => {
-		const payload = await sentPayload(official, { isOAuth: false, metadata: { user_id: JSON_USER_ID } });
+		const { payload } = await send(official);
 		expect(payload.tools?.find(tool => tool.name === "edit")?.strict).toBe(true);
-		expect(payload.metadata?.user_id).toBe(JSON_USER_ID);
+		expect(payload.metadata).toEqual(callerMetadata);
 	});
 
 	it("signs Mantle requests with SigV4 and sends no placeholder x-api-key without a bearer token", async () => {
-		const model = claude(
-			"bedrock-mantle",
-			"anthropic.claude-opus-5-5",
-			"https://bedrock-mantle.{region}.api.aws/anthropic",
-		);
-		let headers: Headers | undefined;
-		let url: string | undefined;
-		const fetchMock: typeof fetch = Object.assign(
-			async (input: string | URL | Request, init?: RequestInit) => {
-				url = String(input instanceof Request ? input.url : input);
-				headers = new Headers(init?.headers);
-				return new Response(
-					JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "x" } }),
-					{ status: 400, headers: { "Content-Type": "application/json" } },
-				);
-			},
-			{ preconnect: fetch.preconnect },
-		);
 		await withEnv(
 			{
 				AWS_REGION: "us-west-2",
@@ -261,14 +209,14 @@ describe("Amazon Bedrock /anthropic requests", () => {
 				clearAwsCredentialCache();
 				try {
 					// The registry's ambient-credentials sentinel, as a live SigV4 session passes it.
-					await stream(model, context, { apiKey: "<authenticated>", fetch: fetchMock }).result();
+					const { url, headers } = await send(templateModel, { apiKey: "<authenticated>" });
+					expect(url).toBe("https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages");
+					expect(headers.get("authorization")).toContain("/us-west-2/bedrock-mantle/aws4_request");
+					expect(headers.has("x-api-key")).toBe(false);
 				} finally {
 					clearAwsCredentialCache();
 				}
 			},
 		);
-		expect(url).toBe("https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages");
-		expect(headers?.get("authorization")).toContain("/us-west-2/bedrock-mantle/aws4_request");
-		expect(headers?.get("x-api-key")).toBeNull();
 	});
 });

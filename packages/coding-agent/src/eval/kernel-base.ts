@@ -1,22 +1,7 @@
-import type { EvalStatusEvent, EvalView } from "@oh-my-pi/pi-tui/tools/eval";
+import type { EvalStatusEvent, EvalView } from "../tools/details/eval";
 import { isRecord, logger, readLines, Snowflake } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
-import type { ShadowBarrier, ShadowControlNode, ShadowOperation } from "./speculation/types";
 import { type EvalDisplayOutput, evalImageMetadata } from "./types";
-
-const STARTUP_CONTROL_TIMEOUT_MS = 5_000;
-
-async function raceControlTimeout<T>(promise: Promise<T>, timeoutMs: number, reason: string): Promise<T> {
-	const signal = AbortSignal.timeout(timeoutMs);
-	const { promise: timeout, reject } = Promise.withResolvers<never>();
-	const onAbort = (): void => reject(new Error(reason));
-	signal.addEventListener("abort", onAbort, { once: true });
-	try {
-		return await Promise.race([promise, timeout]);
-	} finally {
-		signal.removeEventListener("abort", onAbort);
-	}
-}
 
 export type KernelRuntimeEnv = Record<string, string | null>;
 
@@ -44,8 +29,6 @@ export interface KernelExecuteResult {
 	cancelled: boolean;
 	timedOut: boolean;
 	stdinRequested: boolean;
-	/** True when an atomic retained-runtime admission check rejected this execution before user code ran. */
-	admissionRejected?: boolean;
 	/** Tool-bridge envelope the runner sent in a `reply` frame (tool requests only). */
 	reply?: unknown;
 	/**
@@ -54,6 +37,12 @@ export interface KernelExecuteResult {
 	 * kernel died unexpectedly). When false, the kernel remains reusable.
 	 */
 	kernelKilled?: boolean;
+	/**
+	 * Whether the request was written to the runner before settling. False when a
+	 * request settled while held in the host-side turn gate (or pre-aborted), so
+	 * none of its code could have executed.
+	 */
+	requestWritten?: boolean;
 }
 
 export interface KernelShutdownResult {
@@ -91,20 +80,15 @@ export interface BaseKernelOptions<TExecuteOptions extends KernelExecuteOptions 
 	buildPayload: (code: string, msgId: string, options?: TExecuteOptions) => string;
 	/** Wire payload naming the execution a following SIGINT is meant for. */
 	interruptPayload?: (msgId: string) => string;
+	/**
+	 * When returning true, holds concurrent {@link BaseKernel.execute} writes on the host until
+	 * the in-flight execution settles, so cancelling or timing out a queued cell settles it
+	 * before `#writeLine` without signalling the active cell.
+	 */
+	serializeExecutions?: () => boolean;
 }
 
-export type FrameType =
-	| "started"
-	| "stdout"
-	| "stderr"
-	| "view"
-	| "image"
-	| "status"
-	| "reply"
-	| "error"
-	| "done"
-	| "shadow_snapshot"
-	| "shadow_plan";
+export type FrameType = "started" | "stdout" | "stderr" | "view" | "image" | "status" | "reply" | "error" | "done";
 
 export interface Frame {
 	type: FrameType;
@@ -112,6 +96,10 @@ export interface Frame {
 	data?: string;
 	text?: string;
 	view?: EvalView;
+	/** A view's print statement. */
+	site?: string;
+	/** A view of a short one-line structure. */
+	small?: boolean;
 	image?: Record<string, unknown>;
 	event?: EvalStatusEvent;
 	value?: unknown;
@@ -119,17 +107,8 @@ export interface Frame {
 	evalue?: string;
 	traceback?: string[];
 	status?: "ok" | "error";
-	operations?: ShadowOperation[];
-	controls?: ShadowControlNode[];
-	barrier?: ShadowBarrier | null;
 	executionCount?: number;
 	cancelled?: boolean;
-	eligible?: boolean;
-	reason?: string;
-	revision?: number;
-	digest?: string;
-	admissionRejected?: boolean;
-	values?: Record<string, unknown>;
 }
 
 interface PendingExecution {
@@ -140,12 +119,13 @@ interface PendingExecution {
 	error?: { name: string; value: string; traceback: string[] };
 	cancelled: boolean;
 	timedOut: boolean;
-	admissionRejected?: boolean;
 	reply?: unknown;
 	stdinRequested: boolean;
 	kernelKilled: boolean;
+	requestWritten: boolean;
 	settled: boolean;
 	escalationTimer?: NodeJS.Timeout;
+	cleanup?: () => void;
 	finalize?: () => void;
 }
 
@@ -249,7 +229,8 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 	/** Settles once {@link #exitReason} is set, so a stop description can wait for the exit itself. */
 	#exitObserved: Promise<void> = Promise.resolve();
 	#pending = new Map<string, PendingExecution>();
-	#pendingControls = new Map<string, PromiseWithResolvers<Frame>>();
+	#executionInFlight = false;
+	#executionQueue: Array<() => void> = [];
 	readonly #options: BaseKernelOptions<TExecuteOptions>;
 
 	constructor(id: string, options: BaseKernelOptions<TExecuteOptions>) {
@@ -330,8 +311,24 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			stdinRequested: false,
 			settled: false,
 			kernelKilled: false,
+			requestWritten: false,
 		};
 		this.#pending.set(msgId, pending);
+
+		let ownsTurn = false;
+		let cancelTurnWait: (() => void) | undefined;
+		const releaseTurn = () => {
+			if (cancelTurnWait) {
+				const cancelWait = cancelTurnWait;
+				cancelTurnWait = undefined;
+				cancelWait();
+			}
+			if (!ownsTurn) return;
+			ownsTurn = false;
+			const next = this.#executionQueue.shift();
+			if (next) next();
+			else this.#executionInFlight = false;
+		};
 
 		const finalize = () => {
 			if (pending.settled) return;
@@ -345,21 +342,22 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 				cancelled: pending.cancelled,
 				timedOut: pending.timedOut,
 				stdinRequested: pending.stdinRequested,
-				admissionRejected: pending.admissionRejected,
 				reply: pending.reply,
 				kernelKilled: pending.kernelKilled,
+				requestWritten: pending.requestWritten,
 			});
 		};
 
-		let requestWritten = false;
 		const requestCancel = () => {
 			if (pending.settled || pending.escalationTimer) return;
 			if (cancel !== "interrupt") {
-				if (requestWritten && cancel.cancelPayload) void this.#writeLine(cancel.cancelPayload).catch(() => {});
+				if (pending.requestWritten && cancel.cancelPayload) {
+					void this.#writeLine(cancel.cancelPayload).catch(() => {});
+				}
 				finalize();
 				return;
 			}
-			if (!requestWritten) {
+			if (!pending.requestWritten) {
 				finalize();
 				return;
 			}
@@ -397,7 +395,9 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			clearTimeout(pending.escalationTimer);
 			pending.escalationTimer = undefined;
 			options?.signal?.removeEventListener("abort", onAbort);
+			releaseTurn();
 		};
+		pending.cleanup = cleanup;
 
 		if (options?.signal) {
 			if (options.signal.aborted) {
@@ -417,7 +417,31 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			return promise;
 		}
 
-		requestWritten = true;
+		if (cancel === "interrupt" && this.#options.serializeExecutions?.()) {
+			if (this.#executionInFlight) {
+				const turn = Promise.withResolvers<void>();
+				const grant = () => {
+					cancelTurnWait = undefined;
+					ownsTurn = true;
+					turn.resolve();
+				};
+				cancelTurnWait = () => {
+					const idx = this.#executionQueue.indexOf(grant);
+					if (idx >= 0) this.#executionQueue.splice(idx, 1);
+					turn.resolve();
+				};
+				this.#executionQueue.push(grant);
+				await turn.promise;
+				if (pending.settled) {
+					return promise;
+				}
+			} else {
+				this.#executionInFlight = true;
+				ownsTurn = true;
+			}
+		}
+
+		pending.requestWritten = true;
 		const transportFailed = (err: unknown) => {
 			if (!pending.settled) {
 				pending.status = "error";
@@ -443,30 +467,6 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 
 		return promise;
 	}
-	async requestControl(
-		payload: string,
-		id = Snowflake.next(),
-		timeoutMs = STARTUP_CONTROL_TIMEOUT_MS,
-	): Promise<Frame> {
-		if (!this.isAlive()) throw new Error(`${this.#options.languageName} kernel is not running`);
-		const deferred = Promise.withResolvers<Frame>();
-		this.#pendingControls.set(id, deferred);
-		try {
-			// A broken stdin pipe is terminal: fail this control request and retire the kernel.
-			await this.#writeLine(payload, err => {
-				deferred.reject(err);
-				void this.shutdown();
-			});
-			return await raceControlTimeout(
-				deferred.promise,
-				timeoutMs,
-				`${this.#options.languageName} control request timed out`,
-			);
-		} finally {
-			this.#pendingControls.delete(id);
-		}
-	}
-
 	async interrupt(): Promise<void> {
 		if (!this.#proc || this.#disposed) return;
 		try {
@@ -554,10 +554,6 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 	}
 
 	#abortPendingExecutions(reason: string, options?: { kernelKilled?: boolean }): void {
-		for (const pending of this.#pendingControls.values()) {
-			pending.reject(new Error(reason));
-		}
-		this.#pendingControls.clear();
 		if (this.#pending.size === 0) return;
 		const pending = Array.from(this.#pending.values());
 		this.#pending.clear();
@@ -565,6 +561,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		for (const entry of pending) {
 			if (entry.settled) continue;
 			entry.settled = true;
+			entry.cleanup?.();
 			void entry.options?.onChunk?.(`[kernel] ${reason}\n`);
 			entry.resolve({
 				status: "error",
@@ -574,6 +571,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 				executionCount: entry.executionCount,
 				error: entry.error,
 				kernelKilled: entry.kernelKilled || kernelKilledDefault,
+				requestWritten: entry.requestWritten,
 			});
 		}
 	}
@@ -658,11 +656,6 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 	async #handleFrame(frame: Frame): Promise<void> {
 		const rid = frame.id;
 		if (!rid) return;
-		const control = this.#pendingControls.get(rid);
-		if (control) {
-			control.resolve(frame);
-			return;
-		}
 		const pending = this.#pending.get(rid);
 		if (!pending) return;
 
@@ -680,7 +673,13 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			case "view": {
 				// The view's text already arrived through stdout; only the pretty view travels here.
 				if (typeof frame.text === "string" && isRecord(frame.view) && pending.options?.onDisplay) {
-					await pending.options.onDisplay({ type: "view", text: frame.text, view: frame.view });
+					await pending.options.onDisplay({
+						type: "view",
+						text: frame.text,
+						view: frame.view,
+						...(typeof frame.site === "string" ? { site: frame.site } : {}),
+						...(frame.small === true ? { small: true } : {}),
+					});
 				}
 				return;
 			}
@@ -735,9 +734,6 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 				}
 				if (frame.cancelled) {
 					pending.cancelled = true;
-				}
-				if (frame.admissionRejected) {
-					pending.admissionRejected = true;
 				}
 				pending.finalize?.();
 				return;

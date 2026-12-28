@@ -34,6 +34,14 @@ export interface CredentialRowStore {
 	pollExternalChanges?(): boolean;
 	/** Record the current auth revision after a local mutation already notified consumers. */
 	acknowledgeLocalChanges?(): void;
+	/**
+	 * Retry loading the key that opens `provider`'s encrypted rows, when it was
+	 * unavailable before. On success the next {@link pollExternalChanges} returns true.
+	 * Absent on stores that hold no encrypted rows.
+	 */
+	unlockSealedCredentials?(provider: string): Promise<void>;
+	/** Whether `provider` has an active row this store cannot decrypt, and so leaves out of its listings. */
+	hasSealedCredentials?(provider: string): boolean;
 	listAuthCredentials(provider?: string): StoredAuthCredential[];
 	/**
 	 * Optional store hook to re-hydrate the credential snapshot from its
@@ -89,8 +97,10 @@ export interface CredentialRowStore {
 export interface CredentialCacheStore {
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null;
 	setCache(key: string, value: string, expiresAtSec: number): void;
-	/** Drop all cache rows whose keys start with the supplied prefix. */
-	deleteCachePrefix?(prefix: string): void;
+	/** Drop all cache rows whose keys start with `prefix`, sparing keys that start with any of `except`. */
+	deleteCachePrefix?(prefix: string, except?: readonly string[]): void;
+	/** Keys of the unexpired cache rows that start with `prefix`. */
+	listCacheKeys?(prefix: string): string[];
 	cleanExpiredCache(): void;
 }
 
@@ -120,6 +130,8 @@ export interface CredentialBlockStore {
 
 /** Durable fencing for a single OAuth refresh owner. */
 export interface CredentialRefreshLeaseStore {
+	/** Mixed stores can limit durable leases to rows they refresh locally. */
+	supportsCredentialRefreshLease?(credentialId: number): boolean;
 	tryAcquireCredentialRefreshLease(credentialId: number, owner: string, expiresAtMs: number): boolean;
 	getCredentialRefreshLeaseExpiresAt(credentialId: number): number | undefined;
 	releaseCredentialRefreshLease(credentialId: number, owner: string): void;
@@ -189,6 +201,13 @@ export interface CredentialUpstream {
 		reason?: OAuthRefreshReason,
 	): Promise<OAuthCredentials>;
 	/**
+	 * Whether {@link refreshOAuthCredential} exchanges `credentialId`'s refresh
+	 * token in this process, so a refresh mints a token `AuthStorage` may reuse
+	 * for auth recovery. Absent, every row refreshed through the hook counts as
+	 * delegated (a broker refresh may hand back a cached token).
+	 */
+	refreshMintsLocally(credentialId: number): boolean;
+	/**
 	 * Optional async pre-read hook invoked after AuthStorage selects a stored
 	 * credential but before it returns that credential for an outbound request.
 	 * Remote broker stores use this to wait out imminent rotations and refresh
@@ -223,6 +242,26 @@ export interface CredentialUpstream {
 	 */
 	getUsageReport(provider: Provider, credential: OAuthCredential, signal?: AbortSignal): Promise<UsageReport | null>;
 	/**
+	 * The report {@link getUsageReport} last answered for `credential`, from what
+	 * the store already holds and without a round trip; null when it holds none.
+	 * Expired and failed fetches keep the last success. `UsageService.known`
+	 * reads this so credential selection never waits on the upstream.
+	 */
+	knownUsageReport(provider: Provider, credential: OAuthCredential): UsageReport | null;
+	/**
+	 * Whether {@link getUsageReport}, {@link knownUsageReport}, {@link fetchUsageReports}, and
+	 * {@link ingestUsageReport} answer for `credential`. A login lent by a
+	 * `CredentialSource` is not the upstream's: `AuthStorage` probes and caches
+	 * its usage on this machine. Absent, the hooks cover every credential.
+	 */
+	coversUsage(provider: Provider, credential: OAuthCredential): boolean;
+	/**
+	 * Providers whose usage {@link fetchUsageReports} and {@link getUsageReport}
+	 * do not cover, because the store keeps their logins on this machine.
+	 * `AuthStorage` probes them locally, as it would without those hooks.
+	 */
+	localUsageProviders(): ReadonlySet<Provider>;
+	/**
 	 * Optional store hook to ingest a parsed provider usage report for one OAuth
 	 * credential. Remote broker stores use this to overlay header-derived limits
 	 * onto their cached aggregate `/v1/usage` response without mutating broker
@@ -253,14 +292,16 @@ export interface AuthCredentialStore
 		Partial<UsageLedgerStore>,
 		Partial<CredentialUpstream> {}
 
-/** Narrow stores that implement the complete durable refresh-lease concern. */
+/** Narrow stores that can durably lease the specified credential. */
 export function hasRefreshLeases(
 	store: AuthCredentialStore,
+	credentialId: number,
 ): store is AuthCredentialStore & CredentialRefreshLeaseStore {
 	return (
 		typeof store.tryAcquireCredentialRefreshLease === "function" &&
 		typeof store.getCredentialRefreshLeaseExpiresAt === "function" &&
 		typeof store.releaseCredentialRefreshLease === "function" &&
-		typeof store.renewCredentialRefreshLease === "function"
+		typeof store.renewCredentialRefreshLease === "function" &&
+		(store.supportsCredentialRefreshLease?.(credentialId) ?? true)
 	);
 }

@@ -15,13 +15,15 @@ export function clipToWindow(text: string, max: number): string {
 	const budget = max - ELISION_MARKER.length;
 	const headLen = budget >>> 1;
 	const tailLen = budget - headLen;
-	return text.slice(0, headEnd(text, headLen)) + ELISION_MARKER + text.slice(tailStart(text, text.length - tailLen));
+	return clipHead(text, headLen) + ELISION_MARKER + text.slice(tailStart(text, text.length - tailLen));
 }
 
-/** Pulls a head cut back by one unit when it would end on a high surrogate. */
-function headEnd(text: string, end: number): number {
-	const unit = text.charCodeAt(end - 1);
-	return unit >= 0xd800 && unit <= 0xdbff ? end - 1 : end;
+/** Keep at most `max` UTF-16 code units from the start without cutting a surrogate pair. */
+export function clipHead(text: string, max: number): string {
+	if (text.length <= max) return text;
+	if (max <= 0) return "";
+	const unit = text.charCodeAt(max - 1);
+	return text.slice(0, unit >= 0xd800 && unit <= 0xdbff ? max - 1 : max);
 }
 
 /** Pushes a tail cut forward by one unit when it would start on a low surrogate. */

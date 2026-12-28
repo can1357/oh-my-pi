@@ -1,9 +1,7 @@
 export interface ToolTimeoutConfig {
-	/** Default timeout in seconds when agent omits the field */
+	/** Seconds used when the agent omits the field; `min`/`max` bound any value. */
 	default: number;
-	/** Minimum allowed timeout in seconds */
 	min: number;
-	/** Maximum allowed timeout in seconds (per-tool ceiling) */
 	max: number;
 }
 
@@ -22,14 +20,8 @@ export const TOOL_TIMEOUTS = {
 export type ToolWithTimeout = keyof typeof TOOL_TIMEOUTS;
 
 /**
- * Clamp a raw timeout to the allowed range for a tool.
- *
- * When `rawTimeout` is undefined the tool's `default` is used. A positive
- * `maxTimeout` (the `tools.maxTimeout` global ceiling) caps the *resolved*
- * value — including the default-fallback path — before the per-tool `min`/`max`
- * floor and ceiling apply, so a configured global cap governs calls where the
- * agent omits `timeout`, not only explicitly-passed values. `maxTimeout <= 0`
- * means no global cap.
+ * Clamp a timeout (the tool default when omitted) to the tool's range. A positive `maxTimeout`
+ * (`tools.maxTimeout`) caps the resolved value, default included, before `min`/`max` apply.
  */
 export function clampTimeout(tool: ToolWithTimeout, rawTimeout?: number, maxTimeout?: number): number {
 	const config = TOOL_TIMEOUTS[tool];
@@ -47,12 +39,9 @@ export interface LspTimeouts {
 }
 
 /**
- * Resolve an `lsp` call's budgets from its `timeout` argument and the `lsp.requestTimeout` setting.
- *
- * Without an argument the server wait is the setting, and the call deadline is the tool default
- * raised to the setting so the call itself never cuts a slow server off first. An explicit
- * `timeout` sets both, raising or lowering them. Every value stays within the tool's
- * `min`/`max` and under a positive `maxTimeout` (`tools.maxTimeout`), like {@link clampTimeout}.
+ * An `lsp` call's budgets, clamped like {@link clampTimeout}: an explicit `timeout` sets both;
+ * otherwise the wait is `lsp.requestTimeout` and the deadline the tool default raised to it,
+ * so the call never cuts a slow server off first.
  */
 export function resolveLspTimeouts(
 	requested: number | undefined,

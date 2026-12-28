@@ -1,23 +1,24 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type completeSimple, Effort, type ImageContent, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgImagesNoAutoResize } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { ImageAttachmentEntry, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import * as pdfRead from "@oh-my-pi/pi-coding-agent/tools/read-pdf";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-
-import { cfgImagesAutoResize } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
 const TINY_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 const TINY_SVG =
 	'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="7"><rect width="12" height="7" fill="red"/></svg>';
 
-const visionModel: Model<"openai-responses"> = buildModel({
+type ResponsesModel = Model<"openai-responses">;
+
+const visionModel: ResponsesModel = buildModel({
 	id: "gpt-4o",
 	name: "GPT-4o",
 	api: "openai-responses",
@@ -29,48 +30,34 @@ const visionModel: Model<"openai-responses"> = buildModel({
 	contextWindow: 128000,
 	maxTokens: 4096,
 });
-
-const textOnlyModel: Model<"openai-responses"> = {
-	...visionModel,
-	id: "gpt-4.1",
-	input: ["text"],
-};
-
-const reasoningVisionModel: Model<"openai-responses"> = {
+const textOnlyModel: ResponsesModel = { ...visionModel, id: "gpt-4.1", input: ["text"] };
+const otherProviderVision: ResponsesModel = { ...visionModel, provider: "other", id: "other-vision" };
+const reasoningVisionModel: ResponsesModel = {
 	...visionModel,
 	id: "gpt-5-vision",
 	reasoning: true,
 	thinking: { mode: "effort", efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High] },
 };
 
-interface CreateSessionOptions {
-	availableModels?: Model<"openai-responses">[];
-	activeModel?: Model<"openai-responses">;
-	configureVisionRole?: boolean;
+interface SessionOptions {
+	/** Model the `vision` role names; defaults to the active model. */
+	vision?: ResponsesModel;
+	/** Explicit `vision` role selector, replacing the default one. */
+	visionRole?: string;
+	activeModel?: ResponsesModel;
+	availableModels?: ResponsesModel[];
+	settings?: Record<string, unknown>;
 	imageAttachments?: ImageAttachmentEntry[];
 }
 
-interface CompleteSimpleStub {
-	calls: unknown[][];
-	fn: typeof completeSimple;
-}
-
-function createSession(
-	cwd: string,
-	model: Model<"openai-responses">,
-	apiKey: string | undefined = "test-key",
-	settings = Settings.isolated(),
-	options: CreateSessionOptions = {},
-): ToolSession {
-	cfgImagesAutoResize.set(settings, false);
-	const availableModels = options.availableModels ?? [model];
-	const activeModel = options.activeModel ?? model;
-	if (options.configureVisionRole !== false) {
-		settings.setModelRole("vision", `${model.provider}/${model.id}`);
-	}
-
+function createSession(options: SessionOptions = {}): ToolSession {
+	const activeModel = options.activeModel ?? options.vision ?? visionModel;
+	const vision = options.vision ?? activeModel;
+	const settings = Settings.isolated(options.settings);
+	cfgImagesNoAutoResize.set(settings, true);
+	settings.setModelRole("vision", options.visionRole ?? `${vision.provider}/${vision.id}`);
 	const session: ToolSession = {
-		cwd,
+		cwd: testDir,
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
@@ -79,23 +66,32 @@ function createSession(
 		getActiveModel: () => activeModel,
 		settings,
 		modelRegistry: {
-			getAvailable: () => availableModels,
-			getApiKey: async () => apiKey,
-			getApiKeyForProvider: async () => apiKey,
+			getAvailable: () => options.availableModels ?? [vision],
+			getApiKey: async () => "test-key",
+			getApiKeyForProvider: async () => "test-key",
 			authStorage: { rotateSessionCredential: async () => false },
-			resolver: () => async () => apiKey,
+			resolver: () => async () => "test-key",
 		} as unknown as NonNullable<ToolSession["modelRegistry"]>,
 	};
-	if (options.imageAttachments) {
-		session.getImageAttachments = () => options.imageAttachments ?? [];
-	}
+	if (options.imageAttachments) session.getImageAttachments = () => options.imageAttachments ?? [];
 	return session;
 }
 
-function createCompleteSimpleSuccessStub(text: string): CompleteSimpleStub {
+/**
+ * A `completeSimple` stand-in recording its calls: answers `text`, refuses (`text` null), or with `hang` waits for
+ * the request's abort.
+ */
+function completion(text: string | null, hang = false) {
 	const calls: unknown[][] = [];
 	const fn = (async (...args: unknown[]) => {
 		calls.push(args);
+		if (text === null && !hang) throw new Error("completeSimple should not be called");
+		if (hang) {
+			const signal = (args[2] as { signal: AbortSignal }).signal;
+			const aborted = Promise.withResolvers<void>();
+			signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+			await aborted.promise;
+		}
 		return {
 			role: "assistant",
 			api: visionModel.api,
@@ -109,114 +105,66 @@ function createCompleteSimpleSuccessStub(text: string): CompleteSimpleStub {
 				totalTokens: 2,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
-			stopReason: "stop",
+			stopReason: hang ? "aborted" : "stop",
 			timestamp: Date.now(),
-			content: [{ type: "text", text }],
-		};
-	}) as typeof completeSimple;
-	return { calls, fn };
-}
-
-function createCompleteSimpleForbiddenStub(): CompleteSimpleStub {
-	const calls: unknown[][] = [];
-	const fn = (async (...args: unknown[]) => {
-		calls.push(args);
-		throw new Error("completeSimple should not be called");
-	}) as typeof completeSimple;
-	return { calls, fn };
-}
-
-function createCompleteSimpleHangingStub(): CompleteSimpleStub {
-	const calls: unknown[][] = [];
-	const fn = (async (...args: unknown[]) => {
-		calls.push(args);
-		const options = args[2] as { signal?: AbortSignal } | undefined;
-		const signal = options?.signal;
-		const aborted = Promise.withResolvers<void>();
-		if (signal?.aborted) aborted.resolve();
-		else signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
-		await aborted.promise;
-		return {
-			role: "assistant",
-			api: visionModel.api,
-			provider: visionModel.provider,
-			model: visionModel.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "aborted",
-			timestamp: Date.now(),
-			content: [],
+			content: hang ? [] : [{ type: "text", text }],
 		};
 	}) as unknown as typeof completeSimple;
 	return { calls, fn };
 }
 
 function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
-	return result.content
-		.filter(entry => entry.type === "text")
-		.map(entry => entry.text ?? "")
-		.join("\n");
+	return result.content.flatMap(entry => (entry.type === "text" ? [entry.text ?? ""] : [])).join("\n");
 }
 
+/** The content parts of the first message a recorded completion request sent. */
+function sentParts(calls: unknown[][]): Array<{ type: string; text?: string; mimeType?: string }> {
+	return (calls[0][1] as { messages: Array<{ content: Array<{ type: string }> }> }).messages[0].content;
+}
+
+let testDir: string;
+let imagePath: string;
+
+beforeAll(() => {
+	testDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-read-image-question-"));
+	imagePath = path.join(testDir, "screen.png");
+	fs.writeFileSync(imagePath, Buffer.from(TINY_PNG_BASE64, "base64"));
+});
+
+afterAll(() => {
+	removeSyncWithRetries(testDir);
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
 describe("read image questions", () => {
-	let testDir: string;
-	let imagePath: string;
-
-	beforeAll(() => {
-		testDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-read-image-question-"));
-		imagePath = path.join(testDir, "screen.png");
-		fs.writeFileSync(imagePath, Buffer.from(TINY_PNG_BASE64, "base64"));
-	});
-
-	afterAll(() => {
-		removeSyncWithRetries(testDir);
-	});
-
 	it("returns only answer text and sends image before the question", async () => {
-		const stub = createCompleteSimpleSuccessStub("Detected text: Settings");
-		const tool = new ReadTool(createSession(testDir, visionModel), stub.fn);
-
-		const result = await tool.execute("call", { path: `${imagePath}?q=What text is visible?` });
-
+		const stub = completion("Detected text: Settings");
+		const result = await new ReadTool(createSession(), stub.fn).execute("call", {
+			path: `${imagePath}?q=What text is visible?`,
+		});
 		expect(result.content).toEqual([{ type: "text", text: "Detected text: Settings" }]);
 		expect(stub.calls).toHaveLength(1);
-		const request = stub.calls[0]?.[1] as { messages?: Array<{ content?: unknown }> } | undefined;
-		const content = request?.messages?.[0]?.content;
-		const parts = (Array.isArray(content) ? content : []) as Array<{ type: string; text?: string }>;
+		const parts = sentParts(stub.calls);
 		expect(parts[0]?.type).toBe("image");
 		expect(parts[1]).toEqual({ type: "text", text: "What text is visible?" });
 	});
 
-	it("answers questions about attachment URLs", async () => {
+	it("answers questions about attachment URLs and rasters behind a JSON backup suffix", async () => {
 		const image: ImageContent = { type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" };
-		const stub = createCompleteSimpleSuccessStub("Attached image");
-		const session = createSession(testDir, visionModel, "test-key", Settings.isolated(), {
-			imageAttachments: [{ label: "Image #1", uri: "attachment://1", image, sourcePath: imagePath }],
-		});
-
-		const result = await new ReadTool(session, stub.fn).execute("call", {
-			path: "attachment://1?q=Describe the attachment",
-		});
-
-		expect(result.content).toEqual([{ type: "text", text: "Attached image" }]);
-		expect(stub.calls).toHaveLength(1);
-	});
-
-	it("keeps image questions content-based when a raster file has a JSON backup suffix", async () => {
+		const attachments = [{ label: "Image #1", uri: "attachment://1", image, sourcePath: imagePath }];
 		const backupPath = path.join(testDir, "screen.json.bak");
 		await Bun.write(backupPath, Buffer.from(TINY_PNG_BASE64, "base64"));
-		const stub = createCompleteSimpleSuccessStub("Raster image");
-		const result = await new ReadTool(createSession(testDir, visionModel), stub.fn).execute("backup-image", {
-			path: `${backupPath}?q=Describe this image`,
-		});
-		expect(result.content).toEqual([{ type: "text", text: "Raster image" }]);
-		expect(stub.calls).toHaveLength(1);
+		for (const target of ["attachment://1", backupPath]) {
+			const stub = completion("Image answer");
+			const result = await new ReadTool(createSession({ imageAttachments: attachments }), stub.fn).execute("call", {
+				path: `${target}?q=Describe the image`,
+			});
+			expect(result.content).toEqual([{ type: "text", text: "Image answer" }]);
+			expect(stub.calls).toHaveLength(1);
+		}
 	});
 
 	it("keeps PDF-page questions on the screenshot route instead of the JSON route", async () => {
@@ -229,127 +177,128 @@ describe("read image questions", () => {
 			width: 1,
 			height: 1,
 		});
-		try {
-			const stub = createCompleteSimpleSuccessStub("PDF page two");
-			const result = await new ReadTool(createSession(testDir, visionModel), stub.fn).execute("pdf-question", {
-				path: `${pdfPath}:page2.png?q=Describe the page`,
-			});
-			expect(result.content).toEqual([{ type: "text", text: "PDF page two" }]);
-			expect(render).toHaveBeenCalledWith(expect.anything(), pdfPath, 2, undefined);
-		} finally {
-			render.mockRestore();
-		}
+		const result = await new ReadTool(createSession(), completion("PDF page two").fn).execute("pdf-question", {
+			path: `${pdfPath}:page2.png?q=Describe the page`,
+		});
+		expect(result.content).toEqual([{ type: "text", text: "PDF page two" }]);
+		expect(render).toHaveBeenCalledWith(expect.anything(), pdfPath, 2, undefined);
 	});
 
 	it("rasterizes selected SVGs before asking the vision model", async () => {
 		const svgPath = path.join(testDir, "diagram.svg");
 		fs.writeFileSync(svgPath, TINY_SVG);
-		const stub = createCompleteSimpleSuccessStub("Red rectangle");
-
-		const result = await new ReadTool(createSession(testDir, visionModel), stub.fn).execute("call", {
+		const stub = completion("Red rectangle");
+		const result = await new ReadTool(createSession(), stub.fn).execute("call", {
 			path: `${svgPath}:img?q=Describe the diagram`,
 		});
-
 		expect(result.content).toEqual([{ type: "text", text: "Red rectangle" }]);
-		const request = stub.calls[0]?.[1] as { messages?: Array<{ content?: unknown }> } | undefined;
-		const content = request?.messages?.[0]?.content;
-		const parts = (Array.isArray(content) ? content : []) as Array<{ type: string; mimeType?: string }>;
-		expect(parts[0]?.mimeType).toBe("image/png");
+		expect(sentParts(stub.calls)[0]?.mimeType).toBe("image/png");
 	});
 
 	it("forwards configured thinking effort", async () => {
-		const settings = Settings.isolated();
-		settings.setModelRole("vision", `${reasoningVisionModel.provider}/${reasoningVisionModel.id}:high`);
-		const stub = createCompleteSimpleSuccessStub("Red");
-		const session = createSession(testDir, reasoningVisionModel, "test-key", settings, {
-			configureVisionRole: false,
-			availableModels: [reasoningVisionModel],
+		const stub = completion("Red");
+		const session = createSession({
+			vision: reasoningVisionModel,
+			visionRole: `${reasoningVisionModel.provider}/${reasoningVisionModel.id}:high`,
 		});
-
 		await new ReadTool(session, stub.fn).execute("call", { path: `${imagePath}?q=What color?` });
-
-		const options = stub.calls[0]?.[2] as { reasoning?: string } | undefined;
-		expect(options?.reasoning).toBe("high");
+		expect(stub.calls[0]?.[2]).toMatchObject({ reasoning: "high" });
 	});
 
-	it("selects case-insensitive unqualified literal vision ids without inventing effort", async () => {
-		for (const [id, selector] of [
-			["a:max", "a:max"],
-			["a:auto", "a:auto"],
-			["a:max", "A:max"],
-			["a:auto", "A:auto"],
-		]) {
-			const literalVisionModel = { ...reasoningVisionModel, id };
-			const settings = Settings.isolated();
-			settings.setModelRole("vision", selector);
-			const stub = createCompleteSimpleSuccessStub("Red");
-			const session = createSession(testDir, literalVisionModel, "test-key", settings, {
-				configureVisionRole: false,
-				availableModels: [literalVisionModel],
-			});
-
-			await new ReadTool(session, stub.fn).execute("call", { path: `${imagePath}?q=What color?` });
-
-			const selected = stub.calls[0]?.[0] as Model<"openai-responses"> | undefined;
-			const options = stub.calls[0]?.[2] as { reasoning?: unknown } | undefined;
-			expect(selected?.id).toBe(id);
-			expect(options?.reasoning).toBeUndefined();
-		}
+	it.each([
+		["a:max", "a:max"],
+		["a:auto", "a:auto"],
+		["a:max", "A:max"],
+		["a:auto", "A:auto"],
+	])("selects literal vision id %s by case-insensitive selector %s without inventing effort", async (id, selector) => {
+		const literalVisionModel = { ...reasoningVisionModel, id };
+		const stub = completion("Red");
+		await new ReadTool(createSession({ vision: literalVisionModel, visionRole: selector }), stub.fn).execute("call", {
+			path: `${imagePath}?q=What color?`,
+		});
+		expect((stub.calls[0][0] as ResponsesModel).id).toBe(id);
+		expect((stub.calls[0][2] as { reasoning?: unknown }).reasoning).toBeUndefined();
 	});
 
 	it("maps a stalled vision request to the image question timeout", async () => {
-		const stub = createCompleteSimpleHangingStub();
-		const settings = Settings.isolated({ "images.questionTimeoutMs": 50 });
-		const tool = new ReadTool(createSession(testDir, visionModel, "test-key", settings), stub.fn);
+		const stub = completion(null, true);
+		const tool = new ReadTool(createSession({ settings: { "images.questionTimeoutMs": 50 } }), stub.fn);
 		const timeoutController = new AbortController();
 		const nativeTimeout = AbortSignal.timeout;
 		let sawConfiguredTimeout = false;
-		const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation(timeoutMs => {
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(timeoutMs => {
 			if (timeoutMs !== 50) return nativeTimeout(timeoutMs);
 			sawConfiguredTimeout = true;
 			queueMicrotask(() => timeoutController.abort());
 			return timeoutController.signal;
 		});
-
-		try {
-			await expect(tool.execute("call", { path: `${imagePath}?q=Anything?` })).rejects.toThrow(
-				/Image question timed out/,
-			);
-		} finally {
-			timeoutSpy.mockRestore();
-		}
+		await expect(tool.execute("call", { path: `${imagePath}?q=Anything?` })).rejects.toThrow(
+			/Image question timed out/,
+		);
 		expect(sawConfiguredTimeout).toBe(true);
 		expect(stub.calls).toHaveLength(1);
 	});
 
-	it("blocks delegated image questions when image submission is disabled", async () => {
-		const stub = createCompleteSimpleForbiddenStub();
-		const settings = Settings.isolated({ "images.blockImages": true });
-		const tool = new ReadTool(createSession(testDir, visionModel, "test-key", settings), stub.fn);
-
-		await expect(tool.execute("call", { path: `${imagePath}?q=What is visible?` })).rejects.toThrow(
-			/Image submission is disabled/,
-		);
+	it.each<[string, SessionOptions, RegExp]>([
+		["image submission is disabled", { settings: { "images.blockImages": true } }, /Image submission is disabled/],
+		["the registry holds only text-only models", { vision: textOnlyModel }, /does not support image input/],
+		[
+			"active-only routing would cross providers",
+			{
+				vision: otherProviderVision,
+				activeModel: textOnlyModel,
+				availableModels: [textOnlyModel, otherProviderVision],
+				settings: { "images.questionRouting": "active" },
+			},
+			/Active model openai\/gpt-4\.1 does not support image input/,
+		],
+	])("refuses delegated image questions when %s", async (_name, options, error) => {
+		const stub = completion(null);
+		const session = createSession(options);
+		await expect(
+			new ReadTool(session, stub.fn).execute("call", { path: `${imagePath}?q=What is visible?` }),
+		).rejects.toThrow(error);
 		expect(stub.calls).toHaveLength(0);
+		if (options.settings?.["images.questionRouting"]) {
+			expect(textOf(await new ReadTool(session).execute("call", { path: imagePath }))).not.toContain("?q=");
+		}
 	});
 
-	it("rejects a registry containing only text-only models", async () => {
-		const stub = createCompleteSimpleForbiddenStub();
-		const tool = new ReadTool(createSession(testDir, textOnlyModel), stub.fn);
+	it("answers with the exact active SDK endpoint instead of its catalog namesake or the vision role", async () => {
+		const privateModel = { ...visionModel, baseUrl: "https://private.example/v1" };
+		const stub = completion("Active answer");
+		const session = createSession({
+			vision: otherProviderVision,
+			activeModel: privateModel,
+			availableModels: [otherProviderVision, visionModel],
+			settings: { "images.questionRouting": "active" },
+		});
+		const result = await new ReadTool(session, stub.fn).execute("call", { path: `${imagePath}?q=What is visible?` });
+		expect(result.content).toEqual([{ type: "text", text: "Active answer" }]);
+		expect(stub.calls[0]?.[0]).toBe(privateModel);
+	});
 
-		await expect(tool.execute("call", { path: `${imagePath}?q=What is visible?` })).rejects.toThrow(
-			/does not support image input/,
-		);
-		expect(stub.calls).toHaveLength(0);
+	it("answers with an SDK model and its credential without a model registry", async () => {
+		const session = createSession({ settings: { "images.questionRouting": "active" } });
+		session.modelRegistry = undefined;
+		session.getApiKey = model => {
+			expect(model).toBe(visionModel);
+			return "sdk-key";
+		};
+		const stub = completion("SDK answer");
+		const result = await new ReadTool(session, stub.fn).execute("call", { path: `${imagePath}?q=What is visible?` });
+		expect(result.content).toEqual([{ type: "text", text: "SDK answer" }]);
+		expect(stub.calls[0]?.[0]).toBe(visionModel);
+		expect(stub.calls[0]?.[2]).toMatchObject({ apiKey: "sdk-key" });
 	});
 
 	it("returns metadata and a question hint without pixels for text-only active models", async () => {
-		const session = createSession(testDir, visionModel, "test-key", Settings.isolated(), {
+		const session = createSession({
+			vision: visionModel,
 			activeModel: textOnlyModel,
 			availableModels: [textOnlyModel, visionModel],
 		});
 		const result = await new ReadTool(session).execute("call", { path: imagePath });
-
 		expect(textOf(result)).toContain("Dimensions:");
 		expect(textOf(result)).toContain("screen.png?q=<question>");
 		expect(result.content.some(entry => entry.type === "image")).toBe(false);

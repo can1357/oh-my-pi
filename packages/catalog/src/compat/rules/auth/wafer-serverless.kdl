@@ -1,5 +1,6 @@
 auth "wafer-serverless" {
 	name "Wafer Serverless (pay-as-you-go)"
+	connected-name "Wafer Serverless"
 	login "api-key" {
 		// Wafer exposes its pay-as-you-go OpenAI-compatible SKU at this endpoint.
 		// Keys use the `wfr_…` prefix and the models probe costs no tokens.

@@ -1,46 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import type { BrowserA11yResult } from "@oh-my-pi/pi-coding-agent/tools/browser/a11y/audit";
-import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { chromiumAvailable } from "./chromium-probe";
+import { browserInvoker, browserValue, cleanUpBrowser, managedChromiumSession } from "../helpers/ucodingagen7";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
 function createHost() {
-	const session: ToolSession = {
-		cwd: process.cwd(),
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated({
-			// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
-			"browser.webkit": false,
-			"browser.enabled": true,
-			"browser.headless": true,
-			"browser.cmux": false,
-			"browser.tern": false,
-			"tools.maxTimeout": 0,
-		}),
-	};
-	const prelude = createBrowserPrelude(session);
-	return (parameters: unknown) =>
-		prelude.invoke(parameters, { session, toolCallId: `browser-a11y-${crypto.randomUUID()}` });
+	return browserInvoker(managedChromiumSession(), "browser-a11y");
 }
 
-function valueFrom<T>(result: { details?: unknown }): T {
-	if (!result.details || typeof result.details !== "object" || !("value" in result.details)) {
-		throw new Error("Browser result did not include a value");
-	}
-	return result.details.value as T;
-}
-
-afterAll(async () => {
-	await releaseAllTabs({ kill: true });
-	await disposeAllVmContexts();
-});
+afterAll(cleanUpBrowser);
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser accessibility audit", () => {
 	test("audits contrast, scopes rules and selectors, preserves iframe paths, and leaves page axe untouched", async () => {
@@ -65,7 +34,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser accessibility audit", () => {
 			name: "a11y",
 			chain: [{ method: "a11y", args: [] }],
 		});
-		const full = valueFrom<BrowserA11yResult>(fullResult);
+		const full = browserValue<BrowserA11yResult>(fullResult);
 		const imageAlt = full.violations.find(result => result.id === "image-alt");
 		const contrast = full.violations.find(result => result.id === "color-contrast");
 		expect(imageAlt).toBeDefined();
@@ -90,7 +59,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser accessibility audit", () => {
 			),
 		).toBe(true);
 
-		const tagged = valueFrom<BrowserA11yResult>(
+		const tagged = browserValue<BrowserA11yResult>(
 			await invoke({
 				action: "call",
 				name: "a11y",
@@ -100,7 +69,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser accessibility audit", () => {
 		expect(tagged.violations.some(result => result.id === "image-alt")).toBe(true);
 		expect(tagged.violations.some(result => result.id === "color-contrast")).toBe(false);
 
-		const scoped = valueFrom<BrowserA11yResult>(
+		const scoped = browserValue<BrowserA11yResult>(
 			await invoke({
 				action: "call",
 				name: "a11y",
@@ -117,6 +86,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser accessibility audit", () => {
 			name: "a11y",
 			code: "return await tab.evaluate(() => window.axe)",
 		});
-		expect(valueFrom<number>(pageAxe)).toBe(1);
+		expect(browserValue<number>(pageAxe)).toBe(1);
 	}, 30_000);
 });

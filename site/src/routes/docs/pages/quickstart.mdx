@@ -1,0 +1,124 @@
+---
+group: Get started
+slug: quickstart
+title: Quickstart
+lede: Install omp, sign in to a model provider, finish a first coding task, and resume the session later.
+---
+
+This guide takes you from a fresh terminal to a completed, verified code change. You need no configuration file to start.
+
+## 1. Install omp
+
+On macOS or Linux:
+
+```sh
+curl -fsSL https://omp.sh/install | sh
+```
+
+On Windows (PowerShell):
+
+```powershell
+irm https://omp.sh/install.ps1 | iex
+```
+
+Check that the command is on your `PATH`:
+
+```sh
+omp --version
+```
+
+You should see the installed version number. If your shell cannot find `omp`, run the `PATH` line printed by the installer and open a new terminal. For Homebrew, Bun, Nix, or mise installs, see [Install & update](/docs/install).
+
+## 2. Open a project and launch omp
+
+Change into a repository you know. The directory where you launch `omp` becomes the project root for the session.
+
+```sh
+cd ~/code/my-project
+```
+
+If you plan to use an API key instead of browser sign-in, export it in this shell before launching:
+
+```sh
+export ANTHROPIC_API_KEY=sk-ant-...
+```
+
+Start the interactive app:
+
+```sh
+omp
+```
+
+## 3. Sign in and pick a model
+
+Your first interactive launch opens the six-step setup wizard:
+
+1. **Sign in to your providers:** Select a subscription or OAuth provider and press `Enter`, complete the browser login, and return to the terminal. You should see **Signed in to `<provider>`** below the list. You can connect more than one provider; press `Esc` when finished (or immediately if you exported an API key).
+2. **Choose your default model:** Signing in discovers the provider's models and automatically selects a default model when none is set. Press `Enter` to confirm the highlighted choice, or type to search and pick another model for new sessions.
+3. **Choose glyph mode:** Pick **Nerd Font**, **Unicode**, or **ASCII** based on which preview row renders cleanly.
+4. **Choose composer shape:** Pick your prompt and status-line layout.
+5. **Pick a theme:** Move through the list to preview themes live, then press `Enter` to save.
+6. **Keep omp up to date:** Choose **Update automatically** (background updates applied on your next launch) or **Notify me** (startup notice only).
+
+**Note:** If you previously ran omp with another agent's home-directory configuration enabled (such as `~/.claude`, `~/.codex`, or `~/.config/opencode`), omp shows a one-time prompt offering to **Keep, symlinked**, **Keep, copied**, or **Don't keep** those files in `~/.omp/agent`, since omp now reads only project-level files from other agents.
+
+After the wizard finishes, the composer prompt opens in your project directory with your active model and git branch in the status line. Later launches go straight to the prompt. Use `/login` to add providers, `/model` to change your default model, or `/setup` to re-run the wizard.
+
+## 4. Run your first task
+
+Type a concrete request with a clear way to verify the result:
+
+```text
+Inspect this project for one small bug or inconsistency that can be verified locally. Explain what you found, make the smallest safe fix, and run the most relevant check.
+```
+
+Press `Enter`. As omp works, you see:
+
+- **Tool cards** for file reads, searches, edits, and shell commands. Press `Ctrl+O` to expand or collapse full tool output and diffs, or `Ctrl+Shift+O` to cycle tool display between detailed, concise (one row per call), and hidden.
+- **Streamed reasoning and final summary** explaining what changed and what the check reported.
+
+If omp starts heading in the wrong direction mid-turn, press `Esc` to stop the turn and send a correction, or type a message and press `Enter` to steer it.
+
+## 5. Review the change
+
+Before accepting the edit, inspect it from the same session.
+
+- Run `/git` to open the fullscreen git view with split diffs and hunk staging.
+- Or ask in plain language:
+
+```text
+Show me the diff and explain each changed file. Do not make more changes.
+```
+
+When the change looks right, ask omp to verify once more or run `/commit` to commit only the files omp changed without disturbing unrelated edits in your working tree.
+
+## 6. Exit and resume later
+
+Press `Ctrl+D` or enter `/exit` (or type `exit`, `quit`, or `q` in an empty session) to leave. omp saves every session locally automatically.
+
+To pick up the most recent session in the same project directory:
+
+```sh
+omp --continue
+```
+
+The transcript and model reopen right where you left off. To choose from recent sessions instead — including sessions across all projects by pressing `Tab` in the picker — run:
+
+```sh
+omp --resume
+```
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| No models appear in **Choose your default model** | Press `Esc` to finish setup, then run `/login` to sign in or export a provider API key and restart `omp` |
+| Icons look like boxes or question marks | Run `/setup` and switch **Choose glyph mode** to **Unicode** or **ASCII** |
+| `Shift+Enter` sends the message instead of adding a newline | Use `Ctrl+J` or `Alt+Enter` in terminals that do not distinguish `Shift+Enter` |
+
+## Related
+
+- [Using omp](/docs/using): master the composer, steering, follow-up queues, and shell shortcuts.
+- [How omp works](/docs/how-it-works): understand sessions, tools, approvals, compaction, and subagents.
+- [Providers](/docs/providers): connect additional OAuth accounts, API keys, and local endpoints.
+- [Best practices](/docs/best-practices): prompt clearly, plan before big changes, and keep sessions lean.

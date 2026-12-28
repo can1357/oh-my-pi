@@ -20,7 +20,7 @@ describe("advisor registry visibility", () => {
 		AgentRegistry.resetGlobalForTests();
 	});
 
-	it("excludes advisor refs from listVisibleTo", () => {
+	it("hides advisor refs from listVisibleTo and refuses to message them without reviving", async () => {
 		const registry = AgentRegistry.global();
 		registry.register({ id: "Main", displayName: "Main", kind: "main", session: null, status: "running" });
 		registry.register({ id: "Worker", displayName: "Worker", kind: "sub", session: null, status: "idle" });
@@ -29,27 +29,12 @@ describe("advisor registry visibility", () => {
 			displayName: "advisor",
 			kind: "advisor",
 			session: null,
-			status: "idle",
-		});
-
-		const visible = registry.listVisibleTo("Main").map(ref => ref.id);
-		expect(visible).toContain("Worker");
-		expect(visible).not.toContain("Main/advisor");
-	});
-
-	it("refuses to message an advisor ref", async () => {
-		const registry = AgentRegistry.global();
-		registry.register({
-			id: "Main/advisor",
-			displayName: "advisor",
-			kind: "advisor",
-			session: null,
 			sessionFile: "/tmp/x/__advisor.jsonl",
 			status: "parked",
 		});
-		const bus = new IrcBus(registry);
+		expect(registry.listVisibleTo("Main").map(ref => ref.id)).toEqual(["Worker"]);
 
-		const receipt = await bus.send({ from: "Main", to: "Main/advisor", body: "hi" });
+		const receipt = await new IrcBus(registry).send({ from: "Main", to: "Main/advisor", body: "hi" });
 		expect(receipt.outcome).toBe("failed");
 		expect(receipt.error).toContain("advisor");
 		// It must still be parked — a refused send never revives an advisor transcript.

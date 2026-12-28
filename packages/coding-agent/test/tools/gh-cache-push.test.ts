@@ -18,6 +18,7 @@ import {
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { $ } from "bun";
+import { toolSession } from "../helpers/ucodingagen7";
 
 const REPO = "owner/example";
 const FORK = "contributor/example";
@@ -49,25 +50,21 @@ function cached(repo: string): string | undefined {
 }
 
 function bash(): BashTool {
-	const session: ToolSession = {
-		cwd,
-		hasUI: false,
-		getSessionFile: () => null,
+	const session: ToolSession = toolSession(cwd, {
 		getSessionId: () => cwd,
 		getSessionSpawns: () => "*",
 		asyncJobManager: manager,
 		settings: Settings.isolated({
-			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
 			"bash.direnv": "off",
 		}),
-	};
+	});
 	return new BashTool(session);
 }
 
 async function run(command: string, options: { exitCode?: number; cwd?: string } = {}): Promise<void> {
 	vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(exited(options.exitCode ?? 0));
-	await bash().execute("push", { command, cwd: options.cwd });
+	await bash().execute("push", { command: options.cwd ? `cd ${options.cwd} && ${command}` : command });
 }
 
 beforeEach(async () => {
@@ -96,6 +93,10 @@ afterEach(async () => {
 describe("bash git push cache invalidation", () => {
 	it("drops the pushed repo's PR rows for every credential so the next diff read fetches the new head", async () => {
 		const text = vi.spyOn(github, "text").mockResolvedValue("diff --git a/old.ts b/old.ts\n");
+		vi.spyOn(github, "json").mockResolvedValue({
+			baseRefOid: "base-sha",
+			headRefOid: "head-sha",
+		} as never);
 		await getOrFetchPrDiff({ cwd, repo: REPO, number: 7 });
 		seed(REPO, "other-credential");
 		putCached({ repo: REPO, kind: "issue", number: 7, includeComments: false, payload: {}, rendered: "issue" });
@@ -114,7 +115,7 @@ describe("bash git push cache invalidation", () => {
 	it("invalidates when a background push completes, not when it is dispatched", async () => {
 		const pending = Promise.withResolvers<BashResult>();
 		vi.spyOn(bashExecutor, "executeBash").mockReturnValue(pending.promise);
-		const result = await bash().execute("bg", { command: "git push", async: true });
+		const result = await bash().execute("bg", { command: "git push", timeout: 1 });
 		expect(result.details?.async?.state).toBe("running");
 		expect(cached(REPO)).toBe("head A");
 		pending.resolve(exited(0));

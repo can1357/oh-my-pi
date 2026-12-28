@@ -1,44 +1,20 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
+import type { Api } from "@oh-my-pi/pi-catalog/types";
+import { spec } from "./helpers/ucatalog2";
 
-const base = {
-	reasoning: true,
-	input: ["text", "image"] as ("text" | "image")[],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
-	maxTokens: 8_192,
-};
-
-describe("prompt-cache-lookback", () => {
-	test("Claude carries its 20-position lookback on every host; other lines have no bound", () => {
-		const firstParty = buildModel({
-			...base,
-			id: "claude-sonnet-4-5",
-			name: "Claude Sonnet 4.5",
-			api: "anthropic-messages",
-			provider: "anthropic",
-			baseUrl: "https://api.anthropic.com",
-		});
-		const bedrock = buildModel({
-			...base,
-			id: "anthropic.claude-sonnet-4-5-20250929-v1:0",
-			name: "Claude Sonnet 4.5",
-			api: "bedrock-converse-stream",
-			provider: "amazon-bedrock",
-			baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
-		});
-		const gpt = buildModel({
-			...base,
-			id: "gpt-5",
-			name: "GPT-5",
-			api: "openai-responses",
-			provider: "openai",
-			baseUrl: "https://api.openai.com/v1",
-		});
-
-		expect(resolvePromptCacheLookback(firstParty)).toBe(20);
-		expect(resolvePromptCacheLookback(bedrock)).toBe(20);
-		expect(resolvePromptCacheLookback(gpt)).toBeUndefined();
-	});
+// Claude carries its 20-position lookback on every host; other lines have no bound.
+test.each<[Api, string, string, string, number | undefined]>([
+	["anthropic-messages", "anthropic", "claude-sonnet-4-5", "https://api.anthropic.com", 20],
+	[
+		"bedrock-converse-stream",
+		"amazon-bedrock",
+		"anthropic.claude-sonnet-4-5-20250929-v1:0",
+		"https://bedrock-runtime.us-east-1.amazonaws.com",
+		20,
+	],
+	["openai-responses", "openai", "gpt-5", "https://api.openai.com/v1", undefined],
+])("%s %s/%s lookback is %p", (api, provider, id, baseUrl, lookback) => {
+	expect(resolvePromptCacheLookback(buildModel(spec(api, provider, id, { baseUrl, reasoning: true })))).toBe(lookback);
 });

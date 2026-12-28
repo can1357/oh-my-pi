@@ -6,6 +6,22 @@ function schemaError(label: string, errors: type.errors): Error {
 	return new Error(`${label} failed schema validation: ${errors.summary}`);
 }
 
+/**
+ * A location path with forward slashes and no leading `./`, or `undefined` when it is empty, absolute, or escapes the
+ * repository root; every importer accepts only repository-relative locations.
+ */
+export function repositoryRelativePath(value: string): string | undefined {
+	const normalized = value.replaceAll("\\", "/").replace(/^\.\//, "");
+	if (
+		!normalized ||
+		normalized.startsWith("/") ||
+		/^[a-zA-Z]:\//.test(normalized) ||
+		normalized.split("/").includes("..")
+	)
+		return undefined;
+	return normalized;
+}
+
 export function parseSecurityFinding(value: unknown): SecurityFinding {
 	const { securityFindingSchema } = getSecurityContractSchemas();
 	const result = securityFindingSchema(value);

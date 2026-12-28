@@ -1,4 +1,5 @@
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { parseSpillUrl } from "@oh-my-pi/pi-utils";
 import type { AgentMessage, AgentToolCall } from "../types";
 import type { SessionEntry } from "./entries";
 
@@ -53,14 +54,23 @@ export function isSkillReadToolResult(context: ProtectedToolContext): boolean {
 	return getReadToolPath(context)?.startsWith(SKILL_INTERNAL_URL_PREFIX) ?? false;
 }
 
-const ARTIFACT_INTERNAL_URL_PREFIX = "artifact://";
+/**
+ * Results every prune and shake preset keeps: loaded skills, and `ask` answers, which are the user's own words.
+ * A model that loses an answer asks for the same decision again.
+ */
+export const BASE_PROTECTED_TOOLS: readonly ProtectedToolMatcher[] = ["skill", isSkillReadToolResult, "ask"];
 
-/** Recovery reads of session artifacts — eliding one only mints another artifact and can repeat indefinitely. */
+/** Whether `path` reads a session spill (`local://N.log`, with or without a selector). */
+function isSpillPath(path: string | undefined): boolean {
+	return path !== undefined && parseSpillUrl(path) !== undefined;
+}
+
+/** Recovery reads of session spills — eliding one only mints another spill and can repeat indefinitely. */
 export function isArtifactRecoveryToolResult(context: ProtectedToolContext): boolean {
-	if (getReadToolPath(context)?.startsWith(ARTIFACT_INTERNAL_URL_PREFIX)) return true;
+	if (isSpillPath(getReadToolPath(context))) return true;
 	const meta = (context.toolResult.details as { meta?: { source?: { type?: string; value?: string } } } | undefined)
 		?.meta;
-	return meta?.source?.type === "internal" && (meta.source.value?.startsWith(ARTIFACT_INTERNAL_URL_PREFIX) ?? false);
+	return meta?.source?.type === "internal" && isSpillPath(meta.source.value);
 }
 
 export function isProtectedToolResult(

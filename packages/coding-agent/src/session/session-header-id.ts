@@ -1,42 +1,61 @@
-import { jsonContainerEnd, peekFileSync, tryParseJson } from "@oh-my-pi/pi-utils";
+import { jsonContainerEnd, peekFile, peekFileSync, tryParseJson } from "@oh-my-pi/pi-utils";
 import type { FileEntry, SessionHeader } from "./session-entries";
 import { parseTitleSlotLine } from "./session-title-slot";
 
 /** Upper bound on the bytes read to find a header: real headers (and the title slot before them) are far smaller. */
-export const SESSION_HEADER_READ_LIMIT = 1024 * 1024;
+const SESSION_HEADER_READ_LIMIT = 1024 * 1024;
+const SESSION_HEADER_FIRST_READ = 16 * 1024;
+const HEADER_INCOMPLETE = Symbol("header-incomplete");
 
 function isValidSessionHeader(entry: FileEntry | undefined): entry is SessionHeader {
 	return entry?.type === "session" && typeof entry.id === "string";
 }
 
-/**
- * The header id from a file's leading bytes, past the optional title slot
- * line. Parses only the first record, which may span lines (a pretty-printed
- * header); `undefined` when the window ends inside that record.
- */
-export function sessionHeaderIdFromPrefix(prefix: Uint8Array): string | undefined {
-	let records = prefix;
+/** Header and byte range of its JSON object, excluding the title slot and trailing newline. */
+export interface SessionHeaderPrefix {
+	header: SessionHeader;
+	start: number;
+	end: number;
+}
+
+/** Parse the first record after the optional title slot, including pretty-printed headers. */
+export function sessionHeaderFromPrefix(prefix: Uint8Array): SessionHeaderPrefix | undefined {
+	let offset = 0;
 	const newline = prefix.indexOf(0x0a);
+	const decoder = new TextDecoder();
 	if (newline !== -1) {
-		const firstLine = new TextDecoder().decode(prefix.subarray(0, newline)).trim();
-		if (firstLine && parseTitleSlotLine(firstLine)) records = prefix.subarray(newline + 1);
+		const firstLine = decoder.decode(prefix.subarray(0, newline)).trim();
+		if (firstLine && parseTitleSlotLine(firstLine)) offset = newline + 1;
 	}
-	// Like the full parser, skip blank lines (and other JSON whitespace) before the first record.
-	let start = 0;
-	while (start < records.length) {
-		const byte = records[start];
+	while (offset < prefix.length) {
+		const byte = prefix[offset];
 		if (byte !== 0x20 && byte !== 0x0a && byte !== 0x0d && byte !== 0x09) break;
-		start++;
+		offset++;
 	}
-	records = records.subarray(start);
-	if (records.length === 0) return undefined;
-	// A header is an object; anything else is not a session file.
-	if (records[0] !== 0x7b) return undefined;
-	const text = new TextDecoder().decode(records);
+	if (prefix[offset] !== 0x7b) return undefined;
+	const text = decoder.decode(prefix.subarray(offset));
 	const end = jsonContainerEnd(text, 0);
 	if (end === -1) return undefined;
-	const entry = tryParseJson<FileEntry>(text.slice(0, end)) ?? undefined;
-	return isValidSessionHeader(entry) ? entry.id : undefined;
+	const json = text.slice(0, end);
+	const header = tryParseJson<FileEntry>(json) ?? undefined;
+	return isValidSessionHeader(header) ? { header, start: offset, end: offset + Buffer.byteLength(json) } : undefined;
+}
+
+/** Read just the first record and its byte range; retry with a larger window for large headers. */
+export async function readSessionHeaderPrefix(file: string): Promise<SessionHeaderPrefix | undefined> {
+	const header = await peekFile(
+		file,
+		SESSION_HEADER_FIRST_READ,
+		prefix =>
+			sessionHeaderFromPrefix(prefix) ??
+			(prefix.length === SESSION_HEADER_FIRST_READ ? HEADER_INCOMPLETE : undefined),
+	);
+	return header === HEADER_INCOMPLETE ? peekFile(file, SESSION_HEADER_READ_LIMIT, sessionHeaderFromPrefix) : header;
+}
+
+/** The session id in a bounded file prefix, past the optional title slot. */
+export function sessionHeaderIdFromPrefix(prefix: Uint8Array): string | undefined {
+	return sessionHeaderFromPrefix(prefix)?.header.id;
 }
 
 /**

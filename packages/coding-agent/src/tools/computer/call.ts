@@ -1,5 +1,5 @@
 import { renderCallChain } from "../run-code";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 
 /** One allowlisted method invocation in a computer call chain. */
 export interface ComputerCallStep {
@@ -12,9 +12,25 @@ export type ComputerCallPolicy = "read" | "exec";
 
 type MethodPolicies = Readonly<Record<string, ComputerCallPolicy>>;
 
+/** Pointer and keyboard input every screen target (desktop, display, window) takes. */
+const INPUT_METHODS: MethodPolicies = {
+	click: "exec",
+	doubleClick: "exec",
+	move: "exec",
+	drag: "exec",
+	scroll: "exec",
+	type: "exec",
+	press: "exec",
+};
+
 /** Helpers callable on the `desktop` root; `window` and `ref` also anchor one-hop handle chains. */
 export const DESKTOP_METHODS: MethodPolicies = {
 	capabilities: "read",
+	features: "read",
+	"systemAudio.backend": "read",
+	"systemAudio.record": "exec",
+	"systemAudio.stop": "exec",
+	dismissCanvas: "exec",
 	displays: "read",
 	display: "read",
 	"apps.list": "read",
@@ -29,13 +45,7 @@ export const DESKTOP_METHODS: MethodPolicies = {
 	focusedWindow: "read",
 	screenshot: "read",
 	zoom: "read",
-	click: "exec",
-	doubleClick: "exec",
-	move: "exec",
-	drag: "exec",
-	scroll: "exec",
-	type: "exec",
-	press: "exec",
+	...INPUT_METHODS,
 	elementAt: "read",
 	focusedElement: "read",
 	ref: "read",
@@ -43,23 +53,39 @@ export const DESKTOP_METHODS: MethodPolicies = {
 	"clipboard.write": "exec",
 };
 
-/** Display handles expose only capture and input, never window-specific AX or activation. */
+/** Observation-bound helpers shared by a window and one explicitly named display. */
+const FRAME_METHODS: MethodPolicies = {
+	captureScoped: "read",
+	frames: "read",
+	canvas: "exec",
+	canvases: "read",
+	renderCanvas: "read",
+	presentCanvas: "exec",
+};
+
+/** Displays can observe only their wholly contained, focused AX window, not arbitrary AX refs. */
 export const DISPLAY_METHODS: MethodPolicies = {
+	...FRAME_METHODS,
+	observe: "read",
 	screenshot: "read",
 	zoom: "read",
-	click: "exec",
-	doubleClick: "exec",
-	move: "exec",
-	drag: "exec",
-	scroll: "exec",
-	type: "exec",
-	press: "exec",
+	...INPUT_METHODS,
 	holdKeys: "exec",
 	holdMouse: "exec",
 };
 
 /** Helpers callable on a window handle resolved through `desktop.window(id)`. */
 export const WINDOW_METHODS: MethodPolicies = {
+	...FRAME_METHODS,
+	canvasBasis: "read",
+	axDelta: "read",
+	gesture: "exec",
+	startGesture: "exec",
+	advanceGesture: "exec",
+	refreshGesture: "exec",
+	finishGesture: "exec",
+	paste: "exec",
+	viewerScreenshot: "read",
 	observe: "read",
 	// Reading a macOS menu makes its window key first.
 	"menu.items": "exec",
@@ -69,13 +95,7 @@ export const WINDOW_METHODS: MethodPolicies = {
 	holdMouse: "exec",
 	screenshot: "read",
 	zoom: "read",
-	click: "exec",
-	doubleClick: "exec",
-	move: "exec",
-	drag: "exec",
-	scroll: "exec",
-	type: "exec",
-	press: "exec",
+	...INPUT_METHODS,
 	raise: "exec",
 	ax: "read",
 	find: "read",
@@ -154,5 +174,17 @@ export function renderComputerCall(chain: readonly ComputerCallStep[]): string {
 	if (chain.length === 1) return `return await desktop.${renderCallChain([root])};`;
 	// `desktop.ref(id)` returns a thenable handle whose element methods check their arguments before the lookup.
 	if (root.method === "ref") return `return await desktop.${renderCallChain(chain)};`;
+	const step = chain[1]!;
+	const id = root.args[0];
+	if (
+		root.method === "window" &&
+		root.args.length === 1 &&
+		(typeof id === "string" || typeof id === "number") &&
+		["ax", "find", "menu.items", "menu.select"].includes(step.method)
+	) {
+		// A retained handle's id is already exact. Native resolves it for this operation;
+		// rediscovering it through the visible list loses minimized windows.
+		return `return await desktop.${renderCallChain([{ method: "windowAccess", args: [String(id)] }, step])};`;
+	}
 	return `return await (await desktop.${renderCallChain([root])}).${renderCallChain([chain[1]!])};`;
 }

@@ -5,34 +5,33 @@
  * settlement race against abort/steering signals.
  */
 
-/** Default foreground-wait threshold before a tool call auto-backgrounds. */
-export const DEFAULT_AUTO_BACKGROUND_THRESHOLD_MS = 60_000;
+/** Foreground window shared by bash commands and eval cells. */
+export const FOREGROUND_WINDOW_MS = 60_000;
 
 /**
  * How long a tool foreground-waits before backgrounding. Bounded by the call's
- * own timeout minus a small buffer so a deadline expiry resolves inline instead
- * of backgrounding moments before it fires. `0` means background immediately.
+ * own timeout minus a small buffer so a promoted command retains time to run. `0` means background immediately.
  */
-export function resolveAutoBackgroundWaitMs(thresholdMs: number, timeoutMs: number | undefined): number {
-	if (thresholdMs <= 0) return 0;
-	if (timeoutMs === undefined) return thresholdMs;
+export function resolveAutoBackgroundWaitMs(timeoutMs: number | undefined): number {
+	if (timeoutMs === undefined) return FOREGROUND_WINDOW_MS;
 	const timeoutBufferMs = 1_000;
-	return Math.max(0, Math.min(thresholdMs, timeoutMs - timeoutBufferMs));
+	return Math.max(0, Math.min(FOREGROUND_WINDOW_MS, timeoutMs - timeoutBufferMs));
 }
 
 /** Non-settled outcomes of {@link raceJobSettlement}. */
-export type JobWaitInterrupt = { kind: "running" } | { kind: "steer" } | { kind: "aborted" };
+export type JobWaitInterrupt = { kind: "elapsed" } | { kind: "immediate" } | { kind: "steer" } | { kind: "aborted" };
 
 /**
  * Race a managed job's settlement against the auto-background threshold, the
  * caller's abort signal, and the turn's steering signal. Returns the job's own
  * completion when it settles first; otherwise reports why the wait ended:
- * "running" = threshold elapsed (background it), "steer" = a queued message
- * arrived mid-wait, "aborted" = the caller cancelled.
+ * "elapsed" = nonzero window spent, "immediate" = zero window, "steer" = a queued message
+ * arrived mid-wait, "aborted" = the caller cancelled. `thresholdMs` undefined:
+ * no threshold, only settlement, abort or steering end the wait.
  */
 export async function raceJobSettlement<C>(
 	completion: Promise<C>,
-	thresholdMs: number,
+	thresholdMs: number | undefined,
 	signal?: AbortSignal,
 	steeringSignal?: AbortSignal,
 ): Promise<C | JobWaitInterrupt> {
@@ -43,14 +42,18 @@ export async function raceJobSettlement<C>(
 		return { kind: "steer" };
 	}
 
+	if (thresholdMs === 0) return { kind: "immediate" };
+
 	// Cancellable threshold: a bare Bun.sleep(thresholdMs) leaves a live, ref'd
 	// timer for the full threshold after the job finishes (or abort/steer) wins
 	// the race first — delaying SDK/headless shutdown and accumulating timers
 	// under fast completion rates. Settle a withResolvers promise from
 	// setTimeout so the finally can clear it regardless of which waiter wins.
-	const { promise: thresholdPromise, resolve: resolveThreshold } = Promise.withResolvers<{ kind: "running" }>();
-	const thresholdTimer = setTimeout(() => resolveThreshold({ kind: "running" }), thresholdMs);
-	const waiters: Array<Promise<C | JobWaitInterrupt>> = [completion, thresholdPromise];
+	const { promise: thresholdPromise, resolve: resolveThreshold } = Promise.withResolvers<{ kind: "elapsed" }>();
+	const thresholdTimer =
+		thresholdMs === undefined ? undefined : setTimeout(() => resolveThreshold({ kind: "elapsed" }), thresholdMs);
+	const waiters: Array<Promise<C | JobWaitInterrupt>> = [completion];
+	if (thresholdTimer) waiters.push(thresholdPromise);
 
 	const { promise: abortedPromise, resolve: resolveAborted } = Promise.withResolvers<{ kind: "aborted" }>();
 	const onAbort = () => resolveAborted({ kind: "aborted" });

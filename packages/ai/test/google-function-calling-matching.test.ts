@@ -1,261 +1,101 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/google-shared";
-import type { Context, Model, Usage } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { Context, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import { assistantMessage, toolResult } from "./helpers/tai8";
+import { geminiModel, userMessage } from "./helpers/uai7";
 
-const ZERO_USAGE: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
+const direct = geminiModel("google-generative-ai", { id: "gemini-3.5-flash", input: ["text", "image"] });
+const vertex = geminiModel("google-vertex", { id: "gemini-3.5-flash", input: ["text", "image"] });
+const legacy = geminiModel("google-generative-ai", { id: "gemini-2.5-flash", input: ["text", "image"] });
+const image = (data: string) => ({ type: "image" as const, mimeType: "image/png", data });
 
-function createGoogleModel(
-	id: string,
-	api: "google-generative-ai" | "google-vertex" = "google-generative-ai",
-	provider: "google" | "google-antigravity" | "google-vertex" = api === "google-vertex" ? "google-vertex" : "google",
-): Model<typeof api> {
-	return buildModel({
-		id,
-		name: id,
-		api,
-		provider: provider,
-		baseUrl: provider === "google-antigravity" ? "https://daily-cloudcode-pa.googleapis.com" : "https://example.com",
-		reasoning: false,
-		input: ["text", "image"],
-		cost: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-		},
-		contextWindow: 200000,
-		maxTokens: 8192,
-	});
-}
-
-function createCloudCodeAssistModel(provider: "google-antigravity" | "google-gemini-cli"): Model<"google-gemini-cli"> {
-	return buildModel({
-		id: "gemini-3.5-flash",
-		name: "gemini-3.5-flash",
-		api: "google-gemini-cli",
-		provider,
-		baseUrl: "https://cloudcode-pa.googleapis.com",
-		reasoning: false,
-		input: ["text", "image"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 200000,
-		maxTokens: 8192,
-	});
-}
-
-function contextWithToolResult(toolName = "stale_tool_name"): Context {
+function history(calls: ToolCall[], results: ToolResultMessage[]): Context {
 	return {
 		messages: [
-			{
-				role: "user",
-				content: "Call the tool",
-				timestamp: 1000,
-			},
-			{
-				role: "assistant",
-				provider: "google-generative-ai",
+			userMessage("Call the tool", 1000),
+			assistantMessage(calls, {
 				api: "google-generative-ai",
+				provider: "google",
 				model: "gemini-2.5-flash",
-				content: [
-					{
-						type: "toolCall",
-						id: "call_12345_abc",
-						name: "actual_tool_name",
-						arguments: { query: "pi" },
-					},
-				],
-				usage: ZERO_USAGE,
-				stopReason: "toolUse",
 				timestamp: 2000,
-			},
-			{
-				role: "toolResult",
-				toolCallId: "call_12345_abc",
-				toolName,
-				isError: false,
-				content: [
-					{
-						type: "text",
-						text: "Tool result text",
-					},
-				],
-				timestamp: 3000,
-			},
+			}),
+			...results,
 		],
 	};
 }
 
-function functionCallAndResponse(model: Model<"google-generative-ai" | "google-vertex">, context: Context) {
-	const contents = convertMessages(model, context);
-	const functionCall = contents.find(c => c.role === "model")?.parts?.find(part => part.functionCall)?.functionCall;
-	const functionResponse = contents
-		.find(c => c.role === "user" && c.parts?.some(part => part.functionResponse))
-		?.parts?.find(part => part.functionResponse)?.functionResponse;
+const lookup: ToolCall = {
+	type: "toolCall",
+	id: "call_12345_abc",
+	name: "actual_tool_name",
+	arguments: { query: "pi" },
+};
 
-	return { functionCall, functionResponse };
+it.each([
+	["GenerateContent", direct, lookup.id],
+	["Vertex", vertex, undefined],
+] as const)(
+	"matches response names to the emitted %s function call and sends only supported IDs",
+	(_route, model, id) => {
+		const contents = convertMessages(
+			model,
+			history([lookup], [toolResult(lookup.id, "result", { toolName: "stale_tool_name" })]),
+		);
+		const parts = contents.flatMap(turn => turn.parts ?? []);
+		const call = parts.find(p => p.functionCall)?.functionCall;
+		const reply = parts.find(p => p.functionResponse)?.functionResponse;
+		expect(call?.name).toBe("actual_tool_name");
+		expect(reply?.name).toBe("actual_tool_name");
+		expect(call?.id).toBe(id);
+		expect(reply?.id).toBe(id);
+	},
+);
+
+it("keeps multimodal tool output inside Gemini 3 functionResponse parts", () => {
+	const result = toolResult(lookup.id, "result", { toolName: lookup.name });
+	result.content.push(image("base64-image-data"));
+	const contents = convertMessages(direct, history([lookup], [result]));
+	const reply = contents.flatMap(turn => turn.parts ?? []).find(part => part.functionResponse)?.functionResponse;
+	expect(reply?.parts).toEqual([{ inlineData: { mimeType: "image/png", data: "base64-image-data" } }]);
+});
+
+function parallelHistory(name: string, output: (label: string) => ToolResultMessage["content"]): Context {
+	const calls: ToolCall[] = ["a", "b"].map(label => ({
+		type: "toolCall",
+		id: `call_${label}`,
+		name,
+		arguments: { path: `/${label}` },
+	}));
+	const results = ["b", "a"].map((label, index) =>
+		toolResult(`call_${label}`, "", { toolName: name, content: output(label), timestamp: 3000 + index }),
+	);
+	return history(calls, results);
 }
 
-describe("Google GenerateContent function response matching", () => {
-	it("uses emitted functionCall IDs and names for direct Gemini 3 functionResponse parts", () => {
-		const model = createGoogleModel("gemini-3.5-flash");
-		const { functionCall, functionResponse } = functionCallAndResponse(model, contextWithToolResult());
-
-		expect(functionCall?.id).toBe("call_12345_abc");
-		expect(functionResponse?.id).toBe("call_12345_abc");
-		expect(functionCall?.name).toBe("actual_tool_name");
-		expect(functionResponse?.name).toBe("actual_tool_name");
-		expect(functionResponse?.name).toBe(functionCall?.name);
-	});
-
-	it("omits unsupported Part IDs for Vertex Gemini 3.5 GenerateContent", () => {
-		const model = createGoogleModel("gemini-3.5-flash", "google-vertex");
-		const { functionCall, functionResponse } = functionCallAndResponse(model, contextWithToolResult());
-
-		expect(functionCall?.id).toBeUndefined();
-		expect(functionResponse?.id).toBeUndefined();
-		expect(functionResponse?.name).toBe(functionCall?.name);
-	});
-
-	it("keeps multimodal tool output inside Gemini 3 functionResponse parts", () => {
-		const context = contextWithToolResult("actual_tool_name");
-		const toolResult = context.messages[2];
-		if (toolResult.role !== "toolResult") throw new Error("expected tool result fixture");
-		toolResult.content.push({
-			type: "image",
-			mimeType: "image/png",
-			data: "base64-image-data",
-		});
-
-		const model = createGoogleModel("gemini-3.5-flash");
-		const { functionResponse } = functionCallAndResponse(model, context);
-
-		expect(functionResponse?.parts).toEqual([
-			{
-				inlineData: {
-					mimeType: "image/png",
-					data: "base64-image-data",
-				},
-			},
-		]);
-	});
-
-	it("keeps Claude call IDs on non-Vertex Google-compatible endpoints", () => {
-		const model = createGoogleModel("claude-sonnet-4-5", "google-generative-ai", "google-antigravity");
-		const { functionCall, functionResponse } = functionCallAndResponse(
-			model,
-			contextWithToolResult("actual_tool_name"),
-		);
-
-		expect(functionCall?.id).toBe("call_12345_abc");
-		expect(functionResponse?.id).toBe("call_12345_abc");
-		expect(functionResponse?.name).toBe(functionCall?.name);
-	});
+it.each([
+	["Gemini 2.5", legacy],
+	["Vertex", vertex],
+	["Gemini 3.5", direct],
+] as const)("sends same-name %s results in call order", (_route, model) => {
+	const contents = convertMessages(
+		model,
+		parallelHistory("read", label => [{ type: "text", text: `${label} body` }]),
+	);
+	const responses = contents.filter(turn => turn.parts?.some(part => part.functionResponse));
+	expect(responses).toHaveLength(1);
+	expect(responses[0]?.parts?.map(part => part.functionResponse?.response)).toEqual([
+		{ output: "a body" },
+		{ output: "b body" },
+	]);
 });
 
-describe("Google GenerateContent parallel function response order", () => {
-	function contextWithResultsStoredOutOfOrder(): Context {
-		return {
-			messages: [
-				{ role: "user", content: "Read both files", timestamp: 1000 },
-				{
-					role: "assistant",
-					provider: "google",
-					api: "google-generative-ai",
-					model: "gemini-2.5-flash",
-					content: [
-						{ type: "toolCall", id: "call_a", name: "read", arguments: { path: "/a" } },
-						{ type: "toolCall", id: "call_b", name: "read", arguments: { path: "/b" } },
-					],
-					usage: ZERO_USAGE,
-					stopReason: "toolUse",
-					timestamp: 2000,
-				},
-				{
-					role: "toolResult",
-					toolCallId: "call_b",
-					toolName: "read",
-					isError: false,
-					content: [{ type: "text", text: "b body" }],
-					timestamp: 3000,
-				},
-				{
-					role: "toolResult",
-					toolCallId: "call_a",
-					toolName: "read",
-					isError: false,
-					content: [{ type: "text", text: "a body" }],
-					timestamp: 3001,
-				},
-			],
-		};
-	}
-
-	it.each([
-		{ route: "Gemini API, Gemini 2.5", model: createGoogleModel("gemini-2.5-flash") },
-		{ route: "Vertex", model: createGoogleModel("gemini-3.5-flash", "google-vertex") },
-		{ route: "Antigravity", model: createCloudCodeAssistModel("google-antigravity") },
-		{ route: "Gemini CLI", model: createCloudCodeAssistModel("google-gemini-cli") },
-		{ route: "Gemini API, Gemini 3.5", model: createGoogleModel("gemini-3.5-flash") },
-	])("sends same-name results in call order: $route", ({ model }) => {
-		const contents = convertMessages(model, contextWithResultsStoredOutOfOrder());
-		const responseTurns = contents.filter(c => c.parts?.some(part => part.functionResponse));
-		expect(responseTurns).toHaveLength(1);
-		expect(responseTurns[0].parts?.map(part => part.functionResponse?.response)).toEqual([
-			{ output: "a body" },
-			{ output: "b body" },
-		]);
-	});
-});
-
-describe("Google GenerateContent Gemini < 3 tool-result image order", () => {
-	it("sends buffered tool-result images in call order", () => {
-		const image = (data: string) => ({ type: "image" as const, mimeType: "image/png", data });
-		const context: Context = {
-			messages: [
-				{ role: "user", content: "Screenshot both", timestamp: 1000 },
-				{
-					role: "assistant",
-					provider: "google",
-					api: "google-generative-ai",
-					model: "gemini-2.5-flash",
-					content: [
-						{ type: "toolCall", id: "call_a", name: "shot", arguments: { target: "a" } },
-						{ type: "toolCall", id: "call_b", name: "shot", arguments: { target: "b" } },
-					],
-					usage: ZERO_USAGE,
-					stopReason: "toolUse",
-					timestamp: 2000,
-				},
-				{
-					role: "toolResult",
-					toolCallId: "call_b",
-					toolName: "shot",
-					isError: false,
-					content: [image("image-b")],
-					timestamp: 3000,
-				},
-				{
-					role: "toolResult",
-					toolCallId: "call_a",
-					toolName: "shot",
-					isError: false,
-					content: [image("image-a")],
-					timestamp: 3001,
-				},
-			],
-		};
-		const contents = convertMessages(createGoogleModel("gemini-2.5-flash"), context);
-		const images = contents
-			.flatMap(c => c.parts ?? [])
-			.flatMap(part => (part.inlineData ? [part.inlineData.data] : []));
-		expect(images).toEqual(["image-a", "image-b"]);
-	});
+it("orders buffered Gemini < 3 tool-result images by call order", () => {
+	const contents = convertMessages(
+		legacy,
+		parallelHistory("shot", label => [image(`image-${label}`)]),
+	);
+	const images = contents.flatMap(turn =>
+		(turn.parts ?? []).flatMap(part => (part.inlineData ? [part.inlineData.data] : [])),
+	);
+	expect(images).toEqual(["image-a", "image-b"]);
 });

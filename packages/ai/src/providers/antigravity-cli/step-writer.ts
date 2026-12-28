@@ -2,18 +2,23 @@
  * Emits one omp assistant message (a "step") from agy's ACP events: thinking
  * and text deltas, at most one tool call, then a terminal `done` or `error`.
  */
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { PromptResponse } from "@oh-my-pi/pi-utils/acp";
+import type { FinalizeResult } from "../../error/finalize";
+import { applyFinalizeResult } from "../assistant-stream";
 import type { Api, AntigravityCliPayload, AssistantMessage, Model, ToolCall } from "../../types";
 import type { AssistantMessageEventStream } from "../../utils/event-stream";
 
 export class StepWriter {
 	readonly output: AssistantMessage;
+	#model: Model<Api>;
 	#stream: AssistantMessageEventStream;
 	#textIndex: number | undefined;
 	#thinkingIndex: number | undefined;
 
 	/** Start one assistant stream; subsequent methods are inert after its terminal event. */
 	constructor(model: Model<Api>, stream: AssistantMessageEventStream) {
+		this.#model = model;
 		this.#stream = stream;
 		this.output = {
 			role: "assistant",
@@ -38,6 +43,11 @@ export class StepWriter {
 	/** True once `done` or `error` was emitted. */
 	get done(): boolean {
 		return this.#stream.done;
+	}
+
+	/** Track local work (e.g. a managed download) so stream watchdogs do not read its silence as a provider stall. */
+	async trackLocalWork<T>(work: Promise<T>): Promise<T> {
+		return this.#stream.trackLocalWork(work);
 	}
 
 	/** Append a visible text delta, ending any open thinking block first. */
@@ -88,8 +98,8 @@ export class StepWriter {
 	}
 
 	/**
-	 * Records occupied context; a turn end also carries the turn's token totals,
-	 * which agy reports only once for all of the turn's steps.
+	 * Records occupied context and any token totals no earlier step published: agy
+	 * reports each prompt's totals once, when the prompt ends, for all of its steps.
 	 */
 	usage(contextTokens: number, turn?: PromptResponse["usage"]): void {
 		if (this.done) return;
@@ -104,6 +114,7 @@ export class StepWriter {
 			if (turn.thoughtTokens != null) usage.reasoningTokens = turn.thoughtTokens;
 		}
 		usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+		calculateCost(this.#model, usage, this.output.timestamp);
 	}
 
 	/** Finish once, retaining the conversation fingerprint needed by the next request. */
@@ -117,13 +128,12 @@ export class StepWriter {
 	}
 
 	/** Fail once without allowing later ACP events to mutate the published result. */
-	fail(reason: "aborted" | "error", message: string): void {
+	fail(result: FinalizeResult): void {
 		if (this.done) return;
 		this.#endText();
 		this.#endThinking();
-		this.output.stopReason = reason;
-		this.output.errorMessage = message;
-		this.#stream.push({ type: "error", reason, error: this.output });
+		applyFinalizeResult(this.output, result);
+		this.#stream.push({ type: "error", reason: result.stopReason, error: this.output });
 	}
 
 	#endText(): void {

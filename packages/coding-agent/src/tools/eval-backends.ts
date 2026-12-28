@@ -23,6 +23,7 @@ export function resolveAdvertisedEvalBackends(session: ToolSession): EvalBackend
 	const availability = getCachedPythonKernelAvailability(
 		session.cwd,
 		cfgPythonInterpreter.get(session.settings)?.trim() || undefined,
+		session.settings,
 	);
 	return { python: availability?.ok !== false, js: allowed.js };
 }

@@ -39,30 +39,12 @@ async function makeRuntimeWithOnnxInstallScript(): Promise<string> {
 }
 
 describe("tiny runtime CUDA provider repair", () => {
-	it("runs onnxruntime-node's cuda12 installer when compiled runtime sidecars are missing", async () => {
+	it.each(["cuda", "auto", "gpu"] as const)("installs cuda12 provider files for %s", async device => {
 		if (process.platform !== "linux" || process.arch !== "x64") return;
 		const runtimeDir = await makeRuntimeWithOnnxInstallScript();
-
-		await ensureOnnxRuntimeCudaProviders(runtimeDir, "cuda");
-
-		const binDir = path.join(runtimeDir, "node_modules", "onnxruntime-node", "bin", "napi-v6", "linux", "x64");
-		for (const file of CUDA_PROVIDER_FILES) {
-			expect(await Bun.file(path.join(binDir, file)).exists()).toBe(true);
-		}
-	});
-
-	it("repairs CUDA sidecars for generic accelerated device requests", async () => {
-		if (process.platform !== "linux" || process.arch !== "x64") return;
-		for (const device of ["auto", "gpu"] as const) {
-			const runtimeDir = await makeRuntimeWithOnnxInstallScript();
-
-			await ensureOnnxRuntimeCudaProviders(runtimeDir, device);
-
-			const binDir = path.join(runtimeDir, "node_modules", "onnxruntime-node", "bin", "napi-v6", "linux", "x64");
-			for (const file of CUDA_PROVIDER_FILES) {
-				expect(await Bun.file(path.join(binDir, file)).exists()).toBe(true);
-			}
-		}
+		await ensureOnnxRuntimeCudaProviders(runtimeDir, device);
+		const binDir = path.join(runtimeDir, "node_modules/onnxruntime-node/bin/napi-v6/linux/x64");
+		for (const file of CUDA_PROVIDER_FILES) expect(await Bun.file(path.join(binDir, file)).exists()).toBe(true);
 	});
 
 	it("reports CUDA device visibility failures after provider sidecars exist", async () => {
@@ -84,14 +66,7 @@ describe("tiny runtime CUDA provider repair", () => {
 
 	it("surfaces a deferred sidecar install failure through the CUDA diagnostics helper", async () => {
 		if (process.platform !== "linux" || process.arch !== "x64") return;
-		const runtimeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-tiny-runtime-install-"));
-		tempDirs.push(runtimeDir);
-		const packageDir = path.join(runtimeDir, "node_modules", "onnxruntime-node");
-		await Bun.write(
-			path.join(packageDir, "package.json"),
-			JSON.stringify({ name: "onnxruntime-node", version: "1.24.3", main: "dist/index.js" }),
-		);
-		await Bun.write(path.join(packageDir, "dist", "index.js"), "module.exports = {};\n");
+		const runtimeDir = await makeRuntimeWithOnnxInstallScript();
 
 		const diagnostic = await formatOnnxRuntimeCudaDiagnostics(
 			{

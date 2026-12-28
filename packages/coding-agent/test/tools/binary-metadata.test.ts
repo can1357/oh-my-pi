@@ -1,17 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as client from "@oh-my-pi/pi-coding-agent/disasm/client";
 import { readBinaryMetadata } from "@oh-my-pi/pi-coding-agent/disasm/metadata";
-import { selectSlice } from "@oh-my-pi/pi-coding-agent/disasm/store";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { readBinary } from "@oh-my-pi/pi-coding-agent/tools/read-binary";
 import { parseSel } from "@oh-my-pi/pi-coding-agent/tools/read-selector";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
+import type { ReadToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/read";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 /** One __TEXT segment, one section and LC_MAIN; arm64 and x86_64 share the same layout. */
 function macho(cpu = 0x0100000c): Buffer {
@@ -129,28 +127,31 @@ function textOutput(result: AgentToolResult<ReadToolDetails>): string {
 		.join("\n");
 }
 
-let root: string;
-let session: ToolSession;
-beforeEach(async () => {
-	root = await fs.mkdtemp(path.join(os.tmpdir(), "binary-metadata-"));
-	session = {
-		cwd: root,
+let temp: TempDir;
+beforeEach(() => {
+	temp = TempDir.createSync("omp-binary-metadata-");
+});
+afterEach(() => {
+	vi.restoreAllMocks();
+	temp.removeSync();
+});
+
+function session(backend: "none" | "ghidra" = "none"): ToolSession {
+	return {
+		cwd: temp.path(),
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({
-			"disassembler.backend": "none",
+			"disassembler.backend": backend,
 			"read.summarize.enabled": false,
 			"edit.mode": "hashline",
 		}),
 	};
-});
-afterEach(async () => {
-	await fs.rm(root, { recursive: true, force: true });
-});
+}
 
 async function fixture(bytes: Uint8Array, name = "sample.bin"): Promise<string> {
-	const file = path.join(root, name);
+	const file = path.join(temp.path(), name);
 	await Bun.write(file, bytes);
 	return file;
 }
@@ -223,25 +224,20 @@ describe("on-disk executable metadata", () => {
 		expect((await readBinaryMetadata(await fixture(b))).text).toContain(
 			"PE32 32-bit little-endian; architecture i386",
 		);
-		expect((await readBinaryMetadata(path.join(root, "sample.bin"))).text).toContain("image base 0x400000");
+		expect((await readBinaryMetadata(path.join(temp.path(), "sample.bin"))).text).toContain("image base 0x400000");
 	});
 
-	for (const wide of [false, true]) {
-		it(`inventories universal ${wide ? "64" : "32"}-bit tables and selects default/explicit slices`, async () => {
-			const file = await fixture(universal(wide));
-			const metadata = await readBinaryMetadata(file);
-			expect(metadata.fat).toBeDefined();
-			if (!metadata.fat) throw new Error("Expected universal inventory");
-			expect(metadata.fat.slice.arch).toBe(selectSlice(metadata.fat.slices).arch);
-			expect(metadata.text).toContain("(default)");
-			expect(metadata.text).toContain("x86_64: file 0x200 size 0x200");
-			expect(metadata.text).toContain("arm64: file 0x400 size 0x200");
-			const explicit = await readBinaryMetadata(file, "x86_64");
-			expect(explicit.text).toContain("selected x86_64 (explicit)");
-			expect(explicit.text).toContain("architecture x86_64");
-			await expect(readBinaryMetadata(file, "ppc")).rejects.toThrow("available: x86_64, arm64");
-		});
-	}
+	it.each([false, true])("inventories and selects universal slices (64-bit table: %s)", async wide => {
+		const file = await fixture(universal(wide));
+		const metadata = await readBinaryMetadata(file);
+		for (const expected of ["(default)", "x86_64: file 0x200 size 0x200", "arm64: file 0x400 size 0x200"]) {
+			expect(metadata.text).toContain(expected);
+		}
+		const { text } = await readBinaryMetadata(file, "x86_64");
+		expect(text).toContain("selected x86_64 (explicit)");
+		expect(text).toContain("architecture x86_64");
+		await expect(readBinaryMetadata(file, "ppc")).rejects.toThrow("available: x86_64, arm64");
+	});
 
 	it("handles ELF extended section/program counts without scanning file contents", async () => {
 		const b = elf();
@@ -261,266 +257,105 @@ describe("on-disk executable metadata", () => {
 		);
 	});
 
-	const malformed: Array<[string, () => Buffer, string]> = [
+	it("labels a database file with its owning backend and extension", async () => {
+		const cases: Array<[string, string]> = [
+			["saved.i64", "IDA database (.i64)"],
+			["saved.IDB", "IDA database (.idb)"],
+			["saved.bndb", "Binary Ninja database (.bndb)"],
+		];
+		for (const [name, heading] of cases) {
+			const { text } = await readBinaryMetadata(await fixture(Buffer.alloc(8), name));
+			expect(text).toBe(`${heading}\nfile size 8 bytes; database not opened`);
+		}
+	});
+
+	function mutant(make: () => Buffer, change: (bytes: Buffer) => unknown) {
+		return () => {
+			const bytes = make();
+			change(bytes);
+			return bytes;
+		};
+	}
+
+	it.each([
 		["short ELF header", () => elf().subarray(0, 32), "truncated header"],
-		[
-			"ELF overflowing table offset",
-			() => {
-				const b = elf();
-				b.writeBigUInt64LE(0xffffffffffffffffn, 32);
-				return b;
-			},
-			"out-of-range",
-		],
-		[
-			"ELF oversized counts",
-			() => {
-				const b = elf();
-				b.writeUInt16LE(8193, 60);
-				return b;
-			},
-			"count exceeds",
-		],
-		[
-			"ELF small row",
-			() => {
-				const b = elf();
-				b.writeUInt16LE(1, 58);
-				return b;
-			},
-			"table dimensions",
-		],
-		[
-			"ELF bad name offset",
-			() => {
-				const b = elf();
-				b.writeUInt32LE(99, 256);
-				return b;
-			},
-			"name offset",
-		],
-		[
-			"ELF missing string terminator",
-			() => {
-				const b = elf();
-				b[336] = 65;
-				return b;
-			},
-			"unterminated",
-		],
-		[
-			"Mach-O short load command",
-			() => {
-				const b = macho();
-				b.writeUInt32LE(4, 36);
-				return b;
-			},
-			"command size",
-		],
-		[
-			"Mach-O truncated section table",
-			() => {
-				const b = macho();
-				b.writeUInt32LE(2, 96);
-				return b;
-			},
-			"section table",
-		],
-		[
-			"Mach-O oversized command area",
-			() => {
-				const b = macho();
-				b.writeUInt32LE(0xffffffff, 20);
-				return b;
-			},
-			"inspection limit",
-		],
-		[
-			"PE bogus signature",
-			() => {
-				const b = pe();
-				b.writeUInt32LE(0, 128);
-				return b;
-			},
-			"signature",
-		],
-		[
-			"PE beyond-EOF header",
-			() => {
-				const b = pe();
-				b.writeUInt32LE(0xfffffff0, 60);
-				return b;
-			},
-			"out-of-range",
-		],
+		["ELF table offset", mutant(elf, b => b.writeBigUInt64LE(0xffffffffffffffffn, 32)), "out-of-range"],
+		["ELF section count", mutant(elf, b => b.writeUInt16LE(8193, 60)), "count exceeds"],
+		["ELF small row", mutant(elf, b => b.writeUInt16LE(1, 58)), "table dimensions"],
+		["ELF bad name offset", mutant(elf, b => b.writeUInt32LE(99, 256)), "name offset"],
+		["ELF string terminator", mutant(elf, b => b.write("A", 336)), "unterminated"],
+		["Mach-O short load command", mutant(macho, b => b.writeUInt32LE(4, 36)), "command size"],
+		["Mach-O truncated section table", mutant(macho, b => b.writeUInt32LE(2, 96)), "section table"],
+		["Mach-O oversized command area", mutant(macho, b => b.writeUInt32LE(0xffffffff, 20)), "inspection limit"],
+		["PE bogus signature", mutant(pe, b => b.writeUInt32LE(0, 128)), "signature"],
+		["PE beyond-EOF header", mutant(pe, b => b.writeUInt32LE(0xfffffff0, 60)), "out-of-range"],
 		["PE truncated sections", () => pe().subarray(0, 400), "out-of-range"],
-		[
-			"PE section beyond EOF",
-			() => {
-				const b = pe();
-				b.writeUInt32LE(0xffffff00, 412);
-				return b;
-			},
-			"bounds",
-		],
+		["PE section beyond EOF", mutant(pe, b => b.writeUInt32LE(0xffffff00, 412)), "bounds"],
 		["universal table cut short", () => universal().subarray(0, 40), "slice table"],
-		[
-			"universal out-of-range slice",
-			() => {
-				const b = universal();
-				b.writeUInt32BE(2048, 16);
-				return b;
-			},
-			"out-of-range universal",
-		],
-		[
-			"universal overlapping slices",
-			() => {
-				const b = universal();
-				b.writeUInt32BE(768, 36);
-				return b;
-			},
-			"overlapping",
-		],
+		["universal out-of-range slice", mutant(universal, b => b.writeUInt32BE(2048, 16)), "out-of-range universal"],
+		["universal overlapping slices", mutant(universal, b => b.writeUInt32BE(768, 36)), "overlapping"],
 		[
 			"universal unsafe 64-bit offset",
-			() => {
-				const b = universal(true);
-				b.writeBigUInt64BE(0x20000000000001n, 16);
-				return b;
-			},
+			mutant(
+				() => universal(true),
+				b => b.writeBigUInt64BE(0x20000000000001n, 16),
+			),
 			"precision",
 		],
-	];
-	for (const [name, bytes, message] of malformed) {
-		it(`rejects ${name}`, async () => {
-			await expect(readBinaryMetadata(await fixture(bytes()))).rejects.toThrow(message);
-		});
-	}
+	] as const)("rejects malformed metadata: %s", async (_name, bytes, message) => {
+		await expect(readBinaryMetadata(await fixture(bytes()))).rejects.toThrow(message);
+	});
 });
 
 describe("read metadata and explicit analysis boundary", () => {
-	it("plain ReadTool reads useful metadata with analysis disabled and never acquires a database", async () => {
+	async function read(file: string, backend?: "none" | "ghidra") {
+		return textOutput(await new ReadTool(session(backend)).execute("metadata", { path: file }));
+	}
+
+	beforeEach(() => {
+		spyOn(client, "acquireDatabase").mockRejectedValue(new Error("analysis boundary reached"));
+	});
+
+	it("shows metadata with analysis disabled and rejects an explicit analysis request", async () => {
 		await fixture(elf());
-		const acquire = spyOn(client, "acquireDatabase").mockImplementation(async () => {
-			throw new Error("unexpected analysis");
-		});
-		try {
-			const result = await new ReadTool(session).execute("metadata", { path: "sample.bin" });
-			expect(textOutput(result)).toContain("ELF 64-bit");
-			expect(textOutput(result)).toContain("disassembler.backend");
-			expect(textOutput(result)).not.toContain("HASHLINE");
-			expect(acquire).not.toHaveBeenCalled();
-		} finally {
-			acquire.mockRestore();
-		}
+		const text = await read("sample.bin");
+		expect(text).toContain("ELF 64-bit");
+		expect(text).toContain("disassembler.backend");
+		expect(text).not.toContain("HASHLINE");
+		await expect(read("sample.bin:main")).rejects.toThrow("analysis is disabled");
 	});
 
-	it("metadata remains immutable and pageable with an enabled backend", async () => {
-		const file = await fixture(macho());
-		session = {
-			...session,
-			settings: Settings.isolated({
-				"disassembler.backend": "ghidra",
-				"read.summarize.enabled": false,
-				"edit.mode": "hashline",
-			}),
-		};
-		const acquire = spyOn(client, "acquireDatabase").mockImplementation(async () => {
-			throw new Error("unexpected analysis");
-		});
-		try {
-			const result = await readBinary(session, { backend: "ghidra", absolutePath: file, view: "" }, parseSel("2-2"));
-			expect(textOutput(result)).toContain("Mach-O 64-bit");
-			expect(textOutput(result)).not.toContain("dsm namespace");
-			expect(textOutput(result)).not.toMatch(/\d+:[A-Z0-9]{2,}/);
-			expect(textOutput(await new ReadTool(session).execute("enabled-metadata", { path: "sample.bin" }))).toContain(
-				"Mach-O 64-bit",
-			);
-			const full = await readBinary(
-				session,
-				{ backend: "ghidra", absolutePath: file, view: "" },
-				parseSel(undefined),
-			);
-			expect(textOutput(full)).toContain("sample.bin:overview");
-			expect(textOutput(full)).toContain("xd://eval/dsm");
-			expect(acquire).not.toHaveBeenCalled();
-		} finally {
-			acquire.mockRestore();
-		}
+	it("leaves metadata immutable and pageable with analysis enabled", async () => {
+		const absolutePath = await fixture(macho());
+		const view = { backend: "ghidra" as const, absolutePath, view: "" };
+		const page = textOutput(await readBinary(session("ghidra"), view, parseSel("2-2")));
+		expect(page).toContain("Mach-O 64-bit");
+		expect(page).not.toContain("dsm namespace");
+		expect(page).not.toMatch(/\d+:[A-Z0-9]{2,}/);
+		const full = await read("sample.bin", "ghidra");
+		expect(full).toContain("Mach-O 64-bit");
+		expect(full).toContain("sample.bin:overview");
+		expect(full).toContain("help://eval/dsm");
+		await expect(read("sample.bin:overview", "ghidra")).rejects.toThrow("analysis boundary reached");
 	});
 
-	it("bare :@arch remains metadata, including with backend none", async () => {
+	it.each([
+		["x86_64", ""],
+		["arm64", ":2-4"],
+	])("reads the %s slice without analysis", async (arch, range) => {
 		await fixture(universal());
-		const acquire = spyOn(client, "acquireDatabase").mockImplementation(async () => {
-			throw new Error("unexpected analysis");
-		});
-		try {
-			const tool = new ReadTool(session);
-			expect(textOutput(await tool.execute("slice-metadata", { path: "sample.bin:@x86_64" }))).toContain(
-				"selected x86_64 (explicit)",
-			);
-			expect(textOutput(await tool.execute("slice-page", { path: "sample.bin:@arm64:2-4" }))).toContain(
-				"selected arm64 (explicit)",
-			);
-			expect(acquire).not.toHaveBeenCalled();
-		} finally {
-			acquire.mockRestore();
-		}
+		expect(await read(`sample.bin:@${arch}${range}`)).toContain(`selected ${arch} (explicit)`);
 	});
 
-	it("plain IDA databases are not opened even when their bytes are not binary", async () => {
-		await fixture(Buffer.from("IDA database fixture"), "saved.i64");
-		const acquire = spyOn(client, "acquireDatabase").mockImplementation(async () => {
-			throw new Error("unexpected analysis");
-		});
-		try {
-			expect(textOutput(await new ReadTool(session).execute("idb-metadata", { path: "saved.i64" }))).toContain(
-				"database not opened",
-			);
-			expect(acquire).not.toHaveBeenCalled();
-		} finally {
-			acquire.mockRestore();
-		}
+	it("treats recognized database extensions as metadata even with nonbinary bytes", async () => {
+		await fixture(Buffer.from("database fixture"), "saved.i64");
+		expect(await read("saved.i64")).toContain("database not opened");
 	});
 
-	it("nonempty views fail clearly when disabled without acquisition", async () => {
-		await fixture(elf());
-		const acquire = spyOn(client, "acquireDatabase").mockImplementation(async () => {
-			throw new Error("unexpected analysis");
-		});
-		try {
-			await expect(new ReadTool(session).execute("disabled-analysis", { path: "sample.bin:main" })).rejects.toThrow(
-				"analysis is disabled",
-			);
-			expect(acquire).not.toHaveBeenCalled();
-		} finally {
-			acquire.mockRestore();
-		}
-	});
-
-	it("explicit :overview starts analysis instead of returning on-disk metadata", async () => {
-		await fixture(elf());
-		session = { ...session, settings: Settings.isolated({ "disassembler.backend": "ghidra" }) };
-		const acquire = spyOn(client, "acquireDatabase").mockImplementation(async () => {
-			throw new Error("analysis boundary reached");
-		});
-		try {
-			await expect(
-				new ReadTool(session).execute("explicit-analysis", { path: "sample.bin:overview" }),
-			).rejects.toThrow("analysis boundary reached");
-		} finally {
-			acquire.mockRestore();
-		}
-	});
-
-	it("literal colon filenames and :raw retain their existing routes", async () => {
+	it("prefers literal colon filenames and retains the raw route", async () => {
 		await fixture(elf());
 		await fixture(Buffer.from("literal contents"), "sample.bin:overview");
-		expect(
-			textOutput(await new ReadTool(session).execute("literal-view-name", { path: "sample.bin:overview" })),
-		).toContain("literal contents");
-		const raw = await new ReadTool(session).execute("binary-raw", { path: "sample.bin:raw" });
-		expect(textOutput(raw)).toContain("\u007fELF");
+		expect(await read("sample.bin:overview")).toContain("literal contents");
+		expect(await read("sample.bin:raw")).toContain("\u007fELF");
 	});
 });

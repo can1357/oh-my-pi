@@ -19,23 +19,30 @@ afterEach(async () => {
 	await fs.rm(temporaryRoot, { recursive: true, force: true });
 });
 
+const openStore = () => SecurityStore.open(repositoryRoot, { stateRoot: path.join(temporaryRoot, "state") });
+const importGeneric = (scanId: string, createdAt: string) =>
+	importSarifFile(path.join(FIXTURE_ROOT, "generic-results.sarif"), {
+		repositoryRoot,
+		createScanId: () => scanId,
+		createdAt,
+	});
+const writeJson = (dir: string, name: string, value: unknown) => Bun.write(path.join(dir, name), JSON.stringify(value));
+
 describe("security importers and store", () => {
 	test("Codex and generic SARIF producers normalize into one store", async () => {
-		const store = await SecurityStore.open(repositoryRoot, { stateRoot: path.join(temporaryRoot, "state") });
+		const store = await openStore();
 		const codex = await importCodexSecurityBundle(path.join(FIXTURE_ROOT, "codex-security-completed"), {
 			repositoryRoot,
 			createScanId: () => "secscan_codexfixture",
 			createdAt: "2026-07-29T00:00:00.000Z",
 		});
-		const sarif = await importSarifFile(path.join(FIXTURE_ROOT, "generic-results.sarif"), {
-			repositoryRoot,
-			createScanId: () => "secscan_sariffixture",
-			createdAt: "2026-07-29T00:01:00.000Z",
-		});
+		const sarif = await importGeneric("secscan_sariffixture", "2026-07-29T00:01:00.000Z");
 		await store.putBundle(codex);
 		await store.putBundle(sarif);
-		const scans = await store.listScans();
-		expect(scans.map(scan => scan.id).sort()).toEqual(["secscan_codexfixture", "secscan_sariffixture"]);
+		expect((await store.listScans()).map(scan => scan.id).sort()).toEqual([
+			"secscan_codexfixture",
+			"secscan_sariffixture",
+		]);
 		expect((await store.getBundle("secscan_codexfixture"))?.findings).toHaveLength(1);
 		expect((await store.getBundle("secscan_sariffixture"))?.findings).toHaveLength(2);
 		expect(codex.scan.producer.kind).toBe("codex-security-bundle");
@@ -46,37 +53,28 @@ describe("security importers and store", () => {
 		const bundleRoot = path.join(temporaryRoot, "codex-outside");
 		await fs.mkdir(bundleRoot);
 		await Promise.all([
-			Bun.write(
-				path.join(bundleRoot, "scan-manifest.json"),
-				JSON.stringify({
-					documentType: "codex-security.scan-manifest",
-					schemaVersion: "1.0",
-					scan: { id: "scan-outside", producer: { name: "fixture" }, status: "completed" },
-				}),
-			),
-			Bun.write(
-				path.join(bundleRoot, "findings.json"),
-				JSON.stringify({
-					documentType: "codex-security.findings",
-					schemaVersion: "1.0",
-					scanId: "scan-outside",
-					findings: [
-						{
-							findingId: "finding-outside",
-							ruleId: "path.traversal",
-							locations: [{ path: "../outside.ts", startLine: 1 }],
-						},
-					],
-				}),
-			),
-			Bun.write(
-				path.join(bundleRoot, "coverage.json"),
-				JSON.stringify({
-					documentType: "codex-security.coverage",
-					schemaVersion: "1.0",
-					scanId: "scan-outside",
-				}),
-			),
+			writeJson(bundleRoot, "scan-manifest.json", {
+				documentType: "codex-security.scan-manifest",
+				schemaVersion: "1.0",
+				scan: { id: "scan-outside", producer: { name: "fixture" }, status: "completed" },
+			}),
+			writeJson(bundleRoot, "findings.json", {
+				documentType: "codex-security.findings",
+				schemaVersion: "1.0",
+				scanId: "scan-outside",
+				findings: [
+					{
+						findingId: "finding-outside",
+						ruleId: "path.traversal",
+						locations: [{ path: "../outside.ts", startLine: 1 }],
+					},
+				],
+			}),
+			writeJson(bundleRoot, "coverage.json", {
+				documentType: "codex-security.coverage",
+				schemaVersion: "1.0",
+				scanId: "scan-outside",
+			}),
 		]);
 		await expect(importCodexSecurityBundle(bundleRoot, { repositoryRoot })).rejects.toThrow(
 			"locations must be repository-relative",
@@ -115,14 +113,10 @@ describe("security importers and store", () => {
 	});
 
 	test("serializes concurrent index updates without losing scans", async () => {
-		const store = await SecurityStore.open(repositoryRoot, { stateRoot: path.join(temporaryRoot, "state") });
+		const store = await openStore();
 		const bundles = await Promise.all(
 			["one", "two", "three"].map((suffix, index) =>
-				importSarifFile(path.join(FIXTURE_ROOT, "generic-results.sarif"), {
-					repositoryRoot,
-					createScanId: () => `secscan_concurrent${suffix}`,
-					createdAt: `2026-07-29T00:0${index}:00.000Z`,
-				}),
+				importGeneric(`secscan_concurrent${suffix}`, `2026-07-29T00:0${index}:00.000Z`),
 			),
 		);
 		await Promise.all(bundles.map(bundle => store.putBundle(bundle)));
@@ -134,8 +128,7 @@ describe("security importers and store", () => {
 	});
 
 	test("store files remain outside the repository and private", async () => {
-		const stateRoot = path.join(temporaryRoot, "state");
-		const store = await SecurityStore.open(repositoryRoot, { stateRoot });
+		const store = await openStore();
 		expect(store.projectDirectory.startsWith(repositoryRoot)).toBeFalse();
 		if (process.platform !== "win32") {
 			const mode = (await fs.stat(store.projectDirectory)).mode & 0o777;

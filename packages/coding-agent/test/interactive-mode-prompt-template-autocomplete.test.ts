@@ -1,192 +1,96 @@
 /**
- * Issue #2462: prompt templates discovered from `cwd/.omp/prompts/` were never
- * surfaced in the slash-command autocomplete picker. The runtime expansion in
- * `AgentSession.prompt()` worked, but `InteractiveMode.refreshSlashCommandState`
- * never passed `session.promptTemplates` into the autocomplete provider.
+ * Issue #2462: prompt templates discovered from `cwd/.omp/prompts/` were never surfaced in the
+ * slash-command autocomplete picker; `refreshSlashCommandState` must pass `session.promptTemplates`.
  */
-
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as os from "node:os";
-import * as path from "node:path";
-import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { type Api, Effort, type Model } from "@oh-my-pi/pi-ai";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { AutocompleteProvider } from "@oh-my-pi/pi-tui";
-import { TempDir } from "@oh-my-pi/pi-utils";
-
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { logger } from "@oh-my-pi/pi-utils";
+import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
 
-function makeTool(name: string): AgentTool {
-	return {
-		name,
-		label: name,
-		description: `Fake ${name}`,
-		parameters: type({}),
-		async execute() {
-			return { content: [{ type: "text" as const, text: "ok" }] };
+/** Wrap `current` like a well-behaved extension: add items for `##`, delegate everything else. */
+function makeWrappingFactory(tag: string): (current: AutocompleteProvider) => AutocompleteProvider {
+	return current => ({
+		async getSuggestions(lines, cursorLine, cursorCol) {
+			const line = lines[cursorLine] ?? "";
+			if (!line.startsWith("##")) return current.getSuggestions(lines, cursorLine, cursorCol);
+			const base = await current.getSuggestions(lines, cursorLine, cursorCol);
+			return { items: [...(base?.items ?? []), { value: tag, label: tag }], prefix: base?.prefix ?? line };
 		},
-	};
+		applyCompletion: (...args) => current.applyCompletion(...args),
+	});
+}
+
+function template(name: string): PromptTemplate {
+	return { name, description: `${name} (project)`, content: "body", source: "(project)" };
+}
+
+async function items(provider: AutocompleteProvider | undefined, query: string) {
+	return (await provider!.getSuggestions([query], 0, query.length))?.items ?? [];
+}
+
+async function values(provider: AutocompleteProvider | undefined, query: string): Promise<string[]> {
+	return (await items(provider, query)).map(item => item.value);
 }
 
 describe("InteractiveMode prompt-template autocomplete (#2462)", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let registry: ModelRegistry;
-	let model: Model<Api>;
-	let tools: AgentTool[];
-	let originalHome: string | undefined;
-	let mode: InteractiveMode | undefined;
-	let session: AgentSession | undefined;
-
-	beforeAll(async () => {
-		initTheme();
-		resetSettingsForTest();
-		// One empty temp dir doubles as the project cwd and the (isolated) home
-		// directory. Pointing $HOME here keeps `refreshSlashCommandState`'s capability
-		// scan off the real home dir — that scan was the per-test latency and a source
-		// of nondeterminism (it picked up whatever slash commands / plugins happened to
-		// live in the developer's or CI's home).
-		tempDir = TempDir.createSync("@pi-prompt-template-autocomplete-");
-		originalHome = process.env.HOME;
-		process.env.HOME = tempDir.path();
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		cfgStartupQuiet.set(Settings.instance, true);
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		// ModelRegistry (bundled-model load) and the resolved model are immutable across
-		// these tests, so build them once rather than per test.
-		registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-		model = modelOrThrow(registry, "claude-sonnet-4-5");
-		tools = [makeTool("read")];
-	});
-
-	beforeEach(() => {
-		// Re-assert the home seam each test (afterEach's restoreAllMocks clears it).
-		// os.homedir() is what the capability loader reads to locate user-level slash
-		// commands; aiming it at the empty temp home makes discovery fast and
-		// deterministic regardless of the real home's contents.
-		vi.spyOn(os, "homedir").mockReturnValue(tempDir.path());
-	});
+	const originalHome = process.env.HOME;
+	let h: ModeHarness | undefined;
 
 	afterEach(async () => {
-		vi.restoreAllMocks();
-		mode?.stop();
-		await session?.dispose();
-		mode = undefined;
-		session = undefined;
-	});
-
-	afterAll(() => {
-		authStorage?.close();
+		await h?.dispose();
+		h = undefined;
 		if (originalHome === undefined) delete process.env.HOME;
 		else process.env.HOME = originalHome;
-		tempDir?.removeSync();
-		resetSettingsForTest();
 	});
 
-	function modelOrThrow(registry: ModelRegistry, id: string): Model<Api> {
-		const model = registry.find("anthropic", id);
-		if (!model) throw new Error(`Expected anthropic model ${id} to exist`);
-		return model;
-	}
-
-	function createHarness(templates: PromptTemplate[]): { mode: InteractiveMode; session: AgentSession } {
-		// SessionManager and AgentSession can't be shared: AgentSession.dispose() closes
-		// its SessionManager, so each test gets a fresh pair. They're cheap (in-memory)
-		// next to the hoisted ModelRegistry/AuthStorage/temp-dir setup.
-		const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), `active-${Bun.nanoseconds()}`));
-		const created = new AgentSession({
-			agent: new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["Test"],
-					tools,
-					messages: [],
-					thinkingLevel: Effort.Medium,
-				},
-			}),
-			sessionManager: manager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: registry,
-			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-			promptTemplates: templates,
-		});
-		const createdMode = new InteractiveMode(created, "test");
-		session = created;
-		mode = createdMode;
-		return { mode: createdMode, session: created };
-	}
-
-	function captureAutocompleteProvider(target: InteractiveMode): { current: AutocompleteProvider | undefined } {
-		const slot: { current: AutocompleteProvider | undefined } = { current: undefined };
-		vi.spyOn(target.editor, "setAutocompleteProvider").mockImplementation(provider => {
-			slot.current = provider;
-		});
-		return slot;
-	}
-
-	async function fetchSlashSuggestions(provider: AutocompleteProvider, query: string): Promise<string[]> {
-		const result = await provider.getSuggestions([query], 0, query.length);
-		if (!result) return [];
-		return result.items.map(item => item.value);
-	}
-
-	async function fetchSlashItems(provider: AutocompleteProvider, query: string) {
-		const result = await provider.getSuggestions([query], 0, query.length);
-		return result?.items ?? [];
-	}
-
-	it("includes discovered prompt templates in slash-command autocomplete", async () => {
-		const created = createHarness([
-			{
-				name: "review",
-				description: "Review code for bugs (project)",
-				content: "Please review the following code:\n",
-				source: "(project)",
+	/** A mode whose composer provider lands in `slot`; the temp dir is cwd and home so the capability scan stays off the real home. */
+	async function setup(promptTemplates: PromptTemplate[] = []) {
+		h = await createModeHarness({
+			setup: ({ dir, authStorage }) => {
+				process.env.HOME = dir;
+				vi.spyOn(os, "homedir").mockReturnValue(dir);
+				cfgStartupQuiet.set(Settings.instance, true);
+				authStorage.keys.setRuntime("anthropic", "test-key");
 			},
-		]);
-		const slot = captureAutocompleteProvider(created.mode);
+			session: () => ({ promptTemplates }),
+		});
+		const slot: { current: AutocompleteProvider | undefined } = { current: undefined };
+		// The mode hands the composer its own provider (with inline hints); the composer's type is narrower.
+		vi.spyOn(h.mode.composer, "setAutocomplete").mockImplementation(provider => {
+			slot.current = provider as AutocompleteProvider | undefined;
+		});
+		return { ...h, slot };
+	}
 
-		await created.mode.refreshSlashCommandState(tempDir.path());
+	it("lists discovered templates, except those colliding with a builtin command or alias", async () => {
+		const { mode, dir, slot } = await setup([template("review"), template("exit"), template("models")]);
+		await mode.refreshSlashCommandState(dir);
 
-		const provider = slot.current;
-		expect(provider).toBeDefined();
-
-		// Empty `/` shows the full menu.
-		const all = await fetchSlashSuggestions(provider!, "/");
-		expect(all).toContain("review");
-
-		// Fuzzy prefix `/rev` also surfaces the template.
-		const prefixMatches = await fetchSlashSuggestions(provider!, "/rev");
-		expect(prefixMatches).toContain("review");
+		expect(await values(slot.current, "/")).toContain("review");
+		expect(await values(slot.current, "/rev")).toContain("review");
+		// `/exit` is builtin and `/models` an alias of `/model`: one row each.
+		expect((await values(slot.current, "/exit")).filter(name => name === "exit")).toHaveLength(1);
+		expect((await values(slot.current, "/models")).filter(name => name === "models")).toHaveLength(1);
 	});
 
-	it("shows session-backed builtin status descriptions in slash-command autocomplete", async () => {
-		const created = createHarness([]);
-		const providerSlot = captureAutocompleteProvider(created.mode);
+	it("shows session-backed builtin status descriptions", async () => {
+		const { mode, session, dir, slot, model, modelRegistry } = await setup();
+		await mode.refreshSlashCommandState(dir);
+		const describeSwitch = async () =>
+			(await items(slot.current, "/switch")).find(item => item.value === "switch")?.description;
+		expect(await describeSwitch()).toBe(`Model: anthropic/${model.id}`);
 
-		await created.mode.refreshSlashCommandState(tempDir.path());
-		const offFast = (await fetchSlashItems(providerSlot.current!, "/fast")).find(item => item.value === "fast");
-		expect(offFast?.description).toBe("Fast: off");
-
-		created.session.setFastMode(true);
-		const onFast = (await fetchSlashItems(providerSlot.current!, "/fast")).find(item => item.value === "fast");
-		expect(onFast?.description).toBe("Fast: on");
+		await session.setModelTemporary(modelRegistry.find("anthropic", "claude-opus-4-5")!);
+		expect(await describeSwitch()).toBe("Model: anthropic/claude-opus-4-5");
 	});
 
 	it("normalizes file-command hints before autocomplete renders them", async () => {
-		const created = createHarness([]);
-		const providerSlot = captureAutocompleteProvider(created.mode);
-
-		await created.mode.refreshSlashCommandState(tempDir.path(), [
+		const { mode, dir, slot } = await setup();
+		await mode.refreshSlashCommandState(dir, [
 			{
 				name: "git-sync",
 				description: "Sync branches",
@@ -196,56 +100,40 @@ describe("InteractiveMode prompt-template autocomplete (#2462)", () => {
 			},
 		]);
 
-		const provider = providerSlot.current;
-		expect(provider).toBeDefined();
-		const item = (await fetchSlashItems(provider!, "/git-sync")).find(candidate => candidate.value === "git-sync");
-		const inlineHint = provider!.getInlineHint?.(["/git-sync "], 0, "/git-sync ".length);
-
+		const item = (await items(slot.current, "/git-sync")).find(candidate => candidate.value === "git-sync");
+		const inlineHint = slot.current!.getInlineHint?.(["/git-sync "], 0, "/git-sync ".length);
 		expect(item?.description).toContain("[next] - Sync branches");
 		expect(item?.description).not.toMatch(/[\t\r\n]/);
 		expect(inlineHint).toContain("[next]");
 		expect(inlineHint).not.toMatch(/[\t\r\n]/);
 	});
 
-	it("does not duplicate templates whose names collide with builtin slash commands", async () => {
-		const created = createHarness([
-			{
-				name: "exit",
-				description: "Custom exit template (project)",
-				content: "ignored",
-				source: "(project)",
-			},
-		]);
-		const slot = captureAutocompleteProvider(created.mode);
-
-		await created.mode.refreshSlashCommandState(tempDir.path());
-
+	it("stacks extension factories on the built-in provider, before and after the first refresh", async () => {
+		const { mode, dir, slot } = await setup();
+		// session_start fires before init's first refresh: the registration lands once the base provider exists.
+		mode.addAutocompleteProvider(makeWrappingFactory("##fff-first"));
+		await mode.refreshSlashCommandState(dir);
 		const provider = slot.current;
-		expect(provider).toBeDefined();
-		const matches = await fetchSlashSuggestions(provider!, "/exit");
-		// Builtin `/exit` stays; the colliding template is filtered out so the picker
-		// shows a single entry rather than two `exit` rows.
-		expect(matches.filter(name => name === "exit")).toHaveLength(1);
+		expect(await values(provider, "##")).toContain("##fff-first");
+		expect(await values(provider, "/")).toContain("model");
+
+		mode.addAutocompleteProvider(makeWrappingFactory("##fff-second"));
+		expect(slot.current).not.toBe(provider);
+		expect(await values(slot.current, "##")).toEqual(expect.arrayContaining(["##fff-first", "##fff-second"]));
 	});
 
-	it("does not duplicate templates whose names collide with builtin slash command aliases", async () => {
-		const created = createHarness([
-			{
-				name: "models",
-				description: "Custom models template (project)",
-				content: "ignored",
-				source: "(project)",
-			},
-		]);
-		const slot = captureAutocompleteProvider(created.mode);
+	it("skips broken factories without losing core autocomplete or healthy wrappers", async () => {
+		const { mode, dir, slot } = await setup();
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		mode.addAutocompleteProvider(() => {
+			throw new Error("boom");
+		});
+		mode.addAutocompleteProvider(() => ({}) as AutocompleteProvider);
+		mode.addAutocompleteProvider(makeWrappingFactory("##healthy"));
+		await mode.refreshSlashCommandState(dir);
 
-		await created.mode.refreshSlashCommandState(tempDir.path());
-
-		const provider = slot.current;
-		expect(provider).toBeDefined();
-		const matches = await fetchSlashSuggestions(provider!, "/models");
-		// Builtin `/model` owns the `/models` alias. The colliding template is filtered
-		// out so autocomplete follows the interactive slash-command resolution path.
-		expect(matches.filter(name => name === "models")).toHaveLength(1);
+		expect(await values(slot.current, "/")).toContain("model");
+		expect(await values(slot.current, "##")).toContain("##healthy");
+		expect(warn.mock.calls.some(([message]) => String(message).includes("autocomplete provider factory"))).toBe(true);
 	});
 });

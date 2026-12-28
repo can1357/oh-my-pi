@@ -324,7 +324,9 @@ export function findBlockContextLines(
  * Build display entries for `visibleSpans` plus any off-window block-boundary
  * lines, in source order, with `{ kind: "ellipsis" }` markers inserted across
  * non-contiguous gaps. `options.lineText` lets callers substitute display text
- * (e.g. column-truncated lines) for a given line number.
+ * (e.g. column-truncated lines) for a given line number; `options.blockContext:
+ * false` leaves the boundary lines out, for rows without line numbers that could
+ * not tell them from the selection.
  */
 export function buildLineEntriesWithBlockContext(
 	fullLines: readonly string[],
@@ -332,11 +334,13 @@ export function buildLineEntriesWithBlockContext(
 	source: BlockContextSource = {},
 	options: {
 		lineText?: (lineNumber: number, sourceText: string, context: boolean) => string;
+		blockContext?: boolean;
 	} = {},
 ): LineEntry[] {
 	const spans = normalizeLineSpans(visibleSpans, fullLines.length);
 	const visible = visibleLineNumbers(spans);
-	const context = findBlockContextLines(fullLines, visible, source);
+	const context =
+		options.blockContext === false ? new Map<number, string>() : findBlockContextLines(fullLines, visible, source);
 	const allLines = new Set<number>(visible);
 	for (const lineNumber of context.keys()) allLines.add(lineNumber);
 

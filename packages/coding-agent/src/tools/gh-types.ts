@@ -1,72 +1,70 @@
-export interface GithubInput {
-	op:
-		| "repo_view"
-		| "file_read"
-		| "pr_create"
-		| "pr_checkout"
-		| "pr_push"
-		| "search_issues"
-		| "search_prs"
-		| "search_code"
-		| "search_commits"
-		| "search_repos"
-		| "run_watch";
-	repo?: string;
-	branch?: string;
-	path?: string;
-	pr?: string | string[];
-	force?: boolean;
-	forceWithLease?: boolean;
-	title?: string;
-	body?: string;
-	base?: string;
-	head?: string;
-	draft?: boolean;
-	fill?: boolean;
-	reviewer?: string[];
-	assignee?: string[];
-	label?: string[];
-	query?: string;
-	since?: string;
-	until?: string;
-	dateField?: "created" | "updated";
-	limit?: number;
-	run?: string;
-	tail?: number;
-}
+import { type } from "@oh-my-pi/omptype";
 
-// /search/<endpoint> API response shapes (subset). Used when projecting raw
-// REST results into the normalized `GhSearch*Result` shapes the formatters
-// consume. We talk to the API directly because `gh search prs`/`issues`
-// quotes multi-token positional queries (`is:"merged is:pr"`) and returns 0
-// hits — see https://github.com/cli/cli for the upstream regression.
-export interface GhApiSearchResponse<T> {
-	total_count?: number;
-	incomplete_results?: boolean;
-	items?: T[];
-}
-export interface GhApiUser {
+export const githubSchema = type({
+	op: type(
+		"'repo_view' | 'file_read' | 'pr_create' | 'pr_update' | 'pr_checkout' | 'pr_push' | 'search_issues' | 'search_prs' | 'search_code' | 'search_commits' | 'search_repos' | 'run_watch'",
+	).describe("github operation"),
+	"repo?": type("string").describe("owner/repo"),
+	"branch?": type("string").describe("branch"),
+	"path?": type("string").describe("repository-relative file or directory path (optional :start-end line range)"),
+	"pr?": type("string | string[]").describe("pr number, url, or branch"),
+	"force?": type("boolean").describe("reset existing local branch"),
+	"forceWithLease?": type("boolean").describe("force-with-lease push"),
+	"title?": type("string").describe("pr title"),
+	"body?": type("string").describe("pr body markdown"),
+	"base?": type("string").describe("pr base branch"),
+	"head?": type("string").describe("pr head branch"),
+	"draft?": type("boolean").describe("open pr as draft or toggle draft state on pr_update"),
+	"fill?": type("boolean").describe("auto-fill pr title/body from commits"),
+	"reviewer?": type("string[]").describe("reviewers"),
+	"assignee?": type("string[]").describe("assignees"),
+	"label?": type("string[]").describe("labels"),
+	"state?": type("'open' | 'closed'").describe("pr state"),
+	"query?": type("string").describe("search query"),
+	"since?": type("string").describe("lower-bound date filter"),
+	"until?": type("string").describe("upper-bound date filter"),
+	"dateField?": type("'created' | 'updated'").describe("date field"),
+	"limit?": type("number").describe("max results"),
+	"run?": type("string").describe("actions run id or url"),
+	"tail?": type("number").describe("log lines per failed job"),
+});
+
+export type GithubInput = typeof githubSchema.infer;
+
+export interface GhUser {
 	login?: string;
 	name?: string | null;
 }
-export interface GhApiLabel {
+
+export interface GhLabel {
 	name?: string;
 }
-export interface GhApiPullRequestRef {
-	merged_at?: string | null;
+
+export interface GhSearchCommitGitActor {
+	name?: string;
+	email?: string;
+	date?: string;
 }
+
+// `/search/<endpoint>` REST shapes (subset), projected into the `GhSearch*Result` shapes. We call the API directly
+// because `gh search prs|issues` quotes multi-token positional queries (`is:"merged is:pr"`) and returns 0 hits.
+export interface GhApiSearchResponse<T> {
+	total_count?: number;
+	items?: T[];
+}
+export type GhApiUser = GhUser;
+export type GhApiLabel = GhLabel;
 export interface GhApiSearchIssueItem {
 	number?: number;
 	title?: string;
 	state?: string;
-	state_reason?: string | null;
 	user?: GhApiUser | null;
 	labels?: GhApiLabel[];
 	created_at?: string;
 	updated_at?: string;
 	html_url?: string;
 	repository_url?: string;
-	pull_request?: GhApiPullRequestRef | null;
+	pull_request?: { merged_at?: string | null } | null;
 }
 export interface GhApiSearchCodeItem {
 	name?: string;
@@ -74,12 +72,7 @@ export interface GhApiSearchCodeItem {
 	sha?: string;
 	html_url?: string;
 	repository?: { full_name?: string } | null;
-	text_matches?: Array<{ fragment?: string; property?: string }>;
-}
-export interface GhApiSearchCommitGitActor {
-	name?: string;
-	email?: string;
-	date?: string;
+	text_matches?: GhSearchCodeTextMatch[];
 }
 export interface GhApiSearchCommitItem {
 	sha?: string;
@@ -87,11 +80,7 @@ export interface GhApiSearchCommitItem {
 	html_url?: string;
 	author?: GhApiUser | null;
 	committer?: GhApiUser | null;
-	commit?: {
-		author?: GhApiSearchCommitGitActor | null;
-		committer?: GhApiSearchCommitGitActor | null;
-		message?: string;
-	} | null;
+	commit?: GhSearchCommitDetail | null;
 	repository?: { full_name?: string } | null;
 }
 export interface GhApiSearchRepoItem {
@@ -111,35 +100,12 @@ export interface GhApiSearchRepoItem {
 	owner?: GhApiUser | null;
 }
 
-export interface GhUser {
-	login?: string;
-	name?: string | null;
-}
-
-export interface GhLabel {
-	name?: string;
-}
-
 export interface GhComment {
 	author?: GhUser | null;
 	body?: string;
 	createdAt?: string;
 	url?: string;
 	isMinimized?: boolean;
-	minimizedReason?: string | null;
-}
-
-export interface GhRepoTopic {
-	name?: string;
-	topic?: { name?: string };
-}
-
-export interface GhRepoLanguage {
-	name?: string;
-}
-
-export interface GhRepoBranch {
-	name?: string;
 }
 
 export interface GhRepoViewData {
@@ -147,13 +113,13 @@ export interface GhRepoViewData {
 	description?: string | null;
 	url?: string;
 	sshUrl?: string;
-	defaultBranchRef?: GhRepoBranch | null;
+	defaultBranchRef?: { name?: string } | null;
 	homepageUrl?: string | null;
 	forkCount?: number;
 	isArchived?: boolean;
 	isFork?: boolean;
-	primaryLanguage?: GhRepoLanguage | null;
-	repositoryTopics?: GhRepoTopic[];
+	primaryLanguage?: { name?: string } | null;
+	repositoryTopics?: { name?: string; topic?: { name?: string } }[];
 	stargazerCount?: number;
 	updatedAt?: string;
 	viewerPermission?: string | null;
@@ -197,14 +163,10 @@ export interface GhPrViewData extends GhIssueViewData {
 	reviewDecision?: string;
 }
 
-export interface GhPrReviewCommit {
-	oid?: string | null;
-}
-
 export interface GhPrReview {
 	author?: GhUser | null;
 	body?: string | null;
-	commit?: GhPrReviewCommit | null;
+	commit?: { oid?: string | null } | null;
 	state?: string | null;
 	submittedAt?: string | null;
 }
@@ -236,30 +198,24 @@ export interface GhPrReviewComment {
 }
 
 export interface GhBranchApiResponse {
-	commit?: {
-		sha?: string | null;
-	} | null;
+	commit?: { sha?: string | null } | null;
 }
 
-export interface GhSearchRepository {
+interface GhSearchRepository {
 	nameWithOwner?: string;
 }
 
-export interface GhSearchResult {
-	author?: GhUser | null;
-	createdAt?: string;
-	labels?: GhLabel[];
-	number?: number;
+export interface GhSearchResult extends Pick<
+	GhIssueViewData,
+	"author" | "createdAt" | "labels" | "number" | "state" | "title" | "updatedAt" | "url"
+> {
 	repository?: GhSearchRepository | null;
-	state?: string;
-	title?: string;
-	updatedAt?: string;
-	url?: string;
 }
 
 export interface GhSearchCodeTextMatch {
 	fragment?: string;
 	property?: string;
+	matches?: Array<{ text?: string; indices?: [number, number] }>;
 }
 
 export interface GhSearchCodeResult {
@@ -270,25 +226,15 @@ export interface GhSearchCodeResult {
 	url?: string;
 }
 
-export interface GhSearchCommitGitActor {
-	name?: string;
-	email?: string;
-	date?: string;
-}
-
-export interface GhSearchCommitDetail {
+interface GhSearchCommitDetail {
 	author?: GhSearchCommitGitActor | null;
 	committer?: GhSearchCommitGitActor | null;
 	message?: string;
 }
 
-export interface GhSearchCommitResult {
-	author?: GhUser | null;
-	commit?: GhSearchCommitDetail | null;
-	committer?: GhUser | null;
+export interface GhSearchCommitResult extends Pick<GhApiSearchCommitItem, "author" | "commit" | "committer" | "sha"> {
 	id?: string;
 	repository?: GhSearchRepository | null;
-	sha?: string;
 	url?: string;
 }
 
@@ -318,17 +264,12 @@ export interface GhActionsRunListResponse {
 	workflow_runs?: GhActionsRunApi[];
 }
 
-export interface GhActionsRunApi {
-	id?: number;
-	name?: string | null;
+export interface GhActionsRunApi extends Pick<GhActionsJobApi, "id" | "name" | "status" | "conclusion" | "html_url"> {
 	display_title?: string | null;
-	status?: string | null;
-	conclusion?: string | null;
 	head_branch?: string | null;
 	head_sha?: string | null;
 	created_at?: string | null;
 	updated_at?: string | null;
-	html_url?: string | null;
 }
 
 export interface GhActionsJobsResponse {
@@ -345,13 +286,8 @@ export interface GhActionsStepApi {
 	completed_at?: string | null;
 }
 
-export interface GhActionsJobApi {
+export interface GhActionsJobApi extends Omit<GhActionsStepApi, "number"> {
 	id?: number;
-	name?: string | null;
-	status?: string | null;
-	conclusion?: string | null;
-	started_at?: string | null;
-	completed_at?: string | null;
 	html_url?: string | null;
 	steps?: GhActionsStepApi[] | null;
 }

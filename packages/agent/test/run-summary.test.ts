@@ -1,11 +1,8 @@
 /**
- * Tests for the run-level telemetry rollup. These tests do NOT depend on a
- * registered OpenTelemetry exporter — every fact is asserted either through
- * the `AgentRunSummary` returned to the caller, the `agent_end` event
- * payload, or a hand-rolled `RecordingTracer` that captures span/attribute
- * activity in memory.
+ * Run-level telemetry rollup, asserted through the returned `AgentRunSummary`,
+ * the `agent_end` payload, or an in-memory `RecordingTracer`; no OpenTelemetry
+ * exporter is registered.
  */
-
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop, agentLoopDetailed } from "@oh-my-pi/pi-agent-core/agent-loop";
@@ -18,47 +15,56 @@ import {
 } from "@oh-my-pi/pi-agent-core/run-collector";
 import { EXECUTE_TOOL_STATUS_ATTR, GenAIAttr, OmpGenAIAggregateAttr } from "@oh-my-pi/pi-agent-core/telemetry";
 import type { AgentEvent, AgentLoopConfig, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core/types";
-import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import type {
-	AttributeValue,
-	Context as OtelContext,
-	Span,
-	SpanOptions,
-	SpanStatus,
-	TimeInput,
-	Tracer,
-} from "@opentelemetry/api";
-import { createUserMessage } from "./helpers";
+import type { Message } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import type { AttributeValue, Span, SpanOptions, SpanStatus, Tracer } from "@opentelemetry/api";
+import { createUserMessage, earlierSettledOf, withToolCall } from "./helpers";
 
 interface RecordedSpan {
-	readonly name: string;
-	readonly attributes: Record<string, AttributeValue | undefined>;
+	name: string;
+	attributes: Record<string, AttributeValue | undefined>;
 	status?: SpanStatus;
 	ended: boolean;
-	exceptions: unknown[];
 }
 
 class RecordingTracer implements Tracer {
 	readonly spans: RecordedSpan[] = [];
 
-	startSpan(name: string, options?: SpanOptions, _ctx?: OtelContext): Span {
-		const record: RecordedSpan = {
-			name,
-			attributes: { ...options?.attributes },
-			ended: false,
-			exceptions: [],
-		};
+	startSpan(name: string, options?: SpanOptions): Span {
+		const record: RecordedSpan = { name, attributes: { ...options?.attributes }, ended: false };
 		this.spans.push(record);
-		return makeFakeSpan(record);
+		const span: Span = {
+			spanContext: () => ({ traceId: "t", spanId: "s", traceFlags: 0 }),
+			setAttribute(key, value) {
+				record.attributes[key] = value;
+				return span;
+			},
+			setAttributes(attrs) {
+				Object.assign(record.attributes, attrs);
+				return span;
+			},
+			addEvent: () => span,
+			addLink: () => span,
+			addLinks: () => span,
+			setStatus(status) {
+				record.status = status;
+				return span;
+			},
+			updateName(newName) {
+				record.name = newName;
+				return span;
+			},
+			end() {
+				record.ended = true;
+			},
+			isRecording: () => !record.ended,
+			recordException() {},
+		};
+		return span;
 	}
 
 	startActiveSpan(): never {
 		throw new Error("startActiveSpan is unused by the run collector tests");
-	}
-
-	spansByName(name: string): RecordedSpan[] {
-		return this.spans.filter(s => s.name === name);
 	}
 
 	findSpan(name: string): RecordedSpan | undefined {
@@ -66,410 +72,240 @@ class RecordingTracer implements Tracer {
 	}
 }
 
-function makeFakeSpan(record: RecordedSpan): Span {
-	const span: Span = {
-		spanContext: () => ({ traceId: "t", spanId: "s", traceFlags: 0 }),
-		setAttribute(key: string, value: AttributeValue) {
-			record.attributes[key] = value;
-			return span;
-		},
-		setAttributes(attrs: Record<string, AttributeValue>) {
-			Object.assign(record.attributes, attrs);
-			return span;
-		},
-		addEvent: () => span,
-		addLink: () => span,
-		addLinks: () => span,
-		setStatus(status: SpanStatus) {
-			record.status = status;
-			return span;
-		},
-		updateName(name: string) {
-			(record as { -readonly [K in keyof RecordedSpan]: RecordedSpan[K] }).name = name;
-			return span;
-		},
-		end(_end?: TimeInput) {
-			record.ended = true;
-		},
-		isRecording: () => !record.ended,
-		recordException(err: unknown) {
-			record.exceptions.push(err);
-		},
-	};
-	return span;
-}
+const convertToLlm = (messages: AgentMessage[]): Message[] =>
+	messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
 
-function identityConverter(messages: AgentMessage[]): Message[] {
-	return messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
-}
+const usage = (input: number, output: number) => ({ input, output, totalTokens: input + output });
+const toolCall = (id: string, name: string) => ({ type: "toolCall" as const, id, name, arguments: { value: "x" } });
 
-function makeUsage(
-	input: number,
-	output: number,
-	totalTokens = input + output,
-	extras: Partial<AssistantMessage["usage"]> = {},
-) {
+function tool(
+	name: string,
+	execute: AgentTool["execute"] = async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+	extra: Partial<AgentTool> = {},
+): AgentTool {
 	return {
-		input,
-		output,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		...extras,
-	};
-}
-
-interface TestTool {
-	readonly name: string;
-	readonly behavior: "ok" | "throw" | "block";
-	readonly result?: string;
-}
-
-function buildTool(spec: TestTool): AgentTool {
-	if (spec.behavior === "ok" || spec.behavior === "throw") {
-		return {
-			name: spec.name,
-			label: spec.name,
-			description: `test tool ${spec.name}`,
-			parameters: type({ value: type("string").optional() }),
-			intent: "omit",
-			execute: async () => {
-				if (spec.behavior === "throw") throw new Error(`${spec.name} boom`);
-				return { content: [{ type: "text", text: spec.result ?? "ok" }], details: {} };
-			},
-		} satisfies AgentTool;
-	}
-	// blocked tools still need an execute path; the loop short-circuits via beforeToolCall.
-	return {
-		name: spec.name,
-		label: spec.name,
-		description: `blocked tool ${spec.name}`,
+		name,
+		label: name,
+		description: `test tool ${name}`,
 		parameters: type({ value: type("string").optional() }),
 		intent: "omit",
-		execute: async () => ({ content: [{ type: "text", text: "should not run" }], details: {} }),
-	} satisfies AgentTool;
+		execute,
+		...extra,
+	};
+}
+
+/** Runs a telemetry-enabled detailed loop to completion and returns its rollup. */
+async function runDetailed(responses: MockResponse[], tools: AgentTool[] = [], config: Partial<AgentLoopConfig> = {}) {
+	const tracer = new RecordingTracer();
+	const mock = createMockModel({ responses });
+	const detailed = agentLoopDetailed(
+		[createUserMessage("hi")],
+		{ systemPrompt: ["sys"], messages: [], tools },
+		{ model: mock.model, convertToLlm, ...config, telemetry: { tracer, ...config.telemetry } },
+		undefined,
+		mock.stream,
+	);
+	for await (const _ of detailed.stream);
+	return { tracer, ...(await detailed.detailed()) };
+}
+
+/** A steering source that fires once `ready()` holds, then drains exactly once. */
+function steerOnce(ready: () => boolean): Partial<AgentLoopConfig> {
+	let drained = false;
+	return {
+		interruptMode: "immediate",
+		// The post-tool poll peeks; the boundary dequeues the message once.
+		hasSteeringMessages: () => ready() && !drained,
+		getSteeringMessages: async () => {
+			if (!ready() || drained) return [];
+			drained = true;
+			return [createUserMessage("steering")];
+		},
+	};
 }
 
 describe("AgentRunSummary delivery", () => {
-	it("populates telemetry/coverage on agent_end when telemetry: {} is supplied", async () => {
+	it.each([true, false])("agent_end carries telemetry/coverage only when telemetry is set (%p)", async enabled => {
 		const tracer = new RecordingTracer();
-		const mock = createMockModel({
-			responses: [{ content: ["ok"], usage: makeUsage(7, 3) }],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			telemetry: { tracer },
-		};
+		const mock = createMockModel({ responses: [{ content: ["ok"], usage: usage(7, 3) }] });
 		const events: AgentEvent[] = [];
 		const stream = agentLoop(
 			[createUserMessage("hi")],
 			{ systemPrompt: ["sys"], messages: [], tools: [] },
-			config,
+			{ model: mock.model, convertToLlm, telemetry: enabled ? { tracer } : undefined },
 			undefined,
 			mock.stream,
 		);
 		for await (const event of stream) events.push(event);
-		const endEvent = events.find((e): e is Extract<AgentEvent, { type: "agent_end" }> => e.type === "agent_end");
-		expect(endEvent).toBeDefined();
-		expect(endEvent?.telemetry).toBeDefined();
-		expect(endEvent?.coverage).toBeDefined();
-		expect(endEvent?.telemetry?.stepCount).toBe(1);
-		expect(endEvent?.telemetry?.chats.total).toBe(1);
-		expect(endEvent?.telemetry?.usage.totalTokens).toBe(10);
-	});
-
-	it("emits no spans and no summary when telemetry is unset", async () => {
-		const tracer = new RecordingTracer();
-		const mock = createMockModel({ responses: [{ content: ["ok"] }] });
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			// telemetry intentionally unset.
-		};
-		const events: AgentEvent[] = [];
-		const stream = agentLoop(
-			[createUserMessage("hi")],
-			{ systemPrompt: ["sys"], messages: [], tools: [] },
-			config,
-			undefined,
-			mock.stream,
-		);
-		for await (const event of stream) events.push(event);
-		expect(tracer.spans.length).toBe(0);
-		const endEvent = events.find((e): e is Extract<AgentEvent, { type: "agent_end" }> => e.type === "agent_end");
-		expect(endEvent?.telemetry).toBeUndefined();
-		expect(endEvent?.coverage).toBeUndefined();
+		const end = events.find((e): e is Extract<AgentEvent, { type: "agent_end" }> => e.type === "agent_end");
+		if (enabled) {
+			expect(end?.coverage).toBeDefined();
+			expect(end?.telemetry).toMatchObject({ stepCount: 1, chats: { total: 1 }, usage: { totalTokens: 10 } });
+		} else {
+			expect(tracer.spans).toHaveLength(0);
+			expect(end?.telemetry).toBeUndefined();
+			expect(end?.coverage).toBeUndefined();
+		}
 	});
 });
 
 describe("AgentRunSummary aggregation", () => {
-	it("sums token + cost totals across multiple chats and counts stop_reasons", async () => {
-		const tracer = new RecordingTracer();
-		const tool = buildTool({ name: "alpha", behavior: "ok" });
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", id: "a-1", name: "alpha", arguments: { value: "x" } }],
-					usage: makeUsage(5, 2),
-				},
-				{ content: ["wrap"], usage: makeUsage(8, 1) },
+	it("sums tokens and cost across chats, counts stop reasons, and stamps aggregates on invoke_agent", async () => {
+		const { telemetry, coverage, tracer } = await runDetailed(
+			[
+				{ content: [toolCall("a-1", "alpha")], usage: usage(5, 2) },
+				{ content: ["wrap"], usage: usage(8, 1) },
 			],
-		});
-		const detailed = agentLoopDetailed(
-			[createUserMessage("hi")],
-			{ systemPrompt: ["sys"], messages: [], tools: [tool] },
-			{
-				model: mock.model,
-				convertToLlm: identityConverter,
-				telemetry: {
-					tracer,
-					costEstimator: () => ({ usd: 0.001 }),
-				},
-			},
-			undefined,
-			mock.stream,
+			[tool("alpha")],
+			{ telemetry: { costEstimator: () => ({ usd: 0.001 }) } },
 		);
-		for await (const _ of detailed.stream) {
-			// drain
-		}
-		const { telemetry, coverage } = await detailed.detailed();
-		expect(telemetry).toBeDefined();
 		expect(coverage).toBeDefined();
-		expect(telemetry?.chats.total).toBe(2);
-		expect(telemetry?.usage.inputTokens).toBe(13);
-		expect(telemetry?.usage.outputTokens).toBe(3);
-		expect(telemetry?.usage.totalTokens).toBe(16);
-		// One toolUse chat + one stop chat.
-		expect(telemetry?.chats.byStopReason.toolUse).toBe(1);
-		expect(telemetry?.chats.byStopReason.stop).toBe(1);
-		// Two chats × 0.001 USD each.
+		expect(telemetry).toMatchObject({
+			chats: { total: 2, byStopReason: { toolUse: 1, stop: 1 } },
+			usage: { inputTokens: 13, outputTokens: 3, totalTokens: 16 },
+		});
 		expect(telemetry?.cost.estimatedUsd).toBeCloseTo(0.002, 6);
+		expect(tracer.findSpan("invoke_agent")?.attributes).toMatchObject({
+			[OmpGenAIAggregateAttr.ChatsCount]: 2,
+			[OmpGenAIAggregateAttr.ToolsCount]: 1,
+			[OmpGenAIAggregateAttr.ToolsOkCount]: 1,
+			[OmpGenAIAggregateAttr.UsageInputTokensTotal]: 13,
+			[OmpGenAIAggregateAttr.UsageTotalTokensTotal]: 16,
+			[OmpGenAIAggregateAttr.ToolsInvoked]: ["alpha"],
+		});
 	});
 
-	it("aggregates tool outcomes (ok / error / blocked / skipped) and key in byName", async () => {
-		const tracer = new RecordingTracer();
-		const tools = [
-			buildTool({ name: "ok-tool", behavior: "ok" }),
-			buildTool({ name: "err-tool", behavior: "throw" }),
-			buildTool({ name: "blocked-tool", behavior: "block" }),
-		];
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "t-1", name: "ok-tool", arguments: { value: "x" } },
-						{ type: "toolCall", id: "t-2", name: "err-tool", arguments: { value: "x" } },
-						{ type: "toolCall", id: "t-3", name: "blocked-tool", arguments: { value: "x" } },
-					],
-				},
+	it("includes cache_read + cache_write input tokens in the run summary's inputTokens", async () => {
+		const { telemetry } = await runDetailed([
+			{ content: ["ok"], usage: { input: 7, output: 3, totalTokens: 17, cacheRead: 5, cacheWrite: 2 } },
+		]);
+		expect(telemetry?.usage).toMatchObject({
+			inputTokens: 14,
+			cachedInputTokens: 5,
+			cacheWriteTokens: 2,
+			outputTokens: 3,
+		});
+	});
+
+	it("aggregates tool outcomes (ok / error / blocked) keyed by name", async () => {
+		const { telemetry, tracer } = await runDetailed(
+			[
+				{ content: [toolCall("t-1", "ok-tool"), toolCall("t-2", "err-tool"), toolCall("t-3", "blocked-tool")] },
 				{ content: ["done"] },
 			],
-		});
-		const detailed = agentLoopDetailed(
-			[createUserMessage("hi")],
-			{ systemPrompt: ["sys"], messages: [], tools },
+			[
+				tool("ok-tool"),
+				tool("err-tool", async () => {
+					throw new Error("err-tool boom");
+				}),
+				tool("blocked-tool"),
+			],
 			{
-				model: mock.model,
-				convertToLlm: identityConverter,
-				telemetry: { tracer },
-				beforeToolCall: async ctx => {
-					if (ctx.toolCall.name === "blocked-tool") return { block: true, reason: "policy" };
-					return undefined;
-				},
+				beforeToolCall: async ctx =>
+					ctx.toolCall.name === "blocked-tool" ? { block: true, reason: "policy" } : undefined,
 			},
-			undefined,
-			mock.stream,
 		);
-		for await (const _ of detailed.stream) {
-			// drain
-		}
-		const { telemetry } = await detailed.detailed();
-		expect(telemetry?.tools.total).toBe(3);
-		expect(telemetry?.tools.ok).toBe(1);
-		expect(telemetry?.tools.error).toBe(1);
-		expect(telemetry?.tools.blocked).toBe(1);
-		expect(telemetry?.tools.byName["ok-tool"]?.ok).toBe(1);
-		expect(telemetry?.tools.byName["err-tool"]?.error).toBe(1);
-		expect(telemetry?.tools.byName["blocked-tool"]?.blocked).toBe(1);
-		// Blocked-tool span should carry the explicit blocked status, not generic tool_error.
-		const blockedSpan = tracer.findSpan("execute_tool blocked-tool");
-		expect(blockedSpan?.attributes[EXECUTE_TOOL_STATUS_ATTR]).toBe("blocked");
-		expect(blockedSpan?.attributes[GenAIAttr.ErrorType]).toBe("tool_blocked");
+		expect(telemetry?.tools).toMatchObject({
+			total: 3,
+			ok: 1,
+			error: 1,
+			blocked: 1,
+			byName: { "ok-tool": { ok: 1 }, "err-tool": { error: 1 }, "blocked-tool": { blocked: 1 } },
+		});
+		// The blocked span carries the explicit blocked status, not generic tool_error.
+		expect(tracer.findSpan("execute_tool blocked-tool")?.attributes).toMatchObject({
+			[EXECUTE_TOOL_STATUS_ATTR]: "blocked",
+			[GenAIAttr.ErrorType]: "tool_blocked",
+		});
 	});
 
-	it("populates aggregate omp.gen_ai.agent.* attributes on the invoke_agent span", async () => {
-		const tracer = new RecordingTracer();
-		const tool = buildTool({ name: "alpha", behavior: "ok" });
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", id: "a-1", name: "alpha", arguments: { value: "x" } }],
-					usage: makeUsage(4, 6),
-				},
-				{ content: ["done"], usage: makeUsage(2, 1) },
-			],
-		});
-		const detailed = agentLoopDetailed(
-			[createUserMessage("hi")],
-			{ systemPrompt: ["sys"], messages: [], tools: [tool] },
-			{ model: mock.model, convertToLlm: identityConverter, telemetry: { tracer } },
-			undefined,
-			mock.stream,
+	it("returns sorted+deduped toolsAvailable / toolsUnused over a multi-step run", async () => {
+		const { coverage } = await runDetailed(
+			[{ content: [toolCall("t-1", "alpha"), toolCall("t-2", "mu")] }, { content: ["done"] }],
+			[tool("zeta"), tool("alpha"), tool("mu")],
 		);
-		for await (const _ of detailed.stream) {
-			// drain
-		}
-		await detailed.detailed();
-		const invokeSpan = tracer.findSpan("invoke_agent");
-		expect(invokeSpan).toBeDefined();
-		expect(invokeSpan?.attributes[OmpGenAIAggregateAttr.ChatsCount]).toBe(2);
-		expect(invokeSpan?.attributes[OmpGenAIAggregateAttr.ToolsCount]).toBe(1);
-		expect(invokeSpan?.attributes[OmpGenAIAggregateAttr.ToolsOkCount]).toBe(1);
-		expect(invokeSpan?.attributes[OmpGenAIAggregateAttr.UsageInputTokensTotal]).toBe(6);
-		expect(invokeSpan?.attributes[OmpGenAIAggregateAttr.UsageTotalTokensTotal]).toBe(13);
-		expect(invokeSpan?.attributes[OmpGenAIAggregateAttr.ToolsInvoked]).toEqual(["alpha"]);
-	});
-});
-
-describe("AgentRunCoverage", () => {
-	it("returns sorted+deduped toolsAvailable / toolsUnused over multi-step run", async () => {
-		const tracer = new RecordingTracer();
-		const tools = [
-			buildTool({ name: "zeta", behavior: "ok" }),
-			buildTool({ name: "alpha", behavior: "ok" }),
-			buildTool({ name: "mu", behavior: "ok" }),
-		];
-		const mock = createMockModel({
-			responses: [
-				// Step 1 invokes alpha and mu.
-				{
-					content: [
-						{ type: "toolCall", id: "t-1", name: "alpha", arguments: { value: "x" } },
-						{ type: "toolCall", id: "t-2", name: "mu", arguments: { value: "x" } },
-					],
-				},
-				// Step 2 wraps up with a text response — zeta is never invoked.
-				{ content: ["done"] },
-			],
+		expect(coverage).toMatchObject({
+			toolsAvailable: ["alpha", "mu", "zeta"],
+			toolsInvoked: ["alpha", "mu"],
+			toolsUnused: ["zeta"],
 		});
-		const detailed = agentLoopDetailed(
-			[createUserMessage("hi")],
-			{ systemPrompt: ["sys"], messages: [], tools },
-			{ model: mock.model, convertToLlm: identityConverter, telemetry: { tracer } },
-			undefined,
-			mock.stream,
-		);
-		for await (const _ of detailed.stream) {
-			// drain
-		}
-		const { coverage } = await detailed.detailed();
-		expect(coverage?.toolsAvailable).toEqual(["alpha", "mu", "zeta"]);
-		expect(coverage?.toolsInvoked).toEqual(["alpha", "mu"]);
-		expect(coverage?.toolsUnused).toEqual(["zeta"]);
 	});
 });
 
 describe("aggregateAgentRunSummaries / aggregateAgentRunCoverage", () => {
+	const toolCounts = (total: number, ok: number, error: number, totalLatencyMs: number) => ({
+		total,
+		ok,
+		error,
+		skipped: 0,
+		blocked: 0,
+		timeout: 0,
+		aborted: 0,
+		totalLatencyMs,
+	});
+	const tokens = (inputTokens: number, outputTokens: number, cachedInputTokens: number, cacheWriteTokens: number) => ({
+		inputTokens,
+		outputTokens,
+		cachedInputTokens,
+		cacheWriteTokens,
+		reasoningOutputTokens: 0,
+		totalTokens: inputTokens + outputTokens + cachedInputTokens + cacheWriteTokens,
+	});
+
 	it("is deterministic and sums element-wise across N runs", () => {
-		const baseChats = {
-			total: 1,
-			byStopReason: { stop: 1 },
-			totalLatencyMs: 100,
-		};
 		const a: AgentRunSummary = {
-			chats: baseChats,
-			tools: {
-				total: 1,
-				ok: 1,
-				error: 0,
-				skipped: 0,
-				blocked: 0,
-				timeout: 0,
-				aborted: 0,
-				totalLatencyMs: 5,
-				byName: {
-					foo: { total: 1, ok: 1, error: 0, skipped: 0, blocked: 0, timeout: 0, aborted: 0, totalLatencyMs: 5 },
-				},
-			},
-			usage: {
-				inputTokens: 10,
-				outputTokens: 5,
-				cachedInputTokens: 0,
-				cacheWriteTokens: 0,
-				reasoningOutputTokens: 0,
-				totalTokens: 15,
-			},
+			chats: { total: 1, byStopReason: { stop: 1 }, totalLatencyMs: 100 },
+			tools: { ...toolCounts(1, 1, 0, 5), byName: { foo: toolCounts(1, 1, 0, 5) } },
+			usage: tokens(10, 5, 0, 0),
 			cost: { estimatedUsd: 0.005, unavailableReasons: [] },
 			errors: { total: 0, byType: {} },
 			stepCount: 1,
 		};
 		const b: AgentRunSummary = {
 			chats: { total: 2, byStopReason: { stop: 1, toolUse: 1 }, totalLatencyMs: 250 },
-			tools: {
-				total: 2,
-				ok: 1,
-				error: 1,
-				skipped: 0,
-				blocked: 0,
-				timeout: 0,
-				aborted: 0,
-				totalLatencyMs: 12,
-				byName: {
-					bar: { total: 1, ok: 1, error: 0, skipped: 0, blocked: 0, timeout: 0, aborted: 0, totalLatencyMs: 6 },
-					foo: { total: 1, ok: 0, error: 1, skipped: 0, blocked: 0, timeout: 0, aborted: 0, totalLatencyMs: 6 },
-				},
-			},
-			usage: {
-				inputTokens: 20,
-				outputTokens: 10,
-				cachedInputTokens: 2,
-				cacheWriteTokens: 1,
-				reasoningOutputTokens: 0,
-				totalTokens: 33,
-			},
+			tools: { ...toolCounts(2, 1, 1, 12), byName: { bar: toolCounts(1, 1, 0, 6), foo: toolCounts(1, 0, 1, 6) } },
+			usage: tokens(20, 10, 2, 1),
 			cost: { estimatedUsd: 0.01, unavailableReasons: ["mock"] },
 			errors: { total: 1, byType: { Error: 1 } },
 			stepCount: 2,
 		};
-		const merged1 = aggregateAgentRunSummaries([a, b]);
-		const merged2 = aggregateAgentRunSummaries([a, b]);
-		expect(merged1).toEqual(merged2);
-		expect(merged1.chats.total).toBe(3);
-		expect(merged1.chats.byStopReason).toEqual({ stop: 2, toolUse: 1 });
-		expect(merged1.tools.total).toBe(3);
-		expect(merged1.tools.byName.foo.total).toBe(2);
-		expect(merged1.tools.byName.foo.error).toBe(1);
-		expect(merged1.tools.byName.bar.ok).toBe(1);
-		expect(merged1.usage.totalTokens).toBe(48);
-		expect(merged1.cost.estimatedUsd).toBeCloseTo(0.015, 6);
-		expect(merged1.cost.unavailableReasons).toEqual(["mock"]);
-		expect(merged1.errors.total).toBe(1);
-		expect(merged1.stepCount).toBe(3);
+		const merged = aggregateAgentRunSummaries([a, b]);
+		expect(aggregateAgentRunSummaries([a, b])).toEqual(merged);
+		expect(merged).toMatchObject({
+			chats: { total: 3, byStopReason: { stop: 2, toolUse: 1 } },
+			tools: { total: 3, byName: { foo: { total: 2, error: 1 }, bar: { ok: 1 } } },
+			usage: { totalTokens: 48 },
+			cost: { unavailableReasons: ["mock"] },
+			errors: { total: 1 },
+			stepCount: 3,
+		});
+		expect(merged.cost.estimatedUsd).toBeCloseTo(0.015, 6);
 	});
 
 	it("coverage aggregation dedupes, sorts, and recomputes unused", () => {
-		const c1 = {
-			toolsAvailable: ["alpha", "beta"],
-			toolsInvoked: ["alpha"],
+		const merged = aggregateAgentRunCoverage([
+			{
+				toolsAvailable: ["alpha", "beta"],
+				toolsInvoked: ["alpha"],
+				toolsUnused: ["beta"],
+				modelsUsed: ["m1"],
+				providersUsed: ["p1"],
+			},
+			{
+				toolsAvailable: ["beta", "gamma"],
+				toolsInvoked: ["gamma"],
+				toolsUnused: ["beta"],
+				modelsUsed: ["m2"],
+				providersUsed: ["p1"],
+			},
+		]);
+		expect(merged).toEqual({
+			toolsAvailable: ["alpha", "beta", "gamma"],
+			toolsInvoked: ["alpha", "gamma"],
 			toolsUnused: ["beta"],
-			modelsUsed: ["m1"],
+			modelsUsed: ["m1", "m2"],
 			providersUsed: ["p1"],
-		};
-		const c2 = {
-			toolsAvailable: ["beta", "gamma"],
-			toolsInvoked: ["gamma"],
-			toolsUnused: ["beta"],
-			modelsUsed: ["m2"],
-			providersUsed: ["p1"],
-		};
-		const merged = aggregateAgentRunCoverage([c1, c2]);
-		expect(merged.toolsAvailable).toEqual(["alpha", "beta", "gamma"]);
-		expect(merged.toolsInvoked).toEqual(["alpha", "gamma"]);
-		expect(merged.toolsUnused).toEqual(["beta"]);
-		expect(merged.modelsUsed).toEqual(["m1", "m2"]);
-		expect(merged.providersUsed).toEqual(["p1"]);
+		});
 	});
 
 	it("returns empty constants when given no summaries", () => {
@@ -478,9 +314,8 @@ describe("aggregateAgentRunSummaries / aggregateAgentRunCoverage", () => {
 	});
 });
 
-describe("onRunEnd is non-fatal", () => {
-	it("swallows thrown errors and still resolves agentLoop().result() normally", async () => {
-		const tracer = new RecordingTracer();
+describe("run summary edge cases", () => {
+	it("onRunEnd errors are reported via onTelemetryWarning and agentLoop().result() still resolves", async () => {
 		const warnings: { code: string; message: string }[] = [];
 		const mock = createMockModel({ responses: [{ content: ["ok"] }] });
 		const stream = agentLoop(
@@ -488,298 +323,109 @@ describe("onRunEnd is non-fatal", () => {
 			{ systemPrompt: ["sys"], messages: [], tools: [] },
 			{
 				model: mock.model,
-				convertToLlm: identityConverter,
+				convertToLlm,
 				telemetry: {
-					tracer,
+					tracer: new RecordingTracer(),
 					onRunEnd: () => {
 						throw new Error("user code is buggy");
 					},
-					// The failure is surfaced through the telemetry-warning channel, not a
-					// rejection. `console.warn` is only the no-hook fallback inside
-					// `emitTelemetryWarning`, so capture via the hook for a deterministic assert.
-					onTelemetryWarning: warning => {
-						warnings.push({ code: warning.code, message: warning.message });
-					},
+					onTelemetryWarning: ({ code, message }) => void warnings.push({ code, message }),
 				},
 			},
 			undefined,
 			mock.stream,
 		);
-		const messages = await stream.result();
-		expect(messages.length).toBe(2);
-		// `fireOnRunEnd` can run in `runLoop`'s finally, after `result()` resolves — flush
-		// the trailing microtasks of the fire-and-forget agent loop before asserting.
+		expect(await stream.result()).toHaveLength(2);
+		// `fireOnRunEnd` can run in `runLoop`'s finally, after `result()` resolves: flush the
+		// trailing microtasks of the fire-and-forget agent loop before asserting.
 		await Bun.sleep(5);
-
-		expect(warnings.length).toBeGreaterThanOrEqual(1);
 		expect(warnings.some(w => w.code === "on_run_end_failed" && w.message.includes("onRunEnd"))).toBe(true);
 	});
-});
 
-describe("skipped tools without spans", () => {
-	it("counts pre-run-interrupted tools toward tools.skipped without emitting an execute_tool span", async () => {
-		const tracer = new RecordingTracer();
-		const fastTool: AgentTool = {
-			name: "fast",
-			label: "fast",
-			description: "fast",
-			parameters: type({ value: type("string").optional() }),
-			intent: "omit",
-			execute: async () => {
-				fastDone = true;
-				return { content: [{ type: "text", text: "fast-ok" }], details: {} };
-			},
-		};
-		const slowTool: AgentTool = {
-			name: "slow",
-			label: "slow",
-			description: "slow",
-			parameters: type({ value: type("string").optional() }),
-			intent: "omit",
-			// concurrency: shared (default) — both run in parallel. Interruptible:
-			// queued steering hard-aborts only interruptible waits; non-interruptible
-			// tools now run to completion and the steer injects at the boundary.
-			interruptible: true,
-			execute: async (_id, _args, signal) => {
-				await new Promise<void>((resolve, reject) => {
-					if (!signal) {
-						resolve();
-						return;
-					}
-					if (signal.aborted) {
-						reject(new Error("aborted"));
-						return;
-					}
-					signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-				});
+	it("counts pre-run-interrupted tools toward tools.skipped or aborted", async () => {
+		let fastDone = false;
+		const fast = tool("fast", async () => {
+			fastDone = true;
+			return { content: [{ type: "text", text: "fast-ok" }], details: {} };
+		});
+		// Exec calls run in parallel; queued steering hard-aborts only interruptible waits.
+		const slow = tool(
+			"slow",
+			async (_id, _args, signal) => {
+				const { promise, resolve, reject } = Promise.withResolvers<void>();
+				if (!signal) resolve();
+				else if (signal.aborted) reject(new Error("aborted"));
+				else signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+				await promise;
 				return { content: [{ type: "text", text: "slow-ok" }], details: {} };
 			},
-		};
-		let fastDone = false;
-		let drained = false;
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-fast", name: "fast", arguments: { value: "x" } },
-						{ type: "toolCall", id: "tool-slow", name: "slow", arguments: { value: "x" } },
-					],
-				},
-				{ content: ["wrap"] },
-			],
-		});
-		const detailed = agentLoopDetailed(
-			[createUserMessage("hi")],
-			{ systemPrompt: ["sys"], messages: [], tools: [fastTool, slowTool] },
-			{
-				model: mock.model,
-				convertToLlm: identityConverter,
-				telemetry: { tracer },
-				interruptMode: "immediate",
-				// The post-tool poll peeks; the boundary dequeues. The pre-chat
-				// startup poll sees an empty queue (fast tool hasn't run yet), the
-				// checkSteering peek after the fast tool finishes triggers the
-				// interrupt, and the boundary dequeue drains the message once.
-				hasSteeringMessages: () => fastDone && !drained,
-				getSteeringMessages: async () => {
-					if (!fastDone || drained) return [];
-					drained = true;
-					return [createUserMessage("steering")];
-				},
-			},
-			undefined,
-			mock.stream,
+			{ interruptible: true },
 		);
-		for await (const _ of detailed.stream) {
-			// drain
-		}
-		const { telemetry } = await detailed.detailed();
-		// The fast tool completes; the slow tool is interrupted mid-flight (aborted) OR
-		// before it ever starts (skipped). Either way, both calls show up in total and
-		// exactly one of them is non-ok.
+		const { telemetry } = await runDetailed(
+			[{ content: [toolCall("tool-fast", "fast"), toolCall("tool-slow", "slow")] }, { content: ["wrap"] }],
+			[fast, slow],
+			steerOnce(() => fastDone),
+		);
+		// The slow tool is interrupted mid-flight (aborted) or before it starts (skipped).
 		expect(telemetry?.tools.total).toBe(2);
 		expect(telemetry?.tools.ok).toBe(1);
 		expect((telemetry?.tools.skipped ?? 0) + (telemetry?.tools.aborted ?? 0)).toBe(1);
 	});
-});
 
-describe("regressions: agent loop telemetry/run summary", () => {
-	it("counts each interrupted tool call exactly once (no double-counting via tail sweep)", async () => {
-		const tracer = new RecordingTracer();
-		// `concurrency: "exclusive"` serializes the batch so we can deterministically
-		// reach the `interruptState.triggered` early-return inside `runTool` for
-		// the second and third call (only interruptible waits are skipped there).
-		// Pre-fix that path called `recordSkippedTool` AND the tail sweep called
-		// it again, double-counting.
-		const fastTool: AgentTool = {
-			name: "fast",
-			label: "fast",
-			description: "fast",
-			parameters: type({ value: type("string").optional() }),
-			intent: "omit",
-			concurrency: "exclusive",
-			interruptible: true,
-			execute: async () => {
-				state.firstDone = true;
+	it("counts each interrupted tool call exactly once", async () => {
+		// Each call waits for the calls before it, so the steer the first one raises aborts the
+		// second and third while they wait; each counts once, as aborted.
+		let firstDone = false;
+		const fast = tool(
+			"fast",
+			async (_id, _args, signal, _onUpdate, context) => {
+				await earlierSettledOf(context)(() => true);
+				signal?.throwIfAborted();
+				firstDone = true;
 				return { content: [{ type: "text", text: "ok" }], details: {} };
 			},
-		};
-		const state = { firstDone: false, drained: false };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "c-1", name: "fast", arguments: { value: "a" } },
-						{ type: "toolCall", id: "c-2", name: "fast", arguments: { value: "b" } },
-						{ type: "toolCall", id: "c-3", name: "fast", arguments: { value: "c" } },
-					],
-				},
+			{ interruptible: true },
+		);
+		const { telemetry } = await runDetailed(
+			[
+				{ content: [toolCall("c-1", "fast"), toolCall("c-2", "fast"), toolCall("c-3", "fast")] },
 				{ content: ["wrap"] },
 				{ content: ["after-steering"] },
 			],
-		});
-		const detailed = agentLoopDetailed(
-			[createUserMessage("hi")],
-			{ systemPrompt: ["sys"], messages: [], tools: [fastTool] },
-			{
-				model: mock.model,
-				convertToLlm: identityConverter,
-				telemetry: { tracer },
-				interruptMode: "immediate",
-				// Peek triggers `interruptState.triggered` after the first call
-				// completes; the remaining two exclusive calls hit the early-return
-				// inside `runTool`. The boundary dequeue drains the message once.
-				hasSteeringMessages: () => state.firstDone && !state.drained,
-				getSteeringMessages: async () => {
-					if (!state.firstDone || state.drained) return [];
-					state.drained = true;
-					return [createUserMessage("stop")];
-				},
-			},
-			undefined,
-			mock.stream,
+			[fast],
+			{ ...steerOnce(() => firstDone), getToolContext: withToolCall },
 		);
-		for await (const _ of detailed.stream) {
-			// drain
-		}
-		const { telemetry } = await detailed.detailed();
-		// Three tool calls -> exactly three rows in the run summary, never six.
-		expect(telemetry?.tools.total).toBe(3);
-		expect(telemetry?.tools.ok).toBe(1);
-		expect(telemetry?.tools.skipped).toBe(2);
+		expect(telemetry?.tools).toMatchObject({ total: 3, ok: 1, skipped: 0, aborted: 2 });
 	});
 
 	it("records aborted assistant tool calls in coverage.toolsInvoked + tools.aborted", async () => {
-		const tracer = new RecordingTracer();
-		const tool = buildTool({ name: "alpha", behavior: "ok" });
-		// Provider yields an aborted assistant message that still contains tool
-		// calls (e.g. the wire was cut after the model started emitting them).
-		// The agent loop synthesizes placeholder tool results for API parity;
-		// the run summary must reflect that the LLM asked for the tool.
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "a-1", name: "alpha", arguments: { value: "x" } },
-						{ type: "toolCall", id: "a-2", name: "alpha", arguments: { value: "y" } },
-					],
-					stopReason: "aborted",
-				},
-			],
-		});
-		const detailed = agentLoopDetailed(
-			[createUserMessage("hi")],
-			{ systemPrompt: ["sys"], messages: [], tools: [tool] },
-			{ model: mock.model, convertToLlm: identityConverter, telemetry: { tracer } },
-			undefined,
-			mock.stream,
+		// The wire was cut after the model started emitting tool calls; the loop synthesizes
+		// placeholder results, and the summary must reflect that the LLM asked for the tool.
+		const { telemetry, coverage } = await runDetailed(
+			[{ content: [toolCall("a-1", "alpha"), toolCall("a-2", "alpha")], stopReason: "aborted" }],
+			[tool("alpha")],
 		);
-		for await (const _ of detailed.stream) {
-			// drain
-		}
-		const { telemetry, coverage } = await detailed.detailed();
-		expect(telemetry?.tools.total).toBe(2);
-		expect(telemetry?.tools.aborted).toBe(2);
+		expect(telemetry?.tools).toMatchObject({ total: 2, aborted: 2 });
 		expect(coverage?.toolsInvoked).toEqual(["alpha"]);
 	});
 
-	it("includes cache_read + cache_write input tokens in the run summary's inputTokens", async () => {
-		const tracer = new RecordingTracer();
-		const mock = createMockModel({
-			responses: [
-				{
-					content: ["ok"],
-					usage: makeUsage(7, 3, 17, { cacheRead: 5, cacheWrite: 2 }),
-				},
-			],
-		});
-		const detailed = agentLoopDetailed(
-			[createUserMessage("hi")],
-			{ systemPrompt: ["sys"], messages: [], tools: [] },
-			{ model: mock.model, convertToLlm: identityConverter, telemetry: { tracer } },
-			undefined,
-			mock.stream,
-		);
-		for await (const _ of detailed.stream) {
-			// drain
-		}
-		const { telemetry } = await detailed.detailed();
-		// inputTokens must equal input + cacheRead + cacheWrite (7 + 5 + 2 = 14).
-		expect(telemetry?.usage.inputTokens).toBe(14);
-		expect(telemetry?.usage.cachedInputTokens).toBe(5);
-		expect(telemetry?.usage.cacheWriteTokens).toBe(2);
-		// outputTokens is unaffected.
-		expect(telemetry?.usage.outputTokens).toBe(3);
-	});
-
-	it("does not throw when a tool result `details` object embeds a cyclic array under summary capture", async () => {
-		const tracer = new RecordingTracer();
-		// Build a self-referential array; this previously blew the stack inside
-		// `summarizeTelemetryValue` because the array branch had no depth guard.
+	it("captures a bounded summary when a tool result's details embed a cyclic array", async () => {
+		// Previously blew the stack inside `summarizeTelemetryValue` (no array depth guard).
 		const cyclic: unknown[] = [1, 2, 3];
 		cyclic.push(cyclic);
-		const tool: AgentTool = {
-			name: "cyclic",
-			label: "cyclic",
-			description: "returns cyclic details",
-			parameters: type({ value: type("string").optional() }),
-			intent: "omit",
-			execute: async () => ({
-				content: [{ type: "text", text: "ok" }],
-				details: { ring: cyclic },
-			}),
-		};
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "c-1", name: "cyclic", arguments: { value: "x" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const detailed = agentLoopDetailed(
-			[createUserMessage("hi")],
-			{ systemPrompt: ["sys"], messages: [], tools: [tool] },
-			{
-				model: mock.model,
-				convertToLlm: identityConverter,
-				telemetry: { tracer, captureMessageContent: "summary" },
-			},
-			undefined,
-			mock.stream,
+		const cyclicTool = tool("cyclic", async () => ({
+			content: [{ type: "text", text: "ok" }],
+			details: { ring: cyclic },
+		}));
+		const { telemetry, tracer } = await runDetailed(
+			[{ content: [toolCall("c-1", "cyclic")] }, { content: ["done"] }],
+			[cyclicTool],
+			{ telemetry: { captureMessageContent: "summary" } },
 		);
-		for await (const _ of detailed.stream) {
-			// drain
-		}
-		const { telemetry } = await detailed.detailed();
-		expect(telemetry?.tools.total).toBe(1);
-		expect(telemetry?.tools.ok).toBe(1);
-		// The execute_tool span must have captured a bounded summary string, not
-		// crashed and not emitted nothing at all.
-		const toolSpan = tracer.findSpan("execute_tool cyclic");
-		expect(toolSpan).toBeDefined();
-		const captured = toolSpan?.attributes[GenAIAttr.ToolCallResult];
+		expect(telemetry?.tools).toMatchObject({ total: 1, ok: 1 });
+		const captured = tracer.findSpan("execute_tool cyclic")?.attributes[GenAIAttr.ToolCallResult];
 		expect(typeof captured).toBe("string");
-		// Either the cycle is short-circuited as `[Circular]` or the depth cap
-		// truncates it to `{kind:"array",length:N}` — both are bounded.
-		expect(/Circular|"kind":"array"/.test(String(captured))).toBe(true);
+		// Either `[Circular]` or the depth cap's `{kind:"array",length:N}`: both are bounded.
+		expect(String(captured)).toMatch(/Circular|"kind":"array"/);
 	});
 });

@@ -1,18 +1,22 @@
 """Repository rule materializing the macOS SDK from Apple's Command Line Tools.
 
-Downloads the newest-SDK package of the Command Line Tools for Xcode 27.0
+Downloads the newest-SDK package of the Command Line Tools for Xcode 27.3
 (`CLTools_macOSNMOS_SDK.pkg`) from Apple's software update CDN — the
 unauthenticated catalog `softwareupdate` installs the Command Line Tools from —
-and unpacks its MacOSX27.0.sdk with extract_pkg.py, so linux exec hosts get
+and unpacks its MacOSX27.3.sdk with extract_pkg.py, so linux exec hosts get
 the SDK straight from Apple, the way @xwin_sysroot gets the MSVC CRT from
 Microsoft. Requires python3 on the exec host (standard library only).
 
-    MacOSX27.0.sdk/   the SDK, minus its man pages, Mac Catalyst support
+    MacOSX27.3.sdk/   the SDK, minus its man pages, Mac Catalyst support
                       (System/iOSSupport) and Perl modules
 
 The package download (~70 MiB) is sha256-pinned, so it lands in Bazel's
 repository cache; extraction (~5 s) is a pure function of it, so the repo
 opts into the repo contents cache.
+
+Apple drops a package from the CDN (GET returns 403) once the next release
+supersedes it, so _URLS falls back to the Internet Archive's capture of the
+same URL. _SHA256 holds for both.
 
 Bumping: the catalog lists every Command Line Tools release; the product whose
 `.dist` names "Command Line Tools for Xcode <version>" carries the package.
@@ -20,13 +24,19 @@ Bumping: the catalog lists every Command Line Tools release; the product whose
     curl -fsSL https://swscan.apple.com/content/catalogs/others/index-27-26-15-14-13-12-10.16-10.15-10.14-10.13-10.12-10.11-10.10-10.9-mountainlion-lion-snowleopard-leopard.merged-1.sucatalog \\
       | grep -o 'https://swcdn[^<]*CLTools_macOSNMOS_SDK.pkg'
 
-Update _URL, _SHA256 and _SDK together (the SDK directory name is printed by
-extract_pkg.py's "no <member>" error when it changes).
+Update _URLS, _SHA256 and _SDK together (the SDK directory name is printed by
+extract_pkg.py's "no <member>" error when it changes). List the captures of the
+new URL, and request one at https://web.archive.org/save if there is none:
+
+    curl -fsSL 'https://web.archive.org/cdx/search/cdx?url=<package URL>'
 """
 
-_URL = "https://swcdn.apple.com/content/downloads/58/48/082-83364-A_KCEBOO2NJS/0d2rj4y5ucjlkgcvqt6f6a4pergug5tu2b/CLTools_macOSNMOS_SDK.pkg"
-_SHA256 = "d55351824fd17742fd6e1e7a252fa1028698f32147ee48be9a6b75442bf30575"
-_SDK = "MacOSX27.0.sdk"
+_URLS = [
+    "https://swcdn.apple.com/content/downloads/08/36/142-28105-A_F0FG4R1Z8A/izhlhjech0hbdntjjczgxtbxekul3hbw4l/CLTools_macOSNMOS_SDK.pkg",
+    "https://web.archive.org/web/20261214185929id_/https://swcdn.apple.com/content/downloads/08/36/142-28105-A_F0FG4R1Z8A/izhlhjech0hbdntjjczgxtbxekul3hbw4l/CLTools_macOSNMOS_SDK.pkg",
+]
+_SHA256 = "c83c0a30f02c70b1b36bc0b82aa8216ae8e0fb51fd768ce09072d7a1d4b356ec"
+_SDK = "MacOSX27.3.sdk"
 _EXCLUDES = [
     "System/iOSSupport",
     "System/Library/Perl",
@@ -69,7 +79,7 @@ def _macos_sdk_impl(rctx):
     if not python:
         fail("bazel/toolchains/darwin: python3 is required on the exec host to unpack the macOS SDK")
     rctx.report_progress("Downloading the Command Line Tools macOS SDK package (~70 MiB, repository-cache backed)")
-    rctx.download(url = _URL, output = "sdk.pkg", sha256 = _SHA256)
+    rctx.download(url = _URLS, output = "sdk.pkg", sha256 = _SHA256)
     rctx.report_progress("Unpacking " + _SDK)
     extractor = rctx.path(Label("//bazel/toolchains/darwin:extract_pkg.py"))
     rctx.watch(extractor)

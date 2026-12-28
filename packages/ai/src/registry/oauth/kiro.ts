@@ -20,6 +20,7 @@ import {
 	KIRO_BOOTSTRAP_REGIONS,
 	isKiroRegion,
 	kiroProfileRegion,
+	kiroProfileRegions,
 } from "@oh-my-pi/pi-catalog/wire/kiro";
 import {
 	type KiroCliAttempt,
@@ -44,9 +45,11 @@ const MAX_ATTEMPTS = 3;
 /** Access-token lifetime assumed when a token response names none (the social service omits it). */
 const DEFAULT_TOKEN_LIFETIME_MS = 3_600_000;
 const SCOPES = ["codewhisperer:completions", "codewhisperer:analysis", "codewhisperer:conversations"];
-/** Builder ID: the public Builder portal in us-east-1, with no organization and so no profile. */
+/** Builder ID: the public Builder portal in us-east-1, with no organization and so no profiles to list. */
 const BUILDER_ID_START_URL = "https://view.awsapps.com/start";
 const BUILDER_ID_REGION = "us-east-1";
+/** The fixed profile every Builder ID login uses; the control plane rejects a bearer without one ("Invalid profileArn"). */
+const BUILDER_ID_PROFILE_ARN = "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX";
 /** Kiro's auth service behind Google/GitHub sign-in; it needs no client registration. */
 const SOCIAL_AUTH_URL = "https://prod.us-east-1.auth.desktop.kiro.dev";
 /** The profile the Kiro CLI assigns a social account that lists none; the runtime rejects a bearer without one. */
@@ -187,13 +190,13 @@ function profileRow(profileArn: string, orgName: string): Partial<OAuthCredentia
 }
 
 /**
- * Profiles the bearer sees across the bootstrap regions, deduplicated by ARN.
+ * Profiles the bearer sees across `regions`, deduplicated by ARN.
  * An empty result is trusted only when every region answered: a failed
  * region may hold the account's only profile.
  */
-async function listBootstrapProfiles(ctx: RequestContext, token: string): Promise<KiroProfile[]> {
+async function listProfiles(ctx: RequestContext, token: string, regions: readonly string[]): Promise<KiroProfile[]> {
 	const results = await Promise.allSettled(
-		KIRO_BOOTSTRAP_REGIONS.map(region => listKiroProfiles({ region, token, fetch: ctx.fetch, signal: ctx.signal })),
+		regions.map(region => listKiroProfiles({ region, token, fetch: ctx.fetch, signal: ctx.signal })),
 	);
 	throwIfCancelled(ctx.signal);
 	const profiles = results.flatMap(result => (result.status === "fulfilled" ? result.value : []));
@@ -221,7 +224,7 @@ async function pickProfile(
 	return profileRow(profile.arn, profileLabel(profile, fallbackLabel));
 }
 
-/** IAM Identity Center or Builder ID: register an OIDC client, run the device grant, then pick a profile. */
+/** IAM Identity Center or Builder ID: register an OIDC client, run the device grant, then pick (or, for Builder ID, assign) a profile. */
 async function loginDevice(ctrl: OAuthController, startUrl: string, oidcRegion: string): Promise<OAuthCredentials> {
 	const oidc = `https://oidc.${oidcRegion}.amazonaws.com`;
 	const registration = { clientName: "Kiro CLI", clientType: "public", scopes: SCOPES };
@@ -263,8 +266,8 @@ async function loginDevice(ctrl: OAuthController, startUrl: string, oidcRegion: 
 		kiroClientSecret: clientSecret,
 		kiroOidcRegion: oidcRegion,
 	};
-	if (startUrl === BUILDER_ID_START_URL) return { ...login, region: BUILDER_ID_REGION };
-	const profiles = await listBootstrapProfiles(ctrl, tokens.access);
+	if (startUrl === BUILDER_ID_START_URL) return { ...login, ...profileRow(BUILDER_ID_PROFILE_ARN, "Builder ID") };
+	const profiles = await listProfiles(ctrl, tokens.access, kiroProfileRegions(oidcRegion));
 	if (profiles.length === 0) throw oauthError("No Kiro profiles are available", { kind: "discovery" });
 	return { ...login, ...(await pickProfile(ctrl, profiles)) };
 }
@@ -315,7 +318,7 @@ async function loginSocial(ctrl: OAuthController, loginProvider: "Google" | "Git
 	const login = { ...parseTokens(completed), accountId: crypto.randomUUID() };
 	if (kiroProfileRegion(completed.profileArn))
 		return { ...login, ...profileRow(completed.profileArn as string, label) };
-	const profiles = await listBootstrapProfiles(ctrl, login.access);
+	const profiles = await listProfiles(ctrl, login.access, KIRO_BOOTSTRAP_REGIONS);
 	const profile =
 		profiles.length > 0 ? await pickProfile(ctrl, profiles, label) : profileRow(SOCIAL_DEFAULT_PROFILE_ARN, label);
 	return { ...login, ...profile };

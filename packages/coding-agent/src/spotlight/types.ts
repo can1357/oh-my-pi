@@ -1,4 +1,4 @@
-import type { SpotlightRank, SpotlightReason } from "@oh-my-pi/pi-tui/chat/spotlight";
+import type { SpotlightRank, SpotlightReason } from "../tools/details/spotlight";
 import type { SpotlightClient } from "./client";
 
 /**
@@ -15,11 +15,6 @@ import type { SpotlightClient } from "./client";
  * minimizer off (the experiment turns both off), under pi's normal limits. Held-out results get it, and savings count
  * against it.
  */
-
-/** Stencil Cloud's Spotlight route. */
-export const DEFAULT_SPOTLIGHT_URL = "https://cloud.stencil.so/v1/spotlight";
-/** The Spotlight model id requested by default. */
-export const DEFAULT_SPOTLIGHT_MODEL = "whiskers-latest";
 
 /**
  * The name of the tool whose result is shaped, as the agent called it. `read`, `bash` and `eval` shape their own
@@ -86,7 +81,7 @@ export interface Scorer {
 
 /** Saves the full text a shaped result hides, so markers can point at it. */
 export interface ShapeSink {
-	/** Stores `text` and returns the internal URL the agent reads it back with, e.g. `artifact://12`. */
+	/** Stores `text` and returns the internal URL the agent reads it back with, e.g. `local://12.log`. */
 	save(text: string, label: ShapedTool): Promise<string>;
 }
 
@@ -101,12 +96,20 @@ export interface ShapeInput {
 	command?: string;
 	/**
 	 * `read`: the path or URL as the agent wrote it, selectors included; any other tool: its `path` argument (a search
-	 * of `artifact://` output pages it back and is left whole, as are `agent://`, `local://`, `skill://`, `rule://`, and
-	 * a `read` of Markdown or of line ranges that all end).
+	 * of a spill, `local://N.log`, pages it back and is left whole, as are other `local://`, `agent://`, `skill://`,
+	 * `rule://`, and a `read` of Markdown or of line ranges that all end).
 	 */
 	path?: string;
-	/** `read` with `:raw`: the text is the selected bytes, which paste back into tools, and is left whole. */
+	/**
+	 * `read` with `:raw`: the text is the selected bytes, which paste back into tools: shown exactly as read, or when
+	 * too wide its first lines exactly, with the range that reads on (`truncateRaw` in `shape/shape.ts`).
+	 */
 	raw?: boolean;
+	/**
+	 * `eval` whose cell called the `archive` prelude: it printed session text the agent asked to read, left whole up
+	 * to ~12k like a sub-agent's report.
+	 */
+	archive?: boolean;
 	/** `read` of a text file: its path as the agent named it, and the file's own content lines of the window. */
 	read?: {
 		path: string;
@@ -120,7 +123,7 @@ export interface ShapeInput {
 		selected: boolean;
 	};
 	/**
-	 * `bash` shaped from its whole artifact: that artifact's URL. It numbers the text's lines as cuts name them, so a
+	 * `bash` shaped from its whole spill: that spill's URL. It numbers the text's lines as cuts name them, so a
 	 * cut points there instead of saving a copy.
 	 */
 	artifact?: string;
@@ -132,7 +135,10 @@ export interface ShapeInput {
 /** A shaped result and what shaping did, for the session journal. */
 export interface ShapeOutcome {
 	text: string;
-	/** Which step rewrote the result: `outline`, `docs`, `tests`, `dump`, `window`, `seen`, `lines`, or `none`. */
+	/**
+	 * Which step rewrote the result: `outline`, `docs`, `tests`, `dump`, `window`, `seen`, `lines`, `raw-truncated`, or
+	 * `none`.
+	 */
 	steps: string[];
 	/** Counters (chars in/out, hidden lines, Spotlight calls/failures/ms, …). */
 	stats: Record<string, number>;

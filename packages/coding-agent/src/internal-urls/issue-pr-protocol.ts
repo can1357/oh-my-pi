@@ -9,8 +9,7 @@
  * URL shapes:
  * - `issue://` / `pr://` — list recent items in the caller's default repo.
  * - `issue://owner/repo` / `pr://owner/repo` — list recent items for that repo.
- * - `issue://123` / `pr://123` — single item; repo derived from the caller's
- *   session cwd (passed through `ResolveContext`).
+ * - `issue://123` / `pr://123` — single item in the caller's default repo.
  * - `issue://owner/repo/123` / `pr://owner/repo/123` — fully qualified single
  *   item.
  * - `pr://ghe.example.com/owner/repo/123` — same, on a GitHub Enterprise host;
@@ -76,8 +75,25 @@ type Parsed = ParsedSingle | ParsedList | ParsedPrDiff;
 
 const LIST_LIMIT_DEFAULT = 30;
 const LIST_LIMIT_MAX = 100;
+const LIST_PARAMS = ["state", "limit", "author", "label"];
+
+function listNarrowingHint(scheme: Scheme): string {
+	return `Narrow with ?state=, ?author=, or ?label=, or raise ?limit= (max ${LIST_LIMIT_MAX}); for a complete enumeration run \`gh ${scheme} list --limit <N>\` from bash.`;
+}
 
 function parseListOptions(url: InternalUrl, scheme: Scheme, repo: string | undefined): ParsedList {
+	// Reject unknown keys: `?page=2` / `?offset=100` silently returned the first
+	// page again, indistinguishable from a real next page.
+	for (const key of url.searchParams.keys()) {
+		if (LIST_PARAMS.includes(key)) continue;
+		const pagination =
+			key === "page" || key === "offset" || key === "cursor"
+				? ` ${scheme}:// lists do not paginate. ${listNarrowingHint(scheme)}`
+				: "";
+		throw new Error(
+			`Unsupported ${scheme}:// list parameter '${key}'. Supported: ${LIST_PARAMS.join(", ")}.${pagination}`,
+		);
+	}
 	const stateRaw = url.searchParams.get("state");
 	const allowedStates: ParsedList["state"][] =
 		scheme === "pr" ? ["open", "closed", "merged", "all"] : ["open", "closed", "all"];
@@ -238,12 +254,12 @@ function diffSnapshotQuery(fetchedAt: number | undefined): string {
 async function resolveListRepo(
 	scheme: Scheme,
 	parsedRepo: string | undefined,
-	context: ResolveContext | undefined,
+	cwd: string,
+	signal?: AbortSignal,
 ): Promise<string> {
 	if (parsedRepo) return parsedRepo;
-	const cwd = resolveCwd(context);
 	try {
-		return await resolveDefaultRepoMemoized(cwd, context?.signal);
+		return await resolveDefaultRepoMemoized(cwd, signal);
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		throw new Error(
@@ -292,8 +308,8 @@ async function fetchAndRenderList(
 	url: InternalUrl,
 	context: ResolveContext | undefined,
 ): Promise<InternalResource> {
-	const repo = await resolveListRepo(scheme, options.repo, context);
-	const cwd = resolveCwd(context);
+	const cwd = resolveCwd(context, options.repo);
+	const repo = await resolveListRepo(scheme, options.repo, cwd, context?.signal);
 	const fields =
 		scheme === "issue"
 			? ["number", "title", "state", "author", "labels", "createdAt", "updatedAt", "url"]
@@ -318,14 +334,15 @@ async function fetchAndRenderList(
 		"--state",
 		options.state,
 		"--limit",
-		String(options.limit),
+		// One extra row tells whether the list was cut at the limit.
+		String(options.limit + 1),
 		"--json",
 		fields.join(","),
 	];
 	if (options.author) args.push("--author", options.author);
 	if (options.label) args.push("--label", options.label);
 
-	const items =
+	const fetched =
 		scheme === "issue"
 			? await githubIssueJsonWithStateReasonFallback<Array<IssueListItem>>(cwd, args, context?.signal, {
 					repoProvided: true,
@@ -333,13 +350,16 @@ async function fetchAndRenderList(
 			: await github.json<Array<PrListItem>>(cwd, args, context?.signal, {
 					repoProvided: true,
 				});
+	const hasMore = fetched.length > options.limit;
+	const items = hasMore ? fetched.slice(0, options.limit) : fetched;
 	const header =
 		scheme === "issue"
 			? `# Issues in ${repo} (${options.state}, up to ${options.limit})`
 			: `# Pull Requests in ${repo} (${options.state}, up to ${options.limit})`;
 	const body =
 		items.length === 0 ? "_No matches._" : items.map(item => formatListItem(scheme, repo, item)).join("\n\n");
-	const footer = `\n\n---\nRead a specific item: \`${scheme}://${repo}/<N>\` (or \`${scheme}://<N>\` for the current repo).`;
+	const moreNote = hasMore ? `More than ${options.limit} matches; list truncated. ${listNarrowingHint(scheme)}\n` : "";
+	const footer = `\n\n---\n${moreNote}Read a specific item: \`${scheme}://${repo}/<N>\` (or \`${scheme}://<N>\` for the current repo).`;
 	const rendered = `${header}\n\n${body}${footer}`;
 
 	return {
@@ -406,7 +426,7 @@ async function fetchAndRenderPrDiff(
 	parsed: ParsedPrDiff,
 	context: ResolveContext | undefined,
 ): Promise<InternalResource> {
-	const cwd = resolveCwd(context);
+	const cwd = resolveCwd(context, parsed.repo);
 	let repo = parsed.repo;
 	if (!repo) {
 		try {
@@ -472,7 +492,7 @@ export class IssueProtocolHandler implements ProtocolHandler {
 		}
 		try {
 			const lookup = await getOrFetchIssue({
-				cwd: resolveCwd(context),
+				cwd: resolveCwd(context, parsed.repo),
 				repo: parsed.repo,
 				issue: String(parsed.number),
 				includeComments: parsed.comments,
@@ -522,7 +542,7 @@ export class PrProtocolHandler implements ProtocolHandler {
 				throw new Error(`pr:// diff resolution failed: ${message}`);
 			}
 		}
-		const cwd = resolveCwd(context);
+		const cwd = resolveCwd(context, parsed.repo);
 		let repo = parsed.repo;
 		if (!repo) {
 			try {

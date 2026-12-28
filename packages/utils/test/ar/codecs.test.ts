@@ -2,62 +2,44 @@ import { describe, expect, test } from "bun:test";
 import { bzip2Decompress, isBzip2 } from "../../src/ar/codecs/bzip2";
 import { isCompressZ, lzwDecompress } from "../../src/ar/codecs/lzw";
 import { ArchiveError } from "../../src/ar/error";
+import { sha256 } from "../helpers/uutils1-archive";
 import { arFixture } from "./fixtures";
 
-function sha256(bytes: Uint8Array): string {
-	return Bun.SHA256.hash(bytes, "hex");
-}
+const fixture = (name: string) => arFixture(`codecs/${name}`);
 
-async function fixture(name: string): Promise<Uint8Array> {
-	return arFixture(`codecs/${name}`);
+/** The promise rejects with an ArchiveError carrying `message`. */
+async function expectArchiveError(promise: Promise<unknown>, message: string): Promise<void> {
+	await expect(promise).rejects.toBeInstanceOf(ArchiveError);
+	await expect(promise).rejects.toThrow(message);
 }
 
 describe("bzip2 decoder", () => {
-	test("decodes a level-1 multi-block stream byte-identically", async () => {
-		const compressed = await fixture("bzip-level-1.txt.bz2");
+	test.each([
+		["bzip-level-1.txt.bz2", 813_520, "81e63e3c3942b040fbcd62e0dcfcccfa97c95ede85c0d9df1e60d9452574728b"],
+		["bzip-level-9.txt.bz2", 1_829_150, "63d3996fced6e1df4e9346ba5378620800a95ce77d51b5088863db96675a0912"],
+		["bzip-concatenated.bz2", 71, "47f7efe1fd83980f616b5e824ce079c39d83d70898a1acc7d3fa9e649d1c3cfd"],
+	])("decodes the multi-block or concatenated stream %s byte-identically", async (name, size, hash) => {
+		const compressed = await fixture(name);
 		expect(isBzip2(compressed)).toBe(true);
-		const decoded = await bzip2Decompress(compressed, 813_520);
-		expect(decoded.byteLength).toBe(813_520);
-		expect(sha256(decoded)).toBe("81e63e3c3942b040fbcd62e0dcfcccfa97c95ede85c0d9df1e60d9452574728b");
+		const decoded = await bzip2Decompress(compressed, size);
+		expect(decoded.byteLength).toBe(size);
+		expect(sha256(decoded)).toBe(hash);
 	});
 
-	test("decodes a level-9 multi-block stream byte-identically", async () => {
-		const compressed = await fixture("bzip-level-9.txt.bz2");
-		const decoded = await bzip2Decompress(compressed, 1_829_150);
-		expect(decoded.byteLength).toBe(1_829_150);
-		expect(sha256(decoded)).toBe("63d3996fced6e1df4e9346ba5378620800a95ce77d51b5088863db96675a0912");
-	});
-
-	test("decodes concatenated streams", async () => {
-		const compressed = await fixture("bzip-concatenated.bz2");
-		const decoded = await bzip2Decompress(compressed, 71);
-		expect(new TextDecoder().decode(decoded)).toBe(
-			"first concatenated stream\nsecond concatenated stream\nwith another line\n",
-		);
-		expect(sha256(decoded)).toBe("47f7efe1fd83980f616b5e824ce079c39d83d70898a1acc7d3fa9e649d1c3cfd");
-	});
-
-	test("rejects truncated streams and bad block CRCs", async () => {
+	test("rejects truncated streams, bad block CRCs, and output past maxOutput", async () => {
 		const compressed = await fixture("bzip-level-1.txt.bz2");
 		await expect(bzip2Decompress(compressed.subarray(0, compressed.byteLength - 1), 1_000_000)).rejects.toThrow(
 			"Truncated bzip2 stream",
 		);
-
 		const badCrc = compressed.slice();
 		badCrc[10] ^= 0x01;
 		await expect(bzip2Decompress(badCrc, 1_000_000)).rejects.toThrow("Bzip2 block CRC mismatch");
-	});
-
-	test("enforces maxOutput before expansion can overrun it", async () => {
-		const compressed = await fixture("bzip-level-1.txt.bz2");
-		const promise = bzip2Decompress(compressed, 1000);
-		await expect(promise).rejects.toBeInstanceOf(ArchiveError);
-		await expect(promise).rejects.toThrow("Bzip2 output exceeds the 1000-byte limit");
+		await expectArchiveError(bzip2Decompress(compressed, 1000), "Bzip2 output exceeds the 1000-byte limit");
 	});
 
 	test("sniffing rejects partial and invalid signatures", () => {
-		expect(isBzip2(new Uint8Array([0x42, 0x5a, 0x68]))).toBe(false);
-		expect(isBzip2(new Uint8Array([0x42, 0x5a, 0x68, 0x30]))).toBe(false);
+		expect(isBzip2(Uint8Array.of(0x42, 0x5a, 0x68))).toBe(false);
+		expect(isBzip2(Uint8Array.of(0x42, 0x5a, 0x68, 0x30))).toBe(false);
 	});
 });
 
@@ -71,39 +53,31 @@ describe("ncompress LZW decoder", () => {
 	});
 
 	test("resets block-mode state after a CLEAR code group", async () => {
-		const compressed = new Uint8Array([
-			0x1f, 0x9d, 0x89, 0x41, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x42, 0x00,
-		]);
+		const compressed = Uint8Array.of(0x1f, 0x9d, 0x89, 0x41, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0x42, 0x00);
 		expect(new TextDecoder().decode(await lzwDecompress(compressed, 2))).toBe("AB");
 	});
 
-	test("rejects truncated headers and reserved flags", async () => {
-		await expect(lzwDecompress(new Uint8Array([0x1f, 0x9d]), 100)).rejects.toThrow("Truncated compress (.Z) header");
-		await expect(lzwDecompress(new Uint8Array([0x1f, 0x9d, 0xa9]), 100)).rejects.toThrow(
-			"Unsupported compress (.Z) header flags",
-		);
+	test.each([
+		[[0x1f, 0x9d], "Truncated compress (.Z) header"],
+		[[0x1f, 0x9d, 0xa9], "Unsupported compress (.Z) header flags"],
+		[[0x1f, 0x9d, 0x90, 0x01, 0x01], "dictionary code 257"],
+	])("rejects the malformed stream %j", async (bytes, message) => {
+		await expect(lzwDecompress(Uint8Array.from(bytes), 100)).rejects.toThrow(message);
 	});
 
-	test("rejects corrupt codes and fixture truncation", async () => {
-		await expect(lzwDecompress(new Uint8Array([0x1f, 0x9d, 0x90, 0x01, 0x01]), 100)).rejects.toThrow(
-			"dictionary code 257",
-		);
+	test("rejects fixture truncation and output past maxOutput", async () => {
 		const compressed = await fixture("ncompress.bin.Z");
 		await expect(lzwDecompress(compressed.subarray(0, compressed.byteLength - 1), 200_000)).rejects.toThrow(
 			"padding",
 		);
-	});
-
-	test("enforces maxOutput during dictionary expansion", async () => {
-		const compressed = await fixture("ncompress.bin.Z");
-		const promise = lzwDecompress(compressed, 1024);
-		await expect(promise).rejects.toBeInstanceOf(ArchiveError);
-		await expect(promise).rejects.toThrow("Compress (.Z) output exceeds the 1024-byte limit");
+		await expectArchiveError(lzwDecompress(compressed, 1024), "Compress (.Z) output exceeds the 1024-byte limit");
 	});
 
 	test("sniffing requires both magic bytes", () => {
-		expect(isCompressZ(new Uint8Array([0x1f]))).toBe(false);
-		expect(isCompressZ(new Uint8Array([0x1f, 0x9d]))).toBe(true);
-		expect(isCompressZ(new Uint8Array([0x1f, 0x8b]))).toBe(false);
+		expect([[0x1f], [0x1f, 0x9d], [0x1f, 0x8b]].map(bytes => isCompressZ(Uint8Array.from(bytes)))).toEqual([
+			false,
+			true,
+			false,
+		]);
 	});
 });

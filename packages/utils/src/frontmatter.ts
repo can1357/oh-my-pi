@@ -1,4 +1,3 @@
-import { YAML } from "bun";
 import { truncate } from "./format";
 import * as logger from "./logger";
 
@@ -67,19 +66,20 @@ function quoteAmbiguousPlainScalars(metadata: string): string | undefined {
 }
 
 function parseYamlRecord(metadata: string, repairTabs: boolean): Record<string, unknown> | null {
-	const loaded = YAML.parse(repairTabs ? metadata.replaceAll("\t", "  ") : metadata);
+	const loaded = Bun.YAML.parse(repairTabs ? metadata.replaceAll("\t", "  ") : metadata);
 	if (loaded === null || loaded === undefined) return null;
 	if (typeof loaded !== "object" || Array.isArray(loaded)) return null;
 	return loaded as Record<string, unknown>;
 }
 
-export class FrontmatterError extends Error {
+/** A parse failure that keeps its source; `toString` adds the source and the cause's stack, so loaders can log one detailed report. */
+export class SourceParseError extends Error {
 	constructor(
+		message: string,
 		error: Error,
 		readonly source?: unknown,
 	) {
-		super(`Failed to parse YAML frontmatter (${source}): ${error.message}`, { cause: error });
-		this.name = "FrontmatterError";
+		super(message, { cause: error });
 	}
 
 	override toString(): string {
@@ -94,6 +94,13 @@ export class FrontmatterError extends Error {
 			details.push(`Stack:\n${this.stack}`);
 		}
 		return details.join("\n\n");
+	}
+}
+
+export class FrontmatterError extends SourceParseError {
+	constructor(error: Error, source?: unknown) {
+		super(`Failed to parse YAML frontmatter (${source}): ${error.message}`, error, source);
+		this.name = "FrontmatterError";
 	}
 }
 
@@ -198,7 +205,7 @@ export function parseFrontmatter(
 			let value: unknown = raw;
 			if (raw.length > 0) {
 				try {
-					const parsed = YAML.parse(raw);
+					const parsed = Bun.YAML.parse(raw);
 					if (parsed !== null && typeof parsed !== "object") value = parsed;
 					else if (Array.isArray(parsed)) value = parsed;
 				} catch {

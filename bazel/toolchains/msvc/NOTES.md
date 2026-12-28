@@ -25,7 +25,7 @@ exec hosts. Replaces cargo-xwin.
 - **CRT: static `/MT` for the shipped addon.** The toolchain _default_ is
   dynamic `/MD` (rules_cc's msvc branch default outside `dbg` without the
   `static_link_msvcrt` feature), matching what napi/cc-rs produced under
-  cargo-xwin. But `//:natives-win32-x64-baseline` overrides to static CRT:
+  cargo-xwin. But `//:natives-win32-x64` overrides to static CRT:
   `-Ctarget-feature=+crt-static` for rustc (crate BUILD select) plus the
   `static_link_msvcrt` cc feature (enabled for win32 in the `native_addon`
   transition, `bazel/defs.bzl`) so the C deps compile `/MT` in lock-step.
@@ -43,7 +43,7 @@ exec hosts. Replaces cargo-xwin.
   objects reference these files even when the shipped addon is stripped;
   omitting them causes LNK4099. Debug CRT libraries remain excluded.
 - **SSE floor in the wrapper, not annotations**: `-msse4.1 -msse4.2` live in the
-  clang-cl wrapper, which only ever targets win32-x64 (baseline = x86-64-v2 ⊇
+  clang-cl wrapper, which only ever targets win32-x64 (x86-64-v2 floor ⊇
   SSE4.2). This is the old build-native.ts CFLAGS hack, windows-only by
   construction.
 - **Opus CMake configuration stays in one annotation**: `crate_universe` cannot
@@ -77,7 +77,7 @@ exec hosts. Replaces cargo-xwin.
 
 ## Already verified (darwin-arm64 dev host, 2026-07-27)
 
-- `bazel build --nobuild //:natives-win32-x64-baseline` analyzes clean;
+- `bazel build --nobuild //:natives-win32-x64` analyzes clean;
   `cquery deps(...)` confirms `@msvc_cc//:cc_toolchain` (not the host Xcode
   toolchain) resolved for the windows target. Full fetch + splat took ~2.5 min
   on a fast link; crate-universe generation included the
@@ -110,8 +110,8 @@ exec hosts. Replaces cargo-xwin.
 
 ## What to verify on the Linux CI runners (linux-x64)
 
-1. `bazel build //:natives-win32-x64-baseline` end-to-end link; check the
-   produced `pi_natives.win32-x64-baseline.node` imports (dumpbin/llvm-readobj):
+1. `bazel build //:natives-win32-x64` end-to-end link; check the
+   produced `pi_natives.win32-x64.node` imports (dumpbin/llvm-readobj):
    expect **no** `VCRUNTIME140.dll` and **no** `api-ms-win-crt-*` (static CRT);
    only core Windows system DLLs (kernel32, ntdll, advapi32, …) should remain.
 2. LLVM 20.1.7 Linux-X64 binaries are built on a newish Ubuntu: confirm the

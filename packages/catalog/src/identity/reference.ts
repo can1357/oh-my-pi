@@ -8,9 +8,9 @@
  * may strip `search`-style markers and prefers cache-pricing-complete
  * references, both of which would be wrong for canonical coalescing.
  */
-import { collapseVocabulary, discoveryVocabulary } from "../compat/taxonomy";
-import type { Api, Model, ThinkingConfig } from "../types";
-import { getBracketStrippedModelIdCandidates, getLongestModelLikeIdSegment, getModelLikeIdSegments } from "./id";
+import { collapseVocabulary, discoveryVocabulary, frontierMarkerPlain } from "../compat/taxonomy";
+import type { Api, InputModality, Model, ThinkingConfig } from "../types";
+import { getBracketStrippedModelIdCandidates, getModelLikeIdSegments, getScopedIdSuffixAlias } from "./id";
 export interface ModelReferenceIndex {
 	exact: Map<string, Model<Api>>;
 	suffixAlias: Map<string, Model<Api>>;
@@ -40,9 +40,15 @@ export function isZeroCostXaiOAuthReference(candidate: Model<Api>): boolean {
 	);
 }
 
-// Prefer the reference with the largest limits and complete cache pricing, then
-// first-party OpenAI entries.
-function shouldReplaceReference(existing: Model<Api> | undefined, candidate: Model<Api>): boolean {
+/**
+ * Whether `candidate` should replace `existing` as the reference for an id: largest limits win, then
+ * (with `preferCachePricing`) complete cache pricing, then first-party OpenAI entries.
+ */
+export function shouldReplaceReference(
+	existing: Model<Api> | undefined,
+	candidate: Model<Api>,
+	preferCachePricing: boolean,
+): boolean {
 	if (!existing) return true;
 	if (candidate.contextWindow !== existing.contextWindow) {
 		return (candidate.contextWindow ?? 0) > (existing.contextWindow ?? 0);
@@ -50,10 +56,12 @@ function shouldReplaceReference(existing: Model<Api> | undefined, candidate: Mod
 	if (candidate.maxTokens !== existing.maxTokens) {
 		return (candidate.maxTokens ?? 0) > (existing.maxTokens ?? 0);
 	}
-	const existingHasCachePricing = existing.cost.cacheRead > 0 || existing.cost.cacheWrite > 0;
-	const candidateHasCachePricing = candidate.cost.cacheRead > 0 || candidate.cost.cacheWrite > 0;
-	if (candidateHasCachePricing !== existingHasCachePricing) {
-		return candidateHasCachePricing;
+	if (preferCachePricing) {
+		const existingHasCachePricing = existing.cost.cacheRead > 0 || existing.cost.cacheWrite > 0;
+		const candidateHasCachePricing = candidate.cost.cacheRead > 0 || candidate.cost.cacheWrite > 0;
+		if (candidateHasCachePricing !== existingHasCachePricing) {
+			return candidateHasCachePricing;
+		}
 	}
 	return existing.provider !== "openai" && candidate.provider === "openai";
 }
@@ -73,7 +81,7 @@ export function buildModelReferenceIndex(models: Iterable<Model<Api>>): ModelRef
 			continue;
 		}
 		const key = normalizeReferenceKey(candidate.id);
-		if (shouldReplaceReference(exact.get(key), candidate)) {
+		if (shouldReplaceReference(exact.get(key), candidate, true)) {
 			exact.set(key, candidate);
 		}
 	}
@@ -83,24 +91,18 @@ export function buildModelReferenceIndex(models: Iterable<Model<Api>>): ModelRef
 function buildSuffixAliasMap(exactReferences: ReadonlyMap<string, Model<Api>>): Map<string, Model<Api>> {
 	const aliases = new Map<string, Model<Api>>();
 	for (const reference of exactReferences.values()) {
-		const slashIndex = reference.id.lastIndexOf("/");
-		if (slashIndex === -1) {
-			continue;
-		}
-		const suffix = reference.id.slice(slashIndex + 1);
-		const alias = getLongestModelLikeIdSegment(suffix);
+		const alias = getScopedIdSuffixAlias(reference.id);
 		if (!alias) {
 			continue;
 		}
-		if (shouldReplaceReference(aliases.get(alias), reference)) {
+		if (shouldReplaceReference(aliases.get(alias), reference, true)) {
 			aliases.set(alias, reference);
 		}
 	}
 	return aliases;
 }
 
-function stripReferenceTrailingMarker(candidate: string): string | undefined {
-	const lower = candidate.toLowerCase();
+function stripReferenceTrailingMarker(candidate: string, lower: string): string | undefined {
 	let suffixLength = 0;
 	const discovery = discoveryVocabulary();
 	for (const suffix of discovery.billingVariantSuffixes) {
@@ -140,8 +142,9 @@ export function getReferenceCandidateIds(modelId: string): string[] {
 			queue.push(segment);
 		}
 
+		const lowercased = candidate.toLowerCase();
 		for (const suffix of [":cloud", "-cloud"] as const) {
-			if (candidate.toLowerCase().endsWith(suffix)) {
+			if (lowercased.endsWith(suffix)) {
 				queue.push(candidate.slice(0, -suffix.length));
 			}
 		}
@@ -151,17 +154,15 @@ export function getReferenceCandidateIds(modelId: string): string[] {
 			queue.push(candidate.slice(slashIndex + 1));
 		}
 
-		const colonToDash = candidate.replace(/:/g, "-");
-		if (colonToDash !== candidate) {
-			queue.push(colonToDash);
+		if (candidate.includes(":")) {
+			queue.push(candidate.replaceAll(":", "-"));
 		}
 
-		const lowercased = candidate.toLowerCase();
 		if (lowercased !== candidate) {
 			queue.push(lowercased);
 		}
 
-		const strippedMarker = stripReferenceTrailingMarker(candidate);
+		const strippedMarker = stripReferenceTrailingMarker(candidate, lowercased);
 		if (strippedMarker) {
 			queue.push(strippedMarker);
 		}
@@ -185,15 +186,49 @@ export function inheritReferenceThinking(
 	return reference.thinking;
 }
 
+/**
+ * The input modalities a model served by `provider` may borrow from `reference`. Whether a host
+ * forwards audio and video is its own contract, so only a same-provider reference lends them.
+ */
+export function inheritReferenceInput(
+	reference: { provider: string; input: InputModality[] },
+	provider: string,
+): InputModality[] {
+	if (reference.provider === provider) return reference.input;
+	return reference.input.filter(modality => modality !== "audio" && modality !== "video");
+}
+
+/**
+ * The reference `modelId` may borrow cost from. A serving-route marker (`:tee`, `-maas`) names the
+ * base weights at a route-specific price, so only a reference on a marked route lends cost.
+ */
+export function costReference<T extends { id: string }>(modelId: string, reference: T | undefined): T | undefined {
+	if (reference && frontierMarkerPlain(modelId) !== undefined && frontierMarkerPlain(reference.id) === undefined) {
+		return undefined;
+	}
+	return reference;
+}
+
+function lookupReferenceKey(index: ModelReferenceIndex, key: string): Model<Api> | undefined {
+	return index.exact.get(key) ?? index.suffixAlias.get(key);
+}
+
+function resolveExpandedReference(modelId: string, index: ModelReferenceIndex): Model<Api> | undefined {
+	// The trimmed wire id at position zero already missed.
+	const candidates = getReferenceCandidateIds(modelId);
+	for (let i = 1; i < candidates.length; i++) {
+		const reference = lookupReferenceKey(index, normalizeReferenceKey(candidates[i]));
+		if (reference) return reference;
+	}
+	return undefined;
+}
+
 /** Resolve a (possibly proxied/affixed) model id to its bundled upstream reference. */
 export function resolveModelReference(modelId: string, index: ModelReferenceIndex): Model<Api> | undefined {
 	// Portkey/gateway wire ids (`@provider/model`) are opaque; fuzzy matching would
 	// map them to unrelated bundled entries (e.g. `@modal/GLM-5-2-FP8` → devin/glm-5-2).
 	if (modelId.startsWith("@")) return undefined;
-	for (const candidate of getReferenceCandidateIds(modelId)) {
-		const key = normalizeReferenceKey(candidate);
-		const reference = index.exact.get(key) ?? index.suffixAlias.get(key);
-		if (reference) return reference;
-	}
-	return undefined;
+	const key = normalizeReferenceKey(modelId);
+	if (!key) return undefined;
+	return lookupReferenceKey(index, key) ?? resolveExpandedReference(modelId, index);
 }

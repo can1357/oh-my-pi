@@ -1,5 +1,4 @@
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -11,6 +10,7 @@ import {
 	contentTypeForPath,
 	ensureCreatableWithinRoot,
 	ensureWithinRoot,
+	resolveCanonicalMissingPath,
 	validateRelativePath,
 } from "./filesystem-resource";
 import { parseInternalUrl } from "./parse";
@@ -24,26 +24,9 @@ import type {
 	UrlCompletion,
 } from "./types";
 import { formatByteSize } from "../utils/video";
+import { type LocalProtocolOptions, resolveLocalRoot } from "./local-root";
 
-export interface LocalProtocolOptions {
-	getArtifactsDir?: () => string | null;
-	getSessionId?: () => string | null;
-}
-
-const WINDOWS_LOCAL_ROOT_MAX_CHARS = 180;
-
-function safeSessionId(options: LocalProtocolOptions): string {
-	const raw = options.getSessionId?.() ?? "session";
-	const safe = raw.replace(/[^a-zA-Z0-9_.-]/g, "_");
-	return safe && safe !== "." && safe !== ".." ? safe : "session";
-}
-
-function shortLocalRoot(options: LocalProtocolOptions): string {
-	// Derive the short root from the stable session id, never the artifact path,
-	// so `SessionManager.moveTo()` and the resume-after-move flow keep finding
-	// the same `local://` directory the session wrote pre-move.
-	return path.join(os.tmpdir(), "omp-local", safeSessionId(options));
-}
+export * from "./local-root";
 
 const LOCAL_TEXT_SNIFF_BYTES = 8 * 1024;
 const LOCAL_TEXT_RESOURCE_MAX_BYTES = 1024 * 1024;
@@ -236,20 +219,6 @@ function extractRelativePath(url: InternalUrl): string {
 	return decoded;
 }
 
-/** Resolve the session-scoped local:// root, shortening long Windows artifact paths before writes hit MAX_PATH. */
-export function resolveLocalRoot(options: LocalProtocolOptions, platform: NodeJS.Platform = process.platform): string {
-	const artifactsDir = options.getArtifactsDir?.();
-	if (artifactsDir) {
-		const candidate = path.resolve(artifactsDir, "local");
-		if (platform === "win32" && candidate.length >= WINDOWS_LOCAL_ROOT_MAX_CHARS) {
-			return shortLocalRoot(options);
-		}
-		return candidate;
-	}
-
-	return path.join(os.tmpdir(), "omp-local", safeSessionId(options));
-}
-
 export interface LocalFileEntry {
 	/** Root-relative, `/`-separated name, e.g. `plans/x-plan.md`. */
 	name: string;
@@ -440,8 +409,13 @@ async function locateLocalTarget(
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 		if (!create) return null;
-		// Missing root: nothing to escape through unless the root itself is a dangling symlink.
-		await ensureCreatableWithinRoot(targetPath, localRoot, "local", url.href);
+		// Missing root: canonicalize the parent prefix only and re-append the `local` leaf
+		// without following it, so a symlinked temp prefix (e.g. /var -> /private/var on macOS)
+		// cannot race with a concurrent mkdir(localRoot) while a symlink at the leaf stays rejected.
+		const canonicalParent = await resolveCanonicalMissingPath(path.dirname(localRoot), "local", url.href);
+		const canonicalRoot = path.join(canonicalParent, path.basename(localRoot));
+		const canonicalTarget = relativePath ? path.resolve(canonicalRoot, relativePath) : canonicalRoot;
+		await ensureCreatableWithinRoot(canonicalTarget, canonicalRoot, "local", url.href);
 		return targetPath;
 	}
 	const underRealRoot = relativePath ? path.resolve(realRoot, relativePath) : realRoot;
@@ -458,6 +432,7 @@ async function locateLocalTarget(
  * URL forms:
  * - local:// - Lists files at the session local root
  * - local://<path> - Reads a file under the session local root
+ * - local://<N>.log - Reads a session spill with full-width lines
  */
 export class LocalProtocolHandler implements ProtocolHandler {
 	readonly scheme = "local";
@@ -466,6 +441,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 		backing: "file",
 		selectors: "lines",
 		immutable: false,
+		unspilledPages: true,
 		pathAuthority: true,
 		linkable: true,
 		imageQuestion: true,

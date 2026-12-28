@@ -1,6 +1,6 @@
 import { untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import type { Page, WaitForOptions } from "puppeteer-core";
+import { ToolError } from "../tool-errors";
+import type { Frame, Page, WaitForOptions } from "puppeteer-core";
 import { puppeteerTimeoutError } from "./launch";
 import { urlPattern } from "./network";
 
@@ -38,8 +38,10 @@ export type NavigationWaitUntil = "load" | "domcontentloaded" | "networkidle0" |
 
 /** CDP lifecycle event behind each `waitUntil` that is read from the main frame alone. */
 const MAIN_FRAME_LIFECYCLE_EVENTS = { load: "load", domcontentloaded: "DOMContentLoaded" } as const;
-/** How often the main-frame wait re-reads the frame's lifecycle events. */
+/** How often the document waits here look at the page again. */
 const MAIN_FRAME_POLL_MS = 50;
+const NAVIGATED_CONTEXT_ERROR =
+	/Execution context was destroyed|Cannot find context with specified id|should belong to the same JavaScript world/;
 
 interface PageNavigationGlobal {
 	next?: { router?: { push?: (target: string) => unknown } };
@@ -53,7 +55,11 @@ interface PageNavigationGlobal {
 		readonly href: string;
 		reload(): void;
 	};
-	document: { readonly readyState: string };
+	document: {
+		readonly readyState: string;
+		readonly documentElement: { readonly outerHTML: string } | null;
+		querySelector(selector: string): unknown;
+	};
 	dispatchEvent(event: unknown): boolean;
 	Event: new (type: string) => unknown;
 	PopStateEvent: new (type: string, init: { state: unknown }) => unknown;
@@ -84,17 +90,69 @@ export function readyStateInPage(): string {
 	return (globalThis as unknown as PageNavigationGlobal).document.readyState;
 }
 
+/** The document's HTML, or `null` while it is being parsed and has no `<body>` yet. Runs inside a browser page. */
+export function parsedHtmlInPage(): string | null {
+	const { document } = globalThis as unknown as PageNavigationGlobal;
+	if (document.readyState === "loading" && !document.querySelector("body")) return null;
+	return document.documentElement?.outerHTML ?? "";
+}
+
+/** Whether the document was parsed without a `<body>` (XML, a frameset, a script removed it). Runs inside a browser page. */
+export function endedWithoutBodyInPage(): boolean {
+	const { document } = globalThis as unknown as PageNavigationGlobal;
+	return document.readyState !== "loading" && !document.querySelector("body");
+}
+
+/** How a whole-page read waits for the `<body>` of a document still arriving. */
+export interface BodyWait {
+	/** The call its timeout error names. */
+	label: string;
+	signal: AbortSignal;
+	/** How long the wait may last from now, asked once the first look found no `<body>`. */
+	remainingMs(): number;
+}
+
+/**
+ * Repeat `look` while it answers `undefined`: a document still being parsed that has no `<body>` yet. Only the looks
+ * after the first are bounded by {@link BodyWait.remainingMs}, so a page that is there is read however little of the
+ * cell is left. A navigation that takes the document during the wait is one more look.
+ */
+export async function awaitBody<T>(wait: BodyWait, look: () => Promise<T | undefined>): Promise<T> {
+	let value = await look();
+	if (value !== undefined) return value;
+	const timeoutMs = wait.remainingMs();
+	const deadline = Date.now() + timeoutMs;
+	const expired = new ToolError(`${wait.label} timed out after ${timeoutMs}ms`);
+	for (;;) {
+		await untilAborted(wait.signal, () =>
+			Bun.sleep(Math.min(MAIN_FRAME_POLL_MS, Math.max(0, deadline - Date.now()))),
+		);
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) throw expired;
+		try {
+			value = await withTimeout(look(), remaining, expired, wait.signal);
+		} catch (error) {
+			if (!isNavigatedContextError(error)) throw error;
+		}
+		if (value !== undefined) return value;
+	}
+}
+
+/** {@link awaitBody} for a `read` that answers `null` without a `<body>`; `null` only from a document that ended so. */
+export function readBody<T>(target: Page | Frame, wait: BodyWait, read: () => Promise<T | null>): Promise<T | null> {
+	return awaitBody(wait, async () => {
+		const value = await read();
+		if (value !== null) return value;
+		return (await untilAborted(wait.signal, () => target.evaluate(endedWithoutBodyInPage))) ? null : undefined;
+	});
+}
+
 /**
  * Whether one of our own page evaluations failed because a navigation replaced the document whose execution context
  * it targeted: the context was destroyed, was already gone, or a handle belongs to the replaced document's world.
  */
 export function isNavigatedContextError(error: unknown): boolean {
-	return (
-		error instanceof Error &&
-		(error.message.includes("Execution context was destroyed") ||
-			error.message.includes("Cannot find context with specified id") ||
-			error.message.includes("should belong to the same JavaScript world"))
-	);
+	return error instanceof Error && NAVIGATED_CONTEXT_ERROR.test(error.message);
 }
 
 /**
@@ -179,10 +237,10 @@ export async function navigateMainFrame(
 	await untilAborted(signal, () => navigate({ waitUntil: [], timeout }));
 	const event = MAIN_FRAME_LIFECYCLE_EVENTS[waitUntil];
 	for (;;) {
-		if (page.isClosed() || !page.browser().connected) throw new Error("Navigating frame was detached");
-		const frame = page.mainFrame();
-		if (frame.detached) throw new Error("Navigating frame was detached");
-		if (frame._lifecycleEvents.has(event)) return;
+		if (page.isClosed() || !page.browser().connected || page.mainFrame().detached) {
+			throw new Error("Navigating frame was detached");
+		}
+		if (page.mainFrame()._lifecycleEvents.has(event)) return;
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) throw puppeteerTimeoutError(`Navigation timeout of ${timeout} ms exceeded`);
 		// The last read lands on the deadline, so an event that arrives after it is a timeout.

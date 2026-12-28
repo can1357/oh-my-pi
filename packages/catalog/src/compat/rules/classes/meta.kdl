@@ -18,13 +18,41 @@ class "meta" {
 	}
 	// Muse Ember documents `minimal` through `max`, defaulting to `max`
 	// (dev.meta.ai/docs/muse-ember, 2026-11-10); no contributor tier.
+	// Kept as an exact selector for non-Responses hosts; on Responses the
+	// family rule below covers every revision (1.0, 1.1, 1.1-free, future
+	// releases). Scoped to `openai-responses` so Anthropic-Messages gateways
+	// (cloudflare-ai-gateway, vercel-ai-gateway) stay on `budget` and keep
+	// their baked models.json rows untouched (#22339).
 	models "muse-ember-1.0" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh" "max"
 		thinking-mode "effort"
 	}
+	on-api "openai-responses" {
+		family "muse-ember" {
+			thinking-upgrade-neutral #true
+			thinking-efforts "minimal" "low" "medium" "high" "xhigh" "max"
+			thinking-mode "effort"
+		}
+	}
+	// Ember 1.1 can repeat reworded tool plans in visible text without issuing a call.
+	// A lineage trait, so it holds on every host serving the revision (#22354).
+	family "muse-ember" {
+		revision ">=1.1 <1.2" {
+			thinking-loop-guard "semantic"
+		}
+	}
 	models "muse-spark-1.1" "muse-spark-1.2" "muse-spark-1.2-contributor" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 		thinking-mode "effort"
+	}
+	// vLLM's Llama 3.1-3.3 chat templates raise "This model only supports
+	// single tool-calls at once!" on an assistant message holding several tool
+	// calls. Through OpenRouter, CoreWeave's endpoint for Llama 3.1 8B refused
+	// such a history 1 of 1 times and took the same calls replayed one assistant
+	// message each (verified 2026-11-22); Groq accepted both shapes. Llama 4's
+	// pythonic template takes parallel calls.
+	models "*llama-3*" "*llama3*" {
+		split-tool-calls #true
 	}
 	on "kilo" "nvidia" {
 		family "llama" {

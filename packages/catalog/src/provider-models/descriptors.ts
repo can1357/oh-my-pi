@@ -3,15 +3,15 @@
  * provider entry carries — default model, env keys, discovery wiring, seed
  * rows — is authored in `src/compat/rules/providers/<id>.kdl` and read from
  * the compiled entry (`src/compat/providers.ts`); this table holds only the
- * code half. Providers without a factory (`amazon-bedrock`, `azure`,
- * `gitlab-duo`, MiniMax, and the bespoke OAuth-driven managers
- * `google-antigravity` / `google-gemini-cli` / `openai-codex` built by the
+ * code half. Providers without a factory (`azure`,
+ * `gitlab-duo`, MiniMax, and the bespoke OAuth-driven manager
+ * `openai-codex` built by the
  * coding-agent runtime) still have a KDL entry but no runtime discovery here.
  */
-import type { KnownProvider } from "../compat/provider-ids";
-import { providerEntries, providerEntry } from "../compat/providers";
+import { providerEntries } from "../compat/providers";
 import type { Api } from "../types";
 import type { ModelManagerOptions } from "../model-manager";
+import { amazonBedrockModelManagerOptions } from "./amazon-bedrock";
 import type { ModelManagerConfig, ProviderDescriptor } from "./descriptor-types";
 import { googleModelManagerOptions, googleVertexModelManagerOptions } from "./google";
 import { ollamaCloudModelManagerOptions } from "./ollama";
@@ -24,6 +24,8 @@ import {
 	anthropicModelManagerOptions,
 	basetenModelManagerOptions,
 	bedrockMantleModelManagerOptions,
+	arkaneCloudModelManagerOptions,
+	neuralwattModelManagerOptions,
 	bifrostModelManagerOptions,
 	cerebrasModelManagerOptions,
 	charmHyperModelManagerOptions,
@@ -37,6 +39,7 @@ import {
 	deepseekModelManagerOptions,
 	firepassModelManagerOptions,
 	fireworksModelManagerOptions,
+	fireworksNexusModelManagerOptions,
 	githubCopilotModelManagerOptions,
 	gmiCloudModelManagerOptions,
 	groqModelManagerOptions,
@@ -63,8 +66,10 @@ import {
 	otariModelManagerOptions,
 	qianfanModelManagerOptions,
 	qwenPortalModelManagerOptions,
+	refuselessModelManagerOptions,
 	sakanaModelManagerOptions,
 	sambanovaModelManagerOptions,
+	sarvamModelManagerOptions,
 	scalewayModelManagerOptions,
 	siliconflowCnModelManagerOptions,
 	siliconflowModelManagerOptions,
@@ -76,12 +81,14 @@ import {
 	umansModelManagerOptions,
 	veniceModelManagerOptions,
 	vercelAiGatewayModelManagerOptions,
+	verdaModelManagerOptions,
 	vllmModelManagerOptions,
 	waferServerlessModelManagerOptions,
 	xaiModelManagerOptions,
 	xaiOAuthModelManagerOptions,
 	xiaomiModelManagerOptions,
 	yoloAutoModelManagerOptions,
+	zaiModelManagerOptions,
 	zenmuxModelManagerOptions,
 	zhipuCodingPlanModelManagerOptions,
 } from "./openai-compat";
@@ -89,28 +96,29 @@ import {
 	cloudflareWorkersAiModelManagerOptions,
 	cursorModelManagerOptions,
 	devinModelManagerOptions,
-	factoryDroidModelManagerOptions,
 	gitLabDuoWorkflowModelManagerOptions,
 	liquidModelManagerOptions,
 	localModelManagerOptions,
 	naceModelManagerOptions,
+	subqModelManagerOptions,
 	typesafeModelManagerOptions,
 	webModelManagerOptions,
-	zaiModelManagerOptions,
 } from "./special";
-
-export type { KnownProvider } from "../compat/provider-ids";
+import { stencilModelManagerOptions } from "./stencil";
 
 type ModelManagerFactory = (config: ModelManagerConfig) => ModelManagerOptions<Api>;
 
-const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<KnownProvider, ModelManagerFactory>>> = {
+const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFactory>>> = {
 	abliteration: config => abliterationModelManagerOptions(config),
 	aiand: config => aiandModelManagerOptions(config),
 	aimlapi: config => aimlApiModelManagerOptions(config),
 	"alibaba-coding-plan": config => alibabaCodingPlanModelManagerOptions(config),
 	"alibaba-token-plan": config => alibabaTokenPlanModelManagerOptions(config),
+	"amazon-bedrock": config => amazonBedrockModelManagerOptions(config),
 	baseten: config => basetenModelManagerOptions(config),
 	"bedrock-mantle": config => bedrockMantleModelManagerOptions(config),
+	arkanecloud: config => arkaneCloudModelManagerOptions(config),
+	neuralwatt: config => neuralwattModelManagerOptions(config),
 	bifrost: config => bifrostModelManagerOptions(config),
 	anthropic: config => anthropicModelManagerOptions(config),
 	cerebras: config => cerebrasModelManagerOptions(config),
@@ -120,14 +128,15 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<KnownProvider, ModelManag
 	commandcode: config => commandCodeModelManagerOptions(config),
 	chutes: config => chutesModelManagerOptions(config),
 	coralbricks: config => coralbricksModelManagerOptions(config),
+	"coralbricks-subscription": config => coralbricksModelManagerOptions(config, "coralbricks-subscription"),
 	cursor: config => cursorModelManagerOptions(config),
 	deepinfra: config => deepinfraModelManagerOptions(config),
 	deepseek: config => deepseekModelManagerOptions(config),
 	devin: config => devinModelManagerOptions(config),
-	"factory-droid": config => factoryDroidModelManagerOptions(config),
 	"cline-pass": config => clinePassModelManagerOptions(config),
 	firepass: config => firepassModelManagerOptions(config),
 	fireworks: config => fireworksModelManagerOptions(config),
+	"fireworks-nexus": config => fireworksNexusModelManagerOptions(config),
 	"github-copilot": config => githubCopilotModelManagerOptions(config),
 	"gitlab-duo-agent": config => gitLabDuoWorkflowModelManagerOptions(config),
 	"gmi-cloud": config => gmiCloudModelManagerOptions(config),
@@ -139,6 +148,7 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<KnownProvider, ModelManag
 	inception: config => inceptionModelManagerOptions(config),
 	kilo: config => kiloModelManagerOptions(config),
 	"kimi-code": config => kimiCodeModelManagerOptions(config),
+	"kimi-code-global": config => kimiCodeModelManagerOptions(config, "kimi-code-global"),
 	liquid: () => liquidModelManagerOptions(),
 	litellm: config => litellmModelManagerOptions(config),
 	local: () => localModelManagerOptions(),
@@ -161,20 +171,28 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<KnownProvider, ModelManag
 	otari: config => otariModelManagerOptions(config),
 	qianfan: config => qianfanModelManagerOptions(config),
 	"qwen-portal": config => qwenPortalModelManagerOptions(config),
+	refuseless: config => refuselessModelManagerOptions(config),
 	sakana: config => sakanaModelManagerOptions(config),
 	sambanova: config => sambanovaModelManagerOptions(config),
+	sarvam: config => sarvamModelManagerOptions(config),
 	scaleway: config => scalewayModelManagerOptions(config),
 	siliconflow: config => siliconflowModelManagerOptions(config),
 	"siliconflow-cn": config => siliconflowCnModelManagerOptions(config),
 	"singularityapi-dev": config => singularityApiDevModelManagerOptions(config),
 	"singularityapi-tech": config => singularityApiTechModelManagerOptions(config),
-	stepfun: config => stepfunModelManagerOptions(config),
+	stencil: config => stencilModelManagerOptions(config),
+	stepfun: config => stepfunModelManagerOptions("stepfun", config),
+	"stepfun-cn": config => stepfunModelManagerOptions("stepfun-cn", config),
+	"stepfun-plan": config => stepfunModelManagerOptions("stepfun-plan", config),
+	"stepfun-plan-cn": config => stepfunModelManagerOptions("stepfun-plan-cn", config),
+	subq: config => subqModelManagerOptions(config),
 	synthetic: config => syntheticModelManagerOptions(config),
 	together: config => togetherModelManagerOptions(config),
 	typesafe: config => typesafeModelManagerOptions(config),
 	umans: config => umansModelManagerOptions(config),
 	venice: config => veniceModelManagerOptions(config),
 	"vercel-ai-gateway": config => vercelAiGatewayModelManagerOptions(config),
+	verda: config => verdaModelManagerOptions(config),
 	vllm: config => vllmModelManagerOptions(config),
 	"wafer-serverless": config => waferServerlessModelManagerOptions(config),
 	web: () => webModelManagerOptions(),
@@ -194,16 +212,12 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<KnownProvider, ModelManag
 	"zhipu-coding-plan": config => zhipuCodingPlanModelManagerOptions(config),
 };
 
-function isKnownProvider(id: string): id is KnownProvider {
-	return providerEntry(id) !== undefined;
-}
-
 /**
  * Runtime model-discovery descriptors: every catalog provider with a
  * model-manager factory, paired with its compiled KDL entry.
  */
 export const PROVIDER_DESCRIPTORS: readonly ProviderDescriptor[] = Object.values(providerEntries()).flatMap(entry => {
-	const createModelManagerOptions = isKnownProvider(entry.id) ? MODEL_MANAGER_FACTORIES[entry.id] : undefined;
+	const createModelManagerOptions = MODEL_MANAGER_FACTORIES[entry.id];
 	if (!createModelManagerOptions) return [];
 	const discovery = entry.discovery;
 	return [
@@ -220,6 +234,6 @@ export const PROVIDER_DESCRIPTORS: readonly ProviderDescriptor[] = Object.values
 });
 
 /** Default model IDs for all known providers, from their KDL entries. */
-export const DEFAULT_MODEL_PER_PROVIDER: Readonly<Record<KnownProvider, string>> = Object.fromEntries(
+export const DEFAULT_MODEL_PER_PROVIDER: Readonly<Record<string, string>> = Object.fromEntries(
 	Object.values(providerEntries()).map(entry => [entry.id, entry.defaultModel] as const),
-) as Record<KnownProvider, string>;
+);

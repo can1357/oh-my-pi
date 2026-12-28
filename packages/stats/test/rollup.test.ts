@@ -12,81 +12,48 @@ import {
 	getToolTimeSeries,
 	refreshRollups,
 } from "@oh-my-pi/omp-stats/rollup";
-import type { MessageStats, ToolCallStats } from "@oh-my-pi/omp-stats/types";
+import type { ToolCallStats } from "@oh-my-pi/omp-stats/types";
+import { BASE, HOUR, message, minutes } from "./helpers/ustats2";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-rollup-");
+installStatsTestIsolation("pi-stats-rollup-");
 
-const HOUR = 60 * 60 * 1000;
-// Anchor mid-hour so a cutoff can split an hour.
-const BASE = Math.floor(Date.now() / HOUR) * HOUR - 5 * HOUR;
+const toolCall = (entryId: string, timestamp: number, toolName: string): ToolCallStats => ({
+	sessionFile: `/tmp/${entryId}.jsonl`,
+	entryId,
+	toolCallId: `${entryId}-${toolName}`,
+	folder: "/work/a",
+	toolName,
+	model: "model-x",
+	provider: "prov",
+	timestamp,
+	agentType: "main",
+	callsInTurn: 1,
+	argsChars: 10,
+});
 
-function message(entryId: string, timestamp: number, over: Partial<MessageStats> = {}): MessageStats {
-	return {
-		sessionFile: `/tmp/${entryId}.jsonl`,
-		entryId,
-		folder: "/work/a",
-		model: "model-x",
-		provider: "prov",
-		api: "openai-responses",
-		timestamp,
-		duration: 2000,
-		ttft: 300,
-		stopReason: "stop",
-		errorMessage: null,
-		usage: {
-			input: 100,
-			output: 40,
-			cacheRead: 60,
-			cacheWrite: 0,
-			totalTokens: 200,
-			cost: { input: 0.01, output: 0.02, cacheRead: 0.001, cacheWrite: 0, total: 0.031 },
-		},
-		agentType: "main",
-		...over,
-	};
-}
-
-function toolCall(entryId: string, timestamp: number, toolName: string): ToolCallStats {
-	return {
-		sessionFile: `/tmp/${entryId}.jsonl`,
-		entryId,
-		toolCallId: `${entryId}-${toolName}`,
-		folder: "/work/a",
-		toolName,
-		model: "model-x",
-		provider: "prov",
-		timestamp,
-		agentType: "main",
-		callsInTurn: 1,
-		argsChars: 10,
-	};
-}
-
-function snapshot(cutoff: number | null) {
-	return {
-		overall: getOverallStats(cutoff),
-		byModel: getStatsByModel(cutoff),
-		byFolder: getStatsByFolder(cutoff),
-		series: getTimeSeries({ cutoff, bucketMs: HOUR }),
-		tools: getToolStats(cutoff),
-		toolSeries: getToolTimeSeries({ cutoff, bucketMs: HOUR }),
-		sessions: getSessionRollups().sort((a, b) => a.sessionFile.localeCompare(b.sessionFile)),
-	};
-}
+const snapshot = (cutoff: number | null) => ({
+	overall: getOverallStats(cutoff),
+	byModel: getStatsByModel(cutoff),
+	byFolder: getStatsByFolder(cutoff),
+	series: getTimeSeries({ cutoff, bucketMs: HOUR }),
+	tools: getToolStats(cutoff),
+	toolSeries: getToolTimeSeries({ cutoff, bucketMs: HOUR }),
+	sessions: getSessionRollups().sort((a, b) => a.sessionFile.localeCompare(b.sessionFile)),
+});
 
 describe("rollups", () => {
 	it("answer range queries identically before and after dirty hours are rolled", async () => {
 		await initDb();
 		insertMessageStats([
-			message("a", BASE + 10 * 60_000),
-			message("b", BASE + 50 * 60_000, { stopReason: "error", model: "model-y", folder: "/work/b" }),
-			message("c", BASE + HOUR + 5 * 60_000, { duration: null, ttft: null }),
-			message("d", BASE + 3 * HOUR, { agentType: "subagent" }),
+			message("a"),
+			message("b", { timestamp: minutes(50), stopReason: "error", model: "model-y", folder: "/work/b" }),
+			message("c", { timestamp: minutes(65), duration: null, ttft: null }),
+			message("d", { timestamp: BASE + 3 * HOUR, agentType: "subagent" }),
 		]);
-		insertToolCalls([toolCall("a", BASE + 10 * 60_000, "grep"), toolCall("d", BASE + 3 * HOUR, "read")]);
+		insertToolCalls([toolCall("a", minutes(10), "grep"), toolCall("d", BASE + 3 * HOUR, "read")]);
 		// Splits the first hour: excludes "a" (…:10) but keeps "b" (…:50).
-		const cutoff = BASE + 30 * 60_000;
+		const cutoff = minutes(30);
 
 		const raw = snapshot(cutoff);
 		const rawAll = snapshot(null);
@@ -97,37 +64,30 @@ describe("rollups", () => {
 		expect(snapshot(cutoff)).toEqual(raw);
 		expect(snapshot(null)).toEqual(rawAll);
 
-		expect(raw.overall.totalRequests).toBe(3);
-		expect(raw.overall.failedRequests).toBe(1);
 		// "c" has no timing, so averages cover only the timed requests.
-		expect(raw.overall.avgDuration).toBe(2000);
-		expect(raw.overall.avgTokensPerSecond).toBe(20);
+		expect(raw.overall).toMatchObject({
+			totalRequests: 3,
+			failedRequests: 1,
+			avgDuration: 2000,
+			avgTokensPerSecond: 20,
+		});
 		expect(raw.tools.map(t => t.tool)).toEqual(["read"]);
 		expect(rawAll.overall.totalRequests).toBe(4);
 		expect(rawAll.tools.map(t => t.tool).sort()).toEqual(["grep", "read"]);
 		expect(rawAll.sessions.find(s => s.sessionFile === "/tmp/d.jsonl")).toMatchObject({ requests: 1, toolCalls: 1 });
-	});
 
-	it("shows rows written into an already rolled hour before the next refresh", async () => {
-		await initDb();
-		insertMessageStats([message("a", BASE + 10 * 60_000)]);
+		// A row written into an already rolled hour shows before the next refresh.
+		insertMessageStats([message("late", { timestamp: minutes(20), model: "model-late" })]);
+		const withLate = snapshot(null);
+		expect(withLate.overall.totalRequests).toBe(5);
+		expect(withLate.byModel.map(m => m.model).sort()).toEqual(["model-late", "model-x", "model-y"]);
 		await refreshRollups();
-
-		insertMessageStats([message("late", BASE + 20 * 60_000, { model: "model-late" })]);
-		expect(getOverallStats(null).totalRequests).toBe(2);
-		expect(
-			getStatsByModel(null)
-				.map(m => m.model)
-				.sort(),
-		).toEqual(["model-late", "model-x"]);
-
-		await refreshRollups();
-		expect(getOverallStats(null).totalRequests).toBe(2);
+		expect(snapshot(null)).toEqual(withLate);
 	});
 
 	it("leaves daily activity to the exact query in half-hour-offset timezones", async () => {
 		await initDb();
-		insertMessageStats([message("a", BASE + 10 * 60_000)]);
+		insertMessageStats([message("a")]);
 		await refreshRollups();
 		const previousTz = process.env.TZ;
 		process.env.TZ = "Asia/Kolkata";

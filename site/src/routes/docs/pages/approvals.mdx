@@ -1,0 +1,213 @@
+---
+group: Safety & privacy
+slug: approvals
+title: Tool approvals
+lede: Choose which tool calls run automatically, which ask for confirmation, and which are blocked.
+---
+
+Tool approvals sit between a model proposing a tool call and omp running it with your user account's permissions. They control file reads and writes, shell commands, code evaluation, browser and desktop control, MCP tools, and subagents.
+
+Approvals are a confirmation boundary, **not** an operating-system sandbox. Once you approve a shell command or script, it runs with your account's normal filesystem and network access.
+
+The built-in default mode is **`yolo`** (all capability tiers auto-approved). To require confirmation before shell commands and broad execution, switch to **`write`** (or **`always-ask-cached`** to also gate file reads and writes):
+
+```yaml
+# ~/.omp/agent/config.yml
+tools:
+  approvalMode: write
+```
+
+You can also change **Tool Approval** in `/settings`, or override it for one launch without editing config:
+
+```sh
+omp --approval-mode write
+omp --approval-mode always-ask-cached
+omp --approval-mode always-ask
+omp --yolo "apply the reviewed migration"   # alias for --auto-approve
+```
+
+## Choose an approval mode
+
+Every tool call falls into a capability tier: `read` (inspecting files or metadata), `write` (editing workspace or session state), or `exec` (running shell commands, code, browser/desktop actions, or subagents). Custom tools without a declared tier default to `exec`, and MCP server tools default to `write`.
+
+| Mode | Settings label | Runs automatically | Prompts |
+|---|---|---|---|
+| `always-ask` | **Always ask** | `read` calls | `write` and `exec` calls |
+| `always-ask-cached` | **Ask and remember** | `read` calls without file targets, plus remembered files and folders | Unremembered file reads, `write`, and `exec` calls |
+| `write` | **Write** | `read` and `write` calls | `exec` calls (`bash`, `eval`, `browser`, `task`, etc.) |
+| `yolo` (default) | **Yolo** | `read`, `write`, and `exec` calls | Nothing from tier alone (explicit `prompt` rules, restricted folders, and safety checks still ask) |
+
+## Ask and remember (`always-ask-cached`)
+
+`always-ask-cached` prompts before reading or writing files you have not granted yet, and lets you remember a grant so you are not asked on every turn.
+
+Each file-targeted prompt shows a **Remember across sessions** toggle above three choices:
+
+- **Approve Directory: `<folder>`** — grants the files directly inside that folder (never subfolders).
+- **Approve File** (or **Approve** for a directory or URL target) — grants the exact target.
+- **Approve Once** — approves this single call only.
+
+When **Remember across sessions** is off, grants stay in memory for the current conversation only. When it is on, grants are saved in `~/.omp/agent/approval-cache.db` and apply to future sessions.
+
+Key behaviors to know:
+
+- A `write` grant also covers `read` calls on the same target; a `read` grant never covers writes or execution.
+- Public web URLs are not gated; `localhost`, private/loopback/link-local IPs, `.local`/`.internal` names, and internal URLs (such as `local://…`) are gated like files.
+- Recursive searches (`grep`, `glob`, `ast_grep`, `find`) reach into subfolders and ask for a tree grant of their own.
+- Prompts forced by a `tools.approval.<tool>: prompt` rule, a restricted folder, a critical bash check, or a provider safety check never offer grant choices.
+
+Clear every remembered file and folder grant (both in-memory and in `approval-cache.db`) at any time with:
+
+```text
+/forget-approvals
+```
+
+## Set per-tool and bash rules
+
+`tools.approval` overrides the active mode for individual tools. Every entry is `allow`, `prompt`, or `deny`, and applies in **all** modes—so you can block dangerous tools in `yolo` or auto-allow a trusted tool in `write`:
+
+```yaml
+tools:
+  approvalMode: write
+  approval:
+    bash: prompt
+    read: allow
+    eval: deny
+    computer: deny
+    mcp__filesystem_delete: deny
+```
+
+Use the exact tool name shown in the approval prompt or in [Built-in tools](/docs/tools). For MCP tools, use the registered name (`mcp__<server>_<tool>`, omitting a redundant `<server>_` prefix when the tool name already starts with it).
+
+Tools run as bash commands (`tools.commands`) are still checked against their own tool tier and `tools.approval.<tool>` policy at dispatch time—not bypassed by `bash` rules.
+
+### Bash command patterns
+
+Use ordered `bash.patterns` rules (first matching rule wins; `*` wildcards only) for fine-grained shell control:
+
+```yaml
+tools:
+  approvalMode: yolo
+  approval:
+    eval: deny          # bash.patterns does not govern shells spawned from eval
+
+bash:
+  patterns:
+    - match: "git status*"
+      approval: allow
+    - match: "rm -rf *"
+      approval: deny
+    - match: "*deploy*"
+      approval: prompt
+```
+
+- By default (`bash.allowCompoundCommands: false`), `allow` rules match only standalone, non-compound commands, while `deny` and `prompt` rules catch matching segments inside compound lines.
+- Set `bash.allowCompoundCommands: true` to evaluate flat POSIX `&&` chains segment by segment (if any segment matches `deny`, the chain is denied; if all segments match `allow`, the chain is allowed).
+- `bash.allowedEnvVars` lists exact `KEY` names (no wildcards) permitted as leading `KEY=VALUE` prefixes on `bash.patterns` `allow` rules. Never list execution-altering variables such as `PATH`, `LD_PRELOAD`, or `BASH_ENV`.
+- Set `bash.gitGuard: true` to refuse destructive git commands (such as `reset --hard`, `stash`, `rebase`, or `clean`) in a repository's main checkout while allowing them in linked worktrees.
+
+> **Warning:** `bash.patterns` governs only the `bash` tool. Because `eval` can spawn a subprocess shell, gate `eval` separately in `tools.approval` when restricting commands.
+
+## Protect sensitive directories with restricted folders
+
+`tools.restrictedFolders` names folders where **every** read, write, edit, search, or command running in that directory requires an explicit interactive approval—regardless of approval mode (`yolo` and `--auto-approve` included) and regardless of remembered grants:
+
+```yaml
+tools:
+  restrictedFolders:
+    - ~/secrets
+    - ~/work/production-keys
+```
+
+- A restricted folder protects itself and every file and subfolder underneath it.
+- Recursive searches rooted above a restricted folder also prompt because they traverse into it.
+- Tools that do not name a file path (`bash`, `eval`, `browser`, MCP tools) are matched by their working directory.
+- Restricted-folder prompts show `Reason: Restricted folder: <folder>` and offer only **Approve** or **Deny**—never a session grant or "Always allow". In headless runs, calls into a restricted folder are refused.
+
+## Block calls automatically with the tool interceptor
+
+The **tool interceptor** (`toolInterceptor.enabled: true`, off by default) checks tool calls *before* an approval prompt appears. When a rule matches, omp blocks the call automatically and returns your `message` to the model as guidance—so the model corrects itself without interrupting you.
+
+Each rule in `toolInterceptor.rules` can match with a regex `pattern`, a natural-language yes/no `question` evaluated by your `judge` model role (default probability `threshold: 0.7`), or both (`pattern` acts as a fast prefilter before calling the judge):
+
+```yaml
+toolInterceptor:
+  enabled: true
+  rules:
+    - tools: bash
+      pattern: "\\bcurl\\b.*\\|\\s*(sh|bash)\\b"
+      message: "Do not pipe remote scripts directly into a shell. Download and inspect the file first."
+    - tools: ["bash", "eval"]
+      pattern: "prod|production"
+      question: "Does this command mutate production data or infrastructure?"
+      threshold: 0.7
+      message: "Refusing production mutation; prepare a dry-run or migration file instead."
+```
+
+Rules also accept `tools` as a single name, array, or `*` wildcard (omitted matches all tools), `flags` for regex flags, `suggestedTool` (fire only when that replacement tool is active), and `whenPolicy` (`allow` or `prompt`).
+
+## Answer or steer from an approval prompt
+
+In an interactive session, pending approval prompts dock above the composer and show the exact arguments that will execute (after any extension hooks have run):
+
+| Control | Action |
+|---|---|
+| `Up` / `Down`, `Enter` | Pick **Approve**, **Approve `<tool>` for this session**, or **Deny** |
+| `Ctrl+Enter` or `Ctrl+Q` | Approve this call immediately |
+| `Esc` | Deny this call |
+| `Ctrl+O` | Expand full tool call details (`PgUp` / `PgDn` to scroll) |
+| Type a message and press `Enter` | Relabels **Deny** to **Deny and send message**, denying pending approvals and steering the agent with your instructions |
+
+**Approve `<tool>` for this session** appears only for prompts raised by the approval mode—never for explicit `prompt` policies, critical bash overrides, restricted folders, or provider safety checks.
+
+## How omp resolves a decision
+
+For every tool call, omp evaluates policies on the final arguments in this order:
+
+1. A tool-declared `deny` always blocks.
+2. Your `tools.approval.<tool>: deny` blocks next.
+3. A `tools.restrictedFolders` match forces a plain interactive prompt (cannot be bypassed by `yolo` or grants).
+4. In non-`yolo` modes, a tool safety override (such as critical destructive `bash` shapes like `rm -rf /` or remote-fetch-then-execute) forces a prompt unless the tool explicitly allows it. In `yolo`, a bare safety override is skipped, but explicit tool/user `prompt` and `deny` policies still apply.
+5. Explicit tool `allow`/`prompt`, then your `tools.approval.<tool>` `allow`/`prompt`.
+6. Otherwise the active approval mode compares the tool tier (and remembered grants in `always-ask-cached`).
+7. If `toolInterceptor.enabled` is `true`, interceptor rules run before any interactive prompt is shown.
+
+Separately, desktop control (`computer`) has two strict gates: `computer.control.acquire` asks for confirmation in every mode unless `tools.approval["computer.control"]` is explicitly set to `allow` or `deny`, and provider-originated computer safety checks **always** require interactive confirmation (even in `yolo` or with `computer: allow`), failing closed in headless runs.
+
+## Headless runs, subagents, and ACP
+
+- **Headless / CI (`--print`):** no user can answer a prompt, so any call resolving to `prompt` fails closed with `requires approval but no interactive UI available`. Pair `tools.approvalMode: yolo` with explicit `deny` entries for tools the job should not touch, and run in an isolated account or container.
+- **Subagents:** run headless with ordinary tier decisions at `yolo` because approving the parent `task` call is their authorization boundary. Subagents still inherit `tools.approval` (`deny` blocks; `prompt` fails closed) and `tools.restrictedFolders`.
+- **ACP editors (`omp acp`):** share the same global, project, and `--config` settings. However, even though the schema default is `yolo`, an ACP session without an *explicit* `yolo` opt-in still routes unmatched `bash` calls and destructive file operations (`delete`, `move`, file deletion/rename in `edit`) through the editor's permission prompt. Pass `omp acp --yolo` (or set `tools.approvalMode: yolo` explicitly in config) for unattended ACP sessions. See [Editors (ACP)](/docs/acp).
+
+## Settings
+
+Configuration layers resolve from highest to lowest: runtime flags (`--approval-mode`, `--auto-approve`, `--yolo`) → `--config` overlays → project `.omp/config.yml` → global `~/.omp/agent/config.yml` → defaults. `tools.approval` maps deep-merge; `bash.patterns` and `toolInterceptor.rules` prepend higher layers ahead of lower ones; `tools.restrictedFolders` is replaced wholesale by higher layers.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `tools.approvalMode` | `yolo` | Default mode: `always-ask`, `always-ask-cached`, `write`, or `yolo`. |
+| `tools.approval` | `{}` | Per-tool policy map (`allow`, `prompt`, or `deny`), honored in every mode. |
+| `tools.restrictedFolders` | `[]` | Folders (and subtrees) where every action always requires explicit approval. |
+| `toolInterceptor.enabled` | `false` | Evaluate `toolInterceptor.rules` before prompting for approval. |
+| `toolInterceptor.rules` | built-in defaults | Ordered regex and/or judge interception rules (supports path-scoped entries). |
+| `bash.patterns` | `[]` | Ordered `match` / `approval` wildcard rules for `bash`. |
+| `bash.allowCompoundCommands` | `false` | Evaluate flat POSIX `&&` chains segment by segment against `bash.patterns`. |
+| `bash.allowedEnvVars` | `[]` | Leading `KEY=VALUE` env vars allowed on `bash.patterns` `allow` rules. |
+| `bash.gitGuard` | `false` | Refuse destructive git commands in a repo's main checkout. |
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| A call fails with `requires approval but no interactive UI available` | You are running headless (`--print` or a subagent) and a call resolved to `prompt`. Audit with `omp config get tools.approvalMode` and `omp config get tools.approval`, then set `yolo` with narrow `allow`/`deny` rules or run interactively. |
+| A call prompts even in `yolo` | Check `tools.restrictedFolders`, explicit `tools.approval.<tool>: prompt`, `bash.patterns` `prompt` rules, `computer.control`, or ACP's default gate for `bash`/destructive edits. |
+| `bash.patterns` did not block a command | Check rule order (first match wins) and check whether the model ran the command via `eval` instead of `bash`. Gate `eval` in `tools.approval`. |
+| Ask and remember keeps asking for a folder you approved | Folder grants cover direct children only, not subfolders; recursive searches need a tree grant. Run `/forget-approvals` if you want to start clean. |
+
+## Related
+
+- [What leaves your machine](/docs/privacy): outbound network traffic, secret redaction, and `--offline` mode.
+- [Credentials & secrets](/docs/secrets): how provider keys and OAuth tokens are stored and scoped.
+- [Built-in tools](/docs/tools): exact tool names for `tools.approval` policies.
+- [Editors (ACP)](/docs/acp): how editor permission prompts interact with approval modes.

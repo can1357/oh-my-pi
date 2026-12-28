@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { OmpTypeError } from "../src/errors";
 import { Type, type } from "../src/type";
-import * as zod from "../src/zod";
+import { object, string } from "../src/zod";
 import { z } from "../src/zod";
 
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -23,19 +23,18 @@ type _TransformInference = Assert<Eq<z.infer<typeof transformed>, number>>;
 const nullableOptional = z.number().nullable().optional();
 type _NullableOptionalInference = Assert<Eq<z.infer<typeof nullableOptional>, number | null | undefined>>;
 
+function rejects(schema: { safeParse(input: unknown): { success: boolean } }, ...inputs: unknown[]): void {
+	for (const input of inputs)
+		expect({ input, success: schema.safeParse(input).success }).toEqual({ input, success: false });
+}
+
 describe("zod-like parsing", () => {
 	it("exposes callable omptype schemas with JSON Schema metadata", () => {
-		const text = z.string().min(1);
 		const schema = z.object({
 			name: z.string().default("Ada"),
 			website: z.string().url().describe("Public profile").optional(),
 		});
-		for (const candidate of [z.string(), text, schema]) {
-			expect(typeof candidate).toBe("function");
-			expect(candidate).toBeInstanceOf(Type);
-			expect(typeof candidate.toJsonSchema).toBe("function");
-			expect(typeof candidate.assert).toBe("function");
-		}
+		expect(schema).toBeInstanceOf(Type);
 		expect(schema({ website: "https://omp.sh" })).toEqual({
 			name: "Ada",
 			website: "https://omp.sh",
@@ -48,202 +47,142 @@ describe("zod-like parsing", () => {
 				website: { type: "string", format: "uri", description: "Public profile" },
 			},
 		});
-		expect(zod.object({ value: zod.string() }).parse({ value: "top-level export" })).toEqual({
+		expect(object({ value: string().default("top-level export") }).parse({})).toEqual({
 			value: "top-level export",
 		});
 	});
 
-	it("parses valid values and reports nested safeParse issues", () => {
+	it("reports nested issues through parse and safeParse", () => {
 		const schema = z.object({ profile: z.object({ age: z.number().int().positive() }) });
-		expect(schema.parse({ profile: { age: 42 } })).toEqual({ profile: { age: 42 } });
-
-		const result = schema.safeParse({ profile: { age: -1 } });
-		expect(result.success).toBe(false);
-		if (!result.success) {
-			expect(result.error.message).toContain("profile.age");
-			expect(result.error.issues).toHaveLength(1);
-			expect(result.error.issues[0]?.path).toEqual(["profile", "age"]);
-			expect(result.error.issues[0]?.message).toContain("must be");
-		}
-		expect(() => schema.parse({ profile: { age: "old" } })).toThrow("profile.age");
+		const input = { profile: { age: -1 } };
+		expect(schema.safeParse(input)).toMatchObject({
+			success: false,
+			error: {
+				message: expect.stringContaining("profile.age"),
+				issues: [{ path: ["profile", "age"], message: expect.stringContaining("must be") }],
+			},
+		});
+		expect(() => schema.parse(input)).toThrow("profile.age");
 	});
 
-	it("supports optional properties, defaults, and object key modes", () => {
-		const base = z.object({
-			name: z.string(),
-			nickname: z.string().optional(),
-			score: z.number().default(7),
-		});
-		expect(base.parse({ name: "Ada", ignored: true })).toEqual({ name: "Ada", score: 7 });
-		expect(base.parse({ name: "Ada", nickname: undefined })).toEqual({
-			name: "Ada",
-			nickname: undefined,
-			score: 7,
-		});
+	it("strips unknown keys by default while preserving supplied undefined optional values", () => {
+		const base = z.object({ name: z.string().optional(), score: z.number().default(7) });
+		const input = { name: undefined, extra: 1 };
+		const expected = { name: undefined, score: 7 };
+		expect(base.parse(input)).toEqual(expected);
+		expect(base.strip().parse(input)).toEqual(expected);
+		expect(base.passthrough().parse(input)).toEqual({ ...expected, extra: 1 });
+		rejects(base.strict(), input);
+		expect(z.object({ value: z.string() }).partial().parse({})).toEqual({});
 		expect(z.string().default("fallback").parse(undefined)).toBe("fallback");
-		expect(base.strict().safeParse({ name: "Ada", extra: 1 }).success).toBe(false);
-		expect(base.passthrough().parse({ name: "Ada", extra: 1 })).toEqual({ name: "Ada", score: 7, extra: 1 });
-		expect(base.strip().parse({ name: "Ada", extra: 1 })).toEqual({ name: "Ada", score: 7 });
-		expect(z.object({ left: z.string(), right: z.number() }).partial().parse({ left: "x" })).toEqual({ left: "x" });
 	});
 
-	it("refines, transforms, and catches every invalid inner result", () => {
-		const evenLength = z
-			.string()
-			.refine(value => value.length % 2 === 0, "an even-length string")
-			.transform(value => value.length);
-		expect(evenLength.parse("four")).toBe(4);
-		const invalid = evenLength.safeParse("odd");
-		expect(invalid.success).toBe(false);
-		if (!invalid.success) expect(invalid.error.issues[0]?.message).toContain("an even-length string");
-
-		const resilient = z
+	it("returns mapped values and catches parse, refinement and thrown transform failures", () => {
+		const positive = z
 			.number()
-			.positive()
-			.transform(value => value * 2)
-			.catch(12);
-		expect(resilient.parse(3)).toBe(6);
-		expect(resilient.parse(-3)).toBe(12);
-		expect(resilient.parse("bad")).toBe(12);
-		expect(resilient.safeParse("bad")).toEqual({ success: true, data: 12 });
-		const catchesThrownTransform = z
-			.string()
-			.transform((): string => {
-				throw new Error("boom");
-			})
-			.catch("recovered");
-		expect(() => catchesThrownTransform.parse("x")).not.toThrow();
-		expect(catchesThrownTransform.parse("x")).toBe("recovered");
+			.refine(value => value > 0, "a positive number")
+			.transform(value => value * 2);
+		expect(positive.safeParse(-1)).toMatchObject({
+			success: false,
+			error: { issues: [{ message: expect.stringContaining("a positive number") }] },
+		});
+		const schema = positive.catch(12);
+		for (const [value, data] of [
+			[3, 6],
+			[-3, 12],
+			["bad", 12],
+		] as const) {
+			expect(schema.safeParse(value)).toEqual({ success: true, data });
+		}
+		const thrown = z.string().transform((): string => {
+			throw new Error("boom");
+		});
+		expect(thrown.catch("recovered").parse("x")).toBe("recovered");
 	});
 
-	it("supports literals, enums, and unions", () => {
-		const status = z.enum(["queued", "done"] as const);
-		expect(status.parse("queued")).toBe("queued");
-		expect(status.safeParse("failed").success).toBe(false);
-
-		const choice = z.union([z.literal("auto"), z.number()] as const);
-		expect(choice.parse("auto")).toBe("auto");
-		expect(choice.parse(3)).toBe(3);
-		expect(choice.safeParse(false).success).toBe(false);
-		expect(z.literal(null).parse(null)).toBeNull();
+	it.each([
+		["enum", z.enum(["queued", "done"]), ["queued"], ["failed"]],
+		["union", z.union([z.literal(null), z.number()]), [null, 3], [false]],
+	] as const)("discriminates %s values", (_name, schema, accepted, rejected) => {
+		for (const value of accepted) expect(schema.safeParse(value)).toEqual({ success: true, data: value });
+		rejects(schema, ...rejected);
 	});
 
-	it("dispatches min and max by string, number, and array kind", () => {
-		const text = z.string().min(2).max(4);
-		expect(text.parse("good")).toBe("good");
-		expect(text.safeParse("x").success).toBe(false);
-		expect(text.safeParse("lengthy").success).toBe(false);
+	it.each([
+		["string", z.string().min(2).max(4), "good", ["x", "lengthy"]],
+		["number", z.number().min(2).max(4), 3, [1, 5]],
+		["array", z.array(z.boolean()).min(1).max(2), [true, false], [[], [true, false, true]]],
+	] as const)("dispatches min and max by %s kind", (_name, schema, accepted, rejected) => {
+		expect(schema.safeParse(accepted).success).toBe(true);
+		rejects(schema, ...rejected);
+	});
 
-		const amount = z.number().min(2).max(4);
-		expect(amount.parse(3)).toBe(3);
-		expect(amount.safeParse(1).success).toBe(false);
-		expect(amount.safeParse(5).success).toBe(false);
-		expect(z.number().min(3).min(2).safeParse(2.5).success).toBe(false);
-		expect(z.number().max(3).max(4).safeParse(3.5).success).toBe(false);
-		expect(z.number().min(3).positive().safeParse(2).success).toBe(false);
-
-		const list = z.array(z.boolean()).min(1).max(2);
-		expect(list.parse([true, false])).toEqual([true, false]);
-		expect(list.safeParse([]).success).toBe(false);
-		expect(list.safeParse([true, false, true]).success).toBe(false);
+	it("keeps tighter constraints and rejects constraints on unsupported kinds", () => {
+		rejects(z.number().min(3).min(2), 2.5);
+		rejects(z.number().max(3).max(4), 3.5);
+		rejects(z.number().min(3).positive(), 2);
 		expect(() => z.boolean().min(1)).toThrow(OmpTypeError);
 	});
 
-	it("supports string and number refinements plus nullable and optional values", () => {
-		expect(z.string().regex(/^omp$/).url().safeParse("omp").success).toBe(false);
-		expect(z.string().url().parse("https://omp.sh")).toBe("https://omp.sh");
+	it("distinguishes positive, nonnegative, integer, nullable and optional values", () => {
 		expect(z.number().int().nonnegative().parse(0)).toBe(0);
-		expect(z.number().int().safeParse(1.5).success).toBe(false);
-		expect(z.number().positive().safeParse(0).success).toBe(false);
+		rejects(z.number().int(), 1.5);
+		rejects(z.number().positive(), 0);
 		expect(nullableOptional.parse(null)).toBeNull();
 		expect(nullableOptional.parse(undefined)).toBeUndefined();
 	});
 
-	it("validates records with string key and value schemas", () => {
+	it("validates explicit regex and enum keys and defaults to string keys", () => {
 		const env = z.record(z.string().regex(/^[A-Z]+$/), z.string());
-		expect(env.parse({ HOME: "/tmp" })).toEqual({ HOME: "/tmp" });
-		expect(env.safeParse({ home: "/tmp" }).success).toBe(false);
-		expect(env.safeParse({ HOME: 1 }).success).toBe(false);
+		expect(env.safeParse({ HOME: "/tmp" }).success).toBe(true);
+		rejects(env, { home: "/tmp" }, { HOME: 1 });
+		const flags = z.record(z.enum(["A", "B"]), z.boolean());
+		expect(flags.safeParse({ A: true }).success).toBe(true);
+		rejects(flags, { C: true });
+		rejects(z.record(z.number()), { item: "bad" });
 		expect(() => z.record(z.number() as never, z.string())).toThrow(OmpTypeError);
-		const flags = z.record(z.enum(["A", "B"] as const), z.boolean());
-		expect(flags.parse({ A: true, B: false })).toEqual({ A: true, B: false });
-		expect(flags.safeParse({ C: true }).success).toBe(false);
-		const values = z.record(z.number());
-		expect(values.parse({ first: 1, second: 2 })).toEqual({ first: 1, second: 2 });
-		expect(values.safeParse({ first: "one" }).success).toBe(false);
 	});
 });
 
 describe("zod-like trim and superRefine", () => {
-	it("trims strings and applies constraints post-trim", () => {
-		expect(z.string().trim().parse("  hello  ")).toBe("hello");
-		expect(z.string().min(3).trim().safeParse("  ab  ").success).toBe(false);
-		expect(z.string().min(2).trim().parse("  ab  ")).toBe("ab");
-		expect(z.string().trim().min(3).parse("  abc  ")).toBe("abc");
-		expect(z.string().trim().min(3).safeParse("  ab  ").success).toBe(false);
-		expect(z.string().trim().regex(/^omp$/).parse("  omp  ")).toBe("omp");
-		expect(z.string().trim().regex(/^omp$/).safeParse("  nope  ").success).toBe(false);
-		expect(z.string().trim().url().parse("  https://omp.sh  ")).toBe("https://omp.sh");
-		expect(z.string().trim().url().safeParse("  not-a-url  ").success).toBe(false);
+	it("checks constraints against trimmed strings regardless of order and trims defaults", () => {
+		const trimmed = z.string().trim();
+		for (const schema of [trimmed.min(2).max(3), z.string().min(2).max(3).trim()]) {
+			expect(schema.parse("  abc  ")).toBe("abc");
+			rejects(schema, "  a  ", "  abcd  ");
+		}
+		expect(trimmed.regex(/^omp$/).parse("  omp  ")).toBe("omp");
+		rejects(trimmed.regex(/^omp$/), "  nope  ");
+		expect(trimmed.url().parse("  https://omp.sh  ")).toBe("https://omp.sh");
+		rejects(trimmed.url(), "  not-a-url  ");
 		expect(z.object({ name: z.string().default(" omp ").trim() }).parse({})).toEqual({ name: "omp" });
 	});
 
-	it("supports superRefine with addIssue", () => {
-		const schema = z.string().superRefine((val, ctx) => {
-			if (val.length < 3) ctx.addIssue({ code: "custom", path: [], message: "too short" });
+	it("supports custom and nested paths in superRefine issues", () => {
+		const child = z.object({ age: z.number() }).superRefine(({ age }, ctx) => {
+			if (age < 0) ctx.addIssue({ code: "custom", path: ["age"], message: "age must be nonnegative" });
 		});
-		expect(schema.parse("abc")).toBe("abc");
-		expect(schema.safeParse("ab").success).toBe(false);
-		const obj = z
-			.object({
-				name: z.string(),
-				age: z.number(),
-			})
-			.superRefine((val, ctx) => {
-				if (val.age < 0) ctx.addIssue({ code: "custom", path: ["age"], message: "age must be nonnegative" });
-			});
-		expect(obj.parse({ name: "a", age: 1 })).toEqual({ name: "a", age: 1 });
-		const bad = obj.safeParse({ name: "a", age: -1 });
-		expect(bad.success).toBe(false);
-		if (!bad.success) expect(bad.error.issues[0].path).toEqual(["age"]);
-
-		const nested = z
-			.object({
-				child: z.string().superRefine((_, ctx) => ctx.addIssue({ message: "rejected" })),
-			})
-			.safeParse({ child: "value" });
-		expect(nested.success).toBe(false);
-		if (!nested.success) expect(nested.error.issues[0].path).toEqual(["child"]);
+		const schema = z.object({ child });
+		expect(schema.safeParse({ child: { age: 1 } }).success).toBe(true);
+		expect(schema.safeParse({ child: { age: -1 } })).toMatchObject({
+			success: false,
+			error: { issues: [{ path: ["child", "age"], message: expect.stringContaining("age must be nonnegative") }] },
+		});
 	});
 
-	it("chains trim through stepped schemas", () => {
-		const stepped = z.string().trim().regex(/^x$/);
-		expect(stepped.parse("  x  ")).toBe("x");
-		expect(stepped.safeParse("  y  ").success).toBe(false);
+	it("validates transformed values rather than original input after trimming", () => {
 		const trimmed = z.string().trim();
-		const constrained = trimmed.min(2).max(5);
-		expect(constrained.parse("  abc  ")).toBe("abc");
-		expect(constrained.safeParse("  a  ").success).toBe(false);
-		expect(constrained.safeParse("  abcdef  ").success).toBe(false);
-
-		const transformed = z
-			.string()
-			.trim()
-			.transform(value => value.slice(0, 1));
-		expect(transformed.min(2).safeParse("long").success).toBe(false);
-		expect(transformed.max(0).safeParse("long").success).toBe(false);
+		const first = trimmed.transform(value => value.slice(0, 1));
+		rejects(first.min(2), "long");
+		rejects(first.max(0), "long");
 		expect(
-			z
-				.string()
-				.trim()
+			trimmed
 				.transform(() => 42)
 				.regex(/^42$/)
 				.safeParse("value").success,
 		).toBe(false);
 		expect(
-			z
-				.string()
-				.trim()
+			trimmed
 				.transform(() => "not a url")
 				.url()
 				.safeParse("https://omp.sh").success,

@@ -1,7 +1,39 @@
-import { $ } from "bun";
+import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { loadNative } from "./loader-state.js";
+
+/**
+ * Run a child process without throwing on a non-zero exit, capturing byte
+ * output for parity with the parent command's hook result.
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{ cwd?: string; env?: Record<string, string | undefined> }} [options]
+ * @returns {{ exitCode: number; stdout: Buffer; stderr: Buffer }}
+ */
+function runCommand(command, args, options = {}) {
+	const result = childProcess.spawnSync(command, args, {
+		cwd: options.cwd,
+		env: options.env,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	return {
+		exitCode: result.status ?? (result.error ? 1 : 0),
+		stdout: result.stdout ?? Buffer.alloc(0),
+		stderr: result.stderr ?? Buffer.alloc(0),
+	};
+}
+
+/**
+ * Run a child process and decode its stdout as trimmed UTF-8 text.
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{ cwd?: string }} [options]
+ * @returns {string}
+ */
+function runCommandText(command, args, options = {}) {
+	return runCommand(command, args, options).stdout.toString("utf-8");
+}
 
 let native;
 function api() {
@@ -35,8 +67,8 @@ export function isEmptyCherryPick(error) {
 }
 
 /** Discover the git repository containing `dir`; `null` outside any checkout. */
-export function git(dir) {
-	return api().vcsGitDiscover(dir);
+export function git(dir, options) {
+	return api().vcsGitDiscover(dir, options);
 }
 /** Discover the repository owning `dir`; `null` outside any repository. */
 export function repo(dir) {
@@ -64,8 +96,8 @@ export function require(dir, ...features) {
 }
 
 /** Like {@link git}, but throws a `NotARepository` VcsError. */
-export function requireGit(dir) {
-	const repo = git(dir);
+export function requireGit(dir, options) {
+	const repo = git(dir, options);
 	if (!repo) {
 		throw vcsError("NotARepository", `not a repository: ${dir}`);
 	}
@@ -156,16 +188,15 @@ export async function copyGitObjects(isolationRoot, sourceRoot) {
 export async function runPostCheckoutHook(worktreeRoot, head) {
 	const nullOid = "0".repeat(head.length);
 	if (await gitPredatesHookRun()) return runPostCheckoutHookFile(worktreeRoot, nullOid, head);
-	const result = await $`git hook run --ignore-missing post-checkout -- ${nullOid} ${head} 1`
-		.cwd(worktreeRoot)
-		.quiet()
-		.nothrow();
-	return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+	const result = runCommand("git", ["hook", "run", "--ignore-missing", "post-checkout", "--", nullOid, head, "1"], {
+		cwd: worktreeRoot,
+	});
+	return { exitCode: result.exitCode, stdout: new Uint8Array(result.stdout), stderr: new Uint8Array(result.stderr) };
 }
 
 /** True when the `git` on PATH predates the `git hook run` subcommand (Git 2.36). */
 async function gitPredatesHookRun() {
-	const match = /\d+\.\d+/.exec(await $`git --version`.quiet().nothrow().text());
+	const match = /\d+\.\d+/.exec(runCommandText("git", ["--version"]));
 	if (!match) return false;
 	const [major, minor] = match[0].split(".").map(Number);
 	return major < 2 || (major === 2 && minor < 36);
@@ -183,8 +214,10 @@ async function gitPredatesHookRun() {
  * and output.
  */
 async function runPostCheckoutHookFile(worktreeRoot, nullOid, head) {
-	const configured = (await $`git config --path --get core.hooksPath`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
-	const commonDir = (await $`git rev-parse --git-common-dir`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
+	const configured = runCommandText("git", ["config", "--path", "--get", "core.hooksPath"], {
+		cwd: worktreeRoot,
+	}).trim();
+	const commonDir = runCommandText("git", ["rev-parse", "--git-common-dir"], { cwd: worktreeRoot }).trim();
 	const hooksDir = configured || path.join(commonDir || ".git", "hooks");
 	const file = path.resolve(worktreeRoot, hooksDir, "post-checkout");
 	const executable = await fs.promises.access(file, fs.constants.X_OK).then(
@@ -192,18 +225,17 @@ async function runPostCheckoutHookFile(worktreeRoot, nullOid, head) {
 		() => false,
 	);
 	if (!executable) return { exitCode: 0, stdout: new Uint8Array(), stderr: new Uint8Array() };
-	const execPath = (await $`git --exec-path`.quiet().nothrow().text()).trim();
-	const result = await $`${file} ${nullOid} ${head} 1 < /dev/null`
-		.cwd(worktreeRoot)
-		.env({
+	const execPath = runCommandText("git", ["--exec-path"]).trim();
+	const result = runCommand(file, [nullOid, head, "1"], {
+		cwd: worktreeRoot,
+		env: {
 			...process.env,
 			GIT_EXEC_PATH: execPath,
 			GIT_PREFIX: "",
 			PATH: execPath ? `${execPath}:${process.env.PATH}` : process.env.PATH,
-		})
-		.quiet()
-		.nothrow();
-	return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+		},
+	});
+	return { exitCode: result.exitCode, stdout: new Uint8Array(result.stdout), stderr: new Uint8Array(result.stderr) };
 }
 
 /** Join patch fragments, preserving each part's trailing newline. */
@@ -214,22 +246,4 @@ export function joinPatches(parts) {
 /** Validate hunk selections against a raw diff. */
 export function validateHunkSelections(rawDiff, selections) {
 	return api().vcsValidateHunkSelections(rawDiff, selections);
-}
-
-/** Stat-poll interval for {@link watch}. */
-export const HEAD_WATCH_INTERVAL_MS = 1000;
-
-/**
- * Watch a repository for head changes; returns a disposer.
- *
- * Stat-polls via `fs.watchFile` instead of `fs.watch`: backends may atomically
- * replace the watched entry, permanently silencing inotify-backed watchers.
- */
-export function watch(repo, onChange, intervalMs = HEAD_WATCH_INTERVAL_MS) {
-	const target = repo.watchTarget();
-	const listener = (curr, prev) => {
-		if (curr.mtimeMs !== prev.mtimeMs || curr.ino !== prev.ino || curr.size !== prev.size) onChange();
-	};
-	fs.watchFile(target, { interval: intervalMs }, listener).unref();
-	return () => fs.unwatchFile(target, listener);
 }

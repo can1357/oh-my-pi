@@ -49,12 +49,12 @@ Omit the `(scope)` if there is no clear scope. Omit the `Fixes:` line if there a
 </output_format>
 
 <!-- USER -->
-{{#if types_description}}
+{% if types_description %}
 
 <type_definitions>
 {{ types_description }}
 </type_definitions>
-{{/if}}
+{% endif %}
 
 <observations>
 {{ observations }}

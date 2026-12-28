@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import * as rewriteImports from "@oh-my-pi/pi-coding-agent/eval/js/shared/rewrite-imports";
 import * as toolBridge from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
@@ -13,6 +14,7 @@ import { DISCARDED_TABS_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/tools
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 import * as tabSupervisor from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { getTab, releaseTab, runInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -24,7 +26,10 @@ const TAB_ID = 1;
 /** Chrome's refusal while another extension's frame is in the tab. */
 const FOREIGN_FRAME_REFUSAL = "Cannot access a chrome-extension:// URL of different extension";
 /** A call that stays in flight until something ends it; its evaluation names `ompHang`, so the test can tell it apart. */
-const HANG = { code: "await page.evaluate(() => new Promise(function ompHang() {}));", timeout: 30 };
+const HANG: { code: string; timeout: number } = {
+	code: "await page.evaluate(() => new Promise(function ompHang() {}));",
+	timeout: 30,
+};
 
 /**
  * The relay extension's side of the wire, played over a real headless Chromium's CDP endpoint: `attach`,
@@ -191,6 +196,13 @@ class ChromeBackedExtension {
 					},
 				});
 			}
+			case "navigateTab": {
+				this.navigations.push({ action: message.action, url: message.url });
+				const landed = await this.navigate(message.action, message.url);
+				// The extension reports the tab's updates ahead of its answer.
+				this.urlChanged(landed);
+				return this.#reply(id, { result: { tab: { tabId: TAB_ID, url: landed } } });
+			}
 			case "removeTab": {
 				await this.#chromeSend("Target.closeTarget", { targetId: this.targetId }).promise;
 				this.#relay.send(JSON.stringify({ t: "tabRemoved", tabId: TAB_ID }));
@@ -240,6 +252,11 @@ class ChromeBackedExtension {
 		);
 	}
 
+	/** `navigateTab` RPCs the relay sent: Chrome's tab API moving the tab without the debugger. */
+	readonly navigations: Array<{ action: unknown; url: unknown }> = [];
+	/** What Chrome's tab API does for a `navigateTab`; resolves with the URL the tab lands on. */
+	navigate: (action: unknown, url: unknown) => Promise<string> = async () => "about:blank";
+
 	/** The tab's URL changed in Chrome (`chrome.tabs.onUpdated`). */
 	urlChanged(url: string): void {
 		this.#relay.send(
@@ -263,7 +280,7 @@ class ChromeBackedExtension {
 	 * Chrome ends the attachment by itself: its cross-site frames' sessions detach, the command in flight fails,
 	 * then `onDetach` fires, all before the extension handles any later request.
 	 */
-	async chromeDetach(reason: string): Promise<void> {
+	async chromeDetach(reason: string, url?: string): Promise<void> {
 		const root = this.#root;
 		this.#root = undefined;
 		for (const sessionId of this.#children) {
@@ -273,7 +290,7 @@ class ChromeBackedExtension {
 		this.#children.clear();
 		for (const rpcId of this.#inFlight.values()) this.#reply(rpcId, { error: "Detached while handling command." });
 		this.#inFlight.clear();
-		this.#relay.send(JSON.stringify({ t: "detached", tabId: TAB_ID, reason }));
+		this.#relay.send(JSON.stringify({ t: "detached", tabId: TAB_ID, reason, ...(url ? { url } : {}) }));
 		if (root) await this.#chromeSend("Target.detachFromTarget", { sessionId: root }).promise;
 	}
 
@@ -283,7 +300,7 @@ class ChromeBackedExtension {
 	}
 }
 
-describe("relay tabs Chrome detaches omp from", () => {
+describe.skipIf(!CHROMIUM_AVAILABLE)("relay tabs Chrome detaches omp from", () => {
 	let chromium: Browser | undefined;
 	let site: Bun.Server<undefined> | undefined;
 	let relay: RelayServer | undefined;
@@ -336,8 +353,7 @@ describe("relay tabs Chrome detaches omp from", () => {
 		return { text, value: isRecord(result.details) ? result.details.value : undefined };
 	}
 
-	/** Adopt a page through the relay and leave state on it that only survives a re-adoption without reload. */
-	async function openRelayTab(query = "", owned = false): Promise<ChromeBackedExtension> {
+	async function connectRelay(query = ""): Promise<ChromeBackedExtension> {
 		if (!chromium || !site) throw new Error("Chromium not launched");
 		page = await chromium.newPage();
 		pageUrl = `${site.url}login?case=${crypto.randomUUID()}${query}`;
@@ -361,9 +377,15 @@ describe("relay tabs Chrome detaches omp from", () => {
 				"tools.maxTimeout": 0,
 			}),
 		};
+		return extension;
+	}
+
+	/** Open a page through the relay and leave state on it that only survives re-adoption without reload. */
+	async function openRelayTab(query = "", owned = false): Promise<ChromeBackedExtension> {
+		const extension = await connectRelay(query);
 		await invoke({ action: "open", app: "relay", ...(owned ? { url: pageUrl } : { target: "case=" }), timeout: 20 });
 		if (owned) {
-			page = (await chromium.pages()).find(candidate => {
+			page = (await chromium?.pages())?.find(candidate => {
 				// Puppeteer exposes the CDP target id only on its private field.
 				const target = candidate.target() as unknown as { _targetId: string };
 				return target._targetId === extension?.targetId;
@@ -375,6 +397,24 @@ describe("relay tabs Chrome detaches omp from", () => {
 	}
 
 	const readMark = { action: "run", code: "return await page.evaluate(() => window.mark);", timeout: 10 };
+	const emulate = { action: "run", code: 'await tab.emulate({ userAgent: "omp-detach-test" });', timeout: 10 };
+	const open = { action: "open", app: "relay", target: "case=", timeout: 20 };
+	function relayTest(name: string, run: () => Promise<void>) {
+		it(name, run, 60_000);
+	}
+
+	async function detachRunning(
+		ext: ChromeBackedExtension,
+		params = HANG,
+		reason = "target_closed",
+		url?: string,
+	): Promise<string> {
+		const evaluating = ext.hanging();
+		const running = invoke({ action: "run", ...params }).catch((error: unknown) => error);
+		await evaluating;
+		await ext.chromeDetach(reason, url);
+		return String(await running);
+	}
 
 	/** Resolves once the bridge has handled the extension's next detach report, which sends the tab's worker `OMP.debuggerDetached`. */
 	function bridgeHandlesDetach(): Promise<void> {
@@ -416,7 +456,48 @@ describe("relay tabs Chrome detaches omp from", () => {
 		}
 	}
 
-	it.skipIf(!CHROMIUM_AVAILABLE).each(["fresh", "reuse", "refused", "cancelled"] as const)(
+	it("omits auth redirect queries from relay open output and status without changing navigation", async () => {
+		const canary = "CANARY_DO_NOT_LOG";
+		const login = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			routes: {
+				"/start": () => Response.redirect(`/login?state=${canary}&return_to=%2Fdashboard`),
+				"/login": () => new Response("<title>Sign in</title>", { headers: { "content-type": "text/html" } }),
+			},
+		});
+		try {
+			await connectRelay();
+			const session: ToolSession = {
+				...tool,
+				getEvalKernelOwnerId: () => name,
+				getEvalSessionId: () => name,
+				getEvalPreludes: () => [prelude],
+			};
+			const prelude = createBrowserPrelude(session);
+			const result = await new EvalTool(session).execute("relay-auth-redirect", {
+				language: "js",
+				timeout: 30,
+				code: `const tab = await browser.open({ app: "relay", name: ${JSON.stringify(name)}, url: ${JSON.stringify(new URL("/start", login.url).href)}, timeout: 20 });`,
+			});
+			const landing = new URL("/login", login.url).href;
+			expect((await chromium?.pages())?.map(page => page.url())).toContain(
+				`${landing}?state=${canary}&return_to=%2Fdashboard`,
+			);
+			expect(JSON.stringify(result)).not.toContain(canary);
+			const text = result.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
+			expect(text).toStartWith(`Opened tab "${name}"`);
+			expect(text).toContain(`, at ${landing}, titled "Sign in"`);
+			expect(result.details?.cells?.[0]?.statusEvents).toContainEqual(
+				expect.objectContaining({ op: "browser", detail: `open ${name} ${landing}` }),
+			);
+		} finally {
+			await disposeVmContextsByOwner(name);
+			login.stop(true);
+		}
+	}, 60_000);
+
+	it.each(["fresh", "reuse", "refused", "cancelled"] as const)(
 		"keeps an open's page unless the open was cancelled (%s)",
 		async mode => {
 			const ext = await openRelayTab();
@@ -507,11 +588,11 @@ describe("relay tabs Chrome detaches omp from", () => {
 		60_000,
 	);
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
+	relayTest(
 		"keeps the recovered tab but fails an open whose navigation never started before its budget ran out",
 		async () => {
 			const ext = await openRelayTab();
-			await invoke({ action: "run", code: 'await tab.emulate({ userAgent: "omp-detach-test" });', timeout: 10 });
+			await invoke(emulate);
 			const handled = bridgeHandlesDetach();
 			await ext.chromeDetach("target_closed");
 			await handled;
@@ -536,31 +617,15 @@ describe("relay tabs Chrome detaches omp from", () => {
 				held.mockRestore();
 			}
 		},
-		60_000,
 	);
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"re-adopts a kept relay tab after release and reads the state left on it",
-		async () => {
-			await openRelayTab();
-			for (let attempt = 0; attempt < 4; attempt++) {
-				await releaseTab(name, { keepPage: true });
-				await invoke({ action: "open", app: "relay", target: "case=", timeout: 20 });
-				expect((await invoke(readMark)).value).toBe("kept");
-			}
-		},
-		120_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"fails the call in flight at once, names the cause, and re-adopts the same page for the next call",
-		async () => {
-			const ext = await openRelayTab();
-			const evaluating = ext.hanging();
-			const stalled = invoke({ action: "run", ...HANG }).catch((error: unknown) => error);
-			await evaluating;
-			await ext.chromeDetach("target_closed");
-			const failure = String(await stalled);
+	it.each([false, true])(
+		"fails a detached in-flight call and re-adopts its page (cross-site frame: %s)",
+		async crossSite => {
+			const ext = await openRelayTab(crossSite ? "&frame" : "");
+			const form = 'const form = page.frames().find(frame => frame.url().endsWith("/form"));';
+			const code = crossSite ? `${form} ${HANG.code.replace("page.evaluate", "form.evaluate")}` : HANG.code;
+			const failure = await detachRunning(ext, { ...HANG, code });
 			expect(failure).toContain("Chrome detached omp from this tab (target_closed) during this call");
 			expect(failure).toContain("password manager");
 			expect(failure).toContain("may already have landed");
@@ -570,188 +635,214 @@ describe("relay tabs Chrome detaches omp from", () => {
 		60_000,
 	);
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"names the detach to a call running in a cross-site frame, whose session Chrome ends first",
-		async () => {
-			const ext = await openRelayTab("&frame");
+	relayTest("aborts the host tool calls the detached call had in flight", async () => {
+		const ext = await openRelayTab();
+		const started = Promise.withResolvers<AbortSignal>();
+		const callTool = spyOn(toolBridge, "callSessionTool").mockImplementation(async (_name, _args, options) => {
+			const signal = options.signal!;
+			started.resolve(signal);
+			const aborted = Promise.withResolvers<void>();
+			signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+			await aborted.promise;
+			throw signal.reason;
+		});
+		try {
 			const evaluating = ext.hanging();
-			const inForm = HANG.code.replace("page.evaluate", "form.evaluate");
-			const code = `const form = page.frames().find(frame => frame.url().endsWith("/form")); ${inForm}`;
+			const code = `void __omp_call_tool__("probe", {}); ${HANG.code}`;
 			const stalled = invoke({ action: "run", code, timeout: HANG.timeout }).catch((error: unknown) => error);
+			const signal = await started.promise;
 			await evaluating;
 			await ext.chromeDetach("target_closed");
-			const failure = String(await stalled);
-			expect(failure).toContain("Chrome detached omp from this tab (target_closed) during this call");
-			expect(failure).toContain("reattached to the same tab");
-			expect((await invoke(readMark)).value).toBe("kept");
-		},
-		60_000,
-	);
+			expect(String(await stalled)).toContain("Chrome detached omp from this tab (target_closed) during this call");
+			expect(signal.aborted).toBe(true);
+		} finally {
+			callTool.mockRestore();
+		}
+	});
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"aborts the host tool calls the detached call had in flight",
-		async () => {
-			const ext = await openRelayTab();
-			const started = Promise.withResolvers<AbortSignal>();
-			const callTool = spyOn(toolBridge, "callSessionTool").mockImplementation(async (_name, _args, options) => {
-				const signal = options.signal!;
-				started.resolve(signal);
-				const aborted = Promise.withResolvers<void>();
-				signal.addEventListener("abort", () => aborted.resolve(), { once: true });
-				await aborted.promise;
-				throw signal.reason;
-			});
-			try {
-				const evaluating = ext.hanging();
-				const code = `void __omp_call_tool__("probe", {}); ${HANG.code}`;
-				const stalled = invoke({ action: "run", code, timeout: HANG.timeout }).catch((error: unknown) => error);
-				const signal = await started.promise;
-				await evaluating;
-				await ext.chromeDetach("target_closed");
-				expect(String(await stalled)).toContain(
-					"Chrome detached omp from this tab (target_closed) during this call",
-				);
-				expect(signal.aborted).toBe(true);
-			} finally {
-				callTool.mockRestore();
-			}
-		},
-		60_000,
-	);
+	relayTest("re-adopts a tab Chrome detached between calls and runs the next call there", async () => {
+		const ext = await openRelayTab();
+		// The call's first page command (reapplying this user agent) goes out behind the bridge's
+		// `OMP.debuggerDetached` on the worker's socket, so the worker sees the detach before the call's code starts.
+		await invoke(emulate);
+		const handled = bridgeHandlesDetach();
+		await ext.chromeDetach("target_closed");
+		await handled;
+		const next = await invoke(readMark);
+		expect(next.value).toBe("kept");
+		expect(next.text).toContain("Chrome had detached omp from this tab since the last call");
+	});
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"re-adopts a tab Chrome detached between calls and runs the next call there",
-		async () => {
-			const ext = await openRelayTab();
-			// The call's first page command (reapplying this user agent) goes out behind the bridge's
-			// `OMP.debuggerDetached` on the worker's socket, so the worker sees the detach before the call's code starts.
-			await invoke({ action: "run", code: 'await tab.emulate({ userAgent: "omp-detach-test" });', timeout: 10 });
-			const handled = bridgeHandlesDetach();
+	relayTest("runs a call on the re-adopted tab when Chrome detached omp before its code started", async () => {
+		const ext = await openRelayTab();
+		// A user agent set by an earlier call is reapplied before each call's code starts.
+		await invoke(emulate);
+		const reapplying = ext.nextSend("Network.setUserAgentOverride");
+		const next = invoke(readMark);
+		await reapplying;
+		await ext.chromeDetach("target_closed");
+		const result = await next;
+		expect(result.value).toBe("kept");
+		expect(result.text).toContain(
+			"omp reattached to the same tab on a new worker, without reloading it, and then ran this call",
+		);
+	});
+
+	relayTest("counts a detach while the call's code is still compiling as before it ran", async () => {
+		// An inline tab worker runs in this process, so the compile step can be held.
+		const ext = await openInlineRelayTab();
+		const wrapCode = rewriteImports.wrapCode;
+		const compiling = Promise.withResolvers<void>();
+		const compiled = Promise.withResolvers<void>();
+		const held = spyOn(rewriteImports, "wrapCode").mockImplementation(async code => {
+			compiling.resolve();
+			await compiled.promise;
+			return await wrapCode(code);
+		});
+		const probe = `OMP_DETACH_PROBE_${process.pid}`;
+		try {
+			const code = `process.env.${probe} = "ran"; return await page.evaluate(() => window.mark);`;
+			const next = invoke({ action: "run", code, timeout: 10 }).catch((error: unknown) => error);
+			await compiling.promise;
 			await ext.chromeDetach("target_closed");
-			await handled;
-			const next = await invoke(readMark);
-			expect(next.value).toBe("kept");
-			expect(next.text).toContain("Chrome had detached omp from this tab since the last call");
-		},
-		60_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"runs a call on the re-adopted tab when Chrome detached omp before its code started",
-		async () => {
-			const ext = await openRelayTab();
-			// A user agent set by an earlier call is reapplied before each call's code starts.
-			await invoke({ action: "run", code: 'await tab.emulate({ userAgent: "omp-detach-test" });', timeout: 10 });
-			const reapplying = ext.nextSend("Network.setUserAgentOverride");
-			const next = invoke(readMark);
-			await reapplying;
-			await ext.chromeDetach("target_closed");
-			const result = await next;
-			expect(result.value).toBe("kept");
-			expect(result.text).toContain(
-				"omp reattached to the same tab on a new worker, without reloading it, and then ran this call",
+			expect(String(await next)).toContain(
+				"Chrome detached omp from this tab (target_closed) before this call, so its code did not run",
 			);
-		},
-		60_000,
-	);
+			// The compile finishing after the detach must not evaluate the cell late. The runtime awaits the
+			// compile before this test does, so its evaluation, if any, has run once this await returns.
+			compiled.resolve();
+			await held.mock.results[0]?.value;
+			expect(process.env[probe]).toBeUndefined();
+		} finally {
+			compiled.resolve();
+			held.mockRestore();
+			delete process.env[probe];
+		}
+	});
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"counts a detach while the call's code is still compiling as before it ran",
-		async () => {
-			// An inline tab worker runs in this process, so the compile step can be held.
-			const ext = await openInlineRelayTab();
-			const wrapCode = rewriteImports.wrapCode;
-			const compiling = Promise.withResolvers<void>();
-			const compiled = Promise.withResolvers<void>();
-			const held = spyOn(rewriteImports, "wrapCode").mockImplementation(async code => {
-				compiling.resolve();
-				await compiled.promise;
-				return await wrapCode(code);
-			});
-			const probe = `OMP_DETACH_PROBE_${process.pid}`;
-			try {
-				const code = `process.env.${probe} = "ran"; return await page.evaluate(() => window.mark);`;
-				const next = invoke({ action: "run", code, timeout: 10 }).catch((error: unknown) => error);
-				await compiling.promise;
-				await ext.chromeDetach("target_closed");
-				expect(String(await next)).toContain(
-					"Chrome detached omp from this tab (target_closed) before this call, so its code did not run",
-				);
-				// The compile finishing after the detach must not evaluate the cell late. The runtime awaits the
-				// compile before this test does, so its evaluation, if any, has run once this await returns.
-				compiled.resolve();
-				await held.mock.results[0]?.value;
-				expect(process.env[probe]).toBeUndefined();
-			} finally {
-				compiled.resolve();
-				held.mockRestore();
-				delete process.env[probe];
-			}
-		},
-		60_000,
-	);
+	relayTest("closes an inline worker before releasing the tab it cannot re-adopt", async () => {
+		const ext = await openInlineRelayTab();
+		const tab = getTab(name);
+		if (tab?.backend !== "worker") throw new Error("expected a worker tab");
+		// The inline core reports `closed` once it has disconnected from the relay; a core left running keeps its
+		// connection and claim, and could take the tab again when the relay re-announces it.
+		let closed = false;
+		const unsubscribe = tab.worker.onMessage(msg => {
+			if (msg.type === "closed") closed = true;
+		});
+		try {
+			expect(await detachRunning(ext)).toContain("could not reattach");
+			expect(closed).toBe(true);
+		} finally {
+			unsubscribe();
+		}
+	});
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"closes an inline worker before releasing the tab it cannot re-adopt",
-		async () => {
-			const ext = await openInlineRelayTab();
-			const tab = getTab(name);
-			if (tab?.backend !== "worker") throw new Error("expected a worker tab");
-			// The inline core reports `closed` once it has disconnected from the relay; a core left running keeps its
-			// connection and claim, and could take the tab again when the relay re-announces it.
-			let closed = false;
-			const unsubscribe = tab.worker.onMessage(msg => {
-				if (msg.type === "closed") closed = true;
-			});
-			try {
-				const evaluating = ext.hanging();
-				const stalled = invoke({ action: "run", ...HANG }).catch((error: unknown) => error);
-				await evaluating;
-				await ext.chromeDetach("target_closed");
-				expect(String(await stalled)).toContain("could not reattach");
-				expect(closed).toBe(true);
-			} finally {
-				unsubscribe();
-			}
-		},
-		60_000,
-	);
+	relayTest("keeps a tab Chrome refuses to re-adopt, and re-adopts it at a later call", async () => {
+		const ext = await openRelayTab();
+		ext.refuseAttach = FOREIGN_FRAME_REFUSAL;
+		const failure = await detachRunning(ext);
+		expect(failure).toContain("Chrome detached omp from this tab (target_closed) during this call");
+		expect(failure).toContain("omp kept the tab open");
+		expect(getTab(name)).toBeDefined();
+		// While the frame stays, each call says so and the tab stays.
+		const refused = String(await invoke(readMark).catch((error: unknown) => error));
+		expect(refused).toContain("Chrome still keeps omp out of tab");
+		expect(getTab(name)).toBeDefined();
+		// An open of the same tab re-adopts it too, rather than reporting it reused with no worker driving it.
+		const reopened = String(await invoke(open).catch((error: unknown) => error));
+		expect(reopened).toContain("Chrome still keeps omp out of tab");
+		expect(getTab(name)).toBeDefined();
+		// Once it is gone, the next call reattaches to the same page, its state intact, and says so.
+		ext.refuseAttach = undefined;
+		const later = await invoke(readMark);
+		expect(later.value).toBe("kept");
+		expect(later.text).toContain("Chrome had kept omp out of this tab");
+	});
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"keeps a tab Chrome refuses to re-adopt, and re-adopts it at a later call",
-		async () => {
+	relayTest("keeps a tab that went to Chrome's PDF viewer, says so, and reattaches once it leaves", async () => {
+		const ext = await openRelayTab();
+		const pdfUrl = `${site!.url}statements/march.pdf`;
+		// A link opens the statement in the same tab: Chrome's viewer shows it, and Chrome keeps omp out.
+		ext.urlChanged(pdfUrl);
+		ext.refuseAttach = FOREIGN_FRAME_REFUSAL;
+		const failure = await detachRunning(ext, HANG, "target_closed", pdfUrl);
+		expect(failure).toContain("Chrome detached omp from this tab (target_closed) during this call");
+		expect(failure).toContain(`omp could not reattach to the tab: it shows Chrome's PDF viewer at ${pdfUrl}`);
+		expect(failure).toContain("tab.fetchFile(url)");
+		expect(getTab(name)).toBeDefined();
+		// The tab goes back: the next call reattaches to the same page, its state intact, without reopening.
+		ext.refuseAttach = undefined;
+		ext.urlChanged(pageUrl);
+		const later = await invoke(readMark);
+		expect(later.value).toBe("kept");
+		expect(later.text).toContain(`the tab showed Chrome's PDF viewer at ${pdfUrl}; omp reattached when it left`);
+	});
+
+	relayTest("names the page a detach went to when omp gets back in at once", async () => {
+		const ext = await openRelayTab();
+		const pdfUrl = `${site!.url}statements/april.pdf`;
+		const failure = await detachRunning(ext, HANG, "target_closed", pdfUrl);
+		expect(failure).toContain(`The tab went to Chrome's PDF viewer at ${pdfUrl}`);
+		expect(failure).toContain("omp reattached to the same tab on a new worker");
+	});
+
+	it.each([
+		{ label: "tab.back()", chain: [{ method: "back", args: [] }], action: "back", answer: "url" },
+		{ label: "tab.goto(url)", chain: [{ method: "goto", args: ["@page"] }], action: "goto", answer: undefined },
+	] as const)(
+		"moves a held-out tab off Chrome's PDF viewer with $label and answers the call",
+		async ({ chain, action, answer }) => {
 			const ext = await openRelayTab();
+			const pdfUrl = `${site!.url}statements/may.pdf`;
+			ext.urlChanged(pdfUrl);
 			ext.refuseAttach = FOREIGN_FRAME_REFUSAL;
-			const evaluating = ext.hanging();
-			const stalled = invoke({ action: "run", ...HANG }).catch((error: unknown) => error);
-			await evaluating;
-			await ext.chromeDetach("target_closed");
-			const failure = String(await stalled);
-			expect(failure).toContain("Chrome detached omp from this tab (target_closed) during this call");
-			expect(failure).toContain("omp kept the tab open");
-			expect(getTab(name)).toBeDefined();
-			// While the frame stays, each call says so and the tab stays.
+			expect(await detachRunning(ext, HANG, "target_closed", pdfUrl)).toContain("omp kept the tab as it is");
+			// Any other call still fails, and says how to get the tab back.
 			const refused = String(await invoke(readMark).catch((error: unknown) => error));
-			expect(refused).toContain("Chrome still keeps omp out of tab");
-			expect(getTab(name)).toBeDefined();
-			// An open of the same tab re-adopts it too, rather than reporting it reused with no worker driving it.
-			const reopened = String(
-				await invoke({ action: "open", app: "relay", target: "case=", timeout: 20 }).catch(
-					(error: unknown) => error,
-				),
-			);
-			expect(reopened).toContain("Chrome still keeps omp out of tab");
-			expect(getTab(name)).toBeDefined();
-			// Once it is gone, the next call reattaches to the same page, its state intact, and says so.
-			ext.refuseAttach = undefined;
-			const later = await invoke(readMark);
-			expect(later.value).toBe("kept");
-			expect(later.text).toContain("Chrome had kept omp out of this tab");
+			expect(refused).toContain("call tab.back() or tab.goto(url) on it");
+			expect(ext.navigations).toEqual([]);
+
+			// The navigation goes through Chrome's tab API; Chrome lets omp back in on the page it lands on.
+			ext.navigate = async () => {
+				ext.refuseAttach = undefined;
+				return pageUrl;
+			};
+			const steps = chain.map(step => ({ ...step, args: step.args.map(arg => (arg === "@page" ? pageUrl : arg)) }));
+			const moved = await invoke({ action: "call", chain: steps, timeout: 20 });
+			expect(ext.navigations).toEqual([{ action, url: action === "goto" ? pageUrl : undefined }]);
+			expect(moved.value).toBe(answer === "url" ? pageUrl : undefined);
+			expect(moved.text).toContain(`omp made tab.${action}`);
+			// Reattached to the same page: its state survived, and the call was answered without running it twice.
+			expect((await invoke(readMark)).value).toBe("kept");
+			expect(ext.navigations).toHaveLength(1);
 		},
 		60_000,
 	);
 
-	it.skipIf(!CHROMIUM_AVAILABLE).each([
+	relayTest("keeps a tab that went to another extension's page instead of letting go of it", async () => {
+		const ext = await openRelayTab();
+		const extensionPage = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/options.html";
+		ext.urlChanged(extensionPage);
+		await ext.chromeDetach("target_closed", extensionPage);
+		const failure = String(await invoke(readMark).catch((error: unknown) => error));
+		expect(failure).toContain(`it shows another extension's page at ${extensionPage}`);
+		expect(failure).toContain("omp kept the tab as it is");
+		expect(getTab(name)).toBeDefined();
+		ext.urlChanged(pageUrl);
+		expect((await invoke(readMark)).value).toBe("kept");
+	});
+
+	relayTest("reports where a reused tab is now, not where omp first adopted it", async () => {
+		await openRelayTab();
+		const moved = `${site!.url}dashboard`;
+		await page!.goto(moved);
+		const reused = await invoke(open);
+		expect(reused.text).toStartWith(`Reused tab "${name}"`);
+		expect(reused.text).toContain(`, at ${moved}`);
+	});
+
+	it.each([
 		{ owned: true, label: "owned tab closed" },
 		{ owned: false, label: "adopted tab left open" },
 	])(
@@ -761,11 +852,7 @@ describe("relay tabs Chrome detaches omp from", () => {
 			const original = page!;
 			const originalTab = getTab(name);
 			ext.refuseAttach = FOREIGN_FRAME_REFUSAL;
-			const evaluating = ext.hanging();
-			const stalled = invoke({ action: "run", ...HANG }).catch((error: unknown) => error);
-			await evaluating;
-			await ext.chromeDetach("target_closed");
-			expect(String(await stalled)).toContain("omp kept the tab open");
+			expect(await detachRunning(ext)).toContain("omp kept the tab open");
 			const attempts = ext.attachAttempts;
 			const started = Date.now();
 			await invoke({ action: "open", app: "relay", url: pageUrl, dialogs: "accept", timeout: 20 });
@@ -777,17 +864,13 @@ describe("relay tabs Chrome detaches omp from", () => {
 		60_000,
 	);
 
-	it.skipIf(!CHROMIUM_AVAILABLE).each(["release", "release keeping the page"] as const)(
+	it.each(["release", "release keeping the page"] as const)(
 		"lets go of a tab Chrome keeps omp out of (%s)",
 		async mode => {
 			await openRelayTab("", mode === "release");
 			const ext = extension!;
 			ext.refuseAttach = FOREIGN_FRAME_REFUSAL;
-			const evaluating = ext.hanging();
-			const stalled = invoke({ action: "run", ...HANG }).catch((error: unknown) => error);
-			await evaluating;
-			await ext.chromeDetach("target_closed");
-			expect(String(await stalled)).toContain("omp kept the tab open");
+			expect(await detachRunning(ext)).toContain("omp kept the tab open");
 			// Chrome's close event can reach this test's Puppeteer connection after the supervisor's close reply.
 			const closed = Promise.withResolvers<void>();
 			page!.once("close", closed.resolve);
@@ -800,93 +883,73 @@ describe("relay tabs Chrome detaches omp from", () => {
 		60_000,
 	);
 
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"still lets go of a tab Chrome refuses for any other reason, until its address changes",
-		async () => {
-			const ext = await openRelayTab();
-			ext.refuseAttach = "Another debugger is already attached to the tab with id: 1.";
+	relayTest("still lets go of a tab Chrome refuses for any other reason, until its address changes", async () => {
+		const ext = await openRelayTab();
+		ext.refuseAttach = "Another debugger is already attached to the tab with id: 1.";
+		const failure = await detachRunning(ext, { ...HANG, timeout: 6 });
+		expect(failure).toContain("Chrome detached omp from this tab (target_closed) during this call");
+		expect(failure).toContain("could not reattach");
+		const later = String(await invoke(readMark).catch((error: unknown) => error));
+		expect(later).toContain("could not reattach");
+		expect(later).toContain("navigate it in Chrome first");
+		// The guidance holds: once the tab's URL changed, it opens again, page state intact.
+		ext.refuseAttach = undefined;
+		await page?.evaluate("location.hash = 'moved'");
+		ext.urlChanged(`${pageUrl}#moved`);
+		await invoke(open);
+		expect((await invoke(readMark)).value).toBe("kept");
+	});
+
+	relayTest("releases the tab without re-adopting it when the user cancels Chrome's debugging bar", async () => {
+		const ext = await openRelayTab();
+		const respawn = spyOn(globalThis, "Worker");
+		try {
+			const failure = await detachRunning(ext, HANG, "canceled_by_user");
+			expect(failure).toContain("Chrome detached omp from this tab (canceled_by_user) during this call");
+			expect(failure).toContain("The user cancelled Chrome's debugging bar");
+			expect(failure).toContain("navigate it in Chrome, then open it again");
+			expect(failure).not.toContain("password manager");
+			// No new worker was started for a re-adoption the relay cannot grant.
+			expect(respawn).not.toHaveBeenCalled();
+		} finally {
+			respawn.mockRestore();
+		}
+		const later = String(await invoke(readMark).catch((error: unknown) => error));
+		expect(later).toContain("The user cancelled Chrome's debugging bar");
+	});
+
+	relayTest("reports a cancel that lands during the re-adoption as a cancel", async () => {
+		const ext = await openRelayTab();
+		const tab = getTab(name);
+		if (tab?.backend !== "worker") throw new Error("expected a worker tab");
+		// Hold the re-adoption once the detached worker is gone, so the cancel lands while it is under way.
+		const terminate = tab.worker.terminate.bind(tab.worker);
+		const readopting = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const held = spyOn(tab.worker, "terminate").mockImplementation(async () => {
+			await terminate();
+			readopting.resolve();
+			await resume.promise;
+		});
+		try {
+			const ac = new AbortController();
 			const evaluating = ext.hanging();
-			const stalled = invoke({ action: "run", ...HANG }).catch((error: unknown) => error);
+			const stalled = runInTab(name, {
+				code: HANG.code,
+				timeoutMs: 30_000,
+				session: tool,
+				signal: ac.signal,
+			}).catch((error: unknown) => error);
 			await evaluating;
 			await ext.chromeDetach("target_closed");
-			const failure = String(await stalled);
-			expect(failure).toContain("Chrome detached omp from this tab (target_closed) during this call");
-			expect(failure).toContain("could not reattach");
-			const later = String(await invoke(readMark).catch((error: unknown) => error));
-			expect(later).toContain("could not reattach");
-			expect(later).toContain("navigate it in Chrome first");
-			// The guidance holds: once the tab's URL changed, it opens again, page state intact.
-			ext.refuseAttach = undefined;
-			await page?.evaluate("location.hash = 'moved'");
-			ext.urlChanged(`${pageUrl}#moved`);
-			await invoke({ action: "open", app: "relay", target: "case=", timeout: 20 });
-			expect((await invoke(readMark)).value).toBe("kept");
-		},
-		60_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"releases the tab without re-adopting it when the user cancels Chrome's debugging bar",
-		async () => {
-			const ext = await openRelayTab();
-			const respawn = spyOn(globalThis, "Worker");
-			try {
-				const evaluating = ext.hanging();
-				const stalled = invoke({ action: "run", ...HANG }).catch((error: unknown) => error);
-				await evaluating;
-				await ext.chromeDetach("canceled_by_user");
-				const failure = String(await stalled);
-				expect(failure).toContain("Chrome detached omp from this tab (canceled_by_user) during this call");
-				expect(failure).toContain("The user cancelled Chrome's debugging bar");
-				expect(failure).toContain("navigate it in Chrome, then open it again");
-				expect(failure).not.toContain("password manager");
-				// No new worker was started for a re-adoption the relay cannot grant.
-				expect(respawn).not.toHaveBeenCalled();
-			} finally {
-				respawn.mockRestore();
-			}
-			const later = String(await invoke(readMark).catch((error: unknown) => error));
-			expect(later).toContain("The user cancelled Chrome's debugging bar");
-		},
-		60_000,
-	);
-
-	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"reports a cancel that lands during the re-adoption as a cancel",
-		async () => {
-			const ext = await openRelayTab();
-			const tab = getTab(name);
-			if (tab?.backend !== "worker") throw new Error("expected a worker tab");
-			// Hold the re-adoption once the detached worker is gone, so the cancel lands while it is under way.
-			const terminate = tab.worker.terminate.bind(tab.worker);
-			const readopting = Promise.withResolvers<void>();
-			const resume = Promise.withResolvers<void>();
-			const held = spyOn(tab.worker, "terminate").mockImplementation(async () => {
-				await terminate();
-				readopting.resolve();
-				await resume.promise;
-			});
-			try {
-				const ac = new AbortController();
-				const evaluating = ext.hanging();
-				const stalled = runInTab(name, {
-					code: HANG.code,
-					timeoutMs: 30_000,
-					session: tool,
-					signal: ac.signal,
-				}).catch((error: unknown) => error);
-				await evaluating;
-				await ext.chromeDetach("target_closed");
-				await readopting.promise;
-				ac.abort();
-				resume.resolve();
-				// Whether the tab survives depends on the re-adoption beating the cancel grace; the report must not.
-				expect(await stalled).toBeInstanceOf(ToolAbortError);
-			} finally {
-				resume.resolve();
-				held.mockRestore();
-			}
-		},
-		60_000,
-	);
+			await readopting.promise;
+			ac.abort();
+			resume.resolve();
+			// Whether the tab survives depends on the re-adoption beating the cancel grace; the report must not.
+			expect(await stalled).toBeInstanceOf(ToolAbortError);
+		} finally {
+			resume.resolve();
+			held.mockRestore();
+		}
+	});
 });

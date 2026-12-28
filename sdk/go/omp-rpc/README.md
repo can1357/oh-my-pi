@@ -11,6 +11,7 @@ Module `github.com/can1357/oh-my-pi/sdk/go/omp-rpc`, package `omprpc`, standard 
 - `client.go` — `Client`: correlation, protocol v2 negotiation, frame delivery.
 - `frame.go` — `rpc_chunk` reassembly. `prompt.go` — `PromptAndWait`, `GetMessages` paging.
   `hosttools.go` — host tools. `hosturis.go` — host URI schemes.
+- `launch.go` — `LaunchOptions`: typed `omp --mode rpc` startup flags (`SessionID`, `Model`, …) built into an `*exec.Cmd`.
 
 Regenerate `wire.go` from the repository root after changing the wire schema
 (`packages/coding-agent/src/modes/rpc/wire`):
@@ -61,7 +62,8 @@ echo := omprpc.HostTool{
 	},
 }
 
-cmd := exec.Command("omp", "--mode", "rpc", "--no-session")
+// Opens the session with this id, or starts one under it.
+cmd := omprpc.LaunchOptions{SessionID: hostID}.Command()
 cmd.Stderr = os.Stderr
 client, err := omprpc.Start(ctx, cmd, omprpc.WithHostTools(echo))
 if err != nil {
@@ -129,7 +131,7 @@ Register tools with `WithHostTools` (sent once connected) or `SetCustomTools`. T
 `host_tool_cancel` or `Close`, may stream `SendUpdate`s, and return a result or an error
 (`isError`). Unknown tools and non-object arguments get error results. Host tool frames are not
 delivered on `Frames()`; `tool_execution_update`/`tool_execution_end` events of a host call carry
-the host tool's name even when the agent ran it through `write` (an `xd://` device).
+the host tool's name even when the agent ran it as a tool command inside a `bash` call.
 
 ### Host URIs
 

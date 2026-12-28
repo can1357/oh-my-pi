@@ -13,13 +13,15 @@ import {
 	normalizePathForComparison,
 } from "@oh-my-pi/pi-utils";
 import { JSONC } from "bun";
-import { resolveActiveProjectRegistryPath } from "../../discovery/helpers";
+import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { loadExtensions } from "../extensions/loader";
 import { runBunCli } from "./bun-cli";
 import { refreshBunGitCache } from "./bun-git-cache";
 import { linkPluginDirectory } from "./directory-link";
 import { type GitSource, parseGitUrl } from "./git-url";
 import { resolvePluginManifestEntries } from "./loader";
+import { DEPENDENCY_INSTALL_ARGS, readDeclaredDependencies } from "./marketplace/cache";
+import { assertRuntimePackageName } from "./marketplace/manager";
 import { getInstalledPluginsRegistryPath, readInstalledPluginsRegistry } from "./marketplace/registry";
 import { parsePluginId } from "./marketplace/types";
 import { extractPackageName, parsePluginSpec } from "./parser";
@@ -144,12 +146,30 @@ type PluginPackageSnapshot =
 			readonly backupPath: string;
 	  };
 
+interface MarketplaceTarget {
+	pluginId: string;
+	installPath: string;
+	version: string;
+	realpath?: string;
+}
+
 interface RuntimePackageJson {
 	name?: unknown;
 	version: string;
 	omp?: PluginManifest;
 	pi?: PluginManifest;
 }
+
+/** The plugins dir `bun.lock` before a change, or null when absent: a failed install restores or removes it. */
+async function readPluginsBunLock(): Promise<string | null> {
+	try {
+		return await Bun.file(path.join(getPluginsDir(), "bun.lock")).text();
+	} catch (err) {
+		if (!isEnoent(err)) throw err;
+		return null;
+	}
+}
+
 // =============================================================================
 // Plugin Manager
 // =============================================================================
@@ -313,9 +333,13 @@ export class PluginManager {
 			enabled: runtimeState.enabled && !isDisabledInProject,
 		};
 	}
-	async #collectMarketplaceRuntimePackageRealpaths(): Promise<Map<string, Set<string>>> {
+	async #collectMarketplaceTargets() {
 		const registry = await readInstalledPluginsRegistry(getInstalledPluginsRegistryPath());
-		const packageRealpaths = new Map<string, Set<string>>();
+		const byName = new Map<string, MarketplaceTarget[]>();
+		const unresolved = new Set<string>();
+		// Installs without a manifest name link under the catalog name, but a cache that lost its
+		// name may also belong to a differently named lock entry.
+		const catalogNamed = new Set<string>();
 		await Promise.all(
 			Object.entries(registry.plugins).flatMap(([pluginId, entries]) =>
 				entries.map(async entry => {
@@ -329,43 +353,46 @@ export class PluginManager {
 						const pkg: RuntimePackageJson = await Bun.file(packageJsonPath).json();
 						if (typeof pkg.name === "string" && pkg.name.length > 0) {
 							packageName = pkg.name;
-						}
+						} else catalogNamed.add(pluginId);
 					} catch (err) {
-						if (!isEnoent(err)) {
+						if (isEnoent(err)) catalogNamed.add(pluginId);
+						else {
+							unresolved.add(pluginId);
 							logger.debug("Failed to inspect marketplace plugin package path", {
 								path: entry.installPath,
 								error: String(err),
 							});
-							return;
 						}
 					}
 
+					const target: MarketplaceTarget = { pluginId, installPath: entry.installPath, version: entry.version };
+					const targets = byName.get(packageName);
+					if (targets) targets.push(target);
+					else byName.set(packageName, [target]);
 					try {
-						const installRealpath = await fs.promises.realpath(entry.installPath);
-						const realpaths = packageRealpaths.get(packageName) ?? new Set<string>();
-						realpaths.add(installRealpath);
-						packageRealpaths.set(packageName, realpaths);
+						target.realpath = await fs.promises.realpath(entry.installPath);
 					} catch (err) {
-						if (isEnoent(err)) return;
-						throw err;
+						if (!isEnoent(err)) throw err;
+						unresolved.add(pluginId);
 					}
 				}),
 			),
 		);
-		return packageRealpaths;
+		return { byName, unresolved, catalogNamed };
 	}
 
 	async #isMarketplaceRuntimeLink(
 		name: string,
 		deps: Record<string, string>,
-		marketplaceRuntimeRealpaths: Map<string, Set<string>>,
+		byName: Map<string, MarketplaceTarget[]>,
 		pluginPath: string,
 	): Promise<boolean> {
 		if (name in deps) return false;
-		const realpaths = marketplaceRuntimeRealpaths.get(name);
-		if (!realpaths) return false;
+		const targets = byName.get(name);
+		if (!targets) return false;
 		try {
-			return realpaths.has(await fs.promises.realpath(pluginPath));
+			const realpath = await fs.promises.realpath(pluginPath);
+			return targets.some(target => target.realpath === realpath);
 		} catch (err) {
 			if (isEnoent(err)) return false;
 			throw err;
@@ -451,31 +478,38 @@ export class PluginManager {
 		}
 	}
 
-	async #validateInstalledExtensions(plugin: InstalledPlugin): Promise<void> {
-		const declaredEntries = resolvePluginManifestEntries(plugin, "extensions");
-		if (declaredEntries.length === 0) {
-			return;
-		}
-
-		const errors: string[] = [];
-		const loadable: string[] = [];
-		for (const { entry, resolvedPath } of declaredEntries) {
+	/**
+	 * Declared extension entries that are missing on disk or, with `load`, fail to import or
+	 * initialize the way session startup loads them. `load` runs the plugin's code.
+	 */
+	async #collectExtensionFailures(
+		plugin: InstalledPlugin,
+		options: { load: boolean },
+	): Promise<Array<{ entry: string; message: string }>> {
+		const failures: Array<{ entry: string; message: string }> = [];
+		const entryByPath = new Map<string, string>();
+		for (const { entry, resolvedPath } of resolvePluginManifestEntries(plugin, "extensions")) {
 			if (resolvedPath === null) {
-				errors.push(`${entry}: declared extension entry not found on disk`);
+				failures.push({ entry, message: `Extension entry "${entry}" not found` });
 			} else {
-				loadable.push(resolvedPath);
+				entryByPath.set(resolvedPath, entry);
 			}
 		}
 
-		if (loadable.length > 0) {
-			const result = await loadExtensions(loadable, this.#cwd);
-			for (const failure of result.errors) {
-				errors.push(`${failure.path}: ${failure.error}`);
+		if (options.load && entryByPath.size > 0) {
+			const { errors } = await loadExtensions([...entryByPath.keys()], this.#cwd);
+			for (const { path: failedPath, error } of errors) {
+				failures.push({ entry: entryByPath.get(failedPath) ?? failedPath, message: `${failedPath}: ${error}` });
 			}
 		}
+		return failures;
+	}
 
-		if (errors.length > 0) {
-			throw new Error(`Plugin ${plugin.name} extension validation failed:\n${errors.join("\n")}`);
+	async #validateInstalledExtensions(plugin: InstalledPlugin): Promise<void> {
+		const failures = await this.#collectExtensionFailures(plugin, { load: true });
+		if (failures.length > 0) {
+			const messages = failures.map(failure => failure.message);
+			throw new Error(`Plugin ${plugin.name} extension validation failed:\n${messages.join("\n")}`);
 		}
 	}
 
@@ -531,14 +565,7 @@ export class PluginManager {
 		// runtime-config save — must either complete entirely or leave the
 		// lockfile pointing at its pre-install state. Absent before install means
 		// "remove on rollback".
-		const bunLockPath = path.join(getPluginsDir(), "bun.lock");
-		let bunLockBefore: string | null;
-		try {
-			bunLockBefore = await Bun.file(bunLockPath).text();
-		} catch (err) {
-			if (!isEnoent(err)) throw err;
-			bunLockBefore = null;
-		}
+		const bunLockBefore = await readPluginsBunLock();
 		const depsBefore = await this.#readDeps(pkgJsonPath);
 		const packageInstallSpec = gitSource ? gitInstallSpec(spec.packageName, gitSource) : spec.packageName;
 		const existingActualName = gitSource
@@ -874,16 +901,16 @@ export class PluginManager {
 			if (!isEnoent(err)) throw err;
 		}
 
-		const [projectOverrides, config, marketplaceRuntimeRealpaths] = await Promise.all([
+		const [projectOverrides, config, marketplace] = await Promise.all([
 			this.#loadProjectOverrides(),
 			this.#ensureConfigLoaded(),
-			this.#collectMarketplaceRuntimePackageRealpaths(),
+			this.#collectMarketplaceTargets(),
 		]);
 		const plugins: InstalledPlugin[] = [];
 		const installedNames = this.#collectInstalledNames(deps, config);
 		for (const name of installedNames) {
 			const pluginPath = path.join(getPluginsNodeModules(), name);
-			if (await this.#isMarketplaceRuntimeLink(name, deps, marketplaceRuntimeRealpaths, pluginPath)) continue;
+			if (await this.#isMarketplaceRuntimeLink(name, deps, marketplace.byName, pluginPath)) continue;
 			const plugin = await this.#resolvePlugin(name, pluginPath, config, projectOverrides);
 			if (plugin) {
 				plugins.push(plugin);
@@ -1048,8 +1075,59 @@ export class PluginManager {
 	// Doctor
 	// ==========================================================================
 
+	async #checkMarketplaceLink(
+		name: string,
+		pluginPath: string,
+		targets: MarketplaceTarget[],
+		unresolved: Set<string>,
+		{ fix, hasPkgJson, version }: { fix?: boolean; hasPkgJson: boolean; version: string },
+	): Promise<DoctorCheck | undefined> {
+		const check: DoctorCheck = {
+			name: `marketplace:${name}:link`,
+			status: "error",
+			message: "Missing marketplace link in node_modules",
+			fixed: false,
+		};
+		const entry = await fs.promises.lstat(pluginPath).catch(error => {
+			if (!isEnoent(error)) throw error;
+			return undefined;
+		});
+		if (!hasPkgJson && entry?.isDirectory()) return undefined;
+		if (entry?.isSymbolicLink()) {
+			// A developer link may deliberately shadow the marketplace install.
+			try {
+				await fs.promises.stat(pluginPath);
+				return undefined;
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+			check.message = `Broken link at ${pluginPath}; check its target before replacing it`;
+		} else if (entry) {
+			check.message = `Marketplace link blocked by an existing path: ${pluginPath}`;
+		} else if (targets.length !== 1) {
+			check.message = `Multiple marketplace installs claim ${name}`;
+		} else if (unresolved.has(targets[0].pluginId)) {
+			check.message = `Cannot verify marketplace manifest: ${path.join(targets[0].installPath, "package.json")}`;
+		} else if (targets[0].version !== version) {
+			check.message = `Runtime version ${version} differs from ${targets[0].pluginId} ${targets[0].version}; check for a local override`;
+		} else if (fix) {
+			try {
+				assertRuntimePackageName(name);
+				await fs.promises.mkdir(path.dirname(pluginPath), { recursive: true });
+				await linkPluginDirectory(targets[0].installPath, pluginPath);
+				check.fixed = true;
+				check.message = "Restored marketplace link";
+			} catch (error) {
+				check.message = `Could not restore marketplace link: ${error}`;
+			}
+		}
+		return check;
+	}
+
 	/**
-	 * Run health checks on the plugin system.
+	 * Run health checks on the plugin system. Extension entries are checked for file existence by
+	 * default; pass `loadExtensions: true` to import and initialize enabled npm, git, and linked
+	 * plugins' extensions.
 	 */
 	async doctor(options: DoctorOptions = {}): Promise<DoctorCheck[]> {
 		const checks: DoctorCheck[] = [];
@@ -1086,24 +1164,41 @@ export class PluginManager {
 		// Check 3: node_modules exists
 		const nodeModulesPath = getPluginsNodeModules();
 		const hasNodeModules = fs.existsSync(nodeModulesPath);
-		checks.push({
+		const modulesCheck: DoctorCheck = {
 			name: "node_modules",
 			status: hasNodeModules ? "ok" : hasPkgJson ? "error" : "warning",
 			message: hasNodeModules ? "Found" : "Missing (run npm install in plugins dir)",
-		});
+		};
+		checks.push(modulesCheck);
 
 		const deps = pkg.dependencies || {};
-		const [config, marketplaceRuntimeRealpaths] = await Promise.all([
+		const [config, projectOverrides, marketplace] = await Promise.all([
 			this.#ensureConfigLoaded(),
-			this.#collectMarketplaceRuntimePackageRealpaths(),
+			this.#loadProjectOverrides(),
+			this.#collectMarketplaceTargets(),
 		]);
+		let restoredLink = false;
 		const installedNames = this.#collectInstalledNames(deps, config);
 
 		for (const name of installedNames) {
 			const pluginPath = path.join(nodeModulesPath, name);
-			if (await this.#isMarketplaceRuntimeLink(name, deps, marketplaceRuntimeRealpaths, pluginPath)) continue;
+			if (await this.#isMarketplaceRuntimeLink(name, deps, marketplace.byName, pluginPath)) continue;
 			const pluginPkgPath = path.join(pluginPath, "package.json");
 			const fromDependencies = name in deps;
+
+			const targets = marketplace.byName.get(name);
+			if (!fromDependencies && targets) {
+				const check = await this.#checkMarketplaceLink(name, pluginPath, targets, marketplace.unresolved, {
+					fix: options.fix,
+					hasPkgJson,
+					version: config.plugins[name].version,
+				});
+				if (check) {
+					checks.push(check);
+					if (check.fixed) restoredLink = true;
+					continue;
+				}
+			}
 
 			let pluginPkg: { version: string; description?: string; omp?: PluginManifest; pi?: PluginManifest };
 			try {
@@ -1120,6 +1215,35 @@ export class PluginManager {
 								fixed,
 							});
 						} else {
+							// A missing cache may hide a scoped runtime name different from the catalog id.
+							// Installs record the registry version in the lock, so only a matching version can be one.
+							const lockVersion = config.plugins[name].version;
+							const owners = new Set<string>();
+							for (const [runtimeName, candidates] of marketplace.byName) {
+								for (const candidate of candidates) {
+									if (candidate.version !== lockVersion || owners.has(candidate.pluginId)) continue;
+									if (
+										marketplace.unresolved.has(candidate.pluginId) ||
+										(marketplace.catalogNamed.has(candidate.pluginId) &&
+											!(await this.#isMarketplaceRuntimeLink(
+												runtimeName,
+												deps,
+												marketplace.byName,
+												path.join(nodeModulesPath, runtimeName),
+											)))
+									) {
+										owners.add(candidate.pluginId);
+									}
+								}
+							}
+							if (owners.size) {
+								checks.push({
+									name: `plugin:${name}`,
+									status: "error",
+									message: `Kept settings; cannot verify runtime names for ${[...owners].join(", ")}`,
+								});
+								continue;
+							}
 							const fixed = options.fix ? await this.#removeOrphanedConfig(name) : false;
 							checks.push({
 								name: `orphan:${name}`,
@@ -1137,7 +1261,12 @@ export class PluginManager {
 					}
 					continue;
 				}
-				throw err;
+				checks.push({
+					name: `plugin:${name}`,
+					status: "error",
+					message: `Cannot read package.json: ${err instanceof Error ? err.message : String(err)}`,
+				});
+				continue;
 			}
 			// Config-only entries are live local links whose source version may
 			// change without relinking; drift only applies to managed dependencies.
@@ -1200,17 +1329,13 @@ export class PluginManager {
 				}
 			}
 
-			// Check extension entry paths exist if specified
-			if (manifest?.extensions) {
-				for (const extensionPath of manifest.extensions) {
-					const resolvedExtensionPath = path.join(pluginPath, extensionPath);
-					if (!fs.existsSync(resolvedExtensionPath)) {
-						checks.push({
-							name: `plugin:${name}:extension:${extensionPath}`,
-							status: "error",
-							message: `Extension entry "${extensionPath}" not found`,
-						});
-					}
+			// Check extension entries exist and, when opted in for an enabled plugin, load them: an
+			// omp upgrade can break an extension that passed install validation.
+			const plugin = await this.#resolvePlugin(name, pluginPath, config, projectOverrides);
+			if (plugin) {
+				const load = options.loadExtensions === true && plugin.enabled;
+				for (const { entry, message } of await this.#collectExtensionFailures(plugin, { load })) {
+					checks.push({ name: `plugin:${name}:extension:${entry}`, status: "error", message });
 				}
 			}
 
@@ -1227,6 +1352,54 @@ export class PluginManager {
 							fixed,
 						});
 					}
+				}
+			}
+		}
+		if (restoredLink) clearPluginRootsAndCaches();
+		if (options.fix && !hasNodeModules && fs.existsSync(nodeModulesPath)) {
+			modulesCheck.fixed = true;
+			modulesCheck.message = "Restored node_modules";
+		}
+
+		// Marketplace plugins install into their own cache directories, which the shared node_modules
+		// check above never reads. Each one's declared dependencies must resolve from its own node_modules,
+		// in the user registry and in the active project's registry.
+		const registryPaths = [getInstalledPluginsRegistryPath(), await resolveActiveProjectRegistryPath(this.#cwd)];
+		const checkedInstallPaths = new Set<string>();
+		for (const registryPath of registryPaths) {
+			if (!registryPath) continue;
+			const marketplaceRegistry = await readInstalledPluginsRegistry(registryPath);
+			for (const [pluginId, entries] of Object.entries(marketplaceRegistry.plugins)) {
+				for (const entry of entries) {
+					if (checkedInstallPaths.has(entry.installPath)) continue;
+					checkedInstallPaths.add(entry.installPath);
+					const isInstalled = (dependency: string) =>
+						fs.existsSync(path.join(entry.installPath, "node_modules", dependency));
+					let declared: string[];
+					try {
+						declared = await readDeclaredDependencies(entry.installPath);
+					} catch (error) {
+						// One unreadable manifest fails its own check, not the whole doctor run.
+						checks.push({
+							name: `marketplace:${pluginId}:dependencies`,
+							status: "error",
+							message: `Cannot read package.json: ${error instanceof Error ? error.message : String(error)}`,
+						});
+						continue;
+					}
+					const missing = declared.filter(dependency => !isInstalled(dependency));
+					if (missing.length === 0) continue;
+					let fixed = false;
+					if (options.fix) {
+						const install = await runBunCli(DEPENDENCY_INSTALL_ARGS, entry.installPath);
+						fixed = install.exitCode === 0 && missing.every(isInstalled);
+					}
+					checks.push({
+						name: `marketplace:${pluginId}:dependencies`,
+						status: fixed ? "ok" : "error",
+						message: `${fixed ? "Installed missing" : "Missing"} dependencies: ${missing.join(", ")}`,
+						fixed,
+					});
 				}
 			}
 		}
@@ -1252,14 +1425,7 @@ export class PluginManager {
 	 */
 	async #reconcileVersionDrift(name: string, expected: string): Promise<boolean> {
 		const packageJsonBefore = await Bun.file(getPluginsPackageJson()).text();
-		const bunLockPath = path.join(getPluginsDir(), "bun.lock");
-		let bunLockBefore: string | null;
-		try {
-			bunLockBefore = await Bun.file(bunLockPath).text();
-		} catch (err) {
-			if (!isEnoent(err)) throw err;
-			bunLockBefore = null;
-		}
+		const bunLockBefore = await readPluginsBunLock();
 		const snapshot = await this.#snapshotInstalledPackage(name);
 		let fixed = false;
 		try {

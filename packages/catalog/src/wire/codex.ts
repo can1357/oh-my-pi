@@ -33,7 +33,7 @@ export function isOfficialCodexApiUrl(baseUrl: string | undefined): boolean {
  * omitted from `/models` at 0.155.1 and listed at 0.159.0. An older pin
  * silently hides newer SKUs from discovery.
  */
-export const CODEX_CLIENT_VERSION = "0.169.0";
+export const CODEX_CLIENT_VERSION = "0.172.0";
 
 export const OPENAI_HEADERS = {
 	BETA: "OpenAI-Beta",
@@ -42,9 +42,8 @@ export const OPENAI_HEADERS = {
 	ACCOUNT_ID: "chatgpt-account-id",
 	ORIGINATOR: "originator",
 	VERSION: "version",
-	SESSION_ID: "session_id",
-	CONVERSATION_ID: "conversation_id",
-	SCOPED_SESSION_ID: "session-id",
+	/** Session correlation header (codex-rs `SESSION_ID_HEADER`); value is the session-id string. */
+	SESSION_ID: "session-id",
 	THREAD_ID: "thread-id",
 	INSTALLATION_ID: "x-codex-installation-id",
 	WINDOW_ID: "x-codex-window-id",
@@ -164,4 +163,57 @@ export function applyCodexResidencyHeader(headers: Headers | Record<string, stri
 	}
 	const residency = getCodexResidency(accessToken);
 	if (residency) headers[headerName] = residency;
+}
+
+function setHeader(headers: Headers | Record<string, string>, name: string, value: string): void {
+	if (headers instanceof Headers) headers.set(name, value);
+	else headers[name] = value;
+}
+
+function setOrDeleteHeader(headers: Headers | Record<string, string>, name: string, value: string | undefined): void {
+	if (value !== undefined) setHeader(headers, name, value);
+	else if (headers instanceof Headers) headers.delete(name);
+	else delete headers[name];
+}
+
+/**
+ * Apply the shared Codex wire headers (account id, workspace residency, attestation,
+ * routing hint, originator, session correlation, beta feature, and Responses Lite)
+ * onto either a `Headers` instance or a plain header record.
+ */
+export function applyCodexRequestHeaders(
+	headers: Headers | Record<string, string>,
+	options: {
+		accessToken: string;
+		accountId?: string;
+		attestation?: string;
+		sessionId?: string;
+		affinitySessionId?: string;
+		routing?: { model: string; serviceTier?: string | null };
+		betaFeature?: string;
+		responsesLite?: boolean;
+	},
+): void {
+	const accountId = options.accountId ?? getCodexAccountId(options.accessToken);
+	if (accountId) setHeader(headers, OPENAI_HEADERS.ACCOUNT_ID, accountId);
+	setOrDeleteHeader(
+		headers,
+		OPENAI_HEADERS.ROUTING_HINT,
+		options.routing ? codexRoutingHint(options.routing.model, options.routing.serviceTier) : undefined,
+	);
+	applyCodexResidencyHeader(headers, options.accessToken);
+	setOrDeleteHeader(headers, OPENAI_HEADERS.ATTESTATION, options.attestation);
+	setHeader(headers, OPENAI_HEADERS.ORIGINATOR, OPENAI_HEADER_VALUES.ORIGINATOR_CODEX);
+	if (options.betaFeature !== undefined) {
+		setHeader(headers, OPENAI_HEADERS.CODEX_BETA_FEATURES, options.betaFeature);
+	}
+	if ("sessionId" in options) {
+		setOrDeleteHeader(
+			headers,
+			OPENAI_HEADERS.SESSION_ID,
+			options.sessionId ? (options.affinitySessionId ?? options.sessionId) : undefined,
+		);
+		setOrDeleteHeader(headers, "x-client-request-id", options.sessionId);
+	}
+	setOrDeleteHeader(headers, OPENAI_HEADERS.RESPONSES_LITE, options.responsesLite ? "true" : undefined);
 }

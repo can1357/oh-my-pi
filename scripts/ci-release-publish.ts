@@ -36,7 +36,8 @@
  * listing the packages that failed or were blocked.
  *
  * Intended for CI. Mutates `package.json` in place — if you run this
- * locally, expect a dirty working tree and `git restore` after.
+ * locally, expect a dirty working tree and `git restore` after. Publishing
+ * needs `OMP_NPM_NODE` (see `npmCommand`).
  */
 
 import * as fs from "node:fs/promises";
@@ -310,6 +311,14 @@ function buildNativeOptionalDependencies(version: string): JsonObject {
 	return optionalDependencies;
 }
 
+/** The leaf versions the native core's published manifest pins. */
+function nativeLeafSpecs(manifest: PackageManifest): PackageSpec[] {
+	const specs: PackageSpec[] = [];
+	const leaves = manifest.optionalDependencies ?? {};
+	for (const name in leaves) specs.push({ name, version: String(leaves[name]) });
+	return specs;
+}
+
 /** Prepares the native core manifest and legal payloads for publication. */
 export async function prepareNativeCorePackage(pkgDir: string, write: boolean): Promise<PackageManifest> {
 	const manifestPath = path.join(pkgDir, "package.json");
@@ -320,22 +329,40 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
 	manifest.files = [
 		"native/index.js",
 		"native/index.d.ts",
+		"native/browser.js",
+		"native/browser.d.ts",
+		"native/wasm.js",
+		"native/wasm.d.ts",
 		"native/clipboard.js",
 		"native/clipboard.d.ts",
+		"native/clipboard.browser.js",
+		"native/clipboard.browser.d.ts",
 		"native/desktop.js",
 		"native/desktop.d.ts",
+		"native/desktop.browser.js",
+		"native/desktop.browser.d.ts",
 		"native/desktop-adapter.js",
 		"native/desktop-adapter.d.ts",
 		"native/version-sentinel.js",
 		"native/version-sentinel.d.ts",
 		"native/loader-state.js",
 		"native/loader-state.d.ts",
+		"native/file-poll.js",
+		"native/file-poll.d.ts",
+		"native/file-poll.browser.js",
+		"native/file-poll.browser.d.ts",
 		"native/path.js",
 		"native/path.d.ts",
+		"native/path.browser.js",
+		"native/path.browser.d.ts",
 		"native/sqlite-locks.js",
 		"native/sqlite-locks.d.ts",
+		"native/sqlite-locks.browser.js",
+		"native/sqlite-locks.browser.d.ts",
 		"native/vcs.js",
 		"native/vcs.d.ts",
+		"native/vcs.browser.js",
+		"native/vcs.browser.d.ts",
 		"native/embedded-addon.js",
 		"README.md",
 		"THIRD-PARTY-NOTICES.txt",
@@ -355,12 +382,10 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
  *
  * The tarball is handed to `npm publish` — not `bun publish` — because only the
  * npm CLI performs the OIDC trusted-publishing token exchange; `bun publish`
- * has no OIDC support (oven-sh/bun#22423). In CI with `id-token: write` granted
- * and `NODE_AUTH_TOKEN` set, npm tries OIDC per package and silently falls back
- * to the configured token when the package has no matching trusted publisher —
- * which also covers a package's first-ever publish. npm auto-enables provenance
- * only on the OIDC path, so we never pass `--provenance` (it would hard-fail the
- * token fallback).
+ * has no OIDC support (oven-sh/bun#22423). In CI that exchange is the only
+ * credential: a package without this repo's trusted publisher
+ * (scripts/setup-npm-trust.ts) fails to publish. npm enables provenance by
+ * itself on that path.
  */
 export interface PackedTarball {
 	name: string;
@@ -403,6 +428,12 @@ function createKeyedMutex(): KeyedMutex {
 	};
 }
 
+/** One package version on the registry. */
+export interface PackageSpec {
+	name: string;
+	version: string;
+}
+
 /** A prepared package whose manifest is final and whose tarball can be packed. */
 interface PublishTarget {
 	dir: string;
@@ -411,6 +442,82 @@ interface PublishTarget {
 	packLock?: string;
 	/** Workspace packages this one depends on; it publishes only after they did. */
 	dependsOn?: readonly string[];
+	/** Versions the registry must serve before this publishes (the native core's leaves). */
+	awaitServed?: readonly PackageSpec[];
+}
+
+/** The registry installers resolve releases from (setup-node's `registry-url`). */
+const NPM_REGISTRY = "https://registry.npmjs.org";
+
+/**
+ * How long the native core waits for its leaves. npm acknowledges a publish
+ * before the registry lists the version: v19.4.7's 137 MB darwin-arm64 leaf
+ * was listed ~25 minutes after its `npm publish` returned (issue #22042).
+ */
+const SERVED_TIMEOUT_MS = 60 * 60_000;
+const SERVED_POLL_MS = 30_000;
+
+/**
+ * Whether the registry serves `spec` to installers: the abbreviated packument
+ * `bun install`/`npm install` read lists the version, and its tarball
+ * downloads. Network failures count as not served yet.
+ */
+export async function isServedByRegistry(spec: PackageSpec, registry = NPM_REGISTRY): Promise<boolean> {
+	try {
+		const metadata = await fetch(`${registry}/${spec.name.replace("/", "%2F")}`, {
+			headers: { accept: "application/vnd.npm.install-v1+json" },
+		});
+		if (!metadata.ok) return false;
+		const body = (await metadata.json()) as { versions?: Record<string, { dist?: { tarball?: string } }> };
+		const tarball = body.versions?.[spec.version]?.dist?.tarball;
+		if (!tarball) return false;
+		return (await fetch(tarball, { method: "HEAD" })).ok;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Poll until the registry serves every spec, so a package never goes live
+ * before the versions its installs resolve.
+ *
+ * @throws when specs are still unserved after `timeoutMs`; the error lists them.
+ */
+export async function waitUntilServed(
+	specs: readonly PackageSpec[],
+	log: PublishLog,
+	{ registry = NPM_REGISTRY, timeoutMs = SERVED_TIMEOUT_MS, pollMs = SERVED_POLL_MS } = {},
+): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	let pending = specs;
+	let reported = "";
+	while (true) {
+		const served = await Promise.all(pending.map(spec => isServedByRegistry(spec, registry)));
+		pending = pending.filter((_, index) => !served[index]);
+		if (pending.length === 0) return;
+		const names = pending.map(spec => `${spec.name}@${spec.version}`).join(", ");
+		if (Date.now() >= deadline) throw new Error(`registry does not serve ${names} yet`);
+		if (names !== reported) log(`Waiting for the registry to serve ${names}…`);
+		reported = names;
+		await Bun.sleep(pollMs);
+	}
+}
+
+/**
+ * npm's command line, run under the Node.js binary named by `OMP_NPM_NODE`.
+ * A package script started with `bun run` finds Bun's `node` shim first on
+ * PATH (bunfig `run.bun`), and npm under Bun ran out of memory building the
+ * publish body of the 141 MB linux-x64 leaf (v19.4.0). CI exports
+ * setup-node's binary before `bun run` shadows it.
+ *
+ * @throws when `OMP_NPM_NODE` is unset or npm is not on PATH.
+ */
+function npmCommand(): string[] {
+	const node = Bun.env.OMP_NPM_NODE;
+	if (!node) throw new Error("OMP_NPM_NODE is unset; point it at the Node.js binary npm must run under");
+	const npm = Bun.which("npm");
+	if (!npm) throw new Error("npm is not on PATH");
+	return [node, npm];
 }
 
 /**
@@ -461,15 +568,17 @@ function publishTargetJob(target: PublishTarget, packLocks: KeyedMutex): Publish
 			if (!packed) throw new Error(`${name} was not packed`);
 			try {
 				const tag = npmDistTag(packed.version);
+				const npm = npmCommand();
 				// Preflight the exact packed version so reruns skip deterministically.
 				// Fail open on lookup errors; only a confirmed published version may skip publishing.
-				const preflight = await $`npm view ${`${packed.name}@${packed.version}`} version`.quiet().nothrow();
+				const preflight = await $`${npm} view ${`${packed.name}@${packed.version}`} version`.quiet().nothrow();
 				if (preflight.exitCode === 0 && preflight.stdout.toString().trim()) {
 					log(`Skipping ${packed.name} (version already published)`);
 					return;
 				}
+				if (target.awaitServed) await waitUntilServed(target.awaitServed, log);
 				log(`Publishing ${packed.name}…`);
-				const result = await $`npm publish ${packed.path} --access public --tag ${tag}`.quiet().nothrow();
+				const result = await $`${npm} publish ${packed.path} --access public --tag ${tag}`.quiet().nothrow();
 				const output = `${result.stdout.toString()}${result.stderr.toString()}`.trim();
 				if (output) log(output);
 				if (result.exitCode !== 0) {
@@ -658,7 +767,13 @@ async function publishWorkspacePackages(): Promise<string[]> {
 				continue;
 			}
 			prepared.push({
-				target: { dir: path.join(repoRoot, pkg.dir), name, version, packLock: pkg.packLock },
+				target: {
+					dir: path.join(repoRoot, pkg.dir),
+					name,
+					version,
+					packLock: pkg.packLock,
+					awaitServed: pkg.kind === "native" ? nativeLeafSpecs(manifest) : undefined,
+				},
 				prepack: typeof (manifest.scripts as JsonObject | undefined)?.prepack === "string",
 				manifest,
 			});

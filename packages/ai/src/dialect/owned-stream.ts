@@ -1,36 +1,21 @@
 import type {
+	Api,
 	AssistantMessage,
 	AssistantMessageEventStream as AssistantMessageEventStreamType,
+	Model,
+	StreamOptions,
 	TextContent,
 	ThinkingContent,
 	ToolCall,
 } from "../types";
-import {
-	clearStreamingPartialJson,
-	copyCursorExecResolved,
-	getStreamingPartialJson,
-	type StreamingPartialJsonCarrier,
-	setStreamingPartialJson,
-} from "../utils/block-symbols";
+import { type StreamingPartialJsonCarrier, syncToolCallSymbols } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { INVALID_ARGUMENTS_RAW_LIMIT, invalidToolCallArguments } from "../utils/tool-call-arguments";
+import { refusedTextToolCallArguments } from "../utils/stream-markup-healing";
+import { editPayloadTools, restoreToolMarkup } from "../utils/tool-markup-defuse";
 import { buildStringArgsResolver } from "./coercion";
-import { createInbandScanner } from "./factory";
+import { createInbandScanner, getDialectDefinition } from "./factory";
 import type { Dialect, InbandScanEvent, InbandScanner, InbandTool } from "./types";
-
-const RESPONSE_OPEN_TOKENS: Record<Dialect, readonly string[]> = {
-	glm: ["<tool_response>"],
-	hermes: ["<tool_response>"],
-	kimi: ["<|im_system|>"],
-	xml: ["<tool_response>"],
-	anthropic: ["<function_results>", "<tool_response>"],
-	minimax: ["<function_results>", "<tool_response>"],
-	deepseek: ["<｜tool▁outputs▁begin｜>", "<｜tool▁output▁begin｜>"],
-	harmony: ["<|start|>functions."],
-	qwen3: ["<tool_response>"],
-	gemini: ["```tool_outputs"],
-	gemma: ["<|tool_response>"],
-};
 
 function firstTokenIndex(text: string, tokens: readonly string[]): number {
 	let best = -1;
@@ -54,9 +39,7 @@ function cloneToolCall(source: StreamingToolCall): StreamingToolCall {
 		arguments: source.arguments,
 		...(source.rawBlock !== undefined ? { rawBlock: source.rawBlock } : {}),
 	};
-	const partialJson = getStreamingPartialJson(source);
-	if (partialJson !== undefined) setStreamingPartialJson(block, partialJson);
-	copyCursorExecResolved(block, source);
+	syncToolCallSymbols(block, source);
 	return block;
 }
 
@@ -65,10 +48,7 @@ function syncToolCall(target: StreamingToolCall, source: StreamingToolCall): voi
 	target.name = source.name;
 	target.arguments = source.arguments;
 	target.rawBlock = source.rawBlock;
-	const partialJson = getStreamingPartialJson(source);
-	if (partialJson === undefined) clearStreamingPartialJson(target);
-	else setStreamingPartialJson(target, partialJson);
-	copyCursorExecResolved(target, source);
+	syncToolCallSymbols(target, source);
 }
 
 function hasNamedNativeToolCall(source: StreamingToolCall | undefined): source is StreamingToolCall {
@@ -88,12 +68,17 @@ export function parseInbandToolMessage(
 	return projector.finish(message, false);
 }
 
+/** Re-project `inner`'s text as the tool calls it spells in `dialect`. */
 export function wrapInbandToolStream(
 	inner: AssistantMessageEventStreamType,
 	tools: readonly InbandTool[],
 	dialect: Dialect,
 	onAbort?: () => void,
 	abortOnFabrication = true,
+	/** The request's model, whose host may heal a grammar of its own that the request defused too. */
+	model?: Model<Api>,
+	/** `StreamOptions.textCallLacksIntent`: a call it flags is reported as failed instead. */
+	lacksIntent?: StreamOptions["textCallLacksIntent"],
 ): AssistantMessageEventStreamType {
 	const out = new AssistantMessageEventStream();
 	void (async () => {
@@ -102,7 +87,7 @@ export function wrapInbandToolStream(
 			for await (const event of inner) {
 				switch (event.type) {
 					case "start":
-						projector = new InbandStreamProjector(out, tools, dialect, event.partial, true);
+						projector = new InbandStreamProjector(out, tools, dialect, event.partial, true, model, lacksIntent);
 						break;
 					case "thinking_start":
 						projector?.thinkingStart();
@@ -153,7 +138,7 @@ export function wrapInbandToolStream(
 						projector?.nativeToolEnd(event.contentIndex, event.toolCall);
 						break;
 					case "done":
-						projector ??= new InbandStreamProjector(out, tools, dialect, event.message, true);
+						projector ??= new InbandStreamProjector(out, tools, dialect, event.message, true, model);
 						projector.finish(event.message, true);
 						return;
 					case "error":
@@ -174,6 +159,11 @@ class InbandStreamProjector {
 	readonly #emitEvents: boolean;
 	readonly #responseOpenTokens: readonly string[];
 	readonly #responseOverlapLength: number;
+	readonly #dialect: Dialect;
+	readonly #model: Model<Api> | undefined;
+	readonly #lacksIntent: StreamOptions["textCallLacksIntent"];
+	/** Calls whose arguments keep a copied edit header defused for their payload's parser. */
+	readonly #editTools: ReadonlySet<string>;
 	#partial: AssistantMessage;
 	#text: OpenText;
 	#thinking: OpenThinking;
@@ -198,7 +188,12 @@ class InbandStreamProjector {
 		dialect: Dialect,
 		seed: AssistantMessage,
 		emitEvents: boolean,
+		model?: Model<Api>,
+		lacksIntent?: StreamOptions["textCallLacksIntent"],
 	) {
+		this.#model = model;
+		this.#lacksIntent = lacksIntent;
+		this.#editTools = editPayloadTools(tools);
 		this.#out = out;
 		this.#emitEvents = emitEvents;
 		this.#scanner = createInbandScanner(dialect, {
@@ -206,7 +201,8 @@ class InbandStreamProjector {
 			stringArgs: buildStringArgsResolver(tools),
 			parseThinking: true,
 		});
-		this.#responseOpenTokens = RESPONSE_OPEN_TOKENS[dialect];
+		this.#dialect = dialect;
+		this.#responseOpenTokens = getDialectDefinition(dialect).resultOpeners;
 		this.#responseOverlapLength = Math.max(0, ...this.#responseOpenTokens.map(token => token.length - 1));
 		this.#partial = { ...seed, content: [] };
 		if (emitEvents) this.#out.push({ type: "start", partial: this.#partial });
@@ -259,6 +255,13 @@ class InbandStreamProjector {
 
 	nativeToolEnd(srcIndex: number, toolCall: ToolCall): void {
 		if (this.#stopped) return;
+		// A structured call copies from the same defused prompt as one written in text.
+		toolCall.arguments = restoreToolMarkup(
+			toolCall.arguments,
+			this.#model,
+			this.#dialect,
+			this.#editTools.has(toolCall.name),
+		);
 		const entry = this.#nativeBlocks.get(srcIndex);
 		if (entry) {
 			syncToolCall(entry.block, toolCall);
@@ -498,7 +501,10 @@ class InbandStreamProjector {
 		}
 		if (!entry) return;
 		entry.block.name = event.name;
-		entry.block.arguments = event.arguments;
+		// What the model copied into its arguments reached it defused; give the tool the original bytes.
+		entry.block.arguments = this.#lacksIntent?.(event.name, event.arguments)
+			? refusedTextToolCallArguments(JSON.stringify(event.arguments), "no-intent")
+			: restoreToolMarkup(event.arguments, this.#model, this.#dialect, this.#editTools.has(event.name));
 		if (event.rawBlock !== undefined) entry.block.rawBlock = event.rawBlock;
 		if (this.#emitEvents)
 			this.#out.push({

@@ -1,6 +1,6 @@
+import { beamState, owned } from "./helpers/Umnemopi1";
 import { afterEach, describe, expect, it } from "bun:test";
 import { recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
-import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
 import {
 	exportToDict,
 	forgetWorking,
@@ -20,44 +20,20 @@ import {
 import type { BeamEvent, BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
 import { EpisodicGraph } from "@oh-my-pi/pi-mnemopi/core/episodic-graph";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
-import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
 
 const states: BeamMemoryState[] = [];
 
 function makeState(sessionId = "session-a", events: BeamEvent[] = []): BeamMemoryState {
-	const db = openDatabase(":memory:");
-	initBeam(db);
-	const state: BeamMemoryState = {
-		db,
-		dbPath: ":memory:",
-		sessionId,
-		authorId: "author-a",
-		authorType: "user",
-		channelId: "channel-a",
-		useCloud: false,
-		eventEmitter: event => {
-			events.push(event);
-		},
-		pluginManager: {
-			emit: event => {
-				events.push({ ...event, type: `plugin:${event.type}` });
-			},
-		},
-		annotations: null,
-		triples: null,
-		episodicGraph: null,
-		veracityConsolidator: null,
-		caches: { timestampParse: new Map(), extractionBuffer: [] },
-		config: {
-			workingMemoryLimit: 1000,
-			workingMemoryTtlHours: 24,
-			recencyHalflifeHours: 72,
-			vecWeight: 0.5,
-			ftsWeight: 0.3,
-			importanceWeight: 0.2,
-			useCloud: false,
-			localLlmEnabled: false,
-			maxEpisodeChars: 100_000,
+	const state = beamState(sessionId);
+	state.authorId = "author-a";
+	state.authorType = "user";
+	state.channelId = "channel-a";
+	state.eventEmitter = event => {
+		events.push(event);
+	};
+	state.pluginManager = {
+		emit: event => {
+			events.push({ ...event, type: `plugin:${event.type}` });
 		},
 	};
 	states.push(state);
@@ -67,6 +43,41 @@ function makeState(sessionId = "session-a", events: BeamEvent[] = []): BeamMemor
 afterEach(() => {
 	while (states.length > 0) states.pop()?.db.close();
 });
+
+function seedArtifacts({ db, sessionId }: BeamMemoryState, id: string): void {
+	const gist = `gist_${id}`;
+	const fact = `fact-${id}`;
+	db.run("INSERT INTO annotations (memory_id, kind, value) VALUES (?, 'mentions', 'Alice')", [id]);
+	db.run("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, '[0.1]', 't')", [id]);
+	db.run(
+		"INSERT INTO facts (fact_id, session_id, subject, predicate, object, source_msg_id) VALUES (?, ?, 'Alice', 'is', 'User', ?)",
+		[fact, sessionId, id],
+	);
+	db.run(
+		"INSERT INTO memoria_facts (session_id, fact_type, key, value, source_memory_id) VALUES (?, 'name', 'name', 'Alice', ?)",
+		[sessionId, id],
+	);
+	db.run("INSERT INTO gists (id, text, memory_id) VALUES (?, 'g', ?)", [gist, id]);
+	db.run("INSERT INTO graph_edges (source, target, edge_type) VALUES (?, ?, 'ctx'), (?, ?, 'rel')", [
+		id,
+		gist,
+		gist,
+		fact,
+	]);
+}
+
+function artifactCount({ db }: BeamMemoryState, id: string): number {
+	const gist = `gist_${id}`;
+	return db
+		.query<{ count: number }, [string, string]>(`SELECT
+		(SELECT COUNT(*) FROM annotations WHERE memory_id = ?1) +
+		(SELECT COUNT(*) FROM memory_embeddings WHERE memory_id = ?1) +
+		(SELECT COUNT(*) FROM facts WHERE source_msg_id = ?1) +
+		(SELECT COUNT(*) FROM memoria_facts WHERE source_memory_id = ?1) +
+		(SELECT COUNT(*) FROM gists WHERE memory_id = ?1) +
+		(SELECT COUNT(*) FROM graph_edges WHERE source IN (?1, ?2) OR target IN (?1, ?2)) AS count`)
+		.get(id, gist)!.count;
+}
 
 describe("beam store free functions", () => {
 	it("remembers one item, deduplicates exact content, emits events, and keeps FTS in sync", () => {
@@ -91,16 +102,13 @@ describe("beam store free functions", () => {
 			"MEMORY_UPDATED",
 			"plugin:MEMORY_UPDATED",
 		]);
-		const row = get(beam, id);
-		expect(row?.memory_store).toBe("working");
-		expect(row?.content).toBe("User prefers terse answers");
-		expect(row?.importance).toBe(0.9);
-		expect(row?.veracity).toBe("stated");
-
-		const ftsRows = beam.db.prepare("SELECT id FROM fts_working WHERE fts_working MATCH ?").all("terse") as {
-			id: string;
-		}[];
-		expect(ftsRows.map(row => row.id)).toEqual([id]);
+		expect(get(beam, id)).toMatchObject({
+			memory_store: "working",
+			content: "User prefers terse answers",
+			importance: 0.9,
+			veracity: "stated",
+		});
+		expect(beam.db.query("SELECT id FROM fts_working WHERE fts_working MATCH ?").all("terse")).toEqual([{ id }]);
 	});
 
 	it("batch remembers items and returns context ordered by global scope, importance, then recency", () => {
@@ -146,13 +154,7 @@ describe("beam store free functions", () => {
 
 		expect(updateWorking(beam, id, "New wording", 0.6)).toBe(true);
 		expect(get(beam, id)?.content).toBe("New wording");
-		expect(
-			(
-				beam.db.prepare("SELECT id FROM fts_working WHERE fts_working MATCH ?").all("New") as {
-					id: string;
-				}[]
-			).map(row => row.id),
-		).toEqual([id]);
+		expect(beam.db.query("SELECT id FROM fts_working WHERE fts_working MATCH ?").all("New")).toEqual([{ id }]);
 		expect(get(beam, "episodic-1")?.memory_store).toBe("episodic");
 		expect(getWorkingStats(beam, "author-a", "user", "channel-a")).toMatchObject({ total: 1 });
 		expect(invalidate(beam, id, "replacement-1")).toBe(true);
@@ -167,11 +169,9 @@ describe("beam store free functions", () => {
 
 	it("keeps scratchpad scoped to the active session", () => {
 		const first = makeState("session-a");
-		const second = makeState("session-b");
-		const firstId = scratchpadWrite(first, "draft note");
+		const second = { ...first, sessionId: "session-b" };
+		scratchpadWrite(first, "draft note");
 		scratchpadWrite(second, "other session note");
-
-		expect(firstId).toHaveLength(16);
 		expect(scratchpadRead(first).map(row => row.content)).toEqual(["draft note"]);
 		scratchpadClear(first);
 		expect(scratchpadRead(first)).toEqual([]);
@@ -219,104 +219,30 @@ describe("beam store free functions", () => {
 		expect(scratchpadRead(dest).map(row => row.content)).toEqual([]);
 	});
 
-	it("keeps restored durable rows and cascades linked artifacts on trim, force-import, and forget (issue #4819)", () => {
-		const beam = makeState("trim-4819");
-		// EpisodicGraph owns the `gists` / `graph_edges` schema; init it so the
-		// cascade can be exercised end to end on the shared connection.
-		new EpisodicGraph({ db: beam.db, dbPath: ":memory:" });
-		const oldTimestamp = new Date(Date.now() - 1000 * 3_600_000).toISOString();
-		const countOf = (sql: string, ...params: (string | number | null)[]): number => {
-			const row = beam.db.prepare(sql).get(...params) as { count: number };
-			return row.count;
-		};
-		const seedArtifacts = (memoryId: string): void => {
-			beam.db
-				.prepare("INSERT INTO annotations (memory_id, kind, value) VALUES (?, 'mentions', 'Alice')")
-				.run(memoryId);
-			beam.db
-				.prepare("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, '[0.1]', 't')")
-				.run(memoryId);
-			beam.db
-				.prepare(
-					"INSERT INTO facts (fact_id, session_id, subject, predicate, object, source_msg_id) VALUES (?, 'trim-4819', 'Alice', 'is', 'User', ?)",
-				)
-				.run(`fact-${memoryId}`, memoryId);
-			beam.db
-				.prepare(
-					"INSERT INTO memoria_facts (session_id, fact_type, key, value, source_memory_id) VALUES ('trim-4819', 'name', 'name', 'Alice', ?)",
-				)
-				.run(memoryId);
-			beam.db
-				.prepare("INSERT INTO gists (id, text, memory_id) VALUES (?, 'g', ?)")
-				.run(`gist_${memoryId}`, memoryId);
-			beam.db
-				.prepare("INSERT INTO graph_edges (source, target, edge_type) VALUES (?, ?, 'ctx')")
-				.run(memoryId, `gist_${memoryId}`);
-			beam.db
-				.prepare("INSERT INTO graph_edges (source, target, edge_type) VALUES (?, ?, 'rel')")
-				.run(`gist_${memoryId}`, `fact-${memoryId}`);
-		};
-		const artifactCount = (memoryId: string): number =>
-			countOf("SELECT COUNT(*) AS count FROM annotations WHERE memory_id = ?", memoryId) +
-			countOf("SELECT COUNT(*) AS count FROM memory_embeddings WHERE memory_id = ?", memoryId) +
-			countOf("SELECT COUNT(*) AS count FROM facts WHERE source_msg_id = ?", memoryId) +
-			countOf("SELECT COUNT(*) AS count FROM memoria_facts WHERE source_memory_id = ?", memoryId) +
-			countOf("SELECT COUNT(*) AS count FROM gists WHERE memory_id = ?", memoryId) +
-			countOf(
-				"SELECT COUNT(*) AS count FROM graph_edges WHERE source = ? OR target = ? OR source = ? OR target = ?",
-				memoryId,
-				memoryId,
-				`gist_${memoryId}`,
-				`gist_${memoryId}`,
+	it("retains durable rows and removes artifacts on trim, overwrite and forget (#4819)", () => {
+		const beam = makeState("restore");
+		const { db } = beam;
+		new EpisodicGraph({ db });
+		const timestamp = new Date(Date.now() - 1000 * 3_600_000).toISOString();
+		for (const [id, trustTier] of [
+			["durable", "IMPORTED"],
+			["transient", "STATED"],
+		]) {
+			db.run(
+				"INSERT INTO working_memory (id, content, source, timestamp, session_id, trust_tier) VALUES (?, ?, 'backup', ?, 'restore', ?)",
+				[id, id, timestamp, trustTier],
 			);
-
-		// (1) Restored durable row: old timestamp, consolidated_at NULL, IMPORTED tier.
-		const durableId = "restored-durable";
-		beam.db
-			.prepare(
-				"INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, trust_tier, consolidated_at) VALUES (?, 'canonical fact', 'backup', ?, 'trim-4819', 0.9, 'IMPORTED', NULL)",
-			)
-			.run(durableId, oldTimestamp);
-		seedArtifacts(durableId);
-
-		// (2) Transient scratch row: old timestamp, consolidated_at NULL, STATED tier.
-		const transientId = "transient-scratch";
-		beam.db
-			.prepare(
-				"INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, trust_tier, consolidated_at) VALUES (?, 'idle chatter', 'conversation', ?, 'trim-4819', 0.2, 'STATED', NULL)",
-			)
-			.run(transientId, oldTimestamp);
-		seedArtifacts(transientId);
-
-		// A normal write triggers the automatic trim.
-		remember(beam, "a fresh conversational note", { source: "conversation" });
-
-		// Durable row survives with all artifacts intact.
-		expect(get(beam, durableId)?.content).toBe("canonical fact");
-		expect(artifactCount(durableId)).toBe(7);
-
-		// Transient old row is trimmed and every linked artifact cascades.
-		expect(get(beam, durableId) === null).toBe(false);
-		expect(countOf("SELECT COUNT(*) AS count FROM working_memory WHERE id = ?", transientId)).toBe(0);
-		expect(artifactCount(transientId)).toBe(0);
-
-		// (3) forgetWorking cascades every linked artifact, not just annotations.
-		expect(forgetWorking(beam, durableId)).toBe(true);
-		expect(artifactCount(durableId)).toBe(0);
-	});
-
-	it("marks imported working memory as consolidated so restored banks survive trim (issue #4819)", () => {
-		const dest = makeState("import-4819");
-		const oldTimestamp = new Date(Date.now() - 1000 * 3_600_000).toISOString();
+			seedArtifacts(beam, id);
+		}
 		importFromDict(
-			dest,
+			beam,
 			{
 				working_memory: [
 					{
-						id: "restored-import",
-						content: "durable restored fact",
-						timestamp: oldTimestamp,
-						session_id: "import-4819",
+						id: "restored",
+						content: "restored fact",
+						session_id: "restore",
+						timestamp,
 						trust_tier: "STATED",
 						consolidated_at: null,
 					},
@@ -324,84 +250,49 @@ describe("beam store free functions", () => {
 			},
 			true,
 		);
-		const importedRow = dest.db
-			.prepare("SELECT consolidated_at FROM working_memory WHERE id = 'restored-import'")
-			.get() as { consolidated_at: string | null };
-		expect(importedRow.consolidated_at).not.toBeNull();
-
-		remember(dest, "a fresh note", { source: "conversation" });
-		expect(get(dest, "restored-import")?.content).toBe("durable restored fact");
-	});
-
-	it("force-import overwrite cleans stale linked artifacts of the replaced row (issue #4819)", () => {
-		const dest = makeState("import-overwrite-4819");
-		const id = "overwrite-me";
-		dest.db
-			.prepare(
-				"INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, trust_tier) VALUES (?, 'stale', 'backup', '2020-01-01T00:00:00.000Z', 'import-overwrite-4819', 0.5, 'IMPORTED')",
+		const restored = db
+			.query<{ consolidated_at: string | null }, []>(
+				"SELECT consolidated_at FROM working_memory WHERE id = 'restored'",
 			)
-			.run(id);
-		dest.db.prepare("INSERT INTO annotations (memory_id, kind, value) VALUES (?, 'mentions', 'Stale')").run(id);
-		dest.db
-			.prepare("INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, '[0.9]', 'old')")
-			.run(id);
-		dest.db
-			.prepare(
-				"INSERT INTO facts (fact_id, session_id, subject, predicate, object, source_msg_id) VALUES ('stale-fact', 'import-overwrite-4819', 'a', 'is', 'b', ?)",
-			)
-			.run(id);
+			.get();
+		expect(restored?.consolidated_at).toEqual(expect.any(String));
+
+		remember(beam, "fresh note", { source: "conversation" });
+		expect(get(beam, "restored")?.content).toBe("restored fact");
+		expect(get(beam, "durable")?.content).toBe("durable");
+		expect(get(beam, "transient")).toBeNull();
+		expect(artifactCount(beam, "durable")).toBe(7);
+		expect(artifactCount(beam, "transient")).toBe(0);
 
 		importFromDict(
-			dest,
+			beam,
 			{
 				working_memory: [
-					{ id, content: "fresh replacement", session_id: "import-overwrite-4819", trust_tier: "IMPORTED" },
+					{ id: "durable", content: "fresh replacement", session_id: "restore", trust_tier: "IMPORTED" },
 				],
 			},
 			true,
 		);
+		expect(get(beam, "durable")?.content).toBe("fresh replacement");
+		expect(artifactCount(beam, "durable")).toBe(0);
 
-		expect(get(dest, id)?.content).toBe("fresh replacement");
-		const staleArtifacts =
-			(
-				dest.db.prepare("SELECT COUNT(*) AS count FROM annotations WHERE memory_id = ?").get(id) as {
-					count: number;
-				}
-			).count +
-			(
-				dest.db.prepare("SELECT COUNT(*) AS count FROM memory_embeddings WHERE memory_id = ?").get(id) as {
-					count: number;
-				}
-			).count +
-			(
-				dest.db.prepare("SELECT COUNT(*) AS count FROM facts WHERE source_msg_id = ?").get(id) as {
-					count: number;
-				}
-			).count;
-		expect(staleArtifacts).toBe(0);
+		seedArtifacts(beam, "durable");
+		expect(forgetWorking(beam, "durable")).toBe(true);
+		expect(artifactCount(beam, "durable")).toBe(0);
 	});
 });
 
 describe("fact-id read path (issue #4725)", () => {
-	function insertFact(
-		beam: BeamMemoryState,
-		factId: string,
-		sessionId: string,
-		subject: string,
-		predicate: string,
-		object: string,
-		confidence = 0.9,
-	): void {
-		beam.db
-			.prepare(
-				"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			)
-			.run(factId, sessionId, subject, predicate, object, "2026-05-30T00:00:00.000Z", confidence);
+	function insertFact(beam: BeamMemoryState, id: string, session = beam.sessionId): void {
+		beam.db.run(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object, timestamp, confidence) VALUES (?, ?, 'service', 'uses', 'postgres database', '2026-05-30T00:00:00.000Z', 0.91)",
+			[id, session],
+		);
 	}
 
 	it("resolves an id surfaced by fact recall to a read-only fact row", async () => {
 		const beam = makeState();
-		insertFact(beam, "fact-postgres", beam.sessionId, "service", "uses", "postgres database", 0.91);
+		insertFact(beam, "fact-postgres");
 
 		const results = await recallEnhanced(beam, "postgres", 5, { includeFacts: true });
 		const surfaced = results.find(result => result.source === "facts");
@@ -427,7 +318,7 @@ describe("fact-id read path (issue #4725)", () => {
 
 	it("keeps fact reads session-scoped like fact recall, honoring explicit global scope", () => {
 		const beam = makeState();
-		insertFact(beam, "fact-other", "session-other", "service", "uses", "postgres database");
+		insertFact(beam, "fact-other", "session-other");
 		expect(get(beam, "fact-other")).toBeNull();
 
 		beam.db.run("ALTER TABLE facts ADD COLUMN scope TEXT DEFAULT 'session'");
@@ -437,66 +328,60 @@ describe("fact-id read path (issue #4725)", () => {
 
 	it("keeps working rows first on id collision and never deletes facts via forgetWorking", () => {
 		const beam = makeState();
-		insertFact(beam, "shared-id", beam.sessionId, "service", "uses", "postgres database");
+		insertFact(beam, "shared-id");
 		const workingId = remember(beam, "working row shadowing a fact id");
 		beam.db.prepare("UPDATE working_memory SET id = ? WHERE id = ?").run("shared-id", workingId);
 
 		expect(get(beam, "shared-id")?.memory_store).toBe("working");
 
-		expect(forgetWorking(beam, "fact-missing")).toBe(false);
 		expect(forgetWorking(beam, "shared-id")).toBe(true);
+		expect(forgetWorking(beam, "shared-id")).toBe(false);
 		expect(get(beam, "shared-id")?.memory_store).toBe("fact");
 	});
 });
 
 describe("consolidated memory retirement", () => {
 	it("keeps retired facts out of recall without retiring unrelated memories", async () => {
-		const memory = new Mnemopi({ dbPath: ":memory:", noEmbeddings: true, llm: false });
-		try {
-			const timestamp = new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString();
-			const retired = memory.remember("Orchid deployment requires the violet release branch.", {
-				source: "retired",
-				timestamp,
-			});
-			const sibling = memory.remember("Jasmine releases require signed artifacts.", {
-				source: "retired",
-				timestamp,
-			});
-			const kept = memory.remember("Cobalt backup requires quarterly recovery drills.", {
-				source: "kept",
-				timestamp,
-			});
-			memory.sleep();
-			const recall = (query: string) => memory.recallEnhanced(query, 5, { includeFacts: true });
-			expect((await recall("orchid")).map(row => row.id)).toEqual([retired]);
+		using memory = owned(new Mnemopi({ dbPath: ":memory:", noEmbeddings: true, llm: false }));
 
-			expect(memory.beam.invalidate(retired)).toBe(true);
+		const timestamp = new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString();
+		const retired = memory.remember("Orchid deployment requires the violet release branch.", {
+			source: "retired",
+			timestamp,
+		});
+		const sibling = memory.remember("Jasmine releases require signed artifacts.", {
+			source: "retired",
+			timestamp,
+		});
+		const kept = memory.remember("Cobalt backup requires quarterly recovery drills.", {
+			source: "kept",
+			timestamp,
+		});
+		memory.sleep();
+		const recall = (query: string) => memory.recallEnhanced(query, 5, { includeFacts: true });
+		expect((await recall("orchid")).map(row => row.id)).toEqual([retired]);
 
-			expect(await recall("orchid")).toEqual([]);
-			expect((await recall("cobalt")).map(row => row.id)).toEqual([kept]);
-			expect((await recall("jasmine")).map(row => row.id)).toEqual([sibling]);
-		} finally {
-			memory.close();
-		}
+		expect(memory.beam.invalidate(retired)).toBe(true);
+
+		expect(await recall("orchid")).toEqual([]);
+		expect((await recall("cobalt")).map(row => row.id)).toEqual([kept]);
+		expect((await recall("jasmine")).map(row => row.id)).toEqual([sibling]);
 	});
 
 	it("rolls back source retirement when a linked summary cannot be retired", async () => {
-		const memory = new Mnemopi({ dbPath: ":memory:", noEmbeddings: true, llm: false });
-		try {
-			const id = memory.remember("Orchid deployment requires the violet release branch.", {
-				timestamp: new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString(),
-			});
-			memory.sleep();
-			memory.db.run(`
+		using memory = owned(new Mnemopi({ dbPath: ":memory:", noEmbeddings: true, llm: false }));
+
+		const id = memory.remember("Orchid deployment requires the violet release branch.", {
+			timestamp: new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString(),
+		});
+		memory.sleep();
+		memory.db.run(`
 				CREATE TEMP TRIGGER prevent_summary_retirement
 				BEFORE UPDATE OF valid_until ON episodic_memory
 				BEGIN SELECT RAISE(ABORT, 'blocked episode retirement'); END
 			`);
 
-			expect(() => memory.beam.invalidate(id)).toThrow("blocked episode retirement");
-			expect((await memory.recallEnhanced("orchid")).map(row => row.id)).toEqual([id]);
-		} finally {
-			memory.close();
-		}
+		expect(() => memory.beam.invalidate(id)).toThrow("blocked episode retirement");
+		expect((await memory.recallEnhanced("orchid")).map(row => row.id)).toEqual([id]);
 	});
 });

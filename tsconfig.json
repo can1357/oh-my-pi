@@ -1,7 +1,74 @@
 {
+	"files": [],
 	"references": [
 		{
-			"path": "./packages/tsconfig.workspace.json"
+			"path": "./packages/agent"
+		},
+		{
+			"path": "./packages/ai"
+		},
+		{
+			"path": "./packages/browser-relay"
+		},
+		{
+			"path": "./packages/catalog"
+		},
+		{
+			"path": "./packages/coding-agent"
+		},
+		{
+			"path": "./packages/collab-web"
+		},
+		{
+			"path": "./packages/metaharness"
+		},
+		{
+			"path": "./packages/metaharness/adapters/edit"
+		},
+		{
+			"path": "./packages/metaharness/adapters/scope"
+		},
+		{
+			"path": "./packages/metaharness/scripts"
+		},
+		{
+			"path": "./packages/metaharness/src/compaction"
+		},
+		{
+			"path": "./packages/metaharness/src/tb"
+		},
+		{
+			"path": "./packages/metaharness/src/web"
+		},
+		{
+			"path": "./packages/mnemopi"
+		},
+		{
+			"path": "./packages/natives"
+		},
+		{
+			"path": "./packages/omptype"
+		},
+		{
+			"path": "./packages/snapcompact"
+		},
+		{
+			"path": "./packages/stats"
+		},
+		{
+			"path": "./packages/stats/tsconfig.client.json"
+		},
+		{
+			"path": "./packages/tui"
+		},
+		{
+			"path": "./packages/typescript-edit-benchmark"
+		},
+		{
+			"path": "./packages/utils"
+		},
+		{
+			"path": "./packages/wire"
 		},
 		{
 			"path": "./tsconfig.tools.json"

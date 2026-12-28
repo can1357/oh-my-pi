@@ -3,10 +3,10 @@ import type {
 	AssistantMessageEvent,
 	Context,
 	CursorExecHandlers,
-	ImageContent,
 	Message,
 	TextContent,
 	ToolCall,
+	UserContentBlock,
 } from "../types";
 import { getStreamingPartialJson, setStreamingPartialJson } from "./block-symbols";
 import { AssistantMessageEventStream } from "./event-stream";
@@ -169,7 +169,8 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return prototype === Object.prototype || prototype === null;
 }
 
-function transformValue(value: unknown, transform: GlyphTextTransform): unknown {
+/** `value` with every string in it (keys included) mapped by `transform`; `value` itself when nothing changed. */
+export function transformValue(value: unknown, transform: GlyphTextTransform): unknown {
 	if (typeof value === "string") return transform(value);
 	if (Array.isArray(value)) {
 		const input: readonly unknown[] = value;
@@ -206,17 +207,11 @@ function transformRecord(input: Record<string, unknown>, transform: GlyphTextTra
 	return output ?? input;
 }
 
-function transformTextBlocks(
-	content: Array<TextContent | ImageContent>,
-	transform: GlyphTextTransform,
-): Array<TextContent | ImageContent> {
-	let output: Array<TextContent | ImageContent> | undefined;
+/** Maps blocks through `transformBlock`, copying the array only from the first changed block; unchanged content keeps its identity. */
+function mapChangedBlocks<T>(content: T[], transformBlock: (block: T) => T): T[] {
+	let output: T[] | undefined;
 	for (const [index, block] of content.entries()) {
-		let transformed = block;
-		if (block.type === "text") {
-			const text = transform(block.text);
-			if (text !== block.text) transformed = { ...block, text };
-		}
+		const transformed = transformBlock(block);
 		if (output !== undefined) {
 			output.push(transformed);
 		} else if (transformed !== block) {
@@ -227,28 +222,27 @@ function transformTextBlocks(
 	return output ?? content;
 }
 
+function transformTextBlock(block: TextContent, transform: GlyphTextTransform): TextContent {
+	const text = transform(block.text);
+	return text === block.text ? block : { ...block, text };
+}
+
+function transformTextBlocks(content: UserContentBlock[], transform: GlyphTextTransform): UserContentBlock[] {
+	return mapChangedBlocks(content, block => (block.type === "text" ? transformTextBlock(block, transform) : block));
+}
+
 function transformAssistantContent(
 	content: AssistantMessage["content"],
 	transform: GlyphTextTransform,
 ): AssistantMessage["content"] {
-	let output: AssistantMessage["content"] | undefined;
-	for (const [index, block] of content.entries()) {
-		let transformed = block;
-		if (block.type === "text") {
-			const text = transform(block.text);
-			if (text !== block.text) transformed = { ...block, text };
-		} else if (block.type === "toolCall") {
+	return mapChangedBlocks(content, block => {
+		if (block.type === "text") return transformTextBlock(block, transform);
+		if (block.type === "toolCall") {
 			const args = transformRecord(block.arguments, transform);
-			if (args !== block.arguments) transformed = { ...block, arguments: args };
+			if (args !== block.arguments) return { ...block, arguments: args };
 		}
-		if (output !== undefined) {
-			output.push(transformed);
-		} else if (transformed !== block) {
-			output = content.slice(0, index);
-			output.push(transformed);
-		}
-	}
-	return output ?? content;
+		return block;
+	});
 }
 
 function transformMessage(message: Message, transform: GlyphTextTransform): Message {

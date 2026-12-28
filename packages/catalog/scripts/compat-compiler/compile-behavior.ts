@@ -5,7 +5,7 @@
  * model-operations, cursor-effort, cursor-model-parameter, quota-tiers,
  * hosted-default) and adds the pi-only nodes: api-routes, model-limits,
  * exclude-discovery-modes, exclude-models, plan-requirement, pricing-peer,
- * retry-reset-timezone, and role-defaults.
+ * retry-reset-timezone, spotlight-models, and role-defaults.
  * Every node kind is optional; per-node shapes are strict.
  */
 import type {
@@ -22,6 +22,7 @@ import type {
 	CompiledQuotaRule,
 	CompiledResponsesHeuristic,
 } from "../../src/compat/types";
+import { MODEL_TOKENIZERS } from "../../src/types";
 import {
 	type KdlNodeView,
 	malformed,
@@ -278,13 +279,11 @@ function parsePlanRequirement(node: KdlNodeView): CompiledPlanRequirement {
 
 function parsePricingPeer(node: KdlNodeView): CompiledPricingPeer {
 	validateProps(node, ["provider", "peers"]);
-	if (!node.children) malformed(node);
-	const children = node.children;
 	const provider = requiredProp(node, "provider");
 	// `peers="a" "b"` — first peer is the property value, the rest positional.
 	const peers = [requiredProp(node, "peers"), ...positionalStrings(node)];
 	const rule: CompiledPricingPeer = { provider, peers, aliases: [] };
-	for (const child of children) {
+	for (const child of node.children ?? []) {
 		if (child.name !== "alias") unexpected(child, "pricing-peer");
 		ensureLeaf(child, ["peer-id"]);
 		const values = positionalStrings(child);
@@ -317,17 +316,18 @@ function parseRoleDefaults(node: KdlNodeView): { role: string; models: string[] 
 /** Compiles the runtime behavior source (may be absent → empty vocabulary). */
 export function compileBehavior(source: { file: string; text: string } | undefined): CompiledBehavior {
 	const behavior: CompiledBehavior = {
+		modelTokenizers: Object.create(null),
 		modelOperations: [],
 		cursorParameters: [],
 		quotaTiers: [],
 		hostedDefaults: [],
+		spotlightModels: [],
 		apiRoutes: [],
 		modelLimits: [],
 		excludeDiscoveryModes: [],
 		excludeModels: [],
 		retiredProviders: [],
 		referenceIsolatedProviders: [],
-		appendOnlyContextProviders: [],
 		planRequirements: [],
 		retryResetTimezones: [],
 		pricingPeers: [],
@@ -342,6 +342,18 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 	if (root.name !== "behavior" || root.args.length > 0 || root.props.length > 0) malformed(root);
 	for (const node of ensureContainer(root, [])) {
 		switch (node.name) {
+			case "model-tokenizer": {
+				ensureLeaf(node, []);
+				const [name, ...ids] = positionalStrings(node);
+				const tokenizer = MODEL_TOKENIZERS.find(value => value === name);
+				if (!tokenizer || ids.length === 0) malformed(node);
+				for (const id of ids) {
+					const bare = id.toLowerCase();
+					if (!bare || bare.includes("/") || Object.hasOwn(behavior.modelTokenizers, bare)) malformed(node);
+					behavior.modelTokenizers[bare] = tokenizer;
+				}
+				break;
+			}
 			case "openai-responses-heuristic":
 				if (behavior.openaiResponsesHeuristic) malformed(node);
 				behavior.openaiResponsesHeuristic = parseResponsesHeuristic(node);
@@ -382,6 +394,20 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 				behavior.hostedDefaults.push({ provider, model });
 				break;
 			}
+			case "spotlight-models": {
+				ensureLeaf(node, []);
+				const models = positionalStrings(node);
+				if (
+					behavior.spotlightModels.length > 0 ||
+					models.length === 0 ||
+					models.some(id => !id) ||
+					new Set(models).size !== models.length
+				) {
+					malformed(node);
+				}
+				behavior.spotlightModels = models;
+				break;
+			}
 			case "api-routes":
 				behavior.apiRoutes.push(parseApiRoutes(node));
 				break;
@@ -415,13 +441,6 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 				const values = positionalStrings(node);
 				if (values.length === 0 || values.some(value => !value)) malformed(node);
 				behavior.referenceIsolatedProviders.push(...values);
-				break;
-			}
-			case "append-only-context-providers": {
-				ensureLeaf(node, []);
-				const values = positionalStrings(node);
-				if (values.length === 0 || values.some(value => !value)) malformed(node);
-				behavior.appendOnlyContextProviders.push(...values);
 				break;
 			}
 			case "role-defaults": {

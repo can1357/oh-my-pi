@@ -4,22 +4,23 @@ This document covers the media/system/conversion exports in `@oh-my-pi/pi-native
 
 ## Implementation files
 
-- `crates/pi-natives/src/audio.rs`
-- `crates/pi-natives/src/live.rs`
-- `crates/pi-voice/src/audio.rs` and `crates/pi-voice/src/live.rs` (media engines behind the N-API adapters)
-- `crates/pi-natives/src/snapcompact.rs`
-- `crates/pi-natives/src/sixel.rs`
-- `crates/pi-natives/src/svg.rs`
-- `crates/pi-natives/src/pdf.rs`
-- `crates/pi-natives/src/html.rs`
-- `crates/pi-natives/src/clipboard.rs`
-- `crates/pi-natives/src/tokens.rs`
-- `crates/pi-natives/src/utok/` (embedded tokenizer implementation and vocabularies)
-- `crates/pi-natives/src/devicecheck.rs`
-- `crates/pi-natives/src/appearance.rs`
-- `crates/pi-natives/src/power.rs`
-- `crates/pi-natives/src/prof.rs`
-- `crates/pi-natives/src/task.rs`
+- `crates/natives/src/audio.rs`
+- `crates/natives/src/live.rs`
+- `crates/voice/src/audio.rs` and `crates/voice/src/live.rs` (media engines behind the N-API adapters)
+- `crates/natives/src/snapcompact.rs`
+- `crates/natives/src/sixel.rs`
+- `crates/natives/src/svg.rs`
+- `crates/natives/src/pdf.rs`
+- `crates/natives/src/web.rs`
+- `crates/web/` (the `omp-web` reader engine)
+- `crates/natives/src/clipboard.rs`
+- `crates/natives/src/tokens.rs`
+- `crates/natives/src/utok/` (embedded tokenizer implementation and vocabularies)
+- `crates/natives/src/devicecheck.rs`
+- `crates/natives/src/appearance.rs`
+- `crates/natives/src/power.rs`
+- `crates/natives/src/prof.rs`
+- `crates/natives/src/task.rs`
 - `packages/natives/native/index.d.ts`
 
 There is no native `PhotonImage` class or `image.rs` in the addon. General-purpose image processing stays in `Bun.Image`; the native image surface supplies SIXEL encoding/decoding, bounded SVG rasterization, and snapcompact frame rendering. Filesystem isolation is a separate subsystem.
@@ -28,7 +29,7 @@ There is no native `PhotonImage` class or `image.rs` in the addon. General-purpo
 
 | JS export                                               | Rust N-API export              | Rust module      |
 | ------------------------------------------------------- | ------------------------------ | ---------------- |
-| `new AudioCapture(sampleRate, cb)`                      | `AudioCapture`                 | `audio.rs`       |
+| `AudioCapture.open(sampleRate, cb)`                     | `AudioCapture::open`           | `audio.rs`       |
 | `new AudioPlayback(sampleRate)`                         | `AudioPlayback`                | `audio.rs`       |
 | `new LiveWebRtcPeer(...)`                               | `LiveWebRtcPeer`               | `live.rs`        |
 | `encodeSixel(bytes, width, height, backgroundRgb)`      | `encode_sixel`                 | `sixel.rs`       |
@@ -38,7 +39,8 @@ There is no native `PhotonImage` class or `image.rs` in the addon. General-purpo
 | `pdfToMarkdown(bytes)`                                  | `pdf_to_markdown`              | `pdf.rs`         |
 | `renderSnapcompactPng(text, options)`                   | `render_snapcompact_png`       | `snapcompact.rs` |
 | `snapcompactSupportedChars(font, chars)`                | `snapcompact_supported_chars`  | `snapcompact.rs` |
-| `htmlToMarkdown(html, options?)`                        | `html_to_markdown`             | `html.rs`        |
+| `renderHtml(html, options?)`                            | `render_html`                  | `web.rs`         |
+| `new Reader(options?)`                                  | `Reader`                       | `web.rs`         |
 | `copyToClipboard(text)`                                 | `copy_to_clipboard`            | `clipboard.rs`   |
 | `readImageFromClipboard()`                              | `read_image_from_clipboard`    | `clipboard.rs`   |
 | `countTokens(input, encoding?)`                         | `count_tokens`                 | `tokens.rs`      |
@@ -52,10 +54,10 @@ There is no native `PhotonImage` class or `image.rs` in the addon. General-purpo
 
 ### Audio and live WebRTC
 
-- `AudioCapture(sampleRate, callback)` opens the default microphone and delivers low-latency mono `Float32Array` PCM chunks at the requested logical rate. `stop()` immediately releases capture.
+- `AudioCapture.open(sampleRate, callback)` starts opening the default microphone off the JS thread and returns an `AudioCaptureOpening`: `wait()` resolves with the `AudioCapture`, which delivers low-latency mono `Float32Array` PCM chunks at the requested logical rate; `cancel()` stops waiting, releases `callback`, and closes a microphone the OS opens later. Opens run one at a time, since the OS can hold one indefinitely (macOS behind an unanswered permission prompt). `stop()` immediately releases capture.
 - `AudioPlayback(sampleRate)` opens the default speaker. `write(samples)` queues mono `Float32Array` PCM in order; `setGain(gain)` changes render-time gain even for queued samples; `end()` drains and closes, while `stop()` discards queued audio immediately.
 - `LiveWebRtcPeer(onEvent, onLevel, onFailure)` owns a WebRTC peer for Codex live media. `createOffer()` returns SDP, `acceptAnswer(sdp)` applies the remote answer, and `waitForOpen(timeoutMs?)` waits for the `oai-events` data channel (default 20 seconds). `pushAudio(samples)` accepts 16 kHz mono PCM with a bounded queue; muted input and input that would overflow the queue are dropped. `setMuted()` controls transmission and discards partial muted frames; `close()` asynchronously tears down media, data channel, peer, and playback.
-- The N-API modules adapt callbacks/buffers; device discovery, conversion, playback, WebRTC, and Opus media live in `pi-voice`. The TypeScript host owns authenticated signaling and sideband protocol handling.
+- The N-API modules adapt callbacks/buffers; device discovery, conversion, playback, WebRTC, and Opus media live in `omp-voice`. The TypeScript host owns authenticated signaling and sideband protocol handling.
 
 ### SIXEL image encoding (`sixel`)
 
@@ -66,43 +68,72 @@ There is no native `PhotonImage` class or `image.rs` in the addon. General-purpo
 - **Compositing boundary**: after resizing, premultiplied RGB is composited against `backgroundRgb` without applying alpha again. Unscaled images retain straight-alpha blending. Partially transparent output pixels become opaque before palette quantization; fully transparent pixels remain transparent.
 - **Output boundary**: `encodeSixel(...)` returns a SIXEL escape string synchronously. `encodeSixelAsync(...)` performs the same conversion on the native blocking pool and returns `Promise<string>`.
 
-The configured `image` features enable PNG, JPEG, WebP, GIF, and BMP decoding. Invalid target dimensions (`0` width or height) fail with `Target SIXEL dimensions must be greater than zero`; an out-of-range RGB value fails with `SIXEL background must be a packed 24-bit RGB color`. Re-encode when the terminal background RGB changes.
+SIXEL accepts PNG, JPEG, WebP, GIF, and BMP. Invalid target dimensions (`0` width or height) fail with `Target SIXEL dimensions must be greater than zero`; an out-of-range RGB value fails with `SIXEL background must be a packed 24-bit RGB color`. Re-encode when the terminal background RGB changes.
 
 `decodeSixelToPng(bytes)` synchronously converts one SIXEL control string into PNG bytes. It preflights raster declarations, repeats, and row advances before decoding, then checks the decoded dimensions again. Limits are 20 MiB input/output, 8192 pixels per edge, and 4,194,304 decoded pixels; malformed or oversized input throws.
 
 ### SVG rasterization
 
-`rasterizeSvg(bytes, maxWidthPx, maxHeightPx)` accepts SVG/SVGZ and returns PNG bytes from `task::blocking("svg.rasterize", (), ...)`. It preserves aspect ratio, never upscales, and fits the intrinsic image within the supplied bounds. Bounds must be positive and their product must not exceed 16,777,216 pixels. File-backed image references are disabled; embedded data URLs remain supported. System fonts are loaded once. Invalid input, allocation, and PNG encoding failures reject; there is no timeout/signal option.
+`rasterizeSvg(bytes, maxWidthPx, maxHeightPx, scale?, cell?)` accepts SVG/SVGZ and returns PNG bytes from `task::blocking("svg.rasterize", (), ...)`. It preserves aspect ratio, fits the scaled image within the supplied bounds, and optionally pads to whole terminal cells. Bounds must be positive and their product must not exceed 16,777,216 pixels. File-backed image references are disabled; embedded data URLs remain supported. Text falls back to bundled Geist when no matching font is installed. Invalid input, allocation, and PNG encoding failures reject; there is no timeout/signal option.
 
 ### PDF conversion
 
-`pdfToMarkdown(bytes)` copies the input before dispatching `task::blocking("pdf.to_markdown", (), ...)`. `pdf-inspector` extracts Markdown with page numbers and returns `{ markdown, title?, pageCount, pagesNeedingOcr, hasEncodingIssues }`. OCR page numbers are one-indexed; the function reports pages needing OCR rather than performing OCR. Missing Markdown is accepted as an empty string only when OCR pages were identified; otherwise it rejects. Parse/conversion errors reject with `PDF conversion failed: ...`; there is no timeout/signal option.
+`pdfToMarkdown(bytes)` copies the input before dispatching conversion. It extracts Markdown with page markers and returns `{ markdown, title?, pageCount, pagesNeedingOcr, hasEncodingIssues }`. OCR page numbers are one-indexed; the function reports pages needing OCR rather than performing OCR. Parse/conversion errors reject with `PDF conversion failed: ...`; there is no timeout/signal option.
+
+`renderPdfPage(path, page, longSidePx)` renders one page on white paper without a graphics driver. Page numbers start at one. The longer side must be between 1 and 8192 pixels.
 
 ### Snapcompact PNG rendering
 
 `renderSnapcompactPng(text, options)` renders pre-normalized text on a bounded bitmap and asynchronously returns a **base64-encoded PNG string**. The N-API transport type is `Latin1String`, but the string contains base64 text rather than raw one-byte PNG data; base64-decode it before treating the result as PNG bytes. `options.size` is required and must be `1..16384`; optional controls include `font`, `cellWidth`, `cellHeight`, `variant`, `lineRepeat`, `stretch`, and `columns`. Fonts are `"5x8"` (default), `"6x12"`, `"8x13"`, `"8x8"`, and `"silver"`; variants are `"sent"` (default) and `"bw"`; columns are `1` (default) or `2`. Output height hugs used rows and overflowing input is ignored. `U+000E`/`U+000F` toggle dim-gray ink without consuming cells. `snapcompactSupportedChars(font, chars)` preserves supported glyphs and renderer control characters.
 
-### HTML conversion (`html`)
+### HTML conversion (`renderHtml`, `Reader`)
 
-- **JS input boundary**: HTML `string` + optional `{ cleanContent?: boolean; skipImages?: boolean }`.
-- **Rust conversion boundary**: conversion is scheduled through `task::blocking("html_to_markdown", (), ...)`; there is no timeout/abort option on this export.
-- **Output boundary**: Markdown `string` promise.
+The reader engine lives in the pure `omp-web` crate (`crates/web`) and is bound
+through `crates/natives/src/web.rs`; it performs no network access.
+
+- **JS input boundary**: `renderHtml(html, options?)` accepts an HTML `string`
+  plus optional `{ format?: "markdown" | "text"; mode?: "auto" | "full"; hidden?: "drop" | "reachable" | "all"; images?: boolean; width?: number; baseUrl?: string }`.
+- **Rust conversion boundary**: rendering is scheduled on the native blocking
+  pool through `omp-web`; there is no timeout/abort option on this export.
+- **Output boundary**: Markdown or plain text `string` promise.
 
 Conversion behavior:
 
-- `cleanContent` defaults to `false`.
-- When `cleanContent=true`, preprocessing is enabled with `PreprocessingPreset::Aggressive`, `remove_navigation=true`, and `remove_forms=true`.
-- `skipImages` defaults to `false` and is passed to `html_to_markdown_rs::ConversionOptions`.
-- Conversion explicitly selects `TierStrategy::Tier2`. A `DepthLimitExceeded` warning is promoted to a rejection instead of returning partial Markdown.
+- `format` defaults to `markdown`; `mode` defaults to `auto`, the reader that
+  selects the main content and removes boilerplate. `full` renders the whole
+  document instead.
+- `hidden` defaults to `drop`: hidden content is dropped unless `reachable` or
+  `all` are requested.
+- `images` defaults to `true`; `width` defaults to `250` for the plain-text
+  writer and is ignored by the Markdown writer.
+- `baseUrl` resolves relative links and image sources.
+
+The Markdown writer emits ATX headings, paragraphs with collapsed whitespace,
+strong/emphasis/code/del/sub/sup, links resolved against `baseUrl` (dropping
+`javascript:`), nested and ordered lists, blockquotes, `pre`/`code` with a
+class-derived language, `hr`, `br`, definition lists, and GFM tables for
+rectangular inline-cell tables; layout tables are flattened to blocks. The
+plain-text writer reproduces `lynx -dump -nolist -width <width>` layout (UTF-8,
+default styles) without embedding Lynx source or implementing its interactive
+browser, network access, alternate charsets, or style sheets.
+
+`new Reader(options?)` drives the same engine over a URL as a sans-I/O state
+machine. `open(url)` and `resolve(response)` return `fetch`, `browse`, or `done`
+steps carrying `{ url, method, headers, body, maxBytes, purpose }` requests or a
+page/blob/failed output; the TypeScript host performs the HTTP request or the
+headless-browser load and resolves each step. The engine owns user-agent
+retries, bot-wall and JavaScript-shell verdicts, charset decoding, payload
+classification, `Refresh` and meta refresh, Markdown alternates,
+`Accept: text/markdown` negotiation, llms.txt and feed candidates,
+linked-document fallback, embedded data for shells, selection, writing, and
+judging.
 
 ### Clipboard (`clipboard`)
 
-- `copyToClipboard(text)` is a synchronous native call using `arboard::Clipboard::set_text`. On Linux a single process-lifetime `Clipboard` instance is kept alive (X11/Wayland selection ownership); macOS/Windows use a transient instance per call.
-- `readImageFromClipboard()` runs in `task::blocking("clipboard.read_image", (), ...)`.
-- Image read returns `null`/`undefined` when `arboard` reports `ContentNotAvailable`.
-- Successful image read converts clipboard RGBA data into PNG bytes and returns `{ data: Uint8Array, mimeType: "image/png" }`.
-- On Windows, an operational `arboard` image-read error triggers a raw `CF_DIB` decoding fallback for bitmap layouts such as those produced by Qt screenshot tools. If fallback fails, the original image-read error is retained.
-- Clipboard access or image encoding failures reject/throw as native errors.
+- `copyToClipboard(text)` writes plain text synchronously. `readTextFromClipboard()` reads it off the JavaScript thread.
+- `readMacFileUrlsFromClipboard()` returns Finder selections as POSIX paths, not their generated bitmap icons. Plain text is never interpreted as a file URL.
+- `readImageFromClipboard()` returns `{ data: Uint8Array, mimeType: "image/png" }` by default. Pass `{ preserveEncoding: true }` to keep supported Linux clipboard images in their copied format, including animated GIFs.
+- Missing text or image data resolves empty. A failed transfer or undecodable bitmap rejects instead. Windows reads registered PNG, DIBV5 and DIB formats, including Qt screenshot bitfields.
 
 There is no current `packages/natives` TS wrapper that emits OSC52, handles Termux, or suppresses native clipboard failures. Any best-effort clipboard policy must live in consumers.
 
@@ -110,9 +141,11 @@ There is no current `packages/natives` TS wrapper that emits OSC52, handles Term
 
 - `countTokens(input, encoding?)` accepts a single string or an array of strings.
 - Arrays return one aggregate token count. Batches of at least 16 strings use Rayon when the global pool is available; smaller batches count serially.
-- Default encoding is `O200kBase`. Other exports are `Cl100kBase`, `ClaudeV3`, `ClaudeV47`, `ClaudeV5`, `ClaudeV5Sonnet`, `Qwen3`, `DeepSeekV3`, `KimiK2`, `Glm5`, and `Jev`.
+- Default encoding is `O200kBase`. Other exports are `Cl100kBase`, `ClaudeV3`, `ClaudeV47`, `ClaudeV5`, `ClaudeV5Sonnet`, `Qwen3`, `DeepSeekV3`, `KimiK2`, `Glm5`, `Qwen2`, `MiniMax`, `Llama4`, and `Jev`.
 - `tokens.rs` dispatches to the embedded `utok` tokenizer using JS UTF-16 input directly. Vocabularies are decoded on first use and reused.
 - Counts measure content, not wire-protocol framing. BPE encodings use ordinary encoding without special-token handling; Claude counts exclude fixed per-message frames.
+
+To add a counter for a model without a published tokenizer, see [How to implement token counting for foreign models](./token-counting-for-foreign-models.md).
 
 ### DeviceCheck
 
@@ -122,7 +155,7 @@ There is no current `packages/natives` TS wrapper that emits OSC52, handles Term
 
 - `detectMacOSAppearance()` returns `"dark"`, `"light"`, or `null` on non-macOS.
 - `MacAppearanceObserver.start(callback)` returns a handle with `stop()`; on macOS it reports the initial appearance, then changes via distributed notifications plus a 2-second polling fallback, deduplicating repeated values. On non-macOS it is a no-op observer.
-- `PowerAssertion.start(options?)` returns a handle with idempotent `stop()` and drop-time release. It uses IOKit on macOS, login1 inhibition on Linux (plus best-effort ScreenSaver inhibition for `display`), and thread-affine execution state on Windows. Unsupported platforms receive a no-op handle.
+- `PowerAssertion.start(options?)` returns a handle with idempotent `stop()` and drop-time release. It uses IOKit on macOS, a login1 `sleep` inhibitor on Linux for `idle`/`system` (plus best-effort ScreenSaver inhibition for `display`), and thread-affine execution state on Windows. Unsupported platforms receive a no-op handle.
 - Options are `{ reason?, idle?, system?, user?, display? }`; the default reason is `"omp agent session"`. If no boolean is true, idle-sleep prevention is enabled even when `idle: false` was supplied. `user` is macOS-only. Linux login1 failures reject, while display-inhibitor failures are soft.
 
 ### Work profiling (`prof`)
@@ -157,15 +190,16 @@ Failure transitions (the synchronous form throws; the asynchronous form rejects)
 
 ### HTML lifecycle
 
-1. `htmlToMarkdown(html, options)` schedules a blocking conversion task.
-2. Conversion runs with defaulted options (`cleanContent=false`, `skipImages=false`) unless specified.
-3. The upstream converter owns normalization and preprocessing. Native code rejects conversion errors and `DepthLimitExceeded` warnings rather than accepting partial Markdown.
-4. Returns markdown string or rejects with `Conversion error: ...`.
+1. `renderHtml(html, options)` schedules a render on the native blocking pool.
+2. Rendering runs with defaulted options (`format=markdown`, `mode=auto`, `hidden=drop`, `images=true`, `width=250`) unless specified.
+3. `mode=auto` runs one reader behaviour: it selects the main content and removes boilerplate. `mode=full` renders everything visible.
+4. The Markdown writer owns rendering and normalization; the plain-text writer owns Lynx-style layout.
+5. Returns a Markdown or plain-text string (empty when the selected mode finds no content).
 
 ### Clipboard lifecycle
 
-- Text copy calls `set_text` synchronously; macOS/Windows construct a transient `arboard::Clipboard` per call, while Linux initializes one process-lifetime instance on first copy and reuses it.
-- Image read constructs an `arboard::Clipboard`, calls `get_image`, encodes PNG on success, maps `ContentNotAvailable` to `None`, and tries the Windows raw-DIB fallback before rejecting other image-read errors.
+- macOS and Windows keep the written data after the caller exits. Linux uses a persistent selection owner to serve X11 and Wayland requests.
+- Image and text reads run on the native blocking pool. Windows serializes clipboard operations across workers.
 
 ### Work profiling lifecycle
 
@@ -190,8 +224,9 @@ Failure transitions:
 
 ### HTML
 
-- Conversion errors are strict failures.
+- `renderHtml` returns the best-effort rendering for the selected mode; an empty string means the mode found no content.
 - Option omission is defaulting, not failure.
+- `Reader` reports transport failures, walls, and JavaScript shells as output steps rather than throwing.
 
 ### Clipboard
 
@@ -206,6 +241,6 @@ Failure transitions:
 
 ## Platform caveats
 
-- Clipboard access depends on OS/session support exposed through `arboard`.
+- Native Linux clipboard access requires an X11 display or a Wayland compositor with data-control support.
 - macOS appearance and power helpers intentionally return no-op/null behavior on unsupported platforms.
 - ProjFS is not exposed by this media/system native utility surface. Isolation backend selection, including any ProjFS support, lives in the separate `iso` subsystem.

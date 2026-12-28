@@ -1,271 +1,244 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import type { PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
-import type { Component } from "@oh-my-pi/pi-tui";
+import { isSettled } from "@oh-my-pi/pi-tui";
+import { recapBlock } from "../../../src/modes/controllers/event-blocks";
+import { initTheme } from "../../../src/ui/theme/service";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { assistantMessage, feed, useInteractiveMode } from "../../helpers/tcodingagen17";
+import { blockText } from "../../helpers/transcript-text";
 
-beforeAll(() => {
-	initTheme();
+beforeAll(() => initTheme());
+afterEach(() => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
 });
 
-function createUserMessage(text: string): UserMessage {
-	return {
-		role: "user",
-		content: [{ type: "text", text }],
-		attribution: "user",
-		timestamp: Date.now(),
-	};
+function userMessage(text: string, images: ImageContent[] = []): UserMessage {
+	return { role: "user", content: [{ type: "text", text }, ...images], attribution: "user", timestamp: Date.now() };
 }
 
-function createContext(options: {
-	editorText: string;
-	optimisticSignature?: string;
-	locallySubmittedSignatures?: string[];
-	pendingImages?: ImageContent[];
-}) {
-	let currentEditorText = options.editorText;
-	const setText = vi.fn((text: string) => {
-		currentEditorText = text;
-	});
-	const editor = {
-		setText,
-		getText: () => currentEditorText,
-		pendingImages: [...(options.pendingImages ?? [])],
-	};
-	const ctx = createInteractiveModeContext({
-		editor,
-		optimisticUserMessageSignature: options.optimisticSignature,
-		locallySubmittedUserSignatures: new Set<string>(options.locallySubmittedSignatures ?? []),
-	});
-	const clearOptimisticUserMessage = vi.fn(() => {
-		ctx.optimisticUserMessageSignature = undefined;
-	});
-	const replaceOptimisticUserMessage = vi.fn(() => {
-		ctx.optimisticUserMessageSignature = undefined;
-	});
-	ctx.clearOptimisticUserMessage = clearOptimisticUserMessage;
-	ctx.replaceOptimisticUserMessage = replaceOptimisticUserMessage;
-	return {
-		ctx,
-		editor,
-		setText,
-		addMessageToChat: ctx.addMessageToChat,
-		updatePendingMessagesDisplay: ctx.updatePendingMessagesDisplay,
-		clearOptimisticUserMessage,
-		replaceOptimisticUserMessage,
-	};
-}
+const userStart = (text: string, images?: ImageContent[]) => ({
+	type: "message_start",
+	message: userMessage(text, images),
+});
 
 describe("EventController message_start (user role)", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	it("preserves an in-progress editor draft when delivering a queued submission", async () => {
-		// Reproduces the bug: user sends a message during streaming (queued) and then
-		// types a follow-up draft. When the queue drains and message_start fires,
-		// the editor MUST keep the draft.
-		const message = createUserMessage("queued during streaming");
-		const signature = "queued during streaming\u00000";
-		const { ctx, editor, setText, addMessageToChat, updatePendingMessagesDisplay } = createContext({
-			editorText: "draft typed after queuing",
-			locallySubmittedSignatures: [signature],
+	function setup(options: { draft?: string; optimistic?: string; local?: string[]; images?: ImageContent[] }) {
+		const ctx = createInteractiveModeContext({
+			optimisticUserMessageSignature: options.optimistic,
+			locallySubmittedUserSignatures: new Set(options.local ?? []),
 		});
-		const controller = new EventController(ctx);
-
-		await controller.handleEvent({ type: "message_start", message });
-
-		expect(setText).not.toHaveBeenCalled();
-		expect(editor.getText()).toBe("draft typed after queuing");
-		// Queued message was not optimistically rendered, so it must still land in chat.
-		expect(addMessageToChat).toHaveBeenCalledWith(message);
-		// Pending list always refreshes so the dequeued entry disappears.
-		expect(updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
-		// Signature is consumed so a future external message with the same shape is
-		// not matched to this local submission again. The composer is never cleared
-		// on message_start, so consumption no longer affects the draft.
-		expect(ctx.locallySubmittedUserSignatures.has(signature)).toBe(false);
-	});
-
-	it("preserves the in-progress draft for a user message from an extension", async () => {
-		// Regression: a user message this session never submitted locally is a real,
-		// non-synthetic prompt (an extension delivering `sendUserMessage`, e.g. HCOM).
-		// "Not local" must not mean "reset the editor": the draft being typed — text
-		// and pasted images — has to survive the delivery.
-		const message = createUserMessage("inbound from an extension");
-		const draftImage: ImageContent = { type: "image", data: "AAAA", mimeType: "image/png" };
-		const { ctx, editor, setText, addMessageToChat, updatePendingMessagesDisplay } = createContext({
-			editorText: "hello",
-			pendingImages: [draftImage],
+		ctx.clearOptimisticUserMessage = ctx.replaceOptimisticUserMessage = vi.fn(() => {
+			ctx.optimisticUserMessageSignature = undefined;
 		});
-		const controller = new EventController(ctx);
+		ctx.composer.setText(options.draft ?? "");
+		ctx.composer.pendingImages.push(...(options.images ?? []));
+		const setText = vi.spyOn(ctx.composer, "setText");
+		return { ctx, setText, controller: new EventController(ctx) };
+	}
 
-		await controller.handleEvent({ type: "message_start", message });
+	const draftImage: ImageContent = { type: "image", data: "AAAA", mimeType: "image/png" };
 
+	// A queued local submission and an extension's `sendUserMessage` both keep the draft being typed.
+	it.each([
+		["a queued local submission", ["queued\u00000"]],
+		["an extension's user message", []],
+	])("keeps the editor draft and lands %s in chat", async (_label, local) => {
+		const { ctx, setText, controller } = setup({ draft: "draft", local, images: [draftImage] });
+		const event = userStart("queued");
+		await feed(controller, event);
 		expect(setText).not.toHaveBeenCalled();
-		expect(editor.getText()).toBe("hello");
-		expect(editor.pendingImages).toEqual([draftImage]);
-		// The inbound message still reaches the transcript.
-		expect(addMessageToChat).toHaveBeenCalledWith(message);
-		// The pending list still refreshes.
-		expect(updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
+		expect(ctx.composer.text()).toBe("draft");
+		expect(ctx.composer.pendingImages).toEqual([draftImage]);
+		expect(ctx.addMessageToChat).toHaveBeenCalledWith(event.message);
+		expect(ctx.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
+		// Consumed so a later external message of the same shape is not matched to it.
+		expect(ctx.locallySubmittedUserSignatures.size).toBe(0);
 	});
 
-	it("preserves the editor for an optimistic submission and skips the duplicate chat add", async () => {
-		// Optimistic path already added the user message to chat and cleared the
-		// editor at submit time. message_start must not re-add or re-clear.
-		const message = createUserMessage("optimistic send");
+	it("skips the duplicate chat add for an optimistic submission", async () => {
 		const signature = "optimistic send\u00000";
-		const { ctx, setText, addMessageToChat } = createContext({
-			editorText: "",
-			optimisticSignature: signature,
-			locallySubmittedSignatures: [signature],
-		});
-		const controller = new EventController(ctx);
-
-		await controller.handleEvent({ type: "message_start", message });
-
-		expect(addMessageToChat).not.toHaveBeenCalled();
+		const { ctx, setText, controller } = setup({ optimistic: signature, local: [signature] });
+		await feed(controller, userStart("optimistic send"));
+		expect(ctx.addMessageToChat).not.toHaveBeenCalled();
 		expect(setText).not.toHaveBeenCalled();
 		expect(ctx.optimisticUserMessageSignature).toBeUndefined();
 	});
 
-	it("appends a queued image submission synchronously so later events cannot reorder it", async () => {
-		// Regression (da636e3f5): AgentSession.#emit dispatches listeners fire-and-forget,
-		// so an await between the user message_start and addMessageToChat lets the next
-		// synchronously-handled events (assistant message_start, tool execution start/end)
-		// append their components first — dropping the user bubble *below* the very tool
-		// output it was sent to steer. The append must happen before the handler settles.
-		const message: UserMessage = {
-			role: "user",
-			content: [
-				{ type: "text", text: "steer mid-stream" },
-				{ type: "image", data: "AAAA", mimeType: "image/png" },
-			],
-			attribution: "user",
-			timestamp: Date.now(),
-		};
-		const signature = "steer mid-stream\u00001";
-		const { ctx, addMessageToChat } = createContext({
-			editorText: "",
-			locallySubmittedSignatures: [signature],
-		});
-		const controller = new EventController(ctx);
-
-		// Fire WITHOUT awaiting: the bubble must already be appended synchronously.
-		const pending = controller.handleEvent({ type: "message_start", message }).catch(() => {});
-		expect(addMessageToChat).toHaveBeenCalledTimes(1);
-		expect(addMessageToChat).toHaveBeenCalledWith(message);
+	it("appends a queued image submission synchronously so later events cannot reorder it (da636e3f5)", async () => {
+		const { ctx, controller } = setup({ local: ["steer mid-stream\u00001"] });
+		const event = userStart("steer mid-stream", [draftImage]);
+		const pending = controller.handleEvent(event as never).catch(() => {});
+		expect(ctx.addMessageToChat).toHaveBeenCalledTimes(1);
+		expect(ctx.addMessageToChat).toHaveBeenCalledWith(event.message);
 		await pending;
 	});
 });
 
-function createIrcMessage(timestamp: number): CustomMessage<{ from: string; message: string }> {
-	return {
+function userTexts(calls: ReadonlyArray<readonly [AgentMessage, ...unknown[]]>): string[] {
+	return calls.map(([message]) => {
+		if (message.role !== "user") throw new Error(`Expected user message, got ${message.role}`);
+		if (typeof message.content === "string") return message.content;
+		return message.content.flatMap(content => (content.type === "text" ? [content.text] : [])).join("\n");
+	});
+}
+
+describe("EventController message_start (optimistic submission on InteractiveMode)", () => {
+	const fixture = useInteractiveMode({ initialized: true });
+
+	it("replaces raw slash optimistic text when message_start carries expanded content", async () => {
+		const add = vi.spyOn(fixture.mode, "addMessageToChat");
+		fixture.mode.startPendingSubmission({ text: "/jira-task" });
+		fixture.mode.rebuildChatFromMessages();
+		await feed(new EventController(fixture.mode), userStart("Expanded Jira task prompt"));
+
+		expect(userTexts(add.mock.calls)).toEqual(["/jira-task", "/jira-task", "Expanded Jira task prompt"]);
+		expect(fixture.mode.shell.transcript.blocks()).toHaveLength(1);
+		expect(fixture.mode.optimisticUserMessageSignature).toBeUndefined();
+		expect(fixture.mode.locallySubmittedUserSignatures.has("/jira-task\u00000")).toBe(false);
+	});
+
+	it("does not replace a pending optimistic prompt with another local user event", async () => {
+		const controller = new EventController(fixture.mode);
+		const add = vi.spyOn(fixture.mode, "addMessageToChat");
+		fixture.mode.startPendingSubmission({ text: "/jira-task" });
+		fixture.mode.locallySubmittedUserSignatures.add("queued before prompt\u00000");
+
+		await feed(controller, userStart("queued before prompt"));
+		expect(fixture.mode.optimisticUserMessageSignature).toBe("/jira-task\u00000");
+		expect(fixture.mode.shell.transcript.blocks()).toHaveLength(2);
+		expect(fixture.mode.locallySubmittedUserSignatures.has("queued before prompt\u00000")).toBe(false);
+
+		await feed(controller, userStart("Expanded Jira task prompt"));
+		expect(userTexts(add.mock.calls)).toEqual(["/jira-task", "queued before prompt", "Expanded Jira task prompt"]);
+		expect(fixture.mode.shell.transcript.blocks()).toHaveLength(2);
+		expect(fixture.mode.optimisticUserMessageSignature).toBeUndefined();
+	});
+});
+
+describe("EventController IRC expiry", () => {
+	const irc = (timestamp: number): CustomMessage<{ from: string; message: string }> => ({
 		role: "custom",
 		customType: "irc:incoming",
 		content: "Ready",
 		display: true,
 		details: { from: "0-Main", message: `Ready ${timestamp}` },
 		timestamp,
-	};
-}
-
-function createIrcContext(options: { liveBlockAbove?: boolean } = {}) {
-	const ctx = createInteractiveModeContext();
-	const { chatContainer } = ctx;
-	if (options.liveBlockAbove) {
-		// A still-running tool above the cards: they sit in the live region,
-		// where their rows cannot have committed to native scrollback.
-		chatContainer.addChild({
-			render: () => ["running tool"],
-			invalidate: () => {},
-			isTranscriptBlockFinalized: () => false,
-		} as Component);
-	}
-	const helpers = new UiHelpers(ctx);
-	ctx.addMessageToChat = vi.fn((message, options) => helpers.addMessageToChat(message, options));
-	return {
-		ctx,
-		chatContainer,
-		requestRender: ctx.ui.requestRender,
-		addMessageToChat: ctx.addMessageToChat,
-	};
-}
-
-describe("EventController IRC expiry", () => {
-	afterEach(() => {
-		vi.useRealTimers();
-		vi.restoreAllMocks();
 	});
 
-	it("renders IRC messages immediately and removes live-region cards after the TTL", async () => {
+	function setup(liveBlockAbove = true) {
 		vi.useFakeTimers();
-		const message = createIrcMessage(1);
-		const { ctx, chatContainer, requestRender } = createIrcContext({ liveBlockAbove: true });
-		const controller = new EventController(ctx);
+		const ctx = createInteractiveModeContext();
+		// A still-running tool above keeps the cards in the live region, out of terminal scrollback.
+		if (liveBlockAbove) ctx.present(() => recapBlock("running tool"), { live: true });
+		ctx.addMessageToChat = vi.fn(message => [
+			ctx.present(() => recapBlock((message as CustomMessage<{ message: string }>).details?.message ?? "")),
+		]);
+		return { ctx, blocks: () => ctx.shell.transcript.blocks(), controller: new EventController(ctx) };
+	}
 
-		await controller.handleEvent({ type: "irc_message", message });
-
-		expect(chatContainer.children).toHaveLength(2);
-		// One requestRender from the IRC handler mounting the card. The blanket
-		// pre-render that `handleEvent` used to fire before every dispatch was
-		// removed in #4353 (it doubled the paint rate during streaming and did no
-		// visible work beyond what the handlers already trigger).
-		expect(requestRender).toHaveBeenCalledTimes(1);
-
+	it("renders IRC messages immediately and removes live-region cards after the TTL, once per duplicate", async () => {
+		const { ctx, blocks, controller } = setup();
+		const message = irc(1);
+		await feed(controller, { type: "irc_message", message }, { type: "irc_message", message });
+		expect(ctx.addMessageToChat).toHaveBeenCalledTimes(1);
+		expect(blocks()).toHaveLength(2);
 		vi.advanceTimersByTime(9_999);
-		expect(chatContainer.children).toHaveLength(2);
-
+		expect(blocks()).toHaveLength(2);
 		vi.advanceTimersByTime(1);
-		expect(chatContainer.children).toHaveLength(1);
-		expect(requestRender).toHaveBeenCalledTimes(2);
+		expect(blocks()).toHaveLength(1);
 	});
 
 	it("evicts the oldest live-region card beyond the cap", async () => {
-		vi.useFakeTimers();
-		const { ctx, chatContainer } = createIrcContext({ liveBlockAbove: true });
-		const controller = new EventController(ctx);
-
-		for (let i = 0; i < 5; i++) {
-			await controller.handleEvent({ type: "irc_message", message: createIrcMessage(100 + i) });
-		}
+		const { blocks, controller } = setup();
+		for (let i = 0; i < 5; i++) await feed(controller, { type: "irc_message", message: irc(100 + i) });
 		// live block + MAX_LIVE_IRC_CARDS (4): the 5th card evicted the 1st.
-		expect(chatContainer.children).toHaveLength(5);
-		const rendered = chatContainer.children.map(child => child.render(80).join("\n"));
+		const rendered = blocks().map(block => blockText(block, 80));
+		expect(rendered).toHaveLength(5);
 		expect(rendered.some(text => text.includes("100"))).toBe(false);
 		expect(rendered.some(text => text.includes("104"))).toBe(true);
 	});
 
-	it("does not schedule duplicate expiry for duplicate IRC events", async () => {
-		vi.useFakeTimers();
-		const message = createIrcMessage(2);
-		const { ctx, chatContainer, addMessageToChat } = createIrcContext({ liveBlockAbove: true });
-		const controller = new EventController(ctx);
-
-		await controller.handleEvent({ type: "irc_message", message });
-		await controller.handleEvent({ type: "irc_message", message });
-
-		expect(addMessageToChat).toHaveBeenCalledTimes(1);
-		expect(chatContainer.children).toHaveLength(2);
-		vi.advanceTimersByTime(10_000);
-		expect(chatContainer.children).toHaveLength(1);
-	});
-
 	it("clears pending IRC expiry timers on dispose", async () => {
-		vi.useFakeTimers();
-		const message = createIrcMessage(3);
-		const { ctx, chatContainer, requestRender } = createIrcContext();
-		const controller = new EventController(ctx);
-
-		await controller.handleEvent({ type: "irc_message", message });
+		const { blocks, controller } = setup(false);
+		await feed(controller, { type: "irc_message", message: irc(3) });
 		controller.dispose();
 		vi.advanceTimersByTime(10_000);
+		expect(blocks()).toHaveLength(1);
+	});
+});
 
-		expect(chatContainer.children).toHaveLength(1);
-		expect(requestRender).toHaveBeenCalledTimes(1);
+describe("EventController message_start (assistant role)", () => {
+	const opening = assistantMessage([], { timestamp: 1 });
+
+	beforeEach(async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, cwd: process.cwd() });
+	});
+	afterEach(() => resetSettingsForTest());
+
+	it("seals tool cards no result can reach, so they cannot block transcript retirement, and leaves a running call alone", async () => {
+		const pendingTools = new Map<string, PendingTool>();
+		const ctx = createInteractiveModeContext({ pendingTools });
+		const controller = new EventController(ctx);
+		const card = (id: string) =>
+			ctx.presentToolCall({ name: "bash", args: { command: "echo hi" }, tool: undefined, id, cwd: process.cwd() });
+		// No call id routes to it: a preview left behind by a stream that never ended.
+		const untracked = card("gone");
+		// Streamed by an earlier message, never started.
+		const stale = card("stale");
+		pendingTools.set("stale", stale);
+		await feed(controller, { type: "tool_execution_start", toolCallId: "run", toolName: "bash", args: {} });
+		const running = pendingTools.get("run")!;
+
+		await feed(controller, { type: "message_start", message: opening });
+
+		expect(isSettled(untracked.block.node)).toBe(true);
+		expect(isSettled(stale.block.node)).toBe(true);
+		expect(pendingTools.has("stale")).toBe(false);
+		expect(isSettled(running.block.node)).toBe(false);
+		expect(pendingTools.get("run")).toBe(running);
+		running.seal();
+	});
+
+	it("leaves a finished todo snapshot displaceable, so the next todo update replaces its card", async () => {
+		const ctx = createInteractiveModeContext();
+		const controller = new EventController(ctx);
+		const todo = (id: string, status: string) =>
+			feed(
+				controller,
+				{ type: "message_start", message: opening },
+				{
+					type: "message_end",
+					message: { ...opening, content: [{ type: "toolCall", id, name: "todo", arguments: { op: "update" } }] },
+				},
+				{ type: "tool_execution_start", toolCallId: id, toolName: "todo", args: {} },
+				{
+					type: "tool_execution_end",
+					toolCallId: id,
+					toolName: "todo",
+					result: {
+						content: [{ type: "text", text: "ok" }],
+						details: { phases: [{ name: "Work", tasks: [{ content: "task", status }] }] },
+					},
+					isError: false,
+				},
+			);
+
+		await todo("todo-1", "pending");
+		// The next assistant message opens: the finished snapshot is not an orphan to seal.
+		await todo("todo-2", "in_progress");
+
+		const todoCards = ctx.shell.transcript
+			.blocks()
+			.map(block => ctx.transcriptEntry(block))
+			.filter(entry => entry?.kind === "tool" && entry.tool.call?.name === "todo");
+		expect(todoCards).toHaveLength(1);
+		controller.dispose();
 	});
 });

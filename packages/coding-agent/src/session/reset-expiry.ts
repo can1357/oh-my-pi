@@ -4,18 +4,19 @@
  * warn about the accounts the salvage planners would act on.
  */
 import type {
+	OAuthAccountIdentity,
 	UsageLimit,
 	UsageReport,
 	UsageResetCredit,
 	UsageResetCreditDetail,
 	UsageResetCredits,
 } from "@oh-my-pi/pi-ai";
-import { truncateToWidth } from "@oh-my-pi/pi-tui";
-import { bankedResetCreditExpiryMs } from "@oh-my-pi/pi-tui/overlays/usage-display";
+import { truncateToWidth } from "../utils/text-width";
+import { bankedResetCreditExpiryMs } from "./usage-display";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { formatActiveAccountLabel, usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
-import { formatResetProviderName } from "../slash-commands/helpers/reset-usage";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	type ClaudeResetAction,
 	type ClaudeResetSkip,
@@ -39,6 +40,7 @@ import {
 import {
 	cfgClaudeResets,
 	cfgCodexResets,
+	cfgCodexResetsExpirySalvage,
 	type ResetAutoRedeemMode,
 	type ResetWindow,
 	resetWindowModes,
@@ -67,6 +69,8 @@ export interface ResetExpiryWarning {
 	usedFraction: number;
 	/** Window whose consent governs spending the warned reset; absent when either chat window could. */
 	window: ResetWindow | undefined;
+	/** Id of the warned reset, so a spend command can name exactly it. */
+	creditId?: string;
 }
 
 /**
@@ -133,6 +137,7 @@ export function classifyResetExpiry(report: UsageReport, nowMs: number): ResetEx
 		usableNow: spendableNow(provider, report.resetCredits, warned.credit),
 		...fullest,
 		window,
+		creditId: "id" in warned.credit && typeof warned.credit.id === "string" ? warned.credit.id : undefined,
 	};
 }
 
@@ -163,7 +168,7 @@ export interface ResetSpendVerdict {
 	kind: "auto" | "ask" | "off";
 	/** The setting key or keys that decide it. */
 	setting: string;
-	mode: ResetAutoRedeemMode;
+	mode: ResetAutoRedeemMode | false;
 	eligibleNow: boolean;
 }
 
@@ -173,10 +178,13 @@ export function resetSpendVerdict(
 	settings: Settings,
 	nowMs: number,
 ): ResetSpendVerdict {
-	const mode = resetWindowMode(resetWindowModes(warning.provider, settings), warning.window);
-	const kind = mode === "no" ? "off" : mode === "unset" ? "ask" : "auto";
+	const salvageDisabled = warning.provider === "openai-codex" && !cfgCodexResetsExpirySalvage.get(settings);
+	const mode = salvageDisabled ? false : resetWindowMode(resetWindowModes(warning.provider, settings), warning.window);
+	const kind = mode === false || mode === "no" ? "off" : mode === "unset" ? "ask" : "auto";
 	const windows: readonly ResetWindow[] = warning.window ? [warning.window] : ["5h", "weekly"];
-	const setting = windows.map(window => resetWindowSettings[warning.provider][window]?.id).join(" + ");
+	const setting = salvageDisabled
+		? cfgCodexResetsExpirySalvage.id
+		: windows.map(window => resetWindowSettings[warning.provider][window]?.id).join(" + ");
 	const plan = planAsLastChance(report, warning, settings, nowMs);
 	// A stale report says nothing about eligibility: the sweep plans only after a fresh fetch.
 	const eligibleNow =
@@ -221,7 +229,10 @@ function planAsLastChance(
 			trigger: "sweep",
 			provider: "",
 			modelId: "",
-			settings: resetPlanSettings({ "5h": "yes", weekly: "yes" }, cfgCodexResets.get(settings)),
+			settings: {
+				...resetPlanSettings({ "5h": "yes", weekly: "yes" }, cfgCodexResets.get(settings)),
+				expirySalvage: true,
+			},
 			identity: undefined,
 			reports: [{ ...lastChance, metadata: { ...report.metadata, resetCreditCredentialId: credentialId } }],
 			...episodes,
@@ -252,6 +263,15 @@ function planAsLastChance(
 	});
 }
 
+/** Account label for a one-line TUI notice; empty when the account has no identity. */
+export function noticeAccountLabel(identity: OAuthAccountIdentity | undefined): string {
+	// Email and organization come from the provider; keep escapes and layout characters out of the TUI.
+	const label = sanitizeText(formatActiveAccountLabel(identity) ?? "")
+		.replace(/\s+/g, " ")
+		.trim();
+	return truncateToWidth(label, NOTICE_LABEL_MAX);
+}
+
 /**
  * One-line TUI warning for saved resets across the pool within {@link NOTICE_LEAD_MS}
  * of expiry, naming only those `claim` accepts. Each account's soonest due reset is
@@ -277,12 +297,9 @@ export function claimResetExpiryNotice(
 	}
 	if (!soonest) return undefined;
 	const { report, warning } = soonest;
-	const provider = formatResetProviderName(warning.provider);
-	// Email and organization come from the provider; keep escapes and layout characters out of the TUI.
-	const label = sanitizeText(formatActiveAccountLabel(usageReportIdentity(report)) ?? "")
-		.replace(/\s+/g, " ")
-		.trim();
-	const account = label ? ` on ${truncateToWidth(label, NOTICE_LABEL_MAX)}` : "";
+	const provider = providerDisplayName(warning.provider);
+	const label = noticeAccountLabel(usageReportIdentity(report));
+	const account = label ? ` on ${label}` : "";
 	const due = formatDuration(warning.expiresAtMs - nowMs);
 	const resets =
 		warning.count === 1

@@ -3,7 +3,7 @@
 /**
  * Checks spoofed external tool versions against their latest upstream releases.
  *
- * We impersonate external tools (Gemini CLI, Claude Code, Codex) via client-version
+ * We impersonate external tools (Claude Code, Codex) via client-version
  * strings. When these tools release new versions, the upstream service may start
  * rejecting or deprioritizing older versions. This script detects drift so we
  * can bump the pinned fallbacks before users hit 400s/403s/429s.
@@ -31,15 +31,14 @@ interface VersionCheck {
 }
 
 /** Fetch the latest non-prerelease tag from a GitHub repo, reduced to semver. */
-async function fetchLatestGitHubRelease(repo: string): Promise<string | null> {
+
+/** Highest ZCode Desktop release linked from its install docs; ZCode publishes no release feed. */
+async function fetchLatestZCodeDesktopVersion(): Promise<string | null> {
 	try {
-		// /releases/latest only returns non-prerelease, non-draft releases
-		const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-			headers: { Accept: "application/vnd.github+json", "User-Agent": USER_AGENT },
-		});
+		const res = await fetch("https://zcode.z.ai/en/docs/install", { headers: { "User-Agent": USER_AGENT } });
 		if (!res.ok) return null;
-		const data = (await res.json()) as { tag_name?: string };
-		return data.tag_name ? (SEMVER_RE.exec(data.tag_name)?.[1] ?? null) : null;
+		const versions = Array.from((await res.text()).matchAll(/\/releases\/(\d+\.\d+\.\d+)\//g), match => match[1]);
+		return versions.sort(Bun.semver.order).at(-1) ?? null;
 	} catch {
 		return null;
 	}
@@ -67,17 +66,17 @@ const checks: VersionCheck[] = [
 		fetchLatest: () => fetchLatestNpmVersion("@openai/codex"),
 	},
 	{
-		name: "Gemini CLI",
-		file: "packages/catalog/src/wire/gemini-headers.ts",
-		sourcePattern: /PI_AI_GEMINI_CLI_VERSION\s*\|\|\s*"(\d+\.\d+\.\d+)"/,
-		fetchLatest: () => fetchLatestGitHubRelease("google-gemini/gemini-cli"),
-	},
-	{
 		// `latest`, not `stable`: Anthropic gates new models on the newest release.
 		name: "Claude Code",
 		file: "packages/ai/src/providers/claude-code-fingerprint.ts",
 		sourcePattern: /DEFAULT_CLAUDE_CODE_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
 		fetchLatest: () => fetchLatestNpmVersion("@anthropic-ai/claude-code"),
+	},
+	{
+		name: "ZCode Desktop",
+		file: "packages/ai/src/registry/oauth/zai.ts",
+		sourcePattern: /ZCODE_CLIENT_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/,
+		fetchLatest: fetchLatestZCodeDesktopVersion,
 	},
 ];
 

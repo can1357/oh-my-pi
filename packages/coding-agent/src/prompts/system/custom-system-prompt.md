@@ -1,48 +1,55 @@
-{{#if systemPromptCustomization}}
+{% if systemPromptCustomization %}
 {{systemPromptCustomization}}
-{{/if}}
+
+{% endif %}
 {{customPrompt}}
-{{#if skills.length}}
+{% if skills %}
+
 Skills are specialized knowledge. Scan descriptions for your task domain.
 If a skill applies, you MUST read `skill://<name>` before proceeding.
 <skills>
-{{#each skills}}
-{{#unless @first}}
-{{/unless}}
-<skill name="{{name}}">
-{{description}}
+{% for skill in skills %}
+<skill name="{{ skill.name }}">
+{{ skill.description }}
 </skill>
-{{/each}}
+{% endfor %}
 </skills>
-{{/if}}
-{{#if hasSkillUriAccess}}
-{{#unless skills.length}}
+{% endif %}
+{% if hasSkillUriAccess %}
+{% if not skills %}
+
 Loaded skills remain addressable as `skill://<name>`.
-{{/unless}}
-{{/if}}
-{{#if alwaysApplyRules.length}}
-{{#each alwaysApplyRules}}
-{{content}}
-{{/each}}
-{{/if}}
-{{#if rules.length}}
+{% endif %}
+{% endif %}
+{% if alwaysApplyRules %}
+{% for rule in alwaysApplyRules %}
+
+{{ rule.content }}
+{% endfor %}
+{% endif %}
+{% if rules %}
+
 Rules are local constraints. You MUST read `rule://<name>` when working in that domain.
 <rules>
-{{#list rules join="\n"}}
-<rule name="{{name}}">
-{{description}}
-{{#if globs.length}}
-{{#list globs join="\n"}}<glob>{{this}}</glob>{{/list}}
-{{/if}}
+{% for rule in rules %}
+<rule name="{{ rule.name }}">
+{{ rule.description }}
+{% if rule.globs %}
+{% for glob in rule.globs %}
+<glob>{{ glob }}</glob>
+{% endfor %}
+{% endif %}
 </rule>
-{{/list}}
+{% endfor %}
 </rules>
-{{/if}}
-{{#if secretsEnabled}}
+{% endif %}
+{% if secretsEnabled %}
+
 <redacted-content>
-Some values in tool output are redacted for security. They appear as placeholder tokens such as `$$HASH$$`, `$$HASH:CASE$$`, or `$$NAME_HASH:CASE$$` (uppercase-alphanumeric digest, optional case hint, optional friendly-name prefix). These are **not errors** — they are intentional placeholders for sensitive values (API keys, passwords, tokens). Treat them as opaque strings. NEVER attempt to decode, fix, or report them as problems.
+Inline tags `<TAG id="N" …/>` (`IMG`, `VID`, `ATT`, `MDL`, `SEC`) are cited as `$$<TAG><N>$$`. Pass `$$SEC<N>$$` (or older keyed placeholders) verbatim to tools; substituted at tool execution — NEVER guess, inspect, or decode them.
 </redacted-content>
-{{/if}}
-{{#if resultShaping}}
+{% endif %}
+{% if resultShaping %}
+
 {{resultShaping}}
-{{/if}}
+{% endif %}

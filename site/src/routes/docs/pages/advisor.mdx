@@ -1,0 +1,174 @@
+---
+group: Agents & collaboration
+slug: advisor
+title: Advisor
+lede: Pair your session with a second model that reviews each step and warns the main agent before a mistake gets expensive.
+---
+
+An advisor is a second model that watches your session as it runs. After each step it reads what the main agent just did, can open files to check the claims, and sends short notes back: a missed requirement, an API that does not exist, a test that proves nothing. The main agent weighs each note and decides what to do.
+
+Use an advisor for long or high-stakes work, unfamiliar code, or any time an independent opinion is worth extra cost. It differs from [Code review](/docs/review), which you run once on finished changes: an advisor reviews continuously while the work is still in progress.
+
+The advisor is off by default.
+
+## Turn it on
+
+1. Run `/model` and assign a model to the **Advisor** role.
+2. Run `/advisor on`.
+3. Run `/advisor status` to confirm it is running:
+
+```text
+Advisor is enabled (anthropic/claude-sonnet-4-5). Context: 12,400 / 200,000 tokens (6%). Spend: 11,900 input, 480 output, $0.0412.
+```
+
+`/advisor on` lasts for the current session. To enable the advisor in every session, turn on **Enable Advisor** in `/settings` (**Model** tab), or add this to `~/.omp/agent/config.yml`:
+
+```yaml
+modelRoles:
+  advisor: anthropic/claude-sonnet-4-5:medium
+
+advisor:
+  enabled: true
+```
+
+If you leave the `advisor` role unassigned, omp uses your `slow` role, then its built-in list of strong models. The advisor thinks at `medium` unless the model selector names another level.
+
+## Read the advisor's notes
+
+Notes appear in the transcript, each with a severity:
+
+| Severity | Meaning | What happens |
+|---|---|---|
+| `nit` | Cleanup or a low-risk edge case. | Added quietly at the next step. Never interrupts. |
+| `concern` | A real risk, a missed constraint, or a likely wrong direction. | Steers the main agent. If the agent had already given its final answer, it continues to address the note. |
+| `blocker` | Continuing would waste work or produce a broken result. | Interrupts the main agent right away, even mid-step. |
+
+A note is advice, not an instruction from you. The main agent is told to weigh it against your request.
+
+Three cases keep a note as a card in the transcript instead of acting on it. The note reaches the agent with your next message.
+
+- **You pressed `Esc`.** The advisor never restarts an agent you stopped.
+- **Plan mode.** Only you move a plan forward.
+- **The agent finished and the note is below the continue threshold.** See `advisor.continueSeverity` below.
+
+## Control the advisor
+
+| Command | What it does |
+|---|---|
+| `/advisor` | Toggle the advisor for this session. |
+| `/advisor on` | Enable it for this session and reload its configuration. |
+| `/advisor off` | Stop it for this session. |
+| `/advisor status` | Show each advisor's state, model, context use, and cost. |
+| `/advisor dump` | Copy the advisor's transcript to the clipboard. |
+| `/advisor configure` | Open the editor for multiple advisors. |
+
+A bare `/advisor` is a toggle, not a status command. None of these change your saved settings.
+
+For a single headless run, pass `--advisor`:
+
+```sh
+omp -p --advisor "Audit this migration plan and report the safest rollout."
+```
+
+The run waits for the advisor's final review before it exits, so it can finish later than a plain `-p` run. See [Headless & CI](/docs/headless).
+
+## Tune how often it speaks
+
+These settings are in `/settings` on the **Model** tab, under **Advisor**.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `advisor.enabled` | `false` | Starts the advisor in every session. |
+| `advisor.reviewMode` | `turn` | `turn` reviews every step. `agent-end` reviews once, when the agent gives its final answer. |
+| `advisor.reviewInterval` | `1` | Review every Nth step. Skipped steps are included in the next review. |
+| `advisor.continueSeverity` | `concern` | The lowest severity that makes a finished agent continue. `nit` continues on every note. `blocker` continues only on blockers. |
+| `advisor.immuneTurns` | `3` | After an interruption, further concerns arrive quietly for this many steps. Blockers still interrupt. |
+| `advisor.maxNotesPerUpdate` | `4` | Most non-blocker notes accepted from one review. |
+| `advisor.syncBacklog` | `off` | Whether the main agent waits for the advisor to catch up. `1`, `3`, or `5` wait up to 30 seconds once the advisor is that many reviews behind. `strict` waits for every scheduled review. |
+| `tier.advisor` | `none` | Service tier for advisor requests. `inherit` follows the main model, including `/fast`. |
+
+Two common setups:
+
+- **Cheaper, quieter:** set `advisor.reviewMode` to `agent-end` and `advisor.continueSeverity` to `blocker`. The advisor reviews each finished answer once and only reopens it for a serious problem.
+- **Review before you see the answer:** set `advisor.reviewMode` to `agent-end` and `advisor.syncBacklog` to `strict`. The agent's final answer waits for the review.
+
+## Tell the advisor what to watch for
+
+Put review priorities in a `WATCHDOG.md` file. Only the advisor reads it, so it does not use up the main agent's context.
+
+```markdown
+# Review priorities
+
+Especially watch for:
+
+- Writes that bypass the durable queue in `src/jobs/`.
+- User-controlled text rendered without escaping.
+- Schema changes without a backwards-compatible rollout.
+- Claims of success that no test or command output supports.
+```
+
+omp loads every `WATCHDOG.md` it finds in these places:
+
+| Location | Scope |
+|---|---|
+| `~/.omp/agent/WATCHDOG.md` | All your projects. |
+| `WATCHDOG.md` or `.omp/WATCHDOG.md` in the current directory and each parent up to the repository root | This project. |
+
+Files add up; the nearest one does not replace the others. A line such as `@docs/security-review.md` imports another file.
+
+Keep the list specific. "Write good code" costs tokens and changes nothing.
+
+## Run several advisors
+
+One advisor is enough for most work. When you want specialists, for example one for architecture and one for security, run `/advisor configure`. The editor saves a roster to `WATCHDOG.yml`, either at the repository root for this project or in `~/.omp/agent/` for all your projects.
+
+Each advisor in the roster has a name, its own instructions, and optionally its own model, tools, and review cadence:
+
+```yaml
+advisors:
+  - name: Architecture
+    model: anthropic/claude-sonnet-4-5:medium
+    instructions: |
+      Watch module boundaries and public API growth.
+
+  - name: Final check
+    reviewMode: agent-end
+    instructions: |
+      Review the complete answer. Stay silent unless you have concrete evidence of a problem.
+```
+
+An advisor without a `model` uses the `advisor` role. Changes saved in the editor apply at once. After editing the file by hand, run `/advisor off` and then `/advisor on`.
+
+By default an advisor's tools are read-only: it can read and search files. A roster entry can grant more tools, including ones that edit files or run commands.
+
+> **Warning:** An advisor with `edit`, `write`, or `bash` can change your project. Your approval settings still apply to it, but grant these tools only to a model you trust and only when the advisor needs them.
+
+## Advise a subagent
+
+Subagents run without an advisor unless you opt one in. Open `/agents`, press `Enter` on an agent, and set its advisor to on, off, or a specific model. Every subagent of that kind then gets its own advisor. See [Subagents](/docs/subagents).
+
+## Cost and privacy
+
+- **Cost.** The advisor makes its own model requests and is billed separately. `/advisor status` shows what it has spent. Several advisors multiply that.
+- **What it sees.** Your prompts, the main agent's output and reasoning, tool calls and their results, your project's context files, and any file it opens. All of that goes to the advisor model's provider, after omp masks the secrets it knows about. If the advisor uses a different vendor than your main model, your code now reaches two vendors.
+- **What is kept.** Advisor transcripts are saved with the session. They appear in the Agent Hub as read-only rows.
+
+See [What leaves your machine](/docs/privacy).
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| **Advisor setting enabled, but no model is assigned to the 'advisor' role.** | Assign the **Advisor** role in `/model` and check that the provider is signed in. Then run `/advisor on`. |
+| `/advisor status` shows an advisor as `quota exhausted`. | Its provider hit a usage limit. Pick another model for the role, or add a fallback for the `advisor` role (see [Models & roles](/docs/roles)), then run `/advisor off` and `/advisor on`. |
+| `/advisor status` shows an advisor as `error`. | Repeated request failures stopped it so the main agent could continue. Check the model, then run `/advisor off` and `/advisor on`. |
+| A late concern did not restart the agent. | Expected after you press `Esc`, in plan mode, and for notes below `advisor.continueSeverity`. The note is sent with your next message. |
+| The advisor interrupts too often. | Raise `advisor.immuneTurns`, switch `advisor.reviewMode` to `agent-end`, or narrow `WATCHDOG.md`. |
+| Hand edits to `WATCHDOG.yml` have no effect. | Run `/advisor off` and then `/advisor on`. A file with invalid YAML is skipped with a warning. |
+
+## Related
+
+- [Code review](/docs/review): run a one-time review of finished changes
+- [Models & roles](/docs/roles): assign the `advisor` role and its fallbacks
+- [Subagents](/docs/subagents): give individual agents their own advisor
+- [Speed, usage & cost](/docs/usage): see what the advisor adds to a session's cost

@@ -1,25 +1,18 @@
 import { describe, expect, test } from "bun:test";
+import { fixtureModel } from "./helpers/ucatalog1";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
-// Anthropic's /v1/models reports neither reasoning, vision, pricing nor limits
-// for Fable/Mythos. Until models.dev catalogs a new revision, discovery has no
-// reference row and falls back to text-only, non-reasoning, unpriced defaults;
-// the rules must restore the model card.
+// A discovered Fable/Mythos row can arrive text-only, non-reasoning and
+// unpriced; the rules must restore the model card.
 //   https://platform.claude.com/docs/en/models/fable-5-2/whats-new-fable-5-2
 function discovered(id: string): ModelSpec<"anthropic-messages"> {
-	return {
-		id,
-		name: id,
-		api: "anthropic-messages",
-		provider: "anthropic",
+	return fixtureModel(id, "anthropic-messages", "anthropic", {
 		baseUrl: "https://api.anthropic.com/v1",
 		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 1,
 		maxTokens: 1,
-	};
+	});
 }
 
 describe("anthropic Fable/Mythos 5.2 discovered rows", () => {

@@ -1,0 +1,60 @@
+// CoralBricks subscription deployment contract
+// (https://www.coralbricks.ai/subscriptions, catalog snapshot 2026-11-30).
+//
+// The subscription is the same OpenAI-compatible gateway
+// (https://inference.coralbricks.ai/v1) and the same `cb_...` key format as
+// the metered API, but the plan serves DeepSeek V4.1 Flash Value, DeepSeek
+// V4.1 Flash Abliterated, and Amazon Ergo 1.0 Value, and accepts one
+// request at a time. It is a separate provider id so its roster and its
+// slot limit do not apply to metered traffic.
+provider "coralbricks-subscription" {
+	default-model "deepseek-v4.1-flash-value"
+	// OMP gives the subscription lane its own variables: reusing the metered
+	// `CORAL_API_KEY` names would make this provider look configured whenever
+	// only a metered key is present.
+	env "CORAL_SUBSCRIPTION_KEY" "CORALBRICKS_SUBSCRIPTION_KEY"
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	// No build-time `discovery`: `/v1/models` requires a subscription credential,
+	// so the authored seed is the complete bundled roster. Runtime discovery for
+	// the configured credential remains authoritative and replaces this seed.
+
+	// The public catalog lists each slug at 1M context with these rates
+	// (https://www.coralbricks.ai/api/public/models). The subscription is
+	// flat-rate, so these are API-equivalent metadata for offline estimates.
+	// The live `/v1/models` row is authoritative for capabilities and reasoning
+	// metadata.
+	seed api="openai-completions" base-url="https://inference.coralbricks.ai/v1" bundle="always" {
+		model "deepseek-v4.1-flash-value" name="DeepSeek V4.1 Flash Value" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.005 output=0.57 cache-read=0.003 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "deepseek-v4.1-flash-abliterated" name="DeepSeek V4.1 Flash Abliterated" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.29 output=0.99 cache-read=0.029 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "amazon-ergo-1.0-value" name="Amazon Ergo 1.0 Value" {
+			reasoning #false
+			input "text"
+			cost input=0.6 output=1.8 cache-read=0.018 cache-write=0
+			limits context=1048576
+		}
+	}
+
+	// The Value tier is the same DeepSeek V4.1 Flash reasoning surface as the
+	// Fast tier: `none` is a real off value, not an effort tier.
+	models "deepseek-v4.1-flash-value" {
+		reasoning-disable-mode "none-effort"
+	}
+	models "deepseek-v4.1-flash-abliterated" {
+		reasoning-disable-mode "none-effort"
+	}
+	// Same plain Chat Completions dialect as the metered Coral provider.
+	supports-developer-role #false
+	supports-store #false
+	max-tokens-field "max_tokens"
+}

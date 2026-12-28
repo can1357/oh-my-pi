@@ -2,12 +2,13 @@ import { beforeAll, describe, expect, it } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
-import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../src/ui/theme/service";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 const HOUR = 3_600_000;
 
 beforeAll(async () => {
-	await initTheme();
+	initTheme();
 });
 
 function win(label: string, windowId: string, durationMs: number, frac: number) {
@@ -61,53 +62,63 @@ function spendAcct(email: string, used: number, limit?: number): UsageReport {
 	};
 }
 
+function rows(reports: UsageReport[], width: number): string[] {
+	return stripVTControlCharacters(renderUsageReports(reports, currentTheme(), Date.now(), width)).split("\n");
+}
+
+function quotaRows(lines: string[], label: string): string[] {
+	const header = lines.findIndex(line => line.includes(label));
+	expect(header).toBeGreaterThanOrEqual(0);
+	return lines.slice(header + 1, header + 3);
+}
+
+describe("renderUsageReports past a limit", () => {
+	it("labels each window with how far it is used, in red, beside a bar no wider than a full one", () => {
+		const text = renderUsageReports([acct("a@example.test", 1.2, 1.07)], currentTheme(), Date.now(), 92);
+		expect(text).toContain(currentTheme().fg("error", "120% used"));
+		expect(text).toContain(currentTheme().fg("error", "107% used"));
+		const bar = (reports: UsageReport[]) => quotaRows(rows(reports, 92), "5h limit")[1]!.match(/█+/)?.[0].length;
+		expect(bar([acct("a@example.test", 0, 1.07)])).toBe(bar([acct("a@example.test", 0, 1)]));
+	});
+
+	it("keeps an exhausted window at 0% free and never charges one account's overage to another", () => {
+		expect(quotaRows(rows([acct("a@example.test", 0, 1)], 92), "5h limit")[1]).toContain("0% free");
+		const pooled = rows([acct("a@example.test", 0, 1.2), acct("b@example.test", 0, 0.5)], 92);
+		expect(quotaRows(pooled, "5h limit")[1]).toContain(" 25% free");
+	});
+});
+
 describe("renderUsageReports multi-account column alignment (#6067)", () => {
 	it("keeps account columns in the same order across every window row", () => {
 		// Account A: weekly exhausted, 5h free. Account B: weekly light, 5h exhausted.
 		// A naive per-window sort by used fraction swaps the columns between rows.
 		const reports: UsageReport[] = [acct("alice@example.test", 1.0, 0.0), acct("bob@example.test", 0.2, 1.0)];
-		const text = stripVTControlCharacters(renderUsageReports(reports, theme, Date.now(), 160));
-		const lines = text.split("\n");
-
-		const columnOrder = (sectionLabel: string): string[] => {
-			const headerIdx = lines.findIndex(l => l.includes(sectionLabel));
-			expect(headerIdx).toBeGreaterThanOrEqual(0);
-			// The account-label row is the line right after the section header.
-			const labelRow = lines[headerIdx + 1];
-			return ["alice@example.test", "bob@example.test"].sort((a, b) => labelRow.indexOf(a) - labelRow.indexOf(b));
-		};
+		const lines = rows(reports, 160);
+		const columnOrder = (label: string) => quotaRows(lines, label)[0]?.match(/\w+@example\.test/g);
 
 		const totalOrder = columnOrder("Total quota");
 		const fiveHOrder = columnOrder("5h limit");
+		expect(totalOrder).toHaveLength(2);
 		expect(fiveHOrder).toEqual(totalOrder);
 	});
 
-	it("keeps all-used-only amount cells within four-column narrow widths", () => {
-		const reports = [spendAcct("first@example.test", 123.45), spendAcct("second@example.test", 67.89)];
-		const text = stripVTControlCharacters(renderUsageReports(reports, theme, Date.now(), 11));
-		const lines = text.split("\n");
-		const headerIdx = lines.findIndex(line => line.includes("Claude Extra Usage"));
-		expect(headerIdx).toBeGreaterThanOrEqual(0);
-		const amountRow = lines[headerIdx + 2]!;
-		const cells = amountRow.trim().split(/\s+/);
-
-		expect(cells).toHaveLength(2);
-		expect(cells.every(cell => Bun.stringWidth(cell) <= 4)).toBe(true);
-		expect(Bun.stringWidth(amountRow)).toBeLessThanOrEqual(11);
-	});
-
-	it("keeps mixed capped and used-only amount cells aligned at narrow widths", () => {
-		const reports = [spendAcct("capped@example.test", 50, 100), spendAcct("uncapped@example.test", 123.45)];
-		const text = stripVTControlCharacters(renderUsageReports(reports, theme, Date.now(), 20));
-		const lines = text.split("\n");
-		const headerIdx = lines.findIndex(line => line.includes("Claude Extra Usage"));
-		expect(headerIdx).toBeGreaterThanOrEqual(0);
-		const labelRow = lines[headerIdx + 1]!;
-		const amountRow = lines[headerIdx + 2]!;
-		const summaryStart = amountRow.lastIndexOf(" 2 accts");
-
-		expect(summaryStart).toBeGreaterThanOrEqual(0);
-		expect(Bun.stringWidth(labelRow)).toBe(11);
-		expect(Bun.stringWidth(amountRow.slice(2, summaryStart))).toBe(9);
+	it.each([false, true])("aligns narrow spend columns (mixed capped and used-only: %s)", mixed => {
+		const width = mixed ? 20 : 11;
+		const reports = [
+			spendAcct("first@example.test", mixed ? 50 : 67.89, mixed ? 100 : undefined),
+			spendAcct("second@example.test", 123.45),
+		];
+		const [labels, amounts] = quotaRows(rows(reports, width), "Claude Extra Usage");
+		if (mixed) {
+			const summary = amounts.lastIndexOf(" 2 accts");
+			expect(summary).toBeGreaterThanOrEqual(0);
+			expect(Bun.stringWidth(labels)).toBe(11);
+			expect(Bun.stringWidth(amounts.slice(2, summary))).toBe(9);
+		} else {
+			const cells = amounts.trim().split(/\s+/);
+			expect(cells).toHaveLength(2);
+			for (const cell of cells) expect(Bun.stringWidth(cell)).toBeLessThanOrEqual(4);
+			expect(Bun.stringWidth(amounts)).toBeLessThanOrEqual(width);
+		}
 	});
 });

@@ -1,21 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import { bifrostModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import { discoverById, listFetch } from "./helpers/ucatalog2";
 
-async function discover(rows: Record<string, unknown>[]) {
-	const options = bifrostModelManagerOptions({
-		apiKey: "sk-bf-test",
-		baseUrl: "http://bifrost.test:8080/v1",
-		fetch: async () => Response.json({ data: rows }),
-	});
-	const models = (await options.fetchDynamicModels?.()) ?? [];
-	return new Map(models.map(model => [model.id, model]));
-}
+const discover = (rows: Record<string, unknown>[]) =>
+	discoverById(
+		bifrostModelManagerOptions({
+			apiKey: "sk-bf-test",
+			baseUrl: "http://bifrost.test:8080/v1",
+			fetch: listFetch(rows).fetch,
+		}),
+	);
+const OPUS = "anthropic/claude-opus-5-5";
 
 describe("Bifrost discovery", () => {
 	test("routes decision models to openai-decisions and drops non-chat rows", async () => {
 		const models = await discover([
 			{
-				id: "anthropic/claude-opus-5-5",
+				id: OPUS,
 				context_length: 1_000_000,
 				max_output_tokens: 128_000,
 				architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
@@ -39,7 +40,7 @@ describe("Bifrost discovery", () => {
 		]);
 
 		expect(Object.fromEntries([...models].map(([id, model]) => [id, model.api]))).toEqual({
-			"anthropic/claude-opus-5-5": "openai-completions",
+			[OPUS]: "openai-completions",
 			"openrouter/google/gemini-decision-1": "openai-decisions",
 			"openai/gpt-6-luna-decisions": "openai-decisions",
 			"custom/drex-max-v1.1": "openai-decisions",
@@ -50,7 +51,7 @@ describe("Bifrost discovery", () => {
 		expect(models.get("openai/gpt-6-luna-decisions")?.kind).toBe("judge");
 		// A judge matched by its full id also takes its metadata from the bundled reference for that id.
 		expect(models.get("cloudflare/clef")?.contextWindow).toBeGreaterThan(0);
-		expect(models.get("anthropic/claude-opus-5-5")).toMatchObject({
+		expect(models.get(OPUS)).toMatchObject({
 			reasoning: true,
 			supportsTools: true,
 			input: ["text", "image"],
@@ -61,10 +62,8 @@ describe("Bifrost discovery", () => {
 	});
 
 	test("keeps explicit zero pricing and inherits bundled rates only when pricing is absent", async () => {
-		const free = await discover([{ id: "anthropic/claude-opus-5-5", pricing: { prompt: "0", completion: "0" } }]);
-		const unpriced = await discover([{ id: "anthropic/claude-opus-5-5" }]);
-
-		expect(free.get("anthropic/claude-opus-5-5")?.cost).toMatchObject({ input: 0, output: 0 });
-		expect(unpriced.get("anthropic/claude-opus-5-5")?.cost.input).toBeGreaterThan(0);
+		const free = await discover([{ id: OPUS, pricing: { prompt: "0", completion: "0" } }]);
+		expect(free.get(OPUS)?.cost).toMatchObject({ input: 0, output: 0 });
+		expect((await discover([{ id: OPUS }])).get(OPUS)?.cost.input).toBeGreaterThan(0);
 	});
 });

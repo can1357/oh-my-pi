@@ -1,31 +1,27 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
 import { describe, expect, it } from "bun:test";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { execCommand } from "../src/exec/exec";
 
 const HANG = ["-e", "setTimeout(() => {}, 30_000)"];
 
 describe("execCommand", () => {
-	it("reports a non-zero code when the timeout kills the process", async () => {
-		const result = await execCommand(process.execPath, HANG, process.cwd(), { timeout: 50 });
-		expect(result.killed).toBe(true);
-		expect(result.code).toBe(-1);
-	});
-
-	it("reports a non-zero code when the signal aborts the process", async () => {
+	it.each([["timeout"], ["abort"]])("reports the killed exit code on %s", async mode => {
 		const controller = new AbortController();
-		const pending = execCommand(process.execPath, HANG, process.cwd(), { signal: controller.signal });
-		controller.abort();
-		const result = await pending;
-		expect(result.killed).toBe(true);
-		expect(result.code).toBe(-1);
+		const pending = execCommand(
+			process.execPath,
+			HANG,
+			process.cwd(),
+			mode === "abort" ? { signal: controller.signal } : { timeout: 50 },
+		);
+		if (mode === "abort") controller.abort();
+		expect(await pending).toMatchObject({ killed: true, code: -1 });
 	});
 
 	it("reports cancellation when the child traps SIGTERM and exits zero", async () => {
-		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "exec-graceful-"));
-		const marker = path.join(dir, "ready");
-		const watcher = fs.watch(dir);
+		using dir = TempDir.createSync("omp-exec-graceful-");
+		const marker = dir.join("ready");
+		const watcher = fs.watch(dir.path());
 		const ready = Promise.withResolvers<void>();
 		watcher.once("change", () => ready.resolve());
 
@@ -41,7 +37,6 @@ describe("execCommand", () => {
 			expect(result.code).toBe(-1);
 		} finally {
 			watcher.close();
-			await fs.promises.rm(dir, { recursive: true, force: true });
 		}
 	});
 });

@@ -1,10 +1,12 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { beforeEach, afterEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import { sseResponse, deltaChunk, chunk } from "./helpers/tai8";
+import { mockFetch } from "./helpers/fetch-mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 const SOCKET_CLOSE_MESSAGE =
@@ -52,15 +54,6 @@ const codexModel: Model<"openai-codex-responses"> = buildModel({
 	preferWebsockets: false,
 });
 
-function createSseResponse(events: unknown[], done = false): Response {
-	const frames = events.map(event => `data: ${JSON.stringify(event)}`);
-	if (done) frames.push("data: [DONE]");
-	return new Response(`${frames.join("\n\n")}\n\n`, {
-		status: 200,
-		headers: { "content-type": "text/event-stream" },
-	});
-}
-
 function createSocketCloseResponse(events: unknown[]): Response {
 	const bytes = new TextEncoder().encode(`${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`);
 	let sentPrefix = false;
@@ -82,282 +75,146 @@ function createSocketCloseResponse(events: unknown[]): Response {
 	);
 }
 
-function completedResponsesSse(text: string): Response {
-	return createSseResponse([
-		{ type: "response.created", response: { id: "resp_recovered", status: "in_progress" } },
-		{
-			type: "response.output_item.added",
-			output_index: 0,
-			item: { type: "message", id: "msg_recovered", role: "assistant", status: "in_progress", content: [] },
-		},
-		{ type: "response.output_text.delta", output_index: 0, item_id: "msg_recovered", delta: text },
-		{
-			type: "response.output_item.done",
-			output_index: 0,
-			item: {
-				type: "message",
-				id: "msg_recovered",
-				role: "assistant",
-				status: "completed",
-				content: [{ type: "output_text", text }],
-			},
-		},
-		{
-			type: "response.completed",
-			response: {
-				id: "resp_recovered",
-				status: "completed",
-				usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7, input_tokens_details: { cached_tokens: 0 } },
-			},
-		},
-	]);
-}
+const created = { type: "response.created", response: { id: "resp_test", status: "in_progress" } };
+const responseItem = { type: "message", id: "msg_test", role: "assistant" };
+const openText = [
+	{
+		type: "response.output_item.added",
+		output_index: 0,
+		item: { ...responseItem, status: "in_progress", content: [] },
+	},
+	{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+];
+const textDelta = (delta: string) => ({
+	type: "response.output_text.delta",
+	output_index: 0,
+	item_id: responseItem.id,
+	delta,
+});
 
-function completedCompletionsSse(text: string): Response {
-	return createSseResponse(
+function completedResponsesSse(codex = false): Response {
+	const text = "recovered";
+	return sseResponse(
 		[
-			{ id: "chatcmpl_recovered", choices: [{ index: 0, delta: { content: text }, finish_reason: null }] },
+			...(codex ? openText : [created, openText[0]]),
+			textDelta(text),
 			{
-				id: "chatcmpl_recovered",
-				choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-				usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+				type: "response.output_item.done",
+				output_index: 0,
+				item: { ...responseItem, status: "completed", content: [{ type: "output_text", text }] },
+			},
+			{
+				type: "response.completed",
+				response: {
+					id: "resp_test",
+					status: "completed",
+					usage: {
+						input_tokens: 5,
+						output_tokens: 2,
+						total_tokens: 7,
+						input_tokens_details: { cached_tokens: 0 },
+					},
+				},
 			},
 		],
-		true,
+		false,
 	);
 }
 
-function completedCodexSse(text: string): Response {
-	return createSseResponse([
-		{
-			type: "response.output_item.added",
-			item: { type: "message", id: "msg_recovered", role: "assistant", status: "in_progress", content: [] },
-		},
-		{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-		{ type: "response.output_text.delta", delta: text },
-		{
-			type: "response.output_item.done",
-			item: {
-				type: "message",
-				id: "msg_recovered",
-				role: "assistant",
-				status: "completed",
-				content: [{ type: "output_text", text }],
-			},
-		},
-		{
-			type: "response.completed",
-			response: {
-				status: "completed",
-				usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7, input_tokens_details: { cached_tokens: 0 } },
-			},
-		},
+function completedCompletionsSse(): Response {
+	return sseResponse([
+		deltaChunk({ content: "recovered" }),
+		chunk({
+			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+			usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+		}),
 	]);
 }
 
+const options = (fetch: FetchImpl) => ({ apiKey: "test-key", fetch, providerRetryWait: async () => {} });
+const codex = (fetch: FetchImpl) => streamOpenAICodexResponses(codexModel, context, options(fetch));
+
+beforeEach(() => {
+	vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+});
 afterEach(() => {
 	vi.restoreAllMocks();
 });
 
 describe("OpenAI-family mid-stream socket-close retry", () => {
-	it("retries OpenAI Responses before replay-unsafe output", async () => {
+	it.each([
+		[
+			"Responses",
+			(fetch: FetchImpl) => streamOpenAIResponses(responsesModel, context, options(fetch)),
+			[created],
+			completedResponsesSse,
+		],
+		[
+			"Completions",
+			(fetch: FetchImpl) => streamOpenAICompletions(completionsModel, context, options(fetch)),
+			[deltaChunk({ role: "assistant" })],
+			completedCompletionsSse,
+		],
+		[
+			"Azure",
+			(fetch: FetchImpl) =>
+				streamAzureOpenAIResponses(azureModel, context, {
+					...options(fetch),
+					azureBaseUrl: azureModel.baseUrl,
+					azureApiVersion: "v1",
+				}),
+			[created],
+			completedResponsesSse,
+		],
+		["Codex SSE", codex, [created], () => completedResponsesSse(true)],
+	] as const)("retries %s before replay-unsafe output", async (_name, stream, prefix, success) => {
 		let requests = 0;
-		const fetchMock: FetchImpl = vi.fn(async () => {
-			requests++;
-			return requests === 1
-				? createSocketCloseResponse([
-						{ type: "response.created", response: { id: "resp_failed", status: "in_progress" } },
-					])
-				: completedResponsesSse("responses recovered");
-		});
-
-		const result = await streamOpenAIResponses(responsesModel, context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-			providerRetryWait: async () => {},
-		}).result();
-
+		const fetch = mockFetch(() => (++requests === 1 ? createSocketCloseResponse([...prefix]) : success()));
+		const result = await stream(fetch).result();
 		expect(requests).toBe(2);
 		expect(result.stopReason).toBe("stop");
-		expect(result.content.find(block => block.type === "text")?.text).toBe("responses recovered");
+		expect(result.content.find(block => block.type === "text")?.text).toBe("recovered");
 	});
 
-	it("retries OpenAI Completions before replay-unsafe output", async () => {
+	it("retries Codex after opening an empty block without orphaning its start event", async () => {
 		let requests = 0;
-		const fetchMock: FetchImpl = vi.fn(async () => {
-			requests++;
-			return requests === 1
-				? createSocketCloseResponse([
-						{ id: "chatcmpl_failed", choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] },
-					])
-				: completedCompletionsSse("completions recovered");
-		});
-
-		const result = await streamOpenAICompletions(completionsModel, context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-			providerRetryWait: async () => {},
-		}).result();
-
-		expect(requests).toBe(2);
-		expect(result.stopReason).toBe("stop");
-		expect(result.content.find(block => block.type === "text")?.text).toBe("completions recovered");
-	});
-
-	it("retries Azure OpenAI Responses before replay-unsafe output", async () => {
-		let requests = 0;
-		const fetchMock: FetchImpl = vi.fn(async () => {
-			requests++;
-			return requests === 1
-				? createSocketCloseResponse([
-						{ type: "response.created", response: { id: "resp_failed", status: "in_progress" } },
-					])
-				: completedResponsesSse("azure recovered");
-		});
-
-		const result = await streamAzureOpenAIResponses(azureModel, context, {
-			apiKey: "test-key",
-			azureBaseUrl: azureModel.baseUrl,
-			azureApiVersion: "v1",
-			fetch: fetchMock,
-			providerRetryWait: async () => {},
-		}).result();
-
-		expect(requests).toBe(2);
-		expect(result.stopReason).toBe("stop");
-		expect(result.content.find(block => block.type === "text")?.text).toBe("azure recovered");
-	});
-
-	it("retries Codex SSE before replay-unsafe output", async () => {
-		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		let requests = 0;
-		const fetchMock: FetchImpl = vi.fn(async () => {
-			requests++;
-			return requests === 1
-				? createSocketCloseResponse([
-						{ type: "response.created", response: { id: "resp_failed", status: "in_progress" } },
-					])
-				: completedCodexSse("codex recovered");
-		});
-
-		const result = await streamOpenAICodexResponses(codexModel, context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
-		expect(requests).toBe(2);
-		expect(result.stopReason).toBe("stop");
-		expect(result.content.find(block => block.type === "text")?.text).toBe("codex recovered");
-	});
-
-	it("retries Codex SSE when a socket close follows an empty opened block", async () => {
-		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		let requests = 0;
-		const fetchMock: FetchImpl = vi.fn(async () => {
-			requests++;
-			// First attempt opens a message block (emits text_start) but closes the
-			// socket before any output_text delta — replay-safe, must retry.
-			return requests === 1
-				? createSocketCloseResponse([
-						{
-							type: "response.output_item.added",
-							item: { type: "message", id: "msg_empty", role: "assistant", status: "in_progress", content: [] },
-						},
-						{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-					])
-				: completedCodexSse("codex recovered after empty block");
-		});
-
+		const stream = codex(
+			mockFetch(() => (++requests === 1 ? createSocketCloseResponse(openText) : completedResponsesSse(true))),
+		);
 		const events: string[] = [];
-		const stream = streamOpenAICodexResponses(codexModel, context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		});
 		for await (const event of stream) events.push(event.type);
 		const result = await stream.result();
-
 		expect(requests).toBe(2);
 		expect(result.stopReason).toBe("stop");
-		expect(result.content.find(block => block.type === "text")?.text).toBe("codex recovered after empty block");
-		// The abandoned attempt's text_start is balanced by a text_end before the
-		// replay: no orphaned block-start reaches the consumer.
+		expect(result.content.find(block => block.type === "text")?.text).toBe("recovered");
 		expect(events.filter(type => type === "text_start")).toHaveLength(
 			events.filter(type => type === "text_end").length,
 		);
 	});
 
-	it("does not retry Codex SSE after text output commits", async () => {
-		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+	it.each([
+		["text", "partial"],
+		["text", "  \n"],
+		["thinking", "deliberating"],
+	] as const)("does not retry Codex after emitting %s %j", async (type, delta) => {
+		const prefix =
+			type === "text"
+				? [...openText, textDelta(delta)]
+				: [
+						{ type: "response.output_item.added", item: { type: "reasoning", id: "rs_partial", summary: [] } },
+						{ type: "response.reasoning_text.delta", item_id: "rs_partial", delta },
+					];
 		let requests = 0;
-		const fetchMock: FetchImpl = vi.fn(async () => {
-			requests++;
-			return createSocketCloseResponse([
-				{
-					type: "response.output_item.added",
-					item: { type: "message", id: "msg_partial", role: "assistant", status: "in_progress", content: [] },
-				},
-				{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-				{ type: "response.output_text.delta", delta: "partial" },
-			]);
-		});
-
-		const result = await streamOpenAICodexResponses(codexModel, context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
+		const result = await codex(
+			mockFetch(() => {
+				requests++;
+				return createSocketCloseResponse(prefix);
+			}),
+		).result();
 		expect(requests).toBe(1);
 		expect(result.stopReason).toBe("error");
-		expect(result.content.find(block => block.type === "text")?.text).toBe("partial");
-	});
-
-	it("does not retry Codex SSE after a whitespace-only text delta commits", async () => {
-		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		let requests = 0;
-		const fetchMock: FetchImpl = vi.fn(async () => {
-			requests++;
-			// A whitespace-only delta still reached the consumer as text_delta;
-			// replaying would duplicate it, so the socket close must surface.
-			return createSocketCloseResponse([
-				{
-					type: "response.output_item.added",
-					item: { type: "message", id: "msg_ws", role: "assistant", status: "in_progress", content: [] },
-				},
-				{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-				{ type: "response.output_text.delta", delta: "  \n" },
-			]);
-		});
-
-		const result = await streamOpenAICodexResponses(codexModel, context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
-		expect(requests).toBe(1);
-		expect(result.stopReason).toBe("error");
-		expect(result.content.find(block => block.type === "text")?.text).toBe("  \n");
-	});
-
-	it("does not retry Codex SSE after thinking output commits", async () => {
-		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		let requests = 0;
-		const fetchMock: FetchImpl = vi.fn(async () => {
-			requests++;
-			// A reasoning delta already reached the consumer as thinking_delta;
-			// replaying would duplicate it, so the socket close must surface.
-			return createSocketCloseResponse([
-				{ type: "response.output_item.added", item: { type: "reasoning", id: "rs_partial", summary: [] } },
-				{ type: "response.reasoning_text.delta", item_id: "rs_partial", delta: "deliberating" },
-			]);
-		});
-
-		const result = await streamOpenAICodexResponses(codexModel, context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
-		expect(requests).toBe(1);
-		expect(result.stopReason).toBe("error");
-		expect(result.content.find(block => block.type === "thinking")?.thinking).toBe("deliberating");
+		expect(result.content).toContainEqual(
+			expect.objectContaining(type === "text" ? { type, text: delta } : { type, thinking: delta }),
+		);
 	});
 });

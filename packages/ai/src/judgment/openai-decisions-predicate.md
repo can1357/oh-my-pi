@@ -1,9 +1,9 @@
-{{{instructions}}}
-{{#if yes}}
+{{ instructions }}
+{% if yes %}
 
-True means: {{{yes}}}
-{{/if}}
-{{#if no}}
+True means: {{ yes }}
+{% endif %}
+{% if no %}
 
-False means: {{{no}}}
-{{/if}}
+False means: {{ no }}
+{% endif %}
