@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Read selected Finder files with `readMacFileUrlsFromClipboard()` and keep original Linux clipboard image encodings with `readImageFromClipboard({ preserveEncoding: true })`.
+
+### Changed
+
+- SVG and PDF previews can draw text on machines without installed fonts, and PDF extraction recognizes headings, lists, and tables from page layout.
+
 ### Fixed
 
 - Fixed `computer` letter shortcuts such as `ctrl+c` being refused on Wayland while a Russian, Greek, Hebrew or other non-Latin layout is active beside a Latin one ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz))
@@ -36,6 +44,10 @@
 - Fixed cancelled or timed-out macOS computer calls still pressing, raising or writing once a slow app answered ([#24382](https://github.com/can1357/oh-my-pi/pull/24382) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed macOS `el.press()` in Electron 35 to 44 apps reporting success while the page received nothing: it now sends the element's click ([#24426](https://github.com/can1357/oh-my-pi/pull/24426) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed macOS `el.click()` on a control scrolled out of view in a Chromium page reporting success after clicking nothing, or whatever was drawn at the view's edge: it is scrolled into view first ([#24426](https://github.com/can1357/oh-my-pi/pull/24426) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `computer` letter shortcuts such as `ctrl+c` on Wayland when a non-Latin keyboard layout is active and a Latin layout is also configured ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz)).
+- Sped up Linux accessibility queries with `ax()` and `find()`: reading a Chrome window takes about 15% less time, and reading a gedit window about 8% less ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
+- PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error when cancellation or a timeout occurs before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
+- Fixed built-in `pgrep` to include the calling host process when it matches and ancestors are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.15] - 2026-12-27
 

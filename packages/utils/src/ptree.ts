@@ -29,7 +29,8 @@ const SUBREAPER_KILL_POLL_MS = 5;
  */
 export function createLinuxSubreaperScript(libcCandidates: readonly string[] = ["libc.so.6", "libc.so"]): string {
 	return `
-import { dlopen, FFIType } from "bun:ffi";
+// Standalone script executed via bun -e: it cannot use static imports from the host module graph.
+const { dlopen, FFIType } = await import("bun:ffi");
 
 let libc;
 for (const soname of ${JSON.stringify(libcCandidates)}) {
