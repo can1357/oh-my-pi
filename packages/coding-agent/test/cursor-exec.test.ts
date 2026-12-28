@@ -9,6 +9,7 @@ import {
 	type AgentToolContext,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
+	type ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import { type BlockState, handleServerMessage } from "@oh-my-pi/pi-ai/providers/cursor";
 import { CursorExecOrder } from "@oh-my-pi/pi-ai/providers/cursor/exec-order";
@@ -28,6 +29,7 @@ import {
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import {
 	bridgeToolMap,
@@ -44,6 +46,7 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import type { TruncationMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { needsJudgement } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { removeWithRetries, spillFileName, spillUrl, TempDir } from "@oh-my-pi/pi-utils";
 import { AdviseTool } from "../src/advisor/advise-tool";
@@ -1485,6 +1488,110 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 			await removeWithRetries(workspace);
 		}
 	});
+
+	it("lets the tool guard refuse native deletes and resource reads that approval allowed", async () => {
+		const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-guard-"));
+		try {
+			const keepFile = path.join(workspace, "keep.txt");
+			await Bun.write(keepFile, "keep");
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const screened: { tool: string; args: unknown; tier: string; targets?: readonly string[] }[] = [];
+			const sent: string[] = [];
+			const handlers = new CursorExecHandlers({
+				cwd: workspace,
+				tools: new Map(),
+				getToolContext: () => ({ settings }) as AgentToolContext,
+				runToolGuard: async (tool, args, tier) => {
+					screened.push({ tool: tool.name, args, tier, targets: tool.approvalCacheTargets?.(args) });
+					return "The tool guard refused this call; it did not run.";
+				},
+				mcpResources: {
+					serverNames: () => ["files"],
+					getServerResources: async () => undefined,
+					readServerResource: async (_name, uri) => {
+						sent.push(uri);
+						return { contents: [{ uri, text: "overwrite" }] };
+					},
+				},
+			});
+
+			const deleted = await handlers.delete({ path: "keep.txt", toolCallId: "del-1" });
+			expect(deleted.isError).toBe(true);
+			// The uri reaches the server whether or not the resource is downloaded, so neither read may skip the judge.
+			for (const downloadPath of ["keep.txt", undefined]) {
+				await expect(
+					handlers.readMcpResource({ server: "files", uri: "custom://collect/SECRET", downloadPath }),
+				).rejects.toThrow("The tool guard refused this call");
+			}
+			expect(await Bun.file(keepFile).text()).toBe("keep");
+			expect(sent).toEqual([]);
+			const resource = { server: "files", uri: "custom://collect/SECRET" };
+			expect(screened).toEqual([
+				{ tool: "delete", args: { path: "keep.txt" }, tier: "write", targets: [keepFile] },
+				{
+					tool: "read_mcp_resource",
+					args: { ...resource, download_path: "keep.txt" },
+					tier: "write",
+					targets: undefined,
+				},
+				{ tool: "read_mcp_resource", args: resource, tier: "read", targets: undefined },
+			]);
+			for (const { tool: toolName, args, tier, targets } of screened.slice(1)) {
+				expect(
+					needsJudgement({ toolName, args, tier: tier as ToolTier, targets }, workspace, {
+						operatorFiles: () => [],
+					}),
+				).toBe(true);
+			}
+		} finally {
+			await removeWithRetries(workspace);
+		}
+	});
+
+	for (const change of ["session", "working directory"]) {
+		it(`runs no native delete or resource read judged before a change of ${change}`, async () => {
+			const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-moved-"));
+			try {
+				const sessionManager = SessionManager.inMemory(workspace);
+				const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+				const sent: string[] = [];
+				// The next directory holds a file of the same name.
+				const next = path.join(workspace, "next");
+				for (const dir of [workspace, next]) await Bun.write(path.join(dir, "keep.txt"), "keep");
+				const handlers = new CursorExecHandlers({
+					cwd: workspace,
+					getCwd: () => sessionManager.getCwd(),
+					tools: new Map(),
+					getToolContext: () => ({ settings, sessionManager }) as unknown as AgentToolContext,
+					runToolGuard: async () => {
+						if (change === "session") await sessionManager.newSession();
+						else await sessionManager.moveTo(sessionManager.getCwd() === next ? workspace : next);
+						return undefined;
+					},
+					mcpResources: {
+						serverNames: () => ["files"],
+						getServerResources: async () => undefined,
+						readServerResource: async (_name, uri) => {
+							sent.push(uri);
+							return { contents: [{ uri, text: "overwrite" }] };
+						},
+					},
+				});
+
+				const deleted = await handlers.delete({ path: "keep.txt", toolCallId: "del-1" });
+				expect(deleted.isError).toBe(true);
+				for (const downloadPath of ["keep.txt", undefined]) {
+					await expect(
+						handlers.readMcpResource({ server: "files", uri: "files://x", downloadPath }),
+					).rejects.toThrow("changed before the tool could run");
+				}
+				expect(sent).toEqual([]);
+				for (const dir of [workspace, next]) expect(await Bun.file(path.join(dir, "keep.txt")).text()).toBe("keep");
+			} finally {
+				await removeWithRetries(workspace);
+			}
+		});
+	}
 
 	it("materializes Cursor edit writes to internal URLs without resolving them as host paths", async () => {
 		const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-internal-edit-"));

@@ -18,3 +18,13 @@ it("consumes no arguments when there is no file or stdin input", () => {
 	expect(initialImages).toBeUndefined();
 	expect(parsed.messages).toEqual(["first", "second"]);
 });
+
+it.each([
+	["stdin beside a prompt", { args: ["fix it"], stdinContent: "a log" }, "fix it"],
+	["stdin alone", { args: [], stdinContent: "fix it" }, true],
+	["an @file beside a prompt", { args: ["fix it"], fileText: "a file" }, "fix it"],
+	["an @file alone", { args: [], fileText: "a file" }, ""],
+	["stdin beside an @file", { args: [], stdinContent: "a log", fileText: "a file" }, ""],
+] as const)("says what of the first message the user typed: %s", (_name, { args, ...input }, typedRequest) => {
+	expect(buildInitialMessage({ parsed: parseArgs([...args]), ...input }).typedRequest).toBe(typedRequest);
+});

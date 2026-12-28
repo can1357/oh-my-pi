@@ -56,6 +56,7 @@ async function deliveredText(streaming: boolean, delivery: Omit<IrcMessage, "id"
 	const received: AgentMessage[] = [];
 	const host = {
 		agent: { steer: (message: AgentMessage) => received.push(message) } as unknown as Agent,
+		sessionManager: { appendCustomEntry: () => "entry" },
 		isDisposed: () => false,
 		isStreaming: () => streaming,
 		planModeEnabled: () => false,

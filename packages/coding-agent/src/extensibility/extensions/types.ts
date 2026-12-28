@@ -1251,6 +1251,9 @@ export interface ExtensionContext {
 // `switchSession` and `reload`, which hooks must not call to avoid
 // deadlocking the agent loop.
 export interface ExtensionCommandContext extends ExtensionContext, SessionControlContext {
+	/** What of the command line the user typed: `true` for all of it, else only these words; absent when nothing says so. */
+	typedRequest?: string | true;
+
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
 
@@ -2814,8 +2817,13 @@ export type SendMessageHandler = <T = unknown>(
 	 * an internal continuation without surfacing the message in the editable pending queue.
 	 * `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight
 	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn regardless of `triggerTurn` (plan mode folds into context).
+	 * `fromExtension` is the loader's mark that an extension, not omp, sends the message.
 	 */
-	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
+	options?: {
+		triggerTurn?: boolean;
+		deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+		fromExtension?: boolean;
+	},
 ) => void;
 
 /** `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool

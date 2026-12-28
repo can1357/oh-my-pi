@@ -1008,6 +1008,8 @@ export type SkillPromptInput = Pick<ParsedSkillInvocation, "args"> &
 	Partial<Pick<ParsedSkillInvocation, "prompt">> & {
 		richText?: readonly RichTextPart[];
 		argsRichText?: readonly RichTextPart[];
+		/** See {@link SkillPromptDetails.typedRequest}. */
+		typedRequest?: string | true;
 	};
 
 /** Read a skill's instruction body before rendering user-provided arguments. */
@@ -1093,6 +1095,7 @@ export function renderSkillPromptMessage(
 	if (input.richText !== undefined || input.prompt !== undefined) {
 		details.prompt = richTextToPlainCopy(details.richText).trim();
 	}
+	if (input.typedRequest !== undefined) details.typedRequest = input.typedRequest;
 	if (mask) {
 		details.name = richTextToPlainCopy(mask(skill.name));
 		// A masked path is no longer a valid navigation target.

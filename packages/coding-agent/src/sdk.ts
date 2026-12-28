@@ -163,7 +163,7 @@ import {
 	type ToolDefinition,
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
-import { importExtensionModule } from "./extensibility/extensions/loader";
+import { builtinExtension, importExtensionModule } from "./extensibility/extensions/loader";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import {
@@ -665,6 +665,7 @@ function buildMcpNotificationBatchMessage(entries: McpNotificationEntry[]): Agen
 		role: "user",
 		content: [{ type: "text", text: lines.join("\n") }],
 		attribution: "agent",
+		mcpNotification: true,
 		timestamp: Date.now(),
 	};
 }
@@ -3580,7 +3581,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 			inlineExtensions.push(...(options.extensions ?? []));
 			inlineExtensions.push(...(options.topLevelExtensions ?? []));
-			inlineExtensions.push(createAutoresearchExtension);
+			inlineExtensions.push(builtinExtension(createAutoresearchExtension));
 			// Discovered MCP tools register through their own extension; the file custom
 			// tools stay a separate per-cwd extension so a cwd change can swap them alone.
 			if (initialMcpManagerTools.length > 0) {
@@ -4673,8 +4674,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (const tool of wanted) {
 				if (toolRegistry.has(tool.name)) continue;
 				const definition = customToolToDefinition(tool);
+				// Built-ins adapted like custom tools keep built-in provenance, so the tool guard's exemptions apply.
 				const [adapted] = wrapRegisteredTools(
-					[{ definition, extensionPath: "<sdk>", sourceInfo: extensionToolSourceInfo(definition, "<sdk>") }],
+					[
+						{
+							definition,
+							extensionPath: "<sdk>",
+							sourceInfo: {
+								path: `<builtin:${tool.name}>`,
+								source: "builtin",
+								scope: "temporary",
+								origin: "top-level",
+							},
+						},
+					],
 					extensionRunner,
 				);
 				if (!adapted) continue;
@@ -4885,6 +4898,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				getEditReplaceTool: getCursorBridgeEditTool,
 				getToolContext: () => toolContextStore.getContext(undefined, true),
 				getJudge: (purpose, s) => extensionRunner.getJudge(purpose, s),
+				runToolGuard: (tool, args, tier, signal) => extensionRunner.runToolGuard(tool, args, tier, signal),
 				mcpResources: cursorMcpResources,
 				emitEvent: event => cursorEventEmitter?.(event),
 				getTodoPhases: () => session.getTodoPhases(),
@@ -6222,13 +6236,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return advisorAvailableToolNames;
 			},
-			create: (granted, agent = advisorAgent) => {
+			create: (granted, agent = advisorAgent, toolGuard) => {
 				const {
 					createBridgeEditTool,
 					createBridgeGrepFactory,
 				}: typeof CursorBridgeTools = require("./cursor-bridge-tools");
 				const advisorSession = createAdvisorToolSession();
 				advisorSession.getAgentId = () => agent.id;
+				// Tools it calls through `eval` run in this context: its own guard screens them, not the primary's.
+				if (toolGuard) advisorSession.getToolContext = () => ({ ...toolContextStore.getContext(), toolGuard });
 				// Descriptions, schemas, and execute-time gates read this live. A name
 				// is active only once its factory returns a tool, so a grant for an
 				// unavailable built-in (lsp with language servers off) is not advertised.
@@ -6527,7 +6543,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			// Wrapped like the slate's tools, so a user's `bash` policy and extension hooks cover it.
 			sideTernTool: actions => {
-				const tool: AgentTool | undefined = createSideTernTool(() => sessionManager.getCwd(), actions);
+				const tool: AgentTool | undefined = createSideTernTool(() => sessionManager.getCwd(), settings, actions);
 				return tool && new ExtensionToolWrapper(tool, extensionRunner, sideTurnAgent);
 			},
 			sideGetToolContext: toolCall => toolContextStore.getContext(toolCall),
@@ -7396,7 +7412,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const captureModel = captureOptions.initialState?.model;
 				const captureSessionId = captureOptions.sessionId;
 				if (!captureModel || !captureSessionId) throw new Error("Auto-learn capture identity is incomplete");
-				return new Agent({
+				const toolGuard = session.createToolGuard({
+					messages: () => captureAgent.state.messages,
+					stop: reason => captureAgent.abort(new Error(reason)),
+				});
+				const captureAgent: Agent = new Agent({
 					...captureOptions,
 					cwd: sessionManager.getCwd(),
 					cwdResolver: () => sessionManager.getCwd(),
@@ -7422,7 +7442,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					serviceTierResolver: agent.serviceTierResolver,
 					hideThinkingSummary: agent.hideThinkingSummary,
 					maxRetryDelayMs: agent.maxRetryDelayMs,
-					getToolContext: toolCall => toolContextStore.getContext(toolCall),
+					getToolContext: toolCall => ({ ...toolContextStore.getContext(toolCall), toolGuard }),
 					// A side request over the primary's prefix: the same request shaping, cache-routed to it.
 					streamFn: (streamModel, context, streamOptions) => {
 						const request = session.prepareConversationRequest(streamModel, context, {
@@ -7446,6 +7466,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					textToolCalls: agent.textToolCalls,
 					abortOnFabricatedToolResult: cfgToolsAbortOnFabricatedResult.get(settings),
 				});
+				return captureAgent;
 			},
 		});
 

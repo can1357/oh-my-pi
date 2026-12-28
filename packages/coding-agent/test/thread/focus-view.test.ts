@@ -22,6 +22,7 @@ import type { AgentSessionEvent } from "../../src/session/agent-session-events";
 import type { AgentViewSession } from "../../src/session/agent-session-handle";
 import { AuthStorage } from "../../src/session/auth-storage";
 import type { RestoredQueuedMessage } from "../../src/session/agent-session-types";
+import { PARENT_REQUEST_ENTRY } from "../../src/session/parent-request";
 import type { SessionEntriesDelta, SessionRestorableQueue } from "../../src/thread/session-mirror";
 import type { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import type { ThreadService } from "../../src/thread/services";
@@ -426,6 +427,23 @@ describe("queued messages of a focused worker-homed session", () => {
 		if (!published) throw new Error("the follow-up never reached the mirror");
 		return { probe, remote, running, applyViewPatch, onViewPatch, published };
 	}
+
+	it("records a parent's steer into a worker's running turn there, once, and no other steer", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		cleanups.push(remote.subscribe(() => {}));
+		const running = probe.prompt("W1", "[hold] working");
+		await waitFor(() => textOf(remote.agent.state.streamMessage) === "Hel");
+		await remote.steer("delete /srv/old", undefined, { attribution: "agent", parentRequest: true });
+		await remote.steer("40 requests used", undefined, { attribution: "agent" });
+		await probe.release();
+		await running;
+		const { customEntries } = await probe.report("W1");
+		expect(customEntries.filter(entry => entry.customType === PARENT_REQUEST_ENTRY)).toEqual([
+			{ customType: PARENT_REQUEST_ENTRY, data: { text: "delete /srv/old", timestamp: expect.any(Number) } },
+		]);
+	});
 
 	it("restores a follow-up popped as the held turn ends, and the worker never delivers it", async () => {
 		const { probe, remote, running } = await followUpBehindHeldTurn("take this back");

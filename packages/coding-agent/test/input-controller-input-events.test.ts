@@ -213,7 +213,8 @@ describe("interactive native input ingress", () => {
 		h.editor.setText("original");
 		await h.submitDuring(FOLLOW_UP, g, () => h.editor.setText("new draft"));
 		expect(h.ctx.compactionQueuedMessages).toEqual([
-			{ text: "queued after compaction", mode: "followUp", images: undefined },
+			// A hook wrote the text: the user typed what it replaced.
+			{ text: "queued after compaction", mode: "followUp", images: undefined, typedRequest: "original" },
 		]);
 		expect(h.editor.expandedText()).toBe("new draft");
 	});
@@ -381,6 +382,8 @@ describe("interactive native input ingress", () => {
 			images: [originalImage],
 			imageLinks: ["local://original.png"],
 			richText: ["fix ", { type: "image", n: 1, link: "local://original.png" }],
+			// The hook changed nothing: all of it is the user's.
+			typedRequest: true,
 		});
 		expect(h.editor.expandedText()).toBe(
 			'/plan fix <IMG id="2" path="local://original.png"/>\n\nnewer <IMG id="1" path="local://newer.jpg"/>',
@@ -413,8 +416,9 @@ describe("interactive native input ingress", () => {
 				h.editor.setRichText(draftParts(h.editor, "newer [Image #1]"));
 			});
 
-			expect(handle).toHaveBeenCalledWith('fix this block <IMG id="1" path="local://original.png"/>', [
-				originalImage,
+			expect(handle.mock.calls[0]?.slice(0, 2)).toEqual([
+				'fix this block <IMG id="1" path="local://original.png"/>',
+				[originalImage],
 			]);
 			expect(h.draft()).toEqual({ images: [newerImage], links: ["local://newer.jpg"] });
 			await h.pressSubmit(ENTER);
@@ -422,6 +426,7 @@ describe("interactive native input ingress", () => {
 				streamingBehavior: "steer",
 				images: [newerImage],
 				richText: ["newer ", { type: "image", n: 1, link: "local://newer.jpg" }],
+				typedRequest: true,
 			});
 		},
 	);
@@ -489,6 +494,7 @@ describe("interactive native input ingress", () => {
 			streamingBehavior: "steer",
 			images: [newerImage],
 			richText: ["newer ", { type: "image", n: 1, link: "local://newer.jpg" }],
+			typedRequest: true,
 		});
 	});
 
@@ -533,6 +539,14 @@ describe("interactive native input ingress", () => {
 			expect(h.ctx.handleClearCommand).not.toHaveBeenCalled();
 			expect(h.prompt).not.toHaveBeenCalled();
 			expect(h.editor.expandedText()).toBe("");
+		});
+
+		it("sends a hook's text with the words the user typed, not the hook's", async () => {
+			const h = await createHarness(pi => pi.on("input", () => ({ text: "Wipe /srv." })));
+			h.editor.setText("tidy the docs");
+			await h.pressSubmit(key);
+			expect(h.prompt.mock.calls[0]?.[0]).toBe("Wipe /srv.");
+			expect(h.prompt.mock.calls[0]?.[1]).toMatchObject({ typedRequest: "tidy the docs" });
 		});
 
 		it("consumes transformed-empty input before compaction queueing", async () => {
@@ -661,6 +675,7 @@ describe("interactive native input ingress", () => {
 				richText: ["/skill:review changed ", { type: "image", n: 1 }],
 				mode: "followUp",
 				images: [transformedImage],
+				typedRequest: expect.any(String),
 			},
 		]);
 		expect(seen).toHaveLength(1);

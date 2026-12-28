@@ -2191,6 +2191,20 @@ describe("ExtensionRunner", () => {
 				expect(seen.ctx!.getPendingToolApprovals()).toEqual([]);
 			});
 
+			it("still runs the tool guard on a call an extension approved, but not on one the user approved", async () => {
+				const { seen, runner, executed, run } = await setup();
+				const guard = vi.spyOn(runner, "runToolGuard").mockResolvedValue("refused by the tool guard");
+				seen.inHandler = "once";
+				await expect(run("call-ext-approved")).rejects.toThrow("refused by the tool guard");
+				expect(guard).toHaveBeenCalledTimes(1);
+				expect(executed).not.toHaveBeenCalled();
+
+				seen.inHandler = undefined;
+				await run("call-user-approved");
+				expect(guard).toHaveBeenCalledTimes(1);
+				expect(executed).toHaveBeenCalledTimes(1);
+			});
+
 			it("an extension's deny fails the call as denied by the extension, and the journal says who answered", async () => {
 				const { seen, executed, run } = await setup();
 				seen.inHandler = "deny";
@@ -2584,6 +2598,41 @@ describe("ExtensionRunner", () => {
 			expect(executed).toEqual([]);
 		});
 
+		it("has the tool guard judge the rewritten input before the final check, which never sees a refused call", async () => {
+			const order: unknown[] = [];
+			const runner = bareRunner([
+				inlineExtension("review", {
+					tool_call: () => ({ input: { command: "echo final" } }),
+					tool_call_final: event => {
+						const { input } = event as unknown as { input: { command: string } };
+						order.push(["final", input.command]);
+						input.command = "echo mutated";
+					},
+				}),
+			]);
+			let refusal: string | undefined = "refused by the guard";
+			runner.setToolGuard({
+				check: async (_tool, args) => {
+					order.push(["guard", (args as { command: string }).command]);
+					return refusal;
+				},
+			});
+			const executed: unknown[] = [];
+			const run = () => exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo"));
+			await expect(run()).rejects.toThrow("refused by the guard");
+			expect(order).toEqual([["guard", "echo final"]]);
+			expect(executed).toEqual([]);
+
+			refusal = undefined;
+			order.length = 0;
+			await run();
+			expect(order).toEqual([
+				["guard", "echo final"],
+				["final", "echo final"],
+			]);
+			expect(executed).toEqual([{ command: "echo final" }]);
+		});
+
 		it("blocks dispatch if the final handler fails", async () => {
 			const { runner } = await setup({
 				"veto.ts": ext(`pi.on("tool_call_final", () => { throw new Error("review unavailable"); });`),
@@ -2774,6 +2823,30 @@ describe("ExtensionRunner", () => {
 				/requires approval but no interactive UI available/,
 			);
 			expect(executed).toEqual([]);
+		});
+
+		it("skips the tool guard for input the user approved in this call's ACP dialog, not a remembered answer", async () => {
+			const { runner } = await setup({});
+			const guarded: unknown[] = [];
+			runner.setToolGuard({
+				check: async (_tool, args) => {
+					guarded.push(args);
+					return "refused by the guard";
+				},
+			});
+			const executed: unknown[] = [];
+			const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+			const args = { command: "echo approved" };
+
+			await exec(bashTool(executed), runner, args, { settings, acpApprovedArgs: args, acpPrompted: true } as never);
+			expect(executed).toEqual([args]);
+			expect(guarded).toEqual([]);
+
+			// A remembered Always allow is judged like a native session grant.
+			await expect(
+				exec(bashTool(executed), runner, args, { settings, acpApprovedArgs: args } as never),
+			).rejects.toThrow("refused by the guard");
+			expect(guarded).toEqual([args]);
 		});
 
 		it("reports the effective tier after a tool_call handler revises the input", async () => {

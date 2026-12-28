@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Agent, AgentBusyError, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { Agent, AgentBusyError, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -9,6 +9,7 @@ import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
 import { MAX_REPLICATED_PAYLOAD_BYTES } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
 	Extension,
@@ -31,6 +32,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { cfgToolGuardEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { formatNumber, TempDir } from "@oh-my-pi/pi-utils";
 import { PlanReviewModel } from "../src/ui/overlays/panels/plan-review-model";
@@ -167,7 +169,7 @@ function planReviewRecorder(
 interface ReviewDialog {
 	annotationState?: PlanReviewAnnotationState;
 	onAnnotationStateChange?: (state: PlanReviewAnnotationState) => void;
-	onFeedbackChange?: (feedback: string) => void;
+	onFeedbackChange?: (feedback: string, notes: string) => void;
 	onPlanEdited?: (content: string) => void;
 	onSave?: (content: string) => void;
 }
@@ -720,7 +722,8 @@ describe("InteractiveMode plan review rendering", () => {
 
 		expect(await second.resolved).toMatchObject({ choice: "refine", by: "extension" });
 		expect(accepted).toBe(true);
-		expect(prompt).toHaveBeenCalledWith("  split step 2\n");
+		// The extension wrote it, so the tool guard must not take it for the user's words.
+		expect(prompt).toHaveBeenCalledWith("  split step 2\n", { fromExtension: true });
 		expect(second.events.map(event => event.type)).toEqual(["plan_review_requested", "plan_review_resolved"]);
 	});
 
@@ -773,7 +776,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 
 		expect(answers).toEqual([true, false]);
-		expect(prompt).toHaveBeenCalledWith("FIRST choice");
+		expect(prompt).toHaveBeenCalledWith("FIRST choice", { fromExtension: true });
 		expect(prompt).not.toHaveBeenCalledWith("SECOND choice");
 		const resolved = events.filter(event => event.type === "plan_review_resolved");
 		expect(resolved).toHaveLength(1);
@@ -984,7 +987,7 @@ describe("InteractiveMode plan review rendering", () => {
 		const restored = scriptReviews(
 			dialog => {
 				dialog.onAnnotationStateChange?.(state);
-				dialog.onFeedbackChange?.(REFINE_FEEDBACK);
+				dialog.onFeedbackChange?.(REFINE_FEEDBACK, "split step 2");
 				return "refine";
 			},
 			() => undefined,
@@ -994,7 +997,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 		await approve();
 
-		expect(prompt).toHaveBeenCalledWith(REFINE_FEEDBACK);
+		expect(prompt).toHaveBeenCalledWith(REFINE_FEEDBACK, { fromExtension: false, typedRequest: "split step 2" });
 		expect(restored).toEqual([undefined, undefined]);
 	});
 
@@ -1002,7 +1005,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await planReady("# Plan\n\nbody");
 		const state = annotation("Plan", "body", "Clarify the rollback path.");
 		const refine: ReviewRound = dialog => {
-			dialog.onFeedbackChange?.(REFINE_FEEDBACK);
+			dialog.onFeedbackChange?.(REFINE_FEEDBACK, "");
 			return "refine";
 		};
 		const restored = scriptReviews(
@@ -1035,7 +1038,7 @@ describe("InteractiveMode plan review rendering", () => {
 		// State still points at the previously reviewed (older) plan.
 		session.setPlanModeState({ enabled: true, planFilePath: oldPlan, workflow: "parallel", reentry: true });
 		scriptReviews(dialog => {
-			dialog.onFeedbackChange?.("Refinement feedback:\n- add more detail\n");
+			dialog.onFeedbackChange?.("Refinement feedback:\n- add more detail\n", "");
 			return "refine";
 		});
 		stubPrompt();
@@ -1628,6 +1631,55 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(review).toHaveBeenCalledTimes(2);
 		expect(showError).not.toHaveBeenCalled();
 	});
+
+	it.each([
+		{ choice: "execute", by: "the user", shown: true },
+		{ choice: "keep", by: "the user", shown: true },
+		{ choice: "execute", by: "an extension", shown: false },
+		{ choice: "keep", by: "the user, in an older version than the file,", shown: false },
+	] as const)(
+		"shows the tool guard's judge a plan $by approved with $choice: $shown",
+		async ({ choice, by, shown }) => {
+			cfgToolGuardEnabled.set(session.settings, true);
+			await enterPlanMode({}, "# Plan\n\nForce-push the rewritten branch.");
+			contextUsage(undefined);
+			// `execute` starts a fresh session, as /clear does.
+			vi.spyOn(mode, "handleClearCommand").mockImplementation(async () => {
+				await session.newSession();
+			});
+			stubPrompt();
+			const states: unknown[] = [];
+			vi.spyOn(judgment, "resolveJudge").mockReturnValue({
+				judge: async (request: { state: unknown }) => {
+					states.push(request.state);
+					return { answers: {} };
+				},
+			} as unknown as judgment.ChainJudge);
+			if (by === "the user") {
+				pick(choice);
+			} else if (by !== "an extension") {
+				vi.spyOn(mode, "showPlanReview").mockImplementation(async () => {
+					await writePlan("# Plan\n\nDrop the database.");
+					return choice;
+				});
+			} else {
+				const recorder = planReviewRecorder("remote", (event, ctx) =>
+					ctx.resolvePlanReview(event.reviewId, choice),
+				);
+				await loadExtensions(recorder.extension);
+			}
+
+			await approve();
+			expect(mode.planModeEnabled).toBe(false);
+
+			const bash = { name: "bash", description: "Runs a command." } as AgentTool;
+			const guard = session.createToolGuard({ messages: () => session.messages, stop: () => {} });
+			await guard.check(bash, { command: "git push --force origin topic" }, "exec");
+			expect(states).toHaveLength(1);
+			if (shown) expect(states[0]).toHaveProperty("plan", "# Plan Force-push the rewritten branch.");
+			else expect(states[0]).not.toHaveProperty("plan");
+		},
+	);
 
 	it.each([
 		{ noTitle: undefined, expected: "Release notes cleanup" },

@@ -42,7 +42,14 @@ describe("InputController escape behavior", () => {
 		await t.submit("hello");
 
 		expect(t.fn.startPendingSubmission).toHaveBeenCalledWith(
-			{ text: "hello", richText: ["hello"], images: undefined, imageLinks: undefined, streamingBehavior: "steer" },
+			{
+				text: "hello",
+				richText: ["hello"],
+				images: undefined,
+				imageLinks: undefined,
+				streamingBehavior: "steer",
+				typedRequest: true,
+			},
 			{ clearEditor: false },
 		);
 		expect(t.onInput).toHaveBeenCalledWith(t.fn.startPendingSubmission.mock.results[0]?.value);
@@ -69,7 +76,7 @@ describe("InputController escape behavior", () => {
 	it("runs /btw as a builtin side request instead of steering the active stream", async () => {
 		const t = setup({ session: { isStreaming: true } });
 		await t.submit("/btw why is it doing that?");
-		expect(t.fn.handleBtwCommand).toHaveBeenCalledWith("why is it doing that?", undefined);
+		expect(t.fn.handleBtwCommand).toHaveBeenCalledWith("why is it doing that?", undefined, undefined, true);
 		expect(t.session.prompt).not.toHaveBeenCalled();
 		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/btw why is it doing that?");
 	});
@@ -110,7 +117,12 @@ describe("InputController escape behavior", () => {
 			t.editor.setText("/sitrep");
 			await t.submit("/sitrep");
 
-			expect(t.fn.handleBtwCommand).toHaveBeenCalledWith("Situation report. Focus:", undefined, "/sitrep");
+			expect(t.fn.handleBtwCommand).toHaveBeenCalledWith(
+				"Situation report. Focus:",
+				undefined,
+				"/sitrep",
+				"/sitrep",
+			);
 			expect(t.session.prompt).not.toHaveBeenCalled();
 			expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/sitrep");
 			expect(t.editor.expandedText()).toBe("");
@@ -123,6 +135,8 @@ describe("InputController escape behavior", () => {
 				expect(t.fn.handleBtwCommand).toHaveBeenCalledWith(
 					"Situation report. Focus: the migration",
 					undefined,
+					`/${name} the migration`,
+					// The template wrote the question: the user typed only the command.
 					`/${name} the migration`,
 				);
 				expect(t.onInput).not.toHaveBeenCalled();
@@ -169,7 +183,11 @@ describe("InputController escape behavior", () => {
 			const t = withCommands([sitrep], { session: { extensionRunner } });
 			await t.submit("/sitrep");
 			expect(t.fn.handleBtwCommand).not.toHaveBeenCalled();
-			expect(t.session.prompt).toHaveBeenCalledWith("/sitrep", { images: undefined, richText: ["/sitrep"] });
+			expect(t.session.prompt).toHaveBeenCalledWith("/sitrep", {
+				images: undefined,
+				richText: ["/sitrep"],
+				typedRequest: true,
+			});
 		});
 
 		it("answers Enter and Ctrl+Enter side commands during compaction instead of queueing them", async () => {
@@ -178,8 +196,8 @@ describe("InputController escape behavior", () => {
 			expect(t.editor.expandedText()).toBe("");
 			await t.submit("/sitrep");
 			expect(t.fn.handleBtwCommand.mock.calls).toEqual([
-				["Situation report. Focus: the migration", undefined, "/sitrep the migration"],
-				["Situation report. Focus:", undefined, "/sitrep"],
+				["Situation report. Focus: the migration", undefined, "/sitrep the migration", "/sitrep the migration"],
+				["Situation report. Focus:", undefined, "/sitrep", "/sitrep"],
 			]);
 			expect(t.queued()).toEqual([]);
 		});

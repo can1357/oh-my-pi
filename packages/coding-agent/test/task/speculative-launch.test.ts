@@ -270,8 +270,8 @@ describe("discarded speculative launch", () => {
 describe("speculative launch authorization", () => {
 	it("allows launches only under auto-allow approval without lifecycle handlers", async () => {
 		const launch = { tool: { name: "task", approval: "exec" as const }, toolCall, args: { context: "ctx" } };
-		const authorize = (approvalMode: string, handler?: string) => {
-			const settings = Settings.isolated({ "tools.approvalMode": approvalMode });
+		const authorize = (approvalMode: string, handler?: string, guard = false) => {
+			const settings = Settings.isolated({ "tools.approvalMode": approvalMode, "tools.guard.enabled": guard });
 			const session = {
 				cwd: "/tmp",
 				hasUI: false,
@@ -288,5 +288,7 @@ describe("speculative launch authorization", () => {
 		expect(await authorize("yolo", "tool_call")).toMatchObject({ allowed: false });
 		expect(await authorize("yolo", "tool_call_final")).toMatchObject({ allowed: false });
 		expect(await authorize("always-ask")).toMatchObject({ allowed: false });
+		// The tool guard judges the parent call only once it has streamed whole: no child may start before.
+		expect(await authorize("yolo", undefined, true)).toMatchObject({ allowed: false, reason: "tool guard enabled" });
 	});
 });

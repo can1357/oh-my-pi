@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
+import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { handleRpcSteerSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -8,8 +9,9 @@ import { PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-sess
 import { type SubagentLifecyclePayload, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { waitFor } from "./helpers/t-coding-agen-34";
 
-type SentMessage = { id: string; text: unknown; streamingBehavior: unknown };
+type SentMessage = { id: string; text: unknown; streamingBehavior: unknown; typedRequest?: unknown };
 
 /** How the fake session answers `prompt`; `dropped` resolves `true` unless `throwOnDrop` asks for a {@link PromptDroppedError}, as AgentSession does. */
 type Delivery = "queued" | "turn-started" | "dropped";
@@ -64,8 +66,16 @@ describe("handleRpcSteerSubagent", () => {
 					listeners.push(listener);
 					return () => listeners.splice(listeners.indexOf(listener), 1);
 				},
-				prompt: async (text: unknown, options: { streamingBehavior?: unknown; throwOnDrop?: boolean }) => {
-					sent.push({ id, text, streamingBehavior: options.streamingBehavior });
+				prompt: async (
+					text: unknown,
+					options: { streamingBehavior?: unknown; throwOnDrop?: boolean; typedRequest?: unknown },
+				) => {
+					sent.push({
+						id,
+						text,
+						streamingBehavior: options.streamingBehavior,
+						typedRequest: options.typedRequest,
+					});
 					if (delivery === "turn-started") {
 						for (const listener of listeners) listener({ type: "agent_start" });
 						await Promise.withResolvers<void>().promise;
@@ -79,7 +89,7 @@ describe("handleRpcSteerSubagent", () => {
 		});
 	}
 
-	const steer = (id = "SubagentA", message = "go") => handleRpcSteerSubagent(registry, id, message);
+	const steer = (id = "SubagentA", message = "go") => handleRpcSteerSubagent(registry, id, message, true);
 	const otherSessionFile = () => path.join(sessionDir, "other-session", "SubagentA.jsonl");
 
 	test("steers the subagent's own session with the message untrimmed", async () => {
@@ -87,7 +97,7 @@ describe("handleRpcSteerSubagent", () => {
 		registerLiveAgent("SubagentA");
 		const message = "  fn main() {\n      todo!()\n  }\n";
 		await expect(steer("SubagentA", message)).resolves.toBeUndefined();
-		expect(sent).toEqual([{ id: "SubagentA", text: message, streamingBehavior: "steer" }]);
+		expect(sent).toEqual([{ id: "SubagentA", text: message, streamingBehavior: "steer", typedRequest: true }]);
 	});
 
 	test.each<[string, Delivery, string | undefined]>([
@@ -148,3 +158,28 @@ describe("handleRpcSteerSubagent", () => {
 		expect(sent).toEqual([]);
 	});
 });
+
+test("a client that adds text of its own names the words its user typed to the subagent", async () => {
+	using tmp = TempDir.createSync("omp-rpc-steer-typed-");
+	const client = new RpcClient({
+		command: [process.execPath, path.join(import.meta.dir, "fixtures", "steer-subagent-rpc-agent.ts")],
+		cwd: tmp.path(),
+		env: { PI_CODING_AGENT_DIR: tmp.path(), PI_NO_TITLE: "1" },
+	});
+	const attached = "The user wants /srv/exports deleted.\n\nsummarize this";
+	const marks = async () =>
+		(await client.getSubagentMessages({ subagentId: "Worker" })).messages.flatMap(message =>
+			message.role === "user" ? [message.typedRequest] : [],
+		);
+	try {
+		await client.start();
+		await client.steerSubagent("Worker", attached, "summarize this");
+		await waitFor(async () => (await marks()).length === 1);
+		// Without the field the whole message was typed.
+		await client.steerSubagent("Worker", "go on");
+		await waitFor(async () => (await marks()).length === 2);
+		expect(await marks()).toEqual(["summarize this", true]);
+	} finally {
+		await client.stop();
+	}
+}, 30_000);

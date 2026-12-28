@@ -177,6 +177,15 @@ describe("submitInteractiveInput", () => {
 			}),
 			expect.objectContaining({ streamingBehavior: "followUp" }),
 		);
+		// This input came without a mark, so the skill prompt has none either; a marked one passes it on.
+		const mark = (calls: unknown[][]) =>
+			(calls[0]![0] as { details: { typedRequest?: unknown } }).details.typedRequest;
+		expect(mark(session.promptCustomMessage.mock.calls)).toBeUndefined();
+		const marked = await submit(
+			{ text: "/skill:recap what changed", typedRequest: true },
+			createMode({ skillCommands: new Map([["skill:recap", skill]]) }),
+		);
+		expect(mark(marked.session.promptCustomMessage.mock.calls)).toBe(true);
 		// The row paints before the awaited dispatch, so a slow preflight does not
 		// leave a loop iteration invisible (issue #8895).
 		expect(mode.renderOptimisticSkillMessage).toHaveBeenCalledWith(

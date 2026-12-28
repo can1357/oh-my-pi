@@ -58,6 +58,7 @@ import type {
 import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
 import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
 import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
+import { draftRequest, flatRequest, handedOnRequest } from "../session/typed-request";
 import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
 import { cfgGoalEnabled } from "../goals/settings";
@@ -402,7 +403,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 
 			// `/plan <task>` plans that task once plan mode is on.
-			if (args !== "" && verb !== "on" && verb !== "off") return { prompt: args };
+			if (args !== "" && verb !== "on" && verb !== "off") return { prompt: args, typedRequest: true };
 			await runtime.output(enable ? "Plan mode on." : "Plan mode off.");
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePlanModeCommand(prompt, input)),
@@ -478,7 +479,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return usage(errorMessage(error), runtime);
 			}
 			if (result.message) await runtime.output(result.message);
-			if (result.prompt) return { prompt: result.prompt };
+			if (result.prompt) return { prompt: result.prompt, typedRequest: true };
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGoalModeCommand(prompt, input)),
 	},
@@ -493,7 +494,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handle: async (command, runtime) => {
 			if (!runtime.startGuidedGoal) return usage("Goal mode is not available in this mode.", runtime);
 			try {
-				return { prompt: await runtime.startGuidedGoal(command.args) };
+				return { prompt: await runtime.startGuidedGoal(command.args), typedRequest: command.args.trim() };
 			} catch (error) {
 				return usage(errorMessage(error), runtime);
 			}
@@ -529,14 +530,16 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const result = runtime.runLoopCommand(command.args);
 			if ("error" in result) return usage(result.error, runtime);
 			if (result.message) await runtime.output(result.message);
-			if (result.prompt) return { prompt: result.prompt };
+			if (result.prompt) return { prompt: result.prompt, typedRequest: true };
 		},
 		handleTui: async (command, runtime) => {
-			const prompt = await runtime.ctx.handleLoopCommand(command.args);
+			const { ctx, input } = runtime;
+			const typedRequest = flatRequest(input?.typedRequest, input?.richText, ctx.session.obfuscator);
+			const prompt = await ctx.handleLoopCommand(command.args, typedRequest);
 			clearSubmittedText(runtime);
 			// Surface any inline prompt so the dispatcher returns it and the normal
 			// submit flow runs the first loop iteration (recording it as the loop prompt).
-			if (prompt) return { prompt };
+			if (prompt) return { prompt, typedRequest: true };
 		},
 	},
 	{
@@ -549,6 +552,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			await runtime.ctx.handleQueueCommand(
 				command.args,
 				runtime.draftDetached ? { ...runtime.input, text: command.text } : undefined,
+				runtime.input?.typedRequest,
 			);
 		},
 	},
@@ -747,7 +751,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handle: (command, runtime) => {
 			const armed = prepareRatchet(runtime.session, command.args);
 			if ("error" in armed) return usage(armed.error, runtime);
-			return { prompt: armed.kickoff };
+			return { prompt: armed.kickoff, typedRequest: command.args.trim() };
 		},
 		handleTui: async (command, runtime) => {
 			const { session } = runtime.ctx;
@@ -760,15 +764,21 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			// Same delivery as /guided-goal: the kickoff is a hidden developer message queued behind
 			// any in-flight run; the agent's batched `ask` is the first thing the user sees.
 			const images = runtime.input?.images?.length ? runtime.input.images : undefined;
+			const richText = stripDraftPrefix(runtime.input?.richText, command.text.length - command.args.length);
+			const typedRequest = handedOnRequest(
+				runtime.input?.typedRequest,
+				draftRequest(command.args.trim(), richText, session.obfuscator),
+			);
+			const options = { synthetic: true, typedRequest };
 			if (session.isStreaming) {
-				await session.followUp(armed.kickoff, images, { synthetic: true });
+				await session.followUp(armed.kickoff, images, options);
 				return;
 			}
 			try {
-				await session.prompt(armed.kickoff, images ? { synthetic: true, images } : { synthetic: true });
+				await session.prompt(armed.kickoff, images ? { ...options, images } : options);
 			} catch (error) {
 				if (!(error instanceof AgentBusyError)) throw error;
-				await session.followUp(armed.kickoff, images, { synthetic: true });
+				await session.followUp(armed.kickoff, images, options);
 			}
 		},
 	},

@@ -881,12 +881,12 @@ export class LiveSessionController {
 						break;
 					}
 					case "steer": {
-						await this.#session.steer(control.text);
+						await this.#session.steer(control.text, undefined, { liveControl: true });
 						output = `Steered the running task: ${control.text}`;
 						break;
 					}
 					case "follow_up": {
-						await this.#session.followUp(control.text);
+						await this.#session.followUp(control.text, undefined, { liveControl: true });
 						output = `Queued follow-up after current task: ${control.text}`;
 						break;
 					}

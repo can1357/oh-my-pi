@@ -80,6 +80,7 @@ import { loadAllExtensions } from "../../modes/components/extensions/state-manag
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
 import { prePlanJournalData, readPrePlanJournalData } from "../../plan-mode/journal";
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
+import { planPreview } from "../../plan-mode/plan-approval";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
@@ -122,10 +123,12 @@ import {
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import { handedOnRequest, type TypedRequest } from "../../session/typed-request";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import { AcpDisplayTerminals } from "./acp-display-terminals";
 import {
+	type AcpEventMapperOptions,
 	buildUserMessageChunks,
 	displayedNoteContent,
 	extractAssistantMessageText,
@@ -134,6 +137,7 @@ import {
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
+import { guardedCwdOf } from "../../tools/settings";
 import {
 	cfgMcpAcpServers,
 	cfgMcpAllowedServers,
@@ -266,6 +270,26 @@ type PromptTurnState = {
  */
 function isPromptTurnInFlight(turn: PromptTurnState | undefined): turn is PromptTurnState {
 	return turn !== undefined && (!turn.settled || turn.cleanup !== undefined);
+}
+
+/** One text part of a client prompt: a `text` block the user typed, or what the client attached beside it. */
+interface PromptPart {
+	typed: boolean;
+	text: string;
+}
+
+interface ConvertedPrompt {
+	text: string;
+	images: AgentImageContent[];
+	parts: readonly PromptPart[];
+	/** What of `text` the user typed. See `PromptOptions.typedRequest`. */
+	typedRequest: TypedRequest;
+	/** Whether `text` begins with a block the user typed, so it can start a command. */
+	startsTyped: boolean;
+}
+
+function joinPromptParts(parts: readonly string[]): string {
+	return parts.join("\n\n").trim();
 }
 
 /**
@@ -1392,7 +1416,7 @@ export class AcpAgent implements Agent {
 				// failure for the wire instead of letting transport.ts wrap it as a generic
 				// -32603 internal error.
 				const owningTurn = record.promptTurn;
-				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
+				this.#runPromptOrCommand(record, converted).catch((error: unknown) => {
 					if (!this.#ownsSettlement(record, owningTurn)) {
 						logger.debug("ACP prompt run rejected after cancel/supersede", { error });
 						return;
@@ -1502,14 +1526,16 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
+	async #runPromptOrCommand(record: ManagedSessionRecord, converted: ConvertedPrompt): Promise<void> {
+		const { text, images, typedRequest, startsTyped } = converted;
 		const promptTurn = record.promptTurn;
-		const skillResult = await this.#tryRunSkillCommand(record, text, images);
+		const skillResult = await this.#tryRunSkillCommand(record, converted);
 		if (skillResult || !this.#ownsSettlement(record, promptTurn)) {
 			return;
 		}
 
-		const builtinResult = await executeAcpBuiltinSlashCommand(text, {
+		// Only a typed block can start a command: an attached resource may begin with a line like one.
+		const builtinResult = await executeAcpBuiltinSlashCommand(startsTyped ? text : "", {
 			session: record.session,
 			sessionManager: record.session.sessionManager,
 			settings: record.session.settings,
@@ -1584,7 +1610,10 @@ export class AcpAgent implements Agent {
 		if (builtinResult !== false) {
 			if ("prompt" in builtinResult) {
 				const residualBaseline = new Set(record.extensionUserMessageTasks);
-				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, { images });
+				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, {
+					images,
+					typedRequest: handedOnRequest(typedRequest, builtinResult.typedRequest),
+				});
 				// A residual prompt can itself resolve locally (extension command,
 				// custom-TS command, file prompt template). No agent turn means no
 				// `agent_end`, so the prompt turn must be settled here — same pairing
@@ -1606,7 +1635,11 @@ export class AcpAgent implements Agent {
 		}
 
 		const extensionPromptBaseline = new Set(record.extensionUserMessageTasks);
-		const agentInvoked = await record.session.prompt(text, { images });
+		const agentInvoked = await record.session.prompt(text, {
+			images,
+			typedRequest,
+			expandPromptTemplates: startsTyped,
+		});
 		// Extension and custom-TS commands are handled locally inside session.prompt().
 		// An ACP extension command can still call pi.sendUserMessage(), which starts
 		// an async nested prompt through the extension runtime. Keep the ACP turn
@@ -1622,13 +1655,14 @@ export class AcpAgent implements Agent {
 
 	async #tryRunSkillCommand(
 		record: ManagedSessionRecord,
-		text: string,
-		images: AgentImageContent[],
+		{ parts, images, typedRequest }: ConvertedPrompt,
 	): Promise<boolean> {
 		if (!record.session.skillsSettings?.enableSkillCommands) {
 			return false;
 		}
-		const parsed = parseSkillInvocation(text, [text]);
+		// Attached text stands as a mark while the typed blocks are searched, so it reaches the skill but never names one.
+		const marked = joinPromptParts(parts.map((part, i) => (part.typed ? part.text : `\uFFFC${i}\uFFFC`)));
+		const parsed = parseSkillInvocation(marked, [marked]);
 		if (!parsed) {
 			return false;
 		}
@@ -1636,7 +1670,16 @@ export class AcpAgent implements Agent {
 		if (!skill) {
 			return false;
 		}
-		const built = await record.session.buildUserSkillPrompt(skill, parsed);
+		const fill = (value: string) =>
+			value.replace(/\uFFFC(\d+)\uFFFC/g, (mark, i) => parts[Number(i)]?.text ?? mark).trim();
+		const input = parts.every(part => part.typed)
+			? { ...parsed, typedRequest }
+			: {
+					args: fill(parsed.args),
+					prompt: fill(parsed.prompt),
+					typedRequest,
+				};
+		const built = await record.session.buildUserSkillPrompt(skill, input);
 		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), { streamingBehavior: "steer" });
 		return true;
 	}
@@ -1929,7 +1972,11 @@ export class AcpAgent implements Agent {
 		const queue = steeringQueueFromMeta(params._meta);
 
 		try {
-			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, { queue });
+			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, {
+				queue,
+				typedRequest: converted.typedRequest,
+				expandPromptTemplates: converted.startsTyped,
+			});
 			if (!admitted) {
 				// Not admitted only when no client prompt owns the turn:
 				// idle (nothing to inject into — the host resubmits
@@ -2338,7 +2385,7 @@ export class AcpAgent implements Agent {
 			getMessageId: message => this.#getLiveMessageId(record, message),
 			getMessageProgress: message => this.#getLiveMessageProgress(record, message),
 			getToolArgs: toolCallId => record.toolArgsById.get(toolCallId),
-			cwd: record.session.sessionManager.getCwd(),
+			...this.#toolDirectories(record.session),
 			resolveImageData: resolveImageDataForAcp,
 		})) {
 			if (!this.#canDeliver(record, promptTurn)) return;
@@ -2652,13 +2699,13 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	#convertPromptBlocks(blocks: PromptRequest["prompt"]): { text: string; images: AgentImageContent[] } {
-		const textParts: string[] = [];
+	#convertPromptBlocks(blocks: PromptRequest["prompt"]): ConvertedPrompt {
+		const parts: PromptPart[] = [];
 		const images: AgentImageContent[] = [];
 		for (const block of blocks) {
 			switch (block.type) {
 				case "text":
-					textParts.push(block.text);
+					parts.push({ typed: true, text: block.text });
 					break;
 				case "image":
 					images.push({ type: "image", data: block.data, mimeType: block.mimeType });
@@ -2672,7 +2719,7 @@ export class AcpAgent implements Agent {
 					// checks narrow the union; the typeof checks keep a
 					// malformed arm from winning it.
 					if ("text" in block.resource && typeof block.resource.text === "string") {
-						textParts.push(block.resource.text);
+						parts.push({ typed: false, text: block.resource.text });
 					} else if (
 						"blob" in block.resource &&
 						typeof block.resource.blob === "string" &&
@@ -2685,20 +2732,26 @@ export class AcpAgent implements Agent {
 						// else falls back to the URI placeholder below.
 						images.push({ type: "image", data: block.resource.blob, mimeType: block.resource.mimeType });
 					} else {
-						textParts.push(`[embedded resource: ${block.resource.uri}]`);
+						parts.push({ typed: false, text: `[embedded resource: ${block.resource.uri}]` });
 					}
 					break;
 				case "resource_link":
-					textParts.push(block.title ?? block.name ?? block.uri);
+					parts.push({ typed: false, text: block.title ?? block.name ?? block.uri });
 					break;
 				case "audio":
-					textParts.push("[audio omitted]");
+					parts.push({ typed: false, text: "[audio omitted]" });
 					break;
 			}
 		}
+		const words = parts.some(part => part.typed && part.text.trim())
+			? joinPromptParts(parts.map(part => (part.typed ? part.text : "[attachment]")))
+			: "";
 		return {
-			text: textParts.join("\n\n").trim(),
+			text: joinPromptParts(parts.map(part => part.text)),
 			images,
+			parts,
+			typedRequest: parts.every(part => part.typed) ? true : words,
+			startsTyped: parts.find(part => part.text.trim())?.typed ?? true,
 		};
 	}
 
@@ -2991,7 +3044,8 @@ export class AcpAgent implements Agent {
 			readPlan: url => readPlanFile(url, planFileOptions),
 			listPlanFiles: () => listPlanFiles(planFileOptions),
 		});
-		const approved = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent);
+		const preview = planPreview(planContent);
+		const approved = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, preview);
 		const details: PlanApprovalDetails = {
 			planFilePath,
 			title: resolvedTitle,
@@ -3018,9 +3072,13 @@ export class AcpAgent implements Agent {
 			});
 			return { content: [{ type: "text" as const, text }], details };
 		}
+		// The user may have edited the plan before approving: the agent executes the file as it is now.
+		const approvedContent = await readPlanFile(planFilePath, planFileOptions);
 		// Approved. Set the plan reference so the next turn injects the plan
 		// content as context (the file keeps its agent-chosen name — no rename),
 		session.setPlanReferencePath(planFilePath);
+		// Only what the dialog showed counts as approved: not lines past its preview, nor a file changed meanwhile.
+		if (approvedContent === planContent) session.recordPlanApproval(preview);
 		await this.#applyModeChange(record, ACP_DEFAULT_MODE_ID, planFilePath);
 		let autosaveFailed = false;
 		try {
@@ -3071,15 +3129,10 @@ export class AcpAgent implements Agent {
 	 * confirmation surface exists and silence must never read as approval (#11686);
 	 * the caller tells the agent how to proceed.
 	 */
-	async #requestAcpPlanApprovalChoice(sessionId: string, title: string, planContent: string): Promise<boolean> {
+	async #requestAcpPlanApprovalChoice(sessionId: string, title: string, preview: string): Promise<boolean> {
 		const supportsForm = this.#clientCapabilities?.elicitation?.form != null;
 		if (!supportsForm) return false;
-		// Include a short preview of the plan so the user has context in the
-		// dialog. Keep the body bounded — Zed renders elicitation messages
-		// inline and a multi-thousand-line plan blows out the dialog.
-		const previewLines = planContent.split("\n").slice(0, 12).join("\n");
-		const ellipsis = planContent.split("\n").length > 12 ? "\n…" : "";
-		const message = `Approve plan "${title}" and start implementation?\n\n${previewLines}${ellipsis}`;
+		const message = `Approve plan "${title}" and start implementation?\n\n${preview}`;
 		const value = await elicitFromAcpClient(
 			this.#connection,
 			sessionId,
@@ -3334,15 +3387,21 @@ export class AcpAgent implements Agent {
 		return parsed;
 	}
 
+	/** Where the event mapper resolves a tool call's paths, and whether looking them up waits for the tool guard. */
+	#toolDirectories(session: AgentSession): Pick<AcpEventMapperOptions, "cwd" | "guardedCwd"> {
+		const cwd = session.sessionManager.getCwd();
+		return { cwd, guardedCwd: guardedCwdOf(session.settings, cwd) };
+	}
+
 	async #replaySessionHistory(record: ManagedSessionRecord): Promise<void> {
-		const cwd = record.session.sessionManager.getCwd();
+		const dirs = this.#toolDirectories(record.session);
 		const replayedToolCallIds = new Set<string>();
 		const replayedToolCallArgs = new Map<string, unknown>();
 		for (const message of record.session.sessionManager.buildSessionContext().messages as ReplayableMessage[]) {
 			for (const notification of this.#messageToReplayNotifications(
 				record.protocolSessionId,
 				message,
-				cwd,
+				dirs,
 				replayedToolCallIds,
 				replayedToolCallArgs,
 			)) {
@@ -3354,12 +3413,12 @@ export class AcpAgent implements Agent {
 	#messageToReplayNotifications(
 		sessionId: string,
 		message: ReplayableMessage,
-		cwd: string,
+		dirs: Pick<AcpEventMapperOptions, "cwd" | "guardedCwd">,
 		replayedToolCallIds: Set<string>,
 		replayedToolCallArgs: Map<string, unknown>,
 	): SessionNotification[] {
 		if (message.role === "assistant") {
-			return this.#replayAssistantMessage(sessionId, message, cwd, replayedToolCallIds, replayedToolCallArgs);
+			return this.#replayAssistantMessage(sessionId, message, dirs, replayedToolCallIds, replayedToolCallArgs);
 		}
 		// Keep model-only instructions out of the replay without changing the loaded context.
 		if (message.role === "user") return buildUserMessageChunks(sessionId, message.content);
@@ -3373,7 +3432,7 @@ export class AcpAgent implements Agent {
 		) {
 			return this.#replayToolResult(
 				sessionId,
-				cwd,
+				dirs,
 				{
 					...message,
 					toolCallId: message.toolCallId,
@@ -3398,7 +3457,7 @@ export class AcpAgent implements Agent {
 	#replayAssistantMessage(
 		sessionId: string,
 		message: ReplayableMessage,
-		cwd: string,
+		dirs: Pick<AcpEventMapperOptions, "cwd" | "guardedCwd">,
 		replayedToolCallIds: Set<string>,
 		replayedToolCallArgs: Map<string, unknown>,
 	): SessionNotification[] {
@@ -3467,7 +3526,7 @@ export class AcpAgent implements Agent {
 								intent: typeof toolItem.intent === "string" ? toolItem.intent : undefined,
 							},
 							sessionId,
-							{ cwd },
+							dirs,
 						),
 					);
 					replayedToolCallIds.add(toolItem.id);
@@ -3500,7 +3559,7 @@ export class AcpAgent implements Agent {
 
 	#replayToolResult(
 		sessionId: string,
-		cwd: string,
+		dirs: Pick<AcpEventMapperOptions, "cwd" | "guardedCwd">,
 		message: Required<Pick<ReplayableMessage, "toolCallId" | "toolName">> & ReplayableMessage,
 		options: { includeStart?: boolean; toolArgs?: unknown } = {},
 	): SessionNotification[] {
@@ -3523,14 +3582,14 @@ export class AcpAgent implements Agent {
 			},
 		};
 		const notifications = mapAgentSessionEventToAcpSessionUpdates(endEvent, sessionId, {
-			cwd,
+			...dirs,
 			getToolArgs: toolCallId => (toolCallId === message.toolCallId ? options.toolArgs : undefined),
 			resolveImageData: (data, _mimeType) => resolveImageDataSync(this.#blobs, data),
 		});
 		if (options.includeStart === false) {
 			return notifications;
 		}
-		return [...mapAgentSessionEventToAcpSessionUpdates(startEvent, sessionId, { cwd }), ...notifications];
+		return [...mapAgentSessionEventToAcpSessionUpdates(startEvent, sessionId, dirs), ...notifications];
 	}
 
 	#buildReplayToolArgs(details: unknown): { path?: string } {
@@ -3633,7 +3692,7 @@ export class AcpAgent implements Agent {
 				newSession: async options => {
 					const success = await record.session.newSession({ parentSession: options?.parentSession });
 					if (success && options?.setup) {
-						await options.setup(record.session.sessionManager);
+						await record.session.sessionManager.runExtensionSetup(options.setup);
 					}
 					return { cancelled: !success };
 				},

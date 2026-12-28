@@ -8,6 +8,9 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { PARENT_REQUEST_ENTRY } from "@oh-my-pi/pi-coding-agent/session/parent-request";
+import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
@@ -20,8 +23,12 @@ function makeBridge(streaming: boolean) {
 	const woken: AgentMessage[][] = [];
 	const steered: AgentMessage[] = [];
 	const observed: AgentSessionEvent[] = [];
+	const recorded: { customType: string; data: unknown }[] = [];
 	const host = {
 		agent: { steer: (message: AgentMessage) => steered.push(message) } as unknown as Agent,
+		sessionManager: {
+			appendCustomEntry: (customType: string, data?: unknown) => recorded.push({ customType, data }),
+		} as unknown as SessionManager,
 		isDisposed: () => false,
 		isStreaming: () => streaming,
 		planModeEnabled: () => false,
@@ -31,7 +38,7 @@ function makeBridge(streaming: boolean) {
 	const session = {} as AgentSession;
 	if (streaming)
 		AgentRegistry.global().register({ id: "Child", displayName: "task", kind: "sub", parentId: "Main", session });
-	return { bridge: new IrcBridge(host), woken, steered, observed };
+	return { bridge: new IrcBridge(host), woken, steered, observed, recorded };
 }
 
 it.each([
@@ -48,6 +55,20 @@ it.each([
 });
 
 describe("IrcBridge with a streaming recipient", () => {
+	it("records only what the recipient's own parent asks of it as a parent request", async () => {
+		const { bridge, recorded } = makeBridge(true);
+		const send = (from: string, ts: number, extra: Partial<IrcMessage> = {}) =>
+			bridge.deliver({ id: `m${ts}`, from, to: "Child", body: `${from} ${ts}`, ts, ...extra });
+		await send("Peer", 1);
+		await send("Main", 2, { broadcast: true });
+		await send("Main", 3, { progress: true });
+		await send("Main", 4, { wakeRelay: true });
+		// A main agent of another omp instance keeps its process in its address.
+		await send("agent://4242", 5);
+		await send("Main", 6);
+		expect(recorded).toEqual([{ customType: PARENT_REQUEST_ENTRY, data: { text: "Main 6", timestamp: 6 } }]);
+	});
+
 	it("queues peer and broadcast legs past a stop boundary; only a parent's direct message steers", async () => {
 		const { bridge, steered } = makeBridge(true);
 		bridge.queueAside([

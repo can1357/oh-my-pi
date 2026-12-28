@@ -83,6 +83,7 @@ export function exclusionAwareApprovalCacheTargets(
 	cwd: string,
 	splitBase: (root: string) => string,
 	isRecursive?: (root: string) => boolean,
+	guardedCwd?: string,
 ): readonly string[] | undefined {
 	// `!glob` exclusions search nothing and key nothing. A whole list holding one keys itself only when
 	// it is a real path (execution then searches it literally); its other parts key as usual.
@@ -91,7 +92,11 @@ export function exclusionAwareApprovalCacheTargets(
 			? approvalRootCandidates(candidate)
 					.slice(1)
 					.some(part => isExclusionEntry(part, cwd)) &&
-				probeLiteralPathExistsSync(splitPathAndSelPreferringLiteralSync(candidate, cwd).path, cwd) === "missing"
+				probeLiteralPathExistsSync(
+					splitPathAndSelPreferringLiteralSync(candidate, cwd, guardedCwd).path,
+					cwd,
+					guardedCwd,
+				) === "missing"
 			: isExclusionEntry(candidate, cwd);
 	// Execution searches cwd when every entry it splits out is an exclusion, and how it splits a list
 	// depends on its own parser (braces, empty fields, which parts resolve). Rather than re-derive that,
@@ -110,5 +115,6 @@ export function exclusionAwareApprovalCacheTargets(
 		splitBase,
 		isRecursive,
 		skipCandidate,
+		guardedCwd,
 	);
 }

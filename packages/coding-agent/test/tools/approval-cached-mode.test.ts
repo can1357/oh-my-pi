@@ -16,7 +16,13 @@ import type {
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { requestApproval, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import {
+	approvalRestrictions,
+	recordApprovalGrant,
+	requestApproval,
+	resolveApproval,
+	restrictedFolderReason,
+} from "@oh-my-pi/pi-coding-agent/tools/approval";
 import {
 	APPROVAL_CACHE_FILENAME,
 	type ApprovalGrants,
@@ -26,6 +32,9 @@ import {
 	getApprovalGrants,
 } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { approvalTargetKey, approvalTreeSearchKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import { toolSession } from "../helpers/ucodingagen7";
 import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -273,7 +282,7 @@ describe("grant choices in the prompt", () => {
 	it("names the pattern and the searched folder for a grep, whose tree target has no folder answer", async () => {
 		const cwd = path.join(freshAgentDir(), "work");
 		fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
-		const grep = new GrepTool({ cwd } as ToolSession);
+		const grep = new GrepTool(toolSession(cwd));
 		const { ui, prompts } = recordingUi();
 		for (const args of [{ pattern: "secret", path: "src" }, { pattern: "token" }]) {
 			const { reason } = resolveApproval(grep, args, "always-ask-cached");
@@ -363,7 +372,7 @@ describe("always-ask-cached wrapper cycle", () => {
 		return runner;
 	}
 
-	function context(sessionManager: SessionManager): AgentToolContext {
+	function context(sessionManager: SessionManager, settings: Record<string, unknown> = {}): AgentToolContext {
 		return {
 			sessionManager,
 			modelRegistry,
@@ -371,7 +380,7 @@ describe("always-ask-cached wrapper cycle", () => {
 			isIdle: () => true,
 			hasQueuedMessages: () => false,
 			abort: () => {},
-			settings: Settings.isolated({ "tools.approvalMode": "always-ask-cached" }),
+			settings: Settings.isolated({ "tools.approvalMode": "always-ask-cached", ...settings }),
 		} as AgentToolContext;
 	}
 
@@ -414,6 +423,168 @@ describe("always-ask-cached wrapper cycle", () => {
 		await expect(run(session, select, tool, { path: "a.txt" })).rejects.toThrow("denied by user");
 		await run(session, select, tool, { path: "a.txt" });
 		expect(select).toHaveBeenCalledTimes(3);
+	});
+
+	it("lists a folder on the share the session runs on, and looks no other host up while the guard is on, on Windows", async () => {
+		const share = path.join(agentDir, "share");
+		fs.mkdirSync(share);
+		fs.writeFileSync(path.join(share, "a.ts"), "x");
+		const session = SessionManager.inMemory(agentDir);
+		vi.spyOn(session, "getCwd").mockReturnValue("//srv/team/proj");
+		const looked: string[] = [];
+		/** Where a lookup of `file` lands: the share's `src` folder is `share` here. */
+		const onDisk = (file: fs.PathLike): fs.PathLike => {
+			if (!/^[\\/]{2}/.test(String(file))) return file;
+			looked.push(String(file));
+			return String(file).replace(/^\/\/srv\/team\/proj\/src/, share);
+		};
+		const { statSync } = fs;
+		const { opendir } = fs.promises;
+		const spies = [
+			vi
+				.spyOn(fs, "statSync")
+				.mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) =>
+					statSync(onDisk(file), options)) as typeof fs.statSync),
+			vi.spyOn(fs.promises, "opendir").mockImplementation((file, options) => opendir(String(onDisk(file)), options)),
+		];
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		try {
+			const promptFor = async (target: string) => {
+				const select = picking("Approve Once");
+				const tool: AgentTool = { ...pathTool("write", "write", agentDir), approvalCacheTargets: () => [target] };
+				await new ExtensionToolWrapper(tool, runnerWith(session, select)).execute(
+					"call",
+					{ path: target },
+					undefined,
+					undefined,
+					context(session, { "tools.guard.enabled": true }),
+				);
+				return select.mock.calls[0]!;
+			};
+			const [own, ownChoices] = await promptFor("//srv/team/proj/src/a.ts");
+			expect(own).toContain("1 entry (0 folders, 1 file)\n  - a.ts");
+			expect(ownChoices).toContain("Approve File");
+
+			looked.length = 0;
+			const [, otherChoices] = await promptFor("//other/team/a.ts");
+			expect(otherChoices).toContain("Approve");
+			expect(otherChoices).not.toContain("Approve File");
+			expect(looked).toEqual([]);
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			for (const spy of spies) spy.mockRestore();
+		}
+	});
+
+	/**
+	 * Runs `run` as on Windows against a share's root folder holding `a.ts`, `b.ts` and `sub/c.ts`, with a folder grant
+	 * recorded for a write to its `a.ts`.
+	 */
+	function onShare(
+		guard: boolean,
+		run: (on: {
+			share: string;
+			tools: { reader: AgentTool; writer: AgentTool };
+			spellings: (target: string) => string[];
+			policy: (tool: AgentTool, target: string) => string;
+			restricted: (tool: AgentTool, folder: string, target: string) => boolean;
+		}) => void,
+	): void {
+		// A host to the simulated Windows, a local folder on disk, so main's lookups find it.
+		const share = `//tmp/pi-unc-${process.pid}-${guard}`;
+		fs.mkdirSync(path.join(share, "sub"), { recursive: true });
+		for (const file of ["a.ts", "b.ts", "sub/c.ts"]) fs.writeFileSync(path.join(share, file), "x");
+		const session = toolSession(agentDir, { settings: Settings.isolated({ "tools.guard.enabled": guard }) });
+		const reader = new ReadTool(session) as AgentTool;
+		const writer = new WriteTool(session) as AgentTool;
+		const grants = getApprovalGrants(agentDir, "conversation");
+		const { isAbsolute, dirname, resolve } = path;
+		const spies = [
+			vi.spyOn(path, "isAbsolute").mockImplementation(file => file.startsWith("\\\\") || isAbsolute(file)),
+			vi
+				.spyOn(path, "dirname")
+				.mockImplementation(file => (file.startsWith("\\\\") ? path.win32.dirname(file) : dirname(file))),
+			// Windows keeps the host; with lookups allowed, the folder on disk must stay reachable.
+			vi.spyOn(path, "resolve").mockImplementation((...parts) => {
+				const last = parts.at(-1) ?? "";
+				return guard && /^[\\/]{2}/.test(last) ? path.win32.resolve(last) : resolve(...parts);
+			}),
+		];
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		try {
+			const policy = (tool: AgentTool, target: string) =>
+				cached(tool, { path: target, content: "x" }, grants).policy;
+			// Without a lookup only the guard's own spelling rules apply, so both slashes are tried there.
+			const spellings = (target: string) => (guard ? [target, target.replaceAll("/", "\\")] : [target]);
+			recordApprovalGrant(writer, { path: `${share}/a.ts`, content: "x" }, grants, "write", {
+				grant: "folder",
+				always: false,
+			});
+			const restricted = (tool: AgentTool, folder: string, target: string) =>
+				restrictedFolderReason(
+					tool,
+					{ path: target, content: "x" },
+					approvalRestrictions(
+						Settings.isolated({ "tools.guard.enabled": guard, "tools.restrictedFolders": [folder] }),
+						agentDir,
+					),
+				) !== undefined;
+			run({ share, tools: { reader, writer }, spellings, policy, restricted });
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			for (const spy of spies) spy.mockRestore();
+			fs.rmSync(share, { recursive: true, force: true });
+		}
+	}
+
+	it.each([false, true])("covers UNC reads by a folder's write grant only when it may look, guard on: %p", guard => {
+		onShare(guard, ({ share, tools: { reader, writer }, spellings, policy, restricted }) => {
+			for (const file of spellings(`${share}/b.ts`)) {
+				expect(policy(writer, file)).toBe("allow");
+				expect(policy(reader, file)).toBe(guard ? "prompt" : "allow");
+			}
+			// The grant never reaches below its folder, whatever a subfolder is called.
+			for (const below of ["sub", "sub/", "sub/c.ts"]) {
+				for (const target of spellings(`${share}/${below}`)) expect(policy(reader, target)).toBe("prompt");
+			}
+			for (const target of spellings(`${share}/sub/c.ts`)) expect(policy(writer, target)).toBe("prompt");
+
+			for (const inside of ["sub", "sub/", "sub/c.ts"]) {
+				for (const target of spellings(`${share}/${inside}`)) {
+					expect(restricted(reader, `${share}/sub`, target)).toBe(true);
+				}
+			}
+			// Unresolved, a path beside the folder could be a link into it.
+			for (const target of spellings(`${share}/b.ts`)) {
+				expect(restricted(reader, `${share}/sub`, target)).toBe(guard);
+			}
+		});
+	});
+
+	it.each([false, true])("treats a share's root as a folder of its own, guard on: %p", guard => {
+		onShare(guard, ({ share, tools, spellings, policy, restricted }) => {
+			const { reader, writer } = tools;
+			// The grant is on the root: it covers writes directly in it and listing it, however the root is spelled.
+			for (const file of spellings(`${share}/b.ts`)) expect(policy(writer, file)).toBe("allow");
+			for (const root of [share, `${share}/`]) {
+				for (const target of spellings(root)) expect(policy(reader, target)).toBe("allow");
+			}
+			// Another share of that host whose name begins the same is another folder.
+			for (const target of spellings(`${share}-2/b.ts`)) {
+				expect(policy(reader, target)).toBe("prompt");
+				expect(policy(writer, target)).toBe("prompt");
+			}
+			for (const tool of [reader, writer]) {
+				for (const inside of ["", "/", "/b.ts", "/sub/c.ts"]) {
+					for (const target of spellings(share + inside)) expect(restricted(tool, share, target)).toBe(true);
+				}
+				for (const target of spellings(`${share}-2/b.ts`)) {
+					expect(restricted(tool, share, target)).toBe(guard);
+				}
+			}
+		});
 	});
 
 	it("offers an exec call without targets the session answer, not grants", async () => {

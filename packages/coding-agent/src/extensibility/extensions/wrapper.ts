@@ -27,17 +27,18 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
+import { earlierCalls } from "../../tools/earlier-calls";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
-import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
+import { cfgToolInterceptorEnabled, cfgToolInterceptorRules, guardedCwdOf } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
-import type { ExtensionRunner } from "./runner";
-import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
+import type { ExtensionRunner, ToolCallGuard } from "./runner";
+import type { ExtensionAgentIdentity, RegisteredTool, SourceInfo, ToolCallEventResult } from "./types";
 
 /**
  * Second `renderCall` argument that satisfies both the omp and the upstream-pi
@@ -88,6 +89,10 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 	renderCall?: (args: any, options: any, theme: any) => any;
 	renderResult?: (result: any, options: any, theme: any, args?: any) => any;
 	readonly loadMode: ToolLoadMode;
+	/** Where the adapted tool came from; `source` is `"builtin"` only for a settings-gated built-in the SDK adapts. */
+	get sourceInfo(): SourceInfo {
+		return this.registeredTool.sourceInfo;
+	}
 
 	constructor(
 		private registeredTool: RegisteredTool,
@@ -548,6 +553,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
+		// Only the user's own answer in a prompt shows the call was asked for; an extension's answer does not.
+		let userApproved = false;
 		try {
 			checkApprovalContext();
 			if (approvalCheck.required) {
@@ -600,6 +607,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 									: [],
 								sessionSubject: sessionScope?.subject,
 								grants: cacheTargets,
+								guardedCwd: approvalSettings && guardedCwdOf(approvalSettings, approvalCwd),
 							});
 						},
 						{
@@ -675,6 +683,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						`  3. Use an interactive UI to approve the tool call`,
 				);
 			}
+			userApproved = outcome.by !== "extension";
 
 			const { answer, by } = outcome;
 			if (answer === "deny") {
@@ -694,6 +703,43 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
+		// 3. The tool guard screens calls the user did not approve themselves. A call the user just approved in
+		// a prompt (here, or in this call's ACP permission dialog for the input that runs) was asked for and skips
+		// it; one an extension's approval handler answered is still judged. A tool command run inside `bash`
+		// passes its own approval above, so only its own prompt counts.
+		if (!userApproved && !(acpBypass && context?.acpPrompted === true)) {
+			let refusal: string | undefined;
+			try {
+				// The calls of one message start together: the guard judges this one only once the earlier calls
+				// that can change what it reads for it have run. It checks targets on the private arguments that run,
+				// but shows the judge only the observable ones, configured secrets masked.
+				// An advisor or side loop brings its own guard: its refusals neither count for nor stop this session's agent.
+				const guard: ToolCallGuard = context?.toolGuard ?? {
+					check: async (...call) => this.runner.runToolGuard?.(...call),
+				};
+				refusal = await guard.check(
+					this.tool,
+					resolvedArgs,
+					resolved.tier,
+					signal,
+					matches => earlierCalls(context, signal, matches),
+					observableArgs,
+					context?.toolCall?.batchId ?? context?.parentToolCallId,
+				);
+				// The judge took time: what it allowed in one session or directory never runs in another.
+				if (refusal === undefined) checkApprovalContext();
+			} catch (err) {
+				cancelPreflight();
+				throw err;
+			}
+			if (refusal !== undefined) {
+				cancelPreflight();
+				throw new Error(refusal);
+			}
+		}
+
+		// 4. Extensions get the last word, on calls that nothing above refused: veto only, on their own copies of the
+		// input, so what runs is still what the guard judged.
 		if (this.runner.hasHandlers("tool_call_final")) {
 			try {
 				const veto = await this.runner.emitFinalToolCall(

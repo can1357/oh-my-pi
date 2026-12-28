@@ -390,7 +390,10 @@ async function runSecurityCommand(
 			return exportResults(runtime, rest);
 		case "validate": {
 			const { uri, scanId, findingId } = findingTarget(rest);
-			return { prompt: prompt.render(validationRequestPrompt, { findingUri: uri, scanId, findingId }).trim() };
+			return {
+				prompt: prompt.render(validationRequestPrompt, { findingUri: uri, scanId, findingId }).trim(),
+				typedRequest: `/security validate ${rest}`,
+			};
 		}
 		case "compare": {
 			const [beforeScanId, afterScanId] = parseCommandArgs(rest);

@@ -7,6 +7,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
+import { PARENT_REQUEST_ENTRY, type ParentRequest } from "./parent-request";
 import type { SessionManager } from "./session-manager";
 
 /** Capabilities the IRC bridge borrows from its owning session. */
@@ -301,6 +302,12 @@ export class IrcBridge {
 			timestamp: msg.ts,
 		};
 		if (peerMessage) this.#peerMessages.add(record);
+		// Recorded apart from the message, whose fields an extension can forge: the tool guard counts only this.
+		// A progress note asks nothing, and a relayed turn's output is an answer.
+		if (fromParent && !peerMessage && msg.progress !== true && msg.wakeRelay !== true) {
+			const request: ParentRequest = { text: msg.body, timestamp: msg.ts };
+			this.#host.sessionManager.appendCustomEntry(PARENT_REQUEST_ENTRY, request);
+		}
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {
 			if (fromParent && !peerMessage) {

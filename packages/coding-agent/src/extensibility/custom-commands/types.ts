@@ -21,6 +21,11 @@ export interface CustomCommandContext extends HookCommandContext {
 	ui: ExtensionUIContext;
 	/** Aborts when the session is aborted while the command runs; pass it to work the command waits on. */
 	signal?: AbortSignal;
+	/**
+	 * Tells the tool guard that `words` of the returned prompt are the user's, typed into the command's own dialog.
+	 * Only omp's bundled commands get it; of any other command's prompt just the typed invocation counts.
+	 */
+	userTyped?: (words: string) => void;
 }
 
 /**

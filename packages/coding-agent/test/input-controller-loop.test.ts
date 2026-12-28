@@ -143,8 +143,8 @@ describe("loop mode interjections", () => {
 		expect(t.ctx.loopPrompt).toBe(loopPrompt);
 		const body = input.replace(/^\/loop \d+ /, "");
 		// A direct (non-/loop) idle submission is recorded before dispatch; others only once they start.
-		const recorded: [string][] = loopPrompt !== ORIGINAL ? [[loopPrompt ?? body]] : [];
-		expect(t.setLoopPrompt.mock.calls).toEqual(recorded);
+		const recorded = loopPrompt !== ORIGINAL ? [[loopPrompt ?? body, { typedRequest: true }]] : [];
+		expect(t.setLoopPrompt.mock.calls as unknown[][]).toEqual(recorded);
 		expect(t.pauseLoop).toHaveBeenCalledTimes(paused ? 1 : 0);
 		if (outcome === "reject") expect(t.ctx.showError).toHaveBeenCalledWith("attachment too large");
 		if ("compacting" in options) expect(t.ctx.queueCompactionMessage).toHaveBeenCalledTimes(1);
@@ -159,6 +159,6 @@ describe("loop mode interjections", () => {
 		t.ctx.loopModePaused = true;
 		submitDraft(t.editor, "resume with this");
 		await t.controller.waitForSubmissionDispatches();
-		expect(t.setLoopPrompt).toHaveBeenCalledWith("resume with this");
+		expect(t.setLoopPrompt).toHaveBeenCalledWith("resume with this", { typedRequest: true });
 	});
 });

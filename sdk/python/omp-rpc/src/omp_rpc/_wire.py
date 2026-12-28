@@ -3892,20 +3892,24 @@ class WireClient:
     def _listen(self, frame_type: str, listener: Callable[..., None]) -> Callable[[], None]:
         raise NotImplementedError
 
-    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
+    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None, typed_request: str | None = None) -> None:
         """Queue a steering message."""
         params: dict[str, object] = {}
         params["message"] = message
         if images is not None:
             params["images"] = list(images)
+        if typed_request is not None:
+            params["typedRequest"] = typed_request
         self._command("steer", params)
 
-    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
+    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None, typed_request: str | None = None) -> None:
         """Queue a follow-up message."""
         params: dict[str, object] = {}
         params["message"] = message
         if images is not None:
             params["images"] = list(images)
+        if typed_request is not None:
+            params["typedRequest"] = typed_request
         self._command("follow_up", params)
 
     def remove_queued_message(self, message: str, queue: QueuedMessageQueue) -> RemoveQueuedMessageResult:
@@ -4052,11 +4056,13 @@ class WireClient:
         params["subagentId"] = subagent_id
         return required(expect_object(self._command("cancel_subagent", params), "cancel_subagent"), "cancelled", decode_bool, "cancel_subagent")
 
-    def steer_subagent(self, subagent_id: str, message: str) -> None:
+    def steer_subagent(self, subagent_id: str, message: str, *, typed_request: str | None = None) -> None:
         """Send a message to a running subagent as its user."""
         params: dict[str, object] = {}
         params["subagentId"] = subagent_id
         params["message"] = message
+        if typed_request is not None:
+            params["typedRequest"] = typed_request
         self._command("steer_subagent", params)
 
     def live_start(self, *, voice: str | None = None, instructions: str | None = None) -> str:

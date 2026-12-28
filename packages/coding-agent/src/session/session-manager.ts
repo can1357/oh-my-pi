@@ -118,6 +118,7 @@ import {
 	type UsageStatistics,
 } from "./session-entries";
 import { readSessionHeaderIdSync } from "./session-header-id";
+import { extensionSessionManager } from "./extension-setup";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
@@ -1067,6 +1068,7 @@ export class SessionEntryIndex {
 export type ReadonlySessionManager = Pick<
 	SessionManager,
 	| "getCwd"
+	| "continuesSession"
 	| "getRecordedCwd"
 	| "getSessionDir"
 	| "getSessionId"
@@ -4790,6 +4792,11 @@ export class SessionManager {
 		return { header: this.#header, entries: this.#entries };
 	}
 
+	/** Runs an extension's `newSession` setup; the messages it writes are marked as an extension's, not the user's. */
+	async runExtensionSetup(setup: (sessionManager: SessionManager) => Promise<void>): Promise<void> {
+		await setup(extensionSessionManager(this));
+	}
+
 	/**
 	 * Append a message as a child of the current leaf, then advance the leaf.
 	 * CompactionSummaryMessage / BranchSummaryMessage are rejected here — they are
@@ -4843,6 +4850,23 @@ export class SessionManager {
 		// The entry never joins the active branch; keep it out of any branch view
 		// already handed out. Recording `activeLeafId` leaves the index's leaf on
 		// the active branch, as the in-memory contract requires.
+		this.#index.detachBranchView();
+		this.#recordEntry(entry);
+		return entry.id;
+	}
+
+	/** Append a custom entry under `parentId` without moving the active leaf; returns its id, to branch from. */
+	appendCustomEntryToBranch(customType: string, data: unknown, parentId: string | null): string {
+		if (parentId !== null && !this.#index.has(parentId)) throw new Error(`Entry ${parentId} not found`);
+		const entry: CustomEntry = {
+			type: "custom",
+			customType,
+			data,
+			...this.#freshEntryFields(),
+			parentId,
+			activeLeafId: this.#index.leafId(),
+		};
+		// As in `appendMessageToBranch`: the entry never joins the active branch.
 		this.#index.detachBranchView();
 		this.#recordEntry(entry);
 		return entry.id;
@@ -5097,6 +5121,7 @@ export class SessionManager {
 	 * @param attribution Who initiated this message for billing/attribution semantics
 	 * @param timestamp The message's own timestamp; defaults to now
 	 * @param excludeFromContext Render and save the message but never send it to the model
+	 * @param fromExtension An extension sent the message
 	 */
 	appendCustomMessageEntry<T = unknown>(
 		customType: string | undefined,
@@ -5107,6 +5132,7 @@ export class SessionManager {
 		timestamp?: number,
 		excludeFromContext?: boolean,
 		promptPrelude?: boolean,
+		fromExtension?: true,
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({
 			customType,
@@ -5127,6 +5153,7 @@ export class SessionManager {
 			attribution: normalized.attribution,
 			excludeFromContext: normalized.excludeFromContext,
 			promptPrelude,
+			fromExtension,
 			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider

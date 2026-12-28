@@ -53,6 +53,12 @@ export interface ParsedSlashCommand {
 	text: string;
 }
 
+/** The new user input a command hands on; `typedRequest` is what of it the user typed: `true` for all of it, else only these words. */
+export interface SlashCommandPrompt {
+	prompt: string;
+	typedRequest: string | true;
+}
+
 /**
  * Result returned by a slash-command handler: `undefined` (or a plain `return`) and
  * `{ consumed: true }` mean handled; `{ prompt }` passes `prompt` on as the new user input.
@@ -60,7 +66,7 @@ export interface ParsedSlashCommand {
 export type SlashCommandResult =
 	| undefined
 	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
-	| { prompt: string };
+	| SlashCommandPrompt;
 
 /** Runtime for text/ACP-mode handlers; implementations MUST NOT depend on TUI-only state. */
 export interface SlashCommandRuntime {
@@ -68,6 +74,8 @@ export interface SlashCommandRuntime {
 	sessionManager: SessionManager;
 	settings: Settings;
 	cwd: string;
+	/** The command as drafted, where the host knows its pastes apart from the typed words (the TUI). */
+	richText?: SubmittedUserInput["richText"];
 	/** Cancellation of the host prompt/request, when supported. */
 	signal?: AbortSignal;
 	/** Emit text to the operator. Only the TUI uses the status presentation options. */
@@ -130,7 +138,7 @@ export type GoalCommandResult = { message?: string; prompt?: string };
 export interface TuiSlashCommandRuntime {
 	ctx: InteractiveModeContext;
 	/** Post-extension-hook attachments belonging to the submitted slash draft. */
-	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "typedRequest">;
 	/** An autocomplete action: no submitted draft, text or attachments to clear or restore. */
 	inline?: true;
 	/** The editor snapshot was cleared before asynchronous input hooks ran. */
@@ -173,4 +181,4 @@ export type SlashCommandHostFeature = "plan" | "loop" | "goal";
 export type AcpBuiltinSlashCommandResult =
 	| false
 	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
-	| { prompt: string };
+	| SlashCommandPrompt;

@@ -8693,6 +8693,8 @@ type PromptCommand struct {
 	// Images attached to the message.
 	Images            []ImageContent     `json:"images,omitempty"`
 	StreamingBehavior *StreamingBehavior `json:"streamingBehavior,omitempty"`
+	// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	TypedRequest *string `json:"typedRequest,omitempty"`
 }
 
 // Prompt sends "prompt": Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.
@@ -8708,6 +8710,8 @@ type SteerCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
+	// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	TypedRequest *string `json:"typedRequest,omitempty"`
 }
 
 // Steer sends "steer": Queue a steering message.
@@ -8720,6 +8724,8 @@ type FollowUpCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
+	// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	TypedRequest *string `json:"typedRequest,omitempty"`
 }
 
 // FollowUp sends "follow_up": Queue a follow-up message.
@@ -8762,6 +8768,8 @@ type AbortAndPromptCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
+	// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	TypedRequest *string `json:"typedRequest,omitempty"`
 }
 
 // AbortAndPrompt sends "abort_and_prompt": Abort the current run and submit a prompt; completed by its `prompt_result`.
@@ -9004,6 +9012,8 @@ func (c Commands) CancelSubagent(ctx context.Context, p CancelSubagentCommand) (
 type SteerSubagentCommand struct {
 	SubagentID string `json:"subagentId"`
 	Message    string `json:"message"`
+	// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	TypedRequest *string `json:"typedRequest,omitempty"`
 }
 
 // SteerSubagent sends "steer_subagent": Send a message to a running subagent as its user.

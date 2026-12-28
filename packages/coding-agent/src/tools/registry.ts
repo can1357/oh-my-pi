@@ -355,6 +355,7 @@ export interface ToolSession {
 				SessionManager,
 				| "getSessionId"
 				| "getModelBranchView"
+				| "continuesSession"
 				| "getLeafId"
 				| "appendModelUsage"
 				| "saveArtifact"

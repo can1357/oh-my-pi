@@ -41,22 +41,34 @@ export function getBtwCopyText(record: BtwHistoryRecord, firstTurn = 0): string 
 		.findLast(turn => turn.answer.trim())?.answer;
 }
 
+/** A topic's answered turns as plain text. */
+export interface BtwConversation {
+	/** A `Q:` paragraph over its `A:` answer, turn by turn. */
+	readonly text: string;
+	/** Only what the user typed of the questions. */
+	readonly questions: string;
+}
+
 /**
- * A topic's answered turns as plain text: a `Q:` paragraph (`question` gives a turn's question as shown)
- * over its `A:` answer, turn by turn; undefined while no turn has an answer.
+ * A topic's answered turns (`question` gives a turn's question as shown, `typed` what of it the user typed);
+ * undefined while no turn has an answer.
  */
 export function formatBtwConversation(
 	record: BtwHistoryRecord,
 	question: (turn: BtwHistoryTurn, index: number) => string,
-): string | undefined {
-	let text = "";
+	typed: (turn: BtwHistoryTurn, index: number) => string,
+): BtwConversation | undefined {
+	const turns: string[] = [];
+	const questions: string[] = [];
 	getBtwTurns(record).forEach((turn, index) => {
 		const answer = sanitizeDisplayText(turn.answer).trim();
 		if (!answer) return;
-		if (text) text += "\n\n";
-		text += `Q: ${sanitizeDisplayText(question(turn, index)).trim()}\n\nA: ${answer}`;
+		const asked = sanitizeDisplayText(question(turn, index)).trim();
+		const words = sanitizeDisplayText(typed(turn, index)).trim();
+		if (words) questions.push(words);
+		turns.push(`Q: ${asked}\n\nA: ${answer}`);
 	});
-	return text || undefined;
+	return turns.length > 0 ? { text: turns.join("\n\n"), questions: questions.join("\n\n") } : undefined;
 }
 
 /** A block's text as shown and as sent: control sequences stripped, tabs expanded, trimmed. */

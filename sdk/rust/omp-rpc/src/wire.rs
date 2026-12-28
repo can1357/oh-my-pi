@@ -5762,6 +5762,9 @@ pub struct PromptParams {
 	pub images: Option<Vec<ImageContent>>,
 	#[serde(rename = "streamingBehavior", default, skip_serializing_if = "Option::is_none")]
 	pub streaming_behavior: Option<StreamingBehavior>,
+	/// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	#[serde(rename = "typedRequest", default, skip_serializing_if = "Option::is_none")]
+	pub typed_request: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5770,6 +5773,9 @@ pub struct SteerParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	#[serde(rename = "typedRequest", default, skip_serializing_if = "Option::is_none")]
+	pub typed_request: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5778,6 +5784,9 @@ pub struct FollowUpParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	#[serde(rename = "typedRequest", default, skip_serializing_if = "Option::is_none")]
+	pub typed_request: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5797,6 +5806,9 @@ pub struct AbortAndPromptParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	#[serde(rename = "typedRequest", default, skip_serializing_if = "Option::is_none")]
+	pub typed_request: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5964,6 +5976,9 @@ pub struct SteerSubagentParams {
 	#[serde(rename = "subagentId")]
 	pub subagent_id: String,
 	pub message: String,
+	/// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	#[serde(rename = "typedRequest", default, skip_serializing_if = "Option::is_none")]
+	pub typed_request: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6850,6 +6865,9 @@ pub struct PromptCommand {
 	pub images: Option<Vec<ImageContent>>,
 	#[serde(rename = "streamingBehavior", default, skip_serializing_if = "Option::is_none")]
 	pub streaming_behavior: Option<StreamingBehavior>,
+	/// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	#[serde(rename = "typedRequest", default, skip_serializing_if = "Option::is_none")]
+	pub typed_request: Option<String>,
 }
 
 impl Command for PromptCommand {
@@ -6869,6 +6887,9 @@ pub struct SteerCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	#[serde(rename = "typedRequest", default, skip_serializing_if = "Option::is_none")]
+	pub typed_request: Option<String>,
 }
 
 impl Command for SteerCommand {
@@ -6889,6 +6910,9 @@ pub struct FollowUpCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	#[serde(rename = "typedRequest", default, skip_serializing_if = "Option::is_none")]
+	pub typed_request: Option<String>,
 }
 
 impl Command for FollowUpCommand {
@@ -6960,6 +6984,9 @@ pub struct AbortAndPromptCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	#[serde(rename = "typedRequest", default, skip_serializing_if = "Option::is_none")]
+	pub typed_request: Option<String>,
 }
 
 impl Command for AbortAndPromptCommand {
@@ -7338,6 +7365,9 @@ pub struct SteerSubagentCommand {
 	#[serde(rename = "subagentId")]
 	pub subagent_id: String,
 	pub message: String,
+	/// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	#[serde(rename = "typedRequest", default, skip_serializing_if = "Option::is_none")]
+	pub typed_request: Option<String>,
 }
 
 impl Command for SteerSubagentCommand {

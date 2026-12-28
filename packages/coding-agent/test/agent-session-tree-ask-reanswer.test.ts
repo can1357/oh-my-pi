@@ -11,7 +11,7 @@ import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { AskToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
+import { ASK_CONSENT_ENTRY, type AskToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 
 const TEST_MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const ASK_ID = "ask-call-1";
@@ -167,17 +167,26 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 		expect(result).toMatchObject({ cancelled: false, askReanswerCommitted: true });
 		const newLeafId = sm.getLeafId()!;
 		expect(newLeafId).not.toBe(tr1Id);
-		expect(sm.getEntry(newLeafId)).toMatchObject({
+		// The answer's own consent record sits between the call and the result, as after a live `ask`.
+		const newResult = sm.getEntry(newLeafId)!;
+		expect(newResult).toMatchObject({
 			type: "message",
-			parentId: askCallEntryId,
 			message: { role: "toolResult", toolCallId: ASK_ID, toolName: "ask", ...answer("production") },
+		});
+		expect(sm.getEntry(newResult.parentId!)).toMatchObject({
+			type: "custom",
+			customType: ASK_CONSENT_ENTRY,
+			parentId: askCallEntryId,
+			data: { toolCallId: ASK_ID, answers: answer("production").details!.answers },
 		});
 		expect(sm.getEntry(tr1Id)).toMatchObject({
 			type: "message",
 			parentId: askCallEntryId,
 			message: { role: "toolResult", details: answer("staging").details },
 		});
-		expect(sm.getChildren(askCallEntryId).map(e => e.id)).toEqual(expect.arrayContaining([tr1Id, newLeafId]));
+		expect(sm.getChildren(askCallEntryId).map(e => e.id)).toEqual(
+			expect.arrayContaining([tr1Id, newResult.parentId!]),
+		);
 		if (a2Id) expect(sm.getEntry(a2Id)?.parentId).toBe(tr1Id);
 
 		// navigateTree only reports the commit; the caller resumes after rebuilding its transcript (#6483).
@@ -213,6 +222,43 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 		expect(sm.getLeafId()).toBe(targetId);
 		await session.waitForIdle();
 		expect(continueSpy).not.toHaveBeenCalled();
+	});
+
+	it.each<[string, SeedOptions]>([
+		["with no recorded consent", {}],
+		[
+			"behind its recorded consent",
+			{
+				between: sm => {
+					sm.appendCustomEntry("tool_execution_start", { toolCallId: ASK_ID, toolName: "ask" });
+					sm.appendCustomEntry(ASK_CONSENT_ENTRY, {
+						toolCallId: ASK_ID,
+						answers: answer("staging").details!.answers,
+					});
+				},
+			},
+		],
+	])("lands an off-branch pick of the ask call on the newest answer, the first one %s", async (_, seed) => {
+		const { session, sm } = createTestSession();
+		const { askCallEntryId, tr1Id } = seedAsk(sm, seed);
+		const root = sm.getEntry(askCallEntryId)!.parentId!;
+		const reanswer = async (targetId: string, target: string) => {
+			await session.navigateTree(targetId, { allowAskReopen: true, reanswerAskResult: answer(target) });
+			return sm.getLeafId()!;
+		};
+		const pickOffBranch = async () => {
+			sm.branch(root);
+			sm.appendMessage(assistantMsg("another branch"));
+			await session.navigateTree(askCallEntryId);
+			return sm.getLeafId();
+		};
+
+		const second = await reanswer(tr1Id, "production");
+		expect(await pickOffBranch()).toBe(second);
+		await reanswer(tr1Id, "canary");
+		// Answering an older answer again still makes the newest one.
+		const newest = await reanswer(second, "preview");
+		expect(await pickOffBranch()).toBe(newest);
 	});
 
 	it("summarizes the abandoned branch, including the replaced answer, on a re-answer completion", async () => {
