@@ -1288,7 +1288,8 @@ describe("AgentSession auto-prewalk", () => {
 
 				await f.session.setModelTemporary(opus);
 
-				expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([opus.id, Effort.Low]);
+				// What the next task starts at; until then chillax caps whatever runs.
+				expect([f.session.model?.id, f.session.requestedThinkingLevel()]).toEqual([opus.id, Effort.Low]);
 			});
 
 			it.each([

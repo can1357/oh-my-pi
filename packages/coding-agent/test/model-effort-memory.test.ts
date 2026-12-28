@@ -739,8 +739,9 @@ describe("effort memory and retry fallbacks", () => {
 			if (returned) {
 				now += 60_000;
 				await turn(session, "Return");
-				expect(requested.at(-1)).toBe(HIGH_ONLY);
-			}
+			} else await turn(session, "The next task");
+			// The task that said chillax is over, so its cap no longer hides the level.
+			expect([requested.at(-1), session.chillaxCeiling]).toEqual([returned ? HIGH_ONLY : OPUS, undefined]);
 
 			await session.setModelTemporary(bundled(GPT));
 			await session.setModelTemporary(bundled(HIGH_ONLY));
