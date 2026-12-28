@@ -35,6 +35,7 @@ const storage = await SqlSessionStorage.create({
 	client,
 	table: "omp_session_files", // optional, this is the default
 	// createTable: false,       // set if migrations are owned elsewhere
+	// scopedMetadata: true,     // load metadata per session read; directory listings still read every key
 });
 
 const sessionDir = "/sessions/my-project";

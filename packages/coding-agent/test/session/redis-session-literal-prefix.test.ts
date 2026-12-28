@@ -36,27 +36,30 @@ describe.skipIf(!redisUrl)("RedisSessionStorage prefixes with Redis glob syntax"
 		["[qa]", "q"],
 		["\\", ""],
 	] as const) {
-		it(`keeps a project${construct}: session across refresh and imports no lookalike prefix`, async () => {
-			const id = Bun.randomUUIDv7().replaceAll("-", "").slice(-12);
-			const own = `omp-test-${id}-project${construct}:`;
-			const neighbor = `omp-test-${id}-project${lookalike}:`;
-			const admin = new RedisClient(redisUrl);
-			try {
-				const peer = await RedisSessionStorage.create({ client: admin, prefix: neighbor });
-				await peer.writeText(neighborFile, neighborBody);
-				const storage = await RedisSessionStorage.create({ client: admin, prefix: own });
-				await storage.writeText(ownFile, ownBody);
-				expect(await admin.get(`${own}file:${ownFile}`)).toBe(ownBody);
+		for (const scopedMetadata of [false, true]) {
+			it(`keeps a project${construct}: session across refresh and imports no lookalike prefix (scopedMetadata=${scopedMetadata})`, async () => {
+				const id = Bun.randomUUIDv7().replaceAll("-", "").slice(-12);
+				const own = `omp-test-${id}-project${construct}:`;
+				const neighbor = `omp-test-${id}-project${lookalike}:`;
+				const admin = new RedisClient(redisUrl);
+				try {
+					const peer = await RedisSessionStorage.create({ client: admin, prefix: neighbor });
+					await peer.writeText(neighborFile, neighborBody);
+					const storage = await RedisSessionStorage.create({ client: admin, prefix: own, scopedMetadata });
+					await storage.writeText(ownFile, ownBody);
+					expect(await admin.get(`${own}file:${ownFile}`)).toBe(ownBody);
 
-				await storage.refresh();
-				expect(listing(storage)).toEqual([{ path: ownFile, size: Buffer.byteLength(ownBody) }]);
-				expect(await storage.readText(ownFile)).toBe(ownBody);
-				expect(await admin.get(`${neighbor}file:${neighborFile}`)).toBe(neighborBody);
-			} finally {
-				// The id is hex, so the pattern's only glob syntax is its final `*`.
-				await deleteMatching(admin, `omp-test-${id}-*`);
-				admin.close();
-			}
-		});
+					// A scoped store reads the directory's keys again, through its own scan.
+					await (scopedMetadata ? storage.refresh({ type: "directory", path: dir }) : storage.refresh());
+					expect(listing(storage)).toEqual([{ path: ownFile, size: Buffer.byteLength(ownBody) }]);
+					expect(await storage.readText(ownFile)).toBe(ownBody);
+					expect(await admin.get(`${neighbor}file:${neighborFile}`)).toBe(neighborBody);
+				} finally {
+					// The id is hex, so the pattern's only glob syntax is its final `*`.
+					await deleteMatching(admin, `omp-test-${id}-*`);
+					admin.close();
+				}
+			});
+		}
 	}
 });

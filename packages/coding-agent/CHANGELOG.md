@@ -10,6 +10,7 @@
 - In Spotlight experiment sessions, `web_search` now surfaces the most relevant passages from long snippets without making results longer ([#23424](https://github.com/can1357/oh-my-pi/pull/23424) by [@will-bogusz](https://github.com/will-bogusz)).
 - `omp usage`, `/usage`, and the status line now show purchased Codex credits separately from saved resets and indicate when credits are paying for requests or a cap blocks credit use ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
 - After SnapCompact, `grep` and `read` can recover earlier tool arguments and output from `history://current/archive` on the current branch since the last `/clear`. Turn on `compaction.snapcompactReminder` to remind the model of it after each SnapCompact ([#23419](https://github.com/can1357/oh-my-pi/pull/23419) by [@will-bogusz](https://github.com/will-bogusz))
+- Added `scopedMetadata: true` to `SqlSessionStorage.create()` and `RedisSessionStorage.create()`: SDK session storage then loads metadata for the sessions it reads instead of every session at creation; without the option nothing changes ([#22425](https://github.com/can1357/oh-my-pi/pull/22425) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Changed
 

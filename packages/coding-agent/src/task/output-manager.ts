@@ -99,12 +99,16 @@ export class AgentOutputManager {
 		const dir = this.#scanDir();
 		if (!dir) return;
 
+		// Opt-in scoped metadata loads while the local directory is read; a failed load still rejects below.
+		const preparing = this.#sessionStorage?.prepare?.({ type: "directory", path: dir });
+		void preparing?.catch(() => {});
 		let files: string[];
 		try {
 			files = await fs.readdir(dir);
 		} catch {
 			files = []; // The local artifact directory may not exist on this host yet.
 		}
+		if (preparing) await preparing;
 		const transcripts = this.#sessionStorage?.listFilesSync(dir, "*.jsonl");
 		if (transcripts) for (const transcript of transcripts) files.push(path.basename(transcript));
 

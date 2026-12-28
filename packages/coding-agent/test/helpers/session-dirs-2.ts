@@ -8,6 +8,41 @@ export interface FakeRedis extends RedisSessionStorageClient {
 	failNext(method: string, error: Error): void;
 }
 
+/**
+ * Redis's glob-style `SCAN MATCH` (`stringmatchlen`): `*`, `?`, `[...]` with a
+ * leading `^` and `a-z` ranges, and `\` taking the next character literally.
+ */
+function redisGlobMatch(pattern: string, key: string): boolean {
+	let p = 0;
+	let k = 0;
+	for (; p < pattern.length; p++, k++) {
+		const char = pattern[p];
+		if (char === "*") {
+			const rest = pattern.slice(p + 1);
+			for (let from = k; from <= key.length; from++) if (redisGlobMatch(rest, key.slice(from))) return true;
+			return false;
+		}
+		if (k >= key.length) return false;
+		if (char === "[") {
+			const negate = pattern[p + 1] === "^";
+			let matched = false;
+			for (p += negate ? 2 : 1; p < pattern.length && pattern[p] !== "]"; p++) {
+				if (pattern[p] === "\\" && p + 1 < pattern.length) matched ||= pattern[++p] === key[k];
+				else if (pattern[p + 1] === "-" && p + 2 < pattern.length) {
+					const [low, high] = [pattern[p], pattern[p + 2]].sort();
+					matched ||= key[k] >= low && key[k] <= high;
+					p += 2;
+				} else matched ||= pattern[p] === key[k];
+			}
+			if (matched === negate) return false;
+		} else if (char !== "?") {
+			const literal = char === "\\" && p + 1 < pattern.length ? pattern[++p] : char;
+			if (literal !== key[k]) return false;
+		}
+	}
+	return k === key.length;
+}
+
 /** In-memory Redis double covering only the surface RedisSessionStorage uses; records every call. */
 export function createFakeRedis(): FakeRedis {
 	const strings = new Map<string, string>();
@@ -63,6 +98,15 @@ export function createFakeRedis(): FakeRedis {
 				getHash(keys[1]).set(argv[0], argv[2]);
 				return 1;
 			}
+			if (script.includes("OMP_READ_INDEX")) {
+				const content = strings.get(keys[0]);
+				if (content === undefined) return [];
+				return [
+					Buffer.byteLength(content, "utf-8"),
+					hashes.get(keys[1])?.get(argv[0]) ?? null,
+					hashes.get(keys[2])?.get(argv[0]) ?? null,
+				];
+			}
 			throw new Error("Unsupported Redis script");
 		}),
 		get: op("get", (key: string) => strings.get(key) ?? null),
@@ -81,8 +125,8 @@ export function createFakeRedis(): FakeRedis {
 			strings.delete(src);
 		}),
 		scan: op("scan", (_cursor: string, ...rest: string[]): [string, string[]] => {
-			const prefix = rest[rest.indexOf("MATCH") + 1].replace(/\*$/, "");
-			return ["0", [...strings.keys()].filter(k => k.startsWith(prefix))];
+			const pattern = rest[rest.indexOf("MATCH") + 1];
+			return ["0", [...strings.keys()].filter(key => redisGlobMatch(pattern, key))];
 		}),
 		hset: op("hset", (key: string, field: string, value: string) => void getHash(key).set(field, value)),
 		hgetall: op("hgetall", (key: string) => Object.fromEntries(hashes.get(key) ?? [])),
