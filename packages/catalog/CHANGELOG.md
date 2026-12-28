@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added TrustedRouter (`trustedrouter`) provider: `/login trustedrouter` or `TRUSTEDROUTER_API_KEY` (validated against `/v1/key`, optional `TRUSTEDROUTER_BASE_URL`), with its chat models and `trustedrouter/*` routing presets discovered live from `/v1/models` ([#20621](https://github.com/can1357/oh-my-pi/pull/20621) by [@jperla](https://github.com/jperla))
 - Added the `supportsArgumentGrammars` compat flag for chat-completions hosts that hold a tool's string argument to a grammar sent as `x-grammar` in its schema.
 - Added StepFun China (`stepfun-cn`) and Step Plan (`stepfun-plan`, `stepfun-plan-cn`) providers, plus the `step-5` and `deepseek-v4.1-flash` models on `stepfun`. Step 5 Preview reports its documented 64K output limit and 0.1 cache-read price ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
 

@@ -13,6 +13,7 @@ import {
 } from "../wire/singularityapi";
 import { OTARI_US_BASE_URL } from "../wire/otari";
 import { normalizeStencilCloudOrigin } from "../wire/stencil-cloud";
+import { normalizeTrustedRouterBaseUrl } from "../wire/trustedrouter";
 
 export interface ModelCacheProviderIdOptions {
 	apiKey?: string;
@@ -120,6 +121,8 @@ export function getDefaultModelDiscoveryBaseUrl(providerId: string): string | un
 			return Bun.env.OTARI_BASE_URL?.trim() || OTARI_US_BASE_URL;
 		case "refuseless":
 			return "https://api.refuseless.com/v1";
+		case "trustedrouter":
+			return normalizeTrustedRouterBaseUrl(Bun.env.TRUSTEDROUTER_BASE_URL);
 		case "bifrost":
 			return Bun.env.BIFROST_BASE_URL?.trim() || "http://localhost:8080/v1";
 		case "opencode-go":
@@ -240,6 +243,13 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// its own, so the namespace follows the endpoint alone.
 			const baseUrl = (options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!).trim().replace(/\/+$/, "");
 			return `sarvam:models-v1:${Bun.hash(baseUrl).toString(36)}`;
+		}
+		case "trustedrouter": {
+			// Public `/v1/models` roster does not vary by key, so scope by the
+			// normalized endpoint (default, regional via `TRUSTEDROUTER_BASE_URL`,
+			// or a custom proxy override) rather than credential.
+			const baseUrl = normalizeTrustedRouterBaseUrl(options.baseUrl?.trim() || Bun.env.TRUSTEDROUTER_BASE_URL);
+			return `trustedrouter:models-v1:${Bun.hash(baseUrl).toString(36)}`;
 		}
 		case "kimi-code":
 		case "kimi-code-global": {
