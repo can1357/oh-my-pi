@@ -11,6 +11,7 @@ import {
 	readMessageRichText,
 	VIDEO_ATTACHMENT_TYPE,
 } from "./queued-messages";
+import { checkRewindAudio } from "./rewind-audio";
 import type { SessionManager } from "./session-manager";
 import {
 	imageContent,
@@ -33,6 +34,7 @@ export interface RewoundUserTurn {
  */
 export function userTurnForRewind(session: SessionManager, entry: TranscriptEntryLike): RewoundUserTurn {
 	const request = transcriptEntryMessage(entry);
+	if (request?.role === "user") checkRewindAudio(request);
 	const images: ImageContent[] =
 		request?.role === "user" || request?.role === "custom" ? imageContent(request.content) : [];
 	let parentId = entry.parentId;

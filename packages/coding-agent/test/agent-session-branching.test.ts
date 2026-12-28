@@ -1,10 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { imageAttachmentSource, tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
+import type { RichTextAtom } from "@oh-my-pi/pi-wire";
 import {
 	assistantMessage,
 	inlineExtensionRunner,
@@ -18,6 +19,8 @@ import { createPrefixBindingModel } from "./helpers/Ucodingagen19";
 const harness = useSessionHarness();
 
 const IMAGE: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+const RECORDING: AudioContent = { type: "audio", data: "QQ==", mimeType: "audio/wav" };
+const UNAVAILABLE: AudioContent = { ...RECORDING, data: `blob:sha256:${"0".repeat(64)}` };
 
 describe("AgentSession branching", () => {
 	it.each([
@@ -82,6 +85,92 @@ describe("AgentSession branching", () => {
 			expect(wire).not.toContain("wrong.png");
 		},
 	);
+
+	it.each<"navigateTree" | "branch">(["navigateTree", "branch"])(
+		"leaves the branch intact when two recordings claim one slot via %s",
+		async mode => {
+			const { session, sessionManager } = harness.create();
+			const id = sessionManager.appendMessage({
+				role: "user",
+				richText: [
+					{ type: "audio", n: 1, link: "local://first.wav" },
+					{ type: "audio", n: 1, link: "local://second.wav" },
+				],
+				content: [{ type: "audio", data: "Qg==", mimeType: "audio/wav", sourcePath: "local://second.wav" }],
+				timestamp: 42,
+			});
+			const leaf = sessionManager.appendMessage(assistantMessage("ok"));
+			const sessionId = sessionManager.getSessionId();
+
+			await expect(session[mode](id)).rejects.toThrow(/audio #1/);
+			expect(sessionManager.getSessionId()).toBe(sessionId);
+			expect(sessionManager.getLeafId()).toBe(leaf);
+		},
+	);
+
+	it.each<[string, Pick<UserMessage, "richText" | "content">, RegExp]>([
+		[
+			"a chip in nested pastes without its recording",
+			{
+				richText: [
+					{ type: "paste", n: 1, content: ["log ", { type: "paste", n: 2, content: { type: "audio", n: 2 } }] },
+				],
+				content: [RECORDING],
+			},
+			/audio #2 is missing/,
+		],
+		[
+			"a linked chip whose recording's bytes are unavailable",
+			{ richText: [{ type: "audio", n: 1, link: "local://recording.wav" }], content: [UNAVAILABLE] },
+			/audio #1 is missing/,
+		],
+		[
+			"a chip linked to another kept recording",
+			{
+				richText: [{ type: "audio", n: 1, link: "local://first.wav" }],
+				content: [{ ...RECORDING, sourcePath: "local://second.wav" }],
+			},
+			/audio #1 refers to different recordings/,
+		],
+		[
+			"a chip linked to another original file",
+			{
+				richText: [{ type: "audio", n: 1, link: "/clips/first.wav" }],
+				content: [{ ...RECORDING, sourcePath: "/clips/second.wav" }],
+			},
+			/audio #1 refers to different recordings/,
+		],
+		[
+			"an older prompt's marker without its recording",
+			{ content: [{ type: "text", text: "compare [Audio #1] with [Audio #2]" }, RECORDING] },
+			/audio #2 is missing/,
+		],
+		[
+			"an older prompt's marker whose recording's bytes are unavailable",
+			{ content: [{ type: "text", text: "summarize [Audio #1]" }, UNAVAILABLE] },
+			/audio #1 is missing/,
+		],
+	])("refuses to rewind a prompt with %s", async (_case, prompt, reason) => {
+		const { session, sessionManager } = harness.create();
+		const id = sessionManager.appendMessage({ role: "user", ...prompt, timestamp: 42 });
+		await expect(session.navigateTree(id)).rejects.toThrow(reason);
+		expect(sessionManager.getLeafId()).toBe(id);
+	});
+
+	// A pasted file's chip links the original, while its recording names the copy the session kept.
+	const clip: RichTextAtom = { type: "audio", n: 1, link: "/clips/one.wav" };
+	const kept: AudioContent = { ...RECORDING, sourcePath: "local://attached-audio-1.wav" };
+	// Only the guard's verdict: whether the draft gets its recordings back is not checked here.
+	it.each<[string, Pick<UserMessage, "richText" | "content">]>([
+		["repeated chips for one kept recording", { richText: [clip, " again ", clip], content: [kept] }],
+		["an older prompt's marker with its recording", { content: [{ type: "text", text: "[Audio #1]" }, kept] }],
+	])("does not refuse to rewind a prompt with %s", async (_case, prompt) => {
+		const { session, sessionManager } = harness.create();
+		const before = sessionManager.appendMessage(assistantMessage("before"));
+		const id = sessionManager.appendMessage({ role: "user", ...prompt, timestamp: 42 });
+		expect((await session.navigateTree(id)).cancelled).toBe(false);
+		expect(sessionManager.getLeafId()).toBe(before);
+	});
 
 	it("restores video attachment metadata (kind, keptPath, videoId) when rewinding a prompt", async () => {
 		const { session, sessionManager } = harness.create();

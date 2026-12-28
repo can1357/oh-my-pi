@@ -81,6 +81,7 @@ import { sessionLeafCounts } from "../../session/conversation-tree";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { FileSessionStorage } from "../../session/session-storage";
+import { checkRewindAudio } from "../../session/rewind-audio";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
@@ -1738,7 +1739,7 @@ export class SelectorController {
 			.getBranch()
 			.findLast(entry => isTranscriptEntry(entry) && isUserRequestEntry(entry));
 		if (prompt) {
-			await this.#rewindTo(prompt.id, { turn: "edit", silent: true, mergeDraft: true });
+			await this.#rewindTo(prompt.id, { turn: "edit", withdrawUnstarted: true, mergeDraft: true });
 			return;
 		}
 		// The prompt has not reached the branch yet: still stop the unstarted turn.
@@ -1754,7 +1755,8 @@ export class SelectorController {
 	 * text; any other target is kept. A past `ask` answer reopens its form and is answered again as a
 	 * sibling branch. With `branchSummary.enabled`, a picker pick asks whether to summarize the path it
 	 * leaves (`summarize` pre-answers yes, as Shift+Enter in `/tree`); Escape there, or aborting the
-	 * summary, shows the picker again through `reopen`. `done` closes the picker once the transcript is
+	 * summary, shows the picker again through `reopen`. A prompt whose recordings are damaged is
+	 * refused before running work stops or queued input drops. `done` closes the picker once the transcript is
 	 * rebuilt (so a fullscreen picker never flashes a stale transcript), or before a prompt or summary
 	 * run needs the screen. Retry submits the prompt. `part`: an assistant message target is kept only
 	 * up to and including that content part, on a new branch holding the cut copy and the results of the
@@ -1768,8 +1770,11 @@ export class SelectorController {
 			summarize?: boolean;
 			turn?: "edit" | "retry";
 			part?: number;
-			/** No unsaved-preset warning: the move is the feedback (an Esc restore). */
-			silent?: boolean;
+			/**
+			 * Esc on an unanswered turn: it stops even when its prompt is too damaged to restore, and the
+			 * move is the feedback, without an unsaved-preset warning.
+			 */
+			withdrawUnstarted?: boolean;
 			/** Keep what the user typed since Enter behind the restored prompt instead of replacing it. */
 			mergeDraft?: boolean;
 		},
@@ -1787,9 +1792,23 @@ export class SelectorController {
 			images: composer.pendingImages.slice(),
 			links: composer.pendingImageLinks.slice(),
 		};
+		// A pending prompt is found only by its exact submission time, never by text: another turn may match.
+		const findTarget = () =>
+			typeof target === "string"
+				? this.ctx.sessionManager.getEntry(target)
+				: this.ctx.sessionManager
+						.getBranch()
+						.findLast(
+							e =>
+								e.type === "message" && e.message.role === "user" && e.message.timestamp === target.submittedAt,
+						);
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;
 		try {
+			let entry = findTarget();
+			if (!options.withdrawUnstarted && entry?.type === "message" && entry.message.role === "user") {
+				checkRewindAudio(entry.message);
+			}
 			if (turn || this.ctx.session.isBusyForSnapshot) {
 				if (this.ctx.loopModeEnabled) this.ctx.pauseLoop();
 				this.ctx.cancelGoalContinuation();
@@ -1799,20 +1818,10 @@ export class SelectorController {
 				this.ctx.compactionQueuedMessages = [];
 				this.ctx.updatePendingMessagesDisplay();
 				await this.ctx.session.abortForRewind();
+				// Before the first token the bubble exists, but the session may only record its user
+				// entry as the abort unwinds: look again. navigateTree checks a prompt that appears here.
+				entry = findTarget();
 			}
-			// Before the first token the bubble exists, but the session may only record
-			// its user entry as the abort unwinds. Never substitute another turn by text.
-			const entry =
-				typeof target === "string"
-					? this.ctx.sessionManager.getEntry(target)
-					: this.ctx.sessionManager
-							.getBranch()
-							.findLast(
-								e =>
-									e.type === "message" &&
-									e.message.role === "user" &&
-									e.message.timestamp === target.submittedAt,
-							);
 			if (!entry) {
 				if (typeof target !== "string") {
 					// Cancelled before dispatch: there is no persisted turn to rewind past.
@@ -1951,7 +1960,7 @@ export class SelectorController {
 				this.ctx.session.resumeAfterAskReanswer();
 				return;
 			}
-			if (turn !== "retry" && !options.silent) this.#warnUnsavedModelPreset();
+			if (turn !== "retry" && !options.withdrawUnstarted) this.#warnUnsavedModelPreset();
 		} catch (error) {
 			done();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
