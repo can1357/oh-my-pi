@@ -48,13 +48,16 @@ export interface ScopedModelItem {
 export type ModelRoleSelectionScope = "global" | "project";
 
 export interface ModelHubCallbacks {
-	/** Assign a role in the active storage mode. Only project mode offers a choice of scopes. */
+	/**
+	 * Assign a role in the active storage mode. Only project mode offers a choice of scopes. `levelPicked`: the user
+	 * chose `thinkingLevel` now; otherwise it is the level the role already names.
+	 */
 	onAssign: (
 		model: Model,
 		role: string,
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
 		selector: string,
-		scope?: ModelRoleSelectionScope,
+		options?: { scope?: ModelRoleSelectionScope; levelPicked?: boolean },
 	) => void | boolean | Promise<void | boolean>;
 	/** Clear a configured role back to auto-selection. */
 	onUnassign: (role: string, scope?: ModelRoleSelectionScope) => void;

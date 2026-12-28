@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { type Api, type Context, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -153,6 +153,8 @@ describe("AgentSession prewalk", () => {
 			startupTarget?: Model;
 			/** Session effort before the hand-off. */
 			effort?: ConfiguredThinkingLevel;
+			/** The session's effort ceiling, as a subagent has one. */
+			ceiling?: Effort;
 			/** Effort the armed prewalk hands off at. */
 			into?: ConfiguredThinkingLevel;
 			tools?: AgentTool[];
@@ -208,6 +210,7 @@ describe("AgentSession prewalk", () => {
 		});
 		const registry = options.registry ?? [recordTool, bashTool, writeTool, todoTool];
 		const created = new AgentSession({
+			thinkingLevelCeiling: options.ceiling,
 			agent,
 			sessionManager: options.sessionManager ?? SessionManager.inMemory(tempDir.path()),
 			settings,
@@ -270,7 +273,7 @@ describe("AgentSession prewalk", () => {
 			const target = routed("@sambanova");
 			authStorage.keys.setRuntime("openrouter", "test-key");
 			const created = createSession(run("t", "todo", "write"), { primary: source, target, agentKind });
-			created.session.setThinkingLevel(Effort.Low);
+			created.session.pickThinkingLevel(Effort.Low);
 
 			await created.session.prompt("implement the plan");
 
@@ -394,7 +397,7 @@ describe("AgentSession prewalk", () => {
 		const manual = modelOrThrow("claude-opus-4-6");
 		try {
 			await created.session.setModel(manual);
-			created.session.setThinkingLevel(Effort.Medium);
+			created.session.pickThinkingLevel(Effort.Medium);
 		} finally {
 			release();
 		}
@@ -483,7 +486,7 @@ describe("AgentSession prewalk", () => {
 
 	it("/new restores automatic effort after a prewalk handoff pins target effort", async () => {
 		const created = createSession(twoHandoffs());
-		created.session.setThinkingLevel(AUTO_THINKING);
+		created.session.pickThinkingLevel(AUTO_THINKING);
 		await created.session.prompt("old task");
 		expect(created.session.isAutoThinking).toBe(false);
 		expect(await created.session.newSession()).toBe(true);
@@ -494,6 +497,22 @@ describe("AgentSession prewalk", () => {
 		expect(created.requested.slice(boundary)).toEqual(seq(created, "PPT"));
 		expect(created.session.isAutoThinking).toBe(false);
 	});
+
+	it.each(["claude-sonnet-4-6", "claude-sonnet-4-5"])(
+		"holds the handoff to %s to the effort ceiling after the user picked a level above it",
+		async id => {
+			const created = createSession(run("old", "todo", "write"), {
+				target: modelOrThrow(id),
+				into: Effort.High,
+				effort: Effort.Low,
+				ceiling: Effort.Medium,
+			});
+			created.session.pickThinkingLevel(Effort.XHigh);
+			expect(created.session.thinkingLevel).toBe(Effort.XHigh);
+			await created.session.prompt("old task");
+			expect([created.session.model?.id, created.session.thinkingLevel]).toEqual([id, Effort.Medium]);
+		},
+	);
 
 	it("/new restores planning effort after an effort-only prewalk on the same model", async () => {
 		const created = createSession(twoHandoffs(), {
@@ -583,7 +602,7 @@ describe("AgentSession prewalk", () => {
 		await created.session.prompt("old task");
 		const manual = modelOrThrow("claude-opus-4-6");
 		await created.session.setModel(manual);
-		created.session.setThinkingLevel(Effort.Medium);
+		created.session.pickThinkingLevel(Effort.Medium);
 		expect(await created.session.newSession()).toBe(true);
 		expect(created.session.model?.id).toBe(manual.id);
 		expect(created.session.configuredThinkingLevel()).toBe(Effort.Medium);
@@ -633,7 +652,7 @@ describe("AgentSession prewalk", () => {
 	it("/new preserves a manual effort choice on the handoff model", async () => {
 		const created = createSession(twoHandoffs());
 		await created.session.prompt("old task");
-		created.session.setThinkingLevel(Effort.High);
+		created.session.pickThinkingLevel(Effort.High);
 		expect(await created.session.newSession()).toBe(true);
 		expect(created.session.model?.id).toBe(created.target.id);
 		expect(created.session.thinkingLevel).toBe(Effort.High);
@@ -974,6 +993,100 @@ describe("AgentSession prewalk", () => {
 		expect(active.model?.id).toBe(target.id);
 	});
 
+	interface HandedOffFixture {
+		session: AgentSession;
+		primary: Model;
+		/** Runs a slash command. */
+		run(command: string): Promise<void>;
+		/** The active model id and its configured level. */
+		running(): [string | undefined, ConfiguredThinkingLevel | undefined];
+	}
+
+	/** A session asked for max on a level-less `@default`, handed off to `@smol` at low. */
+	async function handedOffFromMax(sessionManager?: SessionManager): Promise<HandedOffFixture> {
+		const primary = modelOrThrow("claude-opus-5-6");
+		const target = modelOrThrow("claude-haiku-4-5");
+		const created = createSession([...run("first", "todo", "write"), ...run("second", "todo", "write")], {
+			primary,
+			target,
+			effort: Effort.Max,
+			sessionManager,
+		});
+		created.settings.setModelRole("default", `${primary.provider}/${primary.id}`);
+		await created.session.prompt("first task");
+		const running = (): [string | undefined, ConfiguredThinkingLevel | undefined] => [
+			created.session.model?.id,
+			created.session.configuredThinkingLevel(),
+		];
+		expect(running()).toEqual([target.id, Effort.Low]);
+		return { session: created.session, primary, run: slash(created).run, running };
+	}
+
+	it.each<{
+		name: string;
+		before?: (f: HandedOffFixture) => Promise<void>;
+		level: Effort;
+	}>([
+		{ name: "the effort asked for before the handoff", level: Effort.Max },
+		{
+			name: "the effort asked for before two handoffs in a row",
+			before: async f => {
+				await f.run("/prewalk anthropic/claude-sonnet-4-6:low");
+				await f.session.prompt("second task");
+				expect(f.running()).toEqual(["claude-sonnet-4-6", Effort.Low]);
+			},
+			level: Effort.Max,
+		},
+		{
+			name: "the effort chosen on the handoff model",
+			before: async f => f.session.pickThinkingLevel(Effort.Medium),
+			level: Effort.Medium,
+		},
+		{
+			name: "the level an earlier restart named",
+			before: f => f.run("/prewalk restart anthropic/claude-opus-5-6:medium"),
+			level: Effort.Medium,
+		},
+	])("/prewalk restart plans on a level-less model at $name", async ({ before, level }) => {
+		const f = await handedOffFromMax();
+		await before?.(f);
+
+		await f.run("/prewalk restart");
+		expect(f.running()).toEqual([f.primary.id, level]);
+		// Later switches without a level start from it too.
+		await f.session.setModelTemporary(modelOrThrow("claude-opus-4-7"));
+		expect(f.session.configuredThinkingLevel()).toBe(level);
+	});
+
+	it("/prewalk restart keeps an effort chosen while the planning model loads", async () => {
+		const f = await handedOffFromMax();
+		const { loading, release } = holdMetadataRefresh(f.primary);
+		const restarted = f.run("/prewalk restart");
+		await loading;
+		f.session.pickThinkingLevel(Effort.Medium);
+		release();
+		await restarted;
+
+		expect(f.running()).toEqual([f.primary.id, Effort.Medium]);
+	});
+
+	it("/prewalk restart in a resumed session plans at that session's effort, not the one left behind", async () => {
+		const dir = path.join(tempDir.path(), "restart-resume");
+		const other = SessionManager.create(tempDir.path(), dir);
+		other.appendModelChange("anthropic/claude-haiku-4-5");
+		other.appendThinkingLevelChange(Effort.Low);
+		other.appendMessage({ role: "user", content: "other task", timestamp: Date.now() });
+		await other.ensureOnDisk();
+		const file = other.getSessionFile();
+		if (!file) throw new Error("Expected persisted resume fixture");
+		await other.close();
+		const f = await handedOffFromMax(SessionManager.create(tempDir.path(), dir));
+
+		expect(await f.session.switchSession(file)).toBe(true);
+		await f.run("/prewalk restart");
+		expect(f.running()).toEqual([f.primary.id, Effort.Low]);
+	});
+
 	/** An unarmed session on `initial` with `@default`/`@smol` at medium effort. */
 	function createSelectorFixture(initial: Model, roles: { default: Model; smol: Model }) {
 		const created = createSession(run("first", "todo", "write"), {
@@ -1084,14 +1197,12 @@ describe("AgentSession prewalk", () => {
 	});
 
 	// [case, model, session effort, prewalk effort, effort after the run, announced as no-op]
-	it.each<[string, string, ConfiguredThinkingLevel, ConfiguredThinkingLevel, Effort | undefined, boolean]>([
+	it.each<[string, string, ConfiguredThinkingLevel, ConfiguredThinkingLevel, Effort, boolean]>([
 		// Regression (#6659): a same-model target at a cheaper effort is a real downgrade, not a no-op.
 		["an effort-only downgrade", "claude-sonnet-4-5", Effort.Medium, Effort.Low, Effort.Low, false],
 		["a genuine no-op", "claude-sonnet-4-5", Effort.Medium, Effort.Medium, Effort.Medium, true],
 		// claude-sonnet-4-6 caps at high, so an xhigh target resolves back to the active effort.
 		["a target effort clamped to the active one", "claude-sonnet-4-6", Effort.High, Effort.XHigh, Effort.High, true],
-		// `auto` and `:inherit` both resolve to an undefined effort, but `:inherit` clears per-turn classification.
-		["clearing auto mode via :inherit", "claude-sonnet-4-5", AUTO_THINKING, ThinkingLevel.Inherit, undefined, false],
 	])("same-model prewalk on %s", async (_case, model, effort, into, after, noop) => {
 		const same = modelOrThrow(model);
 		const created = createSession(run("t", "record", "write"), {
@@ -1101,14 +1212,53 @@ describe("AgentSession prewalk", () => {
 			into,
 			tools: [recordTool, writeTool],
 		});
-		expect(created.session.isAutoThinking).toBe(effort === AUTO_THINKING);
 
 		await created.session.prompt("do the task");
 
 		expect(created.session.model?.id).toBe(same.id);
-		expect(created.session.isAutoThinking).toBe(false);
-		if (after) expect(created.session.thinkingLevel).toBe(after);
+		expect(created.session.thinkingLevel).toBe(after);
 		expect(created.notices.some(message => message.includes("nothing to switch"))).toBe(noop);
+	});
+
+	it.each([
+		{
+			how: "/prewalk to a model",
+			smol: undefined,
+			into: "anthropic/claude-sonnet-4-6:inherit",
+			asked: AUTO_THINKING,
+			runs: AUTO_THINKING,
+		},
+		{
+			how: "/prewalk to a role",
+			smol: "anthropic/claude-sonnet-4-6:inherit",
+			into: "@smol",
+			asked: Effort.Medium,
+			runs: Effort.Medium,
+		},
+		{
+			how: "/prewalk to @smol:inherit",
+			smol: "anthropic/claude-sonnet-4-6:low",
+			into: "@smol:inherit",
+			asked: AUTO_THINKING,
+			runs: Effort.Low,
+		},
+		{
+			how: "prewalk.enabled",
+			smol: "anthropic/claude-sonnet-4-6:inherit",
+			into: undefined,
+			asked: AUTO_THINKING,
+			runs: AUTO_THINKING,
+		},
+	])("$how reads :inherit as no level: asked for $asked, runs $runs", async ({ smol, into, asked, runs }) => {
+		const created = createSession(run("t", "todo", "write"), { armed: false, enabled: false, effort: asked });
+		if (smol) created.settings.setModelRole("smol", smol);
+		if (into) await slash(created).run(`/prewalk ${into}`);
+		else cfgPrewalkEnabled.override(created.settings, true);
+
+		await created.session.prompt("do the task");
+
+		expect(created.session.model?.id).toBe("claude-sonnet-4-6");
+		expect(created.session.configuredThinkingLevel()).toBe(runs);
 	});
 
 	// With `todo.eager=always`, an armed prewalk's plan flow owns todo creation, so the forced

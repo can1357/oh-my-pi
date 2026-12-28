@@ -106,7 +106,7 @@ describe("AgentSession role model thinking behavior", () => {
 	function autoSession(model = sonnet45()) {
 		createSession({ model, thinking: Effort.High, roles: { default: selector(model) } });
 		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		session.setThinkingLevel(AUTO_THINKING);
+		session.pickThinkingLevel(AUTO_THINKING);
 		return { model, promptSpy };
 	}
 
@@ -164,7 +164,7 @@ describe("AgentSession role model thinking behavior", () => {
 
 		expect(await cycle()).toMatchObject({ role: "slow", model: { id: "claude-sonnet-4-6" }, thinkingLevel: "off" });
 		expect(session.thinkingLevel).toBe("off");
-		session.setThinkingLevel(Effort.High);
+		session.pickThinkingLevel(Effort.High);
 		expect(await cycle()).toMatchObject({ role: "default", model: { id: "claude-sonnet-4-5" } });
 		expect(session.thinkingLevel).toBe(Effort.High);
 		expect(await cycle()).toMatchObject({ role: "slow", thinkingLevel: "off" });
@@ -236,7 +236,7 @@ describe("AgentSession role model thinking behavior", () => {
 		["claude-sonnet-4-5", Effort.Max, Effort.XHigh],
 	])("clamps unsupported selections on %s (%s → %s)", (modelId, requested, expected) => {
 		createSession({ model: anthropic(modelId) });
-		session.setThinkingLevel(requested);
+		session.pickThinkingLevel(requested);
 
 		expect(session.thinkingLevel).toBe(expected);
 		expect(session.getAvailableThinkingLevels()).not.toContain(requested);
@@ -256,7 +256,7 @@ describe("AgentSession role model thinking behavior", () => {
 			maxTokens: 8192,
 		});
 		authStorage.keys.setRuntime(model.provider, "test-key");
-		session.setThinkingLevel(Effort.High);
+		session.pickThinkingLevel(Effort.High);
 
 		await session.setModel(model);
 		expect(model.thinking?.unverified).toBe(true);
@@ -266,7 +266,7 @@ describe("AgentSession role model thinking behavior", () => {
 
 		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
 		classifier().mockResolvedValue(Effort.Medium);
-		session.setThinkingLevel(AUTO_THINKING);
+		session.pickThinkingLevel(AUTO_THINKING);
 		expect(session.thinkingLevel).toBe(Effort.High);
 		await session.prompt("Implement a focused parser fix");
 		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
@@ -289,7 +289,7 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(thinkingEntries().at(-1)).toMatchObject({ thinkingLevel: provisional, configured: AUTO_THINKING });
 		// Re-selecting auto writes no new receipt.
 		const receiptCount = thinkingEntries().length;
-		session.setThinkingLevel(AUTO_THINKING);
+		session.pickThinkingLevel(AUTO_THINKING);
 		expect(thinkingEntries()).toHaveLength(receiptCount);
 		expect(session.cycleThinkingLevel()).toBe(Effort.Minimal);
 		expect(session.thinkingLevel).toBe(Effort.Minimal);
@@ -299,7 +299,7 @@ describe("AgentSession role model thinking behavior", () => {
 		createSession({ model: anthropic("claude-opus-4-7"), thinking: Effort.XHigh });
 
 		expect(session.getAvailableThinkingLevels().at(-1)).toBe(Effort.Max);
-		session.setThinkingLevel(Effort.XHigh);
+		session.pickThinkingLevel(Effort.XHigh);
 		expect(session.cycleThinkingLevel()).toBe(Effort.Max);
 		expect(session.thinkingLevel).toBe(Effort.Max);
 		expect(session.cycleThinkingLevel()).toBe("off");
@@ -308,12 +308,12 @@ describe("AgentSession role model thinking behavior", () => {
 	it("keeps an explicit persistent selection in settings and the transcript, not across unsupported models", async () => {
 		const astra = getBundledModel("openai-codex", "gpt-6.3-astra")!;
 		createSession({ model: astra });
-		session.setThinkingLevel(Effort.Max);
+		session.pickThinkingLevel(Effort.Max);
 		expect(session.cycleThinkingLevel()).toBe(Effort.Persistent);
 		expect(session.agent.state.thinkingLevel).toBe(Effort.Persistent);
 		expect(session.agent.state.disableReasoning).toBe(false);
 		expect(session.cycleThinkingLevel()).toBe("off");
-		session.setThinkingLevel(Effort.Persistent, true);
+		session.pickThinkingLevel(Effort.Persistent, true);
 		expect(thinkingEntries().at(-1)).toMatchObject({
 			configured: Effort.Persistent,
 			thinkingLevel: Effort.Persistent,
@@ -423,7 +423,7 @@ describe("AgentSession role model thinking behavior", () => {
 		const classifierSpy = classifier().mockResolvedValue(Effort.Medium);
 		if (afterAutoTurn) await session.prompt("Implement a focused parser fix");
 		// The manual pin is session-only, so the global default stays auto.
-		session.setThinkingLevel(pin, afterAutoTurn);
+		session.pickThinkingLevel(pin, afterAutoTurn);
 		expect(session.isAutoThinking).toBe(false);
 		expect(cfgDefaultThinkingLevel.get(sessionSettings)).toBe(afterAutoTurn ? pin : AUTO_THINKING);
 		await session.prompt("Pinned concrete turn");

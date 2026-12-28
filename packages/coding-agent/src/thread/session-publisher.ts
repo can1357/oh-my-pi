@@ -699,6 +699,11 @@ export class SessionPublisher {
 			hasInterruptibleInput: session.hasInterruptibleInput,
 			autoResolvedThinkingLevel: session.autoResolvedThinkingLevel(),
 			configuredThinkingLevel: session.configuredThinkingLevel(),
+			requestedThinkingLevel: session.requestedThinkingLevel(),
+			sessionEfforts: session.sessionEfforts,
+			thinkingLevelCeiling: session.thinkingLevelCeiling,
+			userThinkingLevel: session.userThinkingLevel,
+			chillaxCeiling: session.chillaxCeiling,
 			availableEffortSelectors: session.getAvailableEffortSelectors(),
 			serviceTierByFamily: toWireData(session.serviceTierByFamily),
 			fastModeActive: session.isFastModeActive(),
@@ -761,8 +766,8 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	watch: (publisher, on) => publisher.watch(on),
 	settleInFlightMessagePersistence: async publisher =>
 		settle(publisher, publisher.session.settleInFlightMessagePersistence()),
-	setThinkingLevel: (publisher, level, persist) => {
-		publisher.session.setThinkingLevel(level, persist);
+	pickThinkingLevel: (publisher, level, persist) => {
+		publisher.session.pickThinkingLevel(level, persist);
 		publisher.schedule();
 	},
 	popQueuedMessage: (publisher, id) => {

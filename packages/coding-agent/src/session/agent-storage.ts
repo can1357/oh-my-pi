@@ -246,6 +246,10 @@ export interface AgentStorageApi {
 	recordModelPerf(modelKey: string, sample: ModelPerfSample, serviceTier?: ServiceTier | null): Promise<void>;
 	/** Recency-weighted perf averages keyed by "provider/modelId". */
 	getModelPerf(): Map<string, ModelPerfStats>;
+	/** Remember the thinking selector the user chose for a model (routed selector). */
+	rememberModelEffort(modelKey: string, level: string): void;
+	/** Thinking selector last chosen for a model (routed selector), in any session. */
+	getModelEffort(modelKey: string): string | undefined;
 	/** Claim a one-time notice across every process sharing the database. */
 	claimNotice(key: string, expiresAtMs: number): boolean;
 }
@@ -432,6 +436,11 @@ CREATE TABLE IF NOT EXISTS hint_usage (
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS model_efforts (
+	model_key TEXT PRIMARY KEY,
+	level TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS notice_claims (
@@ -782,6 +791,32 @@ FROM model_usage_legacy
 			this.#connection.usage[kind].record(name, Math.floor(Date.now() / 1000));
 		} catch (error) {
 			logger.warn("AgentStorage failed to record usage", { kind, name, error: String(error) });
+		}
+	}
+
+	/**
+	 * Remembers the thinking selector the user chose for a model.
+	 * @param modelKey - Selector with its upstream route, "provider/modelId[@upstream]"
+	 */
+	rememberModelEffort(modelKey: string, level: string): void {
+		try {
+			using upsert = this.#db.prepare(
+				"INSERT INTO model_efforts (model_key, level) VALUES (?, ?) ON CONFLICT(model_key) DO UPDATE SET level = excluded.level",
+			);
+			upsert.run(modelKey, level);
+		} catch (error) {
+			logger.warn("AgentStorage failed to remember model effort", { modelKey, error: String(error) });
+		}
+	}
+
+	/** Thinking selector last chosen for a model; read from the database, so other processes' choices count. */
+	getModelEffort(modelKey: string): string | undefined {
+		try {
+			using select = this.#db.prepare("SELECT level FROM model_efforts WHERE model_key = ?");
+			return (select.get(modelKey) as { level: string } | null)?.level;
+		} catch (error) {
+			logger.warn("AgentStorage failed to read model effort", { modelKey, error: String(error) });
+			return undefined;
 		}
 	}
 

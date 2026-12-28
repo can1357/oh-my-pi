@@ -14,8 +14,8 @@ import type { Settings } from "../config/settings";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
-import { getThinkingLevelMetadata, parseEffort, type ThinkingLevelCeiling } from "../thinking/levels";
-import { compileModelPatterns, matchModelPattern } from "../utils/model-patterns";
+import { getThinkingLevelMetadata, parseEffort, type TaskEffortCeiling } from "../thinking/levels";
+import { compileModelPatterns } from "../utils/model-patterns";
 import { setFeedModelBadgeEnabled } from "../utils/render-utils";
 
 const EMPTY_EFFORT_RECORD: Record<string, string> = {};
@@ -722,7 +722,7 @@ export const cfgTaskMaxEffort = register({
 		group: "Subagents",
 		label: "Maximum Per-Spawn Effort",
 		description:
-			"Maximum reasoning effort allowed for the task tool's per-spawn effort hint or a per-call model. An explicit `:level` is mapped through the model's effort aliases and clamped to the highest supported effort at or below this ceiling, and an omitted `:level` inherits the agent's thinking level capped at this value; cold revival re-applies the cap. Unset, `:inherit` and `:off` keep their existing meaning. A per-call model must support an effort at or below this ceiling; even `max` excludes persistent mode.",
+			"Maximum reasoning effort allowed for the task tool's per-spawn effort hint or a per-call model. An explicit `:level` is mapped through the model's effort aliases and clamped to the highest supported effort at or below this ceiling, and an omitted `:level` or `:inherit` takes the agent's thinking level capped at this value; cold revival re-applies the cap. An unset level and `:off` keep their existing meaning. A per-call model must support an effort at or below this ceiling; even `max` excludes persistent mode.",
 		options: STANDARD_EFFORTS.map(getThinkingLevelMetadata),
 	},
 });
@@ -759,16 +759,10 @@ const taskMaxEffortByModel = cfgTaskMaxEffortByModel.map(ceilings =>
  * Effort ceiling for a task spawn: `task.maxEffort`, lowered on each model by the longest
  * `task.maxEffortByModel` pattern occurring in its `provider/id`. A plain level when no pattern is set.
  */
-export function taskEffortCeiling(settings: Settings): ThinkingLevelCeiling {
+export function taskEffortCeiling(settings: Settings): TaskEffortCeiling {
 	const maxEffort = cfgTaskMaxEffort.get(settings);
-	const patterns = taskMaxEffortByModel.get(settings);
-	if (patterns.length === 0) return maxEffort;
-	return model => {
-		const modelMax = model && matchModelPattern(patterns, `${model.provider}/${model.id}`);
-		return modelMax && STANDARD_EFFORTS.indexOf(modelMax) < STANDARD_EFFORTS.indexOf(maxEffort)
-			? modelMax
-			: maxEffort;
-	};
+	const byModel = taskMaxEffortByModel.get(settings);
+	return byModel.length === 0 ? maxEffort : { max: maxEffort, byModel };
 }
 
 export const cfgTaskDisabledAgents = register({

@@ -926,7 +926,7 @@ export class InputController {
 		const level = value === undefined ? undefined : parseConfiguredThinkingLevel(value);
 		const viewed = this.ctx.viewSession;
 		if (level === undefined || !viewed.getAvailableEffortSelectors().includes(level)) return;
-		viewed.setThinkingLevel(level);
+		viewed.pickThinkingLevel(level);
 		this.ctx.statusLine.refresh();
 		this.ctx.updateEditorBorderColor();
 	}

@@ -2,7 +2,6 @@ import * as fsSync from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import * as tty from "node:tty";
-import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
@@ -56,19 +55,21 @@ import {
 } from "./config/model-presets";
 import { formatModelSelectorValue } from "./config/model-selector";
 import { registerDebugSignal } from "./debug/debug-request";
-import { sanitizeDisplayWarnings } from "./utils/render-utils";
+import { namedThinkingLevel } from "./thinking/levels";
+import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
 	disabledProviderIds,
 	expandRoleAlias,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	modelSelectorProviderHint,
-	resolveCliModel,
 	resolveConfiguredModelPatterns,
 	resolveModelRoleValue,
 	resolveModelScope,
+	resolveSessionCliModel,
 	type ScopedModel,
 	scopeAllowList,
+	selectorThinkingLevel,
 	splitCliModelSpeed,
 	tryResolveExplicitProviderCliModel,
 } from "./config/model-resolver";
@@ -152,7 +153,6 @@ import type { RestoreOutcome } from "./task/restore";
 import { createTelemetryExportConfig, initTelemetryExport, isTelemetryExportEnabled } from "./telemetry-export";
 import { cfgTelemetryOtlpExportEnabled } from "./telemetry-settings";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
-import { automaticThinkingLevel, concreteThinkingLevel, parseConfiguredThinkingLevel } from "./thinking/levels";
 import type { LspStartupServerInfo } from "./tools";
 import { getChangelogPath, readLastChangelogVersion, resolveStartupChangelogForDisplay } from "./utils/changelog";
 import { EventBus } from "./utils/event-bus";
@@ -201,7 +201,6 @@ import {
 	cfgUpdateChannel,
 } from "./modes/settings";
 import {
-	cfgDefaultThinkingLevel,
 	cfgExternalThinking,
 	cfgHideThinkingBlock,
 	cfgOmitThinking,
@@ -1216,39 +1215,35 @@ function resolveScope(
 }
 
 /**
- * Map resolver scope entries to the session's Ctrl+P cycle shape, filling in the configured default
- * thinking level (coerced to concrete: `auto` is session-level only) for entries without `:level`.
+ * Map resolver scope entries to the session's Ctrl+P cycle shape. An entry without its own `:level` carries
+ * none, so cycling to it picks the level like any other model switch.
  */
 export function toSessionScopedModels(
 	scopedModels: readonly ScopedModel[],
-	activeSettings: Settings,
-): Array<{ model: Model; thinkingLevel?: ThinkingLevel }> {
-	if (scopedModels.length === 0) return [];
-	const defaultThinkingLevel = concreteThinkingLevel(
-		parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(activeSettings)),
-	);
-	return scopedModels.map(({ model, thinkingLevel, explicitThinkingLevel }) => {
-		const fallback = automaticThinkingLevel(model, defaultThinkingLevel);
-		return { model, thinkingLevel: explicitThinkingLevel ? (thinkingLevel ?? fallback) : fallback };
-	});
+): Array<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel }> {
+	return scopedModels.map(entry => ({ model: entry.model, thinkingLevel: selectorThinkingLevel(entry) }));
 }
 
 /** Minimal session surface the post-discovery scope rebuild mutates. */
 export interface ScopedModelSink {
 	readonly isDisposed: boolean;
-	readonly scopedModels: ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }>;
-	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>): void;
+	readonly scopedModels: ReadonlyArray<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel }>;
+	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel }>): void;
 }
 
-/** Pushes `mapped` into the session unless it holds the same model set (order-independent). */
+/** Pushes `mapped` into the session unless it holds the same models at the same levels (order-independent). */
 function updateScopedModels(
 	session: ScopedModelSink,
-	mapped: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>,
+	mapped: Array<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel }>,
 ): boolean {
 	const current = session.scopedModels;
 	const same =
 		current.length === mapped.length &&
-		current.every(entry => mapped.some(other => routedModelsAreEqual(entry.model, other.model)));
+		current.every(entry =>
+			mapped.some(
+				other => entry.thinkingLevel === other.thinkingLevel && routedModelsAreEqual(entry.model, other.model),
+			),
+		);
 	if (!same) session.setScopedModels(mapped);
 	return !same;
 }
@@ -1283,7 +1278,7 @@ export async function rebuildScopedModels(
 	if (!patterns || patterns.length === 0 || session.isDisposed) return undefined;
 	const rebuilt = await resolveScope(patterns, modelRegistry, activeSettings);
 	if (session.isDisposed) return undefined;
-	const mapped = toSessionScopedModels(rebuilt, activeSettings);
+	const mapped = toSessionScopedModels(rebuilt);
 	return mapped.length > 0 && updateScopedModels(session, mapped) ? rebuilt : undefined;
 }
 
@@ -1313,7 +1308,7 @@ export function watchScopedModelSettings(
 		if (session.isDisposed) return;
 		const patterns = parsed.models ?? cfgEnabledModels.get(activeSettings);
 		const rebuilt = patterns.length === 0 ? [] : await resolveScope(patterns, modelRegistry, activeSettings);
-		updateScopedModels(session, toSessionScopedModels(rebuilt, activeSettings));
+		updateScopedModels(session, toSessionScopedModels(rebuilt));
 	});
 	session.addDisposer(stop);
 }
@@ -1450,7 +1445,7 @@ export async function createSessionManager(
  */
 function applyStartupScopedModels(
 	options: CreateAgentSessionOptions,
-	parsed: Pick<Args, "model" | "models" | "thinking">,
+	parsed: Pick<Args, "model" | "models" | "thinking" | "forkedThinking">,
 	scopedModels: readonly ScopedModel[],
 	activeSettings: Settings,
 	restoringSession: boolean,
@@ -1476,8 +1471,9 @@ function applyStartupScopedModels(
 				if (rememberedModel) {
 					options.model = rememberedModel;
 					options.rebindModelAfterDiscovery = true;
-					if (!parsed.thinking && rememberedSpec.explicitThinkingLevel && rememberedSpec.thinkingLevel) {
-						options.thinkingLevel = rememberedSpec.thinkingLevel;
+					const rememberedLevel = selectorThinkingLevel(rememberedSpec);
+					if (!parsed.thinking && rememberedLevel) {
+						options.thinkingLevel = rememberedLevel;
 						options.thinkingLevelFromSettings = true;
 					}
 				}
@@ -1499,24 +1495,19 @@ function applyStartupScopedModels(
 	}
 
 	// Thinking level comes from the scope entry the session starts on, which is not always the
-	// first one (e.g. a remembered default). A model outside the scope (an explicit `--model`) keeps its own.
-	const startScoped = options.model
-		? scopedModels.find(entry => routedModelsAreEqual(entry.model, options.model))
-		: first;
+	// first one (e.g. a remembered default). A model outside the scope (an explicit `--model`) keeps its own;
+	// createAgentSession looks up the entry of a model it resolves itself.
+	const startScoped = scopedModels.find(entry => routedModelsAreEqual(entry.model, options.model));
+	const startScopedLevel = startScoped && selectorThinkingLevel(startScoped);
 	if (parsed.thinking) {
 		options.thinkingLevel = parsed.thinking;
-	} else if (
-		startScoped?.explicitThinkingLevel === true &&
-		!cliModelThinking &&
-		// A deferred default role resolves its own thinking suffix after extensions register.
-		!deferredDefaultRole &&
-		!restoringSession
-	) {
-		options.thinkingLevel = startScoped.thinkingLevel;
+		options.thinkingLevelChosen = !parsed.forkedThinking;
+	} else if (startScopedLevel !== undefined && !cliModelThinking && !restoringSession) {
+		options.thinkingLevel = startScopedLevel;
 		options.thinkingLevelFromSettings = true;
 	}
 
-	if (first) options.scopedModels = toSessionScopedModels(scopedModels, activeSettings);
+	if (first) options.scopedModels = toSessionScopedModels(scopedModels);
 }
 
 /**
@@ -1553,6 +1544,7 @@ export async function buildSessionOptions(
 		cwd: parsed.cwd ?? getProjectDir(),
 		autoApprove: parsed.autoApprove ?? false,
 		scopedModelsFromSettings: parsed.models === undefined,
+		scopedModelPatterns: parsed.models,
 		modelPreset: parsed.preset,
 	};
 	const restoringSession = Boolean(parsed.continue || parsed.resume || isForeignSessionImport(parsed));
@@ -1632,7 +1624,7 @@ export async function buildSessionOptions(
 		if (!exact) await hydrateModelCaches();
 		const resolved =
 			exact ??
-			resolveCliModel({
+			resolveSessionCliModel({
 				cliProvider: parsed.provider,
 				cliModel: selector,
 				modelRegistry,
@@ -1640,6 +1632,7 @@ export async function buildSessionOptions(
 				preferences: modelMatchPreferences,
 			});
 		if (resolved.warning) warn(resolved.warning);
+		options.thinkingLevelChosen = !resolved.thinkingLevelNotTyped;
 		// Deferring a disabled pin to post-extension resolution would let it through (#13079).
 		if (resolved.disabledProvider !== undefined) {
 			exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
@@ -1676,7 +1669,7 @@ export async function buildSessionOptions(
 					parsed.thinking ?? resolved.thinkingLevel,
 				),
 			});
-			if (!parsed.thinking && resolved.thinkingLevel) options.thinkingLevel = resolved.thinkingLevel;
+			if (!parsed.thinking) options.thinkingLevel = namedThinkingLevel(resolved.thinkingLevel);
 		}
 	}
 
@@ -1731,7 +1724,11 @@ export async function buildSessionOptions(
 	if (parsed.planYolo) {
 		await hydrateModelCaches();
 		const rolePattern = expandRoleAlias(parsed.planYoloInto ?? "@smol", activeSettings);
-		const resolved = resolveCliModel({ cliModel: rolePattern, modelRegistry, preferences: modelMatchPreferences });
+		const resolved = resolveSessionCliModel({
+			cliModel: rolePattern,
+			modelRegistry,
+			preferences: modelMatchPreferences,
+		});
 		if (resolved.warning) warn(resolved.warning);
 		if (resolved.error || !resolved.model) {
 			throw new Error(resolved.error ?? `Model "${parsed.planYoloInto ?? "@smol"}" not found`);

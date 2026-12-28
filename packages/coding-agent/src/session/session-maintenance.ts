@@ -8487,7 +8487,9 @@ export class SessionMaintenance {
 		signal: AbortSignal,
 	): Promise<CompactionResult | undefined> {
 		const available = this.#host.modelRegistry.getAvailable();
-		const resolved = resolveRoleModelFull(this.#host.settings, "smol", available, activeModel);
+		const resolved = resolveRoleModelFull(this.#host.settings, "smol", available, activeModel, () =>
+			this.#host.modelRegistry.getAll("all"),
+		);
 		const smolModel = resolved.model;
 		if (!smolModel) {
 			throw new Error("smolscan requires a configured @smol model");

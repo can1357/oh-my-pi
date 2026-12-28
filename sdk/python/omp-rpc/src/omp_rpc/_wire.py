@@ -891,7 +891,7 @@ class ModelPickerRow:
     thinking: tuple[ConfiguredThinkingLevel, ...] | None = None
     """Steps of the model's thinking slider, low to high: `auto`, `off`, then its efforts. Absent when it has no effort to pick."""
     thinking_level: ConfiguredThinkingLevel | None = None
-    """Model rows: the session's level as this model would run it (the untouched slider). Quick-role rows: the role's explicit level, which `set_model` should carry."""
+    """Model rows: the level `set_model` without one runs this model at (the untouched slider): the level last chosen for the model, else the session's. Quick-role rows: the role's explicit level, which `set_model` should carry."""
     over_context: bool | None = None
     """The session's context exceeds the model's window."""
     current: bool | None = None

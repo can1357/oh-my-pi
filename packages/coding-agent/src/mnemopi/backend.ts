@@ -574,13 +574,15 @@ async function resolveMnemopiProviderOptions(
 	try {
 		const resolveCandidates = () => {
 			const pool = roleCandidatePool("memory", settings, modelRegistry);
-			if (!cfgOffline.get(settings)) return resolveRoleChain("memory", settings, pool);
+			const catalog = () => modelRegistry.getAll("all");
+			if (!cfgOffline.get(settings)) return resolveRoleChain("memory", settings, pool, catalog);
 			const provider = session.model?.provider;
 			return provider
 				? resolveRoleChain(
 						"memory",
 						settings,
 						pool.filter(model => model.provider === provider),
+						catalog,
 					)
 				: [];
 		};

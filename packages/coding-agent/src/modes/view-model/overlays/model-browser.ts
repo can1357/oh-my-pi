@@ -13,7 +13,12 @@ import { joinText } from "@oh-my-pi/pi-tui/text/spans";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspPickerColumn, TspPickerMark, TspText } from "@oh-my-pi/pi-wire";
 import { configuredProviderIcon, logoIcon } from "../../../config/provider-icons";
-import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../../../thinking/levels";
+import {
+	AUTO_THINKING,
+	automaticThinkingLevel,
+	namedThinkingLevel,
+	parseConfiguredThinkingLevel,
+} from "../../../thinking/levels";
 import { type FuzzyFilterResult, type FuzzyMatch, FuzzyQuery, FuzzyText, fuzzyRank } from "../../../utils/fuzzy";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { drainWork } from "../../../utils/sliced-work";
@@ -99,6 +104,10 @@ export interface ModelBrowserRoleInfo {
 export interface ResolvedModelRoleValue {
 	model: Model | undefined;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The explicit level as written, only when `model` cannot run it and `thinkingLevel` is another. */
+	requestedThinkingLevel?: ConfiguredThinkingLevel;
+	/** The level the role value names, also when no model matched or `model` lacks the persistent effort it names. */
+	writtenThinkingLevel?: ConfiguredThinkingLevel;
 	explicitThinkingLevel: boolean;
 	warning?: string;
 }
@@ -125,7 +134,13 @@ export interface ModelBrowserSource extends ModelRoleLookup {
 	serviceTierFor?(model: Model): string | undefined;
 	getRoleInfo(role: string): ModelBrowserRoleInfo;
 	defaultRoleChain(role: string): string[];
-	resolveRoleValue(value: string | undefined, models: Model[], roleLookup?: ModelRoleLookup): ResolvedModelRoleValue;
+	/** `catalog`: every known model, when `models` holds fewer and `writtenThinkingLevel` is read. */
+	resolveRoleValue(
+		value: string | undefined,
+		models: Model[],
+		roleLookup?: ModelRoleLookup,
+		catalog?: () => Model[],
+	): ResolvedModelRoleValue;
 	/** Auto-compaction point for `model`; absent hosts show no compaction fact. */
 	compactionPointFor?(model: Model): ModelCompactionPoint | undefined;
 }
@@ -164,6 +179,7 @@ export interface ModelBrowserRegistry {
 /** Resolved role assignment as displayed by the browser and the hub. */
 export interface RoleAssignment {
 	model: Model;
+	/** What `model` runs, for display; saving a role takes {@link ResolvedModelRoleValue.writtenThinkingLevel}. */
 	thinkingLevel: ConfiguredThinkingLevel;
 	/** True when the role has no configured value and fell back to auto-selection. */
 	autoSelected: boolean;
@@ -292,7 +308,8 @@ function* roleAssignmentsWork(
 		role: string,
 		resolved: { model?: Model; explicitThinkingLevel: boolean; thinkingLevel?: ConfiguredThinkingLevel },
 	): ConfiguredThinkingLevel => {
-		if (resolved.explicitThinkingLevel && resolved.thinkingLevel !== undefined) return resolved.thinkingLevel;
+		const named = resolved.explicitThinkingLevel ? namedThinkingLevel(resolved.thinkingLevel) : undefined;
+		if (named !== undefined) return named;
 		if (role === "default") {
 			const level = parseConfiguredThinkingLevel(settings.defaultThinkingLevel);
 			return automaticThinkingLevel(resolved.model, level) ?? ThinkingLevel.Inherit;

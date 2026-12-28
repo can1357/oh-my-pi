@@ -26,6 +26,7 @@ describe("commit role thinking selection", () => {
 		try {
 			const registry = {
 				getAvailable: () => [defaultModel, commitModel],
+				getAll: () => [defaultModel, commitModel],
 				getApiKey: async () => "test-key",
 				getApiKeyForProvider: async () => "test-key",
 				getApiKeyWithCredentialForProvider: async () => "test-key",
@@ -40,6 +41,34 @@ describe("commit role thinking selection", () => {
 			const smol = await resolveSmolModel(settings, registry, commitModel, "fallback-key");
 			expect(smol.model.id).toBe(defaultModel.id);
 			expect(smol.thinkingLevel).toBe(Effort.Minimal);
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("reads the id of an unavailable model that ends in :max as no level", async () => {
+		const model = getModelOrThrow("claude-opus-4-5");
+		const selector = `${model.provider}/${model.id}:max`;
+		const settings = Settings.isolated({ modelRoles: { commit: selector, smol: selector } });
+		const authStorage = createInMemoryAuthStorage();
+		try {
+			const registry = {
+				getAvailable: () => [model],
+				getAll: () => [model, { ...model, id: `${model.id}:max` }],
+				getApiKey: async () => "test-key",
+				getApiKeyForProvider: async () => "test-key",
+				getApiKeyWithCredentialForProvider: async () => "test-key",
+				authStorage,
+				resolver: () => async () => "test-key",
+			};
+			for (const override of [undefined, selector]) {
+				expect(await resolvePrimaryModel(override, settings, registry)).toMatchObject({
+					model,
+					thinkingLevel: undefined,
+				});
+			}
+			const smol = await resolveSmolModel(settings, registry, model, "fallback-key");
+			expect(smol).toMatchObject({ model, thinkingLevel: undefined });
 		} finally {
 			authStorage.close();
 		}

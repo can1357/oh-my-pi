@@ -134,6 +134,15 @@ describe("runSubprocess per-agent prewalk", () => {
 		else expect(forwarded?.prewalk).toBeUndefined();
 	});
 
+	it.each([
+		[":inherit", undefined],
+		[":low", "low"],
+	])("hands off to a target written %s at the level %s", async (suffix, level) => {
+		const { forwarded } = await spawn({ prewalk: `${T}${suffix}` });
+		expect(forwarded?.prewalk?.target.id).toBe(target.id);
+		expect<string | undefined>(forwarded?.prewalk?.thinkingLevel).toBe(level);
+	});
+
 	it("waits for background discovery before resolving a configured prewalk target", async () => {
 		const modelRegistry = fakeModelRegistry(primary);
 		const refreshGate = Promise.withResolvers<void>();

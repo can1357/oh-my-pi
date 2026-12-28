@@ -209,6 +209,12 @@ function parseCostUsd(value: string, flag: string): number {
 	);
 }
 
+const setThinking: StringSetter = (result, value, flag, deps) => {
+	const thinking = deps.parseThinking(value);
+	if (thinking === undefined) recordInvalid(result, flag, value, deps.thinkingEfforts);
+	else result.thinking = thinking;
+};
+
 /** Setters for string-valued flags: a flag consumes a value iff it is here or in {@link OPTIONAL_FLAGS}. */
 export const STRING_SETTERS: Record<string, StringSetter> = {
 	...settersFor(STRING_FIELDS, field => assign(field, value => value)),
@@ -241,10 +247,11 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 	"--models": assign("models", commaList),
 	// Names are validated after session tool discovery, once extension/MCP tools are known.
 	"--tools": assign("tools", (value, _flag, deps) => deps.normalizeToolNames(commaList(value).filter(Boolean))),
-	"--thinking": (result, value, flag, deps) => {
-		const thinking = deps.parseThinking(value);
-		if (thinking === undefined) recordInvalid(result, flag, value, deps.thinkingEfforts);
-		else result.thinking = thinking;
+	"--thinking": setThinking,
+	/** Hidden: `--thinking` from `/fork pane|window` for a level the user did not choose in the parent session. */
+	"--fork-thinking": (result, value, flag, deps) => {
+		setThinking(result, value, flag, deps);
+		result.forkedThinking = true;
 	},
 	"--skills": assign("skills", commaList),
 	"--only-mcp": assign("onlyMcp", value => commaList(value).filter(Boolean)),
@@ -332,6 +339,7 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--continue": true,
 	"-c": true,
 	"--fork": true,
+	"--fork-thinking": true,
 	"--from-claude": true,
 	"--from-codex": true,
 	"--from-agy": true,

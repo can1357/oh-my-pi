@@ -1110,9 +1110,9 @@ describe("AgentSession retry fallback", () => {
 		});
 		const confirmFallback = vi.fn(async () => false);
 		session.setUsageFallbackConfirmer(confirmFallback);
-		session.setThinkingLevel(Effort.Medium);
+		session.pickThinkingLevel(Effort.Medium);
 		await turn(session, "Stay on the primary");
-		session.setThinkingLevel(Effort.High);
+		session.pickThinkingLevel(Effort.High);
 		await turn(session, "Continue with more thinking");
 		expect(confirmFallback).toHaveBeenCalledTimes(1);
 
@@ -1485,6 +1485,88 @@ describe("AgentSession retry fallback", () => {
 		// is the only answer — but it is still reported as fallback-routed.
 		expect(servingAtSwap).toEqual([servedBy(GPT4O, true)]);
 		expect(session.servingModel).toEqual(servedBy(GPT4O, true));
+	});
+
+	it("falls back to the first available model a role lists, at that entry's effort", async () => {
+		const opus = "anthropic/claude-opus-5-6";
+		const { session, requested } = h.fallback({
+			model: MINI,
+			chains: [GPT4O],
+			roles: { default: `missing-provider/missing-model:medium,${opus}:max,openai/gpt-5.5:low` },
+			respond: { [MINI]: { throw: OVERLOADED_503 } },
+		});
+
+		await turn(session, "Leave a model no role is assigned");
+
+		expect(requested).toEqual([MINI, opus]);
+		expect(session.configuredThinkingLevel()).toBe(Effort.Max);
+	});
+
+	it.each([
+		{ role: ":max", entry: "", promoted: Effort.Max, restored: Effort.Max },
+		{ role: ":max", entry: ":low", promoted: Effort.Low, restored: Effort.Max },
+		// The entry's level as written, not what its model ran, and only while the fallback lasts.
+		{ role: ":low", entry: ":max", promoted: Effort.Max, restored: Effort.Low },
+	])(
+		"promotes an advisor on fallback entry '$entry' of a '$role' role at $promoted and returns it at $restored",
+		async ({ role, entry, promoted, restored }) => {
+			const [primary, target] = [bundled("anthropic/claude-opus-4-7"), bundled("anthropic/claude-opus-5-6")];
+			const fallback = {
+				...bundled("anthropic/claude-sonnet-4-6"),
+				contextWindow: 200_000,
+				contextPromotionTarget: sel(target),
+			};
+			vi.spyOn(h.registry, "getAvailable").mockReturnValue([bundled(MINI), primary, fallback, target]);
+			const advance = frozenClock();
+			const { session, advisor } = advisorRun(h, {
+				chains: { advisor: [`${sel(fallback)}${entry}`] },
+				roles: { advisor: `${sel(primary)}${role}` },
+				settings: {
+					...COOLDOWN_REVERT,
+					"compaction.enabled": true,
+					"compaction.methodOrder": ["soft"],
+					"contextPromotion.enabled": true,
+				},
+				respond: {
+					[sel(primary)]: [{ throw: OVERLOADED_503 }],
+					[sel(fallback)]: { content: ["ok"], usage: { input: 195_000, totalTokens: 195_000 } },
+				},
+			});
+			const running = () => {
+				const { model, thinkingLevel } = session.getAdvisorAgent()!.state;
+				return [sel(model!), thinkingLevel];
+			};
+			const recovered = untilEvent(session, isFallbackSucceeded);
+			await turn(session, "Fall back");
+			await recovered;
+			await turn(session, "Overflow the fallback");
+			expect(await session.waitForAdvisorCatchup(5000)).toBe(true);
+			expect(running()).toEqual([sel(target), promoted]);
+
+			advance(10 * 60_000);
+			await turn(session, "Return to the primary");
+			expect(await session.waitForAdvisorCatchup(5000)).toBe(true);
+			expect(running()).toEqual([sel(primary), restored]);
+			expect(advisor.requested).toEqual([primary, fallback, target, primary].map(sel));
+		},
+	);
+
+	it("does not retry an advisor's failed model at a level read from the id of an unavailable :max model", async () => {
+		const opus = "anthropic/claude-opus-5-6";
+		const absent = { ...bundled(opus), provider: "missing-provider", id: "claude-opus-5-6:max" };
+		const all = h.registry.getAll("all");
+		vi.spyOn(h.registry, "getAll").mockReturnValue([...all, absent]);
+		const { session, advisor } = advisorRun(h, {
+			// Flash ends the model's chain, so its failure walks the advisor's from the role itself.
+			chains: { [opus]: [FLASH], advisor: [GPT4O] },
+			roles: { advisor: `claude-opus-5-6:max,${GPT4O}` },
+			respond: { [opus]: { throw: OVERLOADED_503 }, [FLASH]: { throw: OVERLOADED_503 } },
+		});
+		const recovered = untilEvent(session, isFallbackSucceeded);
+		await turn(session, "Fall back");
+		await recovered;
+
+		expect(advisor.requested).toEqual([opus, FLASH, GPT4O]);
 	});
 
 	it("keeps advisor fallback recovery on its role chain when another role shares its model", async () => {
@@ -3108,7 +3190,7 @@ describe("AgentSession retry fallback", () => {
 		expect(sel(session.model!)).toBe(MINI);
 		expect(session.thinkingLevel).toBeUndefined();
 
-		session.setThinkingLevel(Effort.Low);
+		session.pickThinkingLevel(Effort.Low);
 		await turn(session, "Immediate second prompt should stay on fallback");
 		expect(requested).toEqual([SONNET, MINI, MINI]);
 
@@ -3116,9 +3198,13 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Third prompt restores the model but keeps the user thinking change");
 		expect(requested).toEqual([SONNET, MINI, MINI, SONNET]);
 		expect(sel(session.model!)).toBe(SONNET);
-		expect(session.thinkingLevel).toBeUndefined();
+		expect(session.thinkingLevel).toBe(Effort.Low);
 		// The restored primary answered, so attribution moves back with it.
-		expect(session.servingModel).toEqual(servedBy(SONNET, false));
+		expect(session.servingModel).toEqual({
+			...servedBy(SONNET, false),
+			selector: `${SONNET}:low`,
+			thinkingLevel: Effort.Low,
+		});
 	});
 
 	it("keeps credit with the fallback when a restored primary fails without serving", async () => {
@@ -3613,6 +3699,12 @@ describe("AgentSession retry fallback", () => {
 			expected: "auto",
 		},
 		{ name: "preserves auto thinking for a bare fallback", primary: "auto", suffix: "", expected: "auto" },
+		{
+			name: "preserves auto thinking for an :inherit fallback",
+			primary: "auto",
+			suffix: ":inherit",
+			expected: "auto",
+		},
 		{
 			name: "applies an explicit concrete fallback effort instead of auto",
 			primary: "auto",
@@ -4467,6 +4559,12 @@ describe("AgentSession retry fallback", () => {
 			name: "treats a chain entry clamped back to the current effort as no switch",
 			entry: "openrouter/glm-5.2:high",
 			session: { thinkingLevel: Effort.Low, thinkingLevelCeiling: Effort.Low },
+		},
+		{
+			// The model runs `max` at `xhigh`, so the bare entry repeats the same request.
+			name: "treats a bare entry as no switch when the model already runs its best at the effort asked for",
+			entry: "openrouter/glm-5.2",
+			session: { thinkingLevel: Effort.Max },
 		},
 	])("$name", async ({ entry, session: sessionOptions }) => {
 		mockSchedulerWaitWithClock();

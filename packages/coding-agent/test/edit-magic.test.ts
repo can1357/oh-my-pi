@@ -1,3 +1,4 @@
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -461,6 +462,8 @@ describe("edit tool in magic mode", () => {
 			settings?: Record<string, string>;
 			roles?: Record<string, string>;
 			models?: Model<Api>[];
+			/** Models in the catalog without credentials. */
+			absent?: Model<Api>[];
 			sessionManager?: SessionManager;
 		} = {},
 	) {
@@ -471,6 +474,7 @@ describe("edit tool in magic mode", () => {
 			sessionManager: options.sessionManager,
 			modelRegistry: {
 				getAvailable: () => options.models ?? [APPLY_MODEL],
+				getAll: () => [...(options.models ?? [APPLY_MODEL]), ...(options.absent ?? [])],
 				getApiKey: async () => "test-key",
 				resolver: () => async () => "test-key",
 			} as unknown as ModelRegistry,
@@ -503,6 +507,22 @@ describe("edit tool in magic mode", () => {
 		expect(result.isError).toBeFalsy();
 		expect(result.details?.diff).toContain("return sum + 1;");
 	});
+
+	it.each([{ byRole: true }, { byRole: false }])(
+		"reads the id of an unavailable model that ends in :low as no level (smol role: $byRole)",
+		async ({ byRole }) => {
+			const cwd = await dirWith({ "sample.ts": SOURCE });
+			const thinker = getBundledModel("anthropic", "claude-sonnet-4-6") as Model<Api>;
+			const selector = `anthropic/${thinker.id}:low`;
+			const { tool, calls } = magicTool(cwd, once(replace("return sum;", "return sum + 1;")), {
+				models: [thinker],
+				absent: [{ ...thinker, id: `${thinker.id}:low` }],
+				...(byRole ? { roles: { smol: selector } } : { settings: { "edit.magic.model": selector } }),
+			});
+			await tool.execute("call", { input: "# sample.ts\n- Make total return sum + 1." });
+			expect(calls.map(call => call.options?.reasoning)).toEqual([undefined, undefined]);
+		},
+	);
 
 	it("edits an oversized file through search even when the description names no lines", async () => {
 		// 3,200 lines: exceeds half of the apply model's 32,768-token window.

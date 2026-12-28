@@ -7,6 +7,23 @@ import { composePrompt, parsePrompt, TAB_AUTHORIZATION, tabContextBlock } from "
 import { buildCommitted, buildTimeline, liveVerb, workingLabel } from "../extension/panel/timeline";
 import { assistant, entry } from "./helpers/Ubrowserrel1";
 
+it("shows only actual thinking changes after the first turn", () => {
+	const level = (id: string, thinkingLevel: string) => ({
+		type: "thinking_level_change" as const,
+		id,
+		parentId: null,
+		timestamp: new Date(0).toISOString(),
+		thinkingLevel,
+	});
+	const rows = build([
+		level("a", "high"),
+		entry("u", { role: "user", content: "go", timestamp: 0 }),
+		level("b", "high"),
+		level("c", "low"),
+	]);
+	expect(rows.filter(row => row.kind === "marker")).toEqual([{ kind: "marker", key: "c", label: "thinking → low" }]);
+});
+
 it("serializes escaped tab attachments for the agent and reads them back as chips", () => {
 	const tab = {
 		tabId: 1,

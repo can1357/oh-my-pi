@@ -67,6 +67,7 @@ function createSession(options: SessionOptions = {}): ToolSession {
 		settings,
 		modelRegistry: {
 			getAvailable: () => options.availableModels ?? [vision],
+			getAll: () => options.availableModels ?? [vision],
 			getApiKey: async () => "test-key",
 			getApiKeyForProvider: async () => "test-key",
 			authStorage: { rotateSessionCredential: async () => false },

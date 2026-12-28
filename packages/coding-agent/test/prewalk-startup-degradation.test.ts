@@ -66,6 +66,22 @@ describe("prewalk startup degradation (#6064)", () => {
 		expect((await startup(settings, [...argv])).prewalk?.target).toMatchObject({ provider, id });
 	});
 
+	test.each([
+		[["--prewalk-into", `${smol}:inherit`], undefined, undefined],
+		[["--prewalk"], `${smol}:inherit`, undefined],
+		[["--prewalk-into", "@slow:inherit"], undefined, "low"],
+		[["--plan-yolo", "--plan-yolo-into", `${smol}:inherit`], undefined, undefined],
+		[["--plan-yolo"], `${smol}:inherit`, undefined],
+	])("%j with smol %s names the level %s", async (argv, role, level) => {
+		const settings = Settings.isolated();
+		if (role) settings.setModelRole("smol", role);
+		settings.setModelRole("slow", `${smol}:low`);
+		const { prewalk, planYolo } = await startup(settings, argv);
+		const handoff = planYolo ?? prewalk;
+		expect(handoff?.target.id).toBe("claude-sonnet-4-5");
+		expect<string | undefined>(handoff?.thinkingLevel).toBe(level);
+	});
+
 	test.each(["--continue", "--resume=session.jsonl"])("does not implicitly re-arm prewalk on %s", async flag => {
 		const settings = Settings.isolated();
 		cfgPrewalkEnabled.set(settings, true);

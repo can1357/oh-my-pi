@@ -66,6 +66,8 @@ export type AgentStorageProtocol = {
 		void
 	>;
 	getModelPerf: RpcMethod<[], Map<string, ModelPerfStats>>;
+	rememberModelEffort: RpcMethod<[modelKey: string, level: string], void>;
+	getModelEffort: RpcMethod<[modelKey: string], string | undefined>;
 	claimNotice: RpcMethod<[key: string, expiresAtMs: number], boolean>;
 };
 
@@ -276,6 +278,8 @@ export class RemoteAgentStorage
 		setCache: "notify",
 		recordModelPerf: "call",
 		getModelPerf: "callSync",
+		rememberModelEffort: "notify",
+		getModelEffort: "callSync",
 		claimNotice: "callSync",
 	})
 	implements AgentStorageApi

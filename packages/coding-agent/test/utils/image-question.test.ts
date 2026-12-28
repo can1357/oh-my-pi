@@ -11,6 +11,7 @@ import {
 	askImageQuestion,
 	type ResolvedMediaModel,
 	resolveImageQuestionModel,
+	resolveMediaModel,
 } from "@oh-my-pi/pi-coding-agent/utils/image-question";
 import { rejectionOf } from "../helpers/rejection";
 import { assistantMessage } from "../helpers/ucodingagen14";
@@ -39,6 +40,7 @@ function makeSession(active: Model<Api>, available: Model<Api>[], settings = Set
 				if (cfgOffline.get(settings)) throw new Error("Offline mode read every provider's catalog");
 				return available;
 			},
+			getAll: () => available,
 			getAvailableForProviders: (providers: ReadonlySet<string>) =>
 				available.filter(model => providers.has(model.provider)),
 		} as unknown as NonNullable<ToolSession["modelRegistry"]>,
@@ -104,6 +106,72 @@ describe("askImageQuestion", () => {
 		const resolved = { model, selectedPattern: "myproxy/vision" } as ResolvedMediaModel;
 		return askImageQuestion(session, resolved, image, "what?", undefined, completeImpl);
 	}
+
+	it.each([
+		{ roles: { vision: "myproxy/seer:high,myproxy/other:low" }, reasoning: "high" },
+		{ roles: { vision: "@slow", slow: "myproxy/seer:high,myproxy/other" }, reasoning: "high" },
+		{ roles: { vision: "myproxy/seer,myproxy/other:low" }, reasoning: undefined },
+		// The id of a model that is known but not available, not a level.
+		{ roles: { vision: "myproxy/seer:high" }, known: "seer:high", reasoning: undefined },
+	])("asks at the level of the entry in use of $roles (known: $known)", async ({ roles, known, reasoning }) => {
+		const seer = buildModel({
+			...makeProxyModel("seer"),
+			reasoning: true,
+			thinking: { mode: "effort", efforts: ["low", "medium", "high"] },
+			compat: undefined,
+		} as unknown as ModelSpec);
+		const settings = Settings.isolated({ modelRoles: roles });
+		const base = makeSession(seer, [seer], settings);
+		const session = {
+			...base,
+			modelRegistry: {
+				...base.modelRegistry,
+				getAll: () => (known ? [seer, { ...seer, id: known }] : [seer]),
+				getApiKey: async () => "k",
+				resolver: () => async () => "k",
+			},
+		} as unknown as ToolSession;
+		const asked: unknown[] = [];
+		const complete = (async (_model: unknown, _context: unknown, options?: { reasoning?: unknown }) => {
+			asked.push(options?.reasoning);
+			throw new Error("stop");
+		}) as unknown as typeof completeSimple;
+		await rejectionOf(
+			askImageQuestion(session, resolveImageQuestionModel(session), image, "what?", undefined, complete),
+		);
+		expect(asked).toEqual([reasoning]);
+	});
+
+	it.each([
+		{ vision: "seer:high", known: undefined, pattern: "myproxy/seer:high" },
+		// `:inherit` names no level; a role keeps its own.
+		{ vision: "@slow:inherit", known: undefined, pattern: "myproxy/seer:high" },
+		// The id of another provider's known model, not a level.
+		{ vision: "seer:high", known: "seer:high", pattern: undefined },
+	])("sends a recording at the level $vision names (known: $known)", ({ vision, known, pattern }) => {
+		const seer = buildModel({
+			...makeProxyModel("seer"),
+			reasoning: true,
+			thinking: { mode: "effort", efforts: ["low", "medium", "high"] },
+			compat: undefined,
+		} as unknown as ModelSpec);
+		const session = makeSession(
+			model,
+			[model, seer],
+			Settings.isolated({ modelRoles: { vision, slow: "seer:high" } }),
+		);
+		const catalog = known ? [model, seer, { ...seer, provider: "elsewhere", id: known }] : [model, seer];
+		session.modelRegistry!.getAll = () => catalog;
+		const resolved = resolveMediaModel(session, {
+			accepts: candidate => candidate.id === "seer",
+			label: "Transcript",
+			input: "audio",
+			capable: "audio-capable",
+			remedy: "",
+			declaredOnly: true,
+		});
+		expect([resolved.model.id, resolved.selectedPattern]).toEqual(["seer", pattern]);
+	});
 
 	it("sends no image question once the session is at its cost cap", async () => {
 		const costGate = new CostGate(Settings.isolated({ "session.maxCost": 1 }), 1.2, () => {});

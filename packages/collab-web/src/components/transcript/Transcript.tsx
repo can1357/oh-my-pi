@@ -279,7 +279,20 @@ export function Transcript(props: TranscriptProps): ReactNode {
 	const [pinnedStart, setPinnedStart] = useState<number | null>(null);
 	const tailStart = Math.max(0, entries.length - WINDOW);
 	const start = pinnedStart === null ? tailStart : Math.min(pinnedStart, tailStart);
-	const visible = useMemo(() => entries.slice(start), [entries, start]);
+	const visible = useMemo(() => {
+		const rows: SessionEntry[] = [];
+		let previous: string | null | undefined;
+		for (let i = 0; i < entries.length; i++) {
+			const entry = entries[i];
+			if (entry.type === "thinking_level_change") {
+				const level = entry.thinkingLevel ?? null;
+				if (level === previous) continue;
+				previous = level;
+			}
+			if (i >= start) rows.push(entry);
+		}
+		return rows;
+	}, [entries, start]);
 
 	// A tool result always follows its call, so visible rows only pair with visible results.
 	const results = useMemo(() => {

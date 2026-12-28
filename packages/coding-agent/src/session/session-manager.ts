@@ -4873,12 +4873,21 @@ export class SessionManager {
 	}
 
 	/** Append a thinking level change as child of current leaf, then advance leaf. Returns entry id. */
-	appendThinkingLevelChange(thinkingLevel?: string, configured?: string): string {
+	appendThinkingLevelChange(
+		thinkingLevel?: string,
+		configured?: string,
+		{ requested, picked, userLevel }: { requested?: string; picked?: boolean; userLevel?: string | null } = {},
+	): string {
 		const entry: ThinkingLevelChangeEntry = {
 			type: "thinking_level_change",
 			...this.#freshEntryFields(),
 			thinkingLevel: thinkingLevel ?? null,
 			configured: configured ?? null,
+			...(requested !== undefined && requested !== "inherit" && requested !== (configured ?? thinkingLevel)
+				? { requestedThinkingLevel: requested }
+				: {}),
+			...(picked ? { picked } : {}),
+			...(userLevel !== undefined ? { userThinkingLevel: userLevel } : {}),
 		};
 		this.#recordEntry(entry);
 		return entry.id;

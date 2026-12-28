@@ -56,6 +56,7 @@ import {
 	resolveExplicitModelRole,
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
+	selectorThinkingLevel,
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
 import {
@@ -124,8 +125,10 @@ import { truncateTail } from "../tools/streaming-output";
 import {
 	AUTO_THINKING,
 	assertModelFitsTaskEffortCeiling,
+	automaticThinkingLevel,
 	capEffortCeilingAtParent,
 	effortCeilingFor,
+	namedThinkingLevel,
 	prewalkWouldBeNoop,
 	resolveTaskEffortLevel,
 	resolveThinkingLevelForModelWithinCeiling,
@@ -5860,8 +5863,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					: undefined;
 			const {
 				model,
-				thinkingLevel: resolvedThinkingLevel,
-				explicitThinkingLevel,
+				thinkingLevel: patternThinkingLevel,
+				requestedThinkingLevel: writtenThinkingLevel,
+				explicitThinkingLevel: patternHasSuffix,
 				authFallbackUsed,
 				warning: modelResolutionWarning,
 			} = await awaitAbortable(
@@ -5874,6 +5878,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
 				),
 			);
+			// `:inherit` names no level: the caller's hint and the agent's own level apply as without a suffix.
+			const resolvedThinkingLevel = namedThinkingLevel(patternThinkingLevel);
+			const explicitThinkingLevel = patternHasSuffix && patternThinkingLevel !== ThinkingLevel.Inherit;
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
@@ -6018,6 +6025,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					: (effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel)));
 			const effectiveThinkingLevel =
 				selectedThinkingLevel === AUTO_THINKING ? selectedThinkingLevel : resolveSpawnLevel(selectedThinkingLevel);
+			// The pattern's or the agent definition's level as written, when it wins above: the clamps to the model and
+			// the ceiling only decide what this model runs, and a later model gets its own.
+			const writtenLevel = explicitThinkingLevel
+				? (writtenThinkingLevel ?? resolvedThinkingLevel)
+				: automaticThinkingLevel(model, thinkingLevel);
+			const requestedThinkingLevel =
+				effortLevel === undefined && parentThinking !== ThinkingLevel.Off ? writtenLevel : undefined;
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
 			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening
@@ -6112,13 +6126,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 				const resolvedPrewalk = resolveModelOverride([prewalkPattern], modelRegistry, settings);
 				const target = resolvedPrewalk.model;
+				const targetThinkingLevel = selectorThinkingLevel(resolvedPrewalk);
 				if (!target || !modelRegistry.hasConfiguredAuth(target)) {
 					logger.warn("Subagent prewalk target unavailable; skipping prewalk", {
 						agent: agent.name,
 						pattern: prewalkPattern,
 						warning: resolvedPrewalk.warning,
 					});
-				} else if (prewalkWouldBeNoop(model, effectiveThinkingLevel, target, resolvedPrewalk.thinkingLevel)) {
+				} else if (prewalkWouldBeNoop(model, effectiveThinkingLevel, target, targetThinkingLevel)) {
 					// Same model AND same effective thinking level: switching would only
 					// inject the plan/checklist nudges for no gain — skip. An effort-only
 					// delta on the same model still arms (it is a real cheapening hand-off).
@@ -6140,7 +6155,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								telemetry: subagentTelemetry,
 							}),
 						));
-					if (armed) prewalk = { target, thinkingLevel: resolvedPrewalk.thinkingLevel };
+					if (armed) {
+						prewalk = {
+							target,
+							thinkingLevel: targetThinkingLevel,
+						};
+					}
 				}
 			}
 
@@ -6201,6 +6221,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					modelPatternDefaultFallbackChain:
 						model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
 					thinkingLevel: effectiveThinkingLevel,
+					requestedThinkingLevel,
 					...(perCallModelGrants || allowedProvider !== undefined
 						? {
 								assertDispatchModel: createDispatchModelGuard({

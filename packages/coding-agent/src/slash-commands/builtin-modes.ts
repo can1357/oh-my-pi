@@ -11,7 +11,7 @@ import {
 	formatModelString,
 	getModelMatchPreferences,
 	type ResolveCliModelResult,
-	resolveCliModel,
+	resolveSessionCliModel,
 	splitCliModelSpeed,
 } from "../config/model-resolver";
 import {
@@ -77,7 +77,7 @@ function resolveSessionModelSelector(
 	settings: Settings,
 ): ResolveCliModelResult {
 	const scoped = session.scopedModels.map(entry => entry.model);
-	return resolveCliModel({
+	return resolveSessionCliModel({
 		cliModel: modelMentionSelector(selector),
 		modelRegistry: session.modelRegistry,
 		availableModels: scoped.length > 0 ? scoped : undefined,
@@ -87,17 +87,31 @@ function resolveSessionModelSelector(
 }
 
 /** A `/model` or `/switch` selection: the resolved model plus its `:<speed>` suffix, if any. */
-type ModelSwitch = ResolveCliModelResult & { speed?: ModelSpeed };
+type ModelSwitch = ResolveCliModelResult & {
+	speed?: ModelSpeed;
+	/** The level was typed in the selector (`@smol:high` included), not brought by a role. */
+	levelChosen: boolean;
+};
+
+/** Whether the user typed the resolved level. */
+function typedThinkingLevel({ thinkingLevel, thinkingLevelNotTyped }: ResolveCliModelResult): boolean {
+	return thinkingLevel !== undefined && !thinkingLevelNotTyped;
+}
 
 /** Resolve a `/model` / `/switch` selector, splitting a `:<speed>` suffix off it as `--model` does (`opus:high:fast`). */
 function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): ModelSwitch {
 	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), () => session.modelRegistry.getAll());
-	return { ...resolveSessionModelSelector(base, session, settings), speed };
+	const resolved = resolveSessionModelSelector(base, session, settings);
+	return { ...resolved, speed, levelChosen: typedThinkingLevel(resolved) };
 }
 
 /** TUI `/model <selector>` and `/switch <selector>`: a session-only switch, like a pick in either picker. */
 async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
-	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.session, ctx.settings);
+	const { model, thinkingLevel, speed, levelChosen, warning } = resolveModelSwitch(
+		selector,
+		ctx.session,
+		ctx.settings,
+	);
 	if (!model) {
 		ctx.showError(`Unknown model: ${selector}`);
 		return;
@@ -108,17 +122,23 @@ async function switchModelTui(selector: string, ctx: InteractiveModeContext): Pr
 		return;
 	}
 	if (warning) ctx.showStatus(warning);
-	await ctx.switchSessionModel(model, thinkingLevel, speed);
+	await ctx.switchSessionModel(model, { thinkingLevel, speed, levelChosen });
 }
 
-type ResolvedModel = { model: Model<Api>; thinkingLevel: ResolveCliModelResult["thinkingLevel"] };
+type ResolvedModel = {
+	model: Model<Api>;
+	thinkingLevel: ResolveCliModelResult["thinkingLevel"];
+	/** The level was typed in the selector, not brought by a role. */
+	levelTyped: boolean;
+};
 
 /** Resolve a `/prewalk` selector to a model with configured auth, or the reason it cannot be used. */
 function resolveAuthedModel(selector: string, runtime: SlashCommandRuntime): ResolvedModel | string {
-	const { model, thinkingLevel, error } = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
+	const resolved = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
+	const { model, thinkingLevel, error } = resolved;
 	if (error || !model) return error ?? `Model "${selector}" not found`;
 	if (!runtime.session.modelRegistry.hasConfiguredAuth(model)) return `No API key for ${model.provider}/${model.id}`;
-	return { model, thinkingLevel };
+	return { model, thinkingLevel, levelTyped: typedThinkingLevel(resolved) };
 }
 
 async function outputCurrentModel(runtime: SlashCommandRuntime): Promise<void> {
@@ -569,7 +589,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return;
 			}
 			const selector = command.args.trim();
-			const { model: match, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
+			const {
+				model: match,
+				thinkingLevel,
+				speed,
+				levelChosen,
+			} = resolveModelSwitch(selector, runtime.session, runtime.settings);
 			if (!match) {
 				return usage(
 					`Unknown model: ${selector}. Use ACP \`session/setModel\` for picker-driven selection or list available models with /model.`,
@@ -579,8 +604,13 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const speedError = speed && modelSpeedError(match, speed);
 			if (speedError) return usage(speedError, runtime);
 			return changeModel(runtime, "Failed to set model", async () => {
-				await runtime.session.setModel(match);
-				if (thinkingLevel !== undefined) runtime.session.setThinkingLevel(thinkingLevel);
+				if (thinkingLevel !== undefined && !levelChosen) {
+					await runtime.session.setModel(match, undefined, { keepRequestedLevel: true });
+				} else await runtime.session.setModel(match);
+				if (thinkingLevel !== undefined) {
+					if (levelChosen) runtime.session.pickThinkingLevel(thinkingLevel);
+					else runtime.session.applyRoleThinkingLevel(thinkingLevel);
+				}
 				if (speed) runtime.session.setModelSpeed(speed);
 				return `Model set to ${match.provider}/${match.id}.`;
 			});
@@ -611,12 +641,18 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				await outputCurrentModel(runtime);
 				return;
 			}
-			const { model, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
+			const { model, thinkingLevel, speed, levelChosen } = resolveModelSwitch(
+				selector,
+				runtime.session,
+				runtime.settings,
+			);
 			if (!model) return usage(`Unknown model: ${selector}`, runtime);
 			const speedError = speed && modelSpeedError(model, speed);
 			if (speedError) return usage(speedError, runtime);
 			return changeModel(runtime, "Failed to switch model", async () => {
-				await runtime.session.setModelTemporary(model, thinkingLevel);
+				await runtime.session.setModelTemporary(model, thinkingLevel, {
+					fromRole: !levelChosen,
+				});
 				if (speed) runtime.session.setModelSpeed(speed);
 				return `Session-only model: ${formatModelString(model)}.`;
 			});
@@ -826,6 +862,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				source.thinkingLevel,
 				target.model,
 				target.thinkingLevel,
+				{ sourceLevelTyped: args[0] !== undefined && source.levelTyped },
 			);
 			if (result === "rejected") return;
 			const sourceLabel = `${from} (${source.model.provider}/${source.model.id})`;
@@ -1000,9 +1037,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			const resolved = resolveThinkingArgument(session, command.args);
 			if ("error" in resolved) return usage(resolved.error, runtime);
-			session.setThinkingLevel(resolved.level);
+			session.pickThinkingLevel(resolved.level);
 			await runtime.output(`Thinking set to ${resolved.level}.`);
-			// `setThinkingLevel` emits `thinking_level_changed`, which hosts with a
+			// `pickThinkingLevel` emits `thinking_level_changed`, which hosts with a
 			// session-lifetime subscription (ACP) already turn into a config push.
 			await runtime.notifyConfigChanged?.({ handledBySessionEvent: true });
 		},
@@ -1021,7 +1058,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return;
 			}
 			// thinking_level_changed refreshes the status line and editor border.
-			session.setThinkingLevel(resolved.level);
+			session.pickThinkingLevel(resolved.level);
 			ctx.showStatus(`Thinking set to ${resolved.level}.`, feedback.state);
 		},
 	},

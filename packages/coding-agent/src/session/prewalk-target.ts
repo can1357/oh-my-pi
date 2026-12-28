@@ -1,5 +1,9 @@
 import type { ModelRegistry } from "../config/model-registry";
-import { type ModelMatchPreferences, type ResolveCliModelResult, resolveCliModel } from "../config/model-resolver";
+import {
+	type ModelMatchPreferences,
+	type ResolveCliModelResult,
+	resolveSessionCliModel,
+} from "../config/model-resolver";
 import { parseModelString } from "../config/model-selector";
 import type { Prewalk } from "./agent-session";
 
@@ -16,7 +20,8 @@ export async function resolvePrewalkTarget(
 	}: { deferUnregistered?: boolean; beforeRefresh?: () => Promise<void> } = {},
 ): Promise<{ prewalk?: Prewalk; warnings: string[]; deferred: boolean }> {
 	let refreshedProviders: Set<string> | undefined;
-	const resolveCandidate = (pattern: string) => resolveCliModel({ cliModel: pattern, modelRegistry, preferences });
+	const resolveCandidate = (pattern: string) =>
+		resolveSessionCliModel({ cliModel: pattern, modelRegistry, preferences });
 	let authenticated: ResolveCliModelResult | undefined;
 	let firstUnauthenticated: ResolveCliModelResult | undefined;
 	let lastResolution: ResolveCliModelResult | undefined;

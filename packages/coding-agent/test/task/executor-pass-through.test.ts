@@ -255,6 +255,9 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect((await resolve(sol(), "", { effort: "hi" }))[0]).toBe(ThinkingLevel.Max);
 		expect((await resolve(sonnet(), ":high", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.High);
 		expect((await resolve(sonnet(), "", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.Low);
+		// `:inherit` names no level, so it neither beats the agent default nor clears the effort.
+		expect((await resolve(sonnet(), ":inherit", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.Low);
+		expect((await resolve(sonnet(), ":inherit", {}))[0]).toBeUndefined();
 	});
 
 	it("task.maxEffortByModel lowers the effort ceiling only for matching models", async () => {

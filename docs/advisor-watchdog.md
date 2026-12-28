@@ -45,7 +45,7 @@ Model selectors use normal role/model resolution, including provider-prefixed id
 
 A configured `modelRoles.advisor` wins without silently falling back when it is invalid. When unset, advisor-role resolution uses a configured `slow` role, then the built-in advisor preferences followed by the built-in slow priority chain; it does not simply inherit the primary model. The advisor preferences put Claude Fable 5.2 ahead of Opus 5.6, Anthropic's default, so a Claude-only login gets a different model as reviewer.
 
-Without an effort suffix, advisors request `medium`, clamped to the model's supported range. `:auto` follows the primary agent's resolved effort at review boundaries rather than running a separate advisor classifier. Models without controllable effort inherit their normal reasoning behavior.
+Without an effort suffix, or with `:inherit`, advisors request `medium`, clamped to the model's supported range. `:auto` follows the primary agent's resolved effort at review boundaries rather than running a separate advisor classifier. Models without controllable effort inherit their normal reasoning behavior.
 
 ### Backup reviewer
 

@@ -718,7 +718,7 @@ export interface ModelPickerRow {
 	roles?: ModelPickerRole[];
 	/** Steps of the model's thinking slider, low to high: `auto`, `off`, then its efforts. Absent when it has no effort to pick. */
 	thinking?: ConfiguredThinkingLevel[];
-	/** Model rows: the session's level as this model would run it (the untouched slider). Quick-role rows: the role's explicit level, which `set_model` should carry. */
+	/** Model rows: the level `set_model` without one runs this model at (the untouched slider): the level last chosen for the model, else the session's. Quick-role rows: the role's explicit level, which `set_model` should carry. */
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** The session's context exceeds the model's window. */
 	overContext?: boolean;
@@ -1995,9 +1995,9 @@ export interface DictationStopResult {
 export interface SetModelParams {
 	provider: string;
 	modelId: string;
-	/** Thinking level to run the model at, clamped to it; omitted re-applies the session's level. */
+	/** Thinking level to run the model at, clamped to it, and remembered as the user's choice for the model in this and later sessions unless it is the level configured on `role`. Omitted starts the model at the level last chosen for it, else at the session's level. */
 	thinkingLevel?: ConfiguredThinkingLevel;
-	/** Model role the switch records (a quick-role pick passes its role); default `default`. Nothing is persisted. */
+	/** Model role the switch records (a quick-role pick passes its role); default `default`. Role assignments do not change. */
 	role?: string;
 }
 

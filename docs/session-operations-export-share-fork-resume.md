@@ -333,7 +333,10 @@ current CLI entry point and restart-safe launch flags (one-shot selectors such
 as `--goal` and positional prompts are dropped). It replaces stale startup
 model, thinking, profile, prompt-cache-key, and working-directory flags with the
 active session values; the child is pinned to the parent's prompt-cache key so
-it reads the cache the parent populated. The child also receives the effective
+it reads the cache the parent populated. The thinking level counts as your
+[choice for that model](./settings.md#remembered-effort) in the child only if you
+chose it in the parent session, not if a role, preset, plan mode, or retry
+fallback set it. The child also receives the effective
 agent/config directories, the resolved config overlays (which retain their
 original paths after `/move`), and the parent's session-dir and XDG base
 directories; scope variables the parent does not set are unset rather than

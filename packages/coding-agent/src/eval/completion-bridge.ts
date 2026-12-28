@@ -26,7 +26,6 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
-	extractExplicitThinkingSelector,
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
@@ -47,6 +46,7 @@ import {
 	getRetryFallbackChains,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
+	retryFallbackCandidateLevel,
 } from "../session/retry-fallback-chains";
 import { AUTO_THINKING, shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -201,6 +201,8 @@ interface FallbackExpansion {
 	context: RetryFallbackResolutionContext;
 	/** Where fallback selectors resolve; see {@link completionModelLookup}. */
 	lookup: ModelLookupRegistry;
+	/** Every known model, so the id of an absent one that ends in `:max` names no level. */
+	catalog: () => Model<Api>[];
 	settings: Settings | undefined;
 	tier: CompletionTier;
 	disabledProviders: Set<string>;
@@ -254,10 +256,11 @@ function appendFallbackCandidates(
 		// Like the turn path's offline filter: an entry for another provider is skipped, not re-read
 		// as a bare id that one of the allowed provider's models happens to carry.
 		if (deps.offlineProvider !== undefined && entry.provider !== deps.offlineProvider) continue;
-		const resolved = resolveModelOverride([entry.raw], deps.lookup, deps.settings);
+		const resolved = resolveModelOverride([entry.raw], deps.lookup, deps.settings, { catalog: deps.catalog });
 		const candidate = resolved.model;
 		if (!candidate || deps.disabledProviders.has(candidate.provider)) continue;
-		const reasoning = reasoningForCandidate(deps.tier, candidate, entry.thinkingLevel, parent);
+		const level = retryFallbackCandidateLevel(entry, resolved, deps.settings);
+		const reasoning = reasoningForCandidate(deps.tier, candidate, level, parent);
 		const identity = candidateIdentity(candidate, reasoning);
 		if (seen.has(identity)) continue;
 		seen.add(identity);
@@ -289,18 +292,10 @@ function resolveTierCandidates(tier: CompletionTier, session: ToolSession): Comp
 			if (!model) continue;
 			const configuredEffort =
 				tier === "slow"
-					? extractExplicitThinkingSelector(selector, session.settings, {
-							isLiteralModelId: (provider, id) => {
-								const normalizedProvider = provider?.trim().toLowerCase();
-								const normalizedId = id.trim().toLowerCase();
-								return available.some(
-									candidate =>
-										(normalizedProvider === undefined ||
-											candidate.provider.trim().toLowerCase() === normalizedProvider) &&
-										candidate.id.trim().toLowerCase() === normalizedId,
-								);
-							},
-						})
+					? resolveModelRoleValue(selector, [model], {
+							settings: session.settings,
+							catalog: () => modelRegistry.getAll("all"),
+						}).writtenThinkingLevel
 					: undefined;
 			return { model, selector, configuredEffort };
 		}
@@ -333,6 +328,7 @@ function resolveRoleCandidates(requested: string, role: string, session: ToolSes
 	const lookup = completionModelLookup(session, modelRegistry);
 	const resolved = resolveModelRoleValue(requested, lookup.getAvailable(), {
 		settings: session.settings,
+		catalog: () => modelRegistry.getAll("all"),
 		matchPreferences: getModelMatchPreferences(session.settings),
 	});
 	if (!resolved.model) return [];
@@ -376,6 +372,7 @@ function appendRetryFallbacks(
 				modelLookup: modelRegistry,
 			},
 			lookup,
+			catalog: () => modelRegistry.getAll("all"),
 			settings: session.settings,
 			tier,
 			disabledProviders: new Set(cfgDisabledProviders.get(session.settings)),
@@ -438,6 +435,7 @@ function resolveTaggedAgentCandidates(agentName: string, session: ToolSession): 
 	// swap in an aggregator's copy of a model the user tagged on another provider.
 	const resolved = resolveModelOverride([selector], lookup, session.settings, {
 		exactOnly: cfgOffline.get(session.settings),
+		catalog: () => modelRegistry.getAll("all"),
 	});
 	if (!resolved.model) return [];
 	const reasoning = reasoningForCandidate("default", resolved.model, resolved.thinkingLevel ?? agent?.thinkingLevel);

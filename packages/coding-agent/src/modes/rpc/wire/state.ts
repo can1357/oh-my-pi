@@ -332,7 +332,7 @@ export const stateDefs = {
 			),
 			"thinkingLevel?": doc(
 				"ConfiguredThinkingLevel",
-				"Model rows: the session's level as this model would run it (the untouched slider). Quick-role rows: the role's explicit level, which `set_model` should carry.",
+				"Model rows: the level `set_model` without one runs this model at (the untouched slider): the level last chosen for the model, else the session's. Quick-role rows: the role's explicit level, which `set_model` should carry.",
 			),
 			"overContext?": doc("boolean", "The session's context exceeds the model's window."),
 			"current?": doc("boolean", "The session runs this row: its model, or under `@` its active quick role."),

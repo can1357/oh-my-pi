@@ -23,6 +23,8 @@
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import type { SessionEfforts } from "../session/model-controls";
+import type { TaskEffortCeiling } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { TodoPhase } from "../tools/details/todo";
@@ -376,6 +378,11 @@ export interface SessionViewState {
 	hasInterruptibleInput: boolean;
 	autoResolvedThinkingLevel: Effort | undefined;
 	configuredThinkingLevel: ConfiguredThinkingLevel | undefined;
+	requestedThinkingLevel: ConfiguredThinkingLevel;
+	sessionEfforts: SessionEfforts;
+	thinkingLevelCeiling: TaskEffortCeiling | undefined;
+	userThinkingLevel: ConfiguredThinkingLevel | undefined;
+	chillaxCeiling: Effort | undefined;
 	availableEffortSelectors: ConfiguredThinkingLevel[];
 	serviceTierByFamily: ServiceTierByFamily;
 	fastModeActive: boolean;
@@ -442,7 +449,7 @@ export type SessionHostProtocol = {
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
 	watch: RpcMethod<[on: boolean], void>;
 	settleInFlightMessagePersistence: RpcMethod<[], void>;
-	setThinkingLevel: RpcMethod<[level: ConfiguredThinkingLevel | undefined, persist?: boolean], void>;
+	pickThinkingLevel: RpcMethod<[level: ConfiguredThinkingLevel | undefined, persist?: boolean], void>;
 	/**
 	 * Retire queued message `id` (main restored it): take it out of its queue,
 	 * or keep whatever holds it aside from putting it back. Resolves once it can

@@ -24,17 +24,18 @@ export async function runExtensionCompact(
 
 interface SetModelCapableSession {
 	modelRegistry: { getApiKey(model: Model): Promise<string | undefined> };
-	setModel(model: Model): Promise<unknown>;
+	setModel(model: Model, role?: string, options?: { userSwitch?: boolean }): Promise<unknown>;
 }
 
 /**
  * Helper for wiring the `setModel` action of an {@link ExtensionContext}.
  *
+ * The switch is not the user's, so it stays within the session's effort ceiling.
  * Returns false when no API key is available for the requested model.
  */
 export async function runExtensionSetModel(session: SetModelCapableSession, model: Model): Promise<boolean> {
 	const key = await session.modelRegistry.getApiKey(model);
 	if (!key) return false;
-	await session.setModel(model);
+	await session.setModel(model, undefined, { userSwitch: false });
 	return true;
 }

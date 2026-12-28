@@ -22,16 +22,14 @@ describe("model speed suffixes on a live session", () => {
 
 	it("applies a switch's speed once the model lands, and refuses it while a subagent is focused", async () => {
 		const { session } = harness.create();
-		await new SelectorController(createInteractiveModeContext({ session })).switchSessionModel(
-			opus,
-			undefined,
-			"fast",
-		);
+		await new SelectorController(createInteractiveModeContext({ session })).switchSessionModel(opus, {
+			speed: "fast",
+		});
 		expect([session.model?.id, session.serviceTierByFamily]).toEqual(["claude-opus-4-5", { anthropic: "priority" }]);
 
 		const showError = vi.fn();
 		const focused = createInteractiveModeContext({ session, focusedAgentId: "Child", showError });
-		await new SelectorController(focused).switchSessionModel(opus, undefined, "std");
+		await new SelectorController(focused).switchSessionModel(opus, { speed: "std" });
 		expect(showError).toHaveBeenCalledTimes(1);
 		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
 	});

@@ -174,7 +174,10 @@ export class TanCommandController {
 		const taskPromptCacheKey = this.ctx.sessionManager.getHeader()?.taskPromptCacheKey;
 		const parentPromptCacheKey =
 			session.agent.promptCacheKey ?? (taskPromptCacheKey === undefined ? parentSessionId : undefined);
-		const thinkingLevel = session.configuredThinkingLevel();
+		// The clone runs at the parent's level, without what `chillax` lowers for the parent's running task only; its
+		// later model switches start from what the user asked for.
+		const thinkingLevel = session.selectedThinkingLevel();
+		const requestedThinkingLevel = session.requestedThinkingLevel();
 		const systemPrompt = [...session.systemPrompt];
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
 		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
@@ -297,6 +300,7 @@ export class TanCommandController {
 								sessionManager: cloneManager,
 								model,
 								thinkingLevel,
+								requestedThinkingLevel,
 								systemPrompt,
 								toolNames,
 								mountedToolNames,

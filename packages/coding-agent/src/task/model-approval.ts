@@ -233,7 +233,7 @@ function advertisedGrants(
 		const identity = formatModelStringWithRouting(resolved.model);
 		if (!allowlistsAdmitIdentity(allowlists, identity)) return undefined;
 		return resolved.explicitThinkingLevel && resolved.thinkingLevel
-			? `${identity}:${resolved.thinkingLevel}`
+			? `${identity}:${resolved.requestedThinkingLevel ?? resolved.thinkingLevel}`
 			: identity;
 	};
 	const roles = configuredRoleGrantPatterns(authority).flatMap(({ role, patterns }) => {

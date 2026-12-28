@@ -93,6 +93,17 @@ describe("advisor auto thinking level", () => {
 		},
 	);
 
+	it.each(["the advisor role", "an advisor's own model"])(
+		"runs %s ending in :inherit at the default effort",
+		async where => {
+			const s = newSession();
+			const selector = `${model.provider}/${model.id}:inherit`;
+			if (where === "the advisor role") s.settings.setModelRole("advisor", selector);
+			else s.applyAdvisorConfigs([{ name: "Own", model: selector }], undefined);
+			expect(enable(s, Effort.High).state.thinkingLevel).toBe(Effort.Medium);
+		},
+	);
+
 	function retryingAdvisor(chain: string, policy?: "never" | "cooldown-expiry") {
 		const primary = createMockModel({ handler: { content: ["primary complete"] } });
 		const mock = createMockModel();

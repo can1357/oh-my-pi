@@ -3,14 +3,19 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { Effort } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import * as autoPrewalkClassifier from "@oh-my-pi/pi-coding-agent/auto-prewalk/classifier";
+import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { resolveExactModelIdentity } from "../src/config/model-resolver";
 import type { CustomTool } from "../src/extensibility/custom-tools/types";
 import { resolveLocalUrlToPath } from "../src/internal-urls";
+import { SelectorController } from "../src/modes/controllers/selector-controller";
 import { InteractiveMode, shouldEnterPlanModeOnStartup } from "../src/modes/interactive-mode";
 import { resolveToolCommand, type ToolCommandState } from "../src/tools/tool-commands";
 import { createModeTerminal } from "./helpers/mode-terminal";
@@ -178,6 +183,160 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		expect(session.configuredThinkingLevel()).toBe(Effort.High);
 	});
 
+	it.each(["the same process", "a reopened session"])(
+		"keeps the requested effort across a plan round trip in %s",
+		async where => {
+			await createHarness({
+				settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-4-5:low" } },
+			});
+			await session.setModelTemporary(findModel("claude-opus-5-6"), Effort.Max);
+			await session.setModelTemporary(findModel("claude-sonnet-4-6"));
+			await mode.handlePlanModeCommand();
+			expect(session.model?.id).toBe("claude-opus-4-5");
+
+			let leaving = mode;
+			if (where === "a reopened session") {
+				mode.stop();
+				leaving = new InteractiveMode(
+					session,
+					"test",
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					createModeTerminal().frame,
+				);
+				await leaving.init({ suppressWelcomeIntro: true });
+			}
+			await leaving.handlePlanModeCommand();
+			if (leaving !== mode) leaving.stop();
+			expect(session.model?.id).toBe("claude-sonnet-4-6");
+			expect(session.configuredThinkingLevel()).toBe(Effort.High);
+
+			await session.setModelTemporary(findModel("claude-opus-5-6"));
+			expect(session.configuredThinkingLevel()).toBe(Effort.Max);
+		},
+	);
+
+	it("starts later switches from the effort asked for before planning when a reopened session lost that model", async () => {
+		await createHarness({ settings: { "compaction.enabled": false } });
+		await session.setModelTemporary(findModel("claude-opus-4-5"), Effort.Low);
+		session.sessionManager.appendModeChange("plan", {
+			planFilePath: "local://PLAN.md",
+			prePlanModelIdentity: "anthropic/claude-retired",
+			prePlanThinkingLevel: "auto",
+		});
+		mode.stop();
+		const resumed = new InteractiveMode(
+			session,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			createModeTerminal().frame,
+		);
+		await resumed.init({ suppressWelcomeIntro: true });
+		await resumed.handlePlanModeCommand();
+		resumed.stop();
+		expect([session.model?.id, session.configuredThinkingLevel()]).toEqual(["claude-opus-4-5", Effort.Low]);
+
+		await session.setModelTemporary(findModel("claude-opus-5-6"));
+		expect(session.configuredThinkingLevel()).toBe("auto");
+	});
+
+	it("keeps auto across a plan round trip made on a retry fallback with its own level", async () => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 1,
+				"retry.fallbackChains": { default: ["anthropic/claude-sonnet-4-6:low"] },
+				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: "anthropic/claude-opus-4-5" },
+			},
+		});
+		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+		const mock = createMockModel({
+			responses: [{ throw: "overloaded_error: provider returned error 503" }, { content: ["ok"] }],
+		});
+		session.agent.streamFn = mock.stream;
+		session.pickThinkingLevel("auto");
+		await session.prompt("Fall back");
+		await session.waitForIdle();
+		expect([session.model?.id, session.configuredThinkingLevel()]).toEqual(["claude-sonnet-4-6", Effort.Low]);
+
+		await mode.handlePlanModeCommand();
+		expect(session.model?.id).toBe("claude-opus-4-5");
+		await mode.handlePlanModeCommand();
+		expect([session.model?.id, session.configuredThinkingLevel()]).toEqual(["claude-sonnet-4-6", Effort.Low]);
+
+		await session.setModelTemporary(findModel("claude-opus-5-6"));
+		expect(session.configuredThinkingLevel()).toBe("auto");
+	});
+
+	it.each(["planning on another model", "planning on the same model", "reopening the session"])(
+		"ends chillax with a task auto-prewalk moved, also after %s",
+		async after => {
+			const target = "claude-sonnet-5-5";
+			const reopens = after === "reopening the session";
+			const planModel = after === "planning on the same model" ? target : "claude-opus-5-6";
+			await createHarness({
+				settings: {
+					"compaction.enabled": false,
+					"prewalk.enabled": false,
+					"prewalk.auto": "on",
+					"prewalk.autoTarget": `anthropic/${target}:high`,
+					modelRoles: { plan: `anthropic/${planModel}:high` },
+				},
+				write: "builtin-active",
+			});
+			session.pickThinkingLevel(Effort.High);
+			const route = (arm: boolean): autoPrewalkClassifier.AutoPrewalkDecision => ({
+				route: arm ? "prewalk" : "direct",
+				probabilities: { prewalk: arm ? 1 : 0, primary: 0, direct: arm ? 0 : 1 },
+				confidence: 1,
+				arm,
+			});
+			vi.spyOn(autoPrewalkClassifier, "classifyAutoPrewalk")
+				.mockResolvedValueOnce(route(true))
+				.mockResolvedValue(route(false));
+			const mock = createMockModel({
+				responses: [
+					{ content: [{ type: "toolCall", id: "write", name: "write", arguments: {} }], stopReason: "toolUse" },
+					{ content: ["handed off"] },
+					{ content: ["relaxed"] },
+					{ content: ["next"] },
+				],
+			});
+			const ran: [string, string | undefined][] = [];
+			session.agent.streamFn = async (model, context, options) => {
+				ran.push([model.id, session.agent.state.thinkingLevel]);
+				if (ran.length === 2) await session.steer("chillax, wrap it up");
+				return mock.stream(model, context, options);
+			};
+			await session.prompt("fix the stale cursor in the sync engine");
+			await session.waitForIdle();
+			expect(ran).toEqual([
+				["claude-sonnet-4-5", Effort.High],
+				[target, Effort.High],
+				[target, Effort.Low],
+			]);
+
+			if (reopens) {
+				await session.sessionManager.flush();
+				expect(await session.switchSession(session.sessionFile!)).toBe(true);
+				expect([session.model?.id, session.configuredThinkingLevel()]).toEqual([target, Effort.High]);
+				return;
+			}
+			await mode.handlePlanModeCommand();
+			const planning = [session.model?.id, session.thinkingLevel];
+			await mode.handlePlanModeCommand();
+			await session.prompt("the next task");
+			expect(ran.at(-1)).toEqual([target, Effort.High]);
+			// The plan role's level is no pick, so the cap stayed until that task.
+			expect(planning).toEqual([planModel, Effort.Low]);
+		},
+	);
+
 	it("keeps a mid-plan model change when no plan role is configured", async () => {
 		await createHarness({ settings: { "compaction.enabled": false } });
 		await mode.handlePlanModeCommand();
@@ -214,6 +373,257 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		expect(setModel).not.toHaveBeenCalled();
 	});
 
+	it("keeps the effort asked for before planning when a deferred restore finds that model without credentials", async () => {
+		await createHarness({
+			settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-4-5:low" } },
+		});
+		await session.setModelTemporary(findModel("claude-sonnet-4-6"), Effort.High);
+		await mode.handlePlanModeCommand();
+		let streaming = true;
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
+		vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+		await mode.handlePlanModeCommand();
+		expect(mode.planModeEnabled).toBe(false);
+		streaming = false;
+		const { modelRegistry } = session;
+		const hasAuth = modelRegistry.hasConfiguredAuth.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "hasConfiguredAuth").mockImplementation(
+			model => model.id !== "claude-sonnet-4-6" && hasAuth(model),
+		);
+
+		await mode.flushPendingModelSwitch();
+		expect([session.model?.id, session.configuredThinkingLevel()]).toEqual(["claude-opus-4-5", Effort.Low]);
+		await session.setModelTemporary(findModel("claude-opus-5-6"));
+		expect(session.configuredThinkingLevel()).toBe(Effort.High);
+	});
+
+	it.each([
+		{ chosen: undefined, runs: Effort.High, reopened: false },
+		{ chosen: undefined, runs: Effort.High, reopened: true },
+		{ chosen: Effort.Medium, runs: Effort.Medium, reopened: false },
+		// The level the role already set is still the user's own once picked.
+		{ chosen: Effort.Low, runs: Effort.Low, reopened: false },
+		{ chosen: Effort.Low, runs: Effort.Low, reopened: true },
+		{ chosen: Effort.Low, runs: Effort.Low, reopened: false, asDefault: true },
+	])(
+		"runs a plan role reassigned without a level at $runs (chosen: $chosen, reopened: $reopened, as default: $asDefault)",
+		async row => {
+			const { chosen, runs, reopened, asDefault } = row;
+			await createHarness({
+				settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-4-5:low" } },
+			});
+			await init();
+			await session.setModelTemporary(findModel("claude-sonnet-4-6"), Effort.High);
+			await mode.handlePlanModeCommand();
+			expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+			if (chosen && asDefault) {
+				new SelectorController(mode).handleSettingChange(cfgDefaultThinkingLevel.id, chosen);
+			} else if (chosen) session.pickThinkingLevel(chosen);
+			if (reopened) {
+				mode.stop();
+				mode = new InteractiveMode(
+					session,
+					"test",
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					createModeTerminal().frame,
+				);
+				await mode.init({ suppressWelcomeIntro: true });
+				expect(mode.planModeEnabled).toBe(true);
+			}
+
+			const switched = Promise.withResolvers<void>();
+			session.subscribe(event => {
+				if (event.type === "thinking_level_changed" || event.type === "model_changed") switched.resolve();
+			});
+			try {
+				session.settings.setModelRole("plan", "anthropic/claude-opus-5-6");
+				await switched.promise;
+				await Bun.sleep(0);
+				expect([session.model?.id, session.configuredThinkingLevel()]).toEqual(["claude-opus-5-6", runs]);
+			} finally {
+				// The harness disposes only the mode it created.
+				if (reopened) mode.stop();
+			}
+		},
+	);
+
+	it("keeps the level chillax pinned while planning when the plan role already ran at it and is reassigned", async () => {
+		await createHarness({
+			settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-5-6:low" } },
+		});
+		await init();
+		await session.setModelTemporary(findModel("claude-sonnet-4-6"), Effort.High);
+		await mode.handlePlanModeCommand();
+		const mock = createMockModel({ responses: [{ content: ["planned"] }, { content: ["next"] }] });
+		const ran: [string, string | undefined][] = [];
+		session.agent.streamFn = (model, context, options) => {
+			ran.push([model.id, session.agent.state.thinkingLevel]);
+			return mock.stream(model, context, options);
+		};
+		await session.prompt("chillax, plan the change");
+		await session.waitForIdle();
+
+		// A deferred switch, so the flush below is what applies it.
+		let streaming = true;
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
+		session.settings.setModelRole("plan", "anthropic/claude-sonnet-5-5");
+		await Promise.resolve();
+		streaming = false;
+		await mode.flushPendingModelSwitch();
+		Reflect.deleteProperty(session, "isStreaming");
+
+		await session.prompt("the next task");
+		await session.waitForIdle();
+		expect(ran).toEqual([
+			["claude-opus-5-6", Effort.Low],
+			["claude-sonnet-5-5", Effort.Low],
+		]);
+	});
+
+	it("runs a reassigned plan model at its remembered effort and leaves planning at the one asked for", async () => {
+		await createHarness({
+			settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-4-5:low" } },
+		});
+		await init();
+		const [before, planner] = [findModel("claude-sonnet-4-6"), "claude-opus-5-6"];
+		await session.setModelTemporary(findModel(planner), Effort.Medium);
+		await session.setModelTemporary(before, Effort.Max);
+		await mode.handlePlanModeCommand();
+		expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+
+		const switched = Promise.withResolvers<void>();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "model_changed") switched.resolve();
+		});
+		session.settings.setModelRole("plan", `anthropic/${planner}`);
+		await switched.promise;
+		await Bun.sleep(0);
+		unsubscribe();
+		expect([session.model?.id, session.configuredThinkingLevel()]).toEqual([planner, Effort.Medium]);
+
+		vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+		await mode.handlePlanModeCommand();
+		expect([session.model?.id, session.configuredThinkingLevel()]).toEqual([before.id, Effort.High]);
+		expect(session.requestedThinkingLevel()).toBe(Effort.Max);
+	});
+
+	it.each([
+		{ name: "the pre-plan effort", runs: Effort.XHigh },
+		{ name: "the pre-plan effort after a reopen", reopened: true, runs: Effort.XHigh },
+		{ name: "the effort picked on the first planner", pick: "before" as const, runs: Effort.Low },
+		{ name: "the effort picked while the switch settled", pick: "during" as const, runs: Effort.Low },
+		{
+			name: "the effort picked on the first planner after a reopen",
+			pick: "before" as const,
+			reopened: true,
+			runs: Effort.Low,
+		},
+	])("starts a second reassigned plan model from $name, not from the first one's remembered effort", async row => {
+		await createHarness({
+			settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-4-5:low" } },
+		});
+		await init();
+		const reassign = async (id: string) => {
+			const switched = Promise.withResolvers<void>();
+			const unsubscribe = session.subscribe(event => {
+				if (event.type !== "model_changed") return;
+				if (row.pick === "during" && id === "claude-opus-5-6") session.pickThinkingLevel(Effort.Low);
+				switched.resolve();
+			});
+			session.settings.setModelRole("plan", `anthropic/${id}`);
+			await switched.promise;
+			await Bun.sleep(0);
+			unsubscribe();
+			expect(session.model?.id).toBe(id);
+		};
+		await session.setModelTemporary(findModel("claude-opus-5-6"), Effort.Medium);
+		await session.setModelTemporary(findModel("claude-sonnet-4-6"), Effort.Max);
+		await mode.handlePlanModeCommand();
+		if (row.pick === "before") {
+			session.settings.setModelRole("plan", "anthropic/claude-opus-4-5:medium");
+			await Bun.sleep(0);
+			session.pickThinkingLevel(Effort.Low);
+		}
+
+		await reassign("claude-opus-5-6");
+		expect(session.configuredThinkingLevel()).toBe(row.pick === "during" ? Effort.Low : Effort.Medium);
+		if (row.reopened) {
+			mode.stop();
+			mode = new InteractiveMode(
+				session,
+				"test",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				createModeTerminal().frame,
+			);
+			await mode.init({ suppressWelcomeIntro: true });
+			expect(mode.planModeEnabled).toBe(true);
+		}
+		try {
+			await reassign("claude-sonnet-4-5");
+			expect(session.configuredThinkingLevel()).toBe(row.runs);
+		} finally {
+			// The harness disposes only the mode it created.
+			if (row.reopened) mode.stop();
+		}
+	});
+
+	it("starts from the effort asked for before planning when the plan role is reassigned while the last switch settles", async () => {
+		await createHarness({
+			settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-4-5:low" } },
+		});
+		await init();
+		await session.setModelTemporary(findModel("claude-opus-5-6"), Effort.Medium);
+		await session.setModelTemporary(findModel("claude-sonnet-4-6"), Effort.Max);
+		await mode.handlePlanModeCommand();
+
+		const switched = Promise.withResolvers<void>();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type !== "model_changed") return;
+			if (session.model?.id === "claude-opus-5-6") {
+				session.settings.setModelRole("plan", "anthropic/claude-sonnet-4-5");
+			} else if (session.model?.id === "claude-sonnet-4-5") switched.resolve();
+		});
+		session.settings.setModelRole("plan", "anthropic/claude-opus-5-6");
+		await switched.promise;
+		unsubscribe();
+		await Bun.sleep(0);
+		expect([session.model?.id, session.configuredThinkingLevel()]).toEqual(["claude-sonnet-4-5", Effort.XHigh]);
+		expect(session.requestedThinkingLevel()).toBe(Effort.Max);
+
+		// The overlap leaves nothing behind that the next reassignment takes for the user's pick.
+		session.settings.setModelRole("plan", "anthropic/claude-opus-5-6");
+		await Bun.sleep(0);
+		session.settings.setModelRole("plan", "anthropic/claude-sonnet-4-5");
+		await Bun.sleep(0);
+		expect([session.model?.id, session.requestedThinkingLevel()]).toEqual(["claude-sonnet-4-5", Effort.Max]);
+	});
+
+	it("starts from the effort asked for before planning when the plan role is reassigned twice while streaming", async () => {
+		await createHarness({
+			settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-4-5:low" } },
+		});
+		await init();
+		await session.setModelTemporary(findModel("claude-sonnet-4-6"), Effort.High);
+		await mode.handlePlanModeCommand();
+		let streaming = true;
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
+		// Role listeners run in a microtask; each reassignment must defer its own switch.
+		session.settings.setModelRole("plan", "anthropic/claude-sonnet-4-5");
+		await Promise.resolve();
+		session.settings.setModelRole("plan", "anthropic/claude-opus-5-6");
+		await Promise.resolve();
+		expect(session.model?.id).toBe("claude-opus-4-5");
+		streaming = false;
+		await mode.flushPendingModelSwitch();
+		expect([session.model?.id, session.configuredThinkingLevel()]).toEqual(["claude-opus-5-6", Effort.High]);
+	});
+
 	it("applies a plan-role reassignment, but discards one streaming deferred until the role returned", async () => {
 		await createHarness();
 		await init();
@@ -223,7 +633,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		const setModel = vi.spyOn(session, "setModelTemporary").mockResolvedValue(undefined);
 		session.settings.setModelRole("plan", `anthropic/${replacement.id}`);
 		await Promise.resolve();
-		expect(setModel).toHaveBeenCalledWith(replacement, undefined);
+		expect(setModel).toHaveBeenCalledWith(replacement, undefined, { requestedThinkingLevel: undefined });
 
 		setModel.mockClear();
 		let streaming = true;

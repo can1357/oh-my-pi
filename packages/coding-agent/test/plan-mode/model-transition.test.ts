@@ -40,5 +40,8 @@ it("keeps the active model and only applies an explicit effort", () => {
 		thinkingLevel: AUTO_THINKING,
 	});
 	expect(resolvePlanModelTransition(plan, resolved(sameModel), false)).toEqual({ kind: "none" });
+	expect(resolvePlanModelTransition(plan, resolved(sameModel, ThinkingLevel.Inherit), false)).toEqual({
+		kind: "none",
+	});
 	expect(resolvePlanModelTransition(plan, resolved(undefined), false)).toEqual({ kind: "none" });
 });

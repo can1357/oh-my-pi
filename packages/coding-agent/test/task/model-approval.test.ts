@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { getModelMatchPreferences, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -205,6 +206,15 @@ describe("per-call model advertisement", () => {
 			]);
 		},
 	);
+
+	it("advertises a bare role's level as written, not the one its model runs", () => {
+		const limited = getBundledModel("anthropic", "claude-sonnet-4-6") as Model;
+		const modelRegistry = { getAll: () => [limited], getAvailable: () => [limited] };
+		const settings = Settings.isolated({ modelRoles: { review: "claude-sonnet-4-6:max" } });
+		expect(getPerCallModelAdvertisement(settings, undefined, modelRegistry).roles).toEqual([
+			{ role: "review", patterns: ["anthropic/claude-sonnet-4-6:max"] },
+		]);
+	});
 
 	it("uses the dispatch allowlist's literal case comparison in advertisements", () => {
 		const mixedCase = createMockModel({ id: "MiniMax-M2" });

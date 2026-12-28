@@ -13,6 +13,8 @@ export interface ResolvedRoleModel {
 	role: string;
 	model: Model;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The role's level as written, only when `model` cannot run it and `thinkingLevel` is another. */
+	requestedThinkingLevel?: ThinkingLevel;
 	explicitThinkingLevel: boolean;
 }
 
@@ -67,9 +69,8 @@ export interface ModelPickerOptions {
 	/** `provider/id` highlighted and preselected in task mode (current Task subagent model). */
 	taskSelector?: string;
 	/**
-	 * Level the untouched slider shows for `model` (clamped to its ladder): the
-	 * session's current level. An untouched pick carries the session's own
-	 * selection over instead. Enables the session-mode thinking slider; absent,
+	 * Level the untouched slider shows for `model` (clamped to its ladder): what
+	 * picking it without a level runs it at. Enables the session-mode thinking slider; absent,
 	 * the picker shows none.
 	 */
 	thinkingLevelFor?: (model: Model) => ConfiguredThinkingLevel | undefined;

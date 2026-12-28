@@ -22,6 +22,7 @@ import {
 } from "../view-model/overlays/model-browser";
 import { thinkingSlider } from "../view-model/overlays/model-picker";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import { selectorThinkingLevel } from "../../config/model-resolver";
 import { cfgCycleOrder } from "../../config/model-settings";
 import type { AgentSession } from "../../session/agent-session";
 import { createModelBrowserSource } from "../model-browser-source";
@@ -49,7 +50,7 @@ export interface RpcModelPickerRow {
 	roles?: RpcModelPickerRole[];
 	/** Steps of the model's thinking slider, low to high; absent when it has no effort to pick. */
 	thinking?: ConfiguredThinkingLevel[];
-	/** Model rows: the session's level as this model would run it. Quick-role rows: the role's explicit level. */
+	/** Model rows: the level an untouched pick runs the model at. Quick-role rows: the role's explicit level. */
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** The session's context exceeds the model's window. */
 	overContext?: boolean;
@@ -97,8 +98,6 @@ export class RpcModelPicker {
 		if (scope.error !== undefined && scope.items.length === 0) throw new Error(scope.error);
 		const ranked = query.trim() ? this.#rank(scope, query) : scope.items;
 		const shown = ranked.slice(0, limit);
-		// The untouched slider shows the level the session runs at: auto's resolved effort once a turn settled it.
-		const level = session.autoResolvedThinkingLevel() ?? session.configuredThinkingLevel();
 		const tokens = session.getContextUsage()?.tokens ?? 0;
 		const current = session.model;
 		const rows = shown.map(({ model }): RpcModelPickerRow => {
@@ -107,7 +106,7 @@ export class RpcModelPicker {
 				label: roleChipLabel(role, this.#source),
 				...(assignment.autoSelected ? { auto: true } : {}),
 			}));
-			const slider = thinkingSlider(model, level);
+			const slider = thinkingSlider(model, session.thinkingLevelOn(model));
 			const window = model.contextWindow ?? 0;
 			return {
 				...modelFields(model),
@@ -157,12 +156,11 @@ export class RpcModelPicker {
 		const matched = query.trim() ? fuzzyRank(items, query, modelSearchText).map(result => result.item) : items;
 		const rows = matched.slice(0, limit).map(({ index }): RpcModelPickerRow => {
 			const entry = cycle.models[index]!;
+			const level = selectorThinkingLevel(entry);
 			return {
 				...modelFields(entry.model),
 				role: entry.role,
-				...(entry.explicitThinkingLevel && entry.thinkingLevel !== undefined
-					? { thinkingLevel: entry.thinkingLevel }
-					: {}),
+				...(level !== undefined ? { thinkingLevel: level } : {}),
 				...(index === cycle.currentIndex ? { current: true } : {}),
 			};
 		});

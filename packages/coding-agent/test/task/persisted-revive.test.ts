@@ -291,7 +291,7 @@ async function realReviver(cwd: string, init: InitContract, owner: ReviveOwnerOp
 		cleanups.unshift(() => session.dispose());
 		return session;
 	};
-	return { blockedPath, revive };
+	return { blockedPath, revive, sessionFile: ref.sessionFile! };
 }
 
 async function expectReadBlocked(session: AgentSession, blockedPath: string, reason: string): Promise<void> {
@@ -724,6 +724,51 @@ describe("persisted subagent revival", () => {
 		const revived = await reviver(ref);
 		expect(`${revived.model?.provider}/${revived.model?.id}`).toBe(identity);
 		expect(revived.thinkingLevel).toBe(level);
+	});
+
+	it.each([Effort.High, null])(
+		"starts a revived per-call worker's next model from the level asked for, not its running %s",
+		async level => {
+			discoverAgents();
+			const identity = "anthropic/claude-sonnet-4-6";
+			const cwd = makeTempDir();
+			MCPManager.setInstance(new MCPManager(cwd));
+			const { revive, sessionFile } = await realReviver(
+				cwd,
+				{ perCallModel: true, perCallModelIdentity: identity, perCallThinkingLevel: level },
+				{ settings: Settings.isolated({ modelRoles: { review: identity } }) },
+			);
+			const manager = await SessionManager.open(sessionFile);
+			manager.appendThinkingLevelChange(level ?? undefined, undefined, { requested: Effort.Max });
+			await manager.close();
+
+			const session = await revive();
+			expect(session.configuredThinkingLevel()).toBe(level ?? undefined);
+			await session.setModelTemporary(getBundledModel("anthropic", "claude-opus-5-6"));
+			expect(session.configuredThinkingLevel()).toBe(Effort.Max);
+		},
+	);
+
+	it("restores a per-call worker's unset level without recording it as the user's", async () => {
+		discoverAgents();
+		const identity = "anthropic/claude-sonnet-4-6";
+		const cwd = makeTempDir();
+		MCPManager.setInstance(new MCPManager(cwd));
+		const { revive, sessionFile } = await realReviver(
+			cwd,
+			{ perCallModel: true, perCallModelIdentity: identity, perCallThinkingLevel: null },
+			{ settings: Settings.isolated({ modelRoles: { review: identity } }) },
+		);
+		const manager = await SessionManager.open(sessionFile);
+		// An unset request is not written to the entry.
+		manager.appendThinkingLevelChange(undefined, undefined, { requested: "inherit", userLevel: null });
+		await manager.close();
+
+		const session = await revive();
+		expect(session.configuredThinkingLevel()).toBeUndefined();
+		const levels = session.sessionManager.getBranch().filter(entry => entry.type === "thinking_level_change");
+		expect(levels.filter(entry => entry.picked)).toEqual([]);
+		expect(levels.at(-1)?.userThinkingLevel).toBeNull();
 	});
 
 	it("waits for pending background discovery before looking up a per-call worker's model", async () => {

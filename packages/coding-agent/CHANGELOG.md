@@ -15,6 +15,8 @@
 
 - Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
+- Switching to a model without naming a level starts it at the effort you last chose for that model, in this or an earlier session; a model you never chose one for keeps the current level ([#24737](https://github.com/can1357/oh-my-pi/pull/24737) by [@Xytronix](https://github.com/Xytronix))
+- A level typed in full in a `--model` that matches nothing (`--model typo:high`) now applies to the first model you use, and the "not found" message says so ([#24737](https://github.com/can1357/oh-my-pi/pull/24737) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
@@ -37,6 +39,22 @@
 - On Linux and macOS, the browser profiles omp keeps for each project and each `app` browser now hold at most about 100 MB of downloaded pages and 100 MB of compiled scripts; logins and site data are not touched. Windows keeps Chromium's own limits ([#24581](https://github.com/can1357/oh-my-pi/pull/24581) by [@will-bogusz](https://github.com/will-bogusz))
 - Spotlight now keeps the `== a.ts` or `==> a.log <==` line a command printed above each section when shortening `bash` output other than test logs, instead of leaving lines under the previous section's label ([#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz))
 - Returning to a long session within minutes of a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed switching models losing the effort you asked for, or `auto`, after a model with fewer levels or a retry fallback; the model picker now shows the level you will get ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix))
+- Fixed `/models` and setup dropping or lowering a role's saved effort when you assign another model to it ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix))
+- Fixed `/prewalk restart` and `prewalk.auto: escalate` planning at an earlier handoff model's effort instead of the one you asked for when the planning model names no level ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix))
+- Fixed `chillax` being undone within the same task by a handoff, retry fallback, plan mode or model switch ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix))
+- Fixed the task after a `chillax` one staying on auto-prewalk's planning or handoff model ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix))
+- Fixed a retry fallback to a role that lists several models running at the last entry's effort instead of that of the model it uses ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix))
+- Fixed commit messages, `edit.magic`, web search and other helper calls taking an effort from a model id that ends in a level name, such as `:max`, when that model has no credentials ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix))
+- Fixed setup keeping a role's `persistent` effort when you assign a model that does not support it ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix))
+- Fixed a retry fallback without its own level running at the failing model's lower effort instead of the one you asked for ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix))
+- Fixed cycling to a scoped model with its own `:level` ignoring that level when the session was on `auto` ([#24737](https://github.com/can1357/oh-my-pi/pull/24737) by [@Xytronix](https://github.com/Xytronix))
+- Fixed `:auto` on a `--models` or `enabledModels` entry being ignored, both at startup and when cycling to it ([#24737](https://github.com/can1357/oh-my-pi/pull/24737) by [@Xytronix](https://github.com/Xytronix))
+- Fixed the level typed in `--model` for a model an extension provides: the first `enabledModels` entry, a resumed session's saved level or `/new` replaced it ([#24737](https://github.com/can1357/oh-my-pi/pull/24737) by [@Xytronix](https://github.com/Xytronix))
+- Fixed the level typed after a role in `--model` (`@slow:low`) losing to a resumed session's saved level when the role starts on a retry fallback ([#24737](https://github.com/can1357/oh-my-pi/pull/24737) by [@Xytronix](https://github.com/Xytronix))
+- Fixed the `:level` of a `--models` or `enabledModels` entry being ignored when omp or `/new` picks that model itself ([#24737](https://github.com/can1357/oh-my-pi/pull/24737) by [@Xytronix](https://github.com/Xytronix))
+- Fixed changing only the `:level` of an `enabledModels` entry having no effect until omp restarts ([#24737](https://github.com/can1357/oh-my-pi/pull/24737) by [@Xytronix](https://github.com/Xytronix))
+- Fixed an `:inherit` suffix on a model selector clearing the effort or turning `auto` off; it now names no level, and `@role:inherit` keeps the role's own ([#24737](https://github.com/can1357/oh-my-pi/pull/24737) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.15] - 2026-12-27
 
