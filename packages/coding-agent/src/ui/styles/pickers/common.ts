@@ -35,6 +35,17 @@ export function caretField(theme: Theme, prompt: string, text: string, cursor: n
 	return `${prompt}${head}${theme.style("inverse", caret)}${tail}`;
 }
 
+/** A transcript selector's footer: ` status`, after the filter field while `filter` is open. */
+export function filterFooter(
+	theme: Theme,
+	filter: { readonly text: string; readonly cursor: number } | undefined,
+	status: string,
+	width: number,
+): string {
+	if (!filter) return ` ${status}`;
+	return `${caretField(theme, ` ${theme.style("accent", "filter:")} `, filter.text, filter.cursor, width)}  ${status}`;
+}
+
 /** One key hint: the keycaps and what they do. */
 export type KeyHint = readonly [keys: string, label: string];
 
