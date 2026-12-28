@@ -2121,6 +2121,7 @@ describe("BtwController while working", () => {
 
 		const card = cardText(ctx, "don't touch foo.ts");
 		expect(card).toContain("Passed to the agent");
+		expect(card).not.toContain("image");
 		expect(card).toContain("Got it, leaving foo.ts alone.");
 		expect(card).not.toContain("→ don't touch foo.ts");
 		expect(cardTone(ctx, "don't touch foo.ts")).toBe("success");
@@ -2254,29 +2255,39 @@ describe("BtwController while working", () => {
 		expect(card).not.toContain("Passed to the agent");
 	});
 
-	it("passes the question's images to main with the request", async () => {
+	it("shows the image count only once main takes the aside's request", async () => {
 		const pending = Promise.withResolvers<TurnResult>();
 		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
 		const prompt = mainPrompt();
 		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
-		const controller = track(new BtwController(makeCtx(session)));
-		const image: ImageContent = { type: "image", data: "aGVsbG8=", mimeType: "image/png" };
+		const ctx = makeCtx(session);
+		const controller = track(new BtwController(ctx));
+		const answer = "<inject>Make the header look like the attached image.</inject>";
 
 		expect(
 			await controller.askWhileWorking({
 				question: "make the header look like this",
-				images: [image],
+				images: [picture],
 				draft: { text: "make the header look like this" },
 			}),
 		).toBe(true);
 		await until(() => turn.mock.calls.length === 1);
-		turn.mock.calls[0]![0].onTextDelta?.("<inject>Make the header look like the attached image.</inject>");
+		turn.mock.calls[0]![0].onTextDelta?.(answer);
 		await until(() => prompt.mock.calls.length === 1);
 		expect(prompt.mock.calls[0]![0] as unknown).toEqual([
 			{ type: "text", text: "Make the header look like the attached image." },
-			image,
+			picture,
 		]);
-		pending.resolve(reply("Done."));
+		pending.resolve(reply(answer));
+		await controller.flush();
+		await drain();
+		const card = () => cardText(ctx, "make the header");
+		expect(card()).not.toContain("1 image");
+		consumeQueued(session);
+		await drain();
+		expect(card()).toContain("Passed to the agent · 1 image");
+		controller.endWorkingSpan("finished");
+		expect(card()).toContain("1 image");
 	});
 
 	it("gives a run's messages back and drops its card when main moves to another session mid-run", async () => {

@@ -14,6 +14,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type Accessor, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { formatCount } from "@oh-my-pi/pi-utils";
 import type { TspMenuEntry, TspSpan } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplayText } from "../../extensibility/inventory/display-text";
 import { sanitizeErrorLine } from "../../modes/view-model/chrome/error-block";
@@ -304,10 +305,22 @@ export function BtwToMain(props: {
 	readonly obfuscator?: SideAnswerSecrets;
 }): JSXNode {
 	const { content } = props;
-	const text = typeof content === "string" ? content : content.map(part => part.text ?? "").join("");
+	let text = "";
+	let images = 0;
+	if (typeof content === "string") text = content;
+	else {
+		for (const part of content) {
+			if (part.type === "image") images++;
+			else text += part.text ?? "";
+		}
+	}
 	return (
 		<col role="omp.btw.aside" tone="success" gap="sm">
-			<text key="head" role="omp.btw.aside.question" spans={[{ s: "accent", t: "btw → main" }]} />
+			<text
+				key="head"
+				role="omp.btw.aside.question"
+				spans={[{ s: "accent", t: images ? `btw → main · ${formatCount("image", images)}` : "btw → main" }]}
+			/>
 			<md key="body" role="omp.btw.aside.answer" {...sideMarkdown(text, props.obfuscator)} />
 		</col>
 	);
@@ -358,7 +371,11 @@ function metaStatusSpan(meta: SideTurnMeta | undefined, turn: BtwHistoryTurn): T
 	if (meta.staging) return STAGING_NOTE;
 	if (meta.handBack) return { s: "dim", t: HAND_BACK_NOTE[meta.handBack] };
 	if (meta.delivery && (resolveBtwInject(turn.answer, turn.question) !== undefined || meta.delivery === "failed")) {
-		return DELIVERY_NOTE[meta.delivery];
+		const note = DELIVERY_NOTE[meta.delivery];
+		if (meta.delivery === "sent" && turn.images?.length) {
+			return { ...note, t: `${note.t} · ${formatCount("image", turn.images.length)}` };
+		}
+		return note;
 	}
 	return undefined;
 }
@@ -536,7 +553,7 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 							? steerSummarySpans(sentSteer, props.obfuscator)
 							: undefined;
 					const foldedStatus: TspSpan | undefined =
-						foldedSummary !== undefined
+						foldedSummary !== undefined && !(latestMeta?.delivery === "sent" && latest.images?.length)
 							? undefined
 							: (latestMetaNote ??
 								(sentSteer !== undefined && sameAsHead
