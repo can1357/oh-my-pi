@@ -140,9 +140,11 @@ describe("raw field selection", () => {
 		const selector = "anthropic/claude-opus-5-6";
 		const model = { selector, name: "Opus" };
 		const chip = { type: "model" as const, ...model };
-		const choices = [`ask ^${selector}, please`, `try ^unknown then ^${selector}`];
+		const choices = ["ask ^anthropic/opus, please", `try ^unknown then ^${selector}`];
 		const { composer, type, sent } = make({ text: "ask ^anth" });
-		composer.setRichTextParser({ resolveModel: id => (id === selector ? model : undefined) });
+		composer.setRichTextParser({
+			resolveModel: id => (id === selector || id === "anthropic/opus" ? model : undefined),
+		});
 		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
 
 		type("\t");
@@ -152,6 +154,10 @@ describe("raw field selection", () => {
 		expect(composer.text()).toBe("ask ^anth");
 		type("\x1b[C", "x");
 		composer.undo();
+		expect(rows(composer).join("")).toContain("1 more");
+		type("x");
+		expect(rows(composer).join("")).not.toContain("1 more");
+		type("\x7f");
 		expect(rows(composer).join("")).toContain("1 more");
 		type("\t", "\x1b[B", "\r");
 		expect(composer.richText()).toEqual(["try ^unknown then ", chip]);

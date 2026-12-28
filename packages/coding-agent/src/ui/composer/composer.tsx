@@ -561,9 +561,10 @@ export class Composer {
 		| undefined;
 	readonly #predictions = signal<ComposerPredictions | undefined>(undefined);
 	readonly #words = signal<ComposerWordCompletion | undefined>(undefined);
+	/** The last prediction as offered, before any model selectors became chips. */
 	#insertedPrediction: string | undefined;
-	/** Undo restores a document, not the original selector spelling hidden behind its chips. */
-	readonly #predictionChoices = new WeakMap<AtomDocument, string>();
+	/** A chip survives surrounding edits and relabeling. Its canonical selector can differ from the offer. */
+	readonly #predictionSpellings = new WeakMap<RichTextAtom, string>();
 	/** The open popup lists predictions (accepting replaces the whole draft). */
 	#predictionPopup = false;
 
@@ -737,21 +738,12 @@ export class Composer {
 	/** Redraw atom labels with the new symbol preset, without changing any of their payloads. */
 	relabel(symbols = this.#symbols): void {
 		this.#symbols = symbols;
-		const { document, offset } = this.#relabelDocument(this.#document.peek());
+		const { document, offset } = this.#document.peek().relabel(symbols);
 		const selection = this.field.fieldSelection!;
 		batch(() => {
 			if (selection.anchor !== null) selection.anchor = offset(selection.anchor);
 			this.#commitEdit(document, offset(this.#cursor()), "relabel");
 		});
-	}
-
-	#relabelDocument(before: AtomDocument) {
-		const result = before.relabel(this.#symbols);
-		if (result.document !== before) {
-			const choice = this.#predictionChoices.get(before);
-			if (choice !== undefined) this.#predictionChoices.set(result.document, choice);
-		}
-		return result;
 	}
 
 	/** Undo the last change. */
@@ -817,7 +809,7 @@ export class Composer {
 				this.pendingImageLinks[at] = data.link;
 			} else if (data.link) this.pendingImageLinks[at] ??= data.link;
 		}
-		const relabeled = this.#relabelDocument(sized.document);
+		const relabeled = sized.document.relabel(this.#symbols);
 		return { document: relabeled.document, cursor: relabeled.offset(sized.offset(cursor)) };
 	}
 
@@ -1344,6 +1336,7 @@ export class Composer {
 		start: number,
 		end: number,
 		complete: boolean,
+		spellings?: WeakMap<RichTextAtom, string>,
 	): { document: AtomDocument; cursor: number } {
 		if (start === end) return { document: before, cursor };
 		const text = before.text;
@@ -1367,6 +1360,7 @@ export class Composer {
 			const position = before.atoms[existing];
 			if (position && position.from < to) continue;
 			const insert = document.insertRichText(from + move, to + move, atom, this.#symbols);
+			spellings?.set(atom, text.slice(from, to));
 			const delta = insert.document.text.length - document.text.length;
 			if (cursor >= to + move) cursor += delta;
 			else if (cursor > from + move) cursor = insert.cursor;
@@ -1581,15 +1575,30 @@ export class Composer {
 		return !!range && range.from < range.to;
 	}
 
+	/** Match the current draft against offers without treating a chip label as typed text. */
+	readonly #predictionText = computed(() => {
+		const { text, atoms } = this.#document();
+		let result = "";
+		let at = 0;
+		for (const { from, to, data } of atoms) {
+			const spelling = this.#predictionSpellings.get(data);
+			if (spelling === undefined) continue;
+			result += text.slice(at, from) + spelling;
+			at = to;
+		}
+		return at ? result + text.slice(at) : text;
+	});
+
 	/** The prediction shown as ghost text: its index and the part not yet typed. */
 	readonly #shownPrediction = computed((): { index: number; suffix: string } | undefined => {
 		const choices = this.#predictions()?.choices();
 		if (!choices?.length || this.#completion() !== null || this.#hasSelection()) return undefined;
 		const typed = this.#text();
 		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
-		const inserted =
-			this.#predictionChoices.get(this.#document()) ?? (typed === this.#insertedPrediction ? typed : undefined);
-		if (choices.length > 1 && inserted !== undefined && choices.includes(inserted)) return undefined;
+		if (choices.length > 1) {
+			const offered = this.#predictionText();
+			if ((offered !== typed || offered === this.#insertedPrediction) && choices.includes(offered)) return undefined;
+		}
 		const index = choices.findIndex(choice => typed.length < choice.length && choice.startsWith(typed));
 		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
 	});
@@ -1623,9 +1632,9 @@ export class Composer {
 						0,
 						value.length,
 						true,
+						this.#predictionSpellings,
 					)
 				: edited;
-		if (result.document !== edited.document) this.#predictionChoices.set(result.document, value);
 		this.#insertedPrediction = value;
 		this.#commitEdit(result.document, result.cursor, "edit");
 	}
@@ -1634,7 +1643,7 @@ export class Composer {
 		const choices = this.#predictions()?.choices();
 		const typed = this.#text();
 		if (!choices || choices.length < 2 || typed.includes("\n") || this.#cursor() !== typed.length) return;
-		const index = choices.indexOf(this.#predictionChoices.get(this.#document()) ?? typed);
+		const index = choices.indexOf(this.#predictionText());
 		if (index >= 0) return { choices, index };
 	}
 
@@ -1706,20 +1715,19 @@ export class Composer {
 	 */
 	readonly #ghost = computed((): string | undefined => {
 		const open = this.#completion();
-		if (open) {
-			if (this.#predictionPopup || this.#replacing || !this.#wordQuery()) return undefined;
-			return open.items[open.selected]?.hint;
-		}
-		// A prediction can end in a chip even when there is no word to complete.
-		const prediction = this.#shownPrediction();
-		if (prediction) return prediction.suffix;
-		const alternatives = this.#alternatives();
-		if (alternatives && !this.#hasSelection()) {
-			const tab = actionKey("tui.input.tab");
-			if (tab) return ` ${tab} ${alternatives.choices.length - 1} more`;
+		// Prediction hints depend on the whole draft, not on whether its last chip is a word.
+		if (!open) {
+			const prediction = this.#shownPrediction();
+			if (prediction) return prediction.suffix;
+			const alternatives = this.#alternatives();
+			if (alternatives && !this.#hasSelection()) {
+				const tab = actionKey("tui.input.tab");
+				if (tab) return ` ${tab} ${alternatives.choices.length - 1} more`;
+			}
 		}
 		const at = this.#wordQuery();
 		if (!at) return undefined;
+		if (open) return this.#predictionPopup || this.#replacing ? undefined : open.items[open.selected]?.hint;
 		const provider = this.#autocomplete;
 		const hint = provider?.getInlineHint && untrack(() => provider.getInlineHint!(at.lines, at.line, at.col));
 		return hint || this.#shownWord();
