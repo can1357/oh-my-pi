@@ -4527,11 +4527,13 @@ mod tests {
 		}
 
 		/// AccessKit's adapter has no `GetRoleName` and leaves the localized name
-		/// empty unless the app describes the element itself.
+		/// empty unless the app describes the element itself. `/save` answers
+		/// with an empty role name instead.
 		#[test]
 		fn an_accesskit_element_is_found_by_its_role() {
 			struct Node {
 				role:      Role,
+				named:     Option<&'static str>,
 				described: &'static str,
 				children:  &'static [&'static str],
 			}
@@ -4547,6 +4549,11 @@ mod tests {
 					self.role as u32
 				}
 
+				fn get_role_name(&self) -> atspi::zbus::fdo::Result<&'static str> {
+					let missing = || atspi::zbus::fdo::Error::UnknownMethod(String::new());
+					self.named.ok_or_else(missing)
+				}
+
 				fn get_localized_role_name(&self) -> &str {
 					self.described
 				}
@@ -4557,13 +4564,13 @@ mod tests {
 			}
 
 			let (mut ax, _server) = backend(HUNG_CALL_TIMEOUT, |mut server| {
-				for (at, role, described, children) in [
-					("/window", Role::Frame, "", &["/save", "/hue"][..]),
-					("/save", Role::Button, "", &[]),
-					("/hue", Role::Extended, "color picker", &[]),
+				for (at, role, named, described, children) in [
+					("/window", Role::Frame, None, "", &["/save", "/hue"][..]),
+					("/save", Role::Button, Some(""), "", &[]),
+					("/hue", Role::Extended, None, "color picker", &[]),
 				] {
 					server = server
-						.serve_at(at, Node { role, described, children })
+						.serve_at(at, Node { role, named, described, children })
 						.unwrap();
 				}
 				server
@@ -4576,7 +4583,7 @@ mod tests {
 					.nodes
 					.len()
 			};
-			assert_eq!((found("button"), found("color picker")), (1, 1));
+			assert_eq!([found("window"), found("button"), found("color picker")], [1, 1, 1]);
 		}
 
 		#[test]
