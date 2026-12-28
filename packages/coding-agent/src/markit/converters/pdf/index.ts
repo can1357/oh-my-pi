@@ -6,7 +6,7 @@ import { type ConversionResult, type Converter, type StreamInfo, streamMatches }
 const EXTENSIONS = [".pdf"];
 const MIMETYPES = ["application/pdf", "application/x-pdf"];
 
-/** Converts PDF buffers to Markdown through the native `pdf-inspector` bridge. */
+/** Converts PDF buffers to Markdown and flags pages that need OCR. */
 export class PdfConverter implements Converter {
 	name = "pdf";
 
