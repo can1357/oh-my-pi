@@ -2060,6 +2060,8 @@ describe("ExtensionRunner", () => {
 				};
 				/** Answer given inside the requested handler, if any. */
 				inHandler?: unknown;
+				/** Third argument of that answer. */
+				inHandlerInput?: { reason?: string };
 				inHandlerResult?: boolean;
 				/** Runs at the end of the requested handler. */
 				afterHandler?: () => void;
@@ -2099,7 +2101,7 @@ describe("ExtensionRunner", () => {
 							seen.mutate?.(event);
 							seen.requested.push(event);
 							seen.ctx = ctx;
-							if (seen.inHandler !== undefined) seen.inHandlerResult = ctx.resolveToolApproval(event.approvalId, seen.inHandler);
+							if (seen.inHandler !== undefined) seen.inHandlerResult = ctx.resolveToolApproval(event.approvalId, seen.inHandler, seen.inHandlerInput);
 							if (seen.answerOnAbort) event.signal?.addEventListener("abort", () => {
 								seen.abortResult = ctx.resolveToolApproval(event.approvalId, "once");
 							});
@@ -2134,9 +2136,16 @@ describe("ExtensionRunner", () => {
 				);
 				const run = (
 					id: string,
-					extra: { signal?: AbortSignal; toolCall?: unknown; restrictedFolder?: boolean } = {},
+					extra: {
+						signal?: AbortSignal;
+						toolCall?: unknown;
+						restrictedFolder?: boolean;
+						args?: object;
+						toolSecrets?: AgentToolContext["toolSecrets"];
+					} = {},
 				) =>
-					(wrapper as ExtensionToolWrapper<any>).execute(id, {}, extra.signal, undefined, {
+					(wrapper as ExtensionToolWrapper<any>).execute(id, extra.args ?? {}, extra.signal, undefined, {
+						toolSecrets: extra.toolSecrets,
 						sessionManager,
 						modelRegistry,
 						model: undefined,
@@ -2223,6 +2232,45 @@ describe("ExtensionRunner", () => {
 						entry.type === "custom" && entry.customType === "tool_approval_resolved" ? [entry.data] : [],
 					);
 				expect(journaled).toMatchObject([{ toolCallId: "call-ext-deny", approved: false, by: "extension" }]);
+			});
+
+			it("shows the extension the masked input, and the model and journal its redacted reason", async () => {
+				const secret = "private-approval-value";
+				const obfuscator = new SecretObfuscator([], "extension-approval-test");
+				const token = obfuscator.registerNamedSecret("approval_value", secret);
+				const { seen, executed, run } = await setup();
+				seen.inHandler = "deny";
+				seen.inHandlerInput = { reason: ` leaks ${secret} ` };
+				const denied = run("call-ext-reason", {
+					args: { command: `echo ${token}` },
+					toolSecrets: {
+						prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+						sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+						sanitizeText: text => obfuscator.obfuscate(text),
+						transformResult: value => value,
+						deliverUpdate: (update, _name, deliver) => deliver(update),
+					},
+				});
+				await expect(denied).rejects.toThrow(
+					`Tool call denied by extension: dangerous_tool\nReason: leaks ${token}`,
+				);
+				expect(executed).not.toHaveBeenCalled();
+				expect(seen.requested[0]).toMatchObject({
+					source: "mode",
+					input: { command: `echo ${token}` },
+					masked: true,
+				});
+				expect(seen.resolved).toEqual([{ approved: false, by: "extension", reason: `leaks ${token}` }]);
+				expect(JSON.stringify(sessionManager.getEntries())).not.toContain(secret);
+			});
+
+			it("reports the reason of an approval", async () => {
+				const { seen, executed, run } = await setup();
+				seen.inHandler = "once";
+				seen.inHandlerInput = { reason: "read-only" };
+				await run("call-ext-approve-reason");
+				expect(executed).toHaveBeenCalledTimes(1);
+				expect(seen.resolved).toEqual([{ approved: true, by: "extension", reason: "read-only" }]);
 			});
 
 			it("a session answer from the extension approves later calls of the tool without asking", async () => {
