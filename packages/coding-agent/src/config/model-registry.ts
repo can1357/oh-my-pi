@@ -1032,14 +1032,7 @@ export class ModelRegistry {
 		this.#modelsConfigFile = ModelsConfigFile.relocate(modelsPath ?? path.join(getAgentDir(), "models.yml"));
 		this.#cacheDbPath =
 			options?.cacheDbPath ?? (modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined);
-		if (!this.#owner) {
-			this.authStorage.keys.setResolver(resolveConfigValue);
-			// Logins join the pool after discovery ran: a new `/login`, or the logins an
-			// extension's credential source lends, which list seconds after startup discovery.
-			this.#unsubscribeCredentials = this.authStorage.credentials.onGeneration(() =>
-				this.#queueAccountCoverageCheck(),
-			);
-		}
+		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue);
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
 		if (!hasRuntimeProviderRules()) {
@@ -1053,6 +1046,12 @@ export class ModelRegistry {
 				startedAt: Date.now(),
 				nextPriceChange: Number.POSITIVE_INFINITY,
 			};
+		}
+		if (!this.#owner) {
+			// Subscribe only after a successful load: the shared pool outlives failed constructors.
+			this.#unsubscribeCredentials = this.authStorage.credentials.onGeneration(() =>
+				this.#queueAccountCoverageCheck(),
+			);
 		}
 	}
 
@@ -1069,11 +1068,22 @@ export class ModelRegistry {
 		return this.#runtimeProviderSourceByName;
 	}
 
-	/** Stop reacting to credential changes. For a registry that is replaced while its {@link authStorage} lives on. */
+	/** Release subscriptions and derived snapshots when this registry's owner is finished with it. */
 	dispose(): void {
+		if (this.#disposed) return;
 		this.#disposed = true;
 		this.#unsubscribeCredentials?.();
 		this.#unsubscribeCredentials = undefined;
+		this.#catalogLandedListeners.clear();
+		this.#mirrorListeners.clear();
+		this.#releaseMirrorBaseline();
+		this.#dropComposedCatalog();
+	}
+
+	#releaseMirrorBaseline(): void {
+		this.#pendingMirrorChanges.length = 0;
+		// A follower still needs its inbound baseline to apply the owner's next delta.
+		if (!this.#owner) this.#mirroredDiscovery = undefined;
 	}
 
 	/** Database shared by model discovery and request-time thinking capability probes. */
@@ -1101,6 +1111,7 @@ export class ModelRegistry {
 			snapshot: { seq: this.#mirrorSeq, changes: [...this.#runtimeRegistrations], discovery },
 			unsubscribe: () => {
 				this.#mirrorListeners.delete(listener);
+				if (this.#mirrorListeners.size === 0) this.#releaseMirrorBaseline();
 			},
 		};
 	}

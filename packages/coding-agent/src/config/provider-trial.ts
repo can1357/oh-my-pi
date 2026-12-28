@@ -71,6 +71,7 @@ async function tryRegistrations(
 			settings,
 			fetch: () => Promise.reject(new Error("no requests in a trial")),
 		});
+		using _trial = { [Symbol.dispose]: () => registry.dispose() };
 		// The offline refresh reads the providers' keys, and a trial runs no `!command`.
 		storage.keys.setResolver(async key => (isCommandConfigValue(key) ? "trial" : resolveConfigValue(key)));
 		for (const { name, config, sourceId } of registrations) {

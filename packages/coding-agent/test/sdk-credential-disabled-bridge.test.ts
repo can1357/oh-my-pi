@@ -179,6 +179,33 @@ describe("createAgentSession credential_disabled subscription", () => {
 		},
 	);
 
+	it.each([false, true])(
+		"only borrowed registries keep notifying mirrors after session disposal (%p)",
+		async borrowed => {
+			const { dirs, authStorage } = await setup("registry-lifetime");
+			const options = baseOptions(dirs, authStorage);
+			if (!borrowed) {
+				options.modelRegistry!.dispose();
+				delete options.modelRegistry;
+			}
+			const { session } = await createAgentSession(options);
+			const registry = session.modelRegistry;
+			const providers: string[] = [];
+			const { unsubscribe } = registry.subscribeMirror(batch => {
+				for (const change of batch.changes) {
+					if (change.kind === "invalidateCommands" && change.provider) providers.push(change.provider);
+				}
+			});
+			registry.invalidateCommandConfigs("before");
+			await Promise.resolve();
+			await session.dispose();
+			registry.invalidateCommandConfigs("after");
+			await Promise.resolve();
+			unsubscribe();
+			expect(providers).toEqual(borrowed ? ["before", "after"] : ["before"]);
+		},
+	);
+
 	it("releases the session subscription if createAgentSession throws mid-startup", async () => {
 		const embedder: CredentialDisabledEvent[] = [];
 		const { dirs, authStorage } = await setup("startup-failure", embedder);
