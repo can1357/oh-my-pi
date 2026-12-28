@@ -23,7 +23,12 @@ import { syntheticUsageProvider } from "./synthetic";
 import { umansUsageProvider } from "./umans";
 import { veniceUsageProvider } from "./venice";
 import { xaiOauthRankingStrategy, xaiOauthUsageProvider } from "./xai-oauth";
-import { zaiRankingStrategy, zaiUsageProvider } from "./zai";
+import {
+	zaiRankingStrategy,
+	zaiUsageProvider,
+	zhipuCodingPlanRankingStrategy,
+	zhipuCodingPlanUsageProvider,
+} from "./zai";
 
 /** Resolves the usage-based ranking strategy for a provider. */
 export type RankingStrategyResolver = (provider: Provider) => CredentialRankingStrategy | undefined;
@@ -42,6 +47,7 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	claudeUsageProvider,
 	clinePassUsageProvider,
 	zaiUsageProvider,
+	zhipuCodingPlanUsageProvider,
 	umansUsageProvider,
 	opencodeGoUsageProvider,
 	githubCopilotUsageProvider,
@@ -76,6 +82,7 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 	["kimi-code", kimiRankingStrategy],
 	["kimi-code-global", kimiRankingStrategy],
 	["zai", zaiRankingStrategy],
+	["zhipu-coding-plan", zhipuCodingPlanRankingStrategy],
 	["opencode-go", opencodeGoRankingStrategy],
 	["xai-oauth", xaiOauthRankingStrategy],
 	["commandcode", commandCodeRankingStrategy],
