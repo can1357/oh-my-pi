@@ -143,6 +143,8 @@ const SCHEMA_ENFORCEMENT_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
+/** Longest cooldown a primary that keeps failing right after its restores is backed off to. */
+const MAX_RESTORE_BACKOFF_MS = 60 * 60 * 1000;
 /** Bounds best-effort usage-limit bookkeeping so a stalled report or sibling probe cannot hold the terminal agent_end event. */
 const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
 const NON_WHITESPACE_RE = /\S/;
@@ -526,6 +528,13 @@ export class TurnRecovery {
 	#retryPromise: Promise<void> | undefined;
 	#retryResolve: (() => void) | undefined;
 	#activeRetryFallback: ActiveRetryFallbackState | undefined;
+	/**
+	 * Base selector of the primary that a cooldown-expiry restore put back, until it produces
+	 * output. A failure in that window is a failed restore and lengthens the primary's next cooldown.
+	 */
+	#restoredPrimary: string | undefined;
+	/** Failed cooldown-expiry restores per primary base selector, since that primary last produced output. */
+	readonly #failedRestores = new Map<string, number>();
 	#activeFallbackCreditRedemption?: {
 		targetSelector: string;
 		handle: AnthropicFallbackCreditHandle;
@@ -836,6 +845,9 @@ export class TurnRecovery {
 		this.#requestBodyReadTimeoutRecoveryPromptSequence = undefined;
 		const model = this.#host.model();
 		if (model) {
+			const servedKey = this.#selectorBaseKey(formatModelStringWithRouting(model));
+			this.#failedRestores.delete(servedKey);
+			if (this.#restoredPrimary === servedKey) this.#restoredPrimary = undefined;
 			const level = this.#host.thinkingLevel();
 			this.#lastServed = {
 				attribution: {
@@ -1193,10 +1205,10 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * The model a refusal walk records: `provider/id` without the thinking level, so the current
-	 * selector (`…:high`) and the bare chain entries naming the same model match.
+	 * `provider/id` without the thinking level, so the current selector (`…:high`) and the bare
+	 * chain entries naming the same model match. Keys refusal walks and restore backoff.
 	 */
-	#refusalWalkKey(selector: string): string {
+	#selectorBaseKey(selector: string): string {
 		const parsed = parseRetryFallbackSelector(selector, this.#host.modelRegistry);
 		return parsed ? formatRetryFallbackBaseSelector(parsed) : selector;
 	}
@@ -2446,10 +2458,30 @@ export class TurnRecovery {
 		);
 	}
 
-	/** Clears fallback ownership after an explicit model change or a restore. */
+	/** Clears fallback ownership after an explicit model change; a picked model starts with no restore backoff. */
 	clearActiveRetryFallback(): void {
+		this.#dropRetryFallbackArm();
+		this.#restoredPrimary = undefined;
+		this.#failedRestores.clear();
+	}
+
+	#dropRetryFallbackArm(): void {
 		this.#activeRetryFallback = undefined;
 		this.#fallbackRoutedFor = undefined;
+	}
+
+	/**
+	 * The cooldown for a primary that failed right after a cooldown-expiry restore: the base
+	 * cooldown doubled once per failed restore, capped at {@link MAX_RESTORE_BACKOFF_MS} but
+	 * never shorter than the base. Any other failure keeps the base cooldown.
+	 */
+	#restoreBackoffMs(selector: string, baseMs: number): number {
+		const key = this.#selectorBaseKey(selector);
+		if (this.#restoredPrimary !== key) return baseMs;
+		this.#restoredPrimary = undefined;
+		const failed = (this.#failedRestores.get(key) ?? 0) + 1;
+		this.#failedRestores.set(key, failed);
+		return Math.max(baseMs, Math.min(baseMs * 2 ** failed, MAX_RESTORE_BACKOFF_MS));
 	}
 
 	/** Ends a usage fallback when a new session starts; a rate-limit fallback still returns after its cooldown. */
@@ -2477,12 +2509,18 @@ export class TurnRecovery {
 	}
 
 	/** Records the cooldown that should suppress a failing selector. */
-	noteRetryFallbackCooldown(currentSelector: string, retryAfterMs: number | undefined, errorMessage: string): void {
+	noteRetryFallbackCooldown(
+		currentSelector: string,
+		retryAfterMs: number | undefined,
+		errorMessage: string,
+		options?: { backOffFailedRestore?: boolean },
+	): void {
 		let cooldownMs = retryAfterMs;
 		if (!cooldownMs || cooldownMs <= 0) {
 			const reason = parseRateLimitReason(errorMessage);
 			cooldownMs = reason === "UNKNOWN" ? 5 * 60 * 1000 : calculateRateLimitBackoffMs(reason);
 		}
+		if (options?.backOffFailedRestore) cooldownMs = this.#restoreBackoffMs(currentSelector, cooldownMs);
 		this.#host.modelRegistry.suppressSelector(currentSelector, Date.now() + cooldownMs);
 	}
 
@@ -3265,7 +3303,7 @@ export class TurnRecovery {
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
 		if (currentSelector === originalSelector.raw) {
 			if (!this.isRetryFallbackSelectorSuppressed(originalSelector)) {
-				this.clearActiveRetryFallback();
+				this.#dropRetryFallbackArm();
 			}
 			return false;
 		}
@@ -3314,8 +3352,10 @@ export class TurnRecovery {
 		// `setThinkingLevel` both notify subscribers, and an observer reading
 		// attribution in that window would see the restored primary still tagged
 		// as fallback-served.
-		this.clearActiveRetryFallback();
+		this.#dropRetryFallbackArm();
 		await this.#host.setModelWithProviderSessionReset(primaryModel);
+		// Only a rate-limit restore backs off; a usage fallback returns on a healthy usage reading.
+		if (active.usageResetAt === undefined) this.#restoredPrimary = this.#selectorBaseKey(primarySelector);
 		this.#host.sessionManager.appendModelChange(primarySelector, EPHEMERAL_MODEL_CHANGE_ROLE);
 		this.#host.settings.getStorage()?.recordModelUsage(primarySelector);
 		this.#host.setThinkingLevel(thinkingToApply);
@@ -3825,7 +3865,7 @@ export class TurnRecovery {
 			// chains say. Outside refusals `#fallbackWalkTried` bounds the same walk at
 			// the hop itself, so an expired cooldown cannot route back to a failed model
 			// once its switch has reset the retry budget.
-			const refusalWalkKey = this.#refusalWalkKey(currentSelector);
+			const refusalWalkKey = this.#selectorBaseKey(currentSelector);
 			const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
 			if (
 				allowModelFallback &&
@@ -3847,7 +3887,9 @@ export class TurnRecovery {
 					// to a still-exhausted primary. A switched credential means a
 					// sibling is free now, and that wait covers only the spent one.
 					const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
-					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
+					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage, {
+						backOffFailedRestore: usageCooldownMs === undefined,
+					});
 				}
 				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
 					exhaustedQuotaProvider: longUsageLimitFallback ? currentModel.provider : undefined,

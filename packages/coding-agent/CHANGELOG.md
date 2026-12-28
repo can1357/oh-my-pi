@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- Fixed `cooldown-expiry` restoring a primary that keeps failing right after each restore: its cooldown now doubles after every failed restore, up to one hour, until it answers or you pick a model ([#13065](https://github.com/can1357/oh-my-pi/pull/13065) by [@Deftera186](https://github.com/Deftera186)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
