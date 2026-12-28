@@ -31,6 +31,8 @@
 //! When the command fails to parse (syntax error, unsupported construct),
 //! we return `Unsupported` and the engine passes through.
 
+use bstr::BString;
+
 use crate::bash::syntax::{
 	AndOrOp, Features, Program, Sep, Span, parse_all,
 	tree::{
@@ -52,6 +54,10 @@ pub struct ChainSegment {
 	pub source_len:                u32,
 	/// Leading command word of the segment's first stage, as written.
 	pub program:                   String,
+	/// The variables the segment changes for the ones after it, as `export`,
+	/// `unset`, `declare`, `typeset` or `readonly`: `None` for a name that an
+	/// expansion decides.
+	pub changes:                   Vec<Option<BString>>,
 	/// The segment follows `&&`: it runs only when the previous one succeeded.
 	pub run_if_previous_succeeded: bool,
 	/// The segment is followed by `&&`, so its failure must not trip `errexit`.
@@ -160,7 +166,7 @@ fn classify_chain(items: &[ListItem<'_>], src: &str) -> Option<CommandPlan> {
 		let mut rest = item.and_or().rest().peekable();
 
 		loop {
-			let (command, program) = simple_segment(pipeline, src)?;
+			let (command, program, changes) = simple_segment(pipeline, src)?;
 
 			let suppress_errexit = rest.peek().is_some_and(|(op, _)| *op == AndOrOp::And);
 			let span = pipeline.span();
@@ -169,6 +175,7 @@ fn classify_chain(items: &[ListItem<'_>], src: &str) -> Option<CommandPlan> {
 				source_at: span.lo,
 				source_len: span.hi - span.lo,
 				program,
+				changes,
 				run_if_previous_succeeded,
 				suppress_errexit,
 			});
@@ -282,7 +289,10 @@ fn safe_simple(command: Command<'_>) -> Option<Simple<'_>> {
 	safe.then_some(simple)
 }
 
-fn simple_segment(pipeline: Pipeline<'_>, src: &str) -> Option<(String, String)> {
+fn simple_segment(
+	pipeline: Pipeline<'_>,
+	src: &str,
+) -> Option<(String, String, Vec<Option<BString>>)> {
 	if pipeline.time().is_some() || pipeline.bang() {
 		return None;
 	}
@@ -313,7 +323,61 @@ fn simple_segment(pipeline: Pipeline<'_>, src: &str) -> Option<(String, String)>
 	if command.trim().is_empty() {
 		return None;
 	}
-	Some((command.to_owned(), program.to_owned()))
+	// A stage of a longer pipeline runs in a subshell and changes nothing here.
+	let changes = pipeline
+		.stages()
+		.one()
+		.map_or_else(Vec::new, |_| changed_variables(first));
+	Some((command.to_owned(), program.to_owned(), changes))
+}
+
+/// See [`ChainSegment::changes`].
+fn changed_variables(simple: Simple<'_>) -> Vec<Option<BString>> {
+	let mut words = simple
+		.words()
+		.iter()
+		.map(|word| {
+			let mut text = Vec::new();
+			let whole = literal_start(word.parts(), &mut text);
+			(text, whole)
+		})
+		.skip_while(|(text, _)| {
+			matches!(text.as_slice(), b"command" | b"builtin") || text.starts_with(b"-")
+		});
+	if !words.next().is_some_and(|(program, _)| {
+		matches!(program.as_slice(), b"export" | b"unset" | b"declare" | b"typeset" | b"readonly")
+	}) {
+		return Vec::new();
+	}
+	words
+		.filter(|(text, _)| !text.starts_with(b"-") && !text.starts_with(b"+"))
+		.map(|(text, whole)| {
+			let end = text
+				.iter()
+				.position(|&byte| byte != b'_' && !byte.is_ascii_alphanumeric())
+				.unwrap_or(text.len());
+			let named = match &text[end..] {
+				[] => whole,
+				[b'=' | b'[', ..] | [b'+', b'=', ..] => true,
+				_ => false,
+			};
+			named.then(|| BString::from(&text[..end]))
+		})
+		.collect()
+}
+
+/// Appends the text of `parts`, quotes removed, up to the first expansion;
+/// whether that is all of it.
+fn literal_start(parts: Seq<'_, WordPart<'_>>, text: &mut Vec<u8>) -> bool {
+	parts.iter().all(|part| match part.get() {
+		Part::Lit(bytes) | Part::Escaped(bytes) | Part::SQuote(bytes) => {
+			text.extend_from_slice(bytes);
+			true
+		},
+		Part::DQuote(inner) => literal_start(inner, text),
+		Part::DroppedQuote => true,
+		_ => false,
+	})
 }
 
 fn classify_pipeline(pipeline: Pipeline<'_>, src: &str) -> Option<CommandPlan> {
@@ -398,6 +462,7 @@ mod tests {
 					source_at:                 0,
 					source_len:                15,
 					program:                   "git".to_string(),
+					changes:                   Vec::new(),
 					run_if_previous_succeeded: false,
 					suppress_errexit:          true,
 				},
@@ -406,6 +471,7 @@ mod tests {
 					source_at:                 19,
 					source_len:                20,
 					program:                   "git".to_string(),
+					changes:                   Vec::new(),
 					run_if_previous_succeeded: true,
 					suppress_errexit:          false,
 				},
@@ -424,6 +490,7 @@ mod tests {
 					source_at:                 0,
 					source_len:                10,
 					program:                   "git".to_string(),
+					changes:                   Vec::new(),
 					run_if_previous_succeeded: false,
 					suppress_errexit:          false,
 				},
@@ -432,6 +499,7 @@ mod tests {
 					source_at:                 13,
 					source_len:                8,
 					program:                   "bun".to_string(),
+					changes:                   Vec::new(),
 					run_if_previous_succeeded: false,
 					suppress_errexit:          false,
 				},
@@ -450,6 +518,7 @@ mod tests {
 					source_at:                 0,
 					source_len:                5,
 					program:                   "false".to_string(),
+					changes:                   Vec::new(),
 					run_if_previous_succeeded: false,
 					suppress_errexit:          true,
 				},
@@ -458,6 +527,7 @@ mod tests {
 					source_at:                 9,
 					source_len:                7,
 					program:                   "echo".to_string(),
+					changes:                   Vec::new(),
 					run_if_previous_succeeded: true,
 					suppress_errexit:          false,
 				},
@@ -466,6 +536,7 @@ mod tests {
 					source_at:                 19,
 					source_len:                8,
 					program:                   "echo".to_string(),
+					changes:                   Vec::new(),
 					run_if_previous_succeeded: false,
 					suppress_errexit:          false,
 				},

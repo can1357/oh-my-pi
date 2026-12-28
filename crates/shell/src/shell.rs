@@ -1571,10 +1571,8 @@ async fn run_shell_command(
 	let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
 	let mut scope = CommandScope::new(options, cancel_token, filesystem);
 
-	let minimizer_mode = if let Some(config) = options.minimizer.as_ref()
-		&& !minimizer::engine::chain_changes_run_env(&options.command, &scope.env)
-	{
-		minimizer::engine::mode_for(&options.command, config)
+	let minimizer_mode = if let Some(config) = options.minimizer.as_ref() {
+		minimizer::engine::mode_for_run(&options.command, config, &scope.env)
 	} else {
 		minimizer::engine::MinimizerMode::None
 	};

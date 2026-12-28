@@ -1939,15 +1939,21 @@ replace = [{ pattern = "^.+$", replacement = "PWD" }]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_minimized_chain_keeps_a_change_to_a_run_variable() {
 	let _guard = shell_test_lock().lock().await;
-	for (command, expected) in [
-		("export CI=no; echo \"$CI\"", "no\n"),
-		("command unset CI && echo \"${CI-unset}\"", "unset\n"),
+	let root = unique_temp_dir("run-variable");
+	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
+	let long = format!("printf '{}'", "hello\\n".repeat(200));
+	for (command, expected, minimized) in [
+		("export CI=no; echo \"$CI\"", "no\n", false),
+		("export CI+=-suffix; echo \"$CI\"", "true-suffix\n", false),
+		("unset 'CI'; echo \"${CI-unset}\"", "unset\n", false),
+		("command unset CI && echo \"${CI-unset}\"", "unset\n", false),
+		(&format!("export FOO='left CI right'; {long}"), &"hello\n".repeat(200), true),
 	] {
 		let (tx, rx) = flume::unbounded::<String>();
 		let options = ShellExecuteOptions {
 			command: command.to_owned(),
 			env: Some(HashMap::from([("CI".to_owned(), "true".to_owned())])),
-			minimizer: Some(minimizer::MinimizerOptions { enabled: Some(true), ..Default::default() }),
+			minimizer: Some(minimizer.clone()),
 			..Default::default()
 		};
 		let result = execute_shell(options, Some(tx), CancelToken::default())
@@ -1955,7 +1961,9 @@ async fn a_minimized_chain_keeps_a_change_to_a_run_variable() {
 			.expect("execute_shell");
 		let output = rx.iter().collect::<String>();
 		assert_eq!((result.exit_code, output.as_str()), (Some(0), expected), "{command}");
+		assert_eq!(result.minimized.is_some(), minimized, "{command}");
 	}
+	let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
