@@ -13,7 +13,7 @@ import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { type CompactionCheckResult, SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as spotlightAccess from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient, SpotlightError } from "@oh-my-pi/pi-coding-agent/spotlight/client";
@@ -1798,7 +1798,7 @@ describe("trim-only compaction that cannot free enough", () => {
 				}
 				expect(warnings).toEqual([1, 1, 1]);
 				const results = await Promise.all(
-					check.mock.results.map(({ value }) => value as ReturnType<SessionMaintenance["checkCompaction"]>),
+					check.mock.results.map(({ value }) => value as Promise<CompactionCheckResult>),
 				);
 				expect(results.map(result => result.automaticContinuationBlocked === true)).toEqual([
 					blocked,
