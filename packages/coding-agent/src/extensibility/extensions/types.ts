@@ -207,7 +207,7 @@ export type {
 	ExtensionAskDialogResult,
 } from "../../modes/view-model/overlays/ask-dialog";
 
-import type { HtmlFormResult } from "../../tools/html-form/data";
+import type { HtmlFormData, HtmlFormResult } from "../../tools/html-form/data";
 export type { FormImages, HtmlFormData, HtmlFormResult, HtmlFormValue, OptionNote } from "../../tools/html-form/data";
 
 /**
@@ -296,6 +296,8 @@ export interface ExtensionUIDialogOptions {
 	markableCount?: number;
 	/** Allow image pastes in rich ask-dialog custom-answer prompts and in `formDialog` notes and free-text answers (text fields, Other). */
 	acceptImages?: boolean;
+	/** Submitted values to reopen in the local HTML form; not sent to collab guests. */
+	localFormData?: Readonly<HtmlFormData>;
 	/**
 	 * Select dialogs: the prompt asks for permission (such as a tool approval) rather than a plain
 	 * answer, so hosts can render it as one. Forwarded on RPC `select` requests as `approval: true`.

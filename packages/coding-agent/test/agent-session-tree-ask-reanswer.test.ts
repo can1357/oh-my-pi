@@ -121,6 +121,42 @@ function seedRead(sm: SessionManager): string {
 }
 
 describe("AgentSession tree navigation onto an ask toolResult", () => {
+	it("recovers the selected ask submission rather than the form defaults or a newer sibling", async () => {
+		const { session, sm } = createTestSession();
+		sm.appendMessage(userMsg("which editor do you use?"));
+		const html = ORIGINAL_HTML.replace(
+			"</form>",
+			`<label><input name="features" type="checkbox" value="lint"> Lint</label>
+			<label><input name="features" type="checkbox" value="format"> Format</label>
+			<textarea name="description"></textarea><input name="blank"><input name="count" type="number"></form>`,
+		);
+		const parent = sm.appendMessage(toolCallMsg([ASK_ID, "ask", { html }]));
+		const target = sm.appendMessage(
+			toolResultMsg(
+				ASK_ID,
+				"ask",
+				'User answers:\n{\n  "deploy_target": "Zed",\n  "features": ["lint", "format, with braces }"],\n  "description": "one\\ntwo",\n  "blank": "",\n  "count": 0\n}\n\nOption notes:\n- A note with {braces}',
+				{ answers: [{ name: "deploy_target", question: "Which deploy target?", answer: "Other: Zed" }] },
+			),
+		);
+		sm.branch(parent);
+		sm.appendMessage(toolResultMsg(ASK_ID, "ask", 'User answers:\n{\n  "deploy_target": "production"\n}'));
+		const current = sm.appendMessage(assistantMsg("using production"));
+
+		const probe = await session.navigateTree(target, { allowAskReopen: true });
+
+		expect(probe.reopenAsk).toMatchObject({
+			initialData: {
+				deploy_target: "Zed",
+				features: ["lint", "format, with braces }"],
+				description: "one\ntwo",
+				blank: "",
+				count: 0,
+			},
+		});
+		expect(sm.getLeafId()).toBe(current);
+	});
+
 	it.each<[string, SeedOptions]>([
 		["is the toolResult's direct parent", {}],
 		// One assistant turn can emit another tool call first; its toolResult becomes the ask result's parent.

@@ -1003,6 +1003,7 @@ export class ExtensionUiController {
 					vim: this.ctx.dialogVim(),
 					native: () => this.ctx.shell.native(),
 					actions: declinable ? DECLINE_ACTIONS : undefined,
+					initialData: dialogOptions.localFormData,
 				},
 			);
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());

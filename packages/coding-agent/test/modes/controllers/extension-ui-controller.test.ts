@@ -119,6 +119,49 @@ describe("ExtensionUiController form dialog", () => {
 		expect(h.composerFocused()).toBe(true);
 	});
 
+	it("reopens submitted controls for editing, including Other and cleared defaults", async () => {
+		const h = makeHarness();
+		const html = `<form>
+			<p>Editor</p>
+			<label><input name="editor" type="radio" value="vim" checked> Vim</label>
+			<label><input name="editor" type="radio" value="emacs"> Emacs</label>
+			<p>Formatter</p>
+			<label><input name="formatter" type="radio" value="auto" checked> Auto</label>
+			<label><input name="formatter" type="radio" value="manual"> Manual</label>
+			<p>Features</p>
+			<label><input name="features" type="checkbox" value="lint"> Lint</label>
+			<label><input name="features" type="checkbox" value="build" checked> Build</label>
+			<label><input name="enabled" type="checkbox" value="yes" checked> Enabled</label>
+			<label>Theme <select name="theme"><option value="light">Light</option><option value="dark">Dark</option></select></label>
+			<label>Description <textarea name="description">default</textarea></label>
+			<label>Count <input name="count" type="number" value="1"></label>
+			<label>Name <input name="name" value="default"></label>
+			<label>Suffix <input name="suffix" value="default"></label>
+		</form>`;
+		const localFormData = {
+			editor: "Zed",
+			formatter: "manual",
+			features: ["lint", "format, then build"],
+			theme: "dark",
+			description: "first\nsecond",
+			count: 0,
+			name: "",
+			suffix: "old",
+		};
+		const pending = h.controller.showFormDialog(html, { localFormData });
+		expect(h.screen()).toContain("Zed");
+		h.press("tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab");
+		h.press("end");
+		h.term.type("er");
+		h.press("tab", "enter");
+		expect(await pending).toEqual({ data: { ...localFormData, suffix: "older" } });
+
+		const cancelled = h.controller.showFormDialog(html, { localFormData });
+		h.term.type("not saved");
+		expect(h.controller.cancelAsk()).toBe(true);
+		expect(await cancelled).toBeUndefined();
+	});
+
 	it("offers Decline beside Cancel on a declinable form and resolves the button pressed", async () => {
 		const harness = makeHarness();
 		const declined = harness.controller.showDeclinableFormDialog(formHtml);

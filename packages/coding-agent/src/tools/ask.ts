@@ -25,6 +25,7 @@ import {
 	formAnswers,
 	formContext,
 	type HtmlFormData,
+	type HtmlFormValue,
 	type OptionNote,
 	OTHER_LABEL,
 	textValue,
@@ -96,6 +97,40 @@ export function recoverAskHtml(toolCallArguments: unknown): string | undefined {
 	if (typeof html === "string") return html;
 	const questions = toolCallArguments.questions;
 	return Array.isArray(questions) && questions.length > 0 ? legacyQuestionsHtml(questions) : undefined;
+}
+
+/** Reads submitted values from a saved Ask result, not its lossy display labels and notes. */
+export function recoverAskData(text: string): HtmlFormData | undefined {
+	// Ask emits a pretty-printed JSON object after the first line and before any option notes.
+	// Only the closing brace is at the start of a line: newlines in values are escaped.
+	const start = text.indexOf("\n") + 1;
+	if (start === 0 || text[start] !== "{") return undefined;
+	const end = text[start + 1] === "}" ? start + 2 : text.indexOf("\n}", start + 1) + 2;
+	if (end <= start) return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text.slice(start, end));
+	} catch {
+		return undefined;
+	}
+	return isAskData(parsed) ? parsed : undefined;
+}
+
+function isAskData(data: unknown): data is HtmlFormData {
+	if (!isRecord(data)) return false;
+	for (const name in data) {
+		if (!isAskValue(data[name])) return false;
+	}
+	return true;
+}
+
+function isAskValue(value: unknown): value is HtmlFormValue {
+	return (
+		typeof value === "string" ||
+		typeof value === "boolean" ||
+		(typeof value === "number" && Number.isFinite(value)) ||
+		(Array.isArray(value) && value.every(item => typeof item === "string"))
+	);
 }
 
 function legacyQuestionsHtml(questions: unknown[]): string | undefined {
@@ -508,7 +543,10 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 	// also sees those results before answering.
 	readonly loadMode = "discoverable";
 
-	constructor(private readonly session: ToolSession) {}
+	constructor(
+		private readonly session: ToolSession,
+		private readonly initialData?: Readonly<HtmlFormData>,
+	) {}
 
 	readonly description = prompt.render(askDescription);
 
@@ -677,6 +715,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 						timeout,
 						signal: dialogSignal,
 						acceptImages: true,
+						localFormData: this.initialData,
 						onAbandon: partial => {
 							given = partial;
 						},

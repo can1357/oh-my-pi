@@ -141,14 +141,34 @@ function boxKey(box: TextBox): string {
 	return box.kind === "note" ? "note" : `${box.kind}:${box.field}`;
 }
 
-function emptyAnswer(field: FormField): FieldAnswer {
-	const text = field.kind === "text" ? field.value : "";
-	const checked = field.kind === "choice" ? field.options.flatMap((o, i) => (o.checked ? [i] : [])) : [];
+function initialAnswer(field: FormField, data: Readonly<HtmlFormData> | undefined): FieldAnswer {
+	const saved = data && field.name && Object.hasOwn(data, field.name) ? data[field.name] : undefined;
+	const text = field.kind === "text" ? String(saved ?? field.value) : "";
+	const checked = new Set<number>();
+	let other = "";
+	if (field.kind === "choice") {
+		if (!data || !field.name) {
+			for (const [index, option] of field.options.entries()) {
+				if (!option.checked) continue;
+				// Several checked radios: the last one wins, as in a browser.
+				if (!field.multi) checked.clear();
+				checked.add(index);
+			}
+		} else {
+			const values = Array.isArray(saved) ? saved : typeof saved === "string" ? [saved] : [];
+			for (const value of values) {
+				const index = field.options.findIndex(
+					(option, i) => !option.disabled && option.value === value && !checked.has(i),
+				);
+				if (index !== -1) checked.add(index);
+				else if (field.other) other = value;
+			}
+		}
+	}
 	return {
-		// Several checked radios: the last one wins, as in a browser.
-		checked: new Set(field.kind === "choice" && !field.multi ? checked.slice(-1) : checked),
-		other: { text: "", cursor: 0 },
-		otherChosen: false,
+		checked,
+		other: { text: other, cursor: 0 },
+		otherChosen: other !== "",
 		text: { text, cursor: 0 },
 		notes: new Map(),
 		noteDocuments: new Map(),
@@ -247,6 +267,8 @@ export class HtmlFormModel {
 			 * the Submit row picks among Submit, them and Cancel, and Enter presses the one picked.
 			 */
 			actions?: readonly HtmlFormAction[];
+			/** Saved submission; an absent choice in it was left unselected, even if HTML checked it. */
+			initialData?: Readonly<HtmlFormData>;
 		} = {},
 	) {
 		this.actions = options.actions ?? [];
@@ -256,7 +278,7 @@ export class HtmlFormModel {
 		this.#native = options.native ?? (() => false);
 		this.#callbacks = callbacks;
 		this.focused = signal(options.focused ?? true);
-		this.answers.set(form.fields.map(emptyAnswer));
+		this.answers.set(form.fields.map(field => initialAnswer(field, options.initialData)));
 		if (options.vim) {
 			const vim = options.vim;
 			form.fields.forEach((field, index) => {
