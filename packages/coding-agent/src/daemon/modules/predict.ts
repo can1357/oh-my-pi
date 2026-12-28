@@ -35,8 +35,6 @@ import type { UnitPolicy } from "../protocol";
  * {@link TextPredictCalls}, or {@link TextPredictReply}.
  */
 const PREDICT_MODULE_VERSION = 2;
-/** Idle window after the last lease and call before the unit flushes and stops. */
-const IDLE_MS = 15 * 60_000;
 /**
  * Persist learned state once changes have been quiet this long. Each persist
  * rewrites the whole engine snapshot (~1 MB for ngram) plus `cursor.json`, so
@@ -58,7 +56,9 @@ const CURSOR_FILE = "cursor.json";
 
 const POLICY: UnitPolicy = {
 	hold: "leases",
-	idleMs: IDLE_MS,
+	// Editors hold a lease between keystrokes. Dropped connections already get
+	// the daemon's reconnect grace; don't keep the engine warm a second time.
+	idleMs: 0,
 	onIdle: "flush-stop",
 	restart: "no",
 	survive: "none",

@@ -7,7 +7,8 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as children from "../../src/daemon/children";
-import { DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_RESUME_LEASE_GRACE_ENV } from "../../src/daemon/protocol";
+import { DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_RESUME_LEASE_GRACE_ENV, GLOBAL_SCOPE } from "../../src/daemon/protocol";
+import { TEXT_PREDICT_KIND, textPredictKey } from "../../src/predict/protocol";
 import { type DaemonConn, pidAlive, rejection, shProc, TestDaemon, until } from "../fixtures/daemon-proc-harness";
 
 /**
@@ -73,6 +74,30 @@ async function liveKeys(conn: DaemonConn): Promise<string[]> {
 }
 
 describe.skipIf(process.platform === "win32")("daemon unit lifecycle", () => {
+	it("word prediction stops after the last editor releases it, not while another still uses it", async () => {
+		const { conn, root, daemon: d } = await startDaemon();
+		const other = await d.connect();
+		const request = {
+			op: "open",
+			kind: TEXT_PREDICT_KIND,
+			scope: GLOBAL_SCOPE,
+			key: textPredictKey(root),
+			params: {
+				agentDir: root,
+				historyDbPath: `${root}/history.db`,
+				modelDir: `${root}/models`,
+				stateDirs: { ngram: `${root}/ngram`, smollm: `${root}/smollm`, apple: `${root}/apple` },
+			},
+		} as const;
+		const first = await conn.request(request);
+		const second = await other.request(request);
+		expect(second.unit.id).toBe(first.unit.id);
+		await conn.request({ op: "release", lease: first.lease! });
+		expect((await other.describe(second.unit.id)).leases).toBe(1);
+		await other.request({ op: "release", lease: second.lease! });
+		expect(await waitExit(conn, first.unit.id)).toMatchObject({ matched: true, unit: { exitReason: "idle" } });
+	}, 30_000);
+
 	it("releasing the last lease of an idleMs 0 unit stops it right away instead of leaking the process", async () => {
 		const { conn, root } = await startDaemon();
 		const opened = await conn.openProc("leased", shProc("exec sleep 30", root), { policy: { idleMs: 0 } });
