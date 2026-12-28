@@ -3863,7 +3863,7 @@ describe("tool guard", () => {
 			cwd,
 			tools: new Map(["read", "write"].map(name => [name, { ...tool(name, "read"), ...refusing } as AgentTool])),
 			getToolContext: () => context,
-			runToolGuard: async built => {
+			runToolGuard: async ({ tool: built }) => {
 				refused.push(built.name);
 				return "refused";
 			},
