@@ -23,18 +23,20 @@ import type { PluginRuntimeConfig, PluginRuntimeState } from "../types";
 
 import {
 	cacheKeyIsPublished,
-	collectCacheKeys,
 	getCachedPluginPath,
 	getCachedPluginPrefix,
 	getPublishedCacheVersion,
 	isValidVersionForCache,
 	logicalCachePath,
+} from "./cache";
+import {
+	collectCacheKeys,
 	recordCacheRetirement,
 	removeAbandonedStagingCopies,
 	repairCachedPlugin,
 	type StagedPluginCache,
 	stagePluginCache,
-} from "./cache";
+} from "./cache-store";
 import {
 	classifySource,
 	fetchMarketplace,
@@ -524,11 +526,17 @@ export class MarketplaceManager {
 			entry => logicalCachePath(entry.installPath) === staged.logicalPath,
 		);
 		// Only a version this install adds to the cache may be reclaimed if it stops before registering;
-		// an existing one can belong to a project missing from the index.
+		// an existing one can belong to a project missing from the index. A stopped conversion leaves the
+		// version path missing while its generations and pending links remain.
+		const versionEntries = (await collectCacheKeys(path.dirname(staged.logicalPath))).get(staged.logicalPath) ?? [];
+		const versionExists = versionEntries.some(
+			entry => entry.kind !== "staging" && entry.kind !== "retirement" && entry.kind !== "trash",
+		);
 		const publicationRecords =
-			referenced.has(staged.logicalPath) || (await readPluginDirectoryLink(staged.logicalPath)) !== undefined
+			referenced.has(staged.logicalPath) || versionExists
 				? []
 				: await recordCacheRetirement(cachePrefix, new Set([staged.logicalPath]));
+		if (scope === "project") await this.#trackProjectRegistry();
 		const cachePath = await staged.publish();
 
 		const now = new Date().toISOString();

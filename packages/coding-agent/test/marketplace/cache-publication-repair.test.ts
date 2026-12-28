@@ -24,7 +24,7 @@ function marketplaceOptions(projectInstalledRegistryPath?: string) {
 }
 
 async function killAtRename(
-	operation: "reinstall" | "upgrade" | "uninstall",
+	operation: "reinstall" | "project-install" | "upgrade" | "uninstall",
 	destination: string,
 	options: {
 		phase?: "before" | "after";
@@ -48,6 +48,7 @@ async function killAtRename(
 		}
 		switch (${JSON.stringify(operation)}) {
 			case "reinstall": await manager.installPlugin("p", "repair-market", { force: true }); break;
+			case "project-install": await manager.installPlugin("p", "repair-market", { scope: "project" }); break;
 			case "upgrade": await manager.upgradePlugin("p@repair-market"); break;
 			case "uninstall": await manager.uninstallPlugin("p@repair-market", "project"); break;
 		}
@@ -475,5 +476,63 @@ test.skipIf(process.platform === "win32")(
 		expect(
 			await Bun.file(path.join(cache, "repair-market___p___1.0.0.previous-42", "package.json")).json(),
 		).toMatchObject({ version: "1.0.0.previous-42" });
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"keeps a moved project's version when a retry stops again after a stopped cache conversion",
+	async () => {
+		const projectManager = new MarketplaceManager(
+			marketplaceOptions(fixture.join("project", "installed_plugins.json")),
+		);
+		const entry = await projectManager.installPlugin("p", "repair-market", { scope: "project" });
+		await manager.uninstallPlugin(pluginId);
+		const generation = await fs.realpath(entry.installPath);
+		await fs.unlink(entry.installPath);
+		await fs.rename(generation, entry.installPath);
+		await fs.rename(fixture.join("project"), fixture.join("moved"));
+		await killAtRename("reinstall", key, { phase: "before" });
+		expect(await Bun.file(path.join(key, "package.json")).exists()).toBe(false);
+		await killAtRename("reinstall", registry, { phase: "before" });
+		expect((await Bun.file(registry).json()).plugins).toEqual({});
+		expect(await Bun.file(path.join(key, "package.json")).exists()).toBe(true);
+		await manager.checkPluginCache("fix");
+		expect(await Bun.file(path.join(key, "package.json")).json()).toMatchObject({ name: "p", version: "1.0.0" });
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"keeps a project's version when its first install stops after writing the project registry",
+	async () => {
+		const projectRegistry = fixture.join("project", "installed_plugins.json");
+		await manager.uninstallPlugin(pluginId);
+		expect(await Bun.file(path.join(key, "package.json")).exists()).toBe(false);
+		await killAtRename("project-install", projectRegistry, { project: projectRegistry });
+		expect(Object.keys((await Bun.file(projectRegistry).json()).plugins)).toEqual([pluginId]);
+		await manager.installPlugin("q", "repair-market");
+		expect(await Bun.file(path.join(key, "package.json")).json()).toMatchObject({ name: "p", version: "1.0.0" });
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"keeps a moved project's upgrade when it stops after switching the runtime link",
+	async () => {
+		const projectManager = new MarketplaceManager(
+			marketplaceOptions(fixture.join("project", "installed_plugins.json")),
+		);
+		const moved = fixture.join("moved");
+		const runtime = path.join(moved, "node_modules", "p");
+		await projectManager.installPlugin("p", "repair-market", { scope: "project" });
+		await manager.uninstallPlugin(pluginId);
+		await fs.rename(fixture.join("project"), moved);
+		await Bun.write(manifest, '{"name":"p","version":"2.0.0"}');
+		await Bun.write(path.join(path.dirname(manifest), "plugin.json"), '{"name":"p","version":"2.0.0"}');
+		await killAtRename("upgrade", runtime, { project: path.join(moved, "installed_plugins.json") });
+		expect((await Bun.file(path.join(moved, "installed_plugins.json")).json()).plugins[pluginId][0].version).toBe(
+			"1.0.0",
+		);
+		expect(await Bun.file(path.join(runtime, "package.json")).json()).toMatchObject({ version: "2.0.0" });
+		await manager.checkPluginCache("fix");
+		expect(await Bun.file(path.join(runtime, "package.json")).json()).toMatchObject({ version: "2.0.0" });
 	},
 );
