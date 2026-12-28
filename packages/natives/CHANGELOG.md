@@ -5,19 +5,19 @@
 ### Added
 
 - Read selected Finder files with `readMacFileUrlsFromClipboard()` and keep original Linux clipboard image encodings with `readImageFromClipboard({ preserveEncoding: true })`.
-- `sshDirectories(command)` lists the directories a bash command works in over `ssh`, without running it
-- `exclude` in the options of `diffText`, `changedFiles`, `numstat` and `hasDiff` leaves out paths
-- `literalPaths` in the same options takes `files` literally, so `app/[id].ts` does not also match `app/i.ts`
-- `withoutFilters` in the options of `statusPorcelain` runs no filter driver, so one whose program is missing does not fail the status
-- `fixedRenames` in the options of `diffText`, `changedFiles`, `numstat`, `hasDiff` and `statusPorcelain` pairs renames as Git does by default, and no copies, whatever `diff.renames` and `status.renames` say
-- `oldPath` in the entries of `numstat` names the path a file had before a rename
+- `sshDirectories(command)` lists the directories a bash command works in over `ssh`, without running it ([#24817](https://github.com/can1357/oh-my-pi/pull/24817) by [@Xytronix](https://github.com/Xytronix))
+- `exclude` in the options of `diffText`, `changedFiles`, `numstat` and `hasDiff` leaves out paths ([#24817](https://github.com/can1357/oh-my-pi/pull/24817) by [@Xytronix](https://github.com/Xytronix))
+- `literalPaths` in the same options takes `files` literally, so `app/[id].ts` does not also match `app/i.ts` ([#24817](https://github.com/can1357/oh-my-pi/pull/24817) by [@Xytronix](https://github.com/Xytronix))
+- `withoutFilters` in the options of `statusPorcelain` runs no filter driver, so one whose program is missing does not fail the status ([#24817](https://github.com/can1357/oh-my-pi/pull/24817) by [@Xytronix](https://github.com/Xytronix))
+- `fixedRenames` in the options of `diffText`, `changedFiles`, `numstat`, `hasDiff` and `statusPorcelain` pairs renames as Git does by default, and no copies, whatever `diff.renames` and `status.renames` say ([#24817](https://github.com/can1357/oh-my-pi/pull/24817) by [@Xytronix](https://github.com/Xytronix))
+- `oldPath` in the entries of `numstat` names the path a file had before a rename ([#24817](https://github.com/can1357/oh-my-pi/pull/24817) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
 - SVG and PDF previews can draw text on machines without installed fonts, and PDF extraction recognizes headings, lists, and tables from page layout.
-- `skipLargeFiles` also works for the patches of repositories with reftable refs
-- The notice `skipLargeFiles` leaves in a patch says whether the file is new or deleted
-- `diffText` no longer rewrites the index of repositories with reftable refs
+- `skipLargeFiles` also works for the patches of repositories with reftable refs ([#24817](https://github.com/can1357/oh-my-pi/pull/24817) by [@Xytronix](https://github.com/Xytronix))
+- The notice `skipLargeFiles` leaves in a patch says whether the file is new or deleted ([#24817](https://github.com/can1357/oh-my-pi/pull/24817) by [@Xytronix](https://github.com/Xytronix))
+- `diffText` no longer rewrites the index of repositories with reftable refs ([#24817](https://github.com/can1357/oh-my-pi/pull/24817) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
@@ -25,7 +25,7 @@
 - Sped up Linux accessibility queries with `ax()` and `find()`: reading a Chrome window takes about 15% less time, and reading a gedit window about 8% less ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
 - PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error when cancellation or a timeout occurs before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
 - Fixed built-in `pgrep` to include the calling host process when it matches and ancestors are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
-- `diffText`, `numstat` and `diffTree` no longer fail when a submodule took the place of a file or link, or the reverse; they show the one as removed and the other as added, as Git does
+- `diffText`, `numstat` and `diffTree` no longer fail when a submodule took the place of a file or link, or the reverse; they show the one as removed and the other as added, as Git does ([#24817](https://github.com/can1357/oh-my-pi/pull/24817) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.15] - 2026-12-27
 
