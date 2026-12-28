@@ -214,7 +214,8 @@ export interface PanelRequestMap {
 	capture: [{ tabId: number; mode: "viewport" | "region" | "element" }, Capture | null];
 	/** Cancel a region or element pick still running in `tabId`; its `capture` resolves null. */
 	cancelCapture: [{ tabId: number }, void];
-	setActivity: [{ tabId: number; activity: TabActivity }, void];
+	/** `sessionKey` names the worker's rpc session the activity is about, so the worker can clear it once the panel closed. */
+	setActivity: [{ tabId: number; activity: TabActivity; sessionKey?: string }, void];
 	focusTab: [{ tabId: number }, void];
 	/** Group tabs under `title`, reusing `groupId` when given. */
 	groupTabs: [{ tabIds: number[]; title: string; groupId?: number }, { groupId: number }];
@@ -302,9 +303,10 @@ export type TeachEvent = { omp: "teach-step"; step: Omit<TeachStep, "screenshot"
 
 // ---- worker modules ---------------------------------------------------------------------------
 
-/** Handler for one panel request op. */
+/** Handler for one panel request op; `panel` is the port of the panel that asked. */
 export type PanelHandler<Op extends PanelRequestOp> = (
 	request: Extract<PanelRequest, { op: Op }>,
+	panel: chrome.runtime.Port,
 ) => Promise<PanelResult<Op>>;
 
 /** What `background.ts` gives feature modules (schedules, Teach, GIF export) so they never touch its internals. */

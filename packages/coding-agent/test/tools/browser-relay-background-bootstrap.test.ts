@@ -30,6 +30,8 @@ interface ProbeReport {
 	injected?: Array<{ tabId: number; files: string[] }>;
 	filenameHeld?: unknown[];
 	filenameSuggested?: unknown[];
+	/** Each step's activity per tab in the `closed-panel` scenario. */
+	activity?: Array<Record<string, string>>;
 	/** Registered `onDeterminingFilename` listeners: one count, or one per step of the `naming` scenario. */
 	filenameListeners?: number | number[];
 }
@@ -188,6 +190,20 @@ it("forwards panel calls to the relay, answers them by id with the tab's page ta
 	bridge.cdpMessage(connId, JSON.stringify({ id: 1, method: "Target.getTargets" }));
 	const listed = cdpMessages.find(message => message.id === 1)?.result?.targetInfos?.map(info => info.targetId);
 	expect(listed).toEqual([targetId]);
+});
+
+it("stops saying omp works in a tab once the chat has settled, though the panels that said so were closed", () => {
+	const { activity } = runProbe({ scenario: "closed-panel" });
+	expect(activity).toEqual([
+		{ 5: "working", 6: "working" },
+		// The chat's only panel closed mid-turn; the other window's panel still shows the terminal's session.
+		{ 5: "working", 6: "working" },
+		// That one closed too: nothing would ever clear a terminal session's tab.
+		{ 5: "working", 6: "idle" },
+		// The chat's next turn, right after one ended.
+		{ 5: "working", 6: "idle" },
+		{ 5: "idle", 6: "idle" },
+	]);
 });
 
 it("drops an RPC's answer once the link epoch it came in on ended", () => {

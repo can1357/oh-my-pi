@@ -21,19 +21,27 @@ function isOp<Op extends PanelRequestOp>(request: PanelRequest, op: Op): request
 export class PanelHub {
 	/** Each connected panel's window; null until its `hello`. */
 	readonly #ports = new Map<chrome.runtime.Port, number | null>();
-	readonly #handlers = new Map<PanelRequestOp, (request: PanelRequest) => Promise<unknown>>();
+	readonly #handlers = new Map<PanelRequestOp, (request: PanelRequest, panel: chrome.runtime.Port) => Promise<unknown>>();
 	readonly #onHello: (port: chrome.runtime.Port, windowId: number) => void;
+	readonly #onClose: (port: chrome.runtime.Port) => void;
 
-	/** `onHello` runs once per panel after it named its window, e.g. to send it the current state. */
-	constructor(onHello: (port: chrome.runtime.Port, windowId: number) => void) {
+	/**
+	 * `onHello` runs once per panel after it named its window, e.g. to send it the current state; `onClose` once it
+	 * closed.
+	 */
+	constructor(
+		onHello: (port: chrome.runtime.Port, windowId: number) => void,
+		onClose: (port: chrome.runtime.Port) => void,
+	) {
 		this.#onHello = onHello;
+		this.#onClose = onClose;
 	}
 
 	/** Serve a panel request op; one handler per op. */
 	handle<Op extends PanelRequestOp>(op: Op, handler: PanelHandler<Op>): void {
 		if (this.#handlers.has(op)) throw new Error(`panel request ${op} already has a handler`);
-		this.#handlers.set(op, request =>
-			isOp(request, op) ? handler(request) : Promise.reject(new Error(`misrouted panel request ${request.op}`)),
+		this.#handlers.set(op, (request, panel) =>
+			isOp(request, op) ? handler(request, panel) : Promise.reject(new Error(`misrouted panel request ${request.op}`)),
 		);
 	}
 
@@ -72,6 +80,7 @@ export class PanelHub {
 		});
 		port.onDisconnect.addListener(() => {
 			this.#ports.delete(port);
+			this.#onClose(port);
 		});
 	}
 
@@ -79,7 +88,7 @@ export class PanelHub {
 		const handler = this.#handlers.get(request.op);
 		try {
 			if (!handler) throw new Error(`no handler for panel request ${request.op}`);
-			const result = await handler(request);
+			const result = await handler(request, port);
 			send(port, { kind: "response", id, ok: true, result });
 		} catch (error) {
 			send(port, { kind: "response", id, ok: false, error: error instanceof Error ? error.message : String(error) });

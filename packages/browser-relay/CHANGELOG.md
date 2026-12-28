@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Closing the side panel while a chat works no longer leaves its tabs saying “omp is working” after the chat finished, which also kept the extension from updating itself
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

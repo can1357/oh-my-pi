@@ -88,9 +88,16 @@ export class FakePort {
 	readonly onMessage = {
 		addListener: (listener: (message: unknown) => void) => this.#messageListeners.push(listener),
 	};
-	readonly onDisconnect = { addListener: () => {} };
+	readonly #disconnectListeners: Array<() => void> = [];
+	readonly onDisconnect = {
+		addListener: (listener: () => void) => this.#disconnectListeners.push(listener),
+	};
 	constructor(name: string) {
 		this.name = name;
+	}
+	/** The user closes the panel. */
+	close(): void {
+		for (const listener of this.#disconnectListeners) listener();
 	}
 	postMessage(message: unknown): void {
 		this.received.push(message);

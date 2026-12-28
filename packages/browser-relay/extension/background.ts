@@ -19,6 +19,7 @@ import {
 	setActivity,
 	unmountAll,
 } from "./worker/overlay-host";
+import { PanelActivity } from "./worker/panel-activity";
 import { activeTabContext, installPanelHandlers } from "./worker/panel-handlers";
 import { PanelHub } from "./worker/panel-hub";
 import { connectRelay, relayStatus, setBusy, setRelayHandlers } from "./worker/relay";
@@ -30,10 +31,13 @@ import { installSidePanel } from "./worker/side-panel";
 import { tabContext } from "./worker/tabs";
 import { installTeach } from "./worker/teach";
 
-const hub = new PanelHub((port, windowId) => {
-	hub.emitTo(port, { event: "relay", status: relayStatus() });
-	void activeTabContext(windowId).then(tab => hub.emitTo(port, { event: "activeTab", windowId, tab }));
-});
+const hub = new PanelHub(
+	(port, windowId) => {
+		hub.emitTo(port, { event: "relay", status: relayStatus() });
+		void activeTabContext(windowId).then(tab => hub.emitTo(port, { event: "activeTab", windowId, tab }));
+	},
+	port => panelActivity.panelClosed(port),
+);
 
 const rpcSessions = new RpcSessions(
 	sessions => {
@@ -58,6 +62,8 @@ const ctx: WorkerContext = {
 	setBusy,
 };
 
+const panelActivity = new PanelActivity(ctx);
+
 setRelayHandlers({
 	rpc: runRelayRpc,
 	input: relayInput,
@@ -70,7 +76,7 @@ setRelayHandlers({
 	},
 });
 installRelayEvents();
-installPanelHandlers(ctx, rpcSessions);
+installPanelHandlers(ctx, rpcSessions, panelActivity);
 installOverlayEvents({
 	emit: event => hub.emit(event),
 	panelConnected: () => hub.connected,

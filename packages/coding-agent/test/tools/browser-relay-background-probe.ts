@@ -3,7 +3,7 @@
  * evaluation stays cached in a module registry, and the worker keeps module state). It loads the stubs, then the
  * worker, links the native port it opened, runs one scenario through the worker's own listeners, and prints what the
  * host, the relay, the panel and the tabs saw. Scenario from the environment: `PROBE_DOWNLOADS`, `PROBE_DOWNLOAD_EVENTS`,
- * `PROBE_SCENARIO` (`panel`, `overlay`, `epoch`, `chunk`, `reconnect`, `refused`).
+ * `PROBE_SCENARIO` (`panel`, `closed-panel`, `overlay`, `epoch`, `chunk`, `reconnect`, `refused`).
  */
 import { FakePort, probe } from "./browser-relay-background-stubs";
 
@@ -131,6 +131,54 @@ switch (Bun.env.PROBE_SCENARIO) {
 		host().hostSays({ t: "unlinked", reason: "omp relay went away" });
 		await settle();
 		report.panelReceived = port.received;
+		break;
+	}
+	case "closed-panel": {
+		const panel = await openPanel();
+		panel.deliver({ kind: "request", id: 1, request: { op: "rpcOpen", cwd: "/work", title: "Chat", tabIds: [5] } });
+		await settle();
+		const chat = host();
+		chat.hostSays({ t: "ready" });
+		await settle();
+		// The worker's own frames, typed in `browser-relay`'s `WorkerToPanel`.
+		const received = panel.received as Array<{ id?: number; result?: { sessionKey: string } }>;
+		const sessionKey = received.find(frame => frame.id === 1)?.result?.sessionKey;
+		const chatSays = async (line: object) => {
+			chat.hostSays({ t: "rpc", line: JSON.stringify(line) });
+			await settle();
+		};
+		await chatSays({ type: "agent_start" });
+		// A second window's panel shows the terminal's session in tab 6 too.
+		const second = await openPanel();
+		const activity = { state: "working", session: "Chat", canStop: true };
+		panel.deliver({ kind: "request", id: 2, request: { op: "setActivity", tabId: 5, activity, sessionKey } });
+		// A terminal's session: the worker never hears its turn end.
+		second.deliver({ kind: "request", id: 1, request: { op: "setActivity", tabId: 6, activity } });
+		panel.deliver({ kind: "request", id: 3, request: { op: "setActivity", tabId: 6, activity } });
+		await settle();
+		/** What each tab's overlay was last told omp does there. */
+		const shown = () => {
+			const messages = probe.tabMessages as Array<{ tabId: number; message: { activity?: { state: string } } }>;
+			return Object.fromEntries(
+				messages.flatMap(({ tabId, message }) => (message.activity ? [[tabId, message.activity.state]] : [])),
+			);
+		};
+		const states = [shown()];
+		panel.close();
+		await settle();
+		states.push(shown());
+		second.close();
+		await settle();
+		states.push(shown());
+		// `/loop`: a turn ends for good and the next one starts.
+		await chatSays({ type: "agent_end", messages: [], isTerminal: true });
+		await chatSays({ type: "agent_start" });
+		states.push(shown());
+		await chatSays({ type: "agent_end", messages: [], isTerminal: true });
+		await chatSays({ type: "session_settled" });
+		states.push(shown());
+		report.activity = states;
+		chat.hostExits();
 		break;
 	}
 	case "overlay": {

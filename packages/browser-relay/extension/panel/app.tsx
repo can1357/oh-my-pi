@@ -624,13 +624,14 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 			: working
 				? { state: "working", session: title, label: verb, canStop: !readOnly }
 				: { state: "idle" };
+		const sessionKey = session.kind === "rpc" ? session.id : undefined;
 		const key = JSON.stringify(activity);
 		for (const tabId of conversation?.tabIds ?? []) {
 			if (sentActivity.current.get(tabId) === key || (activity.state === "idle" && !sentActivity.current.has(tabId)))
 				continue;
 			if (activity.state === "idle") sentActivity.current.delete(tabId);
 			else sentActivity.current.set(tabId, key);
-			void worker.request("setActivity", { tabId, activity }).catch(() => undefined);
+			void worker.request("setActivity", { tabId, activity, sessionKey }).catch(() => undefined);
 		}
 	}, [worker, session, conversation, working, waiting, verb, readOnly, title]);
 

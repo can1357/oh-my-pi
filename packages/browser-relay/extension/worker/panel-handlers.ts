@@ -10,6 +10,7 @@ import type {
 import type { TabContext, WorkerContext } from "../messages";
 import { captureTab } from "./capture";
 import { enqueueGroupOp, groupPanelTabs } from "./groups";
+import type { PanelActivity } from "./panel-activity";
 import { callRelay, relayStatus } from "./relay";
 import type { RpcSessions } from "./rpc-sessions";
 import { contextOf, focusTab, tabContext } from "./tabs";
@@ -48,7 +49,7 @@ export async function activeTabContext(windowId: number): Promise<TabContext | n
 }
 
 /** Register the worker's panel request handlers on `ctx`. */
-export function installPanelHandlers(ctx: WorkerContext, rpcSessions: RpcSessions): void {
+export function installPanelHandlers(ctx: WorkerContext, rpcSessions: RpcSessions, activity: PanelActivity): void {
 	ctx.handle("relayStatus", async () => relayStatus());
 	ctx.handle("collabHosts", async () => {
 		const hosts = await callRelay({ op: "collabHosts" });
@@ -77,7 +78,7 @@ export function installPanelHandlers(ctx: WorkerContext, rpcSessions: RpcSession
 		// No overlay listening means no pick is running.
 		await chrome.tabs.sendMessage(tabId, { omp: "overlay", op: "cancelPick" }, { frameId: 0 }).catch(() => {});
 	});
-	ctx.handle("setActivity", ({ tabId, activity }) => ctx.setActivity(tabId, activity));
+	ctx.handle("setActivity", (request, panel) => activity.set(panel, request));
 	ctx.handle("focusTab", ({ tabId }) => focusTab(tabId));
 	ctx.handle("groupTabs", ({ tabIds, title, groupId }) => enqueueGroupOp(() => groupPanelTabs(tabIds, title, groupId)));
 	ctx.handle("rpcOpen", ({ cwd, title, tabIds, resume }) => rpcSessions.open({ cwd, title, tabIds, resume }));
