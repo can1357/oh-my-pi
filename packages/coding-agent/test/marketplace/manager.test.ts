@@ -812,7 +812,9 @@ describe("MarketplaceManager", () => {
 		await manager.setPluginEnabled(HELLO, false);
 
 		const second = await installHello({ force: true });
-		expect(fs.existsSync(first.installPath)).toBe(false);
+		// The first copy's directory is gone. Its path, which a project missing from the index may name, links to the new copy.
+		expect(fs.lstatSync(first.installPath).isSymbolicLink()).toBe(true);
+		expect(fs.realpathSync(first.installPath)).toBe(fs.realpathSync(second.installPath));
 		expect(fs.existsSync(second.installPath)).toBe(true);
 		expect((await registered("user"))?.[0]?.installPath).toBe(second.installPath);
 		expect(realLink("hello-plugin")).toBe(fs.realpathSync(second.installPath));

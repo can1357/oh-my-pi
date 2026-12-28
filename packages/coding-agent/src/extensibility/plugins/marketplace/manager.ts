@@ -16,6 +16,7 @@ import {
 	isCaseAliasOfPluginDirectoryLink,
 	publishPluginDirectoryLink,
 	readPluginDirectoryLink,
+	removeStagedPluginDirectoryLinks,
 	samePluginDirectoryTarget,
 } from "../directory-link";
 import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "../runtime-config";
@@ -68,6 +69,11 @@ import { buildPluginId, nameSegmentCollisionKey, parsePluginId } from "./types";
 
 const RUNTIME_PACKAGE_NAME_RE = /^(?:@[a-zA-Z0-9][a-zA-Z0-9._~-]*\/)?[a-zA-Z0-9][a-zA-Z0-9._~-]*$/;
 const MAX_RUNTIME_PACKAGE_NAME_LENGTH = 214;
+
+/** Whether a write failed because the path does not accept writes from this process. */
+function isUnwritable(error: unknown): boolean {
+	return hasFsCode(error, "EACCES") || hasFsCode(error, "EPERM") || hasFsCode(error, "EROFS");
+}
 
 /** Returns a bare runtime package name, throwing for invalid names or versioned specs. */
 export function assertRuntimePackageName(name: string): string {
@@ -488,11 +494,16 @@ export class MarketplaceManager {
 		this.#assertCachePathAvailable(logicalPath, pluginId, otherReg ? [targetReg, otherReg] : [targetReg]);
 
 		// Every other scope on this cache key moves to the new copy, so the key keeps one live copy.
+		// A scope this install cannot move keeps its copy, and refuses nothing here.
 		const key = { pluginId, name, logicalPath, cachePrefix, packageName };
 		const followers: Follower[] = [];
-		if (otherReg) {
-			const follower = await this.#planFollower(otherScope, otherReg, key);
-			if (follower) followers.push(follower);
+		if (otherReg && otherRegistryPath) {
+			try {
+				const follower = await this.#planFollower(otherScope, otherReg, key);
+				if (follower) followers.push(follower);
+			} catch (error) {
+				this.#keepFollowerCopy(otherRegistryPath, error);
+			}
 		}
 		const visited = new Set(
 			[this.#opts.installedRegistryPath, registryPath, otherRegistryPath].flatMap(file =>
@@ -503,17 +514,13 @@ export class MarketplaceManager {
 		for (const projectRegistryPath of await readProjectRegistriesIndex(indexPath)) {
 			if (visited.has(path.resolve(projectRegistryPath))) continue;
 			visited.add(path.resolve(projectRegistryPath));
-			// A project this install cannot move keeps its copy, and refuses nothing here.
 			try {
 				const projectScope = { registryPath: projectRegistryPath };
 				const registry = await readInstalledPluginsRegistry(projectRegistryPath);
 				const follower = await this.#planFollower(projectScope, registry, key);
 				if (follower) followers.push(follower);
 			} catch (error) {
-				logger.warn("Leaving a project's marketplace plugin on its cache copy", {
-					path: projectRegistryPath,
-					error: String(error),
-				});
+				this.#keepFollowerCopy(projectRegistryPath, error);
 			}
 		}
 		return { cachePrefix, previousRuntimePaths, followers };
@@ -587,16 +594,20 @@ export class MarketplaceManager {
 		const { force, scope, registryPath, pluginId } = validation;
 		const { packageName, version } = identity;
 		await removeAbandonedStagingCopies(staged.logicalPath);
+		// Link publication runs only under this lock, so a staged link left here belongs to a stopped install.
+		await removeStagedPluginDirectoryLinks(this.#opts.pluginsCacheDir);
+		await removeStagedPluginDirectoryLinks(this.#nodeModulesPath(scope));
 		const targetReg = await readInstalledPluginsRegistry(registryPath);
 		const existing = getInstalledPlugin(targetReg, pluginId) ?? [];
-		// Another install published this version for this scope while this one waited for the lock.
+		// Another install published this version for this scope while this one waited for the lock. Keep
+		// its copy, and finish its publication: it may have stopped after writing its registry.
 		const seen = new Set(validation.existing?.map(entry => entry.installPath));
 		const published = existing.find(entry => !seen.has(entry.installPath));
-		if (published && existing.every(entry => logicalCachePath(entry.installPath) === staged.logicalPath)) {
-			this.#clearCache();
-			return published;
-		}
-		if (existing.length > 0 && !force) {
+		const reused =
+			published && existing.every(entry => logicalCachePath(entry.installPath) === staged.logicalPath)
+				? published
+				: undefined;
+		if (!reused && existing.length > 0 && !force) {
 			throw new Error(`Plugin "${pluginId}" is already installed. Use force option to reinstall.`);
 		}
 		const { cachePrefix, previousRuntimePaths, followers } = await this.#preflightInstall(
@@ -606,18 +617,26 @@ export class MarketplaceManager {
 			identity,
 			targetReg,
 		);
-		const cachePath = await staged.publish();
+		const cachePath = reused?.installPath ?? (await staged.publish());
 
 		// Every other scope's links move to the new copy before any lock key changes, so the runtime
 		// names a session loads together during a rename resolve to one copy, which loads once.
-		for (const { scope: followerScope, runtimePaths, move } of followers) {
-			if (move === "registry") continue;
-			for (const runtimeName of runtimePaths.keys()) {
-				const linkPath = this.#runtimePackagePath(followerScope, runtimeName);
-				if ((await readPluginDirectoryLink(linkPath)) === undefined) continue;
-				// That entry is the renamed link itself, which the rename replaces.
-				if (await this.#sharesRuntimeEntry(followerScope, packageName, runtimeName)) continue;
-				await publishPluginDirectoryLink(cachePath, linkPath);
+		const unmoved = new Set<Follower>();
+		for (const follower of followers) {
+			if (follower.move === "registry") continue;
+			try {
+				await removeStagedPluginDirectoryLinks(this.#nodeModulesPath(follower.scope));
+				for (const runtimeName of follower.runtimePaths.keys()) {
+					const linkPath = this.#runtimePackagePath(follower.scope, runtimeName);
+					if ((await readPluginDirectoryLink(linkPath)) === undefined) continue;
+					// That entry is the renamed link itself, which the rename replaces.
+					if (await this.#sharesRuntimeEntry(follower.scope, packageName, runtimeName)) continue;
+					await publishPluginDirectoryLink(cachePath, linkPath);
+				}
+			} catch (error) {
+				if (!isUnwritable(error)) throw error;
+				this.#keepFollowerCopy(this.#registryPath(follower.scope), error);
+				unmoved.add(follower);
 			}
 		}
 
@@ -625,7 +644,7 @@ export class MarketplaceManager {
 		const now = new Date().toISOString();
 		// Carry over enabled flag from existing entry — a disabled plugin must stay disabled after upgrade
 		const wasDisabled = existing.some(e => e.enabled === false);
-		const installedEntry: InstalledPluginEntry = {
+		const installedEntry: InstalledPluginEntry = reused ?? {
 			scope,
 			installPath: cachePath,
 			version,
@@ -652,23 +671,35 @@ export class MarketplaceManager {
 		}
 
 		// Each other scope then publishes in the target scope's order: lock first, registry last.
-		for (const { scope: followerScope, registry, entries, runtimePaths, move } of followers) {
-			if (followerScope === "project") await this.#trackProjectRegistry();
-			registry.plugins[pluginId] = (getInstalledPlugin(registry, pluginId) ?? []).map(entry =>
-				entries.includes(entry) ? { ...entry, installPath: cachePath } : entry,
-			);
-			if (move === "rename") {
-				await this.#replaceRuntimePlugin(
-					followerScope,
-					packageName,
-					cachePath,
-					version,
-					entries.some(entry => entry.enabled === false) ? false : undefined,
-					runtimePaths,
+		for (const follower of followers) {
+			if (unmoved.has(follower)) continue;
+			const { scope: followerScope, registry, entries, runtimePaths, move } = follower;
+			try {
+				if (followerScope === "project") await this.#trackProjectRegistry();
+				registry.plugins[pluginId] = (getInstalledPlugin(registry, pluginId) ?? []).map(entry =>
+					entries.includes(entry) ? { ...entry, installPath: cachePath } : entry,
 				);
+				if (move === "rename") {
+					await this.#replaceRuntimePlugin(
+						followerScope,
+						packageName,
+						cachePath,
+						version,
+						entries.some(entry => entry.enabled === false) ? false : undefined,
+						runtimePaths,
+					);
+				}
+				await writeInstalledPluginsRegistry(this.#registryPath(followerScope), registry);
+			} catch (error) {
+				if (!isUnwritable(error)) throw error;
+				this.#keepFollowerCopy(this.#registryPath(followerScope), error);
 			}
-			await writeInstalledPluginsRegistry(this.#registryPath(followerScope), registry);
 		}
+
+		// Before the project index, installs linked projects to the version's path without a generation,
+		// and main replaced that directory in place. This install cannot see those projects, so the path
+		// stays, as a link to the new copy.
+		await this.#linkBasePath(staged.logicalPath, cachePath);
 
 		// Both the registries and the verified runtime links can name departing copies after an
 		// interrupted handoff. Reclaim each copy of this key and of the keys left behind that no
@@ -685,6 +716,26 @@ export class MarketplaceManager {
 
 		logger.debug("Plugin installed", { pluginId, version, cachePath });
 		return installedEntry;
+	}
+
+	/** Log that the scope at `registryPath` keeps its copy: this install cannot move it. */
+	#keepFollowerCopy(registryPath: string, error: unknown): void {
+		logger.warn("Leaving a scope's marketplace plugin on its cache copy", { path: registryPath, error: String(error) });
+	}
+
+	/**
+	 * Point `logicalPath`, the version's path without a generation, at `cachePath`. A directory cannot
+	 * become a link in one rename, so it first moves aside as a copy of this version, which the reclaim
+	 * after it removes.
+	 */
+	async #linkBasePath(logicalPath: string, cachePath: string): Promise<void> {
+		if (samePluginDirectoryTarget(logicalPath, cachePath)) return;
+		const existing = await fs.lstat(logicalPath).catch(error => {
+			if (isEnoent(error)) return undefined;
+			throw error;
+		});
+		if (existing?.isDirectory()) await fs.rename(logicalPath, `${logicalPath}@${crypto.randomUUID().slice(0, 6)}`);
+		await publishPluginDirectoryLink(cachePath, logicalPath);
 	}
 
 	async #validateEmbeddedConfigPaths(entry: MarketplacePluginEntry, sourcePath: string | undefined): Promise<void> {
@@ -807,9 +858,10 @@ export class MarketplaceManager {
 			} = await this.#resolveInstalledScope(pluginId, scope, "remove");
 			const cachePrefix = getCachedPluginPrefix(this.#opts.pluginsCacheDir, parsed.marketplace, parsed.name);
 			const runtimePaths = await this.#resolveInstalledRuntimePaths(targetEntries, parsed.name);
-			await this.#adoptPublishedRuntimeLinks(targetScope, runtimePaths, parsed.name, cachePrefix);
 			await this.#adoptCaseRenamedRuntimeLinks(targetScope, runtimePaths, parsed.name, cachePrefix);
+			await this.#adoptLinksToPublishedCopies(targetScope, runtimePaths, parsed.name, cachePrefix);
 			if (options?.dryRun) return;
+			await removeStagedPluginDirectoryLinks(this.#nodeModulesPath(targetScope));
 
 			// Leave the registration in place until the runtime paths are removed so an interrupted
 			// uninstall can retry.
@@ -1491,8 +1543,8 @@ export class MarketplaceManager {
 		}
 	}
 
-	/** Inspect only package links at the root of node_modules or inside a package scope. */
-	async #collectRuntimeCachePaths(registryPath: string, cacheRoot: string, referenced: Set<string>): Promise<boolean> {
+	/** The package links at the root of `modules` or inside a package scope, by runtime name. */
+	async #readRuntimeLinks(modules: string): Promise<Array<{ name: string; linkPath: string }>> {
 		const readModules = async (dir: string) => {
 			try {
 				return await fs.readdir(dir, { withFileTypes: true });
@@ -1501,32 +1553,55 @@ export class MarketplaceManager {
 				throw error;
 			}
 		};
+		const links: Array<{ name: string; linkPath: string }> = [];
+		for (const entry of await readModules(modules)) {
+			if (entry.isSymbolicLink() && RUNTIME_PACKAGE_NAME_RE.test(entry.name)) {
+				links.push({ name: entry.name, linkPath: path.join(modules, entry.name) });
+			} else if (entry.name.startsWith("@") && RUNTIME_PACKAGE_NAME_RE.test(`${entry.name}/x`)) {
+				const scope = path.join(modules, entry.name);
+				for (const pkg of await readModules(scope)) {
+					if (pkg.isSymbolicLink() && RUNTIME_PACKAGE_NAME_RE.test(pkg.name)) {
+						links.push({ name: `${entry.name}/${pkg.name}`, linkPath: path.join(scope, pkg.name) });
+					}
+				}
+			}
+		}
+		return links;
+	}
+
+	/**
+	 * Add each runtime name in `scope` not yet known that links to a published copy of this plugin:
+	 * a stopped rename publishes its new link before the lock names it.
+	 */
+	async #adoptLinksToPublishedCopies(
+		scope: RuntimeScope,
+		pathsByName: Map<string, string[]>,
+		fallbackName: string,
+		cachePrefix: string,
+	): Promise<void> {
+		for (const { name, linkPath } of await this.#readRuntimeLinks(this.#nodeModulesPath(scope))) {
+			if (pathsByName.has(name)) continue;
+			const linked = await readPluginDirectoryLink(linkPath);
+			if (linked && (await this.#publishedCopyPackageName(linked, cachePrefix, fallbackName)) !== undefined) {
+				pathsByName.set(name, [linked]);
+			}
+		}
+	}
+
+	/** Inspect only package links at the root of node_modules or inside a package scope. */
+	async #collectRuntimeCachePaths(registryPath: string, cacheRoot: string, referenced: Set<string>): Promise<boolean> {
 		let linksIntoCache = false;
-		const recordLink = async (linkPath: string) => {
+		for (const { linkPath } of await this.#readRuntimeLinks(path.join(path.dirname(registryPath), "node_modules"))) {
 			try {
 				const target = await fs.realpath(linkPath);
 				const relative = path.relative(cacheRoot, target);
 				if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
-					return;
+					continue;
 				const name = relative.split(path.sep, 1)[0];
 				referenced.add(path.join(cacheRoot, name));
 				linksIntoCache = true;
 			} catch (error) {
 				if (!isEnoent(error) && !hasFsCode(error, "ENOTDIR") && !hasFsCode(error, "ELOOP")) throw error;
-			}
-		};
-
-		const modules = path.join(path.dirname(registryPath), "node_modules");
-		for (const entry of await readModules(modules)) {
-			if (entry.isSymbolicLink() && RUNTIME_PACKAGE_NAME_RE.test(entry.name)) {
-				await recordLink(path.join(modules, entry.name));
-			} else if (entry.name.startsWith("@") && RUNTIME_PACKAGE_NAME_RE.test(`${entry.name}/x`)) {
-				const scope = path.join(modules, entry.name);
-				for (const pkg of await readModules(scope)) {
-					if (pkg.isSymbolicLink() && RUNTIME_PACKAGE_NAME_RE.test(pkg.name)) {
-						await recordLink(path.join(scope, pkg.name));
-					}
-				}
 			}
 		}
 		return linksIntoCache;
@@ -1572,19 +1647,35 @@ export class MarketplaceManager {
 		if (live.length !== indexed.length || live.some((p, i) => p !== indexed[i])) {
 			await writeProjectRegistriesIndex(indexPath, live);
 		}
-		if (unreadable || !cacheRoot || candidates.length === 0) return;
+		if (unreadable || !cacheRoot) return;
 
-		for (const installPath of collectReferencedPaths(...registries)) {
-			try {
-				referenced.add(await fs.realpath(installPath));
-			} catch (error) {
-				if (!isEnoent(error)) throw error;
+		if (candidates.length > 0) {
+			for (const installPath of collectReferencedPaths(...registries)) {
+				try {
+					referenced.add(await fs.realpath(installPath));
+				} catch (error) {
+					if (!isEnoent(error)) throw error;
+				}
+			}
+			for (const candidate of candidates) {
+				if (!referenced.has(path.join(cacheRoot, path.basename(candidate)))) {
+					await fs.rm(candidate, { recursive: true, force: true });
+				}
 			}
 		}
-		for (const candidate of candidates) {
-			if (!referenced.has(path.join(cacheRoot, path.basename(candidate)))) {
-				await fs.rm(candidate, { recursive: true, force: true });
-			}
+		// A version's path without a generation can be a link to its current copy; it goes with that copy.
+		for (const key of retiredKeys) {
+			if (getPublishedCacheVersion(cachePrefix, key) === undefined) continue;
+			const link = await fs.lstat(key).catch(error => {
+				if (isEnoent(error)) return undefined;
+				throw error;
+			});
+			if (!link?.isSymbolicLink()) continue;
+			const target = await fs.stat(key).catch(error => {
+				if (isEnoent(error)) return undefined;
+				throw error;
+			});
+			if (!target) await fs.rm(key, { force: true });
 		}
 	}
 

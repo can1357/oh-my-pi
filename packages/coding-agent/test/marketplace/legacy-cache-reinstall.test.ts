@@ -69,7 +69,7 @@ async function writesThatRemove(file: string, operation: () => Promise<unknown>)
 	return gaps;
 }
 
-describe("marketplace cache and legacy runtime state", () => {
+describe("marketplace cache and runtime state", () => {
 	let root: string;
 	let cwd: string;
 	let home: string;
@@ -168,9 +168,9 @@ describe("marketplace cache and legacy runtime state", () => {
 		);
 	}
 
-	async function leaveLegacyLockWithoutLink(): Promise<void> {
+	async function leaveLockWithoutLink(): Promise<void> {
 		const config = await lock();
-		// Older lockfile entries do not persist a marketplace owner field.
+		// The entry has the shape main writes: no marketplace owner field.
 		config.plugins[PLUGIN] = { version: VERSION, enabledFeatures: null, enabled: true };
 		config.settings[PLUGIN] = SETTINGS;
 		put(lockPath, config);
@@ -178,8 +178,8 @@ describe("marketplace cache and legacy runtime state", () => {
 		expect(exists(link)).toBe(false);
 	}
 
-	it("repairs a missing runtime link on force reinstall with a legacy lock entry", async () => {
-		await leaveLegacyLockWithoutLink();
+	it("repairs a missing runtime link on force reinstall with a lock entry", async () => {
+		await leaveLockWithoutLink();
 
 		const reinstall = install(true);
 		await expect(reinstall).resolves.toMatchObject({ version: VERSION });
@@ -189,16 +189,16 @@ describe("marketplace cache and legacy runtime state", () => {
 		expect((await lock()).plugins[PLUGIN]?.enabled).toBe(true);
 	});
 
-	it("disables a registered plugin with a legacy lock entry and no runtime link", async () => {
-		await leaveLegacyLockWithoutLink();
+	it("disables a registered plugin with a lock entry and no runtime link", async () => {
+		await leaveLockWithoutLink();
 
 		await manager.setPluginEnabled(PLUGIN_ID, false, "user");
 		expect((await registered())?.[0]?.enabled).toBe(false);
 		expect((await lock()).plugins[PLUGIN]?.enabled).toBe(false);
 	});
 
-	it("uninstalls a registered plugin with a legacy lock entry and no runtime link", async () => {
-		await leaveLegacyLockWithoutLink();
+	it("uninstalls a registered plugin with a lock entry and no runtime link", async () => {
+		await leaveLockWithoutLink();
 
 		await manager.uninstallPlugin(PLUGIN_ID, "user");
 		const config = await lock();
@@ -455,13 +455,12 @@ describe("marketplace cache and legacy runtime state", () => {
 			resume.resolve();
 			const prepared = await preparingInstall;
 
+			// The version's base path stays, as a link to the copy in use.
 			expect({ abandonedLeft, cache: fs.readdirSync(cacheDir).sort() }).toEqual({
 				abandonedLeft: [],
-				cache: [
-					...before.filter(entry => entry !== path.basename(installed.installPath)),
-					path.basename(prepared.installPath),
-				].sort(),
+				cache: [...before, path.basename(prepared.installPath)].sort(),
 			});
+			expect(fs.realpathSync(installed.installPath)).toBe(fs.realpathSync(prepared.installPath));
 			expectRuntimeLink(
 				path.join(root, "preparing", ".omp", "plugins", "node_modules", PLUGIN),
 				prepared.installPath,

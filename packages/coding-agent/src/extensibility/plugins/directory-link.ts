@@ -1,6 +1,10 @@
+import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils";
+
+/** Name prefix of the link {@link publishPluginDirectoryLink} stages beside the name it replaces. */
+const STAGED_LINK_PREFIX = ".link-";
 
 /** Link a plugin directory without requiring Windows symlink privileges. */
 export async function linkPluginDirectory(target: string, linkPath: string): Promise<void> {
@@ -21,13 +25,34 @@ export async function publishPluginDirectoryLink(target: string, linkPath: strin
 	}
 
 	// A suffix on the package name can exceed the filesystem's name limit.
-	const stagedLink = path.join(path.dirname(linkPath), `.link-${crypto.randomUUID()}`);
+	const stagedLink = path.join(path.dirname(linkPath), `${STAGED_LINK_PREFIX}${crypto.randomUUID()}`);
 	await linkPluginDirectory(target, stagedLink);
 	try {
 		await fs.rename(stagedLink, linkPath);
 	} catch (error) {
 		await fs.unlink(stagedLink).catch(() => {});
 		throw error;
+	}
+}
+
+/**
+ * Remove the links {@link publishPluginDirectoryLink} staged in `dir`, or in a package scope directory
+ * inside it, for a process that stopped before renaming them. Only call this while no other process
+ * can be publishing a link there.
+ */
+export async function removeStagedPluginDirectoryLinks(dir: string): Promise<void> {
+	let entries: Dirent[];
+	try {
+		entries = await fs.readdir(dir, { withFileTypes: true });
+	} catch (error) {
+		if (isEnoent(error) || hasFsCode(error, "ENOTDIR")) return;
+		throw error;
+	}
+	for (const entry of entries) {
+		if (entry.name.startsWith(STAGED_LINK_PREFIX)) await fs.rm(path.join(dir, entry.name), { force: true });
+		else if (entry.name.startsWith("@") && entry.isDirectory()) {
+			await removeStagedPluginDirectoryLinks(path.join(dir, entry.name));
+		}
 	}
 }
 
