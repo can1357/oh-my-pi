@@ -186,9 +186,7 @@ mod platform {
 	fn materialize() -> io::Result<PathBuf> {
 		// FNV-1a: a stable content key, so builds with different bridges never
 		// share (or overwrite a loaded copy of) one file.
-		let hash = DYLIB.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
-			(hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-		});
+		let hash = stencil_hash::fnv1a_64(DYLIB);
 		let path = std::env::temp_dir().join(format!("omp-applefm-{hash:016x}.dylib"));
 		if fs::read(&path).is_ok_and(|bytes| bytes == DYLIB) {
 			return Ok(path);

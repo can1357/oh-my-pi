@@ -38,3 +38,12 @@ accepted = [
 # Package-scoped reviews. No copyleft license is globally accepted.
 [uluru]
 accepted = ["MPL-2.0"]
+
+[cssparser]
+accepted = ["MPL-2.0"]
+
+[cssparser-macros]
+accepted = ["MPL-2.0"]
+
+[dtoa-short]
+accepted = ["MPL-2.0"]
