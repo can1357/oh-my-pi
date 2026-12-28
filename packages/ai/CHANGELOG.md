@@ -4,7 +4,7 @@
 
 ### Added
 
-- Every `CursorExecHandlers` method that runs a tool now receives the frame context, whose `earlierSettled()` waits for the calls the run issued before that one ([#20216](https://github.com/can1357/oh-my-pi/pull/20216) by [@Xytronix](https://github.com/Xytronix)).
+- Cursor exec handlers can now wait for the calls a run issued before theirs with `CursorExecFrameContext.earlierSettled()` ([#20216](https://github.com/can1357/oh-my-pi/pull/20216) by [@Xytronix](https://github.com/Xytronix)).
 - `CursorExecHandlers.mcpSeries` names MCP calls that must run one after another in a Cursor run ([#20216](https://github.com/can1357/oh-my-pi/pull/20216) by [@Xytronix](https://github.com/Xytronix)).
 - DeepSeek V4.1 Flash and Muse Glimmer 1.5 on Stencil now hold edits to the edit tool's format as they write them, so an edit can no longer start with a markdown fence or a missing file header.
 - Every Cursor exec handler that runs a tool now receives the turn's abort signal in its frame context, so a host can cancel the call ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
