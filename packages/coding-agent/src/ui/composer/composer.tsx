@@ -1705,10 +1705,12 @@ export class Composer {
 	 * Tab lists; the provider's argument hint; the word completion.
 	 */
 	readonly #ghost = computed((): string | undefined => {
-		const at = this.#wordQuery();
-		if (!at) return undefined;
 		const open = this.#completion();
-		if (open) return this.#predictionPopup || this.#replacing ? undefined : open.items[open.selected]?.hint;
+		if (open) {
+			if (this.#predictionPopup || this.#replacing || !this.#wordQuery()) return undefined;
+			return open.items[open.selected]?.hint;
+		}
+		// A prediction can end in a chip even when there is no word to complete.
 		const prediction = this.#shownPrediction();
 		if (prediction) return prediction.suffix;
 		const alternatives = this.#alternatives();
@@ -1716,6 +1718,8 @@ export class Composer {
 			const tab = actionKey("tui.input.tab");
 			if (tab) return ` ${tab} ${alternatives.choices.length - 1} more`;
 		}
+		const at = this.#wordQuery();
+		if (!at) return undefined;
 		const provider = this.#autocomplete;
 		const hint = provider?.getInlineHint && untrack(() => provider.getInlineHint!(at.lines, at.line, at.col));
 		return hint || this.#shownWord();
