@@ -1,5 +1,6 @@
 import { expect, mock, test } from "bun:test";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import type { MCPToolRefreshOptions } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { applyMcpToggleRuntime } from "@oh-my-pi/pi-coding-agent/modes/components/extensions/mcp-runtime";
 
 function stubCustomTool(name: string): CustomTool {
@@ -21,7 +22,8 @@ test.each([false, true])("toggles a live server and refreshes session tools (ena
 	const loadConfigs = mock(async (_cwd: string, _options: unknown) => ({ configs, sources: {}, exaApiKeys: [] }));
 	const connectServers = mock(async (_configs: unknown) => ({ errors: new Map() }));
 	const disconnectServer = mock(async (_name: string) => {});
-	const refreshMCPTools = mock((_tools: CustomTool[]) => {});
+	const userServers = [{ name: "github", signal: new AbortController().signal }];
+	const refreshMCPTools = mock((_tools: CustomTool[], _options?: MCPToolRefreshOptions) => {});
 	await applyMcpToggleRuntime({
 		name: "github",
 		enabled,
@@ -30,6 +32,7 @@ test.each([false, true])("toggles a live server and refreshes session tools (ena
 		loadConfigs,
 		manager: {
 			getConnectionStatus: () => (enabled ? "disconnected" : "connected"),
+			getConnectionAttempts: () => userServers,
 			getTools: () => tools,
 			connectServers,
 			disconnectServer,
@@ -39,7 +42,7 @@ test.each([false, true])("toggles a live server and refreshes session tools (ena
 	expect(disconnectServer.mock.calls).toEqual(enabled ? [] : [["github"]]);
 	expect(connectServers.mock.calls.map(([servers]) => servers)).toEqual(enabled ? [configs] : []);
 	expect(loadConfigs.mock.calls).toEqual(enabled ? [["/tmp/project", discovery]] : []);
-	expect(refreshMCPTools.mock.calls).toEqual([[tools]]);
+	expect(refreshMCPTools.mock.calls).toEqual([enabled ? [tools, { userServers }] : [tools]]);
 });
 
 test("does not connect a requested server excluded by discovery", async () => {
@@ -51,6 +54,7 @@ test("does not connect a requested server excluded by discovery", async () => {
 		loadConfigs: async () => ({ configs: {}, sources: {}, exaApiKeys: [] }),
 		manager: {
 			getConnectionStatus: () => "disconnected",
+			getConnectionAttempts: () => [],
 			getTools: () => [],
 			disconnectServer: async () => {
 				throw new Error("enable must not disconnect");

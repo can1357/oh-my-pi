@@ -219,6 +219,18 @@ export function resolveSubscriptionPostAction(
 	if (currentEpoch !== subscriptionEpoch) return "ignore";
 	return "apply";
 }
+
+export interface MCPConnectionAttempt {
+	readonly name: string;
+	readonly signal: AbortSignal;
+}
+
+export interface MCPToolRefreshOptions {
+	userServers?: readonly MCPConnectionAttempt[];
+	/** Servers still connecting when this snapshot was taken; tools of these keep a user selection while absent. */
+	connectingServers?: readonly string[];
+}
+
 /** Result of loading MCP tools */
 export interface MCPLoadResult {
 	/** Loaded tools as CustomTool instances */
@@ -1284,7 +1296,7 @@ export class MCPManager implements MCPManagerApi {
 									}
 								})
 							: undefined;
-						const retry = this.reconnectServer(name);
+						const retry = this.#reconnectServer(name, {}, scope);
 						// The retry fires the owner's refresh without awaiting it: the startup ends once that drains.
 						retrying = true;
 						void retry
@@ -1637,6 +1649,16 @@ export class MCPManager implements MCPManagerApi {
 			}
 		}
 		return status;
+	}
+
+	/** Disconnecting or replacing an attempt aborts its signal. */
+	getConnectionAttempts(names: Iterable<string>): MCPConnectionAttempt[] {
+		const attempts: MCPConnectionAttempt[] = [];
+		for (const name of names) {
+			const scope = this.#serverScopes.get(name);
+			if (scope && !scope.signal.aborted) attempts.push({ name, signal: scope.signal });
+		}
+		return attempts;
 	}
 
 	/**
@@ -2138,13 +2160,21 @@ export class MCPManager implements MCPManagerApi {
 	 *   held for this manager. A handshake-era upstream is restarted so the
 	 *   retry starts a new session.
 	 */
-	async reconnectServer(
+	reconnectServer(
 		name: string,
 		options?: MCPReconnectOptions & { manual?: boolean },
 	): Promise<MCPServerConnection | null> {
+		return this.#reconnectServer(name, options ?? {});
+	}
+
+	async #reconnectServer(
+		name: string,
+		options: MCPReconnectOptions & { manual?: boolean },
+		startupScope?: ServerScope,
+	): Promise<MCPServerConnection | null> {
 		const pending = this.#pendingReconnections.get(name);
 		if (pending) return pending;
-		const attempt = this.#doReconnect(name, options ?? {});
+		const attempt = this.#doReconnect(name, options, startupScope);
 		this.#pendingReconnections.set(name, attempt);
 		try {
 			return await attempt;
@@ -2156,6 +2186,7 @@ export class MCPManager implements MCPManagerApi {
 	async #doReconnect(
 		name: string,
 		options: MCPReconnectOptions & { manual?: boolean },
+		startupScope?: ServerScope,
 	): Promise<MCPServerConnection | null> {
 		const connection = this.#connections.get(name);
 		let config = connection?.config ?? this.#serverConfigs.get(name);
@@ -2226,7 +2257,7 @@ export class MCPManager implements MCPManagerApi {
 				await this.#relinkServer(name, connection, config, options);
 				live = connection;
 			} else {
-				live = await this.#connectAndWireServer(name, config, source, reconnectEpoch);
+				live = await this.#connectAndWireServer(name, config, source, reconnectEpoch, startupScope);
 			}
 			logger.debug("MCP reconnected", { path: `mcp:${name}`, tools: live.tools?.length ?? 0 });
 			this.#emitConnectionStatus({ type: "connected", serverName: name });
@@ -2427,9 +2458,8 @@ export class MCPManager implements MCPManagerApi {
 		config: MCPServerConfig,
 		source: SourceMeta | undefined,
 		reconnectEpoch: number,
+		scope = this.#beginConnect(name),
 	): Promise<MCPServerConnection> {
-		// Opened before resolving credentials: a disconnect during that wait must abort this connect too.
-		const scope = this.#beginConnect(name);
 		const resolvedConfig = await this.#resolveConnectConfig(name, config, scope.signal);
 		const connection = await this.#connect(name, config, resolvedConfig, scope);
 

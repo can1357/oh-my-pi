@@ -4,14 +4,13 @@ import { parseRuleAgents, parseRuleConditionAndScope } from "../../../capability
 import type { EffectiveExtensionRoots } from "../../../capability/types";
 import { PROVENANCE_LABELS, type RawSettings, type Settings } from "../../../config/settings";
 import { getAllProvidersInfo } from "../../../discovery";
-import type { CustomTool } from "../../../extensibility/custom-tools/types";
 import { setMcpServerEnabled } from "../../../mcp/config-writer";
 import type { AuthStorage } from "../../../session/auth-storage";
 import type { MCPManager } from "../../../mcp/manager";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL } from "../../../mcp/startup-events";
 import type { EventBus } from "../../../utils/event-bus";
 import { toolFileHeaderDescription } from "./inspector-runtime";
-import { applyMcpToggleRuntime } from "./mcp-runtime";
+import { applyMcpToggleRuntime, type MCPToggleSession } from "./mcp-runtime";
 import { loadAllExtensions, toggleProvider } from "./state-manager";
 
 import { cfgDisabledExtensionList, cfgDisabledExtensions, cfgEnabledExtensions } from "../../../extensibility/settings";
@@ -27,7 +26,7 @@ export function createExtensionDashboardRuntime(options: {
 	/** The session's credentials, for the same MCP discovery decisions startup makes. */
 	authStorage?: AuthStorage;
 	eventBus?: EventBus;
-	onMcpToolsChanged?: (tools: CustomTool[]) => Promise<void> | void;
+	onMcpToolsChanged?: MCPToggleSession["refreshMCPTools"];
 	browserMcpFilterEnabled?: () => boolean;
 }): ExtensionDashboardRuntime {
 	const {

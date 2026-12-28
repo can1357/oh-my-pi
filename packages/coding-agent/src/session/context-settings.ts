@@ -83,7 +83,7 @@ export const cfgApplyToolChangesImmediately = register({
 		group: "General",
 		label: "Apply Tool Changes Immediately",
 		description:
-			"Enabling, disabling or connecting tools and MCP servers reaches the model at once. Each change rewrites the cached prompt prefix, so the next request pays full input price (a prompt cache break). Off holds changes while the cache is warm and tells the model what changed; they apply at the next refresh, compaction, or /reload. Models whose prompt cache does not expire apply changes immediately either way.",
+			"Enabling, disabling or connecting tools and MCP servers reaches the model at once. Each change rewrites the cached prompt prefix, so the next request pays full input price (a prompt cache break). Off holds changes while the cache is warm and tells the model what changed; they apply at the next refresh, compaction, or /reload. Switching a tool on in this session applies at once either way.",
 	},
 });
 

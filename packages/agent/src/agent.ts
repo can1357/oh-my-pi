@@ -781,14 +781,14 @@ export class Agent {
 
 	/**
 	 * Moves the pinned head to the live roster without re-declaring any tool it already declared:
-	 * new names take fresh specs, and withdrawn ones (including those an earlier carry withdrew) stay
+	 * new names take fresh specs when `allowAdditions` permits them, and withdrawn ones stay
 	 * declared as standby until a full commit. A declared tool whose live spec moved takes it when the
 	 * model's provider can redefine that tool (`redefines`), with the declared spec kept in
 	 * {@link WireTools.superseded}; elsewhere it keeps its pinned spec. For APIs that carry
 	 * mid-conversation tool changes after the cached prefix. Without a head for the current model this
 	 * is {@link commitWireTools}.
 	 */
-	carryWireTools(redefines: (name: string) => boolean = () => false): WireTools | undefined {
+	carryWireTools(redefines: (name: string) => boolean = () => false, allowAdditions = true): WireTools | undefined {
 		const pinned = this.#wireTools;
 		const model = this.#state.model;
 		if (!model || !pinned || pinned.modelKey !== wireModelKey(model)) return this.commitWireTools();
@@ -804,9 +804,12 @@ export class Agent {
 		const keep = (tool: Tool): Tool => known.get(tool.name) ?? tool;
 		let fresh: { tools: Tool[]; standby: Tool[] };
 		try {
+			const live = this.#toolsForModel(model);
+			const standby = this.#standbyTools;
+			const declared = (tool: AgentTool) => known.has(tool.name);
 			fresh = {
-				tools: normalizeTools(this.#toolsForModel(model), options) ?? [],
-				standby: normalizeTools(this.#standbyTools, options) ?? [],
+				tools: normalizeTools(allowAdditions ? live : live.filter(declared), options) ?? [],
+				standby: normalizeTools(allowAdditions ? standby : standby.filter(declared), options) ?? [],
 			};
 		} catch {
 			return this.commitWireTools();

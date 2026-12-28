@@ -318,7 +318,8 @@ async function runPrintModeCore(
 					if (state) {
 						// Print mode wires no tools-changed callback; refresh the
 						// session binding so later prompts see the recovered tools.
-						await session.refreshMCPTools(mcpManager.getTools());
+						const userServers = mcpManager.getConnectionAttempts([name]);
+						await session.refreshMCPTools(mcpManager.getTools(), { userServers });
 					}
 					return state;
 				}

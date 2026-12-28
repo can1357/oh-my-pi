@@ -8,6 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { MCPToolRefreshOptions } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
@@ -33,6 +34,9 @@ async function reloadPlugins(
 		disconnectAll: vi.fn(async () => {}),
 		discoverAndConnect: vi.fn(async (_options?: unknown) => ({ errors: new Map<string, string>() })),
 		getTools: vi.fn(() => mcpTools),
+		getAllServerNames: vi.fn(() => []),
+		getConnectionStatus: vi.fn(() => "connected" as const),
+		getConnectionAttempts: () => [],
 	};
 	const settings = Settings.isolated(settingsValues);
 	const sessionManager = { getCwd: () => cwd };
@@ -45,7 +49,7 @@ async function reloadPlugins(
 		extensionRunner: reloadExtensions ? { reloadExtensions } : undefined,
 		getEvalPreludes: () => [],
 		getActiveToolNames: () => [],
-		refreshMCPTools: vi.fn(async (_tools: unknown) => {}),
+		refreshMCPTools: vi.fn(async (_tools: unknown, _options?: MCPToolRefreshOptions) => {}),
 		setMCPPromptCommands: vi.fn((_commands: unknown) => {}),
 		refreshSkillsAndCommands: async () => {},
 		reloadSources: AgentSession.prototype.reloadSources,
@@ -91,7 +95,7 @@ describe("/reload keep runtime refresh", () => {
 
 		expect(mcpManager.disconnectAll).toHaveBeenCalledTimes(1);
 		expect(mcpManager.discoverAndConnect).toHaveBeenCalledTimes(1);
-		expect(session.refreshMCPTools.mock.calls).toEqual([[mcpTools]]);
+		expect(session.refreshMCPTools.mock.calls).toEqual([[mcpTools, { userServers: [], connectingServers: [] }]]);
 		expect(session.setMCPPromptCommands.mock.calls).toEqual([[[]]]);
 		expect(showStatus).toHaveBeenCalledTimes(1);
 		const status = showStatus.mock.calls[0]?.[0];
@@ -110,7 +114,7 @@ describe("/reload keep runtime refresh", () => {
 			return null;
 		});
 		const { refreshSlashCommandState, session, mcpTools } = await reloadPlugins(projectDir, {}, reloadExtensions);
-		expect(session.refreshMCPTools.mock.calls).toEqual([[mcpTools]]);
+		expect(session.refreshMCPTools.mock.calls).toEqual([[mcpTools, { userServers: [], connectingServers: [] }]]);
 		expect(steps).toEqual(["released title", "started extensions"]);
 		expect(release).toHaveBeenCalledTimes(1);
 		expect(refreshSlashCommandState.mock.invocationCallOrder[0]).toBeGreaterThan(

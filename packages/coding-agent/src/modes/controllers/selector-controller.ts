@@ -820,7 +820,7 @@ export class SelectorController {
 				mcpManager: this.ctx.mcpManager,
 				authStorage: this.ctx.session.modelRegistry.authStorage,
 				eventBus: this.ctx.eventBus,
-				onMcpToolsChanged: tools => this.ctx.session.refreshMCPTools(tools),
+				onMcpToolsChanged: (tools, options) => this.ctx.session.refreshMCPTools(tools, options),
 				browserMcpFilterEnabled: () =>
 					this.ctx.session.getEvalPreludes().some(definition => definition.name === "browser"),
 			}),

@@ -81,7 +81,9 @@ TUI `/plugins enable` and `/plugins disable` refresh the active session's skills
 
 After other TUI marketplace changes, run `/reload keep` to refresh discovery and restart extensions without breaking the warm prompt cache. The model sees the new system prompt and tool list at the next cache refresh or when you run `/reload`.
 
-`/reload` does the same and gives the model the result with the next request. Both also reload standalone custom tools. During a reply they wait until the agent yields, and an extension or tool that fails to load keeps running its previous version. On the Anthropic API, models that accept tool changes mid-conversation receive changed tools at once and without a prompt cache break, with `keep` too; for GPT-5.4 and later on the OpenAI API, Stencil Cloud and OpenCode Go this holds for new tools and for tools that were added mid-conversation. Elsewhere, and for a changed system prompt, `/reload` costs one cache break and `/reload keep` waits.
+`/reload` does the same and gives the model the result with the next request. Both also reload standalone custom tools. During a reply they wait until the agent yields, and an extension or tool that fails to load keeps running its previous version.
+
+On the Anthropic API, models that accept tool changes mid-conversation can withdraw and restore previously declared tools without breaking the prompt cache. With `context.applyToolChangesImmediately` off, `/reload keep` holds newly discovered tool definitions until the next cache refresh while tools you switch on explicitly still reach the model at once. With that setting on, new tools apply immediately. GPT-5.4 and later on the OpenAI API, Stencil Cloud and OpenCode Go can also receive new tools mid-conversation without a cache break. Elsewhere, and for a changed system prompt, `/reload` costs one cache break and `/reload keep` waits.
 
 ACP and RPC marketplace commands refresh skills and slash commands automatically. ACP also refreshes task-agent discovery. In both modes, `/reload` restarts extensions without reconnecting MCP servers.
 

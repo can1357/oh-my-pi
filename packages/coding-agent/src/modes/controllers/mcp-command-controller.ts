@@ -558,6 +558,7 @@ export class MCPCommandController {
 
 		const safeName = sanitizeMcpStatusText(name, TRUNCATE_LENGTHS.SHORT);
 		const status = signal<TspSpan | undefined>(undefined);
+		const userServers = manager.getConnectionAttempts([name]);
 		const block = this.#ctx.present(() => mcpConnectingBlock(safeName, status), { live: true });
 		try {
 			try {
@@ -569,7 +570,7 @@ export class MCPCommandController {
 			if (state === "connected") {
 				// Connection may complete after initial reload; rebind runtime MCP tools now.
 				try {
-					await this.#ctx.session.refreshMCPTools(manager.getTools());
+					await this.#ctx.session.refreshMCPTools(manager.getTools(), { userServers });
 					status.set({ s: "success", t: `${sym("status.enabled")} Connected to "${safeName}"` });
 				} catch (error) {
 					const safeError = sanitizeMcpStatusText(errorMessage(error), TRUNCATE_LENGTHS.CONTENT);
@@ -601,16 +602,18 @@ export class MCPCommandController {
 	async #syncManagerConnection(name: string, config: MCPServerConfig): Promise<void> {
 		const manager = this.#ctx.mcpManager;
 		if (!manager || manager.getConnectionStatus(name) !== "disconnected") return;
-		await manager.connectServers({ [name]: config }, {});
-		if (manager.getConnectionStatus(name) === "connected") {
-			await this.#ctx.session.refreshMCPTools(manager.getTools());
+		const connecting = manager.connectServers({ [name]: config }, {});
+		const userServers = manager.getConnectionAttempts([name]);
+		await connecting;
+		if (manager.getConnectionStatus(name) !== "disconnected") {
+			await this.#ctx.session.refreshMCPTools(manager.getTools(), { userServers });
 		}
 	}
 
 	async #handleWizardComplete(name: string, config: MCPServerConfig, scope: ScopeValue): Promise<void> {
 		try {
 			await addMCPServer(getMCPConfigPath(scope, getProjectDir()), name, config);
-			await this.reloadServers();
+			await this.reloadServers([name]);
 			const enabled = config.enabled !== false;
 			let state: ConnectionState = enabled
 				? await this.#waitForServerConnectionWithAnimation(name, true)
@@ -636,7 +639,9 @@ export class MCPCommandController {
 					.filter(t => t.mcpServerName === name && session.getToolByName(t.name))
 					.map(t => t.name);
 				if (toActivate.length > 0) {
-					await session.setActiveToolsByName([...new Set([...session.getEnabledToolNames(), ...toActivate])]);
+					await session.setActiveToolsByName([...new Set([...session.getEnabledToolNames(), ...toActivate])], {
+						userSelected: toActivate,
+					});
 				}
 			}
 
@@ -802,7 +807,7 @@ export class MCPCommandController {
 		}
 		if (this.#ctx.mcpManager?.getConnection(name)) await this.#ctx.mcpManager.disconnectServer(name);
 		await removeMCPServer(filePath, name);
-		await this.reloadServers();
+		await this.reloadServers([name]);
 		this.#note("success", `- Removed server "${name}" from ${scope} config`);
 	}
 
@@ -1019,7 +1024,7 @@ export class MCPCommandController {
 			);
 
 			if (options.reload !== false) {
-				await this.reloadServers();
+				await this.reloadServers([name]);
 				const state = await this.#waitForServerConnectionWithAnimation(name);
 				const status = stateLabel(state, {
 					connected: "connected",
@@ -1043,7 +1048,7 @@ export class MCPCommandController {
 
 	async #handleReload(): Promise<void> {
 		this.#note("muted", "Reloading MCP servers and runtime tools...");
-		await this.reloadServers();
+		await this.reloadServers("all");
 		const manager = this.#ctx.mcpManager;
 		const connectingCount =
 			manager?.getAllServerNames().filter(name => manager.getConnectionStatus(name) === "connecting").length ?? 0;
@@ -1069,7 +1074,8 @@ export class MCPCommandController {
 		}
 		// Re-registers tools and preserves the user's prior MCP tool selection (activating all discovered
 		// tools would broaden it).
-		await this.#ctx.session.refreshMCPTools(manager.getTools());
+		const userServers = manager.getConnectionAttempts([name]);
+		await this.#ctx.session.refreshMCPTools(manager.getTools(), { userServers });
 		const toolCount = manager.getTools().filter(t => t.mcpServerName === name).length;
 		this.#showLines([
 			"\n",
@@ -1096,8 +1102,10 @@ export class MCPCommandController {
 			return;
 		}
 		const source = sources[name];
-		const result = await manager.connectServers({ [name]: config }, source ? { [name]: source } : {});
-		await this.#ctx.session.refreshMCPTools(manager.getTools());
+		const connecting = manager.connectServers({ [name]: config }, source ? { [name]: source } : {});
+		const userServers = manager.getConnectionAttempts([name]);
+		const result = await connecting;
+		await this.#ctx.session.refreshMCPTools(manager.getTools(), { userServers });
 		this.#showMCPConnectionErrors(result.errors);
 	}
 
@@ -1116,20 +1124,25 @@ export class MCPCommandController {
 	 * Reconnect every configured MCP server and rebind the session's MCP tools (also used by `/reload keep`).
 	 * Discovery options come from settings so reload honors startup's opt-outs, notably `mcp.enableProjectConfig`.
 	 */
-	async reloadServers(): Promise<void> {
+	async reloadServers(userServers: readonly string[] | "all" = []): Promise<void> {
 		if (!this.#ctx.mcpManager) return;
 		const session = this.#ctx.session;
-		const result = await reconnectMCPServers(this.#ctx.mcpManager, session, {
-			enableProjectConfig: cfgMcpEnableProjectConfig.get(this.#ctx.settings),
-			filterExa: true,
-			filterBrowser: session.getEvalPreludes().some(definition => definition.name === "browser"),
-			builtinTransforms: resolveMCPTransformContext(this.#ctx.settings, {
-				evalActive: session.getActiveToolNames().includes("eval"),
-			}),
-			extensionRoots: session.effectiveExtensionRoots,
-			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
-			settings: this.#ctx.settings,
-		});
+		const result = await reconnectMCPServers(
+			this.#ctx.mcpManager,
+			session,
+			{
+				enableProjectConfig: cfgMcpEnableProjectConfig.get(this.#ctx.settings),
+				filterExa: true,
+				filterBrowser: session.getEvalPreludes().some(definition => definition.name === "browser"),
+				builtinTransforms: resolveMCPTransformContext(this.#ctx.settings, {
+					evalActive: session.getActiveToolNames().includes("eval"),
+				}),
+				extensionRoots: session.effectiveExtensionRoots,
+				allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
+				settings: this.#ctx.settings,
+			},
+			userServers,
+		);
 		this.#showMCPConnectionErrors(result.errors);
 	}
 
