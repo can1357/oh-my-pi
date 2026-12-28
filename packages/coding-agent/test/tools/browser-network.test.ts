@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { listRequests } from "@oh-my-pi/pi-coding-agent/tools/browser/network";
 import { browserHost, disposeBrowsers, valueOf } from "../helpers/Ucodingagen6";
 import { chromiumAvailable } from "./chromium-probe";
 
@@ -56,6 +57,22 @@ afterAll(async () => {
 	await disposeBrowsers();
 	server.stop(true);
 	await fs.rm(harPath, { force: true });
+});
+
+test("limits the shared request listing to the newest matches, including none", () => {
+	const records = [1, 2].map(seq => ({
+		id: `request-${seq}`,
+		seq,
+		ts: seq,
+		method: "GET",
+		url: `https://example.test/${seq}`,
+		resourceType: "fetch",
+		requestHeaders: {},
+		sizes: {},
+	}));
+
+	expect(listRequests(records, { limit: 0 })).toEqual([]);
+	expect(listRequests(records, { limit: 1 }).map(record => record.id)).toEqual(["request-2"]);
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser network helpers", () => {

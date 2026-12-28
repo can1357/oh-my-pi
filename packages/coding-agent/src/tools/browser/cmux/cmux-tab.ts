@@ -52,7 +52,7 @@ import type {
 	NetworkRouteDescription,
 	NetworkRouteOptions,
 } from "../network";
-import { matchesRequest, normalizeLimit, redactCredentialHeaders, urlMatcher } from "../network";
+import { limitRequests, matchesRequest, normalizeLimit, redactCredentialHeaders, urlMatcher } from "../network";
 import { extractReadableFromHtml, type ReadableFormat } from "../readable";
 import { FORM_SUMMARY_SOURCE, type FormSummary } from "../forms";
 import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "../select-options";
@@ -1264,12 +1264,11 @@ export class CmuxTab implements InProcessRunTab {
 	async requests(options: NetworkRequestsOptions = {}): Promise<NetworkRequestRecord[]> {
 		await this.#installResponseObserver();
 		const limit = normalizeLimit(options.limit);
-		let records = (await this.#responseRecordsAfter(0))
+		const records = (await this.#responseRecordsAfter(0))
 			.map(cmuxRequestRecord)
 			.filter(record => matchesRequest(record, options));
-		if (limit !== undefined) records = records.slice(-limit);
 		if (options.clear) await this.clearRequests();
-		return records;
+		return limitRequests(records, limit);
 	}
 
 	async request(id: string | number): Promise<NetworkRequestDetail> {

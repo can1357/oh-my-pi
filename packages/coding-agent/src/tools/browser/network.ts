@@ -768,9 +768,13 @@ export function listRequests(
 	options: NetworkRequestsOptions,
 ): NetworkRequestRecord[] {
 	const limit = normalizeLimit(options.limit);
-	let matched = records.filter(record => matchesRequest(record, options));
-	if (limit !== undefined) matched = matched.slice(-limit);
-	return matched.map(record => toPublicRecord(record));
+	const matched = records.filter(record => matchesRequest(record, options));
+	return limitRequests(matched, limit).map(toPublicRecord);
+}
+
+/** Keep at most `limit` of the newest matching requests; the limit must already be validated. */
+export function limitRequests(records: NetworkRequestRecord[], limit: number | undefined): NetworkRequestRecord[] {
+	return limit !== undefined && limit < records.length ? records.slice(records.length - limit) : records;
 }
 
 /** Validate the `tab.requests()` limit: `undefined` or a non-negative integer. */
