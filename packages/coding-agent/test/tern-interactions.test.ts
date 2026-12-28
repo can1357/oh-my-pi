@@ -6,6 +6,7 @@ import { createConnection, type Socket } from "node:net";
 import * as path from "node:path";
 import { createInterface } from "node:readline";
 import { type } from "@oh-my-pi/omptype";
+import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { $which, isEnoent, TempDir } from "@oh-my-pi/pi-utils";
 import { quotePosixArgv } from "../src/utils/shell-quote";
 
@@ -44,6 +45,7 @@ async function waitForClose(ctl: TernHarness["ctl"], selector: string, timeout: 
 async function withTern(
 	run: (harness: TernHarness) => Promise<void>,
 	session?: (cwd: string) => readonly unknown[],
+	extension?: string,
 ): Promise<void> {
 	if (!tern || !available) throw new Error("test:tern requires Tern with `serve` and `ctl` on PATH and a POSIX shell");
 	await using dir = await TempDir.create("omp-tern-");
@@ -80,6 +82,7 @@ async function withTern(
 			},
 		}),
 	);
+	if (extension) await Bun.write(path.join(agent, "extensions", "fixture.ts"), extension);
 	const sessionPath = dir.join("fixture.jsonl");
 	const entries = session?.(dir.path());
 	if (entries) await Bun.write(sessionPath, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
@@ -386,6 +389,52 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 				}
 			}, annotationSession);
 		}
+	},
+	100_000,
+);
+
+test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
+	"`/usage` Details keeps a long account name's credits, resets and first quota readable in a narrow window",
+	async () => {
+		const report: UsageReport = {
+			provider: "smoke",
+			fetchedAt: Date.now(),
+			metadata: { email: "firstname.lastname@example.test", orgName: "Example Research Organization" },
+			limits: [
+				{
+					id: "smoke:7d",
+					label: "7 days",
+					scope: { provider: "smoke", windowId: "7d" },
+					amount: { usedFraction: 0.4, unit: "percent" },
+					status: "ok",
+				},
+			],
+			credits: { balance: "20", unit: "credits", hasCredits: true, funding: "included" },
+			resetCredits: { availableCount: 2 },
+		};
+		const viewport = [500, 600] as const;
+		await withTern(
+			async ({ ctl, visible, enterText }) => {
+				await ctl("size", String(viewport[0]), String(viewport[1]), "2");
+				await enterText("/usage");
+				await visible(".sf-editor", node => node.text === "/usage", "composer draft");
+				await ctl("key", "Enter");
+				await visible('[data-role="omp.usage.provider.name"]', () => true, "usage overview");
+				await ctl("key", "Tab");
+				const details = '[data-role="omp.usage.report"] *';
+				for (const value of ["20 credits", "2 saved resets"]) {
+					const { rect } = await visible(details, node => node.text === value, `${value} on screen`, viewport);
+					// At most two 18px lines: a squeezed column stacks the value a few letters per line.
+					expect(rect[3]).toBeLessThan(40);
+				}
+				const isQuota = (node: Element) => node.text?.startsWith("7 days") === true;
+				await visible(details, isQuota, "first quota on screen", viewport);
+			},
+			undefined,
+			`export default pi => pi.registerProvider("smoke", {
+				usage: { id: "smoke", fetchUsage: async () => (${JSON.stringify(report)}) },
+			});`,
+		);
 	},
 	100_000,
 );
