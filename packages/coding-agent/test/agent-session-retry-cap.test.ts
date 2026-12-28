@@ -739,6 +739,91 @@ describe("AgentSession retry delay cap", () => {
 	);
 
 	it.each([
+		{ name: "waits for the quota reset when the only unblocked sibling fails the model plan gate", outcome: "reset" },
+		{ name: "waits for the eligible sibling's reset instead of the free account's", outcome: "sibling" },
+		{ name: "tries a sibling when no account has a confirmed eligible plan", outcome: "trial" },
+	] as const)("Codex $name", async ({ outcome }) => {
+		const provider = "openai-codex";
+		const model = "openai-codex/gpt-6.3-astra";
+		const modelId = model.slice(provider.length + 1);
+		const now = Date.now();
+		const resetAt = now + 3_600_000;
+		const siblingResetAt = now + 600_000;
+		const storage = await isolatedStorage({
+			usageProviderResolver: id =>
+				id === provider
+					? {
+							...openaiCodexUsageProvider,
+							fetchUsage: async ({ credential }) => ({
+								provider,
+								fetchedAt: Date.now(),
+								limits: [],
+								metadata: {
+									planType:
+										credential.accountId === "free" ? "free" : outcome === "trial" ? undefined : "plus",
+								},
+							}),
+						}
+					: undefined,
+		});
+		const accounts = outcome === "sibling" ? ["spent", "free", "other-plus"] : ["spent", "free"];
+		await storage.credentials.set(
+			provider,
+			accounts.map(accountId => ({
+				type: "oauth",
+				access: `access-${accountId}`,
+				refresh: `refresh-${accountId}`,
+				expires: now + DAY,
+				accountId,
+			})),
+		);
+		await storage.usage.reports({ provider });
+		if (outcome === "sibling") {
+			await storage.limits.markReached(provider, undefined, {
+				apiKey: "access-free",
+				modelId,
+				retryAfterMs: now + 60_000 - Date.now(),
+				providerTimed: true,
+			});
+			await storage.limits.markReached(provider, undefined, {
+				apiKey: "access-other-plus",
+				modelId,
+				retryAfterMs: siblingResetAt - Date.now(),
+				providerTimed: true,
+			});
+		}
+		const error = `Codex error event: The usage limit has been reached (code=usage_limit_reached) retry-after=${new Date(resetAt).toISOString()}`;
+		const keys: string[] = [];
+		const { session, times, events } = await run({
+			model,
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+			pool: true,
+			settings: { ...WAIT_FOR_RESET, "retry.fallbackOn": "usage-limit" },
+			replies: ({ options }) => {
+				const key = keyOf(options);
+				keys.push(key);
+				if (key === "access-spent" && Date.now() < resetAt) return { throw: error };
+				return { content: ["resumed"] };
+			},
+		});
+
+		const recovery = outcome === "trial" ? "credential" : "wait";
+		expect(events("auto_retry_end")).toEqual([
+			expect.objectContaining({
+				success: true,
+				retryErrors: [expect.objectContaining({ retryRecovery: expect.objectContaining({ recovery }) })],
+			}),
+		]);
+		const nextKey =
+			outcome === "sibling" ? "access-other-plus" : outcome === "trial" ? "access-free" : "access-spent";
+		expect(keys).toEqual(["access-spent", nextKey]);
+		const nextAt = outcome === "sibling" ? siblingResetAt : outcome === "trial" ? times[0] : resetAt;
+		expect(times[1]).toBeGreaterThanOrEqual(nextAt);
+		expect(times[1]).toBeLessThan(nextAt + 10_000);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "resumed" }]);
+	});
+
+	it.each([
 		{ name: "waits for an in-cap reset", maxDelayMs: 3_000_000, outcome: "wait" },
 		{ name: "reports the actual over-cap reset and configured cap", maxDelayMs: 1_500_000, outcome: "fail" },
 		{ name: "waits for an over-cap reset when opted in", maxDelayMs: 1_500_000, outcome: "opt-in" },

@@ -5,7 +5,7 @@ import * as AIError from "../error";
 import { isUsageLimitOutcome } from "../error/rate-limit";
 import type { ServiceTier } from "../types";
 import { extractProviderRetryHint } from "../utils/retry-after";
-import type { CredentialRankingContext, CredentialRankingStrategy } from "../usage";
+import type { CredentialRankingContext, CredentialRankingStrategy, UsageReport } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
 import { raceSignal } from "./abort";
 import {
@@ -22,7 +22,7 @@ import {
 import type { CredentialBlocks } from "./blocks";
 import type { KeyOverrides } from "./cascade";
 import type { AccountSwitchReason, SessionAffinity } from "./affinity";
-import type { CredentialPool } from "./pool";
+import type { CredentialPool, StoredCredential } from "./pool";
 import type { AuthCredentialStore } from "./store";
 import {
 	type AuthCredential,
@@ -265,24 +265,7 @@ export class RateLimits implements LimitsApi {
 					blockedUntil)
 				: blockedUntil;
 
-		const remainingCredentials = this.#deps.pool
-			.credentials(provider)
-			.map((credential, index) => ({ credential, index }))
-			.filter(
-				(entry): entry is { credential: AuthCredential; index: number } =>
-					entry.credential.type === credentialType &&
-					entry.index !== targetIndex &&
-					this.#deps.affinity.allows(provider, sessionId, entry.credential),
-			);
-
-		let availability = this.#siblingAvailability(provider, routing, remainingCredentials);
-		// Selection re-checks live usage for a blocked account whose block a
-		// healthy report may lift; rotation must judge siblings the same way, or
-		// a stale block reports "no sibling" while the next resolve would happily
-		// serve that account.
-		if (!availability.free && (await this.#probeHealableSiblings(provider, routing, remainingCredentials, probe))) {
-			availability = this.#siblingAvailability(provider, routing, remainingCredentials);
-		}
+		const availability = await this.#availableSiblings(provider, sessionId, credentialType, targetId, routing, probe);
 		return availability.free
 			? { switched: true, blockedUntilMs: mergedBlockedUntil, priorBlockedUntilMs, priorBlockedUntilTimed }
 			: {
@@ -308,74 +291,92 @@ export class RateLimits implements LimitsApi {
 		return poolUnavailableReason ? { switched: false, poolUnavailableReason } : { switched: false };
 	}
 
+	async #availableSiblings(
+		provider: string,
+		sessionId: string | undefined,
+		credentialType: AuthCredential["type"],
+		targetId: number | undefined,
+		routing: CredentialBlockRouting,
+		probe: { baseUrl?: string; signal?: AbortSignal },
+	): Promise<{ free: boolean; retryAtMs?: number }> {
+		const { affinity, blocks, pool, usage } = this.#deps;
+		const { providerKey, siblingBlockScopes } = routing;
+		const isCandidate = ({ credential }: StoredCredential) =>
+			credential.type === credentialType && affinity.allows(provider, sessionId, credential);
+		const isSibling = (entry: StoredCredential) => entry.id !== targetId && isCandidate(entry);
+		const planGate = credentialType === "oauth" ? routing.strategy?.planGate?.(routing.rankingContext) : undefined;
+		const entries = pool.entries(provider);
+
+		if (planGate && entries.some(isSibling)) {
+			const eligibleIds = new Set<number>();
+			const pending: Promise<void>[] = [];
+			for (const [index, entry] of entries.entries()) {
+				if (!isCandidate(entry)) continue;
+				if (
+					blocks.isBlocked(provider, providerKey, index, siblingBlockScopes) &&
+					!blocks.canHeal(provider, providerKey, index, siblingBlockScopes)
+				) {
+					continue;
+				}
+				pending.push(
+					usage.known(provider, entry.credential, probe).then(report => {
+						if (planGate(report) === true) eligibleIds.add(entry.id);
+					}),
+				);
+			}
+			await raceSignal(Promise.all(pending), probe.signal, "usage fetch aborted");
+			// Like selection, enforce the gate only with a confirmed eligible account,
+			// including the account that just failed. Otherwise preserve trial access.
+			const enforcePlan = pool.entries(provider).some(entry => eligibleIds.has(entry.id) && isCandidate(entry));
+			return this.#siblingAvailability(
+				provider,
+				routing,
+				entry => isSibling(entry) && (!enforcePlan || eligibleIds.has(entry.id)),
+			);
+		}
+
+		const availability = this.#siblingAvailability(provider, routing, isSibling);
+		if (availability.free || credentialType !== "oauth") return availability;
+
+		// A healthy report may lift a stale block. Re-read pool positions after
+		// probing so a concurrent credential removal cannot shift the result.
+		const pending: Promise<UsageReport | null>[] = [];
+		for (const [index, entry] of entries.entries()) {
+			if (isSibling(entry) && blocks.canHeal(provider, providerKey, index, siblingBlockScopes)) {
+				pending.push(usage.known(provider, entry.credential, probe));
+			}
+		}
+		if (pending.length === 0) return availability;
+		await raceSignal(Promise.all(pending), probe.signal, "usage fetch aborted");
+		return this.#siblingAvailability(provider, routing, isSibling);
+	}
+
 	/**
-	 * Whether any sibling is unblocked under the scopes selection reads; else the
-	 * earliest unblock. A sibling refused by model or organization policy adds
-	 * no unblock time a caller could usefully wait for.
+	 * Whether any eligible sibling is unblocked under the scopes selection reads;
+	 * else the earliest unblock, excluding denials that an expiry can't clear.
 	 */
 	#siblingAvailability(
 		provider: string,
 		routing: CredentialBlockRouting,
-		siblings: readonly { credential: AuthCredential; index: number }[],
+		isEligibleSibling: (entry: StoredCredential) => boolean,
 	): { free: boolean; retryAtMs?: number } {
+		const { blocks, pool } = this.#deps;
+		const { providerKey, siblingBlockScopes } = routing;
 		const modelPolicyScope = modelAccountPolicyBlockScope(routing.rankingContext.modelId);
 		let retryAtMs: number | undefined;
-		for (const sibling of siblings) {
-			// Sibling availability must use the same scope set selection reads, or
-			// this reports a sibling as free that selection will then refuse.
-			const siblingBlockedUntil = this.#deps.blocks.blockedUntil(
-				provider,
-				routing.providerKey,
-				sibling.index,
-				routing.siblingBlockScopes,
-			);
+		for (const [index, entry] of pool.entries(provider).entries()) {
+			if (!isEligibleSibling(entry)) continue;
+			const siblingBlockedUntil = blocks.blockedUntil(provider, providerKey, index, siblingBlockScopes);
 			if (siblingBlockedUntil === undefined) return { free: true };
 			if (
-				this.#deps.blocks.isScopeBlocked(
-					provider,
-					routing.providerKey,
-					sibling.index,
-					OAUTH_ORG_POLICY_BLOCK_SCOPE,
-				) ||
-				(modelPolicyScope !== undefined &&
-					this.#deps.blocks.isScopeBlocked(provider, routing.providerKey, sibling.index, modelPolicyScope))
+				blocks.isScopeBlocked(provider, providerKey, index, OAUTH_ORG_POLICY_BLOCK_SCOPE) ||
+				(modelPolicyScope !== undefined && blocks.isScopeBlocked(provider, providerKey, index, modelPolicyScope))
 			) {
 				continue;
 			}
 			if (retryAtMs === undefined || siblingBlockedUntil < retryAtMs) retryAtMs = siblingBlockedUntil;
 		}
 		return { free: false, retryAtMs };
-	}
-
-	/**
-	 * Re-check blocked OAuth siblings whose block a healthy live report can
-	 * lift, exactly as selection does. Returns whether any probe ran.
-	 */
-	async #probeHealableSiblings(
-		provider: string,
-		routing: CredentialBlockRouting,
-		siblings: readonly { credential: AuthCredential; index: number }[],
-		probe: { baseUrl?: string; signal?: AbortSignal },
-	): Promise<boolean> {
-		const reports = await raceSignal(
-			Promise.all(
-				siblings
-					.filter(
-						sibling =>
-							sibling.credential.type === "oauth" &&
-							this.#deps.blocks.canHeal(
-								provider,
-								routing.providerKey,
-								sibling.index,
-								routing.siblingBlockScopes,
-							),
-					)
-					.map(sibling => this.#deps.usage.known(provider, sibling.credential, probe)),
-			),
-			probe.signal,
-			"usage fetch aborted",
-		);
-		return reports.length > 0;
 	}
 
 	/**
