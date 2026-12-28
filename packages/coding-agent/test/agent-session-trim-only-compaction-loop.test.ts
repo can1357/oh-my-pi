@@ -51,10 +51,10 @@ function imagesIn(messages: readonly AgentMessage[]): string[] {
 interface Scenario {
 	methodOrder: CompactionMethod[];
 	/**
-	 * What the model does per request, in order; then a final answer. The user stops an `abort` before any output, and
-	 * an `empty` stop holds none.
+	 * What the model does per request, in order; then a final answer. The user stops an `abort` before any output, an
+	 * `empty` stop holds none, and a `length` stop is cut off.
 	 */
-	calls: ("look" | "read" | "recover" | "checkpoint" | "rewind" | "answer" | "empty" | "abort" | "fail")[];
+	calls: ("look" | "read" | "recover" | "checkpoint" | "rewind" | "answer" | "empty" | "length" | "abort" | "fail")[];
 	/** What the seeded screenshots cost together, just over the trigger by default. */
 	imageTokens?: number;
 	/** Screenshots before a `/clear`, no longer sent. */
@@ -170,6 +170,7 @@ describe("trim-only compaction that cannot free enough", () => {
 					}),
 				};
 				if (call === "empty") return { content: [], usage: { input, output: 0 } };
+				if (call === "length") return { content: ["The pages sh"], stopReason: "length", usage };
 				if (!call || call === "answer") return { content: [...thinking, "done"], usage };
 				const spill = [...JSON.stringify(messages).matchAll(/local:\/\/\d+\.log/g)].at(-1)?.[0];
 				const path = call === "recover" && spill ? spill : `src/file-${index}.ts`;
@@ -1731,6 +1732,42 @@ describe("trim-only compaction that cannot free enough", () => {
 			},
 		);
 
+		it("summarizes and retries a cut-off reply when Spotlight throws an unexpected error", async () => {
+			const { state, summarizer } = startFailing(
+				{
+					methodOrder: ["spotlight", "soft"],
+					// The read passes the trigger and nothing checks before the next request, which is then cut off.
+					midTurn: false,
+					seededReads: 2,
+					imageTokens: 200_000,
+					calls: ["read", "length"],
+					readLines: 3_000,
+				},
+				() => false,
+			);
+			const rank = vi.mocked(SpotlightClient.prototype.rank).mockRejectedValue(new Error("socket closed"));
+			await state.session.prompt("go on");
+			await state.session.waitForIdle();
+			expect(state.requests[1]!.input).toBeGreaterThan(TRIGGER);
+			expect(rank).toHaveBeenCalledTimes(1);
+			expect(summarizer.committed).toBe(1);
+			expect(state.requests).toHaveLength(3);
+			expect(state.requests[2]!.input).toBeLessThan(BAND);
+			expect(state.session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		});
+
+		it("summarizes an idle session when Spotlight throws an unexpected error", async () => {
+			const { state, summarizer } = startFailing(
+				{ methodOrder: ["spotlight", "soft"], seededReads: 2, imageTokens: 100_000, calls: [] },
+				() => false,
+			);
+			const rank = vi.mocked(SpotlightClient.prototype.rank).mockRejectedValue(new Error("socket closed"));
+			await state.session.prompt("go on");
+			await state.session.runIdleCompaction({ methods: ["spotlight", "soft"] });
+			expect(rank).toHaveBeenCalledTimes(1);
+			expect(summarizer.committed).toBe(1);
+		});
+
 		it.each([{ methodOrder: ["spotlight", "soft"] }, { methodOrder: ["soft", "spotlight"] }] as const)(
 			"pauses when Spotlight throws an unexpected error and the summarizer fails: $methodOrder",
 			async ({ methodOrder }) => {
@@ -1751,15 +1788,20 @@ describe("trim-only compaction that cannot free enough", () => {
 		);
 
 		it.each([
-			{ failure: "throws", error: new Error("socket closed"), overflow: false },
-			{ failure: "times out", error: new SpotlightError("timed out", 0, "timeout"), overflow: false },
-			{ failure: "throws", error: new Error("socket closed"), overflow: true },
-		])(
-			"elides text before it drops images when Spotlight $failure: overflow $overflow",
-			async ({ error, overflow }) => {
+			{ methodOrder: ["spotlight", "soft"], failure: "throws", overflow: false },
+			{ methodOrder: ["spotlight", "soft"], failure: "times out", overflow: false },
+			{ methodOrder: ["spotlight", "soft"], failure: "throws", overflow: true },
+			// A `shake` that ran leaves the newest results alone, so it does not show that no text is left to elide.
+			{ methodOrder: ["spotlight", "shake", "soft"], failure: "times out", overflow: false },
+			{ methodOrder: ["shake", "spotlight", "soft"], failure: "throws", overflow: false },
+		] as const)(
+			"elides text before it drops images when Spotlight $failure: $methodOrder, overflow $overflow",
+			async ({ methodOrder, failure, overflow }) => {
+				const error =
+					failure === "throws" ? new Error("socket closed") : new SpotlightError("timed out", 0, "timeout");
 				const { state, summarizer } = startFailing(
 					{
-						methodOrder: ["spotlight", "soft"],
+						methodOrder: [...methodOrder],
 						// Over the trigger, or below it and too much for a retry.
 						...(overflow ? { trigger: 390_000, overflowAt: 1 } : {}),
 						seededReads: 2,

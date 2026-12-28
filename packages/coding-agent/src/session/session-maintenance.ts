@@ -6289,7 +6289,7 @@ export class SessionMaintenance {
 	 *
 	 * Tier 1 — `shake("elide")` reaches INSIDE that tail: heavy tool-result /
 	 * block content is offloaded to one `local://N.log` spill behind a recoverable
-	 * placeholder. Skipped when this pass already ran a shake (`skipElide`).
+	 * placeholder. Skipped when this pass already ran a shake and no trimming step failed (`skipElide`).
 	 * Tier 2 — `dropImages()`: the manual `/shake images` remedy, automated.
 	 * Image blocks are stripped from the branch; unlike elided text they are NOT
 	 * artifact-recoverable, so this tier only runs once elide has failed the
@@ -7503,8 +7503,10 @@ export class SessionMaintenance {
 			detachPostCommit?: boolean;
 			/** Index to resume from after an earlier preferred method failed. */
 			methodIndex?: number;
-			/** A preceding shake already trimmed what it could before this fallback attempt. */
+			/** The preceding shakes already trimmed what they could before this fallback attempt; none of them failed. */
 			fallbackFromShake?: boolean;
+			/** A preceding shake or Spotlight step failed, so a rescue must still elide text before it drops images. */
+			trimFailed?: boolean;
 			/** A preceding method's request failed, so what it could have freed is unknown. */
 			methodFailed?: boolean;
 			/** A usable smolscan inspected the history but could not compact it. */
@@ -7739,8 +7741,9 @@ export class SessionMaintenance {
 		const inlineShake = !armedSpec && (method === "shake" || method === "spotlight") ? method : undefined;
 		// A shake/spotlight that falls back has already trimmed history, so the rest of
 		// the chain measures against the trigger figure minus what it freed.
-		const tryNextMethod = (tokensFreed = 0, failed = false, smolscanTried = false) =>
-			this.runAutoCompaction(reason, willRetry, {
+		const tryNextMethod = (tokensFreed = 0, failed = false, smolscanTried = false) => {
+			const trimFailed = options.trimFailed === true || (inlineShake !== undefined && failed);
+			return this.runAutoCompaction(reason, willRetry, {
 				...options,
 				...(reason === "threshold" &&
 					tokensFreed > 0 &&
@@ -7751,13 +7754,14 @@ export class SessionMaintenance {
 					nextRequestTokens: Math.max(0, options.nextRequestTokens - tokensFreed),
 				}),
 				methodIndex: methodIndex + 1,
-				// A failed one trimmed nothing, so a rescue must still elide text before it drops images.
-				fallbackFromShake: fallbackFromShake || (inlineShake !== undefined && !failed),
+				fallbackFromShake: !trimFailed && (fallbackFromShake || inlineShake !== undefined),
+				trimFailed,
 				smolscanTried: options.smolscanTried || smolscanTried,
 				methodFailed: methodFailed || failed,
 				overtaken,
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
 			});
+		};
 
 		// Shake and Spotlight trim inline (no remote summary LLM). If they cannot
 		// recover enough context, resume from the next configured method instead of
@@ -9440,10 +9444,8 @@ export class SessionMaintenance {
 				},
 				detachPostCommit,
 			);
-			// Overflow still needs recovery even if shake threw.
-			return reason === "overflow" || (reason === "threshold" && !(error instanceof CompactionCancelledError))
-				? "failed"
-				: COMPACTION_CHECK_NONE;
+			// A cancelled step ends the pass, except that an overflow still needs recovery.
+			return reason !== "overflow" && error instanceof CompactionCancelledError ? COMPACTION_CHECK_NONE : "failed";
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;
