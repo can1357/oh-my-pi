@@ -213,6 +213,13 @@ export class ExtensionUiController {
 	// One dialog at a time in the composer's place; see `#presentDialog`.
 	#dialogActive = false;
 	#dialogQueue: Array<() => void> = [];
+	#customDialogs = 0;
+
+	/** An ask still owns its answer while the composer or /btw has the keys. */
+	get hasPendingDialog(): boolean {
+		return this.#dialogActive || this.#customDialogs > 0;
+	}
+
 	readonly #ask = signal<MountedAsk | undefined>(undefined);
 	/**
 	 * The steering messages that last denied an approval. Steering waits for the tool batch to
@@ -1732,6 +1739,7 @@ export class ExtensionUiController {
 	 */
 	async showHookCustom<T>(factory: ExtensionCustomFactory<T>, options?: ExtensionCustomOptions): Promise<T> {
 		const { promise, resolve, reject } = Promise.withResolvers<T>();
+		this.#customDialogs++;
 		const revision = signal(0);
 		let handle: OverlayHandle | undefined;
 		let closed = false;
@@ -1740,6 +1748,7 @@ export class ExtensionUiController {
 			if (closed) return;
 			closed = true;
 			options?.signal?.removeEventListener("abort", onAbort);
+			this.#customDialogs--;
 			try {
 				handle?.close();
 			} finally {

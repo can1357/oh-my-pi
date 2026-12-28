@@ -2671,14 +2671,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#syncEditorMaxHeight();
 		this.isInitialized = true;
 
-		if (!this.collabGuest) {
-			void listenForSessionReload(
-				this.session,
-				() => reloadTuiPluginState(this, true),
-				() => this.isShuttingDown || !!this.collabGuest,
-				() => this.isAskWaiting || !!this.hookSelector || !!this.hookInput || !!this.hookEditor,
-			);
-		}
 		const streamCwd = this.sessionManager.getCwd();
 		this.#streamPublisher =
 			(await StreamPublisher.connectLazy({
@@ -2859,6 +2851,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.syncIdleMaintenanceView();
 		this.syncComposerState();
 		this.#scheduleStartupBackground(options.startupBackgroundWork);
+
+		// Publish only after session_start and the initial mode reconciliation.
+		if (!this.collabGuest) {
+			void listenForSessionReload(
+				this.session,
+				() => reloadTuiPluginState(this, true),
+				() => this.isShuttingDown || !!this.collabGuest,
+				() => this.#extensionUiController.hasPendingDialog || !!this.#pendingPlanReview || !!this.#planReviewOwner,
+			);
+		}
 	}
 
 	#scheduleStartupBackground(work: (() => void) | undefined): void {

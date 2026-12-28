@@ -196,6 +196,10 @@ describe("ExtensionUiController form dialog", () => {
 		expect(h.composerFocused()).toBe(true);
 		expect(h.controller.composerAsk()).toBe("skip");
 		expect(h.controller.askHoldsKeys()).toBe(false);
+		Object.defineProperty(h.ctx, "isBtwFocused", { configurable: true, value: true });
+		expect(h.controller.composerAsk()).toBeUndefined();
+		expect(h.controller.hasPendingDialog).toBe(true);
+		Object.defineProperty(h.ctx, "isBtwFocused", { configurable: true, value: false });
 		h.composer.setText("/model");
 		expect(h.controller.composerAsk()).toBe("pending");
 		expect(h.controller.focusAsk()).toBe(true);
@@ -204,6 +208,7 @@ describe("ExtensionUiController form dialog", () => {
 		expect(await pending).toEqual({ data: { db: "sqlite" } });
 		expect(h.composer.text()).toBe("/model");
 		expect(h.controller.composerAsk()).toBeUndefined();
+		expect(h.controller.hasPendingDialog).toBe(false);
 	});
 });
 
@@ -621,6 +626,7 @@ describe("ExtensionUiController custom view", () => {
 		const ui = await h.init();
 		const failure = new Error("custom factory failed");
 		await expect(ui.custom(() => Promise.reject(failure))).rejects.toBe(failure);
+		expect(h.controller.hasPendingDialog).toBe(false);
 		expect(h.ctx.showEditorAreaDialog).not.toHaveBeenCalled();
 		expect(h.composerFocused()).toBe(true);
 	});
@@ -632,9 +638,11 @@ describe("ExtensionUiController custom view", () => {
 		const factory = Promise.withResolvers<ExtensionRows>();
 		const rows = { render: () => ["late"], dispose: vi.fn() };
 		const pending = ui.custom(() => factory.promise, { signal: abort.signal });
+		expect(h.controller.hasPendingDialog).toBe(true);
 		h.composer.setText("draft typed while factory is pending");
 		abort.abort();
 		await expect(pending).rejects.toBe(abort.signal.reason);
+		expect(h.controller.hasPendingDialog).toBe(false);
 		factory.resolve(rows);
 		await flushMicrotasks();
 		expect(rows.dispose).toHaveBeenCalledTimes(1);

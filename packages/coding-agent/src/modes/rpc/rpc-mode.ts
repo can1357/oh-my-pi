@@ -2316,8 +2316,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	await listenForSessionReload(
 		session,
 		() => session.reloadSources(true, { refreshCommands: emitAvailableCommandsUpdate }),
-		() => shutdownState.requested || sessionChangesInProgress > 0,
-		() => pendingExtensionRequests.size > 0,
+		() => shutdownState.requested,
+		() => sessionChangesInProgress > 0 || pendingExtensionRequests.size > 0,
 	);
 	await emitAvailableCommandsUpdate();
 

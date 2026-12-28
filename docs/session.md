@@ -735,9 +735,11 @@ Streaming avoids materializing a whole journal; it does not make GC constant-mem
 
 ## Reload running sessions
 
-`omp session reload --all` asks the local TUI and RPC sessions in the current profile to run `/reload` in place. It never types into the editor, submits a prompt, or restarts the application. Sessions with cross-instance messaging disabled, older builds without a reload listener, and sleeping processes that have exited do not register. A binary update still requires a restart.
+`omp session reload --all` asks initialized local TUI and RPC sessions in the current profile to run `/reload keep` in place. It never types into the editor, submits a prompt, or restarts the application. Changes that would invalidate a warm prompt cache are held just like `/reload keep`. Run `/reload` in an individual session to apply those changes immediately. Sessions started with cross-instance messaging disabled and older builds without a listener do not register. A binary update still requires a restart.
 
-Use `--json` for a `sessions` array of process IDs (`pid`) and statuses. `applied` means the reload completed; `queued` means the session accepted it and will wait for the agent to yield. A queued result does not guarantee eventual success. `failed`, `unsupported`, and `unconfirmed` (no reply after sending) set a nonzero exit status. Check the session log before retrying an unconfirmed request.
+Use `--json` for a `sessions` array of process IDs (`pid`) and statuses. `applied` means the reload finished without reported extension or tool errors, not that every MCP server connected. `queued` means the host will wait for the turn, compaction, session switch or dialog to finish. The request follows that host across `/new`. A queued result does not guarantee eventual success. Check the host's notices and log for failures.
+
+`failed`, `unsupported`, and `unconfirmed` set a nonzero exit status. The CLI allows 10 seconds for acknowledgement and another minute for an accepted reload to finish. An unconfirmed request may still complete; check the session before retrying.
 
 ## Session Discovery Utilities
 

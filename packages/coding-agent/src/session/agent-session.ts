@@ -8492,9 +8492,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * `/reload` on a main session: once the agent yields, runs `reload` (which may restart extensions)
 	 * and applies the result ({@link foldHead}). New submissions wait until it is done. A call made
-	 * while one is still queued joins it, and folds if either asked to.
+	 * while one is still queued joins it, and folds if either asked to. A host may defer the
+	 * swap for a dialog or transition without holding the gate needed to finish that work.
 	 */
-	reloadAll(reload: () => Promise<ExtensionReloadResult | null | void>, keepCache = false): Promise<ReloadOutcome> {
+	reloadAll(
+		reload: () => Promise<ExtensionReloadResult | null | void>,
+		keepCache = false,
+		defer?: () => Promise<void> | undefined,
+	): Promise<ReloadOutcome> {
 		const joined = this.#queuedReload;
 		if (joined) {
 			joined.keepCache &&= keepCache;
@@ -8503,23 +8508,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const { promise, resolve, reject } = Promise.withResolvers<ReloadOutcome>();
 		const queued = { keepCache, outcome: promise };
 		this.#queuedReload = queued;
-		this.#runQueuedReload(queued, reload).then(resolve, reject);
+		this.#runQueuedReload(queued, reload, defer).then(resolve, reject);
 		return promise;
 	}
 
 	async #runQueuedReload(
 		queued: { keepCache: boolean },
 		reload: () => Promise<ExtensionReloadResult | null | void>,
+		defer?: () => Promise<void> | undefined,
 	): Promise<ReloadOutcome> {
 		const { promise: gate, resolve: open } = Promise.withResolvers<void>();
 		try {
 			// Extensions still to load would otherwise join after the reload, as a second instance.
 			await this.loadDeferredExtensions();
-			do {
+			while (true) {
 				await this.#reloadGate;
 				await this.waitForAdmittedSubmissions();
 				await this.waitForIdle();
-			} while (this.#reloadGate || this.#admittedSubmissionCount > 0 || this.isStreaming);
+				if (this.#reloadGate || this.#admittedSubmissionCount > 0 || this.isStreaming) continue;
+				// No await between the last readiness check and claiming the gate.
+				const delay = !this.#isDisposed && defer?.();
+				if (!delay) break;
+				await delay;
+			}
 			this.#reloadGate = gate;
 		} finally {
 			this.#queuedReload = undefined;

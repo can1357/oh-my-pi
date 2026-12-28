@@ -9,7 +9,9 @@ import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
 // The native local transport checks peer credentials on both ends. No TCP,
 // caller-supplied paths, session identities, commands or prompt text cross it.
 const framing = { framing: "lines", maxFrameBytes: 256 } as const;
-const timeoutMs = 10_000;
+const handshakeMs = 10_000;
+// A session_start hook alone may take 30 seconds. Bound the full swap separately.
+const completionMs = 60_000;
 const marker = /^(\d+)-([0-9a-f-]{36})\.ready$/;
 const replies = ["applied", "queued", "failed", "unsupported"] as const;
 type Reply = (typeof replies)[number];
@@ -41,7 +43,7 @@ export async function listenForSessionReload(
 	session: AgentSession,
 	reload: () => Promise<ExtensionReloadResult | null>,
 	closing: () => boolean,
-	hasDialog: () => boolean,
+	hostBusy: () => boolean,
 ): Promise<void> {
 	if (session.agentKind === "sub" || !cfgTaskCrossInstance.get(session.settings)) return;
 	try {
@@ -53,30 +55,30 @@ export async function listenForSessionReload(
 		let stopped = false;
 		const unavailable = () =>
 			stopped || session.isDisposed || closing() || !cfgTaskCrossInstance.get(session.settings);
-		// An extension can open a dialog outside a model turn. Wait outside the
-		// submission gate so the user's answer can still make progress.
-		const blocked = () => hasDialog() || session.isCompacting;
-		let waiting = false;
-		const apply = async (id: string): Promise<Reply> => {
-			const stale = () => unavailable() || session.sessionManager.getSessionId() !== id;
+		// The publication belongs to the host, not the transcript that happened
+		// to be open on receipt. A switch or a late dialog delays the same request.
+		const blocked = () =>
+			hostBusy() || session.isCompacting || session.isBackgroundCompacting || session.isSessionTransitioning;
+		const apply = async (): Promise<Reply> => {
 			try {
-				if (blocked()) {
-					waiting = true;
-					try {
-						while (blocked() && !stale()) await Bun.sleep(200);
-					} finally {
-						waiting = false;
-					}
-				}
-				if (stale()) return "failed";
-				const outcome = await session.reloadAll(async () => {
-					if (stale() || blocked()) throw new Error("Session changed or awaiting input");
-					return reload();
-				});
-				if (!stale() && !outcome.errors.length) return "applied";
-				logger.warn("Session reload did not fully apply", { errors: outcome.errors.length });
+				const outcome = await session.reloadAll(
+					async () => (unavailable() ? null : reload()),
+					true,
+					() => (!unavailable() && blocked() ? Bun.sleep(200) : undefined),
+				);
+				if (unavailable()) return "unsupported";
+				if (!outcome.errors.length) return "applied";
+				for (const { path, error } of outcome.errors) logger.warn("Session reload failed", { path, error });
+				const first = outcome.errors[0];
+				session.emitNotice(
+					"warning",
+					`Reload failed for ${path.basename(first.path)}: ${first.error}`,
+					"session-reload",
+				);
 			} catch (error) {
-				logger.warn("Session reload failed", { error: toError(error).message });
+				const message = toError(error).message;
+				logger.warn("Session reload failed", { error: message });
+				if (!unavailable()) session.emitNotice("warning", `Session reload failed: ${message}`, "session-reload");
 			}
 			return "failed";
 		};
@@ -87,7 +89,7 @@ export async function listenForSessionReload(
 			}
 			clients.add(conn);
 			let handled = false;
-			const timer = setTimeout(() => conn.destroy(), timeoutMs);
+			let timer = setTimeout(() => conn.destroy(), handshakeMs);
 			timer.unref();
 			const respond = (reply: Reply) => {
 				if (!clients.has(conn)) return;
@@ -99,11 +101,14 @@ export async function listenForSessionReload(
 					if (handled) return;
 					handled = true;
 					if (line !== `reload-v1 ${key}` || unavailable()) return respond("unsupported");
-					if (waiting) return respond("queued");
 					const queued = session.reloadWouldWait || blocked();
-					const result = apply(session.sessionManager.getSessionId());
-					if (queued) respond("queued");
-					else void result.then(respond);
+					const result = apply();
+					if (queued) return respond("queued");
+					clearTimeout(timer);
+					timer = setTimeout(() => conn.destroy(), completionMs);
+					timer.unref();
+					conn.send("accepted");
+					void result.then(respond);
 				},
 				() => {
 					clearTimeout(timer);
@@ -152,7 +157,7 @@ async function request(dir: string, name: string, pid: number): Promise<Report |
 	const key = name.slice(0, -".ready".length);
 	let conn: IpcConnection;
 	try {
-		conn = await IpcConnection.connect(ipcEndpoint(dir, key), { ...framing, timeoutMs });
+		conn = await IpcConnection.connect(ipcEndpoint(dir, key), { ...framing, timeoutMs: handshakeMs });
 	} catch (error) {
 		if (isEnoent(error) || (isFsError(error) && error.code === "ECONNREFUSED")) {
 			// A crashed process cannot reclaim this generation. Never retry a sent request.
@@ -162,9 +167,18 @@ async function request(dir: string, name: string, pid: number): Promise<Report |
 		return { pid, status: "failed" };
 	}
 	const { promise, resolve } = Promise.withResolvers<Report>();
-	const timer = setTimeout(() => conn.destroy(), timeoutMs);
+	let timer = setTimeout(() => conn.destroy(), handshakeMs);
+	let accepted = false;
 	conn.start(
-		line => resolve({ pid, status: replies.find(value => value === line) ?? "unsupported" }),
+		line => {
+			if (!accepted && line === "accepted") {
+				accepted = true;
+				clearTimeout(timer);
+				timer = setTimeout(() => conn.destroy(), completionMs);
+				return;
+			}
+			resolve({ pid, status: replies.find(value => value === line) ?? "unsupported" });
+		},
 		() => resolve({ pid, status: "unconfirmed" }),
 	);
 	conn.send(`reload-v1 ${key}`);

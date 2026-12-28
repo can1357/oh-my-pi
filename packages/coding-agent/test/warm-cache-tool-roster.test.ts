@@ -11,6 +11,8 @@ import { cfgApplyToolChangesImmediately } from "@oh-my-pi/pi-coding-agent/sessio
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { listenForSessionReload, reloadSessions } from "@oh-my-pi/pi-coding-agent/session/reload-control";
+import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
@@ -666,6 +668,33 @@ describe("tool roster changes against a warm prompt cache", () => {
 		await harness.session.prompt("second");
 
 		expect(notices(harness).at(-1)).toMatchObject({ details: { changed: ["bash"] } });
+	});
+
+	it("keeps the next wire prompt warm when a profile reload discovers a changed head", async () => {
+		await using dir = await TempDir.create("@omp-warm-reload-");
+		const restore = __saveDirsForTests();
+		try {
+			setAgentDir(dir.path());
+			const harness = await firstTurn();
+			const { session } = harness;
+			await listenForSessionReload(
+				session,
+				async () => {
+					harness.changePromptInputs();
+					return null;
+				},
+				() => false,
+				() => false,
+			);
+			expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "applied" }]);
+			expect(session.headChangeHeld).toBe(true);
+			await session.prompt("second");
+			expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
+			await session.reloadAll(async () => {});
+			expect(session.headChangeHeld).toBe(false);
+		} finally {
+			restore();
+		}
 	});
 
 	it("holds only a refresh that changes the head, and lets one changed back go", async () => {

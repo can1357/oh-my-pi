@@ -247,8 +247,15 @@ test("profile reload updates idle hosts, preserves an open question and reports 
 		expect(session.getAllToolNames()).toContain("extension_idle");
 		asking = false;
 		await applied.promise;
+		const warnings: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.level === "warning") warnings.push(event.message);
+		});
 		await Bun.write(file, "export default () => { throw new Error('broken extension'); }");
 		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "failed" }]);
+		expect(warnings.some(message => message.includes("control.ts") && message.includes("broken extension"))).toBe(
+			true,
+		);
 		expect(session.getAllToolNames()).toContain("extension_answered");
 		expect(session.messages).toEqual([]);
 		setAgentDir(dir.join("unrelated"));
@@ -257,6 +264,49 @@ test("profile reload updates idle hosts, preserves an open question and reports 
 		restore();
 	}
 }, 30_000);
+
+test("a profile reload follows the host through /new and waits for a late dialog before a joined manual reload", async () => {
+	await using dir = await TempDir.create("@omp-reload-switch-");
+	const restore = __saveDirsForTests();
+	try {
+		setAgentDir(dir.path());
+		await using host = await createTestSession(dir.path());
+		const { session } = host;
+		const original = session.sessionManager.getSessionId();
+		const swaps: string[] = [];
+		const sawDialog = Promise.withResolvers<void>();
+		let switching = true;
+		let dialog = false;
+		await listenForSessionReload(
+			session,
+			async () => {
+				swaps.push(session.sessionManager.getSessionId());
+				return null;
+			},
+			() => false,
+			() => {
+				if (dialog) sawDialog.resolve();
+				return switching || dialog;
+			},
+		);
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "queued" }]);
+		expect(await session.newSession()).toBe(true);
+		const current = session.sessionManager.getSessionId();
+		expect(current).not.toBe(original);
+		dialog = true;
+		switching = false;
+		await sawDialog.promise;
+		const manual = session.reloadAll(async () => {
+			swaps.push("duplicate");
+		});
+		expect(swaps).toEqual([]);
+		dialog = false;
+		expect((await manual).errors).toEqual([]);
+		expect(swaps).toEqual([current]);
+	} finally {
+		restore();
+	}
+}, 10_000);
 
 test("a reload during a reply waits for the agent to yield and holds new prompts until it is done", async () => {
 	await using dir = await TempDir.create("@omp-queued-reload-");
@@ -288,28 +338,44 @@ test("a reload during a reply waits for the agent to yield and holds new prompts
 		events.push(`${name} done`);
 		return result;
 	};
-	const queued = session.reloadAll(reload("first"), true);
-	// A second request joins the one still waiting.
-	const joined = session.reloadAll(reload("second"));
 	const restore = __saveDirsForTests();
+	const sawCompaction = Promise.withResolvers<void>();
+	let compacting = false;
+	Object.defineProperty(session, "isCompacting", {
+		configurable: true,
+		get() {
+			if (compacting) sawCompaction.resolve();
+			return compacting;
+		},
+	});
 	try {
 		setAgentDir(dir.path());
 		await listenForSessionReload(
 			session,
-			reload("remote"),
+			reload("first"),
 			() => false,
 			() => false,
 		);
 		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "queued" }]);
 		expect(session.getAllToolNames()).toContain("extension_v1");
+		// Compaction takes over just as the agent yields. Neither caller may
+		// lose its reload, hold up the compaction, or run the swap twice.
+		const queued = session.reloadAll(reload("manual"), true);
+		const joined = session.reloadAll(reload("second"));
+		compacting = true;
+		reply.resolve();
+		await first;
+		await sawCompaction.promise;
+		expect(events).toEqual(["reply"]);
+		compacting = false;
+		const outcome = await queued;
+		expect(outcome.errors).toEqual([]);
+		expect(await joined).toBe(outcome);
 	} finally {
+		compacting = false;
 		restore();
 		reply.resolve();
 	}
-	await first;
-	const outcome = await queued;
-	expect(outcome.errors).toEqual([]);
-	expect(await joined).toBe(outcome);
 
 	const swapping = Promise.withResolvers<void>();
 	session.yieldQueue.register<string>("reload-probe", {
