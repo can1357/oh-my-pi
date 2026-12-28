@@ -19,6 +19,7 @@
 ### Fixed
 
 - Automatic compaction with only `spotlight`, `shake` or `smolscan` no longer repeats every few steps and breaks the prompt cache: it pauses until more can be trimmed ([#24708](https://github.com/can1357/oh-my-pi/pull/24708) by [@Xytronix](https://github.com/Xytronix)).
+- Automatic compaction whose summarizer keeps failing no longer retries at every step: it warns once and pauses until there is much more to compact or the next request would not fit.
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.

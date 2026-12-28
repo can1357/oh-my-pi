@@ -183,6 +183,9 @@ export function canUseRemoteCompaction(model: Model | null | undefined, settings
 	);
 }
 
+/** A method has no model or key to run on, so trying again cannot help. */
+export class MethodUnavailableError extends Error {}
+
 /**
  * Whether `candidate` can run for `reason` on `model` under `settings` (ignoring
  * transient runtime availability like credentials or network reachability).

@@ -127,6 +127,7 @@ import {
 	HandoffTimeoutError,
 	type IdleCompactionGateDecision,
 	isCompactionMethodUsable,
+	MethodUnavailableError,
 	type PendingColdCompaction,
 	rankShakeRegionsWithSpotlight,
 	resolveCompactionMethodOrder,
@@ -224,13 +225,15 @@ const COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION: CompactionCheckResult = {
 /** Methods that only shorten history in place or quote it; none can summarize what a later cut point frees. */
 const TRIM_ONLY_METHODS: ReadonlySet<CompactionMethod> = new Set(["spotlight", "shake", "smolscan"]);
 
-/** `@smol` has no model or key to run on, so trying again cannot help. */
-class SmolscanUnavailableError extends Error {}
-
 const TRIM_ONLY_DEAD_END_WARNING =
 	"Compaction freed too little context to make progress — pausing automatic maintenance until more can be trimmed. " +
 	"The configured methods only trim history; add a summarizing method such as `soft` to compaction.methodOrder, " +
 	"run /compact, or switch to a larger-context model.";
+
+const FAILED_METHODS_WARNING =
+	"Compaction failed repeatedly — pausing automatic maintenance until there is much more to compact or the next " +
+	"request would not fit. Check the summarizing model, change compaction.methodOrder, run /compact, or switch to a " +
+	"larger-context model.";
 
 const FIXED_CONTEXT_DEAD_END_WARNING =
 	"Compaction cannot create headroom — pausing automatic maintenance. " +
@@ -608,7 +611,7 @@ function handoffSummaryFromDocument(
 	};
 }
 
-/** The last pass of a trim-only method order that had to be rescued. */
+/** The last pass of a trim-only method order that had to be rescued, or the failed pass that started a pause. */
 interface TrimOnlyRescue {
 	/** What it was measured for; a change makes a new pass worthwhile. */
 	key: string;
@@ -627,6 +630,8 @@ interface TrimOnlyPass {
 	last: TrimOnlyRescue | undefined;
 	/** An earlier method's request failed: images stay, and only the second such pass in a row starts a pause. */
 	methodFailed: boolean;
+	/** {@link SessionMaintenance.#overtakenCheck} from the start of the pass. */
+	overtaken: () => boolean;
 	/** The prompt not stored yet. */
 	pendingTokens: number;
 	/** What the next request may bill if this method frees nothing. */
@@ -923,8 +928,8 @@ export class SessionMaintenance {
 	#midTurnDeadEndPendingPrePrompt: string | null | undefined = undefined;
 	/** Set by {@link #noteTrimOnlyRescue}; {@link #trimOnlyPauseHolds} decides what it holds back. */
 	#trimOnlyRescue: TrimOnlyRescue | undefined;
-	/** {@link #trimOnlyKey} after the last trim-only pass if one of its requests failed. */
-	#trimOnlyFailure: string | undefined;
+	/** Failed passes and background runs in a row, with {@link #trimOnlyKey} after the last one. */
+	#trimOnlyFailure: { key: string; count: number } | undefined;
 	/** The array of the loop that last ended a turn or sent a request, for {@link fitPausedRequest}. */
 	#loop:
 		| { messages: AgentMessage[]; endedTurn?: { length: number; context: AgentTurnEndContext | undefined } }
@@ -944,7 +949,14 @@ export class SessionMaintenance {
 	 * compaction commits, speculation does not re-send the request and the
 	 * threshold pass falls back to the next method instead.
 	 */
-	#failedSpeculations: { key: string; methods: Set<CompactionMethod> } | undefined;
+	#failedSpeculations:
+		| {
+				key: string;
+				methods: Set<CompactionMethod>;
+				/** Those that had no key to send a request with. */
+				unavailable: Set<CompactionMethod>;
+		  }
+		| undefined;
 	#skipPostTurnMaintenanceAssistantTimestamp: number | undefined;
 	/**
 	 * Consecutive no-progress `response.incomplete` (length-stop) recoveries in
@@ -3056,10 +3068,7 @@ export class SessionMaintenance {
 		}
 		const model = this.#model;
 		if (!model) return;
-		const method = resolveSpeculationMethod(model, settings, {
-			failed: this.#failedSpeculationMethods(model),
-			spotlightAvailable: this.#isSpotlightAvailable(),
-		});
+		const method = this.#speculationMethod(model, settings);
 		if (!method) return;
 		this.#startSpeculationRun(contextTokens, method);
 	}
@@ -3079,6 +3088,7 @@ export class SessionMaintenance {
 		};
 		// Keyed now: the session can switch before the run settles.
 		const key = model && this.#speculationKey(model);
+		const overtaken = this.#overtakenCheck();
 		this.#speculation = run;
 		this.#host.onSpeculationChange?.();
 		run.promise = this.#runSpeculation(run, method, contextTokens).catch(error => {
@@ -3109,9 +3119,30 @@ export class SessionMaintenance {
 						AIError.classify(error instanceof NativeCompactionError ? error.cause : error, model.api),
 					))
 			) {
-				if (this.#failedSpeculations?.key !== key) this.#failedSpeculations = { key, methods: new Set() };
+				if (this.#failedSpeculations?.key !== key) {
+					this.#failedSpeculations = { key, methods: new Set(), unavailable: new Set() };
+				}
 				this.#failedSpeculations.methods.add(method);
+				if (error instanceof MethodUnavailableError) this.#failedSpeculations.unavailable.add(method);
 			}
+			// A pass that waited for this run counts the failure with its own result.
+			if (controller.signal.aborted || this.isCompacting || error instanceof MethodUnavailableError) return;
+			const liveModel = this.#model;
+			if (!liveModel || overtaken()) return;
+			const settings = this.#compactionSettings;
+			if (settings.midTurnEnabled === false) return;
+			if (this.#failedSpeculationMethods(liveModel).has(method)) {
+				// Passes skip the method while a later one can run, and each that does counts the failure.
+				const order = resolveCompactionMethodOrder(settings.methodOrder);
+				const later = order.slice(order.indexOf(method) + 1);
+				const availability = this.#availability();
+				if (
+					later.some(next => isCompactionMethodUsable(next, "threshold", liveModel, settings, false, availability))
+				)
+					return;
+			}
+			if (this.#trimOnlyFailure?.key !== this.#trimOnlyKey()) this.#trimOnlyFailure = undefined;
+			this.#noteTrimOnlyFailure(true);
 		});
 		return run;
 	}
@@ -3132,14 +3163,7 @@ export class SessionMaintenance {
 		const model = this.#model;
 		if (!model) return undefined;
 		const methodOrder = resolveCompactionMethodOrder(settings.methodOrder).filter(method => method !== "soft");
-		const method = resolveSpeculationMethod(
-			model,
-			{ ...settings, methodOrder },
-			{
-				failed: this.#failedSpeculationMethods(model),
-				spotlightAvailable: this.#isSpotlightAvailable(),
-			},
-		);
+		const method = this.#speculationMethod(model, { ...settings, methodOrder });
 		return method === "soft" ? undefined : method;
 	}
 
@@ -3193,6 +3217,16 @@ export class SessionMaintenance {
 		return failed?.key === this.#speculationKey(model) ? failed.methods : NO_METHODS;
 	}
 
+	/** The method to run in the background now: none after two failures in a row, so that only a pass tries again. */
+	#speculationMethod(model: Model, settings: CompactionSettings): "remote" | "handoff" | "soft" | undefined {
+		const failure = this.#trimOnlyFailure;
+		if (failure && failure.count > 1 && failure.key === this.#trimOnlyKey()) return undefined;
+		return resolveSpeculationMethod(model, settings, {
+			failed: this.#failedSpeculationMethods(model),
+			spotlightAvailable: this.#isSpotlightAvailable(),
+		});
+	}
+
 	/**
 	 * Grace band above the compaction threshold: when a single turn jumps past
 	 * the threshold before the background speculation armed (or even started),
@@ -3220,10 +3254,7 @@ export class SessionMaintenance {
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return false;
 		const model = this.#model;
 		if (!model) return false;
-		const method = resolveSpeculationMethod(model, settings, {
-			failed: this.#failedSpeculationMethods(model),
-			spotlightAvailable: this.#isSpotlightAvailable(),
-		});
+		const method = this.#speculationMethod(model, settings);
 		if (!method) return false;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
 		const graceCapTokens = Math.min(
@@ -3356,6 +3387,7 @@ export class SessionMaintenance {
 		}
 		if (signal.aborted || this.#speculation !== run) return;
 		run.armed = armed;
+		this.forgetTrimOnlyPasses();
 		this.#host.onSpeculationChange?.();
 		logger.debug("Speculative compaction armed", {
 			method,
@@ -4400,6 +4432,7 @@ export class SessionMaintenance {
 		}
 
 		const messagesBefore = activeMessages.length;
+		const failureBefore = this.#trimOnlyFailure;
 		const result = await this.runAutoCompaction("threshold", false, {
 			autoContinue: false,
 			suppressContinuation: true,
@@ -4410,8 +4443,9 @@ export class SessionMaintenance {
 			detachPostCommit: true,
 		});
 		// A trim-only pause is checked at every step instead: a new cut point gives those methods nothing to work with.
-		// So is a trim-only pass with a failed request: the next one either gets through or starts the pause.
-		if (result.automaticContinuationBlocked && !this.#trimOnlyRescue?.paused && !this.#trimOnlyFailure) {
+		// So is a pass with a failed request: the next one either gets through or starts the pause.
+		const failed = this.#trimOnlyFailure !== undefined && this.#trimOnlyFailure !== failureBefore;
+		if (result.automaticContinuationBlocked && !this.#trimOnlyRescue?.paused && !failed) {
 			const deadEndFirstKeptId = model
 				? (prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
 						?.firstKeptEntryId ?? null)
@@ -5277,6 +5311,7 @@ export class SessionMaintenance {
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
 		let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
+		let requested = false;
 		const compactionJournal = this.#journalCompaction(method);
 		const journal: CompletionJournal | undefined =
 			onAttempt === undefined
@@ -5289,6 +5324,7 @@ export class SessionMaintenance {
 		for (const candidate of candidates) {
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 			if (!apiKey) continue;
+			requested = true;
 			throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
 
 			try {
@@ -5336,7 +5372,8 @@ export class SessionMaintenance {
 		}
 
 		if (nativeCompactionFailure) throw nativeCompactionFailure.error;
-		throw this.#buildCompactionAuthError();
+		const authError = this.#buildCompactionAuthError();
+		throw requested ? authError : new MethodUnavailableError(authError.message);
 	}
 
 	/** compact() options shared by the manual and auto summarization calls on `candidate`. */
@@ -6347,32 +6384,34 @@ export class SessionMaintenance {
 		const model = this.#model;
 		const threshold = resolveThresholdTokens(model?.contextWindow ?? 0, settings);
 		const compaction = this.#host.sessionManager.getLatestCompaction()?.id;
-		const methods = this.#usableTrimMethods();
+		const methods = this.#usableMethods();
 		return JSON.stringify([this.#host.sessionId(), model?.provider, model?.id, threshold, methods, compaction]);
 	}
 
-	/** The configured trim-only methods that can run now, `smolscan` only with a model behind `@smol`. */
-	#usableTrimMethods(): CompactionMethod[] {
+	/** The configured methods that can run now, `smolscan` only with a model behind `@smol`. */
+	#usableMethods(): CompactionMethod[] {
+		const settings = this.#compactionSettings;
 		const available = this.#host.modelRegistry.getAvailable();
-		return resolveCompactionMethodOrder(this.#compactionSettings.methodOrder).filter(method =>
+		return resolveCompactionMethodOrder(settings.methodOrder).filter(method =>
 			method === "smolscan"
 				? resolveRoleModelFull(this.#host.settings, "smol", available, this.#model).model !== undefined
-				: method === "shake" || (method === "spotlight" && this.#isSpotlightAvailable()),
+				: isCompactionMethodUsable(method, "threshold", this.#model, settings, false, this.#availability()),
 		);
 	}
 
 	/**
-	 * What a trim-only pass could remove from the history the model has read: every turn before the newest one with
-	 * `smolscan`, and elsewhere the text `spotlight` or `shake` may elide. Results after the last reply do not
-	 * count: removing those only makes the model ask for them again.
+	 * What a pass could remove from the history the model has read: all of it with a summarizing method, every turn
+	 * before the newest one with `smolscan`, and elsewhere the text `spotlight` or `shake` may elide. Results after the
+	 * last reply do not count: removing those only makes the model ask for them again.
 	 */
 	#trimmableTokens(): number {
 		const branch = this.#host.sessionManager.getModelBranch();
-		const methods = this.#usableTrimMethods();
+		const methods = this.#usableMethods();
+		const summarizes = methods.some(method => !TRIM_ONLY_METHODS.has(method));
 		const lastReply = branch.findLastIndex(entry => entry.type === "message" && isReadingReply(entry.message));
 		let tokens = 0;
 		let turnStart = 0;
-		if (methods.includes("smolscan")) {
+		if (summarizes || methods.includes("smolscan")) {
 			const boundaryId = this.#readBoundaryId(branch);
 			const start = Math.max(
 				branch.findIndex(({ id }) => id === boundaryId),
@@ -6380,10 +6419,12 @@ export class SessionMaintenance {
 			);
 			// `smolscan` replaces whole turns, so one that holds an unread result does not count either.
 			const unread = this.#firstUnreadResult(branch);
-			turnStart = branch.findLastIndex(
-				(entry, index) =>
-					(unread < 0 || index < unread) && entry.type === "message" && entry.message.role === "user",
-			);
+			turnStart = summarizes
+				? lastReply + 1
+				: branch.findLastIndex(
+						(entry, index) =>
+							(unread < 0 || index < unread) && entry.type === "message" && entry.message.role === "user",
+					);
 			for (let index = start; index < Math.min(turnStart, lastReply + 1); index++) {
 				tokens += estimateShakeEntryTokens(branch[index]!, this.#tokenizer);
 			}
@@ -6509,12 +6550,44 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * A Spotlight or `@smol` request failed and context is still too large. The next pass may retry it, but a second
-	 * failure in a row starts a pause, and one during a pause makes it wait for new growth. Images stay either way.
+	 * A pass failed, or a method's request in one that left context too large. The next pass may retry it, but a second
+	 * failure in a row starts a pause, and one during a pause makes it wait for new growth. Images stay either way. A
+	 * failed `background` run counts too, but only a pass starts the pause.
 	 */
-	#noteTrimOnlyFailure(): void {
-		if (this.#trimOnlyRescue?.paused || this.#trimOnlyFailure) this.#noteTrimOnlyRescue(true);
-		this.#trimOnlyFailure = this.#trimOnlyKey();
+	#noteTrimOnlyFailure(background = false): void {
+		const count = (this.#trimOnlyFailure?.count ?? 0) + 1;
+		if (!background && (this.#trimOnlyRescue?.paused || count > 1)) this.#noteTrimOnlyRescue(true);
+		this.#trimOnlyFailure = { key: this.#trimOnlyKey(), count };
+	}
+
+	/**
+	 * Returns whether the model, session, branch, trigger or configured method order has changed since this call. What a
+	 * pass found out says nothing about the ones it did not start on: a pause would hold back what is active now. A
+	 * method that becomes unavailable meanwhile is no such change.
+	 */
+	#overtakenCheck(): () => boolean {
+		const manager = this.#host.sessionManager;
+		const model = this.#model;
+		const sessionId = this.#host.sessionId();
+		const navigation = manager.branchNavigationRevision;
+		const configured = () => {
+			const settings = this.#compactionSettings;
+			const threshold = resolveThresholdTokens(this.#model?.contextWindow ?? 0, settings);
+			return `${threshold} ${resolveCompactionMethodOrder(settings.methodOrder)}`;
+		};
+		const configuredBefore = configured();
+		return () =>
+			configured() !== configuredBefore ||
+			!routedModelsAreEqual(this.#model, model) ||
+			this.#host.sessionId() !== sessionId ||
+			manager.branchNavigationRevision !== navigation;
+	}
+
+	/** Count a threshold pass that failed, and show `warning` if that starts a pause. */
+	#noteFailedPass(warning: string): void {
+		const wasPaused = this.#trimOnlyRescue?.paused;
+		this.#noteTrimOnlyFailure();
+		if (this.#trimOnlyRescue?.paused && !wasPaused) this.#host.emitNotice("warning", warning, "compaction");
 	}
 
 	/**
@@ -6530,9 +6603,6 @@ export class SessionMaintenance {
 		continuation: CompactionContinuationOptions,
 	): Promise<CompactionCheckResult> {
 		const { last } = pass;
-		const model = this.#model;
-		const sessionId = this.#host.sessionId();
-		const navigation = this.#host.sessionManager.branchNavigationRevision;
 		const manager = this.#host.sessionManager;
 		const compactionBefore = manager.getLatestCompaction();
 		const archive = snapcompact.getPreservedArchive(compactionBefore?.preserveData);
@@ -6569,13 +6639,8 @@ export class SessionMaintenance {
 			const latest = manager.getLatestCompaction();
 			const rebuilt = latest && latest.id !== compactionBefore?.id ? latest : undefined;
 			const rewritten = rebuilt !== undefined || stored() < storedBefore;
-			// A cancelled rescue says nothing about what the methods can still do, nor does one that a switch of the
-			// model, session or branch overtook: its pause would hold back what is active now.
-			const cancelled =
-				controller.signal.aborted ||
-				!routedModelsAreEqual(this.#model, model) ||
-				this.#host.sessionId() !== sessionId ||
-				manager.branchNavigationRevision !== navigation;
+			// A cancelled rescue says nothing about what the methods can still do.
+			const cancelled = controller.signal.aborted || pass.overtaken();
 			const repeated = last !== undefined && !last.helped;
 			if (!cancelled) this.#noteTrimOnlyRescue(!recovered || repeated);
 			if (announced) {
@@ -7444,6 +7509,8 @@ export class SessionMaintenance {
 			methodFailed?: boolean;
 			/** A usable smolscan inspected the history but could not compact it. */
 			smolscanTried?: boolean;
+			/** {@link #overtakenCheck} from the start of the pass; set when it moves on to its next method. */
+			overtaken?: () => boolean;
 			/** What the next request may bill; defaults to the trigger figure. */
 			nextRequestTokens?: number;
 			/**
@@ -7517,29 +7584,32 @@ export class SessionMaintenance {
 			);
 		const laterMethodUsable = (index: number, skip?: CompactionMethod) =>
 			methods.slice(index + 1).some(next => next !== skip && usable(next));
-		// Without the mid-turn check a paused session could not trim before a long turn fills the window. Subagents
+		// Without the mid-turn check a paused session could not compact before a long turn fills the window. Subagents
 		// have it whatever the user set: their own settings turn it on.
-		const trimOnly =
-			reason === "threshold" &&
-			compactionSettings.midTurnEnabled !== false &&
-			!methods.some(candidate => !TRIM_ONLY_METHODS.has(candidate) && usable(candidate));
+		const canPause = reason === "threshold" && compactionSettings.midTurnEnabled !== false;
+		const trimOnly = canPause && !methods.some(candidate => !TRIM_ONLY_METHODS.has(candidate) && usable(candidate));
 		const contextTokens = options.triggerContextTokens ?? this.#estimateStoredContextTokens();
 		const nextRequestTokens = options.nextRequestTokens ?? contextTokens;
-		if (reason === "threshold" && !options.methodIndex) {
-			if (!trimOnly) this.forgetTrimOnlyPasses();
-			else if (this.#trimOnlyPauseHolds(nextRequestTokens)) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
-			else if (this.#trimOnlyFailure && this.#trimOnlyFailure !== this.#trimOnlyKey()) {
+		if (reason === "threshold" && !options.methodIndex && !options.bridgeSpeculation) {
+			if (!canPause) this.forgetTrimOnlyPasses();
+			else if (this.#trimOnlyPauseHolds(nextRequestTokens)) {
+				// A failing summarizer does not stop the session from continuing, paused or not.
+				return trimOnly ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
+			} else if (this.#trimOnlyFailure && this.#trimOnlyFailure.key !== this.#trimOnlyKey()) {
 				this.#trimOnlyFailure = undefined;
 			}
 		}
+		const overtaken = options.overtaken ?? this.#overtakenCheck();
 		const trimOnlyPass: TrimOnlyPass | undefined = trimOnly
 			? {
 					last: this.#trimOnlyRescue,
 					methodFailed: options.methodFailed === true,
+					overtaken,
 					pendingTokens: options.pendingContextTokens ?? 0,
 					nextRequestTokens,
 				}
 			: undefined;
+		let methodFailed = options.methodFailed === true;
 		const generation = this.#host.promptGeneration();
 		const terminalTextAnswer =
 			options.terminalTextAnswer ?? isTerminalTextAssistantAnswer(this.#host.findLastAssistantMessage());
@@ -7561,6 +7631,7 @@ export class SessionMaintenance {
 			// Re-sending a request that just failed for good only delays the
 			// fallback. Skip it while a later method can still run.
 			if (liveModel && this.#failedSpeculationMethods(liveModel).has(candidate) && laterMethodUsable(index)) {
+				methodFailed ||= !this.#failedSpeculations?.unavailable.has(candidate);
 				logger.debug("Skipping compaction method after a failed speculative attempt", {
 					method: candidate,
 					model: `${liveModel.provider}/${liveModel.id}`,
@@ -7606,11 +7677,10 @@ export class SessionMaintenance {
 		}
 
 		if (!method) {
-			if (startIndex > 0 && trimOnlyPass?.methodFailed) {
-				this.#noteTrimOnlyFailure();
-				if (this.#trimOnlyRescue?.paused && !trimOnlyPass.last?.paused) {
-					this.#host.emitNotice("warning", TRIM_ONLY_DEAD_END_WARNING, "compaction");
-				}
+			if (startIndex > 0 && canPause && methodFailed) {
+				// Nor may it block the active model: the mid-turn check would take that for a dead end.
+				if (overtaken()) return COMPACTION_CHECK_NONE;
+				this.#noteFailedPass(trimOnly ? TRIM_ONLY_DEAD_END_WARNING : FAILED_METHODS_WARNING);
 				return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 			}
 			if (trimOnlyPass && (options.fallbackFromShake || options.smolscanTried)) {
@@ -7681,7 +7751,8 @@ export class SessionMaintenance {
 				methodIndex: methodIndex + 1,
 				fallbackFromShake: fallbackFromShake || inlineShake !== undefined,
 				smolscanTried: options.smolscanTried || smolscanTried,
-				methodFailed: options.methodFailed || failed,
+				methodFailed: methodFailed || failed,
+				overtaken,
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
 			});
 
@@ -7704,6 +7775,12 @@ export class SessionMaintenance {
 				options.fallbackFromMethod,
 				trimOnlyPass,
 			);
+			if (outcome === "failed") {
+				if (trimOnly || laterMethodUsable(methodIndex)) return await tryNextMethod(0, true);
+				// Like a failed summary, an error in the last method does not stop the session from continuing.
+				if (canPause && !overtaken()) this.#noteFailedPass(FAILED_METHODS_WARNING);
+				return COMPACTION_CHECK_NONE;
+			}
 			if (!("tokensFreed" in outcome)) return outcome;
 			return await tryNextMethod(outcome.tokensFreed, outcome.failed);
 		}
@@ -7816,7 +7893,7 @@ export class SessionMaintenance {
 						},
 						options.detachPostCommit === true,
 					);
-					return await tryNextMethod();
+					return await tryNextMethod(0, !this.#failedSpeculations?.unavailable.has(method));
 				}
 			}
 			if (armedSpec) {
@@ -8138,7 +8215,7 @@ export class SessionMaintenance {
 						},
 						options.detachPostCommit === true,
 					);
-					return await tryNextMethod();
+					return await tryNextMethod(0, true);
 				}
 			}
 
@@ -8583,7 +8660,7 @@ export class SessionMaintenance {
 					if (lastError) {
 						throw lastError;
 					}
-					throw new Error("Compaction failed: no available model");
+					throw new MethodUnavailableError("Compaction failed: no available model");
 				}
 
 				summary = compactResult.summary;
@@ -8651,6 +8728,8 @@ export class SessionMaintenance {
 				if (laterUsable) {
 					return await tryNextMethod();
 				}
+				// The request worked: the dead-end guard takes over from here.
+				this.forgetTrimOnlyPasses();
 				return reason === "threshold" ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
 			}
 			if (projectedAfter < candidateTokensBefore) {
@@ -8708,6 +8787,7 @@ export class SessionMaintenance {
 					: reason === "incomplete"
 						? `Incomplete response recovery failed: ${errorMessage}`
 						: `Auto-compaction failed: ${errorMessage}`;
+			methodFailed ||= !(error instanceof MethodUnavailableError);
 			if (!compactionCommitted && methodIndex + 1 < methods.length) {
 				logger.warn("Automatic compaction method failed; trying next preference", {
 					method,
@@ -8737,6 +8817,9 @@ export class SessionMaintenance {
 				},
 				options.detachPostCommit === true,
 			);
+			if (canPause && !bridgeSpec && !compactionCommitted && methodFailed && !overtaken()) {
+				this.#noteFailedPass(FAILED_METHODS_WARNING);
+			}
 		} finally {
 			if (this.#autoCompactionAbortController === autoCompactionAbortController) {
 				this.#autoCompactionAbortController = undefined;
@@ -8798,6 +8881,7 @@ export class SessionMaintenance {
 
 		args.onCommitted();
 		const { trimOnly } = args;
+		if (!trimOnly) this.forgetTrimOnlyPasses();
 		const storedBefore = trimOnly ? this.#estimateStoredContextTokens() : 0;
 		const savedCompactionEntry = await this.#commitCompactionEntry({
 			summary: args.summary,
@@ -8885,7 +8969,7 @@ export class SessionMaintenance {
 			const pendingTokens = this.#archiveTextPendingTokens(args.pendingContextTokens);
 			hasHeadroom = this.#compactionCreatedHeadroom(pendingTokens);
 			if (!hasHeadroom && trimOnly?.methodFailed) {
-				this.#noteTrimOnlyFailure();
+				if (!trimOnly.overtaken()) this.#noteTrimOnlyFailure();
 			} else if (!hasHeadroom) {
 				rescueRan = true;
 				// The first rescue after a commit may trim everything, as without a trim-only order.
@@ -8898,14 +8982,14 @@ export class SessionMaintenance {
 					pendingTokens,
 					hasProgress: () => this.#compactionCreatedHeadroom(pendingTokens),
 				});
-				if (trimOnly && !autoCompactionSignal.aborted) {
+				if (trimOnly && !autoCompactionSignal.aborted && !trimOnly.overtaken()) {
 					const { last } = trimOnly;
 					const repeated = last !== undefined && !last.helped;
 					this.#noteTrimOnlyRescue(!hasHeadroom || repeated);
 					hasHeadroom &&= !repeated || last.paused;
 				}
 			}
-			if (!hasHeadroom) {
+			if (!hasHeadroom && !trimOnly?.overtaken()) {
 				noProgressDeadEnd = true;
 			}
 		}
@@ -9010,12 +9094,12 @@ export class SessionMaintenance {
 		const resolved = resolveRoleModelFull(this.#host.settings, "smol", available, activeModel);
 		const smolModel = resolved.model;
 		if (!smolModel) {
-			throw new SmolscanUnavailableError("smolscan requires a configured @smol model");
+			throw new MethodUnavailableError("smolscan requires a configured @smol model");
 		}
 		const sessionId = this.#host.sessionId();
 		const apiKey = await this.#host.modelRegistry.getApiKey(smolModel, sessionId);
 		if (!apiKey) {
-			throw new SmolscanUnavailableError(`smolscan: no API key available for ${smolModel.provider}/${smolModel.id}`);
+			throw new MethodUnavailableError(`smolscan: no API key available for ${smolModel.provider}/${smolModel.id}`);
 		}
 		const journal = journalCompletion(this.#host.sessionManager, {
 			purpose: "compaction:smolscan",
@@ -9146,7 +9230,7 @@ export class SessionMaintenance {
 				},
 				detachPostCommit,
 			);
-			return error instanceof SmolscanUnavailableError ? "unavailable" : "failed";
+			return error instanceof MethodUnavailableError ? "unavailable" : "failed";
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;
@@ -9168,7 +9252,7 @@ export class SessionMaintenance {
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
 		trimOnly?: TrimOnlyPass,
-	): Promise<CompactionCheckResult | { tokensFreed: number; failed?: boolean }> {
+	): Promise<CompactionCheckResult | { tokensFreed: number; failed?: boolean } | "failed"> {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
@@ -9353,7 +9437,7 @@ export class SessionMaintenance {
 				},
 				detachPostCommit,
 			);
-			if (trimOnly && !(error instanceof CompactionCancelledError)) return { tokensFreed: 0, failed: true };
+			if (reason === "threshold" && !(error instanceof CompactionCancelledError)) return "failed";
 			// Overflow still needs recovery even if shake threw.
 			return reason === "overflow" ? { tokensFreed: 0 } : COMPACTION_CHECK_NONE;
 		} finally {

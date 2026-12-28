@@ -32,6 +32,7 @@ import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { cfgCompactionHandoffSaveToDisk, cfgCompactionHandoffTimeoutSeconds } from "../context-settings";
 import { journalCompletion } from "../model-usage-journal";
 import type { SessionManager } from "../session-manager";
+import { MethodUnavailableError } from "./registry";
 
 function createHandoffFileName(date = new Date()): string {
 	const fileTimestamp = date.toISOString().replace(/[:.]/g, "-");
@@ -142,7 +143,7 @@ export class SessionHandoff {
 				usageOnly: true,
 			});
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
-			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
+			if (!apiKey) throw new MethodUnavailableError(`No API key for ${model.provider}`);
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
 			// The live system prompt and request shaping, as the main turn sends them: the handoff is one
 			// more turn over the same prefix.

@@ -27,6 +27,7 @@ import {
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
 	cfgCompactionRemoteEndpoint,
+	cfgCompactionThresholdTokens,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
 const CONTEXT_WINDOW = 100_000;
@@ -914,6 +915,35 @@ describe("async speculative compaction", () => {
 		expect(compactSpy).toHaveBeenCalledTimes(2);
 	});
 
+	it.each([
+		{ methodOrder: ["remote"], passes: 1 },
+		{ methodOrder: ["handoff"], passes: 1 },
+		// Passes skip the failed method for the next one, so only they count.
+		{ methodOrder: ["remote", "soft"], passes: 2 },
+	] as const)(
+		"pauses after $passes failed passes once a background run failed for good: $methodOrder",
+		async ({ methodOrder, passes }) => {
+			useModel("anthropic", "claude-sonnet-4-6");
+			const request = vi.fn(async (): Promise<never> => {
+				throw LENGTH_FAILURE();
+			});
+			vi.spyOn(compactionModule, "compact").mockImplementation(request);
+			maintenance = createMaintenance({ methodOrder: [...methodOrder], generateHandoffDocument: request });
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await maintenance.speculationCompletion();
+			expect(request).toHaveBeenCalledTimes(1);
+
+			let sent = 1;
+			for (let pass = 0; pass < passes; pass++) {
+				await runThreshold(THRESHOLD + 8_192);
+				expect(request.mock.calls.length).toBeGreaterThan(sent);
+				sent = request.mock.calls.length;
+			}
+			await runThreshold(THRESHOLD + 8_192);
+			expect(request).toHaveBeenCalledTimes(sent);
+		},
+	);
+
 	const REMOTE_ENDPOINT = "https://compaction.example.test/openai/v1/chat/completions";
 
 	/** Remote endpoint answers `status`; returns the endpoint request count and the handoff spy. */
@@ -1419,6 +1449,57 @@ describe("async speculative compaction", () => {
 			expect(compactSpy).toHaveBeenCalledTimes(2);
 			expect(lastCompaction()?.summary).toBe("summary 2");
 			expect(events).toEqual(["auto_compaction_start", "auto_compaction_end"]);
+		});
+
+		it.each(["unchanged", "methods", "trigger"] as const)(
+			"counts a failed background run only for the settings it started under: %s",
+			async change => {
+				maintenance = createMaintenance({ methodOrder: ["soft"] });
+				const held = gate();
+				const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async () => {
+					if (compactSpy.mock.calls.length === 1) await held.hold();
+					throw new Error("400 bad request");
+				});
+				maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+				await held.started;
+				if (change === "methods") cfgCompactionMethodOrder.override(maintenanceSettings, ["soft", "handoff"]);
+				if (change === "trigger") cfgCompactionThresholdTokens.override(maintenanceSettings, THRESHOLD - 1_000);
+				held.release();
+				await maintenance.speculationCompletion();
+
+				const passes = change === "unchanged" ? 1 : 2;
+				for (let pass = 0; pass < passes; pass++) {
+					const sent = compactSpy.mock.calls.length;
+					await runThreshold(THRESHOLD + 8_192);
+					expect(compactSpy.mock.calls.length).toBeGreaterThan(sent);
+				}
+				const sent = compactSpy.mock.calls.length;
+				await runThreshold(THRESHOLD + 8_192);
+				expect(compactSpy).toHaveBeenCalledTimes(sent);
+			},
+		);
+
+		it("counts an awaited speculation and the pass that waited for it as one failure", async () => {
+			maintenance = createMaintenance({ methodOrder: ["soft"] });
+			const held = gate();
+			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async () => {
+				if (compactSpy.mock.calls.length === 1) await held.hold();
+				throw new Error("400 bad request");
+			});
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+			const pendingThreshold = runThreshold(THRESHOLD + 8_192);
+			for (let i = 0; i < 10 && !maintenance.isCompacting; i++) await Promise.resolve();
+			held.release();
+			await pendingThreshold;
+
+			// The second failure starts the pause, so only the pass after it sends nothing.
+			const afterFirst = compactSpy.mock.calls.length;
+			await runThreshold(THRESHOLD + 8_192);
+			const afterSecond = compactSpy.mock.calls.length;
+			expect(afterSecond).toBeGreaterThan(afterFirst);
+			await runThreshold(THRESHOLD + 8_192);
+			expect(compactSpy).toHaveBeenCalledTimes(afterSecond);
 		});
 
 		it("falls back to blocking compaction when an awaited speculation arms with an oversized summary", async () => {

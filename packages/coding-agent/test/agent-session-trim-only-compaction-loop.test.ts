@@ -5,7 +5,10 @@ import * as ai from "@oh-my-pi/pi-ai";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
-import { cfgCompactionMethodOrder } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import {
+	cfgCompactionMethodOrder,
+	cfgCompactionThresholdTokens,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -18,6 +21,7 @@ import { assistantMessage, stubTool, toolCallResponse, useSessionHarness } from 
 const TRIGGER = 230_000;
 const BAND = TRIGGER * 0.8;
 const WARNING = "Compaction freed too little context to make progress";
+const FAILED_WARNING = "Compaction failed repeatedly";
 const OVERFLOW = "prompt is too long: 450000 tokens > 400000 maximum";
 
 /** A 1440x900 PNG header; the counter reads its size, `id` makes the data unique. */
@@ -78,6 +82,10 @@ interface Scenario {
 	trigger?: number;
 	/** `compaction.midTurnEnabled` as the user set it. */
 	midTurn?: boolean;
+	/** `compaction.asyncEnabled` as the user set it. */
+	async?: boolean;
+	/** Retries per summary request; none by default. */
+	retries?: number;
 	/** Runs on the settings a subagent derives from the user's. */
 	subagent?: boolean;
 	/** Lines of the system prompt, about 3 tokens each. */
@@ -263,6 +271,12 @@ describe("trim-only compaction that cannot free enough", () => {
 			"compaction.thresholdTokens": trigger,
 			"compaction.midTurnEnabled": scenario.midTurn ?? true,
 			"compaction.idleEnabled": false,
+			"compaction.asyncEnabled": scenario.async ?? true,
+			...(scenario.retries && {
+				"retry.enabled": true,
+				"retry.maxRetries": scenario.retries,
+				"retry.baseDelayMs": 1,
+			}),
 			"compaction.autoContinue": false,
 			"spotlight.experiment.enabled": true,
 			"todo.enabled": false,
@@ -1251,9 +1265,9 @@ describe("trim-only compaction that cannot free enough", () => {
 		expect(state.warnings).toEqual([expect.stringContaining(WARNING)]);
 		cfgCompactionMethodOrder.override(state.settings, ["spotlight", "handoff"]);
 		await state.session.prompt("second");
-		// Before the prompt, at the first tool step and at the turn end, not at every step.
+		// Before the prompt and at the first tool step; the second failure in a row pauses.
 		expect(state.requests).toHaveLength(8);
-		expect(handoff).toHaveBeenCalledTimes(3);
+		expect(handoff).toHaveBeenCalledTimes(2);
 	});
 
 	it.each([
@@ -1328,6 +1342,30 @@ describe("trim-only compaction that cannot free enough", () => {
 		await state.session.prompt("go on");
 		expect(state.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
 		expect(state.requests[0]!.images).toEqual(state.seeded);
+		expect(state.warnings).toEqual([]);
+	});
+
+	it("does not count a failed Spotlight request against a model selected while smolscan runs", async () => {
+		const state = start({
+			methodOrder: ["spotlight", "smolscan"],
+			earlierTurn: true,
+			smol: true,
+			seededReads: 6,
+			imageTokens: 186_000,
+			calls: [],
+		});
+		vi.mocked(SpotlightClient.prototype.rank).mockRejectedValue(new SpotlightError("timed out", 0, "timeout"));
+		const next = createMockModel({ id: "next-model", contextWindow: 400_000, handler: () => ({ content: ["ok"] }) });
+		vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
+			if (state.session.model?.id === next.id) throw new Error("400 bad");
+			await state.session.setModelTemporary(next);
+			return assistantMessage("nothing to keep");
+		});
+		await state.session.prompt("go on");
+		expect(state.session.model?.id).toBe("next-model");
+		expect(state.sessionManager.getLatestCompaction()?.method).toBe("smolscan");
+		// The new model had one failed pass of its own, after its reply.
+		expect(state.passes).toHaveLength(4);
 		expect(state.warnings).toEqual([]);
 	});
 
@@ -1623,5 +1661,287 @@ describe("trim-only compaction that cannot free enough", () => {
 		expect(state.rewrites()).toEqual([]);
 		expect(state.requests[0]!.input).toBeLessThan(BAND);
 		expect(state.warnings).toEqual([]);
+	});
+
+	describe("with a summarizer that fails", () => {
+		/** Start a session whose summary requests in automatic pass `n` (from 1) fail if `fails(n)`. */
+		function startFailing(scenario: Scenario, fails: (pass: number) => boolean = () => true, message = "400 bad") {
+			const summarizer = { passes: 0, committed: 0, manual: false };
+			const compact = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+				if (!summarizer.manual && fails(summarizer.passes)) throw new Error(message);
+				return {
+					summary: "pages checked",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				};
+			});
+			const state = start({ async: false, earlierTurn: true, ...scenario });
+			state.session.subscribe(event => {
+				if (event.type === "auto_compaction_start") summarizer.passes++;
+				if (event.type === "auto_compaction_end" && event.result) summarizer.committed++;
+			});
+			return { state, compact, summarizer };
+		}
+
+		it.each(
+			[false, true].flatMap(subagent =>
+				[false, true].flatMap(async => (["steps", "turns"] as const).map(across => ({ subagent, async, across }))),
+			),
+		)("warns once and pauses across $across: subagent $subagent, async $async", async ({ across, ...scenario }) => {
+			const { state, compact } = startFailing({
+				...scenario,
+				methodOrder: ["spotlight", "soft"],
+				calls:
+					across === "steps"
+						? repeat("read", 12)
+						: Array.from({ length: 12 }, (_, i) => (i % 2 ? "answer" : "read")),
+				readLines: 300,
+			});
+			if (across === "steps") await state.session.prompt("go on");
+			else for (let turn = 0; turn < 6; turn++) await state.session.prompt(`question ${turn}`);
+			expect(state.requests).toHaveLength(across === "steps" ? 13 : 12);
+			expect(state.passes).toHaveLength(2);
+			// Two passes, each with the session's model and one fallback.
+			expect(compact).toHaveBeenCalledTimes(4);
+			expect(state.rewrites()).toEqual([]);
+			expect(state.warnings).toEqual([expect.stringContaining(FAILED_WARNING)]);
+		});
+
+		it.each([{ midTurn: true }, { midTurn: false }])(
+			"summarizes when Spotlight throws an unexpected error: midTurn $midTurn",
+			async ({ midTurn }) => {
+				const { state, summarizer } = startFailing(
+					{ methodOrder: ["spotlight", "soft"], midTurn, seededReads: 6, imageTokens: 224_000, calls: ["read"] },
+					() => false,
+				);
+				vi.mocked(SpotlightClient.prototype.rank).mockRejectedValue(new Error("socket closed"));
+				await state.session.prompt("go on");
+				expect(summarizer.committed).toBe(1);
+				expect(state.requests[0]!.input).toBeLessThan(BAND);
+				expect(state.warnings).toEqual([]);
+			},
+		);
+
+		it.each([{ methodOrder: ["spotlight", "soft"] }, { methodOrder: ["soft", "spotlight"] }] as const)(
+			"pauses when Spotlight throws an unexpected error and the summarizer fails: $methodOrder",
+			async ({ methodOrder }) => {
+				const { state, compact } = startFailing({
+					methodOrder: [...methodOrder],
+					seededReads: 6,
+					imageTokens: 224_000,
+					calls: repeat("read", 6),
+				});
+				const rank = vi.mocked(SpotlightClient.prototype.rank).mockRejectedValue(new Error("socket closed"));
+				await state.session.prompt("go on");
+				expect(state.requests).toHaveLength(7);
+				expect(rank).toHaveBeenCalledTimes(2);
+				// Two passes, each with the session's model and one fallback.
+				expect(compact).toHaveBeenCalledTimes(4);
+				expect(state.warnings).toEqual([expect.stringContaining(FAILED_WARNING)]);
+			},
+		);
+
+		it("counts failed background runs towards the pause", async () => {
+			const { state, compact } = startFailing({
+				methodOrder: ["soft"],
+				async: true,
+				calls: repeat("read", 12),
+				readLines: 300,
+			});
+			await state.session.prompt("go on");
+			expect(state.requests).toHaveLength(13);
+			expect(compact.mock.calls.length).toBeLessThanOrEqual(4);
+			expect(state.warnings).toEqual([expect.stringContaining(FAILED_WARNING)]);
+		});
+
+		it.each([
+			{ methodOrder: ["soft"], across: "turns" },
+			{ methodOrder: ["soft", "shake"], across: "turns" },
+			{ methodOrder: ["soft"], across: "steps" },
+			{ methodOrder: ["soft", "shake"], across: "steps" },
+		] as const)(
+			"does not count a pass that a model switch overtook against the new model: $methodOrder across $across",
+			async ({ methodOrder, across }) => {
+				const steps = across === "steps";
+				const { state, compact, summarizer } = startFailing({
+					methodOrder: [...methodOrder],
+					calls: steps ? repeat("read", 6) : [],
+					// Too little to move the cut point, so a dead end recorded for the new model would hold.
+					readLines: 1,
+				});
+				const perPass = methodOrder.length;
+				const next = createMockModel({ id: "next-model", contextWindow: 400_000 });
+				compact.mockImplementation(async () => {
+					// The second pass is waiting for its summary when the user switches.
+					if (summarizer.passes === perPass + 1 && state.session.model?.id !== next.id) {
+						await state.session.setModelTemporary(next);
+					}
+					throw new Error("400 bad");
+				});
+				await state.session.prompt("first");
+				expect(state.session.model?.id).toBe("next-model");
+				if (!steps) {
+					expect(summarizer.passes).toBe(2 * perPass);
+					expect(state.warnings).toEqual([]);
+					await state.session.prompt("second");
+					await state.session.prompt("third");
+				}
+				// The new model pauses only after two failed passes of its own.
+				expect(summarizer.passes).toBe(4 * perPass);
+				expect(state.warnings).toEqual([expect.stringContaining(FAILED_WARNING)]);
+			},
+		);
+
+		it.each(["methods", "trigger"] as const)(
+			"does not count a pass against settings changed during its request: %s",
+			async change => {
+				const { state, compact, summarizer } = startFailing({ methodOrder: ["soft"], calls: [] });
+				compact.mockImplementation(async () => {
+					if (summarizer.passes === 2) {
+						if (change === "methods") cfgCompactionMethodOrder.override(state.settings, ["soft", "handoff"]);
+						else cfgCompactionThresholdTokens.override(state.settings, TRIGGER - 5_000);
+					}
+					throw new Error("400 bad");
+				});
+				vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("");
+				await state.session.prompt("first");
+				expect(summarizer.passes).toBeGreaterThanOrEqual(2);
+				expect(state.warnings).toEqual([]);
+				const before = compact.mock.calls.length;
+				// The new settings get two failed passes of their own.
+				await state.session.prompt("second");
+				expect(compact.mock.calls.length).toBe(2 * before);
+				expect(state.warnings).toEqual([expect.stringContaining(FAILED_WARNING)]);
+				await state.session.prompt("third");
+				expect(compact.mock.calls.length).toBe(2 * before);
+			},
+		);
+
+		it("does not pause for one failure, however often its request was retried", async () => {
+			const { state, compact, summarizer } = startFailing(
+				{ methodOrder: ["soft"], retries: 3, calls: repeat("read", 3) },
+				pass => pass === 1,
+				"503 overloaded",
+			);
+			await state.session.prompt("go on");
+			expect(compact.mock.calls.length).toBeGreaterThan(3);
+			expect(summarizer).toMatchObject({ passes: 2, committed: 1 });
+			expect(state.warnings).toEqual([]);
+		});
+
+		it("counts a pass in which two methods fail once", async () => {
+			const handoff = vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("");
+			// Each method announces itself, so the first pass is 1 and 2.
+			const { state, summarizer } = startFailing(
+				{ methodOrder: ["handoff", "soft"], calls: repeat("read", 3) },
+				pass => pass <= 2,
+			);
+			await state.session.prompt("go on");
+			expect(handoff).toHaveBeenCalledTimes(2);
+			expect(summarizer.committed).toBe(1);
+			expect(state.warnings).toEqual([]);
+		});
+
+		it("starts counting again after a success", async () => {
+			const { state, summarizer } = startFailing(
+				{
+					methodOrder: ["soft"],
+					trigger: 60_000,
+					imageTokens: 0,
+					seededReads: 9,
+					calls: repeat("read", 24),
+					readLines: 900,
+				},
+				pass => pass % 2 === 1,
+			);
+			await state.session.prompt("go on");
+			expect(summarizer.committed).toBeGreaterThanOrEqual(2);
+			expect(state.warnings).toEqual([]);
+		});
+
+		it("still runs a pass while paused when the next request would not fit", async () => {
+			const { state, summarizer } = startFailing(
+				{ methodOrder: ["soft"], window: 128_000, trigger: 100_000, calls: repeat("read", 8), readLines: 600 },
+				pass => pass <= 2,
+			);
+			await state.session.prompt("go on");
+			expect(state.warnings).toEqual([expect.stringContaining(FAILED_WARNING)]);
+			expect(summarizer.committed).toBe(1);
+			expect(state.overflows).toEqual([]);
+		});
+
+		it("keeps running a later method that frees enough", async () => {
+			const { state, summarizer } = startFailing({
+				methodOrder: ["soft", "spotlight"],
+				imageTokens: 0,
+				seededReads: 32,
+				calls: repeat("read", 24),
+				readLines: 3_000,
+			});
+			await state.session.prompt("go on");
+			expect(state.passes.length).toBeGreaterThanOrEqual(3);
+			expect(summarizer.passes).toBe(state.passes.length * 2);
+			expect(state.warnings).toEqual([]);
+		});
+
+		it("does not count a pass the user cancels", async () => {
+			const { state, compact, summarizer } = startFailing({ methodOrder: ["soft"], calls: [] });
+			compact.mockImplementation(async () => {
+				state.session.abortCompaction();
+				throw new Error("aborted");
+			});
+			for (let turn = 0; turn < 3; turn++) await state.session.prompt(`question ${turn}`);
+			// Before and after every turn, as without failures.
+			expect(summarizer.passes).toBe(6);
+			expect(state.warnings).toEqual([]);
+		});
+
+		it.each(["soft", "handoff"] as const)("does not count %s without a key", async method => {
+			const { state, compact, summarizer } = startFailing({ methodOrder: [method], calls: [] });
+			// Only the compaction finds no key; the turns themselves run.
+			vi.spyOn(harness.modelRegistry, "getApiKey").mockImplementation(async () =>
+				state.session.isCompacting ? undefined : "test-key",
+			);
+			for (let turn = 0; turn < 3; turn++) await state.session.prompt(`question ${turn}`);
+			expect(compact).not.toHaveBeenCalled();
+			expect(summarizer.passes).toBe(6);
+			expect(state.warnings).toEqual([]);
+		});
+
+		it("lets /compact run during a pause and compacts automatically again afterwards", async () => {
+			const { state, summarizer } = startFailing(
+				{ methodOrder: ["soft"], calls: ["answer", ...repeat("look", 3)], trigger: 100_000 },
+				pass => pass <= 2,
+			);
+			await state.session.prompt("first");
+			expect(state.warnings).toHaveLength(1);
+			summarizer.manual = true;
+			await state.session.compact();
+			summarizer.manual = false;
+			expect(state.sessionManager.getLatestCompaction()).not.toBeNull();
+			await state.session.prompt(pasted(34_000));
+			expect(summarizer.passes).toBeGreaterThan(2);
+			expect(state.warnings.filter(warning => warning.includes(FAILED_WARNING))).toHaveLength(1);
+		});
+
+		it.each(["tree", "shake", "methods", "trigger", "model"] as const)("ends the pause: %s", async change => {
+			const { state, summarizer } = startFailing({ methodOrder: ["soft"], seededReads: 6, calls: [] });
+			await state.session.prompt("first");
+			await state.session.prompt("second");
+			expect(summarizer.passes).toBe(2);
+			if (change === "tree") {
+				const users = state.sessionManager
+					.getBranch()
+					.filter(entry => entry.type === "message" && entry.message.role === "user");
+				await state.session.navigateTree(users.at(-1)!.id);
+			} else if (change === "shake") {
+				expect((await state.session.shake("elide")).toolResultsDropped).toBeGreaterThan(0);
+			} else if (change === "methods") cfgCompactionMethodOrder.override(state.settings, ["shake", "soft"]);
+			else if (change === "trigger") cfgCompactionThresholdTokens.override(state.settings, TRIGGER - 5_000);
+			else state.session.agent.setModel({ ...state.session.model!, id: "other" });
+			await state.session.prompt("third");
+			expect(summarizer.passes).toBeGreaterThan(2);
+		});
 	});
 });
