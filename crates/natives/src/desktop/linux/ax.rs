@@ -304,6 +304,18 @@ const CHILD_READ_CONCURRENCY: usize = 32;
 /// Most elements a walk has unanswered questions about at once.
 const WALK_OVERLAP: usize = 4;
 
+/// The answers to requests for the first `read` children, in order.
+fn child_replies(
+	proxy: &atspi::proxy::accessible::AccessibleProxy<'_>,
+	read: u32,
+) -> impl futures::Stream<Item = zbus::Result<ObjectRefOwned>> {
+	use futures::StreamExt;
+
+	futures::stream::iter(0..read)
+		.map(|index| proxy.get_child_at_index(index as i32))
+		.buffered(CHILD_READ_CONCURRENCY)
+}
+
 /// Read at most `limit` children by index; a stale count never authorizes an
 /// unbounded whole-list request. Failed indices count as unread; if none
 /// answers, the first error is returned.
@@ -318,9 +330,7 @@ async fn children_of(
 		return Ok((Vec::new(), crate::desktop::ax::UNKNOWN_UNREAD_CHILDREN));
 	};
 	let read = limit.min(count);
-	let mut replies = futures::stream::iter(0..read)
-		.map(|index| proxy.get_child_at_index(index as i32))
-		.buffered(CHILD_READ_CONCURRENCY);
+	let mut replies = child_replies(proxy, read);
 	let mut children = Vec::with_capacity(read as usize);
 	let mut first_error = None;
 	let mut unread = count - read;
@@ -756,14 +766,16 @@ impl AtSpiAx {
 			.is_ok_and(|role| role == Role::Application))
 	}
 
-	/// Each call has its own reply timeout: reading a whole application can
-	/// take longer than one reply may.
+	/// Each wait for an answer has its own reply timeout: reading a whole
+	/// application can take longer than one reply may.
 	async fn find_focused(
 		connection: &Connection,
 		root: ObjectRefOwned,
 		depth: u8,
 		reply_timeout: Duration,
 	) -> CoreResult<Option<ObjectRefOwned>> {
+		use futures::StreamExt;
+
 		// Chromium/Electron frames report children that are the AT-SPI null
 		// object.
 		if depth > 40 || root.is_null() {
@@ -778,12 +790,12 @@ impl AtSpiAx {
 		}
 		let count = answered("the application", reply_timeout, proxy.child_count())
 			.await?
-			.ok()
-			.map(|count| count.max(0) as u32);
-		let (children, _) =
-			answered("the application", reply_timeout, children_of(&proxy, count, MAX_CHILDREN))
-				.await?
-				.unwrap_or_default();
+			.map_or(0, |count| count.max(0) as u32);
+		let mut replies = child_replies(&proxy, count.min(MAX_CHILDREN));
+		let mut children = Vec::new();
+		while let Some(reply) = answered("the application", reply_timeout, replies.next()).await? {
+			children.extend(reply);
+		}
 		for child in children {
 			if let Some(found) =
 				Box::pin(Self::find_focused(connection, child, depth + 1, reply_timeout)).await?
@@ -4733,6 +4745,88 @@ mod tests {
 		fn focus_scan_keeps_a_responsive_tree_past_one_reply_limit() {
 			let (ax, _server, window) = slow_tree();
 			assert!(ax.holds_focus(&window));
+		}
+
+		/// A long list whose last item has focus, and that item. Each request for
+		/// an item moves the paused clock by `ANSWER` before its answer. From
+		/// `stops_at` on, the clock runs and no answer comes.
+		struct SlowList {
+			focused:  bool,
+			stops_at: Option<i32>,
+		}
+
+		impl SlowList {
+			/// At most `CHILD_READ_CONCURRENCY` requests wait at a time, so the
+			/// next answer takes half a reply limit at most.
+			const ANSWER: Duration = REPLY_TIMEOUT
+				.checked_div(2 * CHILD_READ_CONCURRENCY as u32)
+				.unwrap();
+			/// All answers together take three reply limits.
+			const ITEMS: i32 = 6 * CHILD_READ_CONCURRENCY as i32;
+
+			/// The focus search in a list. Only the list moves the clock, so a
+			/// slow machine uses up no limit.
+			fn search(stops_at: Option<i32>) -> CoreResult<Option<ObjectRefOwned>> {
+				let (ax, _server) = backend(REPLY_TIMEOUT, |server| {
+					server
+						.serve_at("/list", Self { focused: false, stops_at })
+						.unwrap()
+						.serve_at("/focused", Self { focused: true, stops_at })
+						.unwrap()
+				});
+				ax.rt.block_on(async {
+					tokio::time::pause();
+					// While a blocking task runs, a paused clock does not move by
+					// itself.
+					let (_running, ended) = std::sync::mpsc::channel::<()>();
+					tokio::task::spawn_blocking(move || ended.recv());
+					let list = ObjectRefOwned::from_static_str_unchecked(PEER, "/list");
+					AtSpiAx::find_focused(&ax.connection, list, 0, REPLY_TIMEOUT).await
+				})
+			}
+		}
+
+		#[interface(name = "org.a11y.atspi.Accessible")]
+		impl SlowList {
+			#[allow(clippy::unused_self, reason = "the slow list's count is fixed")]
+			#[zbus(property)]
+			fn child_count(&self) -> i32 {
+				Self::ITEMS
+			}
+
+			fn get_state(&self) -> Vec<u32> {
+				let state = if self.focused {
+					State::Focused as u64
+				} else {
+					0
+				};
+				vec![state as u32, (state >> 32) as u32]
+			}
+
+			async fn get_child_at_index(&self, index: i32) -> (String, OwnedObjectPath) {
+				while self.stops_at.is_some_and(|stop| stop <= index) {
+					tokio::time::advance(REPLY_TIMEOUT).await;
+				}
+				tokio::time::advance(Self::ANSWER).await;
+				let item = if index == Self::ITEMS - 1 {
+					"/focused"
+				} else {
+					"/org/a11y/atspi/null"
+				};
+				(PEER.to_owned(), path(item))
+			}
+		}
+
+		#[test]
+		fn focus_search_keeps_a_responsive_long_list_past_one_reply_limit() {
+			let found = SlowList::search(None).expect("each answer came within the limit");
+			assert_eq!(found.unwrap().path_as_str(), "/focused");
+		}
+
+		#[test]
+		fn focus_search_fails_once_a_long_list_stops_answering() {
+			let error = SlowList::search(Some(SlowList::ITEMS / 2)).unwrap_err();
+			assert_eq!(error.code, ErrorCode::Timeout);
 		}
 
 		#[test]
