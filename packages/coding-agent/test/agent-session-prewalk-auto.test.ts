@@ -1292,6 +1292,34 @@ describe("AgentSession auto-prewalk", () => {
 				expect([f.session.model?.id, f.session.requestedThinkingLevel()]).toEqual([opus.id, Effort.Low]);
 			});
 
+			it("after a manual handoff ends on the planning model too once the user picks a level", async () => {
+				stubJudge([DIRECT, DIRECT]);
+				const { f } = await relaxedAfterManualHandoff(Effort.High);
+				await f.session.prompt("chillax, wrap it up");
+				f.session.pickThinkingLevel(Effort.Medium);
+
+				await f.session.setModelTemporary(opus);
+
+				expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([opus.id, Effort.Max]);
+			});
+
+			it("after a manual handoff outlives a pick on another model while the switch to it settles", async () => {
+				stubJudge([DIRECT, DIRECT]);
+				const { f } = await relaxedAfterManualHandoff(Effort.High);
+				await f.session.prompt("chillax, wrap it up");
+				const other = modelOrThrow("claude-sonnet-4-6");
+				const unsubscribe = f.session.subscribe(event => {
+					if (event.type === "model_changed") f.session.pickThinkingLevel(Effort.Medium);
+				});
+				await f.session.setModelTemporary(other);
+				unsubscribe();
+				expect([f.session.model?.id, f.session.requestedThinkingLevel()]).toEqual([other.id, Effort.Medium]);
+
+				await f.session.setModelTemporary(opus);
+
+				expect([f.session.model?.id, f.session.requestedThinkingLevel()]).toEqual([opus.id, Effort.Low]);
+			});
+
 			it.each([
 				["the level in prewalk.from", "/prewalk restart", Effort.Low],
 				["the level of a typed role", "/prewalk restart @slow", Effort.Low],

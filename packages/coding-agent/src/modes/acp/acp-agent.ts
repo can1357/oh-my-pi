@@ -2924,6 +2924,7 @@ export class AcpAgent implements Agent {
 		},
 	): Promise<void> {
 		const { model, thinkingLevel, requestedThinkingLevel } = selection;
+		session.restorePrePlanEffort(model, requestedThinkingLevel ?? thinkingLevel);
 		if (routedModelsAreEqual(session.model, model)) {
 			session.restoreThinkingLevel(thinkingLevel, requestedThinkingLevel);
 			return;

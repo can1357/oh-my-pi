@@ -258,6 +258,11 @@ export class PrewalkCoordinator {
 		this.#requestBeforeHandoff = undefined;
 	}
 
+	/** The active handoff; every one is its own object. */
+	get activeHandoff(): object | undefined {
+		return this.#handoff;
+	}
+
 	/** Whether an automatic move owns the running task: the next one returns to where this one started. */
 	get taskMoved(): boolean {
 		return this.#handoff?.auto === true || (this.#switching !== undefined && this.#switching === this.#autoArm);

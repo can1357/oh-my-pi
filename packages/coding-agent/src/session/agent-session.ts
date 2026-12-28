@@ -3200,6 +3200,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			taskMoved: () => this.#prewalk.taskMoved,
 			lowerRequestBeforeHandoff: effort => this.#prewalk.lowerRequestBeforeHandoff(effort),
 			retryFallbackPrimary: () => this.#recovery.fallbackPrimary(),
+			activeRetryFallback: () => this.#recovery.activeFallback,
+			activeHandoff: () => this.#prewalk.activeHandoff,
 			notePromptShapeChanging: () => this.#notePromptShapeChanging(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
@@ -16671,13 +16673,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** A user selection can end `chillax` and exceed the task ceiling. */
 	pickThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist = false): void {
-		this.#prewalk.releaseHandoff();
+		// The pick reads the handoff it ends.
 		this.#models.pickThinkingLevel(level, persist);
+		this.#prewalk.releaseHandoff();
 	}
 
 	/** Thinking selectors the user chose in this session, by routed model selector. */
 	get sessionEfforts(): SessionEfforts {
 		return this.#models.sessionEfforts;
+	}
+
+	/** See {@link ModelControls.restorePrePlanEffort}. */
+	restorePrePlanEffort(model: Model, requested: ConfiguredThinkingLevel | undefined): void {
+		this.#models.restorePrePlanEffort(model, requested);
 	}
 
 	/** Whether {@link requestedThinkingLevel} is the user's own choice for the active model in this session. */

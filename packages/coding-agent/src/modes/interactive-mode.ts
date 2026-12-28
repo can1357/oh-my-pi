@@ -5126,6 +5126,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#restorePlanPreviousRequest(requestedThinkingLevel);
 			return;
 		}
+		this.session.restorePrePlanEffort(model, requestedThinkingLevel ?? thinkingLevel);
 		if (
 			this.session.model &&
 			formatModelStringWithRouting(this.session.model) === formatModelStringWithRouting(model)
@@ -5778,6 +5779,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			modelTransitioned = true;
 			const deferredPrev = this.#planModePreviousModelState;
 			this.#planModePreviousModelState = undefined;
+			if (deferredPrev?.model) {
+				const { model, thinkingLevel, requestedThinkingLevel } = deferredPrev;
+				this.session.restorePrePlanEffort(model, requestedThinkingLevel ?? thinkingLevel);
+			}
 			if (outcome === "failed") {
 				if (deferredPrev) await this.#restorePlanPreviousModel({ ...deferredPrev, model: undefined });
 			} else if (options.executionModel) {

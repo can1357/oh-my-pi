@@ -483,6 +483,35 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		]);
 	});
 
+	it.each([
+		{ said: "while planning", before: false, picked: undefined, back: Effort.High },
+		{ said: "before and while planning", before: true, picked: undefined, back: Effort.Low },
+		{ said: "while planning, before a pick", before: false, picked: Effort.XHigh, back: Effort.XHigh },
+	])("switches back at $back after planning on the same model with chillax said $said", async row => {
+		await createHarness({
+			settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-5-6:medium" } },
+		});
+		await init();
+		const mock = createMockModel({ handler: () => ({ content: ["ok"] }) });
+		session.agent.streamFn = mock.stream;
+		const opus = findModel("claude-opus-5-6");
+		await session.setModelTemporary(opus, Effort.High);
+		if (row.before) await session.prompt("chillax, look around");
+		await mode.handlePlanModeCommand();
+		await session.prompt("chillax, plan the change");
+		await session.waitForIdle();
+		expect(session.thinkingLevel).toBe(Effort.Low);
+		if (row.picked) session.pickThinkingLevel(row.picked);
+		await mode.handlePlanModeCommand();
+		expect(mode.planModeEnabled).toBe(false);
+		// What the next task starts at; until then chillax caps whatever runs.
+		expect(session.selectedThinkingLevel()).toBe(row.before ? Effort.Low : Effort.High);
+
+		await session.setModelTemporary(findModel("claude-sonnet-4-6"), Effort.Medium);
+		await session.setModelTemporary(opus);
+		expect(session.configuredThinkingLevel()).toBe(row.back);
+	});
+
 	it("runs a reassigned plan model at its remembered effort and leaves planning at the one asked for", async () => {
 		await createHarness({
 			settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-4-5:low" } },

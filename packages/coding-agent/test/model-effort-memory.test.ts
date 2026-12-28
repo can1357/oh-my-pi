@@ -8,6 +8,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/exten
 import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { rebuildScopedModels } from "@oh-my-pi/pi-coding-agent/main";
+import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -18,6 +19,7 @@ import { savedUserLevel } from "@oh-my-pi/pi-coding-agent/session/model-controls
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import { type SessionOptions, useSessionHarness } from "./helpers/agent-session-9";
 import { bundled, SONNET, turn, useRetryFallbackHarness } from "./helpers/retry-fallback-harness";
 import { toolSession } from "./helpers/ucodingagen7";
@@ -375,6 +377,46 @@ describe("effort remembered per model", () => {
 		await go(session, SONNET_55);
 		expect(session.thinkingLevel).toBe(Effort.Medium);
 		expect((await AgentStorage.open(db)).getModelEffort(SONNET_55)).toBe(Effort.Medium);
+	});
+
+	it("returns to the picked level after an ACP client leaves the plan mode chillax was said in", async () => {
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"plan.enabled": true,
+			modelRoles: { plan: `${OPUS}:medium` },
+		});
+		const { session } = h.create({
+			model: bundled(OPUS),
+			settings,
+			thinkingLevel: Effort.Medium,
+			agent: { convertToLlm },
+			sessionManager: SessionManager.inMemory(h.dir.path()),
+		});
+		session.pickThinkingLevel(Effort.High);
+		const connection = {
+			sessionUpdate: async () => {},
+			extNotification: async () => {},
+			signal: new AbortController().signal,
+			closed: Promise.withResolvers<void>().promise,
+		} as unknown as AgentSideConnection;
+		const acp = new AcpAgent(connection, async () => session);
+		try {
+			await acp.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const { sessionId } = await acp.newSession({ cwd: h.dir.path(), mcpServers: [] });
+			await acp.setSessionMode({ sessionId, modeId: "plan" });
+			expect(session.thinkingLevel).toBe(Effort.Medium);
+			await session.prompt("chillax, plan the change");
+			expect(session.thinkingLevel).toBe(Effort.Low);
+			await acp.setSessionMode({ sessionId, modeId: "default" });
+			expect(session.selectedThinkingLevel()).toBe(Effort.High);
+
+			await go(session, GPT);
+			session.pickThinkingLevel(Effort.XHigh);
+			await go(session, OPUS);
+			expect(session.thinkingLevel).toBe(Effort.High);
+		} finally {
+			await acp.dispose();
+		}
 	});
 
 	it("cycles a model scope to the chosen level, unless the scope entry names one", async () => {
@@ -748,4 +790,83 @@ describe("effort memory and retry fallbacks", () => {
 			expect(session.thinkingLevel).toBe(Effort.Low);
 		},
 	);
+
+	it.each([
+		{ picks: [Effort.High], returned: true },
+		{ picks: [Effort.Medium], returned: false },
+		{ picks: [Effort.High, Effort.Medium], returned: true },
+	])(
+		"gives the primary its own level back after chillax and picks of $picks on its fallback (returned first: $returned)",
+		async ({ picks, returned }) => {
+			const picked = picks.at(-1)!;
+			const { session, requested } = h.fallback({
+				model: HIGH_ONLY,
+				chains: [OPUS],
+				session: { thinkingLevel: Effort.Medium },
+				respond: { [HIGH_ONLY]: [{ throw: "rate limit exceeded retry-after-ms=200" }] },
+			});
+			session.pickThinkingLevel(Effort.High);
+			let now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			await turn(session, "Fall back");
+			await turn(session, "chillax, wrap it up");
+			expect([requested.at(-1), session.thinkingLevel]).toEqual([OPUS, Effort.Low]);
+			for (const level of picks) session.pickThinkingLevel(level);
+			if (returned) {
+				now += 60_000;
+				await turn(session, "Return");
+				expect([requested.at(-1), session.thinkingLevel]).toEqual([HIGH_ONLY, picked]);
+			}
+
+			await session.setModelTemporary(bundled(GPT));
+			session.pickThinkingLevel(Effort.XHigh);
+			await session.setModelTemporary(bundled(HIGH_ONLY));
+			// As without chillax: the pick was for the fallback.
+			expect(session.thinkingLevel).toBe(Effort.High);
+		},
+	);
+
+	it("keeps the primary's own level through a pick on a second fallback after chillax on the first", async () => {
+		const limited = { throw: "rate limit exceeded retry-after-ms=200" };
+		const { session, requested } = h.fallback({
+			model: HIGH_ONLY,
+			chains: [OPUS],
+			session: { thinkingLevel: Effort.Medium },
+			respond: { [HIGH_ONLY]: [limited, { content: ["back"] }, limited] },
+		});
+		session.pickThinkingLevel(Effort.High);
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		await turn(session, "Fall back");
+		await turn(session, "chillax, wrap it up");
+		session.pickThinkingLevel(Effort.High);
+		now += 60_000;
+		await turn(session, "Return");
+		expect(requested.at(-1)).toBe(HIGH_ONLY);
+		await turn(session, "Fall back again");
+		expect(requested.at(-1)).toBe(OPUS);
+		session.pickThinkingLevel(Effort.Medium);
+
+		await session.setModelTemporary(bundled(GPT));
+		await session.setModelTemporary(bundled(HIGH_ONLY));
+		expect(session.thinkingLevel).toBe(Effort.High);
+	});
+
+	it("keeps a level chillax lowered on the primary itself through a pick on its fallback", async () => {
+		const { session, requested } = h.fallback({
+			model: SONNET_55,
+			chains: [OPUS],
+			session: { thinkingLevel: Effort.Medium },
+			respond: { [SONNET_55]: [{ content: ["ok"] }, { throw: "rate limit exceeded retry-after-ms=200" }] },
+		});
+		session.pickThinkingLevel(Effort.High);
+		await turn(session, "chillax, wrap it up");
+		await turn(session, "Fall back");
+		expect([requested.at(-1), session.thinkingLevel]).toEqual([OPUS, Effort.Low]);
+		session.pickThinkingLevel(Effort.Medium);
+
+		await session.setModelTemporary(bundled(GPT));
+		await session.setModelTemporary(bundled(SONNET_55));
+		expect(session.thinkingLevel).toBe(Effort.Low);
+	});
 });

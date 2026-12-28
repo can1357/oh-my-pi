@@ -2479,6 +2479,11 @@ export class TurnRecovery {
 		return { selector, model };
 	}
 
+	/** The active fallback; every one is its own object. */
+	get activeFallback(): object | undefined {
+		return this.#activeRetryFallback;
+	}
+
 	/** Clears fallback ownership after an explicit model change or a restore. */
 	clearActiveRetryFallback(): void {
 		this.#activeRetryFallback = undefined;
