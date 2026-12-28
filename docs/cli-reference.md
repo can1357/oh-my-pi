@@ -395,7 +395,7 @@ The top-level `warnings` array lists OAuth logins that expire within seven days 
 { "kind": "relogin", "provider": "anthropic", "credentialId": 7, "expiresAt": 1798700000000, "reloginRequired": false }
 ```
 
-`expiresAt` is the login deadline in Unix milliseconds. It uses the later of the stated or estimated grant expiry and the current access token's expiry. `reloginRequired` becomes `true` at that deadline. Match the ID against `reports[].metadata.credentialId`, `metadata.credentialIds` for merged reports, or `accountsWithoutUsage[].credentialId`.
+`expiresAt` is the login deadline in Unix milliseconds. It uses the later of the stated or estimated grant expiry and the current access token's expiry. `reloginRequired` becomes `true` at that deadline. Match the ID against `reports[].metadata.credentialId`, `metadata.credentialIds` for merged reports, or `accountsWithoutUsage[].credentialId`. An ID may match none of these locations, so consumers should display the warning using `provider` and `credentialId` alone in that case.
 
 ### Working-memory benchmark
 
