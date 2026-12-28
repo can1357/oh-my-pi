@@ -282,6 +282,7 @@ function createBridgeToolContext(
 	id: string,
 	name: string,
 	resolvedName: string,
+	calledName: string,
 ): {
 	context: AgentToolContext | undefined;
 	attach(message: ToolResultMessage): ToolResultMessage;
@@ -291,7 +292,7 @@ function createBridgeToolContext(
 	return {
 		context: base && {
 			...base,
-			cursorToolCall: { id, name, resolvedName },
+			cursorToolCall: { id, name, resolvedName, calledName },
 			rawImages: true,
 			addAdditionalContext: (value: string) => {
 				reported.push(value);
@@ -371,6 +372,8 @@ async function executeTool(
 	toolCallId: string,
 	args: Record<string, unknown>,
 	overrideTool?: CursorBridgeTool,
+	/** The name the model's call is recorded under, when that is not `toolName`. */
+	calledName = toolName,
 ): Promise<ToolResultMessage> {
 	const tool = overrideTool ?? options.getExecutableTool?.(toolName) ?? options.tools.get(toolName);
 	if (!tool) {
@@ -399,7 +402,7 @@ async function executeTool(
 			}
 		: undefined;
 
-	const bridgeContext = createBridgeToolContext(options, toolCallId, toolName, tool.name);
+	const bridgeContext = createBridgeToolContext(options, toolCallId, toolName, tool.name, calledName);
 	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
@@ -454,7 +457,8 @@ async function materializeEdit(
 			if (isEnoent(error)) before = "";
 		}
 	}
-	const written = await executeTool(withoutEvents(options), "write", toolCallId, { path: pathArg, content });
+	const args = { path: pathArg, content };
+	const written = await executeTool(withoutEvents(options), "write", toolCallId, args, undefined, "edit");
 	const result: ToolResultMessage = { ...written, toolName: "edit" };
 	if (!written.isError && absolutePath !== undefined) {
 		const writeDetails =
@@ -1048,7 +1052,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			canStreamSanitizedDelta = false;
 		};
 
-		const bridgeContext = createBridgeToolContext(this.options, toolCallId, toolName, tool.name);
+		const bridgeContext = createBridgeToolContext(this.options, toolCallId, toolName, tool.name, toolName);
 		const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 		const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
@@ -1464,7 +1468,8 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				const message = formatMcpToolErrorMessage(toolName, availableTools);
 				return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(message), true);
 			}
-			return await executeTool(this.options, "edit", toolCallId, normalizeCursorReplaceArgs(args), tool);
+			const replaceArgs = normalizeCursorReplaceArgs(args);
+			return await executeTool(this.options, "edit", toolCallId, replaceArgs, tool, toolName);
 		}
 		if (!tool) {
 			const availableTools = Array.from(this.options.tools.keys()).filter(name => name.startsWith("mcp__"));

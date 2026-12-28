@@ -753,7 +753,8 @@ export class TtsrCoordinator {
 	 * Judges a call against `gate: before` rules before it runs: the refusal shown in place of its
 	 * result, or none to run it, and whether any gate rule covered the call at all. The call keeps the
 	 * name the model called the tool by, which rule scopes name; a call without one (bridged from an
-	 * eval cell, which reaches a tool by either name) matches scopes naming the tool or its wire name.
+	 * eval cell, which reaches a tool by either name) matches scopes naming the tool or its wire name,
+	 * and one called by another tool's name (Cursor's StrReplace, an `edit` that runs `write`) by all of them.
 	 * When the judge is off, fails, outlasts `ttsr.gateTimeoutMs`, answers no probability in 0..1 or
 	 * can read only part of the call, each rule's `onJudgeError` decides. Rejects when `signal` aborts
 	 * the gate at any point: an aborted call is neither refused nor run. A call that finds its files on
@@ -764,10 +765,12 @@ export class TtsrCoordinator {
 	async gateToolCall(call: GatedCall, signal?: AbortSignal): Promise<GateVerdict> {
 		const manager = this.#manager;
 		let { tool } = call;
-		// No name from the model: a bridged call matches scopes under its wire name too.
-		const wireName = call.name === undefined ? tool.customWireName?.toLowerCase() : undefined;
-		const toolAliases = wireName ? [wireName] : [];
-		const names = [(call.name ?? tool.name).toLowerCase(), ...toolAliases];
+		const calledName = call.name ?? tool.name;
+		const ownNames = tool.customWireName === undefined ? [tool.name] : [tool.name, tool.customWireName];
+		// The model called the tool by one of its own names: scopes match that name alone, as on completed output.
+		const exact = call.name !== undefined && ownNames.includes(call.name);
+		const toolAliases = exact ? [] : ownNames.filter(name => name !== calledName).map(name => name.toLowerCase());
+		const names = [calledName.toLowerCase(), ...toolAliases];
 		// A call no gate can cover runs as it would without gates.
 		if (!manager?.gatesTool(names)) return { covered: false };
 		if (call.findJudged) {
