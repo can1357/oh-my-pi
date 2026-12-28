@@ -46,6 +46,8 @@ export interface MCPReconnectOptions {
 	staleSession?: boolean;
 	/** The calling session's wait for the user, which a sign-in the reconnect shows is. */
 	waitForUser?: WaitForUser;
+	/** Interrupts the call; the reconnect goes on, but a sign-in it shows later is no wait of the session. */
+	signal?: AbortSignal;
 }
 
 /** Reconnect callback: brings a failed connection back, optionally authorizing first. */
@@ -627,10 +629,9 @@ function rethrowIfAborted(error: unknown, signal?: AbortSignal): void {
 	if (signal?.aborted) throw new ToolAbortError();
 }
 
-/** `waitForUser` for one call: a sign-in shown or still open once `signal` interrupted the call is no wait of its session. */
+/** `waitForUser` for one call: a sign-in still open once `signal` interrupted the call is no wait of its session. */
 function waitDuringCall(waitForUser: WaitForUser, signal: AbortSignal): WaitForUser {
 	return async dialog => {
-		if (signal.aborted) return;
 		try {
 			await waitForUser(() => untilAborted(signal, dialog));
 		} catch (error) {
@@ -646,7 +647,7 @@ async function reconnectWithAbort(
 ): Promise<MCPServerConnection | null> {
 	const { waitForUser } = options;
 	const callOptions =
-		signal && waitForUser ? { ...options, waitForUser: waitDuringCall(waitForUser, signal) } : options;
+		signal && waitForUser ? { ...options, signal, waitForUser: waitDuringCall(waitForUser, signal) } : options;
 	try {
 		return await untilAborted(signal, () => reconnect(callOptions));
 	} catch (error) {

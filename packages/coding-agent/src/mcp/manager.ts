@@ -279,7 +279,7 @@ export type MCPAuthHandler = (
 
 /** The sessions whose calls share one reconnect: each waits for the user while its sign-in is shown. */
 class SignInWait {
-	readonly #sessions: WaitForUser[] = [];
+	readonly #sessions: { wait: WaitForUser; signal: AbortSignal | undefined }[] = [];
 	readonly #host: WaitForUser;
 	/** Set only while the sign-in shows: the reconnect goes on after it, and a call that joins then waits for no user. */
 	#shown: Promise<void> | undefined;
@@ -289,11 +289,11 @@ class SignInWait {
 		this.#host = host;
 	}
 
-	/** Add the session of a call that needs the reconnect, also while the sign-in shows. */
-	add(session: WaitForUser | undefined): void {
-		if (!session) return;
-		if (this.#shown) this.#wait(session, this.#shown);
-		else this.#sessions.push(session);
+	/** Add the session of a call that needs the reconnect, also while the sign-in shows; `signal` interrupts the call. */
+	add(wait: WaitForUser | undefined, signal: AbortSignal | undefined): void {
+		if (!wait) return;
+		if (this.#shown) this.#wait(wait, this.#shown);
+		else this.#sessions.push({ wait, signal });
 	}
 
 	readonly run: WaitForUser = dialog => {
@@ -303,7 +303,10 @@ class SignInWait {
 			this.#shown = undefined;
 		};
 		void shown.then(over, over);
-		for (const session of this.#sessions.splice(0)) this.#wait(session, shown);
+		for (const { wait, signal } of this.#sessions.splice(0)) {
+			// Nobody waits for a sign-in whose call was interrupted before it showed.
+			if (!signal?.aborted) this.#wait(wait, shown);
+		}
 		return shown;
 	};
 
@@ -2195,11 +2198,11 @@ export class MCPManager implements MCPManagerApi {
 	): Promise<MCPServerConnection | null> {
 		const pending = this.#pendingReconnections.get(name);
 		if (pending) {
-			this.#signInWaits.get(pending)?.add(options?.waitForUser);
+			this.#signInWaits.get(pending)?.add(options?.waitForUser, options?.signal);
 			return pending;
 		}
 		const signIn = new SignInWait(this.#aroundSignInWait);
-		signIn.add(options?.waitForUser);
+		signIn.add(options?.waitForUser, options?.signal);
 		const attempt = this.#doReconnect(name, options ?? {}, signIn);
 		this.#signInWaits.set(attempt, signIn);
 		this.#pendingReconnections.set(name, attempt);

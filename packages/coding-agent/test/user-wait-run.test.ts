@@ -1384,10 +1384,15 @@ describe("an MCP server's sign-in while a run is open", () => {
 	/** Runs `step` during a run's model call and tells whether the run still waits for the user after it. */
 	async function duringRun(step: () => Promise<unknown>): Promise<boolean> {
 		let after = true;
+		// The session takes an error of the model call for its own: a failed check in `step` is thrown here instead.
+		let failure: unknown = new Error("the step did not run");
 		mock = createMockModel({
 			responses: [
 				async () => {
-					await step();
+					failure = await step().then(
+						() => undefined,
+						error => error,
+					);
 					after = waiting();
 					return DONE;
 				},
@@ -1395,6 +1400,7 @@ describe("an MCP server's sign-in while a run is open", () => {
 		});
 		await h.session.prompt("go");
 		await h.session.waitForIdle();
+		if (failure) throw failure;
 		return after;
 	}
 
@@ -1463,8 +1469,14 @@ describe("an MCP server's sign-in while a run is open", () => {
 			await expect(calling).rejects.toThrow();
 		});
 		const waits = await duringRun(async () => {
-			discovery.resolve();
-			await waitFor(() => shown.length > 0, "the sign-in was never shown");
+			const display = recordDisplayReleases(h.session);
+			try {
+				discovery.resolve();
+				await waitFor(() => shown.length > 0, "the sign-in was never shown");
+				expect(display.releases).toEqual([]);
+			} finally {
+				display.unregister();
+			}
 		});
 		expect(shown).toEqual([false]);
 		expect(waits).toBe(false);
@@ -1625,6 +1637,84 @@ describe("an MCP server's sign-in while a run is open", () => {
 			expect(display.releases).toHaveLength(2);
 			expect(display.held()).toBe(false);
 			if (child.isDisposed) await finish(page!);
+		});
+
+		/** Starts `child`'s call and interrupts it before its sign-in is shown; the returned function lets that show. */
+		async function interruptBeforeShown(child: AgentSession): Promise<() => void> {
+			const discovery = Promise.withResolvers<void>();
+			held = discovery.promise;
+			const run = child.prompt("go");
+			await waitFor(() => probed.length > 0, "the sign-in never began");
+			await child.abort();
+			await run.catch(() => {});
+			return discovery.resolve;
+		}
+
+		it("keeps main's display awake when its call was interrupted before it is shown", async () => {
+			await connect(true);
+			const child = await subagent("W1");
+			const { shown } = answerSignIn(finish);
+			const display = recordDisplayReleases(h.session);
+			try {
+				await duringRun(async () => {
+					const show = await interruptBeforeShown(child);
+					show();
+					await waitFor(() => shown.length > 0, "the sign-in was never shown");
+					expect(display.releases).toEqual([]);
+					expect(display.held()).toBe(true);
+				});
+			} finally {
+				display.unregister();
+			}
+		});
+
+		it("lets main's display sleep only once a call that was not interrupted needs the sign-in", async () => {
+			await connect(true);
+			const [first, second] = [await subagent("W1"), await subagent("W2")];
+			let page: URL | undefined;
+			answerSignIn(redirect => (page = redirect));
+			const display = recordDisplayReleases(h.session);
+			try {
+				await duringRun(async () => {
+					const show = await interruptBeforeShown(first);
+					show();
+					await waitFor(() => page !== undefined, "the sign-in was never shown");
+					expect(display.releases).toEqual([]);
+					const joined = second.prompt("go");
+					await waitFor(() => waits(second), "the second subagent never waited");
+					expect([display.held(), display.releases.length]).toEqual([false, 1]);
+					await finish(page!);
+					await joined;
+					expect(display.held()).toBe(true);
+				});
+			} finally {
+				display.unregister();
+			}
+		});
+
+		it("lets main's display sleep until the last call that needs the open sign-in is interrupted", async () => {
+			await connect(true);
+			const [first, second] = [await subagent("W1"), await subagent("W2")];
+			let page: URL | undefined;
+			answerSignIn(redirect => (page = redirect));
+			const display = recordDisplayReleases(h.session);
+			try {
+				await duringRun(async () => {
+					const runs = [first.prompt("go")];
+					await waitFor(() => page !== undefined, "the sign-in was never shown");
+					runs.push(second.prompt("go"));
+					await waitFor(() => waits(second), "the second subagent never waited");
+					await first.abort();
+					expect([waits(first), waits(second)]).toEqual([false, true]);
+					expect([display.held(), display.releases.length]).toEqual([false, 1]);
+					await second.abort();
+					await waitFor(() => display.held(), "main's turn never held the display again");
+					await Promise.allSettled(runs);
+					await finish(page!);
+				});
+			} finally {
+				display.unregister();
+			}
 		});
 
 		it("keeps main's display awake when no sign-in page is found", async () => {
