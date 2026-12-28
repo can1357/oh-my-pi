@@ -1080,6 +1080,10 @@ export class ModelRegistry {
 		this.#dropComposedCatalog();
 	}
 
+	[Symbol.dispose](): void {
+		this.dispose();
+	}
+
 	#releaseMirrorBaseline(): void {
 		this.#pendingMirrorChanges.length = 0;
 		// A follower still needs its inbound baseline to apply the owner's next delta.
