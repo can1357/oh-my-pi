@@ -12,7 +12,6 @@
  * This ensures cache paths cannot be crafted to escape the cache directory.
  */
 
-import { randomBytes } from "node:crypto";
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -207,7 +206,7 @@ export async function stagePluginCache(
 ): Promise<StagedPluginCache> {
 	const logicalPath = getCachedPluginPath(cacheDir, marketplace, pluginName, version);
 	await fs.mkdir(cacheDir, { recursive: true });
-	const generation = randomBytes(3).toString("hex");
+	const generation = crypto.getRandomValues(new Uint8Array(3)).toHex();
 	const stagingPath = `${stagingPrefix(logicalPath)}${generation}`;
 	// The lease comes first, so the directory is never visible without a live owner.
 	const lease = tryAcquireFileLock(stagingPath);
