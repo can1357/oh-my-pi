@@ -1,0 +1,267 @@
+/*
+ * Link-preview artboard. Inside `.oo-card` every length is px, not rem: the card
+ * is an asset cut at exactly 1200×630 and must not follow the wall's module.
+ */
+
+/* ── Stage: the artboard mounted in the wall, top edge on a seam ── */
+
+.oo-stage {
+   position: fixed;
+   inset: 0;
+   overflow: hidden;
+}
+
+.oo-mount {
+   position: absolute;
+   top: max(0px, (100% - var(--oo-h)) / 2);
+   top: round(down, max(0px, (100% - var(--oo-h)) / 2), var(--u));
+   left: calc(50% - var(--oo-w) / 2);
+   width: var(--oo-w);
+   height: var(--oo-h);
+   outline: 1px solid var(--line-2);
+   transform: scale(var(--oo-fit));
+   transform-origin: 50% 0;
+}
+
+/* Crop marks: two strokes off each corner, in line with the edges they mark. */
+.oo-crop {
+   position: absolute;
+   width: 1.75rem;
+   height: 1.75rem;
+   color: var(--ink-3);
+}
+
+.oo-crop::before,
+.oo-crop::after {
+   position: absolute;
+   background: currentColor;
+   content: '';
+}
+
+.oo-crop::before {
+   width: 1.25rem;
+   height: 1px;
+}
+
+.oo-crop::after {
+   width: 1px;
+   height: 1.25rem;
+}
+
+.oo-crop--tl {
+   right: 100%;
+   bottom: 100%;
+}
+
+.oo-crop--tr {
+   bottom: 100%;
+   left: 100%;
+}
+
+.oo-crop--bl {
+   top: 100%;
+   right: 100%;
+}
+
+.oo-crop--br {
+   top: 100%;
+   left: 100%;
+}
+
+.oo-crop--tl::before,
+.oo-crop--tr::before {
+   bottom: 0;
+}
+
+.oo-crop--bl::before,
+.oo-crop--br::before {
+   top: 0;
+}
+
+.oo-crop--tl::before,
+.oo-crop--bl::before {
+   left: 0;
+}
+
+.oo-crop--tr::before,
+.oo-crop--br::before {
+   right: 0;
+}
+
+.oo-crop--tl::after,
+.oo-crop--bl::after {
+   right: 0;
+}
+
+.oo-crop--tr::after,
+.oo-crop--br::after {
+   left: 0;
+}
+
+.oo-crop--tl::after,
+.oo-crop--tr::after {
+   top: 0;
+}
+
+.oo-crop--bl::after,
+.oo-crop--br::after {
+   bottom: 0;
+}
+
+.oo-caption {
+   position: absolute;
+   top: calc(100% + 0.75rem);
+   right: 2.5rem;
+   left: 2.5rem;
+   display: flex;
+   justify-content: space-between;
+   gap: 1rem;
+   white-space: nowrap;
+}
+
+.oo-caption code {
+   color: var(--ink-2);
+   font: inherit;
+   text-transform: none;
+}
+
+/* Scaled to fit a narrower window, the marks and the caption are too small to read. */
+@media (max-width: 1279px) {
+   .oo-crop,
+   .oo-caption {
+      display: none;
+   }
+}
+
+/* ── Artboard ── */
+
+.oo-card {
+   position: relative;
+   width: 100%;
+   height: 100%;
+   overflow: hidden;
+   background: var(--wall);
+   color: var(--ink);
+   font: 400 16px / 1.5 var(--font-sans);
+}
+
+/* The π stands on the rim by the foot of its long leg and leans with the limb under it. */
+.oo-pi {
+   position: absolute;
+   width: 208px;
+   height: 208px;
+   color: var(--ink);
+   filter: drop-shadow(0 0 var(--glow-r) var(--purple));
+   transform: translate(-65%, -87.5%) rotate(var(--oo-lean));
+   transform-origin: 65% 87.5%;
+}
+
+.oo-lockup {
+   position: absolute;
+   top: 46px;
+   left: 60px;
+   display: flex;
+   align-items: center;
+   gap: 12px;
+   font-size: 27px;
+   font-weight: 700;
+   line-height: 1;
+   letter-spacing: -0.04em;
+}
+
+.oo-lockup-mark {
+   width: 38px;
+   height: 38px;
+}
+
+.oo-copy {
+   position: absolute;
+   top: 134px;
+   left: 60px;
+   width: 640px;
+}
+
+.oo-soon {
+   display: flex;
+   align-items: center;
+   gap: 10px;
+   margin: 0 0 22px;
+   color: var(--purple-ink);
+   font: 500 14px / 1 var(--font-mono);
+   letter-spacing: 0.24em;
+   text-transform: uppercase;
+}
+
+.oo-led {
+   width: 9px;
+   height: 9px;
+   background: var(--purple);
+   box-shadow: 0 0 var(--glow-r) var(--purple);
+}
+
+.oo-headline {
+   margin: 0;
+   font-size: 82px;
+   font-weight: 600;
+   line-height: 0.93;
+   letter-spacing: -0.05em;
+}
+
+.oo-headline-dim {
+   color: var(--ink-3);
+}
+
+.oo-headline-blue {
+   color: var(--blue);
+}
+
+.oo-lede {
+   max-width: 560px;
+   margin: 22px 0 0;
+   color: var(--ink-2);
+   font-size: 19px;
+   line-height: 1.42;
+}
+
+.oo-lede-strong {
+   display: block;
+   color: var(--ink);
+}
+
+.oo-lede s {
+   color: var(--ink-3);
+}
+
+.oo-foot {
+   position: absolute;
+   right: 60px;
+   bottom: 46px;
+   left: 60px;
+   display: flex;
+   align-items: flex-end;
+   justify-content: space-between;
+}
+
+.oo-plate {
+   width: 552px;
+}
+
+.oo-maker {
+   display: inline-flex;
+   align-items: center;
+   gap: 10px;
+   height: 55px;
+   padding: 0 18px 0 14px;
+   border: 1px solid var(--line-2);
+   border-radius: var(--r-tile);
+   background: var(--pane);
+   font-size: 19px;
+   font-weight: 600;
+   line-height: 1;
+   letter-spacing: -0.03em;
+}
+
+.oo-maker-mark {
+   width: auto;
+   height: 30px;
+}
