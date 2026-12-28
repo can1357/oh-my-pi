@@ -85,6 +85,7 @@ import type {
 import type { Skill } from "../extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
 import { rescopeSessionToCwd } from "../session/cwd-rescope";
+import { listenForSessionReload } from "../session/reload-control";
 import { copyLocalArtifacts, type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 
 import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "../lsp/startup-events";
@@ -160,6 +161,7 @@ import {
 	type WorktreeExitPlan,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
+import { reloadTuiPluginState } from "../slash-commands/builtin-marketplace";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
@@ -2669,6 +2671,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#syncEditorMaxHeight();
 		this.isInitialized = true;
 
+		if (!this.collabGuest) {
+			void listenForSessionReload(
+				this.session,
+				() => reloadTuiPluginState(this, true),
+				() => this.isShuttingDown || !!this.collabGuest,
+				() => this.isAskWaiting || !!this.hookSelector || !!this.hookInput || !!this.hookEditor,
+			);
+		}
 		const streamCwd = this.sessionManager.getCwd();
 		this.#streamPublisher =
 			(await StreamPublisher.connectLazy({

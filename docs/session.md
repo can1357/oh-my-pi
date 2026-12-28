@@ -733,6 +733,12 @@ Journal payload I/O is streamed during blob-reference scans, archive history/sta
 
 Streaming avoids materializing a whole journal; it does not make GC constant-memory. A single long record, reference sets, and history/stats identity collections still consume memory. Original files and temporary compressed output also coexist during archive publication.
 
+## Reload running sessions
+
+`omp session reload --all` asks the local TUI and RPC sessions in the current profile to run `/reload` in place. It never types into the editor, submits a prompt, or restarts the application. Sessions with cross-instance messaging disabled, older builds without a reload listener, and sleeping processes that have exited do not register. A binary update still requires a restart.
+
+Use `--json` for a `sessions` array of process IDs (`pid`) and statuses. `applied` means the reload completed; `queued` means the session accepted it and will wait for the agent to yield. A queued result does not guarantee eventual success. `failed`, `unsupported`, and `unconfirmed` (no reply after sending) set a nonzero exit status. Check the session log before retrying an unconfirmed request.
+
 ## Session Discovery Utilities
 
 Discovery helpers live in `session-listing.ts`; `SessionManager` exposes project-scoped wrappers:

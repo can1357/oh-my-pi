@@ -1,5 +1,5 @@
 /**
- * Hand a session to another machine, or check who owns it.
+ * Transfer saved sessions or manage running sessions.
  *
  * `omp session pack <session> <out.tar>` writes a self-contained archive,
  * `omp session unpack <archive.tar> --cwd <dir>` lands it in `<dir>`'s session
@@ -16,6 +16,7 @@ import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { sessionHelp as commandHelp } from "../cli/command-help";
 import { resolveSessionFileArg } from "../cli/session-arg";
 import { ClaudeSessionStore } from "../session/claude-session-store";
+import { reloadSessions } from "../session/reload-control";
 import { SessionMoveRefusedError } from "../session/session-manager";
 import { probeSessionLeases } from "../session/session-storage";
 import {
@@ -26,7 +27,7 @@ import {
 	type UnpackMode,
 } from "../session/session-transfer";
 
-const ACTIONS = ["pack", "unpack", "moved", "lease", "import-claude"] as const;
+const ACTIONS = ["pack", "unpack", "moved", "lease", "reload", "import-claude"] as const;
 type SessionAction = (typeof ACTIONS)[number];
 
 const USAGE: Record<SessionAction, string> = {
@@ -34,6 +35,7 @@ const USAGE: Record<SessionAction, string> = {
 	unpack: "omp session unpack <archive.tar> --cwd <dir>",
 	moved: "omp session moved <session> --to <label>",
 	lease: "omp session lease [--json] -- <session-id>...",
+	reload: "omp session reload --all [--json]",
 	"import-claude": "omp session import-claude <transcript.jsonl> --cwd <dir>",
 };
 
@@ -67,7 +69,7 @@ export default class Session extends Command {
 
 	static args = {
 		action: Args.string({
-			description: "pack, unpack, moved, lease, or import-claude",
+			description: "pack, unpack, moved, lease, reload, or import-claude",
 			required: true,
 			options: ACTIONS,
 		}),
@@ -84,10 +86,12 @@ export default class Session extends Command {
 	static flags = {
 		cwd: Flags.string({ description: "Directory to continue in (unpack, import-claude)" }),
 		to: Flags.string({ description: "Where the session went, e.g. a machine name (moved)" }),
-		json: Flags.boolean({ description: "Print {held, unknown} session id lists as JSON (lease)" }),
+		all: Flags.boolean({ description: "Request a reload in every participating local session of this profile" }),
+		json: Flags.boolean({ description: "Print the lease or reload report as JSON" }),
 	};
 
 	static examples = [
+		"# Refresh extensions when each running session yields, without typing into its editor\n  omp session reload --all",
 		"# Pack a session with its artifacts and image blobs\n  omp session pack ~/.omp/agent/sessions/<project>/<file>.jsonl /tmp/session.tar",
 		"# Unpack it on another machine; prints the session file path\n  omp session unpack /tmp/session.tar --cwd ~/src/project",
 		"# Mark the local copy stale; resuming it later forks it\n  omp session moved <file>.jsonl --to cloud",
@@ -100,6 +104,18 @@ export default class Session extends Command {
 		const action = args.action ?? "";
 		if (!isSessionAction(action)) throw new CliUsageError(`Unknown action: ${action}`);
 		const usage = USAGE[action];
+		if (action === "reload") {
+			if (!flags.all || argv.length !== 1 || flags.cwd !== undefined || flags.to !== undefined) {
+				throw new CliUsageError(`Usage: ${usage}`);
+			}
+			const sessions = await reloadSessions();
+			if (flags.json) process.stdout.write(`${JSON.stringify({ sessions })}\n`);
+			else if (!sessions.length) process.stdout.write("No participating sessions in this profile.\n");
+			else for (const { pid, status } of sessions) process.stdout.write(`${status}\t${pid}\n`);
+			if (sessions.some(row => row.status !== "applied" && row.status !== "queued")) process.exitCode = 1;
+			return;
+		}
+		if (flags.all) throw new CliUsageError(`--all only applies to reload. Usage: ${usage}`);
 		if (action === "lease") {
 			if (flags.cwd !== undefined || flags.to !== undefined) {
 				throw new CliUsageError(`--cwd and --to do not apply to lease. Usage: ${usage}`);
@@ -109,7 +125,7 @@ export default class Session extends Command {
 			printSessionLeases(sessionIds, flags.json === true);
 			return;
 		}
-		if (flags.json) throw new CliUsageError(`--json only applies to lease. Usage: ${usage}`);
+		if (flags.json) throw new CliUsageError(`--json only applies to lease and reload. Usage: ${usage}`);
 		if (argv.length > (action === "pack" ? 3 : 2)) {
 			throw new CliUsageError(`Unexpected argument "${argv.at(-1)}". Usage: ${usage}`);
 		}

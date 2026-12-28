@@ -10,10 +10,11 @@ import { loadCustomTools } from "@oh-my-pi/pi-coding-agent/extensibility/custom-
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { listenForSessionReload, reloadSessions } from "@oh-my-pi/pi-coding-agent/session/reload-control";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
@@ -216,6 +217,47 @@ test("the slash command reports a broken extension and keeps its running version
 	expect(session.getAllToolNames()).toContain("extension_recovered");
 }, 30_000);
 
+test("profile reload updates idle hosts, preserves an open question and reports broken extensions", async () => {
+	await using dir = await TempDir.create("@omp-profile-reload-");
+	const restore = __saveDirsForTests();
+	try {
+		setAgentDir(dir.path());
+		const file = dir.join("control.ts");
+		await Bun.write(file, extensionSource("before"));
+		await using host = await createTestSession(dir.path(), { additionalExtensionPaths: [file] });
+		const { session } = host;
+		let asking = false;
+		const applied = Promise.withResolvers<void>();
+		await listenForSessionReload(
+			session,
+			async () => {
+				const result = await session.reloadSources(true);
+				if (session.getAllToolNames().includes("extension_answered")) applied.resolve();
+				return result;
+			},
+			() => false,
+			() => asking,
+		);
+		await Bun.write(file, extensionSource("idle"));
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "applied" }]);
+		expect(session.getAllToolNames()).toContain("extension_idle");
+		asking = true;
+		await Bun.write(file, extensionSource("answered"));
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "queued" }]);
+		expect(session.getAllToolNames()).toContain("extension_idle");
+		asking = false;
+		await applied.promise;
+		await Bun.write(file, "export default () => { throw new Error('broken extension'); }");
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "failed" }]);
+		expect(session.getAllToolNames()).toContain("extension_answered");
+		expect(session.messages).toEqual([]);
+		setAgentDir(dir.join("unrelated"));
+		expect(await reloadSessions()).toEqual([]);
+	} finally {
+		restore();
+	}
+}, 30_000);
+
 test("a reload during a reply waits for the agent to yield and holds new prompts until it is done", async () => {
 	await using dir = await TempDir.create("@omp-queued-reload-");
 	const file = dir.join("queued.ts");
@@ -249,7 +291,21 @@ test("a reload during a reply waits for the agent to yield and holds new prompts
 	const queued = session.reloadAll(reload("first"), true);
 	// A second request joins the one still waiting.
 	const joined = session.reloadAll(reload("second"));
-	reply.resolve();
+	const restore = __saveDirsForTests();
+	try {
+		setAgentDir(dir.path());
+		await listenForSessionReload(
+			session,
+			reload("remote"),
+			() => false,
+			() => false,
+		);
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "queued" }]);
+		expect(session.getAllToolNames()).toContain("extension_v1");
+	} finally {
+		restore();
+		reply.resolve();
+	}
 	await first;
 	const outcome = await queued;
 	expect(outcome.errors).toEqual([]);

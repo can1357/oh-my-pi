@@ -164,7 +164,7 @@ export const secretsHelp = {
 } satisfies CommandMetadata;
 
 export const sessionHelp = {
-	description: "Transfer, import, or check ownership of saved sessions",
+	description: "Transfer or import saved sessions, check ownership, or reload running sessions",
 } satisfies CommandMetadata;
 
 export const shareHelp = {

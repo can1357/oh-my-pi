@@ -67,6 +67,7 @@ import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
+import { listenForSessionReload } from "../../session/reload-control";
 import { saveLocalHandoff } from "../../session/compaction/local-handoff";
 import { cfgExtendedContext } from "../../session/context-settings";
 import type { NewSessionOptions } from "../../session/session-entries";
@@ -2312,6 +2313,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	session.subscribeCommandMetadataChanged(() => {
 		void emitAvailableCommandsUpdate();
 	});
+	await listenForSessionReload(
+		session,
+		() => session.reloadSources(true, { refreshCommands: emitAvailableCommandsUpdate }),
+		() => shutdownState.requested || sessionChangesInProgress > 0,
+		() => pendingExtensionRequests.size > 0,
+	);
 	await emitAvailableCommandsUpdate();
 
 	const inputGate = new RpcUserInputGate();
