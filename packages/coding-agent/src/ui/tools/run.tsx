@@ -19,6 +19,7 @@ import {
 	stripTrailingNotice,
 } from "../../tools/output-meta-format";
 import { shortenPath } from "../../utils/render-utils";
+import { isSshUrl } from "../../ssh/url-path";
 import { sanitizeDisplayLine } from "../../extensibility/inventory/display-text";
 
 /** Drawn lines of a run's input before its "N more lines" button. */
@@ -157,6 +158,7 @@ export function NoteText(props: { readonly text: string; readonly token?: string
 /** A working directory as a call shows it: relative inside the project, `~`-shortened outside, none for the project itself. */
 export function displayWorkdir(workdir: string | undefined, projectDir: string = getProjectDir()): string | undefined {
 	if (!workdir) return undefined;
+	if (isSshUrl(workdir)) return workdir;
 	const root = path.resolve(projectDir);
 	const resolved = path.resolve(projectDir, workdir);
 	if (resolved === root) return undefined;

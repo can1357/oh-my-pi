@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -8,6 +8,13 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgWorkspaceAdditionalDirectories } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { BUILTIN_LIFECYCLE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-lifecycle";
+import { parseSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/parse";
+import * as capability from "../../src/capability";
+import type { CapabilityResult } from "../../src/capability/types";
+import * as connectionManager from "../../src/ssh/connection-manager";
+import { fakeSshTransport } from "../helpers/fake-ssh-transport";
+import { resultText } from "../helpers/ucodingagen7";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 registerMockApi();
@@ -73,7 +80,86 @@ it("lists /add-dir and live workspace.additionalDirectories roots in the system 
 			expect(cleared).not.toContain(settingDir);
 			expect(cleared).toContain(cliDir);
 			expect(cleared).toContain(addedDir);
+
+			if (process.platform !== "win32") {
+				const remote = path.join(dir.path(), "remote 'space'");
+				await fs.promises.mkdir(remote);
+				const uri = "ssh://fixture/~/remote%20'space'";
+				vi.spyOn(capability, "loadCapability").mockResolvedValue({
+					items: [],
+					all: [],
+					warnings: [],
+					providers: [],
+				} as CapabilityResult<unknown>);
+				fakeSshTransport(() => dir.path());
+				const output: string[] = [];
+				const slash = async (text: string) => {
+					const parsed = parseSlashCommand(text)!;
+					return BUILTIN_LIFECYCLE_SLASH_COMMANDS.find(spec => spec.name === parsed.name)!.handle!(parsed, {
+						session,
+						sessionManager,
+						settings,
+						cwd: dir.path(),
+						output: text => {
+							output.push(text);
+						},
+						refreshCommands() {},
+						async reloadPlugins() {},
+					});
+				};
+				await slash(`/add-dir ${uri}/missing`);
+				expect(output.at(-1)).toContain("Remote directory does not exist");
+				await slash(`/add-dir ${uri}/`);
+				await slash("/dirs");
+				expect(output.at(-1)).toContain(uri);
+				const mixedPrompt = await lastSystemPrompt();
+				expect(mixedPrompt).toContain(addedDir);
+				expect(mixedPrompt).toContain(uri);
+				expect(mixedPrompt).toContain("remoteCwd");
+
+				const run = session.getToolForEvalBridge("bash")!;
+				const write = session.getToolForEvalBridge("write")!;
+				const read = session.getToolForEvalBridge("read")!;
+				await write.execute("local-write", { path: "workspace.txt", content: "local data\n" });
+				await write.execute("remote-write", { path: `${uri}/workspace.txt`, content: "remote data\n" });
+				expect(resultText(await run.execute("local-run", { command: "cat workspace.txt" }))).toContain(
+					"local data",
+				);
+				const remoteRun = await run.execute("remote-run", {
+					command: "cat workspace.txt; printf '\\nremote stderr\\n' >&2; exit 7",
+					remoteCwd: uri,
+				});
+				expect(remoteRun.isError).toBe(true);
+				expect(remoteRun.details).toMatchObject({ cwd: uri, exitCode: 7 });
+				expect(resultText(remoteRun)).toContain("remote data");
+				expect(resultText(remoteRun)).toContain("remote stderr");
+				expect(resultText(await read.execute("remote-read", { path: `${uri}/workspace.txt` }))).toContain(
+					"remote data",
+				);
+				const missing = await run.execute("missing-remote", {
+					command: "printf unexpected > wrong-host",
+					remoteCwd: `${uri}/missing`,
+				});
+				expect(missing.isError).toBe(true);
+				expect(await Bun.file(path.join(dir.path(), "wrong-host")).exists()).toBe(false);
+				const timedOut = await run.execute("remote-timeout", {
+					command: "exec sleep 20",
+					remoteCwd: uri,
+					timeout: 0.1,
+				});
+				expect(timedOut.details).toMatchObject({ timedOut: true });
+
+				vi.spyOn(connectionManager, "buildRemoteCommand").mockRejectedValue(
+					new Error("SSH transport disconnected"),
+				);
+				await expect(run.execute("disconnected", { command: "true", remoteCwd: uri })).rejects.toThrow(
+					"SSH transport disconnected",
+				);
+				await slash(`/remove-dir ${uri}`);
+				expect(sessionManager.getAdditionalDirectories()).toEqual([cliDir, addedDir]);
+			}
 		} finally {
+			vi.restoreAllMocks();
 			await session.dispose();
 		}
 	} finally {

@@ -47,6 +47,7 @@ import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { normalizePromptPath } from "./utils/prompt-path";
 import { quotePosixArgument } from "./utils/shell-quote";
 import { expandTilde } from "./tools/path-utils";
+import { isSshUrl } from "./ssh/url-path";
 import type { ModelInstruction } from "./session/model-instructions";
 import { matchModelPattern, type ModelPatternEntry } from "./utils/model-patterns";
 import { AGENTS_MD_LIMIT, buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
@@ -553,7 +554,7 @@ export interface BuildSystemPromptOptions {
 	skillsSettings?: SkillsSettings;
 	/** Working directory. Default: getProjectDir() */
 	cwd?: string;
-	/** Additional workspace directories beyond cwd (multi-root), absolute. Injected into the project prompt. */
+	/** Additional local directories and SSH URLs injected into the project prompt. */
 	additionalWorkspaceRoots?: string[];
 	/** Pre-loaded context files (skips discovery if provided). */
 	contextFiles?: Array<{ path: string; content: string; depth?: number }>;
@@ -897,20 +898,21 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	const systemPromptCustomizationPromise: Promise<string | null> = callerControlsCustomPrompt
 		? Promise.resolve(null)
 		: logger.time("loadSystemPromptFiles", loadSystemPromptFiles, { cwd: resolvedCwd });
+	const extraWorkspaceRoots = additionalWorkspaceRoots.filter(d => isSshUrl(d) || path.resolve(d) !== resolvedCwd);
+	const localWorkspaceRoots = extraWorkspaceRoots.filter(d => !isSshUrl(d));
 	const contextFilesPromise = (async () => {
 		const primary = providedContextFiles
 			? providedContextFiles
 			: await logger.time("loadProjectContextFiles", loadProjectContextFiles, { cwd: resolvedCwd });
 		// Also discover context files (AGENTS.md, rules, etc.) for each additional workspace root.
-		const additionalRoots = additionalWorkspaceRoots.filter(d => path.resolve(d) !== path.resolve(resolvedCwd));
-		if (additionalRoots.length === 0 || noContextFiles) return excludeAgentsMd ? withoutAgentsMd(primary) : primary;
+		if (localWorkspaceRoots.length === 0 || noContextFiles)
+			return excludeAgentsMd ? withoutAgentsMd(primary) : primary;
 		const extra = await Promise.all(
-			additionalRoots.map(root => loadProjectContextFiles({ cwd: root }).catch(() => [])),
+			localWorkspaceRoots.map(root => loadProjectContextFiles({ cwd: root }).catch(() => [])),
 		);
 		const merged = dedupeContainedContextFiles([...primary, ...extra.flat()]);
 		return excludeAgentsMd ? withoutAgentsMd(merged) : merged;
 	})();
-	const additionalRootsForTree = additionalWorkspaceRoots.filter(d => path.resolve(d) !== path.resolve(resolvedCwd));
 	const workspaceTreePromise = (async () => {
 		const primary =
 			providedWorkspaceTree !== undefined
@@ -920,9 +922,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 							buildWorkspaceTree(resolvedCwd, { timeoutMs: SYSTEM_PROMPT_PREP_TIMEOUT_MS }),
 						)
 					: { rootPath: resolvedCwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] };
-		if (additionalRootsForTree.length === 0 || !includeWorkspaceTree) return primary;
+		if (localWorkspaceRoots.length === 0 || !includeWorkspaceTree) return primary;
 		const extraTrees = await Promise.all(
-			additionalRootsForTree.map(root =>
+			localWorkspaceRoots.map(root =>
 				buildWorkspaceTree(root, { timeoutMs: SYSTEM_PROMPT_PREP_TIMEOUT_MS }).catch(() => ({
 					rootPath: root,
 					rendered: "",
@@ -1153,7 +1155,8 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		rules: rules ?? [],
 		alwaysApplyRules: injectedAlwaysApplyRules,
 		cwd: promptCwd,
-		additionalWorkspaceRoots: additionalWorkspaceRoots.filter(d => path.resolve(d) !== path.resolve(resolvedCwd)),
+		additionalWorkspaceRoots: extraWorkspaceRoots,
+		hasSshWorkspaceRoots: extraWorkspaceRoots.some(isSshUrl),
 		model: includeModelInPrompt ? (model ?? "") : "",
 		// An explicit eager-tasks mode lifts balanced/restrained wording to eager; gated has its own eager-tasks text.
 		delegationTier: eagerTasks && delegationBias !== "gated" ? "eager" : delegationBias,

@@ -34,7 +34,7 @@ const REMOTE_FILE_TYPES = new Set<string>(Object.values(ShellFsFileType));
  * a non-empty `transferShell` (set by `probeHostInfo` after `sh -lc` /
  * `bash -lc` / `zsh -lc` round-trips a marker against the remote).
  */
-async function ensurePosixRemote(target: SSHConnectionTarget): Promise<"sh" | "bash" | "zsh"> {
+export async function ensurePosixRemote(target: SSHConnectionTarget): Promise<"sh" | "bash" | "zsh"> {
 	await ensureConnection(target);
 	const info = await ensureHostInfo(target);
 	if (info.os === "windows") {

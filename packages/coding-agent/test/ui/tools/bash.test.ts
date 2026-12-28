@@ -31,6 +31,20 @@ test("service results paint the preset's compact PID marker in the footer", () =
 	expect(plainToolRows(call, env).findLast(Boolean)).toContain("51234");
 });
 
+test("shows the SSH destination before and after a remote command completes", () => {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const remoteCwd = "ssh://buildbox/srv/api";
+	const call = new ToolCall({
+		id: "remote",
+		name: "bash",
+		presenter: bashPresenter,
+		args: { command: "bun test", remoteCwd },
+	});
+	expect(plainToolRows(call, env, 100).join("\n")).toContain(`[${remoteCwd}]`);
+	call.updateResult({ content: [{ type: "text", text: "pass" }], details: { cwd: remoteCwd } }, false);
+	expect(plainToolRows(call, env, 100).join("\n")).toContain(`[${remoteCwd}]`);
+});
+
 test("folded output counts wrapped and blank rows above its visible tail", () => {
 	const env = staticEnvironment(loadThemeSync("dark"));
 	const call = new ToolCall({ id: "fold", name: "bash", presenter: bashPresenter, args: { command: "my-report" } });

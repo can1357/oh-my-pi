@@ -68,11 +68,13 @@ describe("SessionManager workspace directories", () => {
 		const session = SessionManager.create(root, root);
 		await session.setAdditionalDirectories([path.join(root, "extra")]);
 		await session.addWorkspaceDirectory(path.join(root, "extra2"));
+		await session.addWorkspaceDirectory("ssh://buildbox/~/shared%20project/");
+		expect(await session.addWorkspaceDirectory("ssh://buildbox/~/shared project")).toBeNull();
 		// Seeding roots must not materialize an empty resumable session file.
 		expect(fs.readdirSync(root).filter(f => f.endsWith(".jsonl"))).toEqual([]);
 
 		const file = await makeDurable(session);
-		const expected = [path.join(root, "extra"), path.join(root, "extra2")];
+		const expected = [path.join(root, "extra"), path.join(root, "extra2"), "ssh://buildbox/~/shared%20project"];
 		const reopened = await SessionManager.open(file);
 		expect(reopened.getCwd()).toBe(root);
 		expect(reopened.getAdditionalDirectories()).toEqual(expected);

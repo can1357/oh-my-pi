@@ -123,6 +123,12 @@ The tool returns a `text` content block plus optional `details` and image blocks
 
 Stdout and stderr are merged before the model sees them. Definite non-zero exit codes are appended to the returned error result text as `[exit code <n>]`.
 
+## Remote workspace commands
+
+Set `remoteCwd` to an `ssh://host/path` directory to run a foreground command on that host. For example, `{"command":"bun test","remoteCwd":"ssh://devbox/srv/app"}` runs the tests using the remote host's POSIX shell and environment. The command card shows the SSH destination.
+
+Remote commands accept `timeout`. The `name`, `ready`, `notify`, and `pty` options apply to local execution. Cancellation closes the SSH command connection. Processes that detach on the remote host can continue running.
+
 ## Command policy and dedicated-tool routing
 
 Three settings can refuse or redirect a Bash call before a subprocess starts. They serve different purposes and run at specific points in the tool-call lifecycle:

@@ -22,7 +22,7 @@ export const cfgWorkspaceAdditionalDirectories = register({
 		group: "General",
 		label: "Additional Workspace Dirs",
 		description:
-			"Extra workspace directories added to every session as additional roots (multi-root workspace). Managed live via /add-dir and /remove-dir. Paths resolve relative to cwd; absolute paths recommended. The agent is told these roots exist and can read/grep/glob them.",
+			"Add local paths and ssh:// directory URLs to every session. Relative paths resolve from the working directory. Manage individual sessions with /add-dir and /remove-dir.",
 	},
 });
 

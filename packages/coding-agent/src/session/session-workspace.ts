@@ -1,5 +1,6 @@
 import * as os from "node:os";
 import * as path from "node:path";
+import { isSshUrl, normalizeSshDirectory } from "../ssh/url-path";
 
 /**
  * Filesystem workspace of a session: one current/default directory plus a
@@ -16,7 +17,7 @@ import * as path from "node:path";
 export interface SessionWorkspace {
 	/** Current/default directory for compatibility and relative path resolution. */
 	cwd: string;
-	/** Non-empty ordered list of absolute normalized directories; `cwd` is always first. */
+	/** Ordered absolute local directories and SSH directory URLs; `cwd` is always first. */
 	directories: string[];
 }
 
@@ -31,17 +32,21 @@ export function normalizeWorkspaceDirectory(directory: string, base?: string): s
 	return base ? path.resolve(base, expanded) : path.resolve(expanded);
 }
 
+export function normalizeAdditionalWorkspaceDirectory(directory: string, cwd: string): string {
+	return isSshUrl(directory) ? normalizeSshDirectory(directory) : normalizeWorkspaceDirectory(directory, cwd);
+}
+
 /**
  * Build a normalized {@link SessionWorkspace} from a cwd and optional
- * additional directories. Additional entries are normalized (relative entries
- * resolve against the normalized cwd), deduplicated, and appended after `cwd`
+ * additional directories. Local entries resolve against the normalized cwd.
+ * SSH entries retain their remote authority. Both are deduplicated and appended after `cwd`
  * preserving their supplied order.
  */
 export function normalizeSessionWorkspace(args: { cwd: string; directories?: string[] }): SessionWorkspace {
 	const cwd = normalizeWorkspaceDirectory(args.cwd);
 	const directories = [cwd];
 	for (const directory of args.directories ?? []) {
-		const normalized = normalizeWorkspaceDirectory(directory, cwd);
+		const normalized = normalizeAdditionalWorkspaceDirectory(directory, cwd);
 		if (!directories.includes(normalized)) directories.push(normalized);
 	}
 	return { cwd, directories };

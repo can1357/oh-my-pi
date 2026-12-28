@@ -26,6 +26,7 @@ import { type SSHHost, sshCapability } from "../capability/ssh";
 import type { ScopeLike } from "../config/registry";
 import type { SSHConnectionTarget } from "../ssh/connection-manager";
 import { cfgSshMultiplexing } from "../ssh/settings";
+import { canonicalSshUrl, parseRemotePath } from "../ssh/url-path";
 import {
 	listRemoteDir,
 	peekRemoteHomeDirectory,
@@ -61,48 +62,6 @@ import type {
 /** Largest remote text file `ssh://` will materialize (mirrors the local:// cap). */
 const SSH_TEXT_MAX_BYTES = 1024 * 1024;
 
-/**
- * Remote absolute path from the URL. Uses `rawPathname` (pre-normalization) so
- * `..`/`//` and percent-escapes survive verbatim to the remote shell; the
- * authority (host/user/port) stays on the WHATWG fields, which preserve case for
- * the non-special `ssh` scheme.
- */
-function parseRemotePath(url: InternalUrl): { homeRelative: boolean; decoded: string } {
-	// `?`/`#` are URL delimiters, so parseInternalUrl strips them from the path
-	// (`ssh://h/tmp/a?draft` → `/tmp/a`). Reject the unsupported suffix instead of
-	// silently operating on the truncated path; a literal `?`/`#` in a filename
-	// must be percent-encoded (`%3F`/`%23`).
-	if (url.search) {
-		throw new Error(
-			`ssh:// does not support URL query strings; percent-encode a literal '?' as %3F in the path: ${url.href}`,
-		);
-	}
-	if (url.hash) {
-		throw new Error(
-			`ssh:// does not support URL fragments; percent-encode a literal '#' as %23 in the path: ${url.href}`,
-		);
-	}
-	const raw = url.rawPathname ?? url.pathname;
-	// Only a literal URI /~ or /~/ opts into HOME resolution. Decoding first
-	// would accidentally expand an absolute literal /%7E/ path too.
-	const homeRelative = raw === "/~" || raw.startsWith("/~/");
-	let decoded: string;
-	try {
-		decoded = decodeURIComponent(raw);
-	} catch {
-		throw new Error(`Invalid URL encoding in ssh:// path: ${url.href}`);
-	}
-	if (!decoded) {
-		throw new Error(
-			"ssh:// requires an absolute path, e.g. ssh://host/etc/hosts or ssh://host/ for the root directory",
-		);
-	}
-	if (!homeRelative && raw.startsWith("/~") && !decoded.startsWith("/~/")) {
-		throw new Error("ssh://: named-user /~user paths are unsupported; use /~/ for the connected account's HOME");
-	}
-	return { homeRelative, decoded };
-}
-
 /** The HOME-relative `decoded` path (`/~/x`) below `home`. */
 function joinRemoteHome(home: string, decoded: string): string {
 	// Concatenate rather than normalize: remote .. and symlink semantics
@@ -119,21 +78,6 @@ function joinRemoteHome(home: string, decoded: string): string {
 async function remotePathFromUrl(url: InternalUrl, target: SSHConnectionTarget, signal?: AbortSignal): Promise<string> {
 	const { homeRelative, decoded } = parseRemotePath(url);
 	return homeRelative ? joinRemoteHome(await remoteHomeDirectory(target, { signal }), decoded) : decoded;
-}
-
-/**
- * `ssh://<authority as written>/<absolute path>`, each path segment
- * percent-encoded, so every path spelling of one remote file (`/~/x`,
- * `/home/u/x`, `/home/u/%78`) reads back under one URL. A literal leading `~`
- * segment stays encoded (`/%7E`): `/~` spells HOME. The authority keeps its
- * case, so writes go back through the alias as written; mirrors are keyed by
- * {@link sshEditLocation} instead.
- */
-function canonicalSshUrl(url: InternalUrl, absolute: string): string {
-	const authority = /^ssh:\/\/([^/?#]*)/i.exec(url.rawHref ?? url.href)?.[1] ?? url.host;
-	let path = absolute.split("/").map(encodeURIComponent).join("/");
-	if (path.startsWith("/~")) path = `/%7E${path.slice(2)}`;
-	return `ssh://${authority}${path}`;
 }
 
 /**
@@ -345,6 +289,12 @@ async function resolveTarget(
 	// Without a caller scope only the env var can opt out.
 	const multiplexing = scope ? cfgSshMultiplexing.get(scope) : cfgSshMultiplexing.envValue() !== false;
 	return multiplexing ? target : { ...target, multiplexing: false };
+}
+
+/** Resolve an SSH workspace directory using the same host settings as the file tools. */
+export async function resolveSshPath(url: InternalUrl, context: Pick<ResolveContext, "cwd" | "settings" | "signal">) {
+	const target = await resolveTarget(url, context.cwd, context.settings);
+	return { target, remotePath: await remotePathFromUrl(url, target, context.signal) };
 }
 
 export class SshProtocolHandler implements ProtocolHandler {

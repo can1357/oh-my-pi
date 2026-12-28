@@ -71,7 +71,7 @@ Argument handling:
 | Flag                  | Description                                                                                                                                                                                                       |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--cwd <dir>`         | Directory to start in (overrides the launch cwd).                                                                                                                                                                 |
-| `--add-dir <dir>`     | Add a workspace directory beyond the working directory (repeatable).                                                                                                                                              |
+| `--add-dir <dir>`     | Add a local directory or `ssh://host/path` to the session workspace (repeatable).                                                                                                                                              |
 | `--allow-home`        | Allow starting in `~` without auto-switching to a temp dir.                                                                                                                                                       |
 | `--untrusted-project` | Ignore all configuration, prompts and code the project supplies to omp, and disable LSP. Start outside the project and pass `--cwd`. Relative `--config` and `--extension` paths resolve against the agent directory, so prefer absolute ones.                                                                              |
 | `--profile <name>`    | Use an isolated profile for auth, sessions, settings, and caches.                                                                                                                                                 |
@@ -79,6 +79,10 @@ Argument handling:
 | `--config <file>`     | Load an extra `config.yml`-style overlay for this run (repeatable). An overlay that sets a setting the early composer draws (`tui.screen`, theme, symbols, composer shape, …) skips that frame; see `--prepaint`. |
 | `--session-dir <dir>` | Directory for session storage and lookup.                                                                                                                                                                         |
 | `--no-session`        | Don't save the session (ephemeral).                                                                                                                                                                               |
+
+In an existing session, `/add-dir ssh://devbox/srv/app` checks the SSH directory and adds it to the workspace. `/dirs` lists both local and remote directories. Use `/remove-dir` with the same URL to detach it. Workspace roots are saved with the session.
+
+Use full `ssh://` URLs for remote file operations. When asking the agent to build or test on a remote host, name that workspace so it can run `bash` with `remoteCwd` set to the SSH directory URL. Relative paths and commands without a remote target still start from the local working directory.
 
 #### Session history
 
