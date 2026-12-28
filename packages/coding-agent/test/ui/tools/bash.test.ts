@@ -140,6 +140,17 @@ test.each([
 
 export type { BashArgs };
 
+test("counts the tool commands a running loop made before those its card lists", () => {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const call = new ToolCall({ id: "loop", name: "bash", presenter: bashPresenter, args: { command: "./watch.sh" } });
+	const toolCommands = [{ tool: "status", mode: "execute", exitCode: 0, args: {} }];
+	call.updateResult(
+		{ content: [{ type: "text", text: "" }], details: { toolCommands, toolCommandsOmitted: 126 } },
+		true,
+	);
+	expect(plainToolRows(call, env).join("\n")).toContain("+126 earlier tool commands");
+});
+
 test("names the changed files a run lists no card for", () => {
 	const env = staticEnvironment(loadThemeSync("dark"));
 	const call = new ToolCall({ id: "rm", name: "bash", presenter: bashPresenter, args: { command: "rm -rf build" } });

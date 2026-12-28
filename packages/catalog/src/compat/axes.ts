@@ -201,6 +201,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	]),
 	"supports-store": wire("supportsStore", ["openai"]),
 	"supports-strict-mode": wire("supportsStrictMode", OAI),
+	"supports-argument-grammars": wire("supportsArgumentGrammars", ["openai"]),
 	"supports-tool-choice": wire("supportsToolChoice", OAI),
 	"supports-usage-in-streaming": wire("supportsUsageInStreaming", ["openai"]),
 	"template-reasoning-effort": wire("qwenTemplateReasoningEffort", ["openai"]),
@@ -679,10 +680,9 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"prompt-cache-lookback": { key: "promptCacheLookback", set: "catalog", shape: "scalar" },
 	/**
-	 * The provider's own endpoint keeps prompt-cache entries indefinitely
-	 * (logged-in Codex subscriptions): an idle gap never cools the prefix, so
-	 * rewriting it while idle only discards a warm cache. Read through
-	 * `compat/prompt-cache-persistent.ts`. Unassigned: entries expire.
+	 * Leave cache expiry to the provider instead of inferring a cold prefix
+	 * from elapsed time. This is a local policy, not evidence of a cache hit.
+	 * Read through `compat/prompt-cache-persistent.ts`.
 	 */
 	"prompt-cache-persistent": { key: "promptCachePersistent", set: "catalog", shape: "scalar", values: [true, false] },
 	/**

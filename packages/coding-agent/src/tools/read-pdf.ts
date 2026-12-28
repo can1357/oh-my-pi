@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { type PdfPageImage, renderPdfPage } from "@oh-my-pi/pi-natives";
-import { $which, Snowflake, untilAborted, WhichCachePolicy } from "@oh-my-pi/pi-utils";
+import { $which, Serial, Snowflake, untilAborted, WhichCachePolicy } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../sdk";
 import { readImageHeaderDimensions } from "../utils/image-resize";
 import { CHROMIUM_INSTALL_HINT, chromiumAvailability, NO_CHROME_FOR_TESTING_BUILD } from "./browser/launch";
@@ -226,8 +226,30 @@ async function rasterizePdfPage(
 	};
 }
 
-/** Render one PDF page through the browser capability's shared headless Chromium. */
+/**
+ * Chromium's PDF viewer can stall for good when two tabs start it at once: its frame, or the plugin frame inside
+ * it, stays blank, and no wait outlasts that. Renders take turns.
+ */
+const chromiumRenders = new Serial();
+
+/** Render one PDF page through the browser capability's shared headless Chromium, after any render before it. */
 export async function renderPdfPageInChromium(
+	session: ToolSession,
+	absolutePdfPath: string,
+	page: number,
+	signal?: AbortSignal,
+): Promise<ScreenshotResult> {
+	try {
+		return await untilAborted(signal, () =>
+			chromiumRenders.run(() => renderPdfPageInTab(session, absolutePdfPath, page, signal)),
+		);
+	} catch (error) {
+		if (signal?.aborted) throw new ToolAbortError();
+		throw error;
+	}
+}
+
+async function renderPdfPageInTab(
 	session: ToolSession,
 	absolutePdfPath: string,
 	page: number,
@@ -237,6 +259,8 @@ export async function renderPdfPageInChromium(
 		import("./browser/registry"),
 		import("./browser/tab-supervisor"),
 	]);
+	// Aborted while it waited its turn.
+	if (signal?.aborted) throw new ToolAbortError();
 	// `acquireTab` counts its worker-init time against this same budget instead of restarting the clock.
 	const deadlineStart = performance.now();
 	const timeoutSignal = AbortSignal.timeout(PDF_RENDER_TIMEOUT_MS);
