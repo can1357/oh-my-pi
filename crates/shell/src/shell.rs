@@ -40,8 +40,8 @@ use crate::{
 	mounts::Mounts,
 	output_decode::CaptureDecoder,
 	session::{
-		Children, Image, LatestImage, RunOptions, RunOutcome, RunStdio, Session, SessionConfig,
-		SessionError, UnitControl,
+		Children, EnvCarry, Image, LatestImage, RunOptions, RunOutcome, RunStdio, Session,
+		SessionConfig, SessionError, UnitControl,
 	},
 	taps::PipeTaps,
 	units::{UnitExit, UnitFamily, UnitInfo, UnitListener},
@@ -1385,6 +1385,8 @@ struct CommandRunOutput {
 struct CommandScope<'a> {
 	options:    &'a ShellRunConfig,
 	env:        Vec<(BString, BString)>,
+	/// What a minimizer's internal scripts change in `env`, for the next one.
+	env_carry:  Option<EnvCarry>,
 	cancel:     CancellationToken,
 	/// The command's filesystem ([`run_filesystem`]); its session runs and
 	/// the jobs they leave run on it.
@@ -1417,6 +1419,7 @@ impl<'a> CommandScope<'a> {
 		Self {
 			options,
 			env: command_env(options.env.as_ref()),
+			env_carry: None,
 			cancel,
 			filesystem,
 			first_run: AtomicBool::new(true),
@@ -1436,6 +1439,7 @@ impl<'a> CommandScope<'a> {
 			unit_limit: self.options.job_limit,
 			command,
 			env: self.env.clone(),
+			env_carry: self.env_carry.clone(),
 			cwd,
 			pipe_tap: self.options.pipe_taps.as_ref().map(|taps| {
 				let taps = Arc::clone(taps);
@@ -1572,19 +1576,20 @@ async fn run_shell_command(
 	let mut scope = CommandScope::new(options, cancel_token, filesystem);
 
 	let minimizer_mode = if let Some(config) = options.minimizer.as_ref() {
-		minimizer::engine::mode_for_run(&options.command, config, &scope.env)
+		minimizer::engine::mode_for(&options.command, config)
 	} else {
 		minimizer::engine::MinimizerMode::None
 	};
 
-	if options.observe_jobs
-		&& matches!(minimizer_mode, minimizer::engine::MinimizerMode::SegmentedChain)
-	{
-		scope.group = Some(SegmentGroup {
-			id:        Arc::default(),
-			units:     session.session.units(),
-			published: false,
-		});
+	if matches!(minimizer_mode, minimizer::engine::MinimizerMode::SegmentedChain) {
+		scope.env_carry = Some(EnvCarry::default());
+		if options.observe_jobs {
+			scope.group = Some(SegmentGroup {
+				id:        Arc::default(),
+				units:     session.session.units(),
+				published: false,
+			});
+		}
 	}
 
 	let (status, exited, minimized) = match minimizer_mode {

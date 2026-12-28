@@ -1937,37 +1937,6 @@ replace = [{ pattern = "^.+$", replacement = "PWD" }]
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_minimized_chain_keeps_a_change_to_a_run_variable() {
-	let _guard = shell_test_lock().lock().await;
-	let root = unique_temp_dir("run-variable");
-	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
-	let long = format!("printf '{}'", "hello\\n".repeat(200));
-	for (command, expected, minimized) in [
-		("export CI=no; echo \"$CI\"", "no\n", false),
-		("export CI+=-suffix; echo \"$CI\"", "true-suffix\n", false),
-		("unset 'CI'; echo \"${CI-unset}\"", "unset\n", false),
-		("command unset CI && echo \"${CI-unset}\"", "unset\n", false),
-		(&format!("export FOO='left CI right'; {long}"), &"hello\n".repeat(200), true),
-	] {
-		let (tx, rx) = flume::unbounded::<String>();
-		let options = ShellExecuteOptions {
-			command: command.to_owned(),
-			env: Some(HashMap::from([("CI".to_owned(), "true".to_owned())])),
-			minimizer: Some(minimizer.clone()),
-			..Default::default()
-		};
-		let result = execute_shell(options, Some(tx), CancelToken::default())
-			.await
-			.expect("execute_shell");
-		let output = rx.iter().collect::<String>();
-		assert_eq!((result.exit_code, output.as_str()), (Some(0), expected), "{command}");
-		assert_eq!(result.minimized.is_some(), minimized, "{command}");
-	}
-	let _ = std::fs::remove_dir_all(&root);
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
 async fn whole_command_exceeding_capture_cap_streams_raw_without_minimized() {
 	let root = unique_temp_dir("whole-cap");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), Some(1024));
@@ -2106,6 +2075,38 @@ async fn segmented_chain_with_redirect_executes_correctly() {
 	assert_eq!(minimized.original_text, expected);
 	assert_eq!(minimized.text, "HI\n".repeat(200));
 	assert!(!output.contains("syntax error"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn segmented_chain_carries_changes_to_run_variables() {
+	let _guard = shell_test_lock().lock().await;
+	let root = unique_temp_dir("chain-env");
+	let shell = Shell::new(Some(ShellOptions {
+		minimizer: Some(printf_minimizer(&root.join("minimizer.toml"), None)),
+		..Default::default()
+	}));
+	let long = format!("printf '{}'", "hello\\n".repeat(200));
+	let hello = "hello\n".repeat(200);
+	let run = HashMap::from([("CI".to_owned(), "true".to_owned())]);
+	for (env, command, expected) in [
+		(Some(&run), format!("unset CI && {long}; echo \"${{CI-unset}}\""), "unset\n"),
+		(Some(&run), format!("read -r CI </dev/null; {long}; echo \"[$CI]\""), "[]\n"),
+		(Some(&run), format!("export CI=no; {long}; /bin/sh -c 'echo $CI'"), "no\n"),
+		// The session never had the variable.
+		(None, format!("{long}; echo \"${{CI-unset}}\""), "unset\n"),
+	] {
+		let (tx, rx) = flume::unbounded::<String>();
+		let options =
+			ShellRunOptions { command: command.clone(), env: env.cloned(), ..Default::default() };
+		let result = shell
+			.run(options, Some(tx), CancelToken::default())
+			.await
+			.expect("run");
+		assert_eq!(rx.drain().collect::<String>(), format!("{hello}{expected}"), "{command}");
+		assert!(result.minimized.is_some(), "{command}");
+	}
+	let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]

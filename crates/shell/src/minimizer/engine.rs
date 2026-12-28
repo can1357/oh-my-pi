@@ -8,8 +8,6 @@ use std::{
 	},
 };
 
-use bstr::BString;
-
 use crate::minimizer::{
 	MinimizerConfig, MinimizerCtx, MinimizerOutput, detect, filters,
 	pipeline::{self, CompiledPipeline, PipelineRegistry},
@@ -35,17 +33,6 @@ pub enum MinimizerMode {
 /// Return the minimization mode for a command.
 #[must_use]
 pub fn mode_for(command: &str, config: &MinimizerConfig) -> MinimizerMode {
-	mode_for_run(command, config, &[])
-}
-
-/// [`mode_for`] a command that runs with `env`, variables set for this run
-/// alone.
-#[must_use]
-pub fn mode_for_run(
-	command: &str,
-	config: &MinimizerConfig,
-	env: &[(BString, BString)],
-) -> MinimizerMode {
 	match plan::analyze(command) {
 		plan::CommandPlan::Single { .. } => {
 			let Some(identity) = detect::detect(command) else {
@@ -61,14 +48,12 @@ pub fn mode_for_run(
 			// Only route a chain through the segmented runner when the minimizer
 			// is enabled, the legacy kill-switch is off, at least one segment
 			// is eligible, and no segment can permanently rewire the shell's
-			// own file descriptors (`exec >out`) or changes a variable of the
-			// run (`export CI=`). Any failed guard restores the pre-PR
-			// single-exec passthrough behaviour.
+			// own file descriptors (`exec >out`). Any failed guard restores the
+			// pre-PR single-exec passthrough behaviour.
 			if config.enabled
 				&& !config.legacy_filters_active()
 				&& chain_has_eligible_segment(&segments, config)
 				&& !chain_mutates_shell_fds(&segments)
-				&& !chain_changes_run_env(&segments, env)
 			{
 				MinimizerMode::SegmentedChain
 			} else {
@@ -202,19 +187,6 @@ fn chain_has_eligible_segment(segments: &[plan::ChainSegment], config: &Minimize
 /// redirection semantics.
 fn chain_mutates_shell_fds(segments: &[plan::ChainSegment]) -> bool {
 	segments.iter().any(is_shell_fd_mutating_segment)
-}
-
-/// True when a segment changes one of `env`, the variables set for this run
-/// alone. Every segment starts with those variables set anew, so the ones after
-/// it would not see the change.
-fn chain_changes_run_env(segments: &[plan::ChainSegment], env: &[(BString, BString)]) -> bool {
-	segments
-		.iter()
-		.flat_map(|segment| &segment.changes)
-		.any(|change| match change {
-			Some(name) => env.iter().any(|(run_name, _)| run_name == name),
-			None => !env.is_empty(),
-		})
 }
 
 /// True when a segment's effective command can mutate the shell parse/runtime
@@ -1287,32 +1259,6 @@ strip_lines_matching = [".*"]
 		let cfg = MinimizerConfig::default();
 		assert!(!cfg.enabled);
 		assert_eq!(mode_for("git diff ; printf done", &cfg), MinimizerMode::None);
-	}
-
-	#[test]
-	fn only_a_changed_run_variable_keeps_a_chain_whole() {
-		let cfg = MinimizerConfig { enabled: true, ..Default::default() };
-		let env = [(BString::from("CI"), BString::from("true"))];
-		for command in [
-			"export CI= && git status",
-			"unset PAGER 'CI' ; git status",
-			"command -p export \"CI=no\" ; git status",
-			"export CI+=-suffix ; git status",
-			"declare -x C\"I\"[0]=no ; git status",
-			"unset \"$NAME\" ; git status",
-		] {
-			assert_eq!(mode_for_run(command, &cfg, &env), MinimizerMode::None, "{command}");
-			assert_eq!(mode_for(command, &cfg), MinimizerMode::SegmentedChain, "{command}");
-		}
-		for command in [
-			"export FOO=1 && git status",
-			"export FOO='left CI right' BAR=\"$CI\" ; git status",
-			"unset CI | cat ; git status",
-			"echo CI ; git status",
-			"CI=no make ; git status",
-		] {
-			assert_eq!(mode_for_run(command, &cfg, &env), MinimizerMode::SegmentedChain, "{command}");
-		}
 	}
 
 	#[test]
