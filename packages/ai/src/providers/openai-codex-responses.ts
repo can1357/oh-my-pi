@@ -3065,10 +3065,11 @@ class CodexStreamProcessor {
 	 * falls back to SSE replay (same as other WS failures) since we cannot safely
 	 * continue a partial response on a new connection. If a tool call was already
 	 * delivered (`canSafelyReplayWebsocketOverSse` is false), the error surfaces
-	 * instead — replaying would re-emit the same tool calls.
+	 * instead — replaying would re-emit the same tool calls. It classifies as
+	 * transient, so the session resumes the turn on a fresh connection.
 	 */
 	async #tryReconnectWebSocketOnConnectionLimit(error: unknown): Promise<boolean> {
-		if (!(error instanceof CodexProviderStreamError) || error.code !== "websocket_connection_limit_reached") {
+		if (!(error instanceof CodexProviderStreamError) || error.code !== AIError.RESPONSES_WEBSOCKET_EXPIRED_CODE) {
 			return false;
 		}
 		const websocketState = this.requestContext.websocketState;

@@ -96,6 +96,10 @@ const OPAQUE_402_BODIES = [
 	"personal-team-blocked",
 ];
 
+// #24707: a socket at its 60-minute age limit, not an account cap.
+const WEBSOCKET_EXPIRED =
+	"Codex error event: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue. (code=websocket_connection_limit_reached)";
+
 const withStatus = (message: string, status: number) => Object.assign(new Error(message), { status });
 const http = (message: string, status: number, code?: string) => new ProviderHttpError(message, status, { code });
 
@@ -352,6 +356,8 @@ describe("isUsageLimit", () => {
 		["insufficient_quota", "insufficient_quota", true],
 		["usage_limit_exceeded", "usage_limit_exceeded", true],
 		["usage_limit_reached", "usage_limit_reached", true],
+		["limit_reached", "limit_reached", true],
+		["expired websocket", WEBSOCKET_EXPIRED, false],
 		["structured insufficient_quota code", http("Generic provider failure", 429, "insufficient_quota"), true],
 		["structured rate_limit_error code", http("Generic provider failure", 429, "rate_limit_error"), false],
 		[
@@ -436,6 +442,7 @@ describe("isUsageLimitOutcome", () => {
 		[429, PLAN_PER_MINUTE, false],
 		[429, ACCOUNT_RATE_LIMIT.slice(4), true],
 		[undefined, "usage_limit_reached", true],
+		[undefined, WEBSOCKET_EXPIRED, false],
 		[500, "insufficient_quota", true],
 		[403, SUBSCRIPTION_QUOTA_CN, true],
 		...[...CN_QUOTA, MINIMAX_CN].map(body => [429, body, true] as const),

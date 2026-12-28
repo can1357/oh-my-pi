@@ -64,6 +64,8 @@ const RATE_LIMIT_ERROR =
 const QUOTA_ERROR = "429 quota exceeded for this account";
 const CODEX_BODY_READ_ERROR =
 	"Anthropic stream error (api_error): Transport error reading Codex response body: error decoding response body";
+const CODEX_WEBSOCKET_EXPIRED =
+	"Codex error event: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue. (code=websocket_connection_limit_reached)";
 const CYBER_POLICY_ERROR =
 	"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)";
 const CYBER_POLICY_FAILURE: MockResponse = {
@@ -1695,6 +1697,8 @@ describe("AgentSession retry delay cap", () => {
 		["a Codex body-read error with a completed unexecuted call", CODEX_BODY_READ_ERROR, ["complete"]],
 		["a Codex body-read error with toolcall_end after partial args", CODEX_BODY_READ_ERROR, ["partial-ended"]],
 		["a Codex body-read error with a complete+partial batch", CODEX_BODY_READ_ERROR, ["complete", "partial"]],
+		["an expired Codex websocket with a completed unexecuted call", CODEX_WEBSOCKET_EXPIRED, ["complete"]],
+		["an expired Codex websocket with a complete+partial batch", CODEX_WEBSOCKET_EXPIRED, ["complete", "partial"]],
 	] as const)("auto-retries %s", async (_scenario, errorMessage, callStates) => {
 		const oldCalls: ToolCall[] = callStates.map((state, index) => ({
 			type: "toolCall",

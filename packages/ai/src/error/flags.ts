@@ -241,6 +241,18 @@ export function isCodexSteerRejection(message: { api?: Api; errorMessage?: strin
 	);
 }
 
+/** Responses WebSocket code for a connection that reached its maximum age (60 minutes). */
+export const RESPONSES_WEBSOCKET_EXPIRED_CODE = "websocket_connection_limit_reached";
+
+/**
+ * Whether error text reports an expired Responses WebSocket. The server ends the
+ * in-flight response with the socket; the account and model are healthy, so the
+ * same request succeeds on a new connection.
+ */
+export function isResponsesWebSocketExpiry(text: string): boolean {
+	return text.includes(RESPONSES_WEBSOCKET_EXPIRED_CODE);
+}
+
 /**
  * Transport-failure wording that marks an error transient. Covers
  * diagnostics forwarded verbatim by gateways/proxies in other runtimes, e.g.
@@ -849,6 +861,8 @@ function classifyText(
 		// Retryable like the provider's own classification of the code, so a
 		// message reclassified from its text alone still retries.
 		if (isCodexSteerRejection({ api, errorMessage })) kinds |= Flag.Transient;
+		// Set outside the terminal-4xx guard: the expiry frame can carry status 400.
+		if (isResponsesWebSocketExpiry(errorMessage)) kinds |= Flag.Transient;
 
 		// Fireworks mid-generation NaN 400 is a model-side decode fault, not a bad
 		// request; a byte-identical replay succeeds, so treat it as transient.

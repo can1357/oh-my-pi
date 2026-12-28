@@ -419,9 +419,12 @@ export function calculateRateLimitBackoffMs(reason: RateLimitReason): number {
  * word keeps a per-minute throttle phrased the same way out. With no usage report, the session
  * retry path blocks a spent weekly login only for the default `QUOTA_EXHAUSTED` backoff (30 min),
  * so it costs one refused request per backoff window until the weekly reset.
+ *
+ * Bare `limit_reached` skips `websocket_connection_limit_reached`: that code reports a socket at its
+ * maximum age, which a new connection clears (see {@link import("./flags").isResponsesWebSocketExpiry}).
  */
 const USAGE_LIMIT_PATTERN =
-	/usage.?limit|usage_limit_reached|usage_not_included|limit_reached|quota.?(?:exceeded|reached|insufficient)|额度不足|额度耗尽|resource.?exhausted|(?:daily|weekly) usage quota has been exhausted|insufficient.?(?:balance|quota)|balance.?exhausted|run out of credits|out of credits|out of (?:extra )?usage|spending[- _]?limit|personal-team-blocked|clinepass limit|free limit reached on model|access_terminated_error/i;
+	/usage.?limit|usage_limit_reached|usage_not_included|(?<!websocket_connection_)limit_reached|quota.?(?:exceeded|reached|insufficient)|额度不足|额度耗尽|resource.?exhausted|(?:daily|weekly) usage quota has been exhausted|insufficient.?(?:balance|quota)|balance.?exhausted|run out of credits|out of credits|out of (?:extra )?usage|spending[- _]?limit|personal-team-blocked|clinepass limit|free limit reached on model|access_terminated_error/i;
 
 /**
  * HTTP status codes that, absent richer body classification, represent an
