@@ -83,7 +83,7 @@ import { loadImageInput } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
 import { type ImageAttachmentSource, tagImageAttachmentSource } from "../../utils/image-source";
 import { shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
-import { resendProgramStatus } from "../../utils/run-status";
+import { holdAcceptedRun, resendProgramStatus } from "../../utils/run-status";
 import { resendProgramResume } from "../../utils/program-resume";
 import { truncateToWidth } from "../../utils/text-width";
 import { commandUsage, hintUsage } from "../../utils/usage-counter";
@@ -1936,7 +1936,12 @@ export class InputController {
 				// A returned string is the remaining prompt; history keeps the original
 				// slash command so Up Arrow recalls "/loop 10 fix bug", not "fix bug".
 				const remaining = this.#settleSlashCommand(text, slashResult, richText);
-				if (remaining === undefined) return;
+				if (remaining === undefined) {
+					// A command run here starts no turn. Report one anyway: a program that sent it, such as
+					// Tern's `agents ask`, shows the session as working until it sees the prompt taken up.
+					holdAcceptedRun()();
+					return;
+				}
 				if (remaining !== text) {
 					richText = text.endsWith(remaining)
 						? stripDraftPrefix(richText, text.length - remaining.length)

@@ -6972,6 +6972,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		if (this.#isShuttingDown) return;
+		// The same report as for any command: `/restart` never returns to make it afterwards.
+		holdAcceptedRun()();
 		this.#beginClose();
 		try {
 			await this.#teardown({ reason: postmortem.Reason.EXIT });

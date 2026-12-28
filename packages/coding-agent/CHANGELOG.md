@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- In Tern, sending `/restart`, `/model`, `/clear` or another command to a session from the voice assistant, an add-on or `tern agents ask` no longer leaves it shown as working and refusing further messages.
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.

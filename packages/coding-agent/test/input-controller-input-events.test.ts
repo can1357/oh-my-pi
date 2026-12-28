@@ -14,6 +14,7 @@ import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-sess
 import type { BlobPutOptions, BlobPutResult } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInputContext, draftParts, type Gate, gate } from "./helpers/tcodingagen16";
 
@@ -490,6 +491,21 @@ describe("interactive native input ingress", () => {
 			images: [newerImage],
 			richText: ["newer ", { type: "image", n: 1, link: "local://newer.jpg" }],
 		});
+	});
+
+	it("reports a command it runs itself as taken up, and leaves a prompt to report its own run", async () => {
+		const settle = vi.fn();
+		const hold = vi.spyOn(runStatus, "holdAcceptedRun").mockReturnValue(settle);
+		const h = await createHarness(() => {});
+		h.ctx.handleResetContextCommand = vi.fn(async () => {});
+
+		h.editor.setText("/clear");
+		await h.pressSubmit(ENTER);
+		expect([hold.mock.calls.length, settle.mock.calls.length]).toEqual([1, 1]);
+
+		h.editor.setText("fix the bug");
+		await h.pressSubmit(ENTER);
+		expect([hold.mock.calls.length, settle.mock.calls.length]).toEqual([1, 1]);
 	});
 
 	it.each(["/clear", "/export"])(
