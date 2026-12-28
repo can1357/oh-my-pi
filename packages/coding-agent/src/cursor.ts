@@ -1583,8 +1583,8 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	}
 
 	/**
-	 * Runs eval cells one after another, as the agent loop does (`EvalTool.waitsFor`). A cell beside an earlier one can
-	 * block the kernel in a call whose rule gate waits for that earlier cell, which then can never finish.
+	 * Runs eval cells one after another, as the agent loop does (`EvalTool.waitsFor`): one kernel runs one foreground
+	 * cell at a time, in the order the model wrote them.
 	 */
 	mcpSeries(call: CursorMcpCall): string | undefined {
 		const { tool } = resolveMcpTool(this.options, call.toolName || call.name, mcpCallArgs(call));
