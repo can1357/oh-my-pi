@@ -25,7 +25,7 @@ import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { TspCardProps } from "@oh-my-pi/pi-wire";
 import { type GlowingKeyword, MAGIC_KEYWORD_PERIOD_MS, magicKeywordLetters } from "../../composer/magic-keywords";
 import type { RichTextTermChip } from "../../../atoms";
-import { fileLink } from "../tools/file-common";
+import { fileLink, uriLink } from "../tools/file-common";
 import { expandKeyLabel } from "../../keys/hints";
 import { chipInk, fillRow, propsOf, termOf, withResolvedColor } from "./fill";
 
@@ -64,7 +64,9 @@ export function paintRichTextChips(
 		const prose = text.slice(at, chip.from);
 		if (prose) out += paintProse ? paintProse(prose, at) : prose;
 		const styled = chipInk(theme, shieldLiteral(chip.t), chip.color, chip.pill);
-		out += fileLink({ hyperlinks }, styled, chip.link?.path, chip.link?.line);
+		out += chip.uri
+			? uriLink({ hyperlinks }, styled, chip.uri)
+			: fileLink({ hyperlinks }, styled, chip.link?.path, chip.link?.line);
 		at = chip.to;
 	}
 	const after = text.slice(at);

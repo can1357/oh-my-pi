@@ -10,6 +10,7 @@
 - In Spotlight experiment sessions, `web_search` now surfaces the most relevant passages from long snippets without making results longer ([#23424](https://github.com/can1357/oh-my-pi/pull/23424) by [@will-bogusz](https://github.com/will-bogusz)).
 - `omp usage`, `/usage`, and the status line now show purchased Codex credits separately from saved resets and indicate when credits are paying for requests or a cap blocks credit use ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
 - After SnapCompact, `grep` and `read` can recover earlier tool arguments and output from `history://current/archive` on the current branch since the last `/clear`. Turn on `compaction.snapcompactReminder` to remind the model of it after each SnapCompact ([#23419](https://github.com/can1357/oh-my-pi/pull/23419) by [@will-bogusz](https://github.com/will-bogusz))
+- A chat link copied from Tern (`tern://omp?…`) now pastes into the composer as a chip with the session's title. The agent gets a `session://` reference it can read, or the original link when the session isn't on this machine ([#24198](https://github.com/can1357/oh-my-pi/pull/24198) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Changed
 
@@ -37,6 +38,8 @@
 - On Linux and macOS, the browser profiles omp keeps for each project and each `app` browser now hold at most about 100 MB of downloaded pages and 100 MB of compiled scripts; logins and site data are not touched. Windows keeps Chromium's own limits ([#24581](https://github.com/can1357/oh-my-pi/pull/24581) by [@will-bogusz](https://github.com/will-bogusz))
 - Spotlight now keeps the `== a.ts` or `==> a.log <==` line a command printed above each section when shortening `bash` output other than test logs, instead of leaving lines under the previous section's label ([#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz))
 - Returning to a long session within minutes of a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz))
+- `session://<id>?turns=…` mentions show the session's title instead of the start of its id ([#24198](https://github.com/can1357/oh-my-pi/pull/24198) by [@wolfiesch](https://github.com/wolfiesch))
+- Word completion no longer continues the label of a chip right before the caret ([#24198](https://github.com/can1357/oh-my-pi/pull/24198) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.15] - 2026-12-27
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { escapeXmlAttribute } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom } from "@oh-my-pi/pi-wire";
 import {
@@ -24,6 +25,7 @@ import {
 } from "../src/atoms";
 import { buildAtomHovercard } from "../src/ui/transcript/atom-hovercard";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
+import { paintRichTextChips } from "../src/ui/styles/messages/user";
 import { htmlToPaste } from "../src/utils/html-paste";
 
 const image = { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" } as const;
@@ -134,6 +136,69 @@ describe("parser and secret projections", () => {
 		const atom = parseTypedRichText(url, { mentionHost })[0];
 		if (!atom || typeof atom === "string" || atom.type !== "mention") throw new Error("Expected mention");
 		expect(formatAtomChip(atom, () => "default").label).toBe(card);
+	});
+
+	describe("tern://omp chat links", () => {
+		const id = "01a2a70a-9a26-74e4-a4c8-7e60e8fa3787";
+		const ternLink = (file: string) => `tern://omp?v=1&pane=302&session=${encodeURIComponent(`/home/me/${file}`)}`;
+		const link = ternLink(`2026-12-24T07-53-39-622Z_${id}.jsonl`);
+		const known: MentionChipHost = { sessionTitle: key => (key === id ? "Local title" : undefined) };
+		const chip = (label: string) => expect.objectContaining({ type: "mention", url: `session://${id}`, link, label });
+
+		it("become session mentions that keep the link, bare or titled, with the text around them", () => {
+			expect(parseTypedRichText(`see ${link}, then`, { mentionHost: known })).toEqual([
+				"see ",
+				chip("Local title"),
+				", then",
+			]);
+			expect(parseTypedRichText(`[1] and [ Pasted [WIP] (x)](${link}).`, { mentionHost: known })).toEqual([
+				"[1] and ",
+				chip("Local title"),
+				".",
+			]);
+		});
+
+		it("keep the whole link for the agent, under the pasted title, when this machine has no title for the session", () => {
+			const titled = parseTypedRichText(`[ Pasted [WIP] \\] (x)](${link})`);
+			expect(titled).toMatchObject([{ type: "mention", url: link, label: "Pasted [WIP] ] (x)" }]);
+			expect(richTextToLlmText(titled)).toBe(link);
+			expect(decodeRichTextJson(encodeRichTextClipboard(titled).richtextJson)).toEqual(titled);
+			expect(parseTypedRichText(link)).toMatchObject([{ url: link, label: id.slice(0, 8) }]);
+		});
+
+		it("read the session id from a Windows path", () => {
+			const windows = `tern://omp?session=${encodeURIComponent(`C:\\s\\2026-12-24T07-53-39-622Z_${id}.jsonl`)}`;
+			expect(parseTypedRichText(windows, { mentionHost: known })).toMatchObject([{ url: `session://${id}` }]);
+		});
+
+		it("are refused from the clipboard on a mention of anything but their own session", () => {
+			const mention = { type: "mention", category: "chat", label: "x", link } as const;
+			for (const url of ["session://other", "git://status"])
+				expect(decodeRichTextJson(encodeRichTextClipboard([{ ...mention, url }]).richtextJson)).toBeUndefined();
+		});
+
+		it("stay text when the file name records no session id", () => {
+			for (const text of [ternLink("notes_current.jsonl"), "tern://omp?v=1&pane=302"])
+				expect(parseTypedRichText(text, { mentionHost: known })).toEqual([text]);
+		});
+
+		it("carry the Tern link as their target, reach the model as session://, and survive a rich copy", () => {
+			const rich = parseTypedRichText(link, { mentionHost: known });
+			expect(richTextToSpans(rich)[0]?.href).toBe(link);
+			const { text, termChips } = richTextToMarkdownView(rich);
+			const theme = loadThemeSync("dark");
+			expect(paintRichTextChips(theme, text, termChips, true)).toContain(`;${link}`);
+			expect(paintRichTextChips(theme, text, termChips, false)).not.toContain(link);
+			expect(richTextToLlmText(rich)).toBe(`session://${id}`);
+			expect(decodeRichTextJson(encodeRichTextClipboard(rich).richtextJson)).toEqual(rich);
+		});
+	});
+
+	it("names a session:// mention that selects turns by the session's title", () => {
+		const [atom] = parseTypedRichText("session://abc?turns=3", {
+			mentionHost: { sessionTitle: id => (id === "abc" ? "Auth debug" : undefined) },
+		});
+		expect(atom).toMatchObject({ url: "session://abc?turns=3", label: "Auth debug" });
 	});
 
 	it("does not bind an unresolved secret, skill, model, or host URL", () => {
