@@ -492,7 +492,6 @@ export const cfgCompaction = combine({
 	asyncEnabled: cfgCompactionAsyncEnabled,
 	handoffSaveToDisk: cfgCompactionHandoffSaveToDisk,
 	handoffTimeoutSeconds: cfgCompactionHandoffTimeoutSeconds,
-	snapcompactReminder: cfgCompactionSnapcompactReminder,
 	autoContinue: cfgCompactionAutoContinue,
 	remoteEndpoint: cfgCompactionRemoteEndpoint,
 	remoteStreamingV2Enabled: cfgCompactionRemoteStreamingV2Enabled,
