@@ -213,19 +213,23 @@ export class GitAppModel {
 				},
 				abort.signal,
 			)
-			.then(
-				contents => {
-					if (seq !== this.#loadSeq || this.#disposed) return;
-					if (this.#loadAbort === abort) this.#loadAbort = null;
-					this.contents.set(contents);
-					this.#rebuildDocument();
-				},
-				error => {
-					if (seq !== this.#loadSeq || abort.signal.aborted) return;
-					this.pane.setDocument(null, "empty");
-					this.#setError(error);
-				},
-			);
+			.then(contents => {
+				if (seq !== this.#loadSeq || this.#disposed) return;
+				if (this.#loadAbort === abort) this.#loadAbort = null;
+				this.contents.set(contents);
+				this.#rebuildDocument();
+			})
+			.catch(error => {
+				if (seq !== this.#loadSeq || abort.signal.aborted) return;
+				this.#showFailure(error);
+			});
+	}
+
+	/** Say why the selected file cannot be shown: a view must not end the session. */
+	#showFailure(error: unknown): void {
+		this.#setError(error);
+		this.pane.emptyMessage = untrack(this.status).text;
+		this.pane.setDocument(null, "empty");
 	}
 
 	/** Build the pane's document from the loaded contents (view toggles re-run it). */
@@ -495,7 +499,11 @@ export class GitAppModel {
 					? "Ignoring whitespace-only line changes"
 					: "Ignoring formatting and import-only changes",
 		);
-		this.#rebuildDocument();
+		try {
+			this.#rebuildDocument();
+		} catch (error) {
+			this.#showFailure(error);
+		}
 	}
 
 	/** Next/previous change, rolling into the adjacent file at the edges. */

@@ -21,7 +21,9 @@ export function unifiedText(doc: DiffDocument, whole = false): string {
 		let dels: string[] = [];
 		let adds: string[] = [];
 		const flush = (): void => {
-			out.push(...dels, ...adds);
+			// Either can be as long as the file, which is too much for the arguments of one call.
+			for (const line of dels) out.push(line);
+			for (const line of adds) out.push(line);
 			dels = [];
 			adds = [];
 		};

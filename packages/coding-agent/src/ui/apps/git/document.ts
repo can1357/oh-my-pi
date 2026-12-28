@@ -198,9 +198,8 @@ export function buildDiffDocument(
 		for (let i = paired; i < adds.length; i++) out.push(row(demoted ? "context" : "add", undefined, adds[i]));
 	};
 
-	/** Aligned rows of one unified hunk. */
-	const hunkRows = (hunk: PatchHunk, count: boolean): DiffRow[] => {
-		const out: DiffRow[] = [];
+	/** Adds the aligned rows of one unified hunk to `out`. */
+	const hunkRows = (hunk: PatchHunk, count: boolean, out: DiffRow[] = []): DiffRow[] => {
 		let oldIndex = hunk.oldStart - 1;
 		let newIndex = hunk.newStart - 1;
 		let dels: number[] = [];
@@ -262,7 +261,7 @@ export function buildDiffDocument(
 	} else {
 		// One hunk spanning the whole file aligns every line.
 		const whole = structuredPatchHunks(oldBasis, newBasis, oldLines.length + newLines.length + 1);
-		for (const hunk of whole) rows.push(...hunkRows(hunk, true));
+		for (const hunk of whole) hunkRows(hunk, true, rows);
 		if (whole.length === 0) {
 			for (let i = 0; i < oldLines.length; i++) {
 				measure(oldShown[i]);
