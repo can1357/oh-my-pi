@@ -320,3 +320,40 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		expect(storage.adapter).toBe("postgres");
 	});
 });
+
+/** SQLite always; PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a database, in a table of its own. */
+describe("SqlSessionStorage (directory delete)", () => {
+	const postgresUrl = process.env.OMP_TEST_SQL_POSTGRES_URL;
+	it.each([["sqlite", "sqlite::memory:"], ...(postgresUrl ? [["postgres", postgresUrl] as const] : [])] as const)(
+		"deletes in one statement the artifacts another store added, and no neighbour (%s)",
+		async (adapter, url) => {
+			const table = `omp_delete_${Bun.randomUUIDv7().slice(-12)}`;
+			const real = new SQL(url);
+			clients.push(real);
+			const { client, queries } = capturingClient(adapter, real);
+			const session = "/sessions/p/s1.jsonl";
+			const artifacts = Array.from({ length: 50 }, (_, i) => `/sessions/p/s1/Agent${i}.jsonl`);
+			const neighbours = [
+				"/sessions/p/S1/a",
+				"/sessions/p/s1 b.jsonl",
+				"/sessions/p/s1-x/a",
+				"/sessions/p/s10.jsonl",
+			];
+			try {
+				const storage = await SqlSessionStorage.create({ client, table });
+				for (const path of [session, ...artifacts, ...neighbours]) await storage.writeText(path, "x");
+				const peer = await SqlSessionStorage.create({ client: real, table });
+				await peer.writeText("/sessions/p/s1/sub/Peer.jsonl", "x");
+
+				queries.length = 0;
+				await storage.deleteSessionWithArtifacts(session);
+
+				const rows = (await selectRows(real, `SELECT path FROM ${table}`)) as Array<{ path: string }>;
+				expect(rows.map(row => row.path).sort()).toEqual(neighbours);
+				expect(queries.filter(query => query.sql.startsWith("DELETE"))).toHaveLength(1);
+			} finally {
+				await real.unsafe(`DROP TABLE IF EXISTS ${table}`);
+			}
+		},
+	);
+});

@@ -48,6 +48,12 @@ export interface SessionStorageBackend {
 	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void>;
 	truncate(path: string, mtimeMs: number): Promise<void>;
 	remove(paths: string[]): Promise<void>;
+	/**
+	 * Remove `path` and every path that starts with `directory` (which ends in
+	 * `/`), or nothing when it rejects. Reaches paths another store wrote after
+	 * this one loaded its index; without it only indexed paths are removed.
+	 */
+	removeWithDirectory?(path: string, directory: string): Promise<void>;
 	move(src: string, dst: string, mtimeMs: number): Promise<void>;
 }
 
@@ -438,16 +444,20 @@ export class IndexedSessionStorage implements SessionStorage {
 
 		let removeError: Error | undefined;
 		try {
-			await this.#enqueuePaths(paths, () => this.#backend.remove(paths), { trackDrain: false });
+			await this.#enqueuePaths(
+				paths,
+				() => this.#backend.removeWithDirectory?.(sessionPath, prefix) ?? this.#backend.remove(paths),
+				{ trackDrain: false },
+			);
 			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
 		} catch (err) {
 			for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
 			removeError = toError(err);
 			// A backend that removes the transcript before artifacts or metadata
-			// (SQL deletes one path at a time; Redis deletes file keys before
-			// metadata) can fail with the transcript already gone. A later retry
-			// cannot read its id back, so purge with the captured content once the
-			// backend confirms the transcript is gone.
+			// (Redis deletes file keys before metadata) can fail with the
+			// transcript already gone. A later retry cannot read its id back, so
+			// purge with the captured content once the backend confirms the
+			// transcript is gone.
 			let transcriptGone = false;
 			try {
 				transcriptGone = (await this.#backend.readFull(sessionPath)) === null;

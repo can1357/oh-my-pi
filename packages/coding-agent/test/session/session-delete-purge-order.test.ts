@@ -161,23 +161,26 @@ describe("deleteSessionWithArtifacts purge order", () => {
 		expect(stores()).toEqual({ history: [marker, "other prompt"], stats: [keepPath] });
 	});
 
-	it("purges history and stats when SQL removal deletes the transcript and then fails on an artifact", async () => {
+	it("keeps history, stats and every row when SQL removal fails on an artifact, then purges them once it succeeds", async () => {
 		const { sessionPath, keepPath, dbs, content, stores } = await setup();
 		const artifactPath = path.join(sessionPath.slice(0, -".jsonl".length), "artifact.txt");
-		const failDeletePath: { current: string | undefined } = { current: undefined };
-		const { raw, storage } = await createFailingSqlStorage(failDeletePath);
+		const { raw, storage } = await createFailingSqlStorage({ current: undefined });
 		await storage.writeText(sessionPath, content);
 		await storage.writeText(artifactPath, "artifact");
+		const stored = () => raw.unsafe("SELECT path FROM omp_session_files ORDER BY path");
 
-		failDeletePath.current = artifactPath;
+		await raw.unsafe(
+			`CREATE TRIGGER reject_artifact_delete BEFORE DELETE ON omp_session_files ` +
+				`WHEN OLD.path = '${artifactPath}' BEGIN SELECT RAISE(ABORT, 'sql delete failed'); END`,
+		);
 		await expect(storage.deleteSessionWithArtifacts(sessionPath, dbs)).rejects.toThrow("sql delete failed");
-		expect(await raw.unsafe("SELECT path FROM omp_session_files ORDER BY path")).toEqual([{ path: artifactPath }]);
-		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
+		expect(await stored()).toEqual([{ path: sessionPath }, { path: artifactPath }]);
+		expect(await storage.readText(sessionPath)).toContain(marker);
+		expect(stores()).toEqual({ history: [marker, "other prompt"], stats: [sessionPath, keepPath] });
 
-		// Clearing the fault lets a retry finish removing the remaining artifact; rows stay purged.
-		failDeletePath.current = undefined;
+		await raw.unsafe("DROP TRIGGER reject_artifact_delete");
 		await storage.deleteSessionWithArtifacts(sessionPath, dbs);
-		expect(await raw.unsafe("SELECT path FROM omp_session_files ORDER BY path")).toEqual([]);
+		expect(await stored()).toEqual([]);
 		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
 	});
 
