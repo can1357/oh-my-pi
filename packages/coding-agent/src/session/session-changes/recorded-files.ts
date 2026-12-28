@@ -100,6 +100,30 @@ export function shellBatches(records: readonly ChangeRecord[]): Map<ChangeRecord
 	return batches;
 }
 
+/**
+ * The records per file of a folder that is gone, without those of the shell run that removed it: that
+ * run is recorded as a removal of every file, which would hide what was changed in them before. All
+ * of them if nothing else is recorded there.
+ */
+export function withoutFolderRemoval(files: ReadonlyMap<string, ChangeRecord[]>): ReadonlyMap<string, ChangeRecord[]> {
+	const newestFirst = [...files.values()].map(records => records[records.length - 1]).sort((a, b) => b.at - a.at);
+	const removal = new Set<ChangeRecord>();
+	const { agent } = newestFirst[0];
+	let { at } = newestFirst[0];
+	for (const record of newestFirst) {
+		const removed = record.sum === "-" && (record.tool === "bash" || record.tool === "eval");
+		if (!removed || record.agent !== agent || at - record.at > BATCH_GAP_MS) break;
+		removal.add(record);
+		at = record.at;
+	}
+	const kept = new Map<string, ChangeRecord[]>();
+	for (const [name, records] of files) {
+		const before = removal.has(records[records.length - 1]) ? records.slice(0, -1) : records;
+		if (before.length > 0) kept.set(name, before);
+	}
+	return kept.size > 0 ? kept : files;
+}
+
 interface Endpoint {
 	entry: RecordedFile;
 	record: ChangeRecord;

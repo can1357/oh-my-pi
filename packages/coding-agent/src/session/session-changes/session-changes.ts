@@ -23,6 +23,7 @@ import {
 	recordedPatch,
 	shellBatches,
 	sshFile,
+	withoutFolderRemoval,
 } from "./recorded-files";
 import { type RemoteRun, type RemoteWrite, readTranscripts, transcriptCwd, type TranscriptFacts } from "./transcripts";
 import type { ChangedFile, ChangeGroup, ChangeScope, SessionChanges, SessionCommit } from "./types";
@@ -160,7 +161,8 @@ export class RecordedSessionChanges implements SessionChanges {
 			else entry.files.set(name, [record]);
 		}
 		for (const [id, { place, files }] of byPlace) {
-			const recorded = await journalFiles(this.#journal, files, batches, signal);
+			const changed = place.kind === "deleted" ? withoutFolderRemoval(files) : files;
+			const recorded = await journalFiles(this.#journal, changed, batches, signal);
 			dropSmallBatches(recorded);
 			if (recorded.length === 0) continue;
 			yield this.#store({ group: await localGroup(id, place, recorded), recorded, git: gitOf(place) });

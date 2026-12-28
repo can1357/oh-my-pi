@@ -192,6 +192,37 @@ describe("session changes on this machine", () => {
 	});
 
 	it.each([
+		[
+			"what was changed there before",
+			true,
+			[
+				["a.txt", "modified", 1, 1, ["Worker"]],
+				["new.txt", "added", 1, 0, ["Worker"]],
+			],
+		],
+		[
+			"the removed files where nothing was changed",
+			false,
+			[
+				["a.txt", "deleted", 0, 1, ["Main"]],
+				["b.txt", "deleted", 0, 1, ["Main"]],
+			],
+		],
+	])("shows of a folder that a command of the session removed %s", async (_, edited, expected) => {
+		const at = (name: string) => path.join(root, "gone", name);
+		if (edited) {
+			session.write("Worker", at("a.txt"), "one\n", "two\n");
+			session.write("Worker", at("new.txt"), null, "new\n");
+			session.write("Main", at("new.txt"), "new\n", null, "bash");
+		}
+		session.write("Main", at("a.txt"), edited ? "two\n" : "one\n", null, "bash");
+		session.write("Main", at("b.txt"), "b\n", null, "bash");
+		const group = only(await collectGroups(await session.open()));
+		expect(group.state).toBe("unavailable");
+		expect(group.files.map(summary)).toEqual(expected as never);
+	});
+
+	it.each([
 		["a folder never committed", false],
 		["a worktree", true],
 	])("keeps %s that was deleted inside a repository with that repository", async (_, worktree) => {
