@@ -1,0 +1,63 @@
+/* The page's sky: one eclipse fixed behind the whole landing. No seams are drawn over it: where the wall has given way there is only sky. */
+
+/* Fixed, the size of the viewport, behind everything on the page. Its window is cut by `clip-path`,
+   set as the page scrolls: the hero's opening at the top, the whole viewport further down. */
+.oh-pagesky {
+   position: fixed;
+   inset: 0;
+   z-index: -1;
+   pointer-events: none;
+}
+
+/* The π stands on the rim: it is hung from the foot of its long leg, on the point the rim gives.
+   The body eases after the scroll; the π keeps step with it. */
+.oh-pagesky .oh-sky-pi {
+   position: absolute;
+   width: 6.5rem;
+   height: 6.5rem;
+   color: var(--ink);
+   filter: drop-shadow(0 0 var(--glow-r) var(--purple));
+   transform: translate(-65%, -87.5%);
+   transition:
+      left 300ms var(--ease-out),
+      top 300ms var(--ease-out);
+}
+
+/* The opening in the hero: twelve tiles by seven of the wall left out. As the sky leaves it the
+   opening heals: wall, with its seams, fades back over it. */
+.oh-hole {
+   --tile-cols: 12;
+   --tile-rows: 7;
+   position: relative;
+   height: calc(7 * var(--u));
+}
+
+.oh-hole::after {
+   content: '';
+   position: absolute;
+   inset: 0;
+   background-color: var(--wall);
+   background-image:
+      linear-gradient(90deg, var(--seam-lo) 1px, var(--seam-hi) 1px 2px, transparent 2px),
+      linear-gradient(var(--seam-lo) 1px, var(--seam-hi) 1px 2px, transparent 2px);
+   background-position: -1px -1px;
+   background-size: var(--u) var(--u);
+   opacity: var(--oh-heal, 0);
+}
+
+@media (max-width: 1079px) {
+   .oh-hole {
+      height: calc(9 * var(--u));
+   }
+
+   .oh-pagesky .oh-sky-pi {
+      width: 4.5rem;
+      height: 4.5rem;
+   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+   .oh-pagesky .oh-sky-pi {
+      transition: none;
+   }
+}
