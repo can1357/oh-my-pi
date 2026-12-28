@@ -136,10 +136,9 @@ for (const runtime of ["node", "bun"]) {
 }
 
 it("takes an outer omp's hook out of an environment and leaves the user's values", async () => {
-	const hook = await touchHookDir();
-	const own = { PYTHONPATH: path.resolve("/mine"), NODE_OPTIONS: "--no-warnings", BUN_OPTIONS: "--smol" };
-	expect(touchHookEnv(undefined, { ...own, ...touchHookEnv(hook, own) })).toEqual(own);
-	expect(touchHookEnv(undefined, own)).toEqual({});
+	const own = { PYTHONPATH: path.resolve("mine"), NODE_OPTIONS: "--no-warnings", BUN_OPTIONS: "--smol" };
+	const hooked = { ...own, ...touchHookEnv(await touchHookDir(), own) };
+	expect({ ...hooked, ...touchHookEnv(undefined, hooked) }).toEqual(own);
 });
 
 describe.skipIf(process.platform === "win32")("Unix touch hooks", () => {

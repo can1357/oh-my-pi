@@ -29,10 +29,10 @@ use parking_lot::Mutex;
 
 use crate::{
 	bash::{
-		Deadline, Event, ExitStatus, ExtProc, FdRef, File, FileKind, Fs, IntrinsicId, Invocation,
-		JobToken, Lineage, ModeId, NativeRef, OsHandle, PipeMirror, ProcUsage, ResolveCtx, Resolved,
-		Rlimit, RunId, Signal, SpawnFuture, SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer,
-		TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo, Verdict,
+		Deadline, EnvView, Event, ExitStatus, ExtProc, FdRef, File, FileKind, Fs, IntrinsicId,
+		Invocation, JobToken, Lineage, ModeId, NativeRef, OsHandle, PipeMirror, ProcUsage,
+		ResolveCtx, Resolved, Rlimit, RunId, Signal, SpawnFuture, SpawnSpec, StdFd, StdioSpec,
+		SystemTimeLike, Task, Timer, TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo, Verdict,
 	},
 	commands::{self, SessionCommands},
 	output_decode,
@@ -611,22 +611,15 @@ impl Launcher {
 		Ok(())
 	}
 
-	/// Start the external `spec` names, now, with the run's hook ([`touch`])
-	/// and the agent's `PYTHONUNBUFFERED` only for a Python launcher
-	/// ([`python`]). Text routing and the observer see a spawn only once it
-	/// succeeded.
+	/// Start the external `spec` names, now, in its [`launch_env`]. Text
+	/// routing and the observer see a spawn only once it succeeded.
 	fn launch(
 		&self,
 		spec: SpawnSpec<'_>,
 		changes: Option<SpawnChanges>,
 	) -> io::Result<Box<dyn ExtProc>> {
-		let hooked = touch::hooked_env(spec.env);
-		let spec = match &hooked {
-			Some(env) => SpawnSpec { env, ..spec },
-			None => spec,
-		};
-		let scoped = python::scoped_env(spec.path, spec.env);
-		let mut spec = match &scoped {
+		let env = launch_env(spec.path, spec.env);
+		let mut spec = match &env {
 			Some(env) => SpawnSpec { env, ..spec },
 			None => spec,
 		};
@@ -661,6 +654,22 @@ impl Launcher {
 			None => child,
 		})
 	}
+}
+
+/// The environment to launch `path` with instead of `env`: with the run's
+/// touch hook ([`touch::hook_vars`]), and the agent's `PYTHONUNBUFFERED` only
+/// for a Python launcher ([`python`]). `None` launches with `env`.
+fn launch_env(path: &[u8], env: &EnvView) -> Option<EnvView> {
+	let hook = touch::hook_vars(env);
+	let withheld = python::withheld(path, env);
+	if hook.is_none() && !withheld {
+		return None;
+	}
+	let kept = env
+		.iter()
+		.filter(|&(name, _)| !(withheld && name == python::NAME))
+		.map(|(name, value)| (name.to_owned(), value.to_owned()));
+	Some(EnvView::new(kept.chain(hook.into_iter().flatten()).collect()))
 }
 
 impl PiHost {

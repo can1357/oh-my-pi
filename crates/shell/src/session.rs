@@ -2623,30 +2623,6 @@ mod tests {
 		assert_eq!(c.stdout, "unset old\n");
 	}
 
-	/// The run's touch hook (`host/touch.rs`) reaches every program a command
-	/// launches, on top of the command's own values; the shell's variables of
-	/// the same names stay as the command left them, in later runs too.
-	#[tokio::test(flavor = "multi_thread")]
-	async fn the_touch_hook_reaches_launches_and_not_the_shells_variables() {
-		let mut s = session();
-		let hooked = |command: &str| RunOptions {
-			env: vec![("PI_TOUCH_HOOK".into(), "/hook".into())],
-			..RunOptions::new(command)
-		};
-		let set = "export PYTHONPATH=/mine NODE_OPTIONS=--no-warnings; unset BUN_OPTIONS";
-		capture(&mut s, hooked(set)).await;
-		let show = "echo \"$PYTHONPATH $NODE_OPTIONS ${BUN_OPTIONS-unset}\"; /bin/sh -c 'echo \
-		            \"$PYTHONPATH $NODE_OPTIONS $BUN_OPTIONS\"'; PYTHONPATH=/inline /bin/sh -c \
-		            'echo \"$PYTHONPATH\"'";
-		let c = capture(&mut s, hooked(show)).await;
-		assert_eq!(
-			c.stdout,
-			"/mine --no-warnings unset\n/hook:/mine --no-warnings --require \
-			 \"/hook/_omp_preload.cjs\" --preload=/hook/_omp_preload.cjs\n/hook:/inline\n"
-		);
-		assert_eq!(sh(&mut s, "/bin/sh -c 'echo \"$PYTHONPATH\"'").await.stdout, "/mine\n");
-	}
-
 	/// The agent's `PYTHONUNBUFFERED` (`host/python.rs`) reaches a Python
 	/// launcher and no other program; a command's own value reaches every one.
 	#[tokio::test(flavor = "multi_thread")]

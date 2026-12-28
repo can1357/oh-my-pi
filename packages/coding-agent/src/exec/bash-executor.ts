@@ -1037,7 +1037,6 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// different env also keys a separate persistent session.
 	const sessionEnv = {
 		...shellEnv,
-		// The shell adds the hook to each launch itself: its own variables stay the user's.
 		...touchHookEnv(undefined, shellEnv),
 		...(options?.gitGuard ? { PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" } : {}),
 	};
@@ -1184,7 +1183,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const runEnv = touchRoute
 			? {
 					...commandEnv,
-					...(hook ? { [TOUCH_HOOK_ENV]: hook } : {}),
+					// The shell adds the hook to each launch; its variables hold only the user's values.
+					...(hook ? { ...touchHookEnv(undefined, commandEnv), [TOUCH_HOOK_ENV]: hook } : {}),
 					[TOUCH_SOCK_ENV]: touchRoute.sock,
 					[TOUCH_ID_ENV]: touchRoute.id,
 					[TOUCH_SYNC_ENV]: "0",

@@ -251,7 +251,7 @@ The per-command child environment is then built by `buildNonInteractiveEnv()` (`
 - locale pinned to `LANG=C.UTF-8`/`LC_ALL=C.UTF-8` (byte-order collation, `C` numbers and messages, UTF-8 text) over any inherited locale, unless the caller or direnv env sets `LANG` or an `LC_*` variable; macOS ships no `C.UTF-8`, so there `LANG` and every `LC_*` category are `C` except `LC_CTYPE=en_US.UTF-8`, under an empty `LC_ALL`; user `!` commands keep the inherited locale, with the UTF-8 default applied on Windows only when none is set,
 - on Windows, Python UTF-8 stdio defaults (`PYTHONIOENCODING`, `PYTHONUTF8`) are added when neither is inherited or passed.
 
-Without seccomp file tracking (macOS, Windows), the hook that reports the files a launched Python, Node or Bun changes is added to `PYTHONPATH`, `NODE_OPTIONS` and `BUN_OPTIONS` of each program as the shell launches it, on top of the value omp's own environment, an earlier call's `export` or the command gave them. The shell's variables of those names never show it.
+Without seccomp file tracking (macOS, Windows), the shell adds the hook that reports what a launched Python, Node or Bun changes to `PYTHONPATH`, `NODE_OPTIONS` and `BUN_OPTIONS` of each program it starts, on top of the program's own values. The shell's variables never show it, and `unset PI_TOUCH_HOOK` launches the rest of the command without it.
 
 ## Streaming and cancellation
 

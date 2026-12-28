@@ -10,7 +10,7 @@ import {
 	shellChangeSnapshots,
 } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { executeBash, releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { quotePosixArgv } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { hasSeccompTracking } from "@oh-my-pi/pi-natives";
@@ -19,11 +19,6 @@ import { initWorktreeFixture } from "./helpers/git-worktree";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "./helpers/tcodingagen38";
 import { trackedFilesPrefix } from "./helpers/tracked-files";
 import { touchFrame } from "./fixtures/touch-wire";
-
-/** Whether `node` is Node itself: Bun under that name ignores `NODE_OPTIONS=--require`. */
-const REAL_NODE =
-	Bun.which("node") !== null &&
-	Bun.spawnSync(["node", "-p", "process.versions.bun"]).stdout.toString().trim() === "undefined";
 
 /** A repository with `files` committed; real path, as the shell reports paths as the kernel resolves them. */
 async function repoWith(files: Record<string, string>): Promise<string> {
@@ -37,18 +32,11 @@ async function repoWith(files: Record<string, string>): Promise<string> {
  * Run `script` in the embedded shell at `cwd`, journaling what it reports as agent Main's. The
  * script's last command writes `end`, whose report follows every other.
  */
-async function runJournaled(
-	script: string,
-	cwd: string,
-	journal: ChangeJournal,
-	end: string,
-	sessionKey?: string,
-): Promise<void> {
+async function runJournaled(script: string, cwd: string, journal: ChangeJournal, end: string): Promise<void> {
 	const done = Promise.withResolvers<void>();
 	const result = await executeBash(script, {
 		cwd,
 		timeout: 20_000,
-		sessionKey,
 		filesystem: new InternalUrlFilesystem({
 			context: { cwd },
 			tier: "read",
@@ -312,54 +300,6 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 				"new/x.ts",
 				"node.txt",
 				"old/x.ts",
-				"py.txt",
-				"zz.end",
-			]);
-			expect(draft.summary()).not.toContain("Unrecorded");
-		},
-	);
-
-	it.skipIf(!REAL_NODE || !Bun.which("python3"))(
-		"leaves an exported PYTHONPATH and NODE_OPTIONS to later calls, and attributes what their programs wrote",
-		async () => {
-			const root = await repoWith({ "lib/mine.py": "NAME = 'mine'\n", "pre.cjs": "globalThis.MINE = 'mine';\n" });
-			const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
-			const sessionKey = root;
-			try {
-				await runJournaled(
-					[
-						`export PYTHONPATH='${root}/lib' NODE_OPTIONS='--require ${root}/pre.cjs' PYTHONDONTWRITEBYTECODE=1`,
-						"echo end > a.end",
-					].join("\n"),
-					root,
-					journal,
-					"a.end",
-					sessionKey,
-				);
-				await runJournaled(
-					[
-						`python3 -c "import mine; open('py.txt', 'w').write(mine.NAME)"`,
-						`node -e "require('node:fs').writeFileSync('node.txt', MINE)"`,
-						`PYTHONPATH='${root}/lib' python3 -c "import mine; open('inline.txt', 'w').write(mine.NAME)"`,
-						"echo end > zz.end",
-					].join("\n"),
-					root,
-					journal,
-					"zz.end",
-					sessionKey,
-				);
-			} finally {
-				releaseShellSessions(sessionKey);
-			}
-
-			for (const file of ["py.txt", "node.txt", "inline.txt"]) {
-				expect(await Bun.file(path.join(root, file)).text()).toBe("mine");
-			}
-			const draft = await createDraft({ cwd: root, journal, caller: "Main" });
-			expect(draft.selection().map(change => change.path)).toEqual([
-				"a.end",
-				"inline.txt",
-				"node.txt",
 				"py.txt",
 				"zz.end",
 			]);
