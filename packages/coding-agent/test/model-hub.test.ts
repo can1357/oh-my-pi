@@ -276,6 +276,40 @@ describe("ModelHub", () => {
 		expect(shown().actions!.some(action => action.label === "Add to cycle")).toBe(true);
 	});
 
+	test("an unresolved role's preview says no model fits only when none does (#24748)", async () => {
+		await using ui = await nativeShell();
+		const ctx = {
+			shell: ui.shell,
+			session: {
+				model: CHAT,
+				modelRegistry: makeRegistry(() => [CHAT]),
+				scopedModels: [],
+				effectiveServiceTier: () => undefined,
+				refreshScopedModels: async () => {},
+			},
+			settings: Settings.isolated({ modelRoles: { plan: "gone/retired-model" } }),
+			showStatus: () => {},
+			showError: (message: string) => {
+				throw new Error(message);
+			},
+		} as unknown as InteractiveModeContext;
+		new SelectorController(ctx).showModelSelector();
+		const picker = ui.node("picker");
+		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: "roles" });
+		const preview = (role: string): string => {
+			ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: `role:${role}` });
+			expect(ui.node("picker").p.selected).toBe(`role:${role}`);
+			return JSON.stringify(ui.tree(picker.id).c);
+		};
+
+		// The chat model fits `default`, which nothing assigns or auto-selects.
+		expectText(preview("default"), ["Not assigned"], ["no available model fits"]);
+		// Nothing here generates images.
+		expectText(preview("image"), ["Not assigned", "no available model fits"]);
+		// A configured role is assigned, even when its model is gone.
+		expectText(preview("plan"), ["gone/retired-model"], ["Not assigned"]);
+	});
+
 	describe("frontier chart in the native preview", () => {
 		const scored = (provider: string, id: string, int: number, price: number): Model => ({
 			...makeModel(provider, id),

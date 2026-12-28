@@ -417,6 +417,20 @@ function itemOf(model: ModelBrowserItem["model"]): ModelBrowserItem {
 	return { provider: model.provider, id: model.id, model, selector: `${model.provider}/${model.id}` };
 }
 
+/** Why a Roles row shows no model: its configured value resolves to none, nothing is assigned, or nothing fits. */
+function unresolvedRoleText(hub: ModelHubState, role: string): TspSpan[] {
+	const configured = hub.source.getModelRole(role);
+	if (configured)
+		return [
+			{ s: "muted", t: "Configured as " },
+			{ s: "mono", t: configured },
+			{ s: "muted", t: ", which matches no model this role can use." },
+		];
+	const { accepts } = hub.source.getRoleInfo(role);
+	const fits = hub.availableItems.some(item => accepts(item.model));
+	return [{ s: "muted", t: fits ? "Not assigned." : "Not assigned; no available model fits this role." }];
+}
+
 /** The selected Roles row's preview: its model's facts and its fallback chain. */
 function rolePreview(hub: ModelHubState, row: RolesRow | undefined): JSXNode[] {
 	const children: JSXNode[] = [];
@@ -450,7 +464,7 @@ function rolePreview(hub: ModelHubState, row: RolesRow | undefined): JSXNode[] {
 			} else {
 				children.push(
 					<text role="omp.picker.title" text={info.name} />,
-					<text spans={[{ s: "muted", t: "Not assigned; no available model fits this role." }]} wrap="word" />,
+					<text spans={unresolvedRoleText(hub, row.role)} wrap="word" />,
 				);
 			}
 			chain(row.role);
