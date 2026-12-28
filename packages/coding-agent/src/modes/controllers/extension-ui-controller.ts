@@ -1740,6 +1740,14 @@ export class ExtensionUiController {
 	async showHookCustom<T>(factory: ExtensionCustomFactory<T>, options?: ExtensionCustomOptions): Promise<T> {
 		const { promise, resolve, reject } = Promise.withResolvers<T>();
 		this.#customDialogs++;
+		// A replacement or the extension's overlay handle can close the view
+		// without answering it. Its promise still belongs to the extension.
+		let pending = true;
+		const release = () => {
+			if (!pending) return;
+			pending = false;
+			this.#customDialogs--;
+		};
 		const revision = signal(0);
 		let handle: OverlayHandle | undefined;
 		let closed = false;
@@ -1748,7 +1756,7 @@ export class ExtensionUiController {
 			if (closed) return;
 			closed = true;
 			options?.signal?.removeEventListener("abort", onAbort);
-			this.#customDialogs--;
+			release();
 			try {
 				handle?.close();
 			} finally {
@@ -1782,13 +1790,14 @@ export class ExtensionUiController {
 						}) ?? [],
 					);
 				if (!options?.overlay) {
-					handle = this.#showEditorAreaDialog(view, { focus: ownKeys });
+					handle = this.#showEditorAreaDialog(view, { focus: ownKeys, onClose: release });
 					return;
 				}
 				const fullscreen = options.fullscreen === true;
 				const native = this.ctx.shell.native();
 				let node: UiNode | undefined;
 				handle = this.ctx.shell.overlays.show(() => extensionOverlay((node = view()), fullscreen, native), {
+					onClose: release,
 					// A view that is its own sheet takes the keys on the screen inside it.
 					focus: root => ownKeys(node && node !== root ? node : (root.children()[0] ?? root)),
 					blockUnderlyingFocus: fullscreen && !native,

@@ -38,6 +38,19 @@ async function registry(): Promise<string> {
 	return dir;
 }
 
+// Publication keys are unique even across PID reuse. A crashed host leaves
+// the same files behind as an exit without an explicit server close.
+function removePublication(ready: string, endpoint: string): void {
+	for (const file of process.platform === "win32" ? [ready] : [ready, endpoint, `${endpoint}.bind.lock`]) {
+		try {
+			fs.unlinkSync(file);
+		} catch (error) {
+			if (!isEnoent(error))
+				logger.debug("Could not withdraw session reload endpoint", { error: toError(error).message });
+		}
+	}
+}
+
 /** Register only main hosts that can run their usual /reload without submitting editor input. */
 export async function listenForSessionReload(
 	session: AgentSession,
@@ -117,17 +130,7 @@ export async function listenForSessionReload(
 			);
 		});
 		server.unref();
-		// Each publication owns a unique endpoint, including after PID reuse.
-		const remove = () => {
-			for (const file of process.platform === "win32" ? [ready] : [ready, endpoint, `${endpoint}.bind.lock`]) {
-				try {
-					fs.unlinkSync(file);
-				} catch (error) {
-					if (!isEnoent(error))
-						logger.debug("Could not withdraw session reload endpoint", { error: toError(error).message });
-				}
-			}
-		};
+		const remove = () => removePublication(ready, endpoint);
 		const stop = () => {
 			stopped = true;
 			for (const client of clients) client.destroy();
@@ -155,13 +158,14 @@ export async function listenForSessionReload(
 
 async function request(dir: string, name: string, pid: number): Promise<Report | undefined> {
 	const key = name.slice(0, -".ready".length);
+	const endpoint = ipcEndpoint(dir, key);
 	let conn: IpcConnection;
 	try {
-		conn = await IpcConnection.connect(ipcEndpoint(dir, key), { ...framing, timeoutMs: handshakeMs });
+		conn = await IpcConnection.connect(endpoint, { ...framing, timeoutMs: handshakeMs });
 	} catch (error) {
 		if (isEnoent(error) || (isFsError(error) && error.code === "ECONNREFUSED")) {
 			// A crashed process cannot reclaim this generation. Never retry a sent request.
-			await fs.promises.rm(path.join(dir, name), { force: true });
+			removePublication(path.join(dir, name), endpoint);
 			return;
 		}
 		return { pid, status: "failed" };

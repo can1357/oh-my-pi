@@ -13,6 +13,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { listenForSessionReload, reloadSessions } from "@oh-my-pi/pi-coding-agent/session/reload-control";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import { cfgTaskCrossInstance } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -297,7 +298,7 @@ test("a profile reload follows the host through /new and waits for a late dialog
 		switching = false;
 		await sawDialog.promise;
 		const manual = session.reloadAll(async () => {
-			swaps.push("duplicate");
+			swaps.push(session.sessionManager.getSessionId());
 		});
 		expect(swaps).toEqual([]);
 		dialog = false;
@@ -306,7 +307,41 @@ test("a profile reload follows the host through /new and waits for a late dialog
 	} finally {
 		restore();
 	}
-}, 10_000);
+});
+
+test("turning off cross-instance requests cannot cancel a joined local reload", async () => {
+	await using dir = await TempDir.create("@omp-reload-disabled-");
+	const restore = __saveDirsForTests();
+	try {
+		setAgentDir(dir.path());
+		await using host = await createTestSession(dir.path());
+		const { session, settings } = host;
+		const swaps: string[] = [];
+		const listen = () =>
+			listenForSessionReload(
+				session,
+				async () => {
+					swaps.push("remote");
+					return null;
+				},
+				() => false,
+				() => true,
+			);
+		cfgTaskCrossInstance.set(settings, false);
+		await listen();
+		expect(await reloadSessions()).toEqual([]);
+		cfgTaskCrossInstance.set(settings, true);
+		await listen();
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "queued" }]);
+		cfgTaskCrossInstance.set(settings, false);
+		await session.reloadAll(async () => {
+			swaps.push("manual");
+		});
+		expect(swaps).toEqual(["manual"]);
+	} finally {
+		restore();
+	}
+});
 
 test("a reload during a reply waits for the agent to yield and holds new prompts until it is done", async () => {
 	await using dir = await TempDir.create("@omp-queued-reload-");
@@ -360,7 +395,7 @@ test("a reload during a reply waits for the agent to yield and holds new prompts
 		expect(session.getAllToolNames()).toContain("extension_v1");
 		// Compaction takes over just as the agent yields. Neither caller may
 		// lose its reload, hold up the compaction, or run the swap twice.
-		const queued = session.reloadAll(reload("manual"), true);
+		const queued = session.reloadAll(reload("first"), true);
 		const joined = session.reloadAll(reload("second"));
 		compacting = true;
 		reply.resolve();

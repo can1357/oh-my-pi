@@ -15,6 +15,7 @@ import {
 	requestRpcInput,
 	requestRpcSelect,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { ipcEndpoint } from "@oh-my-pi/pi-natives";
 import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 
 type Frame = Record<string, unknown>;
@@ -143,6 +144,92 @@ function rpcClient(child: Child, onUiRequest: (frame: Frame) => object | undefin
 }
 
 describe("RPC extension UI over a live process", () => {
+	it("queues CLI reload behind an RPC confirmation, reports failures and removes a crashed host", async () => {
+		await using temp = await TempDir.create("rpc-profile-reload-");
+		const file = temp.join("prompt.ts");
+		await Bun.write(
+			file,
+			`export default pi => {
+			pi.on("session_start", (_, ctx) => {
+				void ctx.ui.confirm("Continue?", "Reload test").then(yes => ctx.ui.notify("answered:" + yes));
+			});
+		};`,
+		);
+		const cli = async (...args: string[]) => {
+			const cmd = spawnChild(temp, [CLI, "session", ...args]);
+			cmd.stdin.end();
+			const [exit, stdout, stderr] = await Promise.all([
+				cmd.exited,
+				new Response(cmd.stdout).text(),
+				new Response(cmd.stderr).text(),
+			]);
+			return { exit, stdout, stderr };
+		};
+		expect((await cli("reload")).stderr).toContain("reload --all");
+		expect((await cli("lease", "--all")).stderr).toContain("--all only applies to reload");
+		const child = spawnChild(temp, [
+			CLI,
+			"--offline",
+			"--mode",
+			"rpc",
+			"--no-session",
+			"--no-prewalk",
+			"--no-lsp",
+			"--no-context-files",
+			"--no-skills",
+			"--trusted-extension",
+			file,
+			"--model",
+			"openai/gpt-4o-mini",
+		]);
+		const reload = () => cli("reload", "--all", "--json");
+		const stderr = new Response(child.stderr).text();
+		const events: string[] = [];
+		let confirmId: string | undefined;
+		try {
+			for await (const frame of readJsonl<unknown>(child.stdout)) {
+				if (!isRecord(frame)) continue;
+				if (frame.type === "extension_ui_request" && frame.method === "confirm") {
+					confirmId = String(frame.id);
+					// A state response establishes that startup (including publication) finished.
+					await sendFrame(child, { type: "get_state", id: "ready" });
+				} else if (frame.type === "response" && frame.id === "ready") {
+					await Bun.write(
+						file,
+						`export default pi => pi.on("session_start", (_, ctx) => ctx.ui.notify("reloaded"));`,
+					);
+					const queued = await reload();
+					expect(queued.exit).toBe(0);
+					expect(JSON.parse(queued.stdout)).toEqual({ sessions: [{ pid: child.pid, status: "queued" }] });
+					await sendFrame(child, { type: "extension_ui_response", id: confirmId, confirmed: true });
+				} else if (frame.type === "extension_ui_request" && frame.method === "notify") {
+					events.push(String(frame.message));
+				} else if (frame.type === "available_commands_update" && events.includes("reloaded")) {
+					await Bun.write(file, `export default () => { throw new Error("cannot load"); };`);
+					const failed = await reload();
+					expect(failed.exit).toBe(1);
+					expect(JSON.parse(failed.stdout)).toEqual({ sessions: [{ pid: child.pid, status: "failed" }] });
+					events.push("failed");
+					break;
+				}
+			}
+			if (child.exitCode !== null) throw new Error(await stderr);
+			expect(events).toEqual(["answered:true", "reloaded", "failed"]);
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited;
+		}
+		const dir = temp.join("agent", "run", "reload", "default");
+		const marker = (await fs.readdir(dir)).find(name => name.endsWith(".ready"))!;
+		const endpoint = ipcEndpoint(dir, marker.slice(0, -".ready".length));
+		expect(JSON.parse((await reload()).stdout)).toEqual({ sessions: [] });
+		expect(await fs.readdir(dir)).toEqual([]);
+		if (process.platform !== "win32") {
+			await expect(fs.stat(endpoint)).rejects.toMatchObject({ code: "ENOENT" });
+			await expect(fs.stat(`${endpoint}.bind.lock`)).rejects.toMatchObject({ code: "ENOENT" });
+		}
+	}, 30_000);
+
 	it("keeps extension dialogs headless while tool selections round-trip", async () => {
 		await using temp = await TempDir.create("rpc-headless-tool-ui-");
 		const child = await spawnRuntime(

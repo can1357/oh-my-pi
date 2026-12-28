@@ -19,6 +19,7 @@ import type { ExtensionRows } from "../../../src/extensibility/extensions/render
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import type { OverlayHandle } from "../../../src/ui/shell";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -544,8 +545,10 @@ describe("ExtensionUiController custom view", () => {
 		expect(handle.isFocused()).toBe(true);
 		h.ctx.shell.focus(h.composer.field);
 		expect(handle.isFocused()).toBe(false);
+		expect(h.controller.hasPendingDialog).toBe(true);
 		handle.close();
 		expect(handle.closed).toBe(true);
+		expect(h.controller.hasPendingDialog).toBe(false);
 		expect(h.ctx.shell.overlays.open()).toBe(false);
 	});
 
@@ -619,6 +622,26 @@ describe("ExtensionUiController custom view", () => {
 			await ctx.shell.stop();
 			ctx.shell.surface.dispose();
 		}
+	});
+
+	it("stops waiting for a replaced inline view even if its extension never answers", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const original = h.ctx.showEditorAreaDialog.bind(h.ctx);
+		let current: OverlayHandle | undefined;
+		h.ctx.showEditorAreaDialog = (view, options) => {
+			current?.close();
+			current = original(view, options);
+			return current;
+		};
+		void ui.custom(() => ({ render: () => ["first"] }));
+		await flushMicrotasks();
+		expect(h.controller.hasPendingDialog).toBe(true);
+		const next = h.controller.showHookSelector("Replacement", ["OK"]);
+		await flushMicrotasks();
+		h.press("enter");
+		expect(await next).toBe("OK");
+		expect(h.controller.hasPendingDialog).toBe(false);
 	});
 
 	it("rejects when a custom factory fails, leaving the composer in place", async () => {

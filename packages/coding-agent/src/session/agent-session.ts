@@ -1529,7 +1529,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#runEpoch = 0;
 	/** The last core `agent_end` handed to {@link #endLoop}; a failed maintenance pass ends any other. */
 	/** A {@link reloadAll} waiting for the agent to yield. */
-	#queuedReload: { keepCache: boolean; outcome: Promise<ReloadOutcome> } | undefined;
+	#queuedReload:
+		| {
+				keepCache: boolean;
+				outcome: Promise<ReloadOutcome>;
+				local?: () => Promise<ExtensionReloadResult | null | void>;
+		  }
+		| undefined;
 	/** Pending while a reload swaps extensions; resolves when submissions may continue. */
 	#reloadGate: Promise<void> | undefined;
 	/** Marks work the reload itself runs, with its {@link #reloadGate}. */
@@ -8503,17 +8509,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const joined = this.#queuedReload;
 		if (joined) {
 			joined.keepCache &&= keepCache;
+			// A local /reload must still run if a queued cross-instance request
+			// loses permission. Keep the first local caller and the same gate.
+			if (!defer) joined.local ??= reload;
 			return joined.outcome;
 		}
 		const { promise, resolve, reject } = Promise.withResolvers<ReloadOutcome>();
-		const queued = { keepCache, outcome: promise };
+		const queued = { keepCache, outcome: promise, local: defer ? undefined : reload };
 		this.#queuedReload = queued;
 		this.#runQueuedReload(queued, reload, defer).then(resolve, reject);
 		return promise;
 	}
 
 	async #runQueuedReload(
-		queued: { keepCache: boolean },
+		queued: { keepCache: boolean; local?: () => Promise<ExtensionReloadResult | null | void> },
 		reload: () => Promise<ExtensionReloadResult | null | void>,
 		defer?: () => Promise<void> | undefined,
 	): Promise<ReloadOutcome> {
@@ -8540,7 +8549,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#isDisposed) return { head: "unchanged", errors };
 			const head = await this.#reloadScope.run(gate, () =>
 				this.foldHead(async () => {
-					errors.push(...((await reload())?.errors ?? []));
+					errors.push(...((await (queued.local ?? reload)())?.errors ?? []));
 				}, queued.keepCache),
 			);
 			return { head, errors };
