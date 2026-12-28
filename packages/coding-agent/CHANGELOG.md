@@ -15,6 +15,7 @@
 ### Changed
 
 - The terminal TODO HUD's collapsed state is a fixed-height summary: the selected task's stage and `closed/total` fraction on the first content row, then the task and count of other active work on the second. Long labels are truncated; `Alt+T` (`app.todo.toggle`) and `/todo expand` restore the full tree. Pending tasks matched to live subagents count as active. ([#24673](https://github.com/can1357/oh-my-pi/pull/24673) by [@B-A-M-N](https://github.com/B-A-M-N))
+- Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
 
 ### Fixed

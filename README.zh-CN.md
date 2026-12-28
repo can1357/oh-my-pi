@@ -501,15 +501,15 @@ Exa 也可以通过 `/login exa` 存储 API 密钥；显式选择无密钥模式
 | snapcompact   | 用于上下文压缩的位图帧光栅化 + PNG 编码                               | image · png                               |   1,760 |
 | keys          | Kitty 键盘协议，带 xterm 回退 · PHF 完美哈希查找                      | phf                                       |   1,740 |
 | ast           | ast-grep 模式匹配与结构化重写                                         | ast-grep-core                             |   1,510 |
-| diff          | 为工具和预览提供结构化文件 diff                                       | 自研                                      |   1,030 |
+| diff          | 为工具和预览提供结构化文件 diff                                       | stencil-diff                              |     880 |
 | pty           | 为 sudo · ssh 交互式提示分配原生 PTY                                  | 自研                                      |     630 |
 | crash_handler | 原生崩溃捕获与上报                                                    | 自研                                      |     610 |
-| highlight     | 语法高亮 · 11 种语义类别 · 30+ 个别名                                 | syntect                                   |     550 |
+| highlight     | 语法高亮 · 11 种语义类别 · 30+ 个别名                                 | stencil-syntax                            |   1,060 |
 | appearance    | Mode 2031 + 通过 CoreFoundation FFI 实现 macOS 原生深色/浅色检测      | core-foundation                           |     450 |
 | task          | 在 libuv 线程池上执行阻塞任务 · 取消 · 超时 · 性能分析                | tokio · napi                              |     440 |
 | glob          | 基于 glob 的发现 · 类型过滤 · 按 mtime 排序 · 遵循 gitignore          | ignore · globset                          |     430 |
 | fd            | 用于替代 find 工具的文件系统遍历器                                    | ignore                                    |     385 |
-| clipboard     | 系统剪贴板的文本复制与图片读取 · 无需 xclip/pbcopy                    | arboard                                   |     370 |
+| clipboard     | 原生文本、图片和 Finder 文件粘贴                                      | stencil-clipboard                         |      80 |
 | workspace     | 一次遍历完成 gitignore 处理和 AGENTS.md 发现的工作区遍历器            | ignore                                    |     275 |
 | power         | 用于阻止空闲/系统/显示器休眠的 macOS 电源断言 API                     | IOKit FFI                                 |     270 |
 | prof          | 环形缓冲区性能分析器，输出折叠栈和 SVG 火焰图                         | inferno                                   |     240 |
@@ -517,7 +517,7 @@ Exa 也可以通过 `/login exa` 存储 API 密钥；显式选择无密钥模式
 | ps            | 跨平台进程树终止与子孙进程列举                                        | libc · libproc · CreateToolhelp32Snapshot |     195 |
 | tokens        | O200k / Cl100k BPE token 计数 · 两张表均已内嵌                        | tiktoken-rs                               |      70 |
 | html          | HTML 转 Markdown，可选内容清理                                        | html-to-markdown-rs                       |      60 |
-| sixel         | 终端图像渲染 · 解码 PNG · JPEG · WebP · GIF · 缩放 · SIXEL 编码       | icy_sixel · image                         |      55 |
+| sixel         | 终端图像编码和有资源限制的 SIXEL 解码                                 | stencil-sixel                             |      80 |
 
 ## 四种入口：_交互式_、_单次执行_、RPC 和 ACP。
 
