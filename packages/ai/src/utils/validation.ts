@@ -945,6 +945,7 @@ function normalizeOptionalNullsForSchema(
 			if (knownKeys.has(key)) continue;
 			const v = nextValue[key];
 			if (v !== null && v !== "null") continue;
+			noteDiscardedArgs(key, cut);
 			if (!changed) {
 				nextValue = { ...nextValue };
 				changed = true;
@@ -1406,7 +1407,11 @@ function singleRequiredStringKey(schema: unknown): string | undefined {
  * argument depending only on JSON key order. Such a payload is returned
  * unchanged so validation fails and the model sees its own arguments back.
  */
-function normalizeSingleStringField(schema: unknown, value: unknown): { value: unknown; changed: boolean } {
+function normalizeSingleStringField(
+	schema: unknown,
+	value: unknown,
+	cut: CutPairs,
+): { value: unknown; changed: boolean } {
 	const key = singleRequiredStringKey(schema);
 	if (key === undefined) return { value, changed: false };
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return { value, changed: false };
@@ -1424,6 +1429,7 @@ function normalizeSingleStringField(schema: unknown, value: unknown): { value: u
 		adopted = candidate;
 	}
 	if (ambiguous || adopted === undefined) return { value, changed: false };
+	noteDiscardedArgs(adopted, cut);
 	const next = { ...record, [key]: record[adopted] };
 	delete next[adopted];
 	return { value: next, changed: true };
@@ -1994,12 +2000,15 @@ function splitSpilledValue(text: string): SpillSplit | null {
  */
 function noteDiscardedArgs(discarded: unknown, cut: CutPairs): void {
 	if (!cut || discarded === undefined) return;
-	const text =
-		typeof discarded === "string"
-			? discarded
-			: // A call from `eval` can send a bigint, which JSON has no form for.
-				JSON.stringify(discarded, (_key, value) => (typeof value === "bigint" ? String(value) : value));
-	if (text.includes("arg_key")) cut.push(text);
+	if (typeof discarded === "string") {
+		if (discarded.includes("arg_key")) cut.push(discarded);
+		return;
+	}
+	// A call from `eval` can send a bigint, which JSON has no form for.
+	const json = JSON.stringify(discarded, (_key, value) => (typeof value === "bigint" ? String(value) : value));
+	if (!json.includes("arg_key")) return;
+	// The escapes that JSON adds were not sent, and the letter of one would read as a name.
+	cut.push(json.replace(/\\(?:u[\da-f]{4}|.)/g, escape => JSON.parse(`"${escape}"`) as string));
 }
 
 /**
@@ -2091,7 +2100,7 @@ export interface ValidateToolArgumentsOptions {
 	 * Receives the name and text of each argument that repair found in another one as in-band `<arg_key>` text, in the
 	 * order found, also when validation then fails. A name can occur more than once, and the validated arguments may
 	 * lack it. Text with such a tag that repair discards (what follows an array or object sent as JSON text, undeclared
-	 * fields, overwritten values) is added as it is, as JSON if it was no string.
+	 * fields, replaced names, overwritten values) is added as it is, as JSON without added escapes if it was no string.
 	 */
 	spilledArgs?: SpilledArg[];
 }
@@ -2205,7 +2214,7 @@ export function validateToolArguments(
 	// string under a different key, adopt the sole string field as that key. Two
 	// or more candidates are ambiguous, so they are left alone and validation
 	// fails, and the model sees its own arguments back.
-	const singleStringNorm = normalizeSingleStringField(json, normalizedArgs);
+	const singleStringNorm = normalizeSingleStringField(json, normalizedArgs, cut);
 	if (singleStringNorm.changed) {
 		normalizedArgs = singleStringNorm.value;
 		changed = true;
@@ -2385,7 +2394,7 @@ function runCoercionPasses(
 		// unwrapped a JSON-stringified root object, exposing a mislabelled lone
 		// string field the initial pre-pass could not see.
 		if (isRoot && !(ctx.kind === "json" && ctx.union)) {
-			const singleStringNormPass = normalizeSingleStringField(json, normalizedArgs);
+			const singleStringNormPass = normalizeSingleStringField(json, normalizedArgs, cut);
 			if (singleStringNormPass.changed) {
 				normalizedArgs = singleStringNormPass.value;
 				passChanged = true;

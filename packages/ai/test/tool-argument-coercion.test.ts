@@ -994,8 +994,10 @@ describe("spilledArgs", () => {
 		expect(validated({ list: `["a"]${text}` }).spilledArgs).toEqual([text]);
 		// The value of a field that a closed schema drops is discarded as well.
 		expect(validated({ list: ["a"], other: text }).spilledArgs).toEqual([text]);
-		const other = [{ deep: text }];
-		expect(validated({ list: ["a"], other }).spilledArgs).toEqual([JSON.stringify(other)]);
+		// The JSON of a value that is no string adds no escapes to the text in it.
+		for (const sent of [text, 'line\r\n\t\u0001"<arg_key>c:\\d']) {
+			expect(validated({ list: ["a"], other: [{ deep: sent }] }).spilledArgs).toEqual([`[{"deep":"${sent}"}]`]);
+		}
 	});
 
 	it("reports a recovered pair that an argument sent on its own replaces", () => {

@@ -166,10 +166,15 @@ const unescaped = (text: string): string =>
 		code ? String.fromCharCode(Number.parseInt(code, 16)) : (char ?? "\\"),
 	);
 
-/** Whether `text`, which is {@link unescaped}, has `name` as a whole word. The letter of an escape such as `\n` is not part of it. */
+/**
+ * Whether `text`, which is {@link unescaped}, has `name` as a whole word. The letter of an escape such as `\n` is not
+ * part of the word after it, and is no word itself. A longer word such as `\note` may follow a plain backslash, so it
+ * counts.
+ */
 function isNamedIn(text: string, name: string): boolean {
 	const word = RegExp.escape(unescaped(name));
-	return new RegExp(`(?:(?<![\\p{L}\\p{N}_])|(?<=\\\\[nrtbf]))${word}(?![\\p{L}\\p{N}_])`, "u").test(text);
+	const notBefore = /^[nrtbf]$/.test(name) ? "\\p{L}\\p{N}_\\\\" : "\\p{L}\\p{N}_";
+	return new RegExp(`(?:(?<![${notBefore}])|(?<=\\\\[nrtbf]))${word}(?![\\p{L}\\p{N}_])`, "u").test(text);
 }
 
 /**
