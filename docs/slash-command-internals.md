@@ -486,7 +486,7 @@ answers or relax these branch guards.
 | `/annotate path/to/file`        | Text read from a file                                                        |
 | `/annotate "text"`              | Literal text                                                                 |
 
-`/copy` and `/annotate session` use the same picker. Highlight a message and choose **Blocks** in Tern (or press Right) to browse its blocks. Choose **Copy** or **Select** (or press Enter) to accept the highlighted message or block. When Tern has room for a side preview, you can also click a preview section to accept its full text and close the picker.
+`/copy` and `/annotate session` use the same picker. Highlight a message and choose **Blocks** in Tern (or press Tab) to browse its blocks. Left and Right jump between user turns, and `f` filters the turns by words, as in `/rewind`. Choose **Copy** or **Select** (or press Enter) to accept the highlighted message or block. When Tern has room for a side preview, you can also click a preview section to accept its full text and close the picker.
 
 The whole remainder after `/annotate` is one source specification (`CustomCommand.execute` receives it verbatim as `rawArgs`):
 
