@@ -4,7 +4,7 @@ import { stringifyJson } from "@oh-my-pi/pi-utils";
 import { findRequestUsageAnchor, usageTailStart } from "./compaction/transcript-tokens";
 import type { Tokenizer } from "./tokenizer";
 
-/** Smallest output cap {@link fitOutputTokensToContextWindow} will request. */
+/** Smallest output cap {@link fitOutputTokensToContextWindow} will lower a request to. */
 export const MIN_FITTED_OUTPUT_TOKENS = 1024;
 
 /**
@@ -97,7 +97,7 @@ export function fitOutputTokensToContextWindow(
 	const estimatedPromptTokens = countPromptTokens(context, tokenizer);
 	const room = contextWindow - estimatedPromptTokens - (outputFitHeadway(model) ?? OUTPUT_FIT_HEADWAY_TOKENS);
 	return {
-		maxTokens: room >= requested ? maxTokens : Math.max(MIN_FITTED_OUTPUT_TOKENS, room),
+		maxTokens: room >= requested ? maxTokens : Math.min(requested, Math.max(MIN_FITTED_OUTPUT_TOKENS, room)),
 		estimatedPromptTokens,
 	};
 }

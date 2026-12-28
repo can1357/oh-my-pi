@@ -768,6 +768,14 @@ function pickPreferredModel(candidates: Model<Api>[], context: ModelPreferenceCo
 	})[0];
 }
 
+/** The preferred model whose id is exactly `modelId` (case-insensitive), never a fuzzy or variant match. */
+export function findModelByExactId(modelId: string, models: Model<Api>[], settings?: Settings): Model<Api> | undefined {
+	const lowered = modelId.toLowerCase();
+	const matches = models.filter(model => model.id.toLowerCase() === lowered);
+	if (matches.length <= 1) return matches[0];
+	return pickPreferredModel(matches, buildPreferenceContext(models, getModelMatchPreferences(settings)));
+}
+
 /**
  * Helper to check if a model ID looks like an alias (no date suffix)
  * Dates are typically in format: -20241022 or -20250929
@@ -1297,6 +1305,19 @@ export function normalizeModelPatternList(value: string | string[] | undefined):
 	return patterns.map(pattern => pattern.trim()).filter(Boolean);
 }
 
+/** Split a role alias (`@smol:low`, `pi/smol`, `*`) into its role and thinking level; other selectors are undefined. */
+export function parseModelRoleAlias(
+	selector: string,
+	settings?: ModelRoleLookup,
+): { role: string; level?: ConfiguredThinkingLevel } | undefined {
+	const normalized = selector.trim();
+	const prefixLength = modelRoleAliasPrefixLength(normalized);
+	if (prefixLength === undefined) return undefined;
+	const { base, level } = splitThinkingSuffix(normalized, prefixLength, MAX_THINKING_SUFFIX_OPTIONS);
+	const role = getModelRoleAlias(base, settings);
+	return role === undefined ? undefined : { role, level };
+}
+
 /**
  * Extract the first explicit model-role alias from a raw model selection.
  *
@@ -1310,11 +1331,8 @@ export function resolveExplicitModelRole(
 	settings?: ModelRoleLookup,
 ): string | undefined {
 	for (const pattern of normalizeModelPatternList(value)) {
-		const prefixLength = modelRoleAliasPrefixLength(pattern);
-		if (prefixLength === undefined) continue;
-		const { base } = splitThinkingSuffix(pattern, prefixLength, MAX_THINKING_SUFFIX_OPTIONS);
-		const role = getModelRoleAlias(base, settings);
-		if (role) return role;
+		const alias = parseModelRoleAlias(pattern, settings);
+		if (alias) return alias.role;
 	}
 	return undefined;
 }

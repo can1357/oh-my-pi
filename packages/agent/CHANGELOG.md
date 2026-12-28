@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed an issue where cancelling conversation compaction could still trigger a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
+- Fitting a request to a nearly full context window no longer raises an output cap below 1,024 tokens ([#24030](https://github.com/can1357/oh-my-pi/pull/24030) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.15] - 2026-12-27
 
