@@ -32,6 +32,7 @@
 - Fixed a Linux startup hang caused by an `ldd` wrapper taking over terminal input during the update check ([#24605](https://github.com/can1357/oh-my-pi/issues/24605)).
 - An extension aside can once again start a turn in an idle session after you press Enter to interrupt the agent and send a queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597)).
 - Manual subagent effort changes can exceed `task.capEffortAtParent` and `task.maxEffort` and persist when a subagent is revived. Automatic and agent-initiated changes remain capped, using the child model’s effort aliases. Model selectors, `/effort`, and model mentions now apply and display the actual tier each alias maps to.
+- Tool loops skip repeated compaction checks when the system prompt and tool definitions alone leave too little room to recover ([#24616](https://github.com/can1357/oh-my-pi/pull/24616) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.15] - 2026-12-27
 

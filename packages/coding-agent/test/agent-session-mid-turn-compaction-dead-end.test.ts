@@ -45,6 +45,7 @@ describe("AgentSession mid-turn compaction dead-end", () => {
 			agent: { convertToLlm },
 			config: { extensionRunner },
 			settings: {
+				"contextPromotion.enabled": true,
 				"compaction.enabled": true,
 				"compaction.methodOrder": ["soft"],
 				"compaction.thresholdTokens": options.thresholdTokens ?? 100_000,
@@ -114,6 +115,64 @@ describe("AgentSession mid-turn compaction dead-end", () => {
 		expect(state.notices).toEqual([warning, warning]);
 		expect(state.compactionStarts).toBe(2);
 	});
+
+	it("promotes a tool loop even when the fixed prompt alone exceeds the recovery band", async () => {
+		const target = createMockModel({ id: "large", contextWindow: 400_000 });
+		const [first, done] = toolLoop("noop-1");
+		let continuedOn: string | undefined;
+		const state = await createSession({
+			thresholdTokens: 10_000,
+			responses: [
+				() => {
+					state.session.agent.setSystemPrompt(["fixed instructions ".repeat(5_000)]);
+					return first;
+				},
+				() => {
+					continuedOn = state.session.model?.id;
+					return done;
+				},
+			],
+		});
+		state.session.agent.setModel({ ...state.mock, contextPromotionTarget: "mock/large" });
+		vi.spyOn(harness.modelRegistry, "getAvailable").mockReturnValue([target]);
+
+		await state.session.prompt("Run the tool before answering");
+		expect(continuedOn).toBe(target.id);
+		expect(state.compactionStarts).toBe(0);
+	});
+
+	it.each(["unconfigured", "unavailable"])(
+		"skips cut-point probes until the fixed prompt shrinks with promotion %s",
+		async promotion => {
+			const prepare = vi.spyOn(compactionModule, "prepareCompaction");
+			const [first, second, third, done] = toolLoop("noop-1", "noop-2", "noop-3");
+			let probesWhileBlocked: number | undefined;
+			const state = await createSession({
+				thresholdTokens: 10_000,
+				responses: [
+					() => {
+						state.session.agent.setSystemPrompt(["fixed instructions ".repeat(5_000)]);
+						return first;
+					},
+					second,
+					() => {
+						probesWhileBlocked = prepare.mock.calls.length;
+						state.session.agent.setSystemPrompt(["Test"]);
+						return third;
+					},
+					done,
+				],
+			});
+			if (promotion === "unavailable") {
+				state.session.agent.setModel({ ...state.mock, contextPromotionTarget: "mock/missing" });
+			}
+
+			await state.session.prompt("Run three tools before answering");
+			expect(probesWhileBlocked).toBe(0);
+			expect(state.notices.filter(message => message.includes("cannot create headroom"))).toHaveLength(1);
+			expect(state.compactionResults).toBe(1);
+		},
+	);
 
 	it("re-attempts after the new tool boundary finishes persisting (#7153)", async () => {
 		// message_end persistence is fire-and-forget: the re-arm probe must wait for the persistence barrier, or it
