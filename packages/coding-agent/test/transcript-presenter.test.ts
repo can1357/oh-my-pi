@@ -687,21 +687,25 @@ describe("extension transcript presenters", () => {
 		expect(tools).toHaveLength(3);
 
 		const resets = replays();
-		// A 200 ms frame, so a loaded runner still lands all three results inside it.
-		const interval = term.frame.frameInterval.peek();
-		term.frame.frameInterval.set(200);
+		// Frames wait on this clock, so a slow runner cannot draw one between two results.
+		vi.useFakeTimers();
 		try {
-			// Drain any frame scheduled at the old interval before delivering the three results.
-			await mode.shell.nextFrame();
+			// A frame armed before the switch still fires in real time: draw it before the first result.
+			const drawn = mode.shell.nextFrame();
+			vi.runOnlyPendingTimers();
+			await drawn;
+			const frameMs = term.frame.frameInterval.peek();
 			for (const [index, tool] of tools.entries()) {
 				tool.updateResult({ content: [{ type: "text", text: "LATE" }], isError: false }, false, `call${index + 1}`);
-				// The next result lands in a later event-loop turn, as background results do.
+				// The next result lands in a later event-loop turn, as background results do, but in the same frame.
+				vi.advanceTimersByTime(frameMs / 4);
 				await nextTick();
 			}
-			await term.waitFor(() => !buffer().includes("ROW-call"));
+			vi.advanceTimersByTime(frameMs);
 		} finally {
-			term.frame.frameInterval.set(interval);
+			vi.useRealTimers();
 		}
+		expect(buffer()).not.toContain("ROW-call");
 		expect(resets).toHaveBeenCalledTimes(1);
 		expect(buffer()).toContain("First reply.");
 	});
