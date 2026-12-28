@@ -26,6 +26,7 @@ import { SecurityCoordinator } from "@oh-my-pi/pi-coding-agent/security/coordina
 import { createSecurityScanPlan, type SecurityGitAdapter } from "@oh-my-pi/pi-coding-agent/security/preflight";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { GatedCall } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { AskTool } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
@@ -457,7 +458,7 @@ async function observe({ call, folders }: Opener, name: string, guarded?: string
 		globs: [guarded === undefined ? "/nowhere" : globOf(guarded)],
 	});
 	const { coordinator } = setup([rule], judge, settings, [], cwd);
-	const check = async (guardedCall: Parameters<typeof coordinator.gateToolCall>[0], signal?: AbortSignal) =>
+	const check = async (guardedCall: GatedCall, signal?: AbortSignal) =>
 		(await coordinator.gateToolCall(guardedCall, signal)).refusal;
 	context = { settings, toolGuard: { check } } as unknown as AgentToolContext;
 	handed.length = 0;
