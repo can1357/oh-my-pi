@@ -826,7 +826,10 @@ describe("effort memory and retry fallbacks", () => {
 		},
 	);
 
-	it("keeps the primary's own level through a pick on a second fallback after chillax on the first", async () => {
+	it.each([
+		{ first: "chillax and a pick", second: "a pick" },
+		{ first: "chillax", second: "chillax and a pick" },
+	])("gives the primary its own level back after $first on one fallback and $second on the next", async row => {
 		const limited = { throw: "rate limit exceeded retry-after-ms=200" };
 		const { session, requested } = h.fallback({
 			model: HIGH_ONLY,
@@ -839,17 +842,36 @@ describe("effort memory and retry fallbacks", () => {
 		vi.spyOn(Date, "now").mockImplementation(() => now);
 		await turn(session, "Fall back");
 		await turn(session, "chillax, wrap it up");
-		session.pickThinkingLevel(Effort.High);
+		if (row.first === "chillax and a pick") session.pickThinkingLevel(Effort.High);
 		now += 60_000;
 		await turn(session, "Return");
 		expect(requested.at(-1)).toBe(HIGH_ONLY);
 		await turn(session, "Fall back again");
 		expect(requested.at(-1)).toBe(OPUS);
+		if (row.second === "chillax and a pick") await turn(session, "chillax, wrap it up");
 		session.pickThinkingLevel(Effort.Medium);
 
 		await session.setModelTemporary(bundled(GPT));
 		await session.setModelTemporary(bundled(HIGH_ONLY));
 		expect(session.thinkingLevel).toBe(Effort.High);
+	});
+
+	it("gives a fallback and its primary their levels back when plan mode chillax was said in ends", async () => {
+		const { session, requested } = h.fallback({
+			model: HIGH_ONLY,
+			chains: [OPUS],
+			session: { thinkingLevel: Effort.Medium },
+			respond: { [HIGH_ONLY]: [{ throw: "rate limit exceeded retry-after-ms=200" }] },
+		});
+		session.pickThinkingLevel(Effort.High);
+		await turn(session, "Fall back");
+		expect(requested.at(-1)).toBe(OPUS);
+		const requestedBefore = session.requestedThinkingLevel();
+		session.restoreThinkingLevel(Effort.Medium);
+		await turn(session, "chillax, plan it");
+		session.restorePrePlanEffort(bundled(OPUS), requestedBefore);
+
+		expect<Record<string, unknown>>(session.sessionEfforts).toEqual({ [HIGH_ONLY]: Effort.High });
 	});
 
 	it("keeps a level chillax lowered on the primary itself through a pick on its fallback", async () => {

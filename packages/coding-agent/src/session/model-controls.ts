@@ -558,39 +558,35 @@ export class ModelControls {
 	}
 
 	#lowerSessionEffort(key: string, level: ConfiguredThinkingLevel, standIn?: object): void {
-		const own = this.#sessionEfforts[key];
-		// One already lowered keeps the choice under the first `chillax`.
-		if (own !== level && !this.#lowered.has(key)) this.#lowered = new Map(this.#lowered).set(key, { own, standIn });
+		const earlier = this.#lowered.get(key);
+		const own = earlier ? earlier.own : this.#sessionEfforts[key];
+		if (own === level) return;
+		// One lowered on the model itself does not end with a stand-in.
+		if (!earlier || earlier.standIn) this.#lowered = new Map(this.#lowered).set(key, { own, standIn });
 		this.#setSessionEffort(key, level);
 	}
 
-	/** Gives the model its own choice back in place of the effort `chillax` lowered. */
-	#undoLowered(key: string): void {
-		const lowered = this.#lowered.get(key);
-		if (!lowered) return;
-		this.#lowered = new Map(this.#lowered);
-		this.#lowered.delete(key);
-		this.#setSessionEffort(key, lowered.own);
-	}
-
 	/**
-	 * A pick ends what `chillax` lowered on the active model, and on the model that one stands in for if it was said
-	 * on the same fallback or handoff.
+	 * Gives `model` its own choice back where `chillax` lowered it, and so for the model an active retry fallback or
+	 * handoff stands in for if `chillax` was said on that same one.
 	 */
-	#endLoweredByPick(): void {
+	#undoLowered(model: Model | undefined): void {
 		if (this.#lowered.size === 0) return;
-		const active = this.#model && formatModelStringWithRouting(this.#model);
+		const active = model && formatModelStringWithRouting(model);
 		const fallback = this.#host.activeRetryFallback();
 		const handoff = this.#host.activeHandoff();
-		for (const [key, { standIn }] of this.#lowered) {
-			if (key === active || (standIn && (standIn === fallback || standIn === handoff))) this.#undoLowered(key);
+		const kept = new Map(this.#lowered);
+		for (const [key, { own, standIn }] of this.#lowered) {
+			if (key !== active && (!standIn || (standIn !== fallback && standIn !== handoff))) continue;
+			kept.delete(key);
+			this.#setSessionEffort(key, own);
 		}
+		this.#lowered = kept;
 	}
 
 	/** Leaving plan mode gives `model` its `requested` effort back, which ends one `chillax` lowered while planning. */
 	restorePrePlanEffort(model: Model, requested: ConfiguredThinkingLevel | undefined): void {
-		const key = formatModelStringWithRouting(model);
-		if (this.#sessionEfforts[key] !== requested) this.#undoLowered(key);
+		if (this.#sessionEfforts[formatModelStringWithRouting(model)] !== requested) this.#undoLowered(model);
 	}
 
 	/** Makes `model` the active one; a session's first model takes over the level chosen before it. */
@@ -1202,7 +1198,8 @@ export class ModelControls {
 	#rememberChoice(): void {
 		// The request, not the pick as typed: persistent effort has already ended on a model without it.
 		const level = this.#requestedLevel;
-		this.#endLoweredByPick();
+		// A pick ends what `chillax` lowered.
+		this.#undoLowered(this.#model);
 		const key = this.#noteChoice(level);
 		if (key !== undefined) this.#host.settings.getStorage()?.rememberModelEffort(key, level);
 	}
