@@ -541,7 +541,8 @@ export class ModelControls {
 		const key = formatModelStringWithRouting(model);
 		const own = this.#sessionEfforts[key];
 		if (own === level) return;
-		this.#loweredSincePlan = new Map(this.#loweredSincePlan).set(key, own);
+		// The first one is the choice to return to: a second "chillax" finds the level the first one left.
+		if (!this.#loweredSincePlan.has(key)) this.#loweredSincePlan = new Map(this.#loweredSincePlan).set(key, own);
 		this.#setSessionEffort(key, level);
 	}
 

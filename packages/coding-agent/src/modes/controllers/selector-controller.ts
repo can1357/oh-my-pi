@@ -1112,7 +1112,7 @@ export class SelectorController {
 			onPick: (model, selector, { thinkingLevel, speed }) =>
 				queuePick(`model:${selector}:${thinkingLevel ?? ""}:${speed ?? ""}`, async isLatest => {
 					if (targets) {
-						const options = { speed };
+						const options = speed ? { speed } : undefined;
 						const errors = await Promise.all(
 							targets.map(async ({ id, session }) => {
 								try {

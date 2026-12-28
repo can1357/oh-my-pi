@@ -403,45 +403,56 @@ describe("effort remembered per model", () => {
 		expect((await AgentStorage.open(db)).getModelEffort(SONNET_55)).toBe(Effort.Medium);
 	});
 
-	it("returns to the picked level after an ACP client leaves the plan mode chillax was said in", async () => {
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"plan.enabled": true,
-			modelRoles: { plan: `${OPUS}:medium` },
-		});
-		const { session } = h.create({
-			model: bundled(OPUS),
-			settings,
-			thinkingLevel: Effort.Medium,
-			agent: { convertToLlm },
-			sessionManager: SessionManager.inMemory(h.dir.path()),
-		});
-		session.pickThinkingLevel(Effort.High);
-		const connection = {
-			sessionUpdate: async () => {},
-			extNotification: async () => {},
-			signal: new AbortController().signal,
-			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection;
-		const acp = new AcpAgent(connection, async () => session);
-		try {
-			await acp.initialize({ protocolVersion: 1, clientCapabilities: {} });
-			const { sessionId } = await acp.newSession({ cwd: h.dir.path(), mcpServers: [] });
-			await acp.setSessionMode({ sessionId, modeId: "plan" });
-			expect(session.thinkingLevel).toBe(Effort.Medium);
-			await session.prompt("chillax, plan the change");
-			expect(session.thinkingLevel).toBe(Effort.Low);
-			await acp.setSessionMode({ sessionId, modeId: "default" });
-			expect(session.selectedThinkingLevel()).toBe(Effort.High);
+	it.each([
+		["once", false],
+		["again after the plan role was set below it", true],
+	])(
+		"returns to the picked level after an ACP client leaves the plan mode chillax was said in %s",
+		async (_, again) => {
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"plan.enabled": true,
+				modelRoles: { plan: `${OPUS}:medium` },
+			});
+			const { session } = h.create({
+				model: bundled(OPUS),
+				settings,
+				thinkingLevel: Effort.Medium,
+				agent: { convertToLlm },
+				sessionManager: SessionManager.inMemory(h.dir.path()),
+			});
+			session.pickThinkingLevel(Effort.High);
+			const connection = {
+				sessionUpdate: async () => {},
+				extNotification: async () => {},
+				signal: new AbortController().signal,
+				closed: Promise.withResolvers<void>().promise,
+			} as unknown as AgentSideConnection;
+			const acp = new AcpAgent(connection, async () => session);
+			try {
+				await acp.initialize({ protocolVersion: 1, clientCapabilities: {} });
+				const { sessionId } = await acp.newSession({ cwd: h.dir.path(), mcpServers: [] });
+				await acp.setSessionMode({ sessionId, modeId: "plan" });
+				expect(session.thinkingLevel).toBe(Effort.Medium);
+				await session.prompt("chillax, plan the change");
+				expect(session.thinkingLevel).toBe(Effort.Low);
+				if (again) {
+					// What a plan role edited to `:minimal` does to the running model.
+					session.restoreThinkingLevel(Effort.Minimal);
+					await session.prompt("chillax, plan the rest");
+				}
+				await acp.setSessionMode({ sessionId, modeId: "default" });
+				expect(session.selectedThinkingLevel()).toBe(Effort.High);
 
-			await go(session, GPT);
-			session.pickThinkingLevel(Effort.XHigh);
-			await go(session, OPUS);
-			expect(session.thinkingLevel).toBe(Effort.High);
-		} finally {
-			await acp.dispose();
-		}
-	});
+				await go(session, GPT);
+				session.pickThinkingLevel(Effort.XHigh);
+				await go(session, OPUS);
+				expect(session.thinkingLevel).toBe(Effort.High);
+			} finally {
+				await acp.dispose();
+			}
+		},
+	);
 
 	it("cycles a model scope to the chosen level, unless the scope entry names one", async () => {
 		const registry = h.registry;
