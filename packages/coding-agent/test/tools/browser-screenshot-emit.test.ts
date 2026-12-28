@@ -183,8 +183,11 @@ describe("emitScreenshot", () => {
 			// The file is the 2x capture; the model still sees the viewport in CSS pixels.
 			expect(shot.stored).toEqual({ width: 2730, height: 1536 });
 			expect(shot.screenshots[0]).toMatchObject({ width: 1365, height: 768, mimeType: "image/png" });
-			expect(shot.text).toStartWith("Screenshot 1365x768, full size saved to ");
+			const { width, height } = shot.stored;
+			expect(shot.text).toStartWith(`Screenshot 1365x768, full size ${width}x${height} saved to `);
 			expect(shot.text).toContain(path.basename(shot.dest));
+			const same = await emit(1365, 768, {}, { session: { browserScreenshotDir: dir } });
+			expect(same.text).toStartWith("Screenshot 1365x768, full size saved to ");
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}

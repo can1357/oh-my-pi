@@ -427,7 +427,12 @@ export async function emitScreenshot(
 
 	const frame = capture.area === "viewport" && scale !== undefined ? pointerFrame(resized, scale) : undefined;
 	let line = `Screenshot ${resized.width}x${resized.height}`;
-	if (kept) line += `, full size saved to ${shortenPath(dest)}`;
+	if (kept) {
+		// The file keeps the capture's own pixels: a crop of it needs that size, not the shown one.
+		const { originalWidth, originalHeight } = resized;
+		const same = originalWidth === resized.width && originalHeight === resized.height;
+		line += `, full size ${same ? "" : `${originalWidth}x${originalHeight} `}saved to ${shortenPath(dest)}`;
+	}
 	line += ".";
 	if (resized.decodeFailed) line += " The image decoder failed, so this is the original image.";
 	const note = coordinateNote(capture.area, scale, resized, frame);
