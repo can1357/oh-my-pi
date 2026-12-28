@@ -655,6 +655,22 @@ These affect where coding-agent stores data and which process-local settings ove
 | `PI_BUILD_URL`                                      | Origin of the build service standalone binaries come from (default `https://build.stencil.so`; trailing slashes are trimmed). `omp update` on a binary install, the binary takeover of a binary-only release, and a compiled binary's startup update check ask `<origin>/api/products/omp/latest/<target>?channel=stable\|canary`; downloads are verified against the answer's size and SHA-256, from a patch against the installed binary when one is offered. The install scripts (`install.sh`, `install.ps1`) download from the same origin |
 | `PI_GRAMMARS_URL`                                   | Base URL for on-demand WebAssembly tree-sitter grammars (default `https://github.com/stencil-hq/wasm-grammars/releases/download`); assets are fetched as `<base>/<release>/<file>.zst` and verified against the addon's pinned SHA-256 before landing in `<natives dir>/grammars` (`~/.omp/natives/grammars`)                                                                                                                                                                                                                                   |
 
+### Windows temporary files
+
+Set `TEMP` and `TMP` in the environment that launches omp to use a different local temporary directory. This takes effect before history loads, including on `--resume`, and is inherited by commands omp spawns. It does not move your session journals. A profile `.env` does not override inherited temp values.
+
+Run this from PowerShell to set the variables in a child shell without changing your current shell or Windows settings:
+
+```powershell
+powershell.exe -NoProfile -Command {
+    $tempRoot = Join-Path $env:LOCALAPPDATA 'omp-temp'
+    New-Item -ItemType Directory -Force $tempRoot | Out-Null
+    $env:TEMP = $tempRoot
+    $env:TMP = $tempRoot
+    omp --resume
+}
+```
+
 ---
 
 ## 7) Shell/tool execution environment
