@@ -872,11 +872,17 @@ impl AtSpiAx {
 			proxy.child_count(),
 		);
 		let native_role = match role_name {
-			Ok(role) => role,
-			Err(_) => proxy
-				.get_localized_role_name()
-				.await
-				.unwrap_or_else(|_| "unknown".to_string()),
+			Ok(role) if !role.is_empty() => role,
+			// AccessKit apps (Slint, egui) have no `GetRoleName`, and a localized
+			// name only for an element the app describes itself.
+			_ => match proxy.get_localized_role_name().await {
+				Ok(role) if !role.is_empty() => role,
+				_ => match proxy.get_role().await {
+					Ok(role) if role != Role::Invalid => role.name(),
+					_ => "unknown",
+				}
+				.to_owned(),
+			},
 		};
 		// An element whose interfaces cannot be read is asked on each.
 		let has = |interface| {
@@ -4518,6 +4524,59 @@ mod tests {
 			.unwrap();
 			assert!(read.truncated);
 			assert_eq!(asked.available_permits(), 1);
+		}
+
+		/// AccessKit's adapter has no `GetRoleName` and leaves the localized name
+		/// empty unless the app describes the element itself.
+		#[test]
+		fn an_accesskit_element_is_found_by_its_role() {
+			struct Node {
+				role:      Role,
+				described: &'static str,
+				children:  &'static [&'static str],
+			}
+
+			#[interface(name = "org.a11y.atspi.Accessible")]
+			impl Node {
+				#[zbus(property)]
+				fn child_count(&self) -> i32 {
+					self.children.len() as i32
+				}
+
+				fn get_role(&self) -> u32 {
+					self.role as u32
+				}
+
+				fn get_localized_role_name(&self) -> &str {
+					self.described
+				}
+
+				fn get_child_at_index(&self, index: i32) -> (String, OwnedObjectPath) {
+					(PEER.to_owned(), path(self.children[index as usize]))
+				}
+			}
+
+			let (mut ax, _server) = backend(HUNG_CALL_TIMEOUT, |mut server| {
+				for (at, role, described, children) in [
+					("/window", Role::Frame, "", &["/save", "/hue"][..]),
+					("/save", Role::Button, "", &[]),
+					("/hue", Role::Extended, "color picker", &[]),
+				] {
+					server = server
+						.serve_at(at, Node { role, described, children })
+						.unwrap();
+				}
+				server
+			});
+			let mut found = |role: &str| {
+				let query =
+					crate::desktop::types::AxQuery { role: Some(role.to_owned()), ..Default::default() };
+				crate::desktop::ax::query(&mut ax, &mut Default::default(), &overlapping_root(), &query)
+					.unwrap()
+					.nodes
+					.len()
+			};
+			assert_eq!((found("button"), found("color picker")), (1, 1));
 		}
 
 		#[test]
