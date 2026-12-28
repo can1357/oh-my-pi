@@ -937,22 +937,24 @@ export function initWasm(source) {
 	if (singleton) return Promise.resolve(singleton.bindings);
 	if (initPromise) return initPromise;
 	initPromise = (async () => {
-		const wasmInput = await resolveSource(source);
-		const context = createContext();
-		const wasi = createWasiShim();
-		const memory = createLinearMemory(requiredInitialMemoryPages(wasmInput));
 		try {
-			const result = await instantiateNapiModule(wasmInput, createInstantiateOptions(context, wasi, memory));
-			const handle = buildHandle(result, wasi, context);
-			singleton = handle;
-			return handle.bindings;
-		} catch (err) {
+			const wasmInput = await resolveSource(source);
+			const context = createContext();
+			const wasi = createWasiShim();
+			const memory = createLinearMemory(requiredInitialMemoryPages(wasmInput));
 			try {
-				context.destroy();
-			} catch {
-				// Ignore context teardown errors while reporting the original failure.
+				const result = await instantiateNapiModule(wasmInput, createInstantiateOptions(context, wasi, memory));
+				const handle = buildHandle(result, wasi, context);
+				singleton = handle;
+				return handle.bindings;
+			} catch (err) {
+				try {
+					context.destroy();
+				} catch {
+					// Ignore context teardown errors while reporting the original failure.
+				}
+				throw err;
 			}
-			throw err;
 		} finally {
 			initPromise = null;
 		}
