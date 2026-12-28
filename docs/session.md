@@ -739,14 +739,14 @@ Discovery helpers live in `session-listing.ts`; `SessionManager` exposes project
 
 - `getRecentSessions(sessionDir, limit?)` -> lightweight welcome metadata, default limit 4
 - `findMostRecentSession(sessionDir)` -> newest by mtime
-- `findMostRecentNonEmptySession(sessionDir)` -> newest resumable content, used by `continueRecent`
+- `findMostRecentNonEmptySession(sessionDir)` -> first of `resumableSessions(sessionDir, storage)`, the resumable sessions newest first, which `continueRecent` also uses
 - `listSessions(sessionDir, storage)` / `SessionManager.list(...)` -> project scope with lifecycle status
 - `listSessionsReadOnly(...)` -> same metadata without backup recovery
 - `listAllSessions(storage)` / `SessionManager.listAll()` -> project buckets under the managed sessions root, not arbitrary custom directories
 - `SessionManager.listForPicker(...)` / `listAllForPicker()` -> pinned-first lists with untitled, prompt-less zero-turn stubs removed; pinned stubs remain selectable
 - `resolveResumableSession(...)` -> local lookup then optional global fallback
 
-`getRecentSessions()` sorts file stats and first looks up titles in `history.db`'s `session_titles` index; unindexed files fall back to content scanning and backfill their title. `findMostRecentSession()` reads a 4 KiB prefix. Status-enabled full/non-empty scans read that prefix plus a bounded 32 KiB tail. Scans are stat-keyed and cached; large full lists use bounded parallel workers. Normal per-directory scans also recover the newest orphaned EPERM backup when its primary JSONL is missing.
+`getRecentSessions()` sorts file stats and first looks up titles in `history.db`'s `session_titles` index; unindexed files fall back to content scanning and backfill their title. `findMostRecentSession()` reads a 4 KiB prefix. Status-enabled scans read that prefix plus a bounded 32 KiB tail. Scans are stat-keyed and cached; large full lists use bounded parallel workers. `resumableSessions()` stats every file but reads content newest first, only as far as its caller iterates. Normal per-directory scans also recover the newest orphaned EPERM backup when its primary JSONL is missing.
 
 `SessionManager.list()`/`listAll()` sort pinned sessions first; raw listing helpers sort newest first. Empty filtering is picker/continue-specific, not applied to id lookup or maintenance. Resume matching is case-insensitive and accepts session id prefixes, full filename prefixes, or the id suffix after the timestamp. Explicit `sessionDir` disables global fallback unless `allowGlobalFallback: true` is requested.
 

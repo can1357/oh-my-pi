@@ -15,6 +15,7 @@
 
 - Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
+- `--continue` and RPC `open_session` read the newest sessions first and stop at the one they open, instead of reading every session in the directory
 
 ### Fixed
 

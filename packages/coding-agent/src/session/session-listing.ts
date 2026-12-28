@@ -840,6 +840,31 @@ function compareNewestFirst(a: SessionInfo, b: SessionInfo): number {
 }
 
 /**
+ * The sessions in `stated` (newest first) in the order a full listing gives them, read as the caller iterates, so a
+ * caller that stops early leaves the older files unread. Files last written in the same millisecond are read
+ * together, because their headers decide their order. Each read takes as many files as were already read, up to one
+ * worker pool: a caller that wants one session reads few, and one that skips many still reads in parallel. Status is
+ * on: answered-ness comes from the tail lifecycle, not the 4 KB prefix.
+ */
+async function* sessionsNewestFirst(
+	stated: readonly StatedSessionFile[],
+	storage: SessionStorage,
+): AsyncGenerator<SessionInfo> {
+	for (let start = 0; start < stated.length;) {
+		let end = Math.min(stated.length, start + Math.min(SESSION_LIST_MAX_WORKERS, Math.max(1, start)));
+		while (end < stated.length && stated[end].stat.mtime.getTime() === stated[end - 1].stat.mtime.getTime()) end++;
+		const sessions = await mapSessionFiles(
+			stated,
+			({ file, stat }) => scanSessionFile(file, storage, true, stat),
+			start,
+			end,
+		);
+		yield* sessions.filter(session => session !== undefined).sort(compareNewestFirst);
+		start = end;
+	}
+}
+
+/**
  * Promote orphaned `<basename>.jsonl.<snowflake>.bak` backups created by the
  * EPERM-rewrite path back to their primary path when the primary is missing.
  * This runs once per session-dir scan, before the main `*.jsonl` glob, so a
@@ -1196,16 +1221,29 @@ function indexScannedTitles(sessions: readonly SessionInfo[], indexed: ReadonlyM
 	recordSessionTitles(changed);
 }
 
-/** Most recent terminal session with resumable content, skipping 0-turn empties and foreign sessions. Exported for testing. */
+/**
+ * The terminal's sessions in `sessionDir` with resumable content, newest first, skipping 0-turn empties and foreign
+ * sessions. Reads files only as the caller iterates.
+ */
+export async function* resumableSessions(sessionDir: string, storage: SessionStorage): AsyncGenerator<SessionInfo> {
+	let stated: StatedSessionFile[];
+	try {
+		stated = await statNewestFirst(await listSessionDirFiles(sessionDir, storage), storage);
+	} catch {
+		return;
+	}
+	for await (const session of sessionsNewestFirst(stated, storage)) {
+		if (!isForeignSession(session) && !isEmptySession(session)) yield session;
+	}
+}
+
+/** The first of {@link resumableSessions}. Exported for testing. */
 export async function findMostRecentNonEmptySession(
 	sessionDir: string,
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<string | null> {
-	// Status on: answered-ness comes from the tail lifecycle, not the 4 KB
-	// prefix, so a transcript whose first assistant record starts past the
-	// prefix is never skipped.
-	const sessions = await scanSessionDir(sessionDir, storage, true);
-	return sessions.find(session => !isForeignSession(session) && !isEmptySession(session))?.path ?? null;
+	for await (const session of resumableSessions(sessionDir, storage)) return session.path;
+	return null;
 }
 
 /** Exported for testing */
