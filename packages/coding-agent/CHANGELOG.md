@@ -18,6 +18,7 @@
 - Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
 - `/copy` no longer lists hidden context messages, so pressing `Enter` right after resuming a session copies the last reply
 - `/copy` and `/annotate session` now navigate like `/rewind`: `←`/`→` jump between user turns and `f` filters turns by words. Browse a turn's blocks with `Tab` instead of `→`
+- In supported versions of Tern, `^` model mentions show the model maker’s logo in the composer and sent messages, even when another provider hosts the model ([#24701](https://github.com/can1357/oh-my-pi/pull/24701) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Fixed
 

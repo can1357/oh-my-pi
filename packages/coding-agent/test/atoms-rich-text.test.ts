@@ -64,6 +64,15 @@ describe("structured RichText", () => {
 		expect(spans.map(span => span.t)).toEqual(["📷 #2", "🎬 #3", "📄 #1", "🔒 #4"]);
 	});
 
+	it("leaves custom model symbols intact when a logo would replace only part of the symbol or the separator", () => {
+		const model = { type: "model", selector: "zai/glm-5", name: "GLM" } as const;
+		for (const symbol of ["M:", "", "✦\uFE0F"]) {
+			const { text, marks } = richTextToMarkdownView([model], { symbols: () => symbol });
+			expect(text).toBe(`${symbol} GLM`);
+			expect(marks[0]!.leadingIcon).toBeUndefined();
+		}
+	});
+
 	it("marks only the actual chip, including after a UTF-16 surrogate pair", () => {
 		const symbols = (key: string) => (key === "chip.secret" ? "🔒" : "?");
 		const before = "😀 🔒 #deploy is literal: ";

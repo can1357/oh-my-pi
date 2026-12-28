@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Applications can use `leadingIcon` on editor atoms and Markdown marks to show an icon in place of the first character while keeping the text as a fallback ([#24701](https://github.com/can1357/oh-my-pi/pull/24701) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
