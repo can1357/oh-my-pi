@@ -150,10 +150,19 @@ describe("raw field selection", () => {
 		expect(rows(composer).join("")).toContain("1 more");
 		composer.undo();
 		expect(composer.text()).toBe("ask ^anth");
-		type("\x1b[C", "\t", "\x1b[B", "\r");
+		type("\x1b[C", "x");
+		composer.undo();
+		expect(rows(composer).join("")).toContain("1 more");
+		type("\t", "\x1b[B", "\r");
 		expect(composer.richText()).toEqual(["try ^unknown then ", chip]);
 		expect(composer.cursor()).toBe(composer.text().length);
-		type("\r");
+		composer.relabel(() => "model");
+		expect(rows(composer).join("")).toContain("1 more");
+		composer.undo();
+		expect(composer.richText()).toEqual(["ask ", chip, ", please"]);
+		type("\t");
+		expect(composer.completing()).toBe(true);
+		type("\x1b[B", "\r", "\r");
 		expect(sent).toEqual([choices[1]]);
 	});
 	test("hides the alternate prediction hint while Tab cannot open the list", () => {

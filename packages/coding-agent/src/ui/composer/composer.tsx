@@ -561,8 +561,9 @@ export class Composer {
 		| undefined;
 	readonly #predictions = signal<ComposerPredictions | undefined>(undefined);
 	readonly #words = signal<ComposerWordCompletion | undefined>(undefined);
-	/** A chip's display label differs from the choice that Tab should select. */
-	#insertedPrediction: { value: string; revision: number } | undefined;
+	#insertedPrediction: string | undefined;
+	/** Undo restores a document, not the original selector spelling hidden behind its chips. */
+	readonly #predictionChoices = new WeakMap<AtomDocument, string>();
 	/** The open popup lists predictions (accepting replaces the whole draft). */
 	#predictionPopup = false;
 
@@ -736,12 +737,21 @@ export class Composer {
 	/** Redraw atom labels with the new symbol preset, without changing any of their payloads. */
 	relabel(symbols = this.#symbols): void {
 		this.#symbols = symbols;
-		const { document, offset } = this.#document.peek().relabel(symbols);
+		const { document, offset } = this.#relabelDocument(this.#document.peek());
 		const selection = this.field.fieldSelection!;
 		batch(() => {
 			if (selection.anchor !== null) selection.anchor = offset(selection.anchor);
 			this.#commitEdit(document, offset(this.#cursor()), "relabel");
 		});
+	}
+
+	#relabelDocument(before: AtomDocument) {
+		const result = before.relabel(this.#symbols);
+		if (result.document !== before) {
+			const choice = this.#predictionChoices.get(before);
+			if (choice !== undefined) this.#predictionChoices.set(result.document, choice);
+		}
+		return result;
 	}
 
 	/** Undo the last change. */
@@ -807,7 +817,7 @@ export class Composer {
 				this.pendingImageLinks[at] = data.link;
 			} else if (data.link) this.pendingImageLinks[at] ??= data.link;
 		}
-		const relabeled = sized.document.relabel(this.#symbols);
+		const relabeled = this.#relabelDocument(sized.document);
 		return { document: relabeled.document, cursor: relabeled.offset(sized.offset(cursor)) };
 	}
 
@@ -1577,14 +1587,9 @@ export class Composer {
 		if (!choices?.length || this.#completion() !== null || this.#hasSelection()) return undefined;
 		const typed = this.#text();
 		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
-		const inserted = this.#insertedPrediction;
-		if (
-			choices.length > 1 &&
-			inserted &&
-			(inserted.revision === this.#revision || inserted.value === typed) &&
-			choices.includes(inserted.value)
-		)
-			return undefined;
+		const inserted =
+			this.#predictionChoices.get(this.#document()) ?? (typed === this.#insertedPrediction ? typed : undefined);
+		if (choices.length > 1 && inserted !== undefined && choices.includes(inserted)) return undefined;
 		const index = choices.findIndex(choice => typed.length < choice.length && choice.startsWith(typed));
 		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
 	});
@@ -1620,18 +1625,16 @@ export class Composer {
 						true,
 					)
 				: edited;
-		batch(() => {
-			this.#commitEdit(result.document, result.cursor, "edit");
-			this.#insertedPrediction = { value, revision: this.#revision };
-		});
+		if (result.document !== edited.document) this.#predictionChoices.set(result.document, value);
+		this.#insertedPrediction = value;
+		this.#commitEdit(result.document, result.cursor, "edit");
 	}
 
 	#alternatives() {
 		const choices = this.#predictions()?.choices();
 		const typed = this.#text();
 		if (!choices || choices.length < 2 || typed.includes("\n") || this.#cursor() !== typed.length) return;
-		const inserted = this.#insertedPrediction;
-		const index = choices.indexOf(inserted?.revision === this.#revision ? inserted.value : typed);
+		const index = choices.indexOf(this.#predictionChoices.get(this.#document()) ?? typed);
 		if (index >= 0) return { choices, index };
 	}
 
