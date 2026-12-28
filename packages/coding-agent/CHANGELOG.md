@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed the unused marketplace cache helpers `cachePlugin`, `isCached`, `removeCachedPlugin`, and `cleanOrphanedCache` from `@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace`; install plugins through `MarketplaceManager` ([#23862](https://github.com/can1357/oh-my-pi/pull/23862) by [@sjawhar](https://github.com/sjawhar)).
+
 ### Added
 
 - Terminals that show program status over OSC 7501, such as Rex, now show what the agent is working on (the current tool's intent or thinking title, or the background jobs and agents a paused run waits on) and list each running background job or agent as its own entry ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
