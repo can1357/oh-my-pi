@@ -250,13 +250,17 @@ describe("copy selector", () => {
 		expect(onCancel).not.toHaveBeenCalled();
 	});
 
-	it.each([
+	it("replays only the recent tail of a long branch until `a` loads the earlier turns, keeping the outlined one", () => {
 		// The reload must keep the outlined turn, not fall back to the last target of the fuller transcript.
-		["`a` loads the earlier turns, keeping the outlined one", ["up", "up", "a", "enter"], "prompt 897"],
-		["Up steps past the oldest replayed turn", [...Array(900).fill("up"), "enter"], "prompt 0"],
-	])("replays only the recent tail of a long branch until %s", (_, keys, expected) => {
-		expect(pickWith(promptChain(900), keys).picks).toEqual([{ content: expected, label: "user message" }]);
+		const { picks } = pickWith(promptChain(900), ["up", "up", "a", "enter"]);
+		expect(picks).toEqual([{ content: "prompt 897", label: "user message" }]);
 	});
+
+	it("replays only the recent tail of a long branch until Up steps past the oldest replayed turn", () => {
+		// The test terminal renders a frame for each of the 900 Up presses and Enter.
+		const { picks } = pickWith(promptChain(900), [...Array(900).fill("up"), "enter"]);
+		expect(picks).toEqual([{ content: "prompt 0", label: "user message" }]);
+	}, 15_000);
 
 	it("keeps a copyable target when the final turn is longer than the replay cap", () => {
 		// The tail opens on a call inside the run, so the newest call still copies with its output.
