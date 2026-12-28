@@ -14,6 +14,7 @@ import {
 	setTerminalTitleSpinnerInterval,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
+	setTerminalTitleStateShownByTerminal,
 	type TerminalTitleSpinnerStyle,
 	type TerminalTitleState,
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
@@ -138,6 +139,7 @@ describe("disposeTerminalTitleState", () => {
 		setTerminalTitleSpinnerStyle("braille");
 		setTerminalTitleSpinnerInterval(DEFAULT_SPINNER_INTERVAL_MS);
 		setTerminalTitlePrefix("");
+		setTerminalTitleStateShownByTerminal(false);
 		setSessionTerminalTitle("my-project");
 		setTerminalTitleState("idle");
 		reset();
@@ -249,6 +251,21 @@ describe("disposeTerminalTitleState", () => {
 		expect(titles()).toHaveLength(1);
 		vi.advanceTimersByTime(1000);
 		expect(titles()).toHaveLength(2);
+	});
+
+	it("leaves the run state to a terminal that shows it, and takes it back when the terminal stops", () => {
+		setTerminalTitleState("working");
+		setTerminalTitleStateShownByTerminal(true);
+		expect(titles().at(-1)).toBe("π: my-project");
+		// No spinner frames rewrite the tab's label, and a wait on the user adds no `!`.
+		expect(ticked(4000)).toEqual([]);
+		setTerminalTitleState("attention");
+		expect(titles()).toEqual([]);
+
+		setTerminalTitleStateShownByTerminal(false);
+		expect(titles()).toEqual(["π ! my-project"]);
+		setTerminalTitleState("working");
+		expect(ticked(400).length).toBeGreaterThan(0);
 	});
 
 	it("pins a static ':' working separator and schedules no timer at interval 0", () => {
