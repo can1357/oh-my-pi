@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { getGitLabDuoModels } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { reportsSkippedRateLimitRetries, supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
@@ -42,8 +43,12 @@ describe("rate-limit retry control capability", () => {
 		api => expect(supportsRateLimitRetryControl(model(api))).toBe(false),
 	);
 
-	it("recognizes GitLab Duo's provider routes", () => {
-		expect(supportsRateLimitRetryControl(model("openai-completions", "gitlab-duo"))).toBe(true);
+	// GitLab Duo wraps the APIs above: each of its models carries the API its
+	// catalog route assigns, which decides the answer without a provider check.
+	it("recognizes every GitLab Duo model through its routed API", () => {
+		const models = getGitLabDuoModels();
+		expect(models.length).toBeGreaterThan(0);
+		for (const duo of models) expect(supportsRateLimitRetryControl(duo)).toBe(true);
 	});
 
 	it("does not assume a pi-native gateway resolves the locally described API", () => {

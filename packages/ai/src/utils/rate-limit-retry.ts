@@ -19,10 +19,13 @@ export function reportsSkippedRateLimitRetries(model: Model<Api>): boolean {
  * one request when `StreamOptions.retryRateLimits` is `false`, as an HTTP
  * status or inside the stream (apart from the exceptions that option lists),
  * and reports each resend it skipped ({@link reportsSkippedRateLimitRetries}).
+ * The answer follows the API whose implementation sends the request. A
+ * provider that wraps one of these APIs gets the same answer through the API
+ * its catalog route assigns: every GitLab Duo model is `anthropic-messages`,
+ * `openai-completions` or `openai-responses`.
  */
 export function supportsRateLimitRetryControl(model: Model<Api>): boolean {
 	if (!reportsSkippedRateLimitRetries(model)) return false;
-	if (model.provider === "gitlab-duo") return true;
 	return (
 		model.api === "anthropic-messages" ||
 		model.api === "openai-completions" ||
