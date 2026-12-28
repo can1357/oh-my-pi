@@ -61,15 +61,36 @@ export type PrepareQueuedMessages = (
  * Synchronous arbiter over queued messages leaving a queue for delivery, for a
  * queue whose messages someone else may withdraw concurrently (a session homed
  * on another thread whose view pops them).
+ *
+ * Each claimed delivery occurrence is settled once: recording consumes its claim;
+ * otherwise the agent calls `release` once. Released input may be requeued, handed
+ * to a withdrawing caller, or dropped. A later acquisition of the same message is a
+ * new claim.
+ *
+ * Both callbacks may call back into the agent. Before calling `release`, a settler
+ * detaches the records it is settling. After either callback, the agent re-reads the
+ * queues and reset generation before continuing the take or restoring input.
  */
 export interface QueuedMessageGate {
 	/**
 	 * Called with the batch about to be removed from `queue` for delivery; returns
 	 * the candidates that must be dropped from the queue instead. The others are
-	 * claimed for delivery.
+	 * claimed for delivery. The candidates stay queued during the call. Vetoed
+	 * candidates are removed and the batch is recomputed. Queue edits made by the
+	 * callback are respected when the final batch is taken: each delivered entry must
+	 * still have an occurrence in that queue. A reset ends the take and releases what
+	 * it claimed.
 	 */
 	claim(queue: QueuedMessageQueue, candidates: readonly AgentMessage[]): readonly AgentMessage[];
-	/** Called with claimed messages that left delivery undelivered (requeued, withdrawn, or cancelled). */
+	/**
+	 * Called once with claimed occurrences that were not recorded: candidates the
+	 * final batch no longer holds, a batch whose preparation was cancelled, input a
+	 * withdraw hands back, and what a run took but did not record by the time it
+	 * ended. A reset does not release input already held in delivery records or
+	 * live-steered entries: its owning run releases any remainder it does not record
+	 * when that run ends. A throw is logged and ignored; the agent requeues, hands back
+	 * or drops the messages as if the call had returned.
+	 */
 	release(messages: readonly AgentMessage[]): void;
 }
 

@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- A throwing `queuedMessageGate.release` no longer loses input or changes a run's outcome, and resetting an agent keeps taken input hidden until its owning run records it or releases its claim ([#24076](https://github.com/can1357/oh-my-pi/pull/24076) by [@sjawhar](https://github.com/sjawhar)).
+- After `reset()` without `abort()`, a replaced run no longer keeps taking queued messages once the agent has stopped following its events, and a take it had already started puts its messages back ([#24076](https://github.com/can1357/oh-my-pi/pull/24076) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed an issue where cancelling conversation compaction could still trigger a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.15] - 2026-12-27
