@@ -12,6 +12,7 @@ import {
 	WASI_ERRNO,
 	WasiExitError,
 	createWasiShim,
+	createWasmInstance,
 	disposeWasm,
 	getWasmBindings,
 	initWasm,
@@ -82,6 +83,142 @@ function readCString(bytes: Uint8Array, ptr: number): string {
 	let end = ptr;
 	while (bytes[end] !== 0) end++;
 	return new TextDecoder().decode(bytes.subarray(ptr, end));
+}
+
+function encodeUleb128(value: number): number[] {
+	const bytes: number[] = [];
+	let remaining = value;
+	do {
+		let byte = remaining & 0x7f;
+		remaining >>>= 7;
+		if (remaining !== 0) byte |= 0x80;
+		bytes.push(byte);
+	} while (remaining !== 0);
+	return bytes;
+}
+
+function encodeWasmName(text: string): number[] {
+	const encoded = new TextEncoder().encode(text);
+	return [...encodeUleb128(encoded.length), ...encoded];
+}
+
+function encodeWasmSection(id: number, body: number[]): number[] {
+	return [id, ...encodeUleb128(body.length), ...body];
+}
+
+function buildMinimalNapiWasm(): Uint8Array {
+	const types = encodeWasmSection(1, [
+		4,
+		0x60,
+		1,
+		0x7f,
+		1,
+		0x7f, // malloc: (i32) -> i32
+		0x60,
+		1,
+		0x7f,
+		0, // free, emnapi_delete_env: (i32) -> void
+		0x60,
+		0,
+		1,
+		0x7f, // emnapi_create_env: () -> i32
+		0x60,
+		2,
+		0x7f,
+		0x7f,
+		1,
+		0x7f, // napi_register_wasm_v1: (i32, i32) -> i32
+	]);
+	const imports = encodeWasmSection(2, [
+		1,
+		...encodeWasmName("env"),
+		...encodeWasmName("memory"),
+		0x02,
+		0x00,
+		...encodeUleb128(1),
+	]);
+	const functions = encodeWasmSection(3, [5, 0, 1, 2, 1, 3]);
+	const tables = encodeWasmSection(4, [1, 0x70, 0x00, 0x00]);
+	const exports = encodeWasmSection(7, [
+		6,
+		...encodeWasmName("__indirect_function_table"),
+		0x01,
+		0,
+		...encodeWasmName("malloc"),
+		0x00,
+		0,
+		...encodeWasmName("free"),
+		0x00,
+		1,
+		...encodeWasmName("emnapi_create_env"),
+		0x00,
+		2,
+		...encodeWasmName("emnapi_delete_env"),
+		0x00,
+		3,
+		...encodeWasmName("napi_register_wasm_v1"),
+		0x00,
+		4,
+	]);
+	const code = encodeWasmSection(10, [
+		5,
+		4,
+		0,
+		0x41,
+		0x10,
+		0x0b, // malloc -> 16
+		2,
+		0,
+		0x0b, // free
+		4,
+		0,
+		0x41,
+		0x20,
+		0x0b, // emnapi_create_env -> 32
+		2,
+		0,
+		0x0b, // emnapi_delete_env
+		4,
+		0,
+		0x41,
+		0x00,
+		0x0b, // napi_register_wasm_v1 -> 0
+	]);
+	return new Uint8Array([
+		0x00,
+		0x61,
+		0x73,
+		0x6d,
+		0x01,
+		0x00,
+		0x00,
+		0x00,
+		...types,
+		...imports,
+		...functions,
+		...tables,
+		...exports,
+		...code,
+	]);
+}
+
+function createDeferredResponse() {
+	let controller!: ReadableStreamDefaultController<Uint8Array>;
+	const stream = new ReadableStream<Uint8Array>({
+		start(nextController) {
+			controller = nextController;
+		},
+	});
+	return {
+		response: new Response(stream),
+		resolve(bytes: Uint8Array) {
+			controller.enqueue(bytes);
+			controller.close();
+		},
+		reject(error: Error) {
+			controller.error(error);
+		},
+	};
 }
 
 describe("WASI Preview 1 shim", () => {
@@ -248,6 +385,72 @@ describe("browser entrypoint and wasm loader", () => {
 		await expect(invalid).rejects.toThrow(/Unsupported pi_natives WebAssembly source/);
 		disposeWasm();
 		expect(isWasmLoaded()).toBe(false);
+	});
+
+	it("retries async init with valid bytes after a missing file URL fails", async () => {
+		disposeWasm();
+		try {
+			const missingUrl = new URL(`./missing-${crypto.randomUUID()}.wasm`, import.meta.url);
+			await expect(initWasm(missingUrl)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(getWasmBindings()).toBeNull();
+
+			const bindings = await initWasm(buildMinimalNapiWasm());
+			expect(bindings.__napiBindingTarget).toBe("wasm32-wasip1");
+			expect(getWasmBindings()).toBe(bindings);
+			expect(isWasmLoaded()).toBe(true);
+		} finally {
+			disposeWasm();
+		}
+	});
+
+	it("does not let a rejected stale attempt clear a newer in-flight init promise", async () => {
+		disposeWasm();
+		const first = createDeferredResponse();
+		const second = createDeferredResponse();
+		const wasmBytes = buildMinimalNapiWasm();
+		try {
+			const attemptA = initWasm(first.response);
+			const syncBindings = initWasmSync(wasmBytes);
+			expect(syncBindings.__napiBindingTarget).toBe("wasm32-wasip1");
+
+			disposeWasm();
+
+			const attemptB = initWasm(second.response);
+			first.reject(new Error("stale source failed"));
+			await expect(attemptA).rejects.toThrow("stale source failed");
+
+			const attemptC = initWasm(wasmBytes);
+			expect(attemptC).toBe(attemptB);
+
+			second.resolve(wasmBytes);
+			const [bindingsB, bindingsC] = await Promise.all([attemptB, attemptC]);
+			expect(bindingsC).toBe(bindingsB);
+		} finally {
+			disposeWasm();
+		}
+	});
+
+	it("avoids installing beforeExit listeners when linear memory allocation fails", async () => {
+		disposeWasm();
+		const wasmBytes = buildMinimalNapiWasm();
+		const before = process.listenerCount("beforeExit");
+		const original = Object.getOwnPropertyDescriptor(WebAssembly, "Memory");
+		try {
+			Object.defineProperty(WebAssembly, "Memory", {
+				configurable: true,
+				value: function FailingMemory() {
+					throw new RangeError("allocation failed");
+				},
+			});
+			await expect(initWasm(wasmBytes)).rejects.toThrow("allocation failed");
+			await expect(initWasm(wasmBytes)).rejects.toThrow("allocation failed");
+			expect(() => initWasmSync(wasmBytes)).toThrow("allocation failed");
+			await expect(createWasmInstance(wasmBytes)).rejects.toThrow("allocation failed");
+			expect(process.listenerCount("beforeExit")).toBe(before);
+		} finally {
+			if (original) Object.defineProperty(WebAssembly, "Memory", original);
+			disposeWasm();
+		}
 	});
 });
 
