@@ -581,9 +581,7 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	return Buffer.from(left.buffer, left.byteOffset, left.byteLength).equals(right);
 }
 
-export class EditTool
-	implements AgentTool<TInput>, FileTouchingTool, TargetFindingTool, PathRecoveringTool
-{
+export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFindingTool, PathRecoveringTool {
 	readonly name = "edit";
 	readonly label = "Edit";
 	readonly loadMode = "essential";
