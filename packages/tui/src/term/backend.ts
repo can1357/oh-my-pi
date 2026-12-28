@@ -498,6 +498,9 @@ function releasePaintTree(node: UiNode): void {
 	for (const child of node.children()) releasePaintTree(child);
 }
 
+/** Time a fullscreen frame may spend measuring transcript blocks it does not draw. */
+const MEASURE_SLICE_MS = 8;
+
 /** See the module docs. */
 export class TermBackend {
 	readonly #surface: Surface;
@@ -742,11 +745,16 @@ export class TermBackend {
 							: by === "line-down"
 								? 1
 								: 0;
-		const doc = this.#index!.read();
+		const index = this.#index!;
+		let doc = index.read();
 		const maxTop = Math.max(0, doc.rows - view.rows);
 		const origin = this.#anchor && doc.entry(this.#anchor.node);
-		const from = origin ? origin.top + Math.min(this.#anchor!.row, origin.size - 1) : maxTop;
-		this.#seek(by === "start" ? 0 : by === "end" ? maxTop : from + delta, doc);
+		// Counted from the end: covering more of the transcript adds rows above.
+		const below = doc.rows - (origin ? origin.top + Math.min(this.#anchor!.row, origin.size - 1) : maxTop);
+		if (!index.complete) {
+			doc = index.cover({ rows: by === "start" ? Number.POSITIVE_INFINITY : below - Math.min(0, delta) });
+		}
+		this.#seek(by === "start" ? 0 : by === "end" ? doc.rows : doc.rows - below + delta, doc);
 		return true;
 	}
 
@@ -890,6 +898,8 @@ export class TermBackend {
 			// What became eligible while the batch waited retires in the next frame.
 			this.requestRender();
 		}
+		// The next frame measures another slice of the transcript above the window.
+		if (this.#index && !this.#index.complete) this.requestRender();
 	}
 
 	/**
@@ -1637,7 +1647,12 @@ export class TermBackend {
 		}));
 	}
 
-	#document(width: number): TranscriptDocument {
+	/**
+	 * The transcript's layout at `width`, covering what this frame draws (`rows` from the tail, the reading
+	 * anchor, all of it for a search). Measuring a block paints it, so blocks above that are measured a
+	 * slice per frame: a new width or a rebuilt transcript would otherwise paint a long session at once.
+	 */
+	#document(width: number, rows: number): TranscriptDocument {
 		if (this.#index?.width !== width) {
 			this.#index?.dispose();
 			this.#index = transcriptIndex(
@@ -1647,7 +1662,11 @@ export class TermBackend {
 				this.#options.separator ?? (() => 1),
 			);
 		}
-		return this.#index.read();
+		return this.#index.cover({
+			rows: this.#search ? Number.POSITIVE_INFINITY : rows,
+			through: this.#anchor?.node,
+			until: performance.now() + MEASURE_SLICE_MS,
+		});
 	}
 
 	/**
@@ -1681,10 +1700,10 @@ export class TermBackend {
 			dockRows += block.rows.length - skip;
 		}
 		const room = Math.max(0, height - dockRows);
-		const main = this.#surface.main();
 		const lane = screenWidth > 1 && (this.#options.scrollbar?.() ?? true);
 		const width = lane ? screenWidth - 1 : screenWidth;
-		const doc = this.#document(width);
+		const doc = this.#document(width, room);
+		const main = this.#index!.nodes;
 		const size = (i: number): number => doc.entry(main[i]!)?.size ?? 0;
 
 		if (search) {

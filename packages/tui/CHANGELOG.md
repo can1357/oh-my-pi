@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fullscreen transcripts stay responsive when a long history is opened, rebuilt or resized: the visible rows draw first and older blocks are laid out in short slices between frames ([#24773](https://github.com/can1357/oh-my-pi/issues/24773)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Fixed

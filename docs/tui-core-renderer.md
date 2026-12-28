@@ -231,6 +231,11 @@ is left as it was.
   there on fit (scrolled to the end, a taller screen, the blocks below
   removed) follows the tail again; an anchor row past a block that shrank is
   clamped; an anchor node that left `main` follows the tail.
+- Laying a block out paints it, so a frame lays out only what it needs: the
+  window's rows, the blocks down from the anchor, or everything while a search is
+  open. Later frames paint the blocks above in 8 ms slices until the layout
+  covers `main`; until then the scrollbar spans the covered part. Scrolling
+  past it lays out the missing blocks at once.
 - `TermBackend.scroll(by)` (`Host.scroll`) moves it by a page (the window less
   one row), a row count, to `start`, or to `end` (following). It returns false
   when no window is on screen (inline, a fullscreen layer up, Tern) so the
