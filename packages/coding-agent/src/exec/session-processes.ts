@@ -21,6 +21,7 @@ import {
 	processInfo,
 	type TaggedProcess,
 } from "@oh-my-pi/pi-natives";
+import { isPidAlive } from "@oh-my-pi/pi-utils";
 
 /** Environment variable naming the agent session whose bash tool call started a process. */
 export const BASH_SESSION_ENV = "OMP_BASH_SESSION";
@@ -48,7 +49,8 @@ export interface LeftoverProcess {
  * shells hold: macOS hides the env of platform binaries, so the tag scan misses
  * `/bin/sleep 9 &`), minus the roots holding one of `excludedPids` (running bash calls,
  * service units) or a process that detached itself in their tree. A held process the shell's
- * `nohup` started is `nohup` even though that `nohup` leaves SIGHUP unmasked.
+ * `nohup` started is `nohup` even though that `nohup` leaves SIGHUP unmasked. Beside an excluded
+ * pid, what hangs below a live process that cannot be read is left out too: it may be a service's.
  *
  * `excludedAfterScan` is read once the process table is collected and joins `excludedPids`
  * before any root is chosen: pids that keep changing (a running job's externals) and were
@@ -70,13 +72,13 @@ export function listLeftoverProcesses(
 	for (const pid of excludedAfterScan()) excluded.add(pid);
 	const ownTag = bashSessionTag(sessionId);
 	for (const proc of procs) if (detachedItself(proc, ownTag)) excluded.add(proc.pid);
-	// Real ppids for pids the env scan misses (macOS hides the env of Apple-signed binaries),
-	// resolved in batched snapshots so the walk costs a couple of scans, not one per ancestor.
+	// Real ppids for pids the env scan misses (macOS hides the env of Apple-signed binaries), looked
+	// up one level of parents at a time; a lookup reads the pids it is asked for and no others.
 	const realPpids = new Map<number, number>();
 	if (excluded.size > 0) {
 		const known = new Map(procs.map(proc => [proc.pid, proc.ppid]));
 		const attempted = new Set<number>();
-		let frontier = new Set<number>(excluded);
+		let frontier = new Set<number>([...excluded, process.pid]);
 		for (const ppid of known.values()) if (ppid > 1 && !known.has(ppid)) frontier.add(ppid);
 		while (frontier.size > 0) {
 			frontier = new Set([...frontier].filter(pid => !attempted.has(pid)));
@@ -86,6 +88,16 @@ export function listLeftoverProcesses(
 				realPpids.set(proc.pid, proc.ppid);
 				if (proc.ppid > 1 && proc.ppid !== proc.pid && !known.has(proc.ppid)) frontier.add(proc.ppid);
 			}
+		}
+		// A pid without a record that signal 0 still finds is one the system hides, as it can hide root's
+		// `sudo` (or a zombie nobody has reaped yet): what stands above it is unknown. Above omp itself
+		// that says nothing about the processes omp started.
+		const ownChain = new Set<number>();
+		for (let pid: number | undefined = process.pid; pid !== undefined && !ownChain.has(pid); pid = known.get(pid)) {
+			ownChain.add(pid);
+		}
+		for (const pid of attempted) {
+			if (!known.has(pid) && !ownChain.has(pid) && isPidAlive(pid)) excluded.add(pid);
 		}
 	}
 	return leftoverRoots(procs, excluded, detached, realPpids);

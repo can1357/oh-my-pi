@@ -305,7 +305,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 
 	/**
 	 * Runs `check` with the process table and pid lookups stubbed, then restores them and `alsoRestore`, ends the job
-	 * and disposes the session.
+	 * and disposes the session. A signal to a {@link sentinel}'s pid finds no process, where Bun refuses such a pid.
 	 */
 	async function withStubbedTable(
 		jobs: AsyncJobManager,
@@ -316,9 +316,14 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		check: () => Promise<void>,
 		alsoRestore: Array<{ mockRestore(): void }> = [],
 	): Promise<void> {
+		const kill = process.kill.bind(process);
 		const spies = [
 			vi.spyOn(natives, "listProcessesWithEnvPrefix").mockImplementation(scan),
 			vi.spyOn(natives, "processInfo").mockImplementation(lookup),
+			vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+				if (pid >= 2 ** 31) throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+				return kill(pid, signal);
+			}),
 			...alsoRestore,
 		];
 		try {
