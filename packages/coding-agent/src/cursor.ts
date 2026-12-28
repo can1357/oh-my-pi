@@ -11,6 +11,7 @@ import {
 	resolveToolEffect,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
+	type ToolTier,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import type {
