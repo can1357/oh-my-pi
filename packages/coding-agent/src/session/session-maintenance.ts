@@ -1288,7 +1288,7 @@ export class SessionMaintenance {
 		) {
 			return result;
 		}
-		if (idle || !this.#autoCompactionAbortController) this.#forgetTrimOnlyPasses();
+		if (idle || !this.#autoCompactionAbortController) this.forgetTrimOnlyPasses();
 		// History was just reduced explicitly or automatically; clear any queued switch/suppression state.
 		this.#modelBeforeSwitch = undefined;
 		this.#coldCompactionSuppressed = undefined;
@@ -3022,7 +3022,7 @@ export class SessionMaintenance {
 		// start over each time.
 		if (this.#trimOnlyRescue || this.#trimOnlyFailure) {
 			const threshold = resolveThresholdTokens(contextWindow, this.#compactionSettings);
-			if (contextTokens <= COMPACTION_RECOVERY_BAND * threshold) this.#forgetTrimOnlyPasses();
+			if (contextTokens <= COMPACTION_RECOVERY_BAND * threshold) this.forgetTrimOnlyPasses();
 			else if (!this.#trimOnlyRescue?.paused) this.#trimOnlyRescue = undefined;
 		}
 		const settings = this.#compactionSettings;
@@ -6348,16 +6348,7 @@ export class SessionMaintenance {
 		const threshold = resolveThresholdTokens(model?.contextWindow ?? 0, settings);
 		const compaction = this.#host.sessionManager.getLatestCompaction()?.id;
 		const methods = this.#usableTrimMethods();
-		const navigation = this.#host.sessionManager.branchNavigationRevision;
-		return JSON.stringify([
-			this.#host.sessionId(),
-			navigation,
-			model?.provider,
-			model?.id,
-			threshold,
-			methods,
-			compaction,
-		]);
+		return JSON.stringify([this.#host.sessionId(), model?.provider, model?.id, threshold, methods, compaction]);
 	}
 
 	/** The configured trim-only methods that can run now, `smolscan` only with a model behind `@smol`. */
@@ -6502,7 +6493,11 @@ export class SessionMaintenance {
 		});
 	}
 
-	#forgetTrimOnlyPasses(): void {
+	/**
+	 * End a trim-only pause. Tree navigation and rewind call this: the session manager's navigation revision also moves
+	 * when turn recovery drops a failed turn, which leaves the context as it was.
+	 */
+	forgetTrimOnlyPasses(): void {
 		this.#trimOnlyRescue = undefined;
 		this.#trimOnlyFailure = undefined;
 	}
@@ -6522,14 +6517,24 @@ export class SessionMaintenance {
 		this.#trimOnlyFailure = this.#trimOnlyKey();
 	}
 
-	/** A threshold pass exhausted a trim-only order. Try archive and text rescue, then pause if still too large. */
+	/**
+	 * A threshold pass exhausted a trim-only order. Try archive and text rescue, then pause if still too large. The last
+	 * method has already ended its event pair, so a rescue with work to do sends its own: input typed meanwhile is held
+	 * until an end event.
+	 */
 	async #rescueTrimOnlyOrder(
 		pass: TrimOnlyPass,
 		tokensToFree: number,
 		skipElide: boolean,
+		detachPostCommit: boolean,
 		continuation: CompactionContinuationOptions,
 	): Promise<CompactionCheckResult> {
 		const { last } = pass;
+		const manager = this.#host.sessionManager;
+		const compactionBefore = manager.getLatestCompaction();
+		const archive = snapcompact.getPreservedArchive(compactionBefore?.preserveData);
+		const hasArchive = archive !== undefined && archive.frames.length > 1;
+		const announced = hasArchive || !skipElide;
 		// Measured on the stored context, so every tier counts, and only for what the next request carries.
 		const stored = () => this.#estimateStoredContextTokens() + (this.#unswappedArchiveTokens() ?? 0);
 		const storedBefore = stored();
@@ -6539,15 +6544,57 @@ export class SessionMaintenance {
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
 		try {
-			const recovered = await this.#rescueCompactionDeadEnd(controller.signal, {
-				skipElide,
-				elideConfig: () => this.#trimOnlyRescueConfig(nextRequestTokens()),
-				hasProgress: () => tokensOver() <= 0,
-				skipImages: true,
-			});
-			if (controller.signal.aborted) return COMPACTION_CHECK_NONE;
+			if (announced) {
+				const action = hasArchive ? "snapcompact" : "shake";
+				await this.#autoCompactionEmitter(action)(
+					{ type: "auto_compaction_start", reason: "threshold", action },
+					false,
+				);
+			}
+			let recovered = false;
+			let errorMessage: string | undefined;
+			try {
+				recovered = await this.#rescueCompactionDeadEnd(controller.signal, {
+					skipElide,
+					elideConfig: () => this.#trimOnlyRescueConfig(nextRequestTokens()),
+					hasProgress: () => tokensOver() <= 0,
+					skipImages: true,
+				});
+			} catch (error) {
+				errorMessage = `Compaction rescue failed: ${toError(error).message}`;
+			}
+			const latest = manager.getLatestCompaction();
+			const rebuilt = latest && latest.id !== compactionBefore?.id ? latest : undefined;
+			const rewritten = rebuilt !== undefined || stored() < storedBefore;
+			// A cancelled rescue says nothing about what the methods can still do.
+			const cancelled = controller.signal.aborted;
 			const repeated = last !== undefined && !last.helped;
-			this.#noteTrimOnlyRescue(!recovered || repeated);
+			if (!cancelled) this.#noteTrimOnlyRescue(!recovered || repeated);
+			if (announced) {
+				// The tier that did the work: only a rebuilt archive replaces the transcript.
+				const action = rebuilt || skipElide ? "snapcompact" : "shake";
+				await this.#autoCompactionEmitter(action)(
+					{
+						type: "auto_compaction_end",
+						action,
+						result: rebuilt && {
+							summary: rebuilt.summary,
+							shortSummary: rebuilt.shortSummary,
+							firstKeptEntryId: rebuilt.firstKeptEntryId,
+							tokensBefore: rebuilt.tokensBefore,
+							details: rebuilt.details,
+							preserveData: stripSnapcompactState(rebuilt.preserveData),
+						},
+						// What was rewritten before a cancel stays, so report that instead.
+						aborted: cancelled && !rewritten,
+						willRetry: false,
+						skipped: !rewritten,
+						...(errorMessage && { errorMessage }),
+					},
+					detachPostCommit,
+				);
+			}
+			if (cancelled) return rewritten ? { ...COMPACTION_CHECK_NONE, historyRewritten: true } : COMPACTION_CHECK_NONE;
 			// Repeating a rescue that did not help is unlikely to make progress.
 			if (!recovered || (repeated && !last.paused)) {
 				// The user already knows of a pause that context never left.
@@ -7471,7 +7518,7 @@ export class SessionMaintenance {
 		const contextTokens = options.triggerContextTokens ?? this.#estimateStoredContextTokens();
 		const nextRequestTokens = options.nextRequestTokens ?? contextTokens;
 		if (reason === "threshold" && !options.methodIndex) {
-			if (!trimOnly) this.#forgetTrimOnlyPasses();
+			if (!trimOnly) this.forgetTrimOnlyPasses();
 			else if (this.#trimOnlyPauseHolds(nextRequestTokens)) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 			else if (this.#trimOnlyFailure && this.#trimOnlyFailure !== this.#trimOnlyKey()) {
 				this.#trimOnlyFailure = undefined;
@@ -7563,7 +7610,8 @@ export class SessionMaintenance {
 					COMPACTION_RECOVERY_BAND * resolveThresholdTokens(this.#model?.contextWindow ?? 0, compactionSettings);
 				const tokensToFree = contextTokens - Math.floor(band);
 				const skipElide = options.fallbackFromShake === true;
-				return await this.#rescueTrimOnlyOrder(trimOnlyPass, tokensToFree, skipElide, {
+				const detachPostCommit = options.detachPostCommit === true;
+				return await this.#rescueTrimOnlyOrder(trimOnlyPass, tokensToFree, skipElide, detachPostCommit, {
 					generation,
 					autoContinue: shouldAutoContinue,
 					terminalTextAnswer,
@@ -8854,14 +8902,6 @@ export class SessionMaintenance {
 			}
 		}
 
-		if (autoCompactionSignal.aborted) {
-			await emitAuto(
-				{ type: "auto_compaction_end", action, result, aborted: true, willRetry: false },
-				detachPostCommit,
-			);
-			return { ...COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION, historyRewritten: true };
-		}
-
 		if (
 			rescueRan &&
 			savedCompactionEntry &&
@@ -8875,8 +8915,9 @@ export class SessionMaintenance {
 				await this.#host.sessionManager.rewriteEntries();
 			}
 		}
+		// A trim-only pass that was cancelled, or whose first request failed, starts no pause to warn about.
 		const deadEndWarning =
-			!noProgressDeadEnd || (trimOnly?.methodFailed && !this.#trimOnlyRescue?.paused)
+			!noProgressDeadEnd || (trimOnly && this.#trimOnlyRescue === trimOnly.last)
 				? undefined
 				: trimOnly
 					? TRIM_ONLY_DEAD_END_WARNING
@@ -9232,7 +9273,8 @@ export class SessionMaintenance {
 				// Without a cause the ranking had nothing to rank, which a later pass would find again.
 				return { tokensFreed: result.tokensFreed, failed: result.spotlightFallbackCause !== undefined };
 			}
-			if (trimOnly) this.#forgetTrimOnlyPasses();
+			// Context is back in the band, or an overflow was trimmed: a pause measured before that no longer applies.
+			this.forgetTrimOnlyPasses();
 			await emitAuto(
 				{
 					type: "auto_compaction_end",

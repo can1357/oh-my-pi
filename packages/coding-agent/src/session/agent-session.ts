@@ -17001,6 +17001,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.branchWithSummary(null, report, { startedAt: checkpointState.startedAt });
 			}
 		});
+		this.#maintenance.forgetTrimOnlyPasses();
 		// The cut branch may hold the live preset's entry: record it where the session now continues.
 		this.#recordModelPreset();
 
@@ -19474,6 +19475,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptGeneration++;
 		this.#maintenance.cancelSpeculation();
 		this.#maintenance.resetColdCompactionState();
+		this.#maintenance.forgetTrimOnlyPasses();
 
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;

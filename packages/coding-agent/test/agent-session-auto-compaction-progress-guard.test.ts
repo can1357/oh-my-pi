@@ -111,6 +111,8 @@ describe("AgentSession auto-compaction progress guard", () => {
 	let modelRegistry: ModelRegistry;
 	let compactHookEnabled = true;
 	let compactEvents: { fromExtension?: boolean; compactionEntry?: CompactionEntry }[] = [];
+	/** Runs inside the `session_compact` handler, which the pass awaits after its commit. */
+	let onCompacted: (() => void) | undefined;
 	const tempDirs: TempDir[] = [];
 
 	beforeAll(async () => {
@@ -132,7 +134,10 @@ describe("AgentSession auto-compaction progress guard", () => {
 				fromExtension?: boolean;
 				compactionEntry?: CompactionEntry;
 			}) => {
-				if (event.type === "session_compact") compactEvents.push(event);
+				if (event.type === "session_compact") {
+					compactEvents.push(event);
+					onCompacted?.();
+				}
 				if (event.type !== "session_before_compact" || !event.preparation) return undefined;
 				const { firstKeptEntryId, tokensBefore } = event.preparation;
 				return {
@@ -164,6 +169,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 	beforeEach(() => {
 		compactHookEnabled = true;
 		compactEvents = [];
+		onCompacted = undefined;
 		sessionManager = SessionManager.inMemory();
 		// Seed a minimal branch so prepareCompaction() returns a preparation.
 		sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
@@ -945,6 +951,48 @@ describe("AgentSession auto-compaction progress guard", () => {
 
 		expect(prompt).toHaveBeenCalledTimes(1);
 		expect(notices()).toHaveLength(0);
+	});
+
+	describe("cancel after the compaction committed", () => {
+		function collectEnds() {
+			const ends: { committed: boolean; aborted: boolean; willRetry: boolean }[] = [];
+			session.subscribe(event => {
+				if (event.type !== "auto_compaction_end") return;
+				ends.push({ committed: event.result !== undefined, aborted: event.aborted, willRetry: event.willRetry });
+			});
+			return ends;
+		}
+
+		it("reports the committed result and retries the overflow", async () => {
+			seedPriorTurns();
+			const { resume } = spyLoop();
+			residual(1000);
+			const ends = collectEnds();
+			onCompacted = () => void session.abortCompaction();
+
+			await endTurn(overflow());
+
+			expect(lastCompaction()?.summary).toBe("compacted");
+			expect(ends).toEqual([{ committed: true, aborted: false, willRetry: true }]);
+			expect(resume).toHaveBeenCalledTimes(1);
+		});
+
+		it("reports the committed result and continues when the rescue had already freed the tail", async () => {
+			activateOngoingGoal("cancelled-rescue");
+			const { prompt } = spyLoop();
+			const free = residualUntilFreed();
+			vi.spyOn(session, "shake").mockImplementation(async () => {
+				free();
+				void session.abortCompaction();
+				return ELIDE_TAIL;
+			});
+			const ends = collectEnds();
+
+			await endTurn(highUsage());
+
+			expect(ends).toEqual([{ committed: true, aborted: false, willRetry: false }]);
+			expect(prompt).toHaveBeenCalledTimes(1);
+		});
 	});
 
 	describe("dead-end shake rescue", () => {

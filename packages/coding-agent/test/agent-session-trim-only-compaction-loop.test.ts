@@ -45,8 +45,11 @@ function imagesIn(messages: readonly AgentMessage[]): string[] {
 
 interface Scenario {
 	methodOrder: CompactionMethod[];
-	/** What the model does per request, in order; then a final answer. The user stops an `abort` before any output. */
-	calls: ("look" | "read" | "recover" | "answer" | "abort" | "fail")[];
+	/**
+	 * What the model does per request, in order; then a final answer. The user stops an `abort` before any output, and
+	 * an `empty` stop holds none.
+	 */
+	calls: ("look" | "read" | "recover" | "checkpoint" | "rewind" | "answer" | "empty" | "abort" | "fail")[];
 	/** What the seeded screenshots cost together, just over the trigger by default. */
 	imageTokens?: number;
 	/** Screenshots before a `/clear`, no longer sent. */
@@ -155,10 +158,11 @@ describe("trim-only compaction that cannot free enough", () => {
 						contextTokensSource: "server" as const,
 					}),
 				};
+				if (call === "empty") return { content: [], usage: { input, output: 0 } };
 				if (!call || call === "answer") return { content: [...thinking, "done"], usage };
 				const spill = [...JSON.stringify(messages).matchAll(/local:\/\/\d+\.log/g)].at(-1)?.[0];
 				const path = call === "recover" && spill ? spill : `src/file-${index}.ts`;
-				const name = call === "look" ? "look" : "read";
+				const name = call === "recover" ? "read" : call;
 				const response = toolCallResponse(name, name === "read" ? { path } : {}, `run-${index}`);
 				return { ...response, content: [...thinking, ...(response.content ?? [])], usage };
 			},
@@ -244,6 +248,15 @@ describe("trim-only compaction that cannot free enough", () => {
 				],
 			};
 		});
+		const checkpoint = stubTool("checkpoint", async () => ({
+			content: [{ type: "text", text: "checkpoint" }],
+			details: { startedAt: "2026-01-01T00:00:00.000Z" },
+		}));
+		const rewind = stubTool("rewind", async () => ({
+			content: [{ type: "text", text: "rewind requested" }],
+			details: { report: "nothing found", rewound: true },
+		}));
+		const tools = [look, read, checkpoint, rewind];
 		const userSettings = {
 			"compaction.enabled": true,
 			"compaction.methodOrder": scenario.methodOrder,
@@ -259,13 +272,13 @@ describe("trim-only compaction that cannot free enough", () => {
 			mock,
 			model: mock,
 			sessionManager,
-			tools: [look, read],
+			tools,
 			agent: {
 				convertToLlm,
 				initialState: {
 					model: mock,
 					systemPrompt,
-					tools: [look, read],
+					tools,
 					messages: sessionManager.buildSessionContext().messages,
 				},
 			},
@@ -308,8 +321,11 @@ describe("trim-only compaction that cannot free enough", () => {
 				),
 		};
 		session.subscribe(event => {
-			if (event.type === "auto_compaction_start") state.passes.push(requests.length);
-			else if (event.type === "notice" && event.level === "warning") state.warnings.push(event.message);
+			if (event.type === "auto_compaction_start") {
+				// The rescue after the last method announces itself too, but belongs to the same pass.
+				const methods: readonly string[] = cfgCompactionMethodOrder.get(settings);
+				if (methods.includes(event.action)) state.passes.push(requests.length);
+			} else if (event.type === "notice" && event.level === "warning") state.warnings.push(event.message);
 		});
 		return state;
 	}
@@ -369,12 +385,104 @@ describe("trim-only compaction that cannot free enough", () => {
 				replay.resolve(imagesIn(manager.buildSessionContext().messages));
 			}
 		});
+		const ended = Promise.withResolvers<{ committed: boolean; aborted: boolean }>();
+		state.session.subscribe(event => {
+			if (event.type !== "auto_compaction_end" || event.action !== "smolscan") return;
+			ended.resolve({ committed: event.result !== undefined, aborted: event.aborted });
+		});
 		const prompt = state.session.prompt("go on");
 		await waiting.promise;
 		state.session.abortCompaction();
 		release.resolve();
+		// The summary stays committed, so the transcript has to be rebuilt.
+		expect(await ended.promise).toEqual({ committed: true, aborted: false });
 		await prompt;
 		expect(await replay.promise).toEqual(state.seeded);
+		// Nor does the cancelled rescue claim a pause it did not start.
+		expect(state.sessionManager.getLatestCompaction()?.warning).toBeUndefined();
+	});
+
+	it.each([
+		{ ending: "recovers", action: "shake", seededReads: 11, imageTokens: 0 },
+		{ ending: "dead end", action: "shake", seededReads: 6, imageTokens: 100_000 },
+		{ ending: "cancel", action: "shake", seededReads: 11, imageTokens: 0 },
+		{ ending: "recovers", action: "snapcompact", archiveFrames: 45, imageTokens: 20_000 },
+	] as const)("releases input held by the final rescue: $action, $ending", async ({ ending, action, ...history }) => {
+		const elides = action === "shake";
+		const state = start({
+			...history,
+			methodOrder: [elides ? "smolscan" : "spotlight"],
+			smol: elides,
+			...(elides && { trigger: 100_000 }),
+			calls: ["read", "read", "read"],
+			readLines: 1_000,
+		});
+		const { session, sessionManager: manager } = state;
+		let running = 0;
+		// The composer queues input while `isCompacting` is set, and sends it on the next end event.
+		const held: { compacting: boolean; running: number }[] = [];
+		const released: { action: string; aborted: boolean; rebuilds: boolean }[] = [];
+		const hold = () => {
+			held.push({ compacting: session.isCompacting, running });
+			if (ending === "cancel") session.abortCompaction();
+		};
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start") running++;
+			if (event.type !== "auto_compaction_end") return;
+			running--;
+			if (held.length > released.length) {
+				released.push({ action: event.action, aborted: event.aborted, rebuilds: event.result !== undefined });
+			}
+		});
+		if (elides) {
+			const append = manager.appendShakeDelta.bind(manager);
+			vi.spyOn(manager, "appendShakeDelta").mockImplementation(async (delta, assertCurrent) => {
+				hold();
+				return append(delta, assertCurrent);
+			});
+		} else {
+			const append = manager.appendCompaction.bind(manager);
+			vi.spyOn(manager, "appendCompaction").mockImplementation((...args) => {
+				hold();
+				return append(...args);
+			});
+		}
+		// No new prompt, which would open a second turn for smolscan.
+		if (elides) await session.agent.continue();
+		else await session.prompt("go on");
+		await session.waitForIdle();
+		expect(held[0]).toEqual({ compacting: true, running: 1 });
+		expect(running).toBe(0);
+		expect(released).toHaveLength(held.length);
+		expect(released[0]).toEqual({ action, aborted: ending === "cancel", rebuilds: !elides });
+		expect(state.warnings).toHaveLength(ending === "dead end" ? 1 : 0);
+	});
+
+	it("keeps the pause when an empty stop is dropped and retried", async () => {
+		const state = start({
+			methodOrder: ["spotlight"],
+			singleStep: true,
+			calls: ["read", "read", "empty", "read", "read"],
+			readLines: 300,
+		});
+		await state.session.prompt("go on");
+		await state.session.waitForIdle();
+		expect(state.requests).toHaveLength(6);
+		expect(state.passes).toEqual([0]);
+		expect(state.rewrites()).toEqual([]);
+		expect(state.warnings).toHaveLength(1);
+	});
+
+	it("ends the pause when a rewind moves to the checkpoint", async () => {
+		const state = start({
+			methodOrder: ["spotlight"],
+			singleStep: true,
+			calls: ["checkpoint", "read", "rewind"],
+		});
+		await state.session.prompt("go on");
+		await state.session.waitForIdle();
+		expect(state.requests).toHaveLength(4);
+		expect(state.passes).toEqual([0, 3]);
 	});
 
 	it("does not carry a pause to a sibling above the band", async () => {
