@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed an issue where cancelling conversation compaction could still trigger a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
+- Replacing, clearing or moving an agent's queues (`replaceQueues`, `replaceQueue`, `clearSteeringQueue`, `clearFollowUpQueue`, `clearAllQueues`, `moveFollowUpsToSteering`) no longer drops input the run has already taken: it is sent and stays listed until the transcript records it, or goes back to its queue if the run is aborted first ([#24039](https://github.com/can1357/oh-my-pi/pull/24039) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.15] - 2026-12-27
 

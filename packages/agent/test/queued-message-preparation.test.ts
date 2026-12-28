@@ -308,17 +308,20 @@ describe("queued message preparation", () => {
 
 			const replaced = failure === "replace";
 			expect(userTexts(agent.state.messages)).toEqual(["ordinary"]);
-			expect(agent.peekSteeringQueue()).toEqual(replaced ? [laterSteering] : [steering, steering, laterSteering]);
+			// A replace cancels only the follow-up still in preparation: the steering batches the run already took
+			// stay on their way, so the abort requeues them as in the other cases.
+			expect(agent.peekSteeringQueue()).toEqual([steering, steering, laterSteering]);
 			expect(agent.peekFollowUpQueue()).toEqual(replaced ? [laterFollowUp] : [followUp, laterFollowUp]);
 			expect(tracked.latest()).toEqual(queueView(agent));
 			expect(await deliverUnprepared(agent, mock)).toEqual([
 				"ordinary",
-				...(replaced ? [] : ["late steering", "late steering"]),
+				"late steering",
+				"late steering",
 				"newer steering",
 				...(replaced ? [] : ["following batch"]),
 				"newer follow-up",
 			]);
-			expect(occurrences(agent, steering)).toBe(replaced ? 0 : 2);
+			expect(occurrences(agent, steering)).toBe(2);
 			expect(occurrences(agent, followUp)).toBe(replaced ? 0 : 1);
 			expect(occurrences(agent, laterSteering)).toBe(1);
 			expect(occurrences(agent, laterFollowUp)).toBe(1);
@@ -746,5 +749,135 @@ describe("queued message gate", () => {
 		await expect(running).rejects.toThrow("Cannot continue");
 		expect(released).toEqual([[first]]);
 		expect(mock.calls).toHaveLength(0);
+	});
+});
+
+/**
+ * A run whose first response queues `input` on `queue`; the request that carries it waits in a before-model-call
+ * hook until `release()`.
+ */
+function heldDeliveryRun(queue: "steering" | "followUp") {
+	const input = user(queue === "steering" ? "steer" : "follow-up");
+	const reached = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const mock = createMockModel({
+		handler: async () => {
+			if (mock.calls.length === 1) {
+				if (queue === "steering") agent.steer(input);
+				else agent.followUp(input);
+			}
+			return { content: [`answer ${mock.calls.length}`] };
+		},
+	});
+	const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+	agent.addBeforeModelCallHook(async () => {
+		if (agent.peekDeliveringMessages(queue).length === 0) return;
+		reached.resolve();
+		await release.promise;
+	});
+	return { mock, agent, input, reached: reached.promise, release: () => release.resolve() };
+}
+
+const queueEdits: { name: string; queue: "steering" | "followUp"; edit: (agent: Agent) => void }[] = [
+	{ name: "replaceQueues", queue: "followUp", edit: agent => agent.replaceQueues([], []) },
+	{ name: "replaceQueue of follow-ups", queue: "followUp", edit: agent => agent.replaceQueue("followUp", []) },
+	{ name: "replaceQueue of steering", queue: "steering", edit: agent => agent.replaceQueue("steering", []) },
+	{ name: "clearFollowUpQueue", queue: "followUp", edit: agent => agent.clearFollowUpQueue() },
+	{ name: "clearSteeringQueue", queue: "steering", edit: agent => agent.clearSteeringQueue() },
+	{ name: "clearAllQueues", queue: "followUp", edit: agent => agent.clearAllQueues() },
+	{ name: "moveFollowUpsToSteering", queue: "followUp", edit: agent => agent.moveFollowUpsToSteering([], []) },
+];
+
+describe("queue edits during a run", () => {
+	it.each(queueEdits)(
+		"$name during a before-model-call hook keeps the taken input listed until it is written and sends it once",
+		async ({ queue, edit }) => {
+			const { mock, agent, input, reached, release } = heldDeliveryRun(queue);
+			const running = agent.prompt("first");
+			await reached;
+			edit(agent);
+			const listed = agent.peekDeliveringMessages(queue);
+			release();
+			await running;
+
+			const [text] = userTexts([input]);
+			expect({
+				listed,
+				sent: sent(mock),
+				recorded: userTexts(agent.state.messages),
+				listedAfter: agent.peekUndeliveredQueuedMessages(),
+			}).toEqual({
+				listed: [input],
+				sent: [["first"], ["first", text]],
+				recorded: ["first", text],
+				listedAfter: [],
+			});
+		},
+	);
+
+	it.each(queueEdits)(
+		"$name then an abort returns the taken input to its queue unwritten, its claim released once",
+		async ({ queue, edit }) => {
+			const { mock, agent, input, reached, release } = heldDeliveryRun(queue);
+			const releases: AgentMessage[][] = [];
+			agent.queuedMessageGate = { claim: () => [], release: messages => releases.push([...messages]) };
+			const running = agent.prompt("first");
+			await reached;
+			edit(agent);
+			agent.abort();
+			release();
+			await running;
+
+			expect({
+				queued: queue === "steering" ? agent.peekSteeringQueue() : agent.peekFollowUpQueue(),
+				recorded: userTexts(agent.state.messages),
+				releases,
+				requests: mock.calls.length,
+			}).toEqual({ queued: [input], recorded: ["first"], releases: [[input]], requests: 1 });
+		},
+	);
+
+	it("a clear leaves the taken follow-up to withdraw, and the aborted run neither records nor requeues it", async () => {
+		const { mock, agent, input, reached, release } = heldDeliveryRun("followUp");
+		const releases: AgentMessage[][] = [];
+		agent.queuedMessageGate = { claim: () => [], release: messages => releases.push([...messages]) };
+		const running = agent.prompt("first");
+		await reached;
+		agent.clearFollowUpQueue();
+		const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+		agent.abort();
+		release();
+		await running;
+
+		expect({
+			withdrawn,
+			recorded: userTexts(agent.state.messages),
+			queued: agent.peekFollowUpQueue(),
+			releases,
+			requests: mock.calls.length,
+		}).toEqual({
+			withdrawn: { steering: [], followUp: [input] },
+			recorded: ["first"],
+			queued: [],
+			releases: [[input]],
+			requests: 1,
+		});
+	});
+
+	it("a reset while a run holds a follow-up requeues nothing into the reset agent", async () => {
+		const { agent, reached, release } = heldDeliveryRun("followUp");
+		const running = agent.prompt("first");
+		await reached;
+		// Abort does not wait for the run; the reset lands before it ends.
+		agent.abort();
+		agent.reset();
+		release();
+		await running;
+
+		expect({
+			steering: agent.peekSteeringQueue(),
+			followUp: agent.peekFollowUpQueue(),
+			undelivered: agent.peekUndeliveredQueuedMessages(),
+		}).toEqual({ steering: [], followUp: [], undelivered: [] });
 	});
 });

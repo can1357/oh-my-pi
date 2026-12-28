@@ -9,6 +9,7 @@ import type {
 	AgentMessage,
 	AgentTool,
 	AgentToolContext,
+	QueuedMessageGate,
 	StreamFn,
 } from "@oh-my-pi/pi-agent-core/types";
 import type { LiveSteering, Message } from "@oh-my-pi/pi-ai";
@@ -89,9 +90,17 @@ async function runSteered(
 /**
  * Starts an `Agent` run whose provider stream stays open until aborted and
  * claims one steer live without settling it, as while `response.steer` awaits
- * its acknowledgement; resolves once claimed.
+ * its acknowledgement; resolves once claimed. `onTake` runs once the steer is
+ * dequeued for the take, before the loop reports it taken.
  */
-async function startLiveSteeredRun(): Promise<{ agent: Agent; steer: AgentMessage; running: Promise<void> }> {
+async function startLiveSteeredRun({
+	onTake,
+	gate,
+}: { onTake?: (agent: Agent) => void; gate?: QueuedMessageGate } = {}): Promise<{
+	agent: Agent;
+	steer: AgentMessage;
+	running: Promise<void>;
+}> {
 	const claimed = Promise.withResolvers<void>();
 	const agent = new Agent({
 		streamFn: async (_model, _context, options) => {
@@ -106,8 +115,16 @@ async function startLiveSteeredRun(): Promise<{ agent: Agent; steer: AgentMessag
 			return stream;
 		},
 	});
+	if (gate) agent.queuedMessageGate = gate;
 	const running = agent.prompt("start");
 	const steer = createUserMessage("use tabs");
+	if (onTake) {
+		const stop = agent.onQueueChange(() => {
+			if (agent.peekDeliveringMessages("steering").length === 0) return;
+			stop();
+			onTake(agent);
+		});
+	}
 	agent.steer(steer);
 	await claimed.promise;
 	return { agent, steer, running };
@@ -252,6 +269,39 @@ describe("agent loop live steering", () => {
 
 		expect(agent.peekLiveSteeredMessages()).toEqual([]);
 		expect(agent.peekSteeringQueue()).toEqual([steer]);
+	});
+
+	it.each(["before", "after"] as const)(
+		"requeues live steering when its run aborts after clearAllQueues lands %s the loop reports the take",
+		async when => {
+			const releases: AgentMessage[][] = [];
+			const { agent, steer, running } = await startLiveSteeredRun({
+				onTake: when === "before" ? target => target.clearAllQueues() : undefined,
+				gate: { claim: () => [], release: messages => releases.push([...messages]) },
+			});
+			if (when === "after") agent.clearAllQueues();
+			agent.abort();
+			await running;
+
+			expect({
+				queued: agent.peekSteeringQueue(),
+				recorded: agent.state.messages.includes(steer),
+				releases,
+			}).toEqual({ queued: [steer], recorded: false, releases: [[steer]] });
+		},
+	);
+
+	it("requeues nothing into an agent reset while its run holds live steering", async () => {
+		const { agent, running } = await startLiveSteeredRun();
+		// Abort does not wait for the run; the reset lands before it ends.
+		agent.abort();
+		agent.reset();
+		await running;
+
+		expect({ queued: agent.peekSteeringQueue(), live: agent.peekLiveSteeredMessages() }).toEqual({
+			queued: [],
+			live: [],
+		});
 	});
 
 	it("drops withdrawn live steering from the aborted run", async () => {
