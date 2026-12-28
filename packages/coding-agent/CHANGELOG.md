@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- Fixed a resource attached to an ACP prompt being able to start a slash command, skill or prompt template when its text came first ([#19903](https://github.com/can1357/oh-my-pi/pull/19903) by [@Xytronix](https://github.com/Xytronix)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
