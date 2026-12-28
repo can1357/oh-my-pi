@@ -763,15 +763,23 @@ describe("effort memory and retry fallbacks", () => {
 		expect<Record<string, unknown>>(session.sessionEfforts).toEqual(row.remembered);
 	});
 
-	it.each([{ returned: true }, { returned: false }])(
-		"keeps the primary at the effort chillax lowered on its fallback (returned first: $returned)",
-		async ({ returned }) => {
+	it.each([
+		{ returned: true, fallbackLevel: Effort.High },
+		{ returned: false, fallbackLevel: Effort.High },
+		// Already at the lowest level, so chillax changes nothing there.
+		{ returned: false, fallbackLevel: Effort.Low },
+	])(
+		"lowers only the fallback chillax was said on, picked at $fallbackLevel (primary returned: $returned)",
+		async ({ returned, fallbackLevel }) => {
 			const { session, requested } = h.fallback({
 				model: HIGH_ONLY,
 				chains: [OPUS],
 				session: { thinkingLevel: Effort.Medium },
 				respond: { [HIGH_ONLY]: [{ throw: "rate limit exceeded retry-after-ms=200" }] },
 			});
+			await session.setModelTemporary(bundled(OPUS));
+			session.pickThinkingLevel(fallbackLevel);
+			await session.setModelTemporary(bundled(HIGH_ONLY));
 			session.pickThinkingLevel(Effort.High);
 			let now = Date.now();
 			vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -781,98 +789,41 @@ describe("effort memory and retry fallbacks", () => {
 			if (returned) {
 				now += 60_000;
 				await turn(session, "Return");
+				// The request stays lowered, and the primary returns at it.
+				expect([requested.at(-1), session.thinkingLevel]).toEqual([HIGH_ONLY, Effort.Low]);
 			} else await turn(session, "The next task");
-			// The task that said chillax is over, so its cap no longer hides the level.
-			expect([requested.at(-1), session.chillaxCeiling]).toEqual([returned ? HIGH_ONLY : OPUS, undefined]);
 
 			await session.setModelTemporary(bundled(GPT));
 			await session.setModelTemporary(bundled(HIGH_ONLY));
+			expect(session.thinkingLevel).toBe(Effort.High);
+			await session.setModelTemporary(bundled(OPUS));
 			expect(session.thinkingLevel).toBe(Effort.Low);
 		},
 	);
 
-	it.each([
-		{ picks: [Effort.High], returned: true },
-		{ picks: [Effort.Medium], returned: false },
-		{ picks: [Effort.High, Effort.Medium], returned: true },
-	])(
-		"gives the primary its own level back after chillax and picks of $picks on its fallback (returned first: $returned)",
-		async ({ picks, returned }) => {
-			const picked = picks.at(-1)!;
+	it.each<ConfiguredThinkingLevel>(["off", AUTO_THINKING])(
+		"keeps %s picked on a fallback that chillax lowered at the primary's request",
+		async own => {
 			const { session, requested } = h.fallback({
 				model: HIGH_ONLY,
-				chains: [OPUS],
+				chains: [SONNET_55],
 				session: { thinkingLevel: Effort.Medium },
 				respond: { [HIGH_ONLY]: [{ throw: "rate limit exceeded retry-after-ms=200" }] },
 			});
+			await session.setModelTemporary(bundled(SONNET_55));
+			session.pickThinkingLevel(own);
+			await session.setModelTemporary(bundled(HIGH_ONLY));
 			session.pickThinkingLevel(Effort.High);
-			let now = Date.now();
-			vi.spyOn(Date, "now").mockImplementation(() => now);
 			await turn(session, "Fall back");
+			expect(requested.at(-1)).toBe(SONNET_55);
 			await turn(session, "chillax, wrap it up");
-			expect([requested.at(-1), session.thinkingLevel]).toEqual([OPUS, Effort.Low]);
-			for (const level of picks) session.pickThinkingLevel(level);
-			if (returned) {
-				now += 60_000;
-				await turn(session, "Return");
-				expect([requested.at(-1), session.thinkingLevel]).toEqual([HIGH_ONLY, picked]);
-			}
+			expect(session.requestedThinkingLevel()).toBe(Effort.Low);
 
 			await session.setModelTemporary(bundled(GPT));
-			session.pickThinkingLevel(Effort.XHigh);
-			await session.setModelTemporary(bundled(HIGH_ONLY));
-			// As without chillax: the pick was for the fallback.
-			expect(session.thinkingLevel).toBe(Effort.High);
+			await session.setModelTemporary(bundled(SONNET_55));
+			expect(session.requestedThinkingLevel()).toBe(own);
 		},
 	);
-
-	it.each([
-		{ first: "chillax and a pick", second: "a pick" },
-		{ first: "chillax", second: "chillax and a pick" },
-	])("gives the primary its own level back after $first on one fallback and $second on the next", async row => {
-		const limited = { throw: "rate limit exceeded retry-after-ms=200" };
-		const { session, requested } = h.fallback({
-			model: HIGH_ONLY,
-			chains: [OPUS],
-			session: { thinkingLevel: Effort.Medium },
-			respond: { [HIGH_ONLY]: [limited, { content: ["back"] }, limited] },
-		});
-		session.pickThinkingLevel(Effort.High);
-		let now = Date.now();
-		vi.spyOn(Date, "now").mockImplementation(() => now);
-		await turn(session, "Fall back");
-		await turn(session, "chillax, wrap it up");
-		if (row.first === "chillax and a pick") session.pickThinkingLevel(Effort.High);
-		now += 60_000;
-		await turn(session, "Return");
-		expect(requested.at(-1)).toBe(HIGH_ONLY);
-		await turn(session, "Fall back again");
-		expect(requested.at(-1)).toBe(OPUS);
-		if (row.second === "chillax and a pick") await turn(session, "chillax, wrap it up");
-		session.pickThinkingLevel(Effort.Medium);
-
-		await session.setModelTemporary(bundled(GPT));
-		await session.setModelTemporary(bundled(HIGH_ONLY));
-		expect(session.thinkingLevel).toBe(Effort.High);
-	});
-
-	it("gives a fallback and its primary their levels back when plan mode chillax was said in ends", async () => {
-		const { session, requested } = h.fallback({
-			model: HIGH_ONLY,
-			chains: [OPUS],
-			session: { thinkingLevel: Effort.Medium },
-			respond: { [HIGH_ONLY]: [{ throw: "rate limit exceeded retry-after-ms=200" }] },
-		});
-		session.pickThinkingLevel(Effort.High);
-		await turn(session, "Fall back");
-		expect(requested.at(-1)).toBe(OPUS);
-		const requestedBefore = session.requestedThinkingLevel();
-		session.restoreThinkingLevel(Effort.Medium);
-		await turn(session, "chillax, plan it");
-		session.restorePrePlanEffort(bundled(OPUS), requestedBefore);
-
-		expect<Record<string, unknown>>(session.sessionEfforts).toEqual({ [HIGH_ONLY]: Effort.High });
-	});
 
 	it("keeps a level chillax lowered on the primary itself through a pick on its fallback", async () => {
 		const { session, requested } = h.fallback({

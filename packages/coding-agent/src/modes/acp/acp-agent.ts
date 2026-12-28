@@ -2924,7 +2924,7 @@ export class AcpAgent implements Agent {
 		},
 	): Promise<void> {
 		const { model, thinkingLevel, requestedThinkingLevel } = selection;
-		session.restorePrePlanEffort(model, requestedThinkingLevel ?? thinkingLevel);
+		session.restorePrePlanEffort(model);
 		if (routedModelsAreEqual(session.model, model)) {
 			session.restoreThinkingLevel(thinkingLevel, requestedThinkingLevel);
 			return;
@@ -2977,6 +2977,7 @@ export class AcpAgent implements Agent {
 					thinkingLevel: session.selectedThinkingLevel(),
 					requestedThinkingLevel: session.requestedThinkingLevel(),
 				};
+				session.beginPlanEfforts();
 				// Journal the selection only once captured: a switch that never ran has nothing to restore.
 				session.sessionManager.appendModeChange("plan", this.#planJournalData(record, state.planFilePath));
 			}

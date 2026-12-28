@@ -175,6 +175,7 @@ class FakeAgentSession {
 	requested: ConfiguredThinkingLevel | undefined;
 	/** Level selected, when `chillax` caps the running `thinkingLevel` below it. */
 	selected: ConfiguredThinkingLevel | undefined;
+	beginPlanEfforts(): void {}
 	restorePrePlanEffort(): void {}
 	customCommands: unknown[] = [];
 	extensionRunner: ExtensionRunner | undefined = undefined;

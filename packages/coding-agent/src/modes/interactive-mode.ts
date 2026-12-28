@@ -4760,6 +4760,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			thinkingLevel: this.session.selectedThinkingLevel(),
 			requestedThinkingLevel: requested,
 		};
+		this.session.beginPlanEfforts();
 
 		await this.#applyPlanModelTransition(currentModel, resolved);
 	}
@@ -4897,7 +4898,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.#planModeHasEntered = false;
 				this.#updatePlanModeStatus();
 			}
-			if (options?.restorePlanModel) await this.#restorePlanPreviousModel(previousModel ?? {});
+			if (options?.restorePlanModel) {
+				if (previousModel?.model) this.session.restorePrePlanEffort(previousModel.model);
+				await this.#restorePlanPreviousModel(previousModel ?? {});
+			}
 		}
 
 		if (this.goalModeEnabled || this.goalModePaused) {
@@ -5126,7 +5130,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#restorePlanPreviousRequest(requestedThinkingLevel);
 			return;
 		}
-		this.session.restorePrePlanEffort(model, requestedThinkingLevel ?? thinkingLevel);
 		if (
 			this.session.model &&
 			formatModelStringWithRouting(this.session.model) === formatModelStringWithRouting(model)
@@ -5197,7 +5200,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		try {
 			await this.#restorePrePlanToolPresentation();
 			if (this.#planModePreviousModelState && !approval?.deferModelRestore) {
-				await this.#restorePlanPreviousModel(this.#planModePreviousModelState);
+				const previous = this.#planModePreviousModelState;
+				await this.#restorePlanPreviousModel(previous);
+				if (previous.model) this.session.restorePrePlanEffort(previous.model);
 			}
 			// A queued plan-role switch must not land after leaving plan mode, deferred restore or not (#816).
 			if (this.#planModePreviousModelState) this.#clearPendingPlanModelSwitch();
@@ -5779,10 +5784,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			modelTransitioned = true;
 			const deferredPrev = this.#planModePreviousModelState;
 			this.#planModePreviousModelState = undefined;
-			if (deferredPrev?.model) {
-				const { model, thinkingLevel, requestedThinkingLevel } = deferredPrev;
-				this.session.restorePrePlanEffort(model, requestedThinkingLevel ?? thinkingLevel);
-			}
+			if (deferredPrev?.model) this.session.restorePrePlanEffort(deferredPrev.model);
 			if (outcome === "failed") {
 				if (deferredPrev) await this.#restorePlanPreviousModel({ ...deferredPrev, model: undefined });
 			} else if (options.executionModel) {

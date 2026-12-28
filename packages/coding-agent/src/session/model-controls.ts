@@ -232,14 +232,6 @@ const MISSING_PRIMARY = "?";
 /** Thinking selectors the user chose in a session, by routed model selector. */
 export type SessionEfforts = Readonly<Record<string, ConfiguredThinkingLevel>>;
 
-/** What is under a {@link SessionEfforts} entry `chillax` lowered. */
-interface LoweredEffort {
-	/** The user's own choice in this session, if any. */
-	own: ConfiguredThinkingLevel | undefined;
-	/** The retry fallback or handoff it was said on, when that one only stood in for the model. */
-	standIn: object | undefined;
-}
-
 /** A level the user named at launch, and the models it is their choice for. */
 export interface LaunchChoice {
 	level: ConfiguredThinkingLevel;
@@ -335,16 +327,8 @@ export interface ModelControlsHost {
 	notePickedThinkingLevel(): void;
 	/** Whether auto-prewalk moved the running task, so the next one returns to the level this one started on. */
 	taskMoved(): boolean;
-	/**
-	 * `chillax` lowered the pinned effort to `effort`: one asked for before a prewalk handoff drops with it.
-	 * Returns the handoff's source and the level asked for there now, if a handoff is active.
-	 */
-	lowerRequestBeforeHandoff(effort: Effort): { model: Model; level: ConfiguredThinkingLevel } | undefined;
-	/** The primary an active retry fallback stands in for; `model` is undefined while the registry lacks it. */
-	retryFallbackPrimary(): { selector: string; model: Model | undefined } | undefined;
-	/** The active retry fallback and prewalk handoff, for telling one from a later one. */
-	activeRetryFallback(): object | undefined;
-	activeHandoff(): object | undefined;
+	/** `chillax` lowered the pinned effort to `effort`: one asked for before a prewalk handoff drops with it. */
+	lowerRequestBeforeHandoff(effort: Effort): void;
 	/** Called before a thinking change lands; the next model call decides whether the inherited prompt-cache key still fits. */
 	notePromptShapeChanging(): void;
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
@@ -362,7 +346,7 @@ export interface ThinkingSnapshot {
 	chillaxCeiling: Effort | undefined;
 	userLevel: ConfiguredThinkingLevel | undefined;
 	sessionEfforts: SessionEfforts;
-	lowered: ReadonlyMap<string, LoweredEffort>;
+	loweredSincePlan: ReadonlyMap<string, ConfiguredThinkingLevel | undefined>;
 }
 
 /** Owns model selection, thinking effort, role cycling, and service tiers. */
@@ -395,8 +379,8 @@ export class ModelControls {
 	#recordedUserLevel: ConfiguredThinkingLevel | undefined;
 	/** Replaced, never mutated, so mirrors can compare it. */
 	#sessionEfforts: SessionEfforts = {};
-	/** The entries of {@link #sessionEfforts} that `chillax` lowered. Replaced, never mutated. */
-	#lowered: ReadonlyMap<string, LoweredEffort> = new Map();
+	/** The {@link #sessionEfforts} entries `chillax` lowered since plan mode last began, as they were. Replaced, never mutated. */
+	#loweredSincePlan: ReadonlyMap<string, ConfiguredThinkingLevel | undefined> = new Map();
 	#serviceTierByFamily: ServiceTierByFamily;
 	/** Families whose latest turn ran without its tier because the serving account does not offer it. */
 	#withheldTierFamilies = new Set<ServiceTierFamily>();
@@ -513,7 +497,7 @@ export class ModelControls {
 
 	/** Drops the choices of the transcript this session left; `launch` is the user's launch choice, where it still counts. */
 	resetSessionEfforts(launch?: LaunchChoice): void {
-		this.#lowered = new Map();
+		this.#loweredSincePlan = new Map();
 		this.#sessionEfforts =
 			launch?.primary === undefined ? {} : { [`${MISSING_PRIMARY}${launch.primary}`]: launch.level };
 		if (launch?.startingModel) this.#noteChoice(launch.level);
@@ -527,6 +511,11 @@ export class ModelControls {
 		const model = this.#model;
 		if (level === undefined || level === ThinkingLevel.Inherit) return undefined;
 		const key = model ? formatModelStringWithRouting(model) : NO_MODEL;
+		if (this.#loweredSincePlan.has(key)) {
+			const lowered = new Map(this.#loweredSincePlan);
+			lowered.delete(key);
+			this.#loweredSincePlan = lowered;
+		}
 		this.#setSessionEffort(key, level);
 		return model && key;
 	}
@@ -538,55 +527,29 @@ export class ModelControls {
 	}
 
 	/**
-	 * Keeps the effort `chillax` lowered for switches back in this session, over the user's earlier choice. It is not
-	 * remembered for later sessions. A retry fallback or a prewalk target only stands in for the model the effort was
-	 * asked for on, so that one is lowered too.
+	 * Lowers the user's choice for the active model to `floor` for switches back in this session; later sessions keep
+	 * the choice. A retry fallback or prewalk target can run at another model's request, so its own choice counts, and
+	 * `auto` or off stays.
 	 */
-	#noteLowered(handoffSource: { model: Model; level: ConfiguredThinkingLevel } | undefined): void {
-		const level = this.#requestedLevel;
-		if (this.#model) this.#lowerSessionEffort(formatModelStringWithRouting(this.#model), level);
-		const primary = this.#host.retryFallbackPrimary();
-		if (primary) {
-			const { model, selector } = primary;
-			const key = model ? formatModelStringWithRouting(model) : `${MISSING_PRIMARY}${selector}`;
-			this.#lowerSessionEffort(key, level, this.#host.activeRetryFallback());
-		}
-		if (handoffSource && toReasoningEffort(concreteThinkingLevel(handoffSource.level)) !== undefined) {
-			const key = formatModelStringWithRouting(handoffSource.model);
-			this.#lowerSessionEffort(key, handoffSource.level, this.#host.activeHandoff());
-		}
-	}
-
-	#lowerSessionEffort(key: string, level: ConfiguredThinkingLevel, standIn?: object): void {
-		const earlier = this.#lowered.get(key);
-		const own = earlier ? earlier.own : this.#sessionEfforts[key];
+	#noteLowered(model: Model, floor: Effort): void {
+		const level = loweredThinkingLevel(this.rememberedLevel(model) ?? this.#requestedLevel, floor);
+		if (toReasoningEffort(concreteThinkingLevel(level)) === undefined) return;
+		const key = formatModelStringWithRouting(model);
+		const own = this.#sessionEfforts[key];
 		if (own === level) return;
-		// One lowered on the model itself does not end with a stand-in.
-		if (!earlier || earlier.standIn) this.#lowered = new Map(this.#lowered).set(key, { own, standIn });
+		this.#loweredSincePlan = new Map(this.#loweredSincePlan).set(key, own);
 		this.#setSessionEffort(key, level);
 	}
 
-	/**
-	 * Gives `model` its own choice back where `chillax` lowered it, and so for the model an active retry fallback or
-	 * handoff stands in for if `chillax` was said on that same one.
-	 */
-	#undoLowered(model: Model | undefined): void {
-		if (this.#lowered.size === 0) return;
-		const active = model && formatModelStringWithRouting(model);
-		const fallback = this.#host.activeRetryFallback();
-		const handoff = this.#host.activeHandoff();
-		const kept = new Map(this.#lowered);
-		for (const [key, { own, standIn }] of this.#lowered) {
-			if (key !== active && (!standIn || (standIn !== fallback && standIn !== handoff))) continue;
-			kept.delete(key);
-			this.#setSessionEffort(key, own);
-		}
-		this.#lowered = kept;
+	/** Plan mode captured the selection it returns to; `chillax` from here on ends with {@link restorePrePlanEffort}. */
+	beginPlanEfforts(): void {
+		this.#loweredSincePlan = new Map();
 	}
 
-	/** Leaving plan mode gives `model` its `requested` effort back, which ends one `chillax` lowered while planning. */
-	restorePrePlanEffort(model: Model, requested: ConfiguredThinkingLevel | undefined): void {
-		if (this.#sessionEfforts[formatModelStringWithRouting(model)] !== requested) this.#undoLowered(model);
+	/** Leaving plan mode returns to `model`: gives it back the choice `chillax` lowered while planning. */
+	restorePrePlanEffort(model: Model): void {
+		const key = formatModelStringWithRouting(model);
+		if (this.#loweredSincePlan.has(key)) this.#setSessionEffort(key, this.#loweredSincePlan.get(key));
 	}
 
 	/** Makes `model` the active one; a session's first model takes over the level chosen before it. */
@@ -695,7 +658,7 @@ export class ModelControls {
 			chillaxCeiling: this.#chillaxCeiling,
 			userLevel: this.#userLevel,
 			sessionEfforts: this.#sessionEfforts,
-			lowered: this.#lowered,
+			loweredSincePlan: this.#loweredSincePlan,
 		};
 	}
 
@@ -709,7 +672,7 @@ export class ModelControls {
 		this.#recordedRequest = snapshot.requested;
 		this.#recordedUserLevel = snapshot.userLevel;
 		this.#sessionEfforts = snapshot.sessionEfforts;
-		this.#lowered = snapshot.lowered;
+		this.#loweredSincePlan = snapshot.loweredSincePlan;
 		this.#chillaxCeiling = snapshot.chillaxCeiling;
 		this.#userLevel = snapshot.userLevel;
 		this.#applyThinkingLevelToAgent(snapshot.level);
@@ -1198,8 +1161,6 @@ export class ModelControls {
 	#rememberChoice(): void {
 		// The request, not the pick as typed: persistent effort has already ended on a model without it.
 		const level = this.#requestedLevel;
-		// A pick ends what `chillax` lowered.
-		this.#undoLowered(this.#model);
 		const key = this.#noteChoice(level);
 		if (key !== undefined) this.#host.settings.getStorage()?.rememberModelEffort(key, level);
 	}
@@ -1513,9 +1474,8 @@ export class ModelControls {
 		let level = this.selectedThinkingLevel();
 		let requested = this.#requestedLevel;
 		let settled = false;
-		let handoffSource: { model: Model; level: ConfiguredThinkingLevel } | undefined;
 		if (requested !== AUTO_THINKING && !this.#host.taskMoved()) {
-			handoffSource = this.#host.lowerRequestBeforeHandoff(floor);
+			this.#host.lowerRequestBeforeHandoff(floor);
 			// Auto here is a retry fallback's or a handoff's own level, not what the user asked for.
 			const lowered = level === AUTO_THINKING ? floor : loweredThinkingLevel(level, floor);
 			// With nothing asked for, the level that ran is what gets lowered.
@@ -1526,7 +1486,7 @@ export class ModelControls {
 			settled = toReasoningEffort(requested) !== undefined;
 		}
 		this.#setLevel(level, requested, { picked: settled });
-		if (settled) this.#noteLowered(handoffSource);
+		if (settled) this.#noteLowered(model, floor);
 		return true;
 	}
 
