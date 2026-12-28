@@ -4,9 +4,13 @@ import { CmuxSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/s
 import { CmuxTab } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/page-kit";
+import { TernTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/tern-tab";
+import { TernSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/wire";
+import { errorMessage } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "../helpers/rejection";
 import { browserHarness, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
+import { startFakeDaemon } from "./tern-fake-daemon";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const { tab } = browserHarness();
@@ -350,6 +354,73 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 		const exact = call("waitForText", ["hello WORLD", { selector: "#copy", exact: true, timeout: 150 }]);
 		expect(await rejectionOf(exact)).toMatchObject({ message: expect.stringContaining("timed out") });
 	}, 60_000);
+
+	it("makes non-native Tern waitForText match case-insensitively unless exact is set", async () => {
+		const daemon = await startFakeDaemon(async op => {
+			if (op.op !== "eval") return { ok: {} };
+			try {
+				const source = String(op.function);
+				const args = Array.isArray(op.args) ? op.args : [];
+				const { value } = browserValue<{ value: unknown }>(
+					await main.run(
+						`return { value: await tab.evaluate((source, args) => (0, eval)("(" + source + ")")(...args), ${JSON.stringify(source)}, ${JSON.stringify(args)}) };`,
+					),
+				);
+				return { ok: { value } };
+			} catch (error) {
+				return { error: { kind: "js", message: errorMessage(error) } };
+			}
+		});
+		const client = new TernSocketClient({ socketPath: daemon.socketPath });
+		try {
+			await main.run(`await tab.evaluate(() => {
+				delete globalThis.__ompTernKit;
+				const heading = document.createElement("div");
+				heading.id = "tern-heading-upper";
+				heading.textContent = "EXAMPLE HEADING";
+				document.body.append(heading);
+				const greek = document.createElement("div");
+				greek.id = "tern-greek";
+				greek.textContent = "ΚΟΣΜΟΣ";
+				document.body.append(greek);
+				const micro = document.createElement("div");
+				micro.id = "tern-micro";
+				micro.textContent = "µ";
+				document.body.append(micro);
+				const meta = document.createElement("div");
+				meta.id = "tern-meta";
+				meta.textContent = "a+b";
+				document.body.append(meta);
+			});`);
+			await client.connect();
+			const ternTab = new TernTab({ client, block: 7, name: "main", viewport: { width: 800, height: 600 } });
+			await ternTab.waitForText("Example Heading", { timeout: 2_000 });
+			await ternTab.waitForText("Example Heading", { selector: "#tern-heading-upper", timeout: 2_000 });
+			await ternTab.waitForText("ΚΟΣ", { timeout: 2_000 });
+			await ternTab.waitForText("ΚΟΣ", { selector: "#tern-greek", timeout: 2_000 });
+			await ternTab.waitForText("Μ", { timeout: 2_000 });
+			await ternTab.waitForText("Μ", { selector: "#tern-micro", timeout: 2_000 });
+			await ternTab.waitForText("a+b", { selector: "#tern-meta", timeout: 2_000 });
+			await expect(
+				ternTab.waitForText("Example Heading", { selector: "#tern-heading-upper", exact: true, timeout: 150 }),
+			).rejects.toThrow("tab.waitForText");
+			await ternTab.waitForText("EXAMPLE HEADING", {
+				selector: "#tern-heading-upper",
+				exact: true,
+				timeout: 2_000,
+			});
+		} finally {
+			client.close();
+			await daemon.close();
+			await main.run(`await tab.evaluate(() => {
+				document.querySelector("#tern-heading-upper")?.remove();
+				document.querySelector("#tern-greek")?.remove();
+				document.querySelector("#tern-micro")?.remove();
+				document.querySelector("#tern-meta")?.remove();
+				delete globalThis.__ompTernKit;
+			});`);
+		}
+	});
 
 	it("waits for a string shown in an open shadow root, not for one hidden there or broken up by a slot or component", async () => {
 		await run(`await page.evaluate(() => {
