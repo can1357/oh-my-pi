@@ -189,8 +189,10 @@ export function notesIn(shell: Shell): NoteView[] {
 		.map(block => noteView(() => block.node, block));
 }
 
+/** The first side card, followed through the blocks that replace it. */
 export function noteIn(shell: Shell): NoteView {
-	const [note] = notesIn(shell);
-	if (!note) throw new Error("expected a side card in the transcript");
-	return note;
+	const first = () => shell.transcript.blocks().find(isNoteBlock);
+	const block = first();
+	if (!block) throw new Error("expected a side card in the transcript");
+	return noteView(() => first()?.node, block);
 }

@@ -22,6 +22,7 @@
 ### Fixed
 
 - Finished `/btw` cards and delivered asides settle again under Tern instead of staying live forever, so long transcripts can trim them, and a follow-up answers in a fresh card in the finished one's place ([#24083](https://github.com/can1357/oh-my-pi/issues/24083), [#24100](https://github.com/can1357/oh-my-pi/pull/24100)).
+- In Tern, finished asides and restored side cards no longer hide older rows of an agent view in long chats.
 
 - `/review pr://<N>` now reviews that PR in the checkout's repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).

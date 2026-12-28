@@ -45,6 +45,7 @@ import {
 	setNative,
 } from "../../helpers/btw-ui";
 import { useSessionHarness } from "../../helpers/agent-session-8";
+import type { FakeTern } from "../../../../tui/test/native/fake-tern";
 import { nativeShell, type NativeNode } from "../../helpers/native-shell";
 import { assistantMessage } from "../../helpers/tcodingagen17";
 
@@ -305,7 +306,7 @@ describe("BtwController under Tern", () => {
 	for (const ending of ["complete", "error", "cancelled"] as const) {
 		it(`settles a /btw card once its answer is ${ending}, so Tern can trim it from a long transcript`, async () => {
 			const { pending, turn } = held();
-			const ctx = makeCtx(fakeSession(turn), { "aside.holdLatest": false });
+			const ctx = makeCtx(fakeSession(turn));
 			await using ui = await nativeShell(ctx.shell);
 			const controller = track(new BtwController(ctx));
 			await controller.start("Why?");
@@ -610,8 +611,8 @@ describe("BtwController", () => {
 
 		expect(turn).toHaveBeenCalledTimes(2);
 		expect(turn.mock.calls[1]?.[0].promptText).toContain("More?");
-		// The same note carries the follow-up; no second note.
-		expect(notesIn(ctx.shell).map(each => each.block)).toEqual([note.block]);
+		// The one note carries the follow-up; no second note.
+		expect(notesIn(ctx.shell)).toHaveLength(1);
 		expect(note.text()).toContain("More?");
 	});
 
@@ -1787,6 +1788,283 @@ describe("BtwController while working", () => {
 		expect(isSettled(card.node)).toBe(true);
 	});
 
+	describe("in Tern, which trims only settled blocks", () => {
+		interface Ui {
+			readonly tern: FakeTern;
+			readonly sf: string;
+			surface(): { main: readonly NativeNode[] };
+			tree(id: string): unknown;
+		}
+		/** Wire id of the transcript block showing `text`. */
+		const idOf = (ui: Ui, text: string) =>
+			ui.surface().main.find(node => JSON.stringify(ui.tree(node.id)).includes(text))?.id;
+		const settledIn = (ui: Ui, text: string) => {
+			const id = idOf(ui, text);
+			if (id === undefined) throw new Error(`No block shows ${text}`);
+			return ui.tern.doc(ui.sf).settled.has(id);
+		};
+		/** Tern trims the settled block showing `text`, as it does at the top of a long transcript. */
+		const trim = (ui: Ui, text: string) => {
+			const id = idOf(ui, text)!;
+			const doc = ui.tern.doc(ui.sf);
+			expect(doc.settled.has(id)).toBe(true);
+			expect(doc.apply([["del", id]])).toEqual([]);
+			ui.tern.event({ ev: "gone", sf: ui.sf, ids: [id] });
+			expect(idOf(ui, text)).toBeUndefined();
+		};
+		/** A mid-turn aside whose answer is held open, and the turns after it. */
+		async function openAside() {
+			const answers: PromiseWithResolvers<TurnResult>[] = [];
+			const turn = vi.fn((_args: SpanTurnArgs) => {
+				const answer = Promise.withResolvers<TurnResult>();
+				answers.push(answer);
+				return answer.promise;
+			});
+			const prompt = mainPrompt();
+			const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+			const ctx = makeCtx(session);
+			const ui = await nativeShell(ctx.shell);
+			const controller = track(new BtwController(ctx));
+			expect(await controller.askWhileWorking(said("first question"))).toBe(true);
+			await until(() => turn.mock.calls.length === 1);
+			const finish = async (index: number, text: string) => {
+				answers[index]!.resolve(reply(text));
+				await controller.flush();
+				await drain();
+			};
+			return { ctx, ui, controller, session, turn, prompt, finish };
+		}
+
+		it("settles an aside when its answer ends", async () => {
+			const { ui, finish } = await openAside();
+			await using _ = ui;
+			expect(settledIn(ui, "first question")).toBe(false);
+			await finish(0, "All good.");
+			expect(settledIn(ui, "All good.")).toBe(true);
+		});
+
+		it("keeps an answered aside live until main takes its message", async () => {
+			const { ui, session, turn, prompt, finish } = await openAside();
+			await using _ = ui;
+			turn.mock.calls[0]![0].onTextDelta?.("<inject>Do it.</inject>");
+			await until(() => prompt.mock.calls.length === 1);
+			await finish(0, "<inject>Do it.</inject> Passed on.");
+			expect(settledIn(ui, "Passed on.")).toBe(false);
+			consumeQueued(session);
+			await drain();
+			expect(settledIn(ui, "Passed on.")).toBe(true);
+		});
+
+		it("keeps an answered aside live until it loses focus", async () => {
+			const { ctx, ui, finish } = await openAside();
+			await using _ = ui;
+			noteIn(ctx.shell).press("btw-focus");
+			await finish(0, "All good.");
+			expect(settledIn(ui, "All good.")).toBe(false);
+			noteIn(ctx.shell).press("btw-blur");
+			expect(settledIn(ui, "All good.")).toBe(true);
+		});
+
+		it("settles a finished aside again after a rebuild", async () => {
+			const { ctx, ui, controller, finish } = await openAside();
+			await using _ = ui;
+			await finish(0, "All good.");
+			ctx.shell.transcript.clear();
+			await controller.placeNotes();
+			expect(settledIn(ui, "All good.")).toBe(true);
+		});
+
+		it("settles a /btw card restored from history when the chat is reopened", async () => {
+			await withManager(async manager => {
+				const open = async () => {
+					const ctx = makeCtx(fakeSession(answering("Because.")));
+					ctx.sessionManager = manager;
+					return { ctx, ui: await nativeShell(ctx.shell), controller: track(new BtwController(ctx)) };
+				};
+				await manager.ensureOnDisk();
+				const before = await open();
+				await using _before = before.ui;
+				await before.controller.start("Why?");
+				await drain();
+				await before.controller.flush();
+
+				const after = await open();
+				await using _after = after.ui;
+				await after.controller.placeNotes();
+				expect(settledIn(after.ui, "Why?")).toBe(true);
+			});
+		});
+
+		it("holds a settled aside while it has focus, so a press outside it still returns the composer to main", async () => {
+			const { ctx, ui, controller, finish } = await openAside();
+			await using _ = ui;
+			await finish(0, "All good.");
+			expect(settledIn(ui, "All good.")).toBe(true);
+
+			noteIn(ctx.shell).press("btw-focus");
+			expect(settledIn(ui, "All good.")).toBe(false);
+			expect(notesIn(ctx.shell)).toHaveLength(1);
+			expect(noteIn(ctx.shell).outside).toBe("btw-blur");
+			noteIn(ctx.shell).press("btw-blur");
+			expect(controller.isFocused()).toBe(false);
+			expect(settledIn(ui, "All good.")).toBe(true);
+		});
+
+		it("holds a settled /btw card while its conversation is being sent to main", async () => {
+			const admitted = Promise.withResolvers<void>();
+			const prompt = vi.fn(async (_text: string, options?: { onPromptAdmitted?: () => void }) => {
+				await admitted.promise;
+				options?.onPromptAdmitted?.();
+				return true;
+			});
+			const ctx = makeCtx(fakeSession(answering("Because."), { prompt }));
+			await using ui = await nativeShell(ctx.shell);
+			const controller = track(new BtwController(ctx));
+			await controller.start("Why?");
+			await drain();
+			expect(settledIn(ui, "Because.")).toBe(true);
+
+			noteIn(ctx.shell).press("btw-steer");
+			await until(() => prompt.mock.calls.length === 1);
+			expect(settledIn(ui, "Because.")).toBe(false);
+			admitted.resolve();
+			await drain();
+			expect(settledIn(ui, "Because.")).toBe(true);
+		});
+
+		it("shows a follow-up from history on a /btw card Tern already trimmed, and settles it again", async () => {
+			await withManager(async manager => {
+				await manager.ensureOnDisk();
+				const { pending, turn } = held();
+				turn.mockImplementationOnce(async () => reply("Because."));
+				const ctx = makeCtx(fakeSession(turn));
+				ctx.sessionManager = manager;
+				await using ui = await nativeShell(ctx.shell);
+				const controller = track(new BtwController(ctx));
+				await controller.start("Why?");
+				await drain();
+				await controller.flush();
+				trim(ui, "Because.");
+
+				const [topic] = (await BtwHistoryStore.open(manager.getArtifactsDir()!)).getRecords();
+				expect(await controller.startFollowUp(topic!.id, "Sure?")).toBe(true);
+				turn.mock.calls[1]![0].onTextDelta?.("Quite");
+				await drain();
+				expect(settledIn(ui, "Quite")).toBe(false);
+				pending.resolve(reply("Quite sure."));
+				await drain();
+				await controller.flush();
+				expect(settledIn(ui, "Quite sure.")).toBe(true);
+			});
+		});
+
+		it("streams a follow-up as text into an aside Tern already trimmed", async () => {
+			const { ctx, ui, controller, turn, finish } = await openAside();
+			await using _ = ui;
+			await finish(0, "All good.");
+			const [aside] = notesIn(ctx.shell);
+			ctx.present(() => jsx("text", { text: "main went on" }));
+			trim(ui, "All good.");
+
+			aside!.press("btw-focus");
+			expect(await controller.submitFollowUp("Sure?")).toBe(true);
+			await until(() => turn.mock.calls.length === 2);
+			turn.mock.calls[1]![0].onTextDelta?.("Quite");
+			await drain();
+			const id = idOf(ui, "Quite")!;
+			expect(id).toBeDefined();
+			const main = ui.surface().main.map(node => JSON.stringify(ui.tree(node.id)));
+			expect(main.findIndex(text => text.includes("Quite"))).toBeLessThan(
+				main.findIndex(text => text.includes("main went on")),
+			);
+
+			const seen = ui.tern.frames.length;
+			turn.mock.calls[1]![0].onTextDelta?.("Quite sure");
+			await drain();
+			expect(idOf(ui, "Quite sure")).toBe(id);
+			const ops = ui.tern.frames.slice(seen).flatMap(frame => frame.ops);
+			expect(ops.some(op => op[0] === "text")).toBe(true);
+			expect(ops.filter(op => op[0] === "add" || op[0] === "del")).toEqual([]);
+
+			await finish(1, "Quite sure.");
+			expect(settledIn(ui, "Quite sure.")).toBe(false);
+			noteIn(ctx.shell).press("btw-blur");
+			expect(settledIn(ui, "Quite sure.")).toBe(true);
+		});
+
+		it("keeps an aside live while a follow-up streams in it past the end of main's run", async () => {
+			const { ctx, ui, controller, turn, finish } = await openAside();
+			await using _ = ui;
+			await finish(0, "All good.");
+			noteIn(ctx.shell).press("btw-focus");
+			expect(await controller.submitFollowUp("Sure?")).toBe(true);
+			await until(() => turn.mock.calls.length === 2);
+			turn.mock.calls[1]![0].onTextDelta?.("Quite");
+			controller.endWorkingSpan("finished");
+			await drain();
+			// The run's end folds the card.
+			expect(settledIn(ui, "first question")).toBe(false);
+
+			noteIn(ctx.shell).press("btw-expand");
+			noteIn(ctx.shell).press("btw-blur");
+			turn.mock.calls[1]![0].onTextDelta?.(" sure");
+			await drain();
+			expect(settledIn(ui, "Quite sure")).toBe(false);
+			await finish(1, "Quite sure.");
+			expect(settledIn(ui, "Quite sure.")).toBe(true);
+		});
+
+		it("keeps an aside live while it streams through a rebuild, after an earlier one got a follow-up", async () => {
+			const { ctx, ui, controller, turn, finish } = await openAside();
+			await using _ = ui;
+			await finish(0, "All good.");
+			noteIn(ctx.shell).press("btw-focus");
+			expect(await controller.submitFollowUp("Sure?")).toBe(true);
+			await until(() => turn.mock.calls.length === 2);
+			await finish(1, "Quite sure.");
+			noteIn(ctx.shell).press("btw-blur");
+			expect(await controller.askWhileWorking(said("second question"))).toBe(true);
+			await until(() => turn.mock.calls.length === 3);
+
+			const leaf = ctx.sessionManager.getLeafId();
+			Object.assign(ctx.sessionManager, { getBranch: () => [{ id: leaf, type: "custom" }] });
+			ctx.shell.transcript.clear();
+			await controller.placeNotes();
+			expect(settledIn(ui, "second question")).toBe(false);
+			await finish(2, "Also good.");
+			expect(settledIn(ui, "Also good.")).toBe(true);
+			ctx.shell.transcript.clear();
+			await controller.placeNotes();
+			expect(settledIn(ui, "Also good.")).toBe(true);
+		});
+
+		it("keeps an aside live while it streams through a visit to an agent's own side questions", async () => {
+			await withManager(async manager => {
+				await manager.ensureOnDisk();
+				const { pending, turn } = held();
+				const session = fakeSession(turn, { isStreaming: true });
+				const ctx = makeCtx(session);
+				ctx.sessionManager = manager;
+				await using ui = await nativeShell(ctx.shell);
+				const controller = track(new BtwController(ctx));
+				expect(await controller.askWhileWorking(said("first question"))).toBe(true);
+				await until(() => turn.mock.calls.length === 1);
+
+				ctx.shell.transcript.clear();
+				focus(ctx, focusedSession(answering()));
+				await controller.placeNotes();
+				Object.assign(ctx, { focusedAgentId: undefined, viewSession: session });
+				await controller.placeNotes();
+				expect(settledIn(ui, "first question")).toBe(false);
+
+				pending.resolve(reply("All good."));
+				await drain();
+				await controller.flush();
+				expect(settledIn(ui, "All good.")).toBe(true);
+			});
+		});
+	});
+
 	it("puts the run's placed cards back where they were sent when a rebuild redraws the transcript mid-run, still streaming", async () => {
 		let now = 10;
 		const pending = Promise.withResolvers<TurnResult>();
@@ -2116,11 +2394,11 @@ describe("BtwController while working", () => {
 		await settle();
 		expect(await controller.askWhileWorking(said("how is it going"))).toBe(true);
 		await settle();
-		const [first, second] = notesIn(ctx.shell);
-		first!.press("btw-inject");
+		noteIn(ctx.shell).press("btw-inject");
 		await until(() => prompt.mock.calls.length === 2);
 		consumeQueued(session);
 		await settle();
+		const [first, second] = notesIn(ctx.shell);
 		expect(prompt.mock.calls[1]![0]).toBe("Use blue.");
 		// Folded, a card names the request only once main has it.
 		expect(first!.text()).toContain("→ Use blue.");

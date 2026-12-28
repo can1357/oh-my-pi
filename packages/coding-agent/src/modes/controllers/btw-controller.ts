@@ -1,6 +1,15 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
-import { jsx, type JSXNode, type KeyEvent, type PasteEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
+import {
+	isSettled,
+	jsx,
+	type JSXNode,
+	type KeyEvent,
+	type PasteEvent,
+	type Signal,
+	signal,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import type { RichTextPart, TspMenuEntry } from "@oh-my-pi/pi-wire";
 import { logger, Snowflake, toError, withTimeout } from "@oh-my-pi/pi-utils";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
@@ -561,7 +570,10 @@ export class BtwController {
 		const cards = new Set(this.#cardOrder.peek().filter(card => card.id === recordId));
 		const newest = this.#cards.get(recordId);
 		if (newest) cards.add(newest);
-		for (const card of cards) card.revision.set(card.revision.peek() + 1);
+		for (const card of cards) {
+			card.revision.set(card.revision.peek() + 1);
+			this.#reopenCard(card);
+		}
 	}
 
 	#ensureSpan(): BtwSpan {
@@ -648,7 +660,10 @@ export class BtwController {
 				shownMeta.size !== meta.size || [...meta].some(([index, value]) => shownMeta.get(index) !== value);
 			// Set turnMeta before record so holdSettle sees delivery="sending" on the same tick status leaves "running".
 			if (metaChanged) card.turnMeta.set(meta);
-			if (!sameLatestTurn(card.record.peek(), next)) card.record.set(next);
+			// A follow-up on the newest card is no turn of the span: `record` lacks it until the span's next turn starts.
+			const followedUp = end === total && getBtwTurns(card.record.peek()).length > total;
+			if (!followedUp && !sameLatestTurn(card.record.peek(), next)) card.record.set(next);
+			if (metaChanged) this.#reopenCard(card);
 		}
 	}
 
@@ -874,24 +889,44 @@ export class BtwController {
 
 	/** Mounts `card` before `before`, else at the transcript's end. */
 	#mountCard(card: SideCardView, before?: TranscriptBlock): void {
-		card.block = this.ctx.present(() => this.#cardView(card), {
-			live: this.ctx.shell.native(),
-			...(before ? { before } : {}),
-		});
+		card.block = this.ctx.present(() => this.#cardView(card), before ? { before } : undefined);
+	}
+
+	/**
+	 * Whether `card` stays live: its answer streams, its message is on the way to main, or it has focus.
+	 * Any other card settles, so Tern can trim it from a long transcript (#24083).
+	 */
+	#cardHeld(card: SideCardView): boolean {
+		// `#bumpCard` reports what is not a signal here: sends, and which card takes the topic's follow-ups.
+		card.revision();
+		const record = card.record();
+		if (isRunning(record) || (this.#focus() === card.id && this.#takesFollowUps(card))) return true;
+		const key = getBtwTurnKey(record);
+		if (this.#injects.get(key) === "sending" || this.#steers.get(key) === "sending") return true;
+		for (const meta of card.turnMeta().values()) {
+			if (meta.delivery === "sending" || meta.staging) return true;
+		}
+		return false;
+	}
+
+	/** Settling is final and Tern may have trimmed the block: a settled card held again gets a live one in its place. */
+	#reopenCard(card: SideCardView): void {
+		const settled = card.block;
+		if (!settled || !this.ctx.shell.native() || !untrack(() => isSettled(settled.node) && this.#cardHeld(card)))
+			return;
+		if (!this.#cardShown(card)) return;
+		this.#mountCard(card, settled);
+		this.ctx.shell.transcript.remove(settled);
+	}
+
+	/** Points the composer at `card`'s topic. */
+	#focusCard(card: SideCardView): void {
+		this.#focus.set(card.id);
+		this.#reopenCard(card);
 	}
 
 	#cardView(card: SideCardView): JSXNode {
-		holdSettle(() => {
-			// Keep the card live while its answer streams, while a steer is in
-			// flight, or while the user has focus in it; a finished, unfocused
-			// card settles so Tern can trim it from a long transcript (#24083).
-			if (isRunning(card.record())) return true;
-			if (this.#focus() === card.id) return true;
-			for (const meta of card.turnMeta().values()) {
-				if (meta.delivery === "sending" || meta.staging) return true;
-			}
-			return false;
-		});
+		holdSettle(() => this.#cardHeld(card));
 		return BtwCard({
 			name: card.name,
 			record: card.record,
@@ -1232,6 +1267,7 @@ export class BtwController {
 			() => {
 				this.#injects.set(key, "ready");
 				setDelivery("failed");
+				this.#bumpCard(record.id);
 			},
 			undefined,
 			span && turnIndex !== undefined
@@ -1317,7 +1353,10 @@ export class BtwController {
 				else if (reason) this.#error(`Cannot steer with /btw: ${reason}`);
 				else this.#hint("/btw conversation not sent");
 			},
-			() => this.#steers.delete(key),
+			() => {
+				this.#steers.delete(key);
+				this.#bumpCard(record.id);
+			},
 		);
 	}
 
@@ -1707,6 +1746,7 @@ export class BtwController {
 				if (existing) {
 					existing.record.set(request.record);
 					existing.folded.set(false);
+					this.#reopenCard(existing);
 					this.#latestEntry.set(existing);
 				} else if (!previous) {
 					const created = this.#createCard(
@@ -1810,15 +1850,21 @@ export class BtwController {
 		return panel;
 	}
 
+	/**
+	 * `store`'s topics, each as of its latest turn: a request is ahead of the store while it answers, also of one
+	 * reopened since, which reads the turn as interrupted. `/btw` and the span can each have asked a turn of one topic.
+	 */
 	#historyRecords(store: BtwHistoryStore): readonly BtwHistoryRecord[] {
 		const records = store.getRecords();
-		const activeBtw = this.#activeBtwRequest?.store === store ? this.#activeBtwRequest : undefined;
-		const activeSpan = this.#activeSpanRequest?.store === store ? this.#activeSpanRequest : undefined;
-		if (!activeBtw && !activeSpan) return records;
+		const btw = this.#activeBtwRequest?.record;
+		const span = this.#activeSpanRequest?.record;
+		if (!btw && !span) return records;
 		return records.map(record => {
-			if (activeBtw && record.id === activeBtw.record.id) return activeBtw.record;
-			if (activeSpan && record.id === activeSpan.record.id) return activeSpan.record;
-			return record;
+			let latest = record;
+			for (const asked of [btw, span]) {
+				if (asked?.id === record.id && getBtwTurns(asked).length >= getBtwTurns(latest).length) latest = asked;
+			}
+			return latest;
 		});
 	}
 
@@ -1932,8 +1978,6 @@ export class BtwController {
 		if (card) {
 			card.record.set(request.record);
 			card.revision.set(card.revision.peek() + 1);
-			// A finished card settles once nothing holds it live, so Tern may trim it from a long transcript (#24083).
-			if (card.block && !isRunning(card.record.peek())) this.ctx.shell.transcript.settle(card.block);
 		}
 	}
 
@@ -2086,21 +2130,23 @@ export class BtwController {
 		switch (action) {
 			case "btw-focus":
 				if (focused) this.#focus.set(undefined);
-				else if (this.#takesFollowUps(card)) this.#focus.set(record.id);
+				else if (this.#takesFollowUps(card)) this.#focusCard(card);
 				return;
 			case "btw-blur":
 				if (focused) this.#focus.set(undefined);
 				return;
 			case "btw-expand":
 				this.#setEntryFolded(card, false, true);
-				if (this.#takesFollowUps(card)) this.#focus.set(record.id);
+				if (this.#takesFollowUps(card)) this.#focusCard(card);
 				return;
-			case "btw-reply":
+			case "btw-reply": {
 				if (card.unstarted) return;
 				// The follow-up shows in the topic's newest card.
-				this.#setEntryFolded(this.#cards.get(record.id) ?? card, false, true);
-				this.#focus.set(record.id);
+				const newest = this.#cards.get(record.id) ?? card;
+				this.#setEntryFolded(newest, false, true);
+				this.#focusCard(newest);
 				return;
+			}
 			case "btw-fold":
 				this.#setEntryFolded(card, true, true);
 				return;
