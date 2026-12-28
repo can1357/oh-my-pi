@@ -2114,6 +2114,7 @@ async fn search_stdin<M: Matcher>(
 	out: &mut StreamWriter,
 ) -> (SearchResult, io::Result<()>) {
 	let limit = opts.max_count.filter(|_| !opts.quiet && !opts.files_with_matches && !opts.files_without_match);
+	let _rewind = limit.and_then(|_| host.stdin.file().hold_rewind());
 	let start = match limit {
 		Some(_) => host.stdin.file().seek_async(SeekFrom::Current(0)).await.ok(),
 		None => None,

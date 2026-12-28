@@ -137,17 +137,18 @@ impl Timer {
 
 #[cfg(unix)]
 mod imp {
+	#[cfg(not(target_os = "macos"))]
 	use std::{
 		ffi::CString,
+		os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+		path::{Path, PathBuf},
+		sync::atomic::{AtomicU32, Ordering},
+	};
+	use std::{
 		fs,
 		io::{self, Read, Write},
-		os::{
-			fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-			unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-		},
-		path::{Path, PathBuf},
+		os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
 		ptr,
-		sync::atomic::{AtomicU32, Ordering},
 		task::{Context, Poll, Waker},
 		time::{Duration, Instant},
 	};
@@ -166,6 +167,10 @@ mod imp {
 		/// before the descriptor closes.
 		read_watch:  Option<ready::Watch>,
 		write_watch: Option<ready::Watch>,
+		/// Tells when a feed's children have read all of the pipe ([`drained`]);
+		/// set for those pipes only.
+		#[cfg(target_os = "macos")]
+		drained:     Option<OwnedFd>,
 		file:        fs::File,
 	}
 
@@ -209,7 +214,13 @@ mod imp {
 			if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
 				return Err(io::Error::last_os_error());
 			}
-			Ok(Self { read_watch: None, write_watch: None, file: fs::File::from(fd) })
+			Ok(Self {
+				read_watch: None,
+				write_watch: None,
+				#[cfg(target_os = "macos")]
+				drained: None,
+				file: fs::File::from(fd),
+			})
 		}
 
 		pub fn poll_read(&mut self, cx: &Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
@@ -224,6 +235,7 @@ mod imp {
 			poll_io(cx, fd, ready::WRITE, write_watch, || (&*file).write(buf))
 		}
 
+		#[cfg(not(target_os = "macos"))]
 		#[allow(
 			clippy::unused_self,
 			clippy::needless_pass_by_ref_mut,
@@ -231,6 +243,31 @@ mod imp {
 		)]
 		pub const fn poll_flush(&mut self, _cx: &Context<'_>) -> Poll<io::Result<()>> {
 			Poll::Ready(Ok(()))
+		}
+
+		/// Ready at once, but a feed's pipe only once its children have read all
+		/// of it ([`Channel`]).
+		#[cfg(target_os = "macos")]
+		pub fn poll_flush(&mut self, cx: &Context<'_>) -> Poll<io::Result<()>> {
+			let Self { write_watch, drained: Some(drained), .. } = self else {
+				return Poll::Ready(Ok(()));
+			};
+			let fd = drained.as_raw_fd();
+			poll_io(cx, fd, ready::READ, write_watch, || {
+				let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+				// SAFETY: `kevent` is plain data; zero is a valid value of every
+				// field.
+				let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+				// Asked itself, the kqueue looks at the pipe again; `select` may
+				// still report it as it was before the last write.
+				// SAFETY: no change, room for one event, a valid timeout.
+				match unsafe { libc::kevent(fd, ptr::null(), 0, &raw mut event, 1, &raw const now) } {
+					0 => Err(io::ErrorKind::WouldBlock.into()),
+					1.. => Ok(0),
+					_ => Err(io::Error::last_os_error()),
+				}
+			})
+			.map_ok(|_| ())
 		}
 
 		pub fn available(&self) -> io::Result<usize> {
@@ -251,11 +288,180 @@ mod imp {
 
 	/// The children's side of a feed's pipe, and the way back out of it.
 	///
+	/// Children hold duplicates of the read end and wait in it, so it cannot be
+	/// made non-blocking. Nothing opens a pipe a second time on macOS
+	/// (`/dev/fd/N` only duplicates the descriptor), and a FIFO is no way out:
+	/// kqueue never reports its end of file, so a child with an event loop
+	/// (Node, Bun) would wait for it forever. So the shell reads through the
+	/// children's end ([`read_waiting`]), and the write end, which could not be
+	/// opened again, closes only once the children have read everything.
+	#[cfg(target_os = "macos")]
+	pub struct Channel(fs::File);
+
+	#[cfg(target_os = "macos")]
+	impl Channel {
+		pub fn new() -> io::Result<(OsPipe, Self)> {
+			let (mut pipe, read) = pipe(true)?;
+			pipe.0.drained = Some(drained(&pipe.0.file)?);
+			Ok((pipe, Self(read)))
+		}
+
+		/// A duplicate of the children's end.
+		pub fn child_end(&self) -> io::Result<fs::File> {
+			self.0.try_clone()
+		}
+
+		/// Take back all that no child has read from the pipe. Never pending: a
+		/// read that would wait is called off.
+		#[allow(clippy::needless_pass_by_ref_mut, reason = "same shape as the Windows channel")]
+		pub fn recall(&mut self, _pipe: Option<&OsPipe>, _waker: &Waker) -> Poll<Vec<u8>> {
+			let mut back = Vec::new();
+			while let Ok(n @ 1..) = waiting(&self.0) {
+				match read_waiting(&self.0, n) {
+					Ok(got) if !got.is_empty() => back.extend(got),
+					// Called off, but bytes may be left: a child holding the pipe
+					// kept the read waiting.
+					Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+					_ => break,
+				}
+			}
+			Poll::Ready(back)
+		}
+
+		/// Never: a recall is never pending.
+		#[allow(clippy::unused_self, reason = "same shape as the Windows channel")]
+		pub const fn owes(&self) -> bool {
+			false
+		}
+
+		/// Never, as [`Self::owes`].
+		#[allow(
+			clippy::unused_self,
+			clippy::needless_pass_by_ref_mut,
+			reason = "same shape as the Windows channel"
+		)]
+		pub const fn behind(&mut self) -> bool {
+			false
+		}
+
+		/// Nothing, as [`Self::owes`].
+		#[allow(
+			clippy::unused_self,
+			clippy::needless_pass_by_ref_mut,
+			reason = "same shape as the Windows channel"
+		)]
+		pub const fn returned(&mut self) -> Vec<u8> {
+			Vec::new()
+		}
+
+		/// None: once the write end closed, nothing is left to write again.
+		#[allow(clippy::unused_self, reason = "same shape as the Linux channel")]
+		pub const fn writer(&self) -> Option<OsPipe> {
+			None
+		}
+
+		/// Close the write end `pipe`, the only one, and return what no child
+		/// read.
+		#[allow(clippy::needless_pass_by_ref_mut, reason = "same shape as the Windows channel")]
+		pub fn close(&mut self, pipe: Option<OsPipe>) -> Vec<u8> {
+			drop(pipe);
+			let mut back = Vec::new();
+			// Ends at end of file: there is no writer left.
+			let _ = (&self.0).read_to_end(&mut back);
+			back
+		}
+	}
+
+	/// Read the `len` bytes that were waiting in the pipe `read` a moment ago,
+	/// or what children have left of them since. A read of an empty pipe waits,
+	/// so a thread does it, and a signal ends its wait. The signal cannot cost
+	/// bytes: a read that took some returns them.
+	///
+	/// # Errors
+	///
+	/// `Interrupted` if the read was called off, with the pipe empty or in use
+	/// by a child; otherwise whatever kept the read or its thread from running.
+	#[cfg(target_os = "macos")]
+	fn read_waiting(read: &fs::File, len: usize) -> io::Result<Vec<u8>> {
+		use std::{
+			os::unix::thread::JoinHandleExt,
+			sync::{
+				LazyLock,
+				mpsc::{RecvTimeoutError, channel},
+			},
+		};
+
+		/// Ignored unless handled, and nobody else's: only the wait it ends
+		/// shows.
+		const CALL_OFF: libc::c_int = libc::SIGURG;
+		/// A read of waiting bytes takes microseconds.
+		const PATIENCE: Duration = Duration::from_millis(1);
+		static HANDLED: LazyLock<bool> = LazyLock::new(|| {
+			const extern "C" fn end_the_wait(_: libc::c_int) {}
+			// SAFETY: `sigaction` is plain data; zero is an empty mask and no
+			// flags, so without `SA_RESTART` a waiting read returns.
+			let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+			action.sa_sigaction = end_the_wait as *const () as usize;
+			// SAFETY: a valid action whose handler does nothing.
+			unsafe { libc::sigaction(CALL_OFF, &raw const action, ptr::null_mut()) == 0 }
+		});
+
+		if !*HANDLED {
+			return Err(io::ErrorKind::Unsupported.into());
+		}
+		let mut read = read.try_clone()?;
+		let (done, returned) = channel::<()>();
+		let reader = std::thread::Builder::new()
+			.name("shell-recall".into())
+			.stack_size(64 << 10)
+			.spawn(move || {
+				// SAFETY: a valid set; changes this thread's mask only.
+				unsafe {
+					let mut set: libc::sigset_t = std::mem::zeroed();
+					libc::sigemptyset(&raw mut set);
+					libc::sigaddset(&raw mut set, CALL_OFF);
+					libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, ptr::null_mut());
+				}
+				// In one read, or a child could take bytes from the middle.
+				let mut got = vec![0; len];
+				let n = read.read(&mut got);
+				drop(done);
+				got.truncate(n?);
+				Ok(got)
+			})?;
+		// Again if it came before the read did.
+		while returned.recv_timeout(PATIENCE) == Err(RecvTimeoutError::Timeout) {
+			// SAFETY: the thread is not joined yet, so its handle is valid.
+			unsafe { libc::pthread_kill(reader.as_pthread_t(), CALL_OFF) };
+		}
+		reader
+			.join()
+			.unwrap_or_else(|_| Err(io::Error::other("the recalling thread panicked")))
+	}
+
+	/// A kqueue with an event pending while the pipe that `write` writes to is
+	/// empty: it asks for more space than a pipe has, which the kernel takes as
+	/// all of it.
+	#[cfg(target_os = "macos")]
+	fn drained(write: &fs::File) -> io::Result<OwnedFd> {
+		// SAFETY: `kevent` is plain data; zero is a valid value of every field.
+		let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+		event.ident = write.as_raw_fd() as _;
+		event.filter = libc::EVFILT_WRITE;
+		event.flags = libc::EV_ADD;
+		event.fflags = libc::NOTE_LOWAT;
+		event.data = isize::MAX;
+		kqueue(&event)
+	}
+
+	/// The children's side of a feed's pipe, and the way back out of it.
+	///
 	/// Children hold duplicates of `read` and wait in it, so it cannot be made
 	/// non-blocking itself. The shell reads through an open file description of
 	/// its own, which takes a path to the pipe: Linux has `/proc/self/fd/N`;
 	/// elsewhere (`/dev/fd/N` only duplicates the descriptor) the pipe is a
 	/// FIFO.
+	#[cfg(not(target_os = "macos"))]
 	pub struct Channel {
 		read:   fs::File,
 		/// Our own reader, once needed.
@@ -265,6 +471,7 @@ mod imp {
 		fifo:   bool,
 	}
 
+	#[cfg(not(target_os = "macos"))]
 	impl Channel {
 		pub fn new() -> io::Result<(OsPipe, Self)> {
 			#[cfg(any(target_os = "linux", target_os = "android"))]
@@ -389,6 +596,7 @@ mod imp {
 		}
 	}
 
+	#[cfg(not(target_os = "macos"))]
 	impl Drop for Channel {
 		fn drop(&mut self) {
 			if self.fifo {
@@ -398,10 +606,12 @@ mod imp {
 	}
 
 	/// Open the pipe at `path` without waiting for its other side.
+	#[cfg(not(target_os = "macos"))]
 	fn open(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
 		options.custom_flags(libc::O_NONBLOCK).open(path)
 	}
 
+	#[cfg(not(target_os = "macos"))]
 	fn open_writer(path: &Path) -> io::Result<OsPipe> {
 		let file = open(path, fs::OpenOptions::new().write(true))?;
 		UnixEnd::new(OwnedFd::from(file)).map(OsPipe)
@@ -518,7 +728,25 @@ mod imp {
 		target_os = "dragonfly"
 	))]
 	fn arm(deadline: Instant) -> io::Result<OwnedFd> {
-		let left = left(deadline);
+		// SAFETY: `kevent` is plain data; zero is a valid value of every field.
+		let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+		event.ident = 1;
+		event.filter = libc::EVFILT_TIMER;
+		event.flags = libc::EV_ADD | libc::EV_ONESHOT;
+		// Milliseconds, the default unit.
+		event.data = left(deadline).as_millis().min(i32::MAX as u128) as _;
+		kqueue(&event)
+	}
+
+	/// A kqueue that watches for the one `event`.
+	#[cfg(any(
+		target_vendor = "apple",
+		target_os = "freebsd",
+		target_os = "netbsd",
+		target_os = "openbsd",
+		target_os = "dragonfly"
+	))]
+	fn kqueue(event: &libc::kevent) -> io::Result<OwnedFd> {
 		// SAFETY: plain syscall; the descriptor it returns is ours.
 		let kq = unsafe { libc::kqueue() };
 		if kq < 0 {
@@ -529,17 +757,8 @@ mod imp {
 		// SAFETY: fcntl on our descriptor (a kqueue is not inherited by a fork;
 		// close-on-exec keeps it out of an exec'd child as well).
 		unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-		// SAFETY: `kevent` is plain data; zero is a valid value of every field.
-		let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
-		ev.ident = 1;
-		ev.filter = libc::EVFILT_TIMER;
-		ev.flags = libc::EV_ADD | libc::EV_ONESHOT;
-		// Milliseconds, the default unit.
-		ev.data = left.as_millis().min(i32::MAX as u128) as _;
 		// SAFETY: one valid change, no event list, no timeout.
-		if unsafe { libc::kevent(kq.as_raw_fd(), &raw const ev, 1, ptr::null_mut(), 0, ptr::null()) }
-			< 0
-		{
+		if unsafe { libc::kevent(kq.as_raw_fd(), event, 1, ptr::null_mut(), 0, ptr::null()) } < 0 {
 			return Err(io::Error::last_os_error());
 		}
 		Ok(kq)

@@ -647,6 +647,7 @@ impl FeedState {
 			if chunk
 				.poll_copy_writes(&mut cx, &mut Held(fd), p, writes)
 				.is_ready()
+				&& !fd.may_rewind()
 			{
 				// End of the engine object (flushed): the children read end of
 				// file. A refused write cannot happen while we hold the read end;
@@ -734,6 +735,10 @@ impl ReadAhead for Bridge {
 		// read others wait for.
 		self.waker.wake_by_ref();
 		at
+	}
+
+	fn resume_eof(&self) {
+		self.waker.wake_by_ref();
 	}
 
 	fn end(&self) {
@@ -863,8 +868,8 @@ mod feed_tests {
 		}
 	}
 
-	/// The pipes a feed may meet here: the usual one, on Linux a tiny one, on
-	/// Unix the FIFO that systems without `/proc` get, and on Windows one whose
+	/// The pipes a feed may meet here: the usual one, on Linux a tiny one and
+	/// the FIFO that Unix systems without `/proc` get, and on Windows one whose
 	/// recalls outlast the wait for them.
 	fn channels() -> Vec<(OsPipe, os::Channel)> {
 		#[cfg_attr(not(windows), allow(unused_mut, reason = "only Windows changes it"))]
@@ -884,9 +889,114 @@ mod feed_tests {
 		vec![
 			os::Channel::new().unwrap(),
 			(pipe, odd),
-			#[cfg(unix)]
+			#[cfg(all(unix, not(target_os = "macos")))]
 			os::Channel::fifo(&std::env::temp_dir()).unwrap(),
 		]
+	}
+
+	/// Node and Bun wait for their input with kqueue, which reports the end of
+	/// file of a pipe but never that of a FIFO: `echo x | node script` hung.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_child_waiting_with_kqueue_sees_the_end_of_its_input() {
+		use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+		let fd = FdRef::mem(MemBuf::new(stream(5)));
+		let feed = Feed::new(fd).unwrap();
+		let mut child = feed.child_end().unwrap();
+		// SAFETY: plain syscall; the descriptor it returns is ours.
+		let kq = unsafe { OwnedFd::from_raw_fd(libc::kqueue()) };
+		// SAFETY: `kevent` is plain data; zero is a valid value of every field.
+		let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+		event.ident = child.as_raw_fd() as _;
+		event.filter = libc::EVFILT_READ;
+		event.flags = libc::EV_ADD;
+		let start = Instant::now();
+		let mut got = Vec::new();
+		loop {
+			assert!(start.elapsed() < Duration::from_secs(10), "no end of file after {got:?}");
+			feed.poll(&Context::from_waker(Waker::noop()));
+			let limit = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+			let mut out = event;
+			// SAFETY: one valid change, room for one event, a valid timeout.
+			let n = unsafe {
+				libc::kevent(kq.as_raw_fd(), &raw const event, 1, &raw mut out, 1, &raw const limit)
+			};
+			if n == 1 && out.data > 0 {
+				let mut buf = [0; 2];
+				let n = child.read(&mut buf).unwrap();
+				got.extend_from_slice(&buf[..n]);
+			} else if n == 1 && out.flags & libc::EV_EOF != 0 {
+				break;
+			}
+		}
+		assert_eq!(got[..], stream(5)[..]);
+	}
+
+	/// A child holding the pipe must not make recall report it empty: bytes
+	/// left behind would be read after later input.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_recall_leaves_nothing_behind_while_children_read() {
+		use std::os::fd::AsRawFd;
+
+		let cx = Context::from_waker(Waker::noop());
+		for round in 0..40 {
+			let left = thread::scope(|scope| {
+				let (mut pipe, mut channel) = os::Channel::new().unwrap();
+				let mut written = 0;
+				while let Poll::Ready(n) = pipe.poll_write(&cx, &[7; 4096]) {
+					let n = n.unwrap();
+					assert!(n > 0);
+					written += n;
+				}
+				assert!(written > 0, "no input in round {round}");
+				for _ in 0..48 {
+					let mut end = channel.child_end().unwrap();
+					scope.spawn(move || while matches!(end.read(&mut [0]), Ok(1..)) {});
+				}
+				let end = channel.child_end().unwrap();
+				assert!(channel.recall(Some(&pipe), Waker::noop()).is_ready());
+				let mut left: libc::c_int = 0;
+				// SAFETY: FIONREAD writes one int to `left` for this open
+				// descriptor.
+				let result = unsafe { libc::ioctl(end.as_raw_fd(), libc::FIONREAD, &raw mut left) };
+				assert_eq!(result, 0);
+				left
+			});
+			assert_eq!(left, 0, "bytes left behind in round {round}");
+		}
+	}
+
+	/// End of input is not final until a buffered reader returns its excess.
+	#[cfg(unix)]
+	#[test]
+	fn an_external_gets_the_input_a_buffered_reader_returns_at_eof() {
+		use std::os::fd::AsRawFd;
+
+		for returned in [0, 6] {
+			let data = stream(10);
+			let fd = FdRef::mem(MemBuf::new(Arc::clone(&data)));
+			let rewind = fd.hold_rewind().unwrap();
+			let feed = Feed::new(fd.clone()).unwrap();
+			let child = feed.child_end().unwrap();
+			let cx = Context::from_waker(Waker::noop());
+			feed.poll(&cx);
+			assert_eq!(shell_read(Some(&feed), &fd, 64)[..], *data);
+			feed.poll(&cx);
+
+			let mut poll =
+				libc::pollfd { fd: child.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+			// SAFETY: one live descriptor and a zero timeout.
+			assert_eq!(unsafe { libc::poll(&raw mut poll, 1, 0) }, 0, "child saw EOF before rewind");
+
+			if returned > 0 {
+				fd.seek(io::SeekFrom::Start((data.len() - returned) as u64))
+					.unwrap();
+			}
+			drop(rewind);
+			assert_eq!(child_read(&feed, &child, 64)[..], data[data.len() - returned..]);
+		}
 	}
 
 	/// Whether `part` is what is left of `whole` without some of its bytes.

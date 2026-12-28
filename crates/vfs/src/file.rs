@@ -24,6 +24,9 @@ use crate::{
 /// Chunk size for whole-file reads and copies through provider handles.
 pub(crate) const COPY_CHUNK: usize = 64 * 1024;
 
+/// Keeps a shared stream open while a buffered reader may return unused bytes.
+pub type RewindGuard = Box<dyn Send + Sync>;
+
 /// A provider's open file.
 ///
 /// The handle owns its cursor; every method takes `&self` because
@@ -40,6 +43,12 @@ pub trait FileHandle: Send + Sync + fmt::Debug + 'static {
 
 	/// Moves the cursor; unseekable streams return an error.
 	async fn seek(&self, pos: SeekFrom) -> io::Result<u64>;
+
+	/// Defers irreversible end of file for other readers until the guard drops.
+	/// Only bridge handles with a seekable source need this.
+	fn hold_rewind(&self) -> Option<RewindGuard> {
+		None
+	}
 
 	async fn metadata(&self) -> io::Result<Metadata>;
 
@@ -598,6 +607,16 @@ impl File {
 				closes:  None,
 			})),
 			read_cancel: None,
+		}
+	}
+
+	/// Keeps a shared stream open until the caller returns unused buffered
+	/// input.
+	#[must_use]
+	pub fn hold_rewind(&self) -> Option<RewindGuard> {
+		match &self.repr {
+			Repr::Virtual(shared) => shared.handle().hold_rewind(),
+			Repr::Native(_) | Repr::Pooled(_) => None,
 		}
 	}
 

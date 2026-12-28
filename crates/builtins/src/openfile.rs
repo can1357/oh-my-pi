@@ -194,6 +194,11 @@ impl OpenFile {
 		if let Self::Vfs(file) = self { Some(file) } else { None }
 	}
 
+	/// Hold a shared input open until buffered bytes have been returned.
+	pub fn hold_rewind(&self) -> Option<omp_vfs::RewindGuard> {
+		self.as_vfs()?.hold_rewind()
+	}
+
 	/// The native descriptor, when there is one; `None` for a provider file
 	/// and for a stream that wraps no descriptor.
 	#[cfg(unix)]

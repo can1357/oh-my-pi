@@ -1407,6 +1407,11 @@ impl Utility for Head {
 				// POSIX leaves a seekable stdin's offset just past the bytes
 				// used, so `{ head -n1; cat; } < file` hands `cat` the rest.
 				// The read buffer takes more; seek back over the excess.
+				let _rewind = if options.presume_input_pipe {
+					None
+				} else {
+					host.stdin.file().hold_rewind()
+				};
 				let start = if options.presume_input_pipe {
 					None
 				} else {

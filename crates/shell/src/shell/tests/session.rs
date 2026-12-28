@@ -169,6 +169,9 @@ async fn an_external_reads_what_the_shell_left_of_a_shared_input() {
 		"printf 'a\\nb\\nc\\n' | { share line; }\n",
 		"{ share line; } <<< $'d\\ne\\nf'\n",
 		"{ share head -n 1; } <<< $'g\\nh\\ni'\n",
+		"{ share sed '1q'; } <<< $'j\\nk\\nl'\n",
+		"{ share awk 'NR==1{print; exit}'; } <<< $'m\\nn\\no'\n",
+		"{ share grep -m1 '^p'; } <<< $'p\\nq\\nr'\n",
 		"{ share head -n 1; } <<< \"$(seq 60000)\" | cmp - <(seq 60000) && echo same",
 	);
 	let (result, output) = run_command_capture_within(
@@ -181,7 +184,10 @@ async fn an_external_reads_what_the_shell_left_of_a_shared_input() {
 	.await
 	.expect("the external reads to the end of its input");
 
-	assert_eq!((result.exit_code, output.as_str()), (Some(0), "a\nb\nc\nd\ne\nf\ng\nh\ni\nsame\n"));
+	assert_eq!(
+		(result.exit_code, output.as_str()),
+		(Some(0), "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np\nq\nr\nsame\n")
+	);
 }
 
 /// The same with Windows programs, whose pipes work differently: `ping` never

@@ -64,7 +64,7 @@ pub use error::{
 };
 #[cfg(windows)]
 pub use file::wait_pipe_readable;
-pub use file::{File, FileHandle, POLL_SLICE};
+pub use file::{File, FileHandle, POLL_SLICE, RewindGuard};
 #[cfg(unix)]
 pub use file::{fd_reads_can_block, readable_within, reads_can_block, wait_readable};
 pub use fs::{BlockingFs, Fs};
