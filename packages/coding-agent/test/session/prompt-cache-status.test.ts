@@ -173,10 +173,10 @@ describe("AgentSession prompt-cache status", () => {
 	});
 
 	it("restarts the lifetime when a side turn follows a pick of the level already running", () => {
-		session.setThinkingLevel(ThinkingLevel.Low, false, ThinkingLevel.Low);
+		session.restoreThinkingLevel(ThinkingLevel.Low);
 		append(usage({ cacheWrite: 50_000 }));
 		const repliedLeaf = session.sessionManager.getLeafId();
-		session.setThinkingLevel(ThinkingLevel.Low);
+		session.pickThinkingLevel(ThinkingLevel.Low);
 		expect(session.sessionManager.getLeafId()).not.toBe(repliedLeaf);
 		vi.advanceTimersByTime(200_000);
 		const readAt = recordSideTurn(usage({ cacheRead: 50_000 }));
@@ -192,8 +192,8 @@ describe("AgentSession prompt-cache status", () => {
 		});
 
 		it.each([
-			{ how: "picked", set: () => session.setThinkingLevel(AUTO_THINKING) },
-			{ how: "set through a role", set: () => session.setThinkingLevel(AUTO_THINKING, false, AUTO_THINKING) },
+			{ how: "picked", set: () => session.pickThinkingLevel(AUTO_THINKING) },
+			{ how: "set through a role", set: () => session.restoreThinkingLevel(AUTO_THINKING) },
 		])("restarts the lifetime when a side turn follows auto $how again", ({ set }) => {
 			const running = session.thinkingLevel;
 			set();
@@ -205,7 +205,7 @@ describe("AgentSession prompt-cache status", () => {
 
 		it("keeps the lifetime when a side turn follows a pick of another level", () => {
 			const sentAt = Date.now() - 200_000;
-			session.setThinkingLevel(ThinkingLevel.Low);
+			session.pickThinkingLevel(ThinkingLevel.Low);
 			recordSideTurn(usage({ cacheRead: 50_000 }));
 			expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
 		});
@@ -289,8 +289,8 @@ describe("AgentSession prompt-cache status", () => {
 			},
 			{
 				name: "another thinking level",
-				before: () => session.setThinkingLevel(ThinkingLevel.Low),
-				after: () => session.setThinkingLevel(ThinkingLevel.High),
+				before: () => session.pickThinkingLevel(ThinkingLevel.Low),
+				after: () => session.pickThinkingLevel(ThinkingLevel.High),
 				expected: () => ({ state: "cold", reason: { kind: "thinking", from: "low", to: "high" } }),
 			},
 			toolChange({ strict: true }),

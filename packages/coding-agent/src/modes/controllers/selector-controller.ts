@@ -405,7 +405,8 @@ export class SelectorController {
 	): void {
 		const level = isAuto ? AUTO_THINKING : concreteThinking;
 		if (level && level !== ThinkingLevel.Inherit) {
-			this.ctx.session.setThinkingLevel(level, isAuto && persistAuto, chosen ? undefined : level);
+			if (chosen) this.ctx.session.pickThinkingLevel(level, isAuto && persistAuto);
+			else this.ctx.session.restoreThinkingLevel(level);
 		}
 		this.ctx.statusLine.refresh();
 		this.ctx.updateEditorBorderColor();
@@ -928,7 +929,7 @@ export class SelectorController {
 		if (id !== cfgDefaultThinkingLevel.id || typeof value !== "string") return;
 		const level = parseConfiguredThinkingLevel(value);
 		if (level === undefined) return;
-		this.ctx.session.setThinkingLevel(level);
+		this.ctx.session.pickThinkingLevel(level);
 	}
 
 	/**
@@ -1150,7 +1151,7 @@ export class SelectorController {
 				? undefined
 				: level => {
 						if (!isCurrent()) return;
-						viewed.setThinkingLevel(level);
+						viewed.pickThinkingLevel(level);
 						this.ctx.statusLine.refresh();
 						this.ctx.updateEditorBorderColor();
 					},
@@ -2962,7 +2963,7 @@ export class SelectorController {
 				onSelect: level => {
 					done();
 					// thinking_level_changed refreshes the status line and editor border.
-					this.ctx.viewSession.setThinkingLevel(level);
+					this.ctx.viewSession.pickThinkingLevel(level);
 				},
 				onCancel: done,
 			}),

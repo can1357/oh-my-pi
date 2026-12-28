@@ -310,7 +310,7 @@ describe("focused view of a worker-homed agent session", () => {
 		const view = focusHarness();
 		await view.controller.focusAgent("W1");
 		expect(remote.getAvailableEffortSelectors()).toContain(ThinkingLevel.Low);
-		remote.setThinkingLevel(ThinkingLevel.Low);
+		remote.pickThinkingLevel(ThinkingLevel.Low);
 		await waitFor(() => remote.state.thinkingLevel === ThinkingLevel.Low);
 
 		const statusLine = new SessionStatusLine(remote);
@@ -393,7 +393,7 @@ describe("focused view of a worker-homed agent session", () => {
 		await waitFor(() => remote.autoResolvedThinkingLevel() === ThinkingLevel.Max);
 
 		// The worker keeps the running turn's effort, so no patch would bring it back to the mirror.
-		remote.setThinkingLevel(AUTO_THINKING);
+		remote.pickThinkingLevel(AUTO_THINKING);
 		expect((await probe.report("W1")).configuredThinkingLevel).toBe(AUTO_THINKING);
 		expect(remote.isAutoThinking).toBe(true);
 		expect(remote.autoResolvedThinkingLevel()).toBe(ThinkingLevel.Max);
@@ -402,7 +402,7 @@ describe("focused view of a worker-homed agent session", () => {
 		// A pick that ends chillax drops the lowered effort on both sides.
 		await probe.prompt("W1", "chillax, wrap it up");
 		await waitFor(() => remote.autoResolvedThinkingLevel() === ThinkingLevel.Low);
-		remote.setThinkingLevel(AUTO_THINKING);
+		remote.pickThinkingLevel(AUTO_THINKING);
 		expect(remote.autoResolvedThinkingLevel()).toBeUndefined();
 
 		// A switch that names auto starts the new model over, in the worker and in the mirror.
@@ -425,7 +425,7 @@ describe("focused view of a worker-homed agent session", () => {
 		const other = getBundledModel("anthropic", "claude-opus-5-6")!;
 
 		expect(remote.thinkingLevelOn(other)).toBe(ThinkingLevel.Low);
-		remote.setThinkingLevel(ThinkingLevel.High);
+		remote.pickThinkingLevel(ThinkingLevel.High);
 		expect(remote.thinkingLevelOn(other)).toBe(ThinkingLevel.High);
 		expect((await probe.report("W1")).configuredThinkingLevel).toBe(ThinkingLevel.High);
 		await remote.setModelTemporary(other);
@@ -433,11 +433,11 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(remote.configuredThinkingLevel()).toBe(ThinkingLevel.High);
 
 		// The worker stays at the level it runs, so its patch would not take back one the model lacks.
-		remote.setThinkingLevel(ThinkingLevel.Medium);
+		remote.pickThinkingLevel(ThinkingLevel.Medium);
 		await probe.report("W1");
 		await waitFor(() => remote.requestedThinkingLevel() === ThinkingLevel.Medium);
 		await Bun.sleep(50);
-		remote.setThinkingLevel(Effort.Persistent);
+		remote.pickThinkingLevel(Effort.Persistent);
 		const { configuredThinkingLevel } = await probe.report("W1");
 		expect<string | undefined>(remote.configuredThinkingLevel()).toBe(configuredThinkingLevel);
 		expect(remote.requestedThinkingLevel()).toBe(ThinkingLevel.Medium);

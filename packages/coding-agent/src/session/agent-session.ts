@@ -16572,8 +16572,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#isDisposed) throw new Error("Agent session is closed.");
 		if ("effort" in change) {
 			if (!this.model) throw new Error("Agent session has no active model.");
-			this.#prewalk.releaseHandoff();
-			this.#models.setThinkingLevelWithinCeiling(change.effort);
+			this.setThinkingLevel(change.effort);
 		} else {
 			const generation = this.#sessionGeneration;
 			await this.#models.selectAgentModel(change, () => !this.#isDisposed && generation === this.#sessionGeneration);
@@ -16620,19 +16619,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recordModelPreset(preset === undefined);
 	}
 
-	/**
-	 * Selects the session thinking level and optionally persists it as the default. `requested` is for a level the
-	 * user did not pick (a captured selection, the plan role's): what later model switches start from. Without it the
-	 * level is a pick, which also ends what `chillax` lowered. The task effort ceiling limits neither.
-	 */
-	setThinkingLevel(
-		level: ConfiguredThinkingLevel | undefined,
-		persist: boolean = false,
-		requested?: ConfiguredThinkingLevel,
-	): void {
+	/** Programmatic changes, including extension hooks, stay within the task ceiling and never count as picks. */
+	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
 		this.#prewalk.releaseHandoff();
-		if (requested === undefined) this.#models.pickThinkingLevel(level, persist);
-		else this.#models.setThinkingLevel(level, persist, requested);
+		this.#models.setThinkingLevelWithinCeiling(level);
+	}
+
+	/** Apply a captured selection or a configured default without ending `chillax`. */
+	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined, requested?: ConfiguredThinkingLevel): void {
+		this.#prewalk.releaseHandoff();
+		this.#models.setThinkingLevel(level, false, requested);
+	}
+
+	/** A user selection can end `chillax` and exceed the task ceiling. */
+	pickThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist = false): void {
+		this.#prewalk.releaseHandoff();
+		this.#models.pickThinkingLevel(level, persist);
 	}
 
 	/** Advances through the thinking selectors supported by the active model. */

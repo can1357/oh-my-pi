@@ -55,7 +55,7 @@ describe("effort carried across model switches", () => {
 		const { session, agent } = h.fallback({ model: OPUS, session: { thinkingLevel: Effort.Max } });
 
 		await session.setModelTemporary(bundled(HIGH_ONLY));
-		session.setThinkingLevel(Effort.Low);
+		session.pickThinkingLevel(Effort.Low);
 		await session.setModelTemporary(bundled(OPUS));
 
 		expect(agent.state.thinkingLevel).toBe(Effort.Low);
@@ -96,7 +96,7 @@ describe("effort carried across model switches", () => {
 		vi.spyOn(Date, "now").mockImplementation(() => now);
 		await turn(session, "Fall back");
 		expect([calls.at(-1), session.configuredThinkingLevel()]).toEqual([fallback, runs]);
-		if (chosen) session.setThinkingLevel(chosen);
+		if (chosen) session.pickThinkingLevel(chosen);
 
 		now += 60_000;
 		await turn(session, "Return");
@@ -278,7 +278,7 @@ describe("effort carried across model switches", () => {
 
 	const ASTRA = "openai-codex/gpt-6.3-astra";
 	const PERSISTENT_MOVES: [string, (session: AgentSession) => unknown][] = [
-		["the user picks", session => session.setThinkingLevel(Effort.Persistent)],
+		["the user picks", session => session.pickThinkingLevel(Effort.Persistent)],
 		["an agent writes", session => session.applyAgentModelChange({ effort: Effort.Persistent })],
 	];
 	it.each(PERSISTENT_MOVES)("ends persistent effort %s on a model without it", async (_who, set) => {
@@ -306,7 +306,7 @@ describe("effort carried across model switches", () => {
 		session.modelRegistry.authStorage.keys.setRuntime("openai-codex", "test-key");
 		await turn(session, "Fall back");
 		expect(sel(session.model!)).toBe(OPUS);
-		session.setThinkingLevel(Effort.Persistent);
+		session.pickThinkingLevel(Effort.Persistent);
 
 		now += 60_000;
 		await turn(session, "Return");
@@ -323,7 +323,7 @@ describe("effort carried across model switches", () => {
 
 		it("carries the user's pick above it to the models they switch to, not to those an agent picks", async () => {
 			const { session } = capped();
-			session.setThinkingLevel(Effort.High);
+			session.pickThinkingLevel(Effort.High);
 			expect(session.configuredThinkingLevel()).toBe(Effort.High);
 
 			await session.applyAgentModelChange({ kind: "task", patterns: [HIGH_ONLY] });
@@ -336,7 +336,7 @@ describe("effort carried across model switches", () => {
 
 		it("holds a level an agent wrote to it on the user's next model too", async () => {
 			const { session } = capped();
-			session.setThinkingLevel(Effort.High);
+			session.pickThinkingLevel(Effort.High);
 			await session.applyAgentModelChange({ effort: Effort.High });
 			expect(session.configuredThinkingLevel()).toBe(Effort.Medium);
 			expect(await previewAndPick(session, OPUS)).toEqual([Effort.Medium, Effort.Medium]);
@@ -351,13 +351,13 @@ describe("effort carried across model switches", () => {
 					chains: [GPT],
 					respond: { [SONNET]: [{ throw: "rate limit exceeded retry-after-ms=200" }] },
 				});
-				if (when === "before") session.setThinkingLevel(Effort.High);
+				if (when === "before") session.pickThinkingLevel(Effort.High);
 				await turn(session, "Fall back");
 				expect([sel(session.model!), session.configuredThinkingLevel()]).toEqual([
 					GPT,
 					when === "before" ? Effort.Medium : Effort.Low,
 				]);
-				if (when === "on") session.setThinkingLevel(Effort.High);
+				if (when === "on") session.pickThinkingLevel(Effort.High);
 
 				now += 60_000;
 				await turn(session, "Return");
@@ -365,12 +365,25 @@ describe("effort carried across model switches", () => {
 			},
 		);
 
+		it("keeps extension changes within chillax and the effort cap, without recording a user pick", async () => {
+			const { session, agent } = capped({ model: OPUS });
+			await turn(session, "chillax, wrap it up");
+			const user = session.userThinkingLevel;
+			session.setThinkingLevel(Effort.High);
+			expect(agent.state.thinkingLevel).toBe(Effort.Low);
+			expect(session.userThinkingLevel).toBe(user);
+			const last = session.sessionManager.getBranchView().findLast(e => e.type === "thinking_level_change");
+			expect(last?.picked).not.toBe(true);
+			await turn(session, "The next task");
+			expect(agent.state.thinkingLevel).toBe(Effort.Medium);
+		});
+
 		it("keeps chillax over an agent's write until the user picks", async () => {
 			const { session, agent } = capped({ model: OPUS });
 			await turn(session, "chillax, wrap it up");
 			await session.applyAgentModelChange({ effort: Effort.High });
 			expect(agent.state.thinkingLevel).toBe(Effort.Low);
-			session.setThinkingLevel(Effort.High);
+			session.pickThinkingLevel(Effort.High);
 			expect(agent.state.thinkingLevel).toBe(Effort.High);
 		});
 	});

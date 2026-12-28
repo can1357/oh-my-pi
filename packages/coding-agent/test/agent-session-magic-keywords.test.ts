@@ -105,7 +105,7 @@ describe("AgentSession magic keyword settings", () => {
 		const { session, settings } = create([], modelId);
 		cfgMagicKeyword.ultrathink.set(settings, false);
 		const classifierSpy = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(classified);
-		session.setThinkingLevel(AUTO_THINKING);
+		session.pickThinkingLevel(AUTO_THINKING);
 
 		await session.prompt(text);
 
@@ -124,7 +124,7 @@ describe("AgentSession magic keyword settings", () => {
 		async (keywordSource, content, notices, level) => {
 			const { session, promptSpy } = create([]);
 			const classifierSpy = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
-			session.setThinkingLevel(AUTO_THINKING);
+			session.pickThinkingLevel(AUTO_THINKING);
 			await session.prompt("rename the helper");
 
 			await session.promptCustomMessage(
@@ -163,7 +163,7 @@ describe("AgentSession magic keyword settings", () => {
 				model: getBundledModel(provider, id),
 				agent: { convertToLlm },
 			});
-			session.setThinkingLevel(Effort.High);
+			session.pickThinkingLevel(Effort.High);
 			let steered = false;
 			session.agent.setOnBeforeYield(async () => {
 				if (steered) return;

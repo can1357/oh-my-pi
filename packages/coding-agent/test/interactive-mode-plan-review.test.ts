@@ -1497,7 +1497,7 @@ describe("InteractiveMode plan review rendering", () => {
 		// A lone plan role yields a singleton tier: no slider, no selection, so the pre-plan model returns.
 		{ name: "restores the pre-plan model when no slider is shown", plan: OPUS, model: SONNET_ID },
 	])("$name", async ({ plan, tier, model, auto, choice = "keep" }) => {
-		if (auto) session.setThinkingLevel(AUTO_THINKING, true);
+		if (auto) session.pickThinkingLevel(AUTO_THINKING, true);
 		const planRole: Record<string, string> = plan ? { plan } : {};
 		await enterPlanMode(tier ? { default: SONNET, slow: OPUS, ...planRole } : planRole);
 		contextUsage(undefined);
@@ -1530,7 +1530,7 @@ describe("InteractiveMode plan review rendering", () => {
 		"runs $slow at the $asked asked for before planning at $planLevel ($choice)",
 		async row => {
 			const { planLevel, asked, slow, choice } = row;
-			session.setThinkingLevel(asked);
+			session.pickThinkingLevel(asked);
 			await enterPlanMode({ default: SONNET, slow: `anthropic/${slow}`, plan: `${OPUS}:${planLevel}` });
 			expect(session.requestedThinkingLevel()).toBe(planLevel);
 			contextUsage(undefined);
@@ -1633,7 +1633,7 @@ describe("InteractiveMode plan review rendering", () => {
 	it.each(["reports a failure", "throws"] as const)(
 		"keeps the plan model's level but not its request when the approval's compaction %s",
 		async (how: string) => {
-			session.setThinkingLevel(AUTO_THINKING);
+			session.pickThinkingLevel(AUTO_THINKING);
 			await enterPlanMode({ default: SONNET, plan: `${OPUS}:low` });
 			contextUsage(undefined);
 			stubPrompt();
@@ -1654,7 +1654,7 @@ describe("InteractiveMode plan review rendering", () => {
 	it.each(["before the queue flushes", "after the command returns"] as const)(
 		"keeps the effort asked for before planning when the pre-plan model lost its credentials (restored %s)",
 		async (when: string) => {
-			session.setThinkingLevel(ThinkingLevel.XHigh);
+			session.pickThinkingLevel(ThinkingLevel.XHigh);
 			await enterPlanMode({ default: SONNET, plan: `${OPUS}:low` });
 			contextUsage(undefined);
 			stubPrompt();
@@ -1705,7 +1705,7 @@ describe("InteractiveMode plan review rendering", () => {
 	it("treats matching-model slider tier as explicit when its thinking differs from the pre-plan thinking", async () => {
 		// The default tier turns thinking off; the session entered plan mode at high. A model-only match would
 		// let #exitPlanMode restore high instead of applying the configured override.
-		session.setThinkingLevel(ThinkingLevel.High);
+		session.pickThinkingLevel(ThinkingLevel.High);
 		await enterPlanMode({ default: `${SONNET}:off`, slow: OPUS, plan: OPUS });
 		contextUsage(undefined);
 		stubPrompt();

@@ -311,7 +311,7 @@ export type ModelPresetSession = Pick<
 	AgentSession,
 	| "setModelPreset"
 	| "setModel"
-	| "setThinkingLevel"
+	| "restoreThinkingLevel"
 	| "getAvailableModels"
 	| "scopedModels"
 	| "scopedModelsFromSettings"
@@ -438,7 +438,7 @@ async function applyModelPresetLocked(
 	if (live.thinkingLevel !== undefined && live.thinkingLevel !== ThinkingLevel.Inherit) {
 		const level = live.requestedThinkingLevel ?? live.thinkingLevel;
 		// The preset's level, not a pick: `chillax` keeps capping the running task.
-		session.setThinkingLevel(level, false, level);
+		session.restoreThinkingLevel(level);
 	}
 	return { kind: "switched", model: live.model, thinkingLevel: live.thinkingLevel };
 }

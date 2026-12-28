@@ -161,7 +161,7 @@ it("caps the child's own level at the parent's effort on agent changes but lets 
 	expect(applied.effort).toBe(Effort.Medium);
 	// The user's explicit selection (effort picker, cycling, `/effort`, set_thinking_level) is not capped.
 	expect(run.live.getAvailableEffortSelectors()).toContain(Effort.High);
-	run.live.setThinkingLevel(ThinkingLevel.High);
+	run.live.pickThinkingLevel(ThinkingLevel.High);
 	expect(run.live.thinkingLevel).toBe(Effort.High);
 }, 30_000);
 
@@ -182,14 +182,14 @@ it("does not take the default level a revive falls back to for the user's own ab
 	expect(revived.requestedThinkingLevel()).toBe(Effort.High);
 
 	expect(revived.thinkingLevelOn(getBundledModel("anthropic", "claude-opus-5-6")!)).toBe(Effort.Low);
-	revived.setThinkingLevel(ThinkingLevel.High);
+	revived.pickThinkingLevel(ThinkingLevel.High);
 	expect(revived.thinkingLevelOn(getBundledModel("anthropic", "claude-opus-5-6")!)).toBe(Effort.High);
 }, 30_000);
 
 it("keeps a user's effort override above the cap across a revive while still capping agent changes", async () => {
 	const run = await spawn("UserRaised", { parent: ThinkingLevel.Low, level: AUTO_THINKING });
 	expect(run.live.thinkingLevel).toBe(Effort.Low);
-	run.live.setThinkingLevel(ThinkingLevel.High);
+	run.live.pickThinkingLevel(ThinkingLevel.High);
 	expect(run.live.thinkingLevel).toBe(Effort.High);
 
 	const revived = await run.reviveFromStoredSession();
@@ -223,7 +223,7 @@ it.each(["reviveInMemory", "reviveFromStoredSession"] as const)(
 
 it("keeps the user's pick above the cap across a revive on the model they switched to", async () => {
 	const run = await spawn("PickedThenMoved", { parent: ThinkingLevel.Low, selector: "mock/mock-model:medium" });
-	run.live.setThinkingLevel(ThinkingLevel.High);
+	run.live.pickThinkingLevel(ThinkingLevel.High);
 	await run.live.setModelTemporary(run.alt);
 
 	const revived = await run.reviveFromStoredSession();
@@ -234,7 +234,7 @@ it("keeps the user's pick above the cap across a revive on the model they switch
 
 it("keeps the cap on an agent's model change after a user's pick across a revive", async () => {
 	const run = await spawn("PickedThenRerouted", { parent: ThinkingLevel.Low, selector: "mock/mock-model:medium" });
-	run.live.setThinkingLevel(ThinkingLevel.High);
+	run.live.pickThinkingLevel(ThinkingLevel.High);
 	await run.live.applyAgentModelChange({ kind: "task", patterns: ["mock/mock-alt"] });
 	await run.live.applyAgentModelChange({ kind: "task", patterns: ["mock/mock-model"] });
 	expect(run.live.thinkingLevel).toBe(Effort.Low);
@@ -270,7 +270,7 @@ const raisingMoves = [
 	],
 	["a role cycle", (session: AgentSession) => session.cycleRoleModels(["default", "slow"])],
 	["a typed level", (session: AgentSession, model: Model) => session.setModelTemporary(model, ThinkingLevel.High)],
-	["an effort pick", async (session: AgentSession) => session.setThinkingLevel(ThinkingLevel.High)],
+	["an effort pick", async (session: AgentSession) => session.pickThinkingLevel(ThinkingLevel.High)],
 ] as const;
 
 it.each(raisingMoves)(

@@ -1110,9 +1110,9 @@ describe("AgentSession retry fallback", () => {
 		});
 		const confirmFallback = vi.fn(async () => false);
 		session.setUsageFallbackConfirmer(confirmFallback);
-		session.setThinkingLevel(Effort.Medium);
+		session.pickThinkingLevel(Effort.Medium);
 		await turn(session, "Stay on the primary");
-		session.setThinkingLevel(Effort.High);
+		session.pickThinkingLevel(Effort.High);
 		await turn(session, "Continue with more thinking");
 		expect(confirmFallback).toHaveBeenCalledTimes(1);
 
@@ -3190,7 +3190,7 @@ describe("AgentSession retry fallback", () => {
 		expect(sel(session.model!)).toBe(MINI);
 		expect(session.thinkingLevel).toBeUndefined();
 
-		session.setThinkingLevel(Effort.Low);
+		session.pickThinkingLevel(Effort.Low);
 		await turn(session, "Immediate second prompt should stay on fallback");
 		expect(requested).toEqual([SONNET, MINI, MINI]);
 

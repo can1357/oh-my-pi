@@ -702,7 +702,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * A patch carries only what changed on the worker, so the resolved effort must survive here whenever
 	 * `ModelControls.pickThinkingLevel` keeps it: on picking auto while it is on and not lowered by `chillax`.
 	 */
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void {
+	pickThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void {
 		const view = this.#view;
 		// Resolved as the worker does: a level its model lacks changes nothing there, so no patch would correct it.
 		const requested = automaticThinkingLevel(this.#state.model, level);
@@ -719,10 +719,10 @@ export class RemoteAgentSession implements AgentViewSession {
 			isAutoThinking: level === AUTO_THINKING,
 		};
 		if (running !== AUTO_THINKING) this.#state = { ...this.#state, thinkingLevel: running };
-		this.#notify("setThinkingLevel", level, persist);
+		this.#notify("pickThinkingLevel", level, persist);
 	}
 
-	/** Next selector in the mirrored cycle order (off → auto → minimal..max → off), applied like {@link setThinkingLevel}. */
+	/** Next selector in the mirrored cycle order (off → auto → minimal..max → off), applied like {@link pickThinkingLevel}. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined {
 		const levels = this.#view.availableEffortSelectors;
 		if (levels.length === 0) return undefined;
@@ -731,7 +731,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		const index = current ? levels.indexOf(current) : -1;
 		const next = levels[(index + 1) % levels.length];
 		if (!next) return undefined;
-		this.setThinkingLevel(next);
+		this.pickThinkingLevel(next);
 		return next;
 	}
 

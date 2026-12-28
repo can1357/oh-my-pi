@@ -609,7 +609,7 @@ describe("AgentSession auto-prewalk", () => {
 			const f = createFixture([...cycle(), done("two")], { auto: "on" });
 			f.session.subscribe(event => {
 				if (event.type === "model_changed" && f.session.model?.id === f.target.id) {
-					f.session.setThinkingLevel(Effort.Medium);
+					f.session.pickThinkingLevel(Effort.Medium);
 				}
 			});
 
@@ -707,7 +707,7 @@ describe("AgentSession auto-prewalk", () => {
 			const f = createFixture([...cycle(), done("two")], { auto: "on" });
 			await f.session.prompt("task one");
 			const manual = pick === "other" ? modelOrThrow("claude-opus-4-6") : f.target;
-			if (pick === "effort") f.session.setThinkingLevel(Effort.Medium);
+			if (pick === "effort") f.session.pickThinkingLevel(Effort.Medium);
 			else await f.session.setModel(manual);
 
 			await f.session.prompt("task two");
@@ -764,7 +764,7 @@ describe("AgentSession auto-prewalk", () => {
 			const manual = modelOrThrow("claude-haiku-4-5");
 			const f = createFixture([...cycle(), ...cycle(), done("three")], { auto: "on", primary });
 			cfgPrewalkAutoTarget.set(f.settings, `anthropic/${f.target.id}:medium`);
-			f.session.setThinkingLevel(Effort.Max);
+			f.session.pickThinkingLevel(Effort.Max);
 			expect(f.session.armPrewalk(manual, Effort.Low)).toBe(true);
 			await f.session.prompt("task one");
 			await f.session.prompt(TASK);
@@ -873,7 +873,7 @@ describe("AgentSession auto-prewalk", () => {
 			stubJudge([PREWALK, DIRECT]);
 			const f = escalating([...cycle(), done("two")], { ceiling: Effort.Medium });
 			cfgPrewalkFrom.set(f.settings, `${f.primary.provider}/${f.primary.id}:high`);
-			f.session.setThinkingLevel(Effort.XHigh);
+			f.session.pickThinkingLevel(Effort.XHigh);
 
 			await f.session.prompt(TASK);
 			await f.session.prompt("task two");
@@ -893,7 +893,7 @@ describe("AgentSession auto-prewalk", () => {
 				const f = escalating([...cycle(), done("two")]);
 				cfgPrewalkFrom.set(f.settings, `${f.primary.provider}/${f.primary.id}:low`);
 				cfgPrewalkAutoTarget.set(f.settings, "@initial");
-				if (start === undefined) f.session.setThinkingLevel(undefined);
+				if (start === undefined) f.session.pickThinkingLevel(undefined);
 
 				await f.session.prompt(TASK);
 				await f.session.prompt("task two");
@@ -917,7 +917,7 @@ describe("AgentSession auto-prewalk", () => {
 			const f = escalating([...cycle(), ...cycle(), done("three")], { primary });
 			cfgPrewalkFrom.set(f.settings, `anthropic/${primary.id}`);
 			cfgPrewalkAutoTarget.set(f.settings, `anthropic/${f.target.id}${level}`);
-			f.session.setThinkingLevel(Effort.Max);
+			f.session.pickThinkingLevel(Effort.Max);
 			expect(f.session.armPrewalk(manual, Effort.Low)).toBe(true);
 			await f.session.prompt("task one");
 			expect(f.session.model?.id).toBe(manual.id);
@@ -1004,7 +1004,7 @@ describe("AgentSession auto-prewalk", () => {
 				vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
 				const target = modelOrThrow("claude-sonnet-5-5");
 				const f = createFixture([{ throw: "500 upstream is unwell" }, done("fallback"), ...cycle()], { target });
-				f.session.setThinkingLevel(Effort.Max);
+				f.session.pickThinkingLevel(Effort.Max);
 				cfgRetryBaseDelayMs.override(f.settings, 5);
 				cfgRetryFallbackChains.override(f.settings, {
 					[`anthropic/${f.primary.id}`]: [`anthropic/${opus.id}${entry}`],
@@ -1088,7 +1088,7 @@ describe("AgentSession auto-prewalk", () => {
 						],
 						entry === undefined ? { primary: opus } : {},
 					);
-					f.session.setThinkingLevel(asked);
+					f.session.pickThinkingLevel(asked);
 					cfgRetryBaseDelayMs.override(f.settings, 5);
 					cfgRetryFallbackRevertPolicy.override(f.settings, "cooldown-expiry");
 					cfgRetryFallbackChains.override(f.settings, {
@@ -1158,7 +1158,7 @@ describe("AgentSession auto-prewalk", () => {
 						],
 						{ primary },
 					);
-					f.session.setThinkingLevel(started);
+					f.session.pickThinkingLevel(started);
 					cfgPrewalkFrom.set(f.settings, `anthropic/${opus.id}${level}`);
 					cfgPrewalkAutoTarget.set(f.settings, target === "@initial" ? target : `anthropic/${LATER.id}${target}`);
 					cfgRetryBaseDelayMs.override(f.settings, 5);
@@ -1183,13 +1183,13 @@ describe("AgentSession auto-prewalk", () => {
 
 			it("leaves thinking off, and an effort picked afterwards in the task runs as picked", async () => {
 				const f = createFixture([done("one"), done("two")], { primary: modelOrThrow("claude-sonnet-5-5") });
-				f.session.setThinkingLevel(ThinkingLevel.Off);
+				f.session.pickThinkingLevel(ThinkingLevel.Off);
 				await f.session.prompt(CHILLAX_TASK);
 				expect(f.session.configuredThinkingLevel()).toBe(ThinkingLevel.Off);
 
-				f.session.setThinkingLevel(Effort.Max);
+				f.session.pickThinkingLevel(Effort.Max);
 				await f.session.prompt(CHILLAX_TASK);
-				f.session.setThinkingLevel(Effort.High);
+				f.session.pickThinkingLevel(Effort.High);
 				expect(f.session.thinkingLevel).toBe(Effort.High);
 			});
 
@@ -1233,7 +1233,7 @@ describe("AgentSession auto-prewalk", () => {
 					vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
 					const primary = modelOrThrow("claude-sonnet-5-5");
 					const f = escalating([...(typed ? [] : [done("first")]), ...cycle(), done("two")], { primary });
-					f.session.setThinkingLevel(started);
+					f.session.pickThinkingLevel(started);
 					cfgPrewalkFrom.set(f.settings, `anthropic/${opus.id}${level}`);
 					cfgPrewalkAutoTarget.set(f.settings, autoTarget);
 
@@ -1263,7 +1263,7 @@ describe("AgentSession auto-prewalk", () => {
 				const f = escalating([...cycle(), done("relaxed"), ...responses], { primary: opus });
 				cfgPrewalkFrom.set(f.settings, `anthropic/${opus.id}`);
 				cfgPrewalkAutoTarget.set(f.settings, `anthropic/${f.target.id}`);
-				f.session.setThinkingLevel(Effort.Max);
+				f.session.pickThinkingLevel(Effort.Max);
 				expect(f.session.armPrewalk(manual, level)).toBe(true);
 				await f.session.prompt("task one");
 				expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([manual.id, level]);
@@ -1448,7 +1448,7 @@ describe("AgentSession auto-prewalk", () => {
 
 			const task = f.session.prompt(TASK);
 			await requested;
-			f.session.setThinkingLevel(Effort.Low);
+			f.session.pickThinkingLevel(Effort.Low);
 			release();
 			await task;
 
@@ -1491,7 +1491,7 @@ describe("AgentSession auto-prewalk", () => {
 			const primary = modelOrThrow("claude-opus-5-6");
 			const f = createFixture([...cycle(), done("two")], { auto: "suggest", primary });
 			cfgPrewalkFrom.set(f.settings, `anthropic/${primary.id}`);
-			f.session.setThinkingLevel(Effort.Max);
+			f.session.pickThinkingLevel(Effort.Max);
 			expect(f.session.armPrewalk(primary, Effort.Low)).toBe(true);
 			await f.session.prompt("task one");
 

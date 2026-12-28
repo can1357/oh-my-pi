@@ -4777,7 +4777,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (transition.kind === "thinking") {
 			this.#planRoleThinkingLevel = transition.thinkingLevel;
 			// The role's level, not a pick: `chillax` keeps capping the running task.
-			this.session.setThinkingLevel(transition.thinkingLevel, false, transition.thinkingLevel);
+			this.session.restoreThinkingLevel(transition.thinkingLevel);
 		} else if (transition.deferred) {
 			this.#pendingModelSwitch = { model: transition.model, thinkingLevel: transition.thinkingLevel };
 			this.#pendingPlanModelSwitch = true;
@@ -5072,7 +5072,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			formatModelStringWithRouting(this.session.model) === formatModelStringWithRouting(model)
 		) {
 			// Same model: setModelTemporary() would reset provider-side sessions.
-			this.session.setThinkingLevel(thinkingLevel, false, requestedThinkingLevel);
+			this.session.restoreThinkingLevel(thinkingLevel, requestedThinkingLevel);
 		} else if (this.session.isStreaming) {
 			this.#pendingModelSwitch = { model, thinkingLevel, requestedThinkingLevel };
 			this.#pendingPlanModelSwitch = false;
@@ -5098,7 +5098,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Without the pre-plan model the active one stays as it runs; later switches start from the effort asked for. */
 	#restorePlanPreviousRequest(requested: ConfiguredThinkingLevel | undefined): void {
 		if (requested === undefined) return;
-		this.session.setThinkingLevel(this.session.selectedThinkingLevel(), false, requested);
+		this.session.restoreThinkingLevel(this.session.selectedThinkingLevel(), requested);
 	}
 
 	/** Restores the tools plan mode replaced and clears plan state; a failed restore keeps both. */
@@ -5721,7 +5721,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			} else if (options.executionModel) {
 				// The tier starts from the effort asked for before planning, as after a restored pre-plan model.
 				const requested = deferredPrev?.requestedThinkingLevel;
-				if (requested !== undefined) this.session.setThinkingLevel(requested, false, requested);
+				if (requested !== undefined) this.session.restoreThinkingLevel(requested);
 				await this.#applyPlanExecutionModel(options.executionModel);
 			} else if (deferredPrev) {
 				await this.#restorePlanPreviousModel(deferredPrev);

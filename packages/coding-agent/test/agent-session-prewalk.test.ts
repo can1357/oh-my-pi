@@ -273,7 +273,7 @@ describe("AgentSession prewalk", () => {
 			const target = routed("@sambanova");
 			authStorage.keys.setRuntime("openrouter", "test-key");
 			const created = createSession(run("t", "todo", "write"), { primary: source, target, agentKind });
-			created.session.setThinkingLevel(Effort.Low);
+			created.session.pickThinkingLevel(Effort.Low);
 
 			await created.session.prompt("implement the plan");
 
@@ -397,7 +397,7 @@ describe("AgentSession prewalk", () => {
 		const manual = modelOrThrow("claude-opus-4-6");
 		try {
 			await created.session.setModel(manual);
-			created.session.setThinkingLevel(Effort.Medium);
+			created.session.pickThinkingLevel(Effort.Medium);
 		} finally {
 			release();
 		}
@@ -486,7 +486,7 @@ describe("AgentSession prewalk", () => {
 
 	it("/new restores automatic effort after a prewalk handoff pins target effort", async () => {
 		const created = createSession(twoHandoffs());
-		created.session.setThinkingLevel(AUTO_THINKING);
+		created.session.pickThinkingLevel(AUTO_THINKING);
 		await created.session.prompt("old task");
 		expect(created.session.isAutoThinking).toBe(false);
 		expect(await created.session.newSession()).toBe(true);
@@ -507,7 +507,7 @@ describe("AgentSession prewalk", () => {
 				effort: Effort.Low,
 				ceiling: Effort.Medium,
 			});
-			created.session.setThinkingLevel(Effort.XHigh);
+			created.session.pickThinkingLevel(Effort.XHigh);
 			expect(created.session.thinkingLevel).toBe(Effort.XHigh);
 			await created.session.prompt("old task");
 			expect([created.session.model?.id, created.session.thinkingLevel]).toEqual([id, Effort.Medium]);
@@ -602,7 +602,7 @@ describe("AgentSession prewalk", () => {
 		await created.session.prompt("old task");
 		const manual = modelOrThrow("claude-opus-4-6");
 		await created.session.setModel(manual);
-		created.session.setThinkingLevel(Effort.Medium);
+		created.session.pickThinkingLevel(Effort.Medium);
 		expect(await created.session.newSession()).toBe(true);
 		expect(created.session.model?.id).toBe(manual.id);
 		expect(created.session.configuredThinkingLevel()).toBe(Effort.Medium);
@@ -652,7 +652,7 @@ describe("AgentSession prewalk", () => {
 	it("/new preserves a manual effort choice on the handoff model", async () => {
 		const created = createSession(twoHandoffs());
 		await created.session.prompt("old task");
-		created.session.setThinkingLevel(Effort.High);
+		created.session.pickThinkingLevel(Effort.High);
 		expect(await created.session.newSession()).toBe(true);
 		expect(created.session.model?.id).toBe(created.target.id);
 		expect(created.session.thinkingLevel).toBe(Effort.High);
@@ -1039,7 +1039,7 @@ describe("AgentSession prewalk", () => {
 		},
 		{
 			name: "the effort chosen on the handoff model",
-			before: async f => f.session.setThinkingLevel(Effort.Medium),
+			before: async f => f.session.pickThinkingLevel(Effort.Medium),
 			level: Effort.Medium,
 		},
 		{
@@ -1063,7 +1063,7 @@ describe("AgentSession prewalk", () => {
 		const { loading, release } = holdMetadataRefresh(f.primary);
 		const restarted = f.run("/prewalk restart");
 		await loading;
-		f.session.setThinkingLevel(Effort.Medium);
+		f.session.pickThinkingLevel(Effort.Medium);
 		release();
 		await restarted;
 

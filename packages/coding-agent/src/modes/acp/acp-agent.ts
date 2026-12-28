@@ -2804,7 +2804,7 @@ export class AcpAgent implements Agent {
 		if (!thinkingLevel) {
 			throw new Error(`Unknown ACP thinking level: ${value}`);
 		}
-		session.setThinkingLevel(thinkingLevel);
+		session.pickThinkingLevel(thinkingLevel);
 	}
 
 	#toModelId(model: Model): string {
@@ -2904,7 +2904,7 @@ export class AcpAgent implements Agent {
 				} else {
 					logger.warn("ACP could not find the pre-plan model of a reopened session", { identity });
 					// The session stays as it runs, but later switches start from the effort asked for.
-					session.setThinkingLevel(session.selectedThinkingLevel(), false, requestedThinkingLevel);
+					session.restoreThinkingLevel(session.selectedThinkingLevel(), requestedThinkingLevel);
 				}
 			} catch (error) {
 				// Keep the session loadable when the pre-plan model lost its credentials.
@@ -2925,13 +2925,13 @@ export class AcpAgent implements Agent {
 	): Promise<void> {
 		const { model, thinkingLevel, requestedThinkingLevel } = selection;
 		if (routedModelsAreEqual(session.model, model)) {
-			session.setThinkingLevel(thinkingLevel, false, requestedThinkingLevel);
+			session.restoreThinkingLevel(thinkingLevel, requestedThinkingLevel);
 			return;
 		}
 		try {
 			await session.setModelTemporary(model, thinkingLevel, { requestedThinkingLevel });
 		} catch (error) {
-			session.setThinkingLevel(session.selectedThinkingLevel(), false, requestedThinkingLevel);
+			session.restoreThinkingLevel(session.selectedThinkingLevel(), requestedThinkingLevel);
 			throw error;
 		}
 	}
@@ -2982,7 +2982,7 @@ export class AcpAgent implements Agent {
 			const transition = resolvePlanModelTransition(current, resolved, false);
 			if (transition.kind === "thinking") {
 				// The role's level, not a pick: `chillax` keeps capping the running task.
-				session.setThinkingLevel(transition.thinkingLevel, false, transition.thinkingLevel);
+				session.restoreThinkingLevel(transition.thinkingLevel);
 			} else if (transition.kind === "apply") {
 				// Re-entered before the restore ran, the session may still ask for the old plan role's level.
 				const requestedThinkingLevel =

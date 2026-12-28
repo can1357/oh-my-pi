@@ -259,7 +259,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 			responses: [{ throw: "overloaded_error: provider returned error 503" }, { content: ["ok"] }],
 		});
 		session.agent.streamFn = mock.stream;
-		session.setThinkingLevel("auto");
+		session.pickThinkingLevel("auto");
 		await session.prompt("Fall back");
 		await session.waitForIdle();
 		expect([session.model?.id, session.configuredThinkingLevel()]).toEqual(["claude-sonnet-4-6", Effort.Low]);
@@ -289,7 +289,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 				},
 				write: "builtin-active",
 			});
-			session.setThinkingLevel(Effort.High);
+			session.pickThinkingLevel(Effort.High);
 			const route = (arm: boolean): autoPrewalkClassifier.AutoPrewalkDecision => ({
 				route: arm ? "prewalk" : "direct",
 				probabilities: { prewalk: arm ? 1 : 0, primary: 0, direct: arm ? 0 : 1 },
@@ -418,7 +418,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 			expect(session.configuredThinkingLevel()).toBe(Effort.Low);
 			if (chosen && asDefault) {
 				new SelectorController(mode).handleSettingChange(cfgDefaultThinkingLevel.id, chosen);
-			} else if (chosen) session.setThinkingLevel(chosen);
+			} else if (chosen) session.pickThinkingLevel(chosen);
 			if (reopened) {
 				mode.stop();
 				mode = new InteractiveMode(

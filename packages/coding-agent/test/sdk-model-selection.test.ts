@@ -876,7 +876,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				thinkingLevel: launch,
 			});
 			expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual(["openai/gpt-5.5", starts]);
-			if (picked) session.setThinkingLevel(picked);
+			if (picked) session.pickThinkingLevel(picked);
 
 			env.authStorage.keys.setRuntime("anthropic", "test-key");
 			session.agent.streamFn = createMockModel({ responses: [{ content: ["ok"] }] }).stream;
@@ -2056,7 +2056,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
 		const { session } = await start({ ...env, settings }, cli);
 		expect(modelKey(session.model)).toBe(OPUS);
-		session.setThinkingLevel(Effort.Max);
+		session.pickThinkingLevel(Effort.Max);
 
 		await session.cycleModel();
 		expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual([

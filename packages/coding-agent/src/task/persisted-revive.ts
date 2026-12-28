@@ -1,6 +1,5 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { logger } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -612,10 +611,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 					`Cannot revive subagent "${ref.id}": its per-call model ${saved} is no longer available${identity ? ` (resolution found ${identity})` : ""}. A per-call worker revives only on its exact saved model.`,
 				);
 			}
-			// An explicit unset selector must not inherit a new default while reviving. Nobody picked it now, so a
-			// missing request is passed as `inherit`: leaving it out would record a pick by the user.
+			// An explicit unset selector must not inherit a new default while reviving.
 			if (init.perCallThinkingLevel === null) {
-				session.setThinkingLevel(undefined, false, requestedThinkingLevel ?? ThinkingLevel.Inherit);
+				session.restoreThinkingLevel(undefined, requestedThinkingLevel);
 			}
 		} catch (error) {
 			mcpFollower?.dispose();

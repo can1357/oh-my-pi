@@ -198,7 +198,7 @@ describe("SelectorController model selector writes", () => {
 		const { controller, showError } = start(Settings.isolated(), model("claude-opus-5-6"));
 		const mock = createMockModel({ responses: [{ content: ["relaxed"] }] });
 		session!.agent.streamFn = mock.stream;
-		session!.setThinkingLevel(Effort.Max);
+		session!.pickThinkingLevel(Effort.Max);
 		await session!.prompt("chillax, wrap it up");
 		await session!.waitForIdle();
 		expect(session!.thinkingLevel).toBe(Effort.Low);
@@ -227,7 +227,7 @@ describe("SelectorController model selector writes", () => {
 		const { controller, showError } = start(Settings.isolated(), model("claude-opus-5-6"));
 		const mock = createMockModel({ responses: [{ content: ["relaxed"] }] });
 		session!.agent.streamFn = mock.stream;
-		session!.setThinkingLevel(AUTO_THINKING);
+		session!.pickThinkingLevel(AUTO_THINKING);
 		const own = session!.agent.state.thinkingLevel;
 		await session!.prompt("chillax, wrap it up");
 		await session!.waitForIdle();
@@ -247,7 +247,7 @@ describe("SelectorController model selector writes", () => {
 		const sonnet = model("claude-sonnet-4-5");
 		const settings = Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-4-5:high" } });
 		const { controller, showError } = start(settings, sonnet);
-		session!.setThinkingLevel(Effort.Low);
+		session!.pickThinkingLevel(Effort.Low);
 		const first = openModelPicker(controller);
 
 		// The slider opens on the level the session runs at.
@@ -279,7 +279,7 @@ describe("SelectorController model selector writes", () => {
 		const { controller } = start(Settings.isolated(), model("claude-opus-5-6"));
 		vi.spyOn(session!.agent, "prompt").mockResolvedValue(undefined);
 		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
-		session!.setThinkingLevel(AUTO_THINKING);
+		session!.pickThinkingLevel(AUTO_THINKING);
 		await session!.prompt("Implement a focused parser fix");
 		const running = () => [
 			session!.configuredThinkingLevel(),
@@ -300,7 +300,7 @@ describe("SelectorController model selector writes", () => {
 		const { controller, showError } = start(Settings.isolated(), sonnet);
 		vi.spyOn(session!.agent, "prompt").mockResolvedValue(undefined);
 		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.High);
-		session!.setThinkingLevel(AUTO_THINKING);
+		session!.pickThinkingLevel(AUTO_THINKING);
 
 		// Unresolved auto shows as auto.
 		const pending = openModelPicker(controller);
@@ -320,10 +320,10 @@ describe("SelectorController model selector writes", () => {
 		const [opus, shorter] = [model("claude-opus-5-6"), model("claude-sonnet-4-6")];
 		const settings = Settings.isolated();
 		const { controller } = start(settings, opus);
-		session!.setThinkingLevel(Effort.Max);
+		session!.pickThinkingLevel(Effort.Max);
 		await session!.setModelTemporary(shorter);
 		const pinned = createSession(settings, shorter);
-		pinned.setThinkingLevel(Effort.High);
+		pinned.pickThinkingLevel(Effort.High);
 		children.push(pinned);
 
 		const targets = [session!, pinned].map((target, index) => ({ id: `agent-${index}`, session: target }));
@@ -343,7 +343,7 @@ describe("SelectorController model selector writes", () => {
 	it("carries the session's level to a picked model, clamped to its ladder, over a role's level for it", async () => {
 		const settings = Settings.isolated({ modelRoles: { smol: "anthropic/claude-opus-4-5:low" } });
 		const { controller, showError } = start(settings, model("claude-opus-4-7"));
-		session!.setThinkingLevel(Effort.Max);
+		session!.pickThinkingLevel(Effort.Max);
 
 		const { callbacks } = openModelPicker(controller);
 		await callbacks.onPick(model("claude-opus-4-5"), "anthropic/claude-opus-4-5", {});
@@ -555,7 +555,7 @@ describe("SelectorController model selector writes", () => {
 			const { controller, showError } = start(settings, options.initial, {
 				scopedModels: options.models.map(id => ({ model: model(id) })),
 			});
-			session!.setThinkingLevel(options.asked);
+			session!.pickThinkingLevel(options.asked);
 			const callbacks = openModelHub(controller);
 			let applied: Promise<unknown> = Promise.resolve();
 			const hub = new ModelHubState(
@@ -858,7 +858,7 @@ describe("SelectorController model selector writes", () => {
 				const settings = await projectSettings(storage === "project" ? role : undefined);
 				const live = createSession(settings, model("claude-sonnet-4-6"));
 				session = live;
-				live.setThinkingLevel(ThinkingLevel.Max);
+				live.pickThinkingLevel(ThinkingLevel.Max);
 				const host = createSetupHost({ settings, session: live } as unknown as InteractiveModeContext);
 				await host.selectModel(model("claude-opus-5-6"), OPUS);
 				expect(settings.getModelRole("default")).toBe(saved);
@@ -869,7 +869,7 @@ describe("SelectorController model selector writes", () => {
 		it("keeps the effort asked for when clearing a role exposes one without a level", async () => {
 			const settings = await projectSettings({ modelRoles: { default: OPUS } });
 			const { controller, showError } = start(settings, model("claude-sonnet-4-6"));
-			session!.setThinkingLevel(ThinkingLevel.Max);
+			session!.pickThinkingLevel(ThinkingLevel.Max);
 			await openModelHub(controller).onUnassign("default", "global");
 			expect(showError).not.toHaveBeenCalled();
 			expect([session!.model?.id, session!.configuredThinkingLevel()]).toEqual(["claude-opus-5-6", "max"]);

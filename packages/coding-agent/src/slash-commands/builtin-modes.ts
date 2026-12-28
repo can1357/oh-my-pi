@@ -606,7 +606,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			return changeModel(runtime, "Failed to set model", async () => {
 				await runtime.session.setModel(match);
 				if (thinkingLevel !== undefined) {
-					runtime.session.setThinkingLevel(thinkingLevel, false, levelChosen ? undefined : thinkingLevel);
+					if (levelChosen) runtime.session.pickThinkingLevel(thinkingLevel);
+					else runtime.session.restoreThinkingLevel(thinkingLevel);
 				}
 				if (speed) runtime.session.setModelSpeed(speed);
 				return `Model set to ${match.provider}/${match.id}.`;
@@ -1034,9 +1035,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			const resolved = resolveThinkingArgument(session, command.args);
 			if ("error" in resolved) return usage(resolved.error, runtime);
-			session.setThinkingLevel(resolved.level);
+			session.pickThinkingLevel(resolved.level);
 			await runtime.output(`Thinking set to ${resolved.level}.`);
-			// `setThinkingLevel` emits `thinking_level_changed`, which hosts with a
+			// `pickThinkingLevel` emits `thinking_level_changed`, which hosts with a
 			// session-lifetime subscription (ACP) already turn into a config push.
 			await runtime.notifyConfigChanged?.({ handledBySessionEvent: true });
 		},
@@ -1055,7 +1056,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return;
 			}
 			// thinking_level_changed refreshes the status line and editor border.
-			session.setThinkingLevel(resolved.level);
+			session.pickThinkingLevel(resolved.level);
 			ctx.showStatus(`Thinking set to ${resolved.level}.`, feedback.state);
 		},
 	},

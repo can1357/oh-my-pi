@@ -177,6 +177,7 @@ class FakeAgentSession {
 	selected: ConfiguredThinkingLevel | undefined;
 	customCommands: unknown[] = [];
 	extensionRunner: ExtensionRunner | undefined = undefined;
+	extensionRuntime?: ExtensionRuntime;
 	isStreaming = false;
 	queuedMessageCount = 0;
 	systemPrompt = "system";
@@ -315,15 +316,18 @@ class FakeAgentSession {
 		return resolveModelRoleValue(this.settings.getModelRole(role), this.#models);
 	}
 
-	setThinkingLevel(
-		level: ConfiguredThinkingLevel | undefined,
-		_persist?: boolean,
-		requested?: ConfiguredThinkingLevel,
-	): void {
+	pickThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
+		this.sessionManager.appendThinkingLevelChange(level, level, { picked: true });
+		this.setThinkingLevel(level);
+	}
+
+	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
+		this.restoreThinkingLevel(level);
+	}
+
+	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined, requested?: ConfiguredThinkingLevel): void {
 		this.requested = requested;
 		this.selected = undefined;
-		// Like the real session: a level without a request of its own is the user's pick.
-		if (requested === undefined) this.sessionManager.appendThinkingLevelChange(level, level, { picked: true });
 		if (this.thinkingLevel === level) return;
 		this.thinkingLevel = level;
 		this.emit({ type: "thinking_level_changed", thinkingLevel: level });
@@ -343,7 +347,10 @@ class FakeAgentSession {
 		await this.setModel(model);
 		const requested = options?.requestedThinkingLevel;
 		const level = thinkingLevel ?? requested;
-		if (level !== undefined) this.setThinkingLevel(level, false, requested);
+		if (level !== undefined) {
+			if (requested === undefined) this.pickThinkingLevel(level);
+			else this.restoreThinkingLevel(level, requested);
+		}
 	}
 
 	async retry(): Promise<boolean> {
@@ -653,9 +660,10 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 		if (options.undiscoveredModels) session.undiscoveredModels = [...options.undiscoveredModels];
 		if (options.authStorage) session.authStorage = options.authStorage;
 		if (options.extensionRunners) {
+			session.extensionRuntime = new ExtensionRuntime();
 			session.extensionRunner = new ExtensionRunner(
 				[],
-				new ExtensionRuntime(),
+				session.extensionRuntime,
 				cwd,
 				session.sessionManager,
 				{} as ModelRegistry,
@@ -886,6 +894,16 @@ describe("ACP agent", () => {
 		session.isStreaming = false;
 		session.finishTurn();
 		await prompt;
+	});
+
+	it("only records the ACP user selection, not an extension hook, as a pick", async () => {
+		const { harness, sessionId, session } = await openSession({ extensionRunners: true });
+		const runtime: { setThinkingLevel(level: ThinkingLevel): void } = session.extensionRuntime!;
+		runtime.setThinkingLevel(ThinkingLevel.Low);
+		expect(session.thinkingLevel).toBe(ThinkingLevel.Low);
+		await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: "high" });
+		const picks = session.sessionManager.getBranchView().filter(e => e.type === "thinking_level_change" && e.picked);
+		expect(picks).toMatchObject([{ thinkingLevel: ThinkingLevel.High }]);
 	});
 
 	it("keeps the ACP handle after the durable session changes", async () => {
@@ -1166,7 +1184,7 @@ describe("ACP agent", () => {
 		expect(selection()).toEqual([TEST_MODELS[1]!.id, ThinkingLevel.Low, ThinkingLevel.High]);
 
 		// The next plan round trip returns to what the user chose since, not to the lost selection.
-		session.setThinkingLevel(ThinkingLevel.Medium);
+		session.pickThinkingLevel(ThinkingLevel.Medium);
 		await setMode("plan");
 		await setMode("default");
 		expect(selection()).toEqual([TEST_MODELS[1]!.id, ThinkingLevel.Medium, ThinkingLevel.Medium]);
@@ -1539,7 +1557,7 @@ describe("ACP agent", () => {
 	// Internal callers (slash commands, prewalk hand-offs, retry-fallback) change the session directly;
 	// once lifetime delivery opens, clients must still see a `config_option_update`.
 	it.each([
-		{ configId: "thinking", value: "high", change: (s: FakeAgentSession) => s.setThinkingLevel(ThinkingLevel.High) },
+		{ configId: "thinking", value: "high", change: (s: FakeAgentSession) => s.pickThinkingLevel(ThinkingLevel.High) },
 		{ configId: "model", value: MODEL_B, change: (s: FakeAgentSession) => s.setModel(TEST_MODELS[1]!) },
 	])("pushes config_option_update when $configId changes internally", async ({ configId, value, change }) => {
 		const { harness, sessionId, session } = await openWithFakeTimers();
@@ -1557,7 +1575,7 @@ describe("ACP agent", () => {
 
 	it("suppresses lifetime config_option_update during the bootstrap window until a prompt arrives (#1060)", async () => {
 		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
-		session.setThinkingLevel(ThinkingLevel.Medium);
+		session.pickThinkingLevel(ThinkingLevel.Medium);
 		expect(updatesOf(harness, "config_option_update", sessionId)).toHaveLength(0);
 		// A prompt establishes that the client knows the session: /effort pushes exactly one update before the timer.
 		await promptText(harness, sessionId, "/effort high");

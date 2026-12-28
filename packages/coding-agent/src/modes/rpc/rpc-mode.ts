@@ -3130,7 +3130,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await session.setModel(model, command.role);
 				if (command.thinkingLevel !== undefined) {
 					const level = command.thinkingLevel;
-					session.setThinkingLevel(level, false, level === roleLevel ? level : undefined);
+					if (level === roleLevel) session.restoreThinkingLevel(level);
+					else session.pickThinkingLevel(level);
 				}
 				return success(id, "set_model", model);
 			}
@@ -3163,7 +3164,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "set_thinking_level": {
-				session.setThinkingLevel(command.level);
+				session.pickThinkingLevel(command.level);
 				return success(id, "set_thinking_level");
 			}
 

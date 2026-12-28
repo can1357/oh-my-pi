@@ -413,7 +413,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Thinking levels selectable for the current model. */
 	getAvailableEffortSelectors(): ConfiguredThinkingLevel[];
 	/** Set the thinking level, optionally persisting it. */
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void;
+	pickThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void;
 	/** Advance to the next thinking level. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	/** Switch model without persisting it as the default. */

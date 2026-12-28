@@ -169,14 +169,14 @@ describe("focused subagent view slash commands", () => {
 					thinking: { efforts: ["low", "medium", "high"] },
 				},
 				getAvailableEffortSelectors: () => ["off", "auto", "low", "medium", "high"],
-				setThinkingLevel: vi.fn(),
+				pickThinkingLevel: vi.fn(),
 			},
 			{},
-			{ setThinkingLevel: vi.fn() },
+			{ pickThinkingLevel: vi.fn() },
 		);
 		await t.submit("/effort high");
-		expect(t.view.setThinkingLevel).toHaveBeenCalledWith("high");
-		expect(t.session.setThinkingLevel).not.toHaveBeenCalled();
+		expect(t.view.pickThinkingLevel).toHaveBeenCalledWith("high");
+		expect(t.session.pickThinkingLevel).not.toHaveBeenCalled();
 		expect(t.view.prompt).not.toHaveBeenCalled();
 	});
 
