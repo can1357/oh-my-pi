@@ -445,13 +445,16 @@ function withoutEvents(options: CursorExecBridgeOptions): CursorExecBridgeOption
 	return { ...options, emitEvent: undefined };
 }
 
-/** Bridge options for the read behind StrReplace, which writes the bytes back: Spotlight must not cut or record it. */
+/**
+ * Bridge options for the read behind StrReplace, which writes the bytes back: Spotlight must not cut or record it, and
+ * the tool guard counts the read and the write as one call.
+ */
 function forEditRead(options: CursorExecBridgeOptions): CursorExecBridgeOptions {
 	return {
 		...withoutEvents(options),
 		getToolContext: () => {
 			const context = options.getToolContext?.();
-			return context && { ...context, programmatic: true };
+			return context && { ...context, programmatic: true, cursorEditRead: true };
 		},
 	};
 }

@@ -880,7 +880,10 @@ export class ToolGuard {
 		const screened = screenedFirst ?? (screens ? await this.#screen(toolCall, signal) : undefined);
 		if (screened?.refusal !== undefined) return screened.refusal;
 		// An allowed call ends a run of refusals, except a read-tier call neither covers: nothing could have refused it.
-		if (toolCall.tier !== "read" || gate?.covered || screened?.covered) this.#endRefusals(toolCall);
+		// One that prepares another leaves that to the call it prepares, which can still be refused.
+		if (!toolCall.preparatory && (toolCall.tier !== "read" || gate?.covered || screened?.covered)) {
+			this.#endRefusals(toolCall);
+		}
 		return undefined;
 	}
 
