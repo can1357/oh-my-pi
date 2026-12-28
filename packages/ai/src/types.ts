@@ -1775,6 +1775,16 @@ export interface UserMessage {
 	duringLiveCall?: true;
 	/** An MCP server's resource notification: nobody's request. Never sent to the provider. */
 	mcpNotification?: true;
+	/** A `/live` voice server's steer or follow-up: no proof the user asked for it. Never sent to the provider. */
+	liveControl?: true;
+	/** Text an extension sent: no proof the user asked for it. Never sent to the provider. */
+	fromExtension?: true;
+	/**
+	 * What of the content the user typed: `true` is all of it, a string only these words, where a command, a template,
+	 * an attachment or a hook wrote the rest. Absent, nothing is known to be typed and the tool guard never takes the
+	 * message as a request. Never sent to the provider.
+	 */
+	typedRequest?: string | true;
 	/** True when the provider delivered this steer into the response it was streaming (`response.steer`). Display-only; never sent. */
 	liveSteered?: boolean;
 	/** Timestamp of a client-side history rewrite represented by this message. */
@@ -1795,6 +1805,8 @@ export interface DeveloperMessage {
 	synthetic?: boolean;
 	/** True when the synthetic prompt was a deliberate operator action (`.`, `c` continue shortcut) rather than an automatic continuation — its timestamp is the turn's prompt time. */
 	userInitiated?: boolean;
+	/** See {@link UserMessage.typedRequest}. */
+	typedRequest?: string | true;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	/**
@@ -1871,6 +1883,11 @@ export interface ContextSnapshot {
 	 */
 	compactionEpoch?: number;
 	lastMessageTimestamp?: number;
+	/**
+	 * Snapcompact archive frames the request carried once every image limit had applied, never overstated. Absent when
+	 * its archive had none to send, or when that was not recorded.
+	 */
+	archiveFrames?: number;
 }
 
 /** A received Anthropic frame or SDK event. Only structural metadata is retained. */

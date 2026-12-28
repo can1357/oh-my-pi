@@ -1,4 +1,5 @@
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { TypedRequest } from "../session/typed-request";
 import type { Args } from "./args";
 
 export interface InitialMessageInput {
@@ -15,6 +16,11 @@ export interface InitialMessageResult {
 	initialAudios?: AudioContent[];
 	/** Offset where the first positional message begins; preceding text is attachment or stdin data. */
 	commandStart?: number;
+	/**
+	 * What of `initialMessage` the user typed (`PromptOptions.typedRequest`): the positional text, or stdin when it is
+	 * the whole prompt (`echo "..." | omp -p`). `@file` text, and stdin beside anything else, is attached.
+	 */
+	typedRequest?: TypedRequest;
 }
 
 /** Combine startup prompt sources while retaining where positional text begins. */
@@ -55,8 +61,10 @@ export function buildInitialMessage({
 					? ""
 					: undefined;
 
+	const typed = commandText ?? (fileText ? undefined : stdinContent) ?? "";
 	return {
 		initialMessage,
+		typedRequest: typed === initialMessage ? true : typed,
 		commandStart: (initialMessage?.length ?? 0) - (commandText?.length ?? 0),
 		initialImages: fileImages && fileImages.length > 0 ? fileImages : undefined,
 		initialAudios: fileAudios && fileAudios.length > 0 ? fileAudios : undefined,

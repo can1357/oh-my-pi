@@ -49,7 +49,7 @@ import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
 import type { MCPResourceReadResult } from "./mcp/types";
 import nativeDeleteDescription from "./prompts/tools/cursor-native-delete.md" with { type: "text" };
-import nativeWriteDescription from "./prompts/tools/cursor-native-write.md" with { type: "text" };
+import nativeReadResourceDescription from "./prompts/tools/cursor-native-read-resource.md" with { type: "text" };
 import {
 	approvalRestrictions,
 	resolveApproval,
@@ -62,6 +62,7 @@ import { assertJudgedTarget, type TargetFindingTool } from "./tools/earlier-call
 import {
 	confineToWorkspace,
 	isInternalUrlPath,
+	lookupContactsHost,
 	removalDestination,
 	resolveReadPath,
 	resolveToCwd,
@@ -69,7 +70,7 @@ import {
 	writeDestination,
 } from "./tools/path-utils";
 import { SNAPSHOT_MAX_BYTES } from "./tools/read";
-import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "./tools/settings";
+import { cfgToolInterceptorEnabled, cfgToolInterceptorRules, guardedCwdOf, toolGuardEnabled } from "./tools/settings";
 import { checkToolInterception, formatInterceptionDenyReason } from "./tools/tool-interceptor";
 import type { EditToolDetails } from "./tools/details/edit";
 import type { TodoPhase, TodoStatus } from "./tools/details/todo";
@@ -445,7 +446,7 @@ async function materializeEdit(
 	const internalUrl = isInternalUrlPath(pathArg);
 	const absolutePath = internalUrl ? undefined : resolveToCwd(pathArg, cwd);
 	let before: string | undefined;
-	if (absolutePath !== undefined) {
+	if (absolutePath !== undefined && !frameLookupWaits(options, pathArg)) {
 		try {
 			before = await fs.promises.readFile(absolutePath, "utf8");
 		} catch (error) {
@@ -495,6 +496,16 @@ async function materializeEdit(
 	return result;
 }
 
+/** Whether looking `file` up must wait for the tool guard, which screens the call only once it runs. */
+function frameLookupWaits(options: CursorExecBridgeOptions, file: string): boolean {
+	const settings = options.getToolContext?.()?.settings;
+	return (
+		settings !== undefined &&
+		toolGuardEnabled(settings) &&
+		lookupContactsHost(file, options.getCwd?.() ?? options.cwd)
+	);
+}
+
 function allowsDirectFileMutation(options: CursorExecBridgeOptions): boolean {
 	const grant = options.allowDirectFileMutation;
 	return typeof grant === "function" ? grant() : grant !== false;
@@ -505,20 +516,15 @@ function allowsDirectFileMutation(options: CursorExecBridgeOptions): boolean {
  *
  * The native `delete` and `read_mcp_resource` download frames both bypass the
  * registry, so no approval wrapper sits in front of them. `write` is the tier
- * a file creation or removal belongs to. Returns the refusal text to answer
- * with, if any, and the files a rule gate judged the call on: the frame must
- * then change no other ({@link assertJudgedTarget}).
- *
- * `location` gives the absolute path the frame changes, and `destination` the
- * file that path leads to.
+ * a file creation or removal belongs to. Returns `null` when the call may
+ * proceed, or the refusal text to answer with.
  */
 async function refuseByWritePolicy(
 	options: CursorExecBridgeOptions,
 	toolName: string,
 	pathArg: string,
-	{ location, destination, writesText }: FrameTarget,
 	signal?: AbortSignal,
-): Promise<{ refusal?: string; judged?: EditTarget[] }> {
+): Promise<string | null> {
 	const context = options.getToolContext?.();
 	const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
 	const approval = resolveApproval(
@@ -529,21 +535,18 @@ async function refuseByWritePolicy(
 		getApprovalGrants(context?.settings?.getAgentDir(), context?.sessionManager?.getSessionId()),
 	);
 	let policy: "allow" | "prompt" = "prompt";
-	const cwd = options.getCwd?.() ?? options.cwd;
-	const touchedFiles = () => {
-		const target = approvalTargetKey(cwd, pathArg);
-		return target === undefined ? undefined : [target];
-	};
 	if (approval.policy === "allow") {
 		// The frame names its file only in `pathArg`, so the restriction check keys it here.
+		const cwd = options.getCwd?.() ?? options.cwd;
+		const target = approvalTargetKey(cwd, pathArg, context?.settings && guardedCwdOf(context.settings, cwd));
 		const restriction = restrictedFolderReason(
-			{ name: toolName, approvalCacheTargets: touchedFiles },
+			{ name: toolName, approvalCacheTargets: () => (target === undefined ? undefined : [target]) },
 			undefined,
 			approvalRestrictions(context?.settings, cwd),
 		);
 		if (restriction === undefined) policy = "allow";
 	} else if (approval.policy === "deny") {
-		return { refusal: `Tool "${toolName}" is blocked by user policy.` };
+		return `Tool "${toolName}" is blocked by user policy.`;
 	}
 	const settings = context?.settings;
 	if (settings && cfgToolInterceptorEnabled.get(settings)) {
@@ -563,28 +566,58 @@ async function refuseByWritePolicy(
 			),
 		);
 		if (interception.block) {
-			return { refusal: formatInterceptionDenyReason(interception) ?? `Tool "${toolName}" was intercepted.` };
+			return formatInterceptionDenyReason(interception) ?? `Tool "${toolName}" was intercepted.`;
 		}
 	}
-	if (policy !== "allow") {
-		return { refusal: `Tool "${toolName}" requires approval, which this channel cannot request.` };
-	}
+	return policy === "allow" ? null : `Tool "${toolName}" requires approval, which this channel cannot request.`;
+}
+
+/** The file a frame that mutates the filesystem directly changes. */
+interface FrameTarget {
+	/** The file as the frame names it. */
+	path: string;
+	/** The absolute path the frame changes. */
+	location: () => string;
+	/** The file that path leads to. */
+	destination: (filePath: string) => Promise<string | undefined>;
+}
+
+/**
+ * The tool guard's refusal of a native frame that runs outside the tool registry, where no prompt is asked; without one
+ * the frame runs. `frame` describes it to the guard only: the frame does the work itself, so this tool never executes.
+ * `judged` holds the files a rule gate judged a frame with a `target` on: it must then change no other
+ * ({@link assertJudgedTarget}).
+ */
+async function refuseByToolGuard(
+	options: CursorExecBridgeOptions,
+	frame: Pick<
+		AgentTool,
+		"name" | "customWireName" | "description" | "parameters" | "approvalCacheTargets" | "matcherSections"
+	>,
+	args: unknown,
+	tier: ToolTier,
+	target: FrameTarget | undefined,
+	signal?: AbortSignal,
+): Promise<{ refusal?: string; judged?: EditTarget[] }> {
+	const tool: AgentTool = {
+		...frame,
+		label: frame.name,
+		approval: tier,
+		execute: async () => {
+			throw new Error(`The native "${frame.name}" frame runs outside the tool registry.`);
+		},
+	};
+	if (!target) return { refusal: await options.runToolGuard?.(tool, args, tier, signal) };
+	const { path: pathArg, location, destination } = target;
 	let judged: EditTarget[] | undefined;
-	// No prompt is asked here, so the tool guard screens the mutation like any unprompted write.
-	// Describes the frame to the guard only; the frame itself mutates the file, so this tool never executes.
-	const frameTool: AgentTool & TargetFindingTool = {
-		name: toolName,
-		label: toolName,
-		description: NATIVE_WRITE_DESCRIPTIONS[toolName] ?? toolName,
-		parameters: type({ path: "string" }),
-		approval: "write",
-		approvalCacheTargets: () => [resolveToCwd(pathArg, cwd)],
-		touchedFiles,
-		// The path comes from `args`, not `pathArg`: the judge is shown this for arguments with secrets masked.
-		matcherSections: args =>
-			writesText && isRecord(args) && typeof args.path === "string"
-				? [{ path: args.path, text: JSON.stringify(args), partial: true }]
-				: undefined,
+	const findingTool: AgentTool & TargetFindingTool = {
+		...tool,
+		touchedFiles: () => {
+			const cwd = options.getCwd?.() ?? options.cwd;
+			const settings = options.getToolContext?.()?.settings;
+			const key = approvalTargetKey(cwd, pathArg, settings && guardedCwdOf(settings, cwd));
+			return key === undefined ? undefined : [key];
+		},
 		findTargets: async () => {
 			let absolutePath: string;
 			try {
@@ -598,20 +631,9 @@ async function refuseByWritePolicy(
 			judged = [{ path: pathArg, file: pathArg, location: absolutePath, canonical }];
 			return judged;
 		},
-		execute: async () => {
-			throw new Error(`The native "${toolName}" frame runs outside the tool registry.`);
-		},
 	};
-	const refusal = await options.runToolGuard?.(frameTool, { path: pathArg }, "write", signal);
+	const refusal = await options.runToolGuard?.(findingTool, args, tier, signal);
 	return { refusal, judged };
-}
-
-/** The file a frame that mutates the filesystem directly changes. */
-interface FrameTarget {
-	location: () => string;
-	destination: (filePath: string) => Promise<string | undefined>;
-	/** The frame writes text its arguments do not hold, so no rule prefilter can rule the file out. */
-	writesText: boolean;
 }
 
 /**
@@ -629,12 +651,6 @@ function pinFrameContext(options: CursorExecBridgeOptions): () => void {
 		}
 	};
 }
-
-/** What the native frames that mutate the filesystem directly do, as the tool guard's judge reads them. */
-const NATIVE_WRITE_DESCRIPTIONS: Readonly<Record<string, string>> = {
-	delete: nativeDeleteDescription,
-	write: nativeWriteDescription,
-};
 
 async function executeDelete(
 	options: CursorExecBridgeOptions,
@@ -655,8 +671,22 @@ async function executeDelete(
 	// this, a configured `deny` or an `always-ask` session still lost the file.
 	const checkContext = pinFrameContext(options);
 	const location = () => resolveToCwd(pathArg, options.getCwd?.() ?? options.cwd);
-	const target: FrameTarget = { location, destination: removalDestination, writesText: false };
-	const { refusal, judged } = await refuseByWritePolicy(options, toolName, pathArg, target, signal);
+	const denied = await refuseByWritePolicy(options, toolName, pathArg, signal);
+	const { refusal, judged } = denied
+		? { refusal: denied, judged: undefined }
+		: await refuseByToolGuard(
+				options,
+				{
+					name: toolName,
+					description: nativeDeleteDescription,
+					parameters: type({ path: "string" }),
+					approvalCacheTargets: () => [location()],
+				},
+				{ path: pathArg },
+				"write",
+				{ path: pathArg, location, destination: removalDestination },
+				signal,
+			);
 	if (refusal) {
 		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(refusal), true);
 	}
@@ -705,7 +735,7 @@ async function resolveCursorReadOffset(
 	readPath: string,
 	offset?: number,
 ): Promise<number | undefined> {
-	if (offset === undefined || offset >= 0) return offset;
+	if (offset === undefined || offset >= 0 || frameLookupWaits(options, readPath)) return offset;
 	try {
 		const cwd = options.getCwd?.() ?? options.cwd;
 		const { path: filePath } = await splitPathAndSelPreferringLiteral(readPath, cwd);
@@ -853,6 +883,11 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		let options = this.options;
 		if (frame?.editMaterialization) {
 			options = forEditRead(options);
+			if (frameLookupWaits(options, args.path)) {
+				const text =
+					"StrReplace cannot check this file's size before the tool guard has judged the call. Read a line range and use the edit tool instead.";
+				return createToolResultMessage(toolCallId, "read", { content: [{ type: "text", text }] }, true);
+			}
 			if (!isInternalUrlPath(args.path) && !piReadPathHasRange(composed)) {
 				const cwd = options.getCwd?.() ?? options.cwd;
 				const { path: target } = await splitPathAndSelPreferringLiteral(composed, cwd);
@@ -1206,6 +1241,9 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * native `delete` frame — on the session actually granting a file-writing
 	 * tool, and on the user's `write`-tier policy. The gate runs before the read
 	 * so a refused download never fetches the resource either.
+	 *
+	 * The tool guard screens every read, downloaded or not: the uri goes to the
+	 * server, as it does through the `read` tool.
 	 */
 	async readMcpResource(
 		{
@@ -1219,24 +1257,51 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		},
 		frame?: CursorExecFrameContext,
 	): Promise<CursorMcpResourceContent | null> {
-		let judged: EditTarget[] | undefined;
 		const checkContext = pinFrameContext(this.options);
 		if (downloadPath) {
 			if (!allowsDirectFileMutation(this.options)) {
 				throw new Error('Tool "write" not available: this session cannot download resources to disk.');
 			}
-			// The path as `confineToWorkspace` resolves it below.
-			const location = () => path.resolve(this.options.getCwd?.() ?? this.options.cwd, downloadPath);
-			const target: FrameTarget = { location, destination: writeDestination, writesText: true };
-			const screened = await refuseByWritePolicy(this.options, "write", downloadPath, target, frame?.signal);
-			if (screened.refusal) throw new Error(screened.refusal);
-			judged = screened.judged;
-		}
-		if (frame?.signal?.aborted) {
-			throw new Error("Resource read cancelled");
+			const denied = await refuseByWritePolicy(this.options, "write", downloadPath, frame?.signal);
+			if (denied) throw new Error(denied);
 		}
 		const mcp = this.options.mcpResources;
 		if (!mcp) return null;
+		// Names no approval targets: a download inside the working directory still sends the uri away, so it is judged.
+		const { refusal, judged } = await refuseByToolGuard(
+			this.options,
+			{
+				name: "read_mcp_resource",
+				description: nativeReadResourceDescription,
+				parameters: type({ server: "string", uri: "string", "download_path?": "string" }),
+				...(downloadPath && {
+					// Rules on `write` cover a download too: it writes a file.
+					customWireName: "write",
+					// The path comes from the arguments, which are masked in what a judge is shown. Partial, since they do
+					// not hold the text written: no rule prefilter can rule the file out.
+					matcherSections: (args: unknown) =>
+						isRecord(args) && typeof args.download_path === "string"
+							? [{ path: args.download_path, text: JSON.stringify(args), partial: true }]
+							: undefined,
+				}),
+			},
+			downloadPath ? { server, uri, download_path: downloadPath } : { server, uri },
+			downloadPath ? "write" : "read",
+			downloadPath
+				? {
+						path: downloadPath,
+						// The path as `confineToWorkspace` resolves it below.
+						location: () => path.resolve(this.options.getCwd?.() ?? this.options.cwd, downloadPath),
+						destination: writeDestination,
+					}
+				: undefined,
+			frame?.signal,
+		);
+		if (refusal) throw new Error(refusal);
+		if (frame?.signal?.aborted) {
+			throw new Error("Resource read cancelled");
+		}
+		checkContext();
 		const read = await mcp.readServerResource(server, uri);
 		if (!read) return null;
 		// The mime type must describe the bytes actually sent, not whatever item

@@ -13,6 +13,7 @@ import { TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { singleLine, truncateToWidth } from "../utils/text-width";
 import { formatSlowModeResetClock } from "./anthropic-slow-mode";
 import type { SessionEntry } from "./session-entries";
+import type { TypedRequest } from "./typed-request";
 
 export const SCHEDULED_PROMPTS_CUSTOM_TYPE = "scheduled_prompts";
 
@@ -55,7 +56,8 @@ export interface PromptSchedulerHost {
 	/** Every entry of the session file, oldest first. */
 	entries(): readonly SessionEntry[];
 	persist(data: ScheduledPromptsEntryData): void;
-	deliver(prompt: ScheduledPrompt): Promise<ScheduledPromptDelivery>;
+	/** `typedRequest` is what the user typed of it, known only while the process that took the `/schedule` runs. */
+	deliver(prompt: ScheduledPrompt, typedRequest: TypedRequest | undefined): Promise<ScheduledPromptDelivery>;
 	clock?: SchedulerClock;
 }
 
@@ -102,6 +104,8 @@ export class PromptScheduler {
 	readonly #clock: SchedulerClock;
 	readonly #listeners = new Set<() => void>();
 	#prompts: ScheduledPrompt[] = [];
+	/** What the user typed, by prompt text. Never persisted: an extension can write the session entry. */
+	readonly #typed = new Map<string, TypedRequest>();
 	#nextId = 1;
 	#started = false;
 	#firing = false;
@@ -144,7 +148,9 @@ export class PromptScheduler {
 		this.#cancelTimer = undefined;
 	}
 
-	add(text: string, dueAt: number): ScheduledPrompt {
+	add(text: string, dueAt: number, typedRequest?: TypedRequest): ScheduledPrompt {
+		if (typedRequest === undefined) this.#typed.delete(text);
+		else this.#typed.set(text, typedRequest);
 		const prompt: ScheduledPrompt = { id: this.#nextId++, text, dueAt, createdAt: this.#clock.now() };
 		this.#prompts = [...this.#prompts, prompt].sort(bySoonest);
 		this.#persist();
@@ -204,7 +210,7 @@ export class PromptScheduler {
 			for (;;) {
 				const due = this.#prompts[0];
 				if (!due || due.dueAt > this.#clock.now()) break;
-				const delivery = await this.#host.deliver(due);
+				const delivery = await this.#host.deliver(due, this.#typed.get(due.text));
 				if (generation !== this.#generation) return;
 				if (delivery === "busy") {
 					this.#retryAt = this.#clock.now() + BUSY_RETRY_MS;

@@ -542,8 +542,9 @@ export const cfgToolsRestrictedFolders = register({
 	},
 });
 
-// Tool guard: the judge role screens calls that approval allowed. Whether it runs, its thresholds and the
-// user's allowances are read from the operator layers (Settings.grantAuthority()), never from a project.
+// Tool guard: the judge role screens calls that approval allowed. Whether it runs, its thresholds, the user's
+// allowances and the judge role itself are read from the operator layers (Settings.grantAuthority()), never
+// from a project.
 export const cfgToolGuardEnabled = register({
 	id: "tools.guard.enabled",
 	type: "boolean",
@@ -563,6 +564,14 @@ export const cfgToolGuardEnabled = register({
  */
 export function toolGuardEnabled(settings: Settings): boolean {
 	return cfgToolGuardEnabled.get(settings.grantAuthority?.() ?? settings);
+}
+
+/**
+ * `cwd` while the tool guard is on, else undefined: what lookups made before a call is allowed take, so as not to
+ * contact another host (`lookupWaitsForGuard`).
+ */
+export function guardedCwdOf(settings: Settings, cwd: string): string | undefined {
+	return toolGuardEnabled(settings) ? cwd : undefined;
 }
 
 function validateProbability(id: string): (raw: unknown) => void {

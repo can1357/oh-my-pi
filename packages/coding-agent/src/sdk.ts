@@ -55,6 +55,7 @@ import { $env, isBunTestRuntime, isInteractiveHost } from "@oh-my-pi/pi-utils/en
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
+import { isProjectTrusted } from "@oh-my-pi/pi-utils/project-trust";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
@@ -162,7 +163,7 @@ import {
 	type ToolDefinition,
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
-import { importExtensionModule } from "./extensibility/extensions/loader";
+import { builtinExtension, importExtensionModule } from "./extensibility/extensions/loader";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import {
@@ -280,6 +281,7 @@ import {
 } from "./session/messages";
 import {
 	capArchiveFrameBytes,
+	countImageBlocks,
 	clampProviderContextImageBytes,
 	clampProviderContextImages,
 	dropUnreadableContextImages,
@@ -2922,7 +2924,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
 	const currentCostGate = (): CostGateApi | undefined => session?.costGate ?? options.costGate;
-	const enableLsp = options.enableLsp ?? !restrictToolNames;
+	// Language servers run project code themselves: build scripts, the workspace's own TypeScript.
+	const enableLsp = (options.enableLsp ?? !restrictToolNames) && isProjectTrusted();
 	const lspReadOnly = options.lspReadOnly ?? restrictToolNames;
 	// Every root owns its jobs and delivery sinks, even when another root is live.
 	// Children use the exact manager passed by their parent; the singleton remains
@@ -3581,7 +3584,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 			inlineExtensions.push(...(options.extensions ?? []));
 			inlineExtensions.push(...(options.topLevelExtensions ?? []));
-			inlineExtensions.push(createAutoresearchExtension);
+			inlineExtensions.push(builtinExtension(createAutoresearchExtension));
 			// Discovered MCP tools register through their own extension; the file custom
 			// tools stay a separate per-cwd extension so a cwd change can swap them alone.
 			if (initialMcpManagerTools.length > 0) {
@@ -4507,7 +4510,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					if (prepared !== args) redactOutput = true;
 					return prepared;
 				},
-				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+				sanitizeArguments: args =>
+					redactOutput
+						? obfuscator.withOutputRedaction(() => obfuscateToolArguments(obfuscator, args))
+						: obfuscateToolArguments(obfuscator, args),
 				transformResult: result =>
 					redactOutput ? obfuscator.withOutputRedaction(() => obfuscateToolResult(obfuscator, result)) : result,
 				deliverUpdate: (update, _toolName, deliver) => {
@@ -5639,8 +5645,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				transformed = clampProviderContextAudio(transformed, transformModel, cfgImagesEvictionStep.get(settings));
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
+				const archived = countImageBlocks(transformed, true) > 0;
 				transformed = capArchiveFrameBytes(transformed, transformModel);
+				const archiveFrames = archived ? countImageBlocks(transformed, true) : 0;
 				transformed = await snapcompactInline.transform(transformed, transformModel, sent);
+				const images = archived ? countImageBlocks(transformed) : 0;
 				const evictedImages = sent.evictedFor(transformModel);
 				transformed = clampProviderContextImages(
 					transformed,
@@ -5673,6 +5682,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					cfgImagesEvictionStep.get(settings),
 					evictedImages,
 				);
+				// At least this many: every image the limits above left out is taken to be a frame.
+				sent.archiveFrames = archived
+					? Math.max(0, archiveFrames - Math.max(0, images - countImageBlocks(transformed)))
+					: undefined;
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
 				// their tool-schema prefix cache (#7404).
@@ -6546,7 +6559,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			// Wrapped like the slate's tools, so a user's `bash` policy and extension hooks cover it.
 			sideTernTool: actions => {
-				const tool: AgentTool | undefined = createSideTernTool(() => sessionManager.getCwd(), actions);
+				const tool: AgentTool | undefined = createSideTernTool(() => sessionManager.getCwd(), settings, actions);
 				return tool && new ExtensionToolWrapper(tool, extensionRunner, sideTurnAgent);
 			},
 			sideGetToolContext: toolCall => toolContextStore.getContext(toolCall),

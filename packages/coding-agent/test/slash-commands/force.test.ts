@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { SlashCommandPrompt } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { buildNamedToolChoice } from "@oh-my-pi/pi-coding-agent/utils/tool-choice";
 import { stubTool, useSessionHarness } from "../helpers/agent-session-9";
 import { tuiSlash } from "../helpers/codingagen-29";
@@ -12,14 +13,14 @@ const harness = (setForcedToolChoice = vi.fn((_toolName: string) => {})) =>
 const sessions = useSessionHarness();
 
 describe("/force slash command", () => {
-	it.each([
+	it.each<[string, SlashCommandPrompt | true]>([
 		["/force:write", true],
-		["/force:write fix the tests", "fix the tests"],
+		["/force:write fix the tests", { prompt: "fix the tests", typedRequest: true }],
 		["/force write", true],
-		["/force write fix the tests", "fix the tests"],
+		["/force write fix the tests", { prompt: "fix the tests", typedRequest: true }],
 	])("forces the next turn's tool for %j and returns the remaining prompt", async (input, result) => {
 		const h = harness();
-		expect(await h.run(input)).toBe(result);
+		expect(await h.run(input)).toEqual(result);
 		expect(h.setForcedToolChoice).toHaveBeenCalledWith("write");
 		expect(h.showStatus).toHaveBeenCalledWith("Next turn forced to use write.");
 		expect(h.showError).not.toHaveBeenCalled();

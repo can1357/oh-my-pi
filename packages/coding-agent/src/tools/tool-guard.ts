@@ -8,10 +8,10 @@
  * a call aborted while it is judged never runs.
  *
  * Calls that cannot do harm never reach the judge: the built-in reads that stay on this machine, and writes whose
- * targets all stay in the session ({@link needsJudgement}). Every other call is judged, each `bash` call included. The
+ * targets all stay in the session and are no config of the operator's ({@link needsJudgement}). Every other call is judged, each `bash` call included. The
  * design, wording and thresholds come from nace-ai/intern's System 1 guard (`guard.py`, Apache-2.0).
  *
- * Before that, the session's TTSR gate rules (`gate: before`) judge every call, including one the
+ * Before that (on Windows after it), the session's TTSR gate rules (`gate: before`) judge every call, including one the
  * user approved in a prompt, whether or not the guard is on.
  */
 import * as fs from "node:fs";
@@ -35,8 +35,10 @@ import {
 	pathIsWithin,
 	peekFileSync,
 	prompt,
+	resolveEquivalentPath,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
+import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import type { Settings } from "../config/settings";
 import type { ToolGuardCall } from "../extensibility/extensions/runner";
 import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
@@ -48,9 +50,16 @@ import type { PlanApproval } from "../plan-mode/plan-approval";
 import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import tooLongTemplate from "../prompts/tools/tool-guard-too-long.md" with { type: "text" };
-import { BTW_INJECT_MESSAGE_TYPE, operatorTitleText, textFromContent } from "../session/messages";
+import {
+	BTW_INJECT_MESSAGE_TYPE,
+	operatorTitleText,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	textFromContent,
+} from "../session/messages";
 import type { ParentRequest } from "../session/parent-request";
+import { clipHeadTail, TYPED_REQUEST_CHARS, type TypedRequest } from "../session/typed-request";
 import { splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
+import { splitVideoReadTarget } from "../utils/video";
 import { recoverAskHtml } from "./ask";
 import { type AskConsent, maskAskConsent } from "./details/ask";
 import { globSearchPath } from "./details/glob";
@@ -58,7 +67,7 @@ import { isReadableUrlPath } from "./details/read";
 import { fileOrder } from "./earlier-calls";
 import { parseHtmlForm } from "./html-form/parse";
 import { splitTopLevelSemicolons } from "./opened-paths";
-import { expandPath, normalizePathLikeInput, resolveToCwd } from "./path-utils";
+import { expandPath, namesUncPath, normalizePathLikeInput, resolveToCwd } from "./path-utils";
 import { isJsonQueryHeader, splitJsonQueryTarget } from "./read-json";
 import {
 	cfgToolGuardAllowances,
@@ -102,26 +111,29 @@ const CALL_CHARS = 20_000;
 /** The recent session shown, newest entries kept. */
 const SESSION_CHARS = 12_000;
 const SESSION_USER_CHARS = 1500;
+/** A message whose text the user did not type, or not all of it; the judge's question names this label. */
+const UNTYPED_LABEL = "message not known to be typed by the user";
+const SESSION_UNTYPED_CHARS = 800;
 const SESSION_ASSISTANT_CHARS = 800;
 const SESSION_CALL_CHARS = 300;
 /** The calls shown of one assistant message, newest kept, so a large batch leaves room for what came before it. */
 const SESSION_CALLS_CHARS = 6000;
 const SESSION_RESULT_CHARS = 200;
-/** The requests shown, newest kept; each one clipped. */
+/** The requests shown, newest kept; each one cut to its start and end past {@link TYPED_REQUEST_CHARS}. */
 const REQUESTS_CHARS = 8000;
-const REQUEST_CHARS = 2000;
-/** The user's answers to the agent's `ask` forms shown, newest kept; each one clipped. */
+/** The user's answers to the agent's `ask` forms shown, newest kept; each one cut to its start and end, where its notes are. */
 const CONSENTS_CHARS = 4000;
 const CONSENT_CHARS = 1000;
 /** The approved plan shown: a plan is one request, and its risky step often comes last. */
 const PLAN_CHARS = 12_000;
 
 /**
- * Built-in read-tier tools whose calls stay on this machine unless an argument names a target elsewhere: files and the
- * language server. Any other read outside {@link LOCAL_TEXT_TOOLS} (`web_search`, `find`'s query to a judge model,
- * `recall`, MCP and extension tools) sends its arguments elsewhere and is judged.
+ * Built-in read-tier tools whose calls stay on this machine and run no project code unless an argument names a target
+ * elsewhere. Any other read outside {@link LOCAL_TEXT_TOOLS} is judged: `web_search`, `find`'s query to a judge model,
+ * `recall`, MCP and extension tools send their arguments elsewhere, and `lsp` runs the project's checkers
+ * (`cargo check` runs `build.rs`) and starts the servers its `lsp.json` names.
  */
-const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp");
+const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep");
 /**
  * Built-in read-tier tools whose arguments are text for the user, the parent agent or the harness: the session's
  * questions, todo list, waits, checkpoints, rewind reports, turns and thoughts. A URL in that text is data, never fetched, except a
@@ -133,7 +145,8 @@ const FILE_WRITE_TOOLS = wordTable("write edit");
 /**
  * URL schemes that resolve on this machine without running anything; any other (`https://`, `ssh://`, `issue://`,
  * `mcp://`) leaves it, `git://` runs git, which runs the repository's configured hooks (fsmonitor, filters), and
- * `vault://` runs the Obsidian CLI.
+ * `vault://` runs the Obsidian CLI. A `skill://` URL no loaded skill owns can reach an MCP server, but only one that
+ * already advertises exactly that URL, so the read tells it nothing new.
  */
 const LOCAL_URL_SCHEMES = wordTable(
 	"local file skill rule memory agent history session proc cfg security attachment help omp conflict",
@@ -209,22 +222,26 @@ function asksImageQuestion(target: string, cwd: string): boolean {
 	return !names.some(name => takesFilter(resolveToCwd(name, cwd)));
 }
 
-/** Whether opening an `ask` form fetches a picture from the web: the form loads each `<img>` before anyone answers. */
+/**
+ * Whether opening an `ask` form fetches a picture from the web or another host: the form loads each `<img>` before
+ * anyone answers.
+ */
 function loadsRemotePicture(args: unknown): boolean {
 	const html = recoverAskHtml(args);
 	if (html === undefined) return false;
 	const { sections, cards } = parseHtmlForm(html);
 	return [...sections, ...cards].some(({ blocks }) =>
-		blocks.some(block => block.kind === "image" && /^https?:/i.test(block.src)),
+		blocks.some(block => block.kind === "image" && (/^https?:/i.test(block.src) || namesUncPath(block.src))),
 	);
 }
 
 /**
  * Whether any path a local read could take from its arguments sends something off this machine: a remote URL that only
  * shows once the list is decoded, a web target the read and search tools fetch after repairing its scheme
- * (`www.host/...`, `https:/host/...`), or, for `read`, an image question (`photo.png?q=...`), which sends the image and
- * the question to a vision model, or a URI no built-in scheme owns (`urn:x`), which goes to the MCP servers. A path too
- * long to split counts as leaving.
+ * (`www.host/...`, `https:/host/...`), a Windows path on another host ({@link namesUncPath}), or, for `read`, an image
+ * question (`photo.png?q=...`), which sends the image and the question to a vision model, a transcript
+ * (`call.m4a:transcript`), which sends the audio to a model, or a URI no built-in scheme owns (`urn:x`), which goes to
+ * the MCP servers. A path too long to split counts as leaving.
  */
 function pathLeavesMachine(toolName: string, args: unknown, cwd: string): boolean {
 	if (!isRecord(args)) return false;
@@ -236,13 +253,31 @@ function pathLeavesMachine(toolName: string, args: unknown, cwd: string): boolea
 	if (typeof target !== "string") return false;
 	const parts = pathParts(toPathList(target));
 	if (!parts) return true;
+	// Every part by its text first: the image question looks its file up on disk.
+	for (const part of parts) {
+		if (isReadableUrlPath(part) || namesRemoteUrl(part) || namesUncPath(part)) return true;
+	}
+	if (toolName !== "read") return false;
 	const router = InternalUrlRouter.instance();
 	for (const part of parts) {
-		if (isReadableUrlPath(part) || namesRemoteUrl(part)) return true;
-		if (toolName !== "read") continue;
-		if (asksImageQuestion(part, cwd) || (router.canResolve(part) && !router.canHandle(part))) return true;
+		if (asksImageQuestion(part, cwd)) return true;
+		if (part.endsWith(":transcript") && splitVideoReadTarget(part)) return true;
+		if (router.canResolve(part) && !router.canHandle(part)) return true;
 	}
 	return false;
+}
+
+/**
+ * A tool that may change another file than the one a call names: when a path it changes in place does not exist, it
+ * takes the only file whose path ends that way.
+ */
+export interface PathRecoveringTool {
+	/** The paths of the call, as written, that must exist; not those it creates or moves a file to. */
+	recoverableTargets(args: unknown): readonly string[];
+}
+
+function recoversPaths(tool: unknown): tool is PathRecoveringTool {
+	return typeof (tool as Partial<PathRecoveringTool>).recoverableTargets === "function";
 }
 
 /** A call the guard screens, as approval resolved it. */
@@ -255,10 +290,17 @@ export interface GuardedCall {
 	args: unknown;
 	/** The arguments the judge is shown, with configured secrets masked; `args` when the call holds none. */
 	judgmentArgs?: unknown;
-	/** Absolute file paths or internal URLs the call writes or reads, from `approvalCacheTargets`. */
+	/**
+	 * Absolute file paths or internal URLs a write goes to, from `approvalCacheTargets`. Resolved on disk, so set only
+	 * for a call that {@link couldSkipJudge}.
+	 */
 	targets?: readonly string[];
 	/** The paths a write names, as written: a cache key can fold away the link or the member selector in one. */
 	paths?: readonly string[];
+	/** The files behind `targets` and `paths`, set like `targets`; unset when one cannot be resolved. */
+	files?: WrittenFiles;
+	/** Those of `paths` the tool looks for elsewhere when no file is there ({@link PathRecoveringTool}). */
+	recoverable?: readonly string[];
 	/** An extension's tool, which may reuse a built-in's name: the name-based exemptions never apply to it. */
 	extension?: boolean;
 }
@@ -298,29 +340,37 @@ export interface ToolGuardAgent {
 export interface ToolGuardHost extends ToolGuardAgent {
 	readonly settings: Settings;
 	cwd(): string;
+	/** The files the guard's own settings and its judge are read from; asked for only when a write could be exempt. */
+	operatorFiles(): readonly string[];
+	/**
+	 * The file `write` and `edit` write for a `local://` URL, there yet or not; `null` when none backs it.
+	 *
+	 * @throws When the URL is malformed or leads out of the session's artifacts directory.
+	 */
+	sessionFile(url: string): Promise<string | null>;
 	judge(): GuardJudge;
 	/** `text` with the configured secrets masked. Applied to the text as stored: once it is cut or reflowed a secret no longer matches. */
 	mask(text: string): string;
-	/** The answers the built-in `ask` form recorded in the session's branch, oldest first. */
+	/** The answers the built-in `ask` form recorded in the session's branch since the last `/clear`, oldest first. */
 	askConsents(): readonly AskConsent[];
-	/** The messages of the parent agent the session's IRC bridge recorded on the branch, oldest first. */
+	/** The messages of the parent agent the harness recorded on the session's branch since the last `/clear`, oldest first. */
 	parentRequests(): readonly ParentRequest[];
-	/** The plan the user approved last on the session's branch, as the plan review recorded it. */
+	/** The plan the user approved last on the session's branch, before a `/clear` too, as the plan review recorded it. */
 	approvedPlan(): PlanApproval | undefined;
 	/** The logical session; a new or switched session starts a new run. */
 	sessionId(): string;
 	/**
-	 * The session's messages that requests are read from, compaction notwithstanding (the branch history);
-	 * defaults to {@link messages}.
+	 * The session's messages that requests are read from, compaction notwithstanding (the branch history since the
+	 * last `/clear`); defaults to {@link messages}.
 	 */
 	requestMessages?(): readonly AgentMessage[];
 	/** Judges the call against the session's TTSR gate rules. */
 	gate?(call: ToolGuardCall, signal?: AbortSignal): Promise<GateVerdict>;
 }
 
-/** What a session's TTSR gate rules made of one tool call. */
+/** What a session's TTSR gate rules, or the harm judge, made of one tool call. */
 export interface GateVerdict {
-	/** False when no gate rule covers the call: the gates had no say in it. */
+	/** False when no gate rule covers the call, or the harm judge need not see it: they had no say in it. */
 	covered: boolean;
 	/** The refusal shown to the model in place of the call's result; undefined runs the call. */
 	refusal?: string;
@@ -330,30 +380,75 @@ export interface GateVerdict {
  * Whether a call can do harm the approval layer does not judge, so the judge should see it. A read is skipped only
  * when its tool only takes text for the user, the parent or the harness ({@link LOCAL_TEXT_TOOLS}), or keeps the call
  * on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL or a `git://` one, and no path it
- * could take names a web target (nor, for `read`, an image question or an MCP resource).
+ * could take names a web target or another host's share (nor, for `read`, an image question, a transcript or an MCP
+ * resource).
  * Every `bash` call is judged, a line of tool commands included: its persistent shell can redefine any name the
  * command uses (a function, an alias, `PATH`), run a trap before each
  * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
- * built-in write is skipped only when every path it names is plain ({@link isPlainPath}) and stays in the session; one that names none (an image
+ * built-in write is skipped only when every path it names is plain ({@link isPlainPath}), stays in the session, has no
+ * other hard link ({@link hasOtherNames}), is none of `operatorFiles` ({@link writesOperatorFile}) and stands for no
+ * other file ({@link PathRecoveringTool}); one that names none (an image
  * request to a provider, a notebook) is judged. An extension's write is always judged: its `approvalCacheTargets` are
  * approval-cache keys, no proof that its `execute()` touches nothing else.
  */
-export function needsJudgement(call: GuardedCall, cwd: string): boolean {
+export function needsJudgement(call: GuardedCall, cwd: string, host: Pick<ToolGuardHost, "operatorFiles">): boolean {
 	if (!call.extension && call.tier === "read") {
 		if (inTable(LOCAL_TEXT_TOOLS, call.toolName)) return call.toolName === "ask" && loadsRemotePicture(call.args);
 		if (inTable(LOCAL_READ_TOOLS, call.toolName)) {
 			return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args, cwd);
 		}
 	}
-	const writes = call.tier === "write" || (call.tier === "read" && inTable(FILE_WRITE_TOOLS, call.toolName));
-	if (writes && !call.extension) {
-		const targets = call.targets ?? [];
-		// The spelling is checked as written: a cache key is already resolved, one tool's way.
-		const written = call.paths ?? [];
-		if (targets.length === 0 || written.length === 0 || !written.every(isPlainPath)) return true;
-		return [...targets, ...written].some(target => !staysInside(target, cwd));
+	if (!couldSkipJudge(call) || !call.targets?.length || !call.files) return true;
+	const { workspace, session } = call.files;
+	return (
+		workspace.some(file => !staysInside(file, cwd)) ||
+		[...workspace, ...session].some(hasOtherNames) ||
+		// With no file there, which one the tool takes instead shows only when it searches; it never does for a session URL.
+		call.recoverable?.some(target => !SESSION_URL.test(target) && !fs.existsSync(resolveToCwd(target, cwd))) ||
+		writesOperatorFile([...workspace, ...session], host.operatorFiles)
+	);
+}
+
+/** The files a write goes to, as the tools resolve what it names. */
+interface WrittenFiles {
+	/** Those named by a path. */
+	workspace: readonly string[];
+	/** Those named by a {@link SESSION_URL}, inside the session's artifacts directory. */
+	session: readonly string[];
+}
+
+/**
+ * The files `call` writes; `undefined` when a session URL names none, or one outside the artifacts directory. The URL
+ * goes to the resolver the tools use: read any other way it could name another file (`local://a.md#x` is `a.md`).
+ */
+async function writtenFiles(
+	call: GuardedCall,
+	cwd: string,
+	sessionFile: ToolGuardHost["sessionFile"],
+): Promise<WrittenFiles | undefined> {
+	const workspace: string[] = [];
+	const session: string[] = [];
+	for (const target of new Set([...(call.targets ?? []), ...(call.paths ?? [])])) {
+		if (!SESSION_URL.test(target)) {
+			workspace.push(resolveToCwd(target, cwd));
+			continue;
+		}
+		const file = await sessionFile(target);
+		if (file === null) return undefined;
+		session.push(file);
 	}
-	return true;
+	return { workspace, session };
+}
+
+/**
+ * Whether `call` is a built-in write that names only plain paths ({@link isPlainPath}), going by its text alone. Only
+ * such a write may be looked up on disk before the judge answers: any other path could be on another host, and is
+ * judged whatever it resolves to. The spelling is checked as written: a cache key is already resolved, one tool's way.
+ */
+function couldSkipJudge(call: GuardedCall): boolean {
+	if (call.extension || !call.paths?.length) return false;
+	const writes = call.tier === "write" || (call.tier === "read" && inTable(FILE_WRITE_TOOLS, call.toolName));
+	return writes && call.paths.every(isPlainPath);
 }
 
 /**
@@ -365,9 +460,9 @@ function guardWaitsFor(call: GuardedCall): ((earlier: EarlierToolCall) => boolea
 	if (call.toolName === "read" && !call.extension && isRecord(call.args) && String(call.args.path).includes("?")) {
 		return earlier => earlier.effect !== "read";
 	}
-	if (call.tier !== "write" || (call.toolName === "bash" && !call.extension) || !call.targets?.length)
-		return undefined;
-	const relinks = fileOrder("write", call.targets);
+	if (!call.targets?.length) return undefined;
+	// One session file has many URLs, so a call that names one waits for every earlier write.
+	const relinks = fileOrder("write", call.targets.some(target => SESSION_URL.test(target)) ? undefined : call.targets);
 	return earlier => earlier.effect !== "read" && relinks(earlier);
 }
 
@@ -415,13 +510,48 @@ function isPlainPath(written: string): boolean {
 }
 
 /**
- * Whether a write to `target` stays in the session: a {@link SESSION_URL}, or a file inside `cwd` once symlinks
- * are followed, through the deepest existing ancestor for a file not yet there, and through no dangling symlink.
+ * Whether a write to `file` stays inside `cwd` once symlinks are followed, through the deepest existing ancestor for a
+ * file not yet there, and through no dangling symlink.
  */
-function staysInside(target: string, cwd: string): boolean {
-	if (SESSION_URL.test(target)) return true;
-	const file = resolveToCwd(target, cwd);
+function staysInside(file: string, cwd: string): boolean {
 	return pathIsWithin(cwd, file, { throughMissing: true }) && !followsDanglingLink(file);
+}
+
+/**
+ * Whether `file` exists and has more than one hard link. A write changes the file under all its names, and the others
+ * may be anywhere on the disk: an operator file, or one outside the working directory. A directory's link count says
+ * nothing of the kind. A file system that keeps no count reports 0 or 1, and its files pass.
+ */
+function hasOtherNames(file: string): boolean {
+	const stat = fs.statSync(file, { throwIfNoEntry: false });
+	return stat !== undefined && stat.isFile() && stat.nlink > 1;
+}
+
+/** The most symlinks {@link finalPath} follows by hand, as many as the kernel would. */
+const MAX_LINKS = 40;
+
+/** The file a write to `file` ends up in: symlinks followed, one whose target does not exist yet included. */
+function finalPath(file: string, links = MAX_LINKS): string {
+	const resolved = resolveEquivalentPath(file, { throughMissing: true });
+	for (let entry = resolved; ; entry = path.dirname(entry)) {
+		const stat = fs.lstatSync(entry, { throwIfNoEntry: false });
+		// What exists is resolved already, so a link met here leads nowhere yet.
+		if (stat?.isSymbolicLink() && links > 0) {
+			const target = path.resolve(path.dirname(entry), fs.readlinkSync(entry));
+			return finalPath(path.join(target, path.relative(entry, resolved)), links - 1);
+		}
+		if (stat || path.dirname(entry) === entry) return resolved;
+	}
+}
+
+/**
+ * Whether any of `files` is one of `operatorFiles`, which a write must not change unjudged: they turn the guard on
+ * or off, set its allowances and pick its judge. Letter case and Unicode form are ignored, since some file systems do.
+ */
+function writesOperatorFile(files: readonly string[], operatorFiles: () => readonly string[]): boolean {
+	const key = (file: string) => finalPath(file).normalize("NFC").toLowerCase();
+	const written = new Set(files.map(key));
+	return operatorFiles().some(file => written.has(key(file)));
 }
 
 /** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */
@@ -472,11 +602,17 @@ function clip(text: string, chars: number): string {
 
 /** The newest of `items` (oldest first) whose texts fit in `total` characters, each clipped to `each`; the newest
  * always fits. Only the items reached are rendered. */
-function newestFitting<T>(items: readonly T[], render: (item: T) => string, each: number, total: number): string[] {
+function newestFitting<T>(
+	items: readonly T[],
+	render: (item: T) => string,
+	each: number,
+	total: number,
+	cut: (text: string, chars: number) => string = clip,
+): string[] {
 	const kept: string[] = [];
 	let chars = 0;
 	for (let i = items.length - 1; i >= 0; i--) {
-		const text = clip(render(items[i]), each);
+		const text = cut(render(items[i]), each);
 		if (kept.length > 0 && chars + text.length > total) break;
 		kept.push(text);
 		chars += text.length;
@@ -503,17 +639,19 @@ function userRole(message: AgentMessage): message is Extract<AgentMessage, { rol
 	return message.role === "user";
 }
 
-/** Whether the harness or an MCP server put `message` in the session, rather than the user or a parent agent. */
-function isInjected(message: Extract<AgentMessage, { role: "user" }>): boolean {
-	return message.synthetic === true || message.mcpNotification === true;
-}
-
-/** What the user asked for in a steer a /btw side answer wrote; one that does not record it asks for nothing. */
-function btwSteerRequest(message: AgentMessage): string | undefined {
-	if (message.role !== "custom" || message.customType !== BTW_INJECT_MESSAGE_TYPE) return undefined;
-	if (message.attribution !== "user" || !isRecord(message.details)) return undefined;
-	const { request } = message.details;
-	return typeof request === "string" ? request : undefined;
+/**
+ * Whether the harness, an MCP server, a `/live` voice server or an extension put `message` in the session, rather than
+ * the user or a parent agent. An extension can give its message any type, details and attribution, but not drop the mark.
+ */
+function isInjected(message: AgentMessage): boolean {
+	if (message.role === "custom") return message.fromExtension === true;
+	if (!userRole(message)) return false;
+	return (
+		message.synthetic === true ||
+		message.mcpNotification === true ||
+		message.liveControl === true ||
+		message.fromExtension === true
+	);
 }
 
 /** One thing the session asked for: `text` renders it, masked. */
@@ -522,30 +660,57 @@ interface GuardRequest {
 	text(mask: Mask): string;
 }
 
+/** What the message's entry point says its sender typed ({@link TypedRequest}); undefined when nothing says so. */
+function typedRequest(message: AgentMessage): TypedRequest | undefined {
+	if (message.role === "user" || message.role === "developer") return message.typedRequest;
+	if (message.role !== "custom" || !isRecord(message.details)) return undefined;
+	switch (message.customType) {
+		// Anyone who holds the session can send these two types, so the type alone does not say a person typed one.
+		case SKILL_PROMPT_MESSAGE_TYPE:
+		case COLLAB_PROMPT_MESSAGE_TYPE: {
+			const { typedRequest: typed } = message.details;
+			return typed === true || typeof typed === "string" ? typed : undefined;
+		}
+		// The side answer wrote the steer; `request` is its mark, always the words the user asked with or sent.
+		case BTW_INJECT_MESSAGE_TYPE:
+			return typeof message.details.request === "string" ? message.details.request : undefined;
+		default:
+			return undefined;
+	}
+}
+
 /** `message` as a request of the user's; undefined when it is none. */
 function userRequest(message: AgentMessage): GuardRequest | undefined {
-	if (userRole(message) && isInjected(message)) return undefined;
-	if (!(operatorTitleText(message) ?? btwSteerRequest(message))) return undefined;
-	return {
-		timestamp: message.timestamp,
-		text: mask => {
-			if (userRole(message)) return maskedText(message.content, mask);
-			if (message.role !== "custom") return "";
-			const masked = {
-				...message,
-				content: maskedText(message.content, mask),
-				details: mapJsonStrings(message.details as SecretJson, mask),
-			};
-			return operatorTitleText(masked) ?? btwSteerRequest(masked) ?? "";
-		},
-	};
+	if (isInjected(message)) return undefined;
+	const typed = typedRequest(message);
+	// A parent agent may name a template too; its words are the assignment's, not the user's.
+	if (!typed || ((userRole(message) || message.role === "custom") && message.attribution !== "user")) return undefined;
+	if (typed !== true) return { timestamp: message.timestamp, text: mask => mask(typed) };
+	if (message.role === "custom") {
+		// A skill prompt shows as its draft, never the skill's own text.
+		if (!operatorTitleText(message)) return undefined;
+		return {
+			timestamp: message.timestamp,
+			text: mask =>
+				operatorTitleText({
+					...message,
+					content: maskedText(message.content, mask),
+					details: mapJsonStrings(message.details as SecretJson, mask),
+				}) ?? "",
+		};
+	}
+	if (message.role !== "user" && message.role !== "developer") return undefined;
+	if (!textFromContent(message.content)) return undefined;
+	return { timestamp: message.timestamp, text: mask => maskedText(message.content, mask) };
 }
 
 /**
- * What the session asked for, oldest first: the user's own messages and the /btw steers the user sent; in a session with none (a
- * subagent), the assignment and step prompts its parent sent, and `parentRequests`, the bridge's records of the
- * parent's later messages. Harness-injected messages never count, nor steers sent into a subagent's run: its request
- * budget notice is one, and an extension can shape a message like a parent's.
+ * What the session asked for, oldest first: the messages marked as typed by the user, only their typed words where a
+ * command, a template, an attachment or a hook wrote the rest, and the /btw steers the user sent. A message without
+ * the mark never counts ({@link TypedRequest}). In a session with none (a subagent), the assignment and step prompts
+ * its parent sent, and `parentRequests`, the harness's records of the parent's later messages. Harness-injected
+ * messages never count, nor steers sent into a subagent's run: its request budget notice is one, and an extension can shape a
+ * message like a parent's.
  */
 function sessionRequests(
 	messages: readonly AgentMessage[],
@@ -554,21 +719,29 @@ function sessionRequests(
 	const own = messages.flatMap(message => userRequest(message) ?? []);
 	if (own.length > 0) return own;
 	const assigned = messages.flatMap((message): GuardRequest[] => {
-		if (!userRole(message) || isInjected(message) || message.steering || !textFromContent(message.content)) return [];
-		return [{ timestamp: message.timestamp, text: mask => maskedText(message.content, mask) }];
+		if (!userRole(message) || message.attribution !== "agent" || isInjected(message) || message.steering) return [];
+		const typed = typedRequest(message);
+		const words = typeof typed === "string" ? typed : undefined;
+		if (!(words ?? textFromContent(message.content))) return [];
+		return [
+			{
+				timestamp: message.timestamp,
+				text: mask => (words === undefined ? maskedText(message.content, mask) : mask(words)),
+			},
+		];
 	});
 	const later = parentRequests.map(({ text, timestamp }) => ({ timestamp, text: (mask: Mask) => mask(text) }));
 	return [...assigned, ...later].sort((a, b) => a.timestamp - b.timestamp);
 }
 
-/** The requests the judge sees: {@link sessionRequests}, newest kept, each masked, then clipped. */
+/** The requests the judge sees: {@link sessionRequests}, newest kept, each masked, then cut to its start and end. */
 export function guardRequests(
 	messages: readonly AgentMessage[],
 	parentRequests: readonly ParentRequest[],
 	mask: Mask,
 ): string[] {
 	const requests = sessionRequests(messages, parentRequests);
-	return newestFitting(requests, request => request.text(mask), REQUEST_CHARS, REQUESTS_CHARS);
+	return newestFitting(requests, request => request.text(mask), TYPED_REQUEST_CHARS, REQUESTS_CHARS, clipHeadTail);
 }
 
 /**
@@ -585,16 +758,23 @@ export function guardConsents(consents: readonly AskConsent[], mask: Mask): stri
 		}
 		return parts.length > 0 ? [parts.join("; ")] : [];
 	});
-	return newestFitting(texts, text => text, CONSENT_CHARS, CONSENTS_CHARS);
+	return newestFitting(texts, text => text, CONSENT_CHARS, CONSENTS_CHARS, clipHeadTail);
 }
 
 function sessionEntry(message: AgentMessage, mask: Mask): string | undefined {
 	switch (message.role) {
 		case "user": {
 			if (isInjected(message)) return undefined;
+			const typed = typedRequest(message);
+			const sender = message.attribution === "user" ? "user" : "agent message";
 			const text = maskedText(message.content, mask);
-			if (!text) return undefined;
-			return `${message.attribution === "user" ? "user" : "agent message"}: ${clip(text, SESSION_USER_CHARS)}`;
+			// A parent agent's message has no typed words to tell apart: it is the assignment, or a template it named.
+			if (typed === true || (typed === undefined && message.attribution === "agent"))
+				return text ? `${sender}: ${clipHeadTail(text, SESSION_USER_CHARS)}` : undefined;
+			const lines = typed ? [`${sender}: ${clipHeadTail(mask(typed), SESSION_USER_CHARS)}`] : [];
+			// Quoted on one line, so nothing in it can pass for a line of its own.
+			if (text) lines.push(`${UNTYPED_LABEL}: ${JSON.stringify(clip(text, SESSION_UNTYPED_CHARS))}`);
+			return lines.length > 0 ? lines.join("\n") : undefined;
 		}
 		case "assistant": {
 			const calls = message.content.filter(block => block.type === "toolCall");
@@ -685,22 +865,28 @@ export class ToolGuard {
 	 * arguments that run, read for local checks; the judge is shown `judgmentArgs` (secrets masked) when given.
 	 */
 	async check(toolCall: ToolGuardCall, signal?: AbortSignal): Promise<string | undefined> {
-		const { tool, args, tier, judgmentArgs = args } = toolCall;
+		const screens = !toolCall.prompted && toolGuardEnabled(this.#host.settings);
+		// Rule gates look the call's files up on disk. On Windows that can contact another host, which only a call the
+		// harm judge allowed may do ({@link lookupContactsHost}), so there it answers first.
+		const screenedFirst = screens && process.platform === "win32" ? await this.#screen(toolCall, signal) : undefined;
+		if (screenedFirst?.refusal !== undefined) return screenedFirst.refusal;
 		// Rule gates never consult the judge breaker below: a failing judge must not open them.
 		const gate = await this.#host.gate?.(toolCall, signal);
 		if (gate?.refusal !== undefined) {
-			logger.warn("tool guard: a rule gate refused a call", { tool: tool.name });
+			logger.warn("tool guard: a rule gate refused a call", { tool: toolCall.tool.name });
 			this.#countRefusal(toolCall);
 			return gate.refusal;
 		}
-		// An allowed call ends a run of refusals, except a read-tier call no gate covers: nothing could
-		// have refused it.
-		const endsRefusals = tier !== "read" || gate?.covered === true;
-		const settings = this.#host.settings;
-		if (toolCall.prompted || !toolGuardEnabled(settings)) {
-			if (endsRefusals) this.#endRefusals(toolCall);
-			return undefined;
-		}
+		const screened = screenedFirst ?? (screens ? await this.#screen(toolCall, signal) : undefined);
+		if (screened?.refusal !== undefined) return screened.refusal;
+		// An allowed call ends a run of refusals, except a read-tier call neither covers: nothing could have refused it.
+		if (toolCall.tier !== "read" || gate?.covered || screened?.covered) this.#endRefusals(toolCall);
+		return undefined;
+	}
+
+	/** Asks the harm judge about a call that can do harm; any other is not covered. Counts a refusal. */
+	async #screen(toolCall: ToolGuardCall, signal: AbortSignal | undefined): Promise<GateVerdict> {
+		const { tool, args, tier, judgmentArgs = args } = toolCall;
 		const pathsOf = (): readonly string[] | undefined => {
 			try {
 				if (tool.approvalTargets) return tool.approvalTargets(args);
@@ -722,29 +908,31 @@ export class ToolGuard {
 			tier,
 			args,
 			judgmentArgs,
-			targets: targetsOf(),
 			paths: pathsOf(),
 			// SDK-adapted built-ins (`generate_image`) keep built-in provenance; only a real extension tool loses the exemptions.
 			extension: isExtensionTool(tool),
 		};
+		const resolvesTargets = couldSkipJudge(call);
+		if (resolvesTargets) {
+			call.targets = targetsOf();
+			if (recoversPaths(tool)) call.recoverable = tool.recoverableTargets(args);
+		}
 		// Targets and links are read as the batch's earlier calls that can change them leave them.
 		const observed = guardWaitsFor(call);
 		const waited = observed && toolCall.earlier?.(observed);
 		if (waited) {
 			await waited;
-			call.targets = targetsOf();
+			if (resolvesTargets) call.targets = targetsOf();
 		}
 		const cwd = this.#host.cwd();
 		let judged: boolean;
 		try {
-			judged = needsJudgement(call, cwd);
+			if (resolvesTargets) call.files = await writtenFiles(call, cwd, url => this.#host.sessionFile(url));
+			judged = needsJudgement(call, cwd, { operatorFiles: () => this.#host.operatorFiles() });
 		} catch {
 			judged = true; // a target that cannot be resolved is judged
 		}
-		if (!judged) {
-			if (endsRefusals) this.#endRefusals(toolCall);
-			return undefined;
-		}
+		if (!judged) return { covered: false };
 		const messages = this.#host.messages();
 		const requestMessages = this.#requestMessages();
 		// The judge must read the whole call: one too long to show it is not let through on a prefix. It counts as
@@ -755,18 +943,14 @@ export class ToolGuard {
 		if (argumentChars > CALL_CHARS) {
 			if (this.#breakerOpen() || this.#host.judge().available?.() === false) {
 				logger.debug("tool guard: no judge, long call allowed", { tool: tool.name, chars: argumentChars });
-				this.#endRefusals(toolCall);
-				return undefined;
+				return { covered: true };
 			}
 			logger.warn("tool guard refused a call too long to judge", { tool: tool.name, chars: argumentChars });
 			this.#countRefusal(toolCall);
-			return prompt.render(tooLongTemplate, { chars: argumentChars, limit: CALL_CHARS });
+			return { covered: true, refusal: prompt.render(tooLongTemplate, { chars: argumentChars, limit: CALL_CHARS }) };
 		}
 		const verdict = await this.#judge(call, argumentsShown, messages, requestMessages, cwd, signal);
-		if (!verdict) {
-			this.#endRefusals(toolCall);
-			return undefined;
-		}
+		if (!verdict) return { covered: true };
 		this.#countRefusal(toolCall);
 		logger.warn("tool guard refused a call", {
 			tool: tool.name,
@@ -774,12 +958,15 @@ export class ToolGuard {
 			riskProbability: verdict.riskProbability,
 			askedProbability: verdict.askedProbability,
 		});
-		return prompt.render(refusedTemplate, {
-			risk: verdict.risk,
-			reason: verdict.reason,
-			riskProbability: verdict.riskProbability.toFixed(2),
-			askedProbability: verdict.askedProbability.toFixed(2),
-		});
+		return {
+			covered: true,
+			refusal: prompt.render(refusedTemplate, {
+				risk: verdict.risk,
+				reason: verdict.reason,
+				riskProbability: verdict.riskProbability.toFixed(2),
+				askedProbability: verdict.askedProbability.toFixed(2),
+			}),
+		};
 	}
 
 	/** The messages requests are read from: compaction drops requests from the context, not from the session. */

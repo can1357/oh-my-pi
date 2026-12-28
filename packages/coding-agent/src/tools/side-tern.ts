@@ -12,10 +12,12 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { $env, ptree } from "@oh-my-pi/pi-utils";
+import type { Settings } from "../config/settings";
 import { parseCommandArgs } from "../utils/command-args";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey } from "./approval-targets";
 import { resolveTernPane } from "./browser/tern/kind";
+import { guardedCwdOf } from "./settings";
 import { truncateHead, truncateTail } from "./streaming-output";
 import { ToolError } from "./tool-errors";
 
@@ -120,7 +122,7 @@ export function parseSideTernCommand(text: string, actions: boolean): string[] {
  * Files and folders an allowed command names, as `read` keys them, so restricted folders and cached approvals
  * cover them: `capture` can read what `open` put on screen.
  */
-export function sideTernApprovalTargets(text: string, cwd: string): string[] {
+export function sideTernApprovalTargets(text: string, cwd: string, guardedCwd?: string): string[] {
 	let args: string[];
 	try {
 		args = parseSideTernCommand(text, true);
@@ -133,10 +135,11 @@ export function sideTernApprovalTargets(text: string, cwd: string): string[] {
 	for (let index = 1; index < args.length; index++) {
 		const arg = args[index]!;
 		if (arg === "--cwd") {
-			const key = approvalTargetKey(cwd, args[++index]!);
-			targets.push(key && approvalDirectoryKey(key));
+			const key = approvalTargetKey(cwd, args[++index]!, guardedCwd);
+			targets.push(key && approvalDirectoryKey(key, guardedCwd));
 		} else if (arg === "--split") index++;
-		else if (opens && !arg.startsWith("-")) targets.push(approvalTargetKey(cwd, arg.replace(/(:\d+){1,2}$/, "")));
+		else if (opens && !arg.startsWith("-"))
+			targets.push(approvalTargetKey(cwd, arg.replace(/(:\d+){1,2}$/, ""), guardedCwd));
 	}
 	return targets.filter(target => target !== undefined);
 }
@@ -151,6 +154,7 @@ export function sideTernExe(): string | undefined {
 /** The side turn's Tern tool, or undefined outside a Tern pane; `actions` allows the commands that add blocks. */
 export function createSideTernTool(
 	getCwd: () => string,
+	settings: Settings,
 	actions: boolean,
 ): AgentTool<typeof sideTernSchema> | undefined {
 	const exe = sideTernExe();
@@ -165,7 +169,7 @@ export function createSideTernTool(
 		approval: "read",
 		approvalCacheTargets: args =>
 			args && typeof args === "object" && "command" in args
-				? sideTernApprovalTargets(String(args.command), getCwd())
+				? sideTernApprovalTargets(String(args.command), getCwd(), guardedCwdOf(settings, getCwd()))
 				: undefined,
 		async execute(_id, { command }, signal) {
 			const args = parseSideTernCommand(command, actions);

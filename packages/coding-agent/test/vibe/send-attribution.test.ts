@@ -57,7 +57,10 @@ describe("vibe_send attribution", () => {
 			const outcome = await registry.send(parent, { session: spawned.id, message: "new constraint" });
 			if (isStreaming) {
 				expect(outcome).toEqual({ id: spawned.id, mode: "steered" });
-				expect(steer).toHaveBeenCalledWith("new constraint", undefined, { attribution: "agent" });
+				expect(steer).toHaveBeenCalledWith("new constraint", undefined, {
+					attribution: "agent",
+					parentRequest: true,
+				});
 			} else {
 				expect(outcome.mode).toBe("turn");
 				expect((await followUp.promise).message).toBe("new constraint");

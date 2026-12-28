@@ -12,7 +12,7 @@ import { waitFor } from "./helpers/throttled-host";
 afterEach(cleanupCollab);
 
 interface CapturedPrompt {
-	details?: { from?: string };
+	details?: { from?: string; typedRequest?: string | true };
 	options?: { streamingBehavior?: string; queueChipText?: string };
 }
 
@@ -36,7 +36,10 @@ it("registers the steer as a queued message and reports it to guests via state",
 	guest.socket.send({ t: "prompt", text: "steer the host" });
 	await waitFor(() => prompts.length > 0, "the host never prompted the session");
 	expect(prompts).toEqual([
-		{ details: { from: "writer" }, options: { streamingBehavior: "steer", queueChipText: "steer the host" } },
+		{
+			details: { from: "writer", typedRequest: true },
+			options: { streamingBehavior: "steer", queueChipText: "steer the host" },
+		},
 	]);
 	// The queued steer must reach guests through state.queuedMessageCount — that
 	// field drives the web composer's "queued ×N" badge.

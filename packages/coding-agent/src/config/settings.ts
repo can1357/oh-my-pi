@@ -24,6 +24,7 @@ import {
 	getLastChangelogVersionPath,
 	getProjectDir,
 	getProjectAgentDir,
+	isProjectTrusted,
 	isEnoent,
 	isRecord,
 	logger,
@@ -2105,9 +2106,9 @@ export class Settings {
 		return this.#persist;
 	}
 
-	/** Resolved absolute paths of the config overlays supplied to this instance. */
+	/** Resolved absolute paths of the config overlays this instance reads; an {@link overlay} reads its parent's. */
 	getConfigFiles(): readonly string[] {
-		return [...this.#configFiles];
+		return this.#parent ? this.#parent.getConfigFiles() : [...this.#configFiles];
 	}
 
 	/**
@@ -3137,6 +3138,16 @@ export class Settings {
 		options: { rejectNewWarnings?: boolean; cwd?: string } = {},
 	): Promise<ProjectSettingsDiscovery> {
 		const cwd = options.cwd ?? this.#cwd;
+		if (!isProjectTrusted()) {
+			return {
+				cwd,
+				quarantineInvalid,
+				items: [],
+				nativeModelRoles: undefined,
+				fileSettings: {},
+				warningsSeen: this.#projectSettingsWarningsSeen,
+			};
+		}
 		// Resolve once: capability discovery, fs-cache invalidation, and the
 		// warning prefix below must all derive from the same absolute scope so
 		// relative cwds (e.g. ".") produce absolute provider paths that match.

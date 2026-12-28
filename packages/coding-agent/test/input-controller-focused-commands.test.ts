@@ -95,7 +95,7 @@ describe("focused subagent view slash commands", () => {
 		["/jobs", "handleJobsCommand", [{ full: false }]],
 		["/jobs full", "handleJobsCommand", [{ full: true }]],
 		["/export out.html", "handleExportCommand", ["/export out.html"]],
-		["/btw what is it doing?", "handleBtwCommand", ["what is it doing?", undefined]],
+		["/btw what is it doing?", "handleBtwCommand", ["what is it doing?", undefined, undefined, true]],
 		["/models", "showModelSelector", []],
 	] as const)("runs %p from the focused view instead of steering the agent", async (text, handler, args) => {
 		const t = await submitFocused(text);
@@ -149,6 +149,7 @@ describe("focused subagent view slash commands", () => {
 			"Report. Focus: the migration",
 			undefined,
 			"/sitrep the migration",
+			"/sitrep the migration",
 		);
 		expect(t.editor.text()).toBe("");
 
@@ -162,7 +163,12 @@ describe("focused subagent view slash commands", () => {
 	it("sets the focused agent's thinking level with /effort, leaving the main session alone", async () => {
 		const t = createFocused(
 			{
-				model: { provider: "anthropic", id: "claude-sonnet", reasoning: true },
+				model: {
+					provider: "anthropic",
+					id: "claude-sonnet",
+					reasoning: true,
+					thinking: { efforts: ["low", "medium", "high"] },
+				},
 				getAvailableEffortSelectors: () => ["off", "auto", "low", "medium", "high"],
 				setThinkingLevel: vi.fn(),
 			},

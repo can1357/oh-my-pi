@@ -40,6 +40,7 @@ import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
 import type { RequestTrace } from "../session/request-trace";
+import type { TypedRequest } from "../session/typed-request";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
 import type { CompactMode, ShakeMode } from "../session/compaction";
@@ -110,6 +111,8 @@ export type CompactionQueuedMessage = {
 	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	/** See `PromptOptions.typedRequest`. */
+	typedRequest?: string | true;
 };
 
 /**
@@ -147,6 +150,10 @@ export type SubmittedUserInput = {
 	streamingBehavior?: "steer" | "followUp";
 	/** Prompts sent after this one, in order, as the session prompt's `followUps`. */
 	followUps?: PromptFollowUp[];
+	/** An extension wrote the text (a loop prompt, plan feedback). See `PromptOptions.fromExtension`. */
+	fromExtension?: boolean;
+	/** What of the text the user typed. See `PromptOptions.typedRequest`. */
+	typedRequest?: string | true;
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
 	cancelled: boolean;
@@ -877,7 +884,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; typedRequest?: string | true },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -928,6 +935,8 @@ export interface InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
+			fromExtension?: boolean;
+			typedRequest?: string | true;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
@@ -1169,10 +1178,19 @@ export interface InteractiveModeContext {
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		typedRequest?: TypedRequest,
 	): Promise<void>;
-	/** `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`. */
-	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;
-	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean>;
+	/**
+	 * `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`;
+	 * `typedRequest` is what of the question the user typed (`PromptOptions.typedRequest`).
+	 */
+	handleBtwCommand(
+		question: string,
+		images?: ImageContent[],
+		title?: string,
+		typedRequest?: TypedRequest,
+	): Promise<boolean>;
+	handleTanCommand(work: string, images?: ImageContent[], typedRequest?: TypedRequest): Promise<boolean>;
 	hasActiveBtw(): boolean;
 	handleBtwEscape(): boolean;
 	/** Whether an ask waits above the composer: a plain message sent then skips it, or with `interruptMode: wait` stays queued until it ends. */
@@ -1186,7 +1204,7 @@ export interface InteractiveModeContext {
 	/** The composer talks to a `/btw` note (Tern): plain drafts go to its topic as follow-ups. */
 	readonly isBtwFocused: boolean;
 	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
-	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
+	submitBtwFollowUp(question: string, images?: ImageContent[], typedRequest?: TypedRequest): Promise<boolean>;
 	/** Optimistically stages a mid-turn aside card immediately on Enter while allowing double-Enter bypass. */
 	stageBtwAside?(message: BtwSpanMessage): BtwAsideStage | undefined;
 	/** Answers a message sent while main works in its run's /btw side conversation; false when none took it. */
@@ -1220,6 +1238,7 @@ export interface InteractiveModeContext {
 		leafId: string,
 		sessionId: string,
 		images?: ImageContent[],
+		typedRequest?: TypedRequest,
 	): Promise<void>;
 	handleOmfgCommand(complaint: string): Promise<void>;
 	hasActiveOmfg(): boolean;
@@ -1252,28 +1271,28 @@ export interface InteractiveModeContext {
 	toggleThinkingBlockVisibility(): void;
 	handlePlanModeCommand(
 		initialPrompt?: string,
-		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "typedRequest">,
 	): Promise<boolean>;
 	handleVibeModeCommand(
 		initialPrompt?: string,
-		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "typedRequest">,
 	): Promise<boolean>;
 	handlePreciseModeCommand(
 		initialPrompt?: string,
-		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "typedRequest">,
 	): Promise<boolean>;
 	handleGoalModeCommand(
 		rest?: string,
-		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "typedRequest">,
 	): Promise<boolean>;
 	handleGuidedGoalCommand(
 		rest?: string,
-		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
+		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "typedRequest">,
 	): Promise<boolean>;
 	/** True while `/guided-goal` is interviewing the user and no goal record exists yet. */
 	isGuidedGoalInterviewActive(): boolean;
-	handleLoopCommand(args?: string): Promise<string | undefined>;
-	setLoopPrompt(prompt: string): void;
+	handleLoopCommand(args?: string, typedRequest?: TypedRequest): Promise<string | undefined>;
+	setLoopPrompt(prompt: string, options?: Pick<SubmittedUserInput, "fromExtension" | "typedRequest">): void;
 	armLoopAutoSubmit(): void;
 	disableLoopMode(message?: string): void;
 	cancelGoalContinuation(): void;

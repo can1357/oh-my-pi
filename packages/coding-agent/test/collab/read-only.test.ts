@@ -12,9 +12,9 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { defer, hostContext, joinRawGuest, joinWelcomed, RELAY_URL, runDeferred } from "../helpers/tcodingagen21";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
-const prompts: { from?: string }[] = [];
+const prompts: { from?: string; typedRequest?: string | true }[] = [];
 const counts = { aborts: 0, resumes: 0 };
-let prompted = Promise.withResolvers<{ from?: string }>();
+let prompted = Promise.withResolvers<{ from?: string; typedRequest?: string | true }>();
 let host: CollabHost;
 
 beforeAll(async () => {
@@ -22,7 +22,7 @@ beforeAll(async () => {
 	host = new CollabHost(
 		hostContext({
 			session: {
-				promptCustomMessage: async (message: { details?: { from?: string } }) => {
+				promptCustomMessage: async (message: { details?: { from?: string; typedRequest?: string | true } }) => {
 					prompts.push(message.details ?? {});
 					prompted.resolve(message.details ?? {});
 				},
@@ -83,7 +83,7 @@ describe("collab read-only links", () => {
 		const guest = await joinRawGuest(host.link, { name: "writer" });
 		expect((await guest.expect("welcome")).readOnly).toBeUndefined();
 		guest.send({ t: "prompt", text: "real prompt" });
-		expect(await prompted.promise).toEqual({ from: "writer" });
+		expect(await prompted.promise).toEqual({ from: "writer", typedRequest: true });
 		expect(prompts).toHaveLength(1);
 		expect(host.participants.find(p => p.name === "writer")?.readOnly).toBeUndefined();
 	});

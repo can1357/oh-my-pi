@@ -36,6 +36,7 @@ import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
 import { cfgTaskDisabledAgents } from "../task/settings";
+import { guardedCwdOf } from "./settings";
 
 const findSchema = type({
 	"path?": "string",
@@ -153,6 +154,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				// under an explicit base (`dir/*.ts`) stays inside the folder's own entries.
 				return globPattern === "" || globPattern.includes("**");
 			},
+			guardedCwdOf(this.session.settings, this.session.cwd),
 		);
 	};
 	/** The paths the search can look at, `pattern` joined to `path`, as {@link openedPaths} names them. */

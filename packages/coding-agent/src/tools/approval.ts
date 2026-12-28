@@ -40,14 +40,14 @@ import {
 	approvalCacheKeyForPath,
 	approvalGrantKey,
 } from "./approval-cache";
-import { cfgToolsApproval, cfgToolsApprovalMode, cfgToolsRestrictedFolders } from "./settings";
+import { cfgToolsApproval, cfgToolsApprovalMode, cfgToolsRestrictedFolders, guardedCwdOf } from "./settings";
 import {
 	approvalFolderListing,
 	type ApprovalFolderListing,
 	approvalTargetNamesFile,
 	approvalTreeSearchFolderKey,
 } from "./approval-targets";
-import { expandTilde, resolveToCwd } from "./path-utils";
+import { expandTilde, lookupWaitsForGuard, resolveToCwd, uncHost } from "./path-utils";
 
 export type { ToolApproval, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
 
@@ -383,6 +383,8 @@ export interface ApprovalRestrictions {
 	 * argument, resolved against it), and relative configured folders resolve against it.
 	 */
 	cwd?: string;
+	/** `cwd` while the tool guard is on: see {@link lookupWaitsForGuard}. */
+	guardedCwd?: string;
 }
 
 /** The restrictions `settings` configure for calls running in `cwd`; `undefined` when none are. */
@@ -393,7 +395,9 @@ export function approvalRestrictions(
 	if (!settings) return undefined;
 	const restrictedFolders = cfgToolsRestrictedFolders.get(settings);
 	if (restrictedFolders.length === 0) return undefined;
-	return cwd === undefined ? { restrictedFolders } : { restrictedFolders, cwd };
+	return cwd === undefined
+		? { restrictedFolders }
+		: { restrictedFolders, cwd, guardedCwd: guardedCwdOf(settings, cwd) };
 }
 
 /**
@@ -565,7 +569,7 @@ function isWithinFolder(root: string, candidate: string): boolean {
 function restrictionSubjects(
 	tool: ApprovalSubject,
 	args: unknown,
-	cwd: string | undefined,
+	{ cwd, guardedCwd }: ApprovalRestrictions,
 ): { path: string; recursive: boolean }[] {
 	const targets = approvalCacheTargets(tool, args);
 	if (targets.length > 0) {
@@ -575,14 +579,14 @@ function restrictionSubjects(
 			const subject = treeFolder ?? target;
 			// Re-keyed: the path resolves symlinks and drops a directory key's trailing separator.
 			if (path.isAbsolute(subject)) {
-				subjects.push({ path: approvalCacheKeyForPath(subject), recursive: treeFolder !== undefined });
+				subjects.push({ path: approvalCacheKeyForPath(subject, guardedCwd), recursive: treeFolder !== undefined });
 			}
 		}
 		return subjects;
 	}
 	const subjects = (tool.approvalRestrictionPaths?.(args) ?? [])
 		.filter(target => path.isAbsolute(target))
-		.map(target => ({ path: approvalCacheKeyForPath(target), recursive: false }));
+		.map(target => ({ path: approvalCacheKeyForPath(target, guardedCwd), recursive: false }));
 	if (cwd === undefined) return subjects;
 	let workingDirectory = cwd;
 	const requested = isRecord(args) ? args.cwd : undefined;
@@ -593,7 +597,7 @@ function restrictionSubjects(
 			// An internal-URL working directory is no local folder; the session's still applies.
 		}
 	}
-	subjects.push({ path: approvalCacheKeyForPath(workingDirectory), recursive: false });
+	subjects.push({ path: approvalCacheKeyForPath(workingDirectory, guardedCwd), recursive: false });
 	return subjects;
 }
 
@@ -602,7 +606,8 @@ function restrictionSubjects(
  * none. A restricted folder covers itself and everything below it; a recursive search rooted above
  * one reads into it, so it is covered too. Configured folders expand `~` and resolve relative to the
  * call's working directory; they are compared like grant keys, so a symlink or a differently cased
- * Windows path names the same folder and `/a/foo` never covers `/a/foobar`.
+ * Windows path names the same folder and `/a/foo` never covers `/a/foobar`. While the tool guard is
+ * on, a path on another host is not looked up: any folder restricted on that host covers it.
  */
 export function restrictedFolderReason(
 	tool: ApprovalSubject,
@@ -619,8 +624,13 @@ export function restrictedFolderReason(
 		folders.push({ key: approvalCacheKeyForPath(label), label });
 	}
 	if (folders.length === 0) return undefined;
-	for (const subject of restrictionSubjects(tool, args, restrictions.cwd)) {
+	for (const subject of restrictionSubjects(tool, args, restrictions)) {
+		// Keyed as written, without a lookup: a link or short name on that host could still lead into the folder.
+		const unresolved = lookupWaitsForGuard(subject.path, restrictions.guardedCwd);
 		for (const { key, label } of folders) {
+			if (unresolved && uncHost(key) === uncHost(subject.path)) {
+				return `Restricted folder: ${sanitizeText(shortenPath(label))}`;
+			}
 			if (isWithinFolder(key, subject.path) || (subject.recursive && isWithinFolder(subject.path, key))) {
 				return `Restricted folder: ${sanitizeText(shortenPath(label))}`;
 			}
@@ -888,6 +898,7 @@ function approvalGrantChoices(
 	tool: ApprovalSubject,
 	args: unknown,
 	folder: { key: string; label: string } | undefined,
+	guardedCwd: string | undefined,
 ): ExtensionApprovalGrant[] {
 	const grants: ExtensionApprovalGrant[] = [];
 	if (folder) {
@@ -899,7 +910,7 @@ function approvalGrantChoices(
 	}
 	const targets = approvalCacheTargets(tool, args);
 	if (targets.some(target => target !== folder?.key)) {
-		const files = targets.every(approvalTargetNamesFile);
+		const files = targets.every(target => approvalTargetNamesFile(target, guardedCwd));
 		grants.push({
 			scope: "target",
 			label: files ? "Approve File" : "Approve",
@@ -914,7 +925,8 @@ function approvalGrantChoices(
  * with the details summarized to a row, so the composer beneath a dialog keeps its room. `appendix`
  * lines follow the prompt on both. With a `sessionSubject` it offers to approve that subject for the
  * rest of the session; with `grants`, the `always-ask-cached` grants the call can record, and the
- * prompt lists the folder a directory grant would cover. `sanitizeText` redacts both renderings
+ * prompt lists the folder a directory grant would cover, unless its lookup must wait for the tool
+ * guard (`guardedCwd`, see {@link lookupWaitsForGuard}). `sanitizeText` redacts both renderings
  * (named secrets), before the prompt reaches a dialog, an extension or a listing.
  */
 export async function buildApprovalPrompt(
@@ -925,6 +937,7 @@ export async function buildApprovalPrompt(
 		appendix?: readonly string[];
 		sessionSubject?: string;
 		grants?: boolean;
+		guardedCwd?: string;
 		sanitizeText?: (text: string) => string;
 	} = {},
 ): Promise<ExtensionApprovalPrompt> {
@@ -933,9 +946,11 @@ export async function buildApprovalPrompt(
 	const details = approvalDetails(tool, args);
 	const session = sessionSubject === undefined ? undefined : `Approve ${sessionSubject} for this session`;
 	const folder = options.grants ? approvalFolderCandidate(tool, args) : undefined;
-	const grants = options.grants ? approvalGrantChoices(tool, args, folder) : [];
+	const grants = options.grants ? approvalGrantChoices(tool, args, folder, options.guardedCwd) : [];
 	// A directory answer names what it covers: the folder's own entries, listed in the prompt.
-	const listing = folder ? await approvalFolderListing(folder.key, APPROVAL_FOLDER_FULL_LISTING) : undefined;
+	const listing = folder
+		? await approvalFolderListing(folder.key, APPROVAL_FOLDER_FULL_LISTING, options.guardedCwd)
+		: undefined;
 	const folderBlock = approvalFolderPromptBlock(folder?.label, listing, APPROVAL_FOLDER_FULL_LISTING);
 	const full = [...header, ...details, ...(folderBlock ? [folderBlock] : []), ...appendix].join("\n");
 	const summary = approvalSummary(details);
@@ -1234,6 +1249,7 @@ export async function requestApproval(
 		appendix?: readonly string[];
 		sessionSubject?: string;
 		grants?: boolean;
+		guardedCwd?: string;
 		sanitizeText?: (text: string) => string;
 		signal?: AbortSignal;
 		broker: ({ broker: ApprovalBroker } & Pick<ApprovalRequestOptions, "subject" | "answerable">) | null;

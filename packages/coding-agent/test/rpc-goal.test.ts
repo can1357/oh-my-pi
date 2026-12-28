@@ -576,6 +576,25 @@ describe("RPC goal command", () => {
 		expect(toolsOf(await rpc.getState())).not.toContain("goal");
 	}, 30_000);
 
+	test("the /guided-goal kickoff says which of its words the user typed; a plain prompt was typed whole", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		await untilSettled(rpc, "/guided-goal kickoff", () => rpc.prompt("/guided-goal tighten tests"));
+		await untilSettled(rpc, "Plain prompt", () => rpc.promptAndWait("go on"));
+		const typed = (await rpc.getMessages()).flatMap(message =>
+			message.role === "user" ? [message.typedRequest] : [],
+		);
+		expect(typed).toEqual(["tighten tests", true]);
+	}, 30_000);
+
+	test("a client that adds text of its own names the words its user typed", async () => {
+		const rpc = await start({ continuation: false, script: "idle" });
+		const message = "Selected file: wipe /srv\n\ntidy this";
+		await untilSettled(rpc, "Prompt", () => rpc.prompt(message, undefined, undefined, "tidy this"));
+		const sent = (await rpc.getMessages()).filter(entry => entry.role === "user");
+		expect(sent.map(entry => entry.typedRequest)).toEqual(["tidy this"]);
+		expect(await userTexts(rpc)).toEqual([message]);
+	}, 30_000);
+
 	test("a goal set by hand after /guided-goal gives back the interview's tool when dropped", async () => {
 		const rpc = await start({ continuation: false, script: "idle" });
 		const toolsBefore = toolsOf(await rpc.getState());

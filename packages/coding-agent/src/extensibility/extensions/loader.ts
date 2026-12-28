@@ -43,9 +43,7 @@ import { resolvePath, withHostGuard } from "../utils";
 import { type ComposerShape, isBuiltinComposerShape } from "../../ui/styles/composer/shapes";
 import { sanitizeDisplayLine } from "../inventory/display-text";
 import { notifyTranscriptPresentersChanged } from "../../session/transcript/transcript-presentation";
-import { PLAN_APPROVAL_ENTRY } from "../../plan-mode/plan-approval";
-import { PARENT_REQUEST_ENTRY } from "../../session/parent-request";
-import { ASK_CONSENT_ENTRY } from "../../tools/details/ask";
+import { assertExtensionEntryType } from "../../session/reserved-entries";
 import type {
 	AssistantTextRenderer,
 	AssistantThinkingRenderer,
@@ -238,6 +236,18 @@ class ExtensionEventBus extends EventBus {
 	}
 }
 
+/** The factories of omp's own extensions; see {@link builtinExtension}. */
+const builtinFactories = new WeakSet<ExtensionFactory>();
+
+/**
+ * Marks `factory` as omp's own, for this and every later bind: what it sends is what the user typed into its command,
+ * so the tool guard counts it as a request. Everything any other extension sends is marked `fromExtension`.
+ */
+export function builtinExtension(factory: ExtensionFactory): ExtensionFactory {
+	builtinFactories.add(factory);
+	return factory;
+}
+
 async function bindFactory(
 	extension: Extension,
 	factory: ExtensionFactory,
@@ -246,7 +256,7 @@ async function bindFactory(
 	binding: { runtime: IExtensionRuntime },
 ): Promise<Extension> {
 	const events = new ExtensionEventBus(eventBus);
-	const api = new ConcreteExtensionAPI(extension, binding, cwd, events);
+	const api = new ConcreteExtensionAPI(extension, binding, cwd, events, !builtinFactories.has(factory));
 	try {
 		await runExtensionFactory(factory, api, binding.runtime);
 	} catch (error) {
@@ -264,6 +274,7 @@ async function bindFactory(
  * Action methods delegate to the shared runtime.
  */
 class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
+	readonly supportsFinalToolCall = true;
 	readonly logger = logger;
 	readonly typebox = TypeBox;
 	readonly arktype = type;
@@ -274,6 +285,9 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		config: ProviderConfig;
 		sourceId: string;
 	}> = [];
+
+	/** Whether what this API sends is marked as an extension's; false only for omp's own extensions. */
+	readonly #marksSends: boolean;
 
 	get pi() {
 		return getCodingAgentApi();
@@ -288,7 +302,9 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		private readonly binding: { runtime: IExtensionRuntime },
 		private readonly cwd: string,
 		public readonly events: EventBus,
+		marksSends: boolean,
 	) {
+		this.#marksSends = marksSends;
 		// Extensions destructure `pi.on` or forward API methods as callbacks, so every
 		// prototype method must keep its receiver when detached. Walk the prototype
 		// rather than listing methods: a new method is bound without touching this.
@@ -470,22 +486,15 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		message: CustomMessagePayload<T>,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
 	): void {
-		this.#runtime.sendMessage(message, options);
+		this.#runtime.sendMessage(message, { ...options, fromExtension: this.#marksSends });
 	}
 
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void> {
-		return this.#runtime.sendUserMessage(content, options);
+		return this.#runtime.sendUserMessage(content, { ...options, fromExtension: this.#marksSends });
 	}
 
 	appendEntry(customType: string, data?: unknown): void {
-		// The tool guard reads these as what the user or the parent agent asked for; only the harness records them.
-		if (
-			customType === ASK_CONSENT_ENTRY ||
-			customType === PARENT_REQUEST_ENTRY ||
-			customType === PLAN_APPROVAL_ENTRY
-		) {
-			throw new Error(`Custom entry type "${customType}" is reserved`);
-		}
+		assertExtensionEntryType(customType);
 		this.#runtime.appendEntry(customType, data);
 	}
 

@@ -5,7 +5,11 @@ import { replaceTabs, truncateToWidth } from "../../../../utils/text-width";
 import { shortenPath, TRUNCATE_LENGTHS } from "../../../../utils/render-utils";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { findScopedSettings } from "../../../../config/settings";
-import type { CustomCommand, CustomCommandAPI } from "../../../../extensibility/custom-commands/types";
+import type {
+	CustomCommand,
+	CustomCommandAPI,
+	CustomCommandContext,
+} from "../../../../extensibility/custom-commands/types";
 import type { HookCommandContext } from "../../../../extensibility/hooks/types";
 import { searchSelect } from "../../../../extensibility/extensions/search-select";
 import { parseMrUrl } from "../../../../internal-urls/mr-protocol";
@@ -637,7 +641,10 @@ export class ReviewCommand implements CustomCommand {
 
 	constructor(private readonly api: CustomCommandAPI) {}
 
-	async execute(args: string[], ctx: HookCommandContext): Promise<string | undefined> {
+	async execute(
+		args: string[],
+		ctx: HookCommandContext & Pick<CustomCommandContext, "userTyped">,
+	): Promise<string | undefined> {
 		const sessionCwd = liveCommandCwd(this.api, ctx);
 		let request: ReviewRequest;
 		try {
@@ -681,6 +688,7 @@ export class ReviewCommand implements CustomCommand {
 				{ promptStyle: true },
 			);
 			if (!instructions?.trim()) return undefined;
+			ctx.userTyped?.(instructions);
 			const target = await readUncommittedReviewTarget(cwd).catch(() => undefined);
 			if (target?.rawDiff.trim()) {
 				return buildReviewPrompt(

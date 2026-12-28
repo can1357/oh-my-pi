@@ -19,6 +19,10 @@ it("titleTextFromSkillPrompt reads user skill-prompt args, ignoring body fields 
 	const text = titleTextFromSkillPrompt({ ...prompt, details });
 	expect(text).toBe(`/skill:implement ${args}`);
 	expect(titleTextFromSkillPrompt({ ...prompt, attribution: "agent", details })).toBeUndefined();
+	// What the user typed of it is the tool guard's business, never the title's.
+	for (const typedRequest of [true, "", "only this"]) {
+		expect(titleTextFromSkillPrompt({ ...prompt, details: { ...details, typedRequest } })).toBe(text!);
+	}
 
 	// The replan title envelope keeps the args in the user turn alongside assistant text.
 	const context = formatTitleConversationContext([

@@ -118,6 +118,25 @@ it.each<[string, BtwOptions["onBranch"]]>([
 	expectPromoted(session, "why did this fail?");
 });
 
+it("records which words of a branched side command the user typed", async () => {
+	const { session } = await btwSession();
+	const { sessionManager } = session;
+	const template = "Sitrep template: list milestones.";
+	await session.branchFromBtw(
+		template,
+		btwAssistant(),
+		sessionManager.getLeafId()!,
+		sessionManager.getSessionId(),
+		undefined,
+		"/sitrep",
+	);
+	expect(session.messages.at(-2)).toMatchObject({
+		role: "user",
+		content: [{ type: "text", text: template }],
+		typedRequest: "/sitrep",
+	});
+});
+
 it.each([
 	["a vision model", ["text", "image"]],
 	["a text-only model, with a vision description", ["text"]],

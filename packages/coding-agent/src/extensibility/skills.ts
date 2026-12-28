@@ -8,6 +8,7 @@ import {
 	parseFrontmatter,
 	prompt,
 	relativePathWithinNormalizedRoot,
+	configBaseDir,
 } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { richTextToPlainCopy } from "../atoms/format";
@@ -542,7 +543,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 
 	const customDirectoryResults = await Promise.all(
 		customDirectories.map(async dir => {
-			const expandedDir = expandTilde(dir);
+			const expandedDir = path.resolve(configBaseDir(cwd), expandTilde(dir));
 			const scanResult = await scanSkillsFromDir(
 				{ cwd, home: os.homedir(), repoRoot: null },
 				{
@@ -1007,6 +1008,8 @@ export type SkillPromptInput = Pick<ParsedSkillInvocation, "args"> &
 	Partial<Pick<ParsedSkillInvocation, "prompt">> & {
 		richText?: readonly RichTextPart[];
 		argsRichText?: readonly RichTextPart[];
+		/** See {@link SkillPromptDetails.typedRequest}. */
+		typedRequest?: string | true;
 	};
 
 /** Read a skill's instruction body before rendering user-provided arguments. */
@@ -1092,6 +1095,7 @@ export function renderSkillPromptMessage(
 	if (input.richText !== undefined || input.prompt !== undefined) {
 		details.prompt = richTextToPlainCopy(details.richText).trim();
 	}
+	if (input.typedRequest !== undefined) details.typedRequest = input.typedRequest;
 	if (mask) {
 		details.name = richTextToPlainCopy(mask(skill.name));
 		// A masked path is no longer a valid navigation target.

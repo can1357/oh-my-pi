@@ -1249,6 +1249,10 @@
 					"type": "boolean",
 					"description": "The model reports AI credits and this call's billing frame never arrived."
 				},
+				"cacheReadMissing": {
+					"type": "boolean",
+					"description": "The provider omitted the cache-read count. Zero is not an observed miss."
+				},
 				"tokensMissing": {
 					"type": "boolean",
 					"description": "The provider reported no token counts: they and `cost` are unknown, not zero."
@@ -6926,6 +6930,10 @@
 				},
 				"streamingBehavior": {
 					"$ref": "#/$defs/StreamingBehavior"
+				},
+				"typedRequest": {
+					"type": "string",
+					"description": "The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed."
 				}
 			},
 			"required": [
@@ -6944,6 +6952,10 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"typedRequest": {
+					"type": "string",
+					"description": "The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed."
 				}
 			},
 			"required": [
@@ -6962,6 +6974,10 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"typedRequest": {
+					"type": "string",
+					"description": "The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed."
 				}
 			},
 			"required": [
@@ -7006,6 +7022,10 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"typedRequest": {
+					"type": "string",
+					"description": "The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed."
 				}
 			},
 			"required": [
@@ -7368,6 +7388,10 @@
 				},
 				"message": {
 					"type": "string"
+				},
+				"typedRequest": {
+					"type": "string",
+					"description": "The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed."
 				}
 			},
 			"required": [

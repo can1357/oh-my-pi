@@ -45,16 +45,18 @@ export function getBtwCopyText(record: BtwHistoryRecord, firstTurn = 0): string 
 export interface BtwConversation {
 	/** A `Q:` paragraph over its `A:` answer, turn by turn. */
 	readonly text: string;
-	/** Only the questions, the user's own part of `text`. */
+	/** Only what the user typed of the questions. */
 	readonly questions: string;
 }
 
 /**
- * A topic's answered turns (`question` gives a turn's question as shown); undefined while no turn has an answer.
+ * A topic's answered turns (`question` gives a turn's question as shown, `typed` what of it the user typed);
+ * undefined while no turn has an answer.
  */
 export function formatBtwConversation(
 	record: BtwHistoryRecord,
 	question: (turn: BtwHistoryTurn, index: number) => string,
+	typed: (turn: BtwHistoryTurn, index: number) => string,
 ): BtwConversation | undefined {
 	const turns: string[] = [];
 	const questions: string[] = [];
@@ -62,7 +64,8 @@ export function formatBtwConversation(
 		const answer = sanitizeDisplayText(turn.answer).trim();
 		if (!answer) return;
 		const asked = sanitizeDisplayText(question(turn, index)).trim();
-		questions.push(asked);
+		const words = sanitizeDisplayText(typed(turn, index)).trim();
+		if (words) questions.push(words);
 		turns.push(`Q: ${asked}\n\nA: ${answer}`);
 	});
 	return turns.length > 0 ? { text: turns.join("\n\n"), questions: questions.join("\n\n") } : undefined;

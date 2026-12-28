@@ -10,6 +10,6 @@ describe("/btw slash command", () => {
 		const h = tuiSlash({ handleBtwCommand: vi.fn(async (_question: string, _images?: ImageContent[]) => true) });
 		expect(await h.run(input)).toBe(true);
 		expect(h.composer.clearDraft).toHaveBeenCalled();
-		expect(h.handleBtwCommand).toHaveBeenCalledWith(question, undefined);
+		expect(h.handleBtwCommand).toHaveBeenCalledWith(question, undefined, undefined, undefined);
 	});
 });

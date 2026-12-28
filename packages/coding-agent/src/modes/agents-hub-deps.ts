@@ -175,6 +175,7 @@ export function createAgentsHubDeps(
 			});
 			try {
 				await session.prompt(prompt.render(agentCreationUserPrompt, { request: description }), {
+					typedRequest: description,
 					expandPromptTemplates: false,
 				});
 				const raw = extractAssistantText(session.state.messages);

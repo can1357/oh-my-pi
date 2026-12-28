@@ -191,7 +191,12 @@ async function finishCodeReview(
 	if (!result) return undefined;
 	const review = result.action === "review";
 	const feedback = buildCodeReviewFeedback(target, result.annotations, review, focus);
-	if (review) return feedback;
+	if (review) {
+		// A resumed draft's focus was typed into the command that began it.
+		if (resumed && focus) ctx.userTyped?.(focus);
+		for (const { note } of result.annotations) ctx.userTyped?.(note);
+		return feedback;
+	}
 	if (feedback) ctx.ui.pasteToEditor(feedback);
 	return undefined;
 }

@@ -440,6 +440,7 @@ describe("InputController keybinding setup", () => {
 		expect(queueCompactionMessage).toHaveBeenCalledWith("now continue", "followUp", undefined, {
 			preserveDraft: true,
 			richText: ["now continue"],
+			typedRequest: true,
 		});
 
 		// A steer sent after the compaction lands before the yield.
@@ -501,6 +502,7 @@ describe("InputController keybinding setup", () => {
 				expect(queueCompactionMessage).toHaveBeenCalledWith("after the compaction", "followUp", undefined, {
 					preserveDraft: true,
 					richText: ["after the compaction"],
+					typedRequest: true,
 				});
 		}
 	});
@@ -582,6 +584,7 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.yieldCompaction).toBeUndefined();
 		expect(session.prompt).toHaveBeenCalledWith("for the new conversation", {
 			richText: ["for the new conversation"],
+			typedRequest: true,
 			streamingBehavior: "followUp",
 			images: undefined,
 		});
@@ -600,6 +603,7 @@ describe("InputController keybinding setup", () => {
 			streamingBehavior: "steer",
 			images: undefined,
 			richText: ["c"],
+			typedRequest: true,
 		});
 	});
 });

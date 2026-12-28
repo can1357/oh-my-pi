@@ -34,7 +34,7 @@ import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
-import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
+import { cfgToolInterceptorEnabled, cfgToolInterceptorRules, guardedCwdOf } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
 import { ToolError } from "../../tools/tool-errors";
@@ -612,6 +612,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 									: [],
 								sessionSubject: sessionScope?.subject,
 								grants: cacheTargets,
+								guardedCwd: approvalSettings && guardedCwdOf(approvalSettings, approvalCwd),
 							});
 						},
 						{
@@ -766,6 +767,33 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		if (refusal !== undefined) {
 			cancelPreflight();
 			throw new Error(refusal);
+		}
+
+		// 4. Extensions get the last word, on calls that nothing above refused: veto only, on their own copies of the
+		// input, so what runs is still what the guard judged.
+		if (this.runner.hasHandlers("tool_call_final")) {
+			try {
+				const veto = await this.runner.emitFinalToolCall(
+					{
+						type: "tool_call_final",
+						toolName,
+						toolCallId,
+						...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
+						input: normalizeToolEventInput(
+							toolName,
+							resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context)),
+						),
+						masked: privateApproval,
+					},
+					signal,
+					this.#agent,
+				);
+				if (veto?.block) throw new Error(veto.reason || "Final tool check refused execution");
+				checkApprovalContext();
+			} catch (error) {
+				cancelPreflight();
+				throw error;
+			}
 		}
 
 		// Execute the actual tool

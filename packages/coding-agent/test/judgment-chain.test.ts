@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { Database } from "bun:sqlite";
 import * as path from "node:path";
 import type { ChatUsageEvent } from "@oh-my-pi/pi-agent-core";
@@ -302,6 +302,22 @@ describe("ChainJudge", () => {
 			expect(complete).toHaveBeenCalled();
 		},
 	);
+
+	it("resolves each settings view's role chain once when judges alternate between two views", () => {
+		const { settings, registry, judge } = setup([JEV_PREVIEW], [JEV_PREVIEW, OPENROUTER_JEV]);
+		const other = Settings.isolated({ modelRoles: { judge: ref(OPENROUTER_JEV) } });
+		setSystemTime(new Date("2026-01-01T00:00:00Z"));
+		try {
+			for (let i = 0; i < 3; i++) {
+				expect(judge({ settings }).primaryModel()?.id).toBe(JEV_PREVIEW.id);
+				expect(judge({ settings: other }).primaryModel()?.id).toBe(OPENROUTER_JEV.id);
+			}
+		} finally {
+			setSystemTime();
+		}
+		// Each resolution filters the whole catalog, on every guarded tool call.
+		expect(registry.getAvailable).toHaveBeenCalledTimes(2);
+	});
 
 	it.each([false, true])("tries the lead first and falls back on failure (%s)", async leadFails => {
 		const { judge } = setup([JEV_PREVIEW], [JEV_PREVIEW, OPENROUTER_JEV]);

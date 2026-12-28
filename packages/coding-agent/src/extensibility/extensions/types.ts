@@ -1012,6 +1012,8 @@ export interface ExtensionLiveSession {
 }
 
 export interface ExtensionContext {
+	/** Effective session mode (ACP reports `always-ask` for the implicit `yolo` default), not a decision for a particular call; `undefined` without a session. */
+	getApprovalMode(): ApprovalMode | undefined;
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
 	/** Current run mode. Use `"tui"` to guard terminal-only UI such as custom components. */
@@ -1249,6 +1251,9 @@ export interface ExtensionContext {
 // `switchSession` and `reload`, which hooks must not call to avoid
 // deadlocking the agent loop.
 export interface ExtensionCommandContext extends ExtensionContext, SessionControlContext {
+	/** What of the command line the user typed: `true` for all of it, else only these words; absent when nothing says so. */
+	typedRequest?: string | true;
+
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
 
@@ -1883,6 +1888,15 @@ export interface AgentViewChangedEvent {
 	sessionId: string;
 }
 
+/** Veto only, after rewrites and approval. Each handler gets its own sanitized copy. */
+export interface FinalToolCallEvent extends ToolEventIdentity {
+	type: "tool_call_final";
+	toolName: string;
+	input: Record<string, unknown>;
+	/** The tool runs with named secrets that `input` shows as placeholders. */
+	masked: boolean;
+}
+
 interface ToolCallEventBase extends ToolEventIdentity {
 	type: "tool_call";
 }
@@ -2015,6 +2029,7 @@ export type ExtensionEvent =
 	| UserPythonEvent
 	| InputEvent
 	| ToolCallEvent
+	| FinalToolCallEvent
 	| ToolResultEvent
 	| ToolApprovalRequestedEvent
 	| ToolApprovalResolvedEvent
@@ -2208,6 +2223,9 @@ export type ShortcutConflict =
  * Methods retain their extension binding when destructured or passed as callbacks.
  */
 export interface ExtensionAPI {
+	/** Feature detection for extensions that must fall back to tool_call on older hosts. */
+	readonly supportsFinalToolCall?: true;
+
 	// =========================================================================
 	// Module Access
 	// =========================================================================
@@ -2305,6 +2323,7 @@ export interface ExtensionAPI {
 	on(event: "mode_changed", handler: ExtensionHandler<ModeChangedEvent>): void;
 	on(event: "agent_view_changed", handler: ExtensionHandler<AgentViewChangedEvent>): void;
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): void;
+	on(event: "tool_call_final", handler: ExtensionHandler<FinalToolCallEvent, { block: true; reason: string }>): void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): void;
 	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): void;
 	on(event: "user_python", handler: ExtensionHandler<UserPythonEvent, UserPythonEventResult>): void;
@@ -2798,8 +2817,13 @@ export type SendMessageHandler = <T = unknown>(
 	 * an internal continuation without surfacing the message in the editable pending queue.
 	 * `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight
 	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn regardless of `triggerTurn` (plan mode folds into context).
+	 * `fromExtension` is the loader's mark that an extension, not omp, sends the message.
 	 */
-	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
+	options?: {
+		triggerTurn?: boolean;
+		deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+		fromExtension?: boolean;
+	},
 ) => void;
 
 /** `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool

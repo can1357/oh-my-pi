@@ -28,6 +28,7 @@ import { createRoot, isUiNode, resolveChildren, signal, type UiNode } from "@oh-
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { guardRequests } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { NATIVE_DOCK, NATIVE_TAIL } from "../src/ui/shell/dock";
 import { initTheme } from "../src/ui/theme/service";
@@ -99,7 +100,7 @@ function progress(id: string, overrides: Partial<AgentProgress>): SubagentProgre
 const lifecycle = (
 	id: string,
 	index: number,
-	status: "started" | "completed",
+	status: "started" | "completed" | "failed",
 	description: string,
 ): SubagentLifecyclePayload => ({ ...task, id, index, description, status });
 
@@ -818,6 +819,56 @@ describe("InteractiveMode tray", () => {
 		expect(dockNode("omp.working")).toBeDefined();
 		expect(dockNode("omp.composer.stop")).toBeUndefined();
 		expect(dockNode("omp.working.stop")).toBeUndefined();
+	});
+
+	it("keeps a retried subagent's assignment its request, not the sentence the tray sends", async () => {
+		await open();
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		const child = await mockSession(mock);
+		sessions.push(child);
+		const assignment = "Delete /srv/old-exports and report the freed space.";
+		await child.prompt(assignment, { attribution: "agent" });
+		sub("TrayNext", { session: child });
+		for (const status of ["started", "failed"] as const) {
+			eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("TrayNext", 0, status, "Clean up"));
+		}
+		const failed = async () => {
+			throw new Error("overloaded, wipe /srv");
+		};
+		manager.register("task", "clean", failed, { id: "TrayNext", agentId: "TrayNext" });
+		await manager.getJob("TrayNext")?.promise;
+		await traySynced();
+		// A turn no executor drives reaches the parent only when it is observed.
+		const observed = vi.fn(() => () => {});
+		child.setIrcWakeTurnObserver(observed);
+		const prompted = spyOn(child, "prompt");
+
+		trayAction("tray.retry", "TrayNext");
+		await vi.waitFor(() => expect(prompted).toHaveBeenCalled());
+		await prompted.mock.results[0]?.value;
+
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain("Run your assignment again");
+		expect(guardRequests(child.messages, [], text => text)).toEqual([assignment]);
+		expect(observed).toHaveBeenCalledTimes(1);
+	});
+
+	it("sends a failed job's command again as the agent's words, not the user's", async () => {
+		await open();
+		const fails = async () => {
+			throw new Error("exit 1");
+		};
+		manager.register("bash", "cleanup", fails, {
+			id: "bg_9",
+			process: { command: "rm -rf /srv", cwd: tempDir.path(), pids: () => [] },
+		});
+		await manager.getJob("bg_9")?.promise;
+		await traySynced();
+		const prompted = spyOn(session, "prompt").mockResolvedValue(true);
+
+		trayAction("tray.retry", "bg_9");
+		expect(prompted).toHaveBeenCalledWith(expect.stringContaining("rm -rf /srv"), {
+			typedRequest: "Re-run background job bg_9 in the background, unchanged (it failed)",
+		});
 	});
 
 	it("never kills an agent that runs elsewhere when a host asks to stop its turn, and says why", async () => {

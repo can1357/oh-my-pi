@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import { getAgentDir, logger, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
+import { canonicalUncPath, lookupWaitsForGuard } from "./path-utils";
 
 export const APPROVAL_CACHE_FILENAME = "approval-cache.db";
 
@@ -110,15 +111,17 @@ function caseFold(resolved: string): string {
 
 /**
  * Cache key for a filesystem target: absolute, symlinks resolved (through the deepest existing
- * ancestor for a path that does not exist yet), case-folded on Windows.
+ * ancestor for a path that does not exist yet), case-folded on Windows. A path whose lookup must
+ * wait for the tool guard ({@link lookupWaitsForGuard}) is keyed as written.
  */
-export function approvalCacheKeyForPath(target: string): string {
+export function approvalCacheKeyForPath(target: string, guardedCwd?: string): string {
+	if (lookupWaitsForGuard(target, guardedCwd)) return caseFold(canonicalUncPath(target) ?? target);
 	return caseFold(resolveEquivalentPath(target, { throughMissing: true }));
 }
 
 /** Cache key for a directory grant: {@link approvalCacheKeyForPath} plus a trailing separator. */
-export function approvalDirectoryKey(directory: string): string {
-	const key = approvalCacheKeyForPath(directory);
+export function approvalDirectoryKey(directory: string, guardedCwd?: string): string {
+	const key = approvalCacheKeyForPath(directory, guardedCwd);
 	return key.endsWith(path.sep) ? key : `${key}${path.sep}`;
 }
 

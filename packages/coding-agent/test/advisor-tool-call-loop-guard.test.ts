@@ -327,6 +327,8 @@ describe("advisor tool-call loop guard", () => {
 			role: "user",
 			content: "Fix the parser.",
 			attribution: "user",
+			// As the composer sends it.
+			typedRequest: true,
 			timestamp: Date.now(),
 		});
 		const execute = vi.fn(async () => ({ content: [{ type: "text" as const, text: "ran" }] }));

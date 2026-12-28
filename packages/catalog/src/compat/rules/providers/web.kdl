@@ -185,7 +185,9 @@ provider "web" {
 		}
 	}
 
-	models "*" {
-		kind "search"
+	on-api "web-search" {
+		models "*" {
+			kind "search"
+		}
 	}
 }

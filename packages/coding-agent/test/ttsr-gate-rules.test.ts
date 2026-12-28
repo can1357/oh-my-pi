@@ -119,7 +119,7 @@ function patchAddingLineAnd(...sections: string[]) {
 }
 
 function guardOver(coordinator: TtsrCoordinator, settings: Settings, stops: string[] = []): ToolGuard {
-	const messages: AgentMessage[] = [{ role: "user", content: "Clean up.", timestamp: Date.now() } as AgentMessage];
+	const messages: AgentMessage[] = [{ role: "user", content: "Clean up.", typedRequest: true, timestamp: Date.now() } as AgentMessage];
 	return new ToolGuard({
 		settings,
 		cwd: () => "/work",
@@ -131,6 +131,8 @@ function guardOver(coordinator: TtsrCoordinator, settings: Settings, stops: stri
 		gate: (call, signal) => coordinator.gateToolCall(call, signal),
 		askConsents: () => [],
 		parentRequests: () => [],
+		operatorFiles: () => [],
+		sessionFile: async () => null,
 		mask: text => text,
 		approvedPlan: () => undefined,
 		sessionId: () => "session-1",

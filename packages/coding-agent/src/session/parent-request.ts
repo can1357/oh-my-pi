@@ -1,8 +1,9 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
 
 /**
- * Custom session entry the IRC bridge appends when a subagent's own parent messages it; extensions cannot write it.
- * The message itself proves nothing: `pi.sendMessage` can give one any `customType` and `details`.
+ * Custom session entry the harness appends when a subagent's own parent messages it, over IRC or by steering a vibe
+ * worker; extensions cannot write it. The message itself proves nothing: `pi.sendMessage` can give one any
+ * `customType` and `details`.
  */
 export const PARENT_REQUEST_ENTRY = "parent-request";
 

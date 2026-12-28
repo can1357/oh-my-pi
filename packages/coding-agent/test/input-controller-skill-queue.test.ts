@@ -100,7 +100,12 @@ describe("InputController skill queue chip metadata", () => {
 			const t = createStub({ isStreaming });
 			await t[via](SKILL_INPUT);
 			expect(t.promptCustomMessage).toHaveBeenCalledTimes(1);
-			expect(t.promptCustomMessage.mock.calls[0]?.[1]).toEqual({ streamingBehavior, queueChipText: SKILL_INPUT });
+			expect(t.promptCustomMessage.mock.calls[0]?.[1]).toEqual({
+				streamingBehavior,
+				queueChipText: SKILL_INPUT,
+				typedRequest: true,
+			});
+			expect(t.promptCustomMessage.mock.calls[0]?.[0].details.typedRequest).toBe(true);
 			expect(t.promptCustomMessage.mock.calls[0]?.[0].details.__queueChipText).toBeUndefined();
 			if (isStreaming && via === "submit") expect(t.ctx.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 		},
@@ -111,6 +116,7 @@ describe("InputController skill queue chip metadata", () => {
 		await t.submit(SKILL_INPUT);
 		expect(t.ctx.queueCompactionMessage).toHaveBeenCalledWith(SKILL_INPUT, "steer", undefined, {
 			richText: [SKILL_INPUT],
+			typedRequest: true,
 		});
 		expect(t.promptCustomMessage).not.toHaveBeenCalled();
 	});
@@ -125,8 +131,10 @@ describe("InputController skill queue chip metadata", () => {
 		await compacting.submit(SKILL_INPUT);
 		expect(compacting.ctx.queueCompactionMessage).toHaveBeenCalledWith(SKILL_INPUT, "steer", undefined, {
 			richText: [SKILL_INPUT],
+			typedRequest: true,
 		});
-		for (const t of [idle, compacting]) expect(t.ctx.setLoopPrompt).toHaveBeenCalledWith(SKILL_INPUT);
+		for (const t of [idle, compacting])
+			expect(t.ctx.setLoopPrompt).toHaveBeenCalledWith(SKILL_INPUT, { typedRequest: true });
 	});
 
 	it("keeps a draft typed while a Ctrl+Enter skill submission was failing", async () => {

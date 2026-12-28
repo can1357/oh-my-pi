@@ -6,6 +6,7 @@ import { type BuiltSkillPromptMessage, getSkillSlashCommandName, parseSkillInvoc
 import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
 import type { AgentSession } from "../session/agent-session";
 import type { DroppedPrompt } from "../session/agent-session-types";
+import type { TypedRequest } from "../session/typed-request";
 import type { InteractiveModeContext } from "./types";
 
 type SkillCommandHost = Pick<
@@ -55,6 +56,10 @@ interface InvokeSkillCommandOptions {
 	 * If the skill fails before reaching the session, it goes back to the editor with them as one list.
 	 */
 	followUps?: DroppedPrompt["followUps"];
+	/** An extension wrote the invocation. See `PromptOptions.fromExtension`. */
+	fromExtension?: boolean;
+	/** What of the invocation the user typed. See `PromptOptions.typedRequest`. */
+	typedRequest?: TypedRequest;
 }
 
 /** Built custom-message payload and delivery options for a `/skill:` command. */
@@ -112,6 +117,7 @@ export async function buildSkillCommandPrompt(
 	images?: ImageContent[],
 	context?: string,
 	richText?: readonly RichTextPart[],
+	typedRequest?: TypedRequest,
 ): Promise<BuiltSkillCommandPrompt | undefined> {
 	const parsed = parseSkillInvocation(text, richText ?? [text]);
 	if (!parsed) return undefined;
@@ -128,7 +134,7 @@ export async function buildSkillCommandPrompt(
 				}),
 			}
 		: parsed;
-	const built = await ctx.session.buildUserSkillPrompt(skill, input);
+	const built = await ctx.session.buildUserSkillPrompt(skill, { ...input, typedRequest });
 	const message = createSkillPromptMessage(built, images);
 	return {
 		message,
@@ -154,15 +160,22 @@ export async function submitCliPrompt(
 		audios?: AudioContent[];
 		streamingBehavior?: "steer" | "followUp";
 		commandStart?: number;
+		/** What of `text` the user typed: with stdin or `@file` text before it, the positional text alone. */
+		typedRequest?: TypedRequest;
 	} = {},
 ): Promise<void> {
 	const { commandStart = 0, ...promptOptions } = options;
+	const command = text.slice(commandStart);
+	// The draft of a skill prompt is the positional text alone: the text before it only joins the skill's arguments.
+	const typedRequest = options.typedRequest === command ? true : options.typedRequest;
 	const built = await buildSkillCommandPrompt(
 		ctx,
-		text.slice(commandStart),
+		command,
 		options.streamingBehavior ?? "steer",
 		options.images,
 		text.slice(0, commandStart),
+		undefined,
+		typedRequest,
 	);
 	if (built) await ctx.session.promptCustomMessage(built.message, built.options);
 	else await ctx.session.prompt(text, promptOptions);
@@ -185,6 +198,7 @@ export async function invokeSkillCommandFromText(
 			options?.images,
 			undefined,
 			options?.richText,
+			options?.typedRequest,
 		);
 		if (!built) {
 			restoreUndeliveredList(ctx, text, options);
@@ -192,7 +206,12 @@ export async function invokeSkillCommandFromText(
 		}
 		const promptOptions = options?.queueOnly
 			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued }
-			: { ...built.options, followUps: options?.followUps };
+			: {
+					...built.options,
+					followUps: options?.followUps,
+					typedRequest: options?.typedRequest,
+					...(options?.fromExtension && { fromExtension: true }),
+				};
 		optimistic = options?.optimistic === true && !options?.queueOnly && !ctx.session.isStreaming;
 		if (optimistic) {
 			ctx.renderOptimisticSkillMessage(

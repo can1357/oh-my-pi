@@ -16,7 +16,7 @@ import type { SchemeSpec } from "../../internal-urls/types";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../../session/async-job-delivery";
 import type { AsyncResultDetails } from "../../ui/transcript/messages/async-cards";
-import { resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
+import { lookupWaitsForGuard, resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
 import type { TodoStatus } from "../../tools/details/todo";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 
@@ -37,6 +37,8 @@ export interface AcpEventMapperOptions {
 	 * before emitting `ToolCallLocation` entries.
 	 */
 	cwd?: string;
+	/** `cwd` while the tool guard is on: see {@link lookupWaitsForGuard}. */
+	guardedCwd?: string;
 }
 
 interface ContentArrayContainer {
@@ -211,6 +213,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 				args: event.args,
 				intent: event.intent,
 				cwd: options.cwd,
+				guardedCwd: options.guardedCwd,
 			});
 			return [toSessionNotification(sessionId, update)];
 		}
@@ -229,7 +232,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			if (content.length > 0) {
 				update.content = content;
 			}
-			const locations = extractToolLocations(event.args, options.cwd, event.toolName);
+			const locations = extractToolLocations(event.args, options.cwd, event.toolName, options.guardedCwd);
 			if (locations.length > 0) {
 				update.locations = locations;
 			}
@@ -543,6 +546,8 @@ export function buildToolCallStartUpdate(input: {
 	args: unknown;
 	intent?: string;
 	cwd?: string;
+	/** See {@link AcpEventMapperOptions.guardedCwd}. */
+	guardedCwd?: string;
 	status?: "pending" | "completed";
 }): SessionUpdate {
 	const intentLabel = resolveToolIntentLabel(input.args, input.intent);
@@ -563,7 +568,7 @@ export function buildToolCallStartUpdate(input: {
 	if (content.length > 0) {
 		update.content = content;
 	}
-	const locations = extractToolLocations(input.args, input.cwd, input.toolName);
+	const locations = extractToolLocations(input.args, input.cwd, input.toolName, input.guardedCwd);
 	if (locations.length > 0) {
 		update.locations = locations;
 	}
@@ -736,15 +741,17 @@ function readLocationBasePath(
 	raw: string | undefined,
 	cwd: string | undefined,
 	toolName: string | undefined,
+	guardedCwd: string | undefined,
 ): string | undefined {
 	if (raw === undefined || toolName !== "read") return raw;
-	if (!cwd || INTERNAL_URL_SUBJECT.test(raw)) return undefined;
+	// Reported before the tool guard judges the call.
+	if (!cwd || INTERNAL_URL_SUBJECT.test(raw) || lookupWaitsForGuard(raw, guardedCwd)) return undefined;
 
-	const candidate = splitPathAndSelPreferringLiteralSync(raw, cwd).path;
+	const candidate = splitPathAndSelPreferringLiteralSync(raw, cwd, guardedCwd).path;
 	return existingFileLocationPath(candidate, cwd);
 }
 
-function extractToolLocations(args: unknown, cwd?: string, toolName?: string): ToolCallLocation[] {
+function extractToolLocations(args: unknown, cwd?: string, toolName?: string, guardedCwd?: string): ToolCallLocation[] {
 	const locations: ToolCallLocation[] = [];
 	const seen = new Set<string>();
 	const pushPath = (raw: string | undefined) => {
@@ -755,7 +762,7 @@ function extractToolLocations(args: unknown, cwd?: string, toolName?: string): T
 		locations.push({ path });
 	};
 
-	pushPath(readLocationBasePath(extractStringProperty<PathContainer>(args, "path"), cwd, toolName));
+	pushPath(readLocationBasePath(extractStringProperty<PathContainer>(args, "path"), cwd, toolName, guardedCwd));
 	pushPath(extractStringProperty<OldPathContainer>(args, "oldPath"));
 	pushPath(extractStringProperty<NewPathContainer>(args, "newPath"));
 
