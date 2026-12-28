@@ -256,6 +256,12 @@ With `grep` and `read` active, a missing local path in either tool points back t
 
 Automatic maintenance checks that the rewritten context creates real headroom (normally at or below 80% of the resolved threshold) before scheduling continuation. No-progress passes can try local rescue: re-render an existing snapcompact archive with a smaller frame budget, elide heavy blocks to recoverable artifacts, or drop attached images. Archive rescue can truncate the oldest carried source text; image dropping is destructive. If maintenance still cannot create headroom, it emits a warning and blocks automatic continuation instead of looping on the same oversized context.
 
+A threshold pass follows `compaction.methodOrder` until context is at or below 80% of the trigger. A method that frees too little is not an error: the next method runs. What `spotlight` and `shake` freed stays. A `smolscan` result that would not free enough is held back while later methods try the original history, and is committed, with the local rescue above, if none of them succeeds. Spotlight and `@smol` requests that fail for a temporary reason are retried once before the next method runs.
+
+When the pass cannot get context under the trigger, or no configured method can run, omp logs the failure and shows it once. The running tool loop and new messages go on with requests over the trigger. The full order runs again at the end of each turn, and when the model rejects a request as too long. In between, only a configured `shake` still runs at every step, because it is local and skips itself while there is too little to remove; methods that send a model request wait. Automatic follow-up turns, such as goal continuations, stay blocked until a pass succeeds.
+
+Compaction within a turn, and idle and cold-resume passes, are back once a pass succeeds, or after `/compact`, a manual `/shake` that frees context, a changed model, trigger or method order, session tree navigation, a rewind, or once context is at or below 80% of the trigger.
+
 ### Display transcript
 
 Compaction rewrites only the LLM context; the session journal keeps every entry. How much of that history the interactive transcript shows depends on `display.collapseCompacted` (**Collapse Compacted History** in `/settings`, Appearance tab), which defaults to `true`:
