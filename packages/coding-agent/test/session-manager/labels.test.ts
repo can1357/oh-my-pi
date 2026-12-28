@@ -1,141 +1,44 @@
 import { describe, expect, it } from "bun:test";
-import type { LabelEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
+function threeMessages() {
+	const session = SessionManager.inMemory();
+	const ids = ["hello", "hi", "followup"].map((content, i) =>
+		session.appendMessage({ role: "user", content, timestamp: i + 1 }),
+	);
+	return { session, ids };
+}
+
 describe("SessionManager labels", () => {
-	it("sets and gets labels", () => {
-		const session = SessionManager.inMemory();
-
-		const msgId = session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
-
-		// No label initially
-		expect(session.getLabel(msgId)).toBeUndefined();
-
-		// Set a label
-		const labelId = session.appendLabelChange(msgId, "checkpoint");
-		expect(session.getLabel(msgId)).toBe("checkpoint");
-
-		// Label entry should be in entries
-		const entries = session.getEntries();
-		const labelEntry = entries.find(e => e.type === "label") as LabelEntry;
-		expect(labelEntry).toBeDefined();
-		expect(labelEntry.id).toBe(labelId);
-		expect(labelEntry.targetId).toBe(msgId);
-		expect(labelEntry.label).toBe("checkpoint");
+	it("records label entries; last label wins and undefined clears", () => {
+		const { session, ids } = threeMessages();
+		expect(session.getLabel(ids[0])).toBeUndefined();
+		const labelId = session.appendLabelChange(ids[0], "first");
+		expect(session.getEntry(labelId)).toMatchObject({ type: "label", targetId: ids[0], label: "first" });
+		session.appendLabelChange(ids[0], "second");
+		expect(session.getLabel(ids[0])).toBe("second");
+		session.appendLabelChange(ids[0], undefined);
+		expect(session.getLabel(ids[0])).toBeUndefined();
 	});
 
-	it("clears labels with undefined", () => {
-		const session = SessionManager.inMemory();
-
-		const msgId = session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
-
-		session.appendLabelChange(msgId, "checkpoint");
-		expect(session.getLabel(msgId)).toBe("checkpoint");
-
-		// Clear the label
-		session.appendLabelChange(msgId, undefined);
-		expect(session.getLabel(msgId)).toBeUndefined();
+	it("exposes labels on tree nodes but not in the LLM context", () => {
+		const { session, ids } = threeMessages();
+		session.appendLabelChange(ids[0], "start");
+		session.appendLabelChange(ids[1], "response");
+		const root = session.getTree().find(n => n.entry.id === ids[0]);
+		expect(root?.label).toBe("start");
+		expect(root?.children.find(n => n.entry.id === ids[1])?.label).toBe("response");
+		expect(session.buildSessionContext().messages).toHaveLength(3);
 	});
 
-	it("last label wins", () => {
-		const session = SessionManager.inMemory();
-
-		const msgId = session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
-
-		session.appendLabelChange(msgId, "first");
-		session.appendLabelChange(msgId, "second");
-		session.appendLabelChange(msgId, "third");
-
-		expect(session.getLabel(msgId)).toBe("third");
+	it("createBranchedSession keeps only labels on the branch path", () => {
+		const { session, ids } = threeMessages();
+		for (const [i, id] of ids.entries()) session.appendLabelChange(id, `l${i}`);
+		session.createBranchedSession(ids[1]);
+		expect(ids.map(id => session.getLabel(id))).toEqual(["l0", "l1", undefined]);
 	});
 
-	it("labels are included in tree nodes", () => {
-		const session = SessionManager.inMemory();
-
-		const msg1Id = session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
-		const msg2Id = session.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "hi" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "test",
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: 2,
-		});
-
-		session.appendLabelChange(msg1Id, "start");
-		session.appendLabelChange(msg2Id, "response");
-
-		const tree = session.getTree();
-
-		// Find the message nodes (skip label entries)
-		const msg1Node = tree.find(n => n.entry.id === msg1Id);
-		expect(msg1Node?.label).toBe("start");
-
-		// msg2 is a child of msg1
-		const msg2Node = msg1Node?.children.find(n => n.entry.id === msg2Id);
-		expect(msg2Node?.label).toBe("response");
-	});
-
-	it("labels not on path are not preserved in createBranchedSession", () => {
-		const session = SessionManager.inMemory();
-
-		const msg1Id = session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
-		const msg2Id = session.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "hi" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "test",
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: 2,
-		});
-		const msg3Id = session.appendMessage({ role: "user", content: "followup", timestamp: 3 });
-
-		// Label all messages
-		session.appendLabelChange(msg1Id, "first");
-		session.appendLabelChange(msg2Id, "second");
-		session.appendLabelChange(msg3Id, "third");
-
-		// Branch from msg2 (excludes msg3)
-		session.createBranchedSession(msg2Id);
-
-		// Only labels for msg1 and msg2 should be preserved
-		expect(session.getLabel(msg1Id)).toBe("first");
-		expect(session.getLabel(msg2Id)).toBe("second");
-		expect(session.getLabel(msg3Id)).toBeUndefined();
-	});
-
-	it("labels are not included in buildSessionContext", () => {
-		const session = SessionManager.inMemory();
-
-		const msgId = session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
-		session.appendLabelChange(msgId, "checkpoint");
-
-		const ctx = session.buildSessionContext();
-		expect(ctx.messages).toHaveLength(1);
-		expect(ctx.messages[0].role).toBe("user");
-	});
-
-	it("throws when labeling non-existent entry", () => {
-		const session = SessionManager.inMemory();
-
-		expect(() => session.appendLabelChange("non-existent", "label")).toThrow("Entry non-existent not found");
+	it("throws when labeling a non-existent entry", () => {
+		expect(() => SessionManager.inMemory().appendLabelChange("nope", "x")).toThrow("Entry nope not found");
 	});
 });

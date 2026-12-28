@@ -72,99 +72,53 @@ async function discoverDevin(configs: ClientModelConfig[], defaultUid: string): 
 	return specs.map(spec => buildModel(spec));
 }
 
-/** The SWE-2 lanes as Devin serves them; the account `disabled` flag is the plan gate. */
-function swe2Lanes(disabled: boolean): ClientModelConfig[] {
-	return [
-		devinConfig("swe-2-high", { disabled, family: "SWE-2", effort: "High", familyDefault: true }),
-		devinConfig("swe-2-medium", { disabled, family: "SWE-2", effort: "Medium" }),
-		devinConfig("swe-2-max", { disabled, family: "SWE-2", effort: "Max" }),
-	];
-}
+const swe2 = (disabled = false) => [
+	devinConfig("swe-2-high", { disabled, family: "SWE-2", effort: "High", familyDefault: true }),
+	devinConfig("swe-2-medium", { disabled, family: "SWE-2", effort: "Medium" }),
+];
+const swe16 = (disabled = false) => devinConfig("swe-1-6", { disabled, family: "SWE-1.6" });
 
+// The old default was absent from Synthetic's catalog, so availability order won.
 describe("provider default selection", () => {
-	/**
-	 * `pickDefaultAvailableModel` prefers the first model whose id equals its
-	 * provider's declared default and falls through to `availableModels[0]`
-	 * when nothing matches. Synthetic's default pointed at `hf:zai-org/GLM-5.1`
-	 * after the provider moved to GLM-5.2, so an account with only
-	 * `SYNTHETIC_API_KEY` opened on whichever model sorted first instead of the
-	 * declared default.
-	 *
-	 * The default is moved to the back of the availability list rather than
-	 * relying on catalog order, so the assertion keeps proving that the picker
-	 * overrides position — not that `gen:models` happens to sort some other
-	 * model first.
-	 */
 	test("picks Synthetic's declared default over availability order", () => {
-		const bundled = getBundledModels("synthetic") as Model<Api>[];
-		const declaredDefault = bundled.find(model => model.id === DEFAULT_MODEL_PER_PROVIDER.synthetic);
-		expect(declaredDefault).toBeDefined();
-		if (!declaredDefault) return;
-
-		const available = [...bundled.filter(model => model !== declaredDefault), declaredDefault];
-		expect(available.length).toBeGreaterThan(1);
-
-		const picked = pickDefaultAvailableModel(available);
-
-		expect(picked?.id).toBe(DEFAULT_MODEL_PER_PROVIDER.synthetic);
+		const bundled = getBundledModels("synthetic");
+		const id = DEFAULT_MODEL_PER_PROVIDER.synthetic;
+		const declared = bundled.find(model => model.id === id);
+		const other = bundled.find(model => model.id !== id);
+		if (!declared || !other) throw new Error("expected a choice of Synthetic models");
+		expect(pickDefaultAvailableModel([other, declared])?.id).toBe(id);
 	});
 
-	test("starts a Pro Devin account on its account default, SWE-2 at High, over the bundled SWE-1.6", async () => {
-		const devin = await discoverDevin(
-			[
-				...swe2Lanes(false),
-				devinConfig("swe-1-6", { family: "SWE-1.6" }),
-				devinConfig("swe-1-6-fast", { family: "SWE-1.6 Fast" }),
-			],
+	const familyCases = [
+		[
+			"declared family default over bundled SWE-1.6",
+			[...swe2(), swe16()],
 			"swe-2-high",
-		);
-
-		const picked = pickDefaultAvailableModel(devin);
-
-		expect(picked).toMatchObject({
-			provider: "devin",
-			id: "swe-2",
-			requestModelId: "swe-2-high",
-			thinking: { defaultLevel: "high" },
-		});
-	});
-
-	test("starts a Devin family on the account default's lane when it is not the family default", async () => {
-		// SWE-2 High stays the server's family default; the account default names the Medium lane.
-		const devin = await discoverDevin(
-			[...swe2Lanes(false), devinConfig("swe-1-6", { family: "SWE-1.6" })],
-			"swe-2-medium",
-		);
-
-		const picked = pickDefaultAvailableModel(devin);
-
-		expect(picked).toMatchObject({
-			provider: "devin",
-			id: "swe-2",
-			requestModelId: "swe-2-medium",
-			thinking: { defaultLevel: "medium" },
-		});
-	});
-
-	test("starts a statically collapsed Devin family on the account default's lane", async () => {
-		// No server family metadata: `taxonomy/_collapse.kdl` collapses these lanes into `claude-opus-5`.
-		const devin = await discoverDevin(
+			"swe-2",
+			"swe-2-high",
+			"high",
+		],
+		["account lane over family default", [...swe2(), swe16()], "swe-2-medium", "swe-2", "swe-2-medium", "medium"],
+		[
+			"statically collapsed family",
 			["claude-opus-5-low", "claude-opus-5-medium", "claude-opus-5-high"].map(uid => devinConfig(uid)),
 			"claude-opus-5-medium",
-		);
-
-		const picked = pickDefaultAvailableModel(devin);
-
-		expect(picked).toMatchObject({
+			"claude-opus-5",
+			"claude-opus-5-medium",
+			"medium",
+		],
+	] as const;
+	test.each(familyCases)("starts Devin on %s", async (_name, roster, account, id, requestModelId, defaultLevel) => {
+		const models = await discoverDevin([...roster], account);
+		expect(pickDefaultAvailableModel(models)).toMatchObject({
 			provider: "devin",
-			id: "claude-opus-5",
-			requestModelId: "claude-opus-5-medium",
-			thinking: { defaultLevel: "medium" },
+			id,
+			requestModelId,
+			thinking: { defaultLevel },
 		});
 	});
 
-	test("starts a Devin family whose account default is its no-thinking lane on the family's own default", async () => {
-		// No effort routes to the `off` lane, so the family keeps a consistent default wire id and effort.
+	test("uses the family's reasoning default when the account names its off lane", async () => {
 		const devin = await discoverDevin(
 			[
 				devinConfig("gpt-5-5-none", { family: "GPT-5.5", effort: "None" }),
@@ -172,10 +126,7 @@ describe("provider default selection", () => {
 			],
 			"gpt-5-5-none",
 		);
-
-		const picked = pickDefaultAvailableModel(devin);
-
-		expect(picked).toMatchObject({
+		expect(pickDefaultAvailableModel(devin)).toMatchObject({
 			provider: "devin",
 			id: "gpt-5-5",
 			requestModelId: "gpt-5-5-high",
@@ -183,23 +134,13 @@ describe("provider default selection", () => {
 		});
 	});
 
-	test("gives a Free Devin account its account default, SWE-1.6 Slow, as Devin's default", async () => {
-		// Free serves only SWE-1.6 Slow, so the bundled `swe-1-6` is never listed. Without the account
-		// default Devin had no default of its own and lost to the next provider's.
+	test("gives a Free Devin account its enabled default before the next provider", async () => {
 		const devin = await discoverDevin(
-			[
-				...swe2Lanes(true),
-				devinConfig("swe-1-6-slow", { family: "SWE-1.6 Slow" }),
-				devinConfig("swe-1-6", { disabled: true, family: "SWE-1.6" }),
-				devinConfig("swe-1-6-fast", { disabled: true, family: "SWE-1.6 Fast" }),
-			],
+			[...swe2(true), swe16(true), devinConfig("swe-1-6-slow", { family: "SWE-1.6 Slow" })],
 			"swe-1-6-slow",
 		);
-		const openaiDefault = getBundledModel("openai", DEFAULT_MODEL_PER_PROVIDER.openai);
-
-		const picked = pickDefaultAvailableModel([...devin, openaiDefault]);
-
-		expect(picked).toMatchObject({ provider: "devin", id: "swe-1-6-slow" });
+		const openai = getBundledModel("openai", DEFAULT_MODEL_PER_PROVIDER.openai);
+		expect(pickDefaultAvailableModel([...devin, openai])).toMatchObject({ provider: "devin", id: "swe-1-6-slow" });
 	});
 
 	test("keeps Cursor on its bundled default when the account default is the Auto router", async () => {

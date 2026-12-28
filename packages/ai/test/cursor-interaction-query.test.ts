@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { type BlockState, handleServerMessage, type ToolCallState } from "@oh-my-pi/pi-ai/providers/cursor";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
+import { type BlockState, handleServerMessage } from "@oh-my-pi/pi-ai/providers/cursor";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
 	type AgentClientMessage,
@@ -18,55 +17,22 @@ import {
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 
+import { assistantMessage } from "./helpers/tai8";
+
 type ProtoUnknownField = { no: number; wireType: number; data: Uint8Array };
 type ProtoUnknownBag = { $unknown?: ProtoUnknownField[] };
 
-function cursorAssistantMessage(): AssistantMessage {
-	return {
-		role: "assistant",
-		api: "cursor-agent",
-		provider: "cursor",
-		model: "cursor-composer-2.5",
-		content: [],
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: 1,
-	};
-}
-
 function emptyBlockState(): BlockState {
-	let textBlock: BlockState["currentTextBlock"] = null;
-	let thinkingBlock: BlockState["currentThinkingBlock"] = null;
-	let toolCall: ToolCallState | null = null;
 	return {
-		get currentTextBlock() {
-			return textBlock;
-		},
-		get currentThinkingBlock() {
-			return thinkingBlock;
-		},
-		get currentToolCall() {
-			return toolCall;
-		},
+		currentTextBlock: null,
+		currentThinkingBlock: null,
+		currentToolCall: null,
 		openToolCalls: new Map(),
 		resolvedMcpToolCallIds: new Set(),
 		firstTokenTime: undefined,
-		setTextBlock: b => {
-			textBlock = b;
-		},
-		setThinkingBlock: b => {
-			thinkingBlock = b;
-		},
-		setToolCall: t => {
-			toolCall = t;
-		},
+		setTextBlock: () => {},
+		setThinkingBlock: () => {},
+		setToolCall: () => {},
 		setFirstTokenTime: () => {},
 	};
 }
@@ -88,7 +54,7 @@ async function dispatchQuery(query: InteractionQuery): Promise<Buffer[]> {
 	});
 	await handleServerMessage(
 		serverMsg,
-		cursorAssistantMessage(),
+		assistantMessage([], { api: "cursor-agent", provider: "cursor", model: "cursor-composer-2.5", timestamp: 1 }),
 		new AssistantMessageEventStream(),
 		emptyBlockState(),
 		new Map(),
@@ -101,125 +67,67 @@ async function dispatchQuery(query: InteractionQuery): Promise<Buffer[]> {
 	return frames;
 }
 
+const webFetchQuery = create(InteractionQuerySchema, { id: 18 });
+const unknown: ProtoUnknownBag = webFetchQuery; // The server sends WebFetch as unnamed field 9.
+unknown.$unknown = [{ no: 9, wireType: 2, data: new Uint8Array([0x02, 0x0a, 0x00]) }];
+
+async function expectReply(query: InteractionQuery, reply: string, result: unknown) {
+	const frames = await dispatchQuery(query);
+	expect(frames).toHaveLength(1);
+	expect(decodeConnectFrame(frames[0]!).message).toMatchObject({
+		case: "interactionResponse",
+		value: { id: query.id, result: { case: reply, value: { result } } },
+	});
+}
+
+const cases: Array<[InteractionQuery["query"], string, unknown]> = [
+	[
+		{ case: "webSearchRequestQuery", value: create(WebSearchRequestQuerySchema) },
+		"webSearchRequestResponse",
+		{ case: "approved" },
+	],
+	[
+		{ case: "exaSearchRequestQuery", value: create(ExaSearchRequestQuerySchema) },
+		"exaSearchRequestResponse",
+		{ case: "approved" },
+	],
+	[
+		{ case: "exaFetchRequestQuery", value: create(ExaFetchRequestQuerySchema) },
+		"exaFetchRequestResponse",
+		{ case: "approved" },
+	],
+	[
+		{ case: "askQuestionInteractionQuery", value: create(AskQuestionInteractionQuerySchema) },
+		"askQuestionInteractionResponse",
+		{ result: { case: "rejected" } },
+	],
+	[
+		{ case: "switchModeRequestQuery", value: create(SwitchModeRequestQuerySchema) },
+		"switchModeRequestResponse",
+		{ case: "rejected" },
+	],
+	[
+		{ case: "createPlanRequestQuery", value: create(CreatePlanRequestQuerySchema) },
+		"createPlanRequestResponse",
+		{ result: { case: "error" } },
+	],
+];
+
 describe("cursor interaction query handshake", () => {
-	it("approves hosted web search so the Run RPC can continue", async () => {
-		const frames = await dispatchQuery(
-			create(InteractionQuerySchema, {
-				id: 11,
-				query: { case: "webSearchRequestQuery", value: create(WebSearchRequestQuerySchema, {}) },
-			}),
-		);
-		expect(frames).toHaveLength(1);
-		const client = decodeConnectFrame(frames[0]!);
-		expect(client.message.case).toBe("interactionResponse");
-		expect(client.message.value).toMatchObject({
-			id: 11,
-			result: { case: "webSearchRequestResponse", value: { result: { case: "approved" } } },
+	for (const [index, [query, reply, result]] of cases.entries()) {
+		it(`answers ${query.case} with ${reply}`, async () => {
+			await expectReply(create(InteractionQuerySchema, { id: 11 + index, query }), reply, result);
 		});
+	}
+
+	it("approves unnamed field-9 permissions with length-prefixed WebFetch framing", async () => {
+		await expectReply(webFetchQuery, "webFetchRequestResponse", { case: "approved" });
 	});
 
-	it("approves hosted Exa search and fetch permission queries", async () => {
-		const search = await dispatchQuery(
-			create(InteractionQuerySchema, {
-				id: 12,
-				query: { case: "exaSearchRequestQuery", value: create(ExaSearchRequestQuerySchema, {}) },
-			}),
-		);
-		const fetch = await dispatchQuery(
-			create(InteractionQuerySchema, {
-				id: 13,
-				query: { case: "exaFetchRequestQuery", value: create(ExaFetchRequestQuerySchema, {}) },
-			}),
-		);
-		expect(decodeConnectFrame(search[0]!).message.value).toMatchObject({
-			id: 12,
-			result: { case: "exaSearchRequestResponse", value: { result: { case: "approved" } } },
-		});
-		expect(decodeConnectFrame(fetch[0]!).message.value).toMatchObject({
-			id: 13,
-			result: { case: "exaFetchRequestResponse", value: { result: { case: "approved" } } },
-		});
-	});
-
-	it("approves unnamed field-9 permission queries used by hosted WebFetch", async () => {
-		const query = create(InteractionQuerySchema, { id: 18 });
-		const bag: ProtoUnknownBag = query; // protobuf-es unnamed query oneof (field 9)
-		bag.$unknown = [{ no: 9, wireType: 2, data: new Uint8Array([0x02, 0x0a, 0x00]) }];
-		const frames = await dispatchQuery(query);
-		expect(frames).toHaveLength(1);
-		const client = decodeConnectFrame(frames[0]!);
-		expect(client.message.case).toBe("interactionResponse");
-		if (client.message.case !== "interactionResponse") {
-			throw new Error("expected interactionResponse");
-		}
-		expect(client.message.value.id).toBe(18);
-		// The raw same-field reply must round-trip: under the current proto,
-		// field 9 is named, so a correctly length-prefixed `approved {}` payload
-		// decodes as an approved webFetchRequestResponse. A missing LEN prefix
-		// would fail this decode (regression contract for the wire framing).
-		expect(client.message.value.result).toMatchObject({
-			case: "webFetchRequestResponse",
-			value: { result: { case: "approved" } },
-		});
-	});
-
-	it("rejects interactive ask / switch-mode / create-plan queries", async () => {
-		const ask = decodeConnectFrame(
-			(
-				await dispatchQuery(
-					create(InteractionQuerySchema, {
-						id: 14,
-						query: { case: "askQuestionInteractionQuery", value: create(AskQuestionInteractionQuerySchema, {}) },
-					}),
-				)
-			)[0]!,
-		);
-		const mode = decodeConnectFrame(
-			(
-				await dispatchQuery(
-					create(InteractionQuerySchema, {
-						id: 15,
-						query: { case: "switchModeRequestQuery", value: create(SwitchModeRequestQuerySchema, {}) },
-					}),
-				)
-			)[0]!,
-		);
-		const plan = decodeConnectFrame(
-			(
-				await dispatchQuery(
-					create(InteractionQuerySchema, {
-						id: 16,
-						query: { case: "createPlanRequestQuery", value: create(CreatePlanRequestQuerySchema, {}) },
-					}),
-				)
-			)[0]!,
-		);
-		expect(ask.message.value).toMatchObject({
-			id: 14,
-			result: {
-				case: "askQuestionInteractionResponse",
-				value: { result: { result: { case: "rejected" } } },
-			},
-		});
-		expect(mode.message.value).toMatchObject({
-			id: 15,
-			result: { case: "switchModeRequestResponse", value: { result: { case: "rejected" } } },
-		});
-		expect(plan.message.value).toMatchObject({
-			id: 16,
-			result: { case: "createPlanRequestResponse", value: { result: { result: { case: "error" } } } },
-		});
-	});
-
-	it("does not invent a VM success or a reply for an empty query", async () => {
-		const vm = await dispatchQuery(
-			create(InteractionQuerySchema, {
-				id: 19,
-				query: { case: "setupVmEnvironmentArgs", value: create(SetupVmEnvironmentArgsSchema, {}) },
-			}),
-		);
-		const empty = await dispatchQuery(create(InteractionQuerySchema, { id: 17 }));
-		expect(vm).toEqual([]);
-		expect(empty).toEqual([]);
+	it.each<[string, InteractionQuery["query"]]>([
+		["VM setup", { case: "setupVmEnvironmentArgs", value: create(SetupVmEnvironmentArgsSchema) }],
+		["an empty query", { case: undefined }],
+	])("does not invent a response for %s", async (_name, query) => {
+		expect(await dispatchQuery(create(InteractionQuerySchema, { id: 19, query }))).toEqual([]);
 	});
 });

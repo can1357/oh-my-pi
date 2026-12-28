@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -115,70 +115,148 @@ afterAll(async () => {
 });
 
 describe("tunnel URL parsers", () => {
-	it("parses localhost.run JSON events and text banners", () => {
-		expect(parseLocalhostRunUrl('{"type":"registered","domain":"quiet-owl.lhr.life"}')).toBe(
-			"https://quiet-owl.lhr.life",
-		);
-		expect(parseLocalhostRunUrl("Connect to https://quiet-owl.localhost.run for TLS termination")).toBe(
+	it.each([
+		[parseLocalhostRunUrl, '{"type":"registered","domain":"quiet-owl.lhr.life"}', "https://quiet-owl.lhr.life"],
+		[
+			parseLocalhostRunUrl,
+			"Connect to https://quiet-owl.localhost.run for TLS termination",
 			"https://quiet-owl.localhost.run",
-		);
-		expect(parseLocalhostRunUrl('{"type":"registered","domain":17}')).toBeNull();
-		expect(parseLocalhostRunUrl("not a tunnel banner")).toBeNull();
+		],
+		[parseLocalhostRunUrl, '{"type":"registered","domain":17}', null],
+		[parseLocalhostRunUrl, "To set up and manage custom domains go to https://admin.localhost.run/", null],
+		[
+			parseDevtunnelUrl,
+			"Hosting port 43127 at https://blue-43127.use2.devtunnels.ms/",
+			"https://blue-43127.use2.devtunnels.ms",
+		],
+		[parseDevtunnelUrl, "https://blue.example.invalid", null],
+		[parseZrokUrl, "[INFO]: frontend endpoint: https://violet.share.zrok.io", "https://violet.share.zrok.io"],
+		[parseZrokUrl, "frontend endpoint unavailable", null],
+		[parseBoreUrl, "INFO bore_cli::client: listening at bore.pub:38912", "http://bore.pub:38912"],
+		[parseBoreUrl, "listening at bore.pub:not-a-port", null],
+	] as const)("parses banner %s %s", (parse, banner, expected) => expect(parse(banner)).toBe(expected));
+
+	it("finds the tunnel origin in a captured localhost.run --output json session", () => {
+		const lines = [
+			"===============================================================================",
+			"Welcome to localhost.run!",
+			"To set up and manage custom domains go to https://admin.localhost.run/",
+			"===============================================================================",
+			'{"specversion":"1.0","type":"run.localhost.tunnel.registered","source":"localhost.run","data":{"address":"39847a4a58db87.app.lhr.life","message":"39847a4a58db87.app.lhr.life tunneled with tls termination, https://39847a4a58db87.app.lhr.life, manage at https://admin.localhost.run","port":80,"requested_address":""}}',
+			'{"specversion":"1.0","type":"run.localhost.tunnel.notice","source":"localhost.run","data":{"message":"The free tier is busy, so 39847a4a58db87.app.lhr.life is being slowed, upgrade at https://admin.localhost.run","stage":"capped"}}',
+		];
+		expect(lines.map(parseLocalhostRunUrl).find(Boolean)).toBe("https://39847a4a58db87.app.lhr.life");
 	});
 
-	it("accepts Pinggy public domains and rejects non-HTTPS banners", () => {
-		for (const url of [
-			"https://fox.a.pinggy.link",
-			"https://fox.free.pinggy.link",
-			"https://fox.pinggy.link",
-			"https://fox.pinggy.online",
-		]) {
+	it("accepts Pinggy public HTTPS domains and a configured bore host", () => {
+		for (const domain of ["a.pinggy.link", "free.pinggy.link", "pinggy.link", "pinggy.online"]) {
+			const url = `https://fox.${domain}`;
 			expect(parsePinggyUrl(`Tunnel: ${url}`)).toBe(url);
 		}
 		expect(parsePinggyUrl("http://fox.a.pinggy.link")).toBeNull();
-	});
-
-	it("parses devtunnel, zrok, and bore readiness lines", () => {
-		expect(parseDevtunnelUrl("Hosting port 43127 at https://blue-43127.use2.devtunnels.ms/")).toBe(
-			"https://blue-43127.use2.devtunnels.ms",
-		);
-		expect(parseDevtunnelUrl("https://blue.example.invalid")).toBeNull();
-		expect(parseZrokUrl("[INFO]: frontend endpoint: https://violet.share.zrok.io")).toBe(
-			"https://violet.share.zrok.io",
-		);
-		expect(parseZrokUrl("frontend endpoint unavailable")).toBeNull();
-		expect(parseBoreUrl("INFO bore_cli::client: listening at bore.pub:38912")).toBe("http://bore.pub:38912");
 		expect(parseBoreUrl("INFO listening at 41321", "bore.internal")).toBe("http://bore.internal:41321");
-		expect(parseBoreUrl("listening at bore.pub:not-a-port")).toBeNull();
 	});
 });
 
+const sshOptions = [
+	"-o",
+	"BatchMode=yes",
+	"-o",
+	"StrictHostKeyChecking=accept-new",
+	"-o",
+	"ServerAliveInterval=30",
+	"-o",
+	"ServerAliveCountMax=3",
+	"-o",
+	"ExitOnForwardFailure=yes",
+];
+
 describe("startExposure tunnel adapters", () => {
-	it("starts localhost.run with official SSH argv and owns its process", async () => {
-		const invocation = prepareFake('{"type":"registered","domain":"quiet-owl.lhr.life"}');
-		const active = await startExposure(exposure("localhost-run"), PORT);
-		activeExposures.push(active);
-		expect(active.baseUrl).toBe("https://quiet-owl.lhr.life");
-		expect(recordedArgs(invocation)).toEqual([
-			"-o",
-			"BatchMode=yes",
-			"-o",
-			"StrictHostKeyChecking=accept-new",
-			"-o",
-			"ServerAliveInterval=30",
-			"-o",
-			"ServerAliveCountMax=3",
-			"-o",
-			"ExitOnForwardFailure=yes",
-			"-R",
-			`80:127.0.0.1:${PORT}`,
-			"nokey@localhost.run",
-			"--",
-			"--output",
-			"json",
-		]);
-		await stopAndObserve(active, invocation);
-	});
+	it.each(["tailscale", "ssh"] satisfies ExposureConfig["kind"][])(
+		"keeps failed %s launches from opening a Windows console",
+		async kind => {
+			const dir = fs.mkdtempSync(path.join(fakeBinDir, "hidden-"));
+			writeFakeExecutable(dir, kind, "process.exit(1);");
+			const spawn = spyOn(Bun, "spawn");
+			try {
+				await expect(
+					startExposure(
+						exposure(kind, {
+							publicBaseUrl: "https://blobs.example.test",
+							sshTarget: "localhost",
+							spawn: { cwd: dir, env: { ...process.env, PATH: dir, HOME: dir } },
+						}),
+						PORT,
+					),
+				).rejects.toThrow("exited with code 1");
+				expect(spawn).toHaveBeenCalledWith(
+					expect.arrayContaining([kind === "tailscale" ? "funnel" : "-R"]),
+					expect.objectContaining({ windowsHide: true }),
+				);
+			} finally {
+				spawn.mockRestore();
+			}
+		},
+	);
+
+	const adapters: { config: ExposureConfig; banner: string; url: string; args: string[] }[] = [
+		{
+			config: exposure("localhost-run"),
+			banner: '{"type":"run.localhost.tunnel.registered","data":{"address":"quiet-owl.app.lhr.life","port":80}}',
+			url: "https://quiet-owl.app.lhr.life",
+			args: [...sshOptions, "-R", `80:127.0.0.1:${PORT}`, "nokey@localhost.run", "--", "--output", "json"],
+		},
+		{
+			config: exposure("devtunnel"),
+			banner: `Hosting port ${PORT} at https://blue-${PORT}.use2.devtunnels.ms/`,
+			url: `https://blue-${PORT}.use2.devtunnels.ms`,
+			args: ["host", "-p", String(PORT), "--allow-anonymous", "--protocol", "http"],
+		},
+		{
+			config: exposure("zrok"),
+			banner: "[INFO]: frontend endpoint: https://violet.share.zrok.io",
+			url: "https://violet.share.zrok.io",
+			args: ["share", "public", `http://127.0.0.1:${PORT}`, "--headless", "--backend-mode", "proxy"],
+		},
+		{
+			config: exposure("bore", {
+				options: { server: "tunnel.example.test" },
+				credentials: { secret: "fake-bore-secret" },
+			}),
+			banner: "INFO bore_cli::client: listening at tunnel.example.test:38912",
+			url: "http://tunnel.example.test:38912",
+			args: ["local", String(PORT), "--to", "tunnel.example.test", "--secret", "fake-bore-secret"],
+		},
+		{
+			config: exposure("named-cloudflared", {
+				publicBaseUrl: "https://blobs.example.test/",
+				credentials: { tunnelToken: "super-secret-token" },
+			}),
+			banner: "Registered tunnel connection connIndex=0 location=sjc",
+			url: "https://blobs.example.test",
+			args: ["tunnel", "--no-autoupdate", "run", "--token", "super-secret-token"],
+		},
+		{
+			config: exposure("named-cloudflared", {
+				publicBaseUrl: "https://config.example.test",
+				options: { configFile: "/tmp/cloudflared.yml", tunnelName: "blob-tunnel" },
+			}),
+			banner: "Connection abc123 registered with protocol quic",
+			url: "https://config.example.test",
+			args: ["tunnel", "--no-autoupdate", "--config", "/tmp/cloudflared.yml", "run", "blob-tunnel"],
+		},
+	];
+	it.each(adapters)(
+		"publishes $url after registration and owns the adapter process",
+		async ({ config, banner, args, url }) => {
+			const invocation = prepareFake(banner);
+			const active = await startExposure(config, PORT);
+			activeExposures.push(active);
+			expect(active.baseUrl).toBe(url);
+			expect(recordedArgs(invocation)).toEqual(args);
+			await stopAndObserve(active, invocation);
+		},
+	);
 
 	it("never reconnects a free Pinggy tunnel behind a different published hostname", async () => {
 		const invocation = prepareFake("Tunnel established at https://random-one.a.pinggy.link", { exitCode: 23 });
@@ -188,16 +266,7 @@ describe("startExposure tunnel adapters", () => {
 		expect(recordedArgs(invocation)).toEqual([
 			"-p",
 			"443",
-			"-o",
-			"BatchMode=yes",
-			"-o",
-			"StrictHostKeyChecking=accept-new",
-			"-o",
-			"ServerAliveInterval=30",
-			"-o",
-			"ServerAliveCountMax=3",
-			"-o",
-			"ExitOnForwardFailure=yes",
+			...sshOptions,
 			"-R",
 			`0:127.0.0.1:${PORT}`,
 			"free.pinggy.io",
@@ -242,117 +311,25 @@ describe("startExposure tunnel adapters", () => {
 		}
 	});
 
-	it("starts devtunnel and zrok with public HTTP argv", async () => {
-		const devInvocation = prepareFake(`Hosting port ${PORT} at https://blue-${PORT}.use2.devtunnels.ms/`);
-		const dev = await startExposure(exposure("devtunnel"), PORT);
-		activeExposures.push(dev);
-		expect(dev.baseUrl).toBe(`https://blue-${PORT}.use2.devtunnels.ms`);
-		expect(recordedArgs(devInvocation)).toEqual([
-			"host",
-			"-p",
-			String(PORT),
-			"--allow-anonymous",
-			"--protocol",
-			"http",
-		]);
-		await stopAndObserve(dev, devInvocation);
-
-		const zrokInvocation = prepareFake("[INFO]: frontend endpoint: https://violet.share.zrok.io");
-		const zrok = await startExposure(exposure("zrok"), PORT);
-		activeExposures.push(zrok);
-		expect(zrok.baseUrl).toBe("https://violet.share.zrok.io");
-		expect(recordedArgs(zrokInvocation)).toEqual([
-			"share",
-			"public",
-			`http://127.0.0.1:${PORT}`,
-			"--headless",
-			"--backend-mode",
-			"proxy",
-		]);
-		await stopAndObserve(zrok, zrokInvocation);
-	});
-
-	it("publishes bore as HTTP and forwards server and secret as separate argv", async () => {
-		const invocation = prepareFake("INFO bore_cli::client: listening at tunnel.example.test:38912");
-		const active = await startExposure(
-			exposure("bore", {
-				options: { server: "tunnel.example.test" },
-				credentials: { secret: "fake-bore-secret" },
-			}),
-			PORT,
-		);
-		activeExposures.push(active);
-		expect(active.baseUrl).toBe("http://tunnel.example.test:38912");
-		expect(recordedArgs(invocation)).toEqual([
-			"local",
-			String(PORT),
-			"--to",
-			"tunnel.example.test",
-			"--secret",
-			"fake-bore-secret",
-		]);
-		await stopAndObserve(active, invocation);
-	});
-
-	it("starts named Cloudflare token and local-config modes only after registration", async () => {
-		const tokenInvocation = prepareFake("Registered tunnel connection connIndex=0 location=sjc");
-		const token = await startExposure(
+	it.each([
+		[exposure("bore", { options: { server: 17 } }), "Destination option server must be a string"],
+		[exposure("named-cloudflared"), "publicBaseUrl"],
+		[
+			exposure("named-cloudflared", { publicBaseUrl: "https://blobs.example.test" }),
+			"credentials.tunnelToken or options.configFile and options.tunnelName",
+		],
+		[
 			exposure("named-cloudflared", {
-				publicBaseUrl: "https://blobs.example.test/",
-				credentials: { tunnelToken: "super-secret-token" },
+				publicBaseUrl: "https://blobs.example.test",
+				options: { configFile: "/tmp/cloudflared.yml" },
 			}),
-			PORT,
-		);
-		activeExposures.push(token);
-		expect(token.baseUrl).toBe("https://blobs.example.test");
-		expect(recordedArgs(tokenInvocation)).toEqual([
-			"tunnel",
-			"--no-autoupdate",
-			"run",
-			"--token",
-			"super-secret-token",
-		]);
-		await stopAndObserve(token, tokenInvocation);
-
-		const configInvocation = prepareFake("Connection abc123 registered with protocol quic");
-		const configured = await startExposure(
-			exposure("named-cloudflared", {
-				publicBaseUrl: "https://config.example.test",
-				options: { configFile: "/tmp/cloudflared.yml", tunnelName: "blob-tunnel" },
-			}),
-			PORT,
-		);
-		activeExposures.push(configured);
-		expect(configured.baseUrl).toBe("https://config.example.test");
-		expect(recordedArgs(configInvocation)).toEqual([
-			"tunnel",
-			"--no-autoupdate",
-			"--config",
-			"/tmp/cloudflared.yml",
-			"run",
-			"blob-tunnel",
-		]);
-		await stopAndObserve(configured, configInvocation);
+			"options.configFile and options.tunnelName",
+		],
+	] as const)("rejects invalid tunnel options: %s", async (config, error) => {
+		await expect(startExposure(config, PORT)).rejects.toThrow(error);
 	});
 
-	it("reports invalid adapter configuration without echoing named Cloudflare tokens", async () => {
-		await expect(startExposure(exposure("bore", { options: { server: 17 } }), PORT)).rejects.toThrow(
-			"Destination option server must be a string",
-		);
-		await expect(startExposure(exposure("named-cloudflared"), PORT)).rejects.toThrow("publicBaseUrl");
-		await expect(
-			startExposure(exposure("named-cloudflared", { publicBaseUrl: "https://blobs.example.test" }), PORT),
-		).rejects.toThrow("credentials.tunnelToken or options.configFile and options.tunnelName");
-		await expect(
-			startExposure(
-				exposure("named-cloudflared", {
-					publicBaseUrl: "https://blobs.example.test",
-					options: { configFile: "/tmp/cloudflared.yml" },
-				}),
-				PORT,
-			),
-		).rejects.toThrow("options.configFile and options.tunnelName");
-
+	it("does not echo a failed tunnel's token", async () => {
 		const invocation = prepareFake("cloudflared failed internally", { exitCode: 19 });
 		const secret = "must-not-appear-in-errors";
 		let failure = "";

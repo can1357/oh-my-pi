@@ -1,4 +1,4 @@
-import * as stats from "@oh-my-pi/omp-stats";
+import type { StatsJudgeProvider } from "@oh-my-pi/omp-stats";
 import { openTernPage } from "../../tools/browser/tern/user-page";
 import * as openUtils from "../../utils/open";
 
@@ -79,8 +79,10 @@ export function parseStatsDashboardArgs(args: string): StatsDashboardArgs | { er
  */
 export async function launchStatsDashboard(
 	args: StatsDashboardArgs,
-	judge?: stats.StatsJudgeProvider,
+	judge?: StatsJudgeProvider,
 ): Promise<StatsDashboardLaunchResult> {
+	// Intentional latency boundary: keeps the stats server, aggregator, and DB out of CLI/TUI startup.
+	const stats = await import("@oh-my-pi/omp-stats");
 	let requestedAddressIgnored = false;
 
 	if (!activeStatsServer) {
@@ -101,11 +103,4 @@ export async function launchStatsDashboard(
 		: `Dashboard available at: ${url}`;
 
 	return { url, message: `${serverLine} (sessions sync in the background)` };
-}
-
-export function stopStatsDashboard(): void {
-	if (!activeStatsServer) return;
-	activeStatsServer.stop();
-	activeStatsServer = undefined;
-	stats.closeDb();
 }

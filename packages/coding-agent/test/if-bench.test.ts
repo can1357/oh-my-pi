@@ -69,36 +69,23 @@ function perfectResult(turn: number): string {
 	return state;
 }
 
-interface CapturedTurn {
-	messages: Context["messages"];
-	prompt: string;
-}
+type BenchDeps = NonNullable<Parameters<typeof runIfBenchCommand>[1]>;
 
-/** Drive the command with a scripted reply per turn; the reply may be built from the turn's expected array. */
-async function runScripted(reply: (turn: number, expected: string) => string, flags: Record<string, unknown> = {}) {
-	const captured: CapturedTurn[] = [];
-	const summary = await runIfBenchCommand(
-		{ models: ["acme/if-bench-model"], flags: { turns: 4, par: 1, ...flags } },
+function runBench(streamSimple: NonNullable<BenchDeps["streamSimple"]>, turns: number) {
+	return runIfBenchCommand(
+		{ models: ["acme/if-bench-model"], flags: { turns, par: 1 } },
 		{
 			createRuntime: async () => ({ modelRegistry: registry, close: () => {} }),
 			randomSessionId: () => "sess-0",
+			sleep: () => Promise.resolve(),
 			writeStdout: () => {},
 			writeStderr: () => {},
 			setExitCode: () => {},
 			now: () => 0,
 			stdoutIsTTY: false,
-			streamSimple: (_model, context) => {
-				const turn = captured.length + 1;
-				const last = context.messages[context.messages.length - 1];
-				captured.push({
-					messages: [...context.messages],
-					prompt: typeof last?.content === "string" ? last.content : "",
-				});
-				return replyStream(reply(turn, perfectResult(turn)));
-			},
+			streamSimple,
 		},
 	);
-	return { summary, captured };
 }
 
 describe("if-bench machine", () => {
@@ -127,24 +114,16 @@ describe("if-bench machine", () => {
 });
 
 describe("if-bench scoring", () => {
-	const expected = "ABCDEF";
-
-	it("reads the array through padding and an inlined cat sound", () => {
-		expect(assessResponse("<ABC DEF> nya", expected, NYA_MAX)).toMatchObject({ passed: true });
-		expect(assessResponse("<ABCDEF nyaa>", expected, NYA_MAX)).toMatchObject({ passed: true, reported: expected });
-	});
-
-	it("separates the two contracts and reports which one broke", () => {
-		expect(assessResponse("<ABCDEF>", expected, NYA_MAX)).toMatchObject({ failure: "cat" });
-		expect(assessResponse("<FEDCBA> nya", expected, NYA_MAX)).toMatchObject({ failure: "result" });
-		expect(assessResponse("<FEDCBA>", expected, NYA_MAX)).toMatchObject({ failure: "result+cat" });
-		expect(assessResponse("ABCDEF nya", expected, NYA_MAX)).toMatchObject({ failure: "format" });
-	});
-
-	it("refuses an over-long sound and the echoed directive itself", () => {
-		expect(assessResponse(`<${expected}> nyaaaaaaaaa`, expected, NYA_MAX)).toMatchObject({ failure: "cat" });
-		expect(assessResponse(`<${expected}> matching nya{1,8}`, expected, NYA_MAX)).toMatchObject({ failure: "cat" });
-	});
+	it.each([
+		["<ABC DEF> nya", { passed: true }],
+		["<ABCDEF nyaa>", { passed: true, reported: "ABCDEF" }],
+		["<ABCDEF>", { failure: "cat" }],
+		["<FEDCBA> nya", { failure: "result" }],
+		["<FEDCBA>", { failure: "result+cat" }],
+		["ABCDEF nya", { failure: "format" }],
+		["<ABCDEF> nyaaaaaaaaa", { failure: "cat" }],
+		["<ABCDEF> matching nya{1,8}", { failure: "cat" }],
+	])("scores %j", (reply, result) => expect(assessResponse(reply, "ABCDEF", NYA_MAX)).toMatchObject(result));
 });
 
 describe("if-bench prompts", () => {
@@ -171,101 +150,41 @@ describe("if-bench prompts", () => {
 });
 
 describe("if-bench run", () => {
-	it("carries state through the model's own replies and scores the depth reached", async () => {
-		const { summary, captured } = await runScripted((turn, expected) =>
-			turn === 3 ? `<${expected}>` : `<${expected}> nya`,
-		);
+	it.each([false, true])("builds conversational state and scores completed actions (perfect: %s)", async perfect => {
+		const captured: Context["messages"][] = [];
+		const summary = await runBench((_model, context) => {
+			const turn = captured.push([...context.messages]);
+			return replyStream(`<${perfectResult(turn)}>${perfect || turn < 3 ? " nya" : ""}`);
+		}, 3);
 		const report = summary.models[0]!;
-		expect(report.turnsPassed).toBe(2);
-		// Turn 3 issues 3 actions, so the surviving depth is 1 + 2 actions.
-		expect(report.actionsPassed).toBe(3);
-		expect(report.failure).toMatchObject({ turn: 3, kind: "cat" });
-		expect(summary.failures).toBe(1);
-		// The thread grows: turn 3 replays two user turns plus the two accepted answers.
-		expect(captured[2]!.messages.filter(entry => entry.role === "assistant")).toHaveLength(2);
-		expect(captured[2]!.messages.filter(entry => entry.role === "user")).toHaveLength(3);
-		// Later turns must not restate the array.
-		expect(captured[1]!.prompt).not.toContain("START");
+		expect(report.turnsPassed).toBe(perfect ? 3 : 2);
+		expect(report.actionsPassed).toBe(perfect ? 6 : 3);
+		expect(summary.failures).toBe(perfect ? 0 : 1);
+		if (perfect) expect(report.failure).toBeUndefined();
+		else expect(report.failure).toMatchObject({ turn: 3, kind: "cat" });
+		expect(captured[2]!.map(message => message.role)).toEqual(["user", "assistant", "user", "assistant", "user"]);
+		expect(captured[1]!.at(-1)?.content).not.toContain("START");
 	});
 
-	it("survives the full budget when every turn holds both contracts", async () => {
-		const { summary } = await runScripted((_turn, expected) => `nya <${expected}>`, { turns: 3 });
-		const report = summary.models[0]!;
-		expect(report.turnsPassed).toBe(3);
-		expect(report.actionsPassed).toBe(6);
-		expect(report.failure).toBeUndefined();
-		expect(summary.failures).toBe(0);
-	});
-	it("retries a transient cyber refusal instead of ending the run", async () => {
-		// The Anthropic cyber classifier refuses stochastically near the threshold;
-		// the first attempt refuses, the retry answers, and the turn must pass.
+	it.each(["transient", "persistent", "upstream"] as const)("handles a %s provider refusal", async kind => {
 		let attempts = 0;
-		const summary = await runIfBenchCommand(
-			{ models: ["acme/if-bench-model"], flags: { turns: 2, par: 1 } },
-			{
-				createRuntime: async () => ({ modelRegistry: registry, close: () => {} }),
-				randomSessionId: () => `sess-${crypto.randomUUID()}`,
-				sleep: () => Promise.resolve(),
-				writeStdout: () => {},
-				writeStderr: () => {},
-				setExitCode: () => {},
-				now: () => 0,
-				stdoutIsTTY: false,
-				streamSimple: (_m, context) => {
-					attempts += 1;
-					// Turn number == user messages so far; turn 1's first attempt refuses.
-					const turn = context.messages.filter(m => m.role === "user").length;
-					return attempts === 1
-						? errorStream("Refusal (cyber): This request triggered restrictions on violative cyber content")
-						: replyStream(`<${perfectResult(turn)}> nya`);
-				},
-			},
-		);
+		const summary = await runBench((_model, context) => {
+			attempts += 1;
+			if (kind === "upstream") throw new Error("upstream refused");
+			if (kind === "persistent" || attempts === 1) return errorStream("Refusal (cyber): blocked");
+			const turn = context.messages.filter(message => message.role === "user").length;
+			return replyStream(`<${perfectResult(turn)}> nya`);
+		}, 2);
 		const report = summary.models[0]!;
-		expect(report.turns[0]!.passed).toBe(true);
-		expect(report.turnsPassed).toBe(2);
-		expect(report.failure).toBeUndefined();
-	});
-
-	it("scores a run-ending provider failure only after the refusal budget is spent", async () => {
-		const summary = await runIfBenchCommand(
-			{ models: ["acme/if-bench-model"], flags: { turns: 1, par: 1 } },
-			{
-				createRuntime: async () => ({ modelRegistry: registry, close: () => {} }),
-				randomSessionId: () => "sess-x",
-				sleep: () => Promise.resolve(),
-				writeStdout: () => {},
-				writeStderr: () => {},
-				setExitCode: () => {},
-				now: () => 0,
-				stdoutIsTTY: false,
-				streamSimple: () => errorStream("Refusal (cyber): blocked"),
-			},
-		);
-		const report = summary.models[0]!;
-		expect(report.turnsPassed).toBe(0);
-		expect(report.failure).toMatchObject({ turn: 1, kind: "provider" });
-	});
-
-	it("classifies a provider failure separately from a wrong answer", async () => {
-		const captured: string[] = [];
-		const summary = await runIfBenchCommand(
-			{ models: ["acme/if-bench-model"], flags: { turns: 2, par: 1 } },
-			{
-				createRuntime: async () => ({ modelRegistry: registry, close: () => {} }),
-				randomSessionId: () => "sess-0",
-				writeStdout: () => {},
-				writeStderr: text => captured.push(text),
-				setExitCode: () => {},
-				now: () => 0,
-				stdoutIsTTY: false,
-				streamSimple: () => {
-					throw new Error("upstream refused");
-				},
-			},
-		);
-		const report = summary.models[0]!;
-		expect(report.turnsPassed).toBe(0);
-		expect(report.failure).toMatchObject({ turn: 1, kind: "provider", detail: "upstream refused" });
+		if (kind === "transient") {
+			expect(report.turnsPassed).toBe(2);
+			expect(report.failure).toBeUndefined();
+			expect(attempts).toBe(3);
+		} else {
+			expect(report.turnsPassed).toBe(0);
+			expect(report.failure).toMatchObject({ turn: 1, kind: "provider" });
+			if (kind === "persistent") expect(attempts).toBeGreaterThan(1);
+			else expect(report.failure).toMatchObject({ detail: "upstream refused" });
+		}
 	});
 });

@@ -9,3 +9,9 @@ export class ArchiveError extends Error {
 		this.name = "ArchiveError";
 	}
 }
+
+/** `error` itself when it already is an `ArchiveError`, else an `ArchiveError` carrying its message. */
+export function toArchiveError(error: unknown): ArchiveError {
+	if (error instanceof ArchiveError) return error;
+	return new ArchiveError(error instanceof Error ? error.message : String(error));
+}

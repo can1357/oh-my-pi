@@ -15,8 +15,9 @@
    - `packages/coding-agent/src/lsp/servers.ts` — navigation routing, startup discovery/warmup, reload, read-only action set
    - `packages/coding-agent/src/lsp/diagnostics.ts` — push/pull diagnostic freshness, wait budgets, location formatting, reference/symbol limits
    - `packages/coding-agent/src/lsp/workspace-diagnostics.ts` — root-marker detection and bounded-concurrency workspace checkers
-   - `packages/tui/src/tools/lsp.ts` — result details and TUI rendering
-   - `packages/coding-agent/src/lsp/utils.ts` — URI conversion, symbol resolution, formatting, glob expansion
+   - `packages/coding-agent/src/tools/details/lsp.ts` / `packages/coding-agent/src/ui/tools/lsp.tsx` — result details and TUI rendering
+   - `packages/coding-agent/src/lsp/utils.ts` — symbol resolution, formatting, glob expansion
+   - `packages/coding-agent/src/lsp/uri.ts` — file URI conversion and URI-keyed maps
    - `packages/coding-agent/src/lsp/types.ts` — tool schema and protocol types
    - `packages/coding-agent/src/lsp/clients/index.ts` — custom linter client cache/factory
    - `packages/coding-agent/src/lsp/clients/lsp-linter-client.ts` — LSP-backed linter adapter
@@ -44,10 +45,10 @@
 
 - Single-shot `AgentToolResult`; `content` is always one text block: `[{ type: "text", text: string }]`.
 - `details` is `LspToolDetails`: `action`, `success`, optional `serverName`, optional original `request`.
-- Empty navigation/symbol lookups such as `No definition found` are additionally marked `useless: true` so compaction may elide them; a clean diagnostics result is retained as verification evidence.
+- Bare empty navigation/symbol lookups such as `No definition found` are additionally marked `useless: true` so compaction may elide them. A clean diagnostics result or an empty Rust lookup with a note that the file is outside all loaded crates is retained.
 - No streaming updates, artifact URIs, or background jobs. The inline TUI renderer merges call and result, adds action-aware formatting, and supports collapsed/expanded views.
 - The tool is discoverable rather than eagerly loaded. Read-only actions (`diagnostics`, navigation, hover, symbols, `status`, `capabilities`) request read approval; `rename`, `rename_file`, `code_actions`, `reload`, and `request` request write approval regardless of `apply`.
-- Many validation failures are returned as ordinary text results with `details.success: false`; aborts throw `ToolAbortError` instead.
+- Many validation failures are returned as text results with `details.success: false`, marked `isError`; aborts throw `ToolAbortError` instead.
 
 ## Flow
 
@@ -57,11 +58,17 @@
 4. Config loading in `packages/coding-agent/src/lsp/config.ts` merges `defaults.json` with JSON/YAML overrides from project, project config dirs, user config dirs, plugin roots/marketplace metadata, and home. In every case, it filters disabled servers and requires matching root markers plus a resolvable local/PATH executable, then selects one TypeScript server. See [LSP configuration](../lsp-config.md) for filenames, precedence, and server fields.
 5. Server routing uses `getServersForFile()` / `getServerForFile()` from `config.ts`: extension or basename match, then sort primary servers before linters. Helpers in `servers.ts` filter custom `createClient` adapters out of navigation/refactor paths with `getLspServersForFile()` / `getLspServerForFile()`.
 6. `getOrCreateClient()` caches by resolved spawn command, cwd, arguments, initialization options, settings, and language id. With `lsp.shared` (default `true` in SDK sessions), it first asks the broker-managed project mux for a shared transport; failure falls back to a private `ptree.spawn()`. An external `lspmux` wrapper takes precedence over broker sharing. Toggling `lsp.shared` mid-session applies to servers cold-started afterwards; already-running clients keep their transport. The client starts its message reader, sends `initialize`, stores capabilities, and sends `initialized`.
+   If initialization times out, the error names the resolved executable and omp stops the failed launcher and its subprocesses. Only shared servers that finish the handshake stay warm for reuse.
 7. The message reader in `client.ts` parses LSP frames, resolves pending requests, caches `publishDiagnostics`, tracks `$/progress` tokens for project-load completion, answers `workspace/configuration`, handles dynamic capability registration, and applies `workspace/applyEdit` through `applyWorkspaceEditWithLsp()`.
 8. Semantic single-file actions and concrete-file raw requests call `reconcileFileFromDisk()` before querying: unopened files are opened; externally changed files send `didChange` and discard stale diagnostics. `definition`, `type_definition`, `implementation`, `references`, `hover`, `code_actions` and `rename` also call `reconcileOpenFilesFromDisk()` right before the request, after any project-load wait, so every other open document matches disk too; an open document that can no longer be read fails `rename` and an applied code action, and is closed for the rest. Opening, reconciling and refreshing documents, and resolving symbol columns, refuse non-regular files (FIFOs, devices, sockets) instead of reading them; a non-regular file among returned locations is listed without context lines, like a missing file. An in-flight OMP write is not reconciled back to its older disk contents. Column resolution uses `resolveSymbolColumn()` from `utils.ts` on the target line and honors `#N` occurrence selectors.
-   Before a document's first `didOpen`, `ensureWorkspaceFolder()` in `client.ts` finds the file's checkout (after resolving symlinks, the nearest ancestor holding `.git`). When that is not the checkout holding the session cwd (a sibling worktree, a worktree or checkout nested in either) and does not contain the home directory, and the server advertises `workspace.workspaceFolders.changeNotifications`, the checkout is added once with `workspace/didChangeWorkspaceFolders`: the pending project-load wait is extended (or a new one starts) and ends only on progress that begins after the add, `workspace/workspaceFolders` answers list it, and watched-file changes under it reach the server. A client delivers one add at a time, so a failed write undoes only its own project-load wait. Servers that don't advertise it keep the session root only. While a checkout was added, a request other than `workspace/executeCommand` that the server cancels with ContentModified (`-32801`) is retried once after the project load, within the request's timeout. `diagnostics` adds the checkout before waiting for the project load; `rename_file` adds the checkouts of every source and destination file in one notification before `workspace/willRenameFiles`.
+   Before a document's first `didOpen`, `ensureWorkspaceFolder()` in `client.ts` finds the file's checkout (after resolving symlinks, the nearest ancestor holding `.git`). When that is not the checkout holding the session cwd (a sibling worktree, a worktree or checkout nested in either) and does not contain the home directory, and the server advertises `workspace.workspaceFolders.changeNotifications`, the checkout is added once with `workspace/didChangeWorkspaceFolders`: the pending project-load wait is extended (or a new one starts) and ends only on progress that begins after the add, `workspace/workspaceFolders` answers list it, and watched-file changes under it reach the server. A client delivers one add at a time, so a failed write undoes only its own project-load wait. Servers that don't advertise it keep the session root only. `diagnostics` adds the checkout before waiting for the project load; `rename_file` adds the checkouts of every source and destination file in one notification before `workspace/willRenameFiles`.
+
+   LSP queries and edit/write writethrough use the resolved document path in another checkout even if the server does not accept folder changes. Files in the session checkout keep their input spelling. A cross-file action warns if the server cannot accept the checkout as a workspace folder, unless a returned location or an available workspace edit targets another file in that checkout.
+
+   An empty `definition`, `type_definition`, `implementation` or `references` lookup warns when rust-analyzer reports that the file belongs to no loaded crate. If the server is still indexing, the lookup reports that instead of checking crate membership.
+
 9. Actions dispatch in `LspTool.execute()` through dedicated branches in `tool.ts`: workspace and multi-server branches (`status`, `diagnostics`, `rename_file`, workspace `symbols`, workspace `reload`, `capabilities`, `request`) run before the single-file switch; other actions share one client lookup.
-10.   Requests go through `sendRequest()` in `client.ts`, which allocates an incrementing JSON-RPC id, installs abort and timeout handling, sends `$/cancelRequest` on abort, and rejects on timeout or process exit.
+10.   Requests go through `sendRequest()` in `client.ts`, which allocates an incrementing JSON-RPC id, installs abort and timeout handling, sends `$/cancelRequest` on abort, and rejects on timeout or process exit. When a server cancels a request with ContentModified (`-32801`), it is retried at once, then up to five more times after pauses growing from 50 ms to 800 ms. Every retry waits for any project load and stays within the request's timeout. `workspace/executeCommand` is never retried: the server may already have run it.
 11.   Returned edits preview with `formatWorkspaceEdit()` or apply through `applyWorkspaceEditWithLsp()`, which updates affected live LSP documents. `rename_file` uses `applyEditsThenRename()` for reference edits and the filesystem move, then sends `workspace/didRenameFiles`.
 12.   Ordinary failures inside the single-file action block become `LSP error: ...`; `ToolError` and aborts are rethrown. Many precondition failures return explicit text without throwing.
 
@@ -202,7 +209,7 @@ Uses the same location normalization and output shape as `definition`, but sends
 **Execution**
 
 - Resolves absolute source and destination, rejects identical paths, missing source, existing destination, empty rename set, or directories with more than `MAX_RENAME_PAIRS` files.
-- `enumerateRenamePairs()` returns one `{oldUri,newUri}` pair for a file or walks every regular file in a directory tree.
+- `enumerateRenamePairs()` returns one `{oldUri,newUri}` pair for a file or walks every regular file in a directory tree. The URIs use the resolved spelling for files in another checkout, including when only a destination ancestor exists; the filesystem move uses the supplied paths.
 - Sends `workspace/willRenameFiles` with `{ files: pairs }` to every non-custom LSP server whose `fileTypes` match an affected path; collects returned `WorkspaceEdit`s and server notes.
 - Preview mode (`apply === false`) only formats those edits.
 - Apply mode refuses to mutate if any relevant server's `workspace/willRenameFiles` failed with an error other than method-not-found. Otherwise it coalesces text edits per URI (a project-aware server wins overlaps; discarded edits get a note), validates all edit buckets, then calls `applyEditsThenRename()`. A failed filesystem move rolls reference edits back. After the move, it sends `textDocument/didClose` for renamed open files, removes their `openFiles` entries, then sends `workspace/didRenameFiles`.
@@ -221,7 +228,7 @@ Uses the same location normalization and output shape as `definition`, but sends
 
 **Execution**
 
-- Uses cached diagnostics for the open URI; when disk reconciliation sent a `didChange` or reopened a document closed for idleness, it first waits for fresh diagnostics at that version (falling back to the cache on non-abort failure). Sends `textDocument/codeAction` for a zero-width range at the resolved position.
+- Uses cached diagnostics for the open URI; when disk reconciliation sent a `didChange` or reopened a document closed for idleness, when cached diagnostics are older than the open document version, or when diagnostics are absent on a pull-diagnostic server or a URI that previously published diagnostics, it first waits for fresh diagnostics at the open document version (falling back to the cache on non-abort failure unless the cached version is older). Sends `textDocument/codeAction` for a zero-width range at the resolved position.
 - When `apply !== true`, `query` is passed as `context.only: [query]`; this is a server-side kind filter.
 - When `apply === true` and `query` is non-empty, it is a client-side selector: either a zero-based numeric index or a case-insensitive substring of the action title.
 - When `apply === true` but `query` is omitted, the current implementation falls through to list mode and does not apply an action.
@@ -263,6 +270,7 @@ Uses the same location normalization and output shape as `definition`, but sends
 - Workspace mode invalidates the per-cwd configuration cache, reloads configuration from disk, stops clients whose initialization identity is absent from the new configuration, then reloads every newly configured non-custom LSP server. A teardown failure is surfaced rather than leaving a duplicate stale client silently running. Checkouts added as workspace folders stay added until the client exits.
 - Single-file mode keeps the cached configuration and reloads the primary server for that file.
 - Both modes clear matching recent initialization failures before starting a server. For rust-analyzer, `reloadServer()` first sends `rust-analyzer/reloadWorkspace`; success returns immediately, method-not-found falls back, and other errors propagate. Generic reload sends a `workspace/didChangeConfiguration` notification carrying configured settings, then refreshes open files. If delivery fails, it tears down the client and confirms process exit so the next request cold-starts it. Shared-mux teardown first sends the mux restart notification.
+- When `typescript-language-server` reports that its TypeScript analysis child exited, requests fail instead of returning empty results. Both reload modes stop the wrapper so the next request starts a fresh process.
 
 **Output text**
 
@@ -326,7 +334,7 @@ Uses the same location normalization and output shape as `definition`, but sends
    - Caches config per cwd in `configCache`; workspace `reload` invalidates the entry.
    - Caches LSP clients by spawn/initialization identity and cwd, with `pendingRequests`, `diagnostics`, `openFiles`, `serverCapabilities`, and project-load state. The transport may represent a shared mux link rather than an owned process.
    - Caches custom linter clients by `serverName:cwd`.
-   - Updates client `lastActivity`; optional idle-timeout cleanup is driven by workspace `idleTimeoutMs` or `setIdleTimeout()`.
+   - Updates client `lastActivity`; idle-timeout cleanup (default 15 min) is driven by workspace `idleTimeoutMs` or `setIdleTimeout()`.
    - Stamps each open document's `lastUsedAt` when an operation opens, syncs, saves, reconciles, or explicitly refreshes it. Before sending a `didOpen`, the client sends `didClose` for documents unused for 5 minutes, so the server can drop their projects; a queued close is written even if the opener is cancelled first, so a later use always reopens with a `didOpen` of the current text, and a close whose write is in flight when the opener is cancelled tears down a server that stopped reading stdin. A reopen resumes past the old version, and within the deferred-diagnostics window diagnostics waits treat an empty publish, or one versioned before the reopen, as provisional, since it may predate the close. Overlays ahead of disk and documents mid-operation stay open, and refreshing every open document after a watched-file change or `reload`, or syncing every open document before a query or diagnostics, does not count as a use.
 - Background work / cancellation
    - Every request has an abortable timeout signal.
@@ -344,7 +352,7 @@ Uses the same location normalization and output shape as `definition`, but sends
 - Failed initialization backoff: `3 * 60 * 1000ms` — `INIT_FAILURE_BACKOFF_MS`; a matching single-file or workspace `reload` clears this negative cache so retry is immediate.
 - Single-file diagnostics wait: `3_000ms` normally (`SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS` in `diagnostics.ts`); for project-aware servers the `lsp.requestTimeout` setting (default `10` seconds) or the call's `timeout`. Both are bounded by the tool timeout.
 - Late post-edit diagnostics (edit/write writethrough, delivered after the tool result): per-server wait `max(12_000ms, lsp.requestTimeout)` — `deferredDiagnosticsWaitMs()` in `diagnostics.ts`.
-- Batch/glob diagnostics wait per file: `400ms` — `BATCH_DIAGNOSTICS_WAIT_TIMEOUT_MS`.
+- Batch/glob diagnostics use the same per-file wait as single files; the tool timeout bounds the whole batch.
 - Glob diagnostic target cap: first `20` matches — `MAX_GLOB_DIAGNOSTIC_TARGETS`.
 - Workspace symbol cap: first `200` entries — `WORKSPACE_SYMBOL_LIMIT`.
 - Reference context cap: first `50` references include source context — `REFERENCE_CONTEXT_LIMIT`.
@@ -355,6 +363,8 @@ Uses the same location normalization and output shape as `definition`, but sends
 
 ## Errors
 
+- Every result with `details.success: false` is marked `isError`, so `lsp` run as a shell command exits 1 with the message on stderr.
+- `diagnostics` fails when none of its targets has a server or every server it tried failed. Workspace `reload` and `capabilities` fail when no server responds, except a `reload` that only stops servers the config no longer has. `code_actions` with `apply: true` fails when it applies nothing.
 - Missing or invalid inputs are usually returned as text with `details.success: false`, not thrown:
    - missing `file`/`query`/`new_name`
    - invalid JSON in `payload`
@@ -377,7 +387,8 @@ Uses the same location normalization and output shape as `definition`, but sends
 - `status` reports configured servers from `LspConfig` and labels each one via `getActiveClients()`: `(configured, not started)` means the binary resolves on PATH but no request has spawned it; a live client reports its status.
 - `getLspServerForFile()` excludes `createClient` adapters; navigation/refactor actions never target Biome/SwiftLint custom clients. Ordinary LSP servers marked `isLinter` remain eligible after primary servers.
 - `getServersForFile()` matches both file extensions and exact basenames from `fileTypes`; config can target names like `Dockerfile` if present.
-- `symbol` matching uses identifier boundaries for bare identifiers, exact case first, then case-insensitive matching, and selects the Nth occurrence on the specified line only. Repeated matches default to the first; use `#N` to select another. It never scans other lines.
+- With `line` supplied, `symbol` resolves only on that line. Bare identifiers require identifier boundaries, and matching prefers exact case before falling back to case-insensitive matches. Repeated matches default to the first; use `#N` to select another.
+- If the requested line has no match, the error lists up to three matching lines in the same file, nearest first (lower line first on ties). It uses case-insensitive matches only when no exact-case matches exist, and says when the symbol occurs nowhere in the file. These are suggestions only: the tool does not retry on another line.
 - For `definition`, `references`, and `rename` against project-aware servers, omitting `symbol` while passing `line` is rejected with a `ToolError` instead of silently falling back to the first non-whitespace column.
 - `code_actions` uses `query` in two different ways: server-side `context.only` filter in list mode, client-side title/index selector when both `apply: true` and a non-empty `query` are present. Despite the model prompt requiring a selector, the implementation currently lists actions rather than applying one when `apply: true` omits `query`.
 - `rename` and `rename_file` default to apply. Preview requires `apply: false`.

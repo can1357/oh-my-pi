@@ -1,5 +1,6 @@
 auth "gitlab-duo-agent" {
 	name "GitLab Duo Agent"
+	logo "gitlab-duo"
 	env "GITLAB_TOKEN"
 	login "oauth-code" {
 		client-id "36f2a70cddeb5a0889d4fd8295c241b7e9848e89cf9e599d0eed2d8e5350fbf5"

@@ -1,219 +1,519 @@
 import { describe, expect, it } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import {
-	type Ledger,
-	inputBlocks,
-	lateToolResultPrompt,
+	ledgerEntries,
 	planTurn,
 	replayPrompt,
+	toolResultDelivery,
 	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
-import type {
-	AntigravityCliPayload,
-	AssistantMessage,
-	Message,
-	ToolResultMessage,
-	UserMessage,
-} from "@oh-my-pi/pi-ai/types";
+import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
+import { compactShakeText, shakeCompactFooter } from "@oh-my-pi/pi-utils/shake-text";
+import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
-function user(text: string): UserMessage {
-	return { role: "user", content: text, timestamp: 0 };
+function user(content: string | (TextContent | ImageContent)[]): UserMessage {
+	return { role: "user", content, timestamp: 0 };
 }
 
-function assistant(text: string, toolCallIds: string[] = [], payload?: AntigravityCliPayload): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [
-			{ type: "text", text },
-			...toolCallIds.map(id => ({ type: "toolCall" as const, id, name: "read", arguments: { path: "a.txt" } })),
-		],
-		api: "antigravity-acp",
-		provider: "antigravity-cli",
-		model: "gemini-3.8-flash",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: toolCallIds.length > 0 ? "toolUse" : "stop",
-		providerPayload: payload,
-		timestamp: 0,
-	};
+function img(data: string): ImageContent {
+	return { type: "image", data, mimeType: "image/png" };
 }
 
-function toolResult(toolCallId: string, text: string): ToolResultMessage {
-	return {
-		role: "toolResult",
-		toolCallId,
-		toolName: "read",
-		content: [{ type: "text", text }],
-		isError: false,
-		timestamp: 0,
-	};
+/** A finished agy turn: read a file, then answer. */
+function turn(): Message[] {
+	return [
+		user("check foo"),
+		assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "foo" } }]),
+		toolResultMessage("agy_1", "x".repeat(200)),
+		assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" }),
+	];
 }
 
-/** A transcript whose last message is a turn end agy recorded, as the transport stamps it. */
-function recordedTurn(messages: Message[], conversationId: string): Message[] {
-	const end = assistant("done");
-	const withEnd = [...messages, end];
-	end.providerPayload = {
-		type: "antigravityCli",
+function recordCheckpoint(messages: Message[], conversationId: string) {
+	const answer = assistantMessage([{ type: "text", text: conversationId }], { stopReason: "stop" });
+	messages.push(answer);
+	const payload = {
+		type: "antigravityCli" as const,
 		conversationId,
-		digest: transcriptDigest(withEnd),
-		checkpoint: { steps: 2, generations: 1, executions: 1 },
+		digest: transcriptDigest(messages),
+		checkpoint: { steps: messages.length, generations: messages.length, executions: messages.length },
 	};
-	return withEnd;
+	answer.providerPayload = payload;
+	return payload;
 }
 
-function ledgerFor(messages: Message[], pendingToolCallId?: string): Ledger {
-	return { count: messages.length, digest: transcriptDigest(messages), pendingToolCallId };
-}
-
-describe("planTurn", () => {
-	it("returns the held tool call's result to agy and steers with input sent after it", () => {
-		const seen = [user("read a.txt"), assistant("reading", ["call-1"])];
-		const result = toolResult("call-1", "file body");
-		const steer = user("also check b.txt");
-
-		const plan = planTurn([...seen, result, steer], ledgerFor(seen, "call-1"));
-
-		expect(plan).toEqual({ kind: "resume", toolResult: result, input: [steer] });
-	});
-
-	it("reseeds when assistant or tool-result text was edited", () => {
-		const seen = [user("read a.txt"), assistant("reading", ["call-1"]), toolResult("call-1", "long output")];
-		const ledger = ledgerFor([...seen, assistant("summary")]);
-		const pruned = [user("read a.txt"), assistant("", ["call-1"]), toolResult("call-1", "[pruned]"), assistant("")];
-
-		const plan = planTurn([...pruned, user("next")], ledger);
-
-		expect(plan.kind).toBe("fresh");
-	});
-
-	it("rewinds to the newest recorded turn end when an earlier message was edited", () => {
-		const first = recordedTurn([user("one")], "conv-a");
-		const second = recordedTurn([...first, user("two")], "conv-a");
-		const edited = [...first, user("two, edited")];
-
-		const plan = planTurn(edited, ledgerFor(second));
-
-		expect(plan).toEqual({
+describe("antigravity-cli planTurn", () => {
+	it("restores the newest unchanged prefix and replays only the edited suffix", () => {
+		const messages: Message[] = [user("café\n表")];
+		const first = recordCheckpoint(messages, "first");
+		// Persisted SHA-256 of the two canonical UTF-8 JSON lines, including the final newline.
+		expect(first.digest).toBe("695142fa13ecd30653c462dc58c9913ba0b16683398bb7734ea4a385a30bbf59");
+		messages.push(user([img("YQ==")]), ...turn().slice(1, 3));
+		const second = recordCheckpoint(messages, "second");
+		const split = messages.length;
+		messages.push(user("original"));
+		const third = recordCheckpoint(messages, "third");
+		expect(planTurn(messages, undefined)).toEqual({
 			kind: "restore",
-			conversationId: "conv-a",
-			digest: transcriptDigest(first),
-			checkpoint: { steps: 2, generations: 1, executions: 1 },
-			replay: [user("two, edited")],
+			conversationId: third.conversationId,
+			digest: third.digest,
+			checkpoint: third.checkpoint,
+			replay: [],
+		});
+
+		messages[split] = user("edited");
+		const pending = assistantMessage([{ type: "toolCall", id: "agy_2", name: "read", arguments: { path: "bar" } }]);
+		messages.push(pending);
+		pending.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "pending",
+			digest: transcriptDigest(messages),
+		};
+		expect(planTurn(messages, undefined)).toEqual({
+			kind: "restore",
+			conversationId: second.conversationId,
+			digest: second.digest,
+			checkpoint: second.checkpoint,
+			replay: messages.slice(split),
+		});
+		messages[2] = user([img("Yg==")]);
+		expect(planTurn(messages, undefined)).toMatchObject({
+			kind: "restore",
+			digest: first.digest,
+			replay: messages.slice(2),
 		});
 	});
 
-	it("does not resume a held call whose result is missing", () => {
-		const seen = [user("read a.txt"), assistant("reading", ["call-1"])];
-
-		const plan = planTurn([...seen, user("never mind")], ledgerFor(seen, "call-1"));
-
-		expect(plan).toEqual({ kind: "fresh", replay: [...seen, user("never mind")] });
+	it("reads shared tool arguments once across stale checkpoints and skips uncheckpointed input", () => {
+		let reads = 0;
+		const args = {
+			get path() {
+				reads++;
+				return "foo";
+			},
+		};
+		const call = assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: args }]);
+		const messages: Message[] = [user("original"), call, toolResultMessage("agy_1")];
+		expect(planTurn(messages, undefined).kind).toBe("fresh");
+		expect(reads).toBe(0);
+		recordCheckpoint(messages, "first");
+		messages.push(user("next"));
+		recordCheckpoint(messages, "second");
+		messages.push(user("again"), call);
+		messages[0] = user("edited");
+		reads = 0;
+		const plan = planTurn(messages, undefined);
+		expect(reads).toBe(1);
+		expect(plan).toEqual({ kind: "fresh", replay: messages });
 	});
 
-	it("starts fresh from another provider's history with nothing recorded", () => {
-		const foreign = [
-			user("hi"),
-			{ ...assistant("hello"), provider: "anthropic", api: "anthropic-messages" },
-			user("go"),
+	it("resumes the live conversation after omp prunes a tool result agy already received", () => {
+		const messages = turn();
+		const ledger = { entries: ledgerEntries(messages) };
+		messages[2] = toolResultMessage("agy_1", "[Uneventful result elided]", { prunedAt: 1 });
+		const next = user("commit and push the changes");
+
+		expect(planTurn([...messages, next], ledger)).toEqual({ kind: "resume", toolResult: undefined, input: [next] });
+	});
+
+	it("reseeds when a tool result changes without being pruned or a pruned result belongs to another call", () => {
+		const rewritten = turn();
+		const ledger = { entries: ledgerEntries(rewritten) };
+		rewritten[2] = toolResultMessage("agy_1", "different output");
+		expect(planTurn([...rewritten, user("next")], ledger).kind).toBe("fresh");
+
+		const foreign = turn();
+		foreign[2] = toolResultMessage("agy_2", "[Uneventful result elided]", { prunedAt: 1 });
+		expect(planTurn([...foreign, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("resumes after a tool result is compacted", () => {
+		const compacted = turn();
+		const compactedLedger = { entries: ledgerEntries(compacted) };
+		compacted[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]", { compactedAt: 1 });
+		const next = user("continue");
+		expect(planTurn([...compacted, next], compactedLedger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+
+		const withImage = [
+			user("read screenshot"),
+			assistantMessage([{ type: "toolCall", id: "agy_img", name: "read", arguments: { path: "shot.png" } }]),
+			toolResultMessage("agy_img", "", {
+				content: [{ type: "text", text: "x".repeat(200) }, img("SHOT")],
+			}),
+			assistantMessage([{ type: "text", text: "seen" }], { stopReason: "stop" }),
 		];
-
-		expect(planTurn(foreign, undefined)).toEqual({ kind: "fresh", replay: foreign });
-	});
-});
-
-describe("transcriptDigest", () => {
-	it("includes assistant text, tool names, arguments, ordered ids and actual result content", () => {
-		const original = [user("read"), assistant("reading", ["a", "b"]), toolResult("a", "original")];
-		const digest = transcriptDigest(original);
-		const variants: Message[][] = [
-			[user("edited"), original[1]!, original[2]!],
-			[original[0]!, assistant("edited", ["a", "b"]), original[2]!],
-			[original[0]!, assistant("reading", ["b", "a"]), original[2]!],
-			[original[0]!, original[1]!, toolResult("a", "edited")],
-			[original[0]!, original[1]!, { ...toolResult("a", "original"), isError: true }],
-			[original[0]!, original[1]!, { ...toolResult("a", "original"), toolName: "write" }],
-		];
-		const changedCall = assistant("reading", ["a", "b"]);
-		const call = changedCall.content[1];
-		if (call?.type !== "toolCall") throw new Error("Missing test tool call");
-		call.arguments = { path: "different" };
-		variants.push([original[0]!, changedCall, original[2]!]);
-		for (const variant of variants) expect(transcriptDigest(variant)).not.toBe(digest);
+		const imageLedger = { entries: ledgerEntries(withImage) };
+		withImage[2] = toolResultMessage("agy_img", "", {
+			content: [{ type: "text", text: "head\n[… 10 lines compacted (~80 tokens)]" }, img("SHOT")],
+			compactedAt: 2,
+		});
+		expect(planTurn([...withImage, next], imageLedger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
 	});
 
-	it("ignores presentation metadata and object key insertion order", () => {
-		const first = assistant("reading", ["a"]);
-		const reordered = assistant("reading", ["a"]);
-		const a = first.content[1];
-		const b = reordered.content[1];
-		if (a?.type !== "toolCall" || b?.type !== "toolCall") throw new Error("Missing test tool call");
-		a.arguments = { path: "x", options: { first: 1, second: 2 } };
-		b.arguments = { options: { second: 2, first: 1 }, path: "x" };
-		reordered.timestamp = 999;
-		reordered.duration = 12;
-		reordered.usage.input = 999;
-		const body = toolResult("a", "body");
-		expect(transcriptDigest([first, body])).toBe(
-			transcriptDigest([reordered, { ...body, details: { preview: "display" }, prunedAt: 123 }]),
+	it("reseeds on unannotated compaction or mismatched compact metadata", () => {
+		const base = turn();
+		const ledger = { entries: ledgerEntries(base) };
+		const next = user("next");
+
+		const unannotatedCompact = [...base];
+		unannotatedCompact[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]");
+		expect(planTurn([...unannotatedCompact, next], ledger).kind).toBe("fresh");
+
+		const renamedCompact = [...base];
+		renamedCompact[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]", {
+			toolName: "bash",
+			compactedAt: 1,
+		});
+		expect(planTurn([...renamedCompact, next], ledger).kind).toBe("fresh");
+
+		const erroredCompact = [...base];
+		erroredCompact[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]", {
+			isError: true,
+			compactedAt: 1,
+		});
+		expect(planTurn([...erroredCompact, next], ledger).kind).toBe("fresh");
+
+		const foreignCompact = [...base];
+		foreignCompact[2] = toolResultMessage("agy_2", "head\n[… 40 lines compacted (~400 tokens)]", { compactedAt: 1 });
+		expect(planTurn([...foreignCompact, next], ledger).kind).toBe("fresh");
+	});
+
+	it("resumes after shaking assistant text and thinking while clamping a user image", () => {
+		const fence = "```ts\nconst oldSource = true;\n```";
+		const answer = assistantMessage(
+			[
+				{ type: "thinking", thinking: "old reasoning" },
+				{ type: "text", text: `Original answer\n${fence}\nKeep this` },
+			],
+			{ stopReason: "stop" },
 		);
-	});
-
-	it("includes image bytes and MIME types but not presentation URLs", () => {
-		const image = { type: "image" as const, data: "YQ==", mimeType: "image/png" };
-		const first: UserMessage = { role: "user", timestamp: 0, content: [image] };
-		expect(transcriptDigest([first])).not.toBe(
-			transcriptDigest([{ ...first, content: [{ ...image, data: "Yg==" }] }]),
-		);
-		expect(transcriptDigest([first])).not.toBe(
-			transcriptDigest([{ ...first, content: [{ ...image, mimeType: "image/jpeg" }] }]),
-		);
-		expect(transcriptDigest([user("same")])).toBe(
-			transcriptDigest([{ ...user("same"), content: [{ type: "text", text: "same" }] }]),
-		);
-	});
-});
-
-describe("replayPrompt", () => {
-	it("keeps historical user, assistant and tool-result images in content order", () => {
-		const firstImage = { type: "image" as const, data: "dXNlcg==", mimeType: "image/png" };
-		const secondImage = { type: "image" as const, data: "YXNzaXN0YW50", mimeType: "image/png" };
-		const thirdImage = { type: "image" as const, data: "dG9vbA==", mimeType: "image/jpeg" };
-		const reply = assistant("image response");
-		reply.content.push(secondImage);
-		const body = toolResult("a", "before");
-		body.content.push(thirdImage, { type: "text", text: "after" });
-		const blocks = replayPrompt([{ ...user(""), content: [firstImage] }, reply, body, user("continue")]);
-		expect(blocks.filter(block => block.type === "image")).toEqual([firstImage, secondImage, thirdImage]);
-		const imageIndex = blocks.findIndex(block => block.type === "image" && block.data === thirdImage.data);
-		expect(blocks[imageIndex - 1]).toEqual({ type: "text", text: "before" });
-		expect(blocks[imageIndex + 1]).toEqual({ type: "text", text: "after" });
-	});
-
-	it("preserves direct and delayed result text/image ordering", () => {
-		const image = { type: "image" as const, data: "aW1hZ2U=", mimeType: "image/png" };
-		const content = [{ type: "text" as const, text: "before" }, image, { type: "text" as const, text: "after" }];
-		expect(inputBlocks({ role: "user", content, timestamp: 0 })).toEqual(content);
-		const blocks = lateToolResultPrompt({ ...toolResult("a", ""), content });
-		expect(blocks.slice(1, -1)).toEqual(content);
-	});
-	it("sends trailing user input as-is and labels earlier transcript messages", () => {
-		const blocks = replayPrompt([
-			user("read a.txt"),
-			assistant("reading", ["call-1"]),
-			toolResult("call-1", "FILE-BODY-42"),
-			user("what did it say?"),
+		const messages = [user([{ type: "text", text: `Analyze\n${fence}` }, img("A")]), answer];
+		const ledger = { entries: ledgerEntries(messages) };
+		const next = user("latest request");
+		const reduced = user([
+			{ type: "text", text: "Analyze\n[shaken ~10 tokens]" },
+			{ type: "text", text: "[1 image omitted: provider image limit]" },
 		]);
+		const shaken = assistantMessage([{ type: "text", text: "Original answer\n[shaken ~10 tokens]\nKeep this" }]);
+		expect(planTurn([reduced, shaken, next], ledger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+	});
 
-		const text = blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
-		expect(text).toContain("FILE-BODY-42");
-		expect(text).toContain("read a.txt");
-		expect(text).toContain('id="call-1"');
-		expect(blocks.at(-1)).toEqual({ type: "text", text: "what did it say?" });
+	it("reseeds if a shake placeholder conceals an edit to non-eligible text", () => {
+		const messages = [user("Please keep this instruction"), ...turn().slice(1)];
+		const ledger = { entries: ledgerEntries(messages) };
+		messages[0] = user("[shaken ~20 tokens]");
+		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+
+		messages[0] = user("[shaken ~600 tokens]");
+		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("resumes after shake shortens or elides a whole prose reply, but not after an edit to it", () => {
+		const prose = Array.from(
+			{ length: 60 },
+			(_, i) => `Line ${i}: notes on legacy parser internals and tradeoffs.`,
+		).join("\n");
+		const compacted = compactShakeText(prose, { footer: omitted => shakeCompactFooter(omitted, 900, 1, "4") })!;
+		const reply = (text: string) => assistantMessage([{ type: "text", text }], { stopReason: "stop" });
+		const next = user("continue");
+		const ledger = { entries: ledgerEntries([user("start"), reply(prose)]) };
+		const planFor = (text: string) => planTurn([user("start"), reply(text), next], ledger);
+
+		const resumed = { kind: "resume" as const, toolResult: undefined, input: [next] };
+		expect(planFor(compacted)).toEqual(resumed);
+		expect(planFor("[shaken ~900 tokens — recover: local://4.log (region 1)]")).toEqual(resumed);
+		expect(planFor(compacted.replace("Line 0", "Edited 0")).kind).toBe("fresh");
+	});
+
+	it("reseeds when dropping thinking also changes a tool call", () => {
+		const call = { type: "toolCall" as const, id: "agy_1", name: "read", arguments: { path: "foo" } };
+		const messages = [user("check foo"), assistantMessage([{ type: "thinking", thinking: "old" }, call])];
+		const ledger = { entries: ledgerEntries(messages), pendingToolCallId: call.id };
+		const result = toolResultMessage(call.id);
+		const edited = assistantMessage([{ ...call, arguments: { path: "bar" } }]);
+		expect(planTurn([messages[0], edited, result], ledger).kind).toBe("fresh");
+	});
+
+	it("resumes across multi-step, reminder-prefixed image-only, and stacked count+byte clamps", () => {
+		const reminder = { type: "text" as const, text: "<system-reminder>Today: 2026-12-05</system-reminder>" };
+		const messages: Message[] = [
+			user([reminder, img("D")]),
+			assistantMessage([{ type: "text", text: "ok0" }], { stopReason: "stop" }),
+			user([{ type: "text", text: "compare" }, img("A"), img("B"), img("C")]),
+			assistantMessage([{ type: "text", text: "ok" }], { stopReason: "stop" }),
+		];
+		const ledger1 = { entries: ledgerEntries(messages) };
+		messages[0] = user([reminder, { type: "text", text: "[image omitted: provider image limit]" }]);
+		messages[2] = user([
+			{ type: "text", text: "compare" },
+			img("C"),
+			{ type: "text", text: "[1 image omitted: provider image limit]" },
+			{ type: "text", text: "[1 image omitted: provider image limit]" },
+		]);
+		const next1 = user("step 1");
+		expect(planTurn([...messages, next1], ledger1)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next1],
+		});
+
+		const ledger2 = { entries: ledgerEntries([...messages, next1]) };
+		messages[2] = user([
+			{ type: "text", text: "compare" },
+			{ type: "text", text: "[3 images omitted: provider image limit]" },
+		]);
+		const next2 = user("step 2");
+		expect(planTurn([...messages, next1, next2], ledger2)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next2],
+		});
+	});
+
+	it.each<[string, (TextContent | ImageContent)[]]>([
+		[
+			"text changed",
+			[
+				{ type: "text", text: "edited" },
+				img("A"),
+				{ type: "text", text: "after" },
+				{ type: "text", text: "[1 image omitted: provider image limit]" },
+			],
+		],
+		[
+			"image swapped",
+			[
+				{ type: "text", text: "before" },
+				img("OTHER"),
+				{ type: "text", text: "after" },
+				{ type: "text", text: "[1 image omitted: provider image limit]" },
+			],
+		],
+		[
+			"image moved across text",
+			[
+				{ type: "text", text: "before" },
+				img("B"),
+				{ type: "text", text: "after" },
+				{ type: "text", text: "[1 image omitted: provider image limit]" },
+			],
+		],
+		["unlabelled drop", [{ type: "text", text: "before" }, img("A"), { type: "text", text: "after" }]],
+	])("reseeds on %s", (_label, replacement) => {
+		const messages: Message[] = [
+			user([{ type: "text", text: "before" }, img("A"), { type: "text", text: "after" }, img("B")]),
+			assistantMessage([{ type: "text", text: "ok" }], { stopReason: "stop" }),
+		];
+		const ledger = { entries: ledgerEntries(messages) };
+		messages[0] = user(replacement);
+		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("restores the newest checkpoint across local elisions from that conversation's recorded ledger", () => {
+		const messages: Message[] = [
+			user([{ type: "text", text: "Analyze\n```ts\nconst oldSource = true;\n```" }, img("A")]),
+			assistantMessage(
+				[
+					{ type: "thinking", thinking: "old reasoning" },
+					{ type: "text", text: "Original answer\n```ts\nconst oldSource = true;\n```\nKeep this" },
+				],
+				{ stopReason: "stop" },
+			),
+			toolResultMessage("agy_1", "x".repeat(200)),
+		];
+		recordCheckpoint(messages, "conv-a");
+		messages.push(user("second question"));
+		const second = recordCheckpoint(messages, "conv-a");
+		const recorded = { entries: ledgerEntries(messages) };
+
+		messages[0] = user([
+			{ type: "text", text: "Analyze\n[shaken ~10 tokens]" },
+			{ type: "text", text: "[1 image omitted: provider image limit]" },
+		]);
+		messages[1] = assistantMessage([{ type: "text", text: "Original answer\n[shaken ~10 tokens]\nKeep this" }], {
+			stopReason: "stop",
+		});
+		messages[2] = toolResultMessage("agy_1", "[Uneventful result elided]", { prunedAt: 1 });
+		const next = user("after elisions");
+		messages.push(next);
+
+		expect(planTurn(messages, undefined)).toEqual({ kind: "fresh", replay: messages });
+		expect(planTurn(messages, undefined, id => (id === "conv-a" ? recorded : undefined))).toEqual({
+			kind: "restore",
+			conversationId: "conv-a",
+			digest: second.digest,
+			checkpoint: second.checkpoint,
+			replay: [next],
+		});
+	});
+
+	it("trusts a recorded ledger only as far as it reaches, and never across an edit", () => {
+		const messages = turn();
+		const first = recordCheckpoint(messages, "conv-a");
+		messages.push(user("next turn"));
+		recordCheckpoint(messages, "conv-a");
+		const recorded = { entries: ledgerEntries(messages) };
+		messages[2] = toolResultMessage("agy_1", "[Uneventful result elided]", { prunedAt: 1 });
+		messages.push(user("after"));
+
+		const throughFirst = { entries: recorded.entries.slice(0, 5) };
+		expect(planTurn(messages, undefined, () => throughFirst)).toEqual({
+			kind: "restore",
+			conversationId: "conv-a",
+			digest: first.digest,
+			checkpoint: first.checkpoint,
+			replay: messages.slice(5),
+		});
+
+		const edited = [user("a completely rewritten first prompt"), ...messages.slice(1)];
+		expect(planTurn(edited, undefined, () => recorded)).toEqual({ kind: "fresh", replay: edited });
+	});
+
+	it("probes only the winning checkpoint's store, newest usable first", () => {
+		const messages: Message[] = [user("q1")];
+		recordCheckpoint(messages, "deleted-side-1");
+		messages.push(user("q2"));
+		recordCheckpoint(messages, "deleted-side-2");
+		messages.push(user("q3"));
+		const newest = recordCheckpoint(messages, "main");
+		messages.push(user("follow-up"));
+
+		const probed: string[] = [];
+		const onDisk = (id: string) => {
+			probed.push(id);
+			return id === "main";
+		};
+
+		expect(planTurn(messages, undefined, undefined, onDisk)).toEqual({
+			kind: "restore",
+			conversationId: newest.conversationId,
+			digest: newest.digest,
+			checkpoint: newest.checkpoint,
+			replay: [user("follow-up")],
+		});
+		expect(probed).toEqual(["main"]);
+	});
+
+	it("falls back to the newest store still on disk and probes no older one", () => {
+		const messages: Message[] = [user("q1")];
+		recordCheckpoint(messages, "kept-older");
+		messages.push(user("q2"));
+		const survivor = recordCheckpoint(messages, "kept-newer");
+		messages.push(user("q3"));
+		recordCheckpoint(messages, "deleted-side");
+		messages.push(user("follow-up"));
+
+		const probed: string[] = [];
+		const onDisk = (id: string) => {
+			probed.push(id);
+			return id !== "deleted-side";
+		};
+
+		expect(planTurn(messages, undefined, undefined, onDisk)).toEqual({
+			kind: "restore",
+			conversationId: survivor.conversationId,
+			digest: survivor.digest,
+			checkpoint: survivor.checkpoint,
+			replay: messages.slice(4),
+		});
+		expect(probed).toEqual(["deleted-side", "kept-newer"]);
+	});
+});
+
+describe("antigravity-cli toolResultDelivery", () => {
+	it("keeps small text inline over MCP and sends nothing ahead of it", () => {
+		expect(toolResultDelivery(toolResultMessage("agy_1", "x".repeat(8 * 1024)))).toEqual({
+			mcp: { content: [{ type: "text", text: "x".repeat(8 * 1024) }], isError: false },
+			prompt: [],
+		});
+	});
+
+	it("moves text over agy's MCP inline limit, measured in UTF-8 bytes, into a tool_result prompt block", () => {
+		// 3,000 CJK chars = 9,000 UTF-8 bytes: under the limit in UTF-16 units, over it in bytes.
+		const text = "表".repeat(3000);
+		const image = img("c21hbGw=");
+		const delivery = toolResultDelivery(
+			toolResultMessage("agy_1", "", { content: [{ type: "text", text }, image], isError: true }),
+		);
+
+		expect(delivery.mcp).toEqual({
+			content: [
+				{
+					type: "text",
+					text: '[Full output delivered in the matching <tool_result id="agy_1" name="read" error="true"> prompt block]',
+				},
+			],
+			isError: true,
+		});
+		expect(delivery.prompt).toEqual([
+			{ type: "text", text: '<tool_result id="agy_1" name="read" error="true">' },
+			{ type: "text", text },
+			image,
+			{ type: "text", text: "</tool_result>" },
+		]);
+	});
+
+	it("keeps small text inline but moves images into the prompt block", () => {
+		const image = img("c21hbGw=");
+		const delivery = toolResultDelivery(
+			toolResultMessage("agy_1", "", { content: [{ type: "text", text: "Read image" }, image] }),
+		);
+
+		expect(delivery.mcp.content).toEqual([
+			{ type: "text", text: "Read image" },
+			{ type: "text", text: '[Images delivered in the matching <tool_result id="agy_1" name="read"> prompt block]' },
+		]);
+		expect(delivery.prompt.slice(1)).toEqual([image, { type: "text", text: "</tool_result>" }]);
+	});
+});
+
+describe("antigravity-cli replayPrompt", () => {
+	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
+		const blocks = replayPrompt(turn().slice(0, 3));
+		const last = blocks.at(-1);
+
+		expect(blocks).toContainEqual({ type: "text", text: "check foo" });
+		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
+		expect(last?.type === "text" && last.text).toContain("latest user request in the checkpoint");
+	});
+
+	it("sends trailing input after the checkpoint without a resume instruction", () => {
+		const blocks = replayPrompt([...turn(), user("commit and push the changes")]);
+
+		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });
+	});
+
+	it("classifies an oversized replay as a context overflow", async () => {
+		const error = (() => {
+			try {
+				replayPrompt([user("x".repeat(150_001))]);
+			} catch (error) {
+				return error;
+			}
+			throw new Error("replayPrompt accepted a transcript above the replay limit");
+		})();
+		const finalized = await AIError.finalize(error, { api: "antigravity-acp", provider: "antigravity-cli" });
+
+		expect(AIError.is(finalized.id, AIError.Flag.ContextOverflow)).toBe(true);
+		expect(
+			AIError.isContextOverflow({
+				stopReason: finalized.stopReason,
+				errorId: finalized.id,
+				errorMessage: finalized.message,
+			}),
+		).toBe(true);
 	});
 });

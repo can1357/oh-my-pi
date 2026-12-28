@@ -1,15 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import { buildModelColorLookup, SERIES_COLORS } from "../src/client/data/colors";
 
-type ModelRequestRecord = Readonly<{
-	model: string;
-	provider: string;
-	totalRequests: number;
-}>;
-
 describe("buildModelColorLookup", () => {
-	it("ranks by requests and keeps provider variants distinct", () => {
-		const records: readonly ModelRequestRecord[] = [
+	it("ranks by requests, breaks ties by provider, and leaves the input unsorted", () => {
+		const records = [
 			{ model: "Luna", provider: "provider-luna", totalRequests: 10_505 },
 			{ model: "Sol", provider: "provider-sol", totalRequests: 389 },
 			{ model: "Fable", provider: "provider-fable", totalRequests: 106 },
@@ -17,17 +11,14 @@ describe("buildModelColorLookup", () => {
 			{ model: "Shared", provider: "provider-z", totalRequests: 5 },
 			{ model: "Shared", provider: "provider-a", totalRequests: 5 },
 		];
-		const originalRecords = records.map(record => ({ ...record }));
+		const original = structuredClone(records);
 
 		const lookup = buildModelColorLookup(records);
 
-		expect(lookup.get("Luna::provider-luna")).toBe(SERIES_COLORS[0]);
-		expect(lookup.get("Sol::provider-sol")).toBe(SERIES_COLORS[1]);
-		expect(lookup.get("Opus::provider-opus")).toBe(SERIES_COLORS[2]);
-		expect(lookup.get("Fable::provider-fable")).toBe(SERIES_COLORS[3]);
-		expect(lookup.get("Shared::provider-a")).toBe(SERIES_COLORS[4]);
-		expect(lookup.get("Shared::provider-z")).toBe(SERIES_COLORS[5]);
-		expect(lookup.get("Shared::provider-a")).not.toBe(lookup.get("Shared::provider-z"));
-		expect(records).toEqual(originalRecords);
+		const ranked = ["Luna::provider-luna", "Sol::provider-sol", "Opus::provider-opus", "Fable::provider-fable"];
+		expect([...ranked, "Shared::provider-a", "Shared::provider-z"].map(key => lookup.get(key))).toEqual(
+			SERIES_COLORS.slice(0, 6),
+		);
+		expect(records).toEqual(original);
 	});
 });

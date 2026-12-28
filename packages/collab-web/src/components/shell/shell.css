@@ -466,6 +466,8 @@
 .sh-composer-ask {
 	display: grid;
 	gap: 10px;
+	max-height: 100%;
+	overflow-y: auto;
 	padding-top: 12px;
 	border-top: 1px solid var(--border);
 }

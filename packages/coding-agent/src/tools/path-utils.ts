@@ -1,12 +1,18 @@
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import { extractUriScheme } from "../internal-urls/parse";
-import { type LineRange } from "@oh-my-pi/pi-tui/tools/line-ranges";
-import { splitPathAndSel, isReadableUrlPath } from "@oh-my-pi/pi-tui/tools/read";
-import { toPathList } from "@oh-my-pi/pi-tui/render/render-utils";
+import { type LineRange } from "./line-ranges";
+import { isReadableUrlPath } from "./details/read";
+import {
+	type DelimitedPathSplitMode,
+	nextPathSeparator,
+	splitTopLevelDelimitedPath,
+	toPathList,
+} from "../utils/render-utils";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
 import { glob } from "@oh-my-pi/pi-natives";
+import { msysTmpAlias } from "@oh-my-pi/pi-natives/path";
 import {
 	expandTilde,
 	hasFsCode,
@@ -14,13 +20,16 @@ import {
 	isEnotdir,
 	isRecord,
 	isWsl,
+	prompt,
+	splitPathAndSel,
 	stripWindowsExtendedLengthPathPrefix,
 	windowsPathToWslMount,
 } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../internal-urls";
+import rootSearchRefusedTemplate from "../prompts/tools/root-search-refused.md" with { type: "text" };
 import { type InternalUrlFilesystem, joinUrlPath, UrlFsError } from "../internal-urls/url-filesystem";
 import { ToolAbortError } from "./tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
@@ -54,7 +63,7 @@ function tryShellEscapedPath(filePath: string): string {
 	return filePath.replace(/\\([ \t"'(){}[\]])/g, "$1");
 }
 
-function fileExists(filePath: string): boolean {
+function fileExistsSync(filePath: string): boolean {
 	try {
 		fs.accessSync(filePath, fs.constants.F_OK);
 		return true;
@@ -63,7 +72,7 @@ function fileExists(filePath: string): boolean {
 	}
 }
 
-async function fileExistsAsync(filePath: string): Promise<boolean> {
+async function fileExists(filePath: string): Promise<boolean> {
 	try {
 		await fs.promises.access(filePath, fs.constants.F_OK);
 		return true;
@@ -107,6 +116,11 @@ function stripFileUrl(filePath: string): string {
 export { expandTilde };
 
 export function expandPath(filePath: string): string {
+	// Untyped callers (browser helpers fed from eval code) can pass any value; name the contract
+	// instead of failing on `filePath.startsWith is not a function`.
+	if (typeof filePath !== "string") {
+		throw new ToolError(`Expected a file path string; got ${filePath === null ? "null" : typeof filePath}.`);
+	}
 	// Some models intermittently prefix an otherwise-valid path with a stray
 	// `:` (e.g. `:/abs/path`, `:../rel`, or the Windows forms `:C:\repo\file`
 	// and `:.\src`). No real path starts with `:` and it never begins a
@@ -152,7 +166,8 @@ function windowsDriveAliasPath(filePath: string): string | undefined {
  * on the same bytes the user meant, in either translation direction:
  *
  * - On native Windows (`win32`), MSYS/WSL mount roots (`/c/...`, `/mnt/c/...`)
- *   map to native drive paths (`C:\...`).
+ *   map to native drive paths (`C:\...`), and `/tmp/...` maps under the system
+ *   temp directory by the shell's own rule (`msysTmpAlias`).
  * - Under WSL, pasted Windows drive paths (`C:\...`, `C:/...`) map to their
  *   `/mnt/<drive>/...` mount so the file resolves on the Linux side instead of
  *   being `path.resolve`d into a nonexistent path under cwd (issue #10426).
@@ -162,7 +177,7 @@ export function normalizeWindowsDriveAliasPath(
 	platform: NodeJS.Platform = process.platform,
 	env: NodeJS.ProcessEnv = process.env,
 ): string {
-	if (platform === "win32") return windowsDriveAliasPath(filePath) ?? filePath;
+	if (platform === "win32") return windowsDriveAliasPath(filePath) ?? msysTmpAlias(filePath) ?? filePath;
 	if (isWsl(platform, env)) return windowsPathToWslMount(filePath) ?? filePath;
 	return filePath;
 }
@@ -232,7 +247,7 @@ function needsWindowsStreamExistenceCheck(resolved: string): boolean {
  * access check, which rejects missing streams and accepts real ones.
  */
 export async function probeLiteralPathExists(filePath: string, cwd: string): Promise<"exists" | "missing" | "unknown"> {
-	const resolved = resolveReadPath(filePath, cwd);
+	const resolved = await resolveReadPath(filePath, cwd);
 	try {
 		await fs.promises.lstat(resolved);
 		if (needsWindowsStreamExistenceCheck(resolved)) await fs.promises.access(resolved, fs.constants.F_OK);
@@ -268,13 +283,14 @@ export async function splitPathAndSelPreferringLiteral(
 }
 
 /**
- * Synchronous sibling of {@link probeLiteralPathExists}. Some callers resolve
- * paths on a synchronous hot path (the ACP event mapper builds tool-call
- * notifications synchronously), so the async `lstat` probe is unavailable. The
- * error-code handling matches the async version exactly.
+ * Synchronous sibling of {@link probeLiteralPathExists}, only for contracts
+ * that cannot await: approval cache targets and the ACP event mapper, which
+ * builds tool-call notifications synchronously. It blocks the event loop for
+ * as long as the filesystem takes to answer. The error-code handling matches
+ * the async version exactly.
  */
 export function probeLiteralPathExistsSync(filePath: string, cwd: string): "exists" | "missing" | "unknown" {
-	const resolved = resolveReadPath(filePath, cwd);
+	const resolved = resolveReadPathSync(filePath, cwd);
 	try {
 		fs.lstatSync(resolved);
 		if (needsWindowsStreamExistenceCheck(resolved)) fs.accessSync(resolved, fs.constants.F_OK);
@@ -307,7 +323,7 @@ function assertNotInternalUrl(expanded: string, original: string): void {
 }
 
 /** Whether `filePath` (after `@`/single-slash alias normalization) is a URL of a registered internal scheme. */
-function isInternalUrlPath(filePath: string): boolean {
+export function isInternalUrlPath(filePath: string): boolean {
 	return InternalUrlRouter.instance().canHandle(expandPath(filePath));
 }
 
@@ -360,7 +376,7 @@ function resolveDirectory(filePath: string, cwd: string, aliasWorkspaceRoot: boo
  *
  * The cwd itself is rejected: a download names a file, never the directory.
  */
-export function confineToWorkspace(filePath: string, cwd: string): string | null {
+export async function confineToWorkspace(filePath: string, cwd: string): Promise<string | null> {
 	if (!filePath || path.isAbsolute(filePath)) return null;
 	// `~` expands to an absolute path, and an internal URL is not a filesystem
 	// target at all; neither is a relative workspace path.
@@ -372,11 +388,11 @@ export function confineToWorkspace(filePath: string, cwd: string): string | null
 	// A workspace reached through a link of its own is legitimate (/tmp on
 	// macOS), so the real root is the comparison basis. An unresolvable root is
 	// not a workspace to contain anything in.
-	const realRoot = tryRealpath(root);
+	const realRoot = await tryRealpath(root);
 	if (!realRoot) return null;
 
 	// An existing target is authoritative: resolve it outright.
-	const realTarget = tryRealpath(resolved);
+	const realTarget = await tryRealpath(resolved);
 	if (realTarget) return isUnderRootLexical(realTarget, realRoot) ? resolved : null;
 
 	// `realpath` also fails on a *dangling* link, and a write follows that link
@@ -386,7 +402,7 @@ export function confineToWorkspace(filePath: string, cwd: string): string | null
 	// and the write). A download names a file to create, so a path that is
 	// already an unresolvable link is refused outright — the one shape where
 	// "cannot tell where this lands" is the whole answer.
-	if (isSymlink(resolved)) return null;
+	if (await isSymlink(resolved)) return null;
 
 	// Otherwise walk up to the deepest ancestor that does exist and check that,
 	// then re-apply the segments below it. Those segments are `..`-free by the
@@ -394,7 +410,7 @@ export function confineToWorkspace(filePath: string, cwd: string): string | null
 	let ancestor = path.dirname(resolved);
 	const tail: string[] = [path.basename(resolved)];
 	for (;;) {
-		const real = tryRealpath(ancestor);
+		const real = await tryRealpath(ancestor);
 		if (real) {
 			return isUnderRootLexical(path.join(real, ...tail.reverse()), realRoot) ? resolved : null;
 		}
@@ -413,18 +429,18 @@ function isUnderRootLexical(target: string, root: string): boolean {
 	return !!relative && !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
-function tryRealpath(target: string): string | null {
+async function tryRealpath(target: string): Promise<string | null> {
 	try {
-		return fs.realpathSync.native(target);
+		return await fs.promises.realpath(target);
 	} catch {
 		return null;
 	}
 }
 
 /** Whether the path itself is a symlink, without following it. */
-function isSymlink(target: string): boolean {
+async function isSymlink(target: string): Promise<boolean> {
 	try {
-		return fs.lstatSync(target).isSymbolicLink();
+		return (await fs.promises.lstat(target)).isSymbolicLink();
 	} catch {
 		return false;
 	}
@@ -541,6 +557,26 @@ export function stripOuterDoubleQuotes(input: string): string {
 	return input.startsWith('"') && input.endsWith('"') && input.length > 1 ? input.slice(1, -1) : input;
 }
 
+/**
+ * Refuses search roots that name a filesystem root (`/.`, `/usr/..`, a `../..` climbing to `/`, `C:\`):
+ * a whole-disk walk visits every file on the machine and runs for hours. Called by `grep`, `ast_grep`,
+ * `ast_edit` (via {@link resolveToolSearchScope}) and `glob`; the shell builtins' `root_guard` applies
+ * the same rule. A bare `/` never reaches here, since {@link resolveToCwd} aliases it to the workspace.
+ * Internal URLs are never whole disks.
+ *
+ * @throws {ToolError} naming the root and what to search instead.
+ */
+export function assertNotFilesystemRoot(searchPaths: Iterable<string>): void {
+	const router = InternalUrlRouter.instance();
+	for (const searchPath of searchPaths) {
+		if (router.canHandle(searchPath)) continue;
+		const resolved = path.resolve(searchPath);
+		if (path.dirname(resolved) === resolved) {
+			throw new ToolError(prompt.render(rootSearchRefusedTemplate, { root: resolved }));
+		}
+	}
+}
+
 /** Search root for a parsed base path: a registered internal URL as spelled (single-slash alias normalized), else {@link resolveToCwd}. */
 export function resolveSearchBase(basePath: string, cwd: string): string {
 	const router = InternalUrlRouter.instance();
@@ -559,6 +595,26 @@ export function resolveSearchResultPath(base: string, rel: string): string {
 	const router = InternalUrlRouter.instance();
 	if (router.canHandle(rel) || path.isAbsolute(rel)) return rel;
 	return router.canHandle(base) ? joinUrlPath(base, rel) : path.resolve(base, rel);
+}
+
+/**
+ * Absolute path of a native result for one resolved search target.
+ * Directory results are walk-relative and join onto `basePath`. A file
+ * target's display path is only its name, so the file is `basePath` itself.
+ */
+export function resolveTargetResultPath(
+	target: { basePath: string; isDirectory: boolean },
+	displayPath: string,
+): string {
+	return target.isDirectory ? resolveSearchResultPath(target.basePath, displayPath) : target.basePath;
+}
+
+/**
+ * Name `names` gives the host file of a native result, if any. Keys are `path.resolve` spellings; on Windows a
+ * scope path or a result on another drive than its base is spelled with `/`, so the lookup resolves it first.
+ */
+export function searchResultName(names: ReadonlyMap<string, string>, base: string, rel = ""): string | undefined {
+	return names.size > 0 ? names.get(path.resolve(resolveSearchResultPath(base, rel))) : undefined;
 }
 
 /** `target` relative to the host directory `base` with `/` separators; `target` itself when either is an internal URL. */
@@ -584,66 +640,6 @@ export function hasGlobPathChars(filePath: string): boolean {
 }
 
 type PathEntrySplitter = (item: string) => { basePath: string };
-
-const TOP_LEVEL_WHITESPACE_RE = /\s/;
-
-type DelimitedPathSplitMode = "comma" | "semicolon" | "whitespace" | "mixed";
-
-function isDelimitedPathSeparator(ch: string, mode: DelimitedPathSplitMode): boolean {
-	if (mode === "comma") return ch === ",";
-	if (mode === "semicolon") return ch === ";";
-	if (mode === "whitespace") return TOP_LEVEL_WHITESPACE_RE.test(ch);
-	return ch === "," || ch === ";" || TOP_LEVEL_WHITESPACE_RE.test(ch);
-}
-
-function hasTopLevelPathDelimiter(entry: string): boolean {
-	let braceDepth = 0;
-	for (let i = 0; i < entry.length; i++) {
-		const ch = entry[i];
-		if (ch === "\\" && i + 1 < entry.length) {
-			i++;
-			continue;
-		}
-		if (ch === "{") {
-			braceDepth++;
-			continue;
-		}
-		if (ch === "}") {
-			if (braceDepth > 0) braceDepth--;
-			continue;
-		}
-		if (braceDepth === 0 && (ch === "," || ch === ";" || TOP_LEVEL_WHITESPACE_RE.test(ch))) {
-			return true;
-		}
-	}
-	return false;
-}
-
-function splitTopLevelDelimitedPath(entry: string, mode: DelimitedPathSplitMode): string[] {
-	const parts: string[] = [];
-	let braceDepth = 0;
-	let start = 0;
-	for (let i = 0; i < entry.length; i++) {
-		const ch = entry[i];
-		if (ch === "\\" && i + 1 < entry.length) {
-			i++;
-			continue;
-		}
-		if (ch === "{") {
-			braceDepth++;
-			continue;
-		}
-		if (ch === "}") {
-			if (braceDepth > 0) braceDepth--;
-			continue;
-		}
-		if (braceDepth !== 0 || !isDelimitedPathSeparator(ch, mode)) continue;
-		parts.push(entry.slice(start, i));
-		start = i + 1;
-	}
-	parts.push(entry.slice(start));
-	return parts;
-}
 
 async function delimitedPathPartResolves(entry: string, cwd: string, splitter: PathEntrySplitter): Promise<boolean> {
 	if (isInternalUrlPath(entry)) return true;
@@ -684,6 +680,17 @@ async function tryDelimitedPathSplit(
 	const parts = rawParts.map(normalizePathLikeInput).filter(part => part.length > 0);
 	if (parts.length === 0) return null;
 	if (parts.length < 2 && rawParts.length === parts.length) return null;
+	// A bare glob fragment always "resolves" (its base is the cwd), so a name
+	// with a space (`notes/*deep research*.md`) would split into globs that
+	// match nothing (issue #12179). A bare glob part splits off only when it
+	// opens with a glob token (`*.ts *.md`); one that opens with literal text
+	// (`research*.md`) is the tail of a spaced name.
+	if (
+		(mode === "whitespace" || mode === "mixed") &&
+		parts.some(part => hasGlobPathChars(part) && !/[/\\]/.test(part) && !/^[*?[{]/.test(part))
+	) {
+		return null;
+	}
 
 	if (requirement !== "none") {
 		const resolved = await Promise.all(parts.map(part => delimitedPathPartResolves(part, cwd, splitter)));
@@ -733,7 +740,7 @@ async function internalUrlEntryResolves(entry: string, filesystem: InternalUrlFi
 		}
 		if (parsedUrl?.glob !== undefined) {
 			const rawGlobTail = peeledUrl.slice(parsedUrl.basePath.length);
-			if (splitTopLevelDelimitedPath(rawGlobTail, "semicolon").length === 1) {
+			if (nextPathSeparator(rawGlobTail, "semicolon") < 0) {
 				return probeInternalUrlTarget(parsedUrl.basePath, filesystem, true);
 			}
 		}
@@ -751,7 +758,7 @@ export async function splitDelimitedPathEntry(
 		exclusionParts?: boolean;
 		/**
 		 * Filesystem that probes a `;` list starting with an internal URL and also
-		 * naming local paths or globs (`artifact://1;src/*.ts`). Search tools pass
+		 * naming local paths or globs (`local://1.log;src/*.ts`). Search tools pass
 		 * the filesystem they search with. Omit it so a `;` inside one internal
 		 * URL cannot select an extra file.
 		 */
@@ -759,7 +766,7 @@ export async function splitDelimitedPathEntry(
 	} = {},
 ): Promise<string[] | null> {
 	const normalizedEntry = normalizePathLikeInput(entry);
-	if (!hasTopLevelPathDelimiter(normalizedEntry)) return null;
+	if (nextPathSeparator(normalizedEntry, "mixed") < 0) return null;
 	const splitter = options.splitter ?? parseSearchPath;
 	if (options.routedUrlPredicate?.(normalizedEntry)) {
 		const parts = await tryDelimitedPathSplit(normalizedEntry, cwd, splitter, "semicolon", "none");
@@ -784,7 +791,7 @@ export async function splitDelimitedPathEntry(
 		return (await internalUrlEntryResolves(normalizedEntry, options.mixedLocalPaths)) ? null : parts;
 	}
 	if (isInternalUrlPath(normalizedEntry)) {
-		// A `;` list of internal URLs (`artifact://44;artifact://43`) names
+		// A `;` list of internal URLs (`local://44.log;local://43.log`) names
 		// several resources: the router resolves one URI per entry, so the list
 		// must split before dispatch (issue #14091). Split only when every part
 		// is itself an internal URL or a `!glob` exclusion (`local://notes;!*.test.ts`)
@@ -893,6 +900,8 @@ export interface ResolvedSearchTarget {
 	basePath: string;
 	glob?: string;
 	bareGlob?: boolean;
+	/** `basePath` is a directory. A file target's native display path is only its name. */
+	isDirectory: boolean;
 }
 
 export interface ResolvedMultiSearchPath {
@@ -1101,12 +1110,14 @@ function findCommonBasePath(paths: string[]): string {
 	return joined || path.parse(path.resolve(paths[0])).root;
 }
 
-function toScopeDisplay(items: string[], cwd: string): string {
+function toScopeDisplay(items: string[], cwd: string, names?: ReadonlyMap<string, string>): string {
 	return items
-		.map(item =>
-			formatPathRelativeToCwd(item, cwd, {
-				trailingSlash: item.endsWith("/") || item.endsWith("\\"),
-			}),
+		.map(
+			item =>
+				names?.get(item) ??
+				formatPathRelativeToCwd(item, cwd, {
+					trailingSlash: item.endsWith("/") || item.endsWith("\\"),
+				}),
 		)
 		.join(", ");
 }
@@ -1185,6 +1196,7 @@ async function resolveSearchPathItems(
 					basePath: item.absoluteBasePath,
 					glob: item.parsedPath.glob ? combineSearchGlobs(item.parsedPath.glob, suffixGlob) : suffixGlob,
 					bareGlob: isBareSearchGlob(item.raw, item.parsedPath),
+					isDirectory: item.type === "directory",
 				}))
 			: undefined;
 
@@ -1299,93 +1311,52 @@ export async function partitionExistingPaths(
 }
 
 /**
- * Async variant of {@link resolveReadPath} for async tool paths: identical
- * variant order and winner semantics, but non-blocking probes. The sync
- * variant stays for genuinely synchronous contexts (renderers, ACP mapper).
+ * Paths {@link resolveReadPath} tries, in order: the cwd-resolved path and its
+ * shell-unescaped form, then each one's macOS filename variants (AM/PM narrow
+ * no-break space, NFD, curly quote, NFD + curly quote).
  *
- * The macOS-only filename variants (NFD storage, curly quotes, AM/PM narrow
- * spaces) run on every platform, exactly like the sync resolver: a file
- * copied from macOS keeps its NFD/curly bytes wherever it lands, so the
- * normalization must not be darwin-gated. The wins here are non-blocking
- * probes, not fewer probes.
+ * The variants apply on every platform: a file copied from macOS keeps its
+ * NFD/curly bytes wherever it lands.
  */
-export async function resolveReadPathAsync(filePath: string, cwd: string): Promise<string> {
-	const resolved = resolveToCwd(filePath, cwd);
+function* readPathCandidates(resolved: string): Generator<string> {
 	const shellEscapedVariant = tryShellEscapedPath(resolved);
 	const baseCandidates = shellEscapedVariant !== resolved ? [resolved, shellEscapedVariant] : [resolved];
-
+	yield* baseCandidates;
 	for (const baseCandidate of baseCandidates) {
-		if (await fileExistsAsync(baseCandidate)) {
-			return baseCandidate;
-		}
-	}
-
-	for (const baseCandidate of baseCandidates) {
-		// Try macOS AM/PM variant (narrow no-break space before AM/PM)
 		const amPmVariant = tryMacOSScreenshotPath(baseCandidate);
-		if (amPmVariant !== baseCandidate && (await fileExistsAsync(amPmVariant))) {
-			return amPmVariant;
-		}
-
-		// Try NFD variant (macOS stores filenames in NFD form)
+		if (amPmVariant !== baseCandidate) yield amPmVariant;
 		const nfdVariant = tryNFDVariant(baseCandidate);
-		if (nfdVariant !== baseCandidate && (await fileExistsAsync(nfdVariant))) {
-			return nfdVariant;
-		}
-
-		// Try curly quote variant (macOS uses U+2019 in screenshot names)
+		if (nfdVariant !== baseCandidate) yield nfdVariant;
 		const curlyVariant = tryCurlyQuoteVariant(baseCandidate);
-		if (curlyVariant !== baseCandidate && (await fileExistsAsync(curlyVariant))) {
-			return curlyVariant;
-		}
-
-		// Try combined NFD + curly quote (for French macOS screenshots like "Capture d'écran")
+		if (curlyVariant !== baseCandidate) yield curlyVariant;
+		// French macOS screenshots ("Capture d'écran") need both.
 		const nfdCurlyVariant = tryCurlyQuoteVariant(nfdVariant);
-		if (nfdCurlyVariant !== baseCandidate && (await fileExistsAsync(nfdCurlyVariant))) {
-			return nfdCurlyVariant;
-		}
+		if (nfdCurlyVariant !== baseCandidate) yield nfdCurlyVariant;
 	}
+}
 
+/**
+ * Resolve a read target against `cwd` to the first of its
+ * {@link readPathCandidates} that exists, or to the plain resolved path when
+ * none does.
+ *
+ * Probes are async so an unresponsive filesystem (a hard NFS mount whose
+ * server died) stalls this call, not the event loop and the TUI's input.
+ */
+export async function resolveReadPath(filePath: string, cwd: string): Promise<string> {
+	const resolved = resolveToCwd(filePath, cwd);
+	for (const candidate of readPathCandidates(resolved)) {
+		if (await fileExists(candidate)) return candidate;
+	}
 	return resolved;
 }
 
-export function resolveReadPath(filePath: string, cwd: string): string {
+/** {@link resolveReadPath} for {@link probeLiteralPathExistsSync}; blocks the event loop on every probe. */
+function resolveReadPathSync(filePath: string, cwd: string): string {
 	const resolved = resolveToCwd(filePath, cwd);
-	const shellEscapedVariant = tryShellEscapedPath(resolved);
-	const baseCandidates = shellEscapedVariant !== resolved ? [resolved, shellEscapedVariant] : [resolved];
-
-	for (const baseCandidate of baseCandidates) {
-		if (fileExists(baseCandidate)) {
-			return baseCandidate;
-		}
+	for (const candidate of readPathCandidates(resolved)) {
+		if (fileExistsSync(candidate)) return candidate;
 	}
-
-	for (const baseCandidate of baseCandidates) {
-		// Try macOS AM/PM variant (narrow no-break space before AM/PM)
-		const amPmVariant = tryMacOSScreenshotPath(baseCandidate);
-		if (amPmVariant !== baseCandidate && fileExists(amPmVariant)) {
-			return amPmVariant;
-		}
-
-		// Try NFD variant (macOS stores filenames in NFD form)
-		const nfdVariant = tryNFDVariant(baseCandidate);
-		if (nfdVariant !== baseCandidate && fileExists(nfdVariant)) {
-			return nfdVariant;
-		}
-
-		// Try curly quote variant (macOS uses U+2019 in screenshot names)
-		const curlyVariant = tryCurlyQuoteVariant(baseCandidate);
-		if (curlyVariant !== baseCandidate && fileExists(curlyVariant)) {
-			return curlyVariant;
-		}
-
-		// Try combined NFD + curly quote (for French macOS screenshots like "Capture d'écran")
-		const nfdCurlyVariant = tryCurlyQuoteVariant(nfdVariant);
-		if (nfdCurlyVariant !== baseCandidate && fileExists(nfdCurlyVariant)) {
-			return nfdCurlyVariant;
-		}
-	}
-
 	return resolved;
 }
 
@@ -1458,21 +1429,24 @@ export async function findUniqueWorkspaceSuffixWithGlobForTest(
 
 /** Local file materialized from a readable external URL for shared tool-scope resolution. */
 export interface ResolvedExternalSearchUrl {
-	/** Absolute or cwd-relative file path to search. */
+	/** Absolute path of the file to search. */
 	sourcePath: string;
-	/** True when the materialized file must not mint editable anchors. */
-	immutable?: boolean;
+	/** What results call the page: its URL without credentials, query or fragment. */
+	name: string;
 }
 
 export interface ToolScopeOptions {
+	/**
+	 * Scope entries, already split by {@link expandDelimitedPathEntries}. They are
+	 * not split again: a part of a `;` list must stay whole, or a missing
+	 * `notes/ a.md` would turn into `notes/` + `a.md` once both exist (issue #23568).
+	 */
 	rawPaths: string[];
 	cwd: string;
 	/** Verb used in the "Cannot {action} …" errors for unreachable internal URLs and external URLs. */
 	internalUrlAction: string;
 	/** Filesystem every scope path resolves through; the native search must get its `shellFilesystem()`. */
 	filesystem: InternalUrlFilesystem;
-	/** Collect absolute paths of immutable external materializations. */
-	trackImmutableSources?: boolean;
 	/** Refuse internal URLs whose files tools may not write ({@link InternalUrlRouter.fileWritable}); rewrite tools. */
 	fileWritableOnly?: boolean;
 	/** Honor `exactFilePaths` from {@link resolveExplicitSearchPaths} (search-only). */
@@ -1483,6 +1457,8 @@ export interface ToolScopeOptions {
 	fanOutFileTargets?: boolean;
 	/** Extra hint appended to "Path not found" when stat fails and the user supplied multiple paths. */
 	multipathStatHint?: string;
+	/** Resolve recovery advice only after a local lookup fails. */
+	missingPathHint?: (paths: readonly string[]) => string;
 	/** Materialize readable external URLs to local text files before scope derivation. */
 	resolveExternalUrl?: (rawPath: string) => Promise<ResolvedExternalSearchUrl | undefined>;
 }
@@ -1496,7 +1472,10 @@ export interface ToolScopeResolution {
 	multiTargets?: ResolvedSearchTarget[];
 	exactFilePaths?: string[];
 	missingPaths: string[];
-	immutableSourcePaths: Set<string>;
+	/** File each external URL entry was saved to. */
+	urlFiles: Map<string, string>;
+	/** Name results show for each file in `urlFiles`; these files must not mint editable anchors. */
+	pageNames: Map<string, string>;
 }
 
 /** Approval tier for a search tool's raw `path` (or legacy `paths`) input: the highest scheme read tier named anywhere in it. */
@@ -1523,11 +1502,7 @@ export function searchPathTier(args: unknown): ToolTier {
  */
 export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<ToolScopeResolution> {
 	const { rawPaths: inputs, cwd, internalUrlAction } = opts;
-	const normalizedRawPaths = inputs.map(normalizePathLikeInput);
-	if (normalizedRawPaths.some(rawPath => rawPath.length === 0)) {
-		throw new ToolError("Search scope entries must be non-empty paths or globs");
-	}
-	const rawPaths = await expandDelimitedPathEntries(normalizedRawPaths, cwd);
+	const rawPaths = inputs.map(normalizePathLikeInput);
 	if (rawPaths.some(rawPath => rawPath.length === 0)) {
 		throw new ToolError("Search scope entries must be non-empty paths or globs");
 	}
@@ -1537,7 +1512,9 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 	const strictExternalUrlRe = /^(?:https?|ftp|ws|wss):\/\//i;
 	const internalRouter = InternalUrlRouter.instance();
 	const resolvedPathInputs: string[] = [];
-	const immutableSourcePaths = new Set<string>();
+	const urlFiles = new Map<string, string>();
+	/** The distinct files behind each URL name. */
+	const filesByName = new Map<string, Set<string>>();
 	for (const rawPath of rawPaths) {
 		let externalUrl = strictExternalUrlRe.test(rawPath);
 		if (!externalUrl && isReadableUrlPath(rawPath) && !hasGlobPathChars(rawPath)) {
@@ -1554,12 +1531,19 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 			}
 		}
 		if (externalUrl) {
-			const resolved = opts.resolveExternalUrl ? await opts.resolveExternalUrl(rawPath) : undefined;
+			// One URL can be listed once per line range; it is fetched once.
+			const fetched = urlFiles.get(rawPath);
+			if (fetched !== undefined) {
+				resolvedPathInputs.push(fetched);
+				continue;
+			}
+			const resolved = await opts.resolveExternalUrl?.(rawPath);
 			if (resolved) {
 				resolvedPathInputs.push(resolved.sourcePath);
-				if (opts.trackImmutableSources && resolved.immutable) {
-					immutableSourcePaths.add(path.resolve(resolved.sourcePath));
-				}
+				urlFiles.set(rawPath, resolved.sourcePath);
+				const files = filesByName.get(resolved.name);
+				if (files) files.add(resolved.sourcePath);
+				else filesByName.set(resolved.name, new Set([resolved.sourcePath]));
 				continue;
 			}
 			// Resolver missing or declined (e.g. ftp/ws/wss): fail explicitly
@@ -1582,12 +1566,26 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		resolvedPathInputs.push(internalUrl);
 	}
 
+	const pageNames = new Map<string, string>();
+	for (const [urlName, files] of filesByName) {
+		let position = 0;
+		for (const file of files) {
+			position++;
+			// Names leave out the query, so pages that differ only there are told apart by their order in the list.
+			const name = files.size > 1 ? `${urlName} [${position} of ${files.size}]` : urlName;
+			// URLs that redirect to one page share its file, and its matches carry every name.
+			const sharedWith = pageNames.get(file);
+			pageNames.set(file, sharedWith === undefined ? name : `${sharedWith}, ${name}`);
+		}
+	}
+
 	let missingPaths: string[] = [];
 	let effectivePaths = resolvedPathInputs;
 	if (resolvedPathInputs.length > 1) {
 		const partition = await partitionExistingPaths(resolvedPathInputs, cwd, parseSearchPath, opts.filesystem);
 		if (partition.valid.length === 0) {
-			throw new ToolError(`Path not found: ${partition.missing.join(", ")}`);
+			const hint = opts.missingPathHint?.(partition.missing) ?? "";
+			throw new ToolError(`Path not found: ${partition.missing.join(", ")}${hint}`);
 		}
 		effectivePaths = partition.valid;
 		missingPaths = partition.missing;
@@ -1604,7 +1602,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		searchPath = resolveSearchBase(parsedPath.basePath, cwd);
 		globFilter = parsedPath.glob;
 		bareGlob = isBareSearchGlob(effectivePaths[0]!, parsedPath);
-		scopePath = formatPathRelativeToCwd(searchPath, cwd);
+		scopePath = searchResultName(pageNames, searchPath) ?? formatPathRelativeToCwd(searchPath, cwd);
 	} else {
 		const multiSearchPath = await resolveExplicitSearchPaths(
 			effectivePaths,
@@ -1624,21 +1622,25 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		} else {
 			globFilter = multiTargets ? undefined : multiSearchPath.glob;
 		}
-		scopePath = multiSearchPath.scopePath;
+		scopePath =
+			pageNames.size > 0 ? toScopeDisplay([...new Set(effectivePaths)], cwd, pageNames) : multiSearchPath.scopePath;
 	}
+	// Fanned-out targets are the walk roots; otherwise the single base is (for a
+	// multi-path union it is itself one of the requested scopes).
+	assertNotFilesystemRoot(multiTargets ? multiTargets.map(target => target.basePath) : [searchPath]);
 
 	let isDirectory: boolean;
 	try {
 		isDirectory = (await opts.filesystem.stat(searchPath)).type === "directory";
 	} catch (error) {
-		// A URL failure carries its handler's diagnosis (`Artifact 9 not found. Available: 4`).
+		// A URL failure carries its handler's diagnosis (`Not found: reviewer_9`).
 		if (internalRouter.canHandle(searchPath)) {
 			throw new ToolError(
 				`Cannot ${internalUrlAction} ${searchPath}: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
 		const hint = opts.multipathStatHint && rawPaths.length > 1 ? opts.multipathStatHint : "";
-		throw new ToolError(`Path not found: ${scopePath}${hint}`);
+		throw new ToolError(`Path not found: ${scopePath}${hint}${opts.missingPathHint?.(effectivePaths) ?? ""}`);
 	}
 
 	return {
@@ -1650,6 +1652,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		multiTargets,
 		exactFilePaths,
 		missingPaths,
-		immutableSourcePaths,
+		urlFiles,
+		pageNames,
 	};
 }

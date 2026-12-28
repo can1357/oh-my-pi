@@ -157,121 +157,85 @@ describe("public exposure health", () => {
 		expect(new Set(urls.map(value => new URL(value).searchParams.get("nonce"))).size).toBe(3);
 	});
 
-	it("rejects an explicit non-204 response after the bounded attempts", async () => {
-		let calls = 0;
-		const fetch = injectedFetch(async () => {
-			calls++;
+	it.each(["HTTP 200", "timeout"])("reports %s after the bounded attempts", async status => {
+		const signals: (AbortSignal | null | undefined)[] = [];
+		const fetch = injectedFetch(async (_input, init) => {
+			signals.push(init?.signal);
+			if (status === "timeout") throw new DOMException("edge timed out", "TimeoutError");
 			return new Response(null, { status: 200 });
 		});
-
 		await expect(
 			probeExposureHealth("https://edge.example", fetch, { attempts: 2, backoffMs: 0, timeoutMs: 50 }),
-		).rejects.toThrow("Exposure health probe for https://edge.example failed with status HTTP 200");
-		expect(calls).toBe(2);
-	});
-
-	it("reports a timed-out edge without waiting between attempts", async () => {
-		const signals: AbortSignal[] = [];
-		const fetch = injectedFetch(async (_input, init) => {
-			if (init?.signal instanceof AbortSignal) signals.push(init.signal);
-			throw new DOMException("edge timed out", "TimeoutError");
-		});
-
-		await expect(
-			probeExposureHealth("https://edge.example", fetch, { attempts: 2, backoffMs: 0, timeoutMs: 50 }),
-		).rejects.toThrow("Exposure health probe for https://edge.example failed with status timeout");
-		expect(signals).toHaveLength(2);
+		).rejects.toThrow(`Exposure health probe for https://edge.example failed with status ${status}`);
+		expect(signals).toEqual([expect.any(AbortSignal), expect.any(AbortSignal)]);
 	});
 });
+
+function backend(overrides: Partial<BlobBackend>): BlobBackend {
+	return {
+		supportsLazy: false,
+		async ensureBlob() {
+			return null;
+		},
+		async ensureLazy() {
+			return null;
+		},
+		stop() {},
+		...overrides,
+	};
+}
 
 describe("FallbackBlobBackend", () => {
 	it("publishes sequentially after a throwing backend and materializes bytes once", async () => {
 		const calls: string[] = [];
-		let byteCalls = 0;
-		const first: BlobBackend = {
-			supportsLazy: false,
-			async ensureBlob(_key, _mimeType, getBytes) {
-				calls.push("first");
-				expect(getBytes()).toEqual(IMAGE_BYTES);
-				throw new Error("dead backend");
-			},
-			async ensureLazy() {
-				return null;
-			},
-			stop() {},
-		};
-		const second: BlobBackend = {
-			supportsLazy: false,
-			async ensureBlob(_key, _mimeType, getBytes) {
-				calls.push("second");
-				expect(getBytes()).toEqual(IMAGE_BYTES);
-				return publication("chevereto", "https://healthy.example/image.png");
-			},
-			async ensureLazy() {
-				return null;
-			},
-			stop() {},
-		};
-		const backend = new FallbackBlobBackend([first, second]);
-
+		let materialized = 0;
+		const result = publication("chevereto", "https://healthy.example/image.png");
+		const fallback = new FallbackBlobBackend(
+			["first", "second"].map(name =>
+				backend({
+					async ensureBlob(_key, _mimeType, getBytes) {
+						calls.push(name);
+						expect(getBytes()).toEqual(IMAGE_BYTES);
+						if (name === "first") throw new Error("dead backend");
+						return result;
+					},
+				}),
+			),
+		);
 		expect(
-			await backend.ensureBlob("image-key", "image/png", () => {
-				byteCalls++;
+			await fallback.ensureBlob("image", "image/png", () => {
+				materialized++;
 				return IMAGE_BYTES;
 			}),
-		).toEqual(publication("chevereto", "https://healthy.example/image.png"));
+		).toEqual(result);
 		expect(calls).toEqual(["first", "second"]);
-		expect(byteCalls).toBe(1);
+		expect(materialized).toBe(1);
 	});
 
-	it("tries lazy-capable backends sequentially without invoking the producer", async () => {
+	it("skips unsupported backends and retries lazy ones without invoking the producer", async () => {
 		const calls: string[] = [];
-		let producerCalls = 0;
+		let produced = 0;
 		const fetcher: LazyBlobFetcher = async () => {
-			producerCalls++;
+			produced++;
 			return IMAGE_BYTES;
 		};
-		const unsupported: BlobBackend = {
-			supportsLazy: false,
-			async ensureBlob() {
-				return null;
-			},
-			async ensureLazy() {
-				throw new Error("unsupported backend must be skipped");
-			},
-			stop() {},
-		};
-		const dead: BlobBackend = {
-			supportsLazy: true,
-			async ensureBlob() {
-				return null;
-			},
-			async ensureLazy(_key, _mimeType, receivedFetcher) {
-				calls.push("dead");
-				expect(receivedFetcher).toBe(fetcher);
-				throw new Error("dead lazy backend");
-			},
-			stop() {},
-		};
-		const healthy: BlobBackend = {
-			supportsLazy: true,
-			async ensureBlob() {
-				return null;
-			},
-			async ensureLazy(_key, _mimeType, receivedFetcher) {
-				calls.push("healthy");
-				expect(receivedFetcher).toBe(fetcher);
-				return publication("direct", "https://healthy.example/lazy.png");
-			},
-			stop() {},
-		};
-		const backend = new FallbackBlobBackend([unsupported, dead, healthy]);
-
-		expect(await backend.ensureLazy("lazy-key", "image/png", fetcher)).toEqual(
-			publication("direct", "https://healthy.example/lazy.png"),
+		const result = publication("direct", "https://healthy.example/lazy.png");
+		const fallback = new FallbackBlobBackend(
+			["unsupported", "dead", "healthy"].map(name =>
+				backend({
+					supportsLazy: name !== "unsupported",
+					async ensureLazy(_key, _mimeType, input) {
+						calls.push(name);
+						expect(input).toBe(fetcher);
+						if (name !== "healthy") throw new Error("dead lazy backend");
+						return result;
+					},
+				}),
+			),
 		);
+		expect(await fallback.ensureLazy("lazy", "image/png", fetcher)).toEqual(result);
 		expect(calls).toEqual(["dead", "healthy"]);
-		expect(producerCalls).toBe(0);
+		expect(produced).toBe(0);
 	});
 });
 

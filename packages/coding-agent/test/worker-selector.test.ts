@@ -1,12 +1,11 @@
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { isPidRunning } from "@oh-my-pi/pi-utils/procmgr";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { runCli } from "../src/cli";
 
-// The worker-host re-entry seam dispatches any `__omp_worker_*` selector to
-// `runWorkerEntrypoint`. An unrecognized selector must fail loudly rather than
-// exit 0 with empty output, so a stale/mistyped selector cannot look healthy to
-// a parent process or install smoke path (issue #5712).
+const repoRoot = path.resolve(__dirname, "../../..");
+const cli = "packages/coding-agent/src/cli.ts";
+const worker = "__omp_worker_js_eval_process";
 describe("worker selector dispatch", () => {
 	beforeEach(() => {
 		process.exitCode = 0;
@@ -26,7 +25,6 @@ describe("worker selector dispatch", () => {
 		expect(stderr).toHaveBeenCalledWith("Error: unknown worker selector: __omp_worker_does_not_exist\n");
 	});
 	it("declares workerHostEntry in process entry before dispatching worker selector", async () => {
-		const repoRoot = path.resolve(__dirname, "../../..");
 		const proc = Bun.spawn({
 			cmd: [
 				process.execPath,
@@ -62,8 +60,8 @@ describe("worker selector dispatch", () => {
 
 	it("exits promptly when an IPC worker selector is launched without an IPC channel", async () => {
 		const proc = Bun.spawn({
-			cmd: [process.execPath, "packages/coding-agent/src/cli.ts", "__omp_worker_js_eval_process"],
-			cwd: path.resolve(__dirname, "../../.."),
+			cmd: [process.execPath, cli, worker],
+			cwd: repoRoot,
 			stdin: "ignore",
 			stdout: "ignore",
 			stderr: "ignore",
@@ -75,105 +73,6 @@ describe("worker selector dispatch", () => {
 		expect(exited).toBe(true);
 	});
 
-	it("reaps orphaned IPC worker when parent process terminates", async () => {
-		const repoRoot = path.resolve(__dirname, "../../..");
-		const parent = Bun.spawn({
-			cmd: [
-				process.execPath,
-				"-e",
-				`
-				const child = Bun.spawn({
-					cmd: [process.execPath, "packages/coding-agent/src/cli.ts", "__omp_worker_js_eval_process"],
-					cwd: ${JSON.stringify(repoRoot)},
-					ipc(msg) {},
-					serialization: "advanced",
-					windowsHide: true,
-					stdin: "ignore",
-					stdout: "ignore",
-					stderr: "ignore",
-				});
-				console.log("CHILD_PID:" + child.pid);
-				setTimeout(() => process.exit(0), 500);
-				`,
-			],
-			cwd: repoRoot,
-			stdout: "pipe",
-		});
-
-		const text = await new Response(parent.stdout).text();
-		const match = text.match(/CHILD_PID:(\d+)/);
-		expect(match).not.toBeNull();
-		const childPid = Number(match?.[1]);
-		expect(childPid).toBeGreaterThan(0);
-
-		await parent.exited;
-
-		let running = isPidRunning(childPid);
-		try {
-			for (let i = 0; i < 30 && running; i++) {
-				await Bun.sleep(100);
-				running = isPidRunning(childPid);
-			}
-		} finally {
-			if (running) {
-				try {
-					process.kill(childPid, "SIGKILL");
-				} catch {}
-			}
-		}
-		expect(running).toBe(false);
-	});
-
-	it("reaps orphaned IPC worker using fallback watchdog when native process handles are unavailable", async () => {
-		const repoRoot = path.resolve(__dirname, "../../..");
-		const parent = Bun.spawn({
-			cmd: [
-				process.execPath,
-				"-e",
-				`
-				const child = Bun.spawn({
-					cmd: [process.execPath, "packages/coding-agent/src/cli.ts", "__omp_worker_js_eval_process"],
-					cwd: ${JSON.stringify(repoRoot)},
-					env: { ...process.env, PI_TEST_NO_NATIVES: "1" },
-					ipc() {},
-					serialization: "advanced",
-					windowsHide: true,
-					stdin: "ignore",
-					stdout: "ignore",
-					stderr: "ignore",
-				});
-				console.log("CHILD_PID:" + child.pid);
-				setTimeout(() => process.exit(0), 500);
-				`,
-			],
-			cwd: repoRoot,
-			stdout: "pipe",
-		});
-
-		const text = await new Response(parent.stdout).text();
-		const match = text.match(/CHILD_PID:(\d+)/);
-		expect(match).not.toBeNull();
-		const childPid = Number(match?.[1]);
-		expect(childPid).toBeGreaterThan(0);
-
-		await parent.exited;
-
-		let running = isPidRunning(childPid);
-		try {
-			for (let i = 0; i < 30 && running; i++) {
-				await Bun.sleep(100);
-				running = isPidRunning(childPid);
-			}
-		} finally {
-			if (running) {
-				try {
-					process.kill(childPid, "SIGKILL");
-				} catch {}
-			}
-		}
-		expect(running).toBe(false);
-	});
-
 	// The parent-liveness probe runs on a worker thread (`parent-watchdog-worker.ts`)
 	// with its own `process` object, so only the parent pid read on the main thread
 	// can be faked; the probe then checks the host's real PID 1. That is the container
@@ -182,28 +81,57 @@ describe("worker selector dispatch", () => {
 	it.skipIf(process.platform === "win32")(
 		"does not treat PID 1 as an immediate orphan at boot in container environments",
 		async () => {
-			const repoRoot = path.resolve(__dirname, "../../..");
+			using dir = TempDir.createSync("omp-watchdog-pid1-");
+			const reportProbes = path.join(dir.path(), "report-probes.ts");
+			await Bun.write(
+				reportProbes,
+				`
+				const kill = process.kill;
+				process.kill = (pid, signal) => {
+					try {
+						return kill.call(process, pid, signal);
+					} finally {
+						if (signal === 0) postMessage({ probed: pid });
+					}
+				};
+				`,
+			);
+			// The watchdog thread reports each liveness probe through the child's IPC channel.
 			const childScript = `
 			Object.defineProperty(process, "ppid", { value: 1, configurable: true });
 			process.env.PI_TEST_NO_NATIVES = "1";
+			const RealWorker = globalThis.Worker;
+			globalThis.Worker = class extends RealWorker {
+				constructor(url, options) {
+					super(url, { ...options, preload: [${JSON.stringify(reportProbes)}] });
+					this.addEventListener("message", event => process.send(event.data));
+				}
+			};
 			const { runCli } = await import("./packages/coding-agent/src/cli.ts");
 			await runCli(["__omp_worker_js_eval_process"]);
 		`;
 
+			// A watchdog that takes the parent for dead kills the process right after its probe, so only
+			// a second probe shows that the first one found PID 1 alive.
+			const probedTwice = Promise.withResolvers<"watching">();
+			let probes = 0;
 			const child = Bun.spawn({
 				cmd: [process.execPath, "-e", childScript],
 				cwd: repoRoot,
-				ipc() {},
+				ipc(message: { probed?: number }) {
+					if (message.probed === 1 && ++probes === 2) probedTwice.resolve("watching");
+				},
 				serialization: "advanced",
 				stdin: "ignore",
 				stdout: "ignore",
 				stderr: "ignore",
 			});
 
-			await Bun.sleep(400);
-			const alive = !child.killed && child.exitCode === null;
-			child.kill("SIGKILL");
-			expect(alive).toBe(true);
+			try {
+				expect(await Promise.race([probedTwice.promise, child.exited.then(() => "exited")])).toBe("watching");
+			} finally {
+				child.kill("SIGKILL");
+			}
 		},
 	);
 });

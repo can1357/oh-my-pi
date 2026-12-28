@@ -2,10 +2,28 @@
 
 provider "kimi-code" {
 	default-model "kimi-for-coding"
+	native-tool-calls #true
 	dynamic-models-authoritative #true
-	discovery label="Kimi Code" {
-		env "KIMI_API_KEY"
+	// KIMI_API_KEY sits on the provider (not inside `discovery`) so runtime
+	// credential resolution and usage probing see it; discovery still inherits
+	// it via the provider-envVars fallback. Kimi Code and Moonshot keys are not
+	// interchangeable, so Moonshot's MOONSHOT_API_KEY is not accepted here.
+	env "KIMI_API_KEY"
+	// Managed `/coding/v1` base URL (chat, models, usages, search); mirrors the
+	// official client's region profile. `env` names the official client's base
+	// URL override for this deployment.
+	base-url "https://api.kimi.com/coding/v1" {
+		env "KIMI_CODE_BASE_URL"
 	}
+	// Kimi Code managed endpoint: the dedicated Kimi stream dispatcher handles
+	// its streams, requests carry the shared Kimi CLI client headers, and both
+	// transports (OpenAI completions, Anthropic messages) share one prompt-cache
+	// affinity identity.
+	kimi-code-endpoint #true
+	// Image parts must be inline data URLs on both the OpenAI and the
+	// Anthropic-format transport; remote URLs 400 ("unsupported image url").
+	remote-image-urls #false
+	discovery label="Kimi Code (China)"
 
 	class "kimi" {
 		// Replaces the native Kimi provider thinking-format branch.
@@ -14,6 +32,10 @@ provider "kimi-code" {
 			thinking-format "openai"
 		}
 	}
+	// Kimi Code serves the K2 chat template on every model; heal leaked
+	// section/tool-call markup regardless of family (replaces the explicit
+	// `kimi-code` branch in compat/resolve.ts).
+	stream-markup-healing-pattern "kimi"
 	// Replaces streamKimi's TS fallback for models whose discovery metadata omits the protocol.
 	kimi-api-format "anthropic"
 	// Kimi Code derives cache routing from top-level `prompt_cache_key` on
@@ -75,6 +97,16 @@ provider "kimi-code" {
 			output 20.0
 			cache-read 0.2
 			cache-write 4.0
+		}
+	}
+	// Official K3.2 Flash rates (5m cache-write tier, omp's default).
+	// https://www.kimi.ai/blog/kimi-k3-2-flash
+	models "k3.2-flash" {
+		cost-fallback {
+			input 0.3
+			output 1.2
+			cache-read 0.006
+			cache-write 0.3
 		}
 	}
 	models "kimi-for-coding" {

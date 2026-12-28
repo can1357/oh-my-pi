@@ -1,25 +1,27 @@
 Propose conventional commit for staged changes.
 
-{{#if user_context}}
+{% if user_context %}
 User context:
 {{user_context}}
-{{/if}}
+{% endif %}
 
-{{#if changelog_targets}}
+{% if changelog_targets %}
 For changelog targets: MUST call propose_changelog.
 {{changelog_targets}}
-{{/if}}
+{% endif %}
 
-{{#if existing_changelog_entries}}
+{% if existing_changelog_entries %}
 ## Existing Unreleased Changelog Entries
 May remove listed entries via propose_changelog `deletions`.
-{{#each existing_changelog_entries}}
-### {{path}}
-{{#each sections}}
-{{name}}:
-{{#list items prefix="- " join="\n"}}{{this}}{{/list}}
-{{/each}}
-{{/each}}
-{{/if}}
+{% for entry in existing_changelog_entries %}
+### {{ entry.path }}
+{% for section in entry.sections %}
+{{ section.name }}:
+{% for item in section.items %}
+- {{ item }}
+{% endfor %}
+{% endfor %}
+{% endfor %}
+{% endif %}
 
 Inspect staged changes: git_* tools. Deeper per-file summaries: call analyze_files. Finish: propose_commit | split_commit.

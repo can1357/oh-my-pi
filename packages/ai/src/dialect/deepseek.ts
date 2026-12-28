@@ -1,10 +1,11 @@
 import { classifyJsonPrefix, parseJsonWithRepair } from "@oh-my-pi/pi-utils";
 import type { Message, ToolCall } from "../types";
-import { parseToolCallArguments } from "../utils/tool-call-arguments";
+import { invalidToolCallArguments, parseToolCallArguments } from "../utils/tool-call-arguments";
 import { asRecord, mintToolCallId, partialSuffixOverlapAny } from "./coercion";
 import dialectPrompt from "./deepseek.md" with { type: "text" };
 import { assistantTranscriptParts, collectToolResultRun, messageContentText, stringifyJson } from "./rendering";
 import { TerminatorWait } from "./terminator-wait";
+import { literalOpeners, type MarkupOpener } from "./markup";
 import type {
 	DialectDefinition,
 	DialectRenderOptions,
@@ -31,6 +32,26 @@ const THINK_CLOSE = "</think>";
 const LEGACY_TOOL_TYPE = "function";
 const LEGACY_JSON_FENCE = "```json";
 const CODE_FENCE = "```";
+
+// The shape DeepSeek's encoder reads as a special token; see {@link DEEPSEEK_ENCODER_MARKUP}.
+const ENCODER_TOKEN_BODY = "A-Za-z0-9_.｜▁";
+const ENCODER_TOKEN = new RegExp(`<｜[${ENCODER_TOKEN_BODY}]{1,64}｜>`, "gu");
+/** A trailing fragment that may still grow into such a token, held until it does or cannot. */
+const ENCODER_TOKEN_PARTIAL = new RegExp(`<｜[${ENCODER_TOKEN_BODY}]{0,65}$`, "u");
+// The zero-width space in the class is the one the DSML bar opener puts inside such a token.
+const ENCODER_TOKEN_OPENER: MarkupOpener = { head: "<", tail: `｜[${ENCODER_TOKEN_BODY}\u200b]{1,64}｜>` };
+/**
+ * Where DeepSeek puts the zero-width space back when it copies defused
+ * markup: it swaps the two places omp writes one, behind the bar of a template
+ * token and behind the `<` of a DSML tag (seen on DeepSeek's own API in about
+ * half of file copies). Restored from there too; never written there.
+ */
+export const DEEPSEEK_MOVED_MARKUP: readonly MarkupOpener[] = [
+	{ head: "(?<=<)｜", tail: `[${ENCODER_TOKEN_BODY}]{1,64}｜>` },
+	{ head: "<\\/?", tail: "[｜|]DSML[｜|]" },
+];
+/** Stands for any token of that shape the scanner has no name for; dropped like the named control tokens. */
+const ENCODER_CONTROL = "<｜control｜>";
 
 const DSML_TOOL_CALLS_OPEN_FULLWIDTH = "<｜DSML｜tool_calls>";
 const DSML_TOOL_CALLS_CLOSE_FULLWIDTH = "</｜DSML｜tool_calls>";
@@ -92,6 +113,7 @@ const OUTSIDE_DROPPED_TOKENS: Readonly<Record<string, true>> = Object.fromEntrie
 		DSML_TOOL_CALLS_CLOSE_FULLWIDTH,
 		DSML_TOOL_CALLS_CLOSE_ASCII,
 		...CONTROL_TOKENS,
+		ENCODER_CONTROL,
 	].map(token => [token, true]),
 );
 
@@ -149,17 +171,8 @@ const ARGS_TERMINATOR_TOKENS: Readonly<Record<string, true>> = {
 	[DEEPSEEK_TOOL_CALLS_END]: true,
 	[DEEPSEEK_TOOL_CALL_BEGIN]: true,
 };
-/** DeepSeek template tokens that structure a tool call. */
-export const DEEPSEEK_TOOL_CALL_TOKENS: Readonly<Record<string, true>> = {
-	[DEEPSEEK_TOOL_CALLS_BEGIN]: true,
-	[DEEPSEEK_TOOL_CALLS_END]: true,
-	[DEEPSEEK_TOOL_CALL_BEGIN]: true,
-	[DEEPSEEK_TOOL_CALL_END]: true,
-	[DEEPSEEK_TOOL_SEPARATOR]: true,
-};
-
 /** A token found in text: its canonical spelling and the text actually written. */
-export interface DeepSeekTokenMatch {
+interface DeepSeekTokenMatch {
 	readonly token: string;
 	readonly raw: string;
 	readonly index: number;
@@ -178,7 +191,7 @@ function resolveTemplateSpelling(match: RegExpExecArray): string | undefined {
  * Find the earliest of `tokens` in `text` at or after `from`, in its canonical
  * spelling or any re-spelling described at {@link TEMPLATE_TOKEN_SPELLING}.
  */
-export function findDeepSeekTemplateToken(
+function findDeepSeekTemplateToken(
 	text: string,
 	tokens: Readonly<Record<string, true>>,
 	from = 0,
@@ -228,6 +241,15 @@ const DSML_PARAMETER_CLOSE_TOKENS = [DSML_PARAMETER_CLOSE_FULLWIDTH, DSML_PARAME
 // A DSML invoke/parameter opener in visible text: a call whose `tool_calls`
 // wrapper is missing, so the envelope scanner never consumed it.
 const BARE_DSML_OPEN = /<[｜|]DSML[｜|](?:invoke|parameter)\b/u;
+/**
+ * A wrapperless call, as opposed to prose that mentions the tags: a named
+ * invoke or parameter tag that opens its line. A tag inside a sentence or an
+ * inline code span has text ahead of it.
+ */
+const MALFORMED_CALL = /(?:^|\n)[ \t]*<[｜|]DSML[｜|](?:invoke|parameter)\s+name="/u;
+/** The tool a wrapperless call names: `name="…"` on its invoke tag, or a bare line ahead of its first parameter. */
+const MALFORMED_CALL_NAME =
+	/<[｜|]DSML[｜|]invoke\s+name="([^"]+)"|(?:^|\n)[ \t]*([A-Za-z_][\w.-]*)[ \t]*\r?\n[ \t]*<[｜|]DSML[｜|]parameter/u;
 const VISIBLE_TAIL_LIMIT = 48;
 
 /**
@@ -275,15 +297,21 @@ function advanceCodeState(state: CodeState, text: string): CodeState {
 	return { fence, run, newline };
 }
 
+interface InlineSpanProbe {
+	readonly fence: number;
+	run: number;
+	newline: boolean;
+}
+
 /**
  * Whether an inline span opened by a `fence`-long backtick run closes in
  * `text` before its paragraph ends. Markdown renders an unmatched run as plain
  * text, so only a closed span is code. `undefined` until the stream decides.
  */
-function inlineSpanCloses(text: string, fence: number, final: boolean): boolean | undefined {
-	let run = 0;
-	let newline = false;
-	for (let i = 0; i < text.length; i++) {
+function inlineSpanCloses(probe: InlineSpanProbe, text: string, from: number, final: boolean): boolean | undefined {
+	const { fence } = probe;
+	let { run, newline } = probe;
+	for (let i = from; i < text.length; i++) {
 		const c = text.charCodeAt(i);
 		if (c === BACKTICK) {
 			run++;
@@ -299,8 +327,9 @@ function inlineSpanCloses(text: string, fence: number, final: boolean): boolean 
 			newline = false;
 		}
 	}
-	if (!final) return undefined;
-	return run === fence;
+	probe.run = run;
+	probe.newline = newline;
+	return final ? run === fence : undefined;
 }
 
 type State =
@@ -338,10 +367,14 @@ export class DeepSeekInbandScanner implements InbandScanner {
 	 * the broken call ends and remove exactly that span, keeping prose after it.
 	 */
 	#bareDsmlOpenVisible = false;
+	/** The visible text of a call whose wrapper never opened, from the line naming its tool. */
+	#malformed = "";
 	/** Last few visible characters, so a bare opener split across chunks is still seen. */
 	#visibleTail = "";
 	/** Markdown code state of the visible text emitted so far. */
 	#code = OUTSIDE_CODE;
+	/** While a re-spelled token is ambiguous, only advance its closing-span probe over new bytes. */
+	#inlineProbe: InlineSpanProbe | undefined;
 	readonly #closeWait = new TerminatorWait();
 
 	constructor(options: InbandScannerOptions = {}) {
@@ -350,8 +383,14 @@ export class DeepSeekInbandScanner implements InbandScanner {
 
 	feed(text: string): InbandScanEvent[] {
 		if (text.length === 0) return [];
-		if (this.#closeWait.absorb(text)) return [];
-		this.#buffer = this.#closeWait.release(this.#buffer) + text;
+		if (this.#inlineProbe) {
+			this.#buffer += text;
+			if (inlineSpanCloses(this.#inlineProbe, text, 0, false) === undefined) return [];
+			this.#inlineProbe = undefined;
+		} else {
+			if (this.#closeWait.absorb(text)) return [];
+			this.#buffer = this.#closeWait.release(this.#buffer) + text;
+		}
 		const events = this.#consume(false);
 		// Arguments end at a template token in any accepted spelling, so defer
 		// deltas until a bar arrives — unless a fragment already pending at the
@@ -363,6 +402,7 @@ export class DeepSeekInbandScanner implements InbandScanner {
 	}
 
 	flush(): InbandScanEvent[] {
+		this.#inlineProbe = undefined;
 		this.#buffer = this.#closeWait.release(this.#buffer);
 		return this.#consume(true);
 	}
@@ -431,6 +471,12 @@ export class DeepSeekInbandScanner implements InbandScanner {
 				this.#buffer = trimmed;
 				this.#stripLeadingWhitespace = false;
 			}
+			// Every outside token (including partial and re-spelled tokens) starts with '<'.
+			if (!this.#buffer.includes("<")) {
+				this.#emitText(this.#buffer, events);
+				this.#buffer = "";
+				return;
+			}
 			const match = this.#findOutsideToken(final);
 			if (typeof match === "number") {
 				this.#emitText(this.#buffer.slice(0, match), events);
@@ -443,6 +489,7 @@ export class DeepSeekInbandScanner implements InbandScanner {
 					: Math.max(
 							partialSuffixOverlapAny(this.#buffer, OUTSIDE_TOKENS),
 							templateTokenPartialLength(this.#buffer),
+							ENCODER_TOKEN_PARTIAL.exec(this.#buffer)?.[0].length ?? 0,
 						);
 				this.#emitText(this.#buffer.slice(0, this.#buffer.length - hold), events);
 				this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
@@ -450,6 +497,13 @@ export class DeepSeekInbandScanner implements InbandScanner {
 			}
 			this.#emitText(this.#buffer.slice(0, match.index), events);
 			this.#buffer = this.#buffer.slice(match.index + match.raw.length);
+			const reasoningTag = match.token === THINK_OPEN || match.token === THINK_CLOSE;
+			// A fenced code block is text the model is showing (an example, a file it
+			// was asked to print), never a call: its template markup stays literal.
+			if (!reasoningTag && settleBacktickRun(this.#code.fence, this.#code.run) >= 3) {
+				this.#emitText(match.raw, events);
+				continue;
+			}
 			// Markup inside an open inline span proves its backticks never closed.
 			if (match.raw !== match.token) {
 				const fence = settleBacktickRun(this.#code.fence, this.#code.run);
@@ -485,9 +539,21 @@ export class DeepSeekInbandScanner implements InbandScanner {
 				this.#bareDsmlOpenVisible &&
 				(match.token === DSML_TOOL_CALLS_CLOSE_FULLWIDTH || match.token === DSML_TOOL_CALLS_CLOSE_ASCII)
 			) {
-				// Closes the malformed call: keep it as its end marker.
+				// Closes the malformed call: keep it as its end marker, and report a call that
+				// failed, so the model learns its markup ran nothing.
 				this.#emitText(match.raw, events);
 				this.#bareDsmlOpenVisible = false;
+				const markup = this.#malformed;
+				this.#malformed = "";
+				// Only what is spelled like a call (a named invoke or parameter opening its line) was one.
+				const named = MALFORMED_CALL.test(markup) ? MALFORMED_CALL_NAME.exec(markup) : null;
+				if (markup.length > 0 && MALFORMED_CALL.test(markup)) {
+					const id = mintToolCallId();
+					const name = named?.[1] ?? named?.[2] ?? "tool_call";
+					const failed = invalidToolCallArguments(markup, "Malformed tool call markup was not run.");
+					events.push({ type: "toolStart", id, name });
+					events.push({ type: "toolEnd", id, name, arguments: failed, rawBlock: markup });
+				}
 				continue;
 			}
 			if (OUTSIDE_DROPPED_TOKENS[match.token]) this.#stripLeadingWhitespace = true;
@@ -497,9 +563,22 @@ export class DeepSeekInbandScanner implements InbandScanner {
 	#emitText(text: string, events: InbandScanEvent[]): void {
 		if (text.length === 0) return;
 		events.push({ type: "text", text });
-		this.#visibleTail = (this.#visibleTail + text).slice(-VISIBLE_TAIL_LIMIT);
+		// With the tail ahead of it, an opener split across chunks or deep in a long one is seen either way.
+		const tail = this.#visibleTail.length;
+		const seen = this.#visibleTail + text;
+		this.#visibleTail = seen.slice(-VISIBLE_TAIL_LIMIT);
+		const open = this.#bareDsmlOpenVisible ? null : BARE_DSML_OPEN.exec(seen);
+		if (open) {
+			this.#bareDsmlOpenVisible = true;
+			// A call the model shows in a fenced block is an example, not a call that failed. An inline
+			// span is told apart by `MALFORMED_CALL`, so a stray backtick earlier in the prose hides nothing.
+			const before = advanceCodeState(this.#code, text.slice(0, Math.max(0, open.index - tail)));
+			const shown = settleBacktickRun(before.fence, before.run) >= 3;
+			// From the line ahead of the opener, which names the tool when the invoke tag is missing.
+			const line = seen.lastIndexOf("\n", seen.lastIndexOf("\n", open.index) - 1) + 1;
+			this.#malformed = shown ? "" : seen.slice(line);
+		} else if (this.#malformed.length > 0) this.#malformed += text;
 		this.#code = advanceCodeState(this.#code, text);
-		if (!this.#bareDsmlOpenVisible && BARE_DSML_OPEN.test(this.#visibleTail)) this.#bareDsmlOpenVisible = true;
 	}
 
 	#consumeThinking(final: boolean, events: InbandScanEvent[]): void {
@@ -828,8 +907,12 @@ export class DeepSeekInbandScanner implements InbandScanner {
 			const fence = settleBacktickRun(code.fence, code.run);
 			if (fence === 0) break;
 			if (fence < 3) {
-				const closes = inlineSpanCloses(this.#buffer.slice(template.index + template.raw.length), fence, final);
-				if (closes === undefined) return template.index;
+				const probe: InlineSpanProbe = { fence, run: 0, newline: false };
+				const closes = inlineSpanCloses(probe, this.#buffer, template.index + template.raw.length, final);
+				if (closes === undefined) {
+					this.#inlineProbe = probe;
+					return template.index;
+				}
 				if (!closes) break;
 			}
 			template = findDeepSeekTemplateToken(
@@ -838,8 +921,25 @@ export class DeepSeekInbandScanner implements InbandScanner {
 				template.index + template.raw.length,
 			);
 		}
-		if (template && (!literal || template.index < literal.index)) return template;
-		return literal && { token: literal.token, raw: literal.token, index: literal.index };
+		const known =
+			template && (!literal || template.index < literal.index)
+				? template
+				: literal && { token: literal.token, raw: literal.token, index: literal.index };
+		// Any other token of the encoder's shape is a control token the host left in the text,
+		// unless the model is showing it in a code span.
+		ENCODER_TOKEN.lastIndex = 0;
+		for (
+			let control = ENCODER_TOKEN.exec(this.#buffer);
+			control && (!known || control.index < known.index);
+			control = ENCODER_TOKEN.exec(this.#buffer)
+		) {
+			if (templateTokenAtStart(control[0])) continue;
+			const code = advanceCodeState(this.#code, this.#buffer.slice(0, control.index));
+			if (settleBacktickRun(code.fence, code.run) === 0) {
+				return { token: ENCODER_CONTROL, raw: control[0], index: control.index };
+			}
+		}
+		return known;
 	}
 
 	#matchingDsmlClose(fullwidth: string, ascii: string): string | undefined {
@@ -948,9 +1048,39 @@ function renderTranscript(messages: readonly Message[], options: DialectRenderOp
 	return out;
 }
 
+/**
+ * The scanner's outside-state markup: its literal tokens, and each chat-template
+ * token in every spelling {@link resolveTemplateSpelling} accepts (`_` or `▁`
+ * between words, at least one fullwidth bar).
+ */
+export const DEEPSEEK_MARKUP: readonly MarkupOpener[] = (() => {
+	const names = TEMPLATE_TOKEN_KEYS.filter(key => OUTSIDE_TEMPLATE_TOKENS[TEMPLATE_TOKEN_BY_KEY.get(key)!])
+		.map(key => key.replaceAll("_", "[▁_]"))
+		.join("|");
+	return [
+		// One opener breaks every DSML tag at its bar, where the encoder's own token sits
+		// ({@link DEEPSEEK_ENCODER_MARKUP}); a second space after the `<` could not be taken back out.
+		{ head: "[｜|]", tail: "DSML[｜|]" },
+		...literalOpeners(OUTSIDE_TOKENS.filter(token => !token.includes("DSML"))),
+		{ head: "<", tail: `(?:｜(?:${names})｜?|(?:${names})｜)>` },
+		// Whatever else has the encoder's token shape, which the scanner drops unnamed.
+		ENCODER_TOKEN_OPENER,
+	];
+})();
+
+/**
+ * What DeepSeek's encoder reads as special tokens in message text, and V4.1's
+ * rejects outright: any fullwidth-bar `<｜…｜>` token and the bare `｜DSML｜`
+ * tool-call token. ASCII spellings (`<|EOT|>`, `<think>`) are common in
+ * ordinary text and are not tokens to it.
+ */
+export const DEEPSEEK_ENCODER_MARKUP: readonly MarkupOpener[] = [ENCODER_TOKEN_OPENER, { head: "｜", tail: "DSML｜" }];
+
 const definition: DialectDefinition = {
 	dialect: "deepseek",
 	prompt: dialectPrompt,
+	resultOpeners: ["<｜tool▁outputs▁begin｜>", DEEPSEEK_TOOL_OUTPUT_BEGIN],
+	markup: DEEPSEEK_MARKUP,
 	createScanner: options => new DeepSeekInbandScanner(options),
 	renderToolCall,
 	renderAssistantToolCalls,

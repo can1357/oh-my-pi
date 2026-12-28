@@ -4,7 +4,6 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { selectorCandidates, stdioModelResolver } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
@@ -17,78 +16,52 @@ const registry = { getAll: () => models, getAvailable: () => models };
 const key = (model: typeof fast) => `${model.provider}/${model.id}`;
 
 describe("auth-gateway stdio model selectors", () => {
-	it("skips comma entries that resolve to nothing and follows the chosen role's fallback chain", () => {
-		const settings = Settings.isolated({ "retry.fallbackChains": { smol: [key(vertex), key(fast)] } });
-		settings.setModelRole("smol", key(fast));
-		expect(selectorCandidates("@commit,@smol", settings, registry)).toEqual([fast, vertex]);
+	function candidates(selector: string, config: Parameters<typeof Settings.isolated>[0] = {}, primary?: typeof fast) {
+		const settings = Settings.isolated(config);
+		if (primary) settings.setModelRole("smol", key(primary));
+		return selectorCandidates(selector, settings, registry);
+	}
+
+	const inherited = { default: [key(vertex)] };
+	const roleChain = { smol: [key(vertex), key(fast)] };
+
+	it("uses the first resolvable selector, with role defaults only supplying the primary", () => {
+		expect(candidates("@commit")).toEqual([]);
+		expect(candidates("@smol")).toEqual([fast]);
+		expect(candidates("@smol", {}, vertex)).toEqual([vertex]);
+		expect(candidates("@commit,@smol", { "retry.fallbackChains": roleChain }, fast)).toEqual([fast, vertex]);
+		expect(candidates("@smol", { "retry.fallbackChains": roleChain })).toEqual([fast, vertex]);
 	});
 
-	it("uses a role-keyed chain when the role has no configured primary", () => {
-		const settings = Settings.isolated({ "retry.fallbackChains": { smol: [key(vertex)] } });
-		expect(selectorCandidates("@smol", settings, registry)).toEqual([fast, vertex]);
+	it("inherits default chains only when the role has no explicit chain", () => {
+		expect(candidates("@smol", { "retry.fallbackChains": inherited })).toEqual([fast, vertex]);
+		expect(candidates("@smol", { "retry.fallbackChains": { ...inherited, smol: [] } })).toEqual([fast]);
+		expect(candidates("@smol", { "retry.modelFallback": false, "retry.fallbackChains": inherited })).toEqual([fast]);
 	});
 
-	// A retry must never move to a model the user did not select: a role's
-	// built-in priority list would retry on any logged-in provider.
-	it("never falls back to a role's built-in priority models", () => {
-		const settings = Settings.isolated({});
-		expect(selectorCandidates("@smol", settings, registry)).toEqual([fast]);
-		settings.setModelRole("smol", key(vertex));
-		expect(selectorCandidates("@smol", settings, registry)).toEqual([vertex]);
+	it("prefers a model-keyed chain to the role chain for configured or default primaries", () => {
+		const config = { "retry.fallbackChains": { smol: [key(mini)], [key(fast)]: [key(vertex)] } };
+		expect(candidates("@smol", config, fast)).toEqual([fast, vertex]);
+		expect(candidates("@smol", config)).toEqual([fast, vertex]);
 	});
 
-	it("uses the inherited default chain for a role without its own chain", () => {
-		const settings = Settings.isolated({ "retry.fallbackChains": { default: [key(vertex)] } });
-		expect(selectorCandidates("@smol", settings, registry)).toEqual([fast, vertex]);
-		settings.setModelRole("smol", key(fast));
-		expect(selectorCandidates("@smol", settings, registry)).toEqual([fast, vertex]);
-	});
-
-	it("keeps an explicitly empty role chain from inheriting the default chain", () => {
-		const settings = Settings.isolated({ "retry.fallbackChains": { smol: [], default: [key(vertex)] } });
-		expect(selectorCandidates("@smol", settings, registry)).toEqual([fast]);
-	});
-
-	it("keeps model-keyed chains ahead of configured role chains", () => {
-		const settings = Settings.isolated({ "retry.fallbackChains": { [key(fast)]: [key(vertex)] } });
-		settings.setModelRole("smol", key(fast));
-		expect(selectorCandidates("@smol", settings, registry)).toEqual([fast, vertex]);
-		cfgRetryFallbackChains.set(settings, { smol: [key(mini)], [key(fast)]: [key(vertex)] });
-		expect(selectorCandidates("@smol", settings, registry)).toEqual([fast, vertex]);
-	});
-
-	it("follows model-keyed chains even when the role primary comes from its defaults", () => {
-		const settings = Settings.isolated({ "retry.fallbackChains": { [key(fast)]: [key(vertex)] } });
-		expect(selectorCandidates("@smol", settings, registry)).toEqual([fast, vertex]);
-	});
-
-	it("expands role fallbacks transitively without retrying a model in a cycle", () => {
-		const settings = Settings.isolated({
-			"retry.fallbackChains": {
-				smol: [key(vertex)],
-				[key(vertex)]: [key(mini), key(fast)],
-				[key(mini)]: [key(vertex)],
-			},
-		});
-		expect(selectorCandidates("@smol", settings, registry)).toEqual([fast, vertex, mini]);
-	});
-
-	it("does not add role defaults when model fallback is disabled", () => {
-		const settings = Settings.isolated({ "retry.modelFallback": false });
-		expect(selectorCandidates("@smol", settings, registry)).toEqual([fast]);
-	});
-
-	it("does not add role defaults to an explicit model selector", () => {
-		expect(selectorCandidates(key(fast), Settings.isolated({}), registry)).toEqual([fast]);
+	it("expands role fallbacks transitively without retrying models in a cycle", () => {
+		expect(
+			candidates("@smol", {
+				"retry.fallbackChains": {
+					smol: [key(vertex)],
+					[key(vertex)]: [key(mini), key(fast)],
+					[key(mini)]: [key(vertex)],
+				},
+			}),
+		).toEqual([fast, vertex, mini]);
 	});
 
 	it("follows a concrete model's own chain and stops at the first resolvable entry", () => {
-		const settings = Settings.isolated({ "retry.fallbackChains": { [key(mini)]: [key(vertex)] } });
-		expect(selectorCandidates(`${key(mini)},${key(fast)}`, settings, registry)).toEqual([mini, vertex]);
-	});
-
-	it("offers nothing when no entry resolves", () => {
-		expect(selectorCandidates("@commit", Settings.isolated({}), registry)).toEqual([]);
+		expect(candidates(key(fast))).toEqual([fast]);
+		expect(
+			candidates(`${key(mini)},${key(fast)}`, { "retry.fallbackChains": { [key(mini)]: [key(vertex)] } }),
+		).toEqual([mini, vertex]);
 	});
 
 	describe("on a judge route", () => {
@@ -126,7 +99,7 @@ describe("auth-gateway stdio model resolver", () => {
 describe.skipIf(process.platform === "win32")("auth-gateway stdio process", () => {
 	// Responses used to be cut off at 128 KiB when stdin ended before the reader caught up.
 	it("delivers a response larger than the pipe buffer whole after its input ends", async () => {
-		using agentDir = TempDir.createSync("@omp-gw-stdio-");
+		using agentDir = TempDir.createSync("omp-gw-stdio-");
 		const id = "x".repeat(300_000);
 		const requestPath = agentDir.join("request.jsonl");
 		await Bun.write(requestPath, `${JSON.stringify({ id, path: "/v1/unknown" })}\n`);

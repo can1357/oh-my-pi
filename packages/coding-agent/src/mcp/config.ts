@@ -4,24 +4,52 @@
  * Uses the capability system to load MCP servers from multiple sources.
  */
 
-import { getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
+import { $env, $envExact, getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
 import { mcpCapability } from "../capability/mcp";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
+import { isCommandConfigValue } from "../config/resolve-config-value";
+import { settings as globalSettings, type Settings } from "../config/settings";
 import type { MCPServer } from "../discovery";
 import { loadCapability } from "../discovery";
+import type { AuthStorage } from "../session/auth-storage";
+import { cfgProvidersWebKeyless } from "../session/settings";
+import { cfgExaEnabled } from "../web/settings";
 import { readMCPConfigFile } from "./config-writer";
+import { builtinDropFor, type MCPDroppedServer, type MCPTransformContext } from "./transforms";
 import type { MCPConfigFile, MCPServerConfig } from "./types";
 
 /** Options for loading MCP configs */
 export interface LoadMCPConfigsOptions {
 	/** Whether to load project-level config (default: true) */
 	enableProjectConfig?: boolean;
-	/** Whether to filter out Exa MCP servers (default: true) */
+	/** Whether to filter out Exa MCP servers the session's native Exa search already covers (default: true) */
 	filterExa?: boolean;
 	/** Whether to filter out browser MCP servers when the built-in browser capability is enabled (default: false) */
 	filterBrowser?: boolean;
 	/** Session-local extension roots for post-startup rediscovery (explicit + mode + configured). */
 	extensionRoots?: EffectiveExtensionRoots;
+	/**
+	 * What the session offers natively, so built-in transforms (`./transforms`) can drop
+	 * the servers it makes redundant. Omitted: no built-in transform applies.
+	 */
+	builtinTransforms?: MCPTransformContext;
+	/** Server to load even while inactive (`enabled: false`, user `disabledServers`, built-in drop); config is not changed. */
+	activate?: string;
+	/**
+	 * The owning session's allow-list (`mcp.allowedServers`, `--only-mcp`): when non-empty, every
+	 * other server name is dropped. Omitted or empty: no allow-list applies.
+	 */
+	allowedServers?: readonly string[];
+	/**
+	 * The owning session's settings, to tell whether its native Exa search covers an Exa MCP
+	 * server. The process-global settings when omitted.
+	 */
+	settings?: Settings;
+	/**
+	 * The owning session's credentials, to tell whether its native Exa search holds an Exa key.
+	 * Omitted: only a key an Exa MCP server itself carries is known.
+	 */
+	authStorage?: AuthStorage;
 }
 
 /** Result of loading MCP configs */
@@ -32,6 +60,35 @@ export interface LoadMCPConfigsResult {
 	exaApiKeys: string[];
 	/** Source metadata for each server */
 	sources: Record<string, SourceMeta>;
+	/** Servers a built-in transform dropped, by name; absent when there are none. */
+	dropped?: Record<string, MCPDroppedServer>;
+}
+
+/** User-level MCP server enable/disable override sets. */
+export interface McpServerOverrideLists {
+	disabledServers: ReadonlySet<string>;
+	enabledServers: ReadonlySet<string>;
+}
+
+/** Read the enable/disable override sets from a user MCP config file, treating a non-array list as empty. */
+export function mcpServerOverrideLists(userConfig: MCPConfigFile): McpServerOverrideLists {
+	return {
+		disabledServers: new Set(Array.isArray(userConfig.disabledServers) ? userConfig.disabledServers : []),
+		enabledServers: new Set(Array.isArray(userConfig.enabledServers) ? userConfig.enabledServers : []),
+	};
+}
+
+/**
+ * Determine whether an MCP server entry is enabled after applying user-level
+ * denylist and force-enable overrides. The denylist always wins; the allowlist
+ * overrides only the entry's `enabled: false` flag.
+ */
+export function isMcpServerEnabled(
+	name: string,
+	config: Pick<MCPServerConfig, "enabled">,
+	lists: McpServerOverrideLists,
+): boolean {
+	return !lists.disabledServers.has(name) && (config.enabled !== false || lists.enabledServers.has(name));
 }
 
 /**
@@ -125,23 +182,61 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 		logger.warn("Ignoring unreadable user MCP config for server lists", { path: userPath, error: String(error) });
 		userConfig = { mcpServers: {} };
 	}
-	const disabledServers = new Set(Array.isArray(userConfig.disabledServers) ? userConfig.disabledServers : []);
-	const forcedEnabled = new Set(Array.isArray(userConfig.enabledServers) ? userConfig.enabledServers : []);
+	const overrideLists = mcpServerOverrideLists(userConfig);
 
 	// Scope exclusions drop entries entirely BEFORE deduplication: with project
 	// config disabled, a project entry must not shadow anything.
+	// The session allow-list (`mcp.allowedServers`, `--only-mcp`) drops every other name
+	// outright: an excluded server is not part of this session at all.
+	const allowedServers = options?.allowedServers;
+	const allowed = allowedServers && allowedServers.length > 0 ? new Set(allowedServers) : undefined;
 	const includeServer = (server: MCPServer & { _source: SourceMeta }): boolean =>
-		enableProjectConfig || server._source.level !== "project";
+		(enableProjectConfig || server._source.level !== "project") &&
+		(!allowed || allowed.has(server.name) || server.name === options?.activate);
 
 	// Disabled servers are suppressed rather than dropped: they still own their
 	// name at key-level dedupe (a disabled project `foo` keeps a same-named,
 	// lower-priority user `foo` disabled), but never equivalence-shadow a
 	// differently-named enabled server — otherwise the disabled alias would be
 	// removed downstream and starve the surviving connection.
+	//
+	// A built-in drop suppresses the same way, as if the entry said
+	// `enabled: false`, except that an explicit enable outranks it. Items arrive
+	// highest priority first, so only the first entry of a name is the one that
+	// would have connected; a drop of a later one is not worth reporting.
+	//
+	// A `platforms` list that omits this OS suppresses the same way. Only an
+	// enable by name (`enabledServers`, `activate`) outranks it: the entry's own
+	// `enabled: true` describes the platforms it lists.
+	const transformContext = options?.builtinTransforms;
+	const claimed = new Set<string>();
+	let dropped: Record<string, MCPDroppedServer> | undefined;
 	const suppressServer = (server: MCPServer & { _source: SourceMeta }): boolean => {
-		if (disabledServers.has(server.name)) return true;
-		if (server.enabled === false && !forcedEnabled.has(server.name)) return true;
-		return false;
+		const owner = !claimed.has(server.name);
+		claimed.add(server.name);
+		if (server.name === options?.activate) return false;
+		if (!isMcpServerEnabled(server.name, server, overrideLists)) return true;
+		const forced = overrideLists.enabledServers.has(server.name);
+		if (!forced && server.platforms && !server.platforms.includes(process.platform)) {
+			if (owner) {
+				dropped ??= {};
+				dropped[server.name] = {
+					kind: "platform",
+					reason: `configured for ${server.platforms.join(", ") || "no platform"}, not ${process.platform}`,
+					source: server._source,
+				};
+			}
+			return true;
+		}
+		if (!transformContext || forced || server.enabled === true) return false;
+		const drop = builtinDropFor(server, transformContext);
+		if (!drop) return false;
+		if (owner) {
+			dropped ??= {};
+			dropped[server.name] = { kind: "builtin", reason: drop.reason, source: server._source };
+			logger.debug("Built-in MCP transform dropped a server", { server: server.name, transform: drop.id });
+		}
+		return true;
 	};
 
 	const result = await loadCapability<MCPServer>(mcpCapability.id, {
@@ -167,7 +262,7 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 	let exaApiKeys: string[] = [];
 
 	if (filterExa) {
-		const exaResult = filterExaMCPServers(configs, sources);
+		const exaResult = filterExaMCPServers(configs, sources, resolveNativeExaContext(options));
 		configs = exaResult.configs;
 		sources = exaResult.sources;
 		exaApiKeys = exaResult.exaApiKeys;
@@ -179,7 +274,9 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 		sources = browserResult.sources;
 	}
 
-	return { configs, exaApiKeys, sources };
+	const loaded: LoadMCPConfigsResult = { configs, exaApiKeys, sources };
+	if (dropped) loaded.dropped = dropped;
+	return loaded;
 }
 
 /** Pattern to match Exa MCP servers */
@@ -215,7 +312,24 @@ export function isExaMCPServer(name: string, config: MCPServerConfig): boolean {
 }
 
 /**
- * Extract Exa API key from an MCP server config.
+ * The stdio `env.EXA_API_KEY` entry as native search can use it, under the MCP layer's own
+ * value rules: a bare environment-variable name resolves to that variable's value, while a
+ * `!command` helper resolves only when the server itself connects (`needsResolving`).
+ */
+function exaEnvApiKey(config: MCPServerConfig): { key?: string; needsResolving: boolean } {
+	if (config.type !== undefined && config.type !== "stdio") return { needsResolving: false };
+	const raw = config.env?.EXA_API_KEY;
+	if (typeof raw !== "string" || raw.length === 0) return { needsResolving: false };
+	if (config.envPolicy === "literal" || config.envLiteralKeys?.includes("EXA_API_KEY")) {
+		return { key: raw, needsResolving: false };
+	}
+	if (isCommandConfigValue(raw)) return { needsResolving: true };
+	return { key: $envExact(raw) || raw, needsResolving: false };
+}
+
+/**
+ * Extract Exa API key from an MCP server config: one the native Exa integration can use as it
+ * stands. A key a `!command` helper would produce is not one (`exaEnvApiKey`).
  */
 export function extractExaApiKey(config: MCPServerConfig): string | undefined {
 	// Check URL for HTTP/SSE servers
@@ -238,15 +352,7 @@ export function extractExaApiKey(config: MCPServerConfig): string | undefined {
 		}
 	}
 
-	// Check env vars
-	if ("env" in config && config.env) {
-		const envConfig = config as { env: Record<string, string> };
-		if (envConfig.env.EXA_API_KEY) {
-			return envConfig.env.EXA_API_KEY;
-		}
-	}
-
-	return undefined;
+	return exaEnvApiKey(config).key;
 }
 
 /** Exa MCP tools already covered by the native Exa integration. */
@@ -297,27 +403,76 @@ export interface ExaFilterResult {
 }
 
 /**
+ * Hand the API key of a filtered-out Exa MCP server to the native Exa integration, which reads
+ * it from the environment. A key the environment already carries wins.
+ *
+ * `MCPManager` discovery calls this for every load it filters; a path that loads configs
+ * directly must call it itself. A server is dropped only because native search covers it, and
+ * a key carried by the dropped server is what makes that true.
+ */
+export function applyExaApiKeyEnv(exaApiKeys: readonly string[]): void {
+	if (exaApiKeys.length > 0 && !$env.EXA_API_KEY) {
+		Bun.env.EXA_API_KEY = exaApiKeys[0];
+	}
+}
+
+/** What a session's own `web_search` offers Exa, so a redundant Exa MCP server is told from the only way to reach Exa. */
+export interface NativeExaContext {
+	/** `exa.enabled`: the native Exa provider is switched on. */
+	enabled: boolean;
+	/** `providers.webKeyless`: `web_search` may reach Exa's keyless public MCP. */
+	keyless: boolean;
+	/** The session holds an Exa credential of its own (`authStorage.keys.source("exa")`). */
+	credential: boolean;
+}
+
+/** {@link NativeExaContext} of the session a load belongs to, read the way `web_search` reads it. */
+function resolveNativeExaContext(options: LoadMCPConfigsOptions | undefined): NativeExaContext {
+	let enabled: boolean = cfgExaEnabled.default !== false;
+	let keyless: boolean = cfgProvidersWebKeyless.default;
+	try {
+		const active = options?.settings ?? globalSettings;
+		enabled = cfgExaEnabled.get(active) !== false;
+		keyless = cfgProvidersWebKeyless.get(active);
+	} catch {
+		// Settings may be unavailable before CLI initialization; assume the defaults.
+	}
+	return { enabled, keyless, credential: options?.authStorage?.keys.source("exa") !== undefined };
+}
+
+/**
  * Filter out Exa MCP servers and extract their API keys.
  * Since we have native Exa integration, we don't need the MCP server —
  * unless the config explicitly requests Exa tools the native integration
- * does not provide (e.g. `web_fetch_exa`, `web_search_advanced_exa`).
+ * does not provide (e.g. `web_fetch_exa`, `web_search_advanced_exa`), or
+ * native search does not run Exa for this session (`native`), which would
+ * leave the server as the only way to reach Exa.
  */
 export function filterExaMCPServers(
 	configs: Record<string, MCPServerConfig>,
 	sources: Record<string, SourceMeta>,
+	native: NativeExaContext,
 ): ExaFilterResult {
 	const filtered: Record<string, MCPServerConfig> = {};
 	const filteredSources: Record<string, SourceMeta> = {};
 	const exaApiKeys: string[] = [];
+	/** Servers whose `EXA_API_KEY` only their own connect can resolve. */
+	const unresolvedKeys = new Set<string>();
+
+	// Extract API keys for the native Exa integration even when an MCP server is
+	// kept below for its extra tools.
+	for (const [name, config] of Object.entries(configs)) {
+		if (!isExaMCPServer(name, config)) continue;
+		const apiKey = extractExaApiKey(config);
+		if (apiKey) exaApiKeys.push(apiKey);
+		else if (exaEnvApiKey(config).needsResolving) unresolvedKeys.add(name);
+	}
+	// A key any of them carries reaches native search through the environment
+	// (`applyExaApiKeyEnv`), so the session has a credential even when it held none.
+	const nativeRuns = native.enabled && (native.keyless || native.credential || exaApiKeys.length > 0);
 
 	for (const [name, config] of Object.entries(configs)) {
-		if (isExaMCPServer(name, config)) {
-			// Extract API key for the native Exa integration even when the MCP
-			// server is kept below for its extra tools.
-			const apiKey = extractExaApiKey(config);
-			if (apiKey) {
-				exaApiKeys.push(apiKey);
-			}
+		if (isExaMCPServer(name, config) && nativeRuns && !unresolvedKeys.has(name)) {
 			const requested = getRequestedExaMcpTools(config);
 			const hasExtraTools = requested?.some(tool => !NATIVE_EXA_MCP_TOOLS[tool.toLowerCase()]) ?? false;
 			if (!hasExtraTools) {

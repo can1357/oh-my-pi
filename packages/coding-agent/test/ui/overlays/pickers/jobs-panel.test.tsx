@@ -1,0 +1,168 @@
+/** @jsxImportSource @oh-my-pi/pi-tui */
+import { expect, test } from "bun:test";
+import { createRoot, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { bubbleEvent, bubbleKey, pathTo } from "@oh-my-pi/pi-tui/dispatch";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import {
+	JobsPanel,
+	type JobsPanelJob,
+	type JobsPanelSnapshot,
+	type JobsPanelSource,
+} from "../../../../src/ui/overlays/pickers/jobs-panel";
+import type { ShellStream } from "../../../../src/tools/shell-steps";
+import { keyFromRaw, nodeAtKeypath } from "../harness";
+
+// The capture's own clock (its cases ran in order: `jobs` moved it 1.5s for the rest).
+const NOW = 1_900_000_000_000;
+
+const GROUPED_JOBS: JobsPanelSnapshot = {
+	rootId: "root",
+	agents: [
+		{ id: "Verify", parentId: "root" },
+		{ id: "Audit", parentId: "root" },
+	],
+	running: [
+		{ id: "main", type: "bash", status: "running", label: "run suite", startTime: NOW - 10_000, ownerId: "root" },
+		{ id: "verify", type: "bash", status: "running", label: "check diff", startTime: NOW - 7_000, ownerId: "Verify" },
+		{
+			id: "audit-1",
+			type: "bash",
+			status: "running",
+			label: "read ledger",
+			startTime: NOW - 2_000,
+			ownerId: "Audit",
+		},
+		{
+			id: "audit-2",
+			type: "bash",
+			status: "running",
+			label: "sort ledger",
+			startTime: NOW - 1_000,
+			ownerId: "Audit",
+		},
+	],
+	recent: [],
+};
+
+const TABS_PATH = "bar/tabs";
+
+function withGroupedJobs(check: (root: UiNode, list: () => UiNode, cancelled: string[]) => void): void {
+	createRoot(dispose => {
+		try {
+			const cancelled: string[] = [];
+			const source: JobsPanelSource = {
+				load: () => GROUPED_JOBS,
+				inspect: () => undefined,
+				cancel: id => void cancelled.push(id),
+				close() {},
+			};
+			const [root] = resolveChildren(<JobsPanel source={source} selected="audit-2" now={() => NOW} />)();
+			if (!root) throw new Error("missing jobs panel");
+			const tabs = (): UiNode => {
+				const node = nodeAtKeypath(root, TABS_PATH);
+				if (!node) throw new Error("missing jobs tabs");
+				return node;
+			};
+			check(root, tabs, cancelled);
+		} finally {
+			dispose();
+		}
+	});
+}
+
+test("moves selection across a painted heading and cancels a tab without selecting it", () => {
+	withGroupedJobs((root, tabs, cancelled) => {
+		const theme = currentTheme();
+		const env = staticEnvironment(theme);
+		const last = theme.symbols.symbol("tree.last");
+		const groupRows = () => paintNode(env, root, 80).rows.slice(3, 7);
+		expect(groupRows()).toEqual([
+			`> ${last} running  bash 1.0s  sort ledger`,
+			"  Verify",
+			`  ${last} running  bash 7.0s  check diff`,
+			"  running  bash 10.0s  run suite",
+		]);
+
+		bubbleKey([root], keyFromRaw("\x1b[B"));
+		expect(groupRows()).toEqual([
+			`  ${last} running  bash 1.0s  sort ledger`,
+			"  Verify",
+			`> ${last} running  bash 7.0s  check diff`,
+			"  running  bash 10.0s  run suite",
+		]);
+
+		const strip = pathTo([root], tabs());
+		bubbleEvent(strip, { type: "action", key: TABS_PATH, act: "close-tab", value: "main", mods: [] });
+		expect(cancelled).toEqual(["main"]);
+		expect(groupRows()[2]).toBe(`> ${last} running  bash 7.0s  check diff`);
+		expect(bubbleEvent(strip, { type: "select", key: TABS_PATH, item: "main" })).toBe(true);
+		expect(groupRows()[3]).toBe("> running  bash 10.0s  run suite");
+		bubbleKey([root], keyFromRaw("x"));
+		expect(cancelled).toEqual(["main", "main"]);
+	});
+});
+
+test("follows the log a running command redirects into until its own output takes over or the user picks it", () => {
+	createRoot(dispose => {
+		try {
+			const clock = signal(NOW);
+			let own = { text: "", modified: undefined as number | undefined };
+			let logModified = NOW - 100;
+			const job: JobsPanelJob = {
+				id: "e2e",
+				type: "bash",
+				status: "running",
+				label: "just e2e >/tmp/e2e.log 2>&1",
+				startTime: NOW - 5_000,
+			};
+			const log = (): ShellStream => ({
+				id: "file:1",
+				kind: "file",
+				producer: "just e2e >/tmp/e2e.log 2>&1",
+				consumer: "/tmp/e2e.log",
+				node: "1:0:15",
+				bytes: 14,
+				open: true,
+				modified: logModified,
+				tail: () => "e2e: 3 passed\n",
+			});
+			const source: JobsPanelSource = {
+				load: () => ({ running: [job], recent: [] }),
+				inspect: () => ({
+					command: job.label,
+					pids: [7],
+					output: own.text,
+					outputModified: own.modified,
+					streams: [log()],
+				}),
+				close() {},
+			};
+			const [root] = resolveChildren(<JobsPanel source={source} refresh={clock} now={() => clock()} />)();
+			if (!root) throw new Error("missing jobs panel");
+			const env = staticEnvironment(currentTheme());
+			const painted = () => paintNode(env, root, 80).rows.join("\n");
+
+			expect(painted()).toContain("e2e: 3 passed");
+
+			// The run's own output flows: it leads until the log is written after it.
+			own = { text: "rebuilding\n", modified: NOW + 1_000 };
+			clock.set(NOW + 1_200);
+			expect(painted()).toContain("rebuilding");
+			expect(painted()).not.toContain("e2e: 3 passed");
+
+			logModified = NOW + 2_000;
+			clock.set(NOW + 3_000);
+			expect(painted()).toContain("e2e: 3 passed");
+
+			// Picking Output from the source menu holds it while the log keeps flowing.
+			bubbleEvent([root], { type: "action", key: "", act: "source:out", mods: [] });
+			logModified = NOW + 4_000;
+			clock.set(NOW + 4_500);
+			expect(painted()).toContain("rebuilding");
+			expect(painted()).not.toContain("e2e: 3 passed");
+		} finally {
+			dispose();
+		}
+	});
+});

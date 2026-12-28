@@ -8,6 +8,8 @@ import type {
 	CredentialRankingStrategy,
 	PlanGate,
 	UsageAmount,
+	UsageCreditFunding,
+	UsageCredits,
 	UsageFetchContext,
 	UsageFetchParams,
 	UsageLimit,
@@ -19,7 +21,13 @@ import type {
 import { isRecord } from "../utils";
 import { normalizeCodexBaseUrl } from "./openai-codex-base-url";
 import { listCodexResetCredits } from "./openai-codex-reset";
-import { buildUsageAmount as buildCounterAmount, HOUR_MS, usageStatus } from "./shared";
+import {
+	buildUsageAmount as buildCounterAmount,
+	HOUR_MS,
+	percentUsageAmount,
+	throwOnUsageAuthFailure,
+	usageStatus,
+} from "./shared";
 
 const CODEX_USAGE_PATH = "wham/usage";
 const CODEX_VERIFIED_ACCESS_PATH = "accounts/verified_access";
@@ -116,6 +124,7 @@ interface ParsedUsage {
 	secondary?: ParsedUsageWindow;
 	additional: ParsedAdditionalUsage[];
 	spendCap?: ParsedSpendCap;
+	credits?: UsageCredits;
 	/**
 	 * True when the account can still serve requests on credits after its plan
 	 * windows report `limit_reached`. `/wham/usage` only describes the *plan*
@@ -252,22 +261,85 @@ function parseAdditionalRateLimit(payload: unknown): ParsedAdditionalUsage | nul
  * not plan exhaustion is left alone for the same reason: credits answer
  * "allowance spent", not "request refused".
  */
-function hasPlanCreditOverage(
-	payload: Record<string, unknown>,
-	planLimitReached: boolean | undefined,
-	spendCap: ParsedSpendCap | undefined,
-): boolean {
+function hasPlanCreditOverage(credits: Omit<UsageCredits, "funding">, planLimitReached: boolean | undefined): boolean {
 	if (planLimitReached !== true) return false;
-	const credits = isRecord(payload.credits) ? payload.credits : undefined;
-	if (!credits) return false;
-	if (credits.unlimited !== true && credits.has_credits !== true) return false;
-	if (credits.overage_limit_reached === true) return false;
-	const spendControl = isRecord(payload.spend_control) ? payload.spend_control : undefined;
-	if (spendControl?.reached === true) return false;
-	// Without an explicit verdict, a spend cap whose counters show no headroom
-	// cannot fund overage either.
-	if (spendCap && spendCap.reached === undefined && (spendCap.usedFraction ?? 0) >= 1) return false;
-	return true;
+	if (credits.unlimited !== true && credits.hasCredits !== true) return false;
+	return credits.overageLimitReached !== true && credits.spendCapReached !== true;
+}
+
+/**
+ * The spend control's effective verdict: the backend's `reached` flag, which
+ * wins in both directions, else exhaustion its counters prove when the flag is
+ * omitted. Counters with headroom decide nothing (`undefined`).
+ */
+function spendCapReached(
+	spendControl: Record<string, unknown> | undefined,
+	spendCap: ParsedSpendCap | undefined,
+): boolean | undefined {
+	const reported = spendControl ? toBoolean(spendControl.reached) : undefined;
+	if (reported !== undefined) return reported;
+	return spendCap && (spendCap.usedFraction ?? 0) >= 1 ? true : undefined;
+}
+
+/** A plain decimal numeral; the balance string keeps the provider's digits. */
+const DECIMAL_BALANCE = /^-?\d+(?:\.\d+)?$/;
+
+/**
+ * The plan verdict with credit overage applied: only allowance exhaustion is
+ * something credits pay for. Credit-billed seats have no included allowance,
+ * so every request they serve is paid in credits and their spend cap decides.
+ */
+function creditFunding(
+	credits: Omit<UsageCredits, "funding">,
+	rateLimit: Record<string, unknown> | undefined,
+	spendCap: ParsedSpendCap | undefined,
+	creditOverage: boolean,
+): UsageCreditFunding {
+	if (creditOverage) return "credits";
+	if (!rateLimit) {
+		if (credits.spendCapReached === true) return "blocked";
+		// Like the account verdict, an allow counts only beside the cap's counters.
+		return spendCap && credits.spendCapReached === false ? "credits" : "unknown";
+	}
+	const allowed = toBoolean(rateLimit.allowed);
+	const planLimitReached = toBoolean(rateLimit.limit_reached);
+	if (allowed === true && planLimitReached !== true) return "included";
+	if (allowed === false || planLimitReached === true) return "blocked";
+	return "unknown";
+}
+
+/**
+ * The `credits` block with the verdicts that decide whether it pays:
+ * Read the included verdict before {@link buildPlanMeterState} folds in overage.
+ * Even without `allowed`, a reached plan limit distinguishes a spent subscription
+ * from a credit-billed seat with no included allowance.
+ */
+function parseCredits(
+	payload: Record<string, unknown>,
+	rateLimit: Record<string, unknown> | undefined,
+	spendCap: ParsedSpendCap | undefined,
+): { credits: UsageCredits; overage: boolean } | undefined {
+	if (!isRecord(payload.credits)) return undefined;
+	const block = payload.credits;
+	const rawBalance = typeof block.balance === "number" ? String(block.balance) : block.balance;
+	const balance = typeof rawBalance === "string" && DECIMAL_BALANCE.test(rawBalance) ? rawBalance : null;
+	const hasCredits = toBoolean(block.has_credits);
+	const unlimited = toBoolean(block.unlimited);
+	const overageLimitReached = toBoolean(block.overage_limit_reached);
+	const capReached = spendCapReached(isRecord(payload.spend_control) ? payload.spend_control : undefined, spendCap);
+	const planLimitReached = rateLimit ? toBoolean(rateLimit.limit_reached) : undefined;
+	const includedUsageAllowed = toBoolean(rateLimit?.allowed) ?? (planLimitReached === true ? false : undefined);
+	const credits = {
+		balance,
+		unit: "credits" as const,
+		...(hasCredits !== undefined && { hasCredits }),
+		...(unlimited !== undefined && { unlimited }),
+		...(overageLimitReached !== undefined && { overageLimitReached }),
+		...(capReached !== undefined && { spendCapReached: capReached }),
+		...(includedUsageAllowed !== undefined && { includedUsageAllowed }),
+	};
+	const overage = hasPlanCreditOverage(credits, planLimitReached);
+	return { credits: { ...credits, funding: creditFunding(credits, rateLimit, spendCap, overage) }, overage };
 }
 
 function parseSpendCap(payload: Record<string, unknown>): ParsedSpendCap | undefined {
@@ -313,7 +385,8 @@ function parseUsagePayload(payload: unknown): ParsedUsage | null {
 		.map(parseAdditionalRateLimit)
 		.filter((value): value is ParsedAdditionalUsage => value !== null);
 	const spendCap = parseSpendCap(payload);
-	if (!rateLimit && additional.length === 0 && !spendCap) return null;
+	const credits = parseCredits(payload, rateLimit, spendCap);
+	if (!rateLimit && additional.length === 0 && !spendCap && !credits) return null;
 	const planLimitReached = rateLimit ? toBoolean(rateLimit.limit_reached) : undefined;
 	// Credit-billed seats carry no plan windows: the spend cap is the plan
 	// meter, so its `reached` flag is the chat verdict. An omitted flag stays
@@ -327,7 +400,8 @@ function parseUsagePayload(payload: unknown): ParsedUsage | null {
 		secondary: rateLimit ? parseUsageWindow(rateLimit.secondary_window) : undefined,
 		additional,
 		...(spendCap ? { spendCap } : {}),
-		creditOverage: hasPlanCreditOverage(payload, planLimitReached, spendCap),
+		...(credits ? { credits: credits.credits } : {}),
+		creditOverage: credits?.overage === true,
 		raw: payload as CodexUsagePayload,
 	};
 	if (
@@ -336,7 +410,8 @@ function parseUsagePayload(payload: unknown): ParsedUsage | null {
 		parsed.allowed === undefined &&
 		parsed.limitReached === undefined &&
 		parsed.additional.length === 0 &&
-		!parsed.spendCap
+		!parsed.spendCap &&
+		!parsed.credits
 	) {
 		return null;
 	}
@@ -402,20 +477,7 @@ function buildUsageWindow(window: ParsedUsageWindow, key: string, nowMs: number)
 }
 
 function buildUsageAmount(window: ParsedUsageWindow): UsageAmount {
-	const usedPercent = window.usedPercent;
-	if (usedPercent === undefined) {
-		return { unit: "percent" };
-	}
-	const clamped = Math.min(Math.max(usedPercent, 0), 100);
-	const usedFraction = clamped / 100;
-	return {
-		used: clamped,
-		limit: 100,
-		remaining: Math.max(0, 100 - clamped),
-		usedFraction,
-		remainingFraction: Math.max(0, 1 - usedFraction),
-		unit: "percent",
-	};
+	return window.usedPercent === undefined ? { unit: "percent" } : percentUsageAmount(window.usedPercent);
 }
 
 function buildUsageStatus(args: { usedFraction?: number; explicitlyAllowed: boolean }): UsageLimit["status"] {
@@ -504,7 +566,9 @@ function buildAdditionalUsageLimit(args: {
 			provider: "openai-codex",
 			accountId: args.accountId,
 			tier: args.slug,
-			modelId: args.limitName,
+			// The meter is per model even when the payload names only its feature
+			// codename; `omp usage` keeps rows with a `modelId` out of the account-wide state.
+			modelId: args.limitName ?? args.meteredFeature,
 			windowId: usageWindow.id,
 			shared: true,
 		},
@@ -614,7 +678,8 @@ function buildPlanMeterState(
 export const openaiCodexUsageProvider: UsageProvider = {
 	id: "openai-codex",
 	// v1: credit-billed seats gained the spend-cap limit; retire their limitless reports.
-	cacheVersion: 1,
+	// v2: reports carry `credits`; retire reports cached without them.
+	cacheVersion: 2,
 	supports(params: UsageFetchParams): boolean {
 		return params.provider === "openai-codex" && params.credential.type === "oauth";
 	},
@@ -656,12 +721,7 @@ export const openaiCodexUsageProvider: UsageProvider = {
 				// A rejected token must purge the cached report and fail the health
 				// check: only a thrown auth status does that, while `null` is the
 				// transient-failure path that keeps serving last-good quota.
-				if (response.status === 401 || response.status === 403) {
-					throw new ProviderHttpError(
-						`Codex usage endpoint returned ${response.status} ${response.statusText}`.trim(),
-						response.status,
-					);
-				}
+				throwOnUsageAuthFailure(response, "Codex");
 				ctx.logger?.warn("Codex usage request failed", { status: response.status, provider: params.provider });
 				return null;
 			}
@@ -786,6 +846,7 @@ export const openaiCodexUsageProvider: UsageProvider = {
 			fetchedAt: nowMs,
 			limits,
 			...(resetCredits ? { resetCredits } : {}),
+			...(parsed?.credits ? { credits: parsed.credits } : {}),
 			metadata: {
 				planType,
 				...buildPlanMeterState(parsed?.allowed, parsed?.limitReached, creditOverage),
@@ -915,6 +976,7 @@ function isCodexSparkRequest(context?: CredentialRankingContext): boolean {
 	return context?.modelId !== undefined && quotaTierFor("openai-codex", context.modelId) === "spark";
 }
 
+/** Map Codex quota reports to credential ranking and request-scoped backoff. */
 export const codexRankingStrategy: CredentialRankingStrategy = {
 	planGate(context) {
 		const requirement = resolveOpenAICodexPlanRequirement(context.modelId);
@@ -971,7 +1033,13 @@ export const codexRankingStrategy: CredentialRankingStrategy = {
 			const windowId = key === "secondary" ? "7d" : "1h";
 			return limits.find(l => l.scope.windowId?.toLowerCase() === windowId);
 		};
-		return { primary: findLimit("primary"), secondary: findLimit("secondary") };
+		const primary = findLimit("primary");
+		// Codex can report the weekly meter in its primary slot. The 7d
+		// fallback above ranks it as secondary, not as a short window.
+		return {
+			primary: primary?.scope.windowId?.toLowerCase() === "7d" ? undefined : primary,
+			secondary: findLimit("secondary"),
+		};
 	},
 	windowDefaults: { primaryMs: 60 * 60 * 1000, secondaryMs: 7 * 24 * 60 * 60 * 1000 },
 	hasPriorityBoost(primary, primaryUncapped = false, context) {

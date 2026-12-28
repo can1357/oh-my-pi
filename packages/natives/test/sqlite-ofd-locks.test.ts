@@ -1,19 +1,21 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { grep, HeldFileKind, heldFileKind, Shell } from "../native/index.js";
 import { installSqliteLockShim } from "../native/sqlite-locks.js";
+import { useTempDirs } from "./helpers/tnatives1";
 
-// Issue #15586: closing any descriptor of a live database or its `-shm` released the
-// connection's POSIX locks, and Bun's own file APIs close with raw syscalls nothing can
-// guard. Once SQLite's locks are open-file-description locks, no such close releases them.
-test.skipIf(process.platform !== "linux")(
-	"in-process reads leave a live WAL connection's locks in place once SQLite uses OFD locks",
-	async () => {
+const tempDir = useTempDirs();
+
+// Issue #15586: closing any descriptor of a live database or its `-shm` released the connection's POSIX
+// locks, and Bun's own file APIs close with raw syscalls nothing can guard. Open-file-description locks
+// survive any such close.
+describe.skipIf(process.platform !== "linux")("SQLite OFD locks", () => {
+	test("in-process reads leave a live WAL connection's locks in place once SQLite uses OFD locks", async () => {
 		expect(installSqliteLockShim()).toBe(true);
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ofd-locks-"));
+		const dir = tempDir("pi-ofd-locks-");
 		const dbPath = path.join(dir, "agent.db");
 		const db = new Database(dbPath);
 		try {
@@ -57,34 +59,24 @@ test.skipIf(process.platform !== "linux")(
 		}
 		// The last close released the locks, so this connection cleaned up as the last one.
 		expect(fs.existsSync(`${dbPath}-shm`)).toBe(false);
-		fs.rmSync(dir, { recursive: true, force: true });
-	},
-);
+	});
 
-test.skipIf(process.platform !== "linux")(
-	"heldFileKind still reports a database once the connection that took its first lock closed",
-	() => {
+	test("heldFileKind still reports a database once the connection that took its first lock closed", () => {
 		expect(installSqliteLockShim()).toBe(true);
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ofd-held-"));
-		const dbPath = path.join(dir, "store.db");
+		const dbPath = path.join(tempDir("pi-ofd-held-"), "store.db");
+		// Rollback journal: no lock outlives a transaction, so the first connection's descriptor really closes
+		// and the shim's private descriptor (older than the second connection's) is the first one listed.
+		const first = new Database(dbPath);
+		first.run("CREATE TABLE t(x)");
+		const second = new Database(dbPath);
+		second.query("SELECT count(*) FROM t").get();
+		first.close();
+		second.run("BEGIN IMMEDIATE");
 		try {
-			// Rollback journal: no lock outlives a transaction, so the first connection's
-			// descriptor really closes and the shim's private descriptor (older than the
-			// second connection's) is the first one `/proc/self/fd` lists.
-			const first = new Database(dbPath);
-			first.run("CREATE TABLE t(x)");
-			const second = new Database(dbPath);
-			second.query("SELECT count(*) FROM t").get();
-			first.close();
-			second.run("BEGIN IMMEDIATE");
-			try {
-				expect(heldFileKind(dbPath)).toBe(HeldFileKind.Database);
-			} finally {
-				second.run("ROLLBACK");
-				second.close();
-			}
+			expect(heldFileKind(dbPath)).toBe(HeldFileKind.Database);
 		} finally {
-			fs.rmSync(dir, { recursive: true, force: true });
+			second.run("ROLLBACK");
+			second.close();
 		}
-	},
-);
+	});
+});

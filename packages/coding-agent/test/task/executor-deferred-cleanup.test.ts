@@ -14,36 +14,15 @@
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { createSessionDefaults } from "../helpers/session-defaults";
-
-const baseAgent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
-
-function assistantStop(text: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: "openai-responses",
-		provider: "openai",
-		model: "mock",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
-}
+import {
+	assistantStop,
+	childSessionDefaults,
+	executorOptions,
+	mockCreateAgentSession,
+	sessionEvents,
+} from "../helpers/Ucodingagen10";
 
 /**
  * Minimal mock session whose teardown (`abort`/`dispose`) can be blocked to
@@ -55,28 +34,12 @@ function mockSession(opts: {
 	abort?: () => Promise<void>;
 	dispose?: () => Promise<void>;
 }): AgentSession {
-	const listeners: Array<(event: AgentSessionEvent) => void> = [];
+	const { emit, subscribe } = sessionEvents();
 	const state = { messages: [] as AssistantMessage[] };
-	const emit = (event: AgentSessionEvent) => {
-		// oxlint-disable-next-line unicorn/no-useless-spread -- listeners may change during dispatch
-		for (const l of [...listeners]) l(event);
-	};
 	return {
-		...createSessionDefaults(),
+		...childSessionDefaults(),
 		state,
-		agent: { state: { systemPrompt: ["test"] } },
-		model: undefined,
-		extensionRunner: undefined,
-		sessionManager: { appendSessionInit: () => {} },
-		getActiveToolNames: () => ["read", "yield"],
-		getEnabledToolNames: () => ["read", "yield"],
-		subscribe: (l: (event: AgentSessionEvent) => void) => {
-			listeners.push(l);
-			return () => {
-				const i = listeners.indexOf(l);
-				if (i >= 0) listeners.splice(i, 1);
-			};
-		},
+		subscribe,
 		prompt: async () => {
 			const msg = assistantStop("done");
 			state.messages.push(msg);
@@ -105,27 +68,19 @@ describe("runSubprocess deferred cleanup outcome (issue #9670)", () => {
 			// The session's abort cleanup never settles within the grace window.
 			abort: () => abortGate.promise,
 		});
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session,
-			extensionsResult: {} as unknown as LoadExtensionsResult,
-			setToolUIContext: () => {},
-			eventBus: new EventBus(),
-		} as CreateAgentSessionResult);
+		mockCreateAgentSession(session);
 
 		let deferredCleanup: Promise<void> | undefined;
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent: baseAgent,
-			task: "do the work",
-			index: 0,
-			id: "issue-9670-aborted",
-			keepAlive: false,
-			signal: controller.signal,
-			cleanupGraceMs: 0,
-			onCleanupDeferred: completion => {
-				deferredCleanup = completion;
-			},
-		});
+		const result = await runSubprocess(
+			executorOptions("issue-9670-aborted", {
+				keepAlive: false,
+				signal: controller.signal,
+				cleanupGraceMs: 0,
+				onCleanupDeferred: completion => {
+					deferredCleanup = completion;
+				},
+			}),
+		);
 
 		expect(result.aborted).toBe(true);
 		expect(result.exitCode).toBe(1);

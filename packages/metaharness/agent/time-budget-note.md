@@ -1,0 +1,1 @@
+Harness note: this run stops you after {seconds} seconds of wall-clock time, counted from when you received this task. That limit is enforced and overrides any time limit stated above, so pace your work to it and write your deliverables well before it expires.

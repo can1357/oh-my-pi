@@ -1,94 +1,67 @@
-// OpenRouter BYOK turns run on the account's own provider key: `usage.cost`
-// carries only the credits charge OpenRouter bills the turn (its BYOK fee:
-// plan-dependent, $0 inside the free allowance) and
-// `usage.cost_details.upstream_inference_cost` carries the provider spend. Both
-// are real charges, so `applyProviderReportedCost` records their sum; reading
-// `cost` alone used to drop the spend (verified live 2026-10-02 on
-// openrouter/openai/gpt-6.1-sol: cost=0, is_byok=true, upstream=6.6e-05).
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { applyProviderReportedCost } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import type { Model, Usage } from "@oh-my-pi/pi-ai/types";
+import type { Usage } from "@oh-my-pi/pi-ai/types";
+import { chunk, completionsModel, deltaChunk, runStream, userContext } from "./helpers/tai8";
 
-const openRouterModel: Pick<Model, "provider"> = { provider: "openrouter" };
-const openAiModel: Pick<Model, "provider"> = { provider: "openai" };
-
-/** Local estimate for one gpt-6.1-sol turn (3 in / 382 out / 47326 cache-write). */
-function usageEstimate(): Usage {
+function usageEstimate(total = 0.125): Usage {
 	return {
-		input: 0.000006,
-		output: 0.00382,
+		input: 3,
+		output: 382,
 		cacheRead: 0,
-		cacheWrite: 0.118315,
-		totalTokens: 47711,
-		cost: { input: 0.000006, output: 0.00382, cacheRead: 0, cacheWrite: 0.118315, total: 0.122141 },
+		cacheWrite: 47_326,
+		totalTokens: 47_711,
+		cost: { input: total / 4, output: 0, cacheRead: 0, cacheWrite: total * 0.75, total },
 	};
 }
 
-describe("applyProviderReportedCost (OpenRouter BYOK)", () => {
-	it("prices BYOK turns at cost_details.upstream_inference_cost, not $0", () => {
-		const usage = usageEstimate();
-		applyProviderReportedCost(openRouterModel, usage, {
-			cost: 0,
-			is_byok: true,
-			cost_details: {
-				upstream_inference_cost: 0.5,
-				upstream_inference_prompt_cost: 0.1,
-				upstream_inference_completions_cost: 0.4,
-			},
-		});
-		const scale = 0.5 / 0.122141;
-		expect(usage.cost.total).toBe(0.5);
-		expect(usage.cost.input).toBeCloseTo(0.000006 * scale, 10);
-		expect(usage.cost.cacheWrite).toBeCloseTo(0.118315 * scale, 10);
-	});
+const byok = { cost: 0, is_byok: true, cost_details: { upstream_inference_cost: 0.5 } };
 
-	it("adds the credits charge on top of the upstream cost", () => {
-		const usage = usageEstimate();
-		applyProviderReportedCost(openRouterModel, usage, {
-			cost: 0.025,
-			is_byok: true,
-			cost_details: { upstream_inference_cost: 0.5 },
-		});
-		expect(usage.cost.total).toBe(0.525);
-	});
+it.each([
+	["byok only", "openrouter", byok, 0.5],
+	["byok with credits", "openrouter", { ...byok, cost: 0.025 }, 0.525],
+	["Cline Pass with credits", "cline-pass", { ...byok, cost: 0.025 }, 0.525],
+	["LiteLLM total", "litellm", { ...byok, cost: 0.025 }, 0.025],
+	["LiteLLM free request", "litellm", byok, 0],
+	["non-byok", "openrouter", { ...byok, cost: 0.2, is_byok: false }, 0.2],
+	["byok lacking upstream details", "openrouter", { cost: 0.02, is_byok: true }, 0.02],
+	["non-gateway", "openai", byok, 0.125],
+] as const)("records reported spend for %s", (scenario, provider, reported, expected) => {
+	const usage = usageEstimate();
+	applyProviderReportedCost({ provider }, usage, reported);
+	expect(usage.cost.total).toBe(expected);
+	if (scenario === "byok only") expect(usage.cost).toMatchObject({ input: 0.125, cacheWrite: 0.375 });
+});
 
-	it("keeps the account charge for non-BYOK turns", () => {
-		const usage = usageEstimate();
-		applyProviderReportedCost(openRouterModel, usage, { cost: 0.2, is_byok: false });
-		expect(usage.cost.total).toBe(0.2);
-	});
+it("allocates upstream cost even when the local estimate has no priced tokens", () => {
+	const usage = usageEstimate(0);
+	applyProviderReportedCost({ provider: "openrouter" }, usage, byok);
+	expect(usage.cost).toMatchObject({ input: 0.5, total: 0.5 });
+});
 
-	it("falls back to cost when a BYOK turn omits cost_details", () => {
+it.each([{}, { cost: -1 }, { cost: NaN }, { cost: Infinity }, { cost: "0.01" }, { cost: null }])(
+	"keeps the catalog estimate for missing or invalid LiteLLM cost %p",
+	reported => {
 		const usage = usageEstimate();
-		applyProviderReportedCost(openRouterModel, usage, { cost: 0.02, is_byok: true });
-		expect(usage.cost.total).toBe(0.02);
-	});
+		applyProviderReportedCost({ provider: "litellm" }, usage, reported);
+		expect(usage.cost).toEqual(usageEstimate().cost);
+	},
+);
 
-	it("fills component-only usage from the upstream cost when no estimate exists", () => {
-		const usage: Usage = {
-			input: 3,
-			output: 382,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 385,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		applyProviderReportedCost(openRouterModel, usage, {
-			cost: 0,
-			is_byok: true,
-			cost_details: { upstream_inference_cost: 0.5 },
-		});
-		expect(usage.cost.total).toBe(0.5);
-		expect(usage.cost.input).toBe(0.5);
-	});
+it("counts the final LiteLLM usage-only chunk once for an unpriced routing alias", async () => {
+	const model = completionsModel({ id: "auto-router", provider: "litellm", baseUrl: "https://example.com/v1" });
+	const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0.0000035 };
+	const { result } = await runStream(model, userContext(), [
+		[
+			deltaChunk({ content: "Hi" }),
+			{ ...deltaChunk({}, "stop"), usage: { ...usage, cost: 0.000002 } },
+			chunk({ choices: [], usage }),
+		],
+	]);
 
-	it("leaves non-gateway providers untouched", () => {
-		const usage = usageEstimate();
-		applyProviderReportedCost(openAiModel, usage, {
-			cost: 0,
-			is_byok: true,
-			cost_details: { upstream_inference_cost: 0.5 },
-		});
-		expect(usage.cost.total).toBe(0.122141);
+	expect(result.usage).toMatchObject({
+		input: 10,
+		output: 5,
+		totalTokens: 15,
+		cost: { input: usage.cost, output: 0, cacheRead: 0, cacheWrite: 0, total: usage.cost },
 	});
 });

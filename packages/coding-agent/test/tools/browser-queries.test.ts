@@ -1,50 +1,30 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { CmuxSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/socket-client";
+import { CmuxTab } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/page-kit";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { TernTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/tern-tab";
+import { TernSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/wire";
+import { errorMessage } from "@oh-my-pi/pi-utils";
+import { rejectionOf } from "../helpers/rejection";
+import { browserHarness, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
+import { startFakeDaemon } from "./tern-fake-daemon";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
-const session: ToolSession = {
-	cwd: process.cwd(),
-	hasUI: false,
-	getSessionFile: () => null,
-	getSessionSpawns: () => "*",
-	settings: Settings.isolated({
-		// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
-		"browser.webkit": false,
-		"browser.enabled": true,
-		"browser.headless": true,
-		"browser.cmux": false,
-		"browser.tern": false,
-		"tools.maxTimeout": 0,
-	}),
-};
-const prelude = createBrowserPrelude(session);
-const context = { session, toolCallId: "browser-queries-test" };
-const name = "queries";
-const namesTab = "queries-role-names";
-const axTab = "queries-role-ax";
-
-async function invoke(parameters: unknown) {
-	return await prelude.invoke(parameters, context);
-}
+const { tab } = browserHarness();
+const main = tab("queries");
+const names = tab("queries-role-names");
+const ax = tab("queries-role-ax");
 
 async function call(method: string, args: unknown[] = []): Promise<unknown> {
-	const result = (await invoke({
-		action: "call",
-		name,
-		chain: [{ method, args }],
-	})) as { details?: Record<string, unknown> };
-	return result.details?.value;
+	const result = await main.call(method, ...args);
+	return (result.details as { value?: unknown } | undefined)?.value;
 }
 
 async function run(code: string): Promise<unknown> {
-	const result = (await invoke({ action: "run", name, code })) as { details?: Record<string, unknown> };
-	return result.details?.value;
+	return browserValue(await main.run(code));
 }
 
 beforeAll(async () => {
@@ -65,7 +45,7 @@ beforeAll(async () => {
 		<button id="enabled">Enabled</button><button id="disabled" disabled>Disabled</button>
 		<input id="checked" type="checkbox" checked><input id="unchecked" type="checkbox">
 		<div id="empty"></div>`;
-	await invoke({ action: "open", name, url: `data:text/html,${encodeURIComponent(html)}` });
+	await main.open(htmlUrl(html));
 	const namesHtml = `<!doctype html>
 		<button title="Open the cart">Cart</button>
 		<button><span aria-hidden="true">⚙</span> Settings</button>
@@ -88,7 +68,7 @@ beforeAll(async () => {
 		<button aria-labelledby="archive-label"></button><span id="archive-label" hidden>Archive <b>item</b></span>
 		<span id="trash-label">Trash</span>
 		<ul role="tree"><li role="treeitem"><input type="checkbox">Node</li><li role="treeitem"><select multiple><option selected>Red</option><option selected>Blue</option></select></li><li role="treeitem"><select aria-label="Palette"><option selected>Green</option></select></li><li role="treeitem"><input type="button" value="Delete" aria-label="Remove"></li><li role="treeitem"><input type="range" aria-valuetext="Medium" value="50"></li><li role="treeitem"><img alt="Delete" aria-labelledby="trash-label" src="data:,"></li></ul>`;
-	await invoke({ action: "open", name: namesTab, url: `data:text/html,${encodeURIComponent(namesHtml)}` });
+	await names.open(htmlUrl(namesHtml));
 	// Markup whose role or name the page-side role/ handler computed differently from Chrome's accessibility tree.
 	const axHtml = `<!doctype html>
 		<style>#buy::before { content: "Buy "; }</style><button id="buy">now</button>
@@ -108,7 +88,7 @@ beforeAll(async () => {
 			shadow.innerHTML = "<button>Shadow</button>";
 			shadow.querySelector("button").onclick = event => { event.target.textContent = "Shadow clicked"; };
 		</script>`;
-	await invoke({ action: "open", name: axTab, url: `data:text/html,${encodeURIComponent(axHtml)}` });
+	await ax.open(htmlUrl(axHtml));
 });
 
 afterAll(async () => {
@@ -156,29 +136,24 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 		["a hidden aria-labelledby target keeps its aria-hidden text", "button", "Publish now"],
 		["a display-hidden aria-labelledby target is read whole", "button", "Archive item"],
 	])("matches role/ exact names to the name observe() shows when %s", async (_, role, elementName) => {
-		const result = (await invoke({
-			action: "run",
-			name: namesTab,
-			code: `const observed = (await tab.observe()).elements.find(entry => entry.role === ${JSON.stringify(role)} && entry.name.trim() === ${JSON.stringify(elementName)});
-			return observed && await tab.count(\`role/${role}[name="\${observed.name}" exact]\`);`,
-		})) as { details?: { value?: number } };
-		expect(result.details?.value).toBe(1);
+		const value = browserValue<number>(
+			await names.run(`const observed = (await tab.observe()).elements.find(entry => entry.role === ${JSON.stringify(role)} && entry.name.trim() === ${JSON.stringify(elementName)});
+			return observed && await tab.count(\`role/${role}[name="\${observed.name}" exact]\`);`),
+		);
+		expect(value).toBe(1);
 	});
 
 	it("matches role/ exact names to every name the Tern page kit's observe() shows", async () => {
-		const result = (await invoke({
-			action: "run",
-			name: namesTab,
-			// The Tern kit is plain page script embedding the same role/ handler, so it runs on this page too.
-			code: `await tab.evaluate(${JSON.stringify(`(function () {\n${TERN_KIT_SOURCE}\n})()`)});
+		const value = browserValue<[string, number][]>(
+			await names.run(`await tab.evaluate(${JSON.stringify(`(function () {\n${TERN_KIT_SOURCE}\n})()`)});
 			return await tab.evaluate(() => {
 				const kit = globalThis.__ompTernKit;
 				return kit.observe({}).elements
 					.filter(entry => entry.name && ["button", "textbox", "treeitem"].includes(entry.role))
 					.map(entry => [entry.name, kit.count({ engine: "role", query: entry.role + '[name="' + entry.name + '" exact]' })]);
-			});`,
-		})) as { details?: { value?: [string, number][] } };
-		const named = result.details?.value ?? [];
+			});`),
+		);
+		const named = value ?? [];
 		expect(named.map(([observed]) => observed)).toEqual(
 			expect.arrayContaining([
 				"Cart",
@@ -196,12 +171,12 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 	});
 
 	it("collapses whitespace in the queried role/ name and skips a title that is not the button's name", async () => {
-		const result = (await invoke({
-			action: "run",
-			name: namesTab,
-			code: `return [await tab.count('role/button[name="Sign   in" exact]'), await tab.count('role/button[name="Open the cart" exact]')];`,
-		})) as { details?: { value?: number[] } };
-		expect(result.details?.value).toEqual([1, 0]);
+		const value = browserValue<number[]>(
+			await names.run(
+				`return [await tab.count('role/button[name="Sign   in" exact]'), await tab.count('role/button[name="Open the cart" exact]')];`,
+			),
+		);
+		expect(value).toEqual([1, 0]);
 	});
 
 	it.each([
@@ -214,50 +189,41 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 	])(
 		"matches role/ to the role and name Chrome's accessibility tree reports when %s",
 		async (_, role, elementName) => {
-			const result = (await invoke({
-				action: "run",
-				name: axTab,
-				code: `const observed = (await tab.observe({ includeAll: true })).elements.some(entry => entry.role === ${JSON.stringify(role)} && entry.name === ${JSON.stringify(elementName)});
-			return [observed, await tab.count(${JSON.stringify(`role/${role}[name="${elementName}" exact]`)})];`,
-			})) as { details?: { value?: [boolean, number] } };
-			expect(result.details?.value).toEqual([true, 1]);
+			const value = browserValue<[boolean, number]>(
+				await ax.run(`const observed = (await tab.observe({ includeAll: true })).elements.some(entry => entry.role === ${JSON.stringify(role)} && entry.name === ${JSON.stringify(elementName)});
+			return [observed, await tab.count(${JSON.stringify(`role/${role}[name="${elementName}" exact]`)})];`),
+			);
+			expect(value).toEqual([true, 1]);
 		},
 	);
 
 	it("names a region after the file input it is labelled by, and finds a datalist field as a combobox", async () => {
-		const result = (await invoke({
-			action: "run",
-			name: axTab,
-			code: `const region = (await tab.observe({ includeAll: true })).elements.find(entry => entry.role === "region");
-			return [region?.name, await tab.count(\`role/region[name="\${region?.name}" exact]\`), await tab.count("role/combobox")];`,
-		})) as { details?: { value?: [string, number, number] } };
-		const [regionName, regions, comboboxes] = result.details?.value ?? [];
+		const value = browserValue<[string, number, number]>(
+			await ax.run(`const region = (await tab.observe({ includeAll: true })).elements.find(entry => entry.role === "region");
+			return [region?.name, await tab.count(\`role/region[name="\${region?.name}" exact]\`), await tab.count("role/combobox")];`),
+		);
+		const [regionName, regions, comboboxes] = value ?? [];
 		// Chrome names a file input "Choose File: No file chosen" (localized); the region takes that name.
 		expect(regionName).toBeTruthy();
 		expect([regions, comboboxes]).toEqual([1, 1]);
 	});
 
 	it("leaves out what Chrome's accessibility tree leaves out, and the browser's own shadow controls", async () => {
-		const result = (await invoke({
-			action: "run",
-			name: axTab,
-			code: `return await Promise.all([
+		const value = browserValue<number[]>(
+			await ax.run(`return await Promise.all([
 				'role/button[name="Muted"]',
 				'role/button[name="Invisible"]',
 				"role/option",
 				'role/button[name="play"]',
 				'role/button[name="date picker"]',
-			].map(selector => tab.count(selector)));`,
-		})) as { details?: { value?: number[] } };
-		expect(result.details?.value).toEqual([0, 0, 0, 0, 0]);
+			].map(selector => tab.count(selector)));`),
+		);
+		expect(value).toEqual([0, 0, 0, 0, 0]);
 	});
 
 	it("waits for, clicks inside shadow DOM, and times out on role/ selectors through the accessibility tree", async () => {
-		const result = (await invoke({
-			action: "run",
-			name: axTab,
-			// Each wait is started before the page changes, then awaited after.
-			code: `const appearing = tab.waitForSelector('role/button[name="Later" exact]', { timeout: 10_000 });
+		const value = browserValue<[boolean, number, string] | null>(
+			await ax.run(`const appearing = tab.waitForSelector('role/button[name="Later" exact]', { timeout: 10_000 });
 			await page.evaluate(() => {
 				const later = document.createElement("button");
 				later.id = "later";
@@ -275,9 +241,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 				return null;
 			} catch (error) {
 				return [Boolean(appeared), clicked, error.message];
-			}`,
-		})) as { details?: { value?: [boolean, number, string] | null } };
-		const [appeared, clicked, message] = result.details?.value ?? [];
+			}`),
+		);
+		const [appeared, clicked, message] = value ?? [];
 		expect([appeared, clicked]).toEqual([true, 1]);
 		expect(message).toContain("timed out after 300ms; selector currently matches no elements");
 	});
@@ -345,7 +311,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 	});
 
 	it("waits for delayed body and scoped exact text and reports a named timeout", async () => {
-		expect(await call("waitForText", ["Hello world", { timeout: 10_000 }])).toBeUndefined();
 		// Chromium and the worker share the CI host with other test processes; allow for scheduling delays
 		// while still exercising the page's real timer and the text polling path.
 		expect(
@@ -380,13 +345,134 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 			await tab.waitForText("exact scoped text", { selector: "#empty", exact: true, timeout: 10_000 });
 			return true`),
 		).toBe(true);
-		const timeout = (await run(`try {
-			await tab.waitForText("never appears", { timeout: 150 });
-			return null;
-		} catch (error) {
-			return { name: error.name, message: error.message };
-		}`)) as { name: string; message: string } | null;
-		expect(timeout?.name).toBe("ToolError");
-		expect(timeout?.message).toContain("tab.waitForText");
+	}, 60_000);
+
+	it("waits for a RegExp, or for a string in any case unless exact", async () => {
+		// A cell's RegExp crosses the bridge in the prelude's encoding.
+		await call("waitForText", [{ __omp_re: { source: "^hello\\s+WORLD$", flags: "i" } }, { selector: "#copy" }]);
+		await call("waitForText", ["hello WORLD", { timeout: 10_000 }]);
+		const exact = call("waitForText", ["hello WORLD", { selector: "#copy", exact: true, timeout: 150 }]);
+		expect(await rejectionOf(exact)).toMatchObject({ message: expect.stringContaining("timed out") });
+	}, 60_000);
+
+	it("makes non-native Tern waitForText match case-insensitively unless exact is set", async () => {
+		const daemon = await startFakeDaemon(async op => {
+			if (op.op !== "eval") return { ok: {} };
+			try {
+				const source = String(op.function);
+				const args = Array.isArray(op.args) ? op.args : [];
+				const { value } = browserValue<{ value: unknown }>(
+					await main.run(
+						`return { value: await tab.evaluate((source, args) => (0, eval)("(" + source + ")")(...args), ${JSON.stringify(source)}, ${JSON.stringify(args)}) };`,
+					),
+				);
+				return { ok: { value } };
+			} catch (error) {
+				return { error: { kind: "js", message: errorMessage(error) } };
+			}
+		});
+		const client = new TernSocketClient({ socketPath: daemon.socketPath });
+		try {
+			await main.run(`await tab.evaluate(() => {
+				delete globalThis.__ompTernKit;
+				const heading = document.createElement("div");
+				heading.id = "tern-heading-upper";
+				heading.textContent = "EXAMPLE HEADING";
+				document.body.append(heading);
+				const greek = document.createElement("div");
+				greek.id = "tern-greek";
+				greek.textContent = "ΚΟΣΜΟΣ";
+				document.body.append(greek);
+				const micro = document.createElement("div");
+				micro.id = "tern-micro";
+				micro.textContent = "µ";
+				document.body.append(micro);
+				const meta = document.createElement("div");
+				meta.id = "tern-meta";
+				meta.textContent = "a+b";
+				document.body.append(meta);
+			});`);
+			await client.connect();
+			const ternTab = new TernTab({ client, block: 7, name: "main", viewport: { width: 800, height: 600 } });
+			await ternTab.waitForText("Example Heading", { timeout: 2_000 });
+			await ternTab.waitForText("Example Heading", { selector: "#tern-heading-upper", timeout: 2_000 });
+			await ternTab.waitForText("ΚΟΣ", { timeout: 2_000 });
+			await ternTab.waitForText("ΚΟΣ", { selector: "#tern-greek", timeout: 2_000 });
+			await ternTab.waitForText("Μ", { timeout: 2_000 });
+			await ternTab.waitForText("Μ", { selector: "#tern-micro", timeout: 2_000 });
+			await ternTab.waitForText("a+b", { selector: "#tern-meta", timeout: 2_000 });
+			await expect(
+				ternTab.waitForText("Example Heading", { selector: "#tern-heading-upper", exact: true, timeout: 150 }),
+			).rejects.toThrow("tab.waitForText");
+			await ternTab.waitForText("EXAMPLE HEADING", {
+				selector: "#tern-heading-upper",
+				exact: true,
+				timeout: 2_000,
+			});
+		} finally {
+			client.close();
+			await daemon.close();
+			await main.run(`await tab.evaluate(() => {
+				document.querySelector("#tern-heading-upper")?.remove();
+				document.querySelector("#tern-greek")?.remove();
+				document.querySelector("#tern-micro")?.remove();
+				document.querySelector("#tern-meta")?.remove();
+				delete globalThis.__ompTernKit;
+			});`);
+		}
+	});
+
+	it("waits for a string shown in an open shadow root, not for one hidden there or broken up by a slot or component", async () => {
+		await run(`await page.evaluate(() => {
+			const attach = (parent, html) => {
+				const host = document.createElement("div");
+				host.attachShadow({ mode: "open" }).innerHTML = html;
+				parent.append(host);
+				return host;
+			};
+			const form = document.createElement("form");
+			form.id = "order";
+			form.innerHTML = '<input name="nodeType"><input name="shadowRoot">';
+			document.body.append(form);
+			const outer = attach(form, "<p>Payment <slot></slot>successful</p><p>Refund <i></i>sent</p>");
+			outer.append("not ");
+			attach(outer.shadowRoot.querySelector("i"), "<b>never </b>");
+			attach(
+				outer.shadowRoot,
+				\`<p>Arrives Friday</p><p hidden>Return label</p>
+				<details><summary>More</summary><b>Customs fee</b></details>\`,
+			);
+			// Deep enough to run a recursive walk out of stack.
+			let deep = outer.shadowRoot;
+			for (let depth = 0; depth < 10_000; depth++) {
+				const wrapper = document.createElement("div");
+				wrapper.style.display = "contents";
+				deep.append(wrapper);
+				deep = wrapper;
+			}
+		}); return null`);
+		// cmux runs the same page script over its socket; answer it from this page.
+		const client = new CmuxSocketClient({ socketPath: "/tmp/unused-shadow-text.sock" });
+		spyOn(client, "request").mockImplementation(async (_method, params) => ({
+			value: await call("evaluate", [params?.script]),
+		}));
+		const cmux = new CmuxTab({ client, surfaceId: "shadow-text" });
+		// Two shadow roots deep.
+		expect(await run(`await tab.waitForText("arrives friday", { selector: "#order" }); return true`)).toBe(true);
+		await cmux.waitForText("arrives friday");
+		// A slot and a component each show a word in the middle of the first two; the next two are hidden. The pattern
+		// asks for a page without "Hello", which one element of a component alone would satisfy.
+		const absent = ['"Payment successful"', '"Refund sent"', '"Return label"', '"Customs fee"', "/^(?!.*Hello)/s"];
+		const outcomes = await run(`const outcomes = [];
+			for (const text of [${absent.join()}]) {
+				outcomes.push(await tab.waitForText(text, { timeout: 200 }).then(() => "found", error => error.message));
+			}
+			return outcomes`);
+		expect(outcomes).toEqual(absent.map(text => expect.stringContaining(`tab.waitForText(${text}) timed out`)));
+		// In cmux the script shares the page's globals; one that replaces a DOM class costs the shadow read, not the wait.
+		await call("evaluate", ["window.Node = {}; 0"]);
+		expect(await rejectionOf(cmux.waitForText("Payment successful", { timeout: 200 }))).toMatchObject({
+			message: 'tab.waitForText("Payment successful") timed out after 200ms',
+		});
 	}, 60_000);
 });

@@ -18,25 +18,34 @@ import {
 	type MessageAttribution,
 	type Model,
 	type OneshotRetryOptions,
+	type ProviderPayload,
 	type ProviderSessionState,
 	type SimpleStreamOptions,
+	standardEffort,
 	type Tool,
 	type Usage,
 	withAuth,
 } from "@oh-my-pi/pi-ai";
-import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
+import { getOpenAIResponsesLivePrefix } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
-import { buildResponsesInput, resolveOpenAICompatPolicy } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
+import { defuseToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
+import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
+import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isRecord, logger, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { countContextOverrun } from "../output-budget";
+import { isExcludedFromContext } from "../message-context";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { ThinkingLevel } from "../thinking";
 import { Tokenizer } from "../tokenizer";
@@ -52,11 +61,18 @@ import {
 import {
 	buildCompactionV2Request,
 	buildCompactionV2RequestFromBody,
+	type CompactionV2Request,
+	compactionUsesResponsesLite,
+	compactionV2Api,
+	getCompactionV2Endpoint,
 	getCompactionV2PreserveData,
+	type ResponsesCompactionUsage,
+	remoteCompactionPolicyModel,
 	requestCompactionV2Streaming,
 	shouldUseCompactionV2Streaming,
 	storeCompactionV2PreserveData,
 	V2_RETAINED_MESSAGE_TOKEN_BUDGET,
+	withCompactionV2TrimmedInput,
 } from "./compaction-v2-streaming";
 import type { CompactionEntry, SessionEntry } from "./entries";
 import { NativeCompactionError } from "./errors";
@@ -69,6 +85,7 @@ import {
 import {
 	assertRemoteCompactionInputFits,
 	buildOpenAiNativeHistory,
+	degradeUnresolvedBlobHistoryItems,
 	getPreservedOpenAiRemoteCompactionData,
 	isOpenAiRemoteCompactionApi,
 	requestOpenAiRemoteCompaction,
@@ -86,12 +103,13 @@ import handoffDocumentPrompt from "./prompts/handoff-document.md" with { type: "
 import snapcompactArchiveContextPrompt from "./prompts/snapcompact-archive-context.md" with { type: "text" };
 
 import {
+	addSummaryFileOps,
+	collectToolResultsByCallId,
 	escapeSummaryBoundaryTags,
 	extractFileOpsFromMessage,
 	incompleteOutputError,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversationForSummary,
-	stripReadSelector,
 } from "./utils";
 
 // ============================================================================
@@ -105,10 +123,11 @@ export interface CompactionDetails {
 }
 
 /**
- * Extract file operations from messages and previous compaction entries.
+ * Extract file operations from the first `end` messages and the previous compaction entry.
  */
 function extractFileOperations(
 	messages: AgentMessage[],
+	end: number,
 	entries: SessionEntry[],
 	prevCompactionIndex: number,
 ): snapcompact.FileOperations {
@@ -118,20 +137,12 @@ function extractFileOperations(
 	if (prevCompactionIndex >= 0) {
 		const prevCompaction = entries[prevCompactionIndex] as CompactionEntry;
 		if (!prevCompaction.fromExtension && prevCompaction.details) {
-			const details = prevCompaction.details as CompactionDetails;
-			if (Array.isArray(details.readFiles)) {
-				for (const f of details.readFiles) fileOps.read.add(stripReadSelector(f));
-			}
-			if (Array.isArray(details.modifiedFiles)) {
-				for (const f of details.modifiedFiles) fileOps.edited.add(f);
-			}
+			addSummaryFileOps(fileOps, prevCompaction.details as CompactionDetails);
 		}
 	}
 
-	// Extract from tool calls in messages
-	for (const msg of messages) {
-		extractFileOpsFromMessage(msg, fileOps);
-	}
+	const toolResults = collectToolResultsByCallId(messages);
+	for (let i = 0; i < end; i++) extractFileOpsFromMessage(messages[i], fileOps, toolResults);
 
 	return fileOps;
 }
@@ -161,7 +172,7 @@ export interface CompactionResult<T = unknown> {
 
 export interface CompactionSettings {
 	enabled: boolean;
-	strategy?: "context-full" | "handoff" | "shake" | "snapcompact" | "off";
+	strategy?: "context-full" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact" | "off";
 	thresholdPercent?: number;
 	thresholdTokens?: number;
 	/**
@@ -182,6 +193,13 @@ export interface CompactionSettings {
 	 * explicit value — even one equal to the default — is always honored.
 	 */
 	reserveTokens?: number;
+	/**
+	 * Opt-in output budget for regular history summaries, replacing the default
+	 * `min(floor(0.8 × reserveTokens), MAX_SUMMARY_TOKENS)` and clamped to the
+	 * summarizer's own output limit. Turn-prefix and provider-native summaries
+	 * keep their defaults. Unset keeps the default budget.
+	 */
+	summaryMaxTokens?: number;
 	keepRecentTokens: number;
 	autoContinue?: boolean;
 	remoteEnabled?: boolean;
@@ -192,6 +210,15 @@ export interface CompactionSettings {
 
 /** Reserve applied when {@link CompactionSettings.reserveTokens} is unset. */
 export const DEFAULT_RESERVE_TOKENS = 16384;
+
+/**
+ * Ceiling on the default compaction trigger (`thresholdPercent`/`thresholdTokens`
+ * unset). Every request re-reads the whole context from the prompt cache, so the
+ * cost of a long cycle grows with absolute size, not with the window's share:
+ * 1M-class windows (past ~812K, where 85% would land above this) compact here.
+ * A configured percentage, fixed trigger, or model base is not capped.
+ */
+export const DEFAULT_THRESHOLD_CEILING_TOKENS = 690_000;
 
 /**
  * Hysteresis band under the compaction trigger. Maintenance counts as having
@@ -217,6 +244,19 @@ export const COMPACTION_RECOVERY_BAND = 0.8;
  * mirrors {@link DEFAULT_RESERVE_TOKENS} so this adds no new tuning constant.
  */
 export const MAX_SUMMARY_TOKENS = DEFAULT_RESERVE_TOKENS;
+
+/**
+ * Output budget for one regular history summary. The default is the reserve
+ * fraction under {@link MAX_SUMMARY_TOKENS}; a positive configured
+ * `summaryMaxTokens` replaces it, bounded by the summarizer's output limit.
+ */
+function regularSummaryMaxTokens(model: Model, reserveTokens: number, summaryMaxTokens: number | undefined): number {
+	if (summaryMaxTokens === undefined || !Number.isFinite(summaryMaxTokens) || summaryMaxTokens <= 0) {
+		return Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS);
+	}
+	const requested = Math.floor(summaryMaxTokens);
+	return model.maxTokens && model.maxTokens > 0 ? Math.min(requested, model.maxTokens) : requested;
+}
 
 // reserveTokens is deliberately absent: an unset reserve is what marks it as
 // defaulted, which resolveBudgetReserveTokens needs to distinguish "user never
@@ -291,11 +331,9 @@ export function calculatePromptTokens(usage: Usage): number {
 }
 
 export function hasContextTokenUsage(usage: Usage): boolean {
-	return (
-		(usage.contextTokens ?? 0) > 0 ||
-		usage.input + usage.cacheRead + usage.cacheWrite > 0 ||
-		calculateContextTokens(usage) > usage.output
-	);
+	// An explicit occupancy is all `calculateContextTokens` reads, so billed buckets beside a zero cannot anchor.
+	if (usage.contextTokens !== undefined) return usage.contextTokens > 0;
+	return usage.input + usage.cacheRead + usage.cacheWrite > 0 || calculateContextTokens(usage) > usage.output;
 }
 
 /**
@@ -411,9 +449,9 @@ export function resolveThresholdTokens(contextWindow: number, settings: Compacti
 		return Math.min(contextWindow - 1, Math.max(1, thresholdTokens));
 	}
 	const baseWindowTokens = settings.baseWindowTokens;
-	if (typeof baseWindowTokens === "number" && Number.isFinite(baseWindowTokens) && baseWindowTokens > 0) {
-		contextWindow = Math.min(contextWindow, baseWindowTokens);
-	}
+	const scaledFromBase =
+		typeof baseWindowTokens === "number" && Number.isFinite(baseWindowTokens) && baseWindowTokens > 0;
+	if (scaledFromBase) contextWindow = Math.min(contextWindow, baseWindowTokens);
 
 	// Percentage-based threshold. The default absolute reserve can exceed bundled
 	// small-context windows, or nearly consume a 16k-class window; in those
@@ -422,7 +460,9 @@ export function resolveThresholdTokens(contextWindow: number, settings: Compacti
 	// configured reserves still define the usable prompt budget.
 	const thresholdPercent = settings.thresholdPercent;
 	if (typeof thresholdPercent !== "number" || !Number.isFinite(thresholdPercent) || thresholdPercent <= 0) {
-		return promptBudgetTokens(contextWindow, settings);
+		const budget = promptBudgetTokens(contextWindow, settings);
+		// A model entry's base is a window the user chose to scale from; only the bare default stops at the ceiling.
+		return scaledFromBase ? budget : Math.min(budget, DEFAULT_THRESHOLD_CEILING_TOKENS);
 	}
 	const clampedThresholdPercent = Math.min(99, Math.max(1, thresholdPercent));
 	return Math.floor(contextWindow * (clampedThresholdPercent / 100));
@@ -433,11 +473,11 @@ export function resolveThresholdTokens(contextWindow: number, settings: Compacti
 // ============================================================================
 
 /**
- * Find valid cut points: indices of user, assistant, custom, or bashExecution messages.
+ * Find valid cut points: indices of context-visible user, assistant, custom, or execution messages.
  * Never cut at tool results (they must follow their tool call).
  * When we cut at an assistant message with tool calls, its tool results follow it
  * and will be kept.
- * BashExecutionMessage is treated like a user message (user-initiated context).
+ * BashExecutionMessage and PythonExecutionMessage are treated like user messages (user-initiated context).
  */
 function findValidCutPoints(entries: SessionEntry[], startIndex: number, endIndex: number): number[] {
 	const cutPoints: number[] = [];
@@ -445,9 +485,11 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 		const entry = entries[i];
 		switch (entry.type) {
 			case "message": {
+				if (isExcludedFromContext(entry.message)) break;
 				const role = entry.message.role as string;
 				switch (role) {
 					case "bashExecution":
+					case "pythonExecution":
 					case "hookMessage":
 					case "branchSummary":
 					case "compactionSummary":
@@ -468,8 +510,9 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 			case "custom_message":
 			case "label":
 		}
-		// branch_summary and custom_message are user-role messages, valid cut points
-		if (entry.type === "branch_summary" || entry.type === "custom_message") {
+		// branch_summary and custom_message are user-role messages, valid cut points; a row kept out of
+		// context is not one, so keeping it must not move the cut past the reply before it.
+		if (entry.type === "branch_summary" || (entry.type === "custom_message" && !entry.excludeFromContext)) {
 			cutPoints.push(i);
 		}
 	}
@@ -477,26 +520,27 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 }
 
 /**
- * True for entries that begin a conversational turn (a user request, a
- * bash-execution card, a branch summary, or a custom user-role message).
+ * True for entries that begin a conversational turn (a user request, a shell or
+ * Python execution card, a branch summary, or a custom user-role message).
  * Compaction cut alignment, turn discovery, and the collapsed display
  * transcript's orphan-head trim all share this boundary definition.
  */
 export function isTurnStartEntry(entry: SessionEntry): boolean {
-	if (entry.type === "branch_summary" || entry.type === "custom_message") {
+	if (entry.type === "branch_summary" || (entry.type === "custom_message" && !entry.excludeFromContext)) {
 		return true;
 	}
 	if (entry.type === "message") {
+		if (isExcludedFromContext(entry.message)) return false;
 		const role = entry.message.role as string;
-		return role === "user" || role === "bashExecution";
+		return role === "user" || role === "bashExecution" || role === "pythonExecution";
 	}
 	return false;
 }
 
 /**
- * Find the user message (or bashExecution) that starts the turn containing the given entry index.
+ * Find the user message (or shell/Python execution) that starts the turn containing the given entry index.
  * Returns -1 if no turn start found before the index.
- * BashExecutionMessage is treated like a user message for turn boundaries.
+ * Execution messages are treated like user messages for turn boundaries.
  */
 export function findTurnStartIndex(entries: SessionEntry[], entryIndex: number, startIndex: number): number {
 	for (let i = entryIndex; i >= startIndex; i--) {
@@ -619,33 +663,6 @@ function formatAdditionalContext(context: string[] | undefined): string {
 }
 
 /**
- * Maps the non-special `ThinkingLevel` values to their `Effort` counterparts.
- * Exhaustive over the union; throws for `Off`/`Inherit` to surface logic
- * errors in callers that forgot to filter those out. Never use a TS cast for
- * this — `ThinkingLevel` is a string-union over distinct concepts (Off /
- * Inherit are not Efforts), and a cast hides the contract.
- */
-function effortFromThinkingLevel(level: ThinkingLevel): Effort {
-	switch (level) {
-		case ThinkingLevel.Minimal:
-			return Effort.Minimal;
-		case ThinkingLevel.Low:
-			return Effort.Low;
-		case ThinkingLevel.Medium:
-			return Effort.Medium;
-		case ThinkingLevel.High:
-			return Effort.High;
-		case ThinkingLevel.XHigh:
-			return Effort.XHigh;
-		case ThinkingLevel.Max:
-			return Effort.Max;
-		case ThinkingLevel.Off:
-		case ThinkingLevel.Inherit:
-			throw new Error(`effortFromThinkingLevel: ${level} must be handled by caller`);
-	}
-}
-
-/**
  * Resolves the reasoning effort to send on a compaction LLM call.
  *
  * - Explicit `Off` → `undefined` (omit reasoning entirely; the user said no thinking).
@@ -662,9 +679,13 @@ function effortFromThinkingLevel(level: ThinkingLevel): Effort {
  */
 function resolveCompactionEffort(model: Model, level: ThinkingLevel | undefined): Effort | undefined {
 	if (level === ThinkingLevel.Off) return undefined;
-	const requested: Effort =
-		level === undefined || level === ThinkingLevel.Inherit ? Effort.High : effortFromThinkingLevel(level);
+	const requested = level === undefined || level === ThinkingLevel.Inherit ? Effort.High : level;
 	return clampThinkingLevelForModel(model, requested);
+}
+
+/** Effort for a native compaction request, which re-issues the live turn: the live turns' own where known. */
+function nativeCompactionEffort(model: Model, options: SummaryOptions): Effort | undefined {
+	return options.liveEffort ? options.liveEffort.effort : resolveCompactionEffort(model, options.thinkingLevel);
 }
 
 /**
@@ -678,9 +699,9 @@ function resolveCompactionEffort(model: Model, level: ThinkingLevel | undefined)
  */
 function createSummarizationError(prefix: string, response: AssistantMessage): Error {
 	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
-	return response.errorStatus === undefined
-		? new Error(text)
-		: new AIError.ProviderHttpError(text, response.errorStatus);
+	const error =
+		response.errorStatus === undefined ? new Error(text) : new AIError.ProviderHttpError(text, response.errorStatus);
+	return response.errorId === undefined ? error : AIError.attach(error, response.errorId);
 }
 
 function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boolean {
@@ -699,6 +720,8 @@ export interface SummaryOptions {
 	/** Additional summary context fetched only when a compaction request consumes it. */
 	loadExtraContext?: () => Promise<string[] | undefined>;
 	remoteEndpoint?: string;
+	/** Configured regular-summary output budget; see {@link CompactionSettings.summaryMaxTokens}. */
+	summaryMaxTokens?: number;
 	/** Stable system-prompt segments from the live turn, preserved for provider cache reuse. */
 	remoteSystemPrompt?: string[];
 	initiatorOverride?: MessageAttribution;
@@ -706,9 +729,10 @@ export interface SummaryOptions {
 	convertToLlm?: ConvertToLlm;
 	/**
 	 * The provider context a live turn sends for `summarized` + `retained`, cut to
-	 * `summarized`, as read by the summarizer `model`. Anthropic on-demand
-	 * compaction sends it so retained signed thinking keeps its prefix; without
-	 * it the request uses `remoteSystemPrompt`, `tools` and `convertToLlm`.
+	 * `summarized`, as read by the summarizer `model`. Native compaction sends it:
+	 * Anthropic so retained signed thinking keeps its prefix, OpenAI so the request
+	 * shares the live turn's cached prefix, request-time reminders included.
+	 * Without it the request uses `remoteSystemPrompt`, `tools` and `convertToLlm`.
 	 */
 	buildProviderContext?: (
 		summarized: AgentMessage[],
@@ -739,6 +763,21 @@ export interface SummaryOptions {
 	 * `resolveCompactionEffort` for the conversion contract.
 	 */
 	thinkingLevel?: ThinkingLevel;
+	/**
+	 * The live turns run with native reasoning forced off (a scratchpad tool replaces it). Native
+	 * compaction re-issues the live turn, so it sends the same reasoning parameters and keeps the
+	 * cached prefix.
+	 */
+	forceReasoningOff?: boolean;
+	/** The live turns leave other models' reasoning out; native compaction replaying them does too. */
+	omitDemotedReasoning?: boolean;
+	/**
+	 * The effort the live turns send on the summarizing model (`effort` undefined: none), set when
+	 * native compaction runs on the session's own model. It re-issues the live turn, so it sends this
+	 * instead of the compaction effort: a different effort misses the cached prefix on models without
+	 * in-conversation effort updates.
+	 */
+	liveEffort?: { effort: Effort | undefined };
 	/** Session routing key for remote compaction transports with sticky provider sessions. */
 	sessionId?: string;
 	/** Prompt-cache key for conventional summary requests, gated against the summarizing model. */
@@ -747,17 +786,31 @@ export interface SummaryOptions {
 	 * Prompt-cache key for remote compaction requests, gated against the request
 	 * they send (`remoteCompaction.api`/`model` override, see
 	 * `remoteCompactionPolicyModel`). Defaults to {@link promptCacheKey} only when
-	 * omitted; an explicit `undefined` means the remote target gets no key.
+	 * omitted; an explicit `undefined` means the remote target gets no explicit
+	 * prompt-cache key (falling back to `sessionId`, never `promptCacheKey`).
 	 */
 	remotePromptCacheKey?: string;
+	/**
+	 * Codex cache route the live turns of a fork use (`StreamOptions.cacheAffinitySessionId`).
+	 * Without it a compaction routes away from the cached prefix and replaces the session's socket.
+	 */
+	cacheAffinitySessionId?: string;
 	/** Mutable provider state used to keep Codex compaction on the live session identity. */
 	providerSessionState?: Map<string, ProviderSessionState>;
 	/** Whether Codex remote compaction should prefer the provider WebSocket transport. */
 	preferWebsockets?: boolean;
+	/**
+	 * The `text.verbosity` the session's normal turns send. V2 remote compaction
+	 * re-issues the normal turn's body, and the backend keys its prompt cache on
+	 * that field too: omitting it there drops every cached token.
+	 */
+	textVerbosity?: OpenAIResponsesOptions["textVerbosity"];
 	/** Daybreak Blue request on Codex remote compaction; see `StreamOptions.codexAccessPrograms`. */
 	codexAccessPrograms?: boolean;
 	/** Classification shared by every provider request in this logical compaction. */
 	codexCompaction?: CodexCompactionContext;
+	/** Isolate provider WebSocket transport from the live session (used for background speculation). */
+	isolateCompactionTransport?: boolean;
 	/** Provider-visible tools for remote compaction transports that replay native tool history. */
 	tools?: Tool[];
 	/** Optional fetch implementation threaded into remote compaction calls. */
@@ -778,19 +831,56 @@ export interface SummaryOptions {
 		options: SimpleStreamOptions,
 	) => Promise<AssistantMessage>;
 	/**
+	 * Receives each OpenAI remote compaction request (V1 `/responses/compact`,
+	 * V2 streaming) whose response reported usage. Those transports bypass
+	 * {@link completeImpl}, so this is the only record of their spend: a
+	 * content-less assistant message carrying the priced usage and duration.
+	 */
+	onRemoteUsage?: (message: AssistantMessage) => void;
+	/**
 	 * Transient-failure retry for the summarization oneshots (`generateSummary`,
 	 * `generateShortSummary`, `generateTurnPrefixSummary`).
 	 *
-	 * Defaults to enabled, which is what a one-shot caller such as manual
-	 * `/compact` needs: a single Anthropic `overloaded_error` / 429 / 529 should
-	 * not abort compaction and leave the context full.
-	 *
-	 * Pass `false` when the CALLER already owns a retry loop around the whole
-	 * compaction attempt — auto-compaction does — otherwise the two budgets
-	 * multiply (10 outer attempts x 3 inner = 30 requests) and each outer wait
-	 * stacks on top of the inner backoff.
+	 * Defaults to the one-shot helper's short blip budget. Pass `false` when
+	 * the caller owns retries for the whole compaction attempt.
 	 */
 	oneshotRetry?: OneshotRetryOptions | false;
+}
+
+/**
+ * The record {@link SummaryOptions.onRemoteUsage} receives for one OpenAI
+ * remote compaction request, priced at `model`'s catalog rates (a
+ * `remoteCompaction.model` override is recorded by id; it has no rates here).
+ */
+function remoteCompactionUsageMessage(
+	model: Model,
+	usage: ResponsesCompactionUsage,
+	startedAt: number,
+): AssistantMessage {
+	const target = remoteCompactionPolicyModel(model);
+	const tokens = calculateOpenAIUsageAccounting({
+		promptTokens: usage.inputTokens,
+		outputTokens: usage.outputTokens,
+		cachedTokens: usage.cachedInputTokens ?? 0,
+		reasoningTokens: usage.reasoningOutputTokens ?? 0,
+		cacheWriteOpenRouter: usage.cacheWriteTokens,
+		cacheWriteDeepSeek: undefined,
+		hasDeepSeekCacheHitAndMiss: false,
+	});
+	const billed: Usage = { ...tokens, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+	billed.cost = calculateCost(model, billed);
+	const now = Date.now();
+	return {
+		role: "assistant",
+		content: [],
+		api: target.api,
+		provider: model.provider,
+		model: target.id,
+		usage: billed,
+		stopReason: "stop",
+		timestamp: now,
+		duration: now - startedAt,
+	};
 }
 
 /**
@@ -839,9 +929,8 @@ function createSnapcompactArchiveMigrationMessage(archiveText: string): Message 
 const DEFAULT_SUMMARY_INPUT_WINDOW = 200_000;
 
 /**
- * Floor for one summarization window, so a tiny model still makes progress.
- * Scaled down (never below 1k) for models whose window cannot host the full
- * floor next to the carried summary and output reserves.
+ * Smallest conversation window worth retrying after a provider overflow.
+ * Scaled down (never below 1k) for small-context summarizers.
  */
 const MIN_SUMMARY_INPUT_TOKENS = 16_384;
 
@@ -852,17 +941,16 @@ function minSummaryInputTokens(model: Model): number {
 }
 
 /**
- * Usable conversation input for ONE summarization call: the summarizer's window
- * minus the summary it must emit, the previous summary it carries forward, and
- * prompt scaffolding. Providers tokenize differently from the local cl100k
- * estimate, so the window is discounted before the fixed reserves come off.
+ * Input available for the conversation and carried summary together, after
+ * reserving output and discounting the window for prompt scaffolding and
+ * differences between provider and local tokenizer counts.
  */
 function summaryInputBudgetTokens(model: Model, maxTokens: number): number {
 	const window = model.contextWindow && model.contextWindow > 0 ? model.contextWindow : DEFAULT_SUMMARY_INPUT_WINDOW;
 	// 0.8, not "window minus reserves": provider tokenizers disagree with the
 	// local cl100k estimate by a few percent, and being wrong here is a hard
 	// 400 on the one call that is supposed to rescue an oversized session.
-	return Math.max(minSummaryInputTokens(model), Math.floor(window * 0.8) - maxTokens - MAX_SUMMARY_TOKENS);
+	return Math.max(1, Math.floor(window * 0.8) - maxTokens);
 }
 
 /**
@@ -878,43 +966,6 @@ function clampConversationToBudget(text: string, budgetTokens: number, tokens: n
 	return `${text.slice(0, keep)}\n\n[... ${text.length - keep} more characters truncated]`;
 }
 
-/** One planned summarization call: its messages and the budget they were packed for. */
-interface SummaryWindow {
-	messages: Message[];
-	budgetTokens: number;
-	/** Serialization reused from the fit check, so the common path serializes once. */
-	text?: string;
-}
-
-/**
- * Partition a conversation into windows that each fit `budgetTokens`, splitting
- * on message boundaries. Only called when the whole conversation does not fit —
- * the common single-window path never pays this per-message sizing pass.
- */
-function planSummaryWindows(
-	messages: Message[],
-	tokenizer: Tokenizer,
-	dialect: Dialect | undefined,
-	dropThinking: boolean,
-	budgetTokens: number,
-): Message[][] {
-	const windows: Message[][] = [];
-	let current: Message[] = [];
-	let currentTokens = 0;
-	for (const message of messages) {
-		const tokens = tokenizer.countTokens(serializeConversationForSummary([message], dialect, dropThinking));
-		if (currentTokens > 0 && currentTokens + tokens > budgetTokens) {
-			windows.push(current);
-			current = [];
-			currentTokens = 0;
-		}
-		current.push(message);
-		currentTokens += tokens;
-	}
-	if (current.length > 0) windows.push(current);
-	return windows;
-}
-
 export async function generateSummary(
 	currentMessages: AgentMessage[],
 	model: Model,
@@ -925,7 +976,7 @@ export async function generateSummary(
 	previousSummary?: string,
 	options?: SummaryOptions,
 ): Promise<string> {
-	const maxTokens = Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS);
+	const maxTokens = regularSummaryMaxTokens(model, reserveTokens, options?.summaryMaxTokens);
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
@@ -933,34 +984,52 @@ export async function generateSummary(
 	const dialect = preferredDialect(model.id);
 	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
 	const tokenizer = new Tokenizer(model);
-	const wholeConversation = serializeConversationForSummary(llmMessages, dialect, dropThinking);
-	const budgetTokens = summaryInputBudgetTokens(model, maxTokens);
-	// A span that outgrew the summarizer's window is summarized as a fold: each
-	// window updates the summary carried out of the previous one, which is the
-	// same contract the update prompt already implements for iterative
-	// compaction. The alternative is a hard provider rejection on a prompt no
-	// retry can shrink — the state a cross-provider compaction boundary
-	// (see `prepareCompaction`) puts a long session into. One window is the
-	// common case and costs exactly the one call it always did.
-	const pending: SummaryWindow[] = tokenizer.checkTokenBudget(wholeConversation, budgetTokens).fits
-		? [{ messages: llmMessages, budgetTokens, text: wholeConversation }]
-		: planSummaryWindows(llmMessages, tokenizer, dialect, dropThinking, budgetTokens).map(messages => ({
-				messages,
-				budgetTokens,
-			}));
-
 	let carriedSummary = previousSummary;
-	while (pending.length > 0) {
-		const window = pending[0];
-		const text = window.text ?? serializeConversationForSummary(window.messages, dialect, dropThinking);
-		// A budget probe, not a raw count: a window whose bytes already fit needs
-		// neither an exact count nor the clamp, and the bust path hands back the
-		// exact count the proportional clamp needs as its denominator.
-		const budget = tokenizer.checkTokenBudget(text, window.budgetTokens);
+	let start = 0;
+	const catalogBudget = summaryInputBudgetTokens(model, maxTokens);
+	let inputBudget = catalogBudget;
+	let messageTokens: number[] | undefined;
+	function nextWindow(budgetTokens: number) {
+		// Most histories fit without a per-message sizing pass.
+		if (start === 0 && inputBudget === catalogBudget) {
+			const text = serializeConversationForSummary(llmMessages, dialect, dropThinking);
+			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
+			if (budget.fits || llmMessages.length <= 1) return { text, budget, end: llmMessages.length };
+		}
+		messageTokens ??= [];
+		let tokens = 0;
+		let end = start;
+		while (end < llmMessages.length) {
+			const count = (messageTokens[end] ??= tokenizer.countTokens(
+				serializeConversationForSummary([llmMessages[end]], dialect, dropThinking),
+				"strict",
+			));
+			if (end > start && tokens + count > budgetTokens) break;
+			tokens += count;
+			end++;
+		}
+		// Separators can make the packed conversation larger than the sum of
+		// its parts. Split at a message boundary rather than discard its tail.
+		for (;;) {
+			const text = serializeConversationForSummary(llmMessages.slice(start, end), dialect, dropThinking);
+			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
+			if (budget.fits || end <= start + 1) return { text, budget, end };
+			end--;
+		}
+	}
+	do {
+		// Cancellation ends the fold: no window starts on an aborted signal.
+		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
+		// The previous call's actual output is input to this one. Pack only
+		// this window, not the remaining windows against a hypothetical cap.
+		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
+		const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
+		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
+		const { text, budget, end } = nextWindow(budgetTokens);
 		try {
 			carriedSummary = await summarizeConversationWindow(
-				budget.fits ? text : clampConversationToBudget(text, window.budgetTokens, budget.tokens),
-				carriedSummary,
+				budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens),
+				escapedSummary,
 				model,
 				maxTokens,
 				apiKey,
@@ -980,83 +1049,62 @@ export async function generateSummary(
 			// fit path never counted this window, so pay for the exact size here —
 			// one tokenization is nothing against the provider round trip already lost.
 			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
-			const halved = Math.floor(Math.min(window.budgetTokens, sentTokens) / 2);
+			const sent = Math.min(budgetTokens, sentTokens);
 			if (
 				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
-				halved < minSummaryInputTokens(model)
+				sent <= minSummaryInputTokens(model)
 			) {
 				throw error;
 			}
-			pending.splice(
-				0,
-				1,
-				...planSummaryWindows(window.messages, tokenizer, dialect, dropThinking, halved).map(messages => ({
-					messages,
-					budgetTokens: halved,
-				})),
-			);
+			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
 			continue;
 		}
-		pending.shift();
-	}
+		if (!carriedSummary.trim()) throw new Error("Summarization failed: empty summary");
+		start = end;
+	} while (start < llmMessages.length);
 	return carriedSummary ?? "";
 }
 
-/** One summarization call over a single conversation window. */
-async function summarizeConversationWindow(
-	conversationText: string,
-	previousSummary: string | undefined,
+/** Summarizes `promptText` through the configured remote compaction endpoint. */
+async function requestRemoteSummary(
+	endpoint: string,
+	promptText: string,
 	model: Model,
 	maxTokens: number,
 	apiKey: ApiKey,
 	signal: AbortSignal | undefined,
-	customInstructions: string | undefined,
-	options: SummaryOptions | undefined,
+	options: SummaryOptions,
 ): Promise<string> {
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (options?.promptOverride) {
-		basePrompt = options.promptOverride;
-	}
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-	}
+	const remote = await withAuth(
+		apiKey,
+		key =>
+			requestRemoteCompaction(
+				endpoint,
+				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
+				signal,
+				{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
+			),
+		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
+	);
+	return remote.summary;
+}
 
-	// Build the prompt with conversation wrapped in tags
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (previousSummary) {
-		promptText += `<previous-summary>\n${escapeSummaryBoundaryTags(previousSummary)}\n</previous-summary>\n\n`;
-	}
-	promptText += formatAdditionalContext(options?.extraContext);
-	promptText += basePrompt;
-
-	const summarizationMessages = [
-		{
-			role: "user" as const,
-			content: [{ type: "text" as const, text: promptText }],
-			timestamp: Date.now(),
-		},
-	];
-
-	if (options?.remoteEndpoint) {
-		const endpoint = options.remoteEndpoint;
-		const remote = await withAuth(
-			apiKey,
-			key =>
-				requestRemoteCompaction(
-					endpoint,
-					{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
-					signal,
-					{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
-				),
-			{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
-		);
-		return remote.summary;
-	}
-
-	const response = await instrumentedCompleteSimple(
+/** One local summarization completion of `promptText` at the session's compaction effort; `oneshotKind` labels its telemetry. */
+function completeSummaryPrompt(
+	promptText: string,
+	model: Model,
+	maxTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	options: SummaryOptions | undefined,
+	oneshotKind: string,
+): Promise<AssistantMessage> {
+	return instrumentedCompleteSimple(
 		model,
-		{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
+		{
+			systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
+			messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
+		},
 		{
 			maxTokens,
 			signal,
@@ -1067,17 +1115,68 @@ async function summarizeConversationWindow(
 			fetch: options?.fetch,
 			sessionId: options?.sessionId,
 			promptCacheKey: options?.promptCacheKey,
+			cacheAffinitySessionId: options?.cacheAffinitySessionId,
 			providerSessionState: options?.providerSessionState,
+			cursorRole: "fork",
+			...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
 			codexCompaction: localCodexCompaction(options),
 		},
 		{
 			telemetry: options?.telemetry,
-			oneshotKind: "compaction_summary",
+			oneshotKind,
 			completeImpl: options?.completeImpl,
 			retry: summaryOneshotRetry(options),
 		},
 	);
+}
 
+/** One summarization call over a single conversation window. */
+async function summarizeConversationWindow(
+	conversationText: string,
+	escapedPreviousSummary: string | undefined,
+	model: Model,
+	maxTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	customInstructions: string | undefined,
+	options: SummaryOptions | undefined,
+): Promise<string> {
+	// Use update prompt if we have a previous summary, otherwise initial prompt
+	let basePrompt = escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+	if (options?.promptOverride) {
+		basePrompt = options.promptOverride;
+	}
+	if (customInstructions) {
+		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+	}
+
+	// Build the prompt with conversation wrapped in tags
+	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+	if (escapedPreviousSummary) {
+		promptText += `<previous-summary>\n${escapedPreviousSummary}\n</previous-summary>\n\n`;
+	}
+	promptText += formatAdditionalContext(options?.extraContext);
+	promptText += basePrompt;
+
+	if (options?.remoteEndpoint) {
+		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
+	}
+
+	const response = await completeSummaryPrompt(
+		promptText,
+		model,
+		maxTokens,
+		apiKey,
+		signal,
+		options,
+		"compaction_summary",
+	);
+
+	// Providers report cancellation as a resolved message with partial output.
+	// It is no summary, and the next window would start on the same aborted signal.
+	if (response.stopReason === "aborted") {
+		throw new AIError.AbortError("Summarization aborted", { cause: signal?.reason });
+	}
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Summarization failed", response);
 	}
@@ -1085,12 +1184,7 @@ async function summarizeConversationWindow(
 		throw new Error(incompleteOutputError("Summarization failed"));
 	}
 
-	const textContent = response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
-
-	return textContent;
+	return joinTextContent(response.content);
 }
 
 // ============================================================================
@@ -1134,8 +1228,8 @@ export interface HandoffFromContextOptions {
 	 * session's payload/response hooks. Sending the same routing + payload shape
 	 * the main loop uses is what lets the handoff oneshot READ the provider
 	 * prompt cache the live turn populated instead of cold-missing the whole
-	 * prefix. `reasoning` and `toolChoice` are set internally and override
-	 * anything provided here.
+	 * prefix. `maxTokens` and `toolChoice` are set internally; `reasoning` too,
+	 * unless {@link conversationShaped}.
 	 */
 	streamOptions: SimpleStreamOptions;
 	/** Optional completion transport override for host-level request wrappers. */
@@ -1146,8 +1240,20 @@ export interface HandoffFromContextOptions {
 	) => Promise<AssistantMessage>;
 	/** See {@link HandoffOptions.telemetry}. */
 	telemetry?: AgentTelemetry;
-	/** See {@link HandoffOptions.thinkingLevel}. */
+	/** See {@link HandoffOptions.thinkingLevel}. Unused when {@link conversationShaped}. */
 	thinkingLevel?: ThinkingLevel;
+	/**
+	 * `streamOptions` carry the live conversation's reasoning for this model (the host shaped the
+	 * request as one more turn over it): keep them, so the request matches the cached prefix,
+	 * instead of resolving the effort from {@link thinkingLevel}.
+	 */
+	conversationShaped?: boolean;
+	/**
+	 * The request runs on the conversation's own provider session, so it is sent once. After a failed
+	 * attempt that session may already hold the handoff turn: a resend would no longer match it and replay
+	 * cold, and the auto-`tool_choice` retry could call tools inside the live conversation.
+	 */
+	liveSession?: boolean;
 }
 
 /**
@@ -1168,18 +1274,30 @@ export async function generateHandoffFromContext(
 	model: Model,
 	options: HandoffFromContextOptions,
 ): Promise<string> {
-	const requestOptions = {
+	const overrun = countContextOverrun(context, model, new Tokenizer(model));
+	if (overrun !== undefined) {
+		throw new Error(
+			`Handoff input does not fit ${model.provider}/${model.id}: at least ${overrun} prompt tokens ` +
+				`leave no room for output in its ${model.contextWindow}-token window`,
+		);
+	}
+	const requestOptions: SimpleStreamOptions = {
 		...options.streamOptions,
-		reasoning: resolveCompactionEffort(model, options.thinkingLevel),
-		toolChoice: "none" as const,
+		// Bound the document like a summary: without an explicit cap a local
+		// server falls back to its own (possibly unlimited) output limit, so a
+		// runaway stream never ends and maintenance never reaches its next method.
+		// Hitting the cap ends with `stopReason: "length"`, rejected below.
+		maxTokens: MAX_SUMMARY_TOKENS,
+		...(!options.conversationShaped && { reasoning: resolveCompactionEffort(model, options.thinkingLevel) }),
+		toolChoice: "none",
 	};
 	let response = await instrumentedCompleteSimple(model, context, requestOptions, {
 		telemetry: options.telemetry,
 		oneshotKind: "handoff",
 		completeImpl: options.completeImpl,
-		retry: {},
+		retry: options.liveSession ? undefined : {},
 	});
-	if (response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response)) {
+	if (response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response)) {
 		response = await instrumentedCompleteSimple(
 			model,
 			context,
@@ -1195,10 +1313,7 @@ export async function generateHandoffFromContext(
 		throw new Error(incompleteOutputError("Handoff generation failed"));
 	}
 
-	return response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
+	return joinTextContent(response.content);
 }
 
 export async function generateHandoff(
@@ -1252,6 +1367,8 @@ async function generateShortSummary(
 	signal?: AbortSignal,
 	options?: SummaryOptions,
 ): Promise<string | undefined> {
+	// Cancellation ends before any request: no short summary starts on an aborted signal.
+	if (signal?.aborted) throw new AIError.AbortError("Short summary aborted", { cause: signal?.reason });
 	const maxTokens = Math.min(512, Math.floor(0.2 * reserveTokens));
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(recentMessages);
 	const conversationText = serializeConversationForSummary(
@@ -1270,19 +1387,16 @@ async function generateShortSummary(
 	let outcome: ShortSummaryOutcome;
 	try {
 		if (options?.remoteEndpoint) {
-			const endpoint = options.remoteEndpoint;
-			const remote = await withAuth(
+			const text = await requestRemoteSummary(
+				options.remoteEndpoint,
+				promptText,
+				model,
+				maxTokens,
 				apiKey,
-				key =>
-					requestRemoteCompaction(
-						endpoint,
-						{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
-						signal,
-						{ fetch: options?.fetch, model, apiKey: key, onPayload: options?.onPayload },
-					),
-				{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
+				signal,
+				options,
 			);
-			outcome = { kind: "text", text: remote.summary };
+			outcome = { kind: "text", text };
 		} else {
 			const response = await instrumentedCompleteSimple(
 				model,
@@ -1302,7 +1416,10 @@ async function generateShortSummary(
 					fetch: options?.fetch,
 					sessionId: options?.sessionId,
 					promptCacheKey: options?.promptCacheKey,
+					cacheAffinitySessionId: options?.cacheAffinitySessionId,
 					providerSessionState: options?.providerSessionState,
+					cursorRole: "fork",
+					...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
 					codexCompaction: localCodexCompaction(options),
 				},
 				{
@@ -1509,8 +1626,10 @@ function prepareCompactionUnlabeled(
 
 	let prevCompactionIndex = findReadableCompactionIndex(pathEntries, settings, activeModel);
 
-	// A newer reset clears the previous summary. An older reset bounds both
-	// the local retained tail and the native snapshot-to-commit interval.
+	// A newer reset clears the previous summary. An older reset bounds the
+	// remote snapshot-to-commit interval. It does not bound a local or Anthropic
+	// compaction's retained tail: the context sends that tail from where the
+	// compaction kept it, before the reset too (`buildSessionContext`).
 	let resetBoundaryIndex = -1;
 	for (let i = pathEntries.length - 1; i >= 0; i--) {
 		if (pathEntries[i].type === "reset_boundary") {
@@ -1542,7 +1661,7 @@ function prepareCompactionUnlabeled(
 	} else if (previousCompaction) {
 		// Local and Anthropic summaries exclude the retained tail, whose
 		// original entries precede the compaction record.
-		for (let i = resetBoundaryIndex + 1; i < prevCompactionIndex; i++) {
+		for (let i = 0; i < prevCompactionIndex; i++) {
 			if (pathEntries[i].id === previousCompaction.firstKeptEntryId) {
 				boundaryStart = i;
 				break;
@@ -1626,15 +1745,13 @@ function prepareCompactionUnlabeled(
 		recentEntryIds.push(compactionEntries[i].id);
 	}
 
-	// Extract file operations from messages and previous compaction
-	const fileOps = extractFileOperations(messagesToSummarize, pathEntries, prevCompactionIndex);
-
-	// Also extract file ops from turn prefix if splitting
-	if (cutPoint.isSplitTurn) {
-		for (const msg of turnPrefixMessages) {
-			extractFileOpsFromMessage(msg, fileOps);
-		}
-	}
+	// Everything before the first kept entry: the messages to summarize, then a split turn's prefix.
+	const fileOps = extractFileOperations(
+		compactionMessages,
+		cutPoint.firstKeptEntryIndex,
+		pathEntries,
+		prevCompactionIndex,
+	);
 
 	return {
 		firstKeptEntryId,
@@ -1677,51 +1794,91 @@ function openAiCompatSupportsImageDetailOriginal(model: Model): boolean {
 	return !!compat && "supportsImageDetailOriginal" in compat && compat.supportsImageDetailOriginal === true;
 }
 
-function buildOpenAiResponsesCompactionInput(
-	messages: Message[],
+/**
+ * The body a normal turn on the V2 compaction adapter sends for `context`, so
+ * the compaction request shares that turn's cached prefix. A Codex adapter
+ * override on a non-Codex model keeps the model's history and tools, but its
+ * system prompt travels as Codex's single base-instructions item.
+ */
+async function buildCompactionV2TurnBody(
 	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
-	previousReplacementHistory: Array<Record<string, unknown>> | undefined,
-): Array<Record<string, unknown>> {
-	const input = buildResponsesInput({
-		model,
-		context: { messages },
-		strictResponsesPairing: model.compat.strictResponsesPairing,
-		supportsImageDetailOriginal: openAiCompatSupportsImageDetailOriginal(model),
-		nativeHistory: { replay: true, filterReasoning: false },
-		includeThinkingSignatures: true,
-		repairOrphanOutputs: true,
-	});
-	const nativeInput: Array<Record<string, unknown>> = [];
-	for (const item of input) {
-		if (!isRecord(item)) {
-			throw new Error("OpenAI Responses compaction input contains a non-object item");
-		}
-		nativeInput.push(item);
+	context: Context,
+	options: Pick<OpenAIResponsesOptions, "sessionId" | "promptCacheKey" | "textVerbosity" | "forceReasoningOff"> & {
+		reasoning?: StandardEffort;
+	},
+	/** The live session's provider state, so the body replays its `configuration_update` effort items. */
+	providerSessionState?: Map<string, ProviderSessionState>,
+): Promise<OpenAICodexCompactionBody> {
+	const api = compactionV2Api(model);
+	// Serializers load only when building a native compaction request, not at session policy setup.
+	// The wire model id is resolved when the body is wrapped for transport.
+	if (api === "azure-openai-responses") {
+		const azure = await import("@oh-my-pi/pi-ai/providers/azure-openai-responses");
+		const params = azure.buildAzureResponsesParams(
+			model as Model<"azure-openai-responses">,
+			context,
+			options,
+			model.id,
+		);
+		return { ...params, model: model.id };
 	}
-	return stripOpenAIResponsesOutputOnlyStatusesForReplay(
-		previousReplacementHistory ? [...previousReplacementHistory, ...nativeInput] : nativeInput,
+	const codexInstructions = api === "openai-codex-responses";
+	const responses = await import("@oh-my-pi/pi-ai/providers/openai-responses");
+	const { params } = responses.buildParams(
+		model as Model<"openai-responses">,
+		codexInstructions ? { ...context, systemPrompt: undefined } : context,
+		{ ...options, forkEffortControls: true },
+		responses.getOpenAIResponsesProviderSessionState(model as Model<"openai-responses">, providerSessionState),
 	);
+	return {
+		...params,
+		model: model.id,
+		...(codexInstructions ? { instructions: normalizeSystemPrompts(context.systemPrompt).join("\n\n") } : {}),
+	};
 }
 
 /**
- * Resolve the Responses `reasoning` param for a V2 compaction request the same
- * way a normal turn does — through {@link resolveOpenAICompatPolicy}, so it
- * honors per-model effort support, `omitReasoningEffort`, disable modes, and the
- * wire-effort mapping. Returns `undefined` for non-reasoning models or when the
- * user selected `Off` (matching the normal-turn omission, not a fabricated shape).
+ * A turn body's input as native history items. Codex and Azure messages and
+ * calls keep their status, as their normal turns send it to the same endpoint;
+ * other Responses gateways may reject it (#7742).
  */
-function buildCompactionV2Reasoning(
-	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
-	thinkingLevel: ThinkingLevel | undefined,
-): { effort: string; summary: string } | undefined {
-	const policy = resolveOpenAICompatPolicy(model, {
-		endpoint: "responses",
-		reasoning: resolveCompactionEffort(model, thinkingLevel),
-	});
-	const reasoning = policy.reasoning;
-	if (!reasoning.modelSupported || reasoning.disabled || reasoning.omitReasoningEffort) return undefined;
-	if (reasoning.requestedEffort === undefined) return undefined;
-	return { effort: reasoning.wireEffort ?? reasoning.requestedEffort, summary: "auto" };
+function compactionV2NativeInput(input: unknown, keepItemStatus: boolean): Array<Record<string, unknown>> {
+	const items: Array<Record<string, unknown>> = [];
+	for (const item of Array.isArray(input) ? input : []) {
+		if (!isRecord(item)) throw new Error("V2 compaction input contains a non-object item");
+		items.push(item);
+	}
+	return degradeUnresolvedBlobHistoryItems(stripOpenAIResponsesOutputOnlyStatusesForReplay(items, { keepItemStatus }));
+}
+
+/**
+ * Apply the remote-gated `prompt_cache_key` onto a body that inherited a frozen
+ * live wire root. Uses the serializer-resolved key (`remotePromptCacheKey ?? sessionId`,
+ * normalized and breakpoint-model-gated) so normal sessions keep their `sessionId`
+ * fallback while an explicit `remotePromptCacheKey: undefined` never leaks a live
+ * turn's shared family key. Keeps the field omitted when the live root itself sent
+ * no key (e.g. `cacheRetention: "none"`) and no explicit remote key was supplied.
+ */
+function applyInheritedCompactionPromptCacheKey(
+	body: OpenAICodexCompactionBody,
+	liveRoot: Readonly<Record<string, unknown>>,
+	serializedKey: unknown,
+	remotePromptCacheKey: string | undefined,
+): void {
+	const resolvedKey = typeof serializedKey === "string" ? serializedKey : undefined;
+	const effectiveKey =
+		liveRoot.prompt_cache_key === undefined && remotePromptCacheKey === undefined ? undefined : resolvedKey;
+	if (effectiveKey !== undefined) {
+		body.prompt_cache_key = effectiveKey;
+	} else {
+		delete body.prompt_cache_key;
+	}
+}
+
+/** One native protocol's failure, and whether its transport already retried transient errors. */
+interface NativeCompactionFailure {
+	error: unknown;
+	transportRetried: boolean;
 }
 
 /**
@@ -1730,9 +1887,12 @@ function buildCompactionV2Reasoning(
  * protocol failed authentication, so a later auth error must not hide an
  * earlier transport or protocol failure.
  */
-function selectNativeCompactionError(previousError: unknown, nextError: unknown): unknown {
-	if (previousError === undefined) return nextError;
-	return AIError.is(AIError.classify(previousError), AIError.Flag.AuthFailed) ? nextError : previousError;
+function selectNativeCompactionFailure(
+	previous: NativeCompactionFailure | undefined,
+	next: NativeCompactionFailure,
+): NativeCompactionFailure {
+	if (previous === undefined) return next;
+	return AIError.is(AIError.classify(previous.error), AIError.Flag.AuthFailed) ? next : previous;
 }
 
 /**
@@ -1748,13 +1908,6 @@ function formatRemoteCompactionSummary(inputTokens: number): string {
 		"Remote compaction preserved provider-native history for this session." +
 		(inputTokens > 0 ? ` Compaction processed ${inputTokens} input tokens.` : "")
 	);
-}
-
-/** A V2 remote-compaction request's history and the user items its replacement history retains. */
-interface RemoteCompactionV2Input {
-	codexBody: OpenAICodexCompactionBody | undefined;
-	remoteHistory: Array<Record<string, unknown>>;
-	retainedUserItems: unknown[];
 }
 
 /**
@@ -1789,40 +1942,18 @@ export async function compact(
 
 	const reserveTokens = settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
 
+	// Spread `options` rather than copying fields by hand so newly added transport/cursor
+	// options (e.g. `isolateCompactionTransport`, `thinkingLevel`, `oneshotRetry`) can never
+	// be silently dropped between callers and inner compaction transports.
 	const summaryOptions: SummaryOptions = {
-		promptOverride: options?.promptOverride,
-		extraContext: options?.extraContext,
+		...options,
+		loadExtraContext: undefined,
 		remoteEndpoint: settings.remoteEnabled === false ? undefined : settings.remoteEndpoint,
-		remoteSystemPrompt: options?.remoteSystemPrompt,
-		initiatorOverride: options?.initiatorOverride,
-		metadata: options?.metadata,
-		convertToLlm: options?.convertToLlm,
-		buildProviderContext: options?.buildProviderContext,
-		isUserAuthored: options?.isUserAuthored,
-		telemetry: options?.telemetry,
-		// Honor /model thinking selection on every fan-out summarizer.
-		// Without this propagation, generateSummary / generateTurnPrefixSummary
-		// see options?.thinkingLevel === undefined and resolveCompactionEffort
-		// silently falls back to Effort.High — the same defect e07b47ee4 fixed
-		// at the call sites, leaked back in here. See resolveCompactionEffort.
-		thinkingLevel: options?.thinkingLevel,
-		sessionId: options?.sessionId,
-		promptCacheKey: options?.promptCacheKey,
+		summaryMaxTokens: options?.summaryMaxTokens ?? settings.summaryMaxTokens,
 		remotePromptCacheKey:
 			options && Object.hasOwn(options, "remotePromptCacheKey")
 				? options.remotePromptCacheKey
 				: options?.promptCacheKey,
-		providerSessionState: options?.providerSessionState,
-		preferWebsockets: options?.preferWebsockets,
-		codexAccessPrograms: options?.codexAccessPrograms,
-		codexCompaction: options?.codexCompaction,
-		tools: options?.tools,
-		fetch: options?.fetch,
-		onPayload: options?.onPayload,
-		completeImpl: options?.completeImpl,
-		// The caller's opt-out must reach every summarization oneshot, otherwise
-		// an outer retry loop multiplies with the inner one (see SummaryOptions).
-		oneshotRetry: options?.oneshotRetry,
 	};
 	let extraContextLoaded = false;
 	const ensureExtraContext = async (): Promise<void> => {
@@ -1880,9 +2011,57 @@ export async function compact(
 		...turnPrefixMessages,
 	];
 	const remoteMessages: AgentMessage[] = [...remotePrefixMessages, ...recentMessages];
+	/**
+	 * The previous summary as the live context renders it, `providerPayload`
+	 * replaying it natively. Like the live context, it keeps its commit time
+	 * (the host swaps in its own copy by that timestamp) and predates its
+	 * rewrite marker before all replayed messages, so retained thinking stays
+	 * bound to the original prefix. A prior snapcompact archive is already
+	 * merged into the summary text.
+	 */
+	const createPreviousSummaryMessage = (providerPayload: ProviderPayload | undefined) => {
+		if (previousSummaryForCompaction === undefined) return undefined;
+		const firstReplayed = messagesToSummarize[0] ?? turnPrefixMessages[0] ?? recentMessages[0];
+		return createCompactionSummaryMessage(
+			previousSummaryForCompaction,
+			tokensBefore,
+			preparation.previousSummaryTimestamp ?? new Date().toISOString(),
+			{
+				historyRewriteAt: firstReplayed !== undefined ? firstReplayed.timestamp - 1 : undefined,
+				providerPayload,
+			},
+		);
+	};
+	/**
+	 * The history a live turn sends, request-time transforms included (the
+	 * date/cwd reminder rides on its first user turn), so the remote request
+	 * shares the main loop's cached prefix. The previous summary leads as the
+	 * live context renders it, its replacement history in its payload.
+	 * Undefined when the host cannot build it: the request then converts
+	 * `remoteMessages` itself.
+	 */
+	const buildLiveRemoteContext = async (
+		includeTail: boolean,
+		replacementHistory: Array<Record<string, unknown>> | undefined,
+	): Promise<Context | undefined> => {
+		if (!summaryOptions.buildProviderContext) return undefined;
+		const previousSummaryMessage = createPreviousSummaryMessage(
+			replacementHistory
+				? { type: "openaiResponsesHistory", provider: model.provider, items: replacementHistory }
+				: undefined,
+		);
+		const summarized = [
+			...(previousSummaryMessage ? [previousSummaryMessage] : []),
+			...messagesToSummarize,
+			...turnPrefixMessages,
+		];
+		return includeTail
+			? await summaryOptions.buildProviderContext([...summarized, ...recentMessages], [], signal, model)
+			: await summaryOptions.buildProviderContext(summarized, recentMessages, signal, model);
+	};
 	let usedRemoteCompaction = false;
 	let remoteReplayThroughEntryId: string | undefined;
-	let nativeCompactionError: unknown;
+	let nativeCompactionFailure: NativeCompactionFailure | undefined;
 	/**
 	 * Remote compaction replaces the whole history, so its request carries the
 	 * kept tail too. A turn can leave that history over the window (a large
@@ -1893,6 +2072,11 @@ export async function compact(
 	 * rewrite the tail's trailing tool outputs: the prefix keeps them intact.
 	 */
 	const canCompactBeforeTail = lastSummarizedEntryId !== undefined && recentMessages.length > 0;
+	const reportRemoteUsage = (usage: ResponsesCompactionUsage | undefined, startedAt: number): void => {
+		if (usage && summaryOptions.onRemoteUsage) {
+			summaryOptions.onRemoteUsage(remoteCompactionUsageMessage(model, usage, startedAt));
+		}
+	};
 	const sendRemoteCompaction = async (
 		sendWhole: () => Promise<void>,
 		sendPrefix: () => Promise<boolean>,
@@ -1934,37 +2118,89 @@ export async function compact(
 		// then serialize each one exactly as the request does.
 		const isUserAuthored = summaryOptions.isUserAuthored ?? ((message: AgentMessage) => message.role === "user");
 		const remoteSystemPrompt = summaryOptions.remoteSystemPrompt ?? [SUMMARIZATION_SYSTEM_PROMPT];
-		const buildV2Input = async (includeTail: boolean): Promise<RemoteCompactionV2Input> => {
-			const messages = convertToLlm(includeTail ? remoteMessages : remotePrefixMessages);
+		const buildV2Request = async (
+			includeTail: boolean,
+		): Promise<{ request: CompactionV2Request; hasHistory: boolean }> => {
+			const baseRequestOptions = {
+				sessionId: summaryOptions.sessionId,
+				promptCacheKey: summaryOptions.remotePromptCacheKey,
+				cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
+				retainedMessageBudget: settings.v2RetainedMessageBudget,
+			};
+			const live = await buildLiveRemoteContext(includeTail, previousReplacementHistory);
+			const isCodex = isCodexResponsesModel(model);
+			// The live history carries the replacement history in its summary.
+			const historyBase = live ? undefined : previousReplacementHistory;
+			// Responses serializers replay it natively from a summary payload, as
+			// the live summary does; the payload replaces the summary text.
+			const historySummary =
+				historyBase && !isCodex
+					? createCompactionSummaryMessage(
+							previousSummaryForCompaction ?? "",
+							tokensBefore,
+							preparation.previousSummaryTimestamp ?? new Date().toISOString(),
+							{
+								providerPayload: {
+									type: "openaiResponsesHistory",
+									provider: model.provider,
+									items: historyBase,
+								},
+							},
+						)
+					: undefined;
+			const requestTools = live ? live.tools : summaryOptions.tools;
+			// Defused as a normal turn sends it, so the request shares that turn's cached prefix.
+			const { systemPrompt, messages } = defuseToolMarkup(model, {
+				systemPrompt: live?.systemPrompt ?? remoteSystemPrompt,
+				messages:
+					live?.messages ??
+					convertToLlm([
+						...(historySummary ? [historySummary] : []),
+						...(includeTail ? remoteMessages : remotePrefixMessages),
+					]),
+				tools: requestTools,
+			});
+			const hasHistory = messages.length > 0 || (historyBase?.length ?? 0) > 0;
 			const userMessages = convertToLlm(
 				[...messagesToSummarize, ...turnPrefixMessages, ...(includeTail ? recentMessages : [])].filter(
 					isUserAuthored,
 				),
 			);
 			const retainedUserItems: unknown[] = [...(previousReplacementHistory ?? [])];
-			let codexBody: OpenAICodexCompactionBody | undefined;
-			let remoteHistory: Array<Record<string, unknown>>;
-			if (isCodexResponsesModel(model)) {
+			if (isCodex) {
 				// Load the serializer only when building a Codex compaction request, not session policy setup.
-				const { buildTransformedCodexRequestBody } =
+				const { buildTransformedCodexRequestBody, getOpenAICodexLivePrefix } =
 					await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
 				const previousCodexInput: CodexInputItem[] = [];
-				for (const item of previousReplacementHistory ?? []) {
+				for (const item of historyBase ?? []) {
 					if (!isCodexInputItem(item)) {
 						throw new Error("Stored Codex V2 compaction history contains an invalid input item");
 					}
 					previousCodexInput.push(item);
 				}
-				codexBody = await buildTransformedCodexRequestBody(
+				const liveCodex = !model.remoteCompaction?.model
+					? getOpenAICodexLivePrefix(model, summaryOptions.sessionId, summaryOptions.providerSessionState)
+					: undefined;
+				const responsesLite = liveCodex?.responsesLite ?? compactionUsesResponsesLite(model);
+				const codexBody = await buildTransformedCodexRequestBody(
 					model,
-					{ systemPrompt: remoteSystemPrompt, messages, tools: summaryOptions.tools },
 					{
-						reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
-						forceReasoningOff: summaryOptions.thinkingLevel === ThinkingLevel.Off,
-						responsesLite: model.useResponsesLite,
+						systemPrompt,
+						messages,
+						tools: requestTools,
+						inactiveTools: live?.inactiveTools,
+						supersededTools: live?.supersededTools,
+					},
+					{
+						reasoning: nativeCompactionEffort(model, summaryOptions),
+						forceReasoningOff:
+							summaryOptions.thinkingLevel === ThinkingLevel.Off || summaryOptions.forceReasoningOff,
+						responsesLite,
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
 						providerSessionState: summaryOptions.providerSessionState,
+						forkEffortControls: true,
+						textVerbosity: summaryOptions.textVerbosity,
 						codexCompaction: createOpenAICodexCompactionRequestContext({
 							context: summaryOptions.codexCompaction,
 							implementation: "responses_compaction_v2",
@@ -1973,59 +2209,120 @@ export async function compact(
 					undefined,
 					previousCodexInput,
 				);
-				const input = Array.isArray(codexBody.input) ? codexBody.input : [];
-				const nativeInput: Array<Record<string, unknown>> = [];
-				for (const item of input) {
-					if (!isRecord(item)) {
-						throw new Error("Codex V2 compaction input contains a non-object item");
-					}
-					nativeInput.push(item);
+				const nativeInput = compactionV2NativeInput(codexBody.input, true);
+				const turnBody: OpenAICodexCompactionBody = liveCodex
+					? { ...liveCodex.root, model: codexBody.model, input: nativeInput }
+					: { ...codexBody, input: nativeInput };
+				if (liveCodex) {
+					applyInheritedCompactionPromptCacheKey(
+						turnBody,
+						liveCodex.root,
+						codexBody.prompt_cache_key,
+						summaryOptions.remotePromptCacheKey,
+					);
 				}
-				remoteHistory = stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput);
-				codexBody.input = remoteHistory;
 				for (const message of userMessages) {
 					const userBody = await buildTransformedCodexRequestBody(
 						model,
 						{ messages: [message] },
-						{ responsesLite: model.useResponsesLite },
+						{ responsesLite },
 					);
 					retainedUserItems.push(...(userBody.input ?? []));
 				}
-			} else {
-				remoteHistory = buildOpenAiResponsesCompactionInput(messages, model, previousReplacementHistory);
-				for (const message of userMessages) {
-					retainedUserItems.push(...buildOpenAiResponsesCompactionInput([message], model, undefined));
-				}
+				return {
+					request: buildCompactionV2RequestFromBody(model, turnBody, {
+						...baseRequestOptions,
+						retainedUserItems,
+						responsesLite,
+					}),
+					hasHistory,
+				};
 			}
-			return { codexBody, remoteHistory, retainedUserItems };
-		};
-		const sendV2 = async (
-			{ codexBody, remoteHistory, retainedUserItems }: RemoteCompactionV2Input,
-			rewriteOutputs: boolean,
-		): Promise<void> => {
-			const instructions = codexBody
-				? typeof codexBody.instructions === "string"
-					? codexBody.instructions
-					: ""
-				: remoteSystemPrompt.join("\n\n");
-			// Responses serialization is needed only for this native compaction request.
-			const tools = codexBody
-				? Array.isArray(codexBody.tools)
-					? codexBody.tools
-					: undefined
-				: summaryOptions.tools
-					? (await import("@oh-my-pi/pi-ai/providers/openai-responses")).convertTools(
-							summaryOptions.tools,
-							model.compat.supportsStrictMode,
-							model,
-						)
+			const turnOptions = {
+				reasoning: standardEffort(nativeCompactionEffort(model, summaryOptions)),
+				forceReasoningOff: summaryOptions.forceReasoningOff,
+				sessionId: summaryOptions.sessionId,
+				promptCacheKey: summaryOptions.remotePromptCacheKey,
+				textVerbosity: summaryOptions.textVerbosity,
+			};
+			const turnBody = await buildCompactionV2TurnBody(
+				model,
+				{
+					systemPrompt,
+					messages,
+					tools: requestTools,
+					inactiveTools: live?.inactiveTools,
+					supersededTools: live?.supersededTools,
+				},
+				turnOptions,
+				summaryOptions.providerSessionState,
+			);
+			const endpoint =
+				model.api === "openai-responses" &&
+				compactionV2Api(model) === "openai-responses" &&
+				model.provider !== "openai-codex" &&
+				!model.remoteCompaction?.model
+					? getCompactionV2Endpoint(model)
 					: undefined;
+			const liveResponsesRoot = endpoint
+				? getOpenAIResponsesLivePrefix(
+						model as Model<"openai-responses">,
+						endpoint,
+						summaryOptions.sessionId,
+						summaryOptions.providerSessionState,
+					)
+				: undefined;
+			const nativeInput = compactionV2NativeInput(
+				turnBody.input,
+				compactionV2Api(model) === "azure-openai-responses",
+			);
+			let resolvedBody: OpenAICodexCompactionBody;
+			if (liveResponsesRoot) {
+				// Inherit the live turn's frozen wire root directly (superseding cold-start
+				// `nativeCompactionEffort` / `ThinkingLevel.Off` stripping) while preserving
+				// per-dispatch `stream_options` and `max_output_tokens` from the serializer.
+				resolvedBody = {
+					...liveResponsesRoot,
+					...(turnBody.stream_options !== undefined ? { stream_options: turnBody.stream_options } : {}),
+					...(turnBody.max_output_tokens !== undefined ? { max_output_tokens: turnBody.max_output_tokens } : {}),
+					model: turnBody.model,
+					input: nativeInput,
+				};
+				applyInheritedCompactionPromptCacheKey(
+					resolvedBody,
+					liveResponsesRoot,
+					turnBody.prompt_cache_key,
+					summaryOptions.remotePromptCacheKey,
+				);
+			} else {
+				if (summaryOptions.thinkingLevel === ThinkingLevel.Off) {
+					// Off sends no reasoning: a normal turn retries an effort the host
+					// rejects, compaction cannot.
+					delete turnBody.reasoning;
+					delete turnBody.include;
+				}
+				resolvedBody = { ...turnBody, input: nativeInput };
+			}
+			for (const message of userMessages) {
+				const userBody = await buildCompactionV2TurnBody(model, { messages: [message] }, turnOptions);
+				retainedUserItems.push(...(Array.isArray(userBody.input) ? userBody.input : []));
+			}
+			return {
+				request: liveResponsesRoot
+					? buildCompactionV2RequestFromBody(model, resolvedBody, { ...baseRequestOptions, retainedUserItems })
+					: buildCompactionV2Request(model, resolvedBody, { ...baseRequestOptions, retainedUserItems }),
+				hasHistory,
+			};
+		};
+		const sendV2 = async (initialRequest: CompactionV2Request, rewriteOutputs: boolean): Promise<void> => {
 			const trimmed = trimRemoteCompactionInputToContextWindow(
-				remoteHistory,
+				initialRequest.prefix.input as unknown[],
 				new Tokenizer(model),
 				model.contextWindow,
-				instructions,
-				tools,
+				typeof initialRequest.prefix.root.instructions === "string"
+					? initialRequest.prefix.root.instructions
+					: undefined,
+				Array.isArray(initialRequest.prefix.root.tools) ? initialRequest.prefix.root.tools : undefined,
 				{ rewriteOutputs },
 			);
 			if (trimmed.rewrittenOutputs > 0) {
@@ -2039,19 +2336,11 @@ export async function compact(
 				});
 			}
 			assertRemoteCompactionInputFits(trimmed, model);
-			const requestOptions = {
-				sessionId: summaryOptions.sessionId,
-				promptCacheKey: summaryOptions.remotePromptCacheKey,
-				retainedMessageBudget: settings.v2RetainedMessageBudget,
-				retainedUserItems,
-			};
-			const request = codexBody
-				? buildCompactionV2RequestFromBody(model, { ...codexBody, input: trimmed.input }, requestOptions)
-				: buildCompactionV2Request(model, trimmed.input, instructions, {
-						...requestOptions,
-						tools,
-						reasoning: buildCompactionV2Reasoning(model, summaryOptions.thinkingLevel),
-					});
+			const request =
+				trimmed.input !== initialRequest.prefix.input
+					? withCompactionV2TrimmedInput(initialRequest, trimmed.input)
+					: initialRequest;
+			const startedAt = Date.now();
 			const remote = await withAuth(
 				apiKey,
 				key =>
@@ -2061,42 +2350,49 @@ export async function compact(
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
 						codexCompaction: summaryOptions.codexCompaction,
+						isolateCompactionTransport: summaryOptions.isolateCompactionTransport,
 					}),
 				{ signal },
 			);
+			reportRemoteUsage(remote.usage, startedAt);
 			preserveData = { ...preserveData, ...storeCompactionV2PreserveData(remote, model) };
 		};
-		const whole = await buildV2Input(true);
-		if (whole.remoteHistory.length > 0) {
-			try {
+		// The input build awaits the host's live context: a failure there falls back too.
+		try {
+			const whole = await buildV2Request(true);
+			if (whole.hasHistory) {
 				await sendRemoteCompaction(
-					() => sendV2(whole, !canCompactBeforeTail),
+					() => sendV2(whole.request, !canCompactBeforeTail),
 					async () => {
-						const prefix = await buildV2Input(false);
-						if (prefix.remoteHistory.length === 0) return false;
-						await sendV2(prefix, true);
+						const prefix = await buildV2Request(false);
+						if (!prefix.hasHistory) return false;
+						await sendV2(prefix.request, true);
 						return true;
 					},
 				);
 				usedRemoteCompaction = true;
-			} catch (err) {
-				// A user/session abort is a cancellation, not a remote failure —
-				// swallowing it here would downgrade Esc into "fall back to local
-				// summarization" and keep compaction running on an aborted signal.
-				if (signal?.aborted) throw err;
-				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
-				// Claim the V1 fallback only when the V1 block below will run.
-				logger.warn(
-					shouldUseOpenAiRemoteCompaction(model)
-						? "OpenAI V2 remote compaction failed, falling back to V1 remote compaction"
-						: "OpenAI V2 remote compaction failed",
-					{
-						error: err instanceof Error ? err.message : String(err),
-						model: model.id,
-						provider: model.provider,
-					},
-				);
 			}
+		} catch (err) {
+			// A user/session abort is a cancellation, not a remote failure —
+			// swallowing it here would downgrade Esc into "fall back to local
+			// summarization" and keep compaction running on an aborted signal.
+			if (signal?.aborted) throw err;
+			// The V2 stream retries transient failures itself (`V2_COMPACTION_MAX_RETRIES`).
+			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
+				error: err,
+				transportRetried: true,
+			});
+			// Claim the V1 fallback only when the V1 block below will run.
+			logger.warn(
+				shouldUseOpenAiRemoteCompaction(model)
+					? "OpenAI V2 remote compaction failed, falling back to V1 remote compaction"
+					: "OpenAI V2 remote compaction failed",
+				{
+					error: err instanceof Error ? err.message : String(err),
+					model: model.id,
+					provider: model.provider,
+				},
+			);
 		}
 	}
 
@@ -2111,64 +2407,78 @@ export async function compact(
 					: undefined;
 		const convertToLlm = summaryOptions.convertToLlm ?? defaultConvertToLlm;
 		const supportsOriginalDetail = openAiCompatSupportsImageDetailOriginal(model);
-		const sendV1 = async (remoteHistory: Array<Record<string, unknown>>, rewriteOutputs: boolean): Promise<void> => {
-			const remote = await withAuth(
+		const sendV1 = async (
+			remoteHistory: Array<Record<string, unknown>>,
+			instructions: string,
+			rewriteOutputs: boolean,
+		): Promise<void> => {
+			const startedAt = Date.now();
+			const { usage, ...remote } = await withAuth(
 				apiKey,
 				key =>
-					requestOpenAiRemoteCompaction(
-						model,
-						key,
-						remoteHistory,
-						summaryOptions.remoteSystemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT,
-						signal,
-						{
-							fetch: summaryOptions.fetch,
-							sessionId: summaryOptions.sessionId,
-							promptCacheKey: summaryOptions.remotePromptCacheKey,
-							providerSessionState: summaryOptions.providerSessionState,
-							codexCompaction: summaryOptions.codexCompaction,
-							rewriteOutputs,
-						},
-					),
+					requestOpenAiRemoteCompaction(model, key, remoteHistory, instructions, signal, {
+						fetch: summaryOptions.fetch,
+						sessionId: summaryOptions.sessionId,
+						promptCacheKey: summaryOptions.remotePromptCacheKey,
+						cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
+						providerSessionState: summaryOptions.providerSessionState,
+						codexCompaction: summaryOptions.codexCompaction,
+						rewriteOutputs,
+					}),
 				{ signal },
 			);
+			reportRemoteUsage(usage, startedAt);
 			preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, remote);
 		};
-		const whole = buildOpenAiNativeHistory(
-			convertToLlm(remoteMessages),
-			model,
-			previousReplacementHistory,
-			supportsOriginalDetail,
-		);
-		if (whole.length > 0) {
-			try {
+		const buildV1Input = async (
+			includeTail: boolean,
+		): Promise<{ history: Array<Record<string, unknown>>; instructions: string }> => {
+			const live = await buildLiveRemoteContext(includeTail, previousReplacementHistory);
+			// Defused as a normal turn sends it, so the model reads the history it was shown.
+			const { systemPrompt, messages } = defuseToolMarkup(model, {
+				systemPrompt: live?.systemPrompt ?? summaryOptions.remoteSystemPrompt,
+				messages: live?.messages ?? convertToLlm(includeTail ? remoteMessages : remotePrefixMessages),
+				tools: live ? live.tools : summaryOptions.tools,
+			});
+			// The live history carries the replacement history in its summary.
+			const history = buildOpenAiNativeHistory(
+				messages,
+				model,
+				live ? undefined : previousReplacementHistory,
+				supportsOriginalDetail,
+			);
+			return { history, instructions: systemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT };
+		};
+		// The input build awaits the host's live context: a failure there falls back too.
+		try {
+			const whole = await buildV1Input(true);
+			if (whole.history.length > 0) {
 				await sendRemoteCompaction(
-					() => sendV1(whole, !canCompactBeforeTail),
+					() => sendV1(whole.history, whole.instructions, !canCompactBeforeTail),
 					async () => {
-						const prefix = buildOpenAiNativeHistory(
-							convertToLlm(remotePrefixMessages),
-							model,
-							previousReplacementHistory,
-							supportsOriginalDetail,
-						);
-						if (prefix.length === 0) return false;
-						await sendV1(prefix, true);
+						const prefix = await buildV1Input(false);
+						if (prefix.history.length === 0) return false;
+						await sendV1(prefix.history, prefix.instructions, true);
 						return true;
 					},
 				);
 				usedRemoteCompaction = true;
-			} catch (err) {
-				// A user/session abort is a cancellation, not a remote failure —
-				// swallowing it here would downgrade Esc into "fall back to local
-				// summarization" and keep compaction running on an aborted signal.
-				if (signal?.aborted) throw err;
-				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
-				logger.warn("OpenAI remote compaction failed", {
-					error: err instanceof Error ? err.message : String(err),
-					model: model.id,
-					provider: model.provider,
-				});
 			}
+		} catch (err) {
+			// A user/session abort is a cancellation, not a remote failure —
+			// swallowing it here would downgrade Esc into "fall back to local
+			// summarization" and keep compaction running on an aborted signal.
+			if (signal?.aborted) throw err;
+			// V1 `/responses/compact` is a single fetch with no retry of its own.
+			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
+				error: err,
+				transportRetried: false,
+			});
+			logger.warn("OpenAI remote compaction failed", {
+				error: err instanceof Error ? err.message : String(err),
+				model: model.id,
+				provider: model.provider,
+			});
 		}
 	}
 
@@ -2182,39 +2492,22 @@ export async function compact(
 	let nativeToolChanges: Record<string, unknown>[] | undefined;
 	if (!usedRemoteCompaction && settings.remoteEnabled !== false && shouldUseAnthropicNativeCompaction(model)) {
 		const previousNative = getPreservedAnthropicCompactionData(previousPreserveData);
-		// Lead with the previous summary as the live context renders it:
-		// natively when this provider wrote it, as text otherwise.
-		// A prior snapcompact archive is already merged into that summary
-		// text. Like the live context, the summary keeps its commit time and
-		// predates its rewrite marker before all replayed messages, so
-		// retained thinking stays bound to the original prefix.
-		const firstReplayed = messagesToSummarize[0] ?? turnPrefixMessages[0] ?? recentMessages[0];
-		const previousSummaryMessage = previousSummaryForCompaction
-			? createCompactionSummaryMessage(
-					previousSummaryForCompaction,
-					tokensBefore,
-					preparation.previousSummaryTimestamp ?? new Date().toISOString(),
-					{
-						historyRewriteAt: firstReplayed !== undefined ? firstReplayed.timestamp - 1 : undefined,
-						providerPayload:
-							previousNative?.provider === model.provider
-								? {
-										type: "anthropicCompaction",
-										provider: previousNative.provider,
-										content: previousNative.content,
-										...(previousNative.signature ? { signature: previousNative.signature } : {}),
-										...(previousNative.encryptedContent
-											? { encryptedContent: previousNative.encryptedContent }
-											: {}),
-										...(previousNative.filesText ? { filesText: previousNative.filesText } : {}),
-										...(previousNative.retainedFiles ? { retainedFiles: previousNative.retainedFiles } : {}),
-										...(previousNative.toolChanges ? { toolChanges: previousNative.toolChanges } : {}),
-										...(previousNative.exactTail ? { exactTail: true as const } : {}),
-									}
-								: undefined,
-					},
-				)
-			: undefined;
+		// Natively when this provider wrote the previous summary, as text otherwise.
+		const previousSummaryMessage = createPreviousSummaryMessage(
+			previousNative?.provider === model.provider
+				? {
+						type: "anthropicCompaction",
+						provider: previousNative.provider,
+						content: previousNative.content,
+						...(previousNative.signature ? { signature: previousNative.signature } : {}),
+						...(previousNative.encryptedContent ? { encryptedContent: previousNative.encryptedContent } : {}),
+						...(previousNative.filesText ? { filesText: previousNative.filesText } : {}),
+						...(previousNative.retainedFiles ? { retainedFiles: previousNative.retainedFiles } : {}),
+						...(previousNative.toolChanges ? { toolChanges: previousNative.toolChanges } : {}),
+						...(previousNative.exactTail ? { exactTail: true as const } : {}),
+					}
+				: undefined,
+		);
 		const allMessages = [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages];
 		const originalCut = messagesToSummarize.length + turnPrefixMessages.length;
 		const nativeCut = findAnthropicCompactionCut(allMessages, originalCut);
@@ -2230,7 +2523,10 @@ export async function compact(
 				: safeCut === originalCut
 					? firstKeptEntryId
 					: (recentEntryIds?.[safeCut - originalCut] ?? "");
-		for (let i = originalCut; i < safeCut; i++) extractFileOpsFromMessage(allMessages[i], fileOps);
+		if (safeCut > originalCut) {
+			const toolResults = collectToolResultsByCallId(allMessages);
+			for (let i = originalCut; i < safeCut; i++) extractFileOpsFromMessage(allMessages[i], fileOps, toolResults);
+		}
 		const summarizedMessages = [
 			...(previousSummaryMessage ? [previousSummaryMessage] : []),
 			...allMessages.slice(0, safeCut),
@@ -2289,7 +2585,7 @@ export async function compact(
 						formatAdditionalContext(summaryOptions.extraContext).trim() || undefined,
 					),
 					maxTokens: Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS),
-					reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
+					reasoning: nativeCompactionEffort(model, summaryOptions),
 				},
 				signal,
 				{
@@ -2299,6 +2595,8 @@ export async function compact(
 					sessionId: summaryOptions.sessionId,
 					promptCacheKey: summaryOptions.promptCacheKey,
 					providerSessionState: summaryOptions.providerSessionState,
+					forceReasoningOff: summaryOptions.forceReasoningOff,
+					omitDemotedReasoning: summaryOptions.omitDemotedReasoning,
 					completeImpl: summaryOptions.completeImpl,
 					telemetry: summaryOptions.telemetry,
 					retry: summaryOneshotRetry(summaryOptions),
@@ -2314,7 +2612,12 @@ export async function compact(
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
-			nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
+			// The Anthropic Messages provider loop retries pre-response transport
+			// failures itself; other hosts declaring the protocol are not assumed to.
+			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
+				error: err,
+				transportRetried: model.api === "anthropic-messages",
+			});
 			logger.warn("Anthropic server-side compaction failed", {
 				error: err instanceof Error ? err.message : String(err),
 				model: model.id,
@@ -2323,8 +2626,8 @@ export async function compact(
 		}
 	}
 
-	if (!usedRemoteCompaction && nativeCompactionError !== undefined && !summaryOptions.remoteEndpoint) {
-		throw new NativeCompactionError(nativeCompactionError);
+	if (!usedRemoteCompaction && nativeCompactionFailure !== undefined && !summaryOptions.remoteEndpoint) {
+		throw new NativeCompactionError(nativeCompactionFailure.error, nativeCompactionFailure.transportRetried);
 	}
 	if (!usedRemoteCompaction && nativeSummary === undefined) await ensureExtraContext();
 
@@ -2345,22 +2648,33 @@ export async function compact(
 		const inputTokens = getCompactionV2PreserveData(preserveData)?.usedTokens ?? 0;
 		summary = formatRemoteCompactionSummary(inputTokens);
 	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
-		// Generate both summaries in parallel
-		const [historyResult, turnPrefixResult] = await Promise.all([
+		// Generate both summaries in parallel. The first failure aborts the other
+		// request with that failure as the reason, and compaction throws it only
+		// after both requests have stopped, so no summary request outlives the
+		// compaction that started it. The caller's signal, with its own reason,
+		// still reaches both requests.
+		const splitAbort = new AbortController();
+		const summarySignal = signal ? AbortSignal.any([signal, splitAbort.signal]) : splitAbort.signal;
+		const requests = [
 			messagesToSummarize.length > 0 || previousSummaryForCompaction
 				? generateSummary(
 						messagesToSummarize,
 						model,
 						reserveTokens,
 						apiKey,
-						signal,
+						summarySignal,
 						customInstructions,
 						previousSummaryForCompaction,
 						summaryOptions,
 					)
 				: Promise.resolve("No prior history."),
-			generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, signal, summaryOptions),
-		]);
+			generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, summaryOptions),
+		] as const;
+		const [historyResult, turnPrefixResult] = await Promise.all(requests).catch(async (error: unknown) => {
+			splitAbort.abort(error);
+			await Promise.allSettled(requests);
+			throw error;
+		});
 		// Merge into single summary
 		summary = `${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`;
 	} else if (messagesToSummarize.length > 0) {
@@ -2445,6 +2759,8 @@ async function generateTurnPrefixSummary(
 	signal?: AbortSignal,
 	options?: SummaryOptions,
 ): Promise<string> {
+	// Cancellation ends before any request: no turn prefix starts on an aborted signal.
+	if (signal?.aborted) throw new AIError.AbortError("Turn prefix summarization aborted", { cause: signal?.reason });
 	const maxTokens = Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS); // Smaller budget for turn prefix
 
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
@@ -2454,38 +2770,19 @@ async function generateTurnPrefixSummary(
 		resolveCatalogPolicy(model).classifierCotExtraction === true,
 	);
 	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-	const summarizationMessages = [
-		{
-			role: "user" as const,
-			content: [{ type: "text" as const, text: promptText }],
-			timestamp: Date.now(),
-		},
-	];
-
-	const response = await instrumentedCompleteSimple(
+	const response = await completeSummaryPrompt(
+		promptText,
 		model,
-		{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
-		{
-			maxTokens,
-			signal,
-			apiKey,
-			reasoning: resolveCompactionEffort(model, options?.thinkingLevel),
-			initiatorOverride: options?.initiatorOverride,
-			metadata: options?.metadata,
-			fetch: options?.fetch,
-			sessionId: options?.sessionId,
-			promptCacheKey: options?.promptCacheKey,
-			providerSessionState: options?.providerSessionState,
-			codexCompaction: localCodexCompaction(options),
-		},
-		{
-			telemetry: options?.telemetry,
-			oneshotKind: "compaction_turn_prefix",
-			completeImpl: options?.completeImpl,
-			retry: summaryOneshotRetry(options),
-		},
+		maxTokens,
+		apiKey,
+		signal,
+		options,
+		"compaction_turn_prefix",
 	);
 
+	if (response.stopReason === "aborted") {
+		throw new AIError.AbortError("Turn prefix summarization aborted", { cause: signal?.reason });
+	}
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Turn prefix summarization failed", response);
 	}
@@ -2493,8 +2790,7 @@ async function generateTurnPrefixSummary(
 		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
 	}
 
-	return response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
+	const summary = joinTextContent(response.content);
+	if (!summary.trim()) throw new Error("Turn prefix summarization failed: empty summary");
+	return summary;
 }

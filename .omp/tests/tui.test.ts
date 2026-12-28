@@ -125,7 +125,7 @@ setTerminalHeadless(false);
 				op: "start",
 				name,
 				bin: process.execPath,
-				args: ["--preload", preload, path.resolve(import.meta.dir, "../../packages/tui/examples/debug-demo.ts")],
+				args: ["--preload", preload, path.resolve(import.meta.dir, "../../packages/tui/examples/debug-demo.tsx")],
 				cols: 10,
 				rows: 3,
 			});
@@ -225,4 +225,26 @@ setTerminalHeadless(false);
 		expect(await execute({ op: "list" })).not.toContain(name);
 		expect(await sessionDirs(name)).toEqual([]);
 	}, 15_000);
+
+	it.skipIf(process.platform === "win32")(
+		"keeps one instance's terminals alive when another instance shuts down",
+		async () => {
+			const other = createTool({ cwd: path.resolve(import.meta.dir, "../.."), zod });
+			const name = `owned-${crypto.randomUUID()}`;
+			await execute({
+				op: "start",
+				name,
+				bin: "/bin/sh",
+				args: ["-c", 'while read -r line; do echo "pong:$line"; done'],
+				timeout: 0.2,
+			});
+			const listOther = await other.execute("regression", { op: "list" });
+			expect(listOther.content).toEqual([{ type: "text", text: "no sessions" }]);
+			other.onSession({ reason: "shutdown" });
+			await execute({ op: "send", name, text: "ping\\n", quiet: true });
+			await waitForScreen(name, "pong:ping");
+			expect(await execute({ op: "list" })).toContain(`${name}: /bin/sh`);
+		},
+		15_000,
+	);
 });

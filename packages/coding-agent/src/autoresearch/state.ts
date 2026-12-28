@@ -1,6 +1,6 @@
 import type { SessionEntry } from "../session/session-entries";
 import { inferMetricUnitFromName } from "./helpers";
-import { currentResults, findBaselineMetric, isBetter } from "@oh-my-pi/pi-tui/apps/autoresearch-data";
+import { currentResults, findBaselineMetric, isBetter } from "./results-data";
 import type { RunRow, SessionRow } from "./storage";
 import type {
 	AutoresearchControlEntryData,
@@ -8,13 +8,7 @@ import type {
 	ReconstructedControlState,
 	RuntimeStore,
 } from "./types";
-import type {
-	ExperimentResult,
-	ExperimentState,
-	MetricDef,
-	MetricDirection,
-	NumericMetricMap,
-} from "@oh-my-pi/pi-tui/tools/autoresearch";
+import type { ExperimentResult, ExperimentState, MetricDef, MetricDirection, NumericMetricMap } from "./tool-details";
 
 export function createExperimentState(): ExperimentState {
 	return {
@@ -53,27 +47,6 @@ export function createSessionRuntime(): AutoresearchRuntime {
 		runningExperiment: null,
 		state: createExperimentState(),
 		goal: null,
-	};
-}
-
-export function cloneExperimentState(state: ExperimentState): ExperimentState {
-	return {
-		...state,
-		results: state.results.map(cloneResult),
-		secondaryMetrics: state.secondaryMetrics.map(metric => ({ ...metric })),
-		scopePaths: [...state.scopePaths],
-		offLimits: [...state.offLimits],
-		constraints: [...state.constraints],
-	};
-}
-
-function cloneResult(result: ExperimentResult): ExperimentResult {
-	return {
-		...result,
-		metrics: { ...result.metrics },
-		asi: result.asi ? structuredClone(result.asi) : undefined,
-		modifiedPaths: [...result.modifiedPaths],
-		scopeDeviations: [...result.scopeDeviations],
 	};
 }
 

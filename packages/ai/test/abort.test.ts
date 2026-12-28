@@ -3,22 +3,14 @@ import { complete, stream } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, Model, OptionsForApi } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { e2eApiKey, resolveApiKey } from "./oauth";
+import { userMessage } from "./helpers/uai7";
 
 // Resolve OAuth tokens at module level (async, runs before tests)
-const [geminiCliToken, openaiCodexToken] = await Promise.all([
-	resolveApiKey("google-gemini-cli"),
-	resolveApiKey("openai-codex"),
-]);
+const openaiCodexToken = await resolveApiKey("openai-codex");
 
 async function testAbortSignal<TApi extends Api>(llm: Model<TApi>, options: OptionsForApi<TApi> = {}) {
 	const context: Context = {
-		messages: [
-			{
-				role: "user",
-				content: "What is 15 + 27? Think step by step. Then list 50 first names.",
-				timestamp: Date.now(),
-			},
-		],
+		messages: [userMessage("What is 15 + 27? Think step by step. Then list 50 first names.", Date.now())],
 	};
 
 	let abortFired = false;
@@ -42,11 +34,7 @@ async function testAbortSignal<TApi extends Api>(llm: Model<TApi>, options: Opti
 	expect(msg.content.length).toBeGreaterThan(0);
 
 	context.messages.push(msg);
-	context.messages.push({
-		role: "user",
-		content: "Please continue, but only generate 5 names.",
-		timestamp: Date.now(),
-	});
+	context.messages.push(userMessage("Please continue, but only generate 5 names.", Date.now()));
 
 	const followUp = await complete(llm, context, options);
 	expect(followUp.stopReason).toBe("stop");
@@ -54,160 +42,37 @@ async function testAbortSignal<TApi extends Api>(llm: Model<TApi>, options: Opti
 }
 
 async function testImmediateAbort<TApi extends Api>(llm: Model<TApi>, options: OptionsForApi<TApi> = {}) {
-	const controller = new AbortController();
-
-	controller.abort();
+	const signal = AbortSignal.abort();
 
 	const context: Context = {
-		messages: [{ role: "user", content: "Hello", timestamp: Date.now() }],
+		messages: [userMessage("Hello", Date.now())],
 	};
 
-	const response = await complete(llm, context, { ...options, signal: controller.signal });
+	const response = await complete(llm, context, { ...options, signal: signal });
 	expect(response.stopReason).toBe("aborted");
 }
 
-describe("AI Providers Abort Tests", () => {
-	describe.skipIf(!e2eApiKey("GEMINI_API_KEY"))("Google Provider Abort", () => {
-		const llm = getBundledModel("google", "gemini-2.5-flash");
-
-		it(
-			"should abort mid-stream",
-			async () => {
-				await testAbortSignal(llm, { thinking: { enabled: true } });
-			},
-			{ retry: 3 },
-		);
-
-		it(
-			"should handle immediate abort",
-			async () => {
-				await testImmediateAbort(llm, { thinking: { enabled: true } });
-			},
-			{ retry: 3 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("OPENAI_API_KEY"))("OpenAI Completions Provider Abort", () => {
-		const llm: Model<"openai-completions"> = {
-			...getBundledModel("openai", "gpt-4o-mini")!,
-			api: "openai-completions",
+describe("provider aborts", () => {
+	const cases = [
+		["GEMINI_API_KEY", "google", "gemini-2.5-flash", { thinking: { enabled: true } }],
+		["OPENAI_API_KEY", "openai", "gpt-4o-mini", {}, "openai-completions"],
+		["OPENAI_API_KEY", "openai", "gpt-5-mini"],
+		[
+			"ANTHROPIC_API_KEY",
+			"anthropic",
+			"claude-opus-4-5-20251101",
+			{ thinkingEnabled: true, thinkingBudgetTokens: 2048 },
+		],
+		["MISTRAL_API_KEY", "mistral", "devstral-medium-latest"],
+		[undefined, "openai-codex", "gpt-5.2-codex", { apiKey: openaiCodexToken }],
+	] as const;
+	for (const [env, provider, id, options, api] of cases) {
+		const available = env ? e2eApiKey(env) : openaiCodexToken;
+		const model = () => {
+			const bundled = getBundledModel(provider, id);
+			return api ? { ...bundled, api } : bundled;
 		};
-
-		it(
-			"should abort mid-stream",
-			async () => {
-				await testAbortSignal(llm);
-			},
-			{ retry: 3 },
-		);
-
-		it(
-			"should handle immediate abort",
-			async () => {
-				await testImmediateAbort(llm);
-			},
-			{ retry: 3 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("OPENAI_API_KEY"))("OpenAI Responses Provider Abort", () => {
-		const llm = getBundledModel("openai", "gpt-5-mini");
-
-		it(
-			"should abort mid-stream",
-			async () => {
-				await testAbortSignal(llm);
-			},
-			{ retry: 3 },
-		);
-
-		it(
-			"should handle immediate abort",
-			async () => {
-				await testImmediateAbort(llm);
-			},
-			{ retry: 3 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Anthropic Provider Abort", () => {
-		const llm = getBundledModel("anthropic", "claude-opus-4-5-20251101");
-
-		it(
-			"should abort mid-stream",
-			async () => {
-				await testAbortSignal(llm, { thinkingEnabled: true, thinkingBudgetTokens: 2048 });
-			},
-			{ retry: 3 },
-		);
-
-		it(
-			"should handle immediate abort",
-			async () => {
-				await testImmediateAbort(llm, { thinkingEnabled: true, thinkingBudgetTokens: 2048 });
-			},
-			{ retry: 3 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("MISTRAL_API_KEY"))("Mistral Provider Abort", () => {
-		const llm = getBundledModel("mistral", "devstral-medium-latest");
-
-		it(
-			"should abort mid-stream",
-			async () => {
-				await testAbortSignal(llm);
-			},
-			{ retry: 3 },
-		);
-
-		it(
-			"should handle immediate abort",
-			async () => {
-				await testImmediateAbort(llm);
-			},
-			{ retry: 3 },
-		);
-	});
-
-	// Google Gemini CLI / Antigravity share the same provider, so one test covers both
-	describe("Google Gemini CLI Provider Abort", () => {
-		it.skipIf(!geminiCliToken)(
-			"should abort mid-stream",
-			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await testAbortSignal(llm, { apiKey: geminiCliToken });
-			},
-			{ retry: 3 },
-		);
-
-		it.skipIf(!geminiCliToken)(
-			"should handle immediate abort",
-			async () => {
-				const llm = getBundledModel("google-gemini-cli", "gemini-2.5-flash");
-				await testImmediateAbort(llm, { apiKey: geminiCliToken });
-			},
-			{ retry: 3 },
-		);
-	});
-
-	describe("OpenAI Codex Provider Abort", () => {
-		it.skipIf(!openaiCodexToken)(
-			"should abort mid-stream",
-			async () => {
-				const llm = getBundledModel("openai-codex", "gpt-5.2-codex");
-				await testAbortSignal(llm, { apiKey: openaiCodexToken });
-			},
-			{ retry: 3 },
-		);
-
-		it.skipIf(!openaiCodexToken)(
-			"should handle immediate abort",
-			async () => {
-				const llm = getBundledModel("openai-codex", "gpt-5.2-codex");
-				await testImmediateAbort(llm, { apiKey: openaiCodexToken });
-			},
-			{ retry: 3 },
-		);
-	});
+		it.skipIf(!available)(`${id} aborts mid-stream`, () => testAbortSignal(model(), options), { retry: 3 });
+		it.skipIf(!available)(`${id} handles immediate abort`, () => testImmediateAbort(model(), options), { retry: 3 });
+	}
 });

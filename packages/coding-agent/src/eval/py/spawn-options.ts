@@ -16,16 +16,13 @@ import { dlopen, FFIType } from "bun:ffi";
  * which detaches the child from any inherited console. The Python kernel
  * runs user code that imports NumPy/pandas; those native extensions
  * (`numpy/_core/_multiarray_umath.pyd` + bundled OpenBLAS/SLEEF thread-pool
- * init) can deadlock inside `LoadLibraryExW` when no console is attached,
- * and a console-less child cannot receive SIGINT via
- * `GenerateConsoleCtrlEvent` (the recovery path the host relies on). See
- * issue #1960.
+ * init) can deadlock inside `LoadLibraryExW` when no console is attached.
+ * See issue #1960.
  *
  * So on Windows we hide only when the host itself has no console to share.
  * In any launch where a console is attached — even one with every stdio
  * stream redirected — the kernel inherits the parent's console, matching
- * `python.exe` invoked from `cmd.exe`, which keeps native imports and
- * SIGINT recovery working.
+ * `python.exe` invoked from `cmd.exe`, which keeps native imports working.
  *
  * Short-lived helper subprocesses elsewhere in the codebase (LSP probes,
  * git, plugin installs) keep `windowsHide: true` because they don't load
@@ -108,11 +105,6 @@ function probeWindowsConsoleWindow(): ConsoleProbeResult {
 	}
 	cachedWindowsConsoleProbe = { value };
 	return value;
-}
-
-/** Reset the cached Win32 probe result. Test-only; not part of the public surface. */
-export function __resetWindowsConsoleProbeCache(): void {
-	cachedWindowsConsoleProbe = undefined;
 }
 
 /**

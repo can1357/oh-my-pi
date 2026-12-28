@@ -19,7 +19,7 @@ import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
-import { cfgExaEnabled, cfgExaSearchDelayMs } from "../../settings";
+import { cfgExaEnabled, cfgExaSearchDelayMs, cfgExaSearchMode } from "../../settings";
 
 const EXA_API_URL = "https://api.exa.ai/search";
 const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
@@ -108,14 +108,11 @@ export function resetExaSearchThrottleForTest(): void {
 	exaSearchThrottle = Promise.resolve();
 }
 
-type ExaSearchType = "neural" | "fast" | "auto" | "deep";
-
-type ExaSearchParamType = ExaSearchType | "keyword";
-
 export interface ExaSearchParams {
 	query: string;
 	num_results?: number;
-	type?: ExaSearchParamType;
+	/** `lite` (default): low-latency search, highlights as snippets. `full`: `auto` with billed per-result summaries. */
+	mode?: "lite" | "full";
 	include_domains?: string[];
 	exclude_domains?: string[];
 	start_published_date?: string;
@@ -165,11 +162,10 @@ function parseOptionalField(section: string, label: string): string | null | und
 	return value.length > 0 ? value : null;
 }
 
-function parseTextField(section: string): string | null | undefined {
-	const match = section.match(/(?:^|\n)Text:\s*([\s\S]*)$/);
-	if (!match) return undefined;
-	const value = match[1].trim();
-	return value.length > 0 ? value : null;
+/** Author and date lines: the public MCP prints `N/A` when the value is absent. */
+function parseMetadataField(header: string, label: string): string | null | undefined {
+	const value = parseOptionalField(header, label);
+	return value === "N/A" ? null : value;
 }
 
 function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
@@ -191,17 +187,21 @@ function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
 
 	const sections = textBlocks
 		.join("\n\n")
-		.split(/\n{2,}(?=Title:\s*[^\n]*(?:\n(?:URL|Author|Published Date|Text):))/)
+		.split(/\n{2,}(?=Title:\s*[^\n]*\nURL:)/)
 		.map(section => section.trim())
 		.filter(section => section.startsWith("Title:"));
 
 	const results: ExaSearchResult[] = [];
 	for (const section of sections) {
-		const title = parseOptionalField(section, "Title");
-		const url = parseOptionalField(section, "URL");
-		const author = parseOptionalField(section, "Author");
-		const publishedDate = parseOptionalField(section, "Published Date");
-		const text = parseTextField(section);
+		// The body is `Highlights:` in the current public MCP format, `Text:` in the older one. Metadata
+		// lines precede it; page text inside it must not be read as metadata.
+		const body = /\n(?:Highlights|Text):\s*([\s\S]*)$/.exec(section);
+		const header = body ? section.slice(0, body.index) : section;
+		const title = parseOptionalField(header, "Title");
+		const url = parseOptionalField(header, "URL");
+		const author = parseMetadataField(header, "Author");
+		const publishedDate = parseMetadataField(header, "Published Date") ?? parseMetadataField(header, "Published");
+		const text = body?.[1].trim();
 
 		if (!title && !url && !text) continue;
 
@@ -210,18 +210,12 @@ function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
 			url: url ?? undefined,
 			author: author ?? undefined,
 			publishedDate: publishedDate ?? undefined,
-			text: text ?? undefined,
+			text: text || undefined,
 		});
 	}
 
 	if (results.length === 0) return null;
 	return { results };
-}
-
-export function normalizeSearchType(type: ExaSearchParamType | undefined): ExaSearchType {
-	if (!type) return "auto";
-	if (type === "keyword") return "fast";
-	return type;
 }
 
 /** Maximum number of per-result summaries to include in the synthesized answer. */
@@ -249,10 +243,9 @@ export function buildExaRequestBody(params: ExaSearchParams): Record<string, unk
 	const body: Record<string, unknown> = {
 		query: params.query,
 		numResults: params.num_results ?? 10,
-		type: normalizeSearchType(params.type),
-		contents: {
-			summary: { query: params.query },
-		},
+		...(params.mode === "full"
+			? { type: "auto", contents: { summary: { query: params.query } } }
+			: { type: "lite", contents: { highlights: { maxCharacters: MAX_EXA_SNIPPET_CHARS } } }),
 	};
 
 	if (params.include_domains?.length) {
@@ -421,7 +414,7 @@ export async function searchExa(params: ExaSearchParams): Promise<SearchResponse
 			sources.push({
 				title: result.title ?? result.url,
 				url: result.url,
-				snippet: (result.summary || result.text || result.highlights?.join(" ") || undefined)?.slice(
+				snippet: (result.highlights?.join(" ") || result.summary || result.text || undefined)?.slice(
 					0,
 					MAX_EXA_SNIPPET_CHARS,
 				),
@@ -475,6 +468,7 @@ export class ExaProvider extends SearchProvider {
 		return searchExa({
 			...directiveParams(parsed),
 			num_results: params.numSearchResults ?? params.limit,
+			mode: cfgExaSearchMode.get(settings),
 			signal: params.signal,
 			timeoutMs: params.timeoutMs,
 			authStorage: params.authStorage,

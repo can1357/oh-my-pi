@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { acquireBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
@@ -10,6 +10,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { pickTernBlock, type TernBlockEntry } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/blocks";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { isolateEnv } from "../helpers/Ucodingagen6";
 import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "./tern-fake-daemon";
 
 const PANE = 3;
@@ -20,6 +21,14 @@ const BLOCKS = [
 	{ block: 6, url: "https://docs.example/b", title: "Docs B", owner: PANE, shown: true, driven: true },
 	{ block: 7, url: "https://docs.example/c", title: "Docs C", owner: null, shown: true, driven: false },
 ];
+
+interface WindowOptions {
+	shown: boolean;
+	release?: FakeAnswer;
+	closed?: Set<number>;
+	/** Whether a `goto` commits its page; none ever finishes loading. */
+	arrives?: boolean;
+}
 
 let daemon: FakeDaemon | undefined;
 const opened: string[] = [];
@@ -35,9 +44,10 @@ afterEach(async () => {
  * open). `state` reports `shown`; `release` answers `release` (an older Tern:
  * `invalid`). Once `closed` holds a block, every op on it answers `not_found`.
  */
-async function startWindow(opts: { shown: boolean; release?: FakeAnswer; closed?: Set<number> }): Promise<FakeDaemon> {
+async function startWindow(opts: WindowOptions): Promise<FakeDaemon> {
 	let seq = 0;
 	let pip = false;
+	let going: string | undefined;
 	daemon = await startFakeDaemon((op): FakeAnswer => {
 		if (typeof op.block === "number" && opts.closed?.has(op.block)) {
 			return { error: { kind: "not_found", message: `no browser block ${op.block} in this window` } };
@@ -51,23 +61,23 @@ async function startWindow(opts: { shown: boolean; release?: FakeAnswer; closed?
 			case "open":
 				pip = true;
 				return { ok: { block: 9, url: "about:blank" } };
+			case "goto":
+				going = String(op.url);
+				return { ok: {} };
 			case "events": {
+				if (going !== undefined) {
+					const committed = opts.arrives ? [{ seq: ++seq + 40, type: "committed", url: going }] : [];
+					opts.arrives = false;
+					return { ok: { events: committed, next: seq + 40, dropped: 0 } };
+				}
 				// A PiP's initial about:blank load; an adopted block's old events are skipped by `next`.
 				const events = op.after === 0 && op.block === 9 ? [{ seq: ++seq, type: "loaded", url: "about:blank" }] : [];
 				return { ok: { events, next: seq + (op.block === 9 ? 0 : 40), dropped: 0 } };
 			}
 			case "state": {
-				const block = BLOCKS.find(entry => entry.block === op.block);
-				return {
-					ok: {
-						url: block?.url ?? "about:blank",
-						title: block?.title ?? "",
-						loading: false,
-						shown: opts.shown,
-						width: 800,
-						height: 600,
-					},
-				};
+				const { url = "about:blank", title = "" } = BLOCKS.find(entry => entry.block === op.block) ?? {};
+				const loading = going !== undefined;
+				return { ok: { url: going ?? url, title, loading, shown: opts.shown, width: 800, height: 600 } };
 			}
 			case "eval":
 				// The kit's `frames`: no child frames.
@@ -81,12 +91,19 @@ async function startWindow(opts: { shown: boolean; release?: FakeAnswer; closed?
 	return daemon;
 }
 
-async function ternBrowser(fake: FakeDaemon) {
-	return await acquireBrowser({ kind: "tern", socketPath: fake.socketPath, pane: PANE }, { cwd: "/tmp" });
+/** Starts {@link startWindow} and acquires a Tern browser on it. */
+async function ternBrowser(opts: WindowOptions) {
+	const fake = await startWindow(opts);
+	const browser = await acquireBrowser({ kind: "tern", socketPath: fake.socketPath, pane: PANE }, { cwd: "/tmp" });
+	return { fake, browser };
 }
 
 function opsFor(fake: FakeDaemon, block: number): string[] {
 	return fake.requests.filter(request => request.op.block === block).map(request => String(request.op.op));
+}
+
+function ternSession(settings = Settings.isolated()): ToolSession {
+	return { cwd: "/tmp", hasUI: false, getSessionFile: () => null, getSessionSpawns: () => null, settings };
 }
 
 function entry(block: number, fields: Partial<TernBlockEntry>): TernBlockEntry {
@@ -121,8 +138,7 @@ describe("pickTernBlock", () => {
 
 describe("Tern block adoption", () => {
 	it("drives the matching block without opening one, and releases it on close without closing it", async () => {
-		const fake = await startWindow({ shown: true });
-		const browser = await ternBrowser(fake);
+		const { fake, browser } = await ternBrowser({ shown: true });
 		opened.push("adopt-release");
 		const { tab } = await acquireTab("adopt-release", browser, { target: "docs", timeoutMs: 5_000 });
 		expect(tab.targetId).toBe("7");
@@ -132,18 +148,16 @@ describe("Tern block adoption", () => {
 		expect(ops).not.toContain("open");
 		expect(ops).not.toContain("close");
 		// Only the options the caller gave: no dialog policy, no viewport.
-		expect(opsFor(fake, 7)).not.toContain("dialogs");
-		expect(opsFor(fake, 7)).not.toContain("viewport");
-		expect(opsFor(fake, 7)).toContain("scripts");
-		expect(opsFor(fake, 7).at(-1)).toBe("release");
+		const blockOps = opsFor(fake, 7);
+		expect(blockOps).not.toContain("dialogs");
+		expect(blockOps).not.toContain("viewport");
+		expect(blockOps).toContain("scripts");
+		expect(blockOps.at(-1)).toBe("release");
 	});
 
 	it("clears its scripts instead on a Tern without release", async () => {
-		const fake = await startWindow({
-			shown: true,
-			release: { error: { kind: "invalid", message: 'unknown web call "release"' } },
-		});
-		const browser = await ternBrowser(fake);
+		const release = { error: { kind: "invalid", message: 'unknown web call "release"' } } as const;
+		const { fake, browser } = await ternBrowser({ shown: true, release });
 		opened.push("adopt-old");
 		await acquireTab("adopt-old", browser, { target: "6", timeoutMs: 5_000 });
 		await releaseTab("adopt-old", { kill: false });
@@ -154,18 +168,11 @@ describe("Tern block adoption", () => {
 
 	it("closes a tab whose block the window no longer has and says how to reopen it", async () => {
 		const closed = new Set<number>();
-		const fake = await startWindow({ shown: true, closed });
-		const browser = await ternBrowser(fake);
+		const { browser } = await ternBrowser({ shown: true, closed });
 		opened.push("pip-gone");
 		await acquireTab("pip-gone", browser, { timeoutMs: 5_000 });
 		closed.add(9);
-		const session: ToolSession = {
-			cwd: "/tmp",
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => null,
-			settings: Settings.isolated(),
-		};
+		const session = ternSession();
 		const failure = await runInTab("pip-gone", {
 			code: "return await tab.title();",
 			timeoutMs: 5_000,
@@ -182,8 +189,7 @@ describe("Tern block adoption", () => {
 	});
 
 	it("fails a target no block matches, listing the window's blocks, and touches none", async () => {
-		const fake = await startWindow({ shown: true });
-		const browser = await ternBrowser(fake);
+		const { fake, browser } = await ternBrowser({ shown: true });
 		const failure = await acquireTab("adopt-none", browser, { target: "nowhere", timeoutMs: 5_000 }).catch(
 			(error: unknown) => error,
 		);
@@ -195,34 +201,47 @@ describe("Tern block adoption", () => {
 	});
 });
 
-describe("Tern open result", () => {
-	// PI_TERMINAL_OWNER_PID: a test run from an interactive omp's bash tool inherits that omp's claim on the pane.
-	const envKeys = ["TERN_PANE_SOCKET", "TERN_PANE", "PI_BROWSER_TERN", "PI_TERMINAL_OWNER_PID"];
-	let savedEnv: Map<string, string | undefined>;
+describe("Tern open of a page that never finishes loading", () => {
+	const url = "https://slow.example/page?sig=marker";
 
-	beforeEach(() => {
-		savedEnv = new Map(envKeys.map(key => [key, process.env[key]]));
-	});
-
-	afterEach(() => {
-		for (const [key, value] of savedEnv) {
-			if (value === undefined) delete process.env[key];
-			else process.env[key] = value;
+	it.each([
+		["a new PiP", undefined, "close"],
+		["an adopted block", "docs", "release"],
+	])("keeps the tab of %s once the page arrived, and only then", async (_case, target, undo) => {
+		for (const arrives of [true, false]) {
+			const { fake, browser } = await ternBrowser({ shown: true, arrives });
+			opened.push("slow");
+			const failure = await acquireTab("slow", browser, { url, target, timeoutMs: 1_000 }).catch(String);
+			expect(getTabsMapForTest().has("slow")).toBe(arrives);
+			expect(fake.requests.some(request => request.op.op === undo)).toBe(!arrives);
+			if (arrives) {
+				expect(failure).toContain('https://slow.example/page arrived, but the wait for "load" did not finish');
+				expect(failure).toContain('reach it with browser.tab("slow")');
+				expect(failure).not.toContain("marker");
+			}
+			await releaseTab("slow", { kill: false });
+			await fake.close();
 		}
 	});
+
+	it("opens a PiP at about:blank without a goto, which a Tern web view would never load", async () => {
+		const { fake, browser } = await ternBrowser({ shown: true });
+		opened.push("blank");
+		await acquireTab("blank", browser, { url: "about:blank", timeoutMs: 1_000 });
+		expect(fake.requests.map(request => request.op.op)).not.toContain("goto");
+	});
+});
+
+describe("Tern open result", () => {
+	// PI_TERMINAL_OWNER_PID: a test run from an interactive omp's bash tool inherits that omp's claim on the pane.
+	isolateEnv(["TERN_PANE_SOCKET", "TERN_PANE", "PI_BROWSER_TERN", "PI_TERMINAL_OWNER_PID"]);
 
 	async function open(fake: FakeDaemon, name: string, target?: string): Promise<string> {
 		process.env.TERN_PANE_SOCKET = fake.socketPath;
 		process.env.TERN_PANE = String(PANE);
-		delete process.env.PI_BROWSER_TERN;
-		delete process.env.PI_TERMINAL_OWNER_PID;
-		const session: ToolSession = {
-			cwd: "/tmp",
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => null,
-			settings: Settings.isolated({ "browser.enabled": true, "browser.relay": false, "tools.maxTimeout": 0 }),
-		};
+		const session = ternSession(
+			Settings.isolated({ "browser.enabled": true, "browser.relay": false, "tools.maxTimeout": 0 }),
+		);
 		opened.push(name);
 		const result = await createBrowserPrelude(session).invoke(
 			{ action: "open", name, timeout: 5, ...(target ? { target } : {}) },

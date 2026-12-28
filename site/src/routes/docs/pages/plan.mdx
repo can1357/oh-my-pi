@@ -1,0 +1,133 @@
+---
+group: Using omp
+slug: plan
+title: Plan mode
+lede: Explore a change without modifying files, review and annotate the plan, and choose how to hand it off for implementation.
+---
+
+Plan mode separates deciding **what** to build from editing code. Use it for cross-file refactors, unfamiliar codebases, migrations with ordering constraints, or any design you want to review before changes touch disk. During planning, omp inspects your project read-only and writes a Markdown plan as a session artifact; leaving without approval changes nothing in your working tree.
+
+For a small, obvious edit, skip plan mode and use a normal turn. If you want a strong model to plan and then hand off automatically to a faster model without a human review screen, use [Prewalk](/docs/prewalk) instead.
+
+Start plan mode with your goal and constraints:
+
+```text
+/plan Replace the in-memory job queue with Postgres. Preserve the public API, include a rollback path, and call out every migration step.
+```
+
+You can also run bare `/plan` or press `Alt+Shift+P` to enter plan mode before typing your request. The status line displays **Plan**, omp switches to your `plan` model role if configured, and the next turn investigates and drafts rather than edits.
+
+## From request to reviewed plan
+
+1. **Describe the outcome and constraints.** State non-negotiable behavior, key files, and how you will verify success.
+2. **Let omp investigate.** It reads code, runs read-only checks, and drafts a structured Markdown plan.
+3. **Review the draft.** When the plan is ready, omp opens the fullscreen **Plan Review** screen. If `completion.notify` is `on` (the default), omp also notifies you that a plan is ready for approval. Automatic compaction pauses during plan review so it never interrupts you.
+4. **Annotate, edit, or approve.** Add comments on specific sections or lines to refine the plan, edit the Markdown directly, or approve it to start implementation.
+
+You can reopen the latest draft at any time while in plan mode with `/plan-review`.
+
+## Review and approve the plan
+
+Your approval choice controls how much planning context carries into implementation. It does not alter the approved plan itself.
+
+| Choice | What happens | Use it when… |
+| --- | --- | --- |
+| **Approve and execute** | Exits plan mode, starts a fresh session, and hands only the approved plan to the execution model. | The plan is self-contained and you want maximum context room for implementation. |
+| **Approve and compact context** | Exits plan mode, compacts the planning discussion into a summary focused on the plan, and implements in the current session. | Some exploration details matter, but the full transcript would be noisy or expensive. |
+| **Approve and keep context** | Exits plan mode and implements in the current session with the full planning transcript intact. Shows approximate context usage for the execution model. | Decisions depend on nuance from the discussion that is not in the plan text. |
+| **Refine plan** | Sends your comments and annotations back for another planning turn. Nothing executes. | The approach, scope, or ordering needs another pass. |
+| **Save** | Prompts for a file path, writes the current plan (including edits made in review) to disk, and keeps Plan Review open. | You want a durable copy of the plan on disk before deciding what to do next. |
+
+**Approve and keep context** is disabled only when the conversation already exceeds 95% of the execution model's context window; pick **Approve and compact context** or **Approve and execute** instead.
+
+Approval begins implementation immediately. If the session does not yet have a name, omp names it from the plan title; a name you set yourself is preserved.
+
+### Choose the implementation model
+
+When at least two configured role models are available, Plan Review displays a **continue with** model selector (starting on `default`). Press `Left`/`Right` while actions are focused—or click the model menu in Tern—to pick which role executes the plan. If only one role resolves, the selector is hidden and omp restores the model that was active before plan mode.
+
+## Annotate, comment, and edit in Plan Review
+
+You can give targeted feedback directly on the plan instead of summarizing line numbers in chat. As soon as you add at least one comment or annotation, the primary action switches to **Refine plan** so pressing `Enter` sends all of your notes back together.
+
+- **In a plain terminal**: Focus a section in the Contents sidebar or a line in the plan body and press `a` to add a note, or `e` to edit an existing note.
+- **In [Tern](/docs/tern)**: Double-click the plan document to edit Markdown inline, or select any text to attach a margin comment.
+
+| Control | What it does |
+| --- | --- |
+| `Up`/`Down`, `Enter` | Move through items and confirm the highlighted choice. |
+| `Tab` / `Shift+Tab` | Move focus among the Contents sidebar, plan body, and actions. |
+| `Left` / `Right` | Change the **continue with** execution model (when actions are focused) or move between Contents and body. |
+| `PageUp` / `PageDown`, `Shift+Up` / `Shift+Down` | Scroll through a long plan. |
+| `a` | Add an annotation on the focused section or visible plan line. |
+| `e` | Edit or delete an existing annotation (saving an empty note deletes it). |
+| `d` or `Delete` | Remove the selected section in the Contents sidebar. |
+| `u` | Undo the most recent section deletion or annotation change. |
+| `c` | Copy the current plan to the clipboard. |
+| `Ctrl+G` | Open the plan in `$VISUAL` or `$EDITOR` (uses your `app.editor.external` binding). |
+| `Escape` | Dismiss Plan Review without approving or leaving plan mode. |
+
+The Contents sidebar appears when the plan has at least two headings (and hides in Tern while inline comments are shown in the margin). Section edits, external-editor changes, and annotations are retained when you press `Escape` and reopen with `/plan-review`.
+
+If you want to refine the plan with a normal chat message instead of annotations, press `Escape` to close Plan Review and type your follow-up in the composer:
+
+```text
+Keep the database schema, but revise the rollout so old and new workers can run together for one deploy.
+```
+
+## Pause, resume, or leave
+
+`/plan` is a stateful toggle:
+
+1. While plan mode is active, run `/plan` again to pause it. If a draft exists, omp asks for confirmation. The status line changes to **Plan paused**, normal tools and your previous model are restored, and nothing executes.
+2. While paused, run `/plan <follow-up>` to re-enter plan mode and submit that follow-up immediately.
+3. While paused, run bare `/plan` once more to turn plan mode completely off and clear the paused state.
+
+Plan mode cannot run at the same time as [Goal mode](/docs/goal) or [Vibe mode](/docs/vibe). Exit the active or paused mode before switching.
+
+## Configure the planner and autosave
+
+Plan mode is enabled by default and off at startup. On entry, omp temporarily switches to your `modelRoles.plan` model (including its configured thinking level) and restores your previous model on exit unless you pick an execution role in Plan Review.
+
+```yaml
+plan:
+  enabled: true
+  defaultOnStartup: false
+  autosave: true
+  autosaveDir: .omp/plans
+
+modelRoles:
+  plan: anthropic/claude-opus-4-5:high
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `plan.enabled` | `true` | Enables `/plan` and plan mode. |
+| `plan.defaultOnStartup` | `false` | Starts every new interactive session in plan mode (resumed sessions are untouched). |
+| `plan.autosave` | `false` | Automatically writes approved plans to disk when plan mode completes. |
+| `plan.autosaveDir` | unset (`<project>/.omp/plans/`) | Directory for autosaved plans. Supports `~`, absolute, and project-relative paths. |
+| `modelRoles.plan` | unset | Model and optional thinking level used while planning. Unset keeps the current model. |
+| `completion.notify` | `on` | Sends a notification when a turn finishes or a plan is ready for approval. |
+
+From the shell, `omp --plan <model-id>` or `PI_PLAN_MODEL=<model-id>` selects the `plan` role model for that launch without entering plan mode. For headless automation that plans and executes without a review screen, use `omp --plan-yolo` (see [Headless & CI](/docs/headless)).
+
+## Limits and troubleshooting
+
+> **Note:** Planning is read-only for omp, not for you. Local `!` shell commands you run yourself can still modify files.
+
+| Symptom | Fix |
+| --- | --- |
+| **Plan mode is disabled** | Set `plan.enabled: true` in `/settings` or `config.yml`, then run `/plan`. |
+| **Exit goal mode first** or **Exit vibe mode first** | Finish or drop the conflicting mode first. A paused plan must also be fully cleared before entering Goal mode. |
+| **No plan to review yet** | Wait for the planning turn to produce a draft, then run `/plan-review`. |
+| **Approve and keep context** is dimmed | Conversation usage is above 95% of the execution model's window. Choose compact or fresh execution. |
+| Compaction was cancelled after approval | The plan stays approved without starting execution. Send a message to continue from the approved plan. |
+| `Ctrl+G` does not open an editor | Set `$VISUAL` or `$EDITOR` in your environment, or use inline annotations and chat follow-ups. |
+| `plan.defaultOnStartup` did not trigger in `-p` or JSON mode | Startup plan mode is interactive-only because headless runs have no review UI. Use `--plan-yolo` for unattended plan-then-execute. |
+
+## Related
+
+- [Using omp](/docs/using): everyday interactive workflow, steering, and approvals.
+- [Prewalk](/docs/prewalk): automatic plan-to-build model handoff without a review pause.
+- [Goals & loops](/docs/goal): autonomous multi-turn work once you know what you want built.
+- [Code review](/docs/review): review diffs, pull requests, and plans.

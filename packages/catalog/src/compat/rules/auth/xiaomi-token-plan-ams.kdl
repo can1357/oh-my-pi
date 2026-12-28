@@ -1,5 +1,6 @@
 auth "xiaomi-token-plan-ams" {
 	name "Xiaomi Token Plan (Europe)"
+	logo "xiaomi"
 	login "api-key" {
 		auth-url "https://platform.xiaomimimo.com/console/plan-manage"
 		instructions "Copy your token-plan API key for the Europe region"

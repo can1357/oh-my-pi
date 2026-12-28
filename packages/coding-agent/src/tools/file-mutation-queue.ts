@@ -3,57 +3,33 @@ import * as path from "node:path";
 
 const fileMutationQueues = new Map<string, Promise<void>>();
 
+/** The path with its nearest existing ancestor's symlinks resolved, so aliases of one file share a queue. */
 function getMutationQueueKey(filePath: string): string {
 	const resolvedPath = path.resolve(filePath);
-	try {
-		return fs.realpathSync.native(resolvedPath);
-	} catch {
-		let current = resolvedPath;
-		const segments: string[] = [];
-		while (true) {
-			const parent = path.dirname(current);
-			if (parent === current) {
-				break;
-			}
-			segments.unshift(path.basename(current));
-			try {
-				const realParent = fs.realpathSync.native(parent);
-				return path.join(realParent, ...segments);
-			} catch {
-				current = parent;
-			}
-		}
-		return resolvedPath;
+	for (let current = resolvedPath; path.dirname(current) !== current; current = path.dirname(current)) {
+		try {
+			return path.join(fs.realpathSync.native(current), path.relative(current, resolvedPath));
+		} catch {}
 	}
+	return resolvedPath;
 }
 
 /**
- * Serialize file mutation operations targeting the same file across extensions.
- * Operations for different files still run in parallel.
- *
- * Note: Built-in `edit` and `write` tools in oh-my-pi do not take this queue;
- * this serializes custom tools and extensions against each other.
+ * Serialize file mutation operations targeting the same file across extensions; different files still run in
+ * parallel. Built-in `edit` and `write` do not take this queue: it serializes custom tools and extensions.
  */
 export async function withFileMutationQueue<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
 	const key = getMutationQueueKey(filePath);
-	const currentQueue = fileMutationQueues.get(key) ?? Promise.resolve();
-	const { promise: nextQueue, resolve: releaseNext } = Promise.withResolvers<void>();
-	const chainedQueue = currentQueue.then(
-		() => nextQueue,
-		() => nextQueue,
-	);
-	fileMutationQueues.set(key, chainedQueue);
-	try {
-		await currentQueue;
-	} catch {
-		// Ignore previous queue failure so subsequent mutations can still run.
-	}
+	const previous = fileMutationQueues.get(key);
+	const { promise: released, resolve: release } = Promise.withResolvers<void>();
+	// Every queued link resolves (never rejects), so a failed mutation does not block later ones.
+	const chained = previous ? previous.then(() => released) : released;
+	fileMutationQueues.set(key, chained);
+	await previous;
 	try {
 		return await fn();
 	} finally {
-		releaseNext();
-		if (fileMutationQueues.get(key) === chainedQueue) {
-			fileMutationQueues.delete(key);
-		}
+		release();
+		if (fileMutationQueues.get(key) === chained) fileMutationQueues.delete(key);
 	}
 }

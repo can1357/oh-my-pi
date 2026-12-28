@@ -1,166 +1,93 @@
 import { describe, expect, it, vi } from "bun:test";
-import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { buildNamedToolChoice } from "@oh-my-pi/pi-coding-agent/utils/tool-choice";
+import { stubTool, useSessionHarness } from "../helpers/agent-session-9";
+import { tuiSlash } from "../helpers/codingagen-29";
 
-function createRuntimeHarness(overrides?: { setForcedToolChoice?: (toolName: string) => void }) {
-	const setForcedToolChoice = vi.fn(overrides?.setForcedToolChoice ?? ((_toolName: string) => {}));
-	const setText = vi.fn();
-	const showStatus = vi.fn();
-	const showError = vi.fn();
+const harness = (setForcedToolChoice = vi.fn((_toolName: string) => {})) =>
+	tuiSlash({ session: { setForcedToolChoice } as unknown, setForcedToolChoice });
 
-	const ctx = {
-		editor: { setText } as unknown as InteractiveModeContext["editor"],
-		session: { setForcedToolChoice } as unknown as InteractiveModeContext["session"],
-		showStatus,
-		showError,
-	} as unknown as InteractiveModeContext;
-
-	return {
-		runtime: {
-			ctx,
-		},
-		setForcedToolChoice,
-		setText,
-		showStatus,
-		showError,
-	};
-}
+const sessions = useSessionHarness();
 
 describe("/force slash command", () => {
-	it("forces the next round tool with colon syntax", async () => {
-		const harness = createRuntimeHarness();
-
-		const handled = await executeBuiltinSlashCommand("/force:write", harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.setForcedToolChoice).toHaveBeenCalledWith("write");
-		expect(harness.showStatus).toHaveBeenCalledWith("Next turn forced to use write.");
-		expect(harness.showError).not.toHaveBeenCalled();
-		expect(harness.setText).toHaveBeenCalledWith("");
+	it.each([
+		["/force:write", true],
+		["/force:write fix the tests", "fix the tests"],
+		["/force write", true],
+		["/force write fix the tests", "fix the tests"],
+	])("forces the next turn's tool for %j and returns the remaining prompt", async (input, result) => {
+		const h = harness();
+		expect(await h.run(input)).toBe(result);
+		expect(h.setForcedToolChoice).toHaveBeenCalledWith("write");
+		expect(h.showStatus).toHaveBeenCalledWith("Next turn forced to use write.");
+		expect(h.showError).not.toHaveBeenCalled();
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 
-	it("shows usage when tool name is missing", async () => {
-		const harness = createRuntimeHarness();
-
-		const handled = await executeBuiltinSlashCommand("/force", harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.setForcedToolChoice).not.toHaveBeenCalled();
-		expect(harness.showError).toHaveBeenCalledWith("Usage: /force:<tool-name> [prompt]");
-		expect(harness.setText).toHaveBeenCalledWith("");
-	});
-
-	it("returns remaining prompt text when provided after tool name", async () => {
-		const harness = createRuntimeHarness();
-
-		const result = await executeBuiltinSlashCommand("/force:write fix the tests", harness.runtime);
-
-		expect(result).toBe("fix the tests");
-		expect(harness.setForcedToolChoice).toHaveBeenCalledWith("write");
-		expect(harness.showStatus).toHaveBeenCalledWith("Next turn forced to use write.");
-		expect(harness.showError).not.toHaveBeenCalled();
-		expect(harness.setText).toHaveBeenCalledWith("");
-	});
-
-	it("forces tool with space syntax", async () => {
-		const harness = createRuntimeHarness();
-
-		const result = await executeBuiltinSlashCommand("/force write", harness.runtime);
-
-		expect(result).toBe(true);
-		expect(harness.setForcedToolChoice).toHaveBeenCalledWith("write");
-	});
-
-	it("returns remaining prompt with space syntax", async () => {
-		const harness = createRuntimeHarness();
-
-		const result = await executeBuiltinSlashCommand("/force write fix the tests", harness.runtime);
-
-		expect(result).toBe("fix the tests");
-		expect(harness.setForcedToolChoice).toHaveBeenCalledWith("write");
+	it("shows usage when the tool name is missing", async () => {
+		const h = harness();
+		expect(await h.run("/force")).toBe(true);
+		expect(h.setForcedToolChoice).not.toHaveBeenCalled();
+		expect(h.showError).toHaveBeenCalledWith("Usage: /force:<tool-name> [prompt]");
 	});
 
 	it("surfaces session validation errors", async () => {
-		const harness = createRuntimeHarness({
-			setForcedToolChoice: () => {
+		const h = harness(
+			vi.fn(() => {
 				throw new Error('Tool "write" is not currently active.');
-			},
-		});
-
-		const handled = await executeBuiltinSlashCommand("/force:write", harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.showError).toHaveBeenCalledWith('Tool "write" is not currently active.');
-		expect(harness.showStatus).not.toHaveBeenCalled();
-		expect(harness.setText).toHaveBeenCalledWith("");
+			}),
+		);
+		expect(await h.run("/force:write")).toBe(true);
+		expect(h.showError).toHaveBeenCalledWith('Tool "write" is not currently active.');
+		expect(h.showStatus).not.toHaveBeenCalled();
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 
-	it("builds a named Ollama choice for local forced tools", () => {
-		const model = buildModel({
-			id: "ggml-org/gemma-3-1b-it/GGUF",
-			name: "Gemma 3 1B",
-			api: "ollama-chat",
-			provider: "ollama",
-			baseUrl: "http://127.0.0.1:11434",
+	it.each([
+		getBundledModel("anthropic", "claude-opus-5-5")!,
+		getBundledModel("amazon-bedrock", "global.anthropic.claude-sonnet-5-5")!,
+	])("rejects /force on $provider/$id without pinning the next turn", async model => {
+		const read = stubTool("read");
+		const { session } = sessions.create({ model, tools: [read], toolRegistry: new Map([[read.name, read]]) });
+		const h = tuiSlash({ session });
+
+		expect(await h.run("/force:read")).toBe(true);
+		expect(h.showError).toHaveBeenCalledWith(expect.stringContaining("does not support forcing a specific tool"));
+		expect(h.showStatus).not.toHaveBeenCalled();
+		expect(session.nextToolChoiceDirective()).toBeUndefined();
+	});
+
+	const spec = (api: "ollama-chat" | "openrouter", id: string, compat?: { supportsToolChoice: boolean }) =>
+		buildModel({
+			id,
+			name: "Test model",
+			api,
+			provider: api === "openrouter" ? "openrouter" : "ollama",
+			baseUrl: api === "openrouter" ? "https://openrouter.ai/api/v1" : "http://127.0.0.1:11434",
 			reasoning: false,
 			input: ["text"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: 32_768,
 			maxTokens: 8_192,
-		}) satisfies Model<"ollama-chat">;
+			compat,
+		});
 
-		expect(buildNamedToolChoice("write", model)).toEqual({ type: "function", name: "write" });
-	});
-
-	it("builds a named function choice for OpenRouter models", () => {
-		// OpenRouter used to be modelled as openai-completions and got this choice; since
-		// it became its own api, /force refused every OpenRouter model.
-		const model = buildModel({
-			id: "openai/gpt-5",
-			name: "GPT-5 (OpenRouter)",
-			api: "openrouter",
-			provider: "openrouter",
-			baseUrl: "https://openrouter.ai/api/v1",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400_000,
-			maxTokens: 128_000,
-		}) satisfies Model<"openrouter">;
-
-		expect(buildNamedToolChoice("write", model)).toEqual({ type: "function", name: "write" });
-	});
-
-	it("does not report a forced choice for an OpenRouter model that drops it", () => {
-		// supportsToolChoice: false makes both OpenAI transports drop tool_choice, so a
-		// named choice here would let /force claim a force that never reaches the wire.
-		const model = buildModel({
-			id: "amazon/nova-lite-v1",
-			name: "Nova Lite (OpenRouter)",
-			api: "openrouter",
-			provider: "openrouter",
-			baseUrl: "https://openrouter.ai/api/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 300_000,
-			maxTokens: 5_120,
-			compat: { supportsToolChoice: false },
-		}) satisfies Model<"openrouter">;
-
-		expect(buildNamedToolChoice("write", model)).toBeUndefined();
-	});
-
-	it("reports forcing as unsupported on hosts that only accept auto tool_choice", () => {
-		// api.meta.ai rejects every tool_choice except "auto", so the provider rules omit
-		// the field; a named force would be dropped on the wire instead of honored.
-		for (const provider of ["meta", "muse-code"]) {
-			const model = buildModel(seedModels<"openai-responses">(provider)[0]!);
-			expect(buildNamedToolChoice("write", model)).toBeUndefined();
-		}
+	it.each([
+		["a local Ollama model", spec("ollama-chat", "ggml-org/gemma-3-1b-it/GGUF"), { type: "function", name: "write" }],
+		// OpenRouter became its own api; /force used to refuse every OpenRouter model.
+		["an OpenRouter model", spec("openrouter", "openai/gpt-5"), { type: "function", name: "write" }],
+		// supportsToolChoice: false drops tool_choice on the wire, so a named choice would claim a force that never lands.
+		[
+			"an OpenRouter model that drops tool_choice",
+			spec("openrouter", "amazon/nova-lite-v1", { supportsToolChoice: false }),
+			undefined,
+		],
+		// api.meta.ai rejects every tool_choice except "auto".
+		["a meta host", buildModel(seedModels<"openai-responses">("meta")[0]!), undefined],
+		["a muse-code host", buildModel(seedModels<"openai-responses">("muse-code")[0]!), undefined],
+	] as const)("builds the named choice for %s", (_case, model, expected) => {
+		expect(buildNamedToolChoice("write", model)).toEqual(expected);
 	});
 });

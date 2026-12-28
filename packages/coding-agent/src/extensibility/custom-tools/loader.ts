@@ -12,12 +12,13 @@ import * as zod from "@oh-my-pi/omptype/zod";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import { toolCapability } from "../../capability/tool";
+import type { EffectiveExtensionRoots } from "../../capability/types";
 import { type CustomTool, loadCapability } from "../../discovery";
 import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
 import type { HookUIContext } from "../../extensibility/hooks/types";
 import { getAllPluginToolPaths } from "../../extensibility/plugins/loader";
-import { loadLegacyPiModule } from "../plugins/legacy-pi-compat";
+import { loadLegacyPiModule, shareLegacyPiModule } from "../plugins/legacy-pi-compat";
 import { getCodingAgentApi } from "../host-api";
 import * as typebox from "../legacy-typebox";
 import { createNoOpUIContext, resolvePath, withHostGuard } from "../utils";
@@ -67,13 +68,17 @@ function customToolFactoryOf(module: { default?: unknown }): CustomToolFactory |
 }
 
 /**
- * Load a single tool module through the host-package loader.
+ * Load a single tool module through the host-package loader. A tool module and its helpers are
+ * evaluated once per process and shared, as with a native import; each session still calls the
+ * factory with its own API. `reload` evaluates them again and shares the result; a version that does
+ * not load is reported and the one shared before stays in use.
  */
 async function loadTool(
 	toolPath: string,
 	cwd: string,
 	sharedApi: CustomToolAPI,
-	source?: { provider: string; providerName: string; level: "user" | "project" },
+	source: { provider: string; providerName: string; level: "user" | "project" } | undefined,
+	reload: boolean,
 ): Promise<LoadToolResult> {
 	const resolvedPath = resolvePath(toolPath, cwd);
 
@@ -91,11 +96,26 @@ async function loadTool(
 		};
 	}
 
+	if (reload) {
+		const reloaded = await instantiateTool(toolPath, resolvedPath, sharedApi, source, true);
+		if (reloaded.errors.length === 0) return reloaded;
+		const kept = await instantiateTool(toolPath, resolvedPath, sharedApi, source, false);
+		return { tools: kept.tools, errors: reloaded.errors };
+	}
+	return instantiateTool(toolPath, resolvedPath, sharedApi, source, false);
+}
+
+async function instantiateTool(
+	toolPath: string,
+	resolvedPath: string,
+	sharedApi: CustomToolAPI,
+	source: { provider: string; providerName: string; level: "user" | "project" } | undefined,
+	reload: boolean,
+): Promise<LoadToolResult> {
 	try {
-		// `reload: false`: a tool module and its helpers are evaluated once per
-		// process and shared, as with a native import; each session still calls
-		// the factory with its own API.
-		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath, { reload: false }))) as {
+		const module = (await logger.time("module", () =>
+			withHostGuard(() => loadLegacyPiModule(resolvedPath, { reload })),
+		)) as {
 			default?: unknown;
 		};
 		const factory = customToolFactoryOf(module);
@@ -104,7 +124,7 @@ async function loadTool(
 			return { tools: [], errors: [{ path: toolPath, error: "Tool must export a default function", source }] };
 		}
 
-		const toolResult: unknown = await withHostGuard(async () => factory(sharedApi));
+		const toolResult: unknown = await logger.time("factory", () => withHostGuard(async () => factory(sharedApi)));
 		const toolsArray = Array.isArray(toolResult) ? toolResult : [toolResult];
 
 		const loadedTools: LoadedCustomTool[] = [];
@@ -123,6 +143,7 @@ async function loadTool(
 			});
 		}
 
+		if (reload && errors.length === 0) await shareLegacyPiModule(resolvedPath, module);
 		return { tools: loadedTools, errors };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
@@ -189,9 +210,17 @@ export class CustomToolLoader {
 		this.#seenNames = new Set<string>(builtInToolNames);
 	}
 
-	async load(pathsWithSources: ToolPathWithSource[]): Promise<void> {
+	async load(pathsWithSources: ToolPathWithSource[], reload: boolean): Promise<void> {
 		for (const { path: toolPath, source } of pathsWithSources) {
-			const { tools: loadedTools, errors } = await loadTool(toolPath, this.#sharedApi.cwd, this.#sharedApi, source);
+			const { tools: loadedTools, errors } = await logger.time(
+				`customTool:${logger.timingPath(toolPath, this.#sharedApi.cwd)}`,
+				loadTool,
+				toolPath,
+				this.#sharedApi.cwd,
+				this.#sharedApi,
+				source,
+				reload,
+			);
 			this.errors.push(...errors);
 
 			for (const loadedTool of loadedTools) {
@@ -222,6 +251,7 @@ export class CustomToolLoader {
  * @param pathsWithSources - Array of tool paths with optional source metadata
  * @param cwd - Current working directory for resolving relative paths
  * @param builtInToolNames - Names of built-in tools to check for conflicts
+ * @param reload - Evaluate the modules again, for this and later loads in the process
  */
 export async function loadCustomTools(
 	pathsWithSources: ToolPathWithSource[],
@@ -233,9 +263,10 @@ export async function loadCustomTools(
 		apply(reason: string): Promise<AgentToolResult<unknown>>;
 		reject?(reason: string): Promise<AgentToolResult<unknown> | undefined>;
 	}) => void,
+	reload = false,
 ) {
 	const loader = new CustomToolLoader(cwd, builtInToolNames, pushPendingAction);
-	await loader.load(pathsWithSources);
+	await loader.load(pathsWithSources, reload);
 	return {
 		tools: loader.tools,
 		errors: loader.errors,
@@ -243,6 +274,18 @@ export async function loadCustomTools(
 			loader.setUIContext(uiContext, hasUI);
 		},
 	};
+}
+
+export interface DiscoverCustomToolPathOptions {
+	/**
+	 * Include ambient sources: native/Claude/Codex tool dirs, marketplace and
+	 * installed plugins. `false` (an explicit-only `disableExtensionDiscovery`
+	 * session) keeps only the `tools/` of explicitly named extension package
+	 * roots and the configured paths. Default: true.
+	 */
+	ambient?: boolean;
+	/** Session-local extension roots for loads outside the construction-time scope. */
+	extensionRoots?: EffectiveExtensionRoots;
 }
 
 /**
@@ -258,12 +301,15 @@ export async function loadCustomTools(
  * @param configuredPaths - Explicit paths from settings.json and CLI --tool flags
  * @param cwd - Current working directory
  * @param agentDir - Native user config dir. Default: getAgentDir()
+ * @param options - Ambient-source gate and session-local extension roots
  */
 export async function discoverCustomToolPaths(
 	configuredPaths: string[],
 	cwd: string,
 	agentDir?: string,
+	options: DiscoverCustomToolPathOptions = {},
 ): Promise<ToolPathWithSource[]> {
+	const ambient = options.ambient !== false;
 	const allPathsWithSources: ToolPathWithSource[] = [];
 	const seen = new Set<string>();
 
@@ -278,10 +324,14 @@ export async function discoverCustomToolPaths(
 
 	// Capability providers also expose metadata and scripts. Filter before deduplication
 	// so those entries cannot shadow executable modules with the same name.
+	// Non-ambient discovery reads only the `omp-plugins` provider, which in
+	// explicit-only mode lists just the explicit extension package roots.
 	const discoveredTools = await loadCapability<CustomTool>(toolCapability.id, {
 		cwd,
 		agentDir,
 		filter: tool => /\.(ts|js|mjs|cjs)$/.test(tool.path) && !tool.path.endsWith(".d.ts"),
+		...(ambient ? {} : { providers: ["omp-plugins"] }),
+		...(options.extensionRoots ? { extensionRoots: options.extensionRoots } : {}),
 	});
 	for (const tool of discoveredTools.items) {
 		addPath(tool.path, {
@@ -292,8 +342,10 @@ export async function discoverCustomToolPaths(
 	}
 
 	// 2. Plugin tools: ~/.omp/plugins/node_modules/*/
-	for (const pluginPath of await getAllPluginToolPaths(cwd)) {
-		addPath(pluginPath, { provider: "plugin", providerName: "Plugin", level: "user" });
+	if (ambient) {
+		for (const pluginPath of await getAllPluginToolPaths(cwd)) {
+			addPath(pluginPath, { provider: "plugin", providerName: "Plugin", level: "user" });
+		}
 	}
 
 	// 3. Explicitly configured paths (can override/add)

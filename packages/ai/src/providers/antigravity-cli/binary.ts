@@ -132,10 +132,24 @@ async function install(directory: string, fetchImpl: FetchImpl): Promise<string>
 			} finally {
 				await fs.rm(stagedRecord, { force: true });
 			}
+			if (previous && previous.version !== value.version) {
+				await pruneReleases(directory, [value.version, previous.version]);
+			}
 			return binary;
 		},
 		{ retries: 1800, retryDelayMs: 100 },
 	);
+}
+
+/** Remove installed releases other than `keep`; one still running (locked on Windows) waits for a later update. */
+async function pruneReleases(directory: string, keep: readonly string[]): Promise<void> {
+	for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+		if (!entry.isDirectory() || keep.includes(entry.name)) continue;
+		if (!(await Bun.file(releasePath(directory, entry.name)).exists())) continue;
+		await fs.rm(path.join(directory, entry.name), { recursive: true, force: true }).catch(error => {
+			logger.debug("Antigravity CLI kept an old release", { version: entry.name, error: String(error) });
+		});
+	}
 }
 
 /** Fetches and SHA-512-verifies a release, aborting when no bytes arrive for `DOWNLOAD_STALL_MS`. */

@@ -1,6 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import type { EffectiveTokenCost, ModelCost, TimeBasedCost, TokenCost } from "./types";
-import { isRecord } from "./utils";
+import { isRecord, utcInstant } from "./utils";
 
 // Schedules are also checked on in-memory discovery output, where absent optionals may be explicit `undefined`.
 const Rate = type("number >= 0");
@@ -46,16 +46,8 @@ function namedEntries(value: unknown, field: string): unknown[] {
 
 /** Parse a KDL ISO UTC instant (`YYYY-MM-DDTHH:mm:ssZ`, optional milliseconds) to Unix ms. */
 function parseUtcInstant(date: unknown, axis: string): number {
-	if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(date)) {
-		throw new Error(`Invalid ${axis} effective-from: expected an ISO UTC timestamp`);
-	}
-	const instant = Date.parse(date);
-	if (
-		!Number.isFinite(instant) ||
-		new Date(instant).toISOString() !== (date.includes(".") ? date : date.replace("Z", ".000Z"))
-	) {
-		throw new Error(`Invalid ${axis} effective-from: invalid UTC date`);
-	}
+	const instant = typeof date === "string" ? utcInstant(date) : undefined;
+	if (instant === undefined) throw new Error(`Invalid ${axis} effective-from: expected an ISO UTC timestamp`);
 	return instant;
 }
 
@@ -102,10 +94,7 @@ export function materializeTimeBasedCost(value: unknown): TimeBasedCost {
  * The dated card due at `timestamp`: the one with the latest `effectiveFrom`
  * at or before it, in any order, or undefined before the first card.
  */
-export function dueDatedCard<T extends { effectiveFrom: number }>(
-	cards: readonly T[],
-	timestamp: number,
-): T | undefined {
+function dueDatedCard<T extends { effectiveFrom: number }>(cards: readonly T[], timestamp: number): T | undefined {
 	let due: T | undefined;
 	for (const candidate of cards) {
 		if (candidate.effectiveFrom <= timestamp && (due === undefined || candidate.effectiveFrom > due.effectiveFrom)) {
@@ -130,23 +119,20 @@ const TOKEN_COST_LEGS = ["input", "output", "cacheRead", "cacheWrite"] as const;
 const DATED_CARD_KEYS: readonly string[] = ["effectiveFrom", ...TOKEN_COST_LEGS];
 
 /**
- * A dated `effective-rates` card of a `cost-patch`, `cost-fallback` or
- * `credit-rates` rule: the legs it overwrites from `effectiveFrom` (Unix ms).
+ * A dated `effective-rates` card of a `cost-patch` or `cost-fallback` rule:
+ * the legs it overwrites from `effectiveFrom` (Unix ms).
  */
 export interface DatedCostCard extends Partial<TokenCost> {
 	effectiveFrom: number;
 }
 
 /**
- * Parse the compiled `effective-rates` block of a `cost-patch`,
- * `cost-fallback` or Factory Droid `credit-rates` payload into dated cards,
+ * Parse the compiled `effective-rates` block of a `cost-patch` or
+ * `cost-fallback` payload into dated cards,
  * ascending by date. Throws on a malformed card, so a typo in a rule fails the
  * build instead of silently leaving the old price in force.
  */
-export function parseDatedCostCards(
-	costAxis: unknown,
-	axis: "cost-patch" | "cost-fallback" | "credit-rates",
-): DatedCostCard[] {
+export function parseDatedCostCards(costAxis: unknown, axis: "cost-patch" | "cost-fallback"): DatedCostCard[] {
 	const effectiveRates = isRecord(costAxis) ? costAxis.effectiveRates : undefined;
 	if (effectiveRates === undefined) return [];
 	if (!isRecord(effectiveRates)) throw new Error(`Invalid ${axis} effective-rates: expected named objects`);

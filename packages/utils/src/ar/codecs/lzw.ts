@@ -1,4 +1,5 @@
-import { ArchiveError } from "../error";
+import { ArchiveError, toArchiveError } from "../error";
+import { BoundedOutput } from "./bounded-output";
 
 const CLEAR_CODE = 256;
 const FIRST_BLOCK_CODE = 257;
@@ -54,45 +55,6 @@ class LsbCodeReader {
 	}
 }
 
-class BoundedOutput {
-	readonly #limit: number;
-	#bytes: Uint8Array;
-	#length = 0;
-
-	constructor(limit: number, inputSize: number) {
-		this.#limit = limit;
-		this.#bytes = new Uint8Array(Math.min(limit, Math.max(64, Math.min(inputSize * 2, 64 * 1024))));
-	}
-
-	appendReversed(stack: Uint8Array, length: number): void {
-		this.#ensure(length);
-		for (let index = length - 1; index >= 0; index--) {
-			this.#bytes[this.#length++] = stack[index]!;
-		}
-	}
-
-	finish(): Uint8Array {
-		return this.#bytes.slice(0, this.#length);
-	}
-
-	#ensure(additional: number): void {
-		const needed = this.#length + additional;
-		if (!Number.isSafeInteger(needed) || needed > this.#limit) {
-			throw new ArchiveError(`Compress (.Z) output exceeds the ${this.#limit}-byte limit`);
-		}
-		if (needed <= this.#bytes.byteLength) {
-			return;
-		}
-		let capacity = Math.max(needed, Math.min(this.#limit, Math.max(64, this.#bytes.byteLength * 2)));
-		if (capacity > this.#limit) {
-			capacity = this.#limit;
-		}
-		const grown = new Uint8Array(capacity);
-		grown.set(this.#bytes.subarray(0, this.#length));
-		this.#bytes = grown;
-	}
-}
-
 function decode(bytes: Uint8Array, maxOutput: number): Uint8Array {
 	if (!Number.isSafeInteger(maxOutput) || maxOutput < 0) {
 		throw new ArchiveError("Invalid compress (.Z) output limit");
@@ -118,7 +80,7 @@ function decode(bytes: Uint8Array, maxOutput: number): Uint8Array {
 	const suffixes = new Uint8Array(dictionaryLimit);
 	const stack = new Uint8Array(dictionaryLimit);
 	const reader = new LsbCodeReader(bytes.subarray(3));
-	const output = new BoundedOutput(maxOutput, bytes.byteLength);
+	const output = new BoundedOutput(maxOutput, bytes.byteLength, "Compress (.Z)");
 
 	let width = MIN_BITS;
 	let dictionaryHead = blockMode ? FIRST_BLOCK_CODE : 256;
@@ -183,9 +145,6 @@ export async function lzwDecompress(bytes: Uint8Array, maxOutput: number): Promi
 	try {
 		return decode(bytes, maxOutput);
 	} catch (error) {
-		if (error instanceof ArchiveError) {
-			throw error;
-		}
-		throw new ArchiveError(error instanceof Error ? error.message : String(error));
+		throw toArchiveError(error);
 	}
 }

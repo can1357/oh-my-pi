@@ -34,7 +34,8 @@ export interface RedisSessionStorageOptions {
 	/**
 	 * Key prefix applied to every Redis key this storage owns. Default `omp:sessions:`.
 	 * Trailing colon is preserved verbatim — set to a project-scoped prefix to share
-	 * one Redis instance between multiple agents.
+	 * one Redis instance between multiple agents. Redis glob characters in the prefix
+	 * (`*`, `?`, `[`, `]`, `\`) are literal, so `project[qa]:` owns only `project[qa]:` keys.
 	 */
 	prefix?: string;
 	/**
@@ -76,6 +77,11 @@ const UPDATE_TITLE_SCRIPT = `-- OMP_UPDATE_TITLE
 redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
 redis.call("HSET", KEYS[2], ARGV[1], ARGV[3])
 return 1`;
+
+/** Escape Redis glob syntax so a SCAN pattern matches `text` literally. */
+function literalGlob(text: string): string {
+	return text.replace(/[\\*?[\]]/g, "\\$&");
+}
 
 function encodeTitleMeta(title: SessionTitleUpdate): string {
 	return JSON.stringify(title);
@@ -137,6 +143,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
 		const filePrefix = this.#fileKey("");
+		const pattern = `${literalGlob(filePrefix)}*`;
 		const metaRaw = await this.#client.hgetall(this.#metaKey());
 		const titleRaw = await this.#client.hgetall(this.#titleMetaKey());
 		const meta: Record<string, string> = metaRaw ?? {};
@@ -144,13 +151,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		const seen = new Set<string>();
 		let cursor = "0";
 		do {
-			const [next, batch] = await this.#client.scan(
-				cursor,
-				"MATCH",
-				`${filePrefix}*`,
-				"COUNT",
-				String(this.#scanCount),
-			);
+			const [next, batch] = await this.#client.scan(cursor, "MATCH", pattern, "COUNT", String(this.#scanCount));
 			cursor = next;
 			for (const key of batch) seen.add(key);
 		} while (cursor !== "0");

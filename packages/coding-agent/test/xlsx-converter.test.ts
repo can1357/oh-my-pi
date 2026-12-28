@@ -5,8 +5,8 @@ import { XlsxConverter } from "../src/markit/converters/xlsx";
 const NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
-async function workbook(sharedStrings: string[], rows: string[]): Promise<Buffer> {
-	const sst = sharedStrings.map(text => `<si><t>${text}</t></si>`).join("");
+async function workbook(stringItems: string[], rows: string[]): Promise<Buffer> {
+	const sst = stringItems.join("");
 	const sheetRows = rows.map((cells, index) => `<row r="${index + 1}">${cells}</row>`).join("");
 	const bytes = await encodeArchive("zip", [
 		[
@@ -25,13 +25,11 @@ async function workbook(sharedStrings: string[], rows: string[]): Promise<Buffer
 
 describe("XlsxConverter", () => {
 	it("keeps numeric-looking text cells verbatim (issue #16831)", async () => {
+		const storedAsText = ["id", "12345678901234567890", "12345678901234567891", "00123"];
 		const input = await workbook(
-			["id", "12345678901234567890", "12345678901234567891", "00123"],
+			storedAsText.map(text => `<si><t>${text}</t></si>`),
 			[
-				`<c t="s"><v>0</v></c>`,
-				`<c t="s"><v>1</v></c>`,
-				`<c t="s"><v>2</v></c>`,
-				`<c t="s"><v>3</v></c>`,
+				...storedAsText.map((_, i) => `<c t="s"><v>${i}</v></c>`),
 				`<c t="inlineStr"><is><t>0x1A</t></is></c>`,
 				`<c><v>42.5</v></c>`,
 				`<c t="b"><v>1</v></c>`,
@@ -46,13 +44,43 @@ describe("XlsxConverter", () => {
 				"",
 				"| id |",
 				"| --- |",
-				"| 12345678901234567890 |",
-				"| 12345678901234567891 |",
-				"| 00123 |",
-				"| 0x1A |",
-				"| 42.5 |",
-				"| TRUE |",
+				...[...storedAsText.slice(1), "0x1A", "42.5", "TRUE"].map(cell => `| ${cell} |`),
 			].join("\n"),
 		);
+	});
+
+	it("preserves spaces between rich text runs and pads shorter rows", async () => {
+		const input = await workbook(
+			['<si><r><t xml:space="preserve"> 001 </t></r><r><t>&amp; true</t></r></si>'],
+			[
+				`<c t="s"><v>0</v></c><c t="inlineStr"><is><r><t>part</t></r><r><t xml:space="preserve"> two </t></r></is></c>`,
+				`<c t="b"><v>0</v></c>`,
+			],
+		);
+		const { markdown } = await new XlsxConverter().convert(input, { extension: ".xlsx" });
+		expect(markdown).toBe("## Data\n\n|  001 & true | part two  |\n| --- | --- |\n| FALSE |  |");
+	});
+
+	it("reads parts that bind the SpreadsheetML and relationship namespaces to other prefixes (issue #23567)", async () => {
+		const bytes = await encodeArchive("zip", [
+			[
+				"xl/workbook.xml",
+				`<x:workbook xmlns:x="${NS}" xmlns:rel="${REL_NS}"><x:sheets><x:sheet name="Demo" sheetId="1" rel:id="rId1"/></x:sheets></x:workbook>`,
+			],
+			[
+				"xl/_rels/workbook.xml.rels",
+				`<pr:Relationships xmlns:pr="http://schemas.openxmlformats.org/package/2006/relationships"><pr:Relationship Id="rId1" Type="${REL_NS}/worksheet" Target="worksheets/sheet1.xml"/></pr:Relationships>`,
+			],
+			["xl/sharedStrings.xml", `<s:sst xmlns:s="${NS}"><s:si><s:t>shared</s:t></s:si></s:sst>`],
+			[
+				"xl/worksheets/sheet1.xml",
+				// `row` declares a default namespace: its unprefixed descendants inherit it, prefixed ones keep `x:`.
+				`<x:worksheet xmlns:x="${NS}"><x:sheetData><row xmlns="${NS}" r="1"><c t="inlineStr"><is><t>HELLO</t></is></c><x:c t="s"><x:v>0</x:v></x:c></row></x:sheetData></x:worksheet>`,
+			],
+		]);
+
+		const { markdown } = await new XlsxConverter().convert(Buffer.from(bytes), { extension: ".xlsx" });
+
+		expect(markdown).toBe("## Demo\n\n| HELLO | shared |\n| --- | --- |");
 	});
 });

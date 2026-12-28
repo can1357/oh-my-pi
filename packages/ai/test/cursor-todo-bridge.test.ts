@@ -31,29 +31,13 @@ import {
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 
-/** One `todoSync` invocation, recorded verbatim. */
 interface SyncCall {
 	snapshot: CursorTodoSnapshot | null;
 	toolCallId: string;
 	error: string | null;
 }
 
-interface Harness {
-	output: AssistantMessage;
-	stream: AssistantMessageEventStream;
-	state: BlockState;
-	usageState: UsageState;
-	/** Every settle, including refusals and server errors. */
-	syncCalls: SyncCall[];
-	/** Mirrored snapshots only — the subset that carries a list. */
-	snapshots: CursorTodoSnapshot[];
-	/** Call ids handed to `todoSync`, in order. */
-	syncCallIds: string[];
-	/** Results persisted for server-resolved blocks. */
-	toolResults: ToolResultMessage[];
-}
-
-function newHarness(): Harness {
+function newHarness() {
 	const output: AssistantMessage = {
 		role: "assistant",
 		content: [],
@@ -73,8 +57,6 @@ function newHarness(): Harness {
 	};
 	const stream = new AssistantMessageEventStream();
 	const syncCalls: SyncCall[] = [];
-	const snapshots: CursorTodoSnapshot[] = [];
-	const syncCallIds: string[] = [];
 	const toolResults: ToolResultMessage[] = [];
 	let textBlock: BlockState["currentTextBlock"] = null;
 	let thinkingBlock: BlockState["currentThinkingBlock"] = null;
@@ -104,8 +86,6 @@ function newHarness(): Harness {
 		setFirstTokenTime: () => {},
 		onTodoSnapshot: (snapshot, toolCallId, error) => {
 			syncCalls.push({ snapshot, toolCallId, error });
-			if (snapshot) snapshots.push(snapshot);
-			syncCallIds.push(toolCallId);
 			// Stands in for the host's phase-grouped result: the provider must
 			// persist it verbatim rather than synthesizing its own.
 			return {
@@ -126,152 +106,29 @@ function newHarness(): Harness {
 		output,
 		stream,
 		state,
-		usageState: { sawTokenDelta: false },
+		usageState: { sawTokenDelta: false } satisfies UsageState,
 		syncCalls,
-		snapshots,
-		syncCallIds,
 		toolResults,
 	};
 }
 
-function start(h: Harness, toolCall: unknown, callId = "call-1"): void {
-	processInteractionUpdate(
-		{ message: { case: "toolCallStarted", value: { callId, toolCall } } },
-		h.output,
-		h.stream,
-		h.state,
-		h.usageState,
-	);
-}
+type Harness = {
+	output: AssistantMessage;
+	stream: AssistantMessageEventStream;
+	state: BlockState;
+	usageState: UsageState;
+	syncCalls: SyncCall[];
+	toolResults: ToolResultMessage[];
+};
 
-function complete(h: Harness, toolCall: unknown): void {
-	processInteractionUpdate(
-		{ message: { case: "toolCallCompleted", value: { toolCall } } },
-		h.output,
-		h.stream,
-		h.state,
-		h.usageState,
-	);
+function applyUpdate(h: Harness, update: unknown) {
+	processInteractionUpdate(update as never, h.output, h.stream, h.state, h.usageState);
 }
 
 function todoBlocks(h: Harness): ToolCallState[] {
 	return h.output.content.filter((c): c is ToolCallState => c.type === "toolCall" && c.name === "todo");
 }
 
-describe("cursor native todo bridge", () => {
-	it("never marks a native todo block runnable by the shared tool loop", () => {
-		// `ExecServerMessage` has no todo case: Cursor settles these server-side.
-		// An unresolved block would make `agent-loop` execute a tool that has no
-		// local counterpart and drive a spurious continuation turn.
-		const h = newHarness();
-		start(h, { updateTodosToolCall: { args: { todos: [{ content: "a", status: 1 }] } } });
-		start(h, { readTodosToolCall: { args: {} } }, "call-2");
-
-		const blocks = todoBlocks(h);
-		expect(blocks).toHaveLength(2);
-		for (const block of blocks) {
-			expect(block[kCursorExecResolved]).toBe(true);
-		}
-	});
-
-	it("takes the server success snapshot as truth over the requested args", () => {
-		const h = newHarness();
-		const args = { merge: true, todos: [{ content: "requested", status: 1 }] };
-		start(h, { updateTodosToolCall: { args } });
-		complete(h, {
-			updateTodosToolCall: {
-				args,
-				result: {
-					result: {
-						case: "success",
-						value: {
-							wasMerge: true,
-							todos: [
-								{ content: "pre-existing", status: 3 },
-								{ content: "requested", status: 2 },
-							],
-						},
-					},
-				},
-			},
-		});
-
-		expect(h.snapshots).toEqual([
-			{
-				todos: [
-					{ content: "pre-existing", status: "completed" },
-					{ content: "requested", status: "in_progress" },
-				],
-				merged: true,
-			},
-		]);
-		expect(todoBlocks(h)[0].arguments).toEqual({
-			todos: [
-				{ content: "pre-existing", status: "completed" },
-				{ content: "requested", status: "in_progress" },
-			],
-			merged: true,
-		});
-	});
-
-	it("maps TODO_STATUS_CANCELLED to abandoned instead of resurrecting the task", () => {
-		const h = newHarness();
-		start(h, { updateTodosToolCall: { args: { todos: [] } } });
-		complete(h, {
-			updateTodosToolCall: {
-				args: { todos: [] },
-				result: { result: { case: "success", value: { todos: [{ content: "dropped", status: 4 }] } } },
-			},
-		});
-
-		expect(h.snapshots[0].todos).toEqual([{ content: "dropped", status: "abandoned" }]);
-	});
-
-	it("leaves local state untouched when the server reports an error", () => {
-		const h = newHarness();
-		const args = { todos: [{ content: "requested", status: 1 }] };
-		start(h, { updateTodosToolCall: { args } });
-		const before = todoBlocks(h)[0].arguments;
-		complete(h, {
-			updateTodosToolCall: { args, result: { result: { case: "error", value: { error: "quota exceeded" } } } },
-		});
-
-		expect(h.snapshots).toEqual([]);
-		expect(todoBlocks(h)[0].arguments).toEqual(before);
-	});
-
-	it("leaves local state untouched when the completion carries no result", () => {
-		const h = newHarness();
-		const args = { todos: [{ content: "requested", status: 1 }] };
-		start(h, { updateTodosToolCall: { args } });
-		complete(h, { updateTodosToolCall: { args } });
-
-		expect(h.snapshots).toEqual([]);
-	});
-
-	it("refuses an id-filtered read_todos result", () => {
-		const h = newHarness();
-		const args = { idFilter: ["task-1"] };
-		start(h, { readTodosToolCall: { args } });
-		complete(h, {
-			readTodosToolCall: {
-				args,
-				result: { result: { case: "success", value: { todos: [{ content: "one task", status: 1 }] } } },
-			},
-		});
-
-		expect(h.snapshots).toEqual([]);
-	});
-});
-
-/**
- * The fixtures above hand-shape `toolCall` with a flattened
- * `updateTodosToolCall` property. A decoded `agent.v1.ToolCall` does NOT look
- * like that: `tool` is a protobuf oneof, so the variant only ever arrives as
- * `tool: { case, value }`. These tests drive the bridge with messages that
- * round-trip through the actual wire encoding, which is the only shape
- * production ever sees.
- */
 describe("cursor native todo bridge (wire-encoded protobuf)", () => {
 	function wireUpdate(kind: "toolCallStarted" | "toolCallCompleted", toolCall?: ToolCall): unknown {
 		// `toolCall` is optional on the wire: omitting it exercises a completion
@@ -290,12 +147,7 @@ describe("cursor native todo bridge (wire-encoded protobuf)", () => {
 		return fromBinary(AgentServerMessageSchema, toBinary(AgentServerMessageSchema, server)).message.value;
 	}
 
-	function items(rows: [string, string, number][]) {
-		return rows.map(([id, content, status]) => create(TodoItemSchema, { id, content, status }));
-	}
-
-	/** Rows carrying `TodoItem.dependencies` — the ids each row waits on. */
-	function depItems(rows: [string, string, number, string[]][]) {
+	function items(rows: Array<[string, string, number, string[]?]>) {
 		return rows.map(([id, content, status, dependencies]) =>
 			create(TodoItemSchema, { id, content, status, dependencies }),
 		);
@@ -318,12 +170,15 @@ describe("cursor native todo bridge (wire-encoded protobuf)", () => {
 		});
 	}
 
-	function updateCall(todos: TodoItem[], totalCount: number, wasMerge = false): ToolCall {
+	function updateCall(todos: TodoItem[], totalCount = todos.length, wasMerge = false): ToolCall {
 		return create(ToolCallSchema, {
 			tool: {
 				case: "updateTodosToolCall",
 				value: create(UpdateTodosToolCallSchema, {
-					args: create(UpdateTodosArgsSchema, { todos: [], merge: wasMerge }),
+					args: create(UpdateTodosArgsSchema, {
+						todos: items([["requested", "not the server snapshot", 1]]),
+						merge: wasMerge,
+					}),
 					result: successResult(todos, totalCount, wasMerge),
 				}),
 			},
@@ -332,7 +187,7 @@ describe("cursor native todo bridge (wire-encoded protobuf)", () => {
 
 	function readCall(
 		todos: TodoItem[],
-		totalCount: number,
+		totalCount = todos.length,
 		args: { statusFilter?: number[]; idFilter?: string[] } = {},
 	): ToolCall {
 		return create(ToolCallSchema, {
@@ -361,280 +216,75 @@ describe("cursor native todo bridge (wire-encoded protobuf)", () => {
 		});
 	}
 
-	function drive(toolCall: ToolCall): Harness {
+	function drive(toolCall: ToolCall, options: { host?: "missing" | "broken"; omitCompletion?: boolean } = {}) {
 		const h = newHarness();
-		processInteractionUpdate(
-			wireUpdate("toolCallStarted", toolCall) as never,
-			h.output,
-			h.stream,
-			h.state,
-			h.usageState,
-		);
-		processInteractionUpdate(
-			wireUpdate("toolCallCompleted", toolCall) as never,
-			h.output,
-			h.stream,
-			h.state,
-			h.usageState,
-		);
-		return h;
+		if (options.host === "missing") h.state.onTodoSnapshot = undefined;
+		if (options.host === "broken")
+			h.state.onTodoSnapshot = () => {
+				throw new Error("session persistence failed");
+			};
+		applyUpdate(h, wireUpdate("toolCallStarted", toolCall));
+		const blocks = todoBlocks(h);
+		expect(blocks).toHaveLength(1);
+		// Cursor owns execution; the shared tool loop must never rerun this call.
+		expect(blocks[0][kCursorExecResolved]).toBe(true);
+		applyUpdate(h, wireUpdate("toolCallCompleted", options.omitCompletion ? undefined : toolCall));
+		return { ...h, block: blocks[0] };
 	}
 
-	it("mirrors the server snapshot from a wire-decoded update_todos oneof", () => {
-		const h = drive(
+	function expectPaired(h: Harness, toolCallId: string, text: string, isError = false) {
+		expect(h.state.currentToolCall).toBeNull();
+		expect(h.toolResults).toMatchObject([
+			{
+				role: "toolResult",
+				toolCallId,
+				toolName: "todo",
+				isError,
+				content: [{ type: "text", text }],
+			},
+		]);
+	}
+
+	const row = items([["1", "one task", 2]]);
+	const finished = updateCall(items([["1", "only task", 3]]));
+	const collided = updateCall(
+		items([
+			["1", "same task", 1],
+			["2", "same task", 3],
+		]),
+	);
+	const dependencies = (status: number) =>
+		items([
+			["1", "blocker task", status],
+			["2", "dependent task", 1, ["1"]],
+		]);
+
+	it.each([
+		[
+			"merged update",
 			updateCall(
 				items([
 					["1", "done task", 3],
 					["2", "active task", 2],
+					["3", "dropped", 4],
 				]),
-				2,
+				3,
 				true,
 			),
-		);
-
-		expect(h.snapshots).toEqual([
 			{
 				todos: [
 					{ content: "done task", status: "completed" },
 					{ content: "active task", status: "in_progress" },
+					{ content: "dropped", status: "abandoned" },
 				],
 				merged: true,
 			},
-		]);
-	});
-
-	it("mirrors a complete wire-decoded read_todos oneof", () => {
-		const h = drive(readCall(items([["1", "only task", 2]]), 1));
-
-		expect(h.snapshots).toEqual([{ todos: [{ content: "only task", status: "in_progress" }], merged: false }]);
-	});
-
-	it("refuses a wire-decoded read_todos truncated below total_count", () => {
-		const h = drive(readCall(items([["1", "only task", 2]]), 5));
-
-		expect(todoBlocks(h)).toHaveLength(1);
-		expect(h.snapshots).toEqual([]);
-	});
-
-	it("refuses an update_todos snapshot truncated below total_count", () => {
-		// A partial or size-limited merge response is as incomplete as a filtered
-		// read: mirroring it would delete every task the server omitted. The
-		// refusal is not read-only.
-		//
-		// Positive control: the same row with an honest count does sync.
-		expect(drive(updateCall(items([["1", "only task", 2]]), 1)).snapshots).toHaveLength(1);
-
-		const h = drive(updateCall(items([["1", "only task", 2]]), 5));
-
-		expect(todoBlocks(h)).toHaveLength(1);
-		expect(h.snapshots).toEqual([]);
-	});
-
-	it("still mirrors an empty update_todos, the authoritative clear path", () => {
-		// Unlike an empty read (ambiguous: proto3 defaults `total_count` to 0),
-		// an empty update is an explicit "the list is now nothing" and must still
-		// clear local state — the count guard above must not swallow it.
-		const h = drive(updateCall([], 0));
-
-		expect(h.snapshots).toEqual([{ todos: [], merged: false }]);
-	});
-
-	it("refuses an empty update_todos whose total_count is nonzero", () => {
-		// The most destructive shape: an empty partial/size-limited merge response
-		// that still reports rows. Accepting it as an authoritative clear would
-		// delete every local task at once. Only a matching zero count is a clear.
-		const h = drive(updateCall([], 3));
-
-		expect(todoBlocks(h)).toHaveLength(1);
-		expect(h.snapshots).toEqual([]);
-		expect(h.syncCalls).toEqual([{ snapshot: null, toolCallId: todoBlocks(h)[0].id, error: null }]);
-	});
-
-	it("settles a completion frame that carries no toolCall at all", () => {
-		// `ToolCallCompletedUpdate.tool_call` is optional. The started frame has
-		// already marked the block `kCursorExecResolved`, so `agent-loop.ts` emits
-		// no placeholder result for it — staying silent here would leave the call
-		// unpaired and `buildSessionContext` would strip the whole interaction
-		// from every rebuilt transcript.
-		const h = newHarness();
-		const toolCall = updateCall(items([["1", "step one", 2]]), 1);
-		processInteractionUpdate(
-			wireUpdate("toolCallStarted", toolCall) as never,
-			h.output,
-			h.stream,
-			h.state,
-			h.usageState,
-		);
-		processInteractionUpdate(wireUpdate("toolCallCompleted") as never, h.output, h.stream, h.state, h.usageState);
-
-		const callId = todoBlocks(h)[0].id;
-		expect(todoBlocks(h)).toHaveLength(1);
-		// Nothing to mirror: no snapshot and no server error.
-		expect(h.snapshots).toEqual([]);
-		expect(h.syncCalls).toEqual([{ snapshot: null, toolCallId: callId, error: null }]);
-		// But it IS paired, so the block survives a rebuild.
-		expect(h.toolResults.map(r => r.toolCallId)).toEqual([callId]);
-		expect(h.toolResults[0]).toMatchObject({ role: "toolResult", toolName: "todo", isError: false });
-	});
-
-	it("refuses a snapshot carrying a row with empty content", () => {
-		// `content` is a proto3 string: missing or default arrives as `""`. The
-		// local list is keyed by content and `resolveTaskOrError` rejects a falsy
-		// one before lookup, so the row would be unreachable to every
-		// task-targeted `done`/`drop`/`rm`.
-		//
-		// Positive control: the same pair with real content syncs.
-		expect(
-			drive(
-				updateCall(
-					items([
-						["1", "real task", 1],
-						["2", "other task", 1],
-					]),
-					2,
-				),
-			).snapshots,
-		).toHaveLength(1);
-
-		const h = drive(
-			updateCall(
-				items([
-					["1", "real task", 1],
-					["2", "", 1],
-				]),
-				2,
-			),
-		);
-
-		expect(todoBlocks(h)).toHaveLength(1);
-		expect(h.snapshots).toEqual([]);
-		// Still settles as a benign no-op, like every other refusal.
-		expect(h.syncCalls).toEqual([{ snapshot: null, toolCallId: todoBlocks(h)[0].id, error: null }]);
-	});
-
-	it("refuses a wire-decoded empty read_todos with total_count 0", () => {
-		const h = drive(readCall([], 0));
-		expect(todoBlocks(h)).toHaveLength(1);
-		expect(h.snapshots).toEqual([]);
-		// Still settles as a benign non-mirror, not a wipe and not a failure.
-		expect(h.syncCalls).toEqual([{ snapshot: null, toolCallId: todoBlocks(h)[0].id, error: null }]);
-	});
-
-	it("refuses a snapshot whose rows collide on content", () => {
-		// The wire model identifies rows by `id` and can represent two rows with
-		// the same `content`, so the bridge must survive one. The local list is
-		// keyed by content alone, so importing the pair would make every later
-		// task-targeted `done`/`drop` resolve to the first row and strand the
-		// second.
-		//
-		// Positive control: the same two rows with distinct content do sync, so
-		// the refusal below is attributable to the collision.
-		const distinct = drive(
-			updateCall(
-				items([
-					["1", "task a", 1],
-					["2", "task b", 1],
-				]),
-				2,
-			),
-		);
-		expect(distinct.snapshots).toHaveLength(1);
-
-		const h = drive(
-			updateCall(
-				items([
-					["1", "same task", 1],
-					["2", "same task", 3],
-				]),
-				2,
-			),
-		);
-		const callId = todoBlocks(h)[0].id;
-
-		expect(todoBlocks(h)).toHaveLength(1);
-		// Nothing mutable reaches the host: no snapshot at all, so it cannot
-		// mirror a list the local model is unable to key.
-		expect(h.snapshots).toEqual([]);
-		expect(h.syncCalls).toEqual([{ snapshot: null, toolCallId: callId, error: null }]);
-		// Still settles: the call happened, only the mirror was declined. Without
-		// a completion the card animates forever, and without a paired result the
-		// block is stripped on rebuild. It reads as a benign no-op, not a failure.
-		expect(h.toolResults.map(r => r.toolCallId)).toEqual([callId]);
-		expect(h.toolResults[0]).toMatchObject({ role: "toolResult", toolName: "todo", isError: false });
-	});
-
-	it("settles a collided snapshot as a no-op when no host handler is registered", () => {
-		// Without a host the provider builds the result itself: a declined mirror
-		// must read as "not mirrored", never as an empty list, or a rebuilt
-		// transcript would claim the server wiped every task. The server may have
-		// accepted the update — claiming "No todo changes" would be false about that.
-		const h = newHarness();
-		h.state.onTodoSnapshot = undefined;
-		const toolCall = updateCall(
-			items([
-				["1", "same task", 1],
-				["2", "same task", 3],
-			]),
-			2,
-		);
-		for (const kind of ["toolCallStarted", "toolCallCompleted"] as const) {
-			processInteractionUpdate(wireUpdate(kind, toolCall) as never, h.output, h.stream, h.state, h.usageState);
-		}
-
-		expect(h.toolResults[0]).toMatchObject({
-			toolCallId: todoBlocks(h)[0].id,
-			isError: false,
-			content: [{ type: "text", text: "Todo snapshot not mirrored" }],
-		});
-	});
-
-	it("refuses a snapshot whose rows carry unresolved dependencies", () => {
-		// `TodoItem.dependencies` is a graph the local model cannot store: rows are
-		// keyed by content and have no id, so an edge cannot be replayed or
-		// re-evaluated when the blocker finishes. Importing the row anyway files it
-		// as plain `pending`, and `nextActionableTask` then offers work the server
-		// says is not ready.
-		//
-		// Positive control: the same two rows without the edge do sync, so the
-		// refusal is attributable to the dependency and not to a decode failure.
-		const rows: [string, string, number][] = [
-			["1", "blocker task", 1],
-			["2", "dependent task", 1],
-		];
-		expect(drive(updateCall(items(rows), 2)).snapshots).toHaveLength(1);
-
-		const h = drive(
-			updateCall(
-				depItems([
-					["1", "blocker task", 1, []],
-					["2", "dependent task", 1, ["1"]],
-				]),
-				2,
-			),
-		);
-		const callId = todoBlocks(h)[0].id;
-
-		expect(todoBlocks(h)).toHaveLength(1);
-		expect(h.snapshots).toEqual([]);
-		// Settles as a benign no-op under the streamed id, like every other refusal.
-		expect(h.syncCalls).toEqual([{ snapshot: null, toolCallId: callId, error: null }]);
-		expect(h.toolResults[0]).toMatchObject({ toolCallId: callId, isError: false });
-	});
-
-	it("still mirrors when every dependency is already finished", () => {
-		// A dependency on a completed row constrains nothing, so refusing it would
-		// strand late-session snapshots — by then most edges point at done work.
-		const h = drive(
-			updateCall(
-				depItems([
-					["1", "blocker task", 3, []],
-					["2", "dependent task", 1, ["1"]],
-				]),
-				2,
-			),
-		);
-
-		expect(h.snapshots).toEqual([
+		],
+		["complete read", readCall(row), { todos: [{ content: "one task", status: "in_progress" }], merged: false }],
+		["authoritative clear", updateCall([]), { todos: [], merged: false }],
+		[
+			"completed dependencies",
+			updateCall(dependencies(3)),
 			{
 				todos: [
 					{ content: "blocker task", status: "completed" },
@@ -642,137 +292,64 @@ describe("cursor native todo bridge (wire-encoded protobuf)", () => {
 				],
 				merged: false,
 			},
+		],
+	] as const)("mirrors and pairs a wire %s", (_, call, snapshot) => {
+		const h = drive(call);
+		expect(h.syncCalls).toEqual([
+			{ snapshot: { ...snapshot, todos: [...snapshot.todos] }, toolCallId: h.block.id, error: null },
 		]);
+		expect(h.block.arguments).toEqual(snapshot);
+		expectPaired(h, h.block.id, "host result");
 	});
 
-	it("refuses a wire-decoded read_todos narrowed by status_filter", () => {
-		const rows: [string, string, number][] = [["1", "only task", 3]];
-		// Positive control: the identical response without the filter does sync,
-		// so the refusal below is attributable to the filter and not to the
-		// bridge failing to decode the oneof at all.
-		expect(drive(readCall(items(rows), 1)).snapshots).toHaveLength(1);
-
-		const h = drive(readCall(items(rows), 1, { statusFilter: [3] }));
-
-		expect(todoBlocks(h)).toHaveLength(1);
-		expect(h.snapshots).toEqual([]);
+	it.each([
+		["partial read", readCall(row, 5), false],
+		["partial update", updateCall(row, 5), false],
+		["partial update with no rows", updateCall([], 3), false],
+		["ambiguous empty read", readCall([]), false],
+		["status filter", readCall(row, 1, { statusFilter: [2] }), false],
+		["id filter", readCall(row, 1, { idFilter: ["1"] }), false],
+		[
+			"empty row content",
+			updateCall(
+				items([
+					["1", "real task", 1],
+					["2", "", 1],
+				]),
+			),
+			false,
+		],
+		["colliding row content", collided, false],
+		["unresolved dependency", updateCall(dependencies(1)), false],
+		["absent toolCall on completion", finished, true],
+	] as const)("settles %s without mirroring or wiping local tasks", (_, call, omitCompletion) => {
+		const h = drive(call, { omitCompletion });
+		expect(h.syncCalls).toEqual([{ snapshot: null, toolCallId: h.block.id, error: null }]);
+		expectPaired(h, h.block.id, "host result");
 	});
 
-	it("syncs under the streamed call id so the visible block can resolve", () => {
-		// The interactive transcript files the block under the streamed `callId`
-		// and only clears it when `tool_execution_end.toolCallId` matches. A
-		// freshly generated id leaves that card pending and animating forever.
-		const h = drive(updateCall(items([["1", "task", 2]]), 1));
-
-		expect(h.syncCallIds).toEqual([todoBlocks(h)[0].id]);
-	});
-
-	it("persists a paired result so the block survives a transcript rebuild", () => {
-		// `buildSessionContext` strips any `toolCall` with no matching
-		// `toolResult`, so an unpaired resolved block vanishes on reload.
-		const h = drive(updateCall(items([["1", "task", 3]]), 1));
-
-		expect(h.toolResults.map(r => r.toolCallId)).toEqual([todoBlocks(h)[0].id]);
-		expect(h.toolResults[0]).toMatchObject({ role: "toolResult", toolName: "todo", isError: false });
-	});
-
-	it("settles a refused read as a successful no-op under the streamed call id", () => {
-		// The card leaves `pendingTools` only on a matching completion, so a
-		// refusal that stayed silent would animate forever. Nothing changed
-		// locally, so it settles as a success.
-		const h = drive(readCall(items([["1", "task", 2]]), 5));
-		const callId = todoBlocks(h)[0].id;
-
-		expect(h.syncCalls).toEqual([{ snapshot: null, toolCallId: callId, error: null }]);
-		expect(h.toolResults[0]).toMatchObject({ toolCallId: callId, isError: false });
-	});
-
-	it("settles a server error as a failure carrying the server's text", () => {
-		// Collapsing an `UpdateTodosError` into the benign no-op would replay the
-		// failure as a success and hide it from the rebuilt transcript.
+	it("persists a server error instead of clearing or falsely succeeding", () => {
 		const h = drive(errorCall("boom"));
-		const callId = todoBlocks(h)[0].id;
-
-		expect(h.syncCalls).toEqual([{ snapshot: null, toolCallId: callId, error: "boom" }]);
-		expect(h.toolResults[0]).toMatchObject({
-			toolCallId: callId,
-			isError: true,
-			content: [{ type: "text", text: "boom" }],
-		});
+		expect(h.syncCalls).toEqual([{ snapshot: null, toolCallId: h.block.id, error: "boom" }]);
+		expectPaired(h, h.block.id, "boom", true);
 	});
 
-	it("persists the host's result verbatim instead of its own summary", () => {
-		// Only the host knows the phase grouping the todo renderer replays from,
-		// so a provider-synthesized summary would replay the list as `0 tasks`.
-		const h = drive(updateCall(items([["1", "task", 3]]), 1));
-
-		expect(h.toolResults[0]).toMatchObject({ content: [{ type: "text", text: "host result" }] });
-	});
-
-	it("falls back to a summary-only result when no host handler is registered", () => {
-		// A host with no todo state registers no handler at all; the block still
-		// needs a paired result or the rebuild strips it.
-		const h = newHarness();
-		h.state.onTodoSnapshot = undefined;
-		const toolCall = updateCall(items([["1", "task", 3]]), 1);
-		for (const kind of ["toolCallStarted", "toolCallCompleted"] as const) {
-			processInteractionUpdate(wireUpdate(kind, toolCall) as never, h.output, h.stream, h.state, h.usageState);
-		}
-
+	it.each([
+		["server snapshot", finished, "1/1 tasks completed", false],
+		["refused snapshot", collided, "Todo snapshot not mirrored", false],
+		["server failure", errorCall("boom"), "boom", true],
+	] as const)("persists a paired %s even without a host handler", (_, call, text, isError) => {
+		const h = drive(call, { host: "missing" });
 		expect(h.syncCalls).toEqual([]);
-		expect(h.toolResults[0]).toMatchObject({
-			toolCallId: todoBlocks(h)[0].id,
-			isError: false,
-			content: [{ type: "text", text: "1/1 tasks completed" }],
-		});
+		expectPaired(h, h.block.id, text, isError);
 	});
 
-	it("falls back to the server's error text when no host handler is registered", () => {
-		const h = newHarness();
-		h.state.onTodoSnapshot = undefined;
-		const toolCall = errorCall("boom");
-		for (const kind of ["toolCallStarted", "toolCallCompleted"] as const) {
-			processInteractionUpdate(wireUpdate(kind, toolCall) as never, h.output, h.stream, h.state, h.usageState);
-		}
-
-		expect(h.toolResults[0]).toMatchObject({
-			isError: true,
-			content: [{ type: "text", text: "boom" }],
-		});
-	});
-
-	it("settles the call as a failure when the host sync callback throws", () => {
-		// The host callback persists to the session branch and can throw
-		// synchronously (e.g. a disk failure). The exception must not skip the
-		// paired result and `toolcall_end`: the block is already marked
-		// resolved, so left unpaired it is stripped from every rebuilt
-		// transcript and the live card never resolves.
-		const h = newHarness();
-		h.state.onTodoSnapshot = () => {
-			throw new Error("session persistence failed");
-		};
-		const toolCall = updateCall(items([["1", "task", 3]]), 1);
-		for (const kind of ["toolCallStarted", "toolCallCompleted"] as const) {
-			processInteractionUpdate(wireUpdate(kind, toolCall) as never, h.output, h.stream, h.state, h.usageState);
-		}
-
-		expect(h.state.currentToolCall).toBeNull();
-		expect(h.toolResults).toHaveLength(1);
-		expect(h.toolResults[0]).toMatchObject({
-			toolCallId: todoBlocks(h)[0].id,
-			isError: true,
-			content: [{ type: "text", text: "session persistence failed" }],
-		});
+	it("settles a host sync exception as a paired failure", () => {
+		const h = drive(finished, { host: "broken" });
+		expectPaired(h, h.block.id, "session persistence failed", true);
 	});
 
 	it("recognizes an MCP call through the wire-encoded oneof, start and completion", () => {
-		// Same wire-shape trap the native todo calls fell into: `ToolCall.tool` is
-		// a protobuf oneof, so a decoded message exposes the variant as
-		// `{ case, value }` and never as a flat `mcpToolCall` property. Reading
-		// the flat one produced `undefined` on every real message while
-		// hand-shaped fixtures kept passing. Encode/decode for real here, and
-		// cover BOTH reads: the started frame that creates the block and the
-		// completed frame that merges the decoded argument map into it.
 		const h = newHarness();
 		const mcpCall = (args: Record<string, Uint8Array>) =>
 			create(ToolCallSchema, {
@@ -792,20 +369,8 @@ describe("cursor native todo bridge (wire-encoded protobuf)", () => {
 					}),
 				},
 			});
-		processInteractionUpdate(
-			wireUpdate("toolCallStarted", mcpCall({})) as never,
-			h.output,
-			h.stream,
-			h.state,
-			h.usageState,
-		);
-		processInteractionUpdate(
-			wireUpdate("toolCallCompleted", mcpCall({ query: new TextEncoder().encode('"weather"') })) as never,
-			h.output,
-			h.stream,
-			h.state,
-			h.usageState,
-		);
+		applyUpdate(h, wireUpdate("toolCallStarted", mcpCall({})));
+		applyUpdate(h, wireUpdate("toolCallCompleted", mcpCall({ query: new TextEncoder().encode('"weather"') })));
 
 		const blocks = h.output.content.filter((block): block is ToolCallState => block.type === "toolCall");
 		expect(blocks).toHaveLength(1);
@@ -813,4 +378,19 @@ describe("cursor native todo bridge (wire-encoded protobuf)", () => {
 		// The completion read is what merges the decoded args onto the block.
 		expect(blocks[0].arguments).toMatchObject({ query: "weather" });
 	});
+});
+
+it("settles flat update errors and absent results without replacing the requested arguments", () => {
+	for (const error of ["quota exceeded", undefined]) {
+		const h = newHarness();
+		const args = { todos: [{ content: "requested", status: 1 }] };
+		const update = (kind: string, toolCall: object) =>
+			applyUpdate(h, { message: { case: kind, value: { callId: "flat-1", toolCall } } });
+		update("toolCallStarted", { updateTodosToolCall: { args } });
+		const before = todoBlocks(h)[0].arguments;
+		const result = error ? { result: { case: "error", value: { error } } } : undefined;
+		update("toolCallCompleted", { updateTodosToolCall: { args, result } });
+		expect(h.syncCalls).toEqual([{ snapshot: null, toolCallId: todoBlocks(h)[0].id, error: error ?? null }]);
+		expect(todoBlocks(h)[0].arguments).toEqual(before);
+	}
 });

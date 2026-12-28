@@ -42,6 +42,7 @@ Adapted from the claude-api skill's build-eval, eval-audit, and hillclimb guides
 
     Fix the rows or add `prices`, then gate again.
   - Slots that only errored force `rerun`, never `keep`.
+  - Rows lacking a target or guardrail metric the best round has for that slot force `rerun`; if re-grading fills none, `revert`.
 - `await r.train(variant)` — analyzer input: train rows, train trace paths, per-case target history across rounds.
 - `await r.status()` — approvals (`missing | stale | current`) and the round table.
 
@@ -101,7 +102,7 @@ Existing eval → reuse its cases, grader, and runner; add only a thin adapter t
    If it exceeds the smallest gain the user would act on, raise reps or cases before approving.
 3. `r.approve("plan", question=…, preview=<will change / won't touch table, goal, cases × reps × model, measured pilot wall-clock scaled to the full set, stop rule>)`.
    This is the last stop.
-4. `r.check("baseline")` → run its `command` with `bash` async → on completion `r.gate("baseline")`. Heed warnings:
+4. `r.check("baseline")` → run its `command` directly in `bash`; if it returns a job ID, `wait` for completion → `r.gate("baseline")`. Heed warnings:
    - near-ceiling baseline → switch the goal to cost/latency
    - train/test mismatch → report it
    - infra errors → fix the runner first.
@@ -124,7 +125,7 @@ Each round `vN`:
 4. **Gate** — `r.gate("vN", change=<one line>)` and obey it:
    - `keep` → build on it
    - `revert` → `git apply -R vN/change.patch`
-   - `rerun` → resume errored slots, or append reps to `vN` and the best round, then gate `vN` again.
+   - `rerun` → resume errored slots, re-grade the slots `reasons` names, or append reps to `vN` and the best round, then gate `vN` again.
 
    One status line: decision, test score ± noise, best so far.
 5. A judge-graded jump larger than the change explains is a grader bug until spot-checked.

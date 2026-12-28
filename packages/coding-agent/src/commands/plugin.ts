@@ -5,7 +5,7 @@
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { pluginHelp as commandHelp } from "../cli/command-help";
 import { type PluginAction, type PluginCommandArgs, runPluginCommand } from "../cli/plugin-cli";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../ui/theme/service";
 
 const ACTIONS: PluginAction[] = [
 	"install",
@@ -41,6 +41,9 @@ export default class Plugin extends Command {
 	static flags = {
 		json: Flags.boolean({ description: "Output JSON" }),
 		fix: Flags.boolean({ description: "Attempt to fix issues (doctor)" }),
+		"load-extensions": Flags.boolean({
+			description: "Import and initialize enabled plugins' extensions during doctor (executes plugin code)",
+		}),
 		force: Flags.boolean({ description: "Force install" }),
 		"dry-run": Flags.boolean({
 			description:
@@ -67,6 +70,7 @@ export default class Plugin extends Command {
 			flags: {
 				json: flags.json,
 				fix: flags.fix,
+				loadExtensions: flags["load-extensions"],
 				force: flags.force,
 				dryRun: flags["dry-run"],
 				local: flags.local,
@@ -77,7 +81,7 @@ export default class Plugin extends Command {
 			},
 		};
 
-		await initTheme();
+		initTheme();
 		await runPluginCommand(cmd);
 	}
 }

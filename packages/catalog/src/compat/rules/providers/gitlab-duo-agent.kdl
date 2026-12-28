@@ -1,4 +1,4 @@
-// Catalog entry for "gitlab-duo-agent"; no deployment-contract compat rules are needed.
+// Catalog entry for "gitlab-duo-agent" plus its per-model context windows.
 
 provider "gitlab-duo-agent" {
 	default-model "claude_sonnet_4_6_vertex"
@@ -13,6 +13,37 @@ provider "gitlab-duo-agent" {
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1000000
 			supports-tools #true
+		}
+	}
+
+	// The model catalog GraphQL reports no context window; discovery seeds the
+	// Duo Workflow Service's global 200,000 fallback (trimmer.py). The service
+	// streams the real per-agent window in each checkpoint's
+	// `agent_context_usage` (claude_opus_4_8 observed at 1,000,000), but
+	// context panels and auto-compaction read the catalog row, so these
+	// windows are pinned here.
+	class "anthropic" {
+		family "opus" {
+			limits-patch {
+				context-window 1000000
+			}
+		}
+		family "sonnet" {
+			limits-patch {
+				context-window 1000000
+			}
+		}
+	}
+	class "gemini" {
+		limits-patch {
+			context-window 1000000
+		}
+	}
+	// residue: Duo refs spell GPT ids with underscores (`gpt_5`), which the
+	// openai taxonomy's `gpt-` prefix does not classify.
+	models "gpt_5*" "gpt-5*" {
+		limits-patch {
+			context-window 400000
 		}
 	}
 }

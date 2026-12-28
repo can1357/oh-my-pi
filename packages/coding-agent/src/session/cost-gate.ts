@@ -49,6 +49,21 @@ export interface CostGateApi {
 	meter(stream: AssistantMessageEventStream): AssistantMessageEventStream;
 }
 
+/** Throws {@link CostCapError} when `gate` refuses the next model request; every {@link CostGateApi.admit} does this. */
+export function admitThroughGate(gate: CostGateApi): void {
+	const refusal = gate.check();
+	if (refusal) throw new CostCapError(refusal);
+}
+
+/** Records `stream`'s cost on `gate` once the provider finishes producing it; every {@link CostGateApi.meter} does this. */
+export function meterThroughGate(gate: CostGateApi, stream: AssistantMessageEventStream): AssistantMessageEventStream {
+	stream.result().then(
+		message => gate.record(message.usage.cost.total),
+		() => {},
+	);
+	return stream;
+}
+
 /**
  * Running spend of one session tree: the root session, its subagents, and
  * their side requests share one gate. The total starts from the root's
@@ -99,8 +114,7 @@ export class CostGate implements CostGateApi {
 
 	/** Throws {@link CostCapError} when the next model request must not be sent. */
 	admit(): void {
-		const refusal = this.check();
-		if (refusal) throw new CostCapError(refusal);
+		admitThroughGate(this);
 	}
 
 	/** Adds a finished response's cost; warns once when the total first reaches `session.warnCost`. */
@@ -117,11 +131,7 @@ export class CostGate implements CostGateApi {
 
 	/** Records the response's cost once the provider finishes producing it. */
 	meter(stream: AssistantMessageEventStream): AssistantMessageEventStream {
-		stream.result().then(
-			message => this.record(message.usage.cost.total),
-			() => {},
-		);
-		return stream;
+		return meterThroughGate(this, stream);
 	}
 }
 

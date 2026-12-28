@@ -1,233 +1,145 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { AuthBrokerRefresher } from "@oh-my-pi/pi-ai/auth-broker";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
-import { removeWithRetries } from "../../utils/src/temp";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
-const ANTHROPIC_ENV = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
-const savedEnv: Partial<Record<(typeof ANTHROPIC_ENV)[number], string | undefined>> = {};
+const NOW = 1_700_000_000_000;
+const SKEW = 5 * 60_000;
+const ENV_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
+const FRESH = { access: "fresh", refresh: "fresh-refresh", expires: NOW + 2 * 60 * 60_000, accountId: "a" };
 
 describe("AuthBrokerRefresher", () => {
-	let tempDir = "";
-	let store: SqliteAuthCredentialStore | undefined;
+	let temp: TempDir;
+	let store: SqliteAuthCredentialStore;
 	let storage: AuthStorage | undefined;
+	let savedEnv: (string | undefined)[] = [];
 
 	beforeEach(async () => {
-		for (const key of ANTHROPIC_ENV) {
-			savedEnv[key] = process.env[key];
-			delete process.env[key];
-		}
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "auth-broker-refresher-"));
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		savedEnv = ENV_KEYS.map(key => Bun.env[key]);
+		for (const key of ENV_KEYS) delete Bun.env[key];
+		temp = await TempDir.create("auth-broker-refresher-");
+		store = await SqliteAuthCredentialStore.open(temp.join("agent.db"));
 	});
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		storage?.close();
-		store?.close();
-		await removeWithRetries(tempDir);
-		for (const key of ANTHROPIC_ENV) {
-			if (savedEnv[key] === undefined) delete process.env[key];
-			else process.env[key] = savedEnv[key];
+		storage = undefined;
+		store.close();
+		await temp.remove();
+		for (const [index, key] of ENV_KEYS.entries()) {
+			if (savedEnv[index] === undefined) delete Bun.env[key];
+			else Bun.env[key] = savedEnv[index];
 		}
 	});
 
-	test("refreshes credentials inside the skew window", async () => {
-		const now = 1_700_000_000_000;
-		const skew = 5 * 60_000;
-		// Credential expires in 1 minute — well within the 5-min skew → must refresh.
-		await store!.saveOAuth("anthropic", {
-			access: "old",
-			refresh: "old-refresh",
-			expires: now + 60_000,
-			accountId: "a",
-		});
-		const refreshSpy = vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue({
-			access: "fresh",
-			refresh: "fresh-refresh",
-			expires: now + 2 * 60 * 60_000,
-			accountId: "a",
-		});
-
-		storage = new AuthStorage(store!);
-		await storage.credentials.reload();
-		const refresher = new AuthBrokerRefresher({
-			storage,
-			refreshSkewMs: skew,
-			now: () => now,
-		});
-		await refresher.tick();
-
-		expect(refreshSpy).toHaveBeenCalledTimes(1);
-		const persisted = store!.getOAuth("anthropic");
-		expect(persisted?.access).toBe("fresh");
-		expect(persisted?.refresh).toBe("fresh-refresh");
-	});
-
-	test("does not refresh credentials safely outside the skew window", async () => {
-		const now = 1_700_000_000_000;
-		const skew = 5 * 60_000;
-		await store!.saveOAuth("anthropic", {
-			access: "ok",
-			refresh: "ok-refresh",
-			expires: now + 60 * 60_000, // 1 hour out
-			accountId: "a",
-		});
-		const refreshSpy = vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue({
-			access: "should-not-run",
-			refresh: "x",
-			expires: now,
-		});
-
-		storage = new AuthStorage(store!);
-		await storage.credentials.reload();
-		const refresher = new AuthBrokerRefresher({
-			storage,
-			refreshSkewMs: skew,
-			now: () => now,
-		});
-		await refresher.tick();
-
-		expect(refreshSpy).not.toHaveBeenCalled();
-	});
-
-	test("disables credentials on definitive failure (invalid_grant)", async () => {
-		const now = 1_700_000_000_000;
-		await store!.saveOAuth("anthropic", {
-			access: "old",
-			refresh: "old-refresh",
-			expires: now + 60_000,
-			accountId: "a",
-		});
-		vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(new Error("invalid_grant"));
-
-		storage = new AuthStorage(store!);
-		const disableEvents: string[] = [];
+	/** Stores one anthropic OAuth row expiring at NOW + expiresIn and returns a sweep runner. */
+	async function setup(expiresIn: number) {
+		await store.saveOAuth("anthropic", { ...FRESH, access: "old", refresh: "old-refresh", expires: NOW + expiresIn });
+		storage = new AuthStorage(store);
+		const disabled: string[] = [];
 		storage.credentials.onDisabled(event => {
-			disableEvents.push(event.disabledCause);
+			disabled.push(event.disabledCause);
 		});
 		await storage.credentials.reload();
 		const refresher = new AuthBrokerRefresher({
 			storage,
-			refreshSkewMs: 5 * 60_000,
-			now: () => now,
+			refreshSkewMs: SKEW,
+			refreshIntervalMs: 60_000,
+			now: () => NOW,
 		});
-		await refresher.tick();
+		return { storage, disabled, tick: () => refresher.tick() };
+	}
 
-		expect(disableEvents).toHaveLength(1);
-		expect(disableEvents[0]).toMatch(/invalid_grant/);
-		// The active row is now disabled; storage.exportSnapshot reflects it.
-		expect(storage.credentials.snapshot().credentials).toHaveLength(0);
+	test.each([
+		{ window: "inside", expiresIn: 60_000, refreshes: 1 },
+		{ window: "safely outside", expiresIn: 60 * 60_000, refreshes: 0 },
+	])("refreshes credentials $window the skew window $refreshes time(s)", async ({ expiresIn, refreshes }) => {
+		const refreshSpy = vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue(FRESH);
+		const { tick } = await setup(expiresIn);
+		await tick();
+		expect(refreshSpy).toHaveBeenCalledTimes(refreshes);
+		if (refreshes) expect(store.getOAuth("anthropic")).toMatchObject({ access: "fresh", refresh: "fresh-refresh" });
 	});
 
-	test("keeps credentials on transient failures (timeout/network)", async () => {
-		const now = 1_700_000_000_000;
-		await store!.saveOAuth("anthropic", {
-			access: "old",
-			refresh: "old-refresh",
-			expires: now + 60_000,
-			accountId: "a",
-		});
-		vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(new Error("fetch failed: ECONNREFUSED"));
+	test.each([
+		{ error: "invalid_grant", disables: true },
+		{ error: "fetch failed: ECONNREFUSED", disables: false },
+	])("refresh failure $error disables the credential: $disables", async ({ error, disables }) => {
+		vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(new Error(error));
+		const { storage, disabled, tick } = await setup(60_000);
+		await tick();
+		expect(disabled).toEqual(disables ? [expect.stringMatching(/invalid_grant/)] : []);
+		expect(storage.credentials.snapshot().credentials).toHaveLength(disables ? 0 : 1);
+	});
 
-		storage = new AuthStorage(store!);
-		const disableEvents: string[] = [];
-		storage.credentials.onDisabled(event => {
-			disableEvents.push(event.disabledCause);
+	test.each([
+		{
+			scenario: "the token lapses before the next sweep",
+			expiresIn: 30_000,
+			peerExpiresIn: undefined,
+			level: "warn",
+		},
+		{
+			scenario: "the token outlives the next sweep",
+			expiresIn: 2 * 60_000,
+			peerExpiresIn: undefined,
+			level: "debug",
+		},
+		{
+			scenario: "a peer stored a fresh token during the refresh",
+			expiresIn: 30_000,
+			peerExpiresIn: 60 * 60_000,
+			level: "debug",
+		},
+	])("logs a transient failure at $level when $scenario", async ({ expiresIn, peerExpiresIn, level }) => {
+		vi.spyOn(oauthUtils, "refreshOAuthToken").mockImplementation(async () => {
+			if (peerExpiresIn !== undefined) {
+				await store.saveOAuth("anthropic", { ...FRESH, access: "peer", expires: NOW + peerExpiresIn });
+			}
+			throw new Error("fetch failed: ECONNREFUSED");
 		});
-		await storage.credentials.reload();
-		const refresher = new AuthBrokerRefresher({
-			storage,
-			refreshSkewMs: 5 * 60_000,
-			now: () => now,
+		const { tick } = await setup(expiresIn);
+		const failures: string[] = [];
+		const dispose = logger.registerLogSink(event => {
+			if (event.message.startsWith("auth-broker refresh failed")) failures.push(event.level);
 		});
-		await refresher.tick();
-
-		expect(disableEvents).toHaveLength(0);
-		expect(storage.credentials.snapshot().credentials).toHaveLength(1);
+		try {
+			await tick();
+		} finally {
+			dispose();
+		}
+		expect(failures).toEqual([level]);
 	});
 
 	test("does not disable a credential a peer rotated during the refresh (CAS)", async () => {
-		const now = 1_700_000_000_000;
-		await store!.saveOAuth("anthropic", {
-			access: "stale",
-			refresh: "stale-refresh",
-			expires: now + 60_000,
-			accountId: "a",
-		});
-		storage = new AuthStorage(store!);
-		const disableEvents: string[] = [];
-		storage.credentials.onDisabled(event => {
-			disableEvents.push(event.disabledCause);
-		});
-		await storage.credentials.reload();
-		const id = store!.listAuthCredentials("anthropic")[0]!.id;
-
-		// Our refresh fails with a dead-grant error, but a peer (another process /
-		// a fresh login) rotates the persisted row to a new token first. The
-		// CAS disable must see the row no longer holds the token we attempted and
-		// leave the freshly-rotated credential intact instead of clobbering it.
+		const { disabled, tick } = await setup(60_000);
+		const id = store.listAuthCredentials("anthropic")[0]!.id;
+		// Our refresh dies with invalid_grant, but a peer rotated the row first: the CAS
+		// disable must see the row no longer holds the attempted token and keep it.
 		vi.spyOn(oauthUtils, "refreshOAuthToken").mockImplementation(async () => {
-			store!.updateAuthCredential(id, {
-				type: "oauth",
-				access: "fresh-from-peer",
-				refresh: "fresh-refresh-from-peer",
-				expires: now + 60 * 60_000,
-				accountId: "a",
-			});
+			store.updateAuthCredential(id, { type: "oauth", ...FRESH, refresh: "peer-refresh" });
 			throw new Error('HTTP 400 invalid_grant {"error":"invalid_grant"}');
 		});
-
-		const refresher = new AuthBrokerRefresher({
-			storage,
-			refreshSkewMs: 5 * 60_000,
-			now: () => now,
-		});
-		await refresher.tick();
-
-		expect(disableEvents).toHaveLength(0);
-		const rows = store!.listAuthCredentials("anthropic");
-		expect(rows).toHaveLength(1);
-		expect(rows[0]?.credential.type).toBe("oauth");
-		if (rows[0]?.credential.type === "oauth") {
-			expect(rows[0].credential.refresh).toBe("fresh-refresh-from-peer");
-		}
+		await tick();
+		expect(disabled).toEqual([]);
+		expect(store.listAuthCredentials("anthropic").map(row => row.credential)).toEqual([
+			expect.objectContaining({ type: "oauth", refresh: "peer-refresh" }),
+		]);
 	});
 
 	test("a sweep whose credential reload fails resolves and the next sweep retries", async () => {
-		const now = 1_700_000_000_000;
-		await store!.saveOAuth("anthropic", {
-			access: "old",
-			refresh: "old-refresh",
-			expires: now + 60_000,
-			accountId: "a",
-		});
-		const refreshSpy = vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue({
-			access: "fresh",
-			refresh: "fresh-refresh",
-			expires: now + 2 * 60 * 60_000,
-			accountId: "a",
-		});
-		storage = new AuthStorage(store!);
-		await storage.credentials.reload();
+		const refreshSpy = vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue(FRESH);
+		const { tick } = await setup(60_000);
 		// The sweep runs unawaited from a timer; a rejection here is process-fatal.
-		vi.spyOn(store!, "listAuthCredentials").mockImplementationOnce(() => {
+		vi.spyOn(store, "listAuthCredentials").mockImplementationOnce(() => {
 			throw new Error("database disk image is malformed");
 		});
-		const refresher = new AuthBrokerRefresher({
-			storage,
-			refreshSkewMs: 5 * 60_000,
-			now: () => now,
-		});
-
-		await expect(refresher.tick()).resolves.toBeUndefined();
+		await expect(tick()).resolves.toBeUndefined();
 		expect(refreshSpy).not.toHaveBeenCalled();
-
-		await refresher.tick();
+		await tick();
 		expect(refreshSpy).toHaveBeenCalledTimes(1);
-		expect(store!.getOAuth("anthropic")?.access).toBe("fresh");
+		expect(store.getOAuth("anthropic")?.access).toBe("fresh");
 	});
 });

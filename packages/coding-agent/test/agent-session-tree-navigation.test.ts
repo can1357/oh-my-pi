@@ -1,22 +1,14 @@
-/**
- * E2E tests for AgentSession tree navigation with branch summarization.
- *
- * These tests verify:
- * - Navigation to user messages (root and non-root)
- * - Navigation to non-user messages
- * - Branch summarization during navigation
- * - Summary attachment at correct position in tree
- * - Abort handling during summarization
- */
+/** E2E: AgentSession tree navigation with branch summarization (needs ANTHROPIC_API_KEY). */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { createTestSession, e2eApiKey, type TestSessionContext } from "./utilities";
 
 describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e2e", () => {
 	let ctx: TestSessionContext;
-
 	let observeTreePreparation: boolean;
 	let treePreparationStarted: PromiseWithResolvers<void>;
+
 	beforeEach(async () => {
 		observeTreePreparation = false;
 		treePreparationStarted = Promise.withResolvers<void>();
@@ -38,293 +30,103 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		await ctx.cleanup();
 	});
 
-	it("should navigate to user message and put text in editor", async () => {
-		const { session } = ctx;
+	/** Prompts each message in turn and returns the user and assistant entries. */
+	async function converse(...prompts: string[]): Promise<{ users: SessionEntry[]; assistants: SessionEntry[] }> {
+		for (const prompt of prompts) {
+			await ctx.session.prompt(prompt);
+			await ctx.session.agent.waitForIdle();
+		}
+		const entries = ctx.sessionManager.getEntries();
+		const byRole = (role: string) => entries.filter(e => e.type === "message" && e.message.role === role);
+		return { users: byRole("user"), assistants: byRole("assistant") };
+	}
 
-		// Build conversation: u1 -> a1 -> u2 -> a2
-		await session.prompt("First message");
-		await session.agent.waitForIdle();
-		await session.prompt("Second message");
-		await session.agent.waitForIdle();
+	it("navigates to the root user message without summarizing: editor text, empty leaf, no new entries", async () => {
+		const { users } = await converse("First message", "Second message");
+		const entryCount = ctx.sessionManager.getEntries().length;
 
-		// Get tree entries
-		const tree = session.sessionManager.getTree();
-		expect(tree.length).toBe(1);
+		const result = await ctx.session.navigateTree(users[0].id, { summarize: false });
 
-		// Find the first user entry (u1)
-		const rootNode = tree[0];
-		expect(rootNode.entry.type).toBe("message");
-
-		// Navigate to root user message without summarization
-		const result = await session.navigateTree(rootNode.entry.id, { summarize: false });
-
-		expect(result.cancelled).toBe(false);
-		expect(result.editorText).toBe("First message");
-
-		// After navigating to root user message, leaf should be null (empty conversation)
-		expect(session.sessionManager.getLeafId()).toBeNull();
+		expect(result).toMatchObject({ cancelled: false, editorText: "First message" });
+		expect(ctx.sessionManager.getLeafId()).toBeNull();
+		expect(ctx.sessionManager.getEntries()).toHaveLength(entryCount);
 	}, 60000);
 
-	it("should navigate to non-user message without editor text", async () => {
-		const { session, sessionManager } = ctx;
+	it("navigates to an assistant message without editor text, and to the current leaf as a no-op", async () => {
+		const { assistants } = await converse("Hello");
+		const entryCount = ctx.sessionManager.getEntries().length;
 
-		// Build conversation
-		await session.prompt("Hello");
-		await session.agent.waitForIdle();
-
-		// Get the assistant message
-		const entries = sessionManager.getEntries();
-		const assistantEntry = entries.find(e => e.type === "message" && e.message.role === "assistant");
-		expect(assistantEntry).toBeDefined();
-
-		// Navigate to assistant message
-		const result = await session.navigateTree(assistantEntry!.id, { summarize: false });
-
-		expect(result.cancelled).toBe(false);
-		expect(result.editorText).toBeUndefined();
-
-		// Leaf should be the assistant entry
-		expect(sessionManager.getLeafId()).toBe(assistantEntry!.id);
+		const same = await ctx.session.navigateTree(assistants[0].id, { summarize: false });
+		expect(same).toMatchObject({ cancelled: false, editorText: undefined });
+		expect(ctx.sessionManager.getLeafId()).toBe(assistants[0].id);
+		expect(ctx.sessionManager.getEntries()).toHaveLength(entryCount);
 	}, 60000);
 
-	it("should create branch summary when navigating with summarize=true", async () => {
-		const { session, sessionManager } = ctx;
+	it("summarizes into a root branch summary when navigating to the root user message", async () => {
+		const { users } = await converse("What is 2+2?", "What is 3+3?");
 
-		// Build conversation: u1 -> a1 -> u2 -> a2
-		await session.prompt("What is 2+2?");
-		await session.agent.waitForIdle();
-		await session.prompt("What is 3+3?");
-		await session.agent.waitForIdle();
-
-		// Get tree and find first user message
-		const tree = sessionManager.getTree();
-		const rootNode = tree[0];
-
-		// Navigate to root user message WITH summarization
-		const result = await session.navigateTree(rootNode.entry.id, { summarize: true });
-
-		expect(result.cancelled).toBe(false);
-		expect(result.editorText).toBe("What is 2+2?");
-		expect(result.summaryEntry).toBeDefined();
-		expect(result.summaryEntry?.type).toBe("branch_summary");
-		expect(result.summaryEntry?.summary).toBeTruthy();
-		expect(result.summaryEntry?.summary.length).toBeGreaterThan(0);
-
-		// Summary should be a root entry (parentId = null) since we navigated to root user
-		expect(result.summaryEntry?.parentId).toBeNull();
-
-		// Leaf should be the summary entry
-		expect(sessionManager.getLeafId()).toBe(result.summaryEntry?.id ?? null);
-	}, 120000);
-
-	it("should attach summary to correct parent when navigating to nested user message", async () => {
-		const { session, sessionManager } = ctx;
-
-		// Build conversation: u1 -> a1 -> u2 -> a2 -> u3 -> a3
-		await session.prompt("Message one");
-		await session.agent.waitForIdle();
-		await session.prompt("Message two");
-		await session.agent.waitForIdle();
-		await session.prompt("Message three");
-		await session.agent.waitForIdle();
-
-		// Get the second user message (u2)
-		const entries = sessionManager.getEntries();
-		const userEntries = entries.filter(e => e.type === "message" && e.message.role === "user");
-		expect(userEntries.length).toBe(3);
-
-		const u2 = userEntries[1];
-		const a1 = entries.find(e => e.id === u2.parentId); // a1 is parent of u2
-
-		// Navigate to u2 with summarization
-		const result = await session.navigateTree(u2.id, { summarize: true });
-
-		expect(result.cancelled).toBe(false);
-		expect(result.editorText).toBe("Message two");
-		expect(result.summaryEntry).toBeDefined();
-
-		// Summary should be attached to a1 (parent of u2)
-		// So a1 now has two children: u2 and the summary
-		expect(result.summaryEntry?.parentId).toBe(a1?.id);
-
-		// Verify tree structure
-		const children = sessionManager.getChildren(a1!.id);
-		expect(children.length).toBe(2);
-
-		const childTypes = children.map(c => c.type).sort();
-		expect(childTypes).toContain("branch_summary");
-		expect(childTypes).toContain("message");
-	}, 120000);
-
-	it("should attach summary to selected node when navigating to assistant message", async () => {
-		const { session, sessionManager } = ctx;
-
-		// Build conversation: u1 -> a1 -> u2 -> a2
-		await session.prompt("Hello");
-		await session.agent.waitForIdle();
-		await session.prompt("Goodbye");
-		await session.agent.waitForIdle();
-
-		// Get the first assistant message (a1)
-		const entries = sessionManager.getEntries();
-		const assistantEntries = entries.filter(e => e.type === "message" && e.message.role === "assistant");
-		const a1 = assistantEntries[0];
-
-		// Navigate to a1 with summarization
-		const result = await session.navigateTree(a1.id, { summarize: true });
-
-		expect(result.cancelled).toBe(false);
-		expect(result.editorText).toBeUndefined(); // No editor text for assistant messages
-		expect(result.summaryEntry).toBeDefined();
-
-		// Summary should be attached to a1 (the selected node)
-		expect(result.summaryEntry?.parentId).toBe(a1.id);
-
-		// Leaf should be the summary entry
-		expect(sessionManager.getLeafId()).toBe(result.summaryEntry?.id ?? null);
-	}, 120000);
-
-	it("should handle abort during summarization", async () => {
-		const { session, sessionManager } = ctx;
-
-		// Build conversation
-		await session.prompt("Tell me about something");
-		await session.agent.waitForIdle();
-		await session.prompt("Continue");
-		await session.agent.waitForIdle();
-
-		const entriesBefore = sessionManager.getEntries();
-		const leafBefore = sessionManager.getLeafId();
-
-		// Get root user message
-		const tree = sessionManager.getTree();
-		const rootNode = tree[0];
-
-		// Synchronize on the session_before_tree boundary: at this point the
-		// production abort controller exists, so aborting cannot race setup.
-		observeTreePreparation = true;
-		const navigationPromise = session.navigateTree(rootNode.entry.id, { summarize: true });
-		await treePreparationStarted.promise;
-		session.abortBranchSummary();
-
-		const result = await navigationPromise;
-
-		expect(result.cancelled).toBe(true);
-		expect(result.aborted).toBe(true);
-		expect(result.summaryEntry).toBeUndefined();
-
-		// Session should be unchanged
-		const entriesAfter = sessionManager.getEntries();
-		expect(entriesAfter.length).toBe(entriesBefore.length);
-		expect(sessionManager.getLeafId()).toBe(leafBefore);
-	}, 60000);
-
-	it("should not create summary when navigating without summarize option", async () => {
-		const { session, sessionManager } = ctx;
-
-		// Build conversation
-		await session.prompt("First");
-		await session.agent.waitForIdle();
-		await session.prompt("Second");
-		await session.agent.waitForIdle();
-
-		const entriesBefore = sessionManager.getEntries().length;
-
-		// Navigate without summarization
-		const tree = sessionManager.getTree();
-		await session.navigateTree(tree[0].entry.id, { summarize: false });
-
-		// No new entries should be created
-		const entriesAfter = sessionManager.getEntries().length;
-		expect(entriesAfter).toBe(entriesBefore);
-
-		// No branch_summary entries
-		const summaries = sessionManager.getEntries().filter(e => e.type === "branch_summary");
-		expect(summaries.length).toBe(0);
-	}, 60000);
-
-	it("should handle navigation to same position (no-op)", async () => {
-		const { session, sessionManager } = ctx;
-
-		// Build conversation
-		await session.prompt("Hello");
-		await session.agent.waitForIdle();
-
-		const leafBefore = sessionManager.getLeafId();
-		expect(leafBefore).toBeTruthy();
-		const entriesBefore = sessionManager.getEntries().length;
-
-		// Navigate to current leaf
-		const result = await session.navigateTree(leafBefore!, { summarize: false });
-
-		expect(result.cancelled).toBe(false);
-		expect(sessionManager.getLeafId()).toBe(leafBefore);
-		expect(sessionManager.getEntries().length).toBe(entriesBefore);
-	}, 60000);
-
-	it("should support custom summarization instructions", async () => {
-		const { session, sessionManager } = ctx;
-
-		// Build conversation
-		await session.prompt("What is TypeScript?");
-		await session.agent.waitForIdle();
-
-		// Navigate with custom instructions
-		const tree = sessionManager.getTree();
-		const result = await session.navigateTree(tree[0].entry.id, {
+		const result = await ctx.session.navigateTree(users[0].id, {
 			summarize: true,
 			customInstructions: "Summarize in exactly 3 words.",
 		});
 
-		expect(result.summaryEntry).toBeDefined();
-		expect(result.summaryEntry?.summary).toBeTruthy();
-		// Can't reliably test 3 words exactly, but summary should be short
+		expect(result).toMatchObject({ cancelled: false, editorText: "What is 2+2?" });
+		expect(result.summaryEntry).toMatchObject({ type: "branch_summary", parentId: null });
 		expect(result.summaryEntry?.summary.split(/\s+/).length).toBeLessThan(20);
+		expect(ctx.sessionManager.getLeafId()).toBe(result.summaryEntry?.id ?? null);
 	}, 120000);
-});
 
-describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation - branch scenarios", () => {
-	let ctx: TestSessionContext;
+	it("attaches the summary beside a nested user message, under its parent", async () => {
+		const { users } = await converse("Message one", "Message two", "Message three");
+		const a1Id = users[1].parentId!;
 
-	beforeEach(async () => {
-		ctx = await createTestSession({
-			systemPrompt: ["You are a helpful assistant. Reply with just a few words."],
-		});
-	});
+		const result = await ctx.session.navigateTree(users[1].id, { summarize: true });
 
-	afterEach(async () => {
-		await ctx.cleanup();
-	});
+		expect(result).toMatchObject({ cancelled: false, editorText: "Message two" });
+		expect(result.summaryEntry?.parentId).toBe(a1Id);
+		expect(
+			ctx.sessionManager
+				.getChildren(a1Id)
+				.map(c => c.type)
+				.sort(),
+		).toEqual(["branch_summary", "message"]);
+	}, 120000);
 
-	it("should navigate between branches correctly", async () => {
-		const { session, sessionManager } = ctx;
+	it("attaches the summary under a selected assistant message", async () => {
+		const { assistants } = await converse("Hello", "Goodbye");
 
-		// Build main path: u1 -> a1 -> u2 -> a2
-		await session.prompt("Main branch start");
-		await session.agent.waitForIdle();
-		await session.prompt("Main branch continue");
-		await session.agent.waitForIdle();
+		const result = await ctx.session.navigateTree(assistants[0].id, { summarize: true });
 
-		// Get a1 id for branching
-		const entries = sessionManager.getEntries();
-		const a1 = entries.find(e => e.type === "message" && e.message.role === "assistant");
+		expect(result).toMatchObject({ cancelled: false, editorText: undefined });
+		expect(result.summaryEntry?.parentId).toBe(assistants[0].id);
+		expect(ctx.sessionManager.getLeafId()).toBe(result.summaryEntry?.id ?? null);
+	}, 120000);
 
-		// Create a branch from a1: a1 -> u3 -> a3
-		sessionManager.branch(a1!.id);
-		await session.prompt("Branch path");
-		await session.agent.waitForIdle();
+	it("leaves the session unchanged when summarization is aborted", async () => {
+		const { users } = await converse("Tell me about something", "Continue");
+		const entryCount = ctx.sessionManager.getEntries().length;
+		const leafBefore = ctx.sessionManager.getLeafId();
 
-		// Now navigate back to u2 (on main branch) with summarization
-		const userEntries = entries.filter(e => e.type === "message" && e.message.role === "user");
-		const u2 = userEntries[1]; // "Main branch continue"
+		// At session_before_tree the abort controller exists, so aborting cannot race setup.
+		observeTreePreparation = true;
+		const navigation = ctx.session.navigateTree(users[0].id, { summarize: true });
+		await treePreparationStarted.promise;
+		ctx.session.abortBranchSummary();
+		const result = await navigation;
 
-		const result = await session.navigateTree(u2.id, { summarize: true });
+		expect(result).toMatchObject({ cancelled: true, aborted: true, summaryEntry: undefined });
+		expect(ctx.sessionManager.getEntries()).toHaveLength(entryCount);
+		expect(ctx.sessionManager.getLeafId()).toBe(leafBefore);
+	}, 60000);
 
-		expect(result.cancelled).toBe(false);
-		expect(result.editorText).toBe("Main branch continue");
-		expect(result.summaryEntry).toBeDefined();
+	it("summarizes the branch it leaves when navigating back to the main path", async () => {
+		const { users, assistants } = await converse("Main branch start", "Main branch continue");
+		ctx.sessionManager.branch(assistants[0].id);
+		await converse("Branch path");
 
-		// Summary captures the branch we're leaving (the "Branch path" conversation)
+		const result = await ctx.session.navigateTree(users[1].id, { summarize: true });
+
+		expect(result).toMatchObject({ cancelled: false, editorText: "Main branch continue" });
 		expect(result.summaryEntry?.summary.length).toBeGreaterThan(0);
 	}, 180000);
 });

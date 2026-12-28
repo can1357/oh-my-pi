@@ -3,7 +3,8 @@ import * as path from "node:path";
 
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 
-import { installAgent } from "./agent";
+import { errorMessage } from "@oh-my-pi/pi-utils";
+import { configureAgent, installAgent } from "./agent";
 import type { AgentBinaries, AgentConfig, GatewayConfig, TbTask, TrialResult, TrialUsage, VmonConfig } from "./types";
 import { TrialVm } from "./vmon";
 
@@ -17,19 +18,16 @@ const EMPTY_USAGE: TrialUsage = {
 };
 
 /**
- * omp's daemon broker stops the services the agent started (bash `name` + `ready`) once its last
- * client has been gone for `OMP_DAEMON_IDLE_GRACE_MS` (default 3 s). The verifier runs after omp
- * exits, in the same guest, and grades those services, so keep them alive until the guest is
- * removed. An explicit `--env` value wins.
+ * omp's daemon stops the services the agent started (bash `name` + `ready`) once its last client
+ * has been gone for `OMP_DAEMON_IDLE_GRACE_MS` (default 3 s). The verifier runs after omp exits,
+ * in the same guest, and grades those services, so keep them alive until the guest is removed.
+ * Non-interactive omp runs already keep services persistent via `launch.persist`; this grace is
+ * the backstop for interactive runs. An explicit `--env` value wins.
  */
 const SERVICE_GRACE_ENV: Record<string, string> = { OMP_DAEMON_IDLE_GRACE_MS: String(24 * 60 * 60 * 1_000) };
 
 function elapsedMs(startedAt: number): number {
 	return Math.round(performance.now() - startedAt);
-}
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 async function ensureHostDir(dir: string): Promise<void> {
@@ -38,6 +36,30 @@ async function ensureHostDir(dir: string): Promise<void> {
 
 async function writeArtifact(dir: string, name: string, content: string): Promise<void> {
 	await Bun.write(path.join(dir, name), content);
+}
+
+/** A reward in [0, 1], or null when out of range or unparseable. */
+function validReward(value: number): number | null {
+	return Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
+}
+
+/**
+ * The verifier's reward: `reward.txt` (Terminal-Bench), else the `reward` field of
+ * `reward.json` (Harbor tasks such as DeepSWE write only that), saved as an artifact.
+ */
+async function readReward(vm: TrialVm, trialDir: string): Promise<number | null> {
+	const text = await vm.readFile("/logs/verifier/reward.txt");
+	if (text !== null) return validReward(Number.parseFloat(text.trim()));
+	const json = await vm.readFile("/logs/verifier/reward.json");
+	if (json === null) return null;
+	await writeArtifact(trialDir, "reward.json", json);
+	try {
+		const parsed: unknown = JSON.parse(json);
+		const value = typeof parsed === "object" && parsed !== null && "reward" in parsed ? parsed.reward : undefined;
+		return typeof value === "number" ? validReward(value) : null;
+	} catch {
+		return null;
+	}
 }
 
 function modelParts(value: string): { provider: string; model: string } {
@@ -111,18 +133,26 @@ export async function runTrial(opts: {
 				name: vmName,
 				cpus: opts.task.cpus,
 				memoryMb: opts.task.memoryMb,
-				storageMb: opts.task.storageMb,
 				timeoutSec: Math.ceil(deadlineMs / 1_000),
 				env: opts.task.environmentEnv,
+				log: opts.log,
 			}),
 		);
 		checkDeadline();
 
-		opts.log?.("connect gateway");
-		const gatewayUrl = await beforeDeadline(vm.startGateway(opts.gateway.url));
 		opts.log?.("install agent");
-		const entrypoint = await beforeDeadline(
-			installAgent(vm, opts.binaries, { ...opts.gateway, url: gatewayUrl }, opts.agent),
+		const entrypoint = await beforeDeadline(installAgent(vm, opts.binaries));
+		opts.log?.("connect gateway");
+		const forwarder = opts.gateway.forwarder;
+		const [gatewayUrl, forwarderUrl] = await beforeDeadline(
+			vm.startTunnels(forwarder ? [opts.gateway.url, forwarder.url] : [opts.gateway.url], entrypoint),
+		);
+		await beforeDeadline(
+			configureAgent(
+				vm,
+				{ ...opts.gateway, url: gatewayUrl, forwarder: forwarder && { ...forwarder, url: forwarderUrl } },
+				opts.agent,
+			),
 		);
 		const logDirs = await vm.exec("mkdir -p /logs/agent /logs/verifier");
 		if (logDirs.exitCode !== 0) throw new Error(`Could not create log directories: ${logDirs.stderr.trim()}`);
@@ -228,9 +258,7 @@ export async function runTrial(opts: {
 		}
 		checkDeadline();
 
-		const rewardText = await vm.readFile("/logs/verifier/reward.txt");
-		const parsedReward = rewardText === null ? Number.NaN : Number.parseFloat(rewardText.trim());
-		const reward = Number.isFinite(parsedReward) && parsedReward >= 0 && parsedReward <= 1 ? parsedReward : null;
+		const reward = await readReward(vm, opts.trialDir);
 		const verifierOutput = (await vm.readFile("/logs/verifier/test-stdout.txt")) ?? "";
 		await writeArtifact(opts.trialDir, "test-stdout.txt", verifierOutput);
 		const ctrf = await vm.readFile("/logs/verifier/ctrf.json");

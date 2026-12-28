@@ -14,27 +14,11 @@ const GROUPS_PATH = "/api/v4/groups";
 const GITLAB_DUO_WORKFLOW_MAX_GROUP_PAGES = 50;
 
 // GitLab Duo Workflow does not expose a context window via the model catalog GraphQL.
-// The Duo Workflow Service streams the real per-agent window in each checkpoint's
-// `agent_context_usage` (claude_opus_4_8 observed at 1_000_000), but OMP's context
-// panel / auto-compaction read `model.contextWindow` from the catalog ModelSpec, which
-// the provider cannot backfill at runtime. Match the model ref to a static window the
-// same way other providers ship static values; DWS' own global fallback is 200_000
-// (duo_workflow_service/conversation/trimmer.py).
+// Rows seed the Duo Workflow Service's own global fallback (200_000,
+// duo_workflow_service/conversation/trimmer.py); per-model windows are rule-owned
+// `limits-patch` corrections in compat/rules/providers/gitlab-duo-agent.kdl,
+// applied by `buildModel`.
 const GITLAB_DUO_WORKFLOW_DEFAULT_CONTEXT_WINDOW = 200_000;
-const GITLAB_DUO_WORKFLOW_CONTEXT_WINDOW_RULES: readonly { pattern: RegExp; contextWindow: number }[] = [
-	{ pattern: /claude[_-]?opus/i, contextWindow: 1_000_000 },
-	{ pattern: /claude[_-]?sonnet/i, contextWindow: 1_000_000 },
-	{ pattern: /claude[_-]?haiku/i, contextWindow: 200_000 },
-	{ pattern: /gemini/i, contextWindow: 1_000_000 },
-	{ pattern: /gpt[_-]?5/i, contextWindow: 400_000 },
-];
-
-function resolveGitLabDuoWorkflowContextWindow(modelRef: string): number {
-	for (const rule of GITLAB_DUO_WORKFLOW_CONTEXT_WINDOW_RULES) {
-		if (rule.pattern.test(modelRef)) return rule.contextWindow;
-	}
-	return GITLAB_DUO_WORKFLOW_DEFAULT_CONTEXT_WINDOW;
-}
 
 const AI_CHAT_AVAILABLE_MODELS_QUERY = `query lsp_aiChatAvailableModels($rootNamespaceId: GroupID!) {
   aiChatAvailableModels(rootNamespaceId: $rootNamespaceId) {
@@ -190,7 +174,7 @@ export function buildGitLabDuoWorkflowModelSpec(
 		reasoning: false,
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: resolveGitLabDuoWorkflowContextWindow(model.ref),
+		contextWindow: GITLAB_DUO_WORKFLOW_DEFAULT_CONTEXT_WINDOW,
 		maxTokens: null,
 		supportsTools: true,
 		...(rootNamespaceId ? { gitlabDuoWorkflowRootNamespaceId: rootNamespaceId } : undefined),
@@ -350,25 +334,11 @@ async function fetchNamespaceOverrideCandidate(
 	if (!restNamespaceId) {
 		return null;
 	}
-	const fetchImpl = discoveryFetch(config.fetch);
-	let response: Response;
-	try {
-		response = await fetchImpl(`${baseUrl}${GROUPS_PATH}/${encodeURIComponent(restNamespaceId)}`, {
-			method: "GET",
-			headers: buildGitLabJsonHeaders(config.apiKey),
-		});
-	} catch {
+	const result = await fetchGitLabJson(config, `${baseUrl}${GROUPS_PATH}/${encodeURIComponent(restNamespaceId)}`);
+	if (!result) {
 		return null;
 	}
-	if (!response.ok) {
-		return null;
-	}
-	let payload: unknown;
-	try {
-		payload = await response.json();
-	} catch {
-		return null;
-	}
+	const { payload } = result;
 	const rootNamespaceId = extractRootNamespaceId(payload) ?? namespaceId;
 	const namespacePath = extractNamespacePath(payload);
 	return {
@@ -416,28 +386,16 @@ async function fetchProjectRootNamespaceViaRest(
 	baseUrl: string,
 	projectIdOrPath: string,
 ): Promise<GitLabDuoWorkflowRestProject | null> {
-	const fetchImpl = discoveryFetch(config.fetch);
-	let response: Response;
-	try {
-		response = await fetchImpl(`${baseUrl}${PROJECTS_PATH}/${encodeURIComponent(projectIdOrPath)}`, {
-			method: "GET",
-			headers: buildGitLabJsonHeaders(config.apiKey),
-		});
-	} catch {
-		return null;
-	}
-	if (!response.ok) {
-		return null;
-	}
-	let payload: unknown;
-	try {
-		payload = await response.json();
-	} catch {
+	const result = await fetchGitLabJson(
+		config,
+		() => `${baseUrl}${PROJECTS_PATH}/${encodeURIComponent(projectIdOrPath)}`,
+	);
+	if (!result) {
 		return null;
 	}
 	return {
-		rootNamespaceId: extractExplicitRootNamespaceId(payload),
-		pathWithNamespace: extractProjectFullPath(payload),
+		rootNamespaceId: extractExplicitRootNamespaceId(result.payload),
+		pathWithNamespace: extractProjectFullPath(result.payload),
 	};
 }
 
@@ -459,12 +417,12 @@ async function fetchTopLevelGroupNamespaceCandidates(
 	config: GitLabDuoWorkflowDiscoveryConfig,
 	baseUrl: string,
 ): Promise<GitLabDuoWorkflowCandidate[]> {
-	const fetchImpl = discoveryFetch(config.fetch);
 	const candidates: (GitLabDuoWorkflowCandidate & { preferred: boolean })[] = [];
 	// GitLab paginates `/groups`; a token can belong to more than one page of top-level
 	// groups, and a usable Duo namespace may live on a later page. Follow the keyset/
 	// offset pages (via the `x-next-page` header GitLab sends) until exhausted, bounded
 	// so a misbehaving server cannot loop forever.
+	const fetchImpl = discoveryFetch(config.fetch);
 	let nextPage: string | undefined = "1";
 	for (let page = 0; page < GITLAB_DUO_WORKFLOW_MAX_GROUP_PAGES && nextPage; page++) {
 		const url = new URL(`${baseUrl}${GROUPS_PATH}`);
@@ -474,28 +432,11 @@ async function fetchTopLevelGroupNamespaceCandidates(
 		url.searchParams.set("sort", "asc");
 		url.searchParams.set("page", nextPage);
 
-		let response: Response;
-		try {
-			response = await fetchImpl(url, {
-				method: "GET",
-				headers: buildGitLabJsonHeaders(config.apiKey),
-			});
-		} catch {
+		const result = await fetchGitLabJson(config, url, undefined, fetchImpl);
+		if (!result || !Array.isArray(result.payload)) {
 			break;
 		}
-		if (!response.ok) {
-			break;
-		}
-		let payload: unknown;
-		try {
-			payload = await response.json();
-		} catch {
-			break;
-		}
-		if (!Array.isArray(payload)) {
-			break;
-		}
-		for (const group of payload) {
+		for (const group of result.payload) {
 			const rootNamespaceId = extractRootNamespaceId(group);
 			if (!rootNamespaceId) {
 				continue;
@@ -508,7 +449,7 @@ async function fetchTopLevelGroupNamespaceCandidates(
 				preferred: hasDuoFeatureFlag(group),
 			});
 		}
-		nextPage = nonEmptyHeader(response.headers.get("x-next-page"));
+		nextPage = nonEmptyHeader(result.headers.get("x-next-page"));
 	}
 	candidates.sort((left, right) => Number(right.preferred) - Number(left.preferred));
 	return candidates.map(candidate => ({
@@ -528,13 +469,26 @@ async function postGraphQL(
 	query: string,
 	variables: Record<string, string>,
 ): Promise<unknown | null> {
-	const fetchImpl = discoveryFetch(config.fetch);
+	const result = await fetchGitLabJson(config, `${baseUrl}${GRAPHQL_PATH}`, JSON.stringify({ query, variables }));
+	return result ? result.payload : null;
+}
+
+/**
+ * Call a GitLab JSON endpoint: POSTs `body` when given, else GETs. Null when the request throws,
+ * answers non-2xx, or the body is not JSON.
+ */
+async function fetchGitLabJson(
+	config: GitLabDuoWorkflowDiscoveryConfig,
+	url: string | URL | (() => string),
+	body?: string,
+	fetchImpl = discoveryFetch(config.fetch),
+): Promise<{ payload: unknown; headers: Headers } | null> {
 	let response: Response;
 	try {
-		response = await fetchImpl(`${baseUrl}${GRAPHQL_PATH}`, {
-			method: "POST",
+		response = await fetchImpl(typeof url === "function" ? url() : url, {
+			method: body === undefined ? "GET" : "POST",
 			headers: buildGitLabJsonHeaders(config.apiKey),
-			body: JSON.stringify({ query, variables }),
+			...(body === undefined ? {} : { body }),
 		});
 	} catch {
 		return null;
@@ -543,7 +497,7 @@ async function postGraphQL(
 		return null;
 	}
 	try {
-		return await response.json();
+		return { payload: await response.json(), headers: response.headers };
 	} catch {
 		return null;
 	}
@@ -586,10 +540,12 @@ function resolveModelRefs(availability: GitLabDuoWorkflowAvailability): readonly
 	return availability.defaultModel ? [availability.defaultModel] : [];
 }
 
-function extractExplicitRootNamespaceId(value: unknown): string | null {
-	if (!isRecord(value)) {
-		return null;
-	}
+/**
+ * The root namespace a payload declares itself: its `root_namespace_id`, else the id/path of an
+ * embedded root namespace/ancestor record (null when that record names neither). Undefined when
+ * the payload declares no root at all.
+ */
+function declaredRootNamespaceId(value: Record<string, unknown>): string | null | undefined {
 	const direct = normalizeIdentifier(value.root_namespace_id) ?? normalizeIdentifier(value.rootNamespaceId);
 	if (direct) {
 		return direct;
@@ -599,12 +555,21 @@ function extractExplicitRootNamespaceId(value: unknown): string | null {
 		getRecord(value.rootNamespace, "") ??
 		getRecord(value.root_ancestor, "") ??
 		getRecord(value.rootAncestor, "");
-	if (rootNamespace) {
-		return (
-			normalizeIdentifier(rootNamespace.id) ??
-			normalizeIdentifier(rootNamespace.full_path) ??
-			normalizeIdentifier(rootNamespace.fullPath)
-		);
+	return rootNamespace ? namespaceIdentifier(rootNamespace) : undefined;
+}
+
+/** A namespace record's id, else its full path. */
+function namespaceIdentifier(value: Record<string, unknown>): string | null {
+	return normalizeIdentifier(value.id) ?? normalizeIdentifier(value.full_path) ?? normalizeIdentifier(value.fullPath);
+}
+
+function extractExplicitRootNamespaceId(value: unknown): string | null {
+	if (!isRecord(value)) {
+		return null;
+	}
+	const declared = declaredRootNamespaceId(value);
+	if (declared !== undefined) {
+		return declared;
 	}
 	const namespace = getRecord(value.namespace, "");
 	return namespace ? extractExplicitRootNamespaceId(namespace) : null;
@@ -614,33 +579,15 @@ function extractRootNamespaceId(value: unknown): string | null {
 	if (!isRecord(value)) {
 		return null;
 	}
-	const direct = normalizeIdentifier(value.root_namespace_id) ?? normalizeIdentifier(value.rootNamespaceId);
-	if (direct) {
-		return direct;
-	}
-	const rootNamespace =
-		getRecord(value.root_namespace, "") ??
-		getRecord(value.rootNamespace, "") ??
-		getRecord(value.root_ancestor, "") ??
-		getRecord(value.rootAncestor, "");
-	const nestedRoot = rootNamespace
-		? (normalizeIdentifier(rootNamespace.id) ??
-			normalizeIdentifier(rootNamespace.full_path) ??
-			normalizeIdentifier(rootNamespace.fullPath))
-		: null;
-	if (nestedRoot) {
-		return nestedRoot;
+	const declared = declaredRootNamespaceId(value);
+	if (declared) {
+		return declared;
 	}
 	const namespace = getRecord(value.namespace, "");
 	if (namespace) {
-		return (
-			extractRootNamespaceId(namespace) ??
-			normalizeIdentifier(namespace.id) ??
-			normalizeIdentifier(namespace.full_path) ??
-			normalizeIdentifier(namespace.fullPath)
-		);
+		return extractRootNamespaceId(namespace) ?? namespaceIdentifier(namespace);
 	}
-	return normalizeIdentifier(value.id) ?? normalizeIdentifier(value.full_path) ?? normalizeIdentifier(value.fullPath);
+	return namespaceIdentifier(value);
 }
 
 function extractNamespacePath(value: unknown): string | null {

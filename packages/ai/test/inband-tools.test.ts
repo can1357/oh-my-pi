@@ -1,5 +1,7 @@
+import { toolResult as replayedToolResult } from "./helpers/tai8";
+import { assistant as replayedAssistant } from "./helpers/tai7";
 import { describe, expect, it } from "bun:test";
-import type { AssistantMessage, Context, ToolCall, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import {
 	createInbandScanner,
@@ -111,38 +113,26 @@ const DIALECTS: readonly Dialect[] = [
 	"gemma",
 ];
 
-function usage(): Usage {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
-}
-
 function assistant(content: AssistantMessage["content"]): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
+	return replayedAssistant(content, {
 		api: "mock",
 		provider: "mock",
 		model: "mock-model",
-		usage: usage(),
 		stopReason: "toolUse",
-		timestamp: 0,
-	};
+	});
 }
 
 function result(toolCallId: string, toolName: string, text: string, isError = false): ToolResultMessage {
-	return { role: "toolResult", toolCallId, toolName, content: [{ type: "text", text }], isError, timestamp: 0 };
+	return replayedToolResult(toolCallId, text, {
+		toolName,
+		isError,
+	});
 }
 
-function feedText(dialect: Dialect, text: string): InbandScanEvent[] {
+function feedChunks(dialect: Dialect, chunks: Iterable<string>): InbandScanEvent[] {
 	const scanner = createInbandScanner(dialect, { tools: TOOLS, parseThinking: true });
 	const events: InbandScanEvent[] = [];
-	for (const char of text) events.push(...scanner.feed(char));
+	for (const chunk of chunks) events.push(...scanner.feed(chunk));
 	events.push(...scanner.flush());
 	return events;
 }
@@ -151,67 +141,17 @@ function toolEnds(events: readonly InbandScanEvent[]): Extract<InbandScanEvent, 
 	return events.filter((event): event is Extract<InbandScanEvent, { type: "toolEnd" }> => event.type === "toolEnd");
 }
 
-function firstRawBlock(dialect: Dialect, text: string): string | undefined {
-	return toolEnds(feedText(dialect, text))[0]?.rawBlock;
+function toolEvents<T extends InbandScanEvent["type"]>(events: readonly InbandScanEvent[], type: T) {
+	return events.filter((event): event is Extract<InbandScanEvent, { type: T }> => event.type === type);
 }
 
-function expectRawBlock(dialect: Dialect, text: string, expected: string): void {
-	expect(firstRawBlock(dialect, text), dialect).toBe(expected);
-}
-
-function parameterDeltaEvents(
-	events: readonly InbandScanEvent[],
-): Extract<InbandScanEvent, { type: "toolArgDelta" }>[] {
-	return events.filter((event): event is Extract<InbandScanEvent, { type: "toolArgDelta" }> => {
-		return event.type === "toolArgDelta";
-	});
-}
-
-const XML_PARAMETER_STREAMS: readonly { dialect: Dialect; chunks: readonly string[] }[] = [
-	{
-		dialect: "anthropic",
-		chunks: [
-			'<function_calls>\n<invoke name="read"><parameter name="path">',
-			"src/",
-			"a.ts</para",
-			'meter><parameter name="count" string="false">',
-			"2</para",
-			"meter></invoke>\n</function_calls>",
-		],
-	},
-	{
-		dialect: "xml",
-		chunks: [
-			'<function_calls>\n<invoke name="read"><parameter name="path">',
-			"src/",
-			"a.ts</para",
-			'meter><parameter name="count" string="false">',
-			"2</para",
-			"meter></invoke>\n</function_calls>",
-		],
-	},
-	{
-		dialect: "minimax",
-		chunks: [
-			'<minimax:tool_call>\n<invoke name="read"><parameter name="path">',
-			"src/",
-			"a.ts</para",
-			'meter><parameter name="count" string="false">',
-			"2</para",
-			"meter></invoke>\n</minimax:tool_call>",
-		],
-	},
-	{
-		dialect: "deepseek",
-		chunks: [
-			'<｜DSML｜tool_calls>\n<｜DSML｜invoke name="read"><｜DSML｜parameter name="path" string="true">',
-			"src/",
-			"a.ts</｜DSML｜para",
-			'meter><｜DSML｜parameter name="count" string="false">',
-			"2</｜DSML｜para",
-			"meter></｜DSML｜invoke>\n</｜DSML｜tool_calls>",
-		],
-	},
+const xmlChunks = (outer: string, namespace = "", pathType = "") => [
+	`<${outer}>\n<${namespace}invoke name="read"><${namespace}parameter name="path"${pathType}>`,
+	"src/",
+	`a.ts</${namespace}para`,
+	`meter><${namespace}parameter name="count" string="false">`,
+	`2</${namespace}para`,
+	`meter></${namespace}invoke>\n</${outer}>`,
 ];
 
 describe("in-band tool dialects", () => {
@@ -225,82 +165,67 @@ describe("in-band tool dialects", () => {
 		for (const dialect of DIALECTS) {
 			const definition = getDialectDefinition(dialect);
 			const rendered = definition.renderAssistantToolCalls([call], { tools: TOOLS });
-			const calls = toolEnds(feedText(dialect, rendered));
+			const calls = toolEnds(feedChunks(dialect, rendered));
 			expect(calls, dialect).toHaveLength(1);
 			expect(calls[0]!.name).toBe("read");
 			expect(calls[0]!.arguments).toEqual({ path: "src/a.ts", count: 2 });
 		}
 	});
 
-	it("streams keyed parameter argument deltas before the final XML-family tool end", () => {
-		for (const { dialect, chunks } of XML_PARAMETER_STREAMS) {
-			const scanner = createInbandScanner(dialect, { tools: TOOLS, parseThinking: true });
-			const perFeedEvents = chunks.map(chunk => scanner.feed(chunk));
-			const events = perFeedEvents.flat();
-			events.push(...scanner.flush());
-			const starts = events.filter((event): event is Extract<InbandScanEvent, { type: "toolStart" }> => {
-				return event.type === "toolStart";
-			});
-			expect(starts, dialect).toHaveLength(1);
-
-			const callId = starts[0]!.id;
-			expect(starts[0], dialect).toMatchObject({ id: callId, name: "read" });
-			expect(parameterDeltaEvents(perFeedEvents[1]!), dialect).toEqual([
-				{ type: "toolArgDelta", id: callId, name: "read", key: "path", delta: "src/" },
+	it.each([
+		["anthropic", xmlChunks("function_calls")],
+		["xml", xmlChunks("function_calls")],
+		["minimax", xmlChunks("minimax:tool_call")],
+		["deepseek", xmlChunks("｜DSML｜tool_calls", "｜DSML｜", ' string="true"')],
+	] as const)("streams keyed parameter deltas before ending the tool in %s", (dialect, chunks) => {
+		const scanner = createInbandScanner(dialect, { tools: TOOLS, parseThinking: true });
+		const feeds = chunks.map(chunk => scanner.feed(chunk));
+		const events = [...feeds.flat(), ...scanner.flush()];
+		const starts = toolEvents(events, "toolStart");
+		expect(starts).toHaveLength(1);
+		const id = starts[0]!.id;
+		expect(starts[0]?.name).toBe("read");
+		for (const [index, key, delta] of [
+			[1, "path", "src/"],
+			[2, "path", "a.ts"],
+			[4, "count", "2"],
+		] as const) {
+			expect(toolEvents(feeds[index]!, "toolArgDelta")).toEqual([
+				{ type: "toolArgDelta", id, name: "read", key, delta },
 			]);
-			expect(parameterDeltaEvents(perFeedEvents[2]!), dialect).toEqual([
-				{ type: "toolArgDelta", id: callId, name: "read", key: "path", delta: "a.ts" },
-			]);
-			expect(toolEnds(perFeedEvents[2]!), dialect).toHaveLength(0);
-			expect(parameterDeltaEvents(perFeedEvents[4]!), dialect).toEqual([
-				{ type: "toolArgDelta", id: callId, name: "read", key: "count", delta: "2" },
-			]);
-
-			const calls = toolEnds(events);
-			expect(calls, dialect).toHaveLength(1);
-			expect(calls[0], dialect).toMatchObject({
-				id: callId,
-				name: "read",
-				arguments: { path: "src/a.ts", count: 2 },
-			});
-			const finalIndex = events.findIndex(event => event.type === "toolEnd");
-			const lastDeltaIndex = events.findLastIndex(event => event.type === "toolArgDelta");
-			expect(lastDeltaIndex, dialect).toBeGreaterThan(-1);
-			expect(finalIndex, dialect).toBeGreaterThan(lastDeltaIndex);
+			expect(toolEnds(feeds[index]!)).toHaveLength(0);
 		}
+		expect(toolEnds(events)).toMatchObject([{ id, name: "read", arguments: { path: "src/a.ts", count: 2 } }]);
+		expect(events.findIndex(event => event.type === "toolEnd")).toBeGreaterThan(
+			events.findLastIndex(event => event.type === "toolArgDelta"),
+		);
 	});
 
-	it("captures exact raw tool call blocks for debugging", () => {
-		expectRawBlock(
-			"glm",
-			"<tool_call>read\n<arg_key>path</arg_key>\n<arg_value>src/a.ts</arg_value>\n</tool_call>",
-			"<tool_call>read\n<arg_key>path</arg_key>\n<arg_value>src/a.ts</arg_value>\n</tool_call>",
-		);
-		expectRawBlock(
+	const xml = '<invoke name="read"><parameter name="path" string="true">src/a.ts</parameter></invoke>';
+	it.each([
+		["glm", "<tool_call>read\n<arg_key>path</arg_key>\n<arg_value>src/a.ts</arg_value>\n</tool_call>", "", ""],
+		[
 			"kimi",
-			'<|tool_calls_section_begin|><|tool_call_begin|>functions.read:0<|tool_call_argument_begin|>  {"path":"src/a.ts"}\n<|tool_call_end|><|tool_calls_section_end|>',
 			'<|tool_call_begin|>functions.read:0<|tool_call_argument_begin|>  {"path":"src/a.ts"}\n<|tool_call_end|>',
-		);
-		expectRawBlock(
+			"<|tool_calls_section_begin|>",
+			"<|tool_calls_section_end|>",
+		],
+		[
 			"deepseek",
-			'<｜DSML｜tool_calls>\n<｜DSML｜invoke name="read">\n <｜DSML｜parameter name="path" string="true">src/a.ts</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>',
 			'<｜DSML｜invoke name="read">\n <｜DSML｜parameter name="path" string="true">src/a.ts</｜DSML｜parameter>\n</｜DSML｜invoke>',
-		);
-		expectRawBlock(
-			"xml",
-			'<function_calls>\n<invoke name="read"><parameter name="path" string="true">src/a.ts</parameter></invoke>\n</function_calls>',
-			'<invoke name="read"><parameter name="path" string="true">src/a.ts</parameter></invoke>',
-		);
-		expectRawBlock(
-			"minimax",
-			'<minimax:tool_call>\n<invoke name="read"><parameter name="path" string="true">src/a.ts</parameter></invoke>\n</minimax:tool_call>',
-			'<invoke name="read"><parameter name="path" string="true">src/a.ts</parameter></invoke>',
-		);
-		expectRawBlock(
+			"<｜DSML｜tool_calls>\n",
+			"\n</｜DSML｜tool_calls>",
+		],
+		["xml", xml, "<function_calls>\n", "\n</function_calls>"],
+		["minimax", xml, "<minimax:tool_call>\n", "\n</minimax:tool_call>"],
+		[
 			"harmony",
 			'<|start|>assistant<|channel|>commentary to=functions.read<|message|>{"path":"src/a.ts"}<|call|>',
-			'<|start|>assistant<|channel|>commentary to=functions.read<|message|>{"path":"src/a.ts"}<|call|>',
-		);
+			"",
+			"",
+		],
+	] as const)("captures the exact raw tool block for %s", (dialect, raw, prefix, suffix) => {
+		expect(toolEnds(feedChunks(dialect, prefix + raw + suffix))[0]?.rawBlock).toBe(raw);
 	});
 
 	it("projects raw tool blocks onto parsed ToolCall content", () => {
@@ -327,7 +252,7 @@ describe("in-band tool dialects", () => {
 	it("buffers unprefixed MiniMax wrappers across streaming tag splits", () => {
 		const raw =
 			'<tool_call>\n<invoke name="read">\n<parameter name="path" string="true">src/a.ts</parameter>\n<parameter name="count" string="false">2</parameter>\n</invoke>\n</tool_call>';
-		const events = feedText("minimax", raw);
+		const events = feedChunks("minimax", raw);
 		const calls = toolEnds(events);
 		const visibleText = events
 			.filter((event): event is Extract<InbandScanEvent, { type: "text" }> => event.type === "text")
@@ -357,39 +282,27 @@ describe("in-band tool dialects", () => {
 		expect(calls[0]?.arguments).toEqual({ path: "rubygems.ts:85-93" });
 	});
 
-	it("keeps result rendering in the owning dialect", () => {
-		const resultBlock: DialectToolResult = {
+	const xmlResult =
+		"<function_results>\n<result>\n<tool_name>read</tool_name>\n<stdout>FILE</stdout>\n</result>\n</function_results>";
+	it.each([
+		["glm", "<observation>\n<tool_response>\nFILE\n</tool_response>\n</observation>"],
+		["deepseek", "<｜tool▁output▁begin｜>FILE<｜tool▁output▁end｜>"],
+		["kimi", "<|im_system|>read<|im_middle|>## Return of functions.read:0\nFILE<|im_end|>"],
+		["harmony", "<|start|>functions.read to=assistant<|channel|>commentary<|message|>FILE<|end|>"],
+		["anthropic", xmlResult],
+		["minimax", xmlResult],
+		["qwen3", "<tool_response>\nFILE\n</tool_response>"],
+		["gemini", "```tool_outputs\nFILE\n```"],
+		["gemma", '<|tool_response>response:read{output:<|"|>FILE<|"|>}<tool_response|>'],
+	] as const)("renders tool results in the %s wire format", (dialect, expected) => {
+		const result: DialectToolResult = {
 			id: "functions.read:0",
 			name: "read",
 			index: 0,
 			text: "FILE",
 			isError: false,
 		};
-		expect(getDialectDefinition("glm").renderToolResults([resultBlock])).toBe(
-			"<observation>\n<tool_response>\nFILE\n</tool_response>\n</observation>",
-		);
-		expect(getDialectDefinition("deepseek").renderToolResults([resultBlock])).toBe(
-			"<｜tool▁output▁begin｜>FILE<｜tool▁output▁end｜>",
-		);
-		expect(getDialectDefinition("kimi").renderToolResults([resultBlock])).toBe(
-			"<|im_system|>read<|im_middle|>## Return of functions.read:0\nFILE<|im_end|>",
-		);
-		expect(getDialectDefinition("harmony").renderToolResults([resultBlock])).toBe(
-			"<|start|>functions.read to=assistant<|channel|>commentary<|message|>FILE<|end|>",
-		);
-		expect(getDialectDefinition("anthropic").renderToolResults([resultBlock])).toBe(
-			"<function_results>\n<result>\n<tool_name>read</tool_name>\n<stdout>FILE</stdout>\n</result>\n</function_results>",
-		);
-		expect(getDialectDefinition("minimax").renderToolResults([resultBlock])).toBe(
-			"<function_results>\n<result>\n<tool_name>read</tool_name>\n<stdout>FILE</stdout>\n</result>\n</function_results>",
-		);
-		expect(getDialectDefinition("qwen3").renderToolResults([resultBlock])).toBe(
-			"<tool_response>\nFILE\n</tool_response>",
-		);
-		expect(getDialectDefinition("gemini").renderToolResults([resultBlock])).toBe("```tool_outputs\nFILE\n```");
-		expect(getDialectDefinition("gemma").renderToolResults([resultBlock])).toBe(
-			'<|tool_response>response:read{output:<|"|>FILE<|"|>}<tool_response|>',
-		);
+		expect(getDialectDefinition(dialect).renderToolResults([result])).toBe(expected);
 	});
 
 	it("encodes assistant calls and tool results through the selected dialect", () => {
@@ -426,7 +339,7 @@ describe("in-band tool dialects", () => {
 			],
 			{ tools: TOOLS },
 		);
-		const deltas = feedText("glm", text)
+		const deltas = feedChunks("glm", text)
 			.filter(
 				(event): event is Extract<InbandScanEvent, { type: "toolArgDelta" }> =>
 					event.type === "toolArgDelta" && event.key === "content",
@@ -438,60 +351,24 @@ describe("in-band tool dialects", () => {
 });
 
 describe("GLM value-closer healing", () => {
-	it("recovers when a value is closed with </arg_key> instead of </arg_value>", () => {
-		const text =
-			"<tool_call>write\n<arg_key>path</arg_key>\n<arg_value>a.ts</arg_key>\n<arg_key>content</arg_key>\n<arg_value>hello</arg_value>\n</tool_call>";
-		const events = feedText("glm", text);
-		const ends = toolEnds(events);
-		expect(ends).toHaveLength(1);
-		expect(ends[0]?.arguments).toEqual({ path: "a.ts", content: "hello" });
-		expect(ends[0]?.rawBlock).toBe(text);
-		const pathDeltas = parameterDeltaEvents(events)
+	it.each([
+		["wrong closer before the next key", "</arg_key>", "hello"],
+		["wrong closer at the end", "</arg_key>", undefined],
+		["stray closer", "</arg_key></arg_value>", undefined],
+		["missing closer", "", "hello"],
+		["literal tags in the value", "</arg_value>", "uses <arg_key> and </arg_key> tokens in prose"],
+	] as const)("recovers %s", (_label, closer, content) => {
+		const path = `<arg_key>path</arg_key>\n<arg_value>a.ts${closer}`;
+		const next = content ? `\n<arg_key>content</arg_key>\n<arg_value>${content}</arg_value>` : "";
+		const text = `<tool_call>${content ? "write" : "read"}\n${path}${next}\n</tool_call>`;
+		const events = feedChunks("glm", text);
+		expect(toolEnds(events)).toMatchObject([
+			{ arguments: content ? { path: "a.ts", content } : { path: "a.ts" }, rawBlock: text },
+		]);
+		const pathDeltas = toolEvents(events, "toolArgDelta")
 			.filter(event => event.key === "path")
-			.map(event => event.delta)
-			.join("");
-		expect(pathDeltas).toBe("a.ts");
-	});
-
-	it("recovers a wrong closer directly before </tool_call>", () => {
-		const events = feedText(
-			"glm",
-			"<tool_call>read\n<arg_key>path</arg_key>\n<arg_value>a.ts</arg_key>\n</tool_call>",
-		);
-		const ends = toolEnds(events);
-		expect(ends).toHaveLength(1);
-		expect(ends[0]?.arguments).toEqual({ path: "a.ts" });
-	});
-
-	it("drops a stray </arg_key> preceding the real </arg_value>", () => {
-		const events = feedText(
-			"glm",
-			"<tool_call>read\n<arg_key>path</arg_key>\n<arg_value>a.ts</arg_key></arg_value>\n</tool_call>",
-		);
-		const ends = toolEnds(events);
-		expect(ends).toHaveLength(1);
-		expect(ends[0]?.arguments).toEqual({ path: "a.ts" });
-	});
-
-	it("recovers when </arg_value> is missing before the next pair", () => {
-		const events = feedText(
-			"glm",
-			"<tool_call>write\n<arg_key>path</arg_key>\n<arg_value>a.ts\n<arg_key>content</arg_key>\n<arg_value>hello</arg_value>\n</tool_call>",
-		);
-		const ends = toolEnds(events);
-		expect(ends).toHaveLength(1);
-		expect(ends[0]?.arguments).toEqual({ path: "a.ts", content: "hello" });
-	});
-
-	it("leaves values containing tag-like prose intact", () => {
-		const content = "uses <arg_key> and </arg_key> tokens in prose";
-		const events = feedText(
-			"glm",
-			`<tool_call>write\n<arg_key>path</arg_key>\n<arg_value>a.ts</arg_value>\n<arg_key>content</arg_key>\n<arg_value>${content}</arg_value>\n</tool_call>`,
-		);
-		const ends = toolEnds(events);
-		expect(ends).toHaveLength(1);
-		expect(ends[0]?.arguments).toEqual({ path: "a.ts", content });
+			.map(event => event.delta);
+		if (closer === "</arg_key>" && content) expect(pathDeltas.join("")).toBe("a.ts");
 	});
 });
 
@@ -505,17 +382,8 @@ describe("long in-band tool calls fed in many deltas", () => {
 		arguments: { path: "a.ts", content },
 	};
 
-	function feedChunks(dialect: Dialect, text: string, size: number): InbandScanEvent[] {
-		const scanner = createInbandScanner(dialect, { tools: TOOLS, parseThinking: true });
-		const events: InbandScanEvent[] = [];
-		for (let index = 0; index < text.length; index += size)
-			events.push(...scanner.feed(text.slice(index, index + size)));
-		events.push(...scanner.flush());
-		return events;
-	}
-
-	function visibleText(events: readonly InbandScanEvent[]): string {
-		return events.map(event => (event.type === "text" ? event.text : "")).join("");
+	function* slices(text: string, size: number) {
+		for (let offset = 0; offset < text.length; offset += size) yield text.slice(offset, offset + size);
 	}
 
 	it.each(CLOSE_WAIT_DIALECTS)(
@@ -524,11 +392,17 @@ describe("long in-band tool calls fed in many deltas", () => {
 			const rendered = getDialectDefinition(dialect).renderAssistantToolCalls([call], { tools: TOOLS });
 			// Odd chunk sizes split the multi-character close token at different offsets.
 			for (const size of [7, 13, 64]) {
-				const events = feedChunks(dialect, `${rendered} Done writing.`, size);
+				const events = feedChunks(dialect, slices(`${rendered} Done writing.`, size));
 				const ends = toolEnds(events);
 				expect(ends, `${dialect}/${size}`).toHaveLength(1);
 				expect(ends[0]!.arguments, `${dialect}/${size}`).toEqual({ path: "a.ts", content });
-				expect(visibleText(events).trim(), `${dialect}/${size}`).toBe("Done writing.");
+				expect(
+					toolEvents(events, "text")
+						.map(event => event.text)
+						.join("")
+						.trim(),
+					`${dialect}/${size}`,
+				).toBe("Done writing.");
 			}
 		},
 	);
@@ -536,25 +410,11 @@ describe("long in-band tool calls fed in many deltas", () => {
 	it.each(CLOSE_WAIT_DIALECTS)("flush drops a %s call body that never closes", dialect => {
 		const rendered = getDialectDefinition(dialect).renderAssistantToolCalls([call], { tools: TOOLS });
 		const truncated = rendered.slice(0, rendered.length / 2);
-		expect(toolEnds(feedChunks(dialect, truncated, 7))).toEqual([]);
+		expect(toolEnds(feedChunks(dialect, slices(truncated, 7)))).toEqual([]);
 	});
 });
 
 describe("complete tool name before toolStart", () => {
-	function feedChunks(dialect: Dialect, chunks: readonly string[]): InbandScanEvent[] {
-		const scanner = createInbandScanner(dialect, { tools: TOOLS, parseThinking: true });
-		const events: InbandScanEvent[] = [];
-		for (const chunk of chunks) events.push(...scanner.feed(chunk));
-		events.push(...scanner.flush());
-		return events;
-	}
-
-	function toolStarts(events: readonly InbandScanEvent[]): Extract<InbandScanEvent, { type: "toolStart" }>[] {
-		return events.filter((event): event is Extract<InbandScanEvent, { type: "toolStart" }> => {
-			return event.type === "toolStart";
-		});
-	}
-
 	const envelope = getDialectDefinition("hermes").renderAssistantToolCalls(
 		[
 			{
@@ -567,16 +427,11 @@ describe("complete tool name before toolStart", () => {
 		{ tools: TOOLS },
 	);
 
-	it("never exposes a partial name when the chunk splits inside the hermes name", () => {
+	it.each([false, true])("emits a complete Hermes tool name with a split name=%s", split => {
 		const cut = envelope.indexOf("write_file") + "write_".length;
-		const events = feedChunks("hermes", [envelope.slice(0, cut), envelope.slice(cut)]);
-		const starts = toolStarts(events);
-		// The first chunk ends inside the name, so no toolStart may fire there.
-		expect(starts.map(start => start.name)).toEqual(["write_file"]);
-		const ends = toolEnds(events);
-		expect(ends).toHaveLength(1);
-		expect(ends[0]!.name).toBe("write_file");
-		expect(ends[0]!.arguments).toEqual({ path: "a.ts", content: "hi" });
+		const events = feedChunks("hermes", split ? [envelope.slice(0, cut), envelope.slice(cut)] : [envelope]);
+		expect(toolEvents(events, "toolStart").map(start => start.name)).toEqual(["write_file"]);
+		expect(toolEnds(events)).toMatchObject([{ name: "write_file", arguments: { path: "a.ts", content: "hi" } }]);
 	});
 
 	it.each(["hermes", "qwen3"] as const)(
@@ -586,17 +441,11 @@ describe("complete tool name before toolStart", () => {
 			// and with no closing tag anywhere.
 			const partial = envelope.slice(0, envelope.indexOf("write_file") + "write_".length);
 			const events = feedChunks(dialect, [partial]);
-			expect(toolStarts(events)).toEqual([]);
+			expect(toolEvents(events, "toolStart")).toEqual([]);
 			expect(toolEnds(events)).toEqual([]);
 
 			const parsed = parseInbandToolMessage(assistant([{ type: "text", text: partial }]), dialect, TOOLS);
 			expect(parsed.content.filter(block => block.type === "toolCall")).toEqual([]);
 		},
 	);
-
-	it("still starts a whole hermes envelope fed in one chunk", () => {
-		const events = feedChunks("hermes", [envelope]);
-		expect(toolStarts(events).map(start => start.name)).toEqual(["write_file"]);
-		expect(toolEnds(events)).toHaveLength(1);
-	});
 });

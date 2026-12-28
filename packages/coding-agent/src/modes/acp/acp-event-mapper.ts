@@ -1,5 +1,7 @@
 import * as fs from "node:fs";
+import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type {
+	ContentBlock,
 	SessionNotification,
 	SessionUpdate,
 	ToolCall,
@@ -7,20 +9,23 @@ import type {
 	ToolCallLocation,
 	ToolKind,
 } from "@oh-my-pi/pi-utils/acp";
+import { formatDuration } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../../internal-urls/router";
 import { extractUriScheme } from "../../internal-urls/parse";
 import type { SchemeSpec } from "../../internal-urls/types";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import { ASYNC_RESULT_MESSAGE_TYPE } from "../../session/async-job-delivery";
+import type { AsyncResultDetails } from "../../ui/transcript/messages/async-cards";
 import { resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
-import type { TodoStatus } from "@oh-my-pi/pi-tui/tools/todo";
-import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
+import type { TodoStatus } from "../../tools/details/todo";
+import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 
 interface MessageProgress {
 	textEmitted: boolean;
 	thoughtEmitted: boolean;
 }
 
-interface AcpEventMapperOptions {
+export interface AcpEventMapperOptions {
 	getMessageId?: (message: unknown) => string | undefined;
 	getMessageProgress?: (message: unknown) => MessageProgress | undefined;
 	getToolArgs?: (toolCallId: string) => unknown;
@@ -48,10 +53,6 @@ interface TypedValue {
 
 interface TextLikeContent extends TypedValue {
 	text?: unknown;
-}
-
-interface TerminalIdContainer {
-	terminalId?: unknown;
 }
 
 interface BinaryLikeContent extends TypedValue {
@@ -152,10 +153,10 @@ function isInternalAgentMessageTool(toolName: string, args: unknown): boolean {
 }
 
 export function mapToolKind(toolName: string, args?: unknown): ToolKind {
-	// A device write (xd:// tool dispatch, proc:// control) executes something —
-	// "edit" would make ACP clients render it as a file modification to a
-	// nonexistent path (and auto-approve it under edit-tier policies). Reads
-	// stay "read": listing devices or fetching docs is discovery.
+	// A write to a device-backed URL (proc:// control) is an
+	// action, not a file change — "edit" would make ACP clients render it as a
+	// file modification to a nonexistent path (and auto-approve it under edit-tier policies). Reads
+	// stay "read": fetching a URL's content is discovery.
 	if (writeTargetSpec(toolName, args)?.backing === "device") return "execute";
 	switch (toolName) {
 		case "read":
@@ -193,8 +194,15 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 	switch (event.type) {
 		case "message_update":
 			return mapAssistantMessageUpdate(event, sessionId, options);
-		case "message_end":
+		case "message_end": {
+			const { message } = event;
+			// Displayed custom notes (advisor, extension `display: true`) render as user-side
+			// chunks, matching `session/load` replay; hidden ones stay model-only.
+			if ((message.role === "custom" || message.role === "hookMessage") && message.display) {
+				return buildUserMessageChunks(sessionId, displayedNoteContent(message), options.resolveImageData);
+			}
 			return mapAssistantMessageEnd(event, sessionId, options);
+		}
 		case "tool_execution_start": {
 			if (isInternalAgentMessageTool(event.toolName, event.args)) return [];
 			const update = buildToolCallStartUpdate({
@@ -265,6 +273,8 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 		}
 		case "todo_auto_clear":
 			return [toSessionNotification(sessionId, { sessionUpdate: "plan", entries: [] })];
+		case "todo_updated":
+			return [toSessionNotification(sessionId, toPlanUpdate(event.phases))];
 		default:
 			return [];
 	}
@@ -383,6 +393,72 @@ function mapAssistantMessageEnd(
 	];
 }
 
+/** The tags around a note written for the model. */
+const HARNESS_WRAPPER = /^\s*<(system-notice|system-reminder)>\s*([\s\S]*?)\s*<\/\1>\s*$/;
+
+/**
+ * What a client shows of a displayed custom message. Its content addresses the model; a finished
+ * background job becomes one line per job, since its output is on the call's own card or in the
+ * agent's answer, and any other note loses its harness tags.
+ */
+export function displayedNoteContent(message: { customType?: unknown; content?: unknown; details?: unknown }): unknown {
+	// Written only by `buildAsyncResultBatchMessage`; older sessions lack `jobs` and fall through.
+	const jobDetails =
+		message.customType === ASYNC_RESULT_MESSAGE_TYPE
+			? (message.details as AsyncResultDetails | undefined)
+			: undefined;
+	const summary = jobDetails?.jobs
+		?.map(job => {
+			const took = job.durationMs === undefined ? "" : ` after ${formatDuration(job.durationMs)}`;
+			const outcome =
+				job.status === "failed"
+					? `failed${job.exitCode === undefined ? "" : ` (exit code ${job.exitCode})`}`
+					: job.status === "cancelled"
+						? "was cancelled"
+						: "finished";
+			return `Background job ${job.jobId} ${outcome}${took}${job.label ? `: ${job.label}` : ""}`;
+		})
+		.join("\n");
+	const { content } = message;
+	if (typeof content === "string") return summary || (HARNESS_WRAPPER.exec(content)?.[2] ?? content);
+	if (!summary || !Array.isArray(content)) return content;
+	return [{ type: "text", text: summary }, ...content.filter(block => getContentType(block) !== "text")];
+}
+
+/**
+ * Wrap stored message content (a plain string or text/image blocks) as one
+ * `user_message_chunk` per block under a shared fresh `messageId`. Used for
+ * displayed custom messages both live and in `session/load` replay, and for
+ * replayed user-side rows (prompts, `!` executions, compaction summaries).
+ */
+export function buildUserMessageChunks(
+	sessionId: string,
+	content: unknown,
+	resolveImageData?: AcpEventMapperOptions["resolveImageData"],
+): SessionNotification[] {
+	const blocks: ContentBlock[] = [];
+	if (typeof content === "string") {
+		if (content.length > 0) blocks.push({ type: "text", text: content });
+	} else if (Array.isArray(content)) {
+		for (const item of content) {
+			const type = getContentType(item);
+			if (type === "text") {
+				const text = extractStringProperty<TextLikeContent>(item, "text");
+				if (text) blocks.push({ type: "text", text });
+			} else if (type === "image") {
+				const data = extractStringProperty<BinaryLikeContent>(item, "data");
+				const mimeType = extractStringProperty<BinaryLikeContent>(item, "mimeType");
+				if (data && mimeType)
+					blocks.push({ type: "image", data: resolveImageData?.(data, mimeType) ?? data, mimeType });
+			}
+		}
+	}
+	const messageId = crypto.randomUUID();
+	return blocks.map(block =>
+		toSessionNotification(sessionId, { sessionUpdate: "user_message_chunk", content: block, messageId }),
+	);
+}
+
 function toSessionNotification(sessionId: string, update: SessionUpdate): SessionNotification {
 	return { sessionId, update };
 }
@@ -408,6 +484,10 @@ function mapTodoResultToPlanUpdate(
 	if (!Array.isArray(phases)) {
 		return undefined;
 	}
+	return toPlanUpdate(phases);
+}
+
+function toPlanUpdate(phases: unknown[]): SessionUpdate {
 	return {
 		sessionUpdate: "plan",
 		entries: extractTodoEntries(phases).map(todo => ({
@@ -465,15 +545,20 @@ export function buildToolCallStartUpdate(input: {
 	cwd?: string;
 	status?: "pending" | "completed";
 }): SessionUpdate {
+	const intentLabel = resolveToolIntentLabel(input.args, input.intent);
 	const update: ToolCall & { sessionUpdate: "tool_call" } = {
 		sessionUpdate: "tool_call",
 		toolCallId: input.toolCallId,
 		name: input.toolName,
-		title: buildToolTitle(input.toolName, input.args, input.intent),
+		title: buildToolTitle(input.toolName, input.args, intentLabel),
 		kind: mapToolKind(input.toolName, input.args),
 		status: input.status ?? "pending",
 		rawInput: input.args,
 	};
+	// Titles prefer command/cell text, so the intent rides `_meta` for clients to show beside it.
+	if (intentLabel) {
+		update._meta = { ...update._meta, intent: intentLabel };
+	}
 	const content = buildToolStartContent(input.toolName, input.args);
 	if (content.length > 0) {
 		update.content = content;
@@ -574,7 +659,14 @@ function isCommandToolName(toolName: string): boolean {
 	return toolName === "bash" || toolName === "shell" || toolName === "exec";
 }
 
-function buildToolTitle(toolName: string, args: unknown, intent: string | undefined): string {
+/** The brief intent label omp's TUI shows for a call: the harness intent, else an `i` still in the args. */
+function resolveToolIntentLabel(args: unknown, intent: string | undefined): string | undefined {
+	const trimmedIntent =
+		intent?.trim() || extractStringProperty<Record<typeof INTENT_FIELD, string>>(args, INTENT_FIELD)?.trim();
+	return trimmedIntent ? toolIntentLabel(trimmedIntent).trim() || undefined : undefined;
+}
+
+function buildToolTitle(toolName: string, args: unknown, intentLabel: string | undefined): string {
 	if (isCommandToolName(toolName)) {
 		const commandText = buildToolStartText(toolName, args);
 		if (commandText) return commandText;
@@ -583,10 +675,7 @@ function buildToolTitle(toolName: string, args: unknown, intent: string | undefi
 		const evalText = buildEvalStartText(args);
 		if (evalText) return evalText;
 	}
-	const trimmedIntent = intent?.trim();
-	if (trimmedIntent) {
-		return trimmedIntent;
-	}
+	if (intentLabel) return intentLabel;
 
 	const subject =
 		extractStringProperty<PathContainer>(args, "path") ??
@@ -594,7 +683,7 @@ function buildToolTitle(toolName: string, args: unknown, intent: string | undefi
 		extractStringProperty<PatternContainer>(args, "pattern") ??
 		extractStringProperty<QueryContainer>(args, "query");
 	if (subject) {
-		// Internal URLs (xd://github, skill://react, …) name their target fully;
+		// Internal URLs (skill://react, help://read/sources, …) name their target fully;
 		// prefixing the transport tool reads as a file write to a fake path.
 		if (INTERNAL_URL_SUBJECT.test(subject)) return subject;
 		return `${toolName}: ${subject}`;
@@ -619,9 +708,9 @@ function toAcpLocationPath(value: string, cwd?: string): string {
 }
 
 /**
- * Scheme-qualified subjects (`xd://`, `skill://`, `agent://`, `https://`, …)
- * are not local files: resolving them against cwd fabricates paths like
- * `/repo/xd:/github` and makes editors focus nonexistent files.
+ * Scheme-qualified subjects (`skill://`, `agent://`, `https://`, …) are not
+ * local files: resolving them against cwd fabricates paths like
+ * `/repo/skill:/react` and makes editors focus nonexistent files.
  */
 const INTERNAL_URL_SUBJECT = /^[a-z][a-z0-9+.-]*:\/\//i;
 
@@ -679,6 +768,10 @@ function extractToolLocationsFromResult(result: unknown, cwd?: string): ToolCall
 	const details = (result as { details?: unknown }).details;
 	if (typeof details !== "object" || details === null) return [];
 	const direct = extractToolLocations(details, cwd);
+	const detailsLine = "firstChangedLine" in details ? details.firstChangedLine : undefined;
+	if (typeof detailsLine === "number" && detailsLine > 0) {
+		for (const location of direct) location.line = detailsLine;
+	}
 	const resolvedFile = existingFileLocationPath(
 		extractStringProperty<ResolvedPathContainer>(details, "resolvedPath"),
 		cwd,
@@ -698,6 +791,13 @@ function extractToolLocationsFromResult(result: unknown, cwd?: string): ToolCall
 		const path = toAcpLocationPath(raw, cwd);
 		if (seen.has(path)) continue;
 		seen.add(path);
+		if (typeof entry === "object" && entry !== null && "firstChangedLine" in entry) {
+			const entryLine = entry.firstChangedLine;
+			if (typeof entryLine === "number" && entryLine > 0) {
+				locations.push({ path, line: entryLine });
+				continue;
+			}
+		}
 		locations.push({ path });
 	}
 	return locations;
@@ -735,14 +835,6 @@ function buildDiffContent(entry: unknown): ToolCallContent | undefined {
 	};
 }
 
-function extractTerminalId(value: unknown): string | undefined {
-	const direct = extractStringProperty<TerminalIdContainer>(value, "terminalId");
-	if (direct) return direct;
-	if (typeof value !== "object" || value === null) return undefined;
-	const details = (value as DetailsContainer).details;
-	return extractStringProperty<TerminalIdContainer>(details, "terminalId");
-}
-
 interface AsyncJobContainer {
 	async?: unknown;
 }
@@ -765,19 +857,10 @@ function toolUpdateStatus(partialResult: unknown): "in_progress" | "completed" |
 	return state === "failed" || state === "cancelled" ? "failed" : "in_progress";
 }
 
-function terminalToolCallContent(terminalId: string): ToolCallContent {
-	return { type: "terminal", terminalId };
-}
-
 function extractToolCallContent(value: unknown, options: AcpEventMapperOptions): ToolCallContent[] {
 	const richContent = extractStructuredToolCallContent(value, options);
 	const detailsImageContent = extractDetailsImageToolCallContent(value, options, richContent);
-	const combinedContent = [...richContent, ...detailsImageContent];
-	const terminalId = extractTerminalId(value);
-	const content =
-		terminalId && !hasTerminalContent(combinedContent, terminalId)
-			? [...combinedContent, terminalToolCallContent(terminalId)]
-			: combinedContent;
+	const content = [...richContent, ...detailsImageContent];
 	const fallbackText = extractReadableText(value);
 	if (!fallbackText) {
 		return content;
@@ -989,10 +1072,6 @@ function hasEquivalentTextContent(content: ToolCallContent[], text: string): boo
 	return content.some(item => item.type === "content" && item.content.type === "text" && item.content.text === text);
 }
 
-function hasTerminalContent(content: ToolCallContent[], terminalId: string): boolean {
-	return content.some(item => item.type === "terminal" && item.terminalId === terminalId);
-}
-
 function extractReadableText(value: unknown): string | undefined {
 	if (typeof value === "string") {
 		return normalizeText(value);
@@ -1031,22 +1110,8 @@ function extractReadableText(value: unknown): string | undefined {
 	if (extractDetailsImages(value)) {
 		return undefined;
 	}
-	if (isTerminalOnlyDetails(value)) {
-		return undefined;
-	}
 	const serialized = safeJsonStringify(value);
 	return normalizeText(serialized);
-}
-
-function isTerminalOnlyDetails(value: unknown): boolean {
-	if (typeof value !== "object" || value === null) {
-		return false;
-	}
-	if (extractTerminalId(value) === undefined) {
-		return false;
-	}
-	const content = (value as ContentArrayContainer).content;
-	return content === undefined || (Array.isArray(content) && content.length === 0);
 }
 
 export function extractAssistantMessageText(value: unknown): string {

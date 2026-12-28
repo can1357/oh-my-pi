@@ -21,6 +21,8 @@ import {
 	calculateDepth,
 	createSourceMeta,
 	loadFilesFromDir,
+	getProjectWalkDirs,
+	mergeLoadResults,
 	scanSkillsFromDir,
 } from "./helpers";
 
@@ -128,30 +130,14 @@ export function getUserPathCandidates(ctx: LoadContext, ...segments: string[]): 
 }
 
 /**
- * Project-level paths: walk up from cwd to repoRoot, returning `.agent/<segments>`
- * and `.agents/<segments>` at each ancestor.
- *
- * The user home directory is skipped: `~/.agent[s]/` is by definition
- * user-level config and is already enumerated by {@link getUserPathCandidates}.
- * Without this guard, any cwd under `$HOME` (with no closer git repoRoot) would
- * walk up to home and yield duplicate project+user entries for the same
- * directory — see https://github.com/can1357/oh-my-pi/issues/1116.
+ * Project-level paths: `.agent/<segments>` and `.agents/<segments>` at each
+ * directory of {@link getProjectWalkDirs}. Home is skipped: `~/.agent[s]/` is
+ * user-level config, enumerated by {@link getUserPathCandidates}.
  */
 export function getProjectPathCandidates(ctx: LoadContext, ...segments: string[]): string[] {
-	const paths: string[] = [];
-	let current = ctx.cwd;
-	while (true) {
-		if (current !== ctx.home) {
-			for (const baseDir of AGENT_DIR_CANDIDATES) {
-				paths.push(path.join(current, baseDir, ...segments));
-			}
-		}
-		if (current === (ctx.repoRoot ?? ctx.home)) break;
-		const parent = path.dirname(current);
-		if (parent === current) break;
-		current = parent;
-	}
-	return paths;
+	return getProjectWalkDirs(ctx).flatMap(dir =>
+		AGENT_DIR_CANDIDATES.map(baseDir => path.join(dir, baseDir, ...segments)),
+	);
 }
 
 // Skills
@@ -165,10 +151,7 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 
 	const results = await Promise.all([...projectScans, ...userScans]);
 
-	return {
-		items: results.flatMap(r => r.items),
-		warnings: results.flatMap(r => r.warnings ?? []),
-	};
+	return mergeLoadResults(results);
 }
 
 registerProvider<Skill>(skillCapability.id, {
@@ -193,10 +176,7 @@ async function loadRules(ctx: LoadContext): Promise<LoadResult<Rule>> {
 		...getUserPathCandidates(ctx, "rules").map(dir => load(dir, "user")),
 	]);
 
-	return {
-		items: results.flatMap(r => r.items),
-		warnings: results.flatMap(r => r.warnings ?? []),
-	};
+	return mergeLoadResults(results);
 }
 
 registerProvider<Rule>(ruleCapability.id, {
@@ -225,10 +205,7 @@ async function loadPrompts(ctx: LoadContext): Promise<LoadResult<Prompt>> {
 		...getUserPathCandidates(ctx, "prompts").map(dir => load(dir, "user")),
 	]);
 
-	return {
-		items: results.flatMap(r => r.items),
-		warnings: results.flatMap(r => r.warnings ?? []),
-	};
+	return mergeLoadResults(results);
 }
 
 registerProvider<Prompt>(promptCapability.id, {
@@ -258,10 +235,7 @@ async function loadSlashCommands(ctx: LoadContext): Promise<LoadResult<SlashComm
 		...getUserPathCandidates(ctx, "commands").map(dir => load(dir, "user")),
 	]);
 
-	return {
-		items: results.flatMap(r => r.items),
-		warnings: results.flatMap(r => r.warnings ?? []),
-	};
+	return mergeLoadResults(results);
 }
 
 registerProvider<SlashCommand>(slashCommandCapability.id, {

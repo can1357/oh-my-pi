@@ -23,37 +23,21 @@ function answers(roles: Role[], pairs: Record<string, number> = {}, base = 0.05)
 }
 
 describe("segmentRequest", () => {
-	it("keeps a plain lead-in apart from its list and folds lines indented to an entry into that entry", () => {
+	it("keeps leads separate and folds continuation lines, nested items and fences into their task", () => {
 		const request = [
-			"i want to implement widgets.",
-			"can you help me:",
-			" - drop the status bar",
-			" - design an editor mode",
-			"    then it must show a set of widgets",
-			"    it should also let you delete them",
-			"- implement the default widgets",
-		].join("\n");
-		expect(segmentRequest(request)).toEqual([
-			"i want to implement widgets.",
-			"can you help me:",
-			"drop the status bar",
-			"design an editor mode\nthen it must show a set of widgets\nit should also let you delete them",
-			"implement the default widgets",
-		]);
-	});
-
-	it("keeps nested entries and fenced blocks with their item, even unindented fence content", () => {
-		const request = [
-			"1. the `find` tool",
+			"Build widgets:",
+			"1. editor mode",
+			"   include controls",
 			"   - cap results at 50",
 			"```ts",
 			"- not an item",
 			"```",
-			"2. the `glob` tool",
+			"2. default widgets",
 		].join("\n");
 		expect(segmentRequest(request)).toEqual([
-			"the `find` tool\n- cap results at 50\n```ts\n- not an item\n```",
-			"the `glob` tool",
+			"Build widgets:",
+			"editor mode\ninclude controls\n- cap results at 50\n```ts\n- not an item\n```",
+			"default widgets",
 		]);
 	});
 });

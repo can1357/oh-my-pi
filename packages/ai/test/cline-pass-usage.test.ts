@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageFetchContext, UsageFetchParams } from "@oh-my-pi/pi-ai/usage";
+import { mockFetch } from "./helpers/fetch-mock";
 import { clinePassUsageProvider } from "@oh-my-pi/pi-ai/usage/cline-pass";
 
 const CREDENTIAL: UsageFetchParams["credential"] = {
@@ -19,54 +19,47 @@ const USAGE_PAYLOAD = {
 	},
 };
 
-const IDENTITY_PAYLOAD = {
-	success: true,
-	data: {
-		id: "usr-test",
-		email: "user@example.com",
-		displayName: "Cline User",
-	},
-};
-
-function makeContext(
-	payload: unknown,
+function fetchUsage({
+	payload = USAGE_PAYLOAD,
 	status = 200,
-	requests: Array<{ url: string; init?: RequestInit }> = [],
-	identityPayload: unknown = IDENTITY_PAYLOAD,
 	identityStatus = 200,
-): UsageFetchContext {
-	const fetch: FetchImpl = async (input, init) => {
-		const url = String(input);
-		requests.push({ url, init });
-		const isIdentityRequest = url.endsWith("/users/me");
-		return new Response(JSON.stringify(isIdentityRequest ? identityPayload : payload), {
-			status: isIdentityRequest ? identityStatus : status,
-			headers: { "Content-Type": "application/json" },
-		});
-	};
-	return { fetch };
+	requests = [],
+	baseUrl,
+	logger,
+}: {
+	payload?: unknown;
+	status?: number;
+	identityStatus?: number;
+	requests?: Request[];
+	baseUrl?: string;
+	logger?: UsageFetchContext["logger"];
+} = {}) {
+	return clinePassUsageProvider.fetchUsage(makeParams({ baseUrl }), {
+		logger,
+		fetch: mockFetch((input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			requests.push(request);
+			return request.url.endsWith("/users/me")
+				? Response.json(
+						{ success: true, data: { id: "usr-test", email: "user@example.com" } },
+						{ status: identityStatus },
+					)
+				: Response.json(payload, { status });
+		}),
+	});
 }
 
 function makeParams(overrides: Partial<UsageFetchParams> = {}): UsageFetchParams {
-	return {
-		provider: "cline-pass",
-		credential: CREDENTIAL,
-		...overrides,
-	};
+	return { provider: "cline-pass", credential: CREDENTIAL, ...overrides };
 }
 
 describe("ClinePass usage provider", () => {
-	it("fetches and normalizes the subscription's rolling quota windows with an API key", async () => {
-		const requests: Array<{ url: string; init?: RequestInit }> = [];
-		const report = await clinePassUsageProvider.fetchUsage(makeParams(), makeContext(USAGE_PAYLOAD, 200, requests));
-
-		expect(requests).toHaveLength(2);
-		expect(requests.map(request => request.url)).toEqual([
-			"https://api.cline.bot/api/v1/users/me/plan/usage-limits",
-			"https://api.cline.bot/api/v1/users/me",
-		]);
-		expect(new Headers(requests[0]?.init?.headers).get("Authorization")).toBe("Bearer cline-test-key");
-		expect(report?.provider).toBe("cline-pass");
+	it.each([undefined, "https://cline.example/api/v1/"])("loads normalized quota from base URL %s", async baseUrl => {
+		const requests: Request[] = [];
+		const report = await fetchUsage({ baseUrl, requests });
+		const root = baseUrl?.slice(0, -1) ?? "https://api.cline.bot/api/v1";
+		expect(requests.map(request => request.url)).toEqual([`${root}/users/me/plan/usage-limits`, `${root}/users/me`]);
+		expect(requests[0]?.headers.get("Authorization")).toBe("Bearer cline-test-key");
 		expect(report?.metadata).toMatchObject({ email: "user@example.com", accountId: "usr-test" });
 		expect(report?.limits.map(limit => limit.scope.windowId)).toEqual(["5h", "7d", "30d"]);
 		expect(report?.limits.map(limit => limit.window?.label)).toEqual(["5 Hour", "Weekly", "Monthly"]);
@@ -82,23 +75,9 @@ describe("ClinePass usage provider", () => {
 		expect(report?.limits[0]?.window?.resetsAt).toBe(Date.parse("2026-08-07T02:50:50.492Z"));
 	});
 
-	it("uses a configured provider base URL", async () => {
-		const requests: Array<{ url: string; init?: RequestInit }> = [];
-		await clinePassUsageProvider.fetchUsage(
-			makeParams({ baseUrl: "https://cline.example/api/v1/" }),
-			makeContext(USAGE_PAYLOAD, 200, requests),
-		);
-
-		expect(requests.map(request => request.url)).toEqual([
-			"https://cline.example/api/v1/users/me/plan/usage-limits",
-			"https://cline.example/api/v1/users/me",
-		]);
-	});
-
 	it("ignores malformed and unknown quota windows", async () => {
-		const report = await clinePassUsageProvider.fetchUsage(
-			makeParams(),
-			makeContext({
+		const report = await fetchUsage({
+			payload: {
 				data: {
 					limits: [
 						{ type: "daily", percentUsed: 25 },
@@ -106,18 +85,15 @@ describe("ClinePass usage provider", () => {
 						{ type: "monthly", percentUsed: 7 },
 					],
 				},
-			}),
-		);
+			},
+		});
 
 		expect(report?.limits).toHaveLength(1);
 		expect(report?.limits[0]?.scope.windowId).toBe("30d");
 	});
 
 	it("keeps quota reporting available when optional account identity lookup fails", async () => {
-		const report = await clinePassUsageProvider.fetchUsage(
-			makeParams(),
-			makeContext(USAGE_PAYLOAD, 200, [], { error: "unavailable" }, 500),
-		);
+		const report = await fetchUsage({ identityStatus: 500 });
 
 		expect(report?.limits).toHaveLength(3);
 		expect(report?.metadata?.email).toBeUndefined();
@@ -125,14 +101,14 @@ describe("ClinePass usage provider", () => {
 	});
 
 	it("returns no report when the response contains no usable limits", async () => {
-		const report = await clinePassUsageProvider.fetchUsage(makeParams(), makeContext({ data: { limits: [] } }));
+		const report = await fetchUsage({ payload: { data: { limits: [] } } });
 		expect(report).toBeNull();
 	});
 
 	it("surfaces authentication failures for credential health checks", async () => {
-		await expect(
-			clinePassUsageProvider.fetchUsage(makeParams(), makeContext({ error: "unauthorized" }, 401)),
-		).rejects.toThrow("ClinePass usage endpoint returned 401");
+		await expect(fetchUsage({ payload: { error: "unauthorized" }, status: 401 })).rejects.toThrow(
+			"ClinePass usage endpoint returned 401",
+		);
 	});
 
 	it("supports only ClinePass API-key credentials", () => {
@@ -141,7 +117,6 @@ describe("ClinePass usage provider", () => {
 		expect(
 			clinePassUsageProvider.supports?.(makeParams({ credential: { type: "oauth", accessToken: "token" } })),
 		).toBe(false);
-		expect(clinePassUsageProvider.validatesCredentials).toBe(true);
 	});
 
 	it("treats an account without a ClinePass plan as nothing to meter, not a failed fetch", async () => {
@@ -150,12 +125,10 @@ describe("ClinePass usage provider", () => {
 		const noPlan = { data: null, error: "no plan history found for user", success: false };
 		const missing = { error: "Not Found", success: false };
 
-		expect(await clinePassUsageProvider.fetchUsage(makeParams(), { ...makeContext(noPlan, 404), logger })).toBeNull();
+		expect(await fetchUsage({ payload: noPlan, status: 404, logger })).toBeNull();
 		expect(warnings).toEqual([]);
 
-		expect(
-			await clinePassUsageProvider.fetchUsage(makeParams(), { ...makeContext(missing, 404), logger }),
-		).toBeNull();
+		expect(await fetchUsage({ payload: missing, status: 404, logger })).toBeNull();
 		expect(warnings).toEqual(["ClinePass usage fetch failed"]);
 	});
 });

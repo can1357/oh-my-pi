@@ -5,16 +5,14 @@ import { providerEntry, seedModels } from "../compat/providers";
 import { type CodexModelDiscoveryResult, fetchCodexModels } from "../discovery/codex";
 import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import { fetchKiroModels } from "../discovery/kiro";
+import { fetchPiNativeModels, type PiNativeModelDiscoveryOptions } from "../discovery/pi-native";
+import { fetchSubqModels } from "../discovery/subq";
+import { normalizeSubqBaseUrl, subqSystemOneBaseUrl } from "../wire/subq";
 import { decodeKiroCredential } from "../wire/kiro";
-
-import {
-	type FactoryDroidModelDiscoveryOptions,
-	factoryDroidSeedModels,
-	fetchFactoryDroidModels,
-} from "../discovery/factory-droid";
 import { fetchTypeSafeModels, TYPESAFE_DEFAULT_BASE_URL } from "../discovery/typesafe";
 import { buildGitLabDuoWorkflowFallbackModel, fetchGitLabDuoWorkflowModels } from "../discovery/gitlab-duo-workflow";
 import type { ModelManagerOptions } from "../model-manager";
+import type { ModelManagerConfig } from "./descriptor-types";
 import { getBundledModel } from "../models";
 import type { Api, FetchImpl, Model, ModelSpec } from "../types";
 import { DEVIN_DEFAULT_BASE_URL } from "../wire/devin";
@@ -70,9 +68,10 @@ export function openaiCodexModelManagerOptions(
 		keepStaticNames: providerEntry("openai-codex")?.keepBundledNames === true,
 		...(resolveAccounts
 			? {
-					fetchDynamicModels: async () => {
+					fetchDynamicModels: async signal => {
+						if (signal?.aborted) return null;
 						const accounts = await resolveAccounts();
-						if (!accounts || accounts.length === 0) return null;
+						if (!accounts || accounts.length === 0 || signal?.aborted) return null;
 						const results = await Promise.all(
 							accounts.map(async account => ({
 								accountId: account.accountId,
@@ -81,6 +80,7 @@ export function openaiCodexModelManagerOptions(
 									accountId: account.accountId,
 									baseUrl,
 									clientVersion,
+									signal,
 									fetchFn: fetch,
 								}),
 							})),
@@ -118,6 +118,32 @@ function unionCodexModels(
 		catalogs.push(result.models);
 	}
 	return catalogs.length > 0 ? unionAccountCatalogs(catalogs) : null;
+}
+
+// ---------------------------------------------------------------------------
+// Auth gateway (pi-native transport)
+// ---------------------------------------------------------------------------
+
+/** A provider whose traffic rides `transport: "pi-native"` through an auth gateway. */
+export interface PiNativeModelManagerConfig extends PiNativeModelDiscoveryOptions {
+	/** Namespace from {@link resolvePiNativeModelCacheProviderId}. */
+	cacheProviderId: string;
+}
+
+/**
+ * Model manager that takes a pi-native provider's roster from its gateway
+ * (`GET /v1/pi/models`). Authoritative: the gateway lists exactly what it can
+ * route for the provider, so bundled models it does not serve are pruned and
+ * models it discovered at runtime appear.
+ */
+export function piNativeModelManagerOptions(config: PiNativeModelManagerConfig): ModelManagerOptions<Api> {
+	const { cacheProviderId, ...discovery } = config;
+	return {
+		providerId: config.providerId,
+		cacheProviderId,
+		dynamicModelsAuthoritative: true,
+		fetchDynamicModels: () => fetchPiNativeModels(discovery),
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -370,25 +396,6 @@ export function devinModelManagerOptions(config: DevinModelManagerConfig = {}): 
 const devinDiscovery = once(() => import("../discovery/devin"));
 
 // ---------------------------------------------------------------------------
-// Factory Droid
-// ---------------------------------------------------------------------------
-
-export function factoryDroidModelManagerOptions(
-	config: FactoryDroidModelDiscoveryOptions = {},
-): ModelManagerOptions<"factory-droid-agent"> {
-	return {
-		providerId: "factory-droid",
-		cacheProviderId: resolveModelCacheProviderId("factory-droid", config),
-		// No model-listing endpoint exists; the registry narrowed offline is the seed.
-		staticModels: factoryDroidSeedModels(config),
-		dynamicModelsAuthoritative: true,
-		fetchDynamicModels: () => fetchFactoryDroidModels(config),
-		// Refresh current policy online; cached eligibility is not current entitlement.
-		alwaysRefetchDynamicModels: true,
-	};
-}
-
-// ---------------------------------------------------------------------------
 // Synthetic role providers
 // ---------------------------------------------------------------------------
 
@@ -435,6 +442,32 @@ export function naceModelManagerOptions(): ModelManagerOptions<"nace-systemone">
 	};
 }
 
+/**
+ * SubQ serves both chat Savant rows and judge Snap rows. `api-routes` selects
+ * the wire; the authored rows keep the picker populated before a key resolves
+ * and after `/v1/models` is unreachable. A configured base URL moves the rows
+ * and the discovery probe to the proxy.
+ */
+export function subqModelManagerOptions(config: ModelManagerConfig = {}): ModelManagerOptions<Api> {
+	const { apiKey, fetch } = config;
+	const baseUrl = normalizeSubqBaseUrl(config.baseUrl);
+	const systemOneBaseUrl = subqSystemOneBaseUrl(baseUrl);
+	return {
+		providerId: "subq",
+		cacheProviderId: resolveModelCacheProviderId("subq", { apiKey, baseUrl }),
+		staticModels: seedModels<Api>("subq").map(model => ({
+			...model,
+			baseUrl: model.api === "subq-systemone" ? systemOneBaseUrl : baseUrl,
+		})),
+		...(apiKey
+			? {
+					dynamicModelsAuthoritative: true,
+					fetchDynamicModels: signal => fetchSubqModels({ apiKey, baseUrl, signal, fetch }),
+				}
+			: undefined),
+	};
+}
+
 /** Credentials and endpoint overrides for the TypeSafe catalog manager. */
 export interface TypeSafeModelManagerConfig {
 	apiKey?: string;
@@ -445,8 +478,8 @@ export interface TypeSafeModelManagerConfig {
 /**
  * Discover account-visible judge models while keeping the bundled offline seed. `GET /v1/models` lists
  * only aliases, yet TypeSafe accepts versioned ids whether or not they are listed, so a successful
- * discovery is extended with the seed rows it omits (the pinned default judge, `jev-1.14.0`) instead of
- * pruning them as `dynamicModelsAuthoritative` otherwise would.
+ * discovery is extended with the seed rows it omits instead of pruning them as
+ * `dynamicModelsAuthoritative` otherwise would.
  */
 export function typesafeModelManagerOptions(config: TypeSafeModelManagerConfig = {}): ModelManagerOptions<"typesafe"> {
 	const { apiKey } = config;
@@ -518,17 +551,4 @@ export function kiroModelManagerOptions(config: KiroModelManagerConfig = {}): Mo
 				? { fetchDynamicModels: async () => discover(apiKey) }
 				: undefined),
 	};
-}
-
-// ---------------------------------------------------------------------------
-// Zai
-// ---------------------------------------------------------------------------
-
-export interface ZaiModelManagerConfig {}
-
-/** Creates model-manager options for Z.AI's mixed native and Anthropic transports. */
-export function zaiModelManagerOptions(
-	_config: ZaiModelManagerConfig = {},
-): ModelManagerOptions<"anthropic-messages" | "openai-completions"> {
-	return { providerId: "zai" };
 }

@@ -4,6 +4,7 @@
 // takes its account from `CLOUDFLARE_ACCOUNT_ID`.
 auth "cloudflare-workers-ai" {
 	name "Cloudflare Workers AI"
+	logo "cloudflare-ai-gateway"
 	env "CLOUDFLARE_API_TOKEN" "CLOUDFLARE_AUTH_TOKEN"
 	login "custom" hook="cloudflare-workers-ai"
 }

@@ -3,20 +3,32 @@ import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as evalIndex from "@oh-my-pi/pi-coding-agent/eval";
+import { resetVmContext } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { resolveJsKernelIdentity } from "@oh-my-pi/pi-coding-agent/eval/js/index";
+import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
+import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { EvalToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
-function makeSession(settings: Settings, asyncJobManager: AsyncJobManager): ToolSession {
-	return {
+function evalTool(asyncJobManager: AsyncJobManager, maxTimeout = 0): EvalTool {
+	return new EvalTool({
 		cwd: "/tmp/eval-test",
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
-		settings,
+		settings: Settings.isolated({
+			"tools.maxTimeout": maxTimeout,
+		}),
 		asyncJobManager,
-	};
+	} satisfies ToolSession);
 }
+
+const textOf = (result: { content: { type: string; text?: string }[] }) =>
+	result.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
 
 function baseResult(overrides: Record<string, unknown> = {}) {
 	return {
@@ -75,6 +87,63 @@ function steeringContext(steeringSignal: AbortSignal): AgentToolContext {
 	} as AgentToolContext;
 }
 
+const PIXEL = {
+	type: "image",
+	mimeType: "image/png",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+	detail: "original",
+} as const;
+
+function backgroundImageCell(cwd: string, suffix = "") {
+	const deliveries: CustomMessage["content"][] = [];
+	const manager = new AsyncJobManager({
+		onJobComplete(jobId, text, job) {
+			const message = buildAsyncResultBatchMessage([{ jobId, result: text, job, durationMs: undefined, epoch: 0 }]);
+			if (message) deliveries.push(message.content);
+		},
+	});
+	const gate = Promise.withResolvers<void>();
+	const session: ToolSession = {
+		cwd,
+		hasUI: false,
+		settings: Settings.isolated({ "tools.maxTimeout": 0, "launch.enabled": false, "wait.idleTimeout": "none" }),
+		getSessionFile: () => null,
+		getSessionSpawns: () => null,
+		getEvalSessionId: () => cwd,
+		asyncJobManager: manager,
+		// Hold settlement, not execution of the real JS cell, until the test picks a consumer.
+		trackEvalExecution: execution => Promise.all([execution, gate.promise]).then(([result]) => result),
+	};
+	let frame: EvalToolDetails | undefined;
+	const started = new EvalTool(session).execute(
+		"call-steer",
+		{
+			language: "js",
+			title: "Render a pixel",
+			code: `print("plot ready"); print(${JSON.stringify(PIXEL)});${suffix}`,
+			timeout: 0,
+		},
+		undefined,
+		update => {
+			frame = update.details;
+		},
+		steeringContext(AbortSignal.abort()),
+	);
+	return {
+		manager,
+		session,
+		started,
+		deliveries,
+		lastFrame: () => frame,
+		release: gate.resolve,
+		async [Symbol.asyncDispose]() {
+			gate.resolve();
+			await manager.dispose();
+			await resetVmContext(resolveJsKernelIdentity(session).sessionKey);
+		},
+	};
+}
+
 /**
  * Defends the eval auto-background contract (mirror of bash's): a cell that
  * finishes before the threshold resolves inline with no job leftovers, a cell
@@ -97,25 +166,18 @@ describe("EvalTool auto-background", () => {
 		vi.spyOn(evalIndex.jsBackend, "execute").mockImplementation((async () =>
 			baseResult({ output: "quick\n" })) as never);
 
-		const tool = new EvalTool(
-			makeSession(
-				Settings.isolated({
-					"eval.autoBackground.enabled": true,
-					"eval.autoBackground.thresholdMs": 2_000,
-				}),
-				asyncJobManager,
-			),
-		);
-		const result = await tool.execute("call-inline", { language: "js", code: "print('quick')" });
+		const result = await evalTool(asyncJobManager).execute("call-inline", {
+			language: "js",
+			code: "print('quick')",
+		});
 
-		const text = result.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
-		expect(text).toContain("quick");
+		expect(textOf(result)).toContain("quick");
+		expect(textOf(result)).not.toContain("[backgrounded as ");
 		expect(result.details?.async).toBeUndefined();
 		expect(result.details?.cells?.[0]?.status).toBe("complete");
 		await asyncJobManager.waitForAll();
 		await asyncJobManager.drainDeliveries({ timeoutMs: 1 });
 		expect(asyncJobManager.getAllJobs()).toEqual([]);
-		expect(asyncJobManager.getJob("bg_1")).toBeUndefined();
 		expect(deliveries).toEqual([]);
 		await asyncJobManager.dispose();
 	});
@@ -130,98 +192,112 @@ describe("EvalTool auto-background", () => {
 		});
 		const cell = mockGatedCell("start\ndone\n");
 
-		const tool = new EvalTool(
-			makeSession(
-				Settings.isolated({
-					"eval.autoBackground.enabled": true,
-					"eval.autoBackground.thresholdMs": 10,
-				}),
-				asyncJobManager,
-			),
-		);
-		// The gated cell cannot finish on its own, so execute() returning proves
-		// the threshold path backgrounded it.
-		const result = await tool.execute(
+		// The gated cell cannot finish on its own, so execute() returning proves the threshold path backgrounded it.
+		const result = await evalTool(asyncJobManager).execute(
 			"call-background",
-			{ language: "js", code: "print('start'); await work(); print('done')" },
+			{ language: "js", code: "print('start'); await work(); print('done')", timeout: 1.05 },
 			undefined,
 			update => {
-				updates.push({
-					text: update.content?.find(block => block.type === "text")?.text ?? "",
-					state: update.details?.async?.state,
-				});
+				updates.push({ text: textOf({ content: update.content ?? [] }), state: update.details?.async?.state });
 			},
 		);
 
-		expect(result.details?.async?.state).toBe("running");
-		expect(result.details?.async?.type).toBe("eval");
-		const text = result.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
-		expect(text).toContain("Backgrounded as job");
-		// No `timeout` given, backgrounded after its foreground wait: the deadline is eval's 30 s
-		// default counted over the cell's whole run, not time left.
-		expect(text).toContain("(killed once it has run 30s in total; `timeout: 0` disables the deadline)");
+		expect(result.details?.async).toMatchObject({ state: "running", type: "eval" });
+		const text = textOf(result);
+		expect(text).toContain("[backgrounded as ");
+		// Promotion preserves the whole cell deadline, not its remaining time.
+		expect(text).toContain("deadline 1.05s total");
+		expect(text).not.toContain("killed at 1.05s total");
 		// The snapshot keeps the running cell (with its streamed tail) for the transcript.
 		expect(result.details?.cells?.[0]?.status).toBe("running");
 
 		const jobId = result.details?.async?.jobId;
-		if (!jobId) {
-			throw new Error("expected an auto-backgrounded job id");
-		}
+		if (!jobId) throw new Error("expected an auto-backgrounded job id");
 		const runningJob = asyncJobManager.getJob(jobId);
 		expect(runningJob?.status).toBe("running");
+		expect(runningJob?.foregroundWindowSpent).toBe(true);
 		const updatesAtBackground = updates.length;
 		cell.release();
 		await runningJob?.promise;
 		await asyncJobManager.drainDeliveries({ timeoutMs: 1 });
-		expect(deliveries).toHaveLength(1);
-		expect(deliveries[0]?.jobId).toBe(jobId);
-		expect(deliveries[0]?.text).toContain("done");
+		expect(deliveries).toEqual([{ jobId, text: expect.stringContaining("done") }]);
 		// The job keeps filling the call's card and settles it with its outcome.
 		const jobFrames = updates.slice(updatesAtBackground);
 		expect(jobFrames.every(frame => frame.state !== undefined)).toBe(true);
-		expect(jobFrames.at(-1)?.state).toBe("completed");
-		expect(jobFrames.at(-1)?.text).toContain("done");
+		expect(jobFrames.at(-1)).toEqual({ state: "completed", text: expect.stringContaining("done") });
 		await asyncJobManager.dispose();
 	});
 
-	it("backgrounds a running cell when the steering signal fires mid-wait", async () => {
-		const asyncJobManager = new AsyncJobManager({});
-		const cell = mockGatedCell("steered\n");
-
-		const tool = new EvalTool(
-			makeSession(
-				Settings.isolated({
-					"eval.autoBackground.enabled": true,
-					// High threshold: only the steering signal can background this.
-					"eval.autoBackground.thresholdMs": 60_000,
-				}),
-				asyncJobManager,
-			),
-		);
-		const steering = new AbortController();
-		steering.abort();
-		const result = await tool.execute(
-			"call-steer",
-			{ language: "js", code: "await work()" },
-			undefined,
-			undefined,
-			steeringContext(steering.signal),
-		);
-
-		// The steer backgrounds the cell instead of killing it: the call returns a
-		// running job and the cell finishes on its own.
-		expect(result.details?.async?.state).toBe("running");
-		const text = result.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
-		expect(text).toContain("Backgrounded early to handle an incoming message");
-		const jobId = result.details?.async?.jobId;
-		if (!jobId) {
-			throw new Error("expected a steer-backgrounded job id");
-		}
-		const job = asyncJobManager.getJob(jobId);
-		expect(job?.status).toBe("running");
+	it.each([
+		{ state: "completed", suffix: "", text: "plot ready" },
+		{ state: "failed", suffix: ' throw new Error("plot failed");', text: "plot failed" },
+	])("delivers a printed image with the text of a $state background cell", async ({ state, suffix, text }) => {
+		using cwd = TempDir.createSync("eval-background-image-");
+		await using cell = backgroundImageCell(cwd.path(), suffix);
+		expect((await cell.started).details?.async?.state).toBe("running");
 		cell.release();
-		await job?.promise;
-		expect(asyncJobManager.getJob(jobId)?.status).toBe("completed");
-		await asyncJobManager.dispose();
+		await cell.manager.waitForAll();
+		await cell.manager.drainDeliveries();
+
+		expect(cell.deliveries).toEqual([
+			[{ type: "text", text: expect.stringContaining(text) }, expect.objectContaining(PIXEL)],
+		]);
+		expect(cell.lastFrame()?.async?.state).toBe(state);
+		expect(cell.lastFrame()?.images).toBeUndefined();
 	});
+
+	it("hands off a printed image to only one wait without pushing it again", async () => {
+		using cwd = TempDir.createSync("eval-wait-image-");
+		await using cell = backgroundImageCell(cwd.path());
+		expect((await cell.started).details?.async?.state).toBe("running");
+
+		const watching = Promise.withResolvers<void>();
+		const first = new WaitTool(cell.session).execute("first", {}, undefined, () => watching.resolve());
+		await watching.promise;
+		const second = new WaitTool(cell.session).execute("second", {}, undefined, () => cell.release());
+		const results = await Promise.all([first, second]);
+		expect(results.flatMap(result => result.content.filter(block => block.type === "image"))).toEqual([
+			expect.objectContaining(PIXEL),
+		]);
+		expect(results.find(result => result.content.some(block => block.type === "image"))?.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringContaining("plot ready"),
+		});
+		await cell.manager.drainDeliveries();
+		expect(cell.deliveries).toEqual([]);
+	});
+
+	it.each([
+		{ maxTimeout: 0, deadline: "no deadline" },
+		{ maxTimeout: 7, deadline: "deadline 7s total" },
+	])(
+		"preserves the steer reason and effective deadline for timeout zero with cap $maxTimeout",
+		async ({ maxTimeout, deadline }) => {
+			const asyncJobManager = new AsyncJobManager({});
+			const cell = mockGatedCell("steered\n");
+			const steering = new AbortController();
+			steering.abort();
+			const result = await evalTool(asyncJobManager, maxTimeout).execute(
+				"call-steer",
+				{ language: "js", code: "await work()", timeout: 0 },
+				undefined,
+				undefined,
+				steeringContext(steering.signal),
+			);
+
+			// The steer backgrounds the cell instead of killing it: the call returns a running job and the cell
+			// finishes on its own.
+			expect(result.details?.async?.state).toBe("running");
+			expect(textOf(result)).toContain(`(incoming message), ${deadline}; result arrives as follow-up; never poll]`);
+			const jobId = result.details?.async?.jobId;
+			if (!jobId) throw new Error("expected a steer-backgrounded job id");
+			const job = asyncJobManager.getJob(jobId);
+			expect(job?.status).toBe("running");
+			expect(job?.foregroundWindowSpent).toBeUndefined();
+			cell.release();
+			await job?.promise;
+			expect(asyncJobManager.getJob(jobId)?.status).toBe("completed");
+			await asyncJobManager.dispose();
+		},
+	);
 });

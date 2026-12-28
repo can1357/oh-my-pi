@@ -1,0 +1,10 @@
+node_modules
+dist
+dist-ssr
+dist-server
+.wrangler
+*.local
+*.tsbuildinfo
+.env
+.env.*.local
+/clips/

@@ -1,38 +1,56 @@
 import { describe, expect, test } from "bun:test";
 import { buildModel } from "../src/build";
 import { getBundledModelReferenceIndex } from "../src/identity/bundled";
-import { inheritReferenceThinking, resolveModelReference } from "../src/identity/reference";
-import type { ModelSpec } from "../src/types";
+import { buildModelReferenceIndex, inheritReferenceThinking, resolveModelReference } from "../src/identity/reference";
+import { getBundledModel } from "../src/models";
+import { spec } from "./helpers/ucatalog2";
+
+const index = getBundledModelReferenceIndex();
 
 describe("Bundled model references", () => {
 	test("excludes providers isolated from cross-provider bare-id enrichment", () => {
-		const reference = resolveModelReference("glm-5.3-flash", getBundledModelReferenceIndex());
-
+		const reference = resolveModelReference("glm-5.3-flash", index);
 		expect(reference).toBeDefined();
 		expect(reference?.provider).not.toBe("cline-pass");
 	});
-});
 
-describe("Portkey gateway model references", () => {
-	test("@modal ids do not fuzzy-match bundled catalog entries", () => {
-		const index = getBundledModelReferenceIndex();
-		expect(resolveModelReference("@modal/GLM-5-2-FP8", index)).toBeUndefined();
-	});
-
-	test("strips compiled discovery and collapse markers for proxy recovery", () => {
-		const index = getBundledModelReferenceIndex();
-		for (const id of [
-			"claude-opus-4-6-fp8",
-			"claude-opus-4-6-search",
-			"claude-opus-4-6-thinking",
-			"claude-opus-4-6-free",
-		]) {
-			expect(resolveModelReference(id, index)?.id).toBe("claude-opus-4-6");
+	test("standalone search engines resolve by provider, not as proxy references", () => {
+		expect(getBundledModel("web", "deepseek")?.api).toBe("web-search");
+		for (const id of ["deepseek", "proxy/deepseek-search", "google"]) {
+			expect(resolveModelReference(id, index)?.api).not.toBe("web-search");
 		}
 	});
 
+	test("Portkey @modal ids do not fuzzy-match bundled catalog entries", () => {
+		expect(resolveModelReference("@modal/GLM-5-2-FP8", index)).toBeUndefined();
+	});
+
+	test("a normalized wire id wins over its suffix alias, which wins over the stripped base", () => {
+		const base = buildModel(spec("openai-completions", "base", "gpt-5.5"));
+		const scoped = buildModel(spec("openai-completions", "scoped", "vendor/gpt-5.5-search"));
+		const exact = buildModel(spec("openai-completions", "exact", "gpt-5.5-search"));
+		const references = buildModelReferenceIndex([base, scoped, exact]);
+		expect(resolveModelReference(" GPT-5.5-SEARCH ", references)?.provider).toBe("exact");
+		references.exact.delete(exact.id);
+		expect(resolveModelReference(exact.id, references)?.provider).toBe("scoped");
+		expect(resolveModelReference(`[proxy] ${exact.id}`, references)?.provider).toBe("scoped");
+		expect(resolveModelReference("gpt:5.5:search", references)?.provider).toBe("scoped");
+	});
+
+	test("blank and opaque gateway ids cannot borrow metadata even from an exact entry", () => {
+		const references = buildModelReferenceIndex([
+			buildModel(spec("openai-completions", "gateway", " ")),
+			buildModel(spec("openai-completions", "gateway", "@vendor/gpt-5.5")),
+		]);
+		expect(resolveModelReference("  ", references)).toBeUndefined();
+		expect(resolveModelReference("@vendor/gpt-5.5", references)).toBeUndefined();
+	});
+
+	test.each(["fp8", "search", "thinking", "free"])("strips the compiled -%s marker for proxy recovery", marker => {
+		expect(resolveModelReference(`claude-opus-4-6-${marker}`, index)?.id).toBe("claude-opus-4-6");
+	});
+
 	test("cross-provider references do not inherit wire routing thinking", () => {
-		const index = getBundledModelReferenceIndex();
 		const kiloGigaPotato = resolveModelReference("giga-potato", index);
 		expect(kiloGigaPotato?.provider).toBe("kilo");
 		expect(kiloGigaPotato?.thinking?.effortRouting).toBeDefined();
@@ -40,67 +58,17 @@ describe("Portkey gateway model references", () => {
 	});
 });
 
-describe("Vercel AI Gateway cache compat", () => {
-	test("resolves Chat Completions caching controls only for the Vercel endpoint", () => {
-		const model = buildModel({
-			id: "anthropic/claude-sonnet-4.6",
-			name: "Claude Sonnet 4.6",
-			api: "openai-completions",
-			provider: "vercel-ai-gateway",
-			baseUrl: "https://ai-gateway.vercel.sh/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 16_384,
-			compat: {
-				vercelGatewayRouting: {
-					only: ["anthropic"],
-					order: ["anthropic", "bedrock"],
-					caching: "auto",
-				},
-			},
-		} satisfies ModelSpec<"openai-completions">);
-
-		expect(model.compat.isVercelGatewayHost).toBe(true);
-		expect(model.compat.vercelGatewayRouting).toEqual({
-			only: ["anthropic"],
-			order: ["anthropic", "bedrock"],
-			caching: "auto",
-		});
-	});
-});
-
-test("resolves Responses cache controls only for the Vercel endpoint", () => {
-	const routing = { caching: "auto" as const, cacheAnchorItems: 1, cacheTtl: "1h" as const };
-	const vercel = buildModel({
-		id: "anthropic/claude-sonnet-4.6",
-		name: "Claude Sonnet 4.6",
-		api: "openai-responses",
-		provider: "vercel-ai-gateway",
-		baseUrl: "https://ai-gateway.vercel.sh/v1",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 200_000,
-		maxTokens: 16_384,
-		compat: { vercelGatewayRouting: routing },
-	} satisfies ModelSpec<"openai-responses">);
-	const direct = buildModel({
-		id: "anthropic/claude-sonnet-4.6",
-		name: "Claude Sonnet 4.6",
-		api: "openai-responses",
-		provider: "custom",
-		baseUrl: "https://api.example.com/v1",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 200_000,
-		maxTokens: 16_384,
-		compat: { vercelGatewayRouting: routing },
-	} satisfies ModelSpec<"openai-responses">);
-
-	expect(vercel.compat.isVercelGatewayHost).toBe(true);
-	expect(vercel.compat.vercelGatewayRouting).toEqual(routing);
-	expect(direct.compat.isVercelGatewayHost).toBe(false);
-});
+test.each(["openai-completions", "openai-responses"] as const)(
+	"resolves %s Vercel cache controls only for the Vercel endpoint",
+	api => {
+		const routing = { only: ["anthropic"], caching: "auto" as const, cacheAnchorItems: 1, cacheTtl: "1h" as const };
+		const build = (provider: string, baseUrl: string) =>
+			buildModel(
+				spec(api, provider, "anthropic/claude-sonnet-4.6", { baseUrl, compat: { vercelGatewayRouting: routing } }),
+			);
+		const vercel = build("vercel-ai-gateway", "https://ai-gateway.vercel.sh/v1");
+		expect(vercel.compat.isVercelGatewayHost).toBe(true);
+		expect(vercel.compat.vercelGatewayRouting).toEqual(routing);
+		expect(build("custom", "https://api.example.com/v1").compat.isVercelGatewayHost).toBe(false);
+	},
+);

@@ -24,13 +24,13 @@ async function frameImage(shape: snapcompact.Shape, text?: string): Promise<Imag
 
 /** Tokens `counter` charges for `frames` inside a compaction summary, beyond its text. */
 function frameCharge(counter: Tokenizer, frames: ImageContent[]): number {
-	const withFrames = createCompactionSummaryMessage("summary text", 1000, new Date().toISOString(), {
-		blocks: [{ type: "text", text: "archive" }, ...frames],
-	});
-	const textOnly = createCompactionSummaryMessage("summary text", 1000, new Date().toISOString(), {
-		blocks: [{ type: "text", text: "archive" }],
-	});
-	return counter.countMessage(withFrames) - counter.countMessage(textOnly);
+	const summary = (blocks: ImageContent[]) =>
+		counter.countMessage(
+			createCompactionSummaryMessage("summary text", 1000, new Date().toISOString(), {
+				blocks: [{ type: "text", text: "archive" }, ...blocks],
+			}),
+		);
+	return summary(frames) - summary([]);
 }
 
 describe("compaction summary message with snapcompact frames", () => {
@@ -73,10 +73,9 @@ describe("compaction summary message with snapcompact frames", () => {
 			Math.ceil(49 * Math.ceil(shortSize.height / 32) * 1.2),
 		);
 
-		const opusFrames = [await frameImage(opusShape)];
 		// Claude's high-res tier bills 28px patches: 69² = 4,761.
-		expect(frameCharge(new Tokenizer(opus), opusFrames)).toBe(4761);
-		expect(frameCharge(new Tokenizer(opus), opusFrames)).toBe(opusShape.frameTokenEstimate);
+		expect(frameCharge(new Tokenizer(opus), [await frameImage(opusShape)])).toBe(4761);
+		expect(opusShape.frameTokenEstimate).toBe(4761);
 
 		// Gemini bills a fixed 1,120 per image regardless of its 2048px size.
 		expect(frameCharge(new Tokenizer(gemini), [await frameImage(geminiShape)])).toBe(1120);
@@ -107,13 +106,11 @@ describe("compaction summary message with snapcompact frames", () => {
 		const message = createCompactionSummaryMessage("the snapcompact archive", 1000, new Date().toISOString(), {
 			images,
 		});
-		const [converted] = defaultConvertToLlm([message]);
-		expect(converted.role).toBe("user");
-		const content = converted.content as Array<{ type: string; text?: string; data?: string }>;
-		expect(content.length).toBe(3);
-		expect(content[0].type).toBe("text");
-		expect(content[0].text).toContain("the snapcompact archive");
-		expect(content[1]).toEqual(images[0]);
-		expect(content[2]).toEqual(images[1]);
+		expect(defaultConvertToLlm([message])).toEqual([
+			expect.objectContaining({
+				role: "user",
+				content: [{ type: "text", text: expect.stringContaining("the snapcompact archive") }, ...images],
+			}),
+		]);
 	});
 });

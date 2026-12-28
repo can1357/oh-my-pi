@@ -6,16 +6,18 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-/** Best-of-5 wall time to lex `units` copies of `unit` as one string, `runs` times. */
-function lexCost(unit: string, units: number, runs: number): number {
-	const src = `"${unit.repeat(units)}"`;
-	let best = Number.POSITIVE_INFINITY;
-	for (let trial = 0; trial < 5; trial++) {
-		const start = performance.now();
-		for (let run = 0; run < runs; run++) new JsonLexer(src, "strict").string(QUOTE);
-		best = Math.min(best, performance.now() - start);
-	}
-	return best;
+/** Characters `indexOf` scanned in `src` while running `fn`: from each call's start to its hit, or to the end. */
+function searchedSpan(src: string, fn: () => void): number {
+	const indexOf = vi.spyOn(String.prototype, "indexOf");
+	fn();
+	const span = indexOf.mock.calls.reduce((sum, [, from], call) => {
+		const result = indexOf.mock.results[call];
+		if (result?.type !== "return" || typeof result.value !== "number")
+			throw new Error(`indexOf call ${call} did not return`);
+		return sum + (result.value === -1 ? src.length : result.value) - Number(from ?? 0);
+	}, 0);
+	indexOf.mockRestore();
+	return span;
 }
 
 /** `indexOf` calls made while running `fn`, by searched needle. */
@@ -27,13 +29,7 @@ function countSearches(fn: () => void): string[] {
 	return needles;
 }
 
-/**
- * Contract: `JsonLexer.string()` scans a string in linear time whatever its
- * escape density, and decodes it exactly. Streaming tool-call arguments are
- * re-lexed on every growth step, so a superlinear scan on escape-heavy
- * payloads (Windows paths, escaped code) or on objects with many sibling
- * strings turns each partial parse into a stall.
- */
+// Streaming arguments re-lex on every append, so string scanning must remain linear.
 describe("JsonLexer string scan", () => {
 	it.each([
 		["`", 0x60],
@@ -53,45 +49,30 @@ describe("JsonLexer string scan", () => {
 		expect(lexer.string(0x10060)).toEqual({ value, complete: false, stableLen: value.length });
 	});
 
-	it("does not re-search the remaining input once per adjacent escape", () => {
-		const escapes = 4096;
-		const src = `"${"\\\\".repeat(escapes)}${"x".repeat(64)}"`;
+	it.each([
+		["adjacent escapes", "\\\\", false],
+		["mixed text and escapes", `${"a".repeat(64)}\\n`, true],
+	])("does not re-search for the closer for each of the %s", (_label, unit, countOnlyClosers) => {
+		const src = `"${unit.repeat(4096)}${"x".repeat(64)}"`;
+		const value = JSON.parse(src) as string;
 		let progress: unknown;
 		const searches = countSearches(() => {
 			progress = new JsonLexer(src, "strict").string(QUOTE);
 		});
-
-		expect(searches.length).toBeLessThan(16);
-		expect(progress).toEqual({
-			value: `${"\\".repeat(escapes)}${"x".repeat(64)}`,
-			complete: true,
-			stableLen: escapes + 64,
-		});
+		expect(searches.filter(needle => !countOnlyClosers || needle === '"').length).toBeLessThan(16);
+		expect(progress).toEqual({ value, complete: true, stableLen: value.length });
 	});
 
 	it("keeps escape-dense strings linear", () => {
-		// Equal total work at two sizes: 64 lexes of 2K units vs 8 lexes of 16K.
-		// A linear scan costs about the same (ratio ~1); one that re-searches the
-		// rest of the input per escape pays ~8x more on the long string (~5.5x
-		// measured on the quadratic revision of this scan).
-		const unit = "a\\\\";
-		const ratio = lexCost(unit, 16_384, 8) / lexCost(unit, 2_048, 64);
-		expect(ratio).toBeLessThan(3);
-
-		const progress = new JsonLexer(`"${unit.repeat(4)}"`, "strict").string(QUOTE);
-		expect(progress.complete).toBe(true);
-		expect(progress.value).toBe("a\\".repeat(4));
-	});
-
-	it("does not re-search a distant closing quote after every mixed escape", () => {
-		const src = `"${`${"a".repeat(64)}\\n`.repeat(4096)}${"x".repeat(64)}"`;
-		let value: unknown;
-		const searches = countSearches(() => {
-			value = new JsonLexer(src, "strict").string(QUOTE).value;
+		// Each kind of search covers the string at most once; rescanning the rest of it for the closing quote after
+		// every escape would search a span that grows with the square of its length.
+		const src = `"${"a\\\\".repeat(16_384)}"`;
+		let complete = false;
+		const span = searchedSpan(src, () => {
+			complete = new JsonLexer(src, "strict").string(QUOTE).complete;
 		});
-
-		expect(searches.filter(needle => needle === '"').length).toBeLessThan(16);
-		expect(value).toBe(JSON.parse(src));
+		expect(complete).toBe(true);
+		expect(span).toBeLessThan(3 * src.length);
 	});
 
 	it("shares one backslash search across escape-free sibling strings", () => {

@@ -22,8 +22,12 @@ resolves credentials host-side. No provider API keys are passed in.
 All knobs come from environment variables the runner sets on the `harbor` process
 (see `OMP_BENCH_*` below); the agent reads them from `os.environ` directly.
 
-Selected via `harbor run --agent-import-path omp_local:OmpLocal` with the
-directory of this file on `PYTHONPATH`.
+Harbor sends usage telemetry to PostHog by default; the runner sets
+`HARBOR_TELEMETRY=0` unless the caller supplies a non-blank value
+(https://harborframework.com/docs/usage-stats).
+
+Selected via `HARBOR_TELEMETRY=0 harbor run --agent-import-path omp_local:OmpLocal`
+with the directory of this file on `PYTHONPATH`.
 """
 
 from __future__ import annotations
@@ -88,6 +92,61 @@ def _patch_harbor_cleanup_cancellation() -> None:
     Trial._omp_cleanup_cancellation_patch = True
 
 
+_TIME_BUDGET_NOTE = (
+    Path(__file__).with_name("time-budget-note.md").read_text(encoding="utf-8").strip()
+)
+
+
+def _with_time_budget(
+    instruction: str, enforced_sec: float | None, declared_sec: float | None
+) -> str:
+    """Append the enforced wall-clock limit when it differs from the task's declared one.
+
+    Task instructions state their declared agent timeout ("You have 28800
+    seconds..."); a timeout multiplier or override makes Harbor stop the agent
+    at a different time, so the agent is told the real limit. Unchanged otherwise.
+    """
+    if enforced_sec is None:
+        return instruction
+    seconds = round(enforced_sec)
+    if declared_sec is not None and round(declared_sec) == seconds:
+        return instruction
+    return f"{instruction}\n\n{_TIME_BUDGET_NOTE.format(seconds=seconds)}"
+
+
+def _patch_time_budget_note() -> None:
+    """State the enforced agent timeout in the instruction when it differs from the task's.
+
+    Harbor resolves the enforced timeout (task or step `timeout_sec`, the
+    agent's override and max cap, and the timeout multipliers) only on
+    the Trial, which passes it to `_run_agent_phase` beside the instruction;
+    agents never see it. Wrapping that method gives every agent this module
+    serves (omp and upstream pi) the exact limit `asyncio.wait_for` enforces.
+    """
+    from harbor.trial.trial import Trial
+
+    if getattr(Trial, "_omp_time_budget_patch", False):
+        return
+    run_agent_phase = Trial._run_agent_phase
+
+    async def _run_agent_phase(
+        self, *, instruction: str, timeout_sec: float | None, step_cfg=None, **kwargs
+    ) -> None:
+        declared = self.task.config.agent.timeout_sec
+        if step_cfg is not None and step_cfg.agent.timeout_sec is not None:
+            declared = step_cfg.agent.timeout_sec
+        await run_agent_phase(
+            self,
+            instruction=_with_time_budget(instruction, timeout_sec, declared),
+            timeout_sec=timeout_sec,
+            step_cfg=step_cfg,
+            **kwargs,
+        )
+
+    Trial._run_agent_phase = _run_agent_phase
+    Trial._omp_time_budget_patch = True
+
+
 def _patch_apple_container_dns() -> None:
     """Inject an explicit resolver into every Apple Container `container run`.
 
@@ -114,6 +173,7 @@ def _patch_apple_container_dns() -> None:
 
 
 _patch_harbor_cleanup_cancellation()
+_patch_time_budget_note()
 _patch_apple_container_dns()
 
 # Container-side staging paths (absolute; never depend on $HOME at write time).
@@ -122,17 +182,23 @@ _MODELS_DST = "/tmp/omp-models.yml"
 _CONFIG_DST = "/tmp/omp-config.yml"
 _OUTPUT_FILENAME = "omp.txt"
 
-# omp's daemon broker stops the services the agent started (bash `name` +
-# `ready`) once its last client has been gone for OMP_DAEMON_IDLE_GRACE_MS
+# omp's daemon stops the services the agent started (bash `name` + `ready`)
+# once its last client has been gone for OMP_DAEMON_IDLE_GRACE_MS
 # (default 3 s). The verifier runs after omp exits, in the same container, and
 # grades those services, so keep them alive until the container is torn down.
+# Non-interactive omp runs already keep services persistent via
+# `launch.persist`; this grace is the backstop for interactive runs.
 _SERVICE_GRACE_ENV = {"OMP_DAEMON_IDLE_GRACE_MS": str(24 * 60 * 60 * 1000)}
 
-# Provider → host env vars used in --no-gateway (direct-auth) mode only.
-_PROVIDER_KEYS: dict[str, list[str]] = {
+# Provider → host env vars used in --no-gateway (direct-auth) mode only. Each
+# item is one credential: a bare name forwards that variable; a tuple lists
+# aliases omp treats as one key (first non-blank wins, mirroring `$pickenv`),
+# so only the first non-blank host alias is forwarded. A nonblank --env value
+# under any name in an entry suppresses host forwarding for that entry.
+_PROVIDER_KEYS: dict[str, list[str | tuple[str, ...]]] = {
     "amazon-bedrock": ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"],
-    "anthropic": ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"],
-    "github-copilot": ["GITHUB_TOKEN"],
+    "anthropic": [("ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY")],
+    "github-copilot": ["COPILOT_GITHUB_TOKEN"],
     "google": [
         "GEMINI_API_KEY",
         "GOOGLE_GENERATIVE_AI_API_KEY",
@@ -143,7 +209,7 @@ _PROVIDER_KEYS: dict[str, list[str]] = {
         "GOOGLE_GENAI_USE_VERTEXAI",
     ],
     "groq": ["GROQ_API_KEY"],
-    "huggingface": ["HF_TOKEN"],
+    "huggingface": [("HUGGINGFACE_HUB_TOKEN", "HF_TOKEN")],
     "mistral": ["MISTRAL_API_KEY"],
     "openai": ["OPENAI_API_KEY"],
     "openrouter": ["OPENROUTER_API_KEY"],
@@ -158,6 +224,21 @@ def _env(name: str, default: str = "") -> str:
 
 def _truthy(value: str) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+# Exact ECMAScript String.prototype.trim() characters (WhiteSpace +
+# LineTerminator), matching omp's `$pickenv()` and `isFoundryEnabled()` rather
+# than Python's `str.strip()` (which misses U+FEFF and strips U+001C-U+001F and
+# U+0085).
+_JS_WHITESPACE = (
+    "\t\n\x0b\x0c\r \xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
+def _js_trim(value: str | None) -> str:
+    return value.strip(_JS_WHITESPACE) if value else ""
 
 
 def _yaml(tree: dict, indent: int = 0) -> str:
@@ -252,8 +333,9 @@ class OmpLocal(BaseInstalledAgent):
         # Extra settings for the container config.yml: {"edit.mode": "sloppy", ...}.
         raw_settings = _env("OMP_BENCH_SETTINGS")
         self._settings: dict[str, object] = json.loads(raw_settings) if raw_settings else {}
-        # Extra env (PI_* dialect knobs, explicit --env) the runner forwards into
-        # the in-container omp run, JSON-encoded in OMP_BENCH_FORWARD_ENV.
+        # Extra env the runner forwards into the in-container omp run (explicit
+        # --env, plus STENCIL_API_KEY under --spotlight), JSON-encoded in
+        # OMP_BENCH_FORWARD_ENV.
         self._forward_env = self._parse_forward_env()
         # Source-mount paths (defaults must match the runner's compose overlay).
         self._source_dir = _env("OMP_BENCH_SOURCE_DIR", "/opt/omp/src")
@@ -559,12 +641,31 @@ class OmpLocal(BaseInstalledAgent):
         return [str(item) for item in parsed]
 
     def _collect_provider_keys(self, provider: str) -> dict[str, str]:
-        """Host env vars for the primary model's provider (direct-auth mode only)."""
+        """Host env vars for the primary model's provider (direct-auth mode only).
+
+        Tuples are aliases: only the first non-blank host name forwards; a
+        non-blank --env value under any name in an entry suppresses the entry,
+        and an explicitly cleared --env name is skipped so aliases can fall back.
+        """
+        if (
+            provider == "anthropic"
+            and _js_trim(self._forward_env.get("CLAUDE_CODE_USE_FOUNDRY")).lower()
+            in ("1", "true", "yes", "on")
+            and _js_trim(self._forward_env.get("ANTHROPIC_FOUNDRY_API_KEY"))
+        ):
+            return {}
         env: dict[str, str] = {}
-        for key in _PROVIDER_KEYS.get(provider, []):
-            value = os.environ.get(key)
-            if value:
-                env[key] = value
+        for item in _PROVIDER_KEYS.get(provider, []):
+            names = item if isinstance(item, tuple) else (item,)
+            if any(_js_trim(self._forward_env.get(name)) for name in names):
+                continue
+            for name in names:
+                if name in self._forward_env:
+                    continue
+                value = os.environ.get(name)
+                if value and _js_trim(value):
+                    env[name] = value
+                    break
         return env
 
     # ---------------------------------------------------------------------- run
@@ -612,7 +713,7 @@ class OmpLocal(BaseInstalledAgent):
         run = " ".join(parts) + f" < /dev/null > /logs/agent/{_OUTPUT_FILENAME} 2>&1"
         # Exec env for the omp run: the service grace first, then direct-auth
         # (no-gateway) mode's selected providers' keys (via exec env, never
-        # argv); forwarded PI_* / --env knobs apply last so an explicit --env
+        # argv); the runner's forwarded env applies last so an explicit --env
         # always wins.
         run_env: dict[str, str] = dict(_SERVICE_GRACE_ENV)
         if not self._gateway_on:

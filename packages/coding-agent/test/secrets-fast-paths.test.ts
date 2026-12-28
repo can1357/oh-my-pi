@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { Message } from "@oh-my-pi/pi-ai";
+import type { Message, TextContent } from "@oh-my-pi/pi-ai";
 import { obfuscateMessages } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { type SecretEntry, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import {
@@ -28,6 +28,38 @@ describe("SecretObfuscator batch scans", () => {
 	});
 });
 
+describe("Tool result history redaction", () => {
+	function history(block: TextContent): Message[] {
+		return [
+			{ role: "toolResult", toolCallId: "call", toolName: "read", isError: false, timestamp: 1, content: [block] },
+		];
+	}
+
+	it("masks a newly registered secret in a previously clean tool result", () => {
+		const obfuscator = new SecretObfuscator([{ type: "regex", content: "tok_[a-z0-9]+" }]);
+		const value = "newly-sensitive-value";
+		const messages = history({ type: "text", text: value });
+		obfuscateMessages(obfuscator, messages);
+
+		const token = obfuscator.registerNamedSecret("credential", value);
+
+		expect(obfuscateMessages(obfuscator, messages)[0].content).toEqual([{ type: "text", text: token }]);
+	});
+
+	it("masks a secret edited in place into a previously clean tool result", () => {
+		const obfuscator = new SecretObfuscator([]);
+		const value = "sensitive-edit";
+		const token = obfuscator.registerNamedSecret("credential", value);
+		const block: TextContent = { type: "text", text: "initial output" };
+		const messages = history(block);
+		obfuscateMessages(obfuscator, messages);
+
+		block.text = value;
+
+		expect(obfuscateMessages(obfuscator, messages)[0].content).toEqual([{ type: "text", text: token }]);
+	});
+});
+
 describe("SecretObfuscator probe gating", () => {
 	it("redacts a case-insensitive unicode match whose probe only appears after lower-casing", () => {
 		// U+212A KELVIN SIGN lower-cases to "k", and a `u`-flag case-insensitive
@@ -53,32 +85,21 @@ describe("SecretObfuscator text that is only placeholders", () => {
 		{ type: "regex", content: "tok_[a-z0-9]+" },
 	];
 
-	it("leaves already-redacted text unchanged", () => {
+	it("keeps safe placeholders stable while redacting neighboring literals and regex matches", () => {
 		const obfuscator = new SecretObfuscator(entries);
 		const redacted = obfuscator.obfuscate("use OTHERSECRET now");
 		expect(redacted).toMatch(/^use \$\$TOKABC123_[A-Z0-9]+:U\$\$ now$/);
 		expect(obfuscator.obfuscate(redacted)).toBe(redacted);
+		const output = obfuscator.obfuscate(`${redacted} and OTHERSECRET with tok_abcdef12`);
+		expect(output).not.toContain("OTHERSECRET");
+		expect(output).not.toContain("tok_abcdef12");
+		expect(obfuscator.deobfuscate(output)).toBe("use OTHERSECRET now and OTHERSECRET with tok_abcdef12");
 	});
 
 	it("still strips a friendly prefix that a shared collision value makes unsafe", () => {
 		const obfuscator = new SecretObfuscator(entries);
 		const output = obfuscator.obfuscate("see $$TOKABC123_OLDHASH:L$$ here", new SecretValueSet(["tok_abc123"]));
 		expect(output).toBe("see $$OLDHASH:L$$ here");
-	});
-
-	it("still redacts a configured literal next to existing placeholders", () => {
-		const obfuscator = new SecretObfuscator(entries);
-		const redacted = obfuscator.obfuscate("use OTHERSECRET now");
-		const output = obfuscator.obfuscate(`${redacted} and OTHERSECRET again`);
-		expect(output).not.toContain("OTHERSECRET");
-	});
-
-	it("still redacts a regex match next to existing placeholders", () => {
-		const obfuscator = new SecretObfuscator(entries);
-		const redacted = obfuscator.obfuscate("use OTHERSECRET now");
-		const output = obfuscator.obfuscate(`${redacted} and tok_abcdef12`);
-		expect(output).not.toContain("tok_abcdef12");
-		expect(obfuscator.deobfuscate(output)).toBe("use OTHERSECRET now and tok_abcdef12");
 	});
 });
 

@@ -1,10 +1,11 @@
 auth "opencode-go" {
 	name "OpenCode Go"
+	logo "opencode"
 	login "api-key" {
-		// Go keys are minted from the same Zen console after subscribing to Go,
+		// Go keys are minted from the same OpenCode Console after subscribing to Go,
 		// so the URL is identical for both OpenCode subscription providers.
 		auth-url "https://opencode.ai/auth"
-		instructions "Log in to the OpenCode Zen console and copy your OpenCode Go API key"
+		instructions "Log in to the OpenCode Console and copy your OpenCode Go API key"
 		prompt "Paste your OpenCode Go API key" placeholder="sk-..."
 	}
 }

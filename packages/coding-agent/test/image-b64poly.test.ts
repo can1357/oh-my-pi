@@ -1,10 +1,8 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
+import "@oh-my-pi/pi-coding-agent/utils/image-resize";
 
-describe("Buffer.toBase64", async () => {
-	await import("@oh-my-pi/pi-coding-agent/utils/image-resize");
-
-	it("should return a base64 string", () => {
-		const buffer = Buffer.from("Hello, world!");
-		expect(buffer.toBase64()).toBe("SGVsbG8sIHdvcmxkIQ==");
-	});
+// Runtimes that protect built-ins (Bun 1.5 `bun compile`) reject prototype writes at import time (#23507).
+it("leaves Buffer.prototype.toBase64 to the runtime", () => {
+	expect(Object.hasOwn(Buffer.prototype, "toBase64")).toBe(false);
+	expect(Buffer.from("Hello, world!").toBase64()).toBe("SGVsbG8sIHdvcmxkIQ==");
 });

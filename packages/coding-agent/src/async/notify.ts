@@ -20,7 +20,7 @@
  * ```
  */
 import { LineMatcher } from "@oh-my-pi/pi-natives";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import { truncate } from "@oh-my-pi/pi-utils";
 import { SourceLineReader } from "../job-widgets/runtime";
 import type { JobTextSource } from "../job-widgets/types";
@@ -74,6 +74,28 @@ export interface OutputNotifierOptions {
 	 * process without a deadline, which would otherwise report for as long as it runs.
 	 */
 	refill?: boolean;
+	/** One allowance shared by the wrapper and every job created by a single shell call. */
+	allowance?: NotifyAllowance;
+}
+
+export class NotifyAllowance {
+	#remaining = NOTIFY_BURST;
+	#refilledAt = Date.now();
+
+	constructor(readonly refill = true) {}
+
+	get stopped(): boolean {
+		return this.#remaining === 0;
+	}
+
+	spend(): void {
+		const refill = this.refill ? Math.floor((Date.now() - this.#refilledAt) / NOTIFY_REFILL_MS) : 0;
+		if (refill > 0) {
+			this.#remaining = Math.min(NOTIFY_BURST, this.#remaining + refill);
+			this.#refilledAt += refill * NOTIFY_REFILL_MS;
+		}
+		this.#remaining--;
+	}
 }
 
 /**
@@ -86,35 +108,38 @@ export interface OutputNotifierOptions {
  */
 export class OutputNotifier {
 	readonly #matcher: LineMatcher;
-	readonly #reader: SourceLineReader;
+	readonly #reader?: SourceLineReader;
 	readonly #emit: (batch: NotifyBatch) => void;
 	/** Matches of the open batching window. */
 	#lines: string[] = [];
 	#omitted = 0;
 	#timer: NodeJS.Timeout | undefined;
-	/** Batches still allowed before the notices stop, and when the allowance last grew. */
-	#allowance = NOTIFY_BURST;
-	#refilledAt = Date.now();
-	readonly #refill: boolean;
+	readonly #allowance: NotifyAllowance;
 	#stopped = false;
 
 	constructor(
 		pattern: NotifyPattern,
-		source: JobTextSource,
+		source: JobTextSource | undefined,
 		emit: (batch: NotifyBatch) => void,
 		options: OutputNotifierOptions = {},
 	) {
 		this.#matcher = pattern.matcher;
-		this.#reader = new SourceLineReader(source);
+		this.#reader = source && new SourceLineReader(source);
 		this.#emit = emit;
-		this.#refill = options.refill ?? true;
+		this.#allowance = options.allowance ?? new NotifyAllowance(options.refill);
 	}
 
 	/** Match the complete lines that arrived since the last call; blank lines never count. */
 	poll(): void {
-		if (this.#stopped) return;
-		this.#collect(this.#reader.read(false).lines);
-		if (this.#lines.length > 0) this.#timer ??= setTimeout(() => this.#flush(), NOTIFY_BATCH_MS);
+		if (this.#stopped || this.#allowance.stopped || !this.#reader) return;
+		this.matchLines(this.#reader.read(false).lines);
+	}
+
+	/** Native shell jobs already frame their own output by absolute line number. */
+	matchLines(lines: readonly string[]): void {
+		if (this.#stopped || this.#allowance.stopped) return;
+		this.#collect(lines);
+		if (this.#lines.length > 0) this.#timer ??= setTimeout(() => this.#flush(), NOTIFY_BATCH_MS).unref();
 	}
 
 	/**
@@ -125,7 +150,7 @@ export class OutputNotifier {
 	 */
 	skip(): void {
 		if (this.#stopped) return;
-		this.#reader.read(false);
+		this.#reader?.read(false);
 	}
 
 	/**
@@ -133,8 +158,8 @@ export class OutputNotifier {
 	 * left unterminated included, without waiting for the batching window.
 	 */
 	finish(): void {
-		if (this.#stopped) return;
-		this.#collect(this.#reader.read(true).lines);
+		if (this.#stopped || this.#allowance.stopped) return;
+		if (this.#reader) this.#collect(this.#reader.read(true).lines);
 		const batch: NotifyBatch = { lines: this.#lines, omitted: this.#omitted, stopped: false };
 		this.stop();
 		if (batch.lines.length > 0) this.#emit(batch);
@@ -160,13 +185,9 @@ export class OutputNotifier {
 	}
 
 	#flush(): void {
-		const refill = this.#refill ? Math.floor((Date.now() - this.#refilledAt) / NOTIFY_REFILL_MS) : 0;
-		if (refill > 0) {
-			this.#allowance = Math.min(NOTIFY_BURST, this.#allowance + refill);
-			this.#refilledAt += refill * NOTIFY_REFILL_MS;
-		}
-		this.#allowance -= 1;
-		const batch: NotifyBatch = { lines: this.#lines, omitted: this.#omitted, stopped: this.#allowance <= 0 };
+		if (this.#allowance.stopped) return this.stop();
+		this.#allowance.spend();
+		const batch: NotifyBatch = { lines: this.#lines, omitted: this.#omitted, stopped: this.#allowance.stopped };
 		this.#timer = undefined;
 		this.#lines = [];
 		this.#omitted = 0;

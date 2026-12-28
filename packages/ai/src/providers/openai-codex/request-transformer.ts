@@ -1,7 +1,7 @@
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import { minimumSupportedEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $env } from "@oh-my-pi/pi-utils";
-import type { Model } from "../../types";
+import type { Model, ReasoningSummary } from "../../types";
 import { stripOpenAIResponsesInternalMetadataForReplay } from "../../utils";
 import {
 	mapOpenAIReasoningEffort,
@@ -14,7 +14,7 @@ import {
 export type CodexReasoningContext = "auto" | "current_turn" | "all_turns";
 
 /** User-facing effort levels accepted by Codex request options. */
-type CodexCallerEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+type CodexCallerEffort = `${Effort}`;
 
 /** Caller literal → catalog `Effort` bridge (the enum is nominal). */
 const EFFORT_BY_NAME: Record<CodexCallerEffort, Effort> = {
@@ -24,11 +24,12 @@ const EFFORT_BY_NAME: Record<CodexCallerEffort, Effort> = {
 	high: Effort.High,
 	xhigh: Effort.XHigh,
 	max: Effort.Max,
+	persistent: Effort.Persistent,
 };
 
 export interface ReasoningConfig {
-	effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-	summary?: "auto" | "concise" | "detailed";
+	effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "disabled";
+	summary?: ReasoningSummary;
 	context?: CodexReasoningContext;
 	/** Pro reasoning serving mode (gpt-5.6+ catalog pro aliases). */
 	mode?: "pro";
@@ -58,6 +59,8 @@ export interface InputItem {
 	content?: unknown;
 	internal_chat_message_metadata_passthrough?: unknown;
 	call_id?: string | null;
+	execution?: "client" | "server" | string | null;
+	status?: string | null;
 	name?: string;
 	output?: unknown;
 	arguments?: unknown;
@@ -102,10 +105,11 @@ export interface RequestBody {
 /**
  * Resolve whether a Codex request explicitly opts into Responses Lite.
  *
- * Provider-native compaction passes the model's `useResponsesLite` flag as an
- * explicit option; normal inference defaults to the full Responses contract.
+ * Normal inference defaults to the full Responses contract unless
+ * `PI_CODEX_RESPONSES_LITE` opts in; provider-native compaction resolves the
+ * same way so its request shares the normal turn's cached prefix.
  */
-export function resolveCodexResponsesLite(requested: boolean | undefined): boolean {
+export function resolveCodexResponsesLite(requested?: boolean): boolean {
 	if (requested !== undefined) return requested;
 	const env = $env.PI_CODEX_RESPONSES_LITE?.trim().toLowerCase();
 	if (env === "1" || env === "true") return true;
@@ -131,18 +135,24 @@ function concurrentSummariesEnabled(): boolean {
 
 /** Wire tier of the model's lowest effort, which a `minimizeEffort` request runs at. */
 export function lowestCodexWireEffort(model: Model<"openai-codex-responses">): ReasoningConfig["effort"] | undefined {
-	const lowest = model.thinking?.efforts[0];
+	const lowest = minimumSupportedEffort(model);
 	return lowest === undefined ? undefined : codexWireEffort(model, lowest);
 }
 
 /**
- * Remap a supported effort to the wire tier. User efforts map 1:1 onto wire
- * tiers; the effort map only covers host quirks where a wire tier genuinely
- * does not exist (e.g. `minimal→none`). A mapped value outside the Codex wire
+ * Remap a supported effort to the wire tier. Persistent is a local selector
+ * for `disabled`, distinct from reasoning off (`none`). A mapped value outside the Codex wire
  * vocabulary is a broken compat/model effort map — fail loudly rather than
  * silently sending a different tier.
  */
 function codexWireEffort(model: Model<"openai-codex-responses">, effort: Effort): ReasoningConfig["effort"] {
+	if (effort === Effort.Persistent) {
+		const mapped = model.thinking?.effortMap?.[effort];
+		if (mapped !== "disabled") {
+			throw new Error(`Missing persistent reasoning mapping for ${model.provider}/${model.id}`);
+		}
+		return mapped;
+	}
 	const mapped = mapOpenAIReasoningEffort(model, model.compat, effort);
 	switch (mapped) {
 		case "none":
@@ -189,7 +199,12 @@ function filterInput(input: InputItem[] | undefined): InputItem[] | undefined {
 		.map(item =>
 			stripOpenAIResponsesInternalMetadataForReplay(
 				item,
-				item.type !== "computer_call" && item.id != null ? "drop-id" : "preserve",
+				item.type !== "computer_call" &&
+					item.type !== "video_metadata_call" &&
+					item.type !== "video_read_call" &&
+					item.id != null
+					? "drop-id"
+					: "preserve",
 			),
 		);
 }
@@ -295,6 +310,25 @@ function repairToolCallPairs(input: InputItem[]): InputItem[] {
 					type: "message",
 					role: "assistant",
 					content: `[Computer call interrupted before a screenshot was recorded; call_id=${callId}]`,
+				});
+				continue;
+			}
+			if (callKind === "video_metadata") {
+				repaired.push(item, {
+					type: "video_metadata_call_output",
+					execution: "client",
+					call_id: callId,
+					output: CODEX_INTERRUPTED_TOOL_OUTPUT,
+				});
+				continue;
+			}
+			if (callKind === "video_read") {
+				repaired.push(item, {
+					type: "video_read_call_output",
+					execution: "client",
+					call_id: callId,
+					status: "completed",
+					output: CODEX_INTERRUPTED_TOOL_OUTPUT,
 				});
 				continue;
 			}
@@ -522,12 +556,15 @@ export async function transformRequestBody(
 		applyCodexResponsesLiteShape(body);
 	}
 
-	if (options.reasoningOff || options.reasoningEffort !== undefined || responsesLite) {
+	const summary = model.compat.supportsReasoningSummary ? options.reasoningSummary : undefined;
+	if (options.reasoningOff || options.reasoningEffort !== undefined || summary || responsesLite) {
 		const reasoningConfig: Partial<ReasoningConfig> = options.reasoningOff
 			? { effort: "none" }
 			: options.reasoningEffort !== undefined
 				? getReasoningConfig(model, options.reasoningEffort, options)
-				: {};
+				: summary
+					? { summary }
+					: {};
 		body.reasoning = {
 			...body.reasoning,
 			...reasoningConfig,

@@ -45,14 +45,27 @@ class FakeKernel {
 	}
 }
 
-function toolSession(sessionId: string, cwd: string): ToolSession {
-	return {
+/** A session whose kernel starts return `kernels` in order, plus executor options for it. */
+function setup(name: string, ...kernels: FakeKernel[]) {
+	const cwd = path.resolve(`/tmp/${name}`);
+	const session = {
 		cwd,
 		hasUI: false,
 		getSessionFile: () => null,
-		getEvalSessionId: () => sessionId,
+		getEvalSessionId: () => name,
 		getEvalKernelOwnerId: () => null,
 	} as ToolSession;
+	vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
+	const start = vi.spyOn(PythonKernel, "start");
+	for (const kernel of kernels) start.mockResolvedValueOnce(kernel as unknown as PythonKernelInstance);
+	const options = {
+		cwd,
+		sessionId: `python:${name}`,
+		kernelMode: "session" as const,
+		toolSession: session,
+		bridge: { url: "http://127.0.0.1:1", token: "test" },
+	};
+	return { cwd, session, options };
 }
 
 afterEach(async () => {
@@ -62,21 +75,9 @@ afterEach(async () => {
 
 describe("python eval state reporting", () => {
 	it("lists a retained Python kernel in the host registry across load, death, and replacement", async () => {
-		const cwd = path.resolve("/tmp/python-eval-state");
-		const session = toolSession("python-eval-state", cwd);
 		const first = new FakeKernel("py-first");
 		const second = new FakeKernel("py-second");
-		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
-		vi.spyOn(PythonKernel, "start")
-			.mockResolvedValueOnce(first as unknown as PythonKernelInstance)
-			.mockResolvedValueOnce(second as unknown as PythonKernelInstance);
-		const options = {
-			cwd,
-			sessionId: "python:python-eval-state",
-			kernelMode: "session" as const,
-			toolSession: session,
-			bridge: { url: "http://127.0.0.1:1", token: "test" },
-		};
+		const { cwd, session, options } = setup("python-eval-state", first, second);
 		const script = path.join(cwd, "setup.py");
 
 		await executePython("receipt = 42", { ...options, filename: script });
@@ -109,21 +110,11 @@ describe("python eval state reporting", () => {
 	});
 
 	it("does not record a file-backed cell that failed as a loaded script", async () => {
-		const cwd = path.resolve("/tmp/python-eval-state-failed-load");
-		const session = toolSession("python-eval-state-failed-load", cwd);
 		const kernel = new FakeKernel("py-failed-load");
 		kernel.execute.mockResolvedValue({ ...OK_RESULT, status: "error" });
-		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
-		vi.spyOn(PythonKernel, "start").mockResolvedValue(kernel as unknown as PythonKernelInstance);
+		const { cwd, session, options } = setup("python-eval-state-failed-load", kernel);
 
-		await executePython("raise SystemError", {
-			cwd,
-			sessionId: "python:python-eval-state-failed-load",
-			kernelMode: "session",
-			toolSession: session,
-			bridge: { url: "http://127.0.0.1:1", token: "test" },
-			filename: path.join(cwd, "broken.py"),
-		});
+		await executePython("raise SystemError", { ...options, filename: path.join(cwd, "broken.py") });
 
 		expect(getEvalState(session)?.runtimes).toEqual([
 			expect.objectContaining({ kernelId: "py-failed-load", alive: true, loadedPaths: [] }),

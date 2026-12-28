@@ -50,7 +50,7 @@ describe("orchestrate notice", () => {
 
 describe("workflow notice", () => {
 	const base = {
-		taskBatch: true,
+		tools: ["task", "eval"],
 		scoutAvailable: true,
 		evalTools: true,
 		py: true,
@@ -58,6 +58,11 @@ describe("workflow notice", () => {
 		freshAgents: false,
 		perCallModel: false,
 	};
+
+	it("points multi-phase tracking at todo only when the session has that tool", () => {
+		expect(renderWorkflowNotice({ ...base, tools: [...base.tools, "todo"] })).toContain("`todo`");
+		expect(renderWorkflowNotice(base)).not.toContain("todo");
+	});
 
 	it("defaults to workpools and hides eval-defined tools when disabled", () => {
 		const enabled = renderWorkflowNotice(base);
@@ -111,8 +116,8 @@ describe("workflow notice", () => {
 			[off, 0],
 			[on, 2],
 		] as const) {
-			expect(text.match(/model=None\)/g) ?? []).toHaveLength(count);
-			expect(text.match(/, model \}\)/g) ?? []).toHaveLength(count);
+			expect(text.match(/model=None[,)]/g) ?? []).toHaveLength(count);
+			expect(text.match(/, model(, freshAgents)? \}\)/g) ?? []).toHaveLength(count);
 		}
 	});
 });

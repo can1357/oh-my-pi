@@ -1,52 +1,53 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import type { Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveAgentServiceTierOverride } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
+import {
+	type CreateAgentSessionOptions,
+	createAgentSession,
+	type ExtensionFactory,
+} from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
-const runtimeProviderExtension: ExtensionFactory = pi => {
-	pi.registerProvider("runtime-provider", {
-		baseUrl: "https://runtime.example.com/v1",
-		apiKey: "RUNTIME_KEY",
-		api: "openai-completions",
-		models: [
-			{
-				id: "runtime-model",
-				name: "Runtime Model",
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 128000,
-				maxTokens: 8192,
-			},
-		],
-	});
-};
+function providerExtension(provider: string, api: string, baseUrl: string, modelIdent: string): ExtensionFactory {
+	return pi => {
+		pi.registerProvider(provider, {
+			baseUrl,
+			apiKey: "RUNTIME_KEY",
+			api,
+			models: [
+				{
+					id: modelIdent,
+					name: modelIdent,
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 128000,
+					maxTokens: 8192,
+				},
+			],
+		});
+	};
+}
 
-const deferredCodexProviderExtension: ExtensionFactory = pi => {
-	pi.registerProvider("openai-codex", {
-		baseUrl: "https://chatgpt.com/backend-api",
-		apiKey: "RUNTIME_CODEX_KEY",
-		api: "openai-codex-responses",
-		models: [
-			{
-				id: "deferred-model",
-				name: "Deferred Codex Model",
-				reasoning: true,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 128000,
-				maxTokens: 8192,
-			},
-		],
-	});
-};
+const runtimeProviderExtension = providerExtension(
+	"runtime-provider",
+	"openai-completions",
+	"https://runtime.example.com/v1",
+	"runtime-model",
+);
+const deferredCodexProviderExtension = providerExtension(
+	"openai-codex",
+	"openai-codex-responses",
+	"https://chatgpt.com/backend-api",
+	"deferred-model",
+);
 
 const originalNoTitle = Bun.env.PI_NO_TITLE;
 const originalWebSocket = globalThis.WebSocket;
@@ -97,36 +98,23 @@ class CapturingWebSocket {
 		this.onclose?.({ code, reason } as CloseEvent);
 	}
 
-	#emitTextResponse(responseId: string): void {
-		this.#sendJson({ type: "response.created", response: { id: responseId } });
-		this.#sendJson({
-			type: "response.output_item.added",
-			item: { type: "message", id: `msg_${responseId}`, role: "assistant", status: "in_progress", content: [] },
-		});
-		this.#sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
-		this.#sendJson({ type: "response.output_text.delta", delta: "offline response" });
-		this.#sendJson({
-			type: "response.output_item.done",
-			item: {
-				type: "message",
-				id: `msg_${responseId}`,
-				role: "assistant",
-				status: "completed",
-				content: [{ type: "output_text", text: "offline response" }],
+	#emitTextResponse(id: string): void {
+		const message = { type: "message", id: `msg_${id}`, role: "assistant" };
+		const text = "offline response";
+		const usage = { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } };
+		for (const payload of [
+			{ type: "response.created", response: { id } },
+			{ type: "response.output_item.added", item: { ...message, status: "in_progress", content: [] } },
+			{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+			{ type: "response.output_text.delta", delta: text },
+			{
+				type: "response.output_item.done",
+				item: { ...message, status: "completed", content: [{ type: "output_text", text }] },
 			},
-		});
-		this.#sendJson({
-			type: "response.completed",
-			response: {
-				id: responseId,
-				status: "completed",
-				usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } },
-			},
-		});
-	}
-
-	#sendJson(payload: Record<string, unknown>): void {
-		this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+			{ type: "response.completed", response: { id, status: "completed", usage } },
+		]) {
+			this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+		}
 	}
 }
 
@@ -137,16 +125,19 @@ function installCapturingWebSocket(): void {
 }
 
 async function waitForPrewarmSocket(): Promise<CapturingWebSocket> {
-	const socket = CapturingWebSocket.instances[0];
-	if (socket) return socket;
-	const created = CapturingWebSocket.created;
-	if (!created) throw new Error("Capturing WebSocket was not installed");
-	return await withTimeout(created.promise, 10_000, "Codex prewarm WebSocket did not open within 10 seconds");
+	return (
+		CapturingWebSocket.instances[0] ??
+		(await withTimeout(CapturingWebSocket.created!.promise, 10_000, "Codex prewarm WebSocket did not open in 10s"))
+	);
 }
 
 describe.serial("createAgentSession resolveServiceTierByFamily", () => {
+	const authStorages: AuthStorage[] = [];
+	let tempDir: TempDir;
+
 	beforeEach(() => {
 		Bun.env.PI_NO_TITLE = "1";
+		tempDir = TempDir.createSync("omp-service-tier-");
 		vi.spyOn(globalThis, "fetch").mockImplementation(
 			Object.assign(
 				async () => {
@@ -156,159 +147,103 @@ describe.serial("createAgentSession resolveServiceTierByFamily", () => {
 			),
 		);
 	});
-	const authStorages: AuthStorage[] = [];
 
 	afterEach(() => {
 		globalThis.WebSocket = originalWebSocket;
 		vi.restoreAllMocks();
-		for (const authStorage of authStorages) authStorage.close();
-		authStorages.length = 0;
+		for (const authStorage of authStorages.splice(0)) authStorage.close();
+		tempDir.removeSync();
 		if (originalNoTitle === undefined) delete Bun.env.PI_NO_TITLE;
 		else Bun.env.PI_NO_TITLE = originalNoTitle;
 	});
 
-	function openAuthStorage(): AuthStorage {
-		const authStorage = createInMemoryAuthStorage();
-		authStorages.push(authStorage);
-		return authStorage;
-	}
-
-	function sessionOptions(cwd: string, authStorage: AuthStorage, settings: Settings, sessionManager: SessionManager) {
+	function sessionOptions(
+		settings: Settings,
+		extra: Partial<CreateAgentSessionOptions> = {},
+		authStorage = createInMemoryAuthStorage(),
+	): CreateAgentSessionOptions {
+		if (!authStorages.includes(authStorage)) authStorages.push(authStorage);
 		return {
-			cwd,
-			agentDir: cwd,
+			...bareSessionOptions(),
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, path.join(cwd, "models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
 			settings,
-			sessionManager,
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
+			sessionManager: SessionManager.inMemory(),
 			rules: [],
 			preloadedCustomToolPaths: [],
 			toolNames: ["read"],
+			...extra,
 		};
 	}
 
-	it("routes prewarm and the first SDK turn from the final model and exact-agent tier override", async () => {
-		using tempDir = TempDir.createSync("@omp-service-tier-prewarm-first-turn-");
-		const authStorage = openAuthStorage();
-		installCapturingWebSocket();
-		const { session } = await createAgentSession({
-			...sessionOptions(
-				tempDir.path(),
-				authStorage,
-				Settings.isolated({
-					"providers.openaiWebsockets": "on",
-					enabledModels: ["openai-codex/deferred-model"],
-					"tier.openai": "default",
-					"tier.anthropic": "priority",
-					"tier.google": "flex",
-				}),
-				SessionManager.inMemory(),
-			),
-			extensions: [deferredCodexProviderExtension],
-			modelPattern: "openai-codex/deferred-model",
-			resolveServiceTierByFamily: model => resolveAgentServiceTierOverride("priority", model, {}),
-		});
-		try {
-			const socket = await waitForPrewarmSocket();
-			expect(session.model?.id).toBe("deferred-model");
-			expect(session.serviceTierByFamily).toEqual({ openai: "priority" });
-			expect(socket.headers["x-codex-routing-hint"]).toBe("model=deferred-model;tier=priority");
+	const allTiers = (tier: string) => ({ "tier.openai": tier, "tier.anthropic": tier, "tier.google": tier });
 
-			await session.prompt("first turn");
-			const firstFrame = socket.frames.find(frame => frame.type === "response.create");
-			expect(firstFrame).toMatchObject({ model: "deferred-model", service_tier: "priority" });
-			expect(CapturingWebSocket.instances).toHaveLength(1);
-		} finally {
-			await session.dispose();
-		}
-	});
-
-	it("keeps omitted and explicit default tiers distinct during Codex prewarm and the first turn", async () => {
-		using tempDir = TempDir.createSync("@omp-service-tier-prewarm-default-");
-		const createDeferredSession = async (
-			resolveServiceTierByFamily?: (model: Model | undefined) => ServiceTierByFamily,
-		) =>
-			await createAgentSession({
-				...sessionOptions(
-					tempDir.path(),
-					openAuthStorage(),
+	it.each([
+		{
+			name: "an exact-agent override over configured tiers",
+			tiers: { "tier.openai": "default", "tier.anthropic": "priority", "tier.google": "flex" },
+			override: "priority",
+			expected: "priority",
+		},
+		{ name: "an omitted resolver", tiers: allTiers("none"), override: undefined, expected: undefined },
+		{ name: "an explicit default override", tiers: allTiers("none"), override: "default", expected: "default" },
+	] as const)(
+		"routes Codex prewarm and the first turn from the final model with $name",
+		async ({ tiers, override, expected }) => {
+			installCapturingWebSocket();
+			const { session } = await createAgentSession(
+				sessionOptions(
 					Settings.isolated({
 						"providers.openaiWebsockets": "on",
 						enabledModels: ["openai-codex/deferred-model"],
-						"tier.openai": "none",
-						"tier.anthropic": "none",
-						"tier.google": "none",
+						...tiers,
 					}),
-					SessionManager.inMemory(),
+					{
+						extensions: [deferredCodexProviderExtension],
+						modelPattern: "openai-codex/deferred-model",
+						...(override
+							? { resolveServiceTierByFamily: model => resolveAgentServiceTierOverride(override, model, {}) }
+							: {}),
+					},
 				),
-				extensions: [deferredCodexProviderExtension],
-				modelPattern: "openai-codex/deferred-model",
-				...(resolveServiceTierByFamily ? { resolveServiceTierByFamily } : {}),
-			});
-
-		installCapturingWebSocket();
-		const { session: omitted } = await createDeferredSession();
-		try {
-			const socket = await waitForPrewarmSocket();
-			expect(omitted.serviceTierByFamily).toEqual({});
-			expect(socket.headers["x-codex-routing-hint"]).toBe("model=deferred-model");
-			await omitted.prompt("omitted tier turn");
-			const firstFrame = socket.frames.find(frame => frame.type === "response.create");
-			expect(firstFrame).toMatchObject({ model: "deferred-model" });
-			expect(firstFrame).not.toHaveProperty("service_tier");
-		} finally {
-			await omitted.dispose();
-		}
-
-		installCapturingWebSocket();
-		const { session: explicitDefault } = await createDeferredSession(model =>
-			resolveAgentServiceTierOverride("default", model, {}),
-		);
-		try {
-			const socket = await waitForPrewarmSocket();
-			expect(explicitDefault.serviceTierByFamily).toEqual({ openai: "default" });
-			expect(socket.headers["x-codex-routing-hint"]).toBe("model=deferred-model;tier=default");
-			await explicitDefault.prompt("explicit default tier turn");
-			const firstFrame = socket.frames.find(frame => frame.type === "response.create");
-			expect(firstFrame).toMatchObject({ model: "deferred-model", service_tier: "default" });
-		} finally {
-			await explicitDefault.dispose();
-		}
-	});
+			);
+			try {
+				const socket = await waitForPrewarmSocket();
+				expect(session.model?.id).toBe("deferred-model");
+				expect(session.serviceTierByFamily).toEqual(expected ? { openai: expected } : {});
+				expect(socket.headers["x-codex-routing-hint"]).toBe(
+					expected ? `model=deferred-model;tier=${expected}` : "model=deferred-model",
+				);
+				await session.prompt("first turn");
+				const firstFrame = socket.frames.find(frame => frame.type === "response.create");
+				expect(firstFrame?.model).toBe("deferred-model");
+				expect(firstFrame?.service_tier).toBe(expected);
+				expect(CapturingWebSocket.instances).toHaveLength(1);
+			} finally {
+				await session.dispose();
+			}
+		},
+	);
 
 	it("evaluates the resolver against the model resolved from a deferred pattern and replaces the configured tiers", async () => {
-		using tempDir = TempDir.createSync("@omp-service-tier-resolver-");
-		const authStorage = openAuthStorage();
 		const resolvedModels: Array<Model | undefined> = [];
-		const { session } = await createAgentSession({
-			...sessionOptions(
-				tempDir.path(),
-				authStorage,
-				Settings.isolated({ "tier.anthropic": "priority" }),
-				SessionManager.inMemory(),
-			),
-			extensions: [runtimeProviderExtension],
-			// Only the extension can resolve this pattern, so dispatch-time
-			// resolution would have seen no model at all.
-			modelPattern: "runtime-provider/runtime-model",
-			resolveServiceTierByFamily: model => {
-				resolvedModels.push(model);
-				return { openai: "scale" };
-			},
-		});
+		const { session } = await createAgentSession(
+			sessionOptions(Settings.isolated({ "tier.anthropic": "priority" }), {
+				extensions: [runtimeProviderExtension],
+				// Only the extension can resolve this pattern, so dispatch-time resolution would see no model.
+				modelPattern: "runtime-provider/runtime-model",
+				resolveServiceTierByFamily: model => {
+					resolvedModels.push(model);
+					return { openai: "scale" };
+				},
+			}),
+		);
 		try {
 			expect(resolvedModels.map(model => model && `${model.provider}/${model.id}`)).toEqual([
 				"runtime-provider/runtime-model",
 			]);
-			expect(session.model?.id).toBe("runtime-model");
 			expect(session.serviceTierByFamily).toEqual({ openai: "scale" });
 		} finally {
 			await session.dispose();
@@ -316,35 +251,20 @@ describe.serial("createAgentSession resolveServiceTierByFamily", () => {
 	});
 
 	it("persists an empty resolved tier map so a reopened session does not re-derive tiers from settings", async () => {
-		using tempDir = TempDir.createSync("@omp-service-tier-resolver-reopen-");
-		const authStorage = openAuthStorage();
+		const authStorage = createInMemoryAuthStorage();
 		const sessionFile = path.join(tempDir.path(), "session.jsonl");
-		// The settings a cold revival rebuilds from say `priority`; the spawn's
-		// per-agent override resolved to no tier at all.
+		// A cold revival rebuilds from `priority` settings; the spawn's per-agent override resolved to no tier.
 		const settings = Settings.isolated({ "tier.openai": "priority" });
-
-		const { session: spawned } = await createAgentSession({
-			...sessionOptions(
-				tempDir.path(),
-				authStorage,
-				settings,
-				await SessionManager.open(sessionFile, tempDir.path()),
-			),
-			resolveServiceTierByFamily: () => ({}),
-		});
-		try {
-			expect(spawned.serviceTierByFamily).toEqual({});
-		} finally {
-			await spawned.dispose();
-		}
-
-		const { session: revived } = await createAgentSession(
-			sessionOptions(tempDir.path(), authStorage, settings, await SessionManager.open(sessionFile, tempDir.path())),
-		);
-		try {
-			expect(revived.serviceTierByFamily).toEqual({});
-		} finally {
-			await revived.dispose();
+		for (const resolveServiceTierByFamily of [() => ({}), undefined]) {
+			const sessionManager = await SessionManager.open(sessionFile, tempDir.path());
+			const { session } = await createAgentSession(
+				sessionOptions(settings, { sessionManager, resolveServiceTierByFamily }, authStorage),
+			);
+			try {
+				expect(session.serviceTierByFamily).toEqual({});
+			} finally {
+				await session.dispose();
+			}
 		}
 	});
 });

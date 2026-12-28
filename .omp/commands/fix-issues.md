@@ -68,7 +68,9 @@ Before any worktree build/test, use absolute paths:
 ```bash
 cd "$WT"
 ln -snf "$MAIN/target"       "$WT/target"
-ln -snf "$MAIN/node_modules" "$WT/node_modules"
+# Install worktree-local deps (hoisted @oh-my-pi/* links must resolve into $WT/packages/*)
+# and run root prepare (viewer.generated.json, extension.generated.json).
+bun install --frozen-lockfile
 
 # Only the .node binaries are expensive to rebuild. The rest of
 # packages/natives/native/ is tracked by git, so folder-level symlinks would
@@ -78,7 +80,7 @@ for f in "$MAIN"/packages/natives/native/*.node; do
 done
 ```
 
-MUST NOT symlink whole `packages/natives/native/`: shadows tracked source.
+NEVER symlink `$MAIN/node_modules` (workspace links resolve into `$MAIN/packages/*`, inherits stale deps, skips `prepare`) or whole `packages/natives/native/` (shadows tracked source).
 
 ### e. Fix
 
@@ -129,8 +131,8 @@ Group worktree paths by status, `fixed` first, for batch `cd`/push.
 
 ## Rules
 
-MUST: reproduce on current-cwd `main` before worktree; parallel one-issue subagents; check existing PR first and divert reasonable ones to `review-prs`; symlink `target`, `node_modules`, native `*.node` before worktree builds/tests; conventional commits with body `Fixes #<N>`.
+MUST: reproduce on current-cwd `main` before worktree; parallel one-issue subagents; check existing PR first and divert reasonable ones to `review-prs`; symlink `target` and native `*.node` and run `bun install --frozen-lockfile` before worktree builds/tests; conventional commits with body `Fixes #<N>`.
 
-MUST NOT: symlink entire `packages/natives/native/`; push, open PRs, or comment on issues; ship stubs, product-code mocks, or `TODO: implement` placeholders; expand beyond reported bug into adjacent code smells.
+MUST NOT: symlink `node_modules` or entire `packages/natives/native/`; push, open PRs, or comment on issues; ship stubs, product-code mocks, or `TODO: implement` placeholders; expand beyond reported bug into adjacent code smells.
 
 Failed repro → delete temporary cwd test before yielding; leave original checkout clean.

@@ -1,31 +1,34 @@
 import { describe, expect, it } from "bun:test";
 import { type AnthropicOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { withEnv } from "./helpers";
+import { testModel } from "./helpers/uai2";
 
 const BINDING_BETA = "thinking-binding-controls-2026-08-01";
 const CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27";
-const GATEWAY_ENV = { CLAUDE_CODE_USE_FOUNDRY: undefined, ANTHROPIC_BASE_URL: "https://llm-gateway.example.com" };
+const TASK_BUDGET_BETA = "task-budgets-2026-03-13";
+const EFFORT_BETA = "effort-2025-11-24";
+const BINDING = { prefix_mismatch_behavior: "drop_block" } as const;
+const CLEAR_THINKING = { edits: [{ type: "clear_thinking_20251015" as const, keep: "all" as const }] };
 
-/**
- * Defaults to the model from the gateway report:
- * `thinking.adaptive.block_binding: Extra inputs are not permitted`.
- */
-function anthropicModel(id = "claude-sonnet-5-5"): Model<"anthropic-messages"> {
-	return buildModel({
-		id,
-		name: id,
-		api: "anthropic-messages",
-		provider: "anthropic",
+type Env = Record<string, string | undefined>;
+const DIRECT: Env = { CLAUDE_CODE_USE_FOUNDRY: undefined, ANTHROPIC_BASE_URL: undefined };
+const GATEWAY: Env = { CLAUDE_CODE_USE_FOUNDRY: undefined, ANTHROPIC_BASE_URL: "https://llm-gateway.example.com" };
+const off = (env: Env = {}): Env => ({ ...env, CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1" });
+const on = (env: Env): Env => ({ ...env, CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: undefined });
+
+/** Defaults to the model from the gateway report: `thinking.adaptive.block_binding: Extra inputs are not permitted`. */
+const anthropicModel = (id = "claude-sonnet-5-5") =>
+	testModel("anthropic-messages", "anthropic", id, {
 		baseUrl: "https://api.anthropic.com",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 1_000_000,
 		maxTokens: 128_000,
 	});
+
+function expectExperimentalBetasWithheld(beta: string): void {
+	expect(beta).not.toContain(BINDING_BETA);
+	expect(beta).not.toContain(CONTEXT_MANAGEMENT_BETA);
 }
 
 interface CapturedRequest {
@@ -42,54 +45,51 @@ interface CapturedRequest {
 	beta: string;
 }
 
+/** The first request built under `env` (answered with a 400). */
 async function captureRequest(
-	model: Model<"anthropic-messages">,
+	env: Env,
 	extra: AnthropicOptions = {},
-	messages: Context["messages"] = [{ role: "user", content: "hi", timestamp: 1 }],
-	tools?: Context["tools"],
+	context: Partial<Context> = {},
+	model: Model<"anthropic-messages"> = anthropicModel(),
 ): Promise<CapturedRequest> {
 	let captured: CapturedRequest | undefined;
-	await streamAnthropic(
-		model,
-		{ messages, tools },
-		{
-			apiKey: "sk-ant-api-test",
-			thinkingEnabled: true,
-			reasoning: Effort.High,
-			...extra,
-			fetch: async (url, init) => {
-				captured ??= {
-					url: String(url),
-					body: JSON.parse(String(init?.body)),
-					beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
-				};
-				return Response.json({ error: { type: "invalid_request_error", message: "captured" } }, { status: 400 });
+	await withEnv(env, async () => {
+		await streamAnthropic(
+			model,
+			{ messages: [{ role: "user", content: "hi", timestamp: 1 }], ...context },
+			{
+				apiKey: "sk-ant-api-test",
+				thinkingEnabled: true,
+				reasoning: Effort.High,
+				...extra,
+				fetch: async (url, init) => {
+					captured ??= {
+						url: String(url),
+						body: JSON.parse(String(init?.body)),
+						beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
+					};
+					return Response.json({ error: { type: "invalid_request_error", message: "captured" } }, { status: 400 });
+				},
 			},
-		},
-	).result();
+		).result();
+	});
 	if (!captured) throw new Error("expected a captured request");
 	return captured;
 }
 
 describe("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", () => {
 	it("withholds block_binding and context_management (and their betas) on an ANTHROPIC_BASE_URL gateway", async () => {
-		await withEnv({ ...GATEWAY_ENV, CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: undefined }, async () => {
-			const enabled = await captureRequest(anthropicModel());
-			expect(enabled.url.startsWith("https://llm-gateway.example.com")).toBe(true);
-			expect(enabled.body.thinking?.block_binding).toEqual({ prefix_mismatch_behavior: "drop_block" });
-			expect(enabled.body.context_management).toBeDefined();
-			expect(enabled.beta).toContain(BINDING_BETA);
-			expect(enabled.beta).toContain(CONTEXT_MANAGEMENT_BETA);
-		});
+		const enabled = await captureRequest(on(GATEWAY));
+		expect(enabled.url.startsWith("https://llm-gateway.example.com")).toBe(true);
+		expect(enabled.body.thinking?.block_binding).toEqual(BINDING);
+		expect(enabled.body.context_management).toBeDefined();
+		expect(enabled.beta).toContain(BINDING_BETA);
+		expect(enabled.beta).toContain(CONTEXT_MANAGEMENT_BETA);
 
-		await withEnv({ ...GATEWAY_ENV, CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1" }, async () => {
-			const disabled = await captureRequest(anthropicModel());
-			expect(disabled.body.thinking?.type).toBe("adaptive");
-			expect(disabled.body.thinking?.block_binding).toBeUndefined();
-			expect(disabled.body.context_management).toBeUndefined();
-			expect(disabled.beta).not.toContain(BINDING_BETA);
-			expect(disabled.beta).not.toContain(CONTEXT_MANAGEMENT_BETA);
-		});
+		const disabled = await captureRequest(off(GATEWAY));
+		expect(disabled.body.thinking).toMatchObject({ type: "adaptive" });
+		expect(disabled.body.thinking?.block_binding ?? disabled.body.context_management).toBeUndefined();
+		expectExperimentalBetasWithheld(disabled.beta);
 	});
 
 	it("withholds beta tool fields and task budgets but keeps effort, per Claude Code's gateway contract", async () => {
@@ -104,177 +104,130 @@ describe("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", () => {
 			},
 		];
 		const options: AnthropicOptions = { taskBudget: { type: "tokens", total: 50_000 } };
-		const messages: Context["messages"] = [{ role: "user", content: "hi", timestamp: 1 }];
 
-		await withEnv({ CLAUDE_CODE_USE_FOUNDRY: undefined, ANTHROPIC_BASE_URL: undefined }, async () => {
-			const enabled = await captureRequest(anthropicModel(), options, messages, tools);
-			expect(enabled.body.output_config?.task_budget).toBeDefined();
-			expect(enabled.beta).toContain("task-budgets-2026-03-13");
-			expect(enabled.body.tools?.some(tool => "defer_loading" in tool)).toBe(true);
-		});
+		const enabled = await captureRequest(DIRECT, options, { tools });
+		expect(enabled.body.output_config?.task_budget).toBeDefined();
+		expect(enabled.beta).toContain(TASK_BUDGET_BETA);
+		expect(enabled.body.tools?.some(tool => "defer_loading" in tool)).toBe(true);
 
-		await withEnv(
-			{
-				CLAUDE_CODE_USE_FOUNDRY: undefined,
-				ANTHROPIC_BASE_URL: undefined,
-				CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
-			},
-			async () => {
-				const disabled = await captureRequest(anthropicModel(), options, messages, tools);
-				expect(disabled.body.output_config).toEqual({ effort: "high" });
-				expect(disabled.beta).toContain("effort-2025-11-24");
-				expect(disabled.beta).not.toContain("task-budgets-2026-03-13");
-				expect(disabled.beta).not.toContain("structured-outputs-2025-12-15");
-				expect(disabled.beta).not.toContain("mid-conversation-tool-changes-2026-07-01");
-				// Only the standard tool fields stay, as in Claude Code.
-				const standard: Record<string, true> = {
-					name: true,
-					description: true,
-					input_schema: true,
-					cache_control: true,
-				};
-				for (const tool of disabled.body.tools ?? []) {
-					expect(Object.keys(tool).filter(key => standard[key] !== true)).toEqual([]);
-				}
-			},
-		);
+		const disabled = await captureRequest(off(DIRECT), options, { tools });
+		expect(disabled.body.output_config).toEqual({ effort: "high" });
+		expect(disabled.beta).toContain(EFFORT_BETA);
+		for (const beta of [
+			TASK_BUDGET_BETA,
+			"structured-outputs-2025-12-15",
+			"mid-conversation-tool-changes-2026-07-01",
+		]) {
+			expect(disabled.beta).not.toContain(beta);
+		}
+		// Only the standard tool fields stay, as in Claude Code.
+		for (const tool of disabled.body.tools ?? []) {
+			expect(["name", "description", "input_schema", "cache_control"]).toEqual(
+				expect.arrayContaining(Object.keys(tool)),
+			);
+		}
 	});
 
 	it("strips the withheld betas from caller-supplied options.betas", async () => {
-		await withEnv({ ...GATEWAY_ENV, CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1" }, async () => {
-			const request = await captureRequest(anthropicModel(), {
-				betas: [BINDING_BETA, CONTEXT_MANAGEMENT_BETA, "custom-beta-2026-01-01"],
-			});
-			expect(request.beta).not.toContain(BINDING_BETA);
-			expect(request.beta).not.toContain(CONTEXT_MANAGEMENT_BETA);
-			expect(request.beta).toContain("custom-beta-2026-01-01");
+		const request = await captureRequest(off(GATEWAY), {
+			betas: [BINDING_BETA, CONTEXT_MANAGEMENT_BETA, "custom-beta-2026-01-01"],
 		});
+		expectExperimentalBetasWithheld(request.beta);
+		expect(request.beta).toContain("custom-beta-2026-01-01");
 	});
 
 	it("strips the withheld betas from caller headers an injected client's per-request betas merge into", async () => {
-		await withEnv({ CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1" }, async () => {
-			let beta = "";
-			await streamAnthropic(
-				anthropicModel(),
-				{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
-				{
-					apiKey: "sk-ant-api-test",
-					thinkingEnabled: true,
-					reasoning: Effort.High,
-					headers: { "anthropic-beta": `${BINDING_BETA},${CONTEXT_MANAGEMENT_BETA},custom-beta-2026-01-01` },
-					client: {
-						messages: {
-							create: (_value, requestOptions) => {
-								beta = new Headers(requestOptions?.headers).get("anthropic-beta") ?? "";
-								throw new Error("captured");
-							},
-						},
+		let beta = "";
+		await captureRequest(off(), {
+			headers: { "anthropic-beta": `${BINDING_BETA},${CONTEXT_MANAGEMENT_BETA},custom-beta-2026-01-01` },
+			client: {
+				messages: {
+					create: (_value, requestOptions) => {
+						beta = new Headers(requestOptions?.headers).get("anthropic-beta") ?? "";
+						throw new Error("captured");
 					},
 				},
-			).result();
-			// The effort beta proves the per-request merge ran over the caller header.
-			expect(beta).toContain("effort-2025-11-24");
-			expect(beta).toContain("custom-beta-2026-01-01");
-			expect(beta).not.toContain(BINDING_BETA);
-			expect(beta).not.toContain(CONTEXT_MANAGEMENT_BETA);
-		});
+			},
+		}).catch(() => {});
+		// The effort beta proves the per-request merge ran over the caller header.
+		expect(beta).toContain(EFFORT_BETA);
+		expect(beta).toContain("custom-beta-2026-01-01");
+		expectExperimentalBetasWithheld(beta);
 	});
 
 	it("forfeits a fallback-credit redemption frozen with withheld fields and builds a fresh request", async () => {
-		await withEnv({ ...GATEWAY_ENV, CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1" }, async () => {
-			const request = await captureRequest(anthropicModel(), {
-				fallbackCreditRedemption: {
-					token: "fct_frozen",
-					prefillClaim: false,
-					params: {
-						model: "claude-fable-5-1",
-						messages: [{ role: "user", content: "hi" }],
-						max_tokens: 1024,
-						stream: true,
-						thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } },
-						context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] },
-					},
-					betas: [BINDING_BETA, CONTEXT_MANAGEMENT_BETA],
-					expiresAt: Date.now() + 60_000,
+		const request = await captureRequest(off(GATEWAY), {
+			fallbackCreditRedemption: {
+				token: "fct_frozen",
+				prefillClaim: false,
+				params: {
+					model: "claude-fable-5-1",
+					messages: [{ role: "user", content: "hi" }],
+					max_tokens: 1024,
+					stream: true,
+					thinking: { type: "adaptive", block_binding: BINDING },
+					context_management: CLEAR_THINKING,
 				},
-			});
-			expect(request.body.fallback_credit_token).toBeUndefined();
-			expect(request.body.thinking?.block_binding).toBeUndefined();
-			expect(request.body.context_management).toBeUndefined();
-			expect(request.beta).not.toContain(BINDING_BETA);
-			expect(request.beta).not.toContain(CONTEXT_MANAGEMENT_BETA);
-			// The fresh body's own betas ride, not the saved list describing the old body.
-			expect(request.beta).toContain("effort-2025-11-24");
+				betas: [BINDING_BETA, CONTEXT_MANAGEMENT_BETA],
+				expiresAt: Date.now() + 60_000,
+			},
 		});
+		const { fallback_credit_token, thinking, context_management } = request.body;
+		expect(fallback_credit_token ?? thinking?.block_binding ?? context_management).toBeUndefined();
+		expectExperimentalBetasWithheld(request.beta);
+		// The fresh body's own betas ride, not the saved list describing the old body.
+		expect(request.beta).toContain(EFFORT_BETA);
 	});
 
 	it("withholds the switch's controls inside server-side fallback entries", async () => {
-		await withEnv({ ...GATEWAY_ENV, CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1" }, async () => {
-			const request = await captureRequest(anthropicModel(), {
-				fallbacks: [
-					{
-						model: "claude-opus-5",
-						thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } },
-						output_config: { effort: "high", task_budget: { type: "tokens", total: 50_000 } },
-					},
-				],
-			});
-			expect(request.body.fallbacks).toEqual([
-				{ model: "claude-opus-5", thinking: { type: "adaptive" }, output_config: { effort: "high" } },
-			]);
-			expect(request.beta).not.toContain("task-budgets-2026-03-13");
+		const request = await captureRequest(off(GATEWAY), {
+			fallbacks: [
+				{
+					model: "claude-opus-5",
+					thinking: { type: "adaptive", block_binding: BINDING },
+					output_config: { effort: "high", task_budget: { type: "tokens", total: 50_000 } },
+				},
+			],
 		});
+		expect(request.body.fallbacks).toEqual([
+			{ model: "claude-opus-5", thinking: { type: "adaptive" }, output_config: { effort: "high" } },
+		]);
+		expect(request.beta).not.toContain(TASK_BUDGET_BETA);
 	});
 
 	it("withholds fields an onPayload hook puts back", async () => {
-		await withEnv({ ...GATEWAY_ENV, CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1" }, async () => {
-			const request = await captureRequest(anthropicModel(), {
-				onPayload: payload => {
-					const body = payload as Record<string, unknown>;
-					return {
-						...body,
-						thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } },
-						context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] },
-						messages: [
-							{ role: "user", content: [{ type: "compaction", content: "Earlier summary.", signature: "sig" }] },
-							{ role: "user", content: "hi" },
-						],
-					};
-				},
-			});
-			expect(request.body.thinking).toEqual({ type: "adaptive" });
-			expect(request.body.context_management).toBeUndefined();
-			expect(request.body.messages).toEqual([
-				{ role: "user", content: [{ type: "text", text: "Earlier summary." }] },
-				{ role: "user", content: "hi" },
-			]);
-			expect(request.beta).not.toContain(BINDING_BETA);
-			expect(request.beta).not.toContain("compact-2026-09-04");
+		const request = await captureRequest(off(GATEWAY), {
+			onPayload: payload => ({
+				...(payload as object),
+				thinking: { type: "adaptive", block_binding: BINDING },
+				context_management: CLEAR_THINKING,
+				messages: [
+					{ role: "user", content: [{ type: "compaction", content: "Earlier summary.", signature: "sig" }] },
+					{ role: "user", content: "hi" },
+				],
+			}),
 		});
+		expect(request.body.thinking).toEqual({ type: "adaptive" });
+		expect(request.body.context_management).toBeUndefined();
+		expect(request.body.messages).toEqual([
+			{ role: "user", content: [{ type: "text", text: "Earlier summary." }] },
+			{ role: "user", content: "hi" },
+		]);
+		expect(request.beta).not.toContain(BINDING_BETA);
+		expect(request.beta).not.toContain("compact-2026-09-04");
 	});
 
 	it("leaves non-Anthropic providers' context_management intact (#3288)", async () => {
-		const zai = buildModel({
-			id: "glm-4.6",
-			name: "GLM 4.6",
-			api: "anthropic-messages",
-			provider: "zai",
+		const zai = testModel("anthropic-messages", "zai", "glm-4.6", {
 			baseUrl: "https://api.z.ai/api/anthropic",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
 			maxTokens: 128_000,
 		});
-		await withEnv({ CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1" }, async () => {
-			const request = await captureRequest(zai);
-			expect(request.body.context_management).toEqual({ edits: [{ type: "clear_thinking_20251015", keep: "all" }] });
-			expect(request.beta).toContain(CONTEXT_MANAGEMENT_BETA);
-		});
+		const request = await captureRequest(off(), {}, {}, zai);
+		expect(request.body.context_management).toEqual(CLEAR_THINKING);
+		expect(request.beta).toContain(CONTEXT_MANAGEMENT_BETA);
 	});
 
 	it("replays a legacy encrypted compaction summary as text, without its context_management edit", async () => {
-		const fable = anthropicModel("claude-fable-5");
 		const summary = "## Goal\nAudit the handlers.";
 		const messages: Context["messages"] = [
 			{
@@ -291,19 +244,10 @@ describe("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", () => {
 			},
 			{ role: "user", content: "next", timestamp: 2 },
 		];
-		await withEnv(
-			{
-				CLAUDE_CODE_USE_FOUNDRY: undefined,
-				ANTHROPIC_BASE_URL: undefined,
-				CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
-			},
-			async () => {
-				const request = await captureRequest(fable, {}, messages);
-				expect(request.body.context_management).toBeUndefined();
-				expect(request.beta).not.toContain("compact-2026-01-12");
-				expect(JSON.stringify(request.body.messages)).not.toContain("enc_opaque_legacy");
-				expect(JSON.stringify(request.body.messages)).toContain("<summary>");
-			},
-		);
+		const request = await captureRequest(off(DIRECT), {}, { messages }, anthropicModel("claude-fable-5"));
+		expect(request.body.context_management).toBeUndefined();
+		expect(request.beta).not.toContain("compact-2026-01-12");
+		expect(JSON.stringify(request.body.messages)).not.toContain("enc_opaque_legacy");
+		expect(JSON.stringify(request.body.messages)).toContain("<summary>");
 	});
 });

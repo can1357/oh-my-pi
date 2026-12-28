@@ -1,4 +1,6 @@
-/** `edit` / `apply_patch` — hashline patch application rendered as colored diffs. */
+/** `edit` / `apply_patch` — file edits rendered as colored diffs. */
+import { visitSloppyHistory } from "@oh-my-pi/omp-stats/sloppy-history";
+import { patchInputDialect } from "@oh-my-pi/pi-utils/edit-input-paths";
 import type { ReactNode } from "react";
 import { Badge, DiffBlock, InvalidArg, Kv, KvGrid, Note, Output, PathText, ResultText } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
@@ -20,29 +22,43 @@ function headerPath(line: string): string | null {
 
 const APPLY_PATCH_HEADER_RE = /^\*{3} (?:Update|Add|Delete) File:\s*(.+)$/;
 
-/** File paths named by hashline or apply_patch section headers, in order. */
-function inputPaths(input: string): string[] {
-	const stripped = input.startsWith("\uFEFF") ? input.slice(1) : input;
-	const paths: string[] = [];
-	for (const rawLine of stripped.split("\n")) {
-		const line = rawLine.replace(/\r$/, "");
-		const fromHashline = headerPath(line);
-		if (fromHashline) {
-			paths.push(fromHashline);
-			continue;
-		}
-		const fromApplyPatch = APPLY_PATCH_HEADER_RE.exec(line.trim());
-		if (fromApplyPatch) paths.push(fromApplyPatch[1].trim());
-	}
-	return paths;
-}
-
+const SLOPPY_FILE_HEADER_RE = /^\*{3} Edit File:\s*(.+?)(?: all)?\s*$/;
+// Count the action, not its Find anchor. Standalone hunks and retired actions remain visible in archives.
+const SLOPPY_OP_HEADER_RE =
+	/^\*{3} (?:(?:ReplaceN?|Cut|(?:Insert|Paste) (?:Before|After))\s*$|(?:Replace|Delete|Cut|(?:Paste|Insert) (?:Before|After)) Block:)/;
 const OP_HEADER_RE = /^(?:replace|insert|delete)\b/;
 
-function countOps(input: string): number {
-	let count = 0;
-	for (const line of input.split("\n")) if (OP_HEADER_RE.test(line)) count++;
-	return count;
+/** File paths and operation count for the transcript summary, without treating sloppy bodies as headers. */
+function inputFacts(input: string): { paths: string[]; opCount: number } {
+	const stripped = input.startsWith("\uFEFF") ? input.slice(1) : input;
+	let opCount = 0;
+	if (patchInputDialect(stripped) === "sloppy") {
+		const paths = new Set<string>();
+		visitSloppyHistory(stripped, {
+			file: path => paths.add(path),
+			action: () => {
+				opCount++;
+			},
+		});
+		return { paths: [...paths], opCount };
+	}
+	const paths: string[] = [];
+	let sloppy = false;
+	for (const rawLine of stripped.split("\n")) {
+		const line = rawLine.replace(/\r$/, "");
+		const edit = SLOPPY_FILE_HEADER_RE.exec(line);
+		if (edit) {
+			sloppy = true;
+			paths.push(edit[1]);
+		} else if (sloppy) {
+			if (SLOPPY_OP_HEADER_RE.test(line)) opCount++;
+		} else {
+			const path = headerPath(line) ?? APPLY_PATCH_HEADER_RE.exec(line.trim())?.[1].trim();
+			if (path) paths.push(path);
+			if (OP_HEADER_RE.test(line)) opCount++;
+		}
+	}
+	return { paths, opCount };
 }
 
 function diffStats(diff: string): { added: number; removed: number } {
@@ -64,6 +80,7 @@ interface DiagnosticsEntry {
 /** One file's outcome — top-level `details` and `perFileResults[i]` share this shape. */
 interface FileEntry {
 	path: string | null;
+	checkoutNotice: string | null;
 	diff: string | null;
 	firstChangedLine: number | null;
 	op: string | null;
@@ -81,6 +98,7 @@ function fileEntry(d: Record<string, unknown>): FileEntry {
 	}
 	return {
 		path: str(d.path),
+		checkoutNotice: str(d.checkoutNotice),
 		diff: str(d.diff),
 		firstChangedLine: num(d.firstChangedLine),
 		op: str(d.op),
@@ -93,7 +111,7 @@ function fileEntry(d: Record<string, unknown>): FileEntry {
 
 function Summary({ args, result }: ToolRenderProps): ReactNode {
 	const input = str(args.input) ?? str(args._input);
-	const paths = input ? inputPaths(input) : [];
+	const { paths, opCount } = input ? inputFacts(input) : { paths: [], opCount: 0 };
 	const argPath = str(args.file_path) ?? str(args.path);
 	if (paths.length === 0 && argPath) paths.push(argPath);
 	if (paths.length === 0 && Array.isArray(args.edits)) {
@@ -102,7 +120,6 @@ function Summary({ args, result }: ToolRenderProps): ReactNode {
 			if (p && !paths.includes(p)) paths.push(p);
 		}
 	}
-	const opCount = input ? countOps(input) : 0;
 	const details = detailsRecord(result);
 	const diff = details && result?.isError !== true ? str(details.diff) : null;
 	const stats = diff ? diffStats(diff) : null;
@@ -177,6 +194,7 @@ function FileSection({ entry, fallbackPath }: { entry: FileEntry; fallbackPath?:
 					</span>
 				</div>
 			)}
+			{entry.checkoutNotice !== null && <Note>{entry.checkoutNotice}</Note>}
 			{entry.isError
 				? entry.errorText !== null && <Output text={entry.errorText} error maxLines={10} />
 				: entry.diff !== null && entry.diff.length > 0 && <DiffBlock diff={entry.diff} maxLines={40} />}
@@ -193,7 +211,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 	if (details && Array.isArray(details.perFileResults)) {
 		for (const f of details.perFileResults) if (isRecord(f)) perFile.push(fileEntry(f));
 	}
-	const fallbackPath = str(args.file_path) ?? str(args.path) ?? (input ? (inputPaths(input)[0] ?? null) : null);
+	const fallbackPath = str(args.file_path) ?? str(args.path) ?? (input ? (inputFacts(input).paths[0] ?? null) : null);
 
 	let outcome: ReactNode;
 	if (perFile.length > 0) {
@@ -204,7 +222,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 	} else if (details) {
 		const top = fileEntry(details);
 		outcome =
-			top.diff !== null || top.diagnostics !== null || top.move !== null ? (
+			top.diff !== null || top.diagnostics !== null || top.move !== null || top.checkoutNotice !== null ? (
 				<FileSection entry={top} fallbackPath={fallbackPath} />
 			) : (
 				<ResultText result={result} maxLines={8} />

@@ -1,185 +1,171 @@
-import { afterEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
+import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
-import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
-import type { FetchImpl, ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
-import { isStepfunChatModelId, stepfunModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { calculateCost, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { type StepfunProviderId, stepfunModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import { jsonFetch, listFetch, restoreEnvAfterEach, withTempDir } from "./helpers/ucatalog2";
 
-/** StepFun's documented three-tier ladder; the relay-host default spans minimal…xhigh. */
-const STEPFUN_LADDER = [Effort.Low, Effort.Medium, Effort.High];
+restoreEnvAfterEach("STEPFUN_API_KEY", "STEPFUN_CN_API_KEY", "STEPFUN_PLAN_API_KEY", "STEPFUN_PLAN_CN_API_KEY");
 
-afterEach(() => {
-	vi.restoreAllMocks();
-});
+const DEPLOYMENTS: { id: StepfunProviderId; baseUrl: string }[] = [
+	{ id: "stepfun", baseUrl: "https://api.stepfun.ai/v1" },
+	{ id: "stepfun-cn", baseUrl: "https://api.stepfun.com/v1" },
+	{ id: "stepfun-plan", baseUrl: "https://api.stepfun.ai/step_plan/v1" },
+	{ id: "stepfun-plan-cn", baseUrl: "https://api.stepfun.com/step_plan/v1" },
+];
+const THREE_TIERS = [Effort.Low, Effort.Medium, Effort.High];
 
-function bundledStepfunModels() {
-	return getBundledModels("stepfun");
-}
+/** Live `/models` rows: misreported, capability-revoking, unbundled, and non-chat entries. */
+const LIVE_ROSTER = [
+	{
+		id: "step-5",
+		max_input_tokens: 1024000,
+		max_output_tokens: 128000,
+		enable_vision_input: false,
+		enable_reason: true,
+		supported_protocols: ["chat", "messages"],
+		reasoning_effort_support_list: ["low", "high", "medium", "xhigh", "max"],
+	},
+	{ id: "step-5-preview", max_output_tokens: 128000, enable_vision_input: true, enable_reason: true },
+	{ id: "step-3.7-flash", max_input_tokens: 262144, max_output_tokens: null, enable_reason: false },
+	{ id: "deepseek-v4.1-flash", max_input_tokens: 0, enable_vision_input: true, enable_reason: false },
+	{
+		id: "step-6-mini",
+		max_input_tokens: 524288,
+		max_output_tokens: 32768,
+		enable_vision_input: true,
+		reasoning_effort_support_list: ["high", "low", "medium"],
+	},
+	{ id: "step-router", model_type: "路由模型" },
+	{ id: "speech-1", model_type: "语音合成" },
+	{ id: "embedding-1", model_type: "大语言模型", supported_protocols: ["embeddings"] },
+	{ id: "step-asr-v2" },
+	{ id: "search-image" },
+	{ id: "dr-search-api", model_type: "大语言模型" },
+];
 
 describe("StepFun provider support", () => {
-	test("keeps StepFun's own effort ladder instead of the relay-host minimal…xhigh default", () => {
-		// The stepfun taxonomy extracts no revision, so a revision-scoped rule
-		// silently falls through to the neutral ladder — which sends effort
-		// values StepFun rejects with a 400.
-		for (const model of bundledStepfunModels()) {
-			expect(model.thinking?.mode).toBe("effort");
-			expect(model.thinking?.efforts).toEqual(STEPFUN_LADDER);
-			expect(model.reasoning).toBe(true);
-		}
+	test("pay-as-you-go and Step Plan keys do not enable each other's providers", () => {
+		const envKeys = () => DEPLOYMENTS.map(({ id }) => getEnvApiKey(id));
+		delete Bun.env.STEPFUN_PLAN_API_KEY;
+		delete Bun.env.STEPFUN_PLAN_CN_API_KEY;
+		Bun.env.STEPFUN_API_KEY = "global-key";
+		Bun.env.STEPFUN_CN_API_KEY = "china-key";
+		expect(envKeys()).toEqual(["global-key", "china-key", undefined, undefined]);
+
+		delete Bun.env.STEPFUN_API_KEY;
+		delete Bun.env.STEPFUN_CN_API_KEY;
+		Bun.env.STEPFUN_PLAN_API_KEY = "plan-key";
+		Bun.env.STEPFUN_PLAN_CN_API_KEY = "plan-cn-key";
+		expect(envKeys()).toEqual([undefined, undefined, "plan-key", "plan-cn-key"]);
 	});
 
-	test("pins StepFun's published limits and pricing rather than relay-host rows", () => {
-		const byId = new Map(bundledStepfunModels().map(model => [model.id, model]));
-
-		// Limits from StepFun's model cards, as catalogued on models.dev
-		// (`providers/stepfun-ai` + `models/stepfun`). The API accepts a 2M
-		// `max_tokens`, so a live probe cannot establish a ceiling.
-		expect(byId.get("step-5-preview")?.contextWindow).toBe(1_000_000);
-		expect(byId.get("step-5-preview")?.maxTokens).toBe(1_000_000);
-		for (const id of ["step-3.7-flash", "step-3.5-flash", "step-3.5-flash-2603"]) {
-			expect(byId.get(id)?.contextWindow).toBe(256_000);
-			expect(byId.get(id)?.maxTokens).toBe(256_000);
-		}
-
-		// List prices from https://platform.stepfun.ai/docs/en/guides/pricing/details
-		expect(byId.get("step-5-preview")?.cost).toEqual({ input: 1, output: 2.7, cacheRead: 0.05, cacheWrite: 0 });
-		expect(byId.get("step-3.7-flash")?.cost).toEqual({ input: 0.2, output: 1.15, cacheRead: 0.04, cacheWrite: 0 });
-		expect(byId.get("step-3.5-flash")?.cost).toEqual({ input: 0.1, output: 0.3, cacheRead: 0.02, cacheWrite: 0 });
-
-		// Multimodal SKUs must carry image input so omp attaches screenshots.
-		expect(byId.get("step-5-preview")?.input).toEqual(["text", "image"]);
-		expect(byId.get("step-3.7-flash")?.input).toEqual(["text", "image"]);
-		expect(byId.get("step-3.5-flash")?.input).toEqual(["text"]);
-
-		// The authored rows above must win over same-id rows on relay hosts,
-		// which report different ceilings and ladders for these ids.
-		expect(providerEntry("stepfun")?.skipCrossProviderReferenceFills).toBe(true);
-
-		// StepFun's Chat Completions API documents max_tokens only; the
-		// OpenAI baseline's max_completion_tokens spelling is silently ignored.
-		for (const model of bundledStepfunModels()) {
-			const compat = model.compat as ResolvedOpenAICompat;
-			expect(compat.maxTokensField).toBe("max_tokens");
-			expect(compat.supportsReasoningEffort).toBe(true);
-		}
-	});
-
-	test("discovery keeps chat models and drops the audio/image SKUs StepFun interleaves in /v1/models", async () => {
-		const fetchMock: FetchImpl = vi.fn(
-			async () =>
-				new Response(
-					JSON.stringify({
-						data: [
-							{ id: "step-5-preview", owned_by: "stepai", max_input_tokens: 1024000 },
-							{ id: "stepaudio-3-tts", owned_by: "stepai" },
-							{ id: "stepaudio-2.5-asr", owned_by: "stepai" },
-							{ id: "step-image-edit-2", owned_by: "stepai" },
-						],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				),
-		) as unknown as FetchImpl;
-
-		const models = await stepfunModelManagerOptions({
-			apiKey: "stepfun-key",
-			fetch: fetchMock,
-		}).fetchDynamicModels?.();
-
-		expect(models?.map(model => model.id)).toEqual(["step-5-preview"]);
-		expect(fetchMock).toHaveBeenCalledWith(
-			"https://api.stepfun.ai/v1/models",
-			expect.objectContaining({
-				method: "GET",
-				headers: expect.objectContaining({ Authorization: "Bearer stepfun-key" }),
-			}),
-		);
-
-		const discovered = models?.[0];
-		expect(discovered?.reasoning).toBe(true);
-		expect(discovered?.thinking?.efforts).toEqual(STEPFUN_LADDER);
-		expect(discovered?.cost).toEqual({ input: 1, output: 2.7, cacheRead: 0.05, cacheWrite: 0 });
-		expect(discovered?.contextWindow).toBe(1_000_000);
-		expect(discovered?.maxTokens).toBe(1_000_000);
-	});
-
-	test("a discovered model with no bundled reference still gets StepFun's advertised reasoning dial", async () => {
-		// `mapWithBundledReference` starts an unbundled row from the generic
-		// defaults (no reasoning evidence, no thinking), and `mergeDynamicModels`
-		// adds it verbatim — so only the advertised tiers can give a model StepFun
-		// ships after this snapshot its real vocabulary.
-		const fetchMock: FetchImpl = vi.fn(
-			async () =>
-				new Response(
-					JSON.stringify({
-						data: [
-							{ id: "step-6-preview", reasoning_effort_support_list: ["low", "medium", "high"] },
-							// Advertises no tiers: stays neutral rather than inherit a
-							// fabricated ladder.
-							{ id: "step-8-chat" },
-						],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				),
-		) as unknown as FetchImpl;
-
-		const models = await stepfunModelManagerOptions({
-			apiKey: "stepfun-key",
-			fetch: fetchMock,
-		}).fetchDynamicModels?.();
-
-		const future = models?.find(model => model.id === "step-6-preview");
-		expect(future?.reasoning).toBe(true);
-		expect(future?.thinking).toEqual({ mode: "effort", efforts: STEPFUN_LADDER });
-
-		const unreasoned = models?.find(model => model.id === "step-8-chat");
-		expect(unreasoned?.reasoning).toBeUndefined();
-		expect(unreasoned?.thinking).toBeUndefined();
-	});
-
-	test("a retired model is pruned through the manager options, not just the descriptor", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-stepfun-prune-"));
-		const dbPath = path.join(tempDir, "models.db");
-		// The live roster no longer lists step-3.5-flash; the bundled seed still does.
-		const liveRoster = getBundledModels("stepfun").filter(model => model.id !== "step-3.5-flash");
-		const options = {
-			...stepfunModelManagerOptions({
-				apiKey: "stepfun-key",
-				fetch: (async () =>
-					new Response(JSON.stringify({ data: liveRoster.map(model => ({ id: model.id, owned_by: "stepai" })) }), {
-						status: 200,
-						headers: { "Content-Type": "application/json" },
-					})) as unknown as FetchImpl,
-			}),
-			staticModels: getBundledModels("stepfun"),
-			cacheDbPath: dbPath,
-		};
-
+	test.each(DEPLOYMENTS)("$id login probes its own endpoint and stores only an accepted key", async deployment => {
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const storage = new AuthStorage(store);
+		await storage.credentials.reload();
+		const login = (key: string, fetch: typeof rejected.fetch) =>
+			storage.oauth.login(deployment.id, { onAuth: () => {}, onPrompt: async () => key, fetch });
+		const rejected = jsonFetch(() => new Response("Incorrect API key provided", { status: 401 }));
+		const accepted = jsonFetch({ data: [{ id: "step-5" }] });
 		try {
-			// The flag must be on the options `createModelManager()` consumes; the
-			// KDL descriptor alone leaves the additive branch active.
-			expect(options.dynamicModelsAuthoritative).toBe(true);
-
-			const result = await resolveProviderModels(options, "online");
-
-			expect(result.models.map(model => model.id)).not.toContain("step-3.5-flash");
-			expect(result.models.map(model => model.id)).toContain("step-5-preview");
-			expect(result.stale).toBe(false);
+			await expect(login("wrong-region-key", rejected.fetch)).rejects.toThrow("API key validation failed (401)");
+			expect(store.getApiKey(deployment.id)).toBeNull();
+			await login("right-key", accepted.fetch);
+			expect(accepted.calls).toMatchObject([
+				{ url: `${deployment.baseUrl}/models`, authorization: "Bearer right-key" },
+			]);
+			expect(store.getApiKey(deployment.id)).toBe("right-key");
 		} finally {
-			await fs.rm(tempDir, { recursive: true, force: true });
+			store.close();
 		}
 	});
 
-	test("roster exclusion classifies StepFun's non-chat SKUs without touching chat ids", () => {
-		expect(isStepfunChatModelId("step-5-preview")).toBe(true);
-		expect(isStepfunChatModelId("STEP-5-PREVIEW")).toBe(true);
-		expect(isStepfunChatModelId("stepaudio-3-tts")).toBe(false);
-		expect(isStepfunChatModelId("stepaudio-2.5-chat")).toBe(false);
-		expect(isStepfunChatModelId("step-image-edit-2")).toBe(false);
-		expect(isStepfunChatModelId("step-tts-2")).toBe(false);
-		expect(isStepfunChatModelId("   ")).toBe(false);
+	test.each([
+		["stepfun", "step-5", 3.8, 3.8],
+		["stepfun", "deepseek-v4.1-flash", 1.506, 0.753],
+		["stepfun-plan", "step-5", 7.6, 3.8],
+		["stepfun-plan", "deepseek-v4.1-flash", 1.506, 0.753],
+		["stepfun-plan-cn", "step-5", 7.6, 3.8],
+	] as const)("%s/%s costs %d at peak and %d off-peak", (provider, id, peak, offPeak) => {
+		const model = getBundledModels(provider).find(row => row.id === id);
+		if (!model) throw new Error(`missing bundled model ${id}`);
+		const costAt = (time: string) =>
+			calculateCost(
+				model,
+				{
+					input: 1_000_000,
+					output: 1_000_000,
+					cacheRead: 1_000_000,
+					cacheWrite: 0,
+					totalTokens: 3_000_000,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				Date.parse(time),
+			).total;
+		expect(costAt("2026-09-07T02:00:00Z")).toBeCloseTo(peak, 12); // Monday
+		expect(costAt("2026-09-07T05:00:00Z")).toBeCloseTo(offPeak, 12); // Monday, between the windows
+		expect(costAt("2026-09-06T02:00:00Z")).toBeCloseTo(offPeak, 12); // Sunday
+	});
+
+	test.each(DEPLOYMENTS)("$id resolves its live roster over the bundled rows", async ({ id, baseUrl }) => {
+		const { fetch, calls } = listFetch(LIVE_ROSTER);
+		await withTempDir(async dir => {
+			const options = {
+				...stepfunModelManagerOptions(id, { apiKey: "stepfun-key", fetch }),
+				cacheDbPath: path.join(dir, "models.db"),
+			};
+			for (const strategy of ["online", "offline"] as const) {
+				const { models } = await resolveProviderModels(options, strategy);
+				const byId = new Map(models.map(model => [model.id, model]));
+				// Non-chat rows are dropped, and bundled rows missing from the roster are pruned.
+				expect([...byId.keys()].sort()).toEqual([
+					"deepseek-v4.1-flash",
+					"step-3.7-flash",
+					"step-5",
+					"step-5-preview",
+					"step-6-mini",
+					"step-router",
+				]);
+				// The vision flag revokes image but says nothing about video; 128K output is capped to the model card.
+				expect(byId.get("step-5")).toMatchObject({
+					name: "Step 5",
+					baseUrl,
+					contextWindow: 1_024_000,
+					maxTokens: 64_000,
+					input: ["text", "video"],
+					thinking: { efforts: [...THREE_TIERS, Effort.XHigh, Effort.Max] },
+					compat: { maxTokensField: "max_tokens", supportsStore: false, supportsDeveloperRole: false },
+				});
+				expect(byId.get("step-5-preview")).toMatchObject({ maxTokens: 64_000, thinking: { efforts: THREE_TIERS } });
+				// A live `enable_reason: false` removes the bundled effort selector...
+				expect(byId.get("step-3.7-flash")).toMatchObject({
+					contextWindow: 262_144,
+					maxTokens: 256_000,
+					reasoning: false,
+				});
+				expect(byId.get("step-3.7-flash")?.thinking).toBeUndefined();
+				// ...except on DeepSeek, whose roster row is known to be wrong.
+				expect(byId.get("deepseek-v4.1-flash")).toMatchObject({
+					contextWindow: 1_000_000,
+					maxTokens: 384_000,
+					reasoning: true,
+					thinking: { efforts: [Effort.Low, Effort.High, Effort.Max], defaultLevel: "high" },
+					compat: { reasoningDisableMode: "none-effort" },
+				});
+				expect(byId.get("step-6-mini")).toMatchObject({
+					contextWindow: 524_288,
+					maxTokens: 32_768,
+					input: ["text", "image"],
+					reasoning: true,
+					thinking: { efforts: THREE_TIERS },
+				});
+			}
+			expect(calls).toMatchObject([{ url: `${baseUrl}/models`, authorization: "Bearer stepfun-key" }]);
+		});
 	});
 });

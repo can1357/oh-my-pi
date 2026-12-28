@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { PersistCadence } from "../src/predict/daemon";
+import { PersistCadence } from "../src/daemon/modules/predict";
 
 const DEBOUNCE_MS = 5 * 60_000;
 const MAX_DIRTY_MS = 15 * 60_000;
@@ -27,19 +27,14 @@ describe("text-predict persist cadence", () => {
 	});
 
 	it("caps how long a continuous stream of changes stays unpersisted", () => {
-		const flush = vi.fn();
-		const cadence = new PersistCadence(DEBOUNCE_MS, MAX_DIRTY_MS, flush);
 		const flushedAt: number[] = [];
-		flush.mockImplementation(() => flushedAt.push(Date.now()));
+		const cadence = new PersistCadence(DEBOUNCE_MS, MAX_DIRTY_MS, () => void flushedAt.push(Date.now()));
 		const start = Date.now();
 		for (let elapsed = 0; elapsed < 40 * 60_000; elapsed += 10_000) {
 			cadence.touch();
 			vi.advanceTimersByTime(10_000);
 		}
 		expect(flushedAt.map(at => at - start)).toEqual([MAX_DIRTY_MS, 2 * MAX_DIRTY_MS]);
-		for (let i = 1; i < flushedAt.length; i++) {
-			expect(flushedAt[i]! - flushedAt[i - 1]!).toBeGreaterThanOrEqual(DEBOUNCE_MS);
-		}
 	});
 
 	it("drops the pending flush on cancel so stop can persist synchronously", () => {

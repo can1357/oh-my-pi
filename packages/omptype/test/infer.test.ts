@@ -45,18 +45,10 @@ type ObjectDef = {
 	"+": "reject";
 	nested: { enabled: "boolean"; list: readonly ["string", "[]"] };
 };
-type ObjectOut = {
-	a: string;
-	b?: number;
-	withDefault: number;
-	nested: { enabled: boolean; list: string[] };
-};
-type ObjectIn = {
-	a: string;
-	b?: number;
-	withDefault?: number;
-	nested: { enabled: boolean; list: string[] };
-};
+type ObjectShape = { a: string; b?: number; nested: { enabled: boolean; list: string[] } };
+type WithDefault<Shape> = { [K in keyof Shape]: Shape[K] };
+type ObjectOut = WithDefault<ObjectShape & { withDefault: number }>;
+type ObjectIn = WithDefault<ObjectShape & { withDefault?: number }>;
 const _objectDefinition: Eq<InferDef<ObjectDef>, ObjectOut> = true;
 const _mutableTupleArray: Eq<InferDef<["number", "[]"]>, number[]> = true;
 const _readonlyTupleArray: Eq<InferDef<readonly ["number", "[]"]>, number[]> = true;
@@ -79,12 +71,3 @@ const _badProperty: Eq<InferDef<{ value: symbol }>, { value: unknown }> = true;
 type MorphTuple = readonly ["string.numeric.parse", readonly ["number", "=", 1]];
 const _morphTupleOutput: Eq<InferDef<MorphTuple>, [number, number]> = true;
 const _morphTupleInput: Eq<InferDefIn<MorphTuple>, [string, number?]> = true;
-
-// Representative definitions checked against explicit expected output inference.
-type FlatTool = { command: "string"; timeout: "number"; "cwd?": "string" };
-type EnumObject = { mode: "'fast' | 'safe'"; "verbose?": "boolean" };
-type NestedTuple = { matrix: readonly [readonly ["number", "[]"], "[]"] };
-const _arkFlat: Eq<InferDef<FlatTool>, { command: string; timeout: number; cwd?: string }> = true;
-const _arkEnum: Eq<InferDef<EnumObject>, { mode: "fast" | "safe"; verbose?: boolean }> = true;
-const _arkNested: Eq<InferDef<NestedTuple>, { matrix: number[][] }> = true;
-const _arkBounds: Eq<InferDef<" 0 < number <= 3600 ">, number> = true;

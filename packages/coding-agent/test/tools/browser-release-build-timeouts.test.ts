@@ -1,13 +1,11 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { scheduler } from "node:timers/promises";
+import { afterAll, describe, expect, test, vi } from "bun:test";
 import { isPuppeteerTimeout, loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { navigateMainFrame } from "@oh-my-pi/pi-coding-agent/tools/browser/navigation";
-import { getTab, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { getTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { type Page, TimeoutError } from "puppeteer-core";
 import { chromiumAvailable } from "./chromium-probe";
+import { browserInvoker, cleanUpBrowser, managedChromiumSession } from "../helpers/ucodingagen7";
 
 // Release builds minify class names, and Puppeteer names each error after its class, so its
 // timeouts are named like `Og` in the shipped binary. These tests rename the class the same way.
@@ -26,30 +24,12 @@ const server = Bun.serve({
 const baseUrl = `http://127.0.0.1:${server.port}`;
 
 afterAll(async () => {
-	await releaseAllTabs({ kill: true });
-	await disposeAllVmContexts();
+	await cleanUpBrowser();
 	server.stop(true);
 }, 30_000);
 
 function createHost() {
-	const session: ToolSession = {
-		cwd: process.cwd(),
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated({
-			// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
-			"browser.webkit": false,
-			"browser.enabled": true,
-			"browser.headless": true,
-			"browser.cmux": false,
-			"browser.tern": false,
-			"tools.maxTimeout": 0,
-		}),
-	};
-	const prelude = createBrowserPrelude(session);
-	return (parameters: unknown) =>
-		prelude.invoke(parameters, { session, toolCallId: "browser-release-build-timeouts-test" });
+	return browserInvoker(managedChromiumSession(), "browser-release-build-timeouts");
 }
 
 test("raises a main-frame wait past its timeout as Puppeteer's timeout, still named TimeoutError", async () => {
@@ -63,17 +43,24 @@ test("raises a main-frame wait past its timeout as Puppeteer's timeout, still na
 	} as unknown as Page;
 	const nameDescriptor = Object.getOwnPropertyDescriptor(TimeoutError, "name")!;
 	Object.defineProperty(TimeoutError, "name", { ...nameDescriptor, value: "Og" });
-	// Real time on purpose: the wait polls the frame on a timer and must stop reading at its deadline.
-	const late = setTimeout(() => events.add("load"), 90);
+	vi.useFakeTimers();
 	try {
-		const error = await navigateMainFrame(page, "load", 60, undefined, async () => null).catch(err => err);
+		const navigation = navigateMainFrame(page, "load", 60, undefined, async () => null).catch(err => err);
+		// The wait polls every 50 ms and must read last at its deadline, before the load that lands at 90 ms.
+		setTimeout(() => events.add("load"), 90);
+		for (const ms of [50, 10, 40]) {
+			// The frame is a stub, so one loop turn takes the wait to its next timer.
+			await scheduler.yield();
+			vi.advanceTimersByTime(ms);
+		}
+		const error = await navigation;
 		// tab.goto stops the pending load only for an error it recognizes as Puppeteer's timeout.
 		expect(isPuppeteerTimeout(error)).toBe(true);
 		// back/forward/reload pass this error to the agent's cell, which may match on the name.
 		expect(error.name).toBe("TimeoutError");
 		expect(error.message).toBe("Navigation timeout of 60 ms exceeded");
 	} finally {
-		clearTimeout(late);
+		vi.useRealTimers();
 		Object.defineProperty(TimeoutError, "name", nameDescriptor);
 	}
 });

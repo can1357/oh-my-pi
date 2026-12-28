@@ -1,0 +1,333 @@
+---
+group: Reference & help
+slug: session-format
+title: Session format
+lede: Read, move, redact, and validate omp's saved session files from your own tools without breaking them.
+---
+
+omp saves each session as a JSONL file: one JSON object per line. This page is for people who write tooling around those files, such as exporters, auditors, migration scripts, and dashboards. If you only want to resume, rename, or share a session, see [Sessions](/docs/sessions).
+
+A session file holds everything the model saw and produced: your prompts, file contents, command output, images, and reasoning. Treat it as sensitive. Read the two sections on [moving](#move-a-session-to-another-machine) and [redacting](#redact-a-session-before-you-share-it) before you copy one anywhere.
+
+## Use a command when one exists
+
+Most jobs do not need you to parse the file.
+
+| You want to | Run |
+| --- | --- |
+| Move a session to another machine, with its images and artifacts | `omp session pack <session> <out.tar>`, then `omp session unpack <archive.tar> --cwd <dir>` |
+| Make a copy you can attach to a bug report | `omp anonymize <session> -o <dir>` |
+| Share a read-only view with a link | `omp share <session>` |
+| Export a session as an HTML page | `omp --export <session.jsonl>` |
+| Rename or move a project folder and keep its sessions | `omp mv <old-dir> <new-dir>` |
+| Check whether a running omp is writing a session | `omp session lease --json -- <session-id>` |
+
+`<session>` is a file path or the start of a session ID.
+
+## Find and read session files
+
+Sessions live under the omp data directory, grouped by project:
+
+```text
+~/.omp/agent/sessions/<project>/<timestamp>_<session-id>.jsonl
+```
+
+```sh
+find ~/.omp/agent/sessions -name '*.jsonl'
+jq -c . ~/.omp/agent/sessions/<project>/<file>.jsonl | head
+```
+
+The `<project>` folder name is derived from the project path. Do not build it yourself; search for files instead. A profile or a custom configuration directory moves the root, and `--session-dir` puts sessions wherever you point it.
+
+Three more locations belong to a session:
+
+| Path | Contents |
+| --- | --- |
+| The folder next to the file with the same name minus `.jsonl` | The session's artifacts: saved tool output, subagent sessions, and drafts. |
+| `~/.omp/agent/blobs/<sha256>` | Image data that was moved out of the JSONL. Shared by all sessions. |
+| `~/.omp/agent/archive/sessions/` | Old sessions that `omp gc` compressed to `.jsonl.gz`. Decompress one to get the original JSONL. |
+
+**Reading a live session.** omp appends to the file while the session runs. You can read it at any time without a lock. Expect the last line to be incomplete now and then; skip it and read it again later.
+
+**Do not write to a session omp has open.** omp is the only writer it expects. It can rewrite the whole file during a migration or repair, and it updates the first line in place. If your tool must change a session, close omp first and work on a copy.
+
+## Move a session to another machine
+
+Use `omp session pack`. It collects the JSONL, the artifact folder, and every image the session references into one archive, and `unpack` puts them in the right places on the other side:
+
+```sh
+# On the old machine
+omp session pack ~/.omp/agent/sessions/<project>/<file>.jsonl /tmp/session.tar
+
+# On the new machine; prints the new session file path
+omp session unpack /tmp/session.tar --cwd ~/src/project
+```
+
+If the new machine already has that session and its copy has changed, `unpack` keeps both and adds the incoming one as a fork. After the move, `omp session moved <session> --to <label>` marks the old copy as stale, so resuming it later starts a fork instead of continuing the original.
+
+If you copy files by hand instead, copy all three parts:
+
+1. Stop the omp process that has the session open.
+2. Copy the `.jsonl` file without reordering or reformatting its lines.
+3. Copy the artifact folder next to it.
+4. Copy each blob the file references. This lists them:
+
+```sh
+grep -o 'blob:sha256:[a-f0-9]\{64\}' session.jsonl | sort -u
+```
+
+A JSONL copied without its blobs still parses, but its images are gone.
+
+The header stores absolute paths: `cwd`, `additionalDirectories`, `parentSession`, and `previousSessionFiles`. They are not rewritten when you copy the file. omp opens a session whose `cwd` no longer exists from the directory you launch it in, and treats the other three as history.
+
+## Redact a session before you share it
+
+Start with `omp anonymize`. It writes a copy of the session and its subagent sessions in which message contents are redacted, structure and metadata are kept, and paths and literal values are replaced by consistent placeholder tokens:
+
+```sh
+omp anonymize 01a0285c -o ./bug-report
+```
+
+If you redact by hand, sensitive data is in more places than the visible conversation:
+
+| Where | What can be there |
+| --- | --- |
+| `message` entries | Prompts, file contents, command output, tool arguments, images. |
+| Assistant `thinking` and `redactedThinking` blocks | Model reasoning, sometimes encrypted but still tied to your account. |
+| `session_init` entries | The full system prompt and task of a subagent. |
+| `custom` and `custom_message` entries | Whatever an extension stored. |
+| `model_usage` entries | Short prompts and replies from side calls such as title generation. |
+| The header and `title_change` entries | Absolute paths and session titles. |
+| `credential_pin` entries | A hash of the account that served the session. It is not a secret, but it can be matched to a known account. |
+| Blobs and the artifact folder | Images and full tool output. |
+
+Editing message contents has side effects. It invalidates signed reasoning blocks, so some providers refuse to continue the session. Removing a tool call without its result, or the reverse, leaves the conversation unbalanced. If the recipient only needs to read the session, share an HTML export or an anonymized copy. If they need to resume it, keep every `id` and `parentId`, and remove a tool call and its result together.
+
+## Format reference
+
+### File layout
+
+A file written by a current omp has, in order:
+
+1. one `title` record, exactly 256 bytes long including its newline;
+2. one `session` header;
+3. any number of entries.
+
+Older files start directly with the header. Blank lines are not part of the format. omp skips a line it cannot parse, and the next time it rewrites the file that line is dropped, so repair a damaged file on a copy.
+
+### Title record
+
+The first line holds the current title in a fixed-width slot, so omp can rename a session without rewriting the file. The `pad` value is shortened here.
+
+```json
+{"type":"title","v":1,"title":"refactor importer","source":"user","updatedAt":"2026-05-14T10:14:22.000Z","pad":"          "}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `type` | `"title"` | Marks the title slot. |
+| `v` | `1` | Version of the title record, separate from the session version. |
+| `title` | string | The current title. May be empty, and is cut to fit the slot. |
+| `source` | `"auto"` or `"user"` | Who chose the title. Optional. |
+| `updatedAt` | string | ISO 8601 time of the last change. |
+| `pad` | string | Spaces that keep the line at 256 bytes. Ignore it. |
+
+Recognize the record by `type: "title"` and `v: 1`, remove it from the entry stream, and use its `title` and `source` in place of the header's. Do not assume the first line is the header.
+
+### Session header
+
+```json
+{"type":"session","version":3,"id":"019700f1-1a2b-7c3d-8e4f-aabbccddeeff","timestamp":"2026-05-14T10:12:03.000Z","cwd":"/Users/me/src/api","additionalDirectories":["/Users/me/src/shared"],"title":"refactor importer","titleSource":"user"}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `type` | `"session"` | Marks the header. |
+| `version` | number | Format version. Current files have `3`. Missing means version 1. |
+| `id` | string | The session ID. Treat it as opaque. |
+| `timestamp` | string | ISO 8601 creation time. |
+| `cwd` | string | Absolute working directory when the session was saved. |
+| `additionalDirectories` | string[] | Extra workspace directories. Optional. |
+| `title`, `titleSource` | string | The title and who chose it. The title record overrides both. Optional. |
+| `parentSession` | string | Where this session came from: a session ID for a fork, or a file path for a branch copied to a new file. Optional. |
+| `continuationOf` | string | Set to the `parentSession` ID when this file continues the same conversation because omp could not keep writing the original. Optional. |
+| `previousSessionFiles` | string[] | Earlier absolute paths of this file, recorded when it was moved. Optional. |
+| `origin` | string | Set when a client other than the terminal started the session. Optional. |
+| `providerPromptCacheKey`, `taskPromptCacheKey` | string | Opaque cache identities. Keep them; do not read or invent them. Optional. |
+| `inheritedThroughEntryId`, `forkBaseline` | string, object | Cost accounting for forks. Keep them. Optional. |
+
+`parentSession` links files. It does not promise that the other file still exists.
+
+### Entries and the tree
+
+Every line after the header is an entry. All entries share these fields:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `type` | string | The kind of entry. |
+| `id` | string | The entry ID. Usually 8 hexadecimal characters, but treat it as an opaque non-empty string. |
+| `parentId` | string or `null` | The entry this one follows. `null` starts a new root. |
+| `timestamp` | string | ISO 8601 time the entry was saved. |
+| `runtime` | object | The omp build that wrote the entry: `version` and sometimes `commit`, `branch`, `label`. Optional. |
+| `activeLeafId` | string or `null` | See below. Optional. |
+
+The file is a journal, not a flat conversation. Entries form a tree through `parentId`. One conversation is the chain you get by starting at a leaf, following `parentId` to `null`, and reversing it. Two entries with the same parent are two branches. [Session tree](/docs/session-tree) describes how users create them.
+
+To find the branch omp resumes on, look at the last entry in the file:
+
+- If it has no `activeLeafId`, the leaf is that entry.
+- If it has `activeLeafId`, the leaf is the entry with that ID. omp sets this on an entry it wrote onto a different branch from the one the user was on, such as usage from a late background call. `null` means there is no leaf.
+- If that ID does not exist in the file, use the newest entry that has no `activeLeafId`.
+
+A branch a user selected but never added to is not recorded. Because the last line decides the leaf, keep the line order when you rewrite a file.
+
+A robust reader checks for duplicate IDs, parents that do not exist, and cycles.
+
+### Message entries
+
+A `message` entry wraps one message:
+
+```json
+{"type":"message","id":"1f9d2a0b","parentId":null,"timestamp":"2026-05-14T10:12:05.000Z","message":{"role":"user","content":[{"type":"text","text":"refactor the importer to stream"}],"timestamp":1778753525000}}
+{"type":"message","id":"1f9d2b0c","parentId":"1f9d2a0b","timestamp":"2026-05-14T10:12:06.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Reading the file first."},{"type":"toolCall","id":"toolu_01","name":"read","arguments":{"path":"src/importer.ts"}}],"api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-4-5","usage":{"input":1200,"output":45,"cacheRead":0,"cacheWrite":0,"totalTokens":1245,"cost":{"input":0.01,"output":0.01,"cacheRead":0,"cacheWrite":0,"total":0.02}},"stopReason":"toolUse","timestamp":1778753526000}}
+{"type":"message","id":"1f9d2c0d","parentId":"1f9d2b0c","timestamp":"2026-05-14T10:12:07.000Z","message":{"role":"toolResult","toolCallId":"toolu_01","toolName":"read","content":[{"type":"text","text":"file contents"}],"isError":false,"timestamp":1778753527000}}
+```
+
+The entry's `timestamp` is an ISO string. The message's own `timestamp` is Unix milliseconds.
+
+Role names are camelCase and must be matched exactly. There is no `tool_result` role.
+
+| `message.role` | Main fields |
+| --- | --- |
+| `user` | `content`: a string, or a list of `text` and `image` blocks. |
+| `developer` | Same shape as `user`. An instruction turn. |
+| `assistant` | `content`: a list of blocks. Also `api`, `provider`, `model`, `usage`, and `stopReason`. |
+| `toolResult` | `toolCallId`, `toolName`, `content`, `isError`. Optional `details`. |
+| `bashExecution` | A shell command the user ran directly: `command`, `output`, `exitCode`, `cancelled`, `truncated`. |
+| `pythonExecution` | A Python snippet the user ran directly: `code`, `output`, `exitCode`, `cancelled`, `truncated`. |
+| `fileMention` | Files the user attached: `files`, each with `path` and `content`. |
+| `custom` | A message from an extension or from omp itself: `customType`, `content`, `display`. |
+
+`stopReason` is `stop`, `length`, `toolUse`, `error`, or `aborted`.
+
+Content blocks:
+
+| Block `type` | Appears in | Main fields |
+| --- | --- | --- |
+| `text` | Any message | `text` |
+| `image` | Any message | `data` (base64, or a `blob:sha256:` reference) and `mimeType` |
+| `thinking` | Assistant | `thinking`; an opaque `thinkingSignature` |
+| `redactedThinking` | Assistant | Opaque `data` |
+| `toolCall` | Assistant | `id`, `name`, `arguments` |
+
+A tool call is a block inside an assistant message, not a message of its own. Match a `toolResult` to its call by `toolCallId` equal to the block's `id`. Do not rely on the two being next to each other. A call without a result can be a call still running, an interrupted turn, or a call whose result is on another branch.
+
+Assistant messages and tool results carry more fields than these, and providers add block types of their own. Keep everything you do not recognize.
+
+### Other entry types
+
+| `type` | Fields | Meaning |
+| --- | --- | --- |
+| `model_change` | `model` as `provider/id`, `role?` | The model changed. A missing `role` means `default`. The roles `fallback`, `prewalk`, and `temporary` mark switches that no configured role made. |
+| `thinking_level_change` | `thinkingLevel?`, `configured?` | The thinking level changed. |
+| `service_tier_change` | `serviceTier` | Fast or slow mode changed. An object keyed by model family, or `null`. |
+| `mode_change` | `mode`, `data?` | A mode such as plan mode started. `none` means it ended. |
+| `compaction` | `summary`, `firstKeptEntryId`, `tokensBefore`, `shortSummary?`, `tokensAfter?`, `method?` | The context was compacted. Older entries stay in the file; the model now sees the summary plus everything from `firstKeptEntryId` on. |
+| `branch_summary` | `fromId`, `summary` | A summary of a branch the user left, stored on the new branch. |
+| `reset_boundary` | None | Written by `/clear`. The model sees nothing before it. The earlier entries stay in the file. |
+| `label` | `targetId`, `label?` | A bookmark on another entry. A missing `label` removes it. Apply labels in file order. |
+| `title_change` | `title`, `previousTitle?`, `source`, `trigger?` | A record of a rename. The title record holds the current title. |
+| `model_usage` | `purpose`, `provider`, `model`, `usage`, `stopReason`, `role?`, `duration?` | Tokens spent on a model call that is not part of the conversation, such as generating a title. Count it for cost; do not show it as a turn. |
+| `ttsr_injection` | `injectedRules` | Names of the stream rules already injected. |
+| `credential_pin` | `provider`, `hash` | Which account served the session, as a hash. |
+| `session_init` | `systemPrompt`, `task`, `tools`, and more | How a subagent session was started. |
+
+Only some entries change what the model sees: messages, `custom_message`, the two summary types, `reset_boundary`, and the model, mode, and thinking changes. The rest are bookkeeping.
+
+### Entries written by extensions
+
+Extensions store data in two entry types:
+
+```json
+{"type":"custom","id":"a1b2c3d4","parentId":"1f9d2c0d","timestamp":"2026-05-14T10:12:08.000Z","customType":"com.example.review-state","data":{"approved":true}}
+{"type":"custom_message","id":"b2c3d4e5","parentId":"a1b2c3d4","timestamp":"2026-05-14T10:12:09.000Z","customType":"com.example.policy","content":"Use the approved migration plan.","display":true,"details":{"policyVersion":2}}
+```
+
+| `type` | Sent to the model | Fields |
+| --- | --- | --- |
+| `custom` | No | `customType`, `data?` |
+| `custom_message` | Yes, unless `excludeFromContext` is `true` | `customType`, `content`, `display`, `details?`, `attribution?`, `excludeFromContext?` |
+
+`display` says whether the terminal UI shows the message. If you write an extension, namespace your `customType`, put a version inside `data` or `details`, and ignore versions you do not understand. See [Authoring extensions](/docs/extension-authoring).
+
+### Size limits and blobs
+
+What is saved is not always byte-for-byte what the model saw:
+
+- A string longer than 500,000 characters is cut and ends with `[Session persistence truncated large content]`. Signed and encrypted provider data is never cut.
+- Image data of 1,024 characters or more is moved to the blob store. The `data` field then holds `blob:sha256:` followed by 64 lowercase hexadecimal characters, which is the SHA-256 of the raw image bytes and the name of the file under `~/.omp/agent/blobs/`.
+
+Reject a blob reference that does not match that pattern. Never use its suffix as a path.
+
+### Versions
+
+| Version | What changed |
+| --- | --- |
+| 1 | No `version` field. Entries have no `id` or `parentId`; the file is a straight line. |
+| 2 | Entries form a tree. |
+| 3 | The message role `hookMessage` became `custom`. Current. |
+
+omp upgrades an older file in memory when it opens it and writes the upgraded form the next time it saves. A file can therefore change after you resume it even if nothing else happened. If you meet a version newer than you know, keep the fields and entry types you do not understand rather than dropping them.
+
+## Validate a session file
+
+Report problems; do not repair them silently.
+
+1. Every non-blank line parses as a JSON object.
+2. If the first object has `type: "title"`, it also has `v: 1`.
+3. The next object has `type: "session"` and a string `id`.
+4. `version` is missing, 1, 2, or 3.
+5. Every later object has string `type`, `id`, and `timestamp`, and a `parentId` that is a string or `null`.
+6. Entry IDs are unique, and every non-null `parentId` exists.
+7. Following `parentId` from any entry ends at `null` without a cycle.
+8. Every `firstKeptEntryId`, `targetId`, and `toolCallId` points at something that exists.
+9. Every blob reference has a file in the blob store.
+
+```sh
+# Count entries by type
+jq -r '.type' session.jsonl | sort | uniq -c
+
+# The tree, in file order
+jq -c 'select(.id and has("parentId")) | {type, id, parentId}' session.jsonl
+
+# The text of the conversation in file order, all branches
+jq -r 'select(.type == "message") | .message
+       | "\(.role): \([.content] | flatten | map(select(type == "string" or .type == "text") | (.text? // .)) | join(" "))"' session.jsonl
+```
+
+## What the file does not contain
+
+- Output that was still streaming. A message is written when it is complete.
+- A branch the user selected but has not added to.
+- Credentials. Sign-ins and API keys are stored elsewhere; see [Credentials & secrets](/docs/secrets).
+- Your settings, extensions, and tool implementations. A session resumed on another machine runs with that machine's configuration.
+- Prompt history and idle recaps, which omp keeps in a separate database.
+- The exact context sent to the model. omp rebuilds it from the entries each time, and the rules can change between versions.
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| `jq` fails on the last line of a running session | The line is still being written. Skip it or retry. |
+| A session opens on an unexpected branch | Check the last line of the file and its `activeLeafId`; that decides the leaf. |
+| Images are missing after copying a session | Copy the referenced blobs, or use `omp session pack`. |
+| A resumed session's file changed size or its first line changed | omp upgraded an older format or updated the title record. This is normal. |
+| A second file with a new session ID appeared next to the one you resumed | Another omp process was writing that session, so this one continued in a new file. The new header's `parentSession` names the original. |
+| A provider rejects a session after you edited it | A signed reasoning block no longer matches. Restore the original, or continue with a different model. |
+
+## Related
+
+- [Sessions](/docs/sessions): resume, name, move, and share sessions from the UI
+- [Session tree](/docs/session-tree): how branches are created and navigated
+- [What leaves your machine](/docs/privacy): where session data is sent
+- [RPC](/docs/rpc): read a live session's messages and entries over the protocol

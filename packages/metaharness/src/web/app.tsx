@@ -17,7 +17,7 @@ import { createRoot } from "react-dom/client";
 type RunRole = "baseline" | "variant" | "";
 
 interface RunRow {
-	benchmark: "harbor" | "edit" | "snapcompact";
+	benchmark: "harbor" | "edit" | "snapcompact" | "scope";
 	jobName: string;
 	dataset: string;
 	agent: string;
@@ -796,6 +796,34 @@ function Delta({
 	);
 }
 
+/** Copy a launch form's optional arm fields (role, note, prewalk) into the request body. */
+function addArmFields(f: FormData, body: Record<string, unknown>): void {
+	if (f.get("role")) body.role = f.get("role");
+	if (f.get("note")) body.note = f.get("note");
+	if (f.get("prewalkInto") || f.get("prewalk")) {
+		body.prewalk = f.get("prewalkInto") ? { into: f.get("prewalkInto") } : {};
+	}
+}
+
+/** POST a launch request, reporting progress and outcome through `setMsg`; `onDone` runs `doneDelayMs` after success. */
+async function postLaunch(
+	url: string,
+	body: Record<string, unknown>,
+	setMsg: (msg: string) => void,
+	onDone: () => void,
+	doneDelayMs: number,
+): Promise<void> {
+	setMsg("launching…");
+	const res = await fetch(url, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(body),
+	});
+	const out = (await res.json()) as { jobName?: string; error?: string };
+	setMsg(res.ok ? `launched ${out.jobName}` : `error: ${out.error}`);
+	if (res.ok) setTimeout(onDone, doneDelayMs);
+}
+
 /**
  * Launch a new arm into an existing experiment. The server inherits the
  * experiment's dataset and exact task sample from a sibling arm, so only the
@@ -808,20 +836,8 @@ function AddArmForm({ experimentId, onDone }: { experimentId: string; onDone: ()
 			ev.preventDefault();
 			const f = new FormData(ev.currentTarget);
 			const body: Record<string, unknown> = { arm: f.get("arm"), model: f.get("model") };
-			if (f.get("role")) body.role = f.get("role");
-			if (f.get("note")) body.note = f.get("note");
-			if (f.get("prewalkInto") || f.get("prewalk")) {
-				body.prewalk = f.get("prewalkInto") ? { into: f.get("prewalkInto") } : {};
-			}
-			setMsg("launching…");
-			const res = await fetch(`/api/experiments/${encodeURIComponent(experimentId)}/arms`, {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify(body),
-			});
-			const out = (await res.json()) as { jobName?: string; error?: string };
-			setMsg(res.ok ? `launched ${out.jobName}` : `error: ${out.error}`);
-			if (res.ok) setTimeout(onDone, 900);
+			addArmFields(f, body);
+			await postLaunch(`/api/experiments/${encodeURIComponent(experimentId)}/arms`, body, setMsg, onDone, 900);
 		},
 		[experimentId, onDone],
 	);
@@ -1878,20 +1894,8 @@ function LaunchForm({ onDone }: { onDone: () => void }) {
 					.filter(Boolean);
 			}
 			if (f.get("goal")) body.goal = f.get("goal");
-			if (f.get("role")) body.role = f.get("role");
-			if (f.get("note")) body.note = f.get("note");
-			if (f.get("prewalkInto") || f.get("prewalk")) {
-				body.prewalk = f.get("prewalkInto") ? { into: f.get("prewalkInto") } : {};
-			}
-			setMsg("launching…");
-			const res = await fetch("/api/runs", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify(body),
-			});
-			const out = (await res.json()) as { jobName?: string; error?: string };
-			setMsg(res.ok ? `launched ${out.jobName}` : `error: ${out.error}`);
-			if (res.ok) setTimeout(onDone, 800);
+			addArmFields(f, body);
+			await postLaunch("/api/runs", body, setMsg, onDone, 800);
 		},
 		[onDone],
 	);
@@ -1902,6 +1906,7 @@ function LaunchForm({ onDone }: { onDone: () => void }) {
 				<option value="harbor">Harbor</option>
 				<option value="edit">TypeScript edit</option>
 				<option value="snapcompact">SnapCompact</option>
+				<option value="scope">Scope &amp; speed</option>
 			</select>
 			<input name="model" placeholder="model (required)" required className={input} />
 			<input name="dataset" placeholder="dataset (terminal-bench@2.0)" className={input} />

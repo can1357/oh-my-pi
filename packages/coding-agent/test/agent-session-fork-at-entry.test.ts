@@ -10,8 +10,9 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentSession, SessionBusyError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { isTranscriptEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { removeWithRetries, spillUrl } from "@oh-my-pi/pi-utils";
 import { assistantMsg } from "./utilities";
 
 describe("AgentSession.fork(entryId)", () => {
@@ -34,7 +35,7 @@ describe("AgentSession.fork(entryId)", () => {
 		vi.restoreAllMocks();
 	});
 
-	/** A persisted session seeded with [user, assistant(artifact://<id>), user, assistant]; returns the assistant entry to fork at. */
+	/** A persisted session seeded with [user, assistant(spill URL), user, assistant]; returns the assistant entry to fork at. */
 	async function createSeededSession(extensionRunner?: ExtensionRunner) {
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -56,10 +57,10 @@ describe("AgentSession.fork(entryId)", () => {
 			extensionRunner,
 		});
 		const manager = session.sessionManager;
-		const artifactId = await manager.saveArtifact("kept tool output", "bash");
+		const artifactId = await manager.saveArtifact("kept tool output");
 		if (artifactId === undefined) throw new Error("Expected a persisted artifact");
 		manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
-		const forkAt = manager.appendMessage(assistantMsg(`Full output: artifact://${artifactId}`));
+		const forkAt = manager.appendMessage(assistantMsg(`Full output: ${spillUrl(artifactId)}`));
 		manager.appendMessage({ role: "user", content: "second", timestamp: Date.now() });
 		manager.appendMessage(assistantMsg("second reply"));
 		session.agent.replaceMessages(manager.buildSessionContext().messages);
@@ -74,6 +75,20 @@ describe("AgentSession.fork(entryId)", () => {
 		void target.trackEvalExecution(run.promise, controller);
 	}
 
+	function branchHook(emit: (event: { type: string }) => Promise<unknown>): ExtensionRunner {
+		return {
+			hasHandlers: (eventType: string) => eventType === "session_before_branch",
+			emit,
+		} as unknown as ExtensionRunner;
+	}
+
+	/** The fork left `sourceFile` as the session's only transcript. */
+	async function expectNoNewSessionFile(target: AgentSession, sourceFile: string): Promise<void> {
+		expect(target.sessionFile).toBe(sourceFile);
+		const transcripts = (await fs.readdir(path.dirname(sourceFile))).filter(name => name.endsWith(".jsonl"));
+		expect(transcripts).toEqual([path.basename(sourceFile)]);
+	}
+
 	it("keeps cited artifacts resolvable and allocates fresh ids after the cut", async () => {
 		const { session, artifactId, forkAt } = await createSeededSession();
 		const sourceFile = session.sessionFile;
@@ -82,22 +97,32 @@ describe("AgentSession.fork(entryId)", () => {
 
 		expect(session.sessionFile).not.toBe(sourceFile);
 		const keptPath = await session.sessionManager.getArtifactPath(artifactId);
-		expect(keptPath).not.toBeNull();
 		expect(await Bun.file(keptPath!).text()).toBe("kept tool output");
-		const newId = await session.sessionManager.saveArtifact("fork output", "bash");
-		expect(newId).not.toBe(artifactId);
+		expect(await session.sessionManager.saveArtifact("fork output")).not.toBe(artifactId);
 		expect(await Bun.file(keptPath!).text()).toBe("kept tool output");
+	});
+
+	it("forks at a notice row, keeping the conversation through it", async () => {
+		const { session, forkAt } = await createSeededSession();
+		const manager = session.sessionManager;
+		manager.branch(forkAt);
+		const notice = manager.appendCustomMessageEntry("async-result", "Background job bg_1 completed", true);
+		manager.appendMessage({ role: "user", content: "after notice", timestamp: Date.now() });
+		session.agent.replaceMessages(manager.buildSessionContext().messages);
+		const sourceFile = session.sessionFile;
+
+		expect(await session.fork(notice)).toBe(true);
+
+		expect(session.sessionFile).not.toBe(sourceFile);
+		expect(session.sessionManager.getBranch().findLast(isTranscriptEntry)?.id).toBe(notice);
+		expect(session.messages.at(-1)).toMatchObject({ role: "custom", customType: "async-result" });
 	});
 
 	it("leaves the session file and live messages untouched when session_before_branch vetoes", async () => {
 		const emit = vi.fn(async (event: { type: string }) =>
 			event.type === "session_before_branch" ? { cancel: true } : undefined,
 		);
-		const extensionRunner = {
-			hasHandlers: (eventType: string) => eventType === "session_before_branch",
-			emit,
-		} as unknown as ExtensionRunner;
-		const { session, forkAt } = await createSeededSession(extensionRunner);
+		const { session, forkAt } = await createSeededSession(branchHook(emit));
 		const sourceFile = session.sessionFile!;
 		const sourceRaw = await Bun.file(sourceFile).text();
 		const sourceMessages = structuredClone(session.messages);
@@ -105,12 +130,9 @@ describe("AgentSession.fork(entryId)", () => {
 		expect(await session.fork(forkAt)).toBe(false);
 
 		expect(emit).toHaveBeenCalledWith({ type: "session_before_branch", reason: "fork", entryId: forkAt });
-		expect(session.sessionFile).toBe(sourceFile);
 		expect(session.messages).toEqual(sourceMessages);
 		expect(await Bun.file(sourceFile).text()).toBe(sourceRaw);
-		expect((await fs.readdir(path.dirname(sourceFile))).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(sourceFile),
-		]);
+		await expectNoNewSessionFile(session, sourceFile);
 	});
 
 	it("refuses while a turn is streaming and keeps the session in place", async () => {
@@ -129,85 +151,90 @@ describe("AgentSession.fork(entryId)", () => {
 	it("refuses when user work starts while session_before_branch awaits", async () => {
 		// The hook admits user eval work, which keeps running after the hook returns.
 		const userEval = new AbortController();
-		const extensionRunner = {
-			hasHandlers: (eventType: string) => eventType === "session_before_branch",
-			emit: async () => {
-				startUserEval(session!, userEval);
-				return undefined;
-			},
-		} as unknown as ExtensionRunner;
-		const { session: seeded, forkAt } = await createSeededSession(extensionRunner);
+		const { session: seeded, forkAt } = await createSeededSession(
+			branchHook(async () => startUserEval(session!, userEval)),
+		);
 		const sourceFile = seeded.sessionFile!;
 		expect(seeded.isBusyForSnapshot).toBe(false);
 
 		await expect(seeded.fork(forkAt)).rejects.toBeInstanceOf(SessionBusyError);
 
-		expect(seeded.sessionFile).toBe(sourceFile);
-		expect((await fs.readdir(path.dirname(sourceFile))).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(sourceFile),
-		]);
+		await expectNoNewSessionFile(seeded, sourceFile);
 		userEval.abort();
 	});
 
-	it("refuses when user work starts while the pre-cut flush awaits, keeping the old session's state", async () => {
-		const { session: seeded, forkAt } = await createSeededSession();
-		const sourceFile = seeded.sessionFile!;
-		// A running auto-learn capture is old-session state the transition would abort.
-		const capture = Promise.withResolvers<void>();
-		let captureSignal: AbortSignal | undefined;
-		const captureRun = seeded.runAutolearnCapture(async signal => {
-			captureSignal = signal;
-			await capture.promise;
-		});
-		const userEval = new AbortController();
-		const flush = seeded.sessionManager.flush.bind(seeded.sessionManager);
-		vi.spyOn(seeded.sessionManager, "flush").mockImplementation(async () => {
-			startUserEval(seeded, userEval);
-			await flush();
-		});
-		expect(seeded.isBusyForSnapshot).toBe(false);
+	it.each([
+		["an entry fork", false],
+		["a whole-session fork that requires idle", true],
+	])(
+		"refuses %s when user work starts while the pre-cut flush awaits, keeping the old session's state",
+		async (_label, wholeSession) => {
+			const { session: seeded, forkAt } = await createSeededSession();
+			const sourceFile = seeded.sessionFile!;
+			// A running auto-learn capture is old-session state the transition would abort.
+			const capture = Promise.withResolvers<void>();
+			let captureSignal: AbortSignal | undefined;
+			const captureRun = seeded.runAutolearnCapture(async signal => {
+				captureSignal = signal;
+				await capture.promise;
+			});
+			const userEval = new AbortController();
+			const flush = seeded.sessionManager.flush.bind(seeded.sessionManager);
+			vi.spyOn(seeded.sessionManager, "flush").mockImplementation(async () => {
+				startUserEval(seeded, userEval);
+				await flush();
+			});
+			expect(seeded.isBusyForSnapshot).toBe(false);
 
-		await expect(seeded.fork(forkAt)).rejects.toBeInstanceOf(SessionBusyError);
+			const fork = wholeSession ? seeded.fork(undefined, { requireIdle: true }) : seeded.fork(forkAt);
+			await expect(fork).rejects.toBeInstanceOf(SessionBusyError);
 
-		expect(seeded.sessionFile).toBe(sourceFile);
-		expect(captureSignal?.aborted).toBe(false);
-		expect((await fs.readdir(path.dirname(sourceFile))).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(sourceFile),
-		]);
-		userEval.abort();
-		capture.resolve();
-		await captureRun;
-	});
+			expect(captureSignal?.aborted).toBe(false);
+			await expectNoNewSessionFile(seeded, sourceFile);
+			userEval.abort();
+			capture.resolve();
+			await captureRun;
+		},
+	);
 
-	it("refuses a whole-session fork that requires idle when user work starts while the flush awaits", async () => {
-		const { session: seeded } = await createSeededSession();
-		const sourceFile = seeded.sessionFile!;
-		const userEval = new AbortController();
-		const flush = seeded.sessionManager.flush.bind(seeded.sessionManager);
-		vi.spyOn(seeded.sessionManager, "flush").mockImplementation(async () => {
-			startUserEval(seeded, userEval);
-			await flush();
-		});
+	it.each(["original answer", "unanswered"])(
+		"keeps the active %s when the batch has a later sibling answer",
+		async state => {
+			const { session } = await createSeededSession();
+			const manager = session.sessionManager;
+			const batch = manager.appendMessage({
+				...assistantMsg("asking"),
+				content: [{ type: "toolCall", id: "question", name: "ask", arguments: {} }],
+				stopReason: "toolUse",
+			});
+			const answer = (text: string) =>
+				manager.appendMessage({
+					role: "toolResult",
+					toolCallId: "question",
+					toolName: "ask",
+					content: [{ type: "text", text }],
+					isError: false,
+					timestamp: Date.now(),
+				});
+			const original = answer("original answer");
+			manager.branch(batch);
+			const abandoned = answer("abandoned answer");
+			manager.branch(state === "unanswered" ? batch : original);
 
-		await expect(seeded.fork(undefined, { requireIdle: true })).rejects.toBeInstanceOf(SessionBusyError);
+			expect(await session.fork(batch)).toBe(true);
 
-		expect(seeded.sessionFile).toBe(sourceFile);
-		expect((await fs.readdir(path.dirname(sourceFile))).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(sourceFile),
-		]);
-		userEval.abort();
-	});
+			expect(manager.getEntry(abandoned)).toBeUndefined();
+			if (state === "unanswered") expect(manager.getEntry(original)).toBeUndefined();
+			else expect(manager.getEntry(original)).toBeDefined();
+		},
+	);
 
 	it.each([
 		["the assistant tool-call message", "batch"],
 		["a mid-batch tool result", "firstResult"],
 	] as const)("extends a cut at %s through the batch's recorded results", async (_label, cutAt) => {
 		const emit = vi.fn(async (_event: { type: string }) => undefined);
-		const extensionRunner = {
-			hasHandlers: (eventType: string) => eventType === "session_before_branch",
-			emit,
-		} as unknown as ExtensionRunner;
-		const { session } = await createSeededSession(extensionRunner);
+		const { session } = await createSeededSession(branchHook(emit));
 		const manager = session.sessionManager;
 		const toolResult = (toolCallId: string) => ({
 			role: "toolResult" as const,
@@ -228,7 +255,8 @@ describe("AgentSession.fork(entryId)", () => {
 			}),
 			firstResult: manager.appendMessage(toolResult("call-a")),
 		};
-		// A label between results is a non-message entry the cut steps over.
+		// A label and an excluded display row between results are stepped over.
+		manager.appendCustomMessageEntry("progress", "Still reading", true, undefined, "agent", undefined, true);
 		manager.appendLabelChange(ids.firstResult, "checked");
 		const lastResult = manager.appendMessage(toolResult("call-b"));
 		manager.appendMessage({ role: "user", content: "after the batch", timestamp: Date.now() });
@@ -240,5 +268,69 @@ describe("AgentSession.fork(entryId)", () => {
 		expect(kept.at(-1)?.id).toBe(lastResult);
 		expect(session.messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "call-b" });
 		expect(emit).toHaveBeenCalledWith({ type: "session_before_branch", reason: "fork", entryId: lastResult });
+	});
+
+	it.each(["before", "after"])("keeps batch results across an in-context custom notice when cut %s it", async side => {
+		const { session } = await createSeededSession();
+		const manager = session.sessionManager;
+		const batch = manager.appendMessage({
+			...assistantMsg("reading"),
+			content: [
+				{ type: "toolCall", id: "a", name: "read", arguments: {} },
+				{ type: "toolCall", id: "b", name: "read", arguments: {} },
+			],
+			stopReason: "toolUse",
+		});
+		manager.appendCustomMessageEntry("context", "New instructions", false);
+		const result = (toolCallId: string) =>
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId,
+				toolName: "read",
+				content: [{ type: "text", text: toolCallId }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+		const first = result("a");
+		const second = result("b");
+		const cut = side === "before" ? batch : first;
+
+		expect(await session.fork(cut)).toBe(true);
+		const lastTranscriptRow = manager
+			.getBranch()
+			.findLast(row => row.type === "message" || row.type === "custom_message");
+		expect(lastTranscriptRow?.id).toBe(second);
+	});
+
+	it.each(["before", "after"])("does not join results across a reset boundary when cut %s it", async side => {
+		const { session } = await createSeededSession();
+		const manager = session.sessionManager;
+		const batch = manager.appendMessage({
+			...assistantMsg("reading"),
+			content: [
+				{ type: "toolCall", id: "a", name: "read", arguments: {} },
+				{ type: "toolCall", id: "b", name: "read", arguments: {} },
+			],
+			stopReason: "toolUse",
+		});
+		manager.appendResetBoundary();
+		const result = (toolCallId: string) =>
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId,
+				toolName: "read",
+				content: [{ type: "text", text: toolCallId }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+		const first = result("a");
+		result("b");
+		const cut = side === "before" ? batch : first;
+
+		expect(await session.fork(cut)).toBe(true);
+		const lastTranscriptRow = manager
+			.getBranch()
+			.findLast(row => row.type === "message" || row.type === "custom_message");
+		expect(lastTranscriptRow?.id).toBe(cut);
 	});
 });

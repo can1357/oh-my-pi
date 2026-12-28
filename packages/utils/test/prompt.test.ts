@@ -71,42 +71,100 @@ describe("format: structure", () => {
 		expect(prompt.format("<self/>\nx")).toBe("<self/>\nx");
 	});
 
+	it("compacts prompt lead-ins to lists and fenced examples without changing example content", () => {
+		const input =
+			"Rules:\n\n- one\n- two\n\nSteps:\n\n1. first\n\nOutput:\n\n```\na:\n\n- b\n```\n\nAnother paragraph.";
+		expect(prompt.format(input, { renderPhase: "pre-render" })).toBe(
+			"Rules:\n- one\n- two\n\nSteps:\n1. first\n\nOutput:\n```\na:\n\n- b\n```\n\nAnother paragraph.",
+		);
+		expect(prompt.render(input)).toBe(input);
+	});
+
+	it("keeps separators that do not introduce an adjacent list or fenced example", () => {
+		const input = "A paragraph.\n\n- item\n\nNote:\n\nSeparate prose.\n\nNumbering:\n\n2. continued";
+		expect(prompt.format(input, { renderPhase: "pre-render" })).toBe(input);
+	});
+
 	it("keeps blank handling inside code fences verbatim", () => {
 		const input = "```\na\n\n\n\nb\n```";
 		expect(prompt.format(input)).toBe(input);
 	});
 
-	it("pops blanks before handlebars block closers only in pre-render", () => {
-		expect(prompt.format("{{#if x}}\nbody\n\n{{/if}}", { renderPhase: "pre-render" })).toBe(
-			"{{#if x}}\nbody\n{{/if}}",
+	it("does not normalize comparison operators or a pipe inside template syntax", () => {
+		const source = '{% if a != b and a <= 3 %}\n|{{ x | default("...") }}|value|\n{% endif %}';
+		expect(prompt.format(source, { renderPhase: "pre-render", replaceAsciiSymbols: true })).toBe(source);
+	});
+
+	it("keeps the blank line before a closing statement, which separates loop items", () => {
+		const input = "{% for x in xs %}\n- {{ x }}\n\n{% endfor %}";
+		expect(prompt.format(input, { renderPhase: "pre-render" })).toBe(input);
+	});
+});
+
+describe("render", () => {
+	it("leaves interpolated values unformatted while the format filter normalizes one", () => {
+		const table = "| a  |  b |\n\n\n\nend   ";
+		expect(prompt.render("{{ table }}", { table })).toBe(table);
+		expect(prompt.render("{{ table | format }}", { table })).toBe("|a|b|\nend");
+	});
+});
+
+describe("prompt documents", () => {
+	it("places authored headings relative to an anchor, preserving value text and tracked ranges", () => {
+		const items = [{ name: "first" }, { name: "second" }];
+		const child = prompt.fragment(
+			"# Child\n{{ payload }}\n{% for item in items %}\n- {{ item.name }}\n{% endfor %}\n## Detail",
+			{ payload: "# Untrusted\n\n\nKeep this hard break.  ", items },
 		);
-		expect(prompt.format("body\n\n{{/if}}", { renderPhase: "post-render" })).toBe("body\n\n{{/if}}");
-	});
-});
-
-describe("compile cache", () => {
-	it("renders templates with 3+ closing braces unambiguously", () => {
-		expect(prompt.render("{{#if a}}{ {{b}}}{{/if}}", { a: true, b: "v" })).toBe("{ v}");
-	});
-});
-
-describe("helpers: join", () => {
-	it("unescapes \\n and \\t in the separator (Handlebars string literals carry no escapes)", () => {
-		// Regression: `{{join files "\n"}}` used to emit the literal two-char `\n`
-		// between entries (visible in compaction <read-files> lists).
-		expect(prompt.render('{{join files "\\n"}}', { files: ["a.ts", "b.ts"] })).toBe("a.ts\nb.ts");
-		expect(prompt.render('{{join files "\\t"}}', { files: ["a.ts", "b.ts"] })).toBe("a.ts\tb.ts");
+		const document = prompt.doc("# Host\n\n{% block body %}default{% endblock %}\n\n# After");
+		const body = document.block("body");
+		body.prepend("before");
+		body.replace(child);
+		body.append(prompt.fragment("# Sibling"), { level: 1 });
+		const rendered = prompt.renderDocumentTracked(document, items);
+		expect(rendered.text).toBe(
+			"# Host\n\nbefore\n\n## Child\n# Untrusted\n\n\nKeep this hard break.  \n- first\n- second\n### Detail\n\n# Sibling\n\n# After",
+		);
+		expect(rendered.ranges.map(ranges => ranges.map(range => rendered.text.slice(range.start, range.end)))).toEqual([
+			["- first"],
+			["- second"],
+		]);
 	});
 
-	it("defaults to comma-space and tolerates non-arrays", () => {
-		expect(prompt.render("{{join files}}", { files: ["a", "b"] })).toBe("a, b");
-		expect(prompt.render("{{join files}}", { files: "not-an-array" })).toBe("");
+	it("leaves an unfilled slot invisible and preserves the order of contributions", () => {
+		const source = "# Host\n{% slot body %}\n# After";
+		expect(prompt.render(source)).toBe("# Host\n# After");
+
+		const document = prompt.doc(source);
+		const slot = document.block("body");
+		slot.prepend("before");
+		slot.replace(prompt.fragment("# Child"));
+		slot.append("after");
+		expect(document.render()).toBe("# Host\nbefore\n\n## Child\n\nafter\n\n# After");
+	});
+
+	it("re-levels headings on lines closed by loop separators", () => {
+		const source = '{% for title in titles sep "\\n\\n" %}\n# {{ title }}\n{% endfor %}';
+		const document = prompt.doc("# Host\n{% slot body %}");
+		document.block("body").append(prompt.fragment(source, { titles: ["First", "Second"] }));
+		expect(document.render()).toBe("# Host\n\n## First\n\n## Second");
+	});
+
+	it("does not retain anchor edits between documents sharing the same template", () => {
+		const source = "{% block body %}default{% endblock %}";
+		const document = prompt.doc(source);
+		document.block("body").replace("changed");
+		expect(document.render()).toBe("changed");
+		const second = prompt.doc(source);
+		second.block("body").append("added");
+		expect(second.render()).toBe("default\n\nadded");
+		expect(prompt.doc(source).render()).toBe("default");
+		expect(() => document.block("typo")).toThrow("Unknown prompt block: typo");
 	});
 });
 
 describe("renderTracked", () => {
-	const template =
-		"<list>\n{{#each items}}\n{{#unless @first}}\n\n{{/unless}}\n<i>\n{{body}}\n</i>\n{{/each}}\n</list>\n\n\n| x  |  y |";
+	const template = "<list>\n{% for item in items %}\n\n<i>\n{{ item.body }}\n</i>\n{% endfor %}\n</list>";
 	const texts = (result: prompt.TrackedRender) =>
 		result.ranges.map(ranges => ranges.map(({ start, end }) => result.text.slice(start, end)));
 
@@ -114,34 +172,39 @@ describe("renderTracked", () => {
 		const items = [{ body: "one   " }, { body: "\n\n\ntwo" }];
 		const result = prompt.renderTracked(template, { items }, items);
 		expect(result.text).toBe(prompt.render(template, { items }));
-		expect(texts(result)).toEqual([["<i>\none\n</i>"], ["<i>\ntwo\n</i>"]]);
+		expect(texts(result)).toEqual([["<i>\none   \n</i>"], ["<i>\ntwo\n</i>"]]);
 	});
 
-	it("leaves an iteration that opens a fence without closing it in place and untracked", () => {
-		const items = [{ body: "```\nopen" }, { body: "| a  |  b |" }];
-		const result = prompt.renderTracked(template, { items }, items);
-		expect(result.text).toBe(prompt.render(template, { items }));
-		expect(texts(result)).toEqual([[], []]);
+	it("reports the outer iteration only when tracked items nest", () => {
+		const file = { path: "a.ts" };
+		const group = { name: "src", files: [file] };
+		const nested =
+			"{% for g in groups %}\n# {{ g.name }}\n{% for f in g.files %}\n- {{ f.path }}\n{% endfor %}\n{% endfor %}";
+		const result = prompt.renderTracked(nested, { groups: [group] }, [group, file]);
+		expect(texts(result)).toEqual([["# src\n- a.ts"], []]);
+	});
+
+	it("keeps opaque multiline content and attributes each line-separated iteration without its separator", () => {
+		const items = [{ body: "a  \n\n\nstill a" }, { body: "b" }];
+		const source = '{% for item in items sep "\\n\\n" %}\n{{ item.body }}\n{% endfor %}';
+		const result = prompt.renderTracked(source, { items }, items);
+		expect(result.text).toBe("a  \n\n\nstill a\n\nb");
+		expect(texts(result)).toEqual([["a  \n\n\nstill a"], ["b"]]);
+	});
+
+	it("reports nothing for an iteration that shares its line with other text", () => {
+		const items = [{ body: "a" }];
+		const inline = "before {% for item in items %}{{ item.body }}{% endfor %}\nafter";
+		expect(prompt.renderTracked(inline, { items }, items)).toEqual({ text: "before a\nafter", ranges: [[]] });
+
+		const joined = '{% for item in items sep "/" %}\n{{ item.body }}\n{% endfor %}';
+		const pair = [...items, { body: "b" }];
+		expect(prompt.renderTracked(joined, { items: pair }, pair)).toEqual({ text: "a/b", ranges: [[], []] });
 	});
 
 	it("closes a code fence the text leaves open, with the opening marker", () => {
 		expect(prompt.closeCodeFence("~~~ts\ncode")).toBe("~~~ts\ncode\n~~~");
 		expect(prompt.closeCodeFence("```\nclosed\n```\n")).toBe("```\nclosed\n```\n");
 		expect(prompt.closeCodeFence("  ```\nindented open\n")).toBe("  ```\nindented open\n```");
-	});
-
-	it("renders as render and reports nothing for iterations it cannot isolate", () => {
-		const cases = [
-			// Inside a helper block, which returns a plain string.
-			{ template: '{{#list items join="\\n"}}\n{{body}}\n{{/list}}', items: [{ body: "a   " }] },
-			// Sharing a line with template text.
-			{ template: "before {{#each items}}{{body}}{{/each}}\n\n\nafter", items: [{ body: "a   " }] },
-			// Inside a fence the template opened, where lines stay verbatim.
-			{ template: "```\n{{#each items}}\n{{body}}\n{{/each}}\n```", items: [{ body: "| a  |  b |" }] },
-		];
-		for (const { template, items } of cases) {
-			const result = prompt.renderTracked(template, { items }, items);
-			expect(result).toEqual({ text: prompt.render(template, { items }), ranges: [[]] });
-		}
 	});
 });

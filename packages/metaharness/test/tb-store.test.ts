@@ -61,50 +61,37 @@ describe("TbStore", () => {
 		store.insertTrial(row({ epoch, status: "pass", reward: 1, costUsd: 0.25 }));
 
 		expect(store.completedKeys(epoch)).toEqual(new Set(["provider/model-a\u0000task-a\u00001"]));
-		const summary = store.epochSummary(epoch);
-		expect(summary).toHaveLength(1);
-		expect(summary[0]?.trials).toBe(1);
-		expect(summary[0]?.passed).toBe(1);
-		expect(summary[0]?.meanReward).toBe(1);
+		expect(store.epochSummary(epoch)).toEqual([expect.objectContaining({ trials: 1, passed: 1, meanReward: 1 })]);
 		expect(store.epochSpend(epoch)).toBeCloseTo(0.25);
 	});
 
 	test("aggregates mixed outcomes by model", () => {
 		const epoch = store.beginEpoch();
-		store.insertTrial(
-			row({ epoch, model: "provider/model-a", task: "pass", status: "pass", reward: 1, costUsd: 0.1 }),
-		);
-		store.insertTrial(
-			row({ epoch, model: "provider/model-a", task: "fail", status: "fail", reward: 0, costUsd: 0.2 }),
-		);
-		store.insertTrial(
-			row({
-				epoch,
-				model: "provider/model-b",
+		const a = "provider/model-a";
+		const b = "provider/model-b";
+		for (const trial of [
+			{ model: a, task: "pass", status: "pass", reward: 1, costUsd: 0.1 },
+			{ model: a, task: "fail", status: "fail", reward: 0, costUsd: 0.2 },
+			{
+				model: b,
 				task: "error",
 				status: "error",
 				reward: null,
 				agentTimedOut: true,
 				costUsd: 0.05,
 				error: "vm failed",
-			}),
-		);
-		store.insertTrial(
-			row({ epoch, model: "provider/model-b", task: "pass", status: "pass", reward: 1, costUsd: 0.15 }),
-		);
+			},
+			{ model: b, task: "pass", status: "pass", reward: 1, costUsd: 0.15 },
+		] as const) {
+			store.insertTrial(row({ epoch, ...trial }));
+		}
 
 		const summary = store.epochSummary(epoch);
 		expect(summary).toHaveLength(2);
-		expect(summary[0]).toMatchObject({
-			model: "provider/model-a",
-			trials: 2,
-			passed: 1,
-			errors: 0,
-			meanReward: 0.5,
-		});
+		expect(summary[0]).toMatchObject({ model: a, trials: 2, passed: 1, errors: 0, meanReward: 0.5 });
 		expect(summary[0]?.costUsd).toBeCloseTo(0.3);
 		expect(summary[1]).toMatchObject({
-			model: "provider/model-b",
+			model: b,
 			trials: 2,
 			passed: 1,
 			errors: 1,
@@ -113,6 +100,6 @@ describe("TbStore", () => {
 		});
 		expect(summary[1]?.costUsd).toBeCloseTo(0.2);
 		expect(store.epochSpend(epoch)).toBeCloseTo(0.5);
-		expect(store.overallSummary().map(item => item.model)).toEqual(["provider/model-a", "provider/model-b"]);
+		expect(store.overallSummary().map(item => item.model)).toEqual([a, b]);
 	});
 });

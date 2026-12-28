@@ -9,6 +9,7 @@ import { InternalUrlFilesystem } from "../../src/internal-urls/url-filesystem";
 import type { ToolSession } from "../../src/tools";
 import { GlobTool } from "../../src/tools/glob";
 import { listFiles } from "../../src/tools/jfind/tree";
+import { toolSession } from "../helpers/ucodingagen7";
 
 describe("glob through linked skill entries", () => {
 	let dir: string;
@@ -36,14 +37,10 @@ describe("glob through linked skill entries", () => {
 			source: "agent-plugins:user",
 			containRoot: plugin,
 		};
-		session = {
-			cwd: dir,
+		session = toolSession(dir, {
 			skills: [skill],
-			hasUI: false,
 			settings: Settings.isolated({}),
-			getSessionFile: () => null,
-			getSessionSpawns: () => null,
-		};
+		});
 	});
 
 	afterEach(async () => {

@@ -134,13 +134,45 @@ describe("Kiro device login", () => {
 		});
 	});
 
-	it("Builder ID signs in on us-east-1 without a Start URL, region, or profile", async () => {
+	it("Identity Center in GovCloud lists profiles only in GovCloud regions and keeps the us-gov profile", async () => {
+		const govProfile = "arn:aws-us-gov:codewhisperer:us-gov-west-1:123456789012:profile/gov";
+		const { fetch, calls } = server(
+			oidcHandler(url =>
+				url === "https://management.us-gov-west-1.kiro.dev/"
+					? json({ profiles: [{ arn: govProfile, profileName: "Gov" }] })
+					: json({ profiles: [] }),
+			),
+		);
+		const row = (await loginKiroHook(controller(fetch, "1", START, "us-gov-west-1").ctrl)) as OAuthCredentials;
+
+		expect(
+			calls
+				.slice(4)
+				.map(call => call.url)
+				.sort(),
+		).toEqual(["https://management.us-gov-east-1.kiro.dev/", "https://management.us-gov-west-1.kiro.dev/"]);
+		expect(row).toMatchObject({
+			kiroOidcRegion: "us-gov-west-1",
+			kiroProfileArn: govProfile,
+			region: "us-gov-west-1",
+		});
+		expect(decodeKiroCredential(encodeKiroOAuthRow(row), {})).toMatchObject({
+			region: "us-gov-west-1",
+			profileArn: govProfile,
+		});
+	});
+
+	it("Builder ID signs in on us-east-1 without a Start URL or region and routes by the fixed Builder ID profile", async () => {
+		const builderProfile = "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX";
 		const { fetch, calls } = server(oidcHandler(() => json({}, 500)));
 		const row = (await loginKiroHook(controller(fetch, "2").ctrl)) as OAuthCredentials;
 		expect(calls[1]?.body).toMatchObject({ startUrl: "https://view.awsapps.com/start" });
 		expect(calls.every(call => call.url.startsWith("https://oidc.us-east-1.amazonaws.com/"))).toBe(true);
-		expect(row).toMatchObject({ region: "us-east-1", kiroOidcRegion: "us-east-1" });
-		expect(row.kiroProfileArn).toBeUndefined();
+		expect(row).toMatchObject({ region: "us-east-1", kiroOidcRegion: "us-east-1", kiroProfileArn: builderProfile });
+		expect(decodeKiroCredential(encodeKiroOAuthRow(row), {})).toMatchObject({
+			region: "us-east-1",
+			profileArn: builderProfile,
+		});
 	});
 });
 

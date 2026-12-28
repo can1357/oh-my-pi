@@ -1,12 +1,12 @@
-{{#if patchPath}}
+{% if patchPath %}
 Captured patch preserved at {{patchPath}}.
-{{/if}}
-{{#list nestedPatchPaths prefix="Captured nested patch preserved at " join=""}}
-{{this}}.
-{{/list}}
-{{#if nestedFailure}}
+{% endif %}
+{% for patchPath in nestedPatchPaths %}
+Captured nested patch preserved at {{ patchPath }}.
+{% endfor %}
+{% if nestedFailure %}
 Nested patches could not be written: {{nestedFailure}}.
-{{/if}}
-{{#if branchName}}
+{% endif %}
+{% if branchName %}
 Captured branch preserved as {{branchName}}.
-{{/if}}
+{% endif %}

@@ -579,10 +579,9 @@ function normalizeConsumeCode(result: string): string {
 	return result;
 }
 
+export type ClaudeResetConsumeAuth = ClaudeResetAuth & { credit: UsageResetCredit; redeemRequestId?: string };
 /** Spend exactly the server-selected Claude reset. Mutation requests are never retried. */
-export async function consumeClaudeResetCredit(
-	auth: ClaudeResetAuth & { credit: UsageResetCredit; redeemRequestId?: string },
-): Promise<ClaudeResetConsumeResult> {
+export async function consumeClaudeResetCredit(auth: ClaudeResetConsumeAuth): Promise<ClaudeResetConsumeResult> {
 	const program = auth.credit.program;
 	if (program !== CEDAR_PROGRAM && program !== JUNIPER_PROGRAM) {
 		return { ok: false, code: "unknown_program", status: 0 };

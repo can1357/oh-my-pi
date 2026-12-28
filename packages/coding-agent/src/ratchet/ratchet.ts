@@ -14,7 +14,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { calculateUsageCost } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost, Usage } from "@oh-my-pi/pi-catalog/types";
-import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, pathExists } from "@oh-my-pi/pi-utils";
+import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";
 
 export const RATCHET_ROOT = path.join(".omp", "ratchet");
 export const RATCHET_STAGES = ["inputs", "grader", "plan"] as const;
@@ -63,6 +64,8 @@ export interface RatchetRound {
 	test: Record<string, SplitSummary>;
 	errors: number;
 	truncated: number;
+	/** Rows lacking a required metric, when that forced a `rerun`; the re-gate must lower it. */
+	missing_metric_rows?: number;
 	at: string;
 }
 
@@ -160,16 +163,6 @@ function normalizeRepoPath(cwd: string, value: string): string {
 		throw new RatchetError(`Path must be inside the workspace: ${value}`);
 	}
 	return toPosix(relative);
-}
-
-async function pathExists(absolute: string): Promise<boolean> {
-	try {
-		await fs.stat(absolute);
-		return true;
-	} catch (err) {
-		if (isEnoent(err)) return false;
-		throw err;
-	}
 }
 
 export async function loadState(cwd: string, flow: string): Promise<RatchetState | undefined> {
@@ -291,18 +284,6 @@ export function applyPlan(state: RatchetState, options: PlanOptions): void {
 	}
 	if (options.command !== undefined) state.command = options.command;
 	if (options.prices) state.prices = { ...state.prices, ...options.prices };
-}
-
-/** Seeded PRNG (mulberry32) so a recorded seed reproduces the split. */
-function seededRandom(seed: number): () => number {
-	let value = seed >>> 0;
-	return () => {
-		value = (value + 0x6d2b79f5) >>> 0;
-		let t = value;
-		t = Math.imul(t ^ (t >>> 15), t | 1);
-		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-	};
 }
 
 /** Random train/test split stratified by primary tag; frozen once a baseline exists. */
@@ -576,14 +557,13 @@ function rowCost(state: RatchetState, lookup: PriceLookup, row: ResultRow, unpri
 	return total;
 }
 
-function rowMetrics(row: ResultRow, cost: number | undefined): Map<string, number> {
+function rowMetrics(row: ResultRow, cost: number | undefined, includeGrade = true): Map<string, number> {
 	const metrics = new Map<string, number>();
-	const truncated = row.status === "truncated";
 	for (const [key, value] of Object.entries(row)) {
 		if (key === "rep" || key === "cost_usd") continue;
 		if (typeof value === "number" && Number.isFinite(value)) metrics.set(key, value);
 	}
-	if (!truncated) {
+	if (includeGrade && row.status !== "truncated") {
 		const grade = row.grade;
 		if (typeof grade === "boolean") metrics.set("score", grade ? 1 : 0);
 		else if (typeof grade === "number" && Number.isFinite(grade)) metrics.set("score", grade);
@@ -724,6 +704,33 @@ export function renderStatusTable(state: RatchetState): string {
 	return lines.join("\n");
 }
 
+/**
+ * Candidate rows missing a target or guardrail metric the reference reports for
+ * the same slot (`cost_usd` is derived and owned by the guardrail-measurement
+ * check). Coverage is judged against the reference so a sparse grade key that
+ * only some cases define stays supported; grade keys are omitted on truncated rows.
+ */
+function missingRequiredMetrics(
+	goal: RatchetGoal,
+	rows: readonly ResultRow[],
+	costs: readonly (number | undefined)[],
+	referenceRows: readonly ResultRow[],
+): string[] {
+	const required = [...new Set([goal.target, ...goal.hold].filter(metric => metric !== "cost_usd"))];
+	if (required.length === 0) return [];
+	const referenceBySlot = new Map(referenceRows.map(row => [`${row.prompt_id}#${row.rep}`, row]));
+	const missing: string[] = [];
+	rows.forEach((row, index) => {
+		const reference = referenceBySlot.get(`${row.prompt_id}#${row.rep}`);
+		if (!reference) return;
+		const expected = rowMetrics(reference, undefined, row.status !== "truncated");
+		const metrics = rowMetrics(row, costs[index]);
+		const absent = required.filter(metric => expected.has(metric) && !metrics.has(metric));
+		if (absent.length > 0) missing.push(`${row.prompt_id}#${row.rep}: missing ${absent.join(", ")}`);
+	});
+	return missing.sort();
+}
+
 export async function gateVariant(
 	cwd: string,
 	state: RatchetState,
@@ -808,31 +815,35 @@ export async function gateVariant(
 		train[metric] = summarize(means, state.train_ids, metric);
 		test[metric] = summarize(means, state.test_ids, metric);
 	}
-	if (train[goal.target]!.n === 0 && test[goal.target]!.n === 0) {
-		throw new RatchetError(
-			`No row carries the target metric "${goal.target}". Targets are grade-dict keys, "score" for a bool/number grade, "cost_usd", or a numeric row field.`,
-		);
-	}
 	const truncated = scored.filter(row => row.status === "truncated").length;
 	if (truncated > 0) warnings.push(`${truncated} truncated rows excluded from quality means`);
 	if (data.errors.length > 0) warnings.push(`${data.errors.length} infra error rows recorded in errors.jsonl`);
 	// A guardrail with no measurement would read as "flat" and pass silently.
 	const measured = (summary: SplitSummary | undefined) => summary !== undefined && summary.n >= 2;
-	const unmeasured = goal.hold.filter(metric => !measured(train[metric]) || !measured(test[metric]));
-	if (unmeasured.length > 0) {
-		throw new RatchetError(
-			`Guardrail ${unmeasured.join(", ")} has fewer than 2 measured cases on train or test in ${variant}${unpriced.size > 0 ? " (unpriced models; add plan(prices=…))" : ""}; the gate cannot hold a guardrail it cannot measure`,
-		);
-	}
+	const requireMeasurements = () => {
+		if (train[goal.target]!.n === 0 && test[goal.target]!.n === 0) {
+			throw new RatchetError(
+				`No row carries the target metric "${goal.target}". Targets are grade-dict keys, "score" for a bool/number grade, "cost_usd", or a numeric row field.`,
+			);
+		}
+		const unmeasured = goal.hold.filter(metric => !measured(train[metric]) || !measured(test[metric]));
+		if (unmeasured.length > 0) {
+			throw new RatchetError(
+				`Guardrail ${unmeasured.join(", ")} has fewer than 2 measured cases on train or test in ${variant}${unpriced.size > 0 ? " (unpriced models; add plan(prices=…))" : ""}; the gate cannot hold a guardrail it cannot measure`,
+			);
+		}
+	};
 
 	const last = state.rounds.at(-1);
 	const rerun = last?.variant === variant && last.decision === "rerun";
 	const roundNumber = rerun ? last.round : (last?.round ?? -1) + 1;
 	const reasons: string[] = [];
 	const deltas: GateResult["deltas"] = {};
+	let missingMetricRows: number | undefined;
 	let decision: RoundDecision;
 
 	if (variant === "baseline") {
+		requireMeasurements();
 		decision = "baseline";
 		const target = test[goal.target]!;
 		if (target.half !== null) reasons.push(`test noise floor on ${goal.target}: ±${target.half.toFixed(3)}`);
@@ -860,47 +871,68 @@ export async function gateVariant(
 		const reference = state.best!.variant;
 		const referenceData = await readVariant(dir, reference);
 		const referenceRows = referenceData.rows.filter(row => known.has(row.prompt_id));
-		const referenceMeans = caseMeans(
-			referenceRows,
-			referenceRows.map(row => rowCost(state, lookup, row, new Set())),
-		);
-		for (const metric of metrics) {
-			const direction = metricDirection(goal, metric);
-			deltas[metric] = {
-				train: paired(means, referenceMeans, state.train_ids, metric, direction),
-				test: paired(means, referenceMeans, state.test_ids, metric, direction),
-			};
-		}
-		const unpaired = goal.hold.filter(metric => !measured(deltas[metric]!.train) || !measured(deltas[metric]!.test));
-		if (unpaired.length > 0) {
-			throw new RatchetError(
-				`Guardrail ${unpaired.join(", ")} has fewer than 2 cases measured in both ${variant} and ${reference} on train or test; the gate cannot compare it`,
-			);
-		}
-		const regressed = goal.hold.filter(
-			metric => deltas[metric]!.train.verdict === "down" || deltas[metric]!.test.verdict === "down",
-		);
-		const target = deltas[goal.target]!;
-		if (regressed.length > 0) {
-			decision = "revert";
-			reasons.push(`guardrail regressed vs ${reference}: ${regressed.join(", ")}`);
-		} else if (target.train.verdict === "down" || target.test.verdict === "down") {
-			decision = "revert";
-			reasons.push(`${goal.target} regressed vs ${reference}`);
-		} else if (target.train.verdict === "up" && target.test.verdict === "up") {
-			decision = "keep";
-			reasons.push(`${goal.target} improved on train and test vs ${reference}`);
-		} else if (target.train.verdict === "up") {
-			decision = "revert";
-			reasons.push(`overfit suspect: train improved but test is flat vs ${reference}`);
-		} else if (target.test.verdict === "up") {
-			decision = "rerun";
+		const missingMetrics = missingRequiredMetrics(goal, scored, costs, referenceRows);
+		if (missingMetrics.length > 0) {
+			// A missing key is usually a grader or harness fault, not a quality signal: rerun re-grades
+			// the slots without burning a plateau round or discarding a candidate. Once a re-grade fills
+			// none of them, another cannot be expected to, and the candidate stays unproven.
+			const previous = rerun ? last.missing_metric_rows : undefined;
+			const stuck = previous !== undefined && missingMetrics.length >= previous;
+			decision = stuck ? "revert" : "rerun";
+			if (!stuck) missingMetricRows = missingMetrics.length;
+			const shown = missingMetrics.slice(0, 10).join("; ");
+			const next = stuck
+				? "re-grading did not supply them, so the change cannot be shown to hold"
+				: `re-grade those slots, then gate ${variant} again`;
 			reasons.push(
-				`test improved but train did not; append reps to ${variant} and ${reference}, then gate ${variant} again`,
+				`missing required metrics on ${missingMetrics.length}/${scored.length} rows: ${shown}${missingMetrics.length > 10 ? "; …" : ""}; ${next}`,
 			);
 		} else {
-			decision = "revert";
-			reasons.push(`no change outside noise vs ${reference}`);
+			requireMeasurements();
+			const referenceMeans = caseMeans(
+				referenceRows,
+				referenceRows.map(row => rowCost(state, lookup, row, new Set())),
+			);
+			for (const metric of metrics) {
+				const direction = metricDirection(goal, metric);
+				deltas[metric] = {
+					train: paired(means, referenceMeans, state.train_ids, metric, direction),
+					test: paired(means, referenceMeans, state.test_ids, metric, direction),
+				};
+			}
+			const unpaired = goal.hold.filter(
+				metric => !measured(deltas[metric]!.train) || !measured(deltas[metric]!.test),
+			);
+			if (unpaired.length > 0) {
+				throw new RatchetError(
+					`Guardrail ${unpaired.join(", ")} has fewer than 2 cases measured in both ${variant} and ${reference} on train or test; the gate cannot compare it`,
+				);
+			}
+			const regressed = goal.hold.filter(
+				metric => deltas[metric]!.train.verdict === "down" || deltas[metric]!.test.verdict === "down",
+			);
+			const target = deltas[goal.target]!;
+			if (regressed.length > 0) {
+				decision = "revert";
+				reasons.push(`guardrail regressed vs ${reference}: ${regressed.join(", ")}`);
+			} else if (target.train.verdict === "down" || target.test.verdict === "down") {
+				decision = "revert";
+				reasons.push(`${goal.target} regressed vs ${reference}`);
+			} else if (target.train.verdict === "up" && target.test.verdict === "up") {
+				decision = "keep";
+				reasons.push(`${goal.target} improved on train and test vs ${reference}`);
+			} else if (target.train.verdict === "up") {
+				decision = "revert";
+				reasons.push(`overfit suspect: train improved but test is flat vs ${reference}`);
+			} else if (target.test.verdict === "up") {
+				decision = "rerun";
+				reasons.push(
+					`test improved but train did not; append reps to ${variant} and ${reference}, then gate ${variant} again`,
+				);
+			} else {
+				decision = "revert";
+				reasons.push(`no change outside noise vs ${reference}`);
+			}
 		}
 	}
 
@@ -914,6 +946,7 @@ export async function gateVariant(
 		test,
 		errors: data.errors.length,
 		truncated,
+		missing_metric_rows: missingMetricRows,
 		at: new Date().toISOString(),
 	};
 	if (rerun) state.rounds[state.rounds.length - 1] = round;

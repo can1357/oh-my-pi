@@ -1,90 +1,25 @@
-import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, test, vi } from "bun:test";
-import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
-import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { providerPauseReason } from "@oh-my-pi/pi-ai/registry/oauth";
+import { withEnv } from "./helpers";
+import { verifyKeyLogin } from "./helpers/uai8";
 
-const originalYoloAutoApiKey = Bun.env.YOLO_AUTO_API_KEY;
+test("resolves YOLO_AUTO_API_KEY from the environment", () =>
+	withEnv({ YOLO_AUTO_API_KEY: "yolo-env-key" }, () => expect(getEnvApiKey("yolo-auto")).toBe("yolo-env-key")));
 
-afterEach(() => {
-	if (originalYoloAutoApiKey === undefined) {
-		delete Bun.env.YOLO_AUTO_API_KEY;
-	} else {
-		Bun.env.YOLO_AUTO_API_KEY = originalYoloAutoApiKey;
-	}
-	vi.restoreAllMocks();
+/** Yolo-Auto's scheduled shutdown (`disabled … from=` in auth/yolo-auto.kdl). */
+const SHUTDOWN = Date.parse("2026-12-18T00:00:00Z");
+
+afterEach(() => setSystemTime());
+
+test.each([200, 401])("validates against /models before saving a pasted Yolo-Auto key: HTTP %d", status => {
+	setSystemTime(SHUTDOWN - 1);
+	return verifyKeyLogin("yolo-auto", "Yolo-Auto", "https://yolo-auto.com/v1/models", status);
 });
 
-describe("Yolo-Auto login wiring", () => {
-	test("resolves YOLO_AUTO_API_KEY from environment", () => {
-		Bun.env.YOLO_AUTO_API_KEY = "yolo-env-key";
-		expect(getEnvApiKey("yolo-auto")).toBe("yolo-env-key");
-	});
-
-	test("AuthStorage.oauth.login('yolo-auto') validates against /v1/models and stores the pasted key", async () => {
-		const fetchCalls: Array<{ url: string; init: RequestInit | undefined }> = [];
-		const fetchMock: FetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-			let url: string;
-			if (typeof input === "string") {
-				url = input;
-			} else if (input instanceof URL) {
-				url = input.toString();
-			} else {
-				url = input.url;
-			}
-			fetchCalls.push({ url, init });
-			if (url === "https://yolo-auto.com/v1/models") {
-				return new Response(JSON.stringify({ data: [{ id: "qwen3.8-27b" }] }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}
-			throw new Error(`unexpected fetch: ${url}`);
-		});
-
-		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
-		const storage = new AuthStorage(store);
-		await storage.credentials.reload();
-
-		await storage.oauth.login("yolo-auto", {
-			onAuth: () => {},
-			onPrompt: async () => "yolo-validated",
-			fetch: fetchMock,
-		});
-
-		const credential = await storage.credentials.get("yolo-auto");
-		expect(credential).toEqual({ type: "api_key", key: "yolo-validated", source: "login" });
-
-		const modelsCall = fetchCalls.find(call => call.url.endsWith("/v1/models"));
-		expect(modelsCall).toBeDefined();
-		const headers = new Headers(modelsCall?.init?.headers);
-		expect(headers.get("Authorization")).toBe("Bearer yolo-validated");
-
-		store.close();
-	});
-
-	test("AuthStorage.oauth.login('yolo-auto') rejects keys that fail /models validation", async () => {
-		const fetchMock: FetchImpl = vi.fn(
-			async () =>
-				new Response("Unauthorized", {
-					status: 401,
-					headers: { "Content-Type": "text/plain" },
-				}),
-		);
-
-		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
-		const storage = new AuthStorage(store);
-		await storage.credentials.reload();
-
-		await expect(
-			storage.oauth.login("yolo-auto", {
-				onAuth: () => {},
-				onPrompt: async () => "yolo-bogus",
-				fetch: fetchMock,
-			}),
-		).rejects.toThrow(/Yolo-Auto API key validation failed \(401\)/);
-
-		expect(await storage.credentials.get("yolo-auto")).toBeUndefined();
-		store.close();
-	});
+test("pauses Yolo-Auto exactly at its scheduled shutdown", () => {
+	setSystemTime(SHUTDOWN - 1);
+	expect(providerPauseReason("yolo-auto")).toBeUndefined();
+	setSystemTime(SHUTDOWN);
+	expect(providerPauseReason("yolo-auto")).toContain("shut down");
 });

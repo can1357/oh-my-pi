@@ -67,6 +67,7 @@ import type {
 	UsageReport,
 	UsageResetCreditDetail,
 } from "@oh-my-pi/pi-ai";
+import { matchesUsageAccount } from "@oh-my-pi/pi-ai/auth/usage-report";
 import type { ResetAutoRedeemMode, ResetWindow, ResetWindowModes } from "./settings";
 import { reportMatchesActiveAccount } from "../slash-commands/helpers/active-oauth-account";
 
@@ -115,13 +116,14 @@ export function resetWindowMode(modes: ResetWindowModes, window: ResetWindow | u
 /** Planner settings from a provider's `codexResets.*` or `claudeResets.*` group. */
 export function resetPlanSettings(
 	modes: ResetWindowModes,
-	cfg: { minBlockedMinutes: number; keepCredits: number; salvageHorizonHours: number },
+	cfg: { minBlockedMinutes: number; keepCredits: number; salvageHorizonHours: number; expirySalvage?: boolean },
 ): CodexResetPlanInput["settings"] {
 	return {
 		modes,
 		minBlockedMinutes: Math.max(0, cfg.minBlockedMinutes),
 		keepCredits: Math.max(0, Math.trunc(cfg.keepCredits)),
 		salvageHorizonMs: Math.max(0, cfg.salvageHorizonHours) * 3_600_000,
+		expirySalvage: cfg.expirySalvage ?? true,
 	};
 }
 
@@ -167,6 +169,8 @@ export interface CodexResetPlanInput {
 		keepCredits: number;
 		/** `expiring-credit`: broader salvage window; `<= 0` leaves only the five-minute fallback. */
 		salvageHorizonMs: number;
+		/** `expiring-credit`: `false` turns the whole rule off, five-minute fallback included. */
+		expirySalvage: boolean;
 	};
 	/** Active account (marks the preferred restore candidate); may be undefined. */
 	identity: OAuthAccountIdentity | undefined;
@@ -582,7 +586,8 @@ export function planCodexResetRedemptions(input: CodexResetPlanInput): CodexRese
 
 	// --- expiring-credit: salvage every credit that would otherwise die.
 	const salvages: CodexResetAction[] = [];
-	for (const snapshot of snapshots) {
+	if (!settings.expirySalvage) skipped.push({ accountKey: "*", rule: "expiring-credit", reason: "disabled" });
+	for (const snapshot of settings.expirySalvage ? snapshots : []) {
 		if (snapshot.accountKey === restore?.accountKey) continue; // restore already spends its soonest credit
 		const rule = "expiring-credit" as const;
 		const skip = (reason: CodexResetSkipReason) => skipped.push({ accountKey: snapshot.accountKey, rule, reason });
@@ -689,17 +694,10 @@ export function overlayLiveResetCredits(
 ): UsageReport[] | null {
 	const merged = (reports ?? []).map(report => {
 		if (report.provider !== "openai-codex") return report;
-		const status = statuses.find(s => {
-			if (s.provider !== "openai-codex") return false;
-			const statusOrg = s.orgId?.trim().toLowerCase();
-			const reportOrg =
-				typeof report.metadata?.orgId === "string" ? report.metadata.orgId.trim().toLowerCase() : undefined;
-			if (statusOrg !== reportOrg) return false;
-			if (s.accountId && typeof report.metadata?.accountId === "string") {
-				return s.accountId === report.metadata.accountId;
-			}
-			return !!s.email && s.email === report.metadata?.email;
-		});
+		// Several matching rows means the report can't be pinned to one
+		// credential; attributing it to any of them would spend the wrong reset.
+		const matches = statuses.filter(status => matchesUsageAccount(report, status));
+		const status = matches.length === 1 ? matches[0] : undefined;
 		if (!status || status.error) return { ...report, resetCredits: undefined };
 		return {
 			...report,

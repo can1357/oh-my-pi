@@ -1,669 +1,168 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/manager";
-import * as piUtils from "@oh-my-pi/pi-utils";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import type { Subprocess } from "bun";
+import {
+	mockSpawn,
+	simulateInstall,
+	usePluginEnv,
+	writeLock,
+	writeManifest,
+	writePackage,
+} from "./helpers/tcodingagen39-plugin-install";
 
-function emptyStream(): ReadableStream<Uint8Array> {
-	const body = new Response("").body;
-	if (!body) {
-		throw new Error("Failed to create empty response stream");
-	}
-	return body;
-}
+const okSource = (command: string) =>
+	`export default function(pi) { pi.registerCommand("${command}", { handler: async () => {} }); }\n`;
+const missingPeerSource =
+	'import { missing } from "missing-peer";\nexport default function(pi) { pi.registerCommand(String(missing), { handler: async () => {} }); }\n';
 
-/**
- * Mock response for the `bun pm cache` probe the manager runs before a git
- * re-install (refreshBunGitCache). Points at a nonexistent directory so the
- * cache refresh is a no-op.
- */
-function pmCacheSubprocess(tmpRoot: string, cmd: string[]): Subprocess {
-	expect(cmd).toEqual([process.execPath, "pm", "cache"]);
-	const body = new Response(path.join(tmpRoot, "no-such-bun-cache")).body;
-	if (!body) {
-		throw new Error("Failed to create response stream");
-	}
-	return {
-		pid: 3,
-		stdout: body,
-		stderr: emptyStream(),
-		exited: Promise.resolve(0),
-	} as Subprocess;
+/** `[manifest, files]` for a package whose single extension lives at dist/extension.ts. */
+function extensionPackage(
+	version: string,
+	source: string,
+	peerDependencies?: Record<string, string>,
+): [Record<string, unknown>, Record<string, string>] {
+	return [
+		{ version, peerDependencies, omp: { extensions: ["./dist/extension.ts"] } },
+		{ "dist/extension.ts": source },
+	];
 }
-
-interface PluginFixture {
-	readonly version: string;
-	readonly source: string;
-	readonly dependencyVersion?: string;
-	readonly peerDependencies?: Record<string, string>;
-}
-
-async function writePluginPackage(pluginsNodeModules: string, name: string, fixture: PluginFixture): Promise<string> {
-	const installedDir = path.join(pluginsNodeModules, name);
-	await fs.mkdir(path.join(installedDir, "dist"), { recursive: true });
-	await Bun.write(
-		path.join(installedDir, "package.json"),
-		JSON.stringify(
-			{
-				name,
-				version: fixture.version,
-				...(fixture.peerDependencies ? { peerDependencies: fixture.peerDependencies } : {}),
-				omp: { extensions: ["./dist/extension.ts"] },
-			},
-			null,
-			2,
-		),
-	);
-	await Bun.write(path.join(installedDir, "dist", "extension.ts"), fixture.source);
-	return installedDir;
-}
+const brokenPackage = (version: string) => extensionPackage(version, missingPeerSource, { "missing-peer": "^1.0.0" });
 
 describe("PluginManager.install load validation", () => {
-	let tmpRoot: string;
-	let pluginsDir: string;
-	let pluginsNodeModules: string;
-	let pluginsPkgJson: string;
+	const env = usePluginEnv();
+	const bunLock = () => path.join(env.dir, "bun.lock");
+	const pluginFile = (name: string, file: string) => Bun.file(path.join(env.nodeModules, name, file));
 
-	beforeEach(async () => {
-		tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-plugin-validation-"));
-		pluginsDir = path.join(tmpRoot, "plugins");
-		pluginsNodeModules = path.join(pluginsDir, "node_modules");
-		pluginsPkgJson = path.join(pluginsDir, "package.json");
-		await fs.mkdir(pluginsNodeModules, { recursive: true });
+	/** Asserts the manifest, package tree and plugin lock entry are back at v1.0.0 with the `marker` extension. */
+	async function expectRestored(name: string, dependencies: Record<string, string>, marker: string) {
+		expect((await Bun.file(env.pkgJson).json()).dependencies).toEqual(dependencies);
+		expect((await pluginFile(name, "package.json").json()).version).toBe("1.0.0");
+		const extension = await pluginFile(name, "dist/extension.ts").text();
+		expect(extension).toContain(marker);
+		expect(extension).not.toContain("missing-peer");
+		const lock = await Bun.file(env.lockfile).json();
+		expect(lock.plugins[name]).toEqual({ version: "1.0.0", enabledFeatures: null, enabled: true });
+	}
 
-		vi.spyOn(piUtils, "getPluginsDir").mockReturnValue(pluginsDir);
-		vi.spyOn(piUtils, "getPluginsNodeModules").mockReturnValue(pluginsNodeModules);
-		vi.spyOn(piUtils, "getPluginsPackageJson").mockReturnValue(pluginsPkgJson);
-		vi.spyOn(piUtils, "getPluginsLockfile").mockReturnValue(path.join(tmpRoot, "omp-plugins.lock.json"));
-		vi.spyOn(piUtils, "getProjectDir").mockReturnValue(tmpRoot);
-		vi.spyOn(piUtils, "getProjectPluginOverridesPath").mockReturnValue(path.join(tmpRoot, "plugin-overrides.json"));
-	});
+	// #11634: bun caches the registry packument per its Cache-Control TTL, so the npm
+	// branch must pass `--no-cache` for new versions to resolve; the spec, including
+	// a version pin or npm: protocol, must survive unchanged.
+	test.each([
+		["npm:pi-figma-remote-auth", "pi-figma-remote-auth"],
+		["welcome-plugin@0.1.9", "welcome-plugin"],
+	])("installs %s with --no-cache under the resolved name %s", async (spec, name) => {
+		const calls = mockSpawn(env, () =>
+			simulateInstall(env, name, spec, ...extensionPackage("1.2.3", okSource("ok"))),
+		);
 
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		await removeWithRetries(tmpRoot);
-	});
+		const result = await new PluginManager(env.root).install(spec);
 
-	test("installs npm protocol specs with the resolved package name", async () => {
-		vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
-			expect(cmd).toEqual([process.execPath, "install", "--no-cache", "npm:pi-figma-remote-auth"]);
-
-			const prepare = (async () => {
-				await Bun.write(
-					pluginsPkgJson,
-					JSON.stringify(
-						{
-							name: "omp-plugins",
-							private: true,
-							dependencies: { "pi-figma-remote-auth": "npm:pi-figma-remote-auth" },
-						},
-						null,
-						2,
-					),
-				);
-				await writePluginPackage(pluginsNodeModules, "pi-figma-remote-auth", {
-					version: "1.2.3",
-					source:
-						'export default function(pi) { pi.registerCommand("figma-auth", { handler: async () => {} }); }\n',
-				});
-			})();
-
-			return {
-				pid: 1,
-				stdout: emptyStream(),
-				stderr: emptyStream(),
-				exited: prepare.then(() => 0),
-			} as Subprocess;
-		}) as typeof Bun.spawn);
-
-		const result = await new PluginManager(tmpRoot).install("npm:pi-figma-remote-auth");
-
-		expect(result.name).toBe("pi-figma-remote-auth");
-		expect(result.version).toBe("1.2.3");
-		expect(result.path).toBe(path.join(pluginsNodeModules, "pi-figma-remote-auth"));
-	});
-
-	// #11634: bun caches the registry packument per its Cache-Control TTL, so a
-	// plain `bun install <name>` kept re-resolving a stale version after a new one
-	// was published (and `install <name>@<newVersion>` failed to resolve). The npm
-	// branch must pass `--no-cache` so the manifest is re-fetched; the exact spec —
-	// including a version pin — must survive unchanged.
-	test("bypasses bun's manifest cache for npm installs so new versions resolve", async () => {
-		let recordedCmd: string[] | undefined;
-		vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
-			recordedCmd = cmd;
-			const prepare = (async () => {
-				await Bun.write(
-					pluginsPkgJson,
-					JSON.stringify(
-						{ name: "omp-plugins", private: true, dependencies: { "welcome-plugin": "0.1.9" } },
-						null,
-						2,
-					),
-				);
-				await writePluginPackage(pluginsNodeModules, "welcome-plugin", {
-					version: "0.1.9",
-					source: "export default function() {}\n",
-				});
-			})();
-			return {
-				pid: 1,
-				stdout: emptyStream(),
-				stderr: emptyStream(),
-				exited: prepare.then(() => 0),
-			} as Subprocess;
-		}) as typeof Bun.spawn);
-
-		const result = await new PluginManager(tmpRoot).install("welcome-plugin@0.1.9");
-
-		expect(recordedCmd).toEqual([process.execPath, "install", "--no-cache", "welcome-plugin@0.1.9"]);
-		expect(result.version).toBe("0.1.9");
+		expect(calls).toEqual([[process.execPath, "install", "--no-cache", spec]]);
+		expect(result).toMatchObject({ name, version: "1.2.3", path: path.join(env.nodeModules, name) });
 	});
 
 	test("forces bun to replace an existing scoped npm plugin", async () => {
 		const name = "@scope/plugin";
-		await writePluginPackage(pluginsNodeModules, name, {
-			version: "1.0.3",
-			source: 'export default function(pi) { pi.registerCommand("scoped", { handler: async () => {} }); }\n',
+		await writePackage(env, name, ...extensionPackage("1.0.3", okSource("scoped")));
+		await writeManifest(env, { [name]: "^1.0.3" });
+		let cwd: string | undefined;
+		// The manager prunes the stale edge first; bun writes the resolved edge back.
+		const calls = mockSpawn(env, (_cmd, spawnCwd) => {
+			cwd = spawnCwd;
+			return writeManifest(env, { [name]: "^1.0.3" });
 		});
-		const packageJson = JSON.stringify({
-			name: "omp-plugins",
-			private: true,
-			dependencies: { [name]: "^1.0.3" },
-		});
-		await Bun.write(pluginsPkgJson, packageJson);
-		let recordedCmd: string[] | undefined;
-		let recordedCwd: string | undefined;
-		vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[], options?: { cwd?: string }) => {
-			recordedCmd = cmd;
-			recordedCwd = options?.cwd;
-			// Faithful `bun install <pkg>` semantics: the manager prunes the stale
-			// edge first, and bun writes the resolved edge back on success.
-			const prepare = (async () => {
-				const current = (await Bun.file(pluginsPkgJson).json()) as {
-					dependencies?: Record<string, string>;
-				};
-				await Bun.write(
-					pluginsPkgJson,
-					JSON.stringify({ ...current, dependencies: { ...current.dependencies, [name]: "^1.0.3" } }, null, 2),
-				);
-			})();
-			return {
-				pid: 1,
-				stdout: emptyStream(),
-				stderr: emptyStream(),
-				exited: prepare.then(() => 0),
-			} as Subprocess;
-		}) as typeof Bun.spawn);
 
-		const result = await new PluginManager(tmpRoot).install(name, { force: true });
-		expect(recordedCmd).toEqual([process.execPath, "install", "--no-cache", "--force", name]);
-		expect(recordedCwd).toBe(pluginsDir);
+		const result = await new PluginManager(env.root).install(name, { force: true });
 
+		expect(calls).toEqual([[process.execPath, "install", "--no-cache", "--force", name]]);
+		expect(cwd).toBe(env.dir);
 		expect(result.version).toBe("1.0.3");
-		expect((await Bun.file(pluginsPkgJson).json()).dependencies).toEqual({ [name]: "^1.0.3" });
+		expect((await Bun.file(env.pkgJson).json()).dependencies).toEqual({ [name]: "^1.0.3" });
 	});
 
-	test("rejects and rolls back an install when the extension factory throws", async () => {
-		vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
-			expect(cmd).toEqual([process.execPath, "install", "--no-cache", "factory-failure-plugin"]);
-
-			const prepare = (async () => {
-				await Bun.write(
-					pluginsPkgJson,
-					JSON.stringify(
-						{
-							name: "omp-plugins",
-							private: true,
-							dependencies: { "factory-failure-plugin": "1.0.0" },
-						},
-						null,
-						2,
-					),
-				);
-				await writePluginPackage(pluginsNodeModules, "factory-failure-plugin", {
-					version: "1.0.0",
-					source: 'export default function() { throw new Error("factory-time failure"); }\n',
-				});
-			})();
-
-			return {
-				pid: 1,
-				stdout: emptyStream(),
-				stderr: emptyStream(),
-				exited: prepare.then(() => 0),
-			} as Subprocess;
-		}) as typeof Bun.spawn);
-
-		await expect(new PluginManager(tmpRoot).install("factory-failure-plugin")).rejects.toThrow(
+	test.each([
+		[
+			"the extension factory throws",
+			...extensionPackage("1.0.0", 'export default function() { throw new Error("factory-time failure"); }\n'),
 			/factory-time failure/,
-		);
+		],
+		["the extension cannot resolve its dependencies", ...brokenPackage("1.0.0"), /missing-peer/],
+		[
+			"the manifest declares a missing extension entry",
+			{ version: "1.0.0", omp: { extensions: ["./dist/valid.ts", "./dist/missing.ts"] } },
+			{ "dist/valid.ts": okSource("valid-ext") },
+			/dist\/missing\.ts/,
+		],
+	] as const)(
+		"rolls back a first install when %s, removing the new bun.lock",
+		async (_label, manifest, files, error) => {
+			mockSpawn(env, async () => {
+				await Bun.write(bunLock(), '# bun.lock\n"bad-plugin": "1.0.0"\n');
+				await simulateInstall(env, "bad-plugin", "1.0.0", manifest, files);
+			});
 
-		const pluginsPackage = await Bun.file(pluginsPkgJson).json();
-		expect(pluginsPackage.dependencies ?? {}).toEqual({});
-		expect(await Bun.file(path.join(pluginsNodeModules, "factory-failure-plugin", "package.json")).exists()).toBe(
-			false,
-		);
+			await expect(new PluginManager(env.root).install("bad-plugin")).rejects.toThrow(error);
+
+			expect((await Bun.file(env.pkgJson).json()).dependencies ?? {}).toEqual({});
+			expect(await pluginFile("bad-plugin", "package.json").exists()).toBe(false);
+			expect(await Bun.file(env.lockfile).exists()).toBe(false);
+			expect(await Bun.file(bunLock()).exists()).toBe(false);
+		},
+	);
+
+	test("restores the previous package tree when an npm reinstall fails validation", async () => {
+		await writeManifest(env, { "broken-plugin": "1.0.0" });
+		await writeLock(env, "broken-plugin", "1.0.0");
+		await writePackage(env, "broken-plugin", ...extensionPackage("1.0.0", okSource("old-ok")));
+		mockSpawn(env, () => simulateInstall(env, "broken-plugin", "2.0.0", ...brokenPackage("2.0.0")));
+
+		await expect(new PluginManager(env.root).install("broken-plugin")).rejects.toThrow(/missing-peer/);
+
+		await expectRestored("broken-plugin", { "broken-plugin": "1.0.0" }, "old-ok");
 	});
 
-	test("rejects an install whose extension entry cannot resolve its dependencies", async () => {
-		vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
-			expect(cmd).toEqual([process.execPath, "install", "--no-cache", "broken-plugin"]);
-
-			const prepare = (async () => {
-				await Bun.write(
-					pluginsPkgJson,
-					JSON.stringify(
-						{ name: "omp-plugins", private: true, dependencies: { "broken-plugin": "1.0.0" } },
-						null,
-						2,
-					),
-				);
-				await writePluginPackage(pluginsNodeModules, "broken-plugin", {
-					version: "1.0.0",
-					peerDependencies: { "missing-peer": "^1.0.0" },
-					source:
-						'import { missing } from "missing-peer";\nexport default function(pi) { pi.registerCommand(String(missing), { handler: async () => {} }); }\n',
-				});
-			})();
-
-			return {
-				pid: 1,
-				stdout: emptyStream(),
-				stderr: emptyStream(),
-				exited: prepare.then(() => 0),
-			} as Subprocess;
-		}) as typeof Bun.spawn);
-
-		await expect(new PluginManager(tmpRoot).install("broken-plugin")).rejects.toThrow(/missing-peer/);
-
-		const pluginsPackage = await Bun.file(pluginsPkgJson).json();
-		expect(pluginsPackage.dependencies ?? {}).toEqual({});
-		expect(await Bun.file(path.join(pluginsNodeModules, "broken-plugin", "package.json")).exists()).toBe(false);
-		expect(await Bun.file(path.join(tmpRoot, "omp-plugins.lock.json")).exists()).toBe(false);
-	});
-
-	test("restores the previous package tree when reinstall validation fails", async () => {
-		await Bun.write(
-			pluginsPkgJson,
-			JSON.stringify({ name: "omp-plugins", private: true, dependencies: { "broken-plugin": "1.0.0" } }, null, 2),
-		);
-		await Bun.write(
-			path.join(tmpRoot, "omp-plugins.lock.json"),
-			JSON.stringify(
-				{ plugins: { "broken-plugin": { version: "1.0.0", enabledFeatures: null, enabled: true } }, settings: {} },
-				null,
-				2,
-			),
-		);
-		await writePluginPackage(pluginsNodeModules, "broken-plugin", {
-			version: "1.0.0",
-			source: 'export default function(pi) { pi.registerCommand("old-ok", { handler: async () => {} }); }\n',
-		});
-
-		vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
-			expect(cmd).toEqual([process.execPath, "install", "--no-cache", "broken-plugin"]);
-
-			const prepare = (async () => {
-				await Bun.write(
-					pluginsPkgJson,
-					JSON.stringify(
-						{ name: "omp-plugins", private: true, dependencies: { "broken-plugin": "2.0.0" } },
-						null,
-						2,
-					),
-				);
-				await writePluginPackage(pluginsNodeModules, "broken-plugin", {
-					version: "2.0.0",
-					peerDependencies: { "missing-peer": "^1.0.0" },
-					source:
-						'import { missing } from "missing-peer";\nexport default function(pi) { pi.registerCommand(String(missing), { handler: async () => {} }); }\n',
-				});
-			})();
-
-			return {
-				pid: 1,
-				stdout: emptyStream(),
-				stderr: emptyStream(),
-				exited: prepare.then(() => 0),
-			} as Subprocess;
-		}) as typeof Bun.spawn);
-
-		await expect(new PluginManager(tmpRoot).install("broken-plugin")).rejects.toThrow(/missing-peer/);
-
-		const pluginsPackage = await Bun.file(pluginsPkgJson).json();
-		expect(pluginsPackage.dependencies).toEqual({ "broken-plugin": "1.0.0" });
-		const restoredPackage = await Bun.file(path.join(pluginsNodeModules, "broken-plugin", "package.json")).json();
-		expect(restoredPackage.version).toBe("1.0.0");
-		const restoredExtension = await Bun.file(
-			path.join(pluginsNodeModules, "broken-plugin", "dist", "extension.ts"),
-		).text();
-		expect(restoredExtension).toContain("old-ok");
-		expect(restoredExtension).not.toContain("missing-peer");
-		const lock = await Bun.file(path.join(tmpRoot, "omp-plugins.lock.json")).json();
-		expect(lock.plugins["broken-plugin"]).toEqual({ version: "1.0.0", enabledFeatures: null, enabled: true });
-	});
-
-	test("restores the previous git plugin tree when reinstalling a different ref fails validation", async () => {
-		await Bun.write(
-			pluginsPkgJson,
-			JSON.stringify(
-				{ name: "omp-plugins", private: true, dependencies: { "git-plugin": "github:org/plugin#v1" } },
-				null,
-				2,
-			),
-		);
-		await Bun.write(
-			path.join(tmpRoot, "omp-plugins.lock.json"),
-			JSON.stringify(
-				{ plugins: { "git-plugin": { version: "1.0.0", enabledFeatures: null, enabled: true } }, settings: {} },
-				null,
-				2,
-			),
-		);
-		await writePluginPackage(pluginsNodeModules, "git-plugin", {
-			version: "1.0.0",
-			source: 'export default function(pi) { pi.registerCommand("git-old-ok", { handler: async () => {} }); }\n',
-		});
-
-		vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
+	test("restores the git plugin tree and original bun.lock pin when a different-ref reinstall fails (#3069)", async () => {
+		await writeManifest(env, { "git-plugin": "github:org/plugin#v1" });
+		const originalLock = '# bun.lock\n"git-plugin": "github:org/plugin#sha-v1"\n';
+		await Bun.write(bunLock(), originalLock);
+		await writeLock(env, "git-plugin", "1.0.0");
+		await writePackage(env, "git-plugin", ...extensionPackage("1.0.0", okSource("git-old-ok")));
+		// Both `bun install` and the follow-up `bun update` rewrite the pin before validation.
+		const calls = mockSpawn(env, async cmd => {
+			await Bun.write(bunLock(), `# bun.lock\n"git-plugin": "github:org/plugin#sha-${cmd[1]}"\n`);
 			if (cmd[1] === "install") {
-				expect(cmd).toEqual([process.execPath, "install", "github:org/plugin#v2"]);
-
-				const prepare = (async () => {
-					await Bun.write(
-						pluginsPkgJson,
-						JSON.stringify(
-							{ name: "omp-plugins", private: true, dependencies: { "git-plugin": "github:org/plugin#v2" } },
-							null,
-							2,
-						),
-					);
-					await writePluginPackage(pluginsNodeModules, "git-plugin", {
-						version: "2.0.0",
-						peerDependencies: { "missing-peer": "^1.0.0" },
-						source:
-							'import { missing } from "missing-peer";\nexport default function(pi) { pi.registerCommand(String(missing), { handler: async () => {} }); }\n',
-					});
-				})();
-
-				return {
-					pid: 1,
-					stdout: emptyStream(),
-					stderr: emptyStream(),
-					exited: prepare.then(() => 0),
-				} as Subprocess;
+				await simulateInstall(env, "git-plugin", "github:org/plugin#v2", ...brokenPackage("2.0.0"));
 			}
-			if (cmd[1] === "pm") return pmCacheSubprocess(tmpRoot, cmd);
-			// The manager follows a git re-install with `bun update <name>` to refresh
-			// the lockfile pin (#3063). The mock treats it as a no-op exit-0 — the
-			// on-disk state already reflects the v2 install above.
-			expect(cmd).toEqual([process.execPath, "update", "git-plugin"]);
-			return {
-				pid: 2,
-				stdout: emptyStream(),
-				stderr: emptyStream(),
-				exited: Promise.resolve(0),
-			} as Subprocess;
-		}) as typeof Bun.spawn);
-
-		await expect(new PluginManager(tmpRoot).install("github:org/plugin#v2")).rejects.toThrow(/missing-peer/);
-
-		const pluginsPackage = await Bun.file(pluginsPkgJson).json();
-		expect(pluginsPackage.dependencies).toEqual({ "git-plugin": "github:org/plugin#v1" });
-		const restoredPackage = await Bun.file(path.join(pluginsNodeModules, "git-plugin", "package.json")).json();
-		expect(restoredPackage.version).toBe("1.0.0");
-		const restoredExtension = await Bun.file(
-			path.join(pluginsNodeModules, "git-plugin", "dist", "extension.ts"),
-		).text();
-		expect(restoredExtension).toContain("git-old-ok");
-		expect(restoredExtension).not.toContain("missing-peer");
-		const lock = await Bun.file(path.join(tmpRoot, "omp-plugins.lock.json")).json();
-		expect(lock.plugins["git-plugin"]).toEqual({ version: "1.0.0", enabledFeatures: null, enabled: true });
-	});
-
-	test("rejects an install whose manifest declares a missing extension entry", async () => {
-		vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
-			expect(cmd).toEqual([process.execPath, "install", "--no-cache", "partial-plugin"]);
-
-			const prepare = (async () => {
-				await Bun.write(
-					pluginsPkgJson,
-					JSON.stringify(
-						{ name: "omp-plugins", private: true, dependencies: { "partial-plugin": "1.0.0" } },
-						null,
-						2,
-					),
-				);
-				const installedDir = path.join(pluginsNodeModules, "partial-plugin");
-				await fs.mkdir(path.join(installedDir, "dist"), { recursive: true });
-				await Bun.write(
-					path.join(installedDir, "package.json"),
-					JSON.stringify(
-						{
-							name: "partial-plugin",
-							version: "1.0.0",
-							omp: { extensions: ["./dist/valid.ts", "./dist/missing.ts"] },
-						},
-						null,
-						2,
-					),
-				);
-				await Bun.write(
-					path.join(installedDir, "dist", "valid.ts"),
-					'export default function(pi) { pi.registerCommand("valid-ext", { handler: async () => {} }); }\n',
-				);
-			})();
-
-			return {
-				pid: 1,
-				stdout: emptyStream(),
-				stderr: emptyStream(),
-				exited: prepare.then(() => 0),
-			} as Subprocess;
-		}) as typeof Bun.spawn);
-
-		await expect(new PluginManager(tmpRoot).install("partial-plugin")).rejects.toThrow(/dist\/missing\.ts/);
-
-		const pluginsPackage = await Bun.file(pluginsPkgJson).json();
-		expect(pluginsPackage.dependencies ?? {}).toEqual({});
-		expect(await Bun.file(path.join(pluginsNodeModules, "partial-plugin", "package.json")).exists()).toBe(false);
-		expect(await Bun.file(path.join(tmpRoot, "omp-plugins.lock.json")).exists()).toBe(false);
-	});
-
-	test("restores bun.lock when a git reinstall fails validation (#3069 follow-up)", async () => {
-		// Pre-existing valid v1 install plus a populated bun.lock pinning the
-		// original commit. The mock simulates `bun install` rewriting the lock
-		// to a new pin, then `bun update` rewriting it to a NEWER pin (the case
-		// the reviewer flagged: bun update mutates bun.lock before validation).
-		// Extension validation then fails and the rollback must restore the
-		// ORIGINAL pin — not the install-time pin, not the update-time pin.
-		await Bun.write(
-			pluginsPkgJson,
-			JSON.stringify(
-				{ name: "omp-plugins", private: true, dependencies: { "git-plugin": "github:org/plugin#v1" } },
-				null,
-				2,
-			),
-		);
-		const bunLockPath = path.join(pluginsDir, "bun.lock");
-		const ORIGINAL_LOCK = '# bun.lock\n"git-plugin": "github:org/plugin#sha-v1"\n';
-		await Bun.write(bunLockPath, ORIGINAL_LOCK);
-		await Bun.write(
-			path.join(tmpRoot, "omp-plugins.lock.json"),
-			JSON.stringify(
-				{ plugins: { "git-plugin": { version: "1.0.0", enabledFeatures: null, enabled: true } }, settings: {} },
-				null,
-				2,
-			),
-		);
-		await writePluginPackage(pluginsNodeModules, "git-plugin", {
-			version: "1.0.0",
-			source: 'export default function(pi) { pi.registerCommand("git-old-ok", { handler: async () => {} }); }\n',
 		});
 
-		vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
-			if (cmd[1] === "install") {
-				const prepare = (async () => {
-					// bun install rewrites the lockfile to a stale-but-different pin
-					// and stages the broken v2 tree.
-					await Bun.write(bunLockPath, '# bun.lock\n"git-plugin": "github:org/plugin#sha-install"\n');
-					await Bun.write(
-						pluginsPkgJson,
-						JSON.stringify(
-							{ name: "omp-plugins", private: true, dependencies: { "git-plugin": "github:org/plugin" } },
-							null,
-							2,
-						),
-					);
-					await writePluginPackage(pluginsNodeModules, "git-plugin", {
-						version: "2.0.0",
-						peerDependencies: { "missing-peer": "^1.0.0" },
-						source:
-							'import { missing } from "missing-peer";\nexport default function(pi) { pi.registerCommand(String(missing), { handler: async () => {} }); }\n',
-					});
-				})();
-				return {
-					pid: 1,
-					stdout: emptyStream(),
-					stderr: emptyStream(),
-					exited: prepare.then(() => 0),
-				} as Subprocess;
-			}
-			if (cmd[1] === "pm") return pmCacheSubprocess(tmpRoot, cmd);
-			expect(cmd).toEqual([process.execPath, "update", "git-plugin"]);
-			const prepare = (async () => {
-				// bun update re-resolves the ref and rewrites the lockfile pin
-				// AGAIN. Without bun.lock snapshotting this pin would survive
-				// the validation failure below.
-				await Bun.write(bunLockPath, '# bun.lock\n"git-plugin": "github:org/plugin#sha-update"\n');
-			})();
-			return {
-				pid: 2,
-				stdout: emptyStream(),
-				stderr: emptyStream(),
-				exited: prepare.then(() => 0),
-			} as Subprocess;
-		}) as typeof Bun.spawn);
+		await expect(new PluginManager(env.root).install("github:org/plugin#v2")).rejects.toThrow(/missing-peer/);
 
-		await expect(new PluginManager(tmpRoot).install("github:org/plugin")).rejects.toThrow(/missing-peer/);
-
-		expect(await Bun.file(bunLockPath).text()).toBe(ORIGINAL_LOCK);
-		const pluginsPackage = await Bun.file(pluginsPkgJson).json();
-		expect(pluginsPackage.dependencies).toEqual({ "git-plugin": "github:org/plugin#v1" });
-		const restoredPackage = await Bun.file(path.join(pluginsNodeModules, "git-plugin", "package.json")).json();
-		expect(restoredPackage.version).toBe("1.0.0");
-	});
-
-	test("removes bun.lock on rollback when it did not exist before install", async () => {
-		// First-time install of a broken plugin: bun install creates bun.lock,
-		// extension validation fails, rollback must remove the newly-created
-		// lockfile so the next install starts clean.
-		const bunLockPath = path.join(pluginsDir, "bun.lock");
-		expect(await Bun.file(bunLockPath).exists()).toBe(false);
-
-		vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
-			expect(cmd).toEqual([process.execPath, "install", "--no-cache", "broken-plugin"]);
-			const prepare = (async () => {
-				await Bun.write(bunLockPath, '# bun.lock\n"broken-plugin": "1.0.0"\n');
-				await Bun.write(
-					pluginsPkgJson,
-					JSON.stringify(
-						{ name: "omp-plugins", private: true, dependencies: { "broken-plugin": "1.0.0" } },
-						null,
-						2,
-					),
-				);
-				await writePluginPackage(pluginsNodeModules, "broken-plugin", {
-					version: "1.0.0",
-					peerDependencies: { "missing-peer": "^1.0.0" },
-					source:
-						'import { missing } from "missing-peer";\nexport default function(pi) { pi.registerCommand(String(missing), { handler: async () => {} }); }\n',
-				});
-			})();
-			return {
-				pid: 1,
-				stdout: emptyStream(),
-				stderr: emptyStream(),
-				exited: prepare.then(() => 0),
-			} as Subprocess;
-		}) as typeof Bun.spawn);
-
-		await expect(new PluginManager(tmpRoot).install("broken-plugin")).rejects.toThrow(/missing-peer/);
-
-		expect(await Bun.file(bunLockPath).exists()).toBe(false);
+		expect(calls).toEqual([
+			[process.execPath, "install", "github:org/plugin#v2"],
+			[process.execPath, "pm", "cache"],
+			[process.execPath, "update", "git-plugin"],
+		]);
+		expect(await Bun.file(bunLock()).text()).toBe(originalLock);
+		await expectRestored("git-plugin", { "git-plugin": "github:org/plugin#v1" }, "git-old-ok");
 	});
 
 	test("rolls back when an unknown feature is requested after a git reinstall", async () => {
-		// Feature validation lives between bun install/update and extension
-		// validation. Pre-#3069-followup it threw outside the rollback block,
-		// so an unknown feature would leave the rejected commit + lockfile pin
-		// in place. Now it must roll back everything.
-		await Bun.write(
-			pluginsPkgJson,
-			JSON.stringify(
-				{ name: "omp-plugins", private: true, dependencies: { "git-plugin": "github:org/plugin" } },
-				null,
-				2,
-			),
+		// Feature validation runs between bun install/update and extension validation.
+		await writeManifest(env, { "git-plugin": "github:org/plugin" });
+		const originalLock = '# bun.lock\n"git-plugin": "github:org/plugin#sha-v1"\n';
+		await Bun.write(bunLock(), originalLock);
+		const [manifest, files] = extensionPackage("1.0.0", okSource("git-old-ok"));
+		await writePackage(
+			env,
+			"git-plugin",
+			{ ...manifest, omp: { extensions: ["./dist/extension.ts"], features: { keep: { description: "keep me" } } } },
+			files,
 		);
-		const bunLockPath = path.join(pluginsDir, "bun.lock");
-		const ORIGINAL_LOCK = '# bun.lock\n"git-plugin": "github:org/plugin#sha-v1"\n';
-		await Bun.write(bunLockPath, ORIGINAL_LOCK);
-		await writePluginPackage(pluginsNodeModules, "git-plugin", {
-			version: "1.0.0",
-			source: 'export default function(pi) { pi.registerCommand("git-old-ok", { handler: async () => {} }); }\n',
-		});
-		// The seeded manifest declares one feature `keep`; user will request
-		// the unknown feature `ghost` instead.
-		await Bun.write(
-			path.join(pluginsNodeModules, "git-plugin", "package.json"),
-			JSON.stringify(
-				{
-					name: "git-plugin",
-					version: "1.0.0",
-					omp: {
-						extensions: ["./dist/extension.ts"],
-						features: { keep: { description: "keep me" } },
-					},
-				},
-				null,
-				2,
-			),
-		);
+		mockSpawn(env, cmd => Bun.write(bunLock(), `# bun.lock\n"git-plugin": "github:org/plugin#sha-${cmd[1]}"\n`));
 
-		vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
-			if (cmd[1] === "install") {
-				const prepare = (async () => {
-					await Bun.write(bunLockPath, '# bun.lock\n"git-plugin": "github:org/plugin#sha-install"\n');
-				})();
-				return {
-					pid: 1,
-					stdout: emptyStream(),
-					stderr: emptyStream(),
-					exited: prepare.then(() => 0),
-				} as Subprocess;
-			}
-			if (cmd[1] === "pm") return pmCacheSubprocess(tmpRoot, cmd);
-			expect(cmd).toEqual([process.execPath, "update", "git-plugin"]);
-			const prepare = (async () => {
-				await Bun.write(bunLockPath, '# bun.lock\n"git-plugin": "github:org/plugin#sha-update"\n');
-			})();
-			return {
-				pid: 2,
-				stdout: emptyStream(),
-				stderr: emptyStream(),
-				exited: prepare.then(() => 0),
-			} as Subprocess;
-		}) as typeof Bun.spawn);
+		await expect(new PluginManager(env.root).install("github:org/plugin[ghost]")).rejects.toThrow(/Unknown feature/);
 
-		await expect(new PluginManager(tmpRoot).install("github:org/plugin[ghost]")).rejects.toThrow(/Unknown feature/);
-
-		expect(await Bun.file(bunLockPath).text()).toBe(ORIGINAL_LOCK);
-		const pluginsPackage = await Bun.file(pluginsPkgJson).json();
-		expect(pluginsPackage.dependencies).toEqual({ "git-plugin": "github:org/plugin" });
+		expect(await Bun.file(bunLock()).text()).toBe(originalLock);
+		expect((await Bun.file(env.pkgJson).json()).dependencies).toEqual({ "git-plugin": "github:org/plugin" });
 	});
 });

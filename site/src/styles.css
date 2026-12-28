@@ -1,0 +1,401 @@
+@import "tailwindcss";
+
+/* ---------- design tokens ----------
+   Chassis follows Stencil discipline: pure black, square corners, hairline
+   rules, mono microlabels. Product color stays omp's own — magenta lead,
+   cyan reply — so the pi mark keeps its gradient. */
+@theme {
+	--font-display: "Geist", ui-sans-serif, system-ui, sans-serif;
+	--font-sans: "Geist", ui-sans-serif, system-ui, sans-serif;
+	--font-mono: "JetBrains Mono", ui-monospace, monospace;
+	--font-brand: "Geist", ui-sans-serif, system-ui, sans-serif;
+
+	/* pure-black chassis: page #000, surfaces step up in near-neutral grays */
+	--color-ink-0: #000000;
+	--color-ink-1: #0a0a0c;
+	--color-ink-2: #121216;
+	--color-ink-3: #1a1a20;
+	--color-ink-4: oklch(0.36 0.008 280);
+	--color-ink-5: oklch(0.5 0.008 280);
+	--color-ink-6: oklch(0.66 0.006 280);
+	--color-ink-7: oklch(0.82 0.005 280);
+	--color-ink-8: oklch(0.93 0.004 280);
+	--color-ink-9: oklch(0.97 0 0);
+
+	/* omp product color: magenta lead, cyan reply */
+	--color-magenta: oklch(0.7 0.24 340);
+	--color-magenta-soft: oklch(0.78 0.16 340);
+	--color-cyan: oklch(0.81 0.14 200);
+	--color-cyan-soft: oklch(0.88 0.08 200);
+	--color-iris: oklch(0.62 0.21 295);
+
+	/* signal */
+	--color-success: oklch(0.78 0.16 150);
+	--color-warn: oklch(0.82 0.16 90);
+}
+
+/* ---------- base ---------- */
+@layer base {
+	:root {
+		color-scheme: dark;
+		--bg: var(--color-ink-0);
+		--bg-elev: var(--color-ink-1);
+		--fg: var(--color-ink-9);
+		--fg-dim: var(--color-ink-7);
+		--fg-faint: var(--color-ink-5);
+		--rule: oklch(1 0 0 / 0.08);
+		--rule-strong: oklch(1 0 0 / 0.14);
+		--accent: var(--color-magenta);
+		--accent-2: var(--color-cyan);
+		--selection: oklch(0.7 0.24 340 / 0.32);
+	}
+
+	html {
+		background: var(--bg);
+		color: var(--fg);
+		font-family: var(--font-sans);
+		-webkit-font-smoothing: antialiased;
+		text-rendering: optimizeLegibility;
+		font-feature-settings: "ss01", "ss02", "cv11";
+	}
+	body {
+		margin: 0;
+		overflow-x: clip;
+		/* page grain: 2px checker at 3% white over pure black */
+		background:
+			conic-gradient(
+					oklch(1 0 0 / 0.03) 90deg,
+					transparent 90deg 180deg,
+					oklch(1 0 0 / 0.03) 180deg 270deg,
+					transparent 270deg
+				)
+				0 0 / 2px 2px,
+			var(--bg);
+	}
+	::selection {
+		background: var(--selection);
+		color: var(--fg);
+	}
+	:focus-visible {
+		outline: 2px solid var(--accent-2);
+		outline-offset: 3px;
+	}
+	.skip-link {
+		position: absolute;
+		left: -9999px;
+		top: 1rem;
+		background: var(--accent);
+		color: var(--bg);
+		padding: 0.5rem 1rem;
+		font-weight: 600;
+	}
+	.skip-link:focus-visible {
+		left: 1rem;
+		z-index: 999;
+	}
+	hr {
+		border: 0;
+		border-top: 1px solid var(--rule);
+	}
+}
+
+/* ---------- typography helpers ---------- */
+@utility display {
+	font-family: var(--font-display);
+	font-feature-settings: "ss01";
+	letter-spacing: -0.03em;
+	text-wrap: balance;
+}
+@utility mono-fig {
+	font-variant-numeric: tabular-nums;
+}
+@utility hairline {
+	border-color: var(--rule);
+}
+/* omp² eyebrow: a brief sunray crosses the label, then it dims again.
+   Rest state is dim cyan; a bright band sweeps through once per cycle. */
+@utility sunray {
+	--ray-dim: color-mix(in oklch, var(--accent-2) 42%, transparent);
+	--ray-lit: var(--color-ink-9);
+	background: linear-gradient(105deg, var(--ray-dim) 38%, var(--ray-lit) 50%, var(--ray-dim) 62%);
+	background-size: 320% 100%;
+	background-position: 100% 0;
+	background-clip: text;
+	color: transparent;
+}
+@media (prefers-reduced-motion: no-preference) {
+	.sunray {
+		animation: sunray-sweep 9s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+	}
+}
+@keyframes sunray-sweep {
+	0% {
+		background-position: 100% 0;
+		text-shadow: none;
+	}
+	8% {
+		text-shadow: 0 0 16px color-mix(in oklch, var(--accent-2) 65%, transparent);
+	}
+	18%,
+	100% {
+		background-position: 0% 0;
+		text-shadow: none;
+	}
+}
+/* works-with marquee: two identical logo rows drift left through an
+   edge-fade mask; hover pauses, reduced motion holds the track still. */
+.marquee {
+	mask-image: linear-gradient(to right, transparent, black 10%, black 90%, transparent);
+}
+/* full-color overlay track: visible only through a soft center window, so
+   marks saturate mid-strip and return to gray toward the edges */
+.marquee-color {
+	mask-image: linear-gradient(to right, transparent 22%, black 46%, black 54%, transparent 78%);
+}
+@media (prefers-reduced-motion: no-preference) {
+	.marquee-track {
+		animation: marquee-drift 60s linear infinite;
+	}
+	.marquee:hover .marquee-track {
+		animation-play-state: paused;
+	}
+}
+@keyframes marquee-drift {
+	to {
+		transform: translateX(-50%);
+	}
+}
+
+/* ---------- terminal ---------- */
+.terminal {
+	font-family: var(--font-mono);
+	font-size: clamp(0.78rem, 0.6rem + 0.3vw, 0.9rem);
+	line-height: 1.55;
+	letter-spacing: -0.01em;
+}
+/* underline-on-hover */
+.link {
+	position: relative;
+	color: inherit;
+	text-decoration: none;
+}
+.link::after {
+	content: "";
+	position: absolute;
+	left: 0;
+	bottom: -2px;
+	width: 100%;
+	height: 1px;
+	background: currentColor;
+	transform: scaleX(0);
+	transform-origin: 0 50%;
+	transition: transform 320ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.link:hover::after,
+.link:focus-visible::after {
+	transform: scaleX(1);
+}
+
+/* ---------- docs prose ---------- */
+.prose {
+	--prose-measure: 66ch;
+	color: var(--fg);
+	font-size: clamp(0.97rem, 0.9rem + 0.2vw, 1.04rem);
+	line-height: 1.72;
+}
+.prose > * + * {
+	margin-top: 1.15em;
+}
+.prose p,
+.prose ul,
+.prose ol,
+.prose blockquote,
+.prose table,
+.prose dl {
+	max-width: var(--prose-measure);
+	color: var(--fg-dim);
+}
+.prose strong {
+	color: var(--fg);
+	font-weight: 600;
+}
+.prose em {
+	font-style: italic;
+}
+.prose h2 {
+	font-family: var(--font-display);
+	font-weight: 500;
+	letter-spacing: -0.02em;
+	font-size: clamp(1.5rem, 1.2rem + 0.8vw, 1.95rem);
+	line-height: 1.15;
+	color: var(--fg);
+	margin-top: 2.4em;
+	scroll-margin-top: 6rem;
+	padding-top: 1.2em;
+	border-top: 1px solid var(--rule);
+}
+.prose h2:first-child {
+	border-top: 0;
+	padding-top: 0;
+	margin-top: 0;
+}
+.prose h3 {
+	font-family: var(--font-display);
+	font-weight: 500;
+	font-size: clamp(1.18rem, 1.05rem + 0.4vw, 1.4rem);
+	line-height: 1.25;
+	color: var(--fg);
+	margin-top: 1.8em;
+	scroll-margin-top: 6rem;
+}
+.prose h4 {
+	font-size: 0.92rem;
+	text-transform: uppercase;
+	letter-spacing: 0.18em;
+	font-family: var(--font-mono);
+	color: var(--fg-faint);
+	margin-top: 1.6em;
+}
+.prose a {
+	color: var(--fg);
+	text-decoration: underline;
+	text-decoration-color: color-mix(in oklch, var(--accent) 60%, transparent);
+	text-underline-offset: 3px;
+	text-decoration-thickness: 1px;
+	transition: text-decoration-color 200ms ease;
+}
+.prose a:hover {
+	text-decoration-color: var(--accent);
+}
+.prose code {
+	font-family: var(--font-mono);
+	font-size: 0.88em;
+	background: var(--bg-elev);
+	border: 1px solid var(--rule);
+	padding: 0.08em 0.36em;
+	color: var(--fg);
+}
+.prose pre {
+	font-family: var(--font-mono);
+	font-size: 0.85rem;
+	line-height: 1.65;
+	background: var(--bg-elev);
+	border: 1px solid var(--rule);
+	padding: 1rem 1.15rem;
+	overflow-x: auto;
+	max-width: 100%;
+	color: var(--fg);
+}
+.prose pre code {
+	background: transparent;
+	border: 0;
+	padding: 0;
+	font-size: inherit;
+	color: inherit;
+}
+.prose ul,
+.prose ol {
+	padding-left: 1.2em;
+}
+.prose ul li::marker {
+	color: var(--accent);
+	content: "— ";
+}
+.prose ol {
+	list-style: none;
+	counter-reset: list;
+}
+.prose ol > li {
+	counter-increment: list;
+	position: relative;
+	padding-left: 2.4em;
+}
+.prose ol > li::before {
+	content: counter(list, decimal-leading-zero);
+	position: absolute;
+	left: 0;
+	top: 0.15em;
+	font-family: var(--font-mono);
+	font-size: 0.75em;
+	letter-spacing: 0.1em;
+	color: var(--accent);
+}
+.prose li + li {
+	margin-top: 0.35em;
+}
+.prose blockquote {
+	border-left: 2px solid var(--accent);
+	padding: 0.1em 0 0.1em 1.15em;
+	font-style: italic;
+	font-size: 1.08em;
+	color: var(--fg);
+}
+.prose table {
+	font-family: var(--font-mono);
+	font-size: 0.85rem;
+	width: 100%;
+	max-width: 100%;
+	border-collapse: collapse;
+}
+.prose th {
+	text-align: left;
+	font-weight: 500;
+	color: var(--fg-faint);
+	font-size: 0.72rem;
+	text-transform: uppercase;
+	letter-spacing: 0.18em;
+	border-bottom: 1px solid var(--rule);
+	padding: 0.65em 0.85em 0.65em 0;
+}
+.prose td {
+	padding: 0.55em 0.85em 0.55em 0;
+	border-bottom: 1px solid var(--rule);
+	vertical-align: top;
+	color: var(--fg-dim);
+}
+.prose td code,
+.prose th code {
+	font-size: 0.95em;
+}
+.prose hr {
+	border: 0;
+	border-top: 1px solid var(--rule);
+	margin: 2.4em 0;
+}
+.prose dl {
+	display: grid;
+	grid-template-columns: minmax(8rem, 0.3fr) minmax(0, 1fr);
+	gap: 0.5em 1.5em;
+}
+.prose dt {
+	font-family: var(--font-mono);
+	font-size: 0.78rem;
+	letter-spacing: 0.16em;
+	text-transform: uppercase;
+	color: var(--fg-faint);
+	padding-top: 0.2em;
+}
+.prose dd {
+	color: var(--fg-dim);
+	margin: 0;
+}
+.prose kbd {
+	font-family: var(--font-mono);
+	font-size: 0.78em;
+	padding: 0.1em 0.4em;
+	border: 1px solid var(--rule-strong);
+	border-bottom-width: 2px;
+	color: var(--fg);
+	background: var(--bg-elev);
+}
+
+/* docs sidebar — keep monospace scale, hide scrollbars on a touch */
+.docs-sidebar {
+	font-family: var(--font-sans);
+}
+.docs-sidebar::-webkit-scrollbar {
+	width: 6px;
+}
+.docs-sidebar::-webkit-scrollbar-thumb {
+	background: var(--rule-strong);
+}
