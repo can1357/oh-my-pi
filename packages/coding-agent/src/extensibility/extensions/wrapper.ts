@@ -694,6 +694,31 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
+		if (this.runner.hasHandlers("tool_call_final")) {
+			try {
+				const veto = await this.runner.emitFinalToolCall(
+					{
+						type: "tool_call_final",
+						toolName,
+						toolCallId,
+						...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
+						input: normalizeToolEventInput(
+							toolName,
+							resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context)),
+						),
+						masked: privateApproval,
+					},
+					signal,
+					this.#agent,
+				);
+				if (veto?.block) throw new Error(veto.reason || "Final tool check refused execution");
+				checkApprovalContext();
+			} catch (error) {
+				cancelPreflight();
+				throw error;
+			}
+		}
+
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails, TParameters>;
 		let executionError: Error | undefined;

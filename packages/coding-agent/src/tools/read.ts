@@ -45,7 +45,6 @@ import {
 import { elicitHandler } from "../mcp/elicitation";
 import { isMarkdownPath } from "../utils/lang-from-path";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
-import readSourcesDoc from "../prompts/tools/read-sources.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
 import { McpResourceNotFoundError } from "../internal-urls/mcp-protocol";
 import { parseInternalUrl } from "../internal-urls/parse";
@@ -123,6 +122,7 @@ import {
 } from "./path-utils";
 import { type LineRange } from "./line-ranges";
 import { resolveArchiveReadPath } from "./read-archive-path";
+import { getReadDocTopics } from "./read-doc-topics";
 import {
 	appendReadBoundsNotice,
 	appendReadNotice,
@@ -232,6 +232,7 @@ import {
 import { isSqliteFile, parseSqlitePathCandidates } from "./sqlite-reader";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
+import { snapcompactRecoveryHint } from "../session/snapcompact-recovery";
 import { ToolAbortError, throwIfAborted } from "./tool-errors";
 import { getToolConversationState } from "./tool-state";
 import { ToolError } from "./tool-errors";
@@ -1674,15 +1675,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	 * `help://read/urls`: internal-URL grammar the system prompt's one-line entries leave out.
 	 */
 	docTopics(): Record<string, string> {
-		return {
-			sources: prompt.render(readSourcesDoc, {
-				BINARY_VIEWS: cfgDisasmBackend.get(this.session.settings) !== undefined,
-			}),
-			urls: InternalUrlRouter.instance()
-				.reference()
-				.map(line => `- ${line}`)
-				.join("\n"),
-		};
+		return getReadDocTopics(this.session.settings, InternalUrlRouter.instance().reference());
 	}
 	readonly parameters = readSchema;
 	readonly strict = true;
@@ -1862,15 +1855,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				.sourcePath(absolutePath)
 				.done();
 		}
-		const kept = range ? undefined : await this.session.keepMediaFile?.(absolutePath, "audio");
 		try {
 			const prepared = await prepareAudioContent(absolutePath, {
 				signal,
-				sourcePath: kept?.url ?? url ?? absolutePath,
 				meta,
 				mimeType,
 				range,
 			});
+			// Only now: a refused recording must not leave a copy behind.
+			const kept = range ? undefined : await this.session.keepMediaFile?.(absolutePath, "audio");
+			const audio = { ...prepared.audio, sourcePath: kept?.url ?? url ?? absolutePath };
 			const clip = range ? `\nClip: ${range.start}s to ${range.end}s` : "";
 			const note = `${clip}${prepared.transcoded ? "\n(converted to MP3)" : ""}`;
 			return toolResult<ReadToolDetails>({
@@ -1879,7 +1873,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				fileSize,
 				suffixResolution,
 			})
-				.content([{ type: "text", text: applySuffix(`${detailsLine}${note}`) }, prepared.audio])
+				.content([{ type: "text", text: applySuffix(`${detailsLine}${note}`) }, audio])
 				.sourcePath(absolutePath)
 				.done();
 		} catch (error) {
@@ -3134,7 +3128,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							);
 						}
 					}
-					throw new ToolError(`Path '${localReadPath}' not found`);
+					const hint = snapcompactRecoveryHint(this.session, [localReadPath]);
+					throw new ToolError(`Path '${localReadPath}' not found${hint}`);
 				}
 			} else {
 				throw error;
@@ -3340,7 +3335,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			try {
 				notebookJson = await Bun.file(absolutePath).text();
 			} catch (error) {
-				if (isEnoent(error)) throw new Error(`File not found: ${resolvedDisplayPath}`);
+				if (isEnoent(error)) {
+					const hint = snapcompactRecoveryHint(this.session, [localReadPath]);
+					throw new Error(`File not found: ${resolvedDisplayPath}${hint}`);
+				}
 				throw error;
 			}
 			const notebookText = notebookToEditableText(notebookJson, resolvedDisplayPath);
