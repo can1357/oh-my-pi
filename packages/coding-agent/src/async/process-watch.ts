@@ -452,7 +452,8 @@ function describe(
 	);
 	// The progress text of a job with streams is a view of them whose long lines were cut before it was
 	// masked, so it never stands in for a stream, not even for one that could not be read.
-	const output = job.outputs ? streams?.tail : job.progressText ? { text: job.progressText, cut: false } : undefined;
+	const progress = job.latestDetails?.watchText ?? job.progressText;
+	const output = job.outputs ? streams?.tail : progress ? { text: progress, cut: false } : undefined;
 	const lastOutput = output && lastLines(output, mask);
 	// Nor does its time: a command or cell reports its still empty output as progress when it starts.
 	const lastOutputAt = job.outputs ? streams?.modified : job.lastProgressAt;

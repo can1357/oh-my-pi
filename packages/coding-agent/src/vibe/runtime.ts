@@ -1454,10 +1454,13 @@ export class VibeSessionRegistry {
 					if (gist) record.lastActivity = firstLine(gist);
 					record.lastActivityAt = Date.now();
 					// Job snapshots (`wait`, the jobs dock, extensions) read the estimate from the job's progress record.
-					// The process watch masks this text, which it can no longer do once a secret is cut. The arguments
-					// are a preview that is cut already, so only the tool's name is reported.
-					const activity = progress.lastIntent ?? progress.currentTool ?? message;
-					void reportProgress(firstLine(session.obfuscate?.(activity) ?? activity), { progress: [progress] });
+					// Masked before it is cut: a part of a secret can no longer be masked. The arguments are a preview
+					// that is cut already, so the process watch gets only the tool's name.
+					const activity = gist || message;
+					void reportProgress(firstLine(session.obfuscate?.(activity) ?? activity), {
+						progress: [progress],
+						watchText: progress.lastIntent === undefined ? progress.currentTool : undefined,
+					});
 				};
 				record.state = "running";
 				record.turnCount = turnIndex;

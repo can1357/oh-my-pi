@@ -128,6 +128,11 @@ export interface AsyncJobDetails extends Record<string, unknown> {
 	images?: ImageContent[];
 	/** Tool output metadata needed when a completion is delivered or recovered later. */
 	meta?: OutputMeta;
+	/**
+	 * What the process watch shows instead of the progress text, when that text holds a part that was cut before
+	 * this session could mask its secrets.
+	 */
+	watchText?: string;
 }
 
 /**

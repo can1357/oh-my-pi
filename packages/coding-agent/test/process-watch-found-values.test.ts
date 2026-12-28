@@ -276,24 +276,59 @@ describe("a found value in job texts that are cut when stored", () => {
 		expect(job.progressText).not.toMatch(LEAK);
 	});
 
-	it("is not reported from a vibe worker's argument preview, which is cut before this session masks it", async () => {
+	it("is kept out of a look at a vibe worker's argument preview, which job views still show", async () => {
 		const obfuscator = new SecretObfuscator([PATTERN]);
 		obfuscator.setRecordingFoundValues(true);
 		obfuscator.obfuscate(REVEALED);
+		const mask = (text: string) => obfuscator.obfuscateShown(text);
+		const reported = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			// The executor cut the preview inside the value.
 			options.onProgress?.(progress(options, { currentTool: "bash", currentToolArgs: "login hunterfront-hunt…" }));
+			reported.resolve();
+			await release.promise;
 			return finishedVibeRun(options);
 		});
-		manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const jobs = new AsyncJobManager({ onJobComplete: async () => {} });
+		manager = jobs;
 
 		const spawned = await VibeSessionRegistry.global().spawn(
-			vibeParent(manager, { getAgentId: () => "Lead", obfuscate: text => obfuscator.obfuscateShown(text) }),
+			vibeParent(jobs, { getAgentId: () => "Lead", obfuscate: mask }),
 			{ cli: "fast", prompt: "Check the login" },
 		);
-		const job = manager.getJob(spawned.jobId)!;
+		await reported.promise;
+		const asked = Promise.withResolvers<string>();
+		const watch = new ProcessWatch({
+			settings: Settings.isolated({
+				"async.processWatch.enabled": true,
+				"async.processWatch.schedule": [0.01],
+				"async.processWatch.everySeconds": 3600,
+			}),
+			runningJobs: () => jobs.getRunningJobs({ ownerId: "Lead" }),
+			onJobStarted: () => () => {},
+			judge: () => ({
+				label: "fake",
+				judge: async request => {
+					asked.resolve(JSON.stringify(request.state));
+					throw new Error("no answer");
+				},
+			}),
+			recent: () => [],
+			mask,
+			notify: () => {},
+		});
+		watch.poke();
+		const state = await asked.promise;
+		watch.dispose();
+		const job = jobs.getJob(spawned.jobId)!;
+		const shown = job.progressText;
+		release.resolve();
 		await job.promise;
 
-		expect(job.progressText).toBe("bash");
+		expect(state).toContain('"last_output":"bash"');
+		expect(state).not.toMatch(LEAK);
+		expect(shown).toBe("bash login hunterfront-hunt…");
 	});
 });
 
