@@ -16,8 +16,8 @@
  * omp child attached to a pane's console (workers, `browser-relay`, servers)
  * would overwrite that pane's tab title, so Windows skips it entirely.
  */
-import { dlopen, FFIType, ptr } from "bun:ffi";
 import * as os from "node:os";
+import { ffi } from "./bun";
 
 /** `prctl(2)` option that sets the calling thread's `comm` name. */
 const PR_SET_NAME = 15;
@@ -36,21 +36,21 @@ export function setProcessName(name: string): void {
 		process.title = name;
 	} catch {}
 
-	if (platform !== "linux") return;
+	if (platform !== "linux" || !ffi.isAvailable) return;
 
 	// glibc first, then the generic soname for musl-style layouts (see terminal-output-guard.ts).
 	for (const soname of ["libc.so.6", "libc.so"]) {
 		try {
-			const libc = dlopen(soname, {
+			const libc = ffi.dlopen(soname, {
 				prctl: {
-					args: [FFIType.i32, FFIType.ptr, FFIType.u64, FFIType.u64, FFIType.u64],
-					returns: FFIType.i32,
+					args: [ffi.FFIType.i32, ffi.FFIType.ptr, ffi.FFIType.u64, ffi.FFIType.u64, ffi.FFIType.u64],
+					returns: ffi.FFIType.i32,
 				},
-			});
+			}) as { symbols: { prctl(...args: unknown[]): number }; close(): void };
 			try {
 				// TASK_COMM_LEN is 16 (name + NUL); the kernel truncates the rest.
 				const buf = Buffer.from(`${name}\0`, "utf8");
-				libc.symbols.prctl(PR_SET_NAME, ptr(buf), 0n, 0n, 0n);
+				libc.symbols.prctl(PR_SET_NAME, ffi.ptr(buf), 0n, 0n, 0n);
 			} finally {
 				libc.close();
 			}

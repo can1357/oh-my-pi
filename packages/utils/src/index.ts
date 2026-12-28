@@ -1,5 +1,8 @@
 export { once, untilAborted } from "./abortable";
 export * from "./async";
+export { bun, installBunPolyfill, isBrowser, isBun, isNode, UnsupportedRuntimeError } from "./bun";
+export type * from "./bun/types";
+export type { WhichOptions } from "./which";
 export * from "./binary";
 export * from "./bounded-json";
 export * from "./bytes";
