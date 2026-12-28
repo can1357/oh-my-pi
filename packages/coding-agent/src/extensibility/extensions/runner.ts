@@ -43,7 +43,7 @@ import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
-import { ApprovalBroker } from "../../tools/approval";
+import { ApprovalBroker, type ApprovalMode } from "../../tools/approval";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -126,6 +126,7 @@ import type {
 	ShortcutConflict,
 	TodoBackendChange,
 	TodoBackendDefinition,
+	FinalToolCallEvent,
 	ToolCallEvent,
 	ToolCallEventResult,
 	ToolRegistrationListener,
@@ -506,6 +507,7 @@ const MAX_PENDING_MCP_NOTIFICATIONS = 100;
 type RunnerEmitEvent = Exclude<
 	ExtensionEvent,
 	| ToolCallEvent
+	| FinalToolCallEvent
 	| ToolResultEvent
 	| UserBashEvent
 	| ContextEvent
@@ -684,6 +686,7 @@ export class ExtensionRunner {
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
 	#hasPendingMessagesFn: () => boolean = () => false;
+	#getApprovalModeFn: () => ApprovalMode | undefined = () => undefined;
 	#getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	#compactFn: (instructionsOrOptions?: string | CompactOptions) => Promise<void> = async () => {};
 	#getSystemPromptFn: () => string[] = () => [];
@@ -887,6 +890,11 @@ export class ExtensionRunner {
 		resolve: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined,
 	): void {
 		this.#nativeToolResolver = resolve;
+	}
+
+	/** Wires the session's enforced approval mode into `ctx.getApprovalMode()`. */
+	setApprovalModeReader(read: () => ApprovalMode): void {
+		this.#getApprovalModeFn = read;
 	}
 
 	setToolCallPreflight(preflight: ToolCallPreflight | undefined): void {
@@ -2268,6 +2276,7 @@ export class ExtensionRunner {
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
+			getApprovalMode: () => this.#getApprovalModeFn(),
 			getContextUsage: () => this.#getContextUsageFn(),
 			getContextBreakdown: () => this.#getContextBreakdownFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
@@ -2480,6 +2489,7 @@ export class ExtensionRunner {
 								this.#uiForOwner(ctx.ui, ext.resolvedPath),
 								handlerSignal,
 								event.type === "tool_call" ||
+									event.type === "tool_call_final" ||
 									event.type === TODO_APPLY_EVENT ||
 									SESSION_BEFORE_EVENTS[event.type] === true
 									? budget
@@ -2860,7 +2870,7 @@ export class ExtensionRunner {
 	}
 
 	/**
-	 * Emit a `tool_call` event to every subscribed extension before the tool executes.
+	 * Run one pre-execution handler (`tool_call`, `tool_call_final`).
 	 *
 	 * Each handler is bounded by `extensionHandlers.toolCallTimeoutMs` (default
 	 * 30s). This matches the timeout policy already applied to `emitToolResult` and every
@@ -2873,6 +2883,58 @@ export class ExtensionRunner {
 	 * symmetric with the existing error path below and safer for a
 	 * pre-execution gate — an unresponsive extension MUST NOT be treated as
 	 * silent consent to run the tool.
+	 */
+	#runToolCallHandler(
+		handler: (event: ToolCallEvent | FinalToolCallEvent, ctx: ExtensionContext) => Promise<unknown>,
+		event: ToolCallEvent | FinalToolCallEvent,
+		ctx: ExtensionContext,
+		ext: Extension,
+		signal: AbortSignal | undefined,
+	): Promise<ToolCallEventResult | undefined> {
+		const timeoutMs = normalizeHandlerTimeout(
+			(this.settings ? cfgExtensionHandlersToolCallTimeoutMs.get(this.settings) : undefined) ??
+				extensionHandlerTimeoutMs,
+		);
+		return this.#runHandlerWithTimeout(
+			handler,
+			event,
+			ctx,
+			ext,
+			timeoutMs,
+			(kind, message) => ({
+				block: true,
+				reason:
+					kind === "timeout"
+						? `Extension ${ext.path} timed out after ${timeoutMs}ms`
+						: `Extension ${ext.path} failed: ${message}`,
+			}),
+			signal,
+		) as Promise<ToolCallEventResult | undefined>;
+	}
+
+	/**
+	 * Emit `tool_call_final` after rewrites and approval; returns the first veto. Each handler gets its own
+	 * copy of the event, and every other result is ignored.
+	 */
+	async emitFinalToolCall(
+		event: FinalToolCallEvent,
+		signal?: AbortSignal,
+		agent?: ExtensionAgentIdentity,
+	): Promise<ToolCallEventResult | undefined> {
+		const ctx = this.createContext(undefined, undefined, agent);
+		// Copied: a handler that suspends an extension splices the live list.
+		for (const ext of this.extensions.slice()) {
+			if (this.#suspendedExtensions.has(ext)) continue;
+			for (const handler of ext.handlers.get("tool_call_final") ?? []) {
+				const result = await this.#runToolCallHandler(handler, structuredClone(event), ctx, ext, signal);
+				if (result?.block) return result;
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * Emit a `tool_call` event to every subscribed extension before the tool executes.
 	 *
 	 * `agent` overrides `ctx.agent` when the tool runs for another agent sharing this runner.
 	 */
@@ -2882,34 +2944,17 @@ export class ExtensionRunner {
 		agent?: ExtensionAgentIdentity,
 	): Promise<ToolCallEventResult | undefined> {
 		const ctx = this.createContext(undefined, undefined, agent);
-		const timeoutMs = normalizeHandlerTimeout(
-			(this.settings ? cfgExtensionHandlersToolCallTimeoutMs.get(this.settings) : undefined) ??
-				extensionHandlerTimeoutMs,
-		);
 		let result: ToolCallEventResult | undefined;
 		const aggregated = { input: undefined as ToolCallEventResult["input"], additionalContext: [] as string[] };
 
-		for (const ext of this.extensions) {
+		// Copied: a handler that suspends an extension splices the live list.
+		for (const ext of this.extensions.slice()) {
+			if (this.#suspendedExtensions.has(ext)) continue;
 			const handlers = ext.handlers.get("tool_call");
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
-				const handlerResult = (await this.#runHandlerWithTimeout(
-					handler,
-					event,
-					ctx,
-					ext,
-					timeoutMs,
-					(kind, message) => ({
-						block: true,
-						reason:
-							kind === "timeout"
-								? `Extension ${ext.path} timed out after ${timeoutMs}ms`
-								: `Extension ${ext.path} failed: ${message}`,
-					}),
-					signal,
-				)) as ToolCallEventResult | undefined;
-
+				const handlerResult = await this.#runToolCallHandler(handler, event, ctx, ext, signal);
 				if (!handlerResult) continue;
 				if (handlerResult.block) {
 					return handlerResult;

@@ -26,6 +26,7 @@ import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
 import { truncateForPrompt } from "../../tools/approval";
+import { rankSnippets, type SnippetRankingCall } from "./passages";
 import {
 	formatSearchProviderFailure,
 	formatSearchProviderFailures,
@@ -118,8 +119,15 @@ function searchError(message: string): {
 	};
 }
 
-/** Format response for LLM consumption. `notes` lead the output (e.g. relaxed-constraint warnings). */
-function formatForLLM(response: SearchResponse, notes: readonly string[] = []): string {
+/**
+ * Format response for LLM consumption. `notes` lead the output (e.g. relaxed-constraint warnings); `snippets` replace
+ * sources' snippets by index (Spotlight passages), the others cut to {@link SNIPPET_CHARS}.
+ */
+function formatForLLM(
+	response: SearchResponse,
+	notes: readonly string[] = [],
+	snippets?: readonly (string | undefined)[],
+): string {
 	const parts: string[] = [];
 	for (const note of notes) {
 		parts.push(`Note: ${note}`);
@@ -137,6 +145,11 @@ function formatForLLM(response: SearchResponse, notes: readonly string[] = []): 
 		const age = formatAge(src.ageSeconds) || src.publishedDate;
 		const agePart = age ? ` (${age})` : "";
 		parts.push(`[${i + 1}] ${src.title}${agePart}\n    ${src.url}`);
+		const passages = snippets?.[i];
+		if (passages) {
+			parts.push(`    ${passages}`);
+			continue;
+		}
 		if (src.snippet) {
 			parts.push(`    ${truncate(src.snippet, SNIPPET_CHARS)}`);
 		}
@@ -231,6 +244,8 @@ interface ExecuteSearchOptions {
 	model?: string;
 	/** Session journal each provider response's usage is billed to; unjournaled when omitted. */
 	usageLedger?: Partial<ModelUsageLedger>;
+	/** The agent's call whose long snippets Spotlight may show as passages; heads only when omitted. */
+	spotlight?: SnippetRankingCall;
 }
 
 /**
@@ -321,7 +336,7 @@ function preferHackerNews(chain: RoleChainCandidate[], pool: Model<Api>[]): Role
 
 /** Execute web search */
 async function executeSearch(
-	_toolCallId: string,
+	toolCallId: string,
 	params: SearchToolParams,
 	options: ExecuteSearchOptions,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
@@ -547,11 +562,24 @@ async function executeSearch(
 			}
 
 			const failed = failureDetails(failures);
-			const text = formatForLLM(finalResponse, [...fallbackNotes(failed, provider), ...constraintNotes]);
+			const notes = [...fallbackNotes(failed, provider), ...constraintNotes];
+			const render = (snippets?: readonly (string | undefined)[]) => formatForLLM(finalResponse, notes, snippets);
+			const ranked = await rankSnippets(
+				options.spotlight,
+				toolCallId,
+				params,
+				finalResponse.sources,
+				render,
+				signal,
+			);
 
 			return {
-				content: [{ type: "text" as const, text }],
-				details: failed.length > 0 ? { response: finalResponse, failures: failed } : { response: finalResponse },
+				content: [{ type: "text" as const, text: ranked?.text ?? render() }],
+				details: {
+					response: finalResponse,
+					...(failed.length > 0 ? { failures: failed } : {}),
+					...(ranked ? { spotlight: ranked.spotlight } : {}),
+				},
 			};
 		} catch (error) {
 			// Surface user-initiated cancellation immediately so the session sees
@@ -743,6 +771,7 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 		const result = await executeSearch(_toolCallId, params, {
 			authStorage,
 			modelRegistry: this.#session.modelRegistry,
+			spotlight: { tool: this, session: this.#session, context },
 			sessionId,
 			sessionModel: this.#session.getActiveModel?.(),
 			settings: this.#session.settings,
