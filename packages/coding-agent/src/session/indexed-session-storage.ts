@@ -3,6 +3,7 @@ import { toError } from "@oh-my-pi/pi-utils";
 import {
 	directChildKeyName,
 	SessionWriteConflictError,
+	renameSessionKeys,
 	type SessionStorage,
 	type SessionStorageStat,
 	type SessionStorageWriter,
@@ -398,6 +399,11 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#failFrame(path, previous.mtimeMs);
 			throw toError(err);
 		}
+	}
+
+	/** One {@link rename} per key ({@link renameSessionKeys}), each in this storage's per-path order. */
+	renameSessionWithArtifacts(sessionPath: string, nextSessionPath: string): Promise<[string, string][]> {
+		return renameSessionKeys(this, this.#index.keys(), sessionPath, nextSessionPath);
 	}
 
 	async deleteSessionWithArtifacts(

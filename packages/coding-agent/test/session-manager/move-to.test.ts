@@ -18,6 +18,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { stripOuterDoubleQuotes } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { getConfigRootDir, setAgentDir, spillFileName } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "./helpers";
@@ -591,6 +592,63 @@ describe("SessionManager.moveTo", () => {
 
 		// Later appends must continue in the actual on-disk file instead of splitting the transcript.
 		expect(session.getSessionFile()).toBe(movedFile);
+	});
+
+	/** Fail `session`'s move to cwdB after its file moved, and fail the rename that would undo it. */
+	async function strandInCwdB(session: SessionManager): Promise<void> {
+		const oldFile = session.getSessionFile()!;
+		const oldArtifacts = artifactsOf(session);
+		await Bun.write(spillPath(oldArtifacts, "1"), "saved output");
+		const renameSpy = failRename(from => {
+			if (from === oldArtifacts) return fsError("EACCES", "artifact move denied");
+			if (from !== oldFile && path.basename(from) === path.basename(oldFile))
+				return fsError("EIO", "rollback denied");
+		});
+		await withSpies([renameSpy], () =>
+			expect(session.moveTo(cwdB)).rejects.toThrow("Failed to move session file and rollback: rollback denied"),
+		);
+	}
+
+	it("keeps the manager on the moved file when moveTo cannot rename it back, and the next write extends it", async () => {
+		const session = await persistedSession();
+		const oldFile = session.getSessionFile()!;
+		await strandInCwdB(session);
+		const movedFile = session.getSessionFile()!;
+		session.appendMessage({ role: "user", content: "after failed move", timestamp: 9 });
+		await session.flush();
+
+		// One transcript: the moved file, with the earlier turns and the new entry; nothing restarts at the source.
+		const entries = await loadEntriesFromFile(movedFile);
+		expect({
+			moved: movedFile !== oldFile,
+			sessionDir: session.getSessionDir(),
+			oldFile: fs.existsSync(oldFile),
+			header: entries[0]?.type,
+			holds: [hasUserMessage(entries, "hello"), hasUserMessage(entries, "after failed move")],
+		}).toEqual({
+			moved: true,
+			sessionDir: path.dirname(movedFile),
+			oldFile: false,
+			header: "session",
+			holds: [true, true],
+		});
+		await session.close();
+	});
+
+	it("finishes a move it could not undo under the same sessions root on the next try", async () => {
+		const root = path.join(testAgentDir, "own-root");
+		const session = SessionManager.create(cwdA, sessionDirForCwd(cwdA, root));
+		await session.ensureOnDisk();
+		await strandInCwdB(session);
+		await session.moveTo(cwdB);
+
+		const sessionFile = session.getSessionFile()!;
+		expect({
+			sessionDir: session.getSessionDir(),
+			fileDir: path.dirname(sessionFile),
+			cwd: (await headerOf(sessionFile))?.cwd,
+		}).toEqual({ sessionDir: sessionDirForCwd(cwdB, root), fileDir: sessionDirForCwd(cwdB, root), cwd: cwdB });
+		await session.close();
 	});
 
 	/** A cwdA session now in cwdB with a spill saved there, and an empty `<stem>/` back home for collisions. */
