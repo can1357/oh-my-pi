@@ -286,7 +286,7 @@ class "anthropic" {
 			thinking-prefix-binding #true
 		}
 	}
-	on "anthropic" "cloudflare-ai-gateway" "google-vertex" {
+	on "anthropic" "cloudflare-ai-gateway" "google-vertex" "stencil" {
 		family "fable" {
 			revision ">=5" {
 				supports-mid-conversation-system #true
@@ -329,7 +329,7 @@ class "anthropic" {
 	// "updates"` (beta thinking-display-updates-2026-08-18): Fable 5.x, Mythos
 	// 5.1/5.2, Opus 5.5 and Sonnet 5.5 write them.
 	// https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates
-	on "anthropic" "cloudflare-ai-gateway" {
+	on "anthropic" "cloudflare-ai-gateway" "stencil" {
 		family "fable" {
 			revision ">=5" {
 				supports-mid-conversation-tool-changes #true
@@ -385,7 +385,8 @@ class "anthropic" {
 	}
 	// Tool definitions inside a system message (beta inline-tools-2026-09-15), on
 	// the models that take tool changes. Documented for the Claude API; Bedrock and
-	// Google-managed Vertex lack it, and the Cloudflare gateway is unverified.
+	// Google-managed Vertex lack it, the Cloudflare gateway is unverified, and
+	// Stencil Cloud drops the beta, as a definition could name a server tool.
 	// https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#define-tools-in-a-message-beta
 	on "anthropic" {
 		family "fable" {
@@ -414,35 +415,11 @@ class "anthropic" {
 			}
 		}
 	}
-	// Stencil Cloud forwards Messages bodies whole and passes the binding-controls
-	// beta on; of the controls above it takes only this one.
-	on "stencil" {
-		family "fable" {
-			revision ">=5.1" {
-				supports-thinking-binding-controls #true
-			}
-		}
-		family "sonnet" {
-			revision ">=5.5" {
-				supports-thinking-binding-controls #true
-			}
-		}
-		family "haiku" {
-			revision ">=5.5 <6" {
-				supports-thinking-binding-controls #true
-			}
-		}
-		family "opus" {
-			revision ">=5.5 <6" {
-				supports-thinking-binding-controls #true
-			}
-		}
-	}
 	// Thinking titles: short status lines in place of each block's summary, under
 	// `thinking.display: "titles"` (beta thinking-display-titles-2026-12-01).
 	// Claude 4 and later; Vertex and Bedrock stay off until verified.
 	// https://platform.claude.com/docs/en/build-with-claude/thinking/titles
-	on "anthropic" "cloudflare-ai-gateway" {
+	on "anthropic" "cloudflare-ai-gateway" "stencil" {
 		revision ">=4" {
 			supports-thinking-display-titles #true
 		}

@@ -10,6 +10,7 @@ import {
 	mapEffortToGoogleThinkingLevel,
 	minimumSupportedEffort,
 	requireSupportedEffort,
+	resolveServedEffortForModel,
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { Api, Model, ModelSpec, Provider, ThinkingConfig, ThinkingControlMode } from "@oh-my-pi/pi-catalog/types";
 
@@ -392,13 +393,17 @@ describe("thinking-related compat", () => {
 			[claude(id), { supportsThinkingBindingControls: true, supportsPerMessageEffort: true }],
 			[vertexClaude(id), { supportsThinkingBindingControls: false, supportsPerMessageEffort: false }],
 		]),
-		// Stencil Cloud passes the binding-controls beta on, but not those of the neighboring controls.
+		// Stencil Cloud passes the controls' betas on, except the one for tools defined inside a message.
 		...["fable-5-2", "haiku-5-5", "opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"].map((id): Row => [
 			claude(`anthropic/claude-${id}`, "stencil"),
 			{
 				supportsThinkingBindingControls: true,
-				supportsMidConversationToolChanges: false,
-				supportsPerMessageEffort: false,
+				supportsMidConversationSystem: true,
+				supportsTurnScopedSystem: true,
+				supportsMidConversationToolChanges: true,
+				supportsPerMessageEffort: true,
+				supportsThinkingDisplayTitles: true,
+				toolRedefinition: undefined,
 			},
 		]),
 		[claude("claude-opus-5"), { supportsPerMessageEffort: true }],
@@ -655,6 +660,14 @@ describe("model thinking runtime helpers", () => {
 		});
 		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High]);
 		expect(model.thinking?.effortMap).toBeUndefined();
+	});
+
+	it("resolves effort aliases to served tiers without clamping unsupported levels", () => {
+		const model = gateway("low high max", { medium: "high", xhigh: "max" });
+		expect(resolveServedEffortForModel(model, Effort.XHigh)).toBe(Effort.Max);
+		expect(resolveServedEffortForModel(model, Effort.Medium)).toBe(Effort.High);
+		expect(resolveServedEffortForModel(model, Effort.Max)).toBe(Effort.Max);
+		expect(resolveServedEffortForModel(model, Effort.Minimal)).toBeUndefined();
 	});
 
 	it("requireSupportedEffort returns served tiers and names the ladder when rejecting", () => {
