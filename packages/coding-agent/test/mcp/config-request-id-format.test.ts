@@ -9,8 +9,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { validateJsonSchemaValue } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { clearCache as clearFsCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
+import { isSameMCPConnection } from "@oh-my-pi/pi-coding-agent/capability/mcp";
 import { buildServerSpec } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import { loadAllMCPConfigs } from "@oh-my-pi/pi-coding-agent/mcp/config";
+import { mcpIdentity } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { logger } from "@oh-my-pi/pi-utils";
 import mcpSchema from "../../src/config/mcp-schema.json" with { type: "json" };
 import { useMcpTestEnv } from "../helpers/halve-mcp-command";
@@ -112,6 +114,25 @@ it.each([
 	);
 	expect(Object.keys(configs).sort()).toEqual(["configured", "plain"]);
 	expect(buildServerSpec(configs.configured!)).toMatchObject({ identityEnv: ["MCP_FILTER", "MCP_SCOPE"] });
+});
+
+it.each([
+	["win32", true],
+	["linux", false],
+] as const)("%s discovery and host agree on case-only stdio aliases", (platform, equivalent) => {
+	const source = { provider: "test", providerName: "Test", path: ".omp/mcp.json", level: "project" } as const;
+	const first = { name: "first", command: "fixture", identityEnv: ["Mcp_Filter"], _source: source };
+	const second = { ...first, name: "second", identityEnv: ["MCP_FILTER"] };
+	const firstSpec = buildServerSpec(first);
+	const secondSpec = buildServerSpec(second);
+	const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+	try {
+		Object.defineProperty(process, "platform", { ...original, value: platform });
+		expect(isSameMCPConnection(first, second)).toBe(equivalent);
+		expect(mcpIdentity(firstSpec) === mcpIdentity(secondSpec)).toBe(equivalent);
+	} finally {
+		Object.defineProperty(process, "platform", original);
+	}
 });
 
 it("accepts inherited identity names only on stdio servers", () => {

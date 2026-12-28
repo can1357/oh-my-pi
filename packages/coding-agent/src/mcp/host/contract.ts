@@ -26,6 +26,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { UnitPolicy } from "../../daemon/daemon-types";
 import { stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { MCPTransportError } from "../errors";
+import { mcpIdentityEnvNames } from "../identity-env";
 import type { JsonRpcError, MCPRequestIdFormat } from "../types";
 
 /** Daemon unit kind and `call` module name. */
@@ -147,9 +148,7 @@ export function mcpIdentity(spec: McpServerSpec): string {
 		]);
 	}
 	const caseInsensitive = process.platform === "win32";
-	const selected = spec.identityEnv?.length
-		? new Set(caseInsensitive ? spec.identityEnv.map(name => name.toUpperCase()) : spec.identityEnv)
-		: undefined;
+	const selected = mcpIdentityEnvNames(spec.identityEnv);
 	const inherited: Record<string, string> = Object.create(null);
 	for (const name in spec.spawnEnv) {
 		if (

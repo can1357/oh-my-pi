@@ -9,7 +9,7 @@
  * records and cached results lives in the module's state directory.
  */
 import { type } from "@oh-my-pi/omptype";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, isValidEnvName } from "@oh-my-pi/pi-utils";
 import { normalizeMCPTransportError } from "../../mcp/errors";
 import {
 	encodeHostError,
@@ -35,6 +35,7 @@ const StdioSpec = type({
 	cwd: "string",
 	env: "Record<string, string>",
 	spawnEnv: "Record<string, string>",
+	"identityEnv?": type("string").narrow(isValidEnvName).array(),
 	timeoutMs: "number",
 	"requestIdFormat?": "'string' | 'number'",
 });

@@ -5,6 +5,7 @@
  * All providers translate their native format to this shape.
  */
 
+import { mcpIdentityEnvNames } from "../mcp/identity-env";
 import type { MCPRequestIdFormat } from "../mcp/types";
 import { defineCapability } from ".";
 import type { SourceMeta } from "./types";
@@ -101,7 +102,7 @@ export function isSameMCPConnection(left: MCPServer, right: MCPServer): boolean 
 			left.command === right.command &&
 			Bun.deepEquals(left.args, right.args) &&
 			Bun.deepEquals(left.env, right.env) &&
-			Bun.deepEquals([...new Set(left.identityEnv)].sort(), [...new Set(right.identityEnv)].sort()) &&
+			Bun.deepEquals(mcpIdentityEnvNames(left.identityEnv), mcpIdentityEnvNames(right.identityEnv)) &&
 			Bun.deepEquals(literalKeysOf(left), literalKeysOf(right)) &&
 			left.cwd === right.cwd
 		);
