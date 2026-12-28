@@ -1,31 +1,25 @@
-/**
- * Plugin cache management.
- *
- * Cache layout: `<cacheDir>/<marketplace>___<pluginName>___<version>/`
- * Further copies of the same version have an `@` generation suffix. An install prepares its copy
- * in `<cacheDir>/.stage-<marketplace>___<pluginName>___<version>-<generation>/` first.
- *
- * All three components are validated before any filesystem operation:
- *   - marketplace / pluginName: isValidNameSegment (alnum + . - , max 64)
- *   - version: isValidVersionForCache (alnum + ._+-, max 128)
- *
- * This ensures cache paths cannot be crafted to escape the cache directory.
- */
-
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
-import { type FileLockHandle, hasFsCode, isEnoent, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
+import {
+	type FileLockHandle,
+	getPluginsDir,
+	hasFsCode,
+	isEnoent,
+	renameWithRetries,
+	tryAcquireFileLock,
+} from "@oh-my-pi/pi-utils";
 import { runBunCli } from "../bun-cli";
+import { linkPluginDirectory, readPluginDirectoryLink } from "../directory-link";
 
 import { isValidNameSegment } from "./types";
 
-// Reject anything that could be used for path traversal or shell injection in
-// version strings. Only printable, unambiguous characters are allowed.
 const VERSION_RE = /^[a-zA-Z0-9._+-]+$/;
 const GENERATION_SUFFIX_RE = /@[a-zA-Z0-9]{6}$/;
 const STAGING_GENERATION_RE = /^[0-9a-f]{6}$/;
+const CACHE_BASENAME_RE = /^([a-zA-Z0-9.-]+)___([a-zA-Z0-9.-]+)___(.+)$/;
+const RETIREMENT_PREFIX = ".retire-";
 
 /** Return true when `version` is safe for use as a cache path component. */
 export function isValidVersionForCache(version: string): boolean {
@@ -74,47 +68,199 @@ export function getPublishedCacheVersion(prefix: string, cachePath: string): str
 	return isValidVersionForCache(version) ? version : undefined;
 }
 
-/**
- * Enumerate the physical copies (directories) of the specified logical keys, not other versions, or with
- * `kind` "links", the links a reinstall leaves at their former paths.
- */
-export async function listPublishedCacheCopies(
-	prefix: string,
-	logicalKeys: ReadonlySet<string>,
-	kind: "copies" | "links" = "copies",
-): Promise<string[]> {
-	if (logicalKeys.size === 0) return [];
-	const cacheDir = path.dirname(prefix);
+/** Normalize only the generation component of a path in the marketplace cache. */
+export async function pluginPathIdentity(
+	filename: string,
+	options: { home?: string; fallback?: "lexical" | "realpath" } = {},
+): Promise<string> {
+	const lexical = path.resolve(filename);
+	const cache = path.resolve(getPluginsDir(options.home), "cache", "plugins");
+	const physicalCache = await fs.realpath(cache).catch(() => cache);
+	const physical = await fs.realpath(lexical).catch(error => {
+		if (options.fallback === "lexical" || isEnoent(error)) return lexical;
+		throw error;
+	});
+	const cachePrefix = `${physicalCache}${path.sep}`;
+	if (physical.startsWith(cachePrefix)) {
+		const [root, ...rest] = physical.slice(cachePrefix.length).split(path.sep);
+		const logical = root.replace(GENERATION_SUFFIX_RE, "");
+		if (CACHE_BASENAME_RE.test(logical)) return path.join(cache, logical, ...rest);
+	}
+	return options.fallback === "lexical" ? lexical : physical;
+}
+
+function generationId(): string {
+	return crypto.getRandomValues(new Uint8Array(3)).toHex();
+}
+
+async function readCacheDirectory(cacheDir: string): Promise<nodeFs.Dirent[]> {
 	try {
-		const entries = await fs.readdir(cacheDir, { withFileTypes: true });
-		const copies: string[] = [];
-		for (const entry of entries) {
-			if (kind === "copies" ? !entry.isDirectory() : !entry.isSymbolicLink()) continue;
-			const candidate = path.resolve(cacheDir, entry.name);
-			if (
-				getPublishedCacheVersion(prefix, candidate) !== undefined &&
-				logicalKeys.has(logicalCachePath(candidate))
-			) {
-				copies.push(candidate);
-			}
-		}
-		return copies;
+		return await fs.readdir(cacheDir, { withFileTypes: true });
 	} catch (error) {
 		if (isEnoent(error)) return [];
 		throw error;
 	}
 }
 
-function* generationPaths(logicalPath: string, entries: readonly nodeFs.Dirent[]): Iterable<string> {
-	const base = path.basename(logicalPath).toLowerCase();
-	for (const entry of entries) {
-		if (!entry.isDirectory()) continue;
-		const suffix = GENERATION_SUFFIX_RE.exec(entry.name)?.[0];
-		if (suffix && entry.name.slice(0, -suffix.length).toLowerCase() === base) {
-			// Use the requested spelling; only the filesystem knows whether the case aliases.
-			yield `${logicalPath}${suffix}`;
+/** The key and the entries that can be left by an interrupted operation on it. */
+export async function collectCacheKeys(cacheDir: string): Promise<Map<string, CacheEntry[]>> {
+	const keys = new Map<string, CacheEntry[]>();
+	for (const entry of await readCacheDirectory(cacheDir)) {
+		const name = entry.name;
+		const generation = GENERATION_SUFFIX_RE.exec(name)?.[0];
+		const published = name.slice(0, generation ? -generation.length : undefined);
+		const legacy = /^(.*)\.previous-\d+$/.exec(name)?.[1];
+		const staging = /^\.stage-(.*)-[0-9a-f]{6}(?:\.lock)?$/.exec(name)?.[1];
+		let kind: CacheEntry["kind"];
+		let key: string;
+		if (name.startsWith(RETIREMENT_PREFIX) && entry.isFile()) {
+			key = name.slice(RETIREMENT_PREFIX.length);
+			kind = "retirement";
+		} else if (name.startsWith(".link-") && generation && entry.isSymbolicLink()) {
+			key = published.slice(".link-".length);
+			kind = "pending";
+		} else if (name.startsWith(".prev-") && entry.isSymbolicLink()) {
+			key = name.slice(".prev-".length);
+			kind = "previous";
+		} else if (name.startsWith(".trash-") && generation && entry.isDirectory()) {
+			key = published.slice(".trash-".length);
+			kind = "trash";
+		} else if (staging && (entry.isDirectory() || entry.isFile())) {
+			key = staging;
+			kind = "staging";
+		} else if (legacy && entry.isDirectory()) {
+			key = legacy;
+			kind = "legacy";
+		} else if ((entry.isDirectory() || entry.isSymbolicLink()) && !/\.staging-\d+$/.test(name)) {
+			key = published;
+			kind = generation ? "generation" : "key";
+		} else {
+			continue;
+		}
+		const parts = CACHE_BASENAME_RE.exec(key);
+		if (!parts || !isValidNameSegment(parts[1]) || !isValidNameSegment(parts[2]) || !isValidVersionForCache(parts[3]))
+			continue;
+		const file = path.resolve(cacheDir, name);
+		const logical = path.resolve(cacheDir, key);
+		const entries = keys.get(logical);
+		const artifact = { kind, path: file, generation };
+		if (entries) entries.push(artifact);
+		else keys.set(logical, [artifact]);
+	}
+	return keys;
+}
+
+interface CacheEntry {
+	kind: "key" | "generation" | "pending" | "previous" | "trash" | "legacy" | "staging" | "retirement";
+	path: string;
+	generation?: string;
+}
+
+/** Record which keys a registry write may leave unreferenced. */
+export async function recordCacheRetirement(cachePrefix: string, keys: ReadonlySet<string>): Promise<void> {
+	for (const key of keys) {
+		if (getPublishedCacheVersion(cachePrefix, key) === undefined) continue;
+		const file = path.join(path.dirname(key), `${RETIREMENT_PREFIX}${path.basename(key)}`);
+		try {
+			await fs.writeFile(file, "", { flag: "wx" });
+		} catch (error) {
+			if (!hasFsCode(error, "EEXIST")) throw error;
 		}
 	}
+}
+
+export async function cacheKeyIsPublished(key: string): Promise<boolean> {
+	try {
+		return (await fs.stat(key)).isDirectory();
+	} catch (error) {
+		if (isEnoent(error) || hasFsCode(error, "ENOTDIR")) return false;
+		throw error;
+	}
+}
+
+/** Repair from durable link records, then queue superseded directories for deletion outside the lock. */
+export async function repairCachedPlugin(
+	key: string,
+	entries: readonly CacheEntry[],
+	referenced: ReadonlySet<string>,
+	mode: "repair" | "reclaim" | "keep",
+	trash: Set<string>,
+): Promise<void> {
+	const dir = path.dirname(key);
+	const basename = path.basename(key);
+	const registered = referenced.has(key);
+	const generations = new Set(entries.filter(entry => entry.kind === "generation").map(entry => entry.path));
+	const previous = await readPluginDirectoryLink(path.join(dir, `.prev-${basename}`));
+	let live = await readPluginDirectoryLink(key);
+	if (mode !== "reclaim" && registered && !(await cacheKeyIsPublished(key))) {
+		const pending = [];
+		for (const entry of entries) {
+			if (entry.kind !== "pending") continue;
+			const target = `${key}${entry.generation}`;
+			if (generations.has(target) && (await readPluginDirectoryLink(entry.path)) === target) pending.push(entry);
+		}
+		if (pending.length === 1) {
+			if (process.platform === "win32" && live) await fs.unlink(key);
+			await renameWithRetries(pending[0].path, key);
+			live = `${key}${pending[0].generation}`;
+		} else if (previous && generations.has(previous)) {
+			await publishCacheLink(previous, path.join(dir, `.link-${basename}${previous.slice(key.length)}`), key);
+			live = previous;
+		}
+	}
+	if (mode === "reclaim" && live) await fs.unlink(key);
+	for (const entry of entries) {
+		const existing = entry.path;
+		if (referenced.has(existing)) continue;
+		if (
+			(entry.kind === "pending" && (mode !== "keep" || registered)) ||
+			(entry.kind === "previous" && mode === "reclaim")
+		) {
+			await fs.rm(existing, { force: true });
+		} else if (
+			(entry.kind === "legacy" && (registered || mode === "reclaim")) ||
+			(entry.kind === "key" && mode === "reclaim" && live === null) ||
+			(entry.kind === "generation" &&
+				(mode === "reclaim" || (mode === "repair" && existing !== live && existing !== previous)))
+		) {
+			const target = path.join(dir, `.trash-${basename}${entry.generation ?? `@${generationId()}`}`);
+			await renameWithRetries(existing, target);
+			trash.add(target);
+		}
+	}
+	if (mode === "reclaim") await removeAbandonedStagingCopies(key);
+}
+
+async function publishCacheLink(target: string, stagedLink: string, destination: string): Promise<void> {
+	await linkPluginDirectory(process.platform === "win32" ? target : path.basename(target), stagedLink);
+	if (process.platform === "win32" && (await readPluginDirectoryLink(destination))) await fs.unlink(destination);
+	await renameWithRetries(stagedLink, destination);
+}
+
+async function publishStagedCache(stagingPath: string, key: string, generation: string): Promise<string> {
+	const dir = path.dirname(key);
+	const basename = path.basename(key);
+	const target = `${key}@${generation}`;
+	const previous = await readPluginDirectoryLink(key);
+	const legacyCopy = previous === null ? `${key}@${generationId()}` : undefined;
+	if (target === legacyCopy || (await lstatIfPresent(target)) || (legacyCopy && (await lstatIfPresent(legacyCopy)))) {
+		throw new Error(`Plugin cache generation exists: ${target}`);
+	}
+	await renameWithRetries(stagingPath, target);
+	const prior = legacyCopy ?? previous;
+	if (prior) {
+		await publishCacheLink(
+			prior,
+			path.join(dir, `.link-${basename}@${generation}`),
+			path.join(dir, `.prev-${basename}`),
+		);
+	}
+	const temporary = path.join(dir, `.link-${basename}@${generation}`);
+	await linkPluginDirectory(process.platform === "win32" ? target : path.basename(target), temporary);
+	if (legacyCopy) await fs.rename(key, legacyCopy);
+	else if (process.platform === "win32" && previous) await fs.unlink(key);
+	await renameWithRetries(temporary, key);
+	return key;
 }
 
 async function lstatIfPresent(filePath: string): Promise<nodeFs.Stats | undefined> {
@@ -224,7 +370,7 @@ export async function stagePluginCache(
 ): Promise<StagedPluginCache> {
 	const logicalPath = getCachedPluginPath(cacheDir, marketplace, pluginName, version);
 	await fs.mkdir(cacheDir, { recursive: true });
-	const generation = crypto.getRandomValues(new Uint8Array(3)).toHex();
+	const generation = generationId();
 	const stagingPath = `${stagingPrefix(logicalPath)}${generation}`;
 	// The lease comes first, so the directory is never visible without a live owner.
 	const lease = tryAcquireFileLock(stagingPath);
@@ -246,27 +392,7 @@ export async function stagePluginCache(
 	return {
 		logicalPath,
 		async publish() {
-			let occupied = (await lstatIfPresent(logicalPath)) !== undefined;
-			if (!occupied) {
-				for (const previous of generationPaths(logicalPath, await fs.readdir(cacheDir, { withFileTypes: true }))) {
-					if ((await lstatIfPresent(previous))?.isDirectory()) {
-						occupied = true;
-						break;
-					}
-				}
-			}
-			if (!occupied) {
-				try {
-					await fs.rename(stagingPath, logicalPath);
-					published = true;
-					return logicalPath;
-				} catch (error) {
-					if (!hasFsCode(error, "EEXIST") && !hasFsCode(error, "ENOTEMPTY")) throw error;
-				}
-			}
-			const targetPath = `${logicalPath}@${generation}`;
-			if (await lstatIfPresent(targetPath)) throw new Error(`Plugin cache generation exists: ${targetPath}`);
-			await fs.rename(stagingPath, targetPath);
+			const targetPath = await publishStagedCache(stagingPath, logicalPath, generation);
 			published = true;
 			return targetPath;
 		},

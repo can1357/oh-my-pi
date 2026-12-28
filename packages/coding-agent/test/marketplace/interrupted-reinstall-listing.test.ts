@@ -3,7 +3,6 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/manager";
 import {
-	buildPluginId,
 	getInstalledPlugin,
 	MarketplaceManager,
 	readInstalledPluginsRegistry,
@@ -79,11 +78,11 @@ test.each([
 		} finally {
 			stop.mockRestore();
 		}
-		const pluginId = buildPluginId(pluginName, marketplaceName);
+		const pluginId = "hello-plugin@test-market";
 		const registered = getInstalledPlugin(await readInstalledPluginsRegistry(registryPath), pluginId);
 		expect(registered?.map(entry => entry.installPath)).toEqual([installed.installPath]);
 		const link = path.join(utils.getPluginsNodeModules(), reinstalledName);
-		expect(await fs.realpath(link)).not.toBe(await fs.realpath(installed.installPath));
+		expect(path.resolve(path.dirname(link), await fs.readlink(link))).toBe(installed.installPath);
 
 		const plugins = new PluginManager(dir.path());
 		// The shape `omp plugin list --json` prints.

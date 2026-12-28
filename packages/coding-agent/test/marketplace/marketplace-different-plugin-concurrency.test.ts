@@ -5,7 +5,6 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-	getProjectRegistriesIndexPath,
 	MarketplaceManager,
 	type MarketplaceManagerOptions,
 	readInstalledPluginsRegistry,
@@ -127,37 +126,31 @@ describe("concurrent marketplace mutations of different plugins", () => {
 		piUtils.removeSyncWithRetries(root);
 	});
 
-	it("keeps an unrelated uninstall that overlaps a same-version project install, and the project's copy", async () => {
-		const projectRegistry = path.join(root, "project", ".omp", "plugins", "installed_plugins.json");
-		const project = new MarketplaceManager({ ...opts, projectInstalledRegistryPath: projectRegistry });
-		const outside = new MarketplaceManager(opts);
-
-		const indexPath = getProjectRegistriesIndexPath(userRegistry);
+	it("keeps an unrelated uninstall that overlaps a forced reinstall in the same scope", async () => {
+		const first = new MarketplaceManager(opts);
+		const second = new MarketplaceManager(opts);
+		const key = path.join(opts.pluginsCacheDir, "test-marketplace___plugin-a___1.0.0");
 		const barrier = checkpoint();
 		const rename = fsp.rename;
 		const publication = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
 			await rename(from, to);
-			// The project install has read the user registry, which follows it to the new copy, and
-			// indexes the project before it registers anything. Do not pause the index rewrite by B.
-			if (to === indexPath) await barrier.pause();
+			if (to === key) await barrier.pause();
 		});
-		const projectInstall = await overlapMutations(
+		await overlapMutations(
 			barrier,
-			"project index publication",
-			() => project.installPlugin(A, MARKETPLACE, { scope: "project" }),
-			() => outside.uninstallPlugin(B_ID, "user"),
+			"cache publication",
+			() => first.installPlugin(A, MARKETPLACE, { force: true, scope: "user" }),
+			() => second.uninstallPlugin(B_ID, "user"),
 		).finally(() => publication.mockRestore());
 
-		const projectAlias = aliasPath(projectRegistry, A);
-		const published = await fsp.realpath(projectInstall.installPath);
-		expect({
-			version: projectInstall.version,
-			projectAlias: await fsp.realpath(projectAlias),
-			registered: Object.keys((await readInstalledPluginsRegistry(userRegistry)).plugins),
-		}).toEqual({ version: V1, projectAlias: published, registered: [A_ID] });
-		await outside.uninstallPlugin(A_ID, "user");
-		expect(Object.keys((await readInstalledPluginsRegistry(userRegistry)).plugins)).toEqual([]);
-		await expect(fsp.realpath(projectAlias)).resolves.toBe(published);
+		expect(Object.keys((await readInstalledPluginsRegistry(userRegistry)).plugins)).toEqual([
+			"plugin-a@test-marketplace",
+		]);
+		expect(await Bun.file(path.join(aliasPath(userRegistry, A), "package.json")).json()).toEqual({
+			name: "plugin-a",
+			version: "1.0.0",
+		});
+		expect(await Bun.file(path.join(aliasPath(userRegistry, B), "package.json")).exists()).toBe(false);
 	});
 
 	it("does not resurrect either registration after concurrent uninstalls", async () => {
@@ -169,15 +162,10 @@ describe("concurrent marketplace mutations of different plugins", () => {
 		expect(fs.lstatSync(aliasB).isSymbolicLink()).toBe(true);
 
 		const barrier = checkpoint();
-		const unlink = fsp.unlink;
-		const unlinkAlias = spyOn(fsp, "unlink").mockImplementation(async target => {
-			await unlink(target);
-			if (target === aliasA) await barrier.pause();
-		});
-		const rm = fsp.rm;
-		const removeAlias = spyOn(fsp, "rm").mockImplementation(async (target, options) => {
-			await rm(target, options);
-			if (target === aliasA) await barrier.pause();
+		const rename = fsp.rename;
+		const removeAlias = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
+			await rename(from, to);
+			if (from === aliasA) await barrier.pause();
 		});
 		await overlapMutations(
 			barrier,
@@ -186,7 +174,6 @@ describe("concurrent marketplace mutations of different plugins", () => {
 			() => managerB.uninstallPlugin(B_ID, "user"),
 		).finally(() => {
 			removeAlias.mockRestore();
-			unlinkAlias.mockRestore();
 		});
 
 		expect({

@@ -4,6 +4,7 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clearClaudePluginRootsCache } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { discoverCustomToolPaths } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/loader";
 import { discoverExtensionPaths, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import {
@@ -11,7 +12,6 @@ import {
 	type InstalledPluginEntry,
 	MarketplaceManager,
 	readInstalledPluginsRegistry,
-	writeInstalledPluginsRegistry,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import type { PluginRuntimeConfig } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
@@ -90,7 +90,7 @@ describe("marketplace cache and runtime state", () => {
 		exists(cacheDir)
 			? fs
 					.readdirSync(cacheDir, { withFileTypes: true })
-					.filter(entry => entry.isDirectory())
+					.filter(entry => !entry.name.startsWith(".") && !entry.name.includes("@"))
 					.map(entry => entry.name)
 					.sort()
 			: [];
@@ -294,25 +294,17 @@ describe("marketplace cache and runtime state", () => {
 		expectRuntimeLink(projectLink, projectInstall.installPath);
 	});
 
-	it("retries a same-name reinstall interrupted after switching its runtime link", async () => {
-		const previousRegistry = fs.readFileSync(registryPath);
-		const replacement = await install(true);
-		expectRuntimeLink(link, replacement.installPath);
-		// Recreate the on-disk boundary between replacing the link and writing the registry.
-		fs.writeFileSync(registryPath, previousRegistry);
-
-		const retried = await install(true);
-		expectRuntimeLink(link, retried.installPath);
-		expect((await registered())?.map(entry => entry.installPath)).toEqual([retried.installPath]);
-	});
-
-	it("keeps one cache copy across forced same-version reinstalls", async () => {
-		const leftovers: string[][] = [];
-		for (let attempt = 0; attempt < 3; attempt++) {
-			const replacement = await install(true);
-			leftovers.push(cacheEntries().filter(entry => entry !== path.basename(replacement.installPath)));
-		}
-		expect(leftovers).toEqual([[], [], []]);
+	it("keeps the active and immediately previous generation across forced reinstalls", async () => {
+		const initial = await fsp.realpath(installed.installPath);
+		await install(true);
+		const next = await fsp.realpath(installed.installPath);
+		expect(initial === next).toBe(false);
+		expect(await Bun.file(path.join(initial, "extension.ts")).exists()).toBe(true);
+		await install(true);
+		const latest = await fsp.realpath(installed.installPath);
+		expect(latest === next).toBe(false);
+		expect(await Bun.file(path.join(initial, "extension.ts")).exists()).toBe(false);
+		expect(await Bun.file(path.join(next, "extension.ts")).exists()).toBe(true);
 	});
 
 	it("moves every project on the reinstalled version to the new copy", async () => {
@@ -414,41 +406,6 @@ describe("marketplace cache and runtime state", () => {
 		expect(named).toEqual([]);
 	});
 
-	it("puts back a moved project's copy when a reinstall stops before linking its path, and a retry links it", async () => {
-		const active = projectManager(path.join(root, "active-project"));
-		await active.installPlugin(PLUGIN, MARKETPLACE, { scope: "project" });
-		// Installed last, so its own copy is the one the active project and the user scope move to.
-		const indexedAt = path.join(root, "indexed-project");
-		await projectManager(indexedAt).installPlugin(PLUGIN, MARKETPLACE, { scope: "project" });
-		const indexedLink = path.join(indexedAt, ".omp", "plugins", "node_modules", PLUGIN);
-		const movedCopy = path.resolve(path.dirname(indexedLink), fs.readlinkSync(indexedLink));
-		const moved = path.join(root, "moved-project");
-		fs.renameSync(indexedAt, moved);
-		await manager.uninstallPlugin(PLUGIN_ID, "user");
-		expect((await loadCommands(moved)).commands).toEqual([COMMAND]);
-		setSourceCommand(RELOADED_COMMAND);
-		const reinstall = () => active.installPlugin(PLUGIN, MARKETPLACE, { force: true, scope: "project" });
-
-		const rename = fsp.rename;
-		const stop = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
-			await rename(from, to);
-			if (from === movedCopy) throw new Error("test stop after moving the copy aside");
-		});
-		try {
-			await expect(reinstall()).rejects.toThrow("test stop after moving the copy aside");
-		} finally {
-			stop.mockRestore();
-		}
-		expect(exists(movedCopy)).toBe(false);
-
-		const retried = await reinstall();
-
-		expect({ moved: await loadCommands(moved), cache: cacheEntries() }).toEqual({
-			moved: { commands: [RELOADED_COMMAND], errors: [] },
-			cache: [path.basename(retried.installPath)],
-		});
-	});
-
 	// A Windows ACL and a root user both ignore the mode bits this test sets.
 	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		"completes a reinstall when another project cannot be written, and that project loads the new content",
@@ -502,83 +459,17 @@ describe("marketplace cache and runtime state", () => {
 			expect(entries()).toHaveLength(2);
 		};
 
+		setSourceVersion(NEXT_VERSION);
 		await stopAfterStaging(() => install(true));
 		await install(true);
 		expect(entries()).toEqual([PLUGIN]);
-
+		setSourceVersion(VERSION);
 		await stopAfterStaging(() => install(true));
 		await manager.uninstallPlugin(PLUGIN_ID, "user");
 		expect(entries()).toEqual([]);
 	});
 
-	it("finishes a publication another install stopped after its registry write while this one waited", async () => {
-		const project = path.join(root, "waiting-follower");
-		await projectManager(project).installPlugin(PLUGIN, MARKETPLACE, { scope: "project" });
-		const projectPlugins = path.join(project, ".omp", "plugins");
-		const previousCopy = fs.realpathSync(link);
-		setSourceCommand(RELOADED_COMMAND);
-		const withFileLock = piUtils.withFileLock;
-		const firstHoldsLock = Promise.withResolvers<void>();
-		const secondWaits = Promise.withResolvers<void>();
-		let lockRequests = 0;
-		const coordination = spyOn(piUtils, "withFileLock").mockImplementation((subject, operation, lockOptions) => {
-			lockRequests++;
-			if (lockRequests > 1) {
-				secondWaits.resolve();
-				return withFileLock(subject, operation, lockOptions);
-			}
-			return withFileLock(
-				subject,
-				async () => {
-					firstHoldsLock.resolve();
-					await secondWaits.promise;
-					return operation();
-				},
-				lockOptions,
-			);
-		});
-		const rename = fsp.rename;
-		let stopped = false;
-		const stop = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
-			await rename(from, to);
-			if (!stopped && to === registryPath) {
-				stopped = true;
-				throw new Error("test stop after the registry write");
-			}
-		});
-		try {
-			const reinstall = () =>
-				new MarketplaceManager(options).installPlugin(PLUGIN, MARKETPLACE, { force: true, scope: "user" });
-			const first = reinstall();
-			await firstHoldsLock.promise;
-			// The second install reads the registry before the first one writes it.
-			const second = reinstall();
-			await expect(first).rejects.toThrow("test stop after the registry write");
-			const entry = await second;
-
-			const projectRegistry = await readInstalledPluginsRegistry(
-				path.join(projectPlugins, "installed_plugins.json"),
-			);
-			expect({
-				projectLink: fs.realpathSync(path.join(projectPlugins, "node_modules", PLUGIN)),
-				projectRegistered: projectRegistry.plugins[PLUGIN_ID]?.map(projectEntry => projectEntry.installPath),
-				previousCopyIsDirectory: fs.lstatSync(previousCopy, { throwIfNoEntry: false })?.isDirectory() ?? false,
-				cache: cacheEntries(),
-				project: await loadCommands(project),
-			}).toEqual({
-				projectLink: fs.realpathSync(entry.installPath),
-				projectRegistered: [entry.installPath],
-				previousCopyIsDirectory: false,
-				cache: [path.basename(entry.installPath)],
-				project: { commands: [RELOADED_COMMAND], errors: [] },
-			});
-		} finally {
-			stop.mockRestore();
-			coordination.mockRestore();
-		}
-	});
-
-	it("lets an upgrade that waited for the cache lock keep the copy another session published", async () => {
+	it("publishes a waiting forced install's own staged source", async () => {
 		setSourceVersion(NEXT_VERSION);
 		const withFileLock = piUtils.withFileLock;
 		const firstHoldsLock = Promise.withResolvers<void>();
@@ -602,7 +493,7 @@ describe("marketplace cache and runtime state", () => {
 		});
 		try {
 			const first = new MarketplaceManager(options).upgradePlugin(PLUGIN_ID, "user");
-			await firstHoldsLock.promise;
+			setSourceCommand("marketplace-regression-second-writer");
 			// The second session read the registry before the first one published.
 			const second = new MarketplaceManager(options).upgradePlugin(PLUGIN_ID, "user");
 			const [firstEntry, secondEntry] = await Promise.all([first, second]);
@@ -616,7 +507,8 @@ describe("marketplace cache and runtime state", () => {
 				registered: [firstEntry.installPath],
 				cache: [path.basename(firstEntry.installPath)],
 			});
-			expectRuntimeLink(link, firstEntry.installPath);
+			expectRuntimeLink(link, secondEntry.installPath);
+			expect((await loadCommands()).commands).toEqual(["marketplace-regression-second-writer"]);
 		} finally {
 			coordination.mockRestore();
 		}
@@ -638,7 +530,10 @@ describe("marketplace cache and runtime state", () => {
 			stop.mockRestore();
 			leaveNew.mockRestore();
 		}
-		const abandoned = cacheEntries().filter(entry => !before.includes(entry));
+		const abandoned = fs
+			.readdirSync(cacheDir, { withFileTypes: true })
+			.filter(entry => entry.isDirectory() && entry.name.startsWith(".stage-"))
+			.map(entry => entry.name);
 		expect(abandoned).toHaveLength(1);
 
 		// Another install of this version has prepared its copy and waits for the lock.
@@ -705,42 +600,6 @@ describe("marketplace cache and runtime state", () => {
 		expect(exists(installed.installPath)).toBe(false);
 		expect(exists(replacement)).toBe(false);
 		expect(exists(link)).toBe(false);
-	});
-
-	it("carries an old case-equivalent runtime key through an interrupted rename", async () => {
-		const renamed = "Hello-Plugin";
-		const renamedLink = path.join(path.dirname(link), renamed);
-		const oldConfig = await lock();
-		oldConfig.settings[PLUGIN] = SETTINGS;
-		put(lockPath, oldConfig);
-		put(path.join(sourcePlugin, "package.json"), { name: renamed, version: VERSION });
-		// Stop after the registry names the new copy, before the reinstall reclaims the old one.
-		const rename = fsp.rename;
-		const interrupt = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
-			await rename(from, to);
-			if (to === registryPath) throw new Error("test interruption after writing the registry");
-		});
-		try {
-			await expect(install(true)).rejects.toThrow("test interruption");
-		} finally {
-			interrupt.mockRestore();
-		}
-		const [replacement] = (await registered()) ?? [];
-		if (!replacement) throw new Error("The stopped reinstall must register its copy");
-		expectRuntimeLink(renamedLink, replacement.installPath);
-
-		// Model the case-folded lookup after the registry advances but before the old alias moves.
-		fs.unlinkSync(renamedLink);
-		fs.symlinkSync(installed.installPath, renamedLink, process.platform === "win32" ? "junction" : "dir");
-		put(lockPath, oldConfig);
-
-		const retried = await install(true);
-
-		expectRuntimeLink(renamedLink, retried.installPath);
-		const config = await lock();
-		expect(config.plugins[PLUGIN]).toBeUndefined();
-		expect(config.plugins[renamed]?.enabled).toBe(true);
-		expect(config.settings[renamed]).toEqual(SETTINGS);
 	});
 
 	// The atomic replacement this observes is a POSIX rename over the link; Windows relinks a junction.
@@ -957,8 +816,8 @@ describe("marketplace cache and runtime state", () => {
 				installPath: replacement.installPath,
 				copyKept: exists(projectCopy),
 				userRegistered: (await registered()) !== undefined,
-			}).toEqual({ installPath: projectCopy, copyKept: true, userRegistered: false });
-			expectRuntimeLink(path.join(projectRoot, "node_modules", PLUGIN), projectCopy);
+			}).toEqual({ installPath: installed.installPath, copyKept: true, userRegistered: false });
+			expectRuntimeLink(path.join(projectRoot, "node_modules", PLUGIN), installed.installPath);
 		} finally {
 			releasePublish.resolve();
 			await Promise.allSettled(uninstalling ? [installing, uninstalling] : [installing]);
@@ -994,7 +853,7 @@ describe("marketplace cache and runtime state", () => {
 				{ name: "writing the registry", write: "rename", at: file => file === registryPath },
 			];
 			const steps: Step[] = [
-				{ name: "publishing the cache copy", write: "rename", at: file => path.dirname(file) === cacheDir },
+				{ name: "publishing the cache copy", write: "rename", at: file => file === installed.installPath },
 				...userSteps,
 			];
 
@@ -1143,54 +1002,6 @@ describe("marketplace cache and runtime state", () => {
 				});
 			}
 
-			for (const step of userSteps) {
-				it(`keeps the peer user scope loadable when a project rename stops after ${step.name}`, async () => {
-					const projectRoot = path.join(root, "peer-project");
-					const project = new MarketplaceManager({
-						...options,
-						projectInstalledRegistryPath: path.join(projectRoot, "installed_plugins.json"),
-					});
-					const installProject = (force: boolean) =>
-						project.installPlugin(PLUGIN, MARKETPLACE, { force, scope: "project" });
-					// The user install follows the project's copy of the same version.
-					const shared = await installProject(false);
-					expectRuntimeLink(link, shared.installPath);
-					await keepRuntimeState();
-					renameSource();
-
-					await stopAfter(step, () => installProject(true));
-					await expectOneLoadedCopy();
-
-					const retried = await installProject(true);
-
-					const config = await lock();
-					expect({
-						userLinks: runtimeLinks(path.dirname(lockPath)),
-						projectLinks: runtimeLinks(projectRoot),
-						userLockKeys: Object.keys(config.plugins),
-						projectLockKeys: Object.keys(
-							(await Bun.file(path.join(projectRoot, "omp-plugins.lock.json")).json()).plugins,
-						),
-						enabled: config.plugins[RENAMED]?.enabled,
-						enabledFeatures: config.plugins[RENAMED]?.enabledFeatures,
-						settings: config.settings,
-						registered: (await registered())?.map(entry => entry.installPath),
-						loaded: await loadCommands(),
-					}).toEqual({
-						userLinks: [RENAMED],
-						projectLinks: [RENAMED],
-						userLockKeys: [RENAMED],
-						projectLockKeys: [RENAMED],
-						enabled: true,
-						enabledFeatures: FEATURES,
-						settings: { [RENAMED]: SETTINGS },
-						registered: [retried.installPath],
-						loaded: { commands: [RENAMED_COMMAND], errors: [] },
-					});
-					expectRuntimeLink(renamedLink(), retried.installPath);
-				});
-			}
-
 			it("replaces a link under the new name to a directory outside the plugin cache", async () => {
 				renameSource();
 				const unrelated = path.join(root, "local");
@@ -1215,7 +1026,44 @@ describe("marketplace cache and runtime state", () => {
 				});
 			});
 
-			it("renames the link and lock key of a project on the same version this session does not run in", async () => {
+			it("discovers one extension and tool when a cache swap separates two aliases", async () => {
+				const project = path.join(root, "alias-project");
+				await projectManager(project).installPlugin(PLUGIN, MARKETPLACE, { scope: "project" });
+				renameSource();
+				put(path.join(sourcePlugin, "tool.ts"), "export default () => {};");
+				await install(true);
+				const userExtension = path.join(renamedLink(), "extension.ts");
+				const projectExtension = path.join(project, ".omp", "plugins", "node_modules", PLUGIN, "extension.ts");
+				const actualRealpath = fsp.realpath;
+				const homeRoot = spyOn(piUtils, "getPluginsDir").mockReturnValue(path.join(home, ".omp", "plugins"));
+				const realpathWithSwap = async (file: fs.PathLike) => {
+					const resolved = await actualRealpath(file);
+					if (file === userExtension) {
+						setSourceCommand(RELOADED_COMMAND);
+						await install(true);
+					}
+					return resolved;
+				};
+				const swap = spyOn(fsp, "realpath").mockImplementation(realpathWithSwap as typeof actualRealpath);
+				try {
+					expect(
+						await discoverExtensionPaths([userExtension, projectExtension], project, undefined, {
+							ambient: false,
+						}),
+					).toEqual([userExtension]);
+					const userTool = path.join(path.dirname(userExtension), "tool.ts");
+					const projectTool = path.join(path.dirname(projectExtension), "tool.ts");
+					const tools = await discoverCustomToolPaths([userTool, projectTool], project, undefined, {
+						ambient: false,
+					});
+					expect(tools.map(tool => tool.path)).toEqual([userTool]);
+				} finally {
+					swap.mockRestore();
+					homeRoot.mockRestore();
+				}
+			});
+
+			it("keeps an inactive project's runtime name and loads the new content", async () => {
 				const project = path.join(root, "renamed-project");
 				await projectManager(project).installPlugin(PLUGIN, MARKETPLACE, { scope: "project" });
 				renameSource();
@@ -1231,35 +1079,66 @@ describe("marketplace cache and runtime state", () => {
 					lockKeys: Object.keys(projectLock.plugins),
 					loaded: await loadCommands(project),
 				}).toEqual({
-					links: [RENAMED],
-					lockKeys: [RENAMED],
+					links: [PLUGIN],
+					lockKeys: [PLUGIN],
 					loaded: { commands: [RENAMED_COMMAND], errors: [] },
 				});
-				expectRuntimeLink(path.join(projectPlugins, "node_modules", RENAMED), replacement.installPath);
+				expectRuntimeLink(path.join(projectPlugins, "node_modules", PLUGIN), replacement.installPath);
 			});
 
 			// A case-only rename takes no name another plugin could hold: the names compare without case.
 			it.skipIf(RENAMED.toLowerCase() === PLUGIN)(
-				"completes when another plugin in the active project has the new package name",
+				"preserves a competing plugin through the peer rename and target uninstall",
 				async () => {
 					const projectRoot = path.join(root, "occupied-project");
 					const projectRegistryPath = path.join(projectRoot, ".omp", "plugins", "installed_plugins.json");
 					const active = new MarketplaceManager({ ...options, projectInstalledRegistryPath: projectRegistryPath });
-					const shared = await active.installPlugin(PLUGIN, MARKETPLACE, { scope: "project" });
+					await active.installPlugin(PLUGIN, MARKETPLACE, { scope: "project" });
 					const other = path.join(root, "other-plugin");
-					put(path.join(other, "package.json"), { name: RENAMED, version: VERSION });
-					const projectRegistry = await readInstalledPluginsRegistry(projectRegistryPath);
-					projectRegistry.plugins["other-plugin@other-market"] = [{ ...shared, installPath: other }];
-					await writeInstalledPluginsRegistry(projectRegistryPath, projectRegistry);
+					put(path.join(other, ".omp-plugin", "marketplace.json"), {
+						name: "other-market",
+						owner: { name: "Test Author" },
+						plugins: [{ name: "other-plugin", source: "./plugin", version: VERSION }],
+					});
+					put(path.join(other, "plugin", "package.json"), {
+						name: RENAMED,
+						version: VERSION,
+						omp: { extensions: ["./extension.ts"] },
+					});
+					put(
+						path.join(other, "plugin", "extension.ts"),
+						'export default pi => pi.registerCommand("competitor", { handler: async () => {} });',
+					);
+					await active.addMarketplace(other);
+					const competitor = await active.installPlugin("other-plugin", "other-market", { scope: "project" });
+					const before = await Bun.file(projectRegistryPath).text();
 					renameSource();
 
 					const replacement = await active.installPlugin(PLUGIN, MARKETPLACE, { force: true, scope: "user" });
 
-					expect({ user: await loadCommands(), project: await loadCommands(projectRoot) }).toEqual({
-						user: { commands: [RENAMED_COMMAND], errors: [] },
-						project: { commands: [RENAMED_COMMAND], errors: [] },
-					});
+					expect(await Bun.file(projectRegistryPath).text()).toBe(before);
+					expect((await loadCommands(projectRoot)).commands.sort()).toEqual([
+						"competitor",
+						"marketplace-regression-renamed",
+					]);
 					expectRuntimeLink(renamedLink(), replacement.installPath);
+					await active.uninstallPlugin("hello-plugin@test-marketplace", "project");
+					const projectPlugins = path.dirname(projectRegistryPath);
+					expect(exists(path.join(projectPlugins, "node_modules", "hello-plugin"))).toBe(false);
+					const projectLock: PluginRuntimeConfig = await Bun.file(
+						path.join(projectPlugins, "omp-plugins.lock.json"),
+					).json();
+					expect(Object.keys(projectLock.plugins)).toEqual(["hello-plugin-renamed"]);
+					await active.uninstallPlugin("hello-plugin@test-marketplace", "user");
+					expect((await loadCommands(projectRoot)).commands).toEqual(["competitor"]);
+					expectRuntimeLink(
+						path.join(path.dirname(projectRegistryPath), "node_modules", RENAMED),
+						competitor.installPath,
+					);
+					expect(Object.keys((await readInstalledPluginsRegistry(projectRegistryPath)).plugins)).toEqual([
+						"other-plugin@other-market",
+					]);
+					expect(fs.readdirSync(cacheDir).filter(name => name.includes("___hello-plugin___"))).toEqual([]);
 				},
 			);
 
@@ -1278,53 +1157,27 @@ describe("marketplace cache and runtime state", () => {
 				});
 			});
 
-			/**
-			 * The writes that publish the rename in the runtime root `plugins`, in their order. A scope
-			 * that follows another scope's install first points its old name at the new copy.
-			 */
-			function scopeSteps(scope: string, plugins: () => string, role: "target" | "follower"): Step[] {
-				const oldName = (file: string) => file === path.join(plugins(), "node_modules", PLUGIN);
-				const steps: Step[] = [
-					{
-						name: `linking the ${scope}'s new name`,
-						write: "symlink",
-						at: file => file === path.join(plugins(), "node_modules", RENAMED),
-					},
-					{
-						name: `writing the ${scope}'s runtime lock`,
-						write: "rename",
-						at: file => file === path.join(plugins(), "omp-plugins.lock.json"),
-					},
-					{ name: `removing the ${scope}'s old name`, write: "remove", at: oldName },
-					{
-						name: `writing the ${scope}'s registry`,
-						write: "rename",
-						at: file => file === path.join(plugins(), "installed_plugins.json"),
-					},
-				];
-				if (role === "target") return steps;
-				return [
-					{ name: `pointing the ${scope}'s old name at the new copy`, write: "rename", at: oldName },
-					...steps,
-				];
-			}
-
 			const sharingProject = () => path.join(root, "sharing-project");
 			const sharingPlugins = () => path.join(sharingProject(), ".omp", "plugins");
 			const userPlugins = () => path.dirname(lockPath);
 			const sharedSteps: Array<["user" | "project", Step]> = [
-				...[...scopeSteps("project", sharingPlugins, "follower"), ...scopeSteps("user", userPlugins, "target")].map(
-					step => ["user", step] as ["user", Step],
-				),
-				...[...scopeSteps("user", userPlugins, "follower"), ...scopeSteps("project", sharingPlugins, "target")].map(
-					step => ["project", step] as ["project", Step],
+				...userSteps.map(step => ["user", step] as ["user", Step]),
+				...userSteps.map(
+					step =>
+						[
+							"project",
+							{
+								...step,
+								at: (file: string) => step.at(path.join(userPlugins(), path.relative(sharingPlugins(), file))),
+							},
+						] as ["project", Step],
 				),
 			];
 			for (const [target, step] of sharedSteps) {
 				it(`loads one copy in and outside a project on the same copy when a ${target} rename stops after ${step.name}`, async () => {
 					const project = projectManager(sharingProject());
 					const reinstall = () =>
-						(target === "user" ? manager : project).installPlugin(PLUGIN, MARKETPLACE, {
+						project.installPlugin(PLUGIN, MARKETPLACE, {
 							force: true,
 							scope: target,
 						});

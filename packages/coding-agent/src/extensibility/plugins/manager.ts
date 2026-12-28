@@ -17,17 +17,18 @@ import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../
 import { loadExtensions } from "../extensions/loader";
 import { runBunCli } from "./bun-cli";
 import { refreshBunGitCache } from "./bun-git-cache";
-import { linkPluginDirectory } from "./directory-link";
+import { linkPluginDirectory, publishPluginDirectoryLink, readPluginDirectoryLink } from "./directory-link";
 import { type GitSource, parseGitUrl } from "./git-url";
 import { resolvePluginManifestEntries } from "./loader";
+import { DEPENDENCY_INSTALL_ARGS, logicalCachePath, readDeclaredDependencies } from "./marketplace/cache";
+import { assertRuntimePackageName, MarketplaceManager } from "./marketplace/manager";
 import {
-	DEPENDENCY_INSTALL_ARGS,
-	getCachedPluginPrefix,
-	getPublishedCacheVersion,
-	readDeclaredDependencies,
-} from "./marketplace/cache";
-import { assertRuntimePackageName } from "./marketplace/manager";
-import { getInstalledPluginsRegistryPath, readInstalledPluginsRegistry } from "./marketplace/registry";
+	getInstalledPluginsRegistryPath,
+	getMarketplacesCacheDir,
+	getMarketplacesRegistryPath,
+	getPluginsCacheDir,
+	readInstalledPluginsRegistry,
+} from "./marketplace/registry";
 import { parsePluginId } from "./marketplace/types";
 import { extractPackageName, parsePluginSpec } from "./parser";
 import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "./runtime-config";
@@ -155,9 +156,6 @@ interface MarketplaceTarget {
 	pluginId: string;
 	installPath: string;
 	version: string;
-	realpath?: string;
-	/** Cache path prefix of every published copy of this plugin, in the registered copy's real directory. */
-	cachePrefix?: string;
 }
 
 interface RuntimePackageJson {
@@ -343,7 +341,7 @@ export class PluginManager {
 	async #collectMarketplaceTargets() {
 		const registry = await readInstalledPluginsRegistry(getInstalledPluginsRegistryPath());
 		const byName = new Map<string, MarketplaceTarget[]>();
-		const all: MarketplaceTarget[] = [];
+		const paths = new Set<string>();
 		const unresolved = new Set<string>();
 		// Installs without a manifest name link under the catalog name, but a cache that lost its
 		// name may also belong to a differently named lock entry.
@@ -374,52 +372,33 @@ export class PluginManager {
 					}
 
 					const target: MarketplaceTarget = { pluginId, installPath: entry.installPath, version: entry.version };
-					all.push(target);
+					paths.add(logicalCachePath(entry.installPath));
 					const targets = byName.get(packageName);
 					if (targets) targets.push(target);
 					else byName.set(packageName, [target]);
 					try {
-						target.realpath = await fs.promises.realpath(entry.installPath);
+						await fs.promises.stat(entry.installPath);
 					} catch (err) {
 						if (!isEnoent(err)) throw err;
 						unresolved.add(pluginId);
 						return;
 					}
-					if (parsedId) {
-						const cacheDir = path.dirname(target.realpath);
-						target.cachePrefix = getCachedPluginPrefix(cacheDir, parsedId.marketplace, parsedId.name);
-					}
 				}),
 			),
 		);
-		return { byName, all, unresolved, catalogNamed };
+		return { byName, paths, unresolved, catalogNamed };
 	}
 
-	/**
-	 * Whether `pluginPath` is a marketplace install's runtime link rather than an npm or linked plugin.
-	 * A reinstall links its new copy, under the new copy's package name, before it rewrites the registry,
-	 * so after a stop between the two the link and the registry can name different copies and names.
-	 * Any published copy of a registered plugin therefore counts, whatever the link is called.
-	 */
+	// The package name in the manifest can already have changed while an old runtime name still links to this key.
 	async #isMarketplaceRuntimeLink(
 		name: string,
 		deps: Record<string, string>,
-		targets: readonly MarketplaceTarget[],
+		targets: ReadonlySet<string>,
 		pluginPath: string,
 	): Promise<boolean> {
 		if (name in deps) return false;
-		let linked: string;
-		try {
-			linked = await fs.promises.realpath(pluginPath);
-		} catch (err) {
-			if (isEnoent(err)) return false;
-			throw err;
-		}
-		return targets.some(
-			target =>
-				target.realpath === linked ||
-				(target.cachePrefix !== undefined && getPublishedCacheVersion(target.cachePrefix, linked) !== undefined),
-		);
+		const target = await readPluginDirectoryLink(pluginPath);
+		return typeof target === "string" && targets.has(logicalCachePath(target));
 	}
 
 	async #snapshotInstalledPackage(actualName: string | undefined): Promise<PluginPackageSnapshot | null> {
@@ -933,7 +912,7 @@ export class PluginManager {
 		const installedNames = this.#collectInstalledNames(deps, config);
 		for (const name of installedNames) {
 			const pluginPath = path.join(getPluginsNodeModules(), name);
-			if (await this.#isMarketplaceRuntimeLink(name, deps, marketplace.all, pluginPath)) continue;
+			if (await this.#isMarketplaceRuntimeLink(name, deps, marketplace.paths, pluginPath)) continue;
 			const plugin = await this.#resolvePlugin(name, pluginPath, config, projectOverrides);
 			if (plugin) {
 				plugins.push(plugin);
@@ -1137,7 +1116,7 @@ export class PluginManager {
 			try {
 				assertRuntimePackageName(name);
 				await fs.promises.mkdir(path.dirname(pluginPath), { recursive: true });
-				await linkPluginDirectory(targets[0].installPath, pluginPath);
+				await publishPluginDirectoryLink(targets[0].installPath, pluginPath);
 				check.fixed = true;
 				check.message = "Restored marketplace link";
 			} catch (error) {
@@ -1154,6 +1133,23 @@ export class PluginManager {
 	 */
 	async doctor(options: DoctorOptions = {}): Promise<DoctorCheck[]> {
 		const checks: DoctorCheck[] = [];
+		const projectInstalledRegistryPath = (await resolveActiveProjectRegistryPath(this.#cwd)) ?? undefined;
+		const manager = new MarketplaceManager({
+			marketplacesRegistryPath: getMarketplacesRegistryPath(),
+			installedRegistryPath: getInstalledPluginsRegistryPath(),
+			projectInstalledRegistryPath,
+			marketplacesCacheDir: getMarketplacesCacheDir(),
+			pluginsCacheDir: getPluginsCacheDir(),
+			clearPluginRootsCache: clearPluginRootsAndCaches,
+		});
+		for (const cache of await manager.checkPluginCache(options.fix ? "fix" : "report")) {
+			checks.push({
+				name: `marketplace:cache:${path.basename(cache.path)}`,
+				status: cache.fixed ? "ok" : "error",
+				message: cache.fixed ? `Restored cache at ${cache.path}` : `Missing marketplace cache at ${cache.path}`,
+				fixed: cache.fixed,
+			});
+		}
 
 		// Check 1: Plugins directory exists
 		const pluginsDir = getPluginsDir();
@@ -1205,7 +1201,7 @@ export class PluginManager {
 
 		for (const name of installedNames) {
 			const pluginPath = path.join(nodeModulesPath, name);
-			if (await this.#isMarketplaceRuntimeLink(name, deps, marketplace.all, pluginPath)) continue;
+			if (await this.#isMarketplaceRuntimeLink(name, deps, marketplace.paths, pluginPath)) continue;
 			const pluginPkgPath = path.join(pluginPath, "package.json");
 			const fromDependencies = name in deps;
 
@@ -1251,7 +1247,7 @@ export class PluginManager {
 											!(await this.#isMarketplaceRuntimeLink(
 												runtimeName,
 												deps,
-												candidates,
+												marketplace.paths,
 												path.join(nodeModulesPath, runtimeName),
 											)))
 									) {
@@ -1387,7 +1383,7 @@ export class PluginManager {
 		// Marketplace plugins install into their own cache directories, which the shared node_modules
 		// check above never reads. Each one's declared dependencies must resolve from its own node_modules,
 		// in the user registry and in the active project's registry.
-		const registryPaths = [getInstalledPluginsRegistryPath(), await resolveActiveProjectRegistryPath(this.#cwd)];
+		const registryPaths = [getInstalledPluginsRegistryPath(), projectInstalledRegistryPath];
 		const checkedInstallPaths = new Set<string>();
 		for (const registryPath of registryPaths) {
 			if (!registryPath) continue;

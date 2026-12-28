@@ -38,6 +38,7 @@ import * as TypeBox from "../legacy-typebox";
 import { resolveExtensionDirectory } from "./directory-resolution";
 import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/legacy-pi-compat";
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
+import { pluginPathIdentity } from "../plugins/marketplace/cache";
 
 import { resolvePath, withHostGuard } from "../utils";
 import { type ComposerShape, isBuiltinComposerShape } from "../../ui/styles/composer/shapes";
@@ -870,7 +871,7 @@ export async function discoverExtensionPaths(
 	// paths keep their lexical key so the loader still reports them.
 	const addPath = async (extPath: string): Promise<void> => {
 		const resolved = path.resolve(extPath);
-		const key = await fs.realpath(resolved).catch(() => resolved);
+		const key = await pluginPathIdentity(resolved).catch(() => resolved);
 		if (!seen.has(key)) {
 			seen.add(key);
 			allPaths.push(extPath);

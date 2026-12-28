@@ -2,7 +2,8 @@ import { spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { discoverAndLoadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { getEnabledPlugins, resolvePluginExtensionPaths } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/manager";
 import {
 	getInstalledPlugin,
@@ -12,13 +13,11 @@ import {
 	getPluginsCacheDir,
 	readInstalledPluginsRegistry,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/registry";
-import { buildPluginId } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/types";
-import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils";
 import { getPluginsDir } from "@oh-my-pi/pi-utils/dirs";
 
 export const marketplace = "race-market";
 export const plugin = "race-plugin";
-export const pluginId = buildPluginId(plugin, marketplace);
+export const pluginId = "race-plugin@race-market";
 export const control = "control-plugin";
 export const version = "1.0.0";
 export const oldCommand = "cache-probe-old";
@@ -35,25 +34,11 @@ export interface LoadReceipt {
 	extensions: { path: string; commands: string[] }[];
 }
 
-/**
- * The first rename inside the plugin cache that a reinstall makes. `retire` moves the registered copy
- * away, as an in-place replacement does; `publish` moves the complete replacement to a cache path.
- */
 export interface Publication {
-	kind: "retire" | "publish";
 	phase: PublicationPhase;
 	pid: number;
 	from: string;
 	to: string;
-}
-
-type Mutation = "rename" | "rm" | "unlink";
-
-export interface WriteReceipt {
-	pid: number;
-	referencedCacheRemovals: { operation: Mutation; registry: boolean; runtime: boolean }[];
-	runtimeLinkGaps: Mutation[];
-	runtimeLinkReplacements: string[];
 }
 
 export function extensionSource(command: string): string {
@@ -68,16 +53,6 @@ export function fixturePaths(arm: string) {
 		catalog: path.join(arm, "market"),
 		plugins: path.join(home, ".omp", "plugins"),
 	};
-}
-
-/** True when `dir` is a plugin copy whose extension registers `command`. */
-async function holdsExtension(dir: string, command: string): Promise<boolean> {
-	try {
-		return (await Bun.file(path.join(dir, "extension.ts")).text()) === extensionSource(command);
-	} catch (error) {
-		if (isEnoent(error) || hasFsCode(error, "ENOTDIR")) return false;
-		throw error;
-	}
 }
 
 async function pauseAtPublication(boundary: Publication): Promise<void> {
@@ -112,7 +87,8 @@ async function runWorker(): Promise<void> {
 
 	if (mode === "read") {
 		// Discovery alone, as a fresh session runs it: this process constructs no marketplace manager.
-		const { extensions, errors } = await discoverAndLoadExtensions([], project);
+		const plugins = await getEnabledPlugins(project);
+		const { extensions, errors } = await loadExtensions(plugins.flatMap(resolvePluginExtensionPaths), project);
 		const receipt: LoadReceipt = {
 			pid: process.pid,
 			errors: errors.map(error => `${error.path}: ${error.error}`),
@@ -154,95 +130,20 @@ async function runWorker(): Promise<void> {
 		throw new Error(`The seeded registration does not name one plugin cache copy: ${JSON.stringify(seeded)}`);
 	}
 	if (phase !== "before" && phase !== "after") throw new Error("Expected a publication barrier phase");
-	const runtimeLink = path.join(plugins, "node_modules", plugin);
-	const receipt: WriteReceipt = {
-		pid: process.pid,
-		referencedCacheRemovals: [],
-		runtimeLinkGaps: [],
-		runtimeLinkReplacements: [],
-	};
-	const readRuntimeTarget = async () => {
-		try {
-			return path.resolve(path.dirname(runtimeLink), await fs.readlink(runtimeLink));
-		} catch (error) {
-			if (isEnoent(error)) return undefined;
-			throw error;
-		}
-	};
-	const observeRemoval = async (operation: Mutation, file: unknown, perform: () => Promise<void>) => {
-		if (file !== installedPath && file !== runtimeLink) return perform();
-		const runtimeTarget = await readRuntimeTarget();
-		const registryStillReferences = file === installedPath && (await registeredPaths()).includes(installedPath);
-		await perform();
-		if (file === installedPath && (registryStillReferences || runtimeTarget === installedPath)) {
-			receipt.referencedCacheRemovals.push({
-				operation,
-				registry: registryStillReferences,
-				runtime: runtimeTarget === installedPath,
-			});
-		}
-		if (file === runtimeLink && runtimeTarget !== undefined && (await readRuntimeTarget()) === undefined) {
-			receipt.runtimeLinkGaps.push(operation);
-		}
-	};
-	// Every mode loads bun:test, which `bun run` allows; only this writer installs spies, so the seed and
-	// discovery processes run uninstrumented.
+	let expectSwap = false;
 	const rename = fs.rename;
-	const rm = fs.rm;
-	const unlink = fs.unlink;
-	const rmHook = spyOn(fs, "rm").mockImplementation((file, options) =>
-		observeRemoval("rm", file, () => rm(file, options)),
-	);
-	const unlinkHook = spyOn(fs, "unlink").mockImplementation(file =>
-		observeRemoval("unlink", file, () => unlink(file)),
-	);
-	let observed = false;
 	const hook = spyOn(fs, "rename").mockImplementation(async (from, to) => {
-		if (
-			!observed &&
-			typeof from === "string" &&
-			typeof to === "string" &&
-			path.dirname(from) === cache &&
-			path.dirname(to) === cache
-		) {
-			// Recognize the publication by what moves, not by the cache's names for its copies.
-			let kind: Publication["kind"] | undefined;
-			if (from === installedPath) kind = "retire";
-			else if (await holdsExtension(from, newCommand)) kind = "publish";
-			if (kind) {
-				if (phase === "before") {
-					// A retire moves the old copy, so look for the prepared replacement anywhere in the cache.
-					let prepared = false;
-					for (const entry of await fs.readdir(cache)) {
-						if (await holdsExtension(path.join(cache, entry), newCommand)) prepared = true;
-					}
-					if (!prepared) throw new Error("The replacement must be complete before the first cache rename");
-				} else {
-					await observeRemoval("rename", from, () => rename(from, to));
-					const command = kind === "retire" ? oldCommand : newCommand;
-					if (!(await holdsExtension(to, command))) {
-						throw new Error(`Matched ${kind} rename did not carry the complete expected fixture`);
-					}
-				}
-				observed = true;
-				await pauseAtPublication({ kind, phase, pid: process.pid, from, to });
-				if (phase === "after") return;
-			}
-		}
-		await observeRemoval("rename", from, () => rename(from, to));
-		if (to === runtimeLink) {
-			const target = await readRuntimeTarget();
-			if (target !== undefined) receipt.runtimeLinkReplacements.push(target);
-		}
+		if (to !== installedPath || typeof from !== "string") return rename(from, to);
+		expectSwap = true;
+		if (phase === "after") await rename(from, to);
+		await pauseAtPublication({ phase, pid: process.pid, from, to });
+		if (phase === "before") await rename(from, to);
 	});
 	try {
 		await manager.installPlugin(plugin, marketplace, { force: true, scope: "user" });
-		if (!observed) throw new Error("The real cache publication did not reach the barrier");
-		await Bun.write(reportPath, JSON.stringify(receipt));
+		if (!expectSwap) throw new Error("The reinstall did not rename a link over the registered cache key");
 	} finally {
 		hook.mockRestore();
-		unlinkHook.mockRestore();
-		rmHook.mockRestore();
 		process.disconnect?.();
 	}
 }

@@ -682,7 +682,11 @@ describe("MarketplaceManager", () => {
 		const link = path.join(root, "node_modules", "hello-plugin");
 		fs.rmSync(fs.realpathSync(link), { recursive: true });
 		expect(await pluginManagerAt(root).doctor({ fix: true })).toContainEqual(
-			expect.objectContaining({ name: "marketplace:hello-plugin:link", status: "error", fixed: false }),
+			expect.objectContaining({
+				name: "marketplace:cache:test-marketplace___hello-plugin___1.0.0",
+				status: "error",
+				fixed: false,
+			}),
 		);
 		expect(await lock()).toEqual(before);
 	});
@@ -994,12 +998,12 @@ describe("MarketplaceManager", () => {
 		await setPluginJsonVersion("2.0.0");
 		// A running session that reads the registry while the old directory goes must still find the plugin.
 		const registeredAtRemoval: string[][] = [];
-		const rm = fsp.rm;
-		spyOn(fsp, "rm").mockImplementation(async (target, options) => {
+		const unlink = fsp.unlink;
+		spyOn(fsp, "unlink").mockImplementation(async target => {
 			if (target === first.installPath) {
 				registeredAtRemoval.push(((await registered("project")) ?? []).map(entry => entry.version));
 			}
-			return rm(target, options);
+			return unlink(target);
 		});
 
 		const entry = await manager.upgradePlugin(HELLO);

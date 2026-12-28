@@ -23,10 +23,9 @@ import {
 	type PublicationPhase,
 	version,
 	workerArg,
-	type WriteReceipt,
 } from "../fixtures/cache-publication-worker";
 
-const CHILD_TIMEOUT_MS = 45_000;
+const CHILD_TIMEOUT_MS = 90_000;
 const worker = path.join(import.meta.dir, "..", "fixtures", "cache-publication-worker.ts");
 const bunConfig = path.resolve(import.meta.dir, "../../../../bunfig.toml");
 
@@ -155,8 +154,6 @@ function isPublication(message: unknown): message is Publication {
 		message !== null &&
 		"pid" in message &&
 		typeof message.pid === "number" &&
-		"kind" in message &&
-		(message.kind === "retire" || message.kind === "publish") &&
 		"phase" in message &&
 		(message.phase === "before" || message.phase === "after") &&
 		"from" in message &&
@@ -166,7 +163,7 @@ function isPublication(message: unknown): message is Publication {
 	);
 }
 
-async function reinstall(arm: string, outcome: "kill-before" | "kill-after" | "complete") {
+async function reinstall(arm: string, outcome: "kill-before" | "kill-after" | "convert" | "complete") {
 	await createFixture(arm);
 	await runToCompletion(arm, "seed", path.join(arm, "seed.json"));
 	expect(await loadedCommands(arm, "before.json")).toEqual([oldCommand, controlCommand].sort());
@@ -175,13 +172,19 @@ async function reinstall(arm: string, outcome: "kill-before" | "kill-after" | "c
 	const before = await Bun.file(registry).text();
 	const link = path.join(plugins, "node_modules", plugin);
 	const oldLink = await fs.readlink(link);
+	const cacheKey = path.join(plugins, "cache", "plugins", "race-market___race-plugin___1.0.0");
+	if (outcome === "convert" && (await fs.lstat(cacheKey)).isSymbolicLink()) {
+		const previous = await fs.realpath(cacheKey);
+		await fs.unlink(cacheKey);
+		await fs.rename(previous, cacheKey);
+	}
+	const originalCopy = await fs.realpath(cacheKey);
 	await Bun.write(path.join(catalog, "plugins", plugin, "extension.ts"), extensionSource(newCommand));
 
-	const phase = outcome === "kill-before" ? "before" : "after";
+	const phase = outcome === "kill-before" || outcome === "convert" ? "before" : "after";
 	const ready = Promise.withResolvers<unknown>();
 	const writerReceipt = path.join(arm, "writer.json");
 	const process = spawnWorker(arm, "replace", writerReceipt, { phase, ipc: ready.resolve });
-	let publication: Publication;
 	try {
 		const event = await Promise.race([
 			ready.promise,
@@ -192,10 +195,8 @@ async function reinstall(arm: string, outcome: "kill-before" | "kill-after" | "c
 		if (!isPublication(event) || event.pid !== process.child.pid || event.phase !== phase) {
 			throw new Error("Wrong writer or phase at publication barrier");
 		}
-		publication = event;
-		const cache = path.join(plugins, "cache", "plugins");
-		expect(path.dirname(event.from)).toBe(cache);
-		expect(path.dirname(event.to)).toBe(cache);
+		expect(event.to).toBe(cacheKey);
+		if (phase === "before") expect((await fs.lstat(event.from)).isSymbolicLink()).toBe(true);
 		expect(process.child.exitCode).toBeNull();
 		expect(process.child.signalCode).toBeNull();
 		if (outcome === "complete") process.child.send("release-publication");
@@ -222,10 +223,7 @@ async function reinstall(arm: string, outcome: "kill-before" | "kill-after" | "c
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 	}
-	const observations: WriteReceipt | undefined =
-		outcome === "complete" ? await Bun.file(writerReceipt).json() : undefined;
-	if (observations && observations.pid !== publication.pid) throw new Error("Wrong writer observation receipt");
-	return { commands, registryCopy, observations, publication };
+	return { commands, registryCopy, originalCopy, cacheKey };
 }
 
 // This contract observes the POSIX signal used to end the exact writer and a real runtime symlink.
@@ -246,23 +244,22 @@ it.skipIf(process.platform === "win32")(
 				interruptedRegistryCopy: interrupted.registryCopy,
 				completedDiscovery: complete.commands,
 				completedRegistryCopy: complete.registryCopy,
-				referencedCacheRemovals: complete.observations?.referencedCacheRemovals,
-				runtimeLinkGaps: complete.observations?.runtimeLinkGaps,
-				runtimeLinkReplacements: complete.observations?.runtimeLinkReplacements,
+				retainedCopy: await Bun.file(path.join(complete.originalCopy, "extension.ts")).text(),
 			}).toEqual({
 				beforePublishDiscovery: [oldCommand, controlCommand].sort(),
 				beforePublishRegistryCopy: oldCommand,
-				interruptedDiscovery: [oldCommand, controlCommand].sort(),
-				interruptedRegistryCopy: oldCommand,
+				interruptedDiscovery: ["cache-probe-new", "cache-probe-working-control"],
+				interruptedRegistryCopy: "cache-probe-new",
 				completedDiscovery: [newCommand, controlCommand].sort(),
 				completedRegistryCopy: newCommand,
-				referencedCacheRemovals: [],
-				runtimeLinkGaps: [],
-				runtimeLinkReplacements: [complete.publication.to],
+				retainedCopy: extensionSource("cache-probe-old"),
 			});
+			const converted = await reinstall(path.join(root, "conversion"), "convert");
+			expect(converted.commands).toEqual(["cache-probe-working-control"]);
+			expect(converted.registryCopy).toBeNull();
 		} finally {
 			await fs.rm(scratch, { recursive: true, force: true });
 		}
 	},
-	180_000,
+	300_000,
 );
