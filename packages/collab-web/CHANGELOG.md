@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed shared sessions and HTML exports showing the same thinking level several times in a row ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed

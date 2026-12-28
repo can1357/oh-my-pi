@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the side panel transcript showing the same thinking level several times in a row ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed
