@@ -335,9 +335,9 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#revision.set(this.#revision.peek() + 1);
 	}
 
-	updateUsageReports(session: AgentViewSession, reports: readonly UsageReport[]): void {
-		if (this.#disposed || this.#session !== session) return;
-		const model = session.state.model ?? session.model;
+	updateUsageReports(reports: readonly UsageReport[]): void {
+		if (this.#disposed) return;
+		const model = this.#session.state.model ?? this.#session.model;
 		if (!model) return;
 		const context = this.#usageContext(model.provider, model.id);
 		this.#usageKey = context.key;
@@ -1063,8 +1063,7 @@ export class SessionStatusLine implements StatusLineModel {
 		if (this.#usageInFlight) return;
 		if (!this.#usageAfterTurn && this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < ttl) return;
 		this.#usageInFlight = true;
-		const sequence = ++this.#usageSequence;
-		this.#usageTimer = setTimeout(() => void this.#fetchUsage(session, key, context, sequence), USAGE_START_DELAY_MS);
+		this.#usageTimer = setTimeout(() => void this.#fetchUsage(session, key, context), USAGE_START_DELAY_MS);
 		this.#usageTimer.unref?.();
 	}
 
@@ -1072,8 +1071,8 @@ export class SessionStatusLine implements StatusLineModel {
 		session: StatusSession,
 		key: string,
 		context: Parameters<typeof quotaFromReports>[1],
-		sequence: number,
 	): Promise<void> {
+		const sequence = ++this.#usageSequence;
 		const controller = new AbortController();
 		// At the deadline the next refresh may run; a late answer still applies unless a newer one did.
 		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted, and re-reads

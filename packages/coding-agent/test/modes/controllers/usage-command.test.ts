@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import { AuthStorage, type OAuthAccountIdentity, type UsageReport } from "@oh-my-pi/pi-ai";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController, renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { UnavailableUsageAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-dashboard";
@@ -15,6 +15,13 @@ import { printRows } from "../../../src/ui/print-rows";
 import { Overlays } from "../../../src/ui/shell/overlays";
 import { initTheme } from "../../../src/ui/theme/service";
 import { nativeShell } from "../../helpers/native-shell";
+import {
+	disposeStatusLines,
+	flushStatus,
+	lineText,
+	statusLine,
+	statusSession,
+} from "../../helpers/session-status-line";
 
 beforeAll(() => initTheme());
 
@@ -403,6 +410,8 @@ describe("interactive /usage account visibility", () => {
 			configurable: true,
 			value: 40,
 		});
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
 		vi.spyOn(Date, "now").mockReturnValue(now);
 		vi.spyOn(activityClient, "loadDailyActivity").mockImplementation(async push => push([]));
 		authStorage = await AuthStorage.create(":memory:");
@@ -430,6 +439,8 @@ describe("interactive /usage account visibility", () => {
 
 	afterEach(() => {
 		overlays?.closeAll();
+		disposeStatusLines();
+		resetSettingsForTest();
 		authStorage?.close();
 		if (terminalRows) Object.defineProperty(process.stdout, "rows", terminalRows);
 		else Reflect.deleteProperty(process.stdout, "rows");
@@ -454,6 +465,7 @@ describe("interactive /usage account visibility", () => {
 		fetchUsageReports?: () => Promise<UsageReport[] | null>,
 		warnings: string[] = [],
 		shell: Pick<InteractiveModeContext["shell"], "overlays" | "focus" | "size" | "native"> = rowsShell(),
+		line?: InteractiveModeContext["statusLine"],
 	): CommandController {
 		overlays = shell.overlays;
 		const ctx = {
@@ -467,7 +479,7 @@ describe("interactive /usage account visibility", () => {
 				getSessionStats: () => ({}),
 			},
 			shell,
-			statusLine: { updateUsageReports: () => {} },
+			statusLine: line ?? { updateUsageReports: () => {} },
 			showWarning: (message: string) => warnings.push(message),
 			showError: () => {},
 		} as unknown as InteractiveModeContext;
@@ -587,6 +599,40 @@ describe("interactive /usage account visibility", () => {
 		expect(ui.node("tabs", "tabs").p.active).toBe("detail");
 		ui.click("button", "close");
 		expect(mounted()).toBeUndefined();
+	});
+
+	it("updates the focused subagent's status bar through /usage and dashboard refresh", async () => {
+		const main = statusSession();
+		const worker = statusSession({ model: { provider: "anthropic", id: "worker-model", contextWindow: 200_000 } });
+		const line = statusLine(main, { preset: "custom", leftSegments: ["usage"], rightSegments: [] });
+		line.setSession(worker, "worker");
+		let fraction = 0.42;
+		const run = command(
+			async () => [
+				{
+					provider: "anthropic",
+					fetchedAt: now,
+					limits: [
+						{
+							id: "anthropic:5h",
+							label: "5h",
+							scope: { provider: "anthropic", windowId: "5h" },
+							amount: { unit: "percent", usedFraction: fraction },
+						},
+					],
+				},
+			],
+			[],
+			rowsShell(),
+			line,
+		);
+		expect(lineText(line)).not.toContain("5h");
+		await run.handleUsageCommand();
+		expect(lineText(line)).toContain("5h 42%");
+		fraction = 0.6;
+		press("r", "r");
+		await flushStatus();
+		expect(lineText(line)).toContain("5h 60%");
 	});
 
 	it("shows separate Ultra allowances rather than an account average in the overview", async () => {

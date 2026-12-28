@@ -1052,7 +1052,7 @@ export class CommandController {
 			}
 		}
 
-		if (usageReports) this.ctx.statusLine.updateUsageReports(session, usageReports);
+		if (usageReports) this.ctx.statusLine.updateUsageReports(usageReports);
 		this.ctx.showUsageDashboard(usageReports ?? [], this.ctx.session.getSessionStats().aiu);
 	}
 

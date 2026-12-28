@@ -64,7 +64,7 @@ function limit(provider: string, windowId: string, percent: number, resetsAt: nu
 		label: windowId,
 		scope: { provider, windowId, ...scope },
 		window: { id: windowId, label: windowId, resetsAt },
-		amount: { unit: "percent", usedFraction: percent / 100 },
+		amount: { unit: "percent" as const, usedFraction: percent / 100 },
 	};
 }
 
@@ -241,6 +241,33 @@ describe("status line usage refresh", () => {
 		},
 	);
 
+	it("applies an Ultra post-turn probe that starts after the dashboard report arrives", async () => {
+		const provider = "google-ai-ultra";
+		const report = (percent: number): UsageReport => ({
+			provider,
+			fetchedAt: Date.now(),
+			limits: [limit(provider, "monthly", percent, Date.now() + HOUR)],
+		});
+		let emit!: (event: { type: string }) => void;
+		const target = session(async (_signal, background) => (background ? [] : [report(80)]), provider, {
+			subscribe(listener: typeof emit) {
+				emit = listener;
+				return () => {};
+			},
+		});
+		const line = statusLine(target, USAGE_ONLY);
+		await refresh(line);
+		emit({ type: "turn_end" });
+		await flushStatus();
+		line.facts();
+		vi.advanceTimersByTime(500);
+		line.updateUsageReports([report(40)]);
+		expect(lineText(line)).toContain("40%");
+		vi.advanceTimersByTime(FETCH_DELAY_MS - 500);
+		await flushStatus();
+		expect(lineText(line)).toContain("80%");
+	});
+
 	it("backs off after the startup timeout when usage fetching hangs", async () => {
 		let calls = 0;
 		const line = statusLine(
@@ -299,13 +326,13 @@ describe("status line usage refresh", () => {
 		});
 		try {
 			expect(mounted.text()).not.toContain("42%");
-			line.updateUsageReports(target, [report]);
+			line.updateUsageReports([report]);
 			expect(mounted.text()).toContain("42%");
 			// An earlier empty background response must not hide the confirmed allowance.
 			pending.resolve([]);
 			await flushStatus();
 			expect(mounted.text()).toContain("42%");
-			line.updateUsageReports(target, [
+			line.updateUsageReports([
 				{ ...report, limits: [{ ...report.limits[0]!, amount: { unit: "percent", usedFraction: 0.6 } }] },
 			]);
 			expect(mounted.text()).toContain("60%");

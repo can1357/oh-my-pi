@@ -209,8 +209,8 @@ export interface StatusLineView {
 export interface StatusLineModel extends StatusLineView {
 	/** Re-read session-derived facts now (usage, model, context, modes). Replaces `statusLine.invalidate()`. */
 	refresh(): void;
-	/** Apply a usage report already fetched by the usage dashboard for this session. */
-	updateUsageReports(session: AgentViewSession, reports: readonly UsageReport[]): void;
+	/** Apply account-wide dashboard reports using the currently focused model and account. */
+	updateUsageReports(reports: readonly UsageReport[]): void;
 	/** Re-read the git/jj facts too: a user `!`/`$` command may have moved HEAD or edited the tree. */
 	refreshVcs(): void;
 	/** Restart the active-processing clock (new session, `/new`). */
