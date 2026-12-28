@@ -30,6 +30,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
 import smolscanMarkPrompt from "../../prompts/session/smolscan-mark.md" with { type: "text" };
+import { getEditInputPaths } from "../../tools/details/edit";
 
 /** Default target token budget for `@smol` marked transcript assembly. */
 export const DEFAULT_SMOLSCAN_TARGET_TOKENS = 40_000;
@@ -230,10 +231,7 @@ function touchedPaths(tool: string | undefined, args: Record<string, unknown>): 
 	if (tool !== "edit") return { modified: [] };
 	const modified = path ? [path] : [];
 	if (typeof args.input === "string") {
-		for (const m of args.input.matchAll(/^\*\*\* (?:Edit|Add|Delete|Update) File:\s*(.+)$/gm)) {
-			const p = m[1]?.trim();
-			if (p) modified.push(p);
-		}
+		for (const target of getEditInputPaths(args.input)) modified.push(target);
 	}
 	return { modified };
 }
@@ -934,8 +932,8 @@ function renderSmolscanArtifact(turns: readonly SmolscanTurn[]): string {
  *
  * Keeps the final user turn intact at `firstKeptEntryId` and replaces all earlier turns with the
  * marked transcript inside `CompactionResult.summary`. Falls back to deterministic marks when the
- * `@smol` call fails or its reply marks no cell. Returns `undefined` when there are fewer
- * than 2 turns or the call was aborted.
+ * `@smol` reply marks no cell; propagates `@smol` call failures. Returns `undefined` when there
+ * are fewer than 2 turns or the call was aborted.
  */
 export async function runSmolscanCompaction(options: RunSmolscanOptions): Promise<CompactionResult | undefined> {
 	const targetTokens = options.targetTokens ?? DEFAULT_SMOLSCAN_TARGET_TOKENS;
@@ -966,31 +964,26 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 	});
 
 	const complete = options.completeImpl ?? completeSimple;
-	let marks = new Map<number, SmolscanMark>();
-	try {
-		const reply = await complete(
-			options.smolModel,
-			{ messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }] },
-			{
-				apiKey: options.apiKey,
-				reasoning: options.reasoning,
-				signal: options.signal,
-			},
-		);
-		options.onAttempt?.(reply);
-		if (reply.stopReason === "aborted") return undefined;
-		const text = reply.content
-			.filter((b): b is { type: "text"; text: string } => b.type === "text")
-			.map(b => b.text)
-			.join("\n");
-		marks = parseSmolscanMarks(text, new Map(cells.map(cell => [cell.key, cell.id])));
-	} catch (error) {
-		if (options.signal?.aborted) throw error;
-		logger.warn("smolscan model call failed; falling back to deterministic cell marks", {
-			model: `${options.smolModel.provider}/${options.smolModel.id}`,
-			error: error instanceof Error ? error.message : String(error),
-		});
+	const reply = await complete(
+		options.smolModel,
+		{ messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }] },
+		{
+			apiKey: options.apiKey,
+			reasoning: options.reasoning,
+			signal: options.signal,
+			oneOff: true,
+		},
+	);
+	options.onAttempt?.(reply);
+	if (reply.stopReason === "aborted") return undefined;
+	if (reply.stopReason === "error") {
+		throw new Error(reply.errorMessage?.trim() || "smolscan model call failed");
 	}
+	const text = reply.content
+		.filter((b): b is { type: "text"; text: string } => b.type === "text")
+		.map(b => b.text)
+		.join("\n");
+	let marks = parseSmolscanMarks(text, new Map(cells.map(cell => [cell.key, cell.id])));
 
 	const usedFallback = marks.size === 0;
 	if (usedFallback) marks = fallbackMarks(cells, charBudget);

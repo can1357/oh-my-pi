@@ -602,6 +602,37 @@ describe("json-schema value validator", () => {
 			[{ id_a: "not-a-number" }],
 		],
 		[
+			"Unicode pattern round-tripped through JSON",
+			JSON.parse(
+				JSON.stringify({
+					type: "string",
+					minLength: 3,
+					maxLength: 12,
+					pattern: String.raw`^[\p{L}\p{N}][\p{L}\p{M}\p{N} -]*$`,
+				}),
+			),
+			["Samsung", "MB-MK256T", "Cafe\u0301", "東京１"],
+			["{L}", "ab", "abcdefghijklm"],
+		],
+		[
+			"negated Unicode control class",
+			{ type: "string", pattern: String.raw`^[^\p{Cc}]+$` },
+			["Copy {this}"],
+			["bell\u0007"],
+		],
+		// `\w-.` is a syntax error with the `u` flag.
+		["legacy-only pattern", { type: "string", pattern: String.raw`^[\w-.]+$` }, ["a-b.c"], ["a b"]],
+		[
+			"Unicode patternProperties",
+			{
+				type: "object",
+				patternProperties: { [String.raw`^[\p{L}]+$`]: { type: "number" } },
+				additionalProperties: false,
+			},
+			[{ имя: 1 }],
+			[{ имя: "x" }, { "{L}": 1 }],
+		],
+		[
 			"dependentRequired",
 			{ type: "object", dependentRequired: { credit_card: ["billing_address"] } },
 			[{ credit_card: "x", billing_address: "y" }],
@@ -662,6 +693,10 @@ describe("meta-validator keywords", () => {
 		[{ type: "object", dependencies: { a: ["b"] } }, false],
 		[{ type: "array", items: [{ type: "string" }] }, false],
 		[{ type: "array", additionalItems: false }, false],
+		// Parses only with the `u` flag, only without it, and not at all.
+		[{ type: "string", pattern: String.raw`^[\u{1F600}-\u{1F64F}]+$` }, true],
+		[{ type: "string", pattern: String.raw`^[\w-.]+$` }, true],
+		[{ type: "string", pattern: "[" }, false],
 	])("isValidJsonSchema(%p) → %p", (schema, expected) => {
 		expect(isValidJsonSchema(schema)).toBe(expected);
 	});

@@ -28,15 +28,16 @@ export interface FindLexicalMatch {
 	rel: string;
 	/** 1-based line number in the file. */
 	line: number;
-	/** Verbatim source line, trimmed and clipped. */
+	/** Source line clipped to the preview length, with its whitespace intact. */
 	snippet: string;
 }
 
 /**
- * How much of a search the judge actually covered. `unavailable`: every judge
- * request failed, so an empty result is not evidence of absence. `partial`:
- * some requests failed, or the call's deadline cut verification short.
- * `complete`: none failed (or none were needed).
+ * How much of a search the judge actually covered. `unavailable`: no judge
+ * request answered and at least one failed outright, so an empty result is not
+ * evidence of absence. `partial`: some requests failed or ran out of time, or a
+ * time limit interrupted scanning or judging. `complete`: none failed (or none
+ * were needed).
  */
 export type FindCoverage = "complete" | "partial" | "unavailable";
 
@@ -53,6 +54,8 @@ export interface FindStats {
 	requests: number;
 	/** Judge requests that failed outright; decides {@link FindCoverage}. */
 	failed: number;
+	/** Judge requests a wave's time share cut off before they answered: a slow judge, not a failing one. */
+	expired: number;
 	/** Questions a successful response left without a usable answer. */
 	unanswered: number;
 	/** Entries judged by name. */
@@ -81,7 +84,7 @@ export interface FindToolDetails {
 	/** Verified-passage probability at or above which a file is a hit. */
 	threshold: number;
 	hits: FindHit[];
-	/** Literal keyword lines from the already-read files, present when every judge request failed. */
+	/** Literal keyword lines when every judge failed or the deadline left no verified hits. */
 	lexicalFallback?: FindLexicalMatch[];
 	coverage: FindCoverage;
 	stats: FindStats;

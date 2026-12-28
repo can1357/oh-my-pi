@@ -2,12 +2,31 @@ import { describe, expect, test } from "bun:test";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import type { RichTextAtom, RichTextPart } from "@oh-my-pi/pi-wire";
+import { createPromptActionAutocompleteProvider } from "../src/autocomplete/prompt-actions";
+import { KeybindingsManager } from "../src/config/keybindings/keybindings";
 import { Composer } from "../src/ui/composer";
 import { key, sendKey, settle } from "./ui/composer/harness";
 
 const secret = { type: "secret", id: "deploy" } as const;
 const ephemeral = { type: "secret", id: "paste-1", ephemeral: true, n: 1 } as const;
 const image = { type: "image", mimeType: "image/png", data: "AAAA" } as const;
+
+/** The prompt's real provider, without the unified mention engine, so `#N` goes straight to GitHub refs. */
+function promptProvider() {
+	const noop = () => {};
+	return createPromptActionAutocompleteProvider({
+		commands: [],
+		basePath: process.cwd(),
+		keybindings: KeybindingsManager.inMemory(),
+		copyCurrentLine: noop,
+		copyPrompt: noop,
+		undo: noop,
+		moveCursorToMessageEnd: noop,
+		moveCursorToMessageStart: noop,
+		moveCursorToLineStart: noop,
+		moveCursorToLineEnd: noop,
+	});
+}
 
 function edit(composer: Composer, from: number, to: number, text: string, cursor = from + text.length): void {
 	bubbleEvent(pathTo([composer.node], composer.field), {
@@ -219,6 +238,26 @@ describe("structured composer drafts", () => {
 				" tail",
 			]);
 			expect(composer.pendingImages).toEqual([]);
+			dispose();
+		}));
+
+	test("never offers a GitHub reference for the number in a chip's own label", () =>
+		createRoot(async dispose => {
+			const composer = new Composer({ autocomplete: promptProvider() });
+			composer.setRichText(["see ", { type: "image", n: 1 }], [image]);
+			sendKey(composer.node, composer.field, key("x"));
+			sendKey(composer.node, composer.field, key("\x7f"));
+			await settle();
+			expect(composer.text()).toEndWith("#1");
+			expect(composer.completing()).toBe(false);
+			// The chip's digits followed by typed ones still read as one `#12` token.
+			sendKey(composer.node, composer.field, key("2"));
+			await settle();
+			expect(composer.completing()).toBe(false);
+			// A reference the user typed after the chip still completes.
+			for (const raw of " #7") sendKey(composer.node, composer.field, key(raw));
+			await settle();
+			expect(composer.completing()).toBe(true);
 			dispose();
 		}));
 });

@@ -101,6 +101,14 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		this.#local.acknowledgeLocalChanges();
 	}
 
+	async unlockSealedCredentials(provider: string): Promise<void> {
+		if (this.#localProviders.has(provider)) await this.#local.unlockSealedCredentials(provider);
+	}
+
+	hasSealedCredentials(provider: string): boolean {
+		return this.#localProviders.has(provider) && this.#local.hasSealedCredentials(provider);
+	}
+
 	listAuthCredentials(provider?: string): StoredAuthCredential[] {
 		if (provider !== undefined) {
 			return this.#localProviders.has(provider)
@@ -265,8 +273,12 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		this.#broker.setCache(key, value, expiresAtSec);
 	}
 
-	deleteCachePrefix(prefix: string): void {
-		this.#broker.deleteCachePrefix(prefix);
+	deleteCachePrefix(prefix: string, except?: readonly string[]): void {
+		this.#broker.deleteCachePrefix(prefix, except);
+	}
+
+	listCacheKeys(prefix: string): string[] {
+		return this.#broker.listCacheKeys(prefix);
 	}
 
 	cleanExpiredCache(): void {
@@ -361,6 +373,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		signal?: AbortSignal,
 	): Promise<UsageReport | null> {
 		return this.#localProviders.has(provider) ? null : this.#broker.getUsageReport(provider, credential, signal);
+	}
+
+	knownUsageReport(provider: Provider, credential: OAuthCredential): UsageReport | null {
+		return this.#localProviders.has(provider) ? null : this.#broker.knownUsageReport(provider, credential);
 	}
 
 	ingestUsageReport(provider: Provider, credential: OAuthCredential, report: UsageReport): boolean {

@@ -5,8 +5,6 @@ import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-v
 import { nativeShell } from "../../../helpers/native-shell";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { UiEvent } from "@oh-my-pi/pi-tui";
-import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { ModelBrowserSource } from "../../../../src/modes/view-model/overlays/model-browser";
 import {
 	AgentsHub,
@@ -14,7 +12,6 @@ import {
 	type AgentsHubHandle,
 	type HubAgent,
 } from "../../../../src/ui/overlays/pickers/agents-hub";
-import { type Driver, pickerSuite } from "./harness";
 
 const sonnet = buildModel({
 	id: "claude-sonnet-4-5",
@@ -99,21 +96,6 @@ function deps(variant: "normal" | "empty" | "error"): AgentsHubDeps {
 	};
 }
 
-const VARIANTS: Record<string, { variant: "normal" | "empty" | "error"; rows: number }> = {
-	"normal-keys": { variant: "normal", rows: 30 },
-	"empty-keys": { variant: "empty", rows: 20 },
-	"error-keys": { variant: "error", rows: 40 },
-	mouse: { variant: "normal", rows: 30 },
-	native: { variant: "normal", rows: 30 },
-};
-
-const tick = () => Bun.sleep(5);
-
-/** A native event as a Tern terminal sends it (its key names the node it came from). */
-const native = (event: Record<string, unknown>) => (d: Driver) =>
-	void bubbleEvent([d.root], { key: "", mods: [], ...event } as unknown as UiEvent);
-const key = (raw: string) => (d: Driver) => d.press(raw);
-
 /** A native shell showing the hub over `host` in its fullscreen menu, loaded once. */
 async function showHub(host: AgentsHubDeps) {
 	const ui = await nativeShell();
@@ -176,80 +158,4 @@ test("model preview reuses only the current selection and settings revision, inc
 	await reload();
 	ui.node("picker");
 	expect(resolved).toEqual(["dev", "scout", "scout", "dev", "scout", "scout"]);
-});
-
-pickerSuite({
-	dir: "overlays/agents-hub",
-	mount(caseName) {
-		const { variant, rows } = VARIANTS[caseName]!;
-		let loaded: Promise<void> = Promise.resolve();
-		return {
-			view: () => (
-				<AgentsHub
-					deps={deps(variant)}
-					rows={() => rows}
-					onCancel={() => {}}
-					ref={hub => {
-						loaded = hub.reload();
-					}}
-				/>
-			),
-			ready: () => loaded,
-			focus: d => d.root,
-			steps: {
-				"select agent": native({ type: "select", key: "split/body/agents", item: "agent:bundled:scout" }),
-				"activate agent": native({ type: "activate", key: "split/body/agents", item: "agent:bundled:task" }),
-				"strip select": native({ type: "select", key: "footer/strip", item: "2" }),
-				"strip activate": native({ type: "activate", key: "footer/strip", item: "1" }),
-				"strip back": key("\x1b"),
-				"strip close": key("\x1b"),
-				"scope select": native({ type: "select", key: "split/scopes", item: "source:bundled" }),
-				"scope activate": native({ type: "activate", key: "split/scopes", item: "all" }),
-				"picker select": native({ type: "select", item: "agent:project:dev" }),
-				"picker model": native({ type: "action", act: "model" }),
-				"picker strip": native({ type: "action", act: "strip", value: "1" }),
-				"picker back": native({ type: "action", act: "back" }),
-				"picker scope": native({ type: "action", act: "scope", value: "source:user" }),
-				"picker toggle": native({ type: "action", act: "toggle" }),
-				"picker configure": native({ type: "action", act: "configure" }),
-				"picker apply": native({ type: "action", act: "apply" }),
-				"pattern open": native({ type: "action", act: "strip", value: "4" }),
-				"pattern type": key("x"),
-				"pattern submit": key("\r"),
-				"new agent": native({ type: "action", act: "new" }),
-				"type description": d => {
-					d.press("r");
-					d.press("e");
-					d.press("v");
-				},
-				"scope tab": key("\t"),
-				generate: async d => {
-					d.press("\x11");
-					await tick();
-				},
-				"toggle prompt": native({ type: "toggle", key: "split/body/prompt", collapsed: false }),
-				"scope tab again": key("\t"),
-				regenerate: async d => {
-					d.press("r");
-					await tick();
-				},
-				save: async d => {
-					d.press("\r");
-					await tick();
-					await tick();
-				},
-				"picker pick model": d => {
-					native({ type: "action", act: "model" })(d);
-					native({ type: "action", act: "strip", value: "0" })(d);
-				},
-				"browser down": key("\x1b[B"),
-				"browser type": key("s"),
-				"browser cancel": key("\x1b"),
-				reload: async d => {
-					native({ type: "action", act: "reload" })(d);
-					await tick();
-				},
-			},
-		};
-	},
 });

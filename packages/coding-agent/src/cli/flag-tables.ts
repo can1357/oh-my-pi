@@ -11,6 +11,7 @@ import { isServiceTierOpenAISettingValue, SERVICE_TIER_OPENAI_VALUES } from "../
 import { parseMaxFps } from "../config/frame-rate";
 import { parseMotionMode } from "../config/motion-presets";
 import { parseSpinnerInterval } from "../config/spinner-interval";
+import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ApprovalMode } from "../tools/approval";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { Args, Mode } from "./args";
@@ -61,6 +62,9 @@ const STRING_FIELDS = {
 	/** Open the session carrying this id (a lowercase UUID), or start one under it instead of a minted id. */
 	"--session-id": "sessionId",
 	"--export": "export",
+	/** Hidden: JSON argv array of the launcher wrapping omp, placed before omp in the OSC 7577 resume report. */
+	"--resume-prefix": "resumePrefix",
+	"--output-schema": "outputSchema",
 } as const;
 
 /** Repeatable string flags and the `Args` list field collecting their values. */
@@ -84,6 +88,8 @@ const BOOLEAN_FIELDS = {
 	"--version": "version",
 	"-v": "version",
 	"--allow-home": "allowHome",
+	/** Ignore everything the project would configure; see `isProjectTrusted`. */
+	"--untrusted-project": "untrustedProject",
 	"--continue": "continue",
 	"-c": "continue",
 	"--from-claude": "fromClaude",
@@ -165,7 +171,10 @@ function recordInvalid(result: Args, flag: string, value: string, expected: read
 	);
 }
 
-function oneOf<K extends "mode" | "approvalMode">(field: K, values: readonly NonNullable<Args[K]>[]): StringSetter {
+function oneOf<K extends "mode" | "approvalMode" | "outputSchemaMode">(
+	field: K,
+	values: readonly NonNullable<Args[K]>[],
+): StringSetter {
 	return (result, value, flag) => {
 		const match = values.find(candidate => candidate === value);
 		if (match === undefined) recordInvalid(result, flag, value, values);
@@ -176,6 +185,8 @@ function oneOf<K extends "mode" | "approvalMode">(field: K, values: readonly Non
 const MODES: readonly Mode[] = ["text", "json", "rpc", "rpc-ui", "acp"];
 // Mirrors `APPROVAL_MODES` in ../tools/approval, which reaches pi-utils at runtime.
 const APPROVAL_MODES: readonly ApprovalMode[] = ["always-ask", "always-ask-cached", "write", "yolo"];
+
+const OUTPUT_SCHEMA_MODES: readonly StructuredSubagentSchemaMode[] = ["strict", "permissive"];
 
 const MAX_TIME_DURATION_RE = /^(\d+(?:\.\d+)?)([smh])$/;
 const MAX_TIME_UNIT_SECONDS: Record<string, number> = { s: 1, m: 60, h: 3600 };
@@ -238,6 +249,7 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 	"--skills": assign("skills", commaList),
 	"--only-mcp": assign("onlyMcp", value => commaList(value).filter(Boolean)),
 	"--approval-mode": oneOf("approvalMode", APPROVAL_MODES),
+	"--output-schema-mode": oneOf("outputSchemaMode", OUTPUT_SCHEMA_MODES),
 };
 
 const setResume: OptionalFlagConfig["set"] = (result, value) => {

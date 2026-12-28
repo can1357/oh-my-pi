@@ -86,6 +86,18 @@ export function mathSpanAt(source: string, at: number, from = 0): MathSpan | und
 }
 
 /**
+ * Offset one past the closer that the opener at `at` meets, or `undefined` while none has arrived. The pair need not
+ * be math: {@link mathSpanAt} leaves a blank or wordy body as text. A stream tells by it an opener still waiting for
+ * its closer from a pair that has settled.
+ */
+export function mathCloserEnd(source: string, at: number): number | undefined {
+	const opener = mathOpenerAt(source, at);
+	if (opener === undefined || escapedAt(source, at, 0)) return undefined;
+	const close = opener === "$" ? scanDollar(source, at).close : closerIndex(source, opener, at + opener.length);
+	return close === -1 ? undefined : close + opener.length;
+}
+
+/**
  * The math spans of one source, found as {@link mathSpanAt} finds them with the escape scan stopping at the opener
  * (the caller has consumed the escapes before it). A closer scan also answers for the openers of its kind that it
  * passed, which meet the same closer or none, so asking at every opener of a long run reads the run once.
@@ -161,8 +173,8 @@ const spansByContext = new WeakMap<object, MathSpans>();
  * The span opened at the start of `src`, with `end` counted from there, for a marked inline tokenizer: `src` is the
  * part of `context.source` before `context.end` that the tokenizer received, and the scans are remembered per
  * context, which marked keeps for one inline source and the link labels and emphasis inside it. Only a span that ends
- * by `context.end` counts. Inside a label or emphasis, `context.end` holds its closer (`]`, `*` or `_`), which is not
- * a digit, so a `$` right before it closes there as it would at the end of the text.
+ * by `context.end` counts. Inside a label or emphasis, `context.end` holds its closer (`]`, `*` or `_`), which is
+ * neither a digit nor `{`, so a `$` right before it closes there as it would at the end of the text.
  */
 export function mathSpanInContext(context: { source?: string; end?: number }, src: string): MathSpan | undefined {
 	const source = context.source ?? src;
@@ -180,7 +192,27 @@ function spanOf(source: string, opener: MathOpener, bodyStart: number, closeAt: 
 	// `scanDollar` already rejects an all-space `$…$`; `$$ $$` needs the
 	// same guard here, while `\(\)` and `\[\]` are unambiguous enough to keep.
 	if (opener === "$$" && body.trim() === "") return undefined;
+	if ((opener === "$" || opener === "$$") && isWords(body)) return undefined;
 	return { opener, display: opener === "$$" || opener === "\\[", end: closeAt + opener.length, body };
+}
+
+/** A word of two or more letters, ASCII punctuation around it aside (`ig,`, `(so`). */
+const WORD = /^[!-/:-@[-`{-~]*\p{Alphabetic}{2,}[!-/:-@[-`{-~]*$/u;
+
+/**
+ * Whether a dollar span's `body` is words, not TeX: two {@link WORD}s side by side and no backslash. Math mode drops
+ * the space between them (`$$so on$$` sets "soon"), and only a command (`\text`, `\mathrm`, `\,`) could have kept
+ * it, so `only with $$ ig, and on $$ close` talks about the delimiter.
+ */
+function isWords(body: string): boolean {
+	if (body.includes("\\")) return false;
+	let afterWord = false;
+	for (const token of body.split(/\s+/)) {
+		const word = WORD.test(token);
+		if (afterWord && word) return true;
+		afterWord = word;
+	}
+	return false;
 }
 
 /** The own-line display block starting at offset 0, or `undefined`. */
@@ -343,7 +375,8 @@ function dollarOpens(source: string, open: number): boolean {
  * anti-currency heuristics: the opener must not be followed by whitespace, the
  * closer must not be preceded by whitespace nor followed by a digit, `\$` is a
  * literal dollar, and the span may not cross a newline — so "$5 and $10" is
- * prose, not math.
+ * prose, not math. Nor may the closer be followed by `{`: that `$` opens the
+ * next `${…}`, so `${a}-${b}` is two template interpolations, not `{a}-`.
  */
 function scanDollar(source: string, open: number): { close: number; stop: number } {
 	if (!dollarOpens(source, open)) return { close: -1, stop: open + 1 };
@@ -359,6 +392,7 @@ function scanDollar(source: string, open: number): { close: number; stop: number
 		if (before === " " || before === "\t") return { close: -1, stop: at };
 		const next = source[at + 1];
 		if (next !== undefined && next >= "0" && next <= "9") continue; // currency: keep scanning
+		if (next === "{") return { close: -1, stop: at }; // interpolation: the text is code, no later `$` closes
 		return { close: source.slice(open + 1, at).trim().length > 0 ? at : -1, stop: at };
 	}
 	return { close: -1, stop: source.length };

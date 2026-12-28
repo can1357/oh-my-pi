@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { createRoot, effect, type UiNode } from "@oh-my-pi/pi-tui";
+import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
 import { plainRows } from "@oh-my-pi/pi-tui/testing/cells";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
@@ -14,6 +16,7 @@ import { getDocFilenames } from "../../../src/internal-urls/docs-index";
 import { createModelBrowserSource } from "../../../src/modes/model-browser-source";
 import { Settings } from "../../../src/config/settings";
 import { buildArgumentCompletions } from "../../../src/slash-commands/builtin-completions";
+import { BUILTIN_SLASH_COMMANDS } from "../../../src/slash-commands/builtin-registry";
 import { Composer, inCompletionContext } from "../../../src/ui/composer";
 import { getTestModel } from "../../helpers/model-fixtures";
 import { typeKeys as type } from "../../helpers/tcodingagen30-composer";
@@ -116,7 +119,7 @@ describe("composer completion sources", () => {
 		expect(typeof label === "string" ? label : label?.map(span => span.t).join("")).toBe("🚀 :rocket:");
 	});
 
-	test("offers submitted commands and their arguments but only skills after prompt text", async () => {
+	test("offers command arguments at the start of the draft and inserts skill tokens after prose", async () => {
 		const composer = new Composer();
 		// The welcome frame already accepts input before interactive mode binds its provider.
 		sendPaste(composer.node, composer.field, " \n  /s");
@@ -140,7 +143,83 @@ describe("composer completion sources", () => {
 		type(composer, "/sec");
 		await offered(composer, "skill:security-review");
 		expect(offers(composer.node, "switch")).toBe(false);
+		type(composer, "\r");
+		expect(composer.text()).toBe("review this\n/skill:security-review ");
 	});
+
+	test("Enter on /ultrafas runs the toggle immediately without sending the draft or disturbing its caret and attachment", () => {
+		const edits: string[] = [];
+		const sent: string[] = [];
+		const composer = new Composer({ onSubmit: text => sent.push(text) });
+		composer.setAutocomplete(prompt([{ name: "ultrafast", runInline: () => edits.push(composer.text()) }]));
+		const image = { type: "image", data: "aGk=", mimeType: "image/png" } as const;
+		composer.setRichText(["review ", { type: "image", n: 1 }, "\nkeep  this"], [image]);
+		const draft = composer.text();
+		const caret = draft.indexOf(" this");
+		composer.setCursor(caret);
+		type(composer, "/ultrafas", "\r");
+		expect(edits).toEqual([draft]);
+		expect(composer.cursor()).toBe(caret);
+		expect(composer.pendingImages).toEqual([image]);
+		expect(composer.richText()).toEqual(["review ", { type: "image", n: 1 }, "\nkeep  this"]);
+		expect(sent).toEqual([]);
+	});
+
+	test("Tab spells out a bare inline command; arguments with no action row stay in the prompt", () => {
+		const sent: string[] = [];
+		let runs = 0;
+		const composer = new Composer({
+			autocomplete: prompt([{ name: "ultrafast", runInline: () => runs++ }]),
+			onSubmit: text => sent.push(text),
+		});
+		type(composer, "draft /ultrafas", "\t");
+		expect([composer.text(), runs]).toEqual(["draft /ultrafast", 0]);
+		type(composer, "\r");
+		expect([composer.text(), runs]).toEqual(["draft ", 1]);
+		type(composer, "/ultrafast later", "\r");
+		expect(sent).toEqual(["draft /ultrafast later"]);
+		expect(runs).toBe(1);
+	});
+
+	test.each(["Enter", "Tab", "click"])(
+		"%s runs the selected inline subcommand, not the bare toggle or the draft",
+		pick => {
+			const ran: string[] = [];
+			const sent: string[] = [];
+			const composer = new Composer({
+				text: "review\nkeep  this",
+				autocomplete: prompt([
+					{
+						name: "advisor",
+						runInline: () => ran.push("toggle"),
+						getInlineArgumentCompletions: prefix =>
+							["on", "off", "status"]
+								.filter(arg => arg.startsWith(prefix))
+								.map(arg => ({
+									value: arg,
+									label: arg,
+									inlineAction: { accept: "pick", run: () => ran.push(arg) },
+								})),
+					},
+				]),
+				onSubmit: text => sent.push(text),
+			});
+			const caret = composer.text().indexOf(" this");
+			composer.setCursor(caret);
+			type(composer, "/adv", "\t");
+			expect(offers(composer.node, "status")).toBe(true);
+			if (pick === "Enter") type(composer, "sta");
+			else if (pick === "Tab") type(composer, "\x1b[B", "\x1b[B");
+			expect(ran).toEqual([]);
+			if (pick === "click") {
+				const list = popup(composer).children()[0]!.children()[0]!;
+				bubbleEvent(pathTo([composer.node], list), { type: "select", key: "list", item: "status" });
+			} else type(composer, pick === "Enter" ? "\r" : "\t");
+			expect(ran).toEqual(["status"]);
+			expect(sent).toEqual([]);
+			expect([composer.text(), composer.cursor()]).toEqual(["review\nkeep  this", caret]);
+		},
+	);
 
 	test("dispatches emoji, hash actions, GitHub references and internal URLs from the live token", async () => {
 		const composer = new Composer();
@@ -216,6 +295,23 @@ describe("composer completion sources", () => {
 		expect(composer.completing()).toBe(false);
 		type(composer, "\t");
 		await offered(composer, "beta.txt");
+	});
+
+	test("keeps /prewalk restart model roles out of file completion without changing ordinary @ prompts", async () => {
+		using dir = TempDir.createSync("omp-prewalk-completion-");
+		await fs.mkdir(path.join(dir.path(), ".claude/plans"), { recursive: true });
+		await Bun.write(path.join(dir.path(), "default.md"), "");
+		const provider = new PromptActionAutocompleteProvider([...BUILTIN_SLASH_COMMANDS], dir.path(), []);
+		for (const draft of ["/prewalk restart @plan", "/prewalk restart @plan @default"]) {
+			expect(await provider.getSuggestions([draft], 0, draft.length)).toBeNull();
+			expect(await provider.getForceFileSuggestions([draft], 0, draft.length)).toBeNull();
+		}
+
+		const composer = new Composer({ autocomplete: provider });
+		type(composer, "see @plan");
+		await offered(composer, "@.claude/plans/");
+		type(composer, "\t");
+		expect(composer.text()).toBe("see @.claude/plans/");
 	});
 
 	test("refreshes model mentions when discovery supplies the first match and narrows effort rows synchronously", async () => {

@@ -13,16 +13,12 @@ pub const MAX_BYTES: usize = 50 * 1024 * 1024;
 pub const ACCEPT_HTML: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 /// `Accept` of a content-negotiation probe.
 pub const ACCEPT_MARKDOWN: &str = "text/markdown, text/plain;q=0.9, text/html;q=0.8";
-/// Most llms.txt candidates probed for one page.
-const MAX_LLMS_CANDIDATES: usize = 6;
 /// Most feed alternates probed for one page.
 pub const MAX_FEED_PROBES: usize = 2;
 /// Feed items rendered from a feed alternate or a feed response.
 pub const FEED_ITEMS: usize = 10;
 /// A feed body this short holds no items worth reading.
 const MIN_FEED_CHARS: usize = 200;
-/// A wrapper page around a document renders to at most this many lines.
-const WRAPPER_MAX_LINES: usize = 300;
 
 /// First value of a header, by case-insensitive name.
 pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -430,8 +426,11 @@ pub fn extension_hint(url: &Url, content_disposition: Option<&str>) -> String {
 	extname(url.path())
 }
 
-/// llms.txt candidates scoped to the page: its directory and each ancestor
-/// directory, nearest first; the site root's well-known files for the homepage.
+/// llms.txt candidates in the page's own directory.
+///
+/// The site root's well-known files count only for the homepage: an
+/// ancestor's index describes a whole section or site, not the page, so it
+/// never stands in for one.
 pub fn llms_candidates(url: &Url) -> Vec<Url> {
 	let path = url.path();
 	let make = |path: String| {
@@ -453,16 +452,8 @@ pub fn llms_candidates(url: &Url) -> Vec<Url> {
 	} else {
 		segments.len().saturating_sub(1).max(1)
 	};
-	let mut out = Vec::new();
-	for depth in (1..=depth.min(segments.len())).rev() {
-		let scope = format!("/{}/", segments[..depth].join("/"));
-		out.push(make(format!("{scope}llms.txt")));
-		out.push(make(format!("{scope}llms.md")));
-		if out.len() >= MAX_LLMS_CANDIDATES {
-			break;
-		}
-	}
-	out
+	let scope = format!("/{}/", segments[..depth.min(segments.len())].join("/"));
+	vec![make(format!("{scope}llms.txt")), make(format!("{scope}llms.md"))]
 }
 
 /// True when Markdown is a site's "not found" page served with a success
@@ -506,27 +497,6 @@ pub fn usable_feed(text: &str) -> bool {
 	longer_than(text, MIN_FEED_CHARS)
 }
 
-/// True when most lines are short: a wrapper page around a linked document.
-pub fn is_mostly_short_lines(content: &str) -> bool {
-	let (mut lines, mut short) = (0usize, 0usize);
-	for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
-		lines += 1;
-		if line.chars().nth(39).is_none() {
-			short += 1;
-		}
-	}
-	lines > 10 && short * 10 > lines * 7
-}
-
-/// The linked document a short, short-lined rendering wraps: the first
-/// document link the rendering kept.
-pub fn wrapped_document<'a>(rendered: &str, links: &'a [Url]) -> Option<&'a Url> {
-	if rendered.lines().count() > WRAPPER_MAX_LINES || !is_mostly_short_lines(rendered) {
-		return None;
-	}
-	links.iter().find(|link| rendered.contains(link.as_str()))
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -546,10 +516,9 @@ mod tests {
 		assert_eq!(got("https://x.test/"), ["/.well-known/llms.txt", "/llms.txt", "/llms.md"]);
 		assert_eq!(got("https://x.test/docs/api/page?q=1"), [
 			"/docs/api/llms.txt",
-			"/docs/api/llms.md",
-			"/docs/llms.txt",
-			"/docs/llms.md"
+			"/docs/api/llms.md"
 		]);
+		assert_eq!(got("https://x.test/docs/api/"), ["/docs/api/llms.txt", "/docs/api/llms.md"]);
 		assert_eq!(got("https://x.test/pricing/"), ["/pricing/llms.txt", "/pricing/llms.md"]);
 		assert_eq!(got("https://x.test/page"), ["/page/llms.txt", "/page/llms.md"]);
 	}

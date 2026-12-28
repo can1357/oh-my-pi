@@ -214,6 +214,27 @@ function effectiveMaxInputChars(): number {
 	return DEFAULT_INPUT_CHARS;
 }
 
+/** Dense-cosine floor by model family: Qwen3 and Harrier embedders score relevant memories lower. */
+export function denseMinCosineForModel(model: string): number {
+	return /qwen3|harrier/i.test(model) ? 0.5 : 0.65;
+}
+
+/**
+ * Cosine a stored memory needs to count as a dense hit for `model`. Reads (in order): the active
+ * runtime scope's `embeddings.denseMinCosine`, then `MNEMOPI_DENSE_MIN_COSINE`, then the model
+ * family default. A value that is not finite or not positive is ignored and the next source is
+ * read; a finite positive value is capped at 1.
+ */
+export function effectiveDenseMinCosine(model: string): number {
+	const usable = (value: number | undefined): value is number =>
+		value !== undefined && Number.isFinite(value) && value > 0;
+	const override = activeEmbeddingOptions()?.denseMinCosine;
+	if (usable(override)) return Math.min(1, override);
+	const envValue = Number.parseFloat($env.MNEMOPI_DENSE_MIN_COSINE ?? "");
+	if (usable(envValue)) return Math.min(1, envValue);
+	return denseMinCosineForModel(model);
+}
+
 /**
  * Clip every input to {@link effectiveMaxInputChars} so a runaway retention
  * transcript can't blow past the embedding model's context window. Uses a

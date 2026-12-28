@@ -1,6 +1,6 @@
 //! Reusable text transforms shared by minimizer filters.
 
-use std::{collections::BTreeMap, fmt::NumBuffer};
+use std::{borrow::Cow, collections::BTreeMap, fmt::NumBuffer};
 
 use xutf::{LineEnds, Text};
 
@@ -37,6 +37,35 @@ pub const fn reduced(cap: usize, by: usize) -> usize {
 /// context: in recorded sessions, nearly half of the summarized `jq` results
 /// and `git diff`/`git show` patches were followed by a read of the raw output.
 pub const WHOLE_OUTPUT_BYTES: usize = 16 * 1024;
+
+/// Longest text [`with_ascii_lowercase`] lowers on the stack; longer text is
+/// lowered into a heap buffer.
+const STACK_LOWER_BYTES: usize = 256;
+
+/// Call `f` with the ASCII-lowercased `text`, lowered into a stack buffer when
+/// it fits, so per-line case-insensitive checks need no heap allocation.
+#[inline]
+pub fn with_ascii_lowercase<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
+	if text.len() > STACK_LOWER_BYTES {
+		return f(&text.to_ascii_lowercase());
+	}
+	let mut buf = [0u8; STACK_LOWER_BYTES];
+	let bytes = &mut buf[..text.len()];
+	bytes.copy_from_slice(text.as_bytes());
+	let lower = std::str::from_utf8_mut(bytes).expect("bytes copied from a &str are valid UTF-8");
+	lower.make_ascii_lowercase();
+	f(lower)
+}
+
+/// The ASCII-lowercased `text`, written into `buf` so a loop over lines
+/// reuses one allocation.
+#[inline]
+pub fn lower_into<'a>(buf: &'a mut String, text: &str) -> &'a str {
+	buf.clear();
+	buf.push_str(text);
+	buf.make_ascii_lowercase();
+	buf
+}
 
 /// Remove ANSI CSI escape sequences while preserving line endings verbatim.
 #[must_use]
@@ -313,12 +342,12 @@ pub fn compact_listing(input: &str, max_lines: usize) -> String {
 /// `max_chars == 0` is treated as "drop the line"; no marker is emitted in
 /// that case since the caller asked for an empty result.
 #[must_use]
-pub fn truncate_line(line: &str, max_chars: usize) -> String {
+pub fn truncate_line(line: &str, max_chars: usize) -> Cow<'_, str> {
 	if max_chars == 0 {
-		return String::new();
+		return Cow::Borrowed("");
 	}
 	if line.len() <= max_chars {
-		return line.to_owned();
+		return Cow::Borrowed(line);
 	}
 	let end = if line.len() < 64 {
 		line
@@ -328,18 +357,19 @@ pub fn truncate_line(line: &str, max_chars: usize) -> String {
 	} else {
 		line.unit_offset::<u32>(max_chars)
 	};
-	let mut out = line[..end].to_owned();
 	let dropped = if line.len() < 64 {
 		line[end..].chars().count()
 	} else {
 		line[end..].transcoded_len::<u32>()
 	};
-	if dropped > 0 {
-		use std::fmt::Write as _;
-		// 5–6 bytes typical; this avoids pulling `itoa` for a marker tally.
-		let _ = write!(out, "…[+{dropped}]");
+	if dropped == 0 {
+		return Cow::Borrowed(line);
 	}
-	out
+	use std::fmt::Write as _;
+	let mut out = line[..end].to_owned();
+	// 5–6 bytes typical; this avoids pulling `itoa` for a marker tally.
+	let _ = write!(out, "…[+{dropped}]");
+	Cow::Owned(out)
 }
 
 /// Keep only the first `head` lines; append a summary marker when truncated.
@@ -426,6 +456,18 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn with_ascii_lowercase_matches_to_ascii_lowercase_across_stack_limit() {
+		// 7 non-ASCII bytes followed by ASCII filler to an exact byte length.
+		let head = "Ç\u{212A}İ";
+		for len in [head.len(), STACK_LOWER_BYTES - 1, STACK_LOWER_BYTES, STACK_LOWER_BYTES + 1] {
+			let text = format!("{head}{}", "aB".repeat(len).get(..len - head.len()).unwrap());
+			assert_eq!(text.len(), len);
+			assert_eq!(with_ascii_lowercase(&text, str::to_owned), text.to_ascii_lowercase());
+		}
+		assert_eq!(with_ascii_lowercase("", str::to_owned), "");
+	}
+
+	#[test]
 	fn strips_ansi_sequences() {
 		assert_eq!(strip_ansi("\x1b[31mred\x1b[0m"), "red");
 	}
@@ -490,6 +532,12 @@ mod tests {
 	fn truncate_line_counts_unicode_scalars_not_bytes() {
 		// "aaaα" is 4 scalars, 5 bytes. Cap at 2 drops 2 scalars.
 		assert_eq!(truncate_line("aaaα", 2), "aa\u{2026}[+2]");
+	}
+
+	#[test]
+	fn truncate_line_keeps_lines_longer_in_bytes_than_the_char_cap() {
+		// 3 scalars, 6 bytes: over the byte cap, within the scalar cap.
+		assert_eq!(truncate_line("ééé", 4), "ééé");
 	}
 
 	#[test]

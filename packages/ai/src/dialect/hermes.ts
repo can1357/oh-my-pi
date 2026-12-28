@@ -1,3 +1,4 @@
+import { literalOpeners } from "./markup";
 import { parseJsonWithRepair } from "@oh-my-pi/pi-utils";
 import type { Message, ToolCall } from "../types";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
@@ -22,18 +23,33 @@ const HOLD_TAGS = [TOOL_OPEN, TOOL_CLOSE, THINK_OPEN, THINK_CLOSE] as const;
 const OPEN_TAGS = [TOOL_OPEN] as const;
 const OPEN_TAGS_THINK = [TOOL_OPEN, THINK_OPEN] as const;
 
+export interface HermesScannerConfig {
+	readonly defaultParseThinking: boolean;
+	readonly holdTags?: readonly string[];
+	readonly closeThinkingOnEmptyFlush?: boolean;
+}
+
 export class HermesInbandScanner implements InbandScanner {
 	#buffer = "";
 	#inside = false;
 	#id = "";
 	#name = "";
 	#started = false;
-	#parseThinking: boolean;
+	readonly #parseThinking: boolean;
+	readonly #holdTags: readonly string[] | undefined;
+	readonly #closeThinkingOnEmptyFlush: boolean;
 	readonly #thinking = new ThinkingBlock();
 	readonly #closeWait = new TerminatorWait();
 
-	constructor(options: InbandScannerOptions = {}) {
-		this.#parseThinking = options.parseThinking === true;
+	constructor(
+		options: InbandScannerOptions = {},
+		config: HermesScannerConfig = { defaultParseThinking: false, holdTags: HOLD_TAGS },
+	) {
+		this.#parseThinking = config.defaultParseThinking
+			? options.parseThinking !== false
+			: options.parseThinking === true;
+		this.#holdTags = config.holdTags;
+		this.#closeThinkingOnEmptyFlush = config.closeThinkingOnEmptyFlush === true;
 	}
 
 	feed(text: string): InbandScanEvent[] {
@@ -65,7 +81,7 @@ export class HermesInbandScanner implements InbandScanner {
 					this.#parseThinking ? OPEN_TAGS_THINK : OPEN_TAGS,
 					final,
 					events,
-					HOLD_TAGS,
+					this.#holdTags,
 				);
 				this.#buffer = rest;
 				if (opener === undefined) break;
@@ -91,6 +107,9 @@ export class HermesInbandScanner implements InbandScanner {
 			emitHermesToolCall(body, this.#id, this.#started, events);
 			this.#buffer = this.#buffer.slice(close + TOOL_CLOSE.length);
 			this.#reset();
+		}
+		if (final && this.#closeThinkingOnEmptyFlush && this.#thinking.open) {
+			this.#thinking.end(events);
 		}
 		return events;
 	}
@@ -166,9 +185,13 @@ function renderTranscript(messages: readonly Message[], options: DialectRenderOp
 	});
 }
 
+const RESPONSE_OPEN = "<tool_response>";
+
 const definition: DialectDefinition = {
 	dialect: "hermes",
 	prompt: dialectPrompt,
+	resultOpeners: [RESPONSE_OPEN],
+	markup: literalOpeners([...HOLD_TAGS, RESPONSE_OPEN]),
 	createScanner: options => new HermesInbandScanner(options),
 	renderToolCall: renderHermesToolCall,
 	renderAssistantToolCalls: renderHermesToolCalls,

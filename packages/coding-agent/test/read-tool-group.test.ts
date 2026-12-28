@@ -7,6 +7,9 @@ import "@oh-my-pi/pi-coding-agent/internal-urls/router";
 
 import { readArgsCollapseIntoGroup } from "@oh-my-pi/pi-coding-agent/session/transcript/read-tool-group";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
+
+const ALL_USAGE = new Set(USAGE_ITEMS);
 import "../src/ui/styles/tools";
 import "../src/ui/styles/transcript/read-group";
 import { cfgTuiHyperlinks } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -88,8 +91,14 @@ describe("read group", () => {
 		addRead(group, one, { id: "one" });
 		addRead(group, `${two}:1-2,${three}:1-2`, { id: "two" });
 		addRead(group, `${two}:3-4`, { id: "three" });
-		group.attachUsage(["one"], usage, 1_000, 500, time(5));
-		group.attachUsage(["two", "three"], { ...usage, input: 2222 }, 2_000, 600, time(6));
+		group.attachUsage(["one"], { usage, durationMs: 1_000, ttftMs: 500, timestamp: time(5), items: ALL_USAGE });
+		group.attachUsage(["two", "three"], {
+			usage: { ...usage, input: 2222 },
+			durationMs: 2_000,
+			ttftMs: 600,
+			timestamp: time(6),
+			items: ALL_USAGE,
+		});
 
 		const { plain } = paint(group);
 		expect(plain).toContain("Read (3)");
@@ -169,7 +178,7 @@ describe("read group", () => {
 		const group = new ReadGroup({ showContentPreview: true });
 		const target = `${example}:L10-L20`;
 		addRead(group, target, { text: "line 1\nline 2\nline 3\nline 4\nline 5" });
-		group.attachUsage(["read"], usage, 1_000, 500, time(5));
+		group.attachUsage(["read"], { usage, durationMs: 1_000, ttftMs: 500, timestamp: time(5), items: ALL_USAGE });
 		const { plain } = paint(group);
 		expect(plain.split(`Read ${target}`)).toHaveLength(2);
 		expect(plain).toContain("line 1");

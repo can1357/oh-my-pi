@@ -48,7 +48,7 @@ export type AdvisorModelRow =
 	| {
 			readonly sep?: false;
 			readonly id: string;
-			readonly provider: string;
+			readonly providerLabel: string;
 			readonly name: string;
 			readonly ctx: string;
 			readonly price: string;
@@ -249,7 +249,7 @@ function modelRows(
 		}
 		const selected = row.id === screen.selected;
 		const prefix = selected ? `${theme.fg("accent", cursor)} ` : "  ";
-		const label = `${theme.fg("dim", `${row.provider}/`)}${selected ? theme.fg("accent", row.name) : row.name}`;
+		const label = `${theme.fg("dim", `${row.providerLabel}/`)}${selected ? theme.fg("accent", row.name) : row.name}`;
 		const facts = `${theme.fg("dim", `${row.ctx.padStart(ctxWidth)} ◫`)}  ${theme.fg("dim", row.price.padEnd(priceWidth))} `;
 		rows.push(`${prefix}${padTo(truncate(label, labelWidth), labelWidth)} ${facts}`);
 		ids.push(row.id);

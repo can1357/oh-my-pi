@@ -62,7 +62,10 @@ export class ManageSkillTool implements AgentTool<typeof manageSkillSchema> {
 			throw new Error(`"${params.action}" requires both "description" and "body".`);
 		}
 		// A managed skill resolves below an authored one of the same (sanitized) name, so it would never surface.
-		if (params.action === "create" && isNameClaimedByAuthoredSkill(sanitizeSkillName(params.name))) {
+		if (
+			params.action === "create" &&
+			isNameClaimedByAuthoredSkill(sanitizeSkillName(params.name), this.session.skills)
+		) {
 			return {
 				content: [
 					{

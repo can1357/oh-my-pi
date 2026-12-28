@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { withFileLockSync } from "@oh-my-pi/pi-utils/file-lock";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 const sessionPath = process.argv[2];
 const deleteAttemptPath = process.argv[3];
@@ -7,7 +7,8 @@ if (!sessionPath || !deleteAttemptPath) throw new Error("Expected session and de
 
 const fd = fs.openSync(sessionPath, "a");
 try {
-	withFileLockSync(sessionPath, () => {
+	// The daemon's publish lease is the cross-process lock the parent's conditional delete takes.
+	new FileSessionStorage().withSessionFileLockSync(sessionPath, () => {
 		process.stdout.write("ready\n");
 		const deadline = Date.now() + 10_000;
 		while (!fs.existsSync(deleteAttemptPath)) {

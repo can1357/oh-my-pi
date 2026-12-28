@@ -2,7 +2,7 @@
 //! `sloppy`: Levenshtein similarity, whole-block fuzzy search,
 //! line-sequence placement, and context-line placement.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use xutf::{Text, UnitSet, Utf8};
 
@@ -458,14 +458,14 @@ fn format_preview_window(lines: &[&str], center_index: usize) -> String {
 		.iter()
 		.enumerate()
 		.map(|(offset, line)| {
-			let truncated = if utf16_len(line) > OCCURRENCE_PREVIEW_MAX_LEN {
+			let truncated: Cow<'_, str> = if utf16_len(line) > OCCURRENCE_PREVIEW_MAX_LEN {
 				let end = line.unit_offset::<u16>(OCCURRENCE_PREVIEW_MAX_LEN - 1);
 				let mut text = String::with_capacity(end + '…'.len_utf8());
 				text.push_str(&line[..end]);
 				text.push('…');
-				text
+				Cow::Owned(text)
 			} else {
-				(*line).to_owned()
+				Cow::Borrowed(line)
 			};
 			format!("  {} | {truncated}", start + offset + 1)
 		})
