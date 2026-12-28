@@ -32,7 +32,12 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { DeleteArgsSchema, PiBashExecArgsSchema, ShellArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
+import {
+	DeleteArgsSchema,
+	PiBashExecArgsSchema,
+	ShellArgsSchema,
+	WriteArgsSchema,
+} from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create as createMessage } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Process } from "@oh-my-pi/pi-natives";
 import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
@@ -760,6 +765,55 @@ describe("TTSR gate command probes", () => {
 			expect(execute).not.toHaveBeenCalled();
 			await run("retry");
 			expect(execute).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it.each(["tool:edit", "tool:edit(*.ts)", "tool:write"])(
+		"[probe-26] probes Cursor's StrReplace once as an edit under %s, after the calls before it",
+		async scope => {
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const command = "cat > call.json; echo ran >> runs; [ ! -e guarded ]";
+			const { coordinator } = probeSetup(
+				[probeRule("no-change", command, { scope: [scope], condition: ["changed"], onJudgeError: "block" })],
+				settings,
+			);
+			const runner = new ExtensionRunner(
+				[],
+				new ExtensionRuntime(),
+				dir,
+				SessionManager.inMemory(dir),
+				{} as ModelRegistry,
+			);
+			const write = new WriteTool(toolSession(dir, { settings, enableLsp: false })) as unknown as AgentTool;
+			const handlers = new CursorExecHandlers({
+				cwd: dir,
+				tools: new Map([["write", new ExtensionToolWrapper(write, runner) as AgentTool]]),
+				getToolContext: () =>
+					({
+						settings,
+						toolGuard: {
+							check: async (call: ToolGuardCall, signal?: AbortSignal) =>
+								(await coordinator.gateToolCall(call, signal)).refusal,
+						},
+					}) as unknown as AgentToolContext,
+			});
+			const file = path.join(dir, "a.ts");
+			fs.writeFileSync(file, "kept\n");
+			const args = createMessage(WriteArgsSchema, { path: "a.ts", fileText: "changed\n", toolCallId: "edit-1" });
+			// The call before it creates the file that makes the command refuse.
+			const earlierSettled = async () => fs.writeFileSync(path.join(dir, "guarded"), "");
+
+			const result = await handlers.write(args, { editMaterialization: true, earlierSettled });
+
+			expect(result.isError).toBe(true);
+			expect(JSON.stringify(result.content)).toContain("no-change guidance");
+			expect(fs.readFileSync(file, "utf8")).toBe("kept\n");
+			expect(fs.readFileSync(path.join(dir, "runs"), "utf8")).toBe("ran\n");
+			expect(JSON.parse(fs.readFileSync(path.join(dir, "call.json"), "utf8"))).toEqual({
+				tool: "edit",
+				toolCallId: "edit-1",
+				arguments: { path: "a.ts", content: "changed\n" },
+			});
 		},
 	);
 
