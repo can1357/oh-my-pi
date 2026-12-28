@@ -2017,6 +2017,14 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				{
 					break Target::Search;
 				},
+				// The host's command for the system's program alone
+				// ([`Host::stands_in_for_system_program`](crate::bash::Host::stands_in_for_system_program)):
+				// `PATH` says whether another program replaced it.
+				Resolved::Native(native)
+					if cx.host.stands_in_for_system_program(BStr::new(&argv[0])) =>
+				{
+					break Target::SearchNative(native);
+				},
 				other => break other.into(),
 			}
 		};
@@ -2110,6 +2118,12 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			None => None,
 			Some(Search::Found(path)) => {
 				sc.io().search = None;
+				// The system's program the host's command stands in for: the
+				// host's command runs.
+				let stood_in = fallback.filter(|_| {
+					cx.host.stands_in_for_system_program(BStr::new(&name))
+						&& probe::is_system_program(&path, k.engine.config().platform)
+				});
 				// bash hashes every command it finds in PATH (not with a
 				// temporary PATH).
 				// zsh `pathdirs` names (with a slash) are not hashed.
@@ -2128,7 +2142,8 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					let rec = Record::CmdHash { path: path.clone(), hits };
 					state::store_record(&mut k.root, cx.store, vp, KeyBuf::CmdHash(name), Some(rec));
 				}
-				sc.exec.as_mut().expect("exec").target = Some(Target::External(path));
+				sc.exec.as_mut().expect("exec").target =
+					Some(stood_in.unwrap_or(Target::External(path)));
 				None
 			},
 			Some(Search::NotFound) => {

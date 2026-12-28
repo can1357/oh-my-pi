@@ -92,6 +92,14 @@ pub trait Host {
 	fn preempts_functions(&mut self, _name: &BStr) -> bool {
 		false
 	}
+	/// Whether the host's command `name`, resolved to [`Resolved::Native`],
+	/// stands in only for the system's program of that name (`open`): a program
+	/// `PATH` finds outside the standard utilities' path (a script's own fake,
+	/// another install) runs instead, and `type`/`command -v` report it.
+	/// `false` (the default): the host's command wins over every program.
+	fn stands_in_for_system_program(&mut self, _name: &BStr) -> bool {
+		false
+	}
 	/// Resume a task from the bytes its [`Task::checkpoint`] produced before a
 	/// snapshot. An error makes the task [`Lost`](crate::bash::Lost) (status
 	/// 137).

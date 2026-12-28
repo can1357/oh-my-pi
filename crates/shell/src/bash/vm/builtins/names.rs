@@ -371,6 +371,10 @@ fn kinds(
 	// `chsh -s "$(command -v zsh)"` and `[ -x "$(command -v bash)" ]`
 	// ask for), and a builtin only when there is none.
 	let mut self_shell = false;
+	// The name is the host's stand-in for the system's program
+	// ([`Host::stands_in_for_system_program`](crate::bash::Host::stands_in_for_system_program)):
+	// a builtin unless `PATH` has another program.
+	let mut stand_in = false;
 	if !path_only {
 		// A host command that comes before functions and aliases hides both.
 		let preempted = !name.contains(&b'/') && ctx.cx.host.preempts_functions(BStr::new(name));
@@ -414,6 +418,9 @@ fn kinds(
 				}
 			},
 			Resolved::Intrinsic(_) => {},
+			Resolved::Native(_) if ctx.cx.host.stands_in_for_system_program(BStr::new(name)) => {
+				stand_in = !special;
+			},
 			Resolved::Tool(_) | Resolved::Native(_) | Resolved::Device(_) => {
 				if !special {
 					found.push(Kind::Builtin);
@@ -452,6 +459,19 @@ fn kinds(
 		let path = search_path(ctx, std_path)?;
 		if let ProbeResult::Path(Some(p)) = ctx.probe(Probe::Path { name: name.into(), path })? {
 			found.push(Kind::File(p));
+		}
+	}
+	if stand_in {
+		let platform = ctx.k.engine.config().platform;
+		let system = found
+			.iter()
+			.position(|k| matches!(k, Kind::File(p) if probe::is_system_program(p, platform)));
+		match system {
+			// The builtin runs in place of the system's program.
+			Some(at) if all => found.insert(at, Kind::Builtin),
+			Some(at) => found[at] = Kind::Builtin,
+			None if !found.iter().any(|k| matches!(k, Kind::File(_))) => found.push(Kind::Builtin),
+			None => {},
 		}
 	}
 	if self_shell

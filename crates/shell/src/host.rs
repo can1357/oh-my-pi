@@ -904,6 +904,11 @@ impl crate::bash::Host for PiHost {
 		crate::extras::prefers_background_program(name, resolved)
 	}
 
+	/// [`crate::extras::stands_in_for_system_program`].
+	fn stands_in_for_system_program(&mut self, name: &BStr) -> bool {
+		crate::extras::stands_in_for_system_program(name)
+	}
+
 	/// The run's session commands ([`crate::commands`]) come before shell
 	/// functions and aliases of their names, so nothing the persistent shell
 	/// defined earlier stands in for one.

@@ -319,6 +319,11 @@ impl crate::bash::Host for NativeHost {
 		crate::extras::prefers_background_program(name, resolved)
 	}
 
+	/// As in pi's shell ([`crate::extras::stands_in_for_system_program`]).
+	fn stands_in_for_system_program(&mut self, name: &BStr) -> bool {
+		crate::extras::stands_in_for_system_program(name)
+	}
+
 	fn start(&mut self, cmd: &NativeRef, inv: Invocation<'_>) -> io::Result<Box<dyn Task>> {
 		let extras = self.extras.as_mut().ok_or(io::ErrorKind::Unsupported)?;
 		let name = crate::extras::native_name(*cmd).ok_or(io::ErrorKind::NotFound)?;

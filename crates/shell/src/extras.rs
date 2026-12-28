@@ -8,8 +8,10 @@
 //! session commands of the run ([`crate::commands`]), then `PATH`. Shell
 //! functions and aliases come before all of these except the session
 //! commands, which come before them too. A name with a slash is never an
-//! extra or a session command. `type` and `command -v` report an extra or a
-//! session command as a shell builtin, as pi does.
+//! extra or a session command. `open` and `xdg-open` stand in only for the
+//! system's programs: another one of that name on `PATH` runs instead
+//! ([`stands_in_for_system_program`]). `type` and `command -v` report an extra
+//! or a session command as a shell builtin, as pi does.
 //!
 //! - Most extras (`cat`, `sort`, `grep`, `sed`, `ps`, `sleep`, …) are
 //!   [`Resolved::Native`](crate::bash::Resolved::Native): [`ExtraTask`] runs
@@ -183,6 +185,15 @@ pub(crate) fn defers_to_path(name: &BStr, argv: &[BString]) -> bool {
 			.map(|arg| arg.to_os_str_lossy().into_owned())
 			.collect(),
 	)
+}
+
+/// Whether pi's command `name` stands in only for the system's program of that
+/// name
+/// ([`Host::stands_in_for_system_program`](crate::bash::Host::stands_in_for_system_program)):
+/// the desktop openers. A script that puts its own `open` on `PATH` (a test
+/// faking the opener) runs that one and reaches no desktop.
+pub(crate) fn stands_in_for_system_program(name: &BStr) -> bool {
+	matches!(name.as_bytes(), b"open" | b"xdg-open")
 }
 
 /// Whether pi's command `name`, resolved to `resolved`, gives way to

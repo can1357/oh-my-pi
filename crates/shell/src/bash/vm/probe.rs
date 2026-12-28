@@ -741,6 +741,17 @@ pub const fn standard_path(platform: crate::bash::ids::Platform) -> &'static str
 	}
 }
 
+/// Whether the program at `path`, as a `PATH` search found it, is the system's
+/// own: one in a directory of the [`standard_path`].
+pub fn is_system_program(path: &[u8], platform: Platform) -> bool {
+	path.iter().rposition(|&c| c == b'/').is_some_and(|slash| {
+		standard_path(platform)
+			.as_bytes()
+			.split(|&c| c == path_separator(platform))
+			.any(|dir| dir == &path[..slash])
+	})
+}
+
 /// The `$PATH` list separator on `platform`.
 pub const fn path_separator(platform: Platform) -> u8 {
 	if matches!(platform, Platform::Windows) {
