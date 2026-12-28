@@ -27,7 +27,7 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
-import { guardSignal } from "../../tools/context";
+import { cursorCalledName, guardSignal } from "../../tools/context";
 import { earlierCalls, earlierCallsOfMessage } from "../../tools/earlier-calls";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
@@ -715,7 +715,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// judged. A tool command run inside `bash` passes its own approval above, so only its own prompt counts. An
 		// abort while a gate waits on its judge rejects: the call neither runs nor counts as refused.
 		// The model's name for the call, which rule scopes match: a custom wire name (`apply_patch`)
-		// when it used one. A call that is not the batch's own (bridged from an eval cell, or a tool
+		// when it used one, or the name of a Cursor call that runs another tool (`edit` for a StrReplace that
+		// runs `write`). Any other call that is not the batch's own (bridged from an eval cell, or a tool
 		// command under its `bash` call) has none.
 		const prompted = userApproved || (acpBypass && context?.acpPrompted === true);
 		const batchCall = context?.toolCall?.toolCalls[context.toolCall.index];
@@ -723,7 +724,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			batchCall?.id === toolCallId &&
 			(batchCall.name === this.tool.name || batchCall.name === this.tool.customWireName)
 				? batchCall.name
-				: undefined;
+				: cursorCalledName(context, toolCallId, this.tool);
 		const checkSignal = guardSignal(context, toolCallId, signal);
 		let refusal: string | undefined;
 		let runContext = context;

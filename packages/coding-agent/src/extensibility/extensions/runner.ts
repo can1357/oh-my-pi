@@ -47,7 +47,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker, type ApprovalMode, resolveToolTier } from "../../tools/approval";
-import { guardSignal, messageEarlierSettled, nestedCallOrigin } from "../../tools/context";
+import { cursorCalledName, guardSignal, messageEarlierSettled, nestedCallOrigin } from "../../tools/context";
 import { earlierCalls, earlierCallsOfMessage, findsTargets } from "../../tools/earlier-calls";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
@@ -198,8 +198,9 @@ export interface ToolGuardCall {
 	/** The user approved this call in a prompt. */
 	prompted?: boolean;
 	/**
-	 * The name the model called the tool by (`tool.name`, or its custom wire name `apply_patch`); unset for a
-	 * call that is not the model's own (bridged from an eval cell), which may have used either.
+	 * The name the model called the tool by: `tool.name`, its custom wire name `apply_patch`, or for a Cursor call
+	 * that runs another tool the name it is recorded under (`edit` for a StrReplace that runs `write`). Unset for a
+	 * call that is not the model's own (bridged from an eval cell), which may have used either of the tool's names.
 	 */
 	name?: string;
 	/** Waits for the batch's earlier calls `matches` accepts, as the tool itself does: a bridged call waits for none. */
@@ -1068,6 +1069,7 @@ export class ExtensionRunner {
 			const call: ToolGuardCall = {
 				toolCallId,
 				tool: resolved.tool,
+				name: cursorCalledName(context, options?.callerId, resolved.tool),
 				args: params,
 				judgmentArgs: secrets?.sanitizeArguments(params, name),
 				sanitizeText: secrets?.sanitizeText,

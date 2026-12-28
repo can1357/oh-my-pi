@@ -135,10 +135,7 @@ interface CursorExecBridgeOptions {
 	getToolContext?: () => AgentToolContext | undefined;
 	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
 	/** The session's tool guard (`tools.guard`): its refusal of a call approval allowed, or undefined to run it. */
-	runToolGuard?: (
-		call: Pick<ToolGuardCall, "toolCallId" | "tool" | "args" | "tier" | "earlierInMessage">,
-		signal?: AbortSignal,
-	) => Promise<string | undefined>;
+	runToolGuard?: (call: ToolGuardCall, signal?: AbortSignal) => Promise<string | undefined>;
 	emitEvent?: (event: AgentEvent) => void;
 	/**
 	 * Whether frames that mutate the filesystem WITHOUT running a registry tool
@@ -299,6 +296,7 @@ function createBridgeToolContext(
 	id: string,
 	name: string,
 	resolvedName: string,
+	calledName: string,
 	frame: CursorExecFrameContext | undefined,
 ): {
 	context: AgentToolContext | undefined;
@@ -309,7 +307,14 @@ function createBridgeToolContext(
 	return {
 		context: base && {
 			...base,
-			cursorToolCall: { id, name, resolvedName, earlierSettled: frame?.earlierSettled, signal: frame?.signal },
+			cursorToolCall: {
+				id,
+				name,
+				resolvedName,
+				calledName,
+				earlierSettled: frame?.earlierSettled,
+				signal: frame?.signal,
+			},
 			rawImages: true,
 			addAdditionalContext: (value: string) => {
 				reported.push(value);
@@ -390,6 +395,8 @@ async function executeTool(
 	args: Record<string, unknown>,
 	frame: CursorExecFrameContext | undefined,
 	overrideTool?: CursorBridgeTool,
+	/** The name the model's call is recorded under, when that is not `toolName`. */
+	calledName = toolName,
 ): Promise<ToolResultMessage> {
 	const tool = overrideTool ?? options.getExecutableTool?.(toolName) ?? options.tools.get(toolName);
 	if (!tool) {
@@ -418,7 +425,7 @@ async function executeTool(
 			}
 		: undefined;
 
-	const bridgeContext = createBridgeToolContext(options, toolCallId, toolName, tool.name, frame);
+	const bridgeContext = createBridgeToolContext(options, toolCallId, toolName, tool.name, calledName, frame);
 	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
@@ -474,7 +481,8 @@ async function materializeEdit(
 			if (isEnoent(error)) before = "";
 		}
 	}
-	const written = await executeTool(withoutEvents(options), "write", toolCallId, { path: pathArg, content }, frame);
+	const args = { path: pathArg, content };
+	const written = await executeTool(withoutEvents(options), "write", toolCallId, args, frame, undefined, "edit");
 	const result: ToolResultMessage = { ...written, toolName: "edit" };
 	if (!written.isError && absolutePath !== undefined) {
 		const writeDetails =
@@ -616,7 +624,7 @@ async function refuseByToolGuard(
 		AgentTool,
 		"name" | "customWireName" | "description" | "parameters" | "approvalCacheTargets" | "matcherSections"
 	>,
-	args: unknown,
+	args: Record<string, unknown>,
 	tier: ToolTier,
 	target: FrameTarget | undefined,
 	frame?: CursorExecFrameContext,
@@ -629,10 +637,17 @@ async function refuseByToolGuard(
 			throw new Error(`The native "${description.name}" frame runs outside the tool registry.`);
 		},
 	};
-	const earlierInMessage = () => frame?.earlierSettled?.();
-	const check = async (screened: AgentTool) =>
-		options.runToolGuard?.({ toolCallId, tool: screened, args, tier, earlierInMessage }, frame?.signal);
-	if (!target) return { refusal: await check(tool) };
+	const secrets = options.getToolContext?.()?.toolSecrets;
+	const call: ToolGuardCall = {
+		toolCallId,
+		tool,
+		args,
+		judgmentArgs: secrets?.sanitizeArguments(args, description.name),
+		sanitizeText: secrets?.sanitizeText,
+		tier,
+		earlierInMessage: () => frame?.earlierSettled?.(),
+	};
+	if (!target) return { refusal: await options.runToolGuard?.(call, frame?.signal) };
 	const { path: pathArg, location, destination } = target;
 	let judged: EditTarget[] | undefined;
 	const findingTool: AgentTool & TargetFindingTool = {
@@ -657,7 +672,7 @@ async function refuseByToolGuard(
 			return judged;
 		},
 	};
-	const refusal = await check(findingTool);
+	const refusal = await options.runToolGuard?.({ ...call, tool: findingTool }, frame?.signal);
 	return { refusal, judged };
 }
 
@@ -1078,7 +1093,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			canStreamSanitizedDelta = false;
 		};
 
-		const bridgeContext = createBridgeToolContext(this.options, toolCallId, toolName, tool.name, frame);
+		const bridgeContext = createBridgeToolContext(this.options, toolCallId, toolName, tool.name, toolName, frame);
 		const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 		const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
@@ -1521,7 +1536,8 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				const message = formatMcpToolErrorMessage(toolName, availableTools);
 				return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(message), true);
 			}
-			return await executeTool(this.options, "edit", toolCallId, normalizeCursorReplaceArgs(args), frame, tool);
+			const replaceArgs = normalizeCursorReplaceArgs(args);
+			return await executeTool(this.options, "edit", toolCallId, replaceArgs, frame, tool, toolName);
 		}
 		if (!tool) {
 			const availableTools = Array.from(this.options.tools.keys()).filter(name => name.startsWith("mcp__"));

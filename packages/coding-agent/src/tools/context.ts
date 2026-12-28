@@ -1,4 +1,4 @@
-import type { AgentToolContext, AgentToolResult, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { EditTarget } from "@oh-my-pi/pi-natives";
 import type { CustomToolContext } from "../extensibility/custom-tools/types";
 import type { ToolCallGuard } from "../extensibility/extensions/runner";
@@ -70,6 +70,21 @@ export function nestedCallOrigin(context: MessagePlace | undefined, toolCallId: 
 	};
 }
 
+/**
+ * The name the model's call `toolCallId` is recorded under when Cursor runs `tool` for it by another name, as `write`
+ * for its native StrReplace (`edit`); undefined for any other call.
+ */
+export function cursorCalledName(
+	context: Pick<AgentToolContext, "cursorToolCall"> | undefined,
+	toolCallId: string | undefined,
+	tool: Pick<AgentTool, "name" | "customWireName">,
+): string | undefined {
+	const call = context?.cursorToolCall;
+	if (!call || call.id !== toolCallId) return undefined;
+	const { calledName } = call;
+	return calledName === tool.name || calledName === tool.customWireName ? undefined : calledName;
+}
+
 declare module "@oh-my-pi/pi-agent-core" {
 	interface AgentToolContext extends CustomToolContext {
 		ui?: ExtensionUIContext;
@@ -78,11 +93,15 @@ declare module "@oh-my-pi/pi-agent-core" {
 		toolCall?: ToolCallContext;
 		/** The tool call belongs to this session's primary agent loop. */
 		primarySessionToolCall?: boolean;
-		/** Cursor bridge identity of the selected call, including its emitted spelling. */
+		/**
+		 * Cursor bridge identity of the selected call, including its emitted spelling. `calledName` is the name the
+		 * model's call is recorded under, which can be another tool's than the one that runs.
+		 */
 		cursorToolCall?: {
 			id: string;
 			name: string;
 			resolvedName: string;
+			calledName: string;
 			/** Waits for every call the model issued before this one; the run already started it after those it depends on. */
 			earlierSettled?(): Promise<void> | undefined;
 			/** Aborts when the turn is cancelled. The tool itself runs without it: a cancel stops only what has not started. */
