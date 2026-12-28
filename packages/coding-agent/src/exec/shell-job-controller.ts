@@ -535,7 +535,11 @@ export class ShellJobController {
 		// In-call adoption happens before the launcher returns its descriptors.
 		for (const [shell, launch] of this.#launches) {
 			const held = shell.heldProcesses().find(p => p.pid === pid);
-			if (held?.job === undefined) continue;
+			if (!held) continue;
+			if (held.job === undefined)
+				throw new ToolError(
+					`pid ${pid} is still owned by a foreground bash command; start the service with name instead`,
+				);
 			if (launch.ownerId !== filter.ownerId) throw new ToolError(`pid ${pid} belongs to another agent's shell job`);
 			const token = held.job;
 			return () => {
