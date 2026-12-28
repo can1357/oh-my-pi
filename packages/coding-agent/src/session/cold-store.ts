@@ -11,13 +11,15 @@
  *
  * Fields round-trip through JSON, as the session file stores them.
  *
- * The spill file is unlinked once open where the system allows it (POSIX), so a crash leaves nothing
- * behind; elsewhere it is removed when its store is collected. A store lives as long as any entry
- * still stows a field in it, including entries a manager snapshot or clone shares.
+ * POSIX spills are unlinked immediately. Named spills are removed on collection or process exit;
+ * Windows also reclaims abandoned spills when opening the first store in its temp directory.
+ * A store lives as long as any entry still stows a field in it, including entries a manager
+ * snapshot or clone shares.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { dlopen, FFIType, ptr } from "bun:ffi";
 import { logger } from "@oh-my-pi/pi-utils";
 
 /** Fields shorter than this, as JSON, stay in memory: their accessor would cost about as much. */
@@ -62,15 +64,82 @@ function recordOf(holder: object): ColdRecord {
 /** Nesting depth of {@link readColdTransiently}: while positive, loads leave fields stowed. */
 let transientReads = 0;
 
-/** Closes (and, where it could not be unlinked while open, removes) the spill file of a collected store. */
-const spillFiles = new FinalizationRegistry<{ fd: number; file: string | undefined }>(({ fd, file }) => {
+interface SpillFile {
+	fd: number;
+	file?: string;
+}
+
+const namedSpills = new Set<SpillFile>();
+let spillExitHookInstalled = false;
+
+function closeSpill(spill: SpillFile): void {
+	// An exit and a finalizer must not close the same descriptor twice.
+	if (spill.file && !namedSpills.delete(spill)) return;
 	try {
-		fs.closeSync(fd);
-		if (file) fs.unlinkSync(file);
+		fs.closeSync(spill.fd);
+		if (spill.file) fs.unlinkSync(spill.file);
 	} catch {
-		// Already gone; nothing else holds the descriptor.
+		// A Windows spill that could not be removed can be reclaimed on the next launch.
 	}
-});
+}
+
+const spillFiles = new FinalizationRegistry(closeSpill);
+
+function trackNamedSpill(spill: SpillFile): void {
+	namedSpills.add(spill);
+	if (spillExitHookInstalled) return;
+	spillExitHookInstalled = true;
+	// Wait for the exit event itself: shutdown callbacks can still serialize stowed history.
+	process.once("exit", () => {
+		for (const spill of namedSpills) closeSpill(spill);
+	});
+}
+
+const windowsSpillName = /^\.omp-cold-[1-9]\d*-[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/;
+const sweptWindowsDirs = new Set<string>();
+
+function sweepWindowsSpills(dir: string): void {
+	if (sweptWindowsDirs.has(dir)) return;
+	sweptWindowsDirs.add(dir);
+	try {
+		const spills = fs
+			.readdirSync(dir, { withFileTypes: true })
+			.filter(entry => entry.isFile() && windowsSpillName.test(entry.name));
+		if (!spills.length) return;
+		const kernel32 = dlopen("kernel32.dll", {
+			CreateFileW: {
+				args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr],
+				returns: FFIType.i64,
+			},
+			CloseHandle: { args: [FFIType.i64], returns: FFIType.i32 },
+		});
+		try {
+			const DELETE = 0x0001_0000;
+			const OPEN_EXISTING = 3;
+			const FILE_FLAG_DELETE_ON_CLOSE = 0x0400_0000;
+			const FILE_FLAG_OPEN_REPARSE_POINT = 0x0020_0000;
+			for (const { name } of spills) {
+				const file = Buffer.from(`${path.toNamespacedPath(path.join(dir, name))}\0`, "utf16le");
+				// Share mode zero refuses any live reader/writer, even across hosts;
+				// delete by handle so there is no race between the check and removal.
+				const handle = kernel32.symbols.CreateFileW(
+					ptr(file),
+					DELETE,
+					0,
+					null,
+					OPEN_EXISTING,
+					FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT,
+					null,
+				);
+				if (handle !== -1n) kernel32.symbols.CloseHandle(handle);
+			}
+		} finally {
+			kernel32.close();
+		}
+	} catch (error) {
+		logger.debug("Could not sweep abandoned session cold spills", { dir, error: String(error) });
+	}
+}
 
 /**
  * Run `read` with stowed fields loaded for it alone: fields it reads stay stowed. For synchronous
@@ -102,7 +171,9 @@ export class ColdStore {
 	 */
 	static open(dir: string): ColdStore | undefined {
 		const unlinkOpen = process.platform !== "win32";
-		const file = path.join(unlinkOpen ? dir : os.tmpdir(), `.omp-cold-${process.pid}-${Bun.randomUUIDv7()}`);
+		const spillDir = unlinkOpen ? dir : path.resolve(os.tmpdir());
+		if (!unlinkOpen) sweepWindowsSpills(spillDir);
+		const file = path.join(spillDir, `.omp-cold-${process.pid}-${Bun.randomUUIDv7()}`);
 		let fd: number;
 		try {
 			fd = fs.openSync(file, "wx+", 0o600);
@@ -120,7 +191,9 @@ export class ColdStore {
 			}
 		}
 		const store = new ColdStore(fd);
-		spillFiles.register(store, { fd, file: unlinked ? undefined : file });
+		const spill = unlinked ? { fd } : { fd, file };
+		if (!unlinked) trackNamedSpill(spill);
+		spillFiles.register(store, spill);
 		return store;
 	}
 

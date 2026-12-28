@@ -152,6 +152,17 @@ it("services an append between cold reads without publishing the replacement ear
 	expect(messageJson(reopened, id)).toContain("during rewrite");
 });
 
+it("reads cold history from a live clone after the source manager releases its entries", async () => {
+	using dir = TempDir.createSync("omp-cold-clone-");
+	const { manager, oldId } = compactedSession(dir);
+	const clone = manager.cloneCurrentSession({ persist: false });
+	managers.push(clone);
+
+	await manager.close();
+	manager.releaseRetainedEntries();
+	expect(messageJson(clone, oldId)).toBe(JSON.stringify(toolResult("old", "x".repeat(20_000))));
+});
+
 it("persists an in-place edit of a compacted-away tool result", async () => {
 	using dir = TempDir.createSync("omp-cold-history-");
 	const { manager, oldId } = compactedSession(dir);
