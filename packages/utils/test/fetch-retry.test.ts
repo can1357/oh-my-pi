@@ -23,6 +23,7 @@ describe("isUnexpectedSocketCloseMessage", () => {
 		"Error: Socket is closed.",
 		"The socket connection was closed unexpectedly",
 		"connection lost after 41.0s, 32.0MB request body, no response received (ECONNRESET)",
+		"connection lost after 2.0s, no response received (ECONNRESET)",
 	])("recognizes %s", message => expect(isUnexpectedSocketCloseMessage(message)).toBe(true));
 
 	it("does not match socket wording embedded in an application error", () => {

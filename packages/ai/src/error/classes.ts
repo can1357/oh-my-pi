@@ -228,21 +228,12 @@ export interface RequestUploadProgress {
  * Wording for a transport that does not report upload progress. Retry
  * classification reads this text (`isUnexpectedSocketCloseMessage`) and takes
  * any 4xx or 5xx figure in it for an HTTP status, so "503ms" is written "0.5s"
- * and "401.0KB" "0.4MB".
+ * and "401.0KB" "0.4MB"; "403MB" is no figure of its own. A body under 0.1MB is too small to matter and is left out.
  */
 function unansweredRequestText(bodyBytes: number | undefined, elapsedMs: number): string {
 	const elapsed = elapsedMs < 1000 ? `${(elapsedMs / 1000).toFixed(1)}s` : formatDuration(elapsedMs);
-	let size = "";
-	if (bodyBytes) {
-		let value = bodyBytes / 1024;
-		let unit = "KB";
-		for (const larger of ["MB", "GB"]) {
-			if (value < 100) break;
-			value /= 1024;
-			unit = larger;
-		}
-		size = `, ${value.toFixed(1)}${unit} request body`;
-	}
+	const megabytes = (bodyBytes ?? 0) / 1024 ** 2;
+	const size = megabytes < 0.1 ? "" : `, ${megabytes.toFixed(megabytes < 100 ? 1 : 0)}MB request body`;
 	return `connection lost after ${elapsed}${size}, no response received`;
 }
 
