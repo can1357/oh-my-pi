@@ -162,7 +162,8 @@ import {
 	type PdfImageReadTarget,
 	type PdfPageReadOptions,
 	renderPdfPageScreenshot,
-	splitPdfPageReadPath,
+	splitLocalPdfPageReadPath,
+	splitPdfImageReadPath,
 } from "./read-pdf";
 import { ternShowsMedia } from "./tern-media";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
@@ -1598,7 +1599,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (urlTier !== "read") return urlTier;
 		readPath = splitImageQuestionTarget(readPath).path;
 		const target = splitPathAndSel(readPath);
-		return target.sel === undefined && splitPdfPageReadPath(readPath) ? "exec" : "read";
+		// Only the `.pdf`-named form raises the tier synchronously; the extensionless
+		// form is verified against the file at dispatch time instead, so a
+		// non-PDF `name:pageN.png` never escalates approval or caches a grant.
+		return target.sel === undefined && splitPdfImageReadPath(readPath) ? "exec" : "read";
 	};
 	/**
 	 * `always-ask-cached` key: the file this read targets, with every selector
@@ -1621,7 +1625,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const { path: selectorless, sel } = router.canHandle(withoutImageQuestion)
 			? router.split(withoutImageQuestion)
 			: splitPathAndSelPreferringLiteralSync(withoutImageQuestion, this.session.cwd);
-		if (isReadableUrlPath(selectorless) && !(sel === undefined && splitPdfPageReadPath(withoutImageQuestion))) {
+		if (isReadableUrlPath(selectorless) && !(sel === undefined && splitPdfImageReadPath(withoutImageQuestion))) {
 			// Nobody needs permission to read a public page, so those stay ungated. A private host —
 			// loopback, a private or link-local address, a single-label intranet name — is reachable
 			// only from inside this machine or network, so it is gated like a file.
@@ -3020,7 +3024,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				}
 			}
 
-			const pdfCandidate = literalSplit.sel === undefined ? splitPdfPageReadPath(readPath) : null;
+			const pdfCandidate =
+				literalSplit.sel === undefined
+					? (splitPdfImageReadPath(readPath) ?? (await splitLocalPdfPageReadPath(readPath, this.session.cwd)))
+					: null;
 			pdfImageRead =
 				pdfCandidate && (await probeLiteralPathExists(readPath, this.session.cwd)) === "missing"
 					? pdfCandidate

@@ -3,9 +3,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { type PdfPageImage, renderPdfPage } from "@oh-my-pi/pi-natives";
-import { $which, Serial, Snowflake, untilAborted, WhichCachePolicy } from "@oh-my-pi/pi-utils";
+import { $which, peekFile, Serial, Snowflake, untilAborted, WhichCachePolicy } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../sdk";
 import { readImageHeaderDimensions } from "../utils/image-resize";
+import { isPdfHeader } from "../utils/markit";
+import { resolveReadPath } from "./path-utils";
 import { CHROMIUM_INSTALL_HINT, chromiumAvailability, NO_CHROME_FOR_TESTING_BUILD } from "./browser/launch";
 import type { BrowserHandle } from "./browser/registry";
 import type { ScreenshotResult } from "./browser/tab-protocol";
@@ -110,6 +112,30 @@ export function splitExtensionlessPdfPageReadPath(readPath: string): PdfImageRea
 /** A `:page<N>.png` read for either a `.pdf`-named or extensionless local PDF. */
 export function splitPdfPageReadPath(readPath: string): PdfImageReadTarget | null {
 	return splitPdfImageReadPath(readPath) ?? splitExtensionlessPdfPageReadPath(readPath);
+}
+
+/** Whether `pdfPath` names a readable file starting with the PDF header, when it exists. */
+async function resolvesToPdf(pdfPath: string, cwd: string): Promise<boolean> {
+	if (pdfPath.includes("://") || /^www\./i.test(pdfPath)) return false;
+	try {
+		const absolutePath = await resolveReadPath(pdfPath, cwd);
+		const header = await peekFile(absolutePath, 8, bytes => bytes);
+		return header.byteLength > 0 && isPdfHeader(header);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * An extensionless `:page<N>.png` read whose base file actually is a local PDF.
+ * Falls through to ordinary handling (ultimately a not-found error naming the
+ * full input) when the base is missing or not a PDF, so a typo like
+ * `notes:page2.png` never escalates to a PDF page render or exec approval.
+ */
+export async function splitLocalPdfPageReadPath(readPath: string, cwd: string): Promise<PdfImageReadTarget | null> {
+	const candidate = splitExtensionlessPdfPageReadPath(readPath);
+	if (!candidate) return null;
+	return (await resolvesToPdf(candidate.pdfPath, cwd)) ? candidate : null;
 }
 
 /** A command-line PDF rasterizer on PATH: poppler's `pdftoppm` or MuPDF's `mutool`. */

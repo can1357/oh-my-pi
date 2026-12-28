@@ -488,6 +488,37 @@ describe("extensionless PDF routing", () => {
 		expect(textOf(result)).toContain("Cannot read binary file");
 	});
 
+	it("keeps the binary notice for a magic PDF above the snapshot cap", async () => {
+		// Above SNAPSHOT_MAX_BYTES the bytes are not buffered, so conversion is
+		// skipped (no uncapped read) and the file reports as binary.
+		const target = path.join(dir, "oversize-pdf-blob");
+		await Bun.write(target, Buffer.concat([textPdf(), Buffer.alloc(SNAPSHOT_MAX_BYTES, 0x00)]));
+		if (fs.statSync(target).size <= SNAPSHOT_MAX_BYTES) throw new Error("fixture not above the cap");
+		const result = await read("oversize-pdf-blob");
+		expect(textOf(result)).toContain("Cannot read binary file");
+	});
+
+	it("does not route an extensionless page read whose base file is not a PDF", async () => {
+		// A typo like `notes:page2.png` names a text file; the read must never
+		// reach the PDF page renderer nor mint exec approval for it.
+		write("notes", "plain notes\n");
+		const render = vi.spyOn(pdfRead, "renderPdfPageScreenshot");
+		const result = await read("notes:page2.png").catch((error: unknown) => {
+			// The plain-path pipeline may reject (opaque `name:rest` handling);
+			// that is the ordinary non-PDF outcome, not a PDF render.
+			expect(String(error)).not.toContain("PDF page");
+			return null;
+		});
+		if (result) {
+			const text = textOf(result);
+			expect(text.includes("PDF")).toBe(false);
+			expect(result.content.some(block => block.type === "image")).toBe(false);
+		}
+		expect(render).not.toHaveBeenCalled();
+		// The approval tier must stay at read, not exec.
+		expect(new ReadTool(session()).approval({ path: "notes:page2.png" })).toBe("read");
+	});
+
 	it("resolves :page<N>.png recovery reads for extensionless PDFs under dotted directories", async () => {
 		// splitExtensionlessPdfPageReadPath must accept a dotted directory (a git
 		// object path) while keeping dotted basenames out.
