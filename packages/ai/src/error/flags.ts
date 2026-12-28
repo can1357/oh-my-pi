@@ -882,6 +882,7 @@ export function classify(error: unknown, api?: Api): number {
 	let kinds = 0;
 	const seen = new Set<object>();
 	const causeTokenEvidence = hasCauseTokenContextOverflowEvidence(error);
+	const clientAttestationDenied = isClientAttestationDenialError(error);
 	let link: unknown = error;
 	// A terminal 4xx on an outer link governs its own cause diagnostics: a
 	// wrapped truncation or transport phrase is describing why the deterministic
@@ -996,6 +997,7 @@ export function classify(error: unknown, api?: Api): number {
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
 	}
 
+	if (clientAttestationDenied) kinds &= ~Flag.AccountPolicy;
 	return kinds !== 0 ? create(kinds) : (status(error) ?? 0);
 }
 
@@ -1256,6 +1258,113 @@ export function isClientAccessDisabledMessage(errorMessage: string | undefined):
 	return errorMessage !== undefined && CLIENT_ACCESS_DISABLED_PATTERN.test(errorMessage);
 }
 
+export const MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE = "client_attestation_denied";
+
+const CLIENT_ATTESTATION_DENIED_MESSAGE_PATTERN =
+	/(?:^|[\s({,])(?:code|param)=client_attestation_denied\b|"(?:code|param)"\s*:\s*"client_attestation_denied"|(?:^|\n|\b403\s+)(?:Error Code\s+)?client_attestation_denied:/;
+
+function isClientAttestationDenialRecord(record: Record<string, unknown>): boolean {
+	if (record.code === MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE) return true;
+	if (record.param === MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE) return true;
+	const nested = record.error;
+	return (
+		typeof nested === "object" &&
+		nested !== null &&
+		((nested as Record<string, unknown>).code === MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE ||
+			(nested as Record<string, unknown>).param === MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE)
+	);
+}
+
+/**
+ * Whether `errorMessage` (under optional HTTP `errorStatus`) is Muse Code's
+ * `client_attestation_denied` refusal. That 403 rejects the request itself
+ * (e.g. a reserved tool name or non-Muse client), not the credential, so
+ * sibling accounts fail identically and must not be rotated or blocked.
+ */
+export function isClientAttestationDenialMessage(errorMessage: string | undefined, errorStatus?: number): boolean {
+	if (errorStatus !== undefined && errorStatus !== 403) return false;
+	if (!errorMessage || !errorMessage.includes(MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE)) return false;
+	const inferredStatus = errorStatus ?? status({ message: errorMessage });
+	if (inferredStatus !== undefined && inferredStatus !== 403) return false;
+	return CLIENT_ATTESTATION_DENIED_MESSAGE_PATTERN.test(errorMessage);
+}
+
+/**
+ * Whether `error` (a thrown error, `OpenAIHttpError`, stream error record, or
+ * bare message) is Muse Code's `client_attestation_denied` refusal. Checks
+ * structured `code`/`param` fields (including a captured HTTP error payload)
+ * as well as the formatted message forms.
+ */
+export function isClientAttestationDenialError(
+	error: unknown,
+	explicitStatus?: number,
+	explicitMessage?: string,
+	depth = 0,
+): boolean {
+	if (depth > 6) return false;
+	const rawErrorStatus =
+		explicitStatus ??
+		status(error) ??
+		(typeof error === "object" && error !== null && "errorStatus" in error && typeof error.errorStatus === "number"
+			? error.errorStatus
+			: undefined);
+	if (rawErrorStatus !== undefined && rawErrorStatus !== 403) return false;
+
+	if (typeof error === "object" && error !== null) {
+		if (isClientAttestationDenialRecord(error as Record<string, unknown>)) return true;
+		if ("captured" in error && typeof error.captured === "object" && error.captured !== null) {
+			const captured = error.captured as { status?: unknown; bodyJson?: unknown; bodyText?: unknown };
+			const capturedStatus = typeof captured.status === "number" ? captured.status : rawErrorStatus;
+			if (capturedStatus !== undefined && capturedStatus !== 403) return false;
+			const payload =
+				typeof captured.bodyJson === "object" && captured.bodyJson !== null
+					? (captured.bodyJson as Record<string, unknown>)
+					: typeof captured.bodyText === "string"
+						? parseJsonBody(captured.bodyText)
+						: undefined;
+			if (payload && isClientAttestationDenialRecord(payload)) return true;
+		}
+	}
+
+	if (isClientAttestationDenialMessage(explicitMessage, rawErrorStatus)) return true;
+	const classificationMessage =
+		typeof error === "object" &&
+		error !== null &&
+		"errorClassificationMessage" in error &&
+		typeof error.errorClassificationMessage === "string"
+			? error.errorClassificationMessage
+			: undefined;
+	if (
+		classificationMessage !== explicitMessage &&
+		isClientAttestationDenialMessage(classificationMessage, rawErrorStatus)
+	) {
+		return true;
+	}
+	const errorMessage =
+		typeof error === "string"
+			? error
+			: error instanceof Error
+				? error.message
+				: typeof error === "object" &&
+					  error !== null &&
+					  "errorMessage" in error &&
+					  typeof error.errorMessage === "string"
+					? error.errorMessage
+					: undefined;
+	if (
+		errorMessage !== explicitMessage &&
+		errorMessage !== classificationMessage &&
+		isClientAttestationDenialMessage(errorMessage, rawErrorStatus)
+	) {
+		return true;
+	}
+
+	if (typeof error === "object" && error !== null && "cause" in error && error.cause !== undefined) {
+		return isClientAttestationDenialError(error.cause, rawErrorStatus, undefined, depth + 1);
+	}
+	return false;
+}
+
 const GITHUB_COPILOT_POLICY_DENIAL_PATTERN = /GitHub Copilot access denied \(HTTP 403\)/;
 
 /**
@@ -1306,6 +1415,9 @@ export function classifyMessage(message: {
 	);
 
 	let kinds = ((existingId ?? 0) | textId) & KIND_MASK;
+	if (isClientAttestationDenialMessage(classificationMessage, currentStatus)) {
+		kinds &= ~Flag.AccountPolicy;
+	}
 	// Two-phase finalization: drop stale status-inferred payload bit when final text proves token overflow (#9235).
 	if (
 		currentStatus === 413 &&

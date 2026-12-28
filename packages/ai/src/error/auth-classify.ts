@@ -5,6 +5,7 @@ import {
 	Flag,
 	is,
 	isAccountPolicyError,
+	isClientAttestationDenialError,
 	isClinePassSurfaceGateMessage,
 	isClientAccessDisabledMessage,
 	isOAuthExpiry,
@@ -104,6 +105,8 @@ export function isAnthropicOAuthOrganizationDenial(provider: string, error: unkn
 export function isAuthRetryableError(error: unknown): boolean {
 	if (error instanceof OAuthError && error.kind === "token-refresh") return true;
 	const { status, message } = upstreamFailure(error);
+	// A Muse Code client attestation refusal rejects the request itself, not the credential.
+	if (isClientAttestationDenialError(error, status, message)) return false;
 	// The provider switched off omp's own client: every account and every fresh
 	// token fails identically, so refresh and rotation only burn requests.
 	if (isClientAccessDisabledMessage(message)) return false;

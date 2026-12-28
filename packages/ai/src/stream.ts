@@ -789,6 +789,8 @@ function isRetryableUpstreamError(
 ): boolean {
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
+	// A Muse Code client attestation refusal rejects the request itself, not the credential.
+	if (AIError.isClientAttestationDenialError(error, status, message)) return false;
 	if (AIError.isAuthRetryableError(error)) return true;
 	if (AIError.isClientAccessDisabledMessage(message)) return false;
 	// Zen's free tier serves only the OpenCode app: every key 403s identically (#12306).

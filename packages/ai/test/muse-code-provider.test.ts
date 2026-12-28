@@ -4,12 +4,14 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import {
 	buildParams,
 	mapOpenAIResponsesToolChoiceForTools,
 	streamOpenAIResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry/registry";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Tool, ToolChoice } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
@@ -209,5 +211,165 @@ describe("Muse Code provider", () => {
 		const { params } = build([quarantined, good], { type: "tool", name: quarantined.name });
 		expect(params.tools?.map(tool => (tool as { name?: string }).name)).toEqual([`_${long63}`]);
 		expect(params.tool_choice).toBeUndefined();
+	});
+
+	async function twoLoginPool() {
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const storage = new AuthStorage(store, { usageProviderResolver: () => undefined });
+		await storage.credentials.reload();
+		await storage.credentials.set("muse-code", [
+			{
+				type: "oauth",
+				access: JSON.stringify({ oauthAccessToken: "test-token-1", apiKey: "test-api-1" }),
+				refresh: "test-refresh-1",
+				expires: Date.now() + 60 * 60_000,
+				accountId: "test-account-1",
+			},
+			{
+				type: "oauth",
+				access: JSON.stringify({ oauthAccessToken: "test-token-2", apiKey: "test-api-2" }),
+				refresh: "test-refresh-2",
+				expires: Date.now() + 60 * 60_000,
+				accountId: "test-account-2",
+			},
+		]);
+		return { store, storage, [Symbol.dispose]: () => storage.close() };
+	}
+
+	test.each([
+		[
+			"HTTP 403 error.code",
+			() =>
+				new Response(
+					JSON.stringify({
+						error: { message: "Muse Code client attestation refused", code: "client_attestation_denied" },
+					}),
+					{ status: 403, headers: { "content-type": "application/json" } },
+				),
+			403,
+			"code=client_attestation_denied",
+		],
+		[
+			"HTTP 403 permission_error with error.param",
+			() =>
+				new Response(
+					JSON.stringify({
+						error: {
+							message:
+								"This API key is billed to a Muse Code subscription. Muse Code subscriptions cover requests from the Muse Code client only.",
+							type: "permission_error",
+							param: "client_attestation_denied",
+						},
+					}),
+					{ status: 403, headers: { "content-type": "application/json" } },
+				),
+			403,
+			"param=client_attestation_denied",
+		],
+		[
+			"streamed SSE error with error.code",
+			() =>
+				sseResponse([
+					{
+						type: "error",
+						error: {
+							code: "client_attestation_denied",
+							message: "403 Muse Code client attestation refused",
+						},
+					},
+				]),
+			403,
+			"Error Code client_attestation_denied",
+		],
+		[
+			"streamed SSE response.failed with error.param",
+			() =>
+				sseResponse([
+					{
+						type: "response.failed",
+						response: {
+							status: "failed",
+							error: {
+								type: "permission_error",
+								param: "client_attestation_denied",
+								message: "403 Muse Code client attestation refused",
+							},
+						},
+					},
+				]),
+			403,
+			"param=client_attestation_denied",
+		],
+	])("does not rotate or block credentials on %s", async (_label, makeResponse, expectedStatus, expectedText) => {
+		using fixture = await twoLoginPool();
+		const model = buildModel(seedModels<"openai-responses">("muse-code").find(spec => spec.id === "muse-spark-1.3")!);
+		const sessionId = "muse-attestation-denial";
+		const authorizations: string[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			authorizations.push(new Headers(init?.headers).get("authorization") ?? "");
+			return makeResponse();
+		};
+		const result = await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			{
+				apiKey: fixture.storage.keys.resolver("muse-code", { sessionId, modelId: model.id }),
+				sessionId,
+				fetch,
+				maxRetryDelayMs: 1,
+			},
+		).result();
+
+		expect(authorizations).toHaveLength(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(expectedStatus);
+		expect(result.errorMessage).toContain(expectedText);
+		expect(AIError.is(result.errorId, AIError.Flag.AccountPolicy)).toBe(false);
+		expect(AIError.isAuthRetryableError(result)).toBe(false);
+
+		const rowIds = fixture.store.listAuthCredentials("muse-code").map(row => row.id);
+		expect(rowIds).toHaveLength(2);
+		expect(fixture.store.listCredentialBlocks(rowIds)).toEqual([]);
+	});
+
+	test("keeps rotating on ordinary 403 account denials and ignores attestation denials in limits.rotate", async () => {
+		using fixture = await twoLoginPool();
+		const model = buildModel(seedModels<"openai-responses">("muse-code").find(spec => spec.id === "muse-spark-1.3")!);
+		const sessionId = "muse-rotation-check";
+		const rowIds = fixture.store.listAuthCredentials("muse-code").map(row => row.id);
+
+		const key = await fixture.storage.keys.get("muse-code", sessionId, { modelId: model.id });
+		const direct = await fixture.storage.limits.rotate("muse-code", sessionId, {
+			error: new AIError.ProviderHttpError("403 Client attestation denied", 403, {
+				code: "client_attestation_denied",
+			}),
+			modelId: model.id,
+			apiKey: key,
+		});
+		expect(direct).toEqual({ switched: false });
+		expect(fixture.store.listCredentialBlocks(rowIds)).toEqual([]);
+
+		const authorizations: string[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			authorizations.push(new Headers(init?.headers).get("authorization") ?? "");
+			return new Response(JSON.stringify({ error: { message: "Account denied", type: "permission_error" } }), {
+				status: 403,
+				headers: { "content-type": "application/json" },
+			});
+		};
+		const result = await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			{
+				apiKey: fixture.storage.keys.resolver("muse-code", { sessionId, modelId: model.id }),
+				sessionId,
+				fetch,
+				maxRetryDelayMs: 1,
+			},
+		).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(authorizations).toHaveLength(2);
+		expect(new Set(authorizations)).toEqual(new Set(["Bearer test-api-1", "Bearer test-api-2"]));
 	});
 });

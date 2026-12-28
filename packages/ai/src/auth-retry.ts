@@ -10,7 +10,7 @@ import type {
 import type { ServiceTier } from "./types";
 import * as AIError from "./error";
 import { isAuthRetryableError, isInvalidatedOAuthTokenError, isRevokedOAuthBearerError } from "./error/auth-classify";
-import { isAccountPolicyError, isUsageLimit } from "./error/flags";
+import { isAccountPolicyError, isClientAttestationDenialError, isUsageLimit } from "./error/flags";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
 
 /**
@@ -247,6 +247,8 @@ export const AUTH_RETRY_STEPS: readonly boolean[] = [false, true];
 export const AUTH_RETRY_MAX_ATTEMPTS = 64;
 
 function isDirectCredentialRotationError(error: unknown): boolean {
+	// A Muse Code client attestation refusal rejects the request itself, not the credential.
+	if (isClientAttestationDenialError(error)) return false;
 	// A revoked bearer gets the same-login refresh a 401 gets, whatever else its body says.
 	if (isRevokedOAuthBearerError(error)) return false;
 	if (isAccountPolicyError(error)) return true;
