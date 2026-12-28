@@ -2943,6 +2943,41 @@ async fn ignored_stderr_cutoff_preserves_complete_stdout() {
 	assert!(!result.incomplete);
 }
 
+/// Cancelling a run with an unread sink must close the sender without resetting
+/// the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_releases_stalled_stream_and_preserves_session() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::bounded(0);
+	let (stderr, err) = flume::bounded(1);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: Some(stderr) };
+	let mut token = CancelToken::default();
+	let abort = token.emplace_abort_token();
+	let options = ShellRunOptions {
+		command: "marker=kept; printf blocked; printf ready >&2; sleep 30".into(),
+		..Default::default()
+	};
+	let cancel = async move {
+		err.recv_async().await.expect("command started");
+		abort.abort(AbortReason::Signal);
+	};
+	let (result, ()) = time::timeout(Duration::from_secs(12), async {
+		tokio::join!(shell.run_streams(options, streams, token), cancel)
+	})
+	.await
+	.expect("cancellation stalled");
+	let result = result.expect("cancelled run");
+	assert!(result.cancelled && result.incomplete);
+	assert!(out.is_disconnected(), "a detached reader still owns the sender");
+	let options =
+		ShellRunOptions { command: r#"test "$marker" = kept"#.into(), ..Default::default() };
+	let next = shell
+		.run(options, None, CancelToken::default())
+		.await
+		.expect("next command");
+	assert_eq!(next.exit_code, Some(0), "session state lost");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn disconnected_session_sink_reports_loss_without_breaking_the_writer() {
 	let shell = Shell::new(None);

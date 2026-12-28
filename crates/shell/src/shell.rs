@@ -25,7 +25,7 @@ use omp_vfs::Fs;
 #[cfg(not(unix))]
 use tokio::io::AsyncReadExt as _;
 use tokio::{sync::Mutex as TokioMutex, time};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 pub use crate::git::GIT_REPO_LOCATION_ENV_VARS;
 use crate::{
@@ -2086,20 +2086,20 @@ async fn run_shell_command_streams(
 	let StreamSinks { stdout: stdout_sink, stderr: stderr_sink } = streams;
 	let capture_stdout = stdout_sink.is_some();
 	let capture_stderr = stderr_sink.is_some();
-	let mut stdout_handle = tokio::spawn(Box::pin(read_output_bytes(
+	let mut stdout_handle = AbortOnDropHandle::new(tokio::spawn(Box::pin(read_output_bytes(
 		stdout_reader,
 		stdout_sink,
 		reader_cancel.clone(),
 		activity_tx.clone(),
-	)));
-	let mut stderr_handle = tokio::spawn(Box::pin(read_output_bytes(
+	))));
+	let mut stderr_handle = AbortOnDropHandle::new(tokio::spawn(Box::pin(read_output_bytes(
 		stderr_reader,
 		stderr_sink,
 		reader_cancel.clone(),
 		activity_tx,
-	)));
+	))));
 
-	let cancel_bridge = tokio::spawn({
+	let cancel_bridge = AbortOnDropHandle::new(tokio::spawn({
 		let cancel_token = cancel_token.clone();
 		let reader_cancel = reader_cancel.clone();
 		async move {
@@ -2107,7 +2107,7 @@ async fn run_shell_command_streams(
 			time::sleep(CANCEL_READER_GRACE).await;
 			reader_cancel.cancel();
 		}
-	});
+	}));
 	let mut command = options.command.clone();
 	ensure_trailing_newline_for_heredoc(&mut command);
 	let run = scope.run_options(command, cwd, None);
@@ -2128,14 +2128,15 @@ async fn run_shell_command_streams(
 	// As in `run_shell_command_once`: a short wait for more after the run
 	// (250 ms of quiet, and at most 2 s), which a cancel ends. On Unix it ends
 	// it without losing what the pipes hold; elsewhere the readers stop at the
-	// cancel. A reader still running `READER_SHUTDOWN_TIMEOUT` after the cancel
+	// cancel. A reader still running past the drain deadline
 	// is aborted. A cancelled run's readers stay open for its TERM traps until
 	// the cancel bridge releases them.
 	const POST_EXIT_IDLE: Duration = Duration::from_millis(250);
 	const POST_EXIT_MAX: Duration = Duration::from_secs(2);
-	const READER_SHUTDOWN_TIMEOUT: Duration = CANCEL_READER_GRACE;
+	// The cancellation bridge already spent CANCEL_READER_GRACE waiting
+	// for TERM traps. Leave room for session cleanup within CANCEL_RUN_GRACE.
+	const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
-	let cancelled = cancel_token.is_cancelled();
 	let mut incomplete = false;
 	let mut stdout_finished = false;
 	let mut stderr_finished = false;
@@ -2161,21 +2162,21 @@ async fn run_shell_command_streams(
 				}
 				idle_timer.as_mut().reset(time::Instant::now() + POST_EXIT_IDLE);
 			}
-			() = &mut idle_timer, if !cancelled => {
-				break;
-			}
-			() = &mut max_timer, if !cancelled => {
-				break;
-			}
+			// A full sink can park send_async even after reader cancellation.
+			() = reader_cancel.cancelled() => break,
+			() = &mut idle_timer, if !cancel_token.is_cancelled() => break,
+			() = &mut max_timer, if !cancel_token.is_cancelled() => break,
 		}
 	}
 
-	if !stdout_finished || !stderr_finished {
-		reader_cancel.cancel();
-	}
-	// One deadline for both readers, so the two waits together stay under
-	// `CANCEL_RUN_GRACE`.
-	let deadline = time::Instant::now() + READER_SHUTDOWN_TIMEOUT;
+	let timeout = if reader_cancel.is_cancelled() {
+		CANCEL_DRAIN_TIMEOUT
+	} else {
+		CANCEL_READER_GRACE
+	};
+	reader_cancel.cancel();
+	// Both readers share one deadline.
+	let deadline = time::Instant::now() + timeout;
 	for (finished, captured, mut handle) in [
 		(stdout_finished, capture_stdout, stdout_handle),
 		(stderr_finished, capture_stderr, stderr_handle),
