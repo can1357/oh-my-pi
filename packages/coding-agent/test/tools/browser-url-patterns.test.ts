@@ -1,7 +1,12 @@
 /** URL patterns as `tab.waitForUrl`, `tab.waitForResponse` and `tab.requests()` read them: a string with `*` is a glob, any other a substring. */
 import { describe, expect, it } from "bun:test";
 import { parseUrlPattern } from "@oh-my-pi/pi-coding-agent/tools/browser/navigation";
-import { matchesRequest, toPublicRecord, urlMatcher } from "@oh-my-pi/pi-coding-agent/tools/browser/network";
+import {
+	listRequests,
+	matchesRequest,
+	toPublicRecord,
+	urlMatcher,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/network";
 
 const PAGE_URL = "https://www.stardoll.com/en/starplaza.php";
 
@@ -49,6 +54,12 @@ describe("browser URL patterns", () => {
 		expect(matchesRequest(record, { filter: "**/photoContest.php" })).toBe(true);
 		expect(matchesRequest(record, { filter: "photoContest" })).toBe(true);
 		expect(matchesRequest(record, { filter: "**/buyItems.php" })).toBe(false);
+	});
+
+	it("lists no requests at limit 0 and only the newest at limit 1", () => {
+		const records = [request("https://h/old"), request("https://h/new")];
+		expect(listRequests(records, { limit: 0 })).toEqual([]);
+		expect(listRequests(records, { limit: 1 }).map(record => record.url)).toEqual(["https://h/new"]);
 	});
 
 	it("redacts credential headers in every request record", () => {
