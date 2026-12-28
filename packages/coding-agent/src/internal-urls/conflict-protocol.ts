@@ -25,7 +25,7 @@ function callerSession(context: ResolveContext | WriteContext | undefined): Tool
 }
 
 /** The file `conflict://<N>` splices; undefined for `conflict://*` (every registered file) and unknown ids. */
-function conflictFile(url: InternalUrl, session: ToolSession | undefined): string | undefined {
+function conflictFile(url: InternalUrl, session: Pick<ToolSession, "state"> | undefined): string | undefined {
 	let id: number | "*" | undefined;
 	try {
 		id = parseConflictUri(url.rawHref ?? url.href)?.id;

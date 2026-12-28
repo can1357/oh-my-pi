@@ -488,7 +488,7 @@ export class InternalUrlRouter {
 	 * The local file a handler write of `input` rewrites (its scheme's `spec.write.rewrites`): its path,
 	 * `undefined` when the scheme cannot name it yet, `null` when the scheme declares no such file.
 	 */
-	rewrittenFile(input: string, session: ToolSession | undefined): string | undefined | null {
+	rewrittenFile(input: string, session: Pick<ToolSession, "state"> | undefined): string | undefined | null {
 		const registered = this.#registered(input);
 		const rewrites = registered?.handler.spec.write?.rewrites;
 		if (!registered || !rewrites) return null;

@@ -114,7 +114,7 @@ export interface SchemeWritePolicy {
 	 * by side and losing rewrites or reading stale blocks. `undefined` when the file is not known: the call then
 	 * waits for every earlier conflicting call of the batch.
 	 */
-	rewrites?(url: InternalUrl, session: ToolSession | undefined): string | undefined;
+	rewrites?(url: InternalUrl, session: Pick<ToolSession, "state"> | undefined): string | undefined;
 	/**
 	 * The local files a handler write of `content` to this URL would change now, `conflict://*` included. A rule gate
 	 * judges the write on them and hands them over as `toolCall.context.judgedTargets`; the handler then changes no

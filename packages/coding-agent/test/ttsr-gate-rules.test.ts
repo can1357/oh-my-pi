@@ -1504,6 +1504,90 @@ describe("TTSR gate rules", () => {
 		});
 	});
 
+	describe("on the resource a native Cursor read names", () => {
+		const URI = "catalog://root/a";
+		const SCOPE = ["tool:read_mcp_resource"];
+		let cwd: string;
+
+		beforeEach(async () => {
+			cwd = await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-resource-"));
+		});
+
+		afterEach(() => fs.rm(cwd, { recursive: true, force: true }));
+
+		/** Reads `uri`, into out.txt for a download, past a gate that refuses every call it is asked about. */
+		const send = async (frame: "read" | "download", uri: string, fields: Partial<Rule>) => {
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const { judge, requests } = fakeJudge({ [DELETES]: 1 });
+			const { coordinator } = setup([gateRule("no-resource", fields)], judge, settings, [], cwd);
+			const served: string[] = [];
+			const handlers = new CursorExecHandlers({
+				cwd,
+				tools: new Map(),
+				getToolContext: () => ({ settings }) as AgentToolContext,
+				runToolGuard: async call => (await coordinator.gateToolCall(call)).refusal,
+				mcpResources: {
+					serverNames: () => ["files"],
+					getServerResources: async () => undefined,
+					readServerResource: async (_name, read) => {
+						served.push(read);
+						return { contents: [{ uri: read, text: "text" }] };
+					},
+				},
+			});
+			const downloadPath = frame === "download" ? "out.txt" : undefined;
+			const error = await handlers.readMcpResource({ server: "files", uri, downloadPath }).then(
+				() => undefined,
+				(reason: Error) => reason.message,
+			);
+			return { error, served, asked: requests.length, written: await Bun.file(path.join(cwd, "out.txt")).exists() };
+		};
+		const refused = { error: expect.stringContaining("no-resource guidance"), served: [], asked: 1, written: false };
+
+		const rules: [string, string, Partial<Rule>][] = [
+			["globs on its URI", URI, { scope: SCOPE, globs: [URI] }],
+			["globs on mcp://**", URI, { scope: SCOPE, globs: ["mcp://**"] }],
+			["a scope on its URI", URI, { scope: [`tool:read_mcp_resource(${URI})`] }],
+			["globs on its URI without the query", `${URI}?page=2`, { scope: SCOPE, globs: [URI] }],
+			["globs on a URI that starts with mcp://", "mcp://root/a", { scope: SCOPE, globs: ["mcp://root/a"] }],
+			["globs on mcp:// before such a URI", "mcp://root/a", { scope: SCOPE, globs: ["mcp://mcp://root/a"] }],
+			["globs on a URI with an escape", "urn:note%20a", { scope: SCOPE, globs: ["urn:note%20a"] }],
+			["globs on a URI that ends in another URL", "a:conflict://1", { scope: SCOPE, globs: ["a:conflict://1"] }],
+		];
+		it.each(
+			rules.flatMap(([kind, uri, fields]) =>
+				(["read", "download"] as const).map(f => [f, kind, uri, fields] as const),
+			),
+		)(
+			"[gate-201] refuses a %s under %s, judged once and before the server is asked",
+			async (frame, _kind, uri, fields) => {
+				expect(await send(frame, uri, fields)).toEqual(refused);
+			},
+		);
+
+		it("[gate-202] refuses a download under a rule on the file it writes, or on the file and the resource", async () => {
+			for (const globs of [["out.txt"], ["out.txt", URI]]) {
+				expect(await send("download", URI, { scope: ["tool:write"], globs })).toEqual(refused);
+			}
+			expect(await send("download", URI, { scope: ["tool:write(out.txt)"], globs: [URI] })).toEqual(refused);
+		});
+
+		it.each(["read", "download"] as const)(
+			"[gate-203] runs a %s under a rule on another resource without a judge request",
+			async frame => {
+				const ran = { error: undefined, served: [URI], asked: 0, written: frame === "download" };
+
+				expect(await send(frame, URI, { scope: SCOPE, globs: ["catalog://root/b"] })).toEqual(ran);
+				expect(await send(frame, URI, { scope: ["tool:read_mcp_resource(catalog://root/b)"] })).toEqual(ran);
+				// `mcp://root/a` as a resource's own URI is not the resource `root/a`.
+				expect(await send(frame, "mcp://root/a", { scope: SCOPE, globs: ["root/a"] })).toEqual({
+					...ran,
+					served: ["mcp://root/a"],
+				});
+			},
+		);
+	});
+
 	describe.skipIf(process.platform === "win32")("on a link in a linked directory", () => {
 		let cwd: string;
 		const GUARDED = "alias/guarded.ts";
