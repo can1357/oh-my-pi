@@ -35,6 +35,7 @@ import {
 	resolveEquivalentPath,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
+import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import type { Settings } from "../config/settings";
 import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
 import type { JsonValue as SecretJson } from "../secrets/obfuscator";
@@ -639,22 +640,6 @@ function isInjected(message: AgentMessage): boolean {
 	);
 }
 
-/** What the user asked for in a steer a /btw side answer wrote; one that does not record it asks for nothing. */
-function btwSteerRequest(message: AgentMessage): string | undefined {
-	if (message.role !== "custom" || message.customType !== BTW_INJECT_MESSAGE_TYPE) return undefined;
-	if (message.attribution !== "user" || !isRecord(message.details)) return undefined;
-	const { request } = message.details;
-	return typeof request === "string" ? request : undefined;
-}
-
-/** The typed words a `/skill:` prompt records apart from its draft; undefined when the whole draft was typed. */
-function skillRequest(message: AgentMessage): string | undefined {
-	if (message.role !== "custom" || message.customType !== SKILL_PROMPT_MESSAGE_TYPE) return undefined;
-	if (message.attribution !== "user" || !isRecord(message.details)) return undefined;
-	const { typedRequest: words } = message.details;
-	return typeof words === "string" ? words : undefined;
-}
-
 /** One thing the session asked for: `text` renders it, masked. */
 interface GuardRequest {
 	timestamp: number;
@@ -663,37 +648,46 @@ interface GuardRequest {
 
 /** What the message's entry point says its sender typed ({@link TypedRequest}); undefined when nothing says so. */
 function typedRequest(message: AgentMessage): TypedRequest | undefined {
-	return message.role === "user" || message.role === "developer" ? message.typedRequest : undefined;
+	if (message.role === "user" || message.role === "developer") return message.typedRequest;
+	if (message.role !== "custom" || !isRecord(message.details)) return undefined;
+	switch (message.customType) {
+		// Anyone who holds the session can send these two types, so the type alone does not say a person typed one.
+		case SKILL_PROMPT_MESSAGE_TYPE:
+		case COLLAB_PROMPT_MESSAGE_TYPE: {
+			const { typedRequest: typed } = message.details;
+			return typed === true || typeof typed === "string" ? typed : undefined;
+		}
+		// The side answer wrote the steer; `request` is its mark, always the words the user asked with or sent.
+		case BTW_INJECT_MESSAGE_TYPE:
+			return typeof message.details.request === "string" ? message.details.request : undefined;
+		default:
+			return undefined;
+	}
 }
 
 /** `message` as a request of the user's; undefined when it is none. */
 function userRequest(message: AgentMessage): GuardRequest | undefined {
 	if (isInjected(message)) return undefined;
-	if (message.role === "user" || message.role === "developer") {
-		const typed = typedRequest(message);
-		// A parent agent may name a template too; its words are the assignment's, not the user's.
-		if (!typed || (userRole(message) && message.attribution !== "user")) return undefined;
-		if (typed === true && !textFromContent(message.content)) return undefined;
+	const typed = typedRequest(message);
+	// A parent agent may name a template too; its words are the assignment's, not the user's.
+	if (!typed || ((userRole(message) || message.role === "custom") && message.attribution !== "user")) return undefined;
+	if (typed !== true) return { timestamp: message.timestamp, text: mask => mask(typed) };
+	if (message.role === "custom") {
+		// A skill prompt shows as its draft, never the skill's own text.
+		if (!operatorTitleText(message)) return undefined;
 		return {
 			timestamp: message.timestamp,
-			text: mask => (typed === true ? maskedText(message.content, mask) : mask(typed)),
+			text: mask =>
+				operatorTitleText({
+					...message,
+					content: maskedText(message.content, mask),
+					details: mapJsonStrings(message.details as SecretJson, mask),
+				}) ?? "",
 		};
 	}
-	const words = skillRequest(message);
-	if (words !== undefined) return words ? { timestamp: message.timestamp, text: mask => mask(words) } : undefined;
-	if (!(operatorTitleText(message) ?? btwSteerRequest(message))) return undefined;
-	return {
-		timestamp: message.timestamp,
-		text: mask => {
-			if (message.role !== "custom") return "";
-			const masked = {
-				...message,
-				content: maskedText(message.content, mask),
-				details: mapJsonStrings(message.details as SecretJson, mask),
-			};
-			return operatorTitleText(masked) ?? btwSteerRequest(masked) ?? "";
-		},
-	};
+	if (message.role !== "user" && message.role !== "developer") return undefined;
+	if (!textFromContent(message.content)) return undefined;
+	return { timestamp: message.timestamp, text: mask => maskedText(message.content, mask) };
 }
 
 /**

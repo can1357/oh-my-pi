@@ -188,6 +188,8 @@ export const COLLAB_PROMPT_MESSAGE_TYPE = "collab-prompt";
 /** `details` shape of `custom_message` entries with `customType === "collab-prompt"`. */
 export interface CollabPromptDetails {
 	from?: string;
+	/** Set by the host for a guest's prompt: a person typed it. The tool guard takes no other as a request. */
+	typedRequest?: true;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

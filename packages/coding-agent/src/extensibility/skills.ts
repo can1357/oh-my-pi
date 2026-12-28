@@ -1009,7 +1009,7 @@ export type SkillPromptInput = Pick<ParsedSkillInvocation, "args"> &
 		richText?: readonly RichTextPart[];
 		argsRichText?: readonly RichTextPart[];
 		/** See {@link SkillPromptDetails.typedRequest}. */
-		typedRequest?: string;
+		typedRequest?: string | true;
 	};
 
 /** Read a skill's instruction body before rendering user-provided arguments. */

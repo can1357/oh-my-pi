@@ -316,7 +316,7 @@ export function resolveRpcSkillInvocation(
 	const { name, ...input } = parsed;
 	const skill = session.skills.find(candidate => candidate.name === name);
 	if (!skill) return null;
-	return { skill, ...input, ...(typeof typedRequest === "string" && { typedRequest }) };
+	return { skill, ...input, typedRequest };
 }
 
 /**

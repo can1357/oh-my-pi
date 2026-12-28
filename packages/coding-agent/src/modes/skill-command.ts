@@ -58,7 +58,7 @@ interface InvokeSkillCommandOptions {
 	followUps?: DroppedPrompt["followUps"];
 	/** An extension wrote the invocation. See `PromptOptions.fromExtension`. */
 	fromExtension?: boolean;
-	/** What the user typed, where a hook wrote the invocation. See `PromptOptions.typedRequest`. */
+	/** What of the invocation the user typed. See `PromptOptions.typedRequest`. */
 	typedRequest?: TypedRequest;
 }
 
@@ -134,10 +134,7 @@ export async function buildSkillCommandPrompt(
 				}),
 			}
 		: parsed;
-	const built = await ctx.session.buildUserSkillPrompt(
-		skill,
-		typeof typedRequest === "string" ? { ...input, typedRequest } : input,
-	);
+	const built = await ctx.session.buildUserSkillPrompt(skill, { ...input, typedRequest });
 	const message = createSkillPromptMessage(built, images);
 	return {
 		message,
@@ -163,17 +160,22 @@ export async function submitCliPrompt(
 		audios?: AudioContent[];
 		streamingBehavior?: "steer" | "followUp";
 		commandStart?: number;
-		/** What of `text` the user typed; a skill counts by its positional text alone. */
+		/** What of `text` the user typed: with stdin or `@file` text before it, the positional text alone. */
 		typedRequest?: TypedRequest;
 	} = {},
 ): Promise<void> {
 	const { commandStart = 0, ...promptOptions } = options;
+	const command = text.slice(commandStart);
+	// The draft of a skill prompt is the positional text alone: the text before it only joins the skill's arguments.
+	const typedRequest = options.typedRequest === command ? true : options.typedRequest;
 	const built = await buildSkillCommandPrompt(
 		ctx,
-		text.slice(commandStart),
+		command,
 		options.streamingBehavior ?? "steer",
 		options.images,
 		text.slice(0, commandStart),
+		undefined,
+		typedRequest,
 	);
 	if (built) await ctx.session.promptCustomMessage(built.message, built.options);
 	else await ctx.session.prompt(text, promptOptions);

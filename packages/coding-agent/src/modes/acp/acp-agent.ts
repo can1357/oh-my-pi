@@ -1673,11 +1673,11 @@ export class AcpAgent implements Agent {
 		const fill = (value: string) =>
 			value.replace(/\uFFFC(\d+)\uFFFC/g, (mark, i) => parts[Number(i)]?.text ?? mark).trim();
 		const input = parts.every(part => part.typed)
-			? parsed
+			? { ...parsed, typedRequest }
 			: {
 					args: fill(parsed.args),
 					prompt: fill(parsed.prompt),
-					typedRequest: typedRequest === true ? undefined : typedRequest,
+					typedRequest,
 				};
 		const built = await record.session.buildUserSkillPrompt(skill, input);
 		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), { streamingBehavior: "steer" });

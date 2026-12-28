@@ -1265,7 +1265,8 @@ export class CollabHost {
 		const name = peer.name;
 		const content: string | (TextContent | ImageContent)[] =
 			images && images.length > 0 ? [{ type: "text", text }, ...images] : text;
-		const details: CollabPromptDetails = { from: name };
+		// Both guest clients send only what their user submits in the composer.
+		const details: CollabPromptDetails = { from: name, typedRequest: true };
 		if (this.#ctx.session.isStreaming) {
 			this.#ctx.updatePendingMessagesDisplay();
 			this.#scheduleStateBroadcast();

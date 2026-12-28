@@ -15156,8 +15156,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prompt: split ? richTextToPlainCopy(split.richText) : (original?.display ?? input.prompt),
 				richText: split?.richText ?? richText,
 				argsRichText,
-				typedRequest:
-					this.#providerBoundary.obfuscateText(input.typedRequest) ?? fitPastes(authored, this.#obfuscator),
+				typedRequest: this.#settleRequest(input.typedRequest, undefined, input.richText, undefined),
 			},
 			body,
 			"user",
