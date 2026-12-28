@@ -33,6 +33,7 @@
 - An extension aside can once again start a turn in an idle session after you press Enter to interrupt the agent and send a queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597)).
 - Manual subagent effort changes can exceed `task.capEffortAtParent` and `task.maxEffort` and persist when a subagent is revived. Automatic and agent-initiated changes remain capped, using the child model’s effort aliases. Model selectors, `/effort`, and model mentions now apply and display the actual tier each alias maps to.
 - On Linux and macOS, the browser profiles omp keeps for each project and each `app` browser now hold at most about 100 MB of downloaded pages and 100 MB of compiled scripts; logins and site data are not touched. Windows keeps Chromium's own limits ([#24581](https://github.com/can1357/oh-my-pi/pull/24581) by [@will-bogusz](https://github.com/will-bogusz))
+- Spotlight now keeps the `== a.ts` or `==> a.log <==` line a command printed above each section when shortening `bash` output other than test logs, instead of leaving lines under the previous section's label ([#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.15] - 2026-12-27
 

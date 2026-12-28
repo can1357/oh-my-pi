@@ -69,6 +69,8 @@ export interface WindowKnobs {
 	table: readonly number[];
 	/** The Git file header each line needs, including both paths of a change. */
 	diff?: readonly (DiffHeader | undefined)[];
+	/** Per line, the section label it sits under ({@link labelsOf}). */
+	labels?: readonly number[];
 	/** Lines that may be chosen on their score (default: every open line); the frame and neighbours still show. */
 	pick?: readonly boolean[];
 	/** Peaks ranked in the original file, paired with their enclosing signature rows in this view. */
@@ -262,12 +264,33 @@ export function diffHeaders(lines: readonly string[], witnessed: boolean[]): (Di
 	return headers;
 }
 
+/** The line a script prints above a section (`== a.ts`), or `head` and `tail` above each file (`==> a.log <==`). */
+const LABEL = /^={2,}>? ?[^\s=>]/;
+
 /**
- * The lines showing `lo..hi` takes, ascending: file or table headers above the range, then the range, completing
- * any file header it ends in. Unlike column names, a file name can itself be what the call asks for.
+ * Per line, the label of the section it sits under (a label's own is itself); -1 for blank lines and lines above the
+ * first label. A label an earlier result showed is far from the new lines it names here, so it no longer counts as seen.
  */
-function passage({ table, diff }: WindowKnobs, lo: number, hi: number): number[] {
+export function labelsOf(lines: readonly string[], witnessed: boolean[]): number[] | undefined {
+	let label = -1;
+	const labels = lines.map((line, i) => {
+		if (LABEL.test(line)) label = i;
+		if (label < 0 || !line.trim()) return -1;
+		if (!witnessed[i]) witnessed[label] = false;
+		return label;
+	});
+	return label < 0 ? undefined : labels;
+}
+
+/**
+ * The lines showing `lo..hi` takes, ascending: section label, file or table headers above the range, then the range,
+ * completing any file header it ends in. Unlike column names, a file name can itself be what the call asks for.
+ */
+function passage({ table, diff, labels }: WindowKnobs, lo: number, hi: number): number[] {
 	const unit: number[] = [];
+	let label = -1;
+	for (let j = lo; labels && label < 0 && j <= hi; j++) label = labels[j];
+	if (label >= 0 && label < lo) unit.push(label);
 	const first = diff?.[lo];
 	if (first) for (let j = first.start; j < lo && j <= first.end; j++) unit.push(j);
 	const last = diff?.[hi];
@@ -311,16 +334,22 @@ export function frameLines(
 		for (const j of unit) if (why[j] === "b") chars += width[j] + 1;
 		return chars;
 	};
-	const frame = [...open.slice(0, k.head), ...open.slice(-k.tail)];
-	// Reserve unrelated output before a long rename can spend its share of the frame.
-	for (const i of frame) {
-		if (!k.diff?.[i]) for (const j of passage(k, i, i)) take(j, "s");
+	const head = open.slice(0, k.head);
+	const tail = open.slice(-k.tail);
+	// A frame row can bring a long label: leave a third of the window to the lines the call asks for and their labels.
+	const frameBudget = k.labels ? (k.budget * 2) / 3 : k.budget;
+	// Reserve unrelated output, the last line first, before a long rename can spend its share of the frame.
+	for (const i of [...tail.toReversed(), ...head]) {
+		if (k.diff?.[i]) continue;
+		const unit = passage(k, i, i);
+		if (k.labels && used + hidden(unit) > frameBudget) continue;
+		for (const j of unit) take(j, "s");
 	}
 	if (k.diff) {
-		for (const i of frame) {
+		for (const i of [...head, ...tail]) {
 			if (!k.diff[i] || why[i] !== "b") continue;
 			const unit = passage(k, i, i);
-			if (used + hidden(unit) > k.budget) continue;
+			if (used + hidden(unit) > frameBudget) continue;
 			for (const j of unit) take(j, "s");
 		}
 	}
@@ -353,7 +382,7 @@ export function frameLines(
 		}
 		chosen = exchangePassages(compact, lines, width, k, scores, peaks, named);
 	}
-	if (k.source?.length) chosen = sourcePassages(chosen, lines, width, scores, k.source, k.passages?.peaks);
+	if (k.source?.length) chosen = sourcePassages(chosen, lines, width, scores, k.source, k.passages?.peaks, k.labels);
 	if (chosen !== compact) {
 		for (let i = 0; i < n; i++) if (skip[i] && chosen.why[i] === "b") chosen.why[i] = "r";
 	}
@@ -371,6 +400,7 @@ function sourcePassages(
 	priority: readonly number[],
 	peaks: readonly SourcePeak[],
 	viewPeaks?: readonly number[],
+	labels?: readonly number[],
 ): Window {
 	const prior = compact.why;
 	const n = prior.length;
@@ -408,6 +438,12 @@ function sourcePassages(
 				for (let j = p.head; j <= p.headEnd; j++) {
 					if (!reasonShows(why[j]) && !pending.has(j)) pending.set(j, "s");
 				}
+		}
+		if (labels) {
+			for (const i of pending.keys()) {
+				const label = labels[i];
+				if (label >= 0 && why[label] === "b" && !pending.has(label)) pending.set(label, "s");
+			}
 		}
 		let cost = 0;
 		for (const i of pending.keys()) {
@@ -687,9 +723,14 @@ const STAT_TOTAL = /^ \d+ files? changed\b/;
  * Shows, as structure (`s`), the record of the commit every shown line of `git log` output sits under: its header
  * (`commit`, `Merge:`, `Author:`, `Date:` lines), subject, and `--stat` total. A stat line, message or lone `Date:`
  * shown without them names no commit. Lines hidden by rank or budget (`b`) and as already seen (`r`) are shown: a
- * header an earlier result showed is far from the lines it names here. Output without commit lines is left as it is.
+ * header an earlier result showed is far from the lines it names here. A section label ({@link labelsOf}) ends the
+ * commit above it. Output without commit lines is left as it is.
  */
-export function keepCommitHeaders(lines: readonly string[], why: (SpotlightReason | undefined)[]): void {
+export function keepCommitHeaders(
+	lines: readonly string[],
+	why: (SpotlightReason | undefined)[],
+	labels?: readonly number[],
+): void {
 	const shows = (i: number) => {
 		const reason = why[i];
 		return reason === undefined || reasonShows(reason);
@@ -697,19 +738,22 @@ export function keepCommitHeaders(lines: readonly string[], why: (SpotlightReaso
 	const open = (i: number) => {
 		if (why[i] === "b" || why[i] === "r") why[i] = "s";
 	};
+	const ends = (i: number) => COMMIT.test(lines[i]) || labels?.[i] === i;
 	let header = -1;
 	let pulled = -1;
 	for (let i = 0; i < lines.length; i++) {
-		if (COMMIT.test(lines[i])) {
-			header = i;
+		if (ends(i)) {
+			header = COMMIT.test(lines[i]) ? i : -1;
 			continue;
 		}
 		if (header < 0 || header === pulled || !lines[i].trim() || !shows(i)) continue;
 		let h = header;
 		for (; h === header || COMMIT_HEADER.test(lines[h] ?? ""); h++) open(h);
 		while (h < lines.length && !lines[h].trim()) h++;
+		// The section can end before the commit's subject.
+		if (labels?.[h] === h) continue;
 		if (h < lines.length && !COMMIT.test(lines[h])) open(h);
-		for (let end = h + 1; end < lines.length && !COMMIT.test(lines[end]); end++) {
+		for (let end = h + 1; end < lines.length && !ends(end); end++) {
 			if (!STAT_TOTAL.test(lines[end])) continue;
 			open(end);
 			break;
