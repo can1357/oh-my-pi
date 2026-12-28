@@ -2119,7 +2119,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					{ input: shellPatch },
 					signal,
 					undefined,
-					ctx && { ...ctx, origin: nestedCallOrigin(ctx, toolCallId) },
+					// Cursor's name for this call (`bash`) is not the edit's, though both run under one id.
+					ctx && { ...ctx, cursorToolCall: undefined, origin: nestedCallOrigin(ctx, toolCallId) },
 				);
 				return { content: patched.content, isError: patched.isError, details: {} };
 			}

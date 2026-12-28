@@ -19,6 +19,7 @@ import type {
 	CursorMcpCall,
 	CursorMcpResource,
 	CursorMcpResourceContent,
+	CursorPiCall,
 	Judge,
 	CursorShellStreamCallbacks,
 	CursorTodoSnapshot,
@@ -39,6 +40,22 @@ import {
 	piTimeout,
 	shellDeadlineSeconds,
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
+import type {
+	DeleteArgs,
+	DiagnosticsArgs,
+	GrepArgs,
+	LsArgs,
+	PiBashExecArgs,
+	PiEditExecArgs,
+	PiFindExecArgs,
+	PiGrepExecArgs,
+	PiLsExecArgs,
+	PiReadExecArgs,
+	PiWriteExecArgs,
+	ReadArgs,
+	ShellArgs,
+	WriteArgs,
+} from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { type } from "@oh-my-pi/omptype";
 import { editDiffString, type EditTarget } from "@oh-my-pi/pi-natives";
 import { isEnoent, isRecord, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
@@ -324,6 +341,7 @@ function runBridgedTool(
 	toolCallId: string,
 	toolName: string,
 	toolArgs: Record<string, unknown>,
+	signal: AbortSignal | undefined,
 	onUpdate: AgentToolUpdateCallback<unknown> | undefined,
 	context: AgentToolContext | undefined,
 ): BridgedToolResult | Promise<BridgedToolResult> {
@@ -334,7 +352,7 @@ function runBridgedTool(
 			name: toolName,
 			arguments: toolArgs,
 		});
-		return Promise.resolve(tool.execute(toolCallId, validatedArgs, undefined, onUpdate, context)).then(
+		return Promise.resolve(tool.execute(toolCallId, validatedArgs, signal, onUpdate, context)).then(
 			result => ({ result, isError: result.isError === true }),
 			bridgedToolFailure,
 		);
@@ -371,6 +389,8 @@ async function executeTool(
 	toolName: string,
 	toolCallId: string,
 	args: Record<string, unknown>,
+	/** The run's abort signal: it cancels the tool, and the approval, rule gates and guard in front of it. */
+	signal: AbortSignal | undefined,
 	overrideTool?: CursorBridgeTool,
 	/** The name the model's call is recorded under, when that is not `toolName`. */
 	calledName = toolName,
@@ -403,7 +423,7 @@ async function executeTool(
 		: undefined;
 
 	const bridgeContext = createBridgeToolContext(options, toolCallId, toolName, tool.name, calledName);
-	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
+	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, signal, onUpdate, bridgeContext.context);
 	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
 	const sanitizedFinalResult: AgentToolResult<unknown> = {
@@ -445,6 +465,7 @@ async function materializeEdit(
 	toolCallId: string,
 	pathArg: string,
 	content: string,
+	signal: AbortSignal | undefined,
 ): Promise<ToolResultMessage> {
 	const cwd = options.getCwd?.() ?? options.cwd;
 	const internalUrl = isInternalUrlPath(pathArg);
@@ -458,7 +479,7 @@ async function materializeEdit(
 		}
 	}
 	const args = { path: pathArg, content };
-	const written = await executeTool(withoutEvents(options), "write", toolCallId, args, undefined, "edit");
+	const written = await executeTool(withoutEvents(options), "write", toolCallId, args, signal, undefined, "edit");
 	const result: ToolResultMessage = { ...written, toolName: "edit" };
 	if (!written.isError && absolutePath !== undefined) {
 		const writeDetails =
@@ -883,7 +904,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * large file never advances. Composed with the same helper, so both frames
 	 * translate a range identically.
 	 */
-	async read(args: Parameters<NonNullable<ICursorExecHandlers["read"]>>[0], frame?: CursorExecFrameContext) {
+	async read(args: ReadArgs, frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const composed = piReadPath(
 			args.path,
@@ -916,13 +937,13 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				}
 			}
 		}
-		return await executeTool(options, "read", toolCallId, { path: composed });
+		return await executeTool(options, "read", toolCallId, { path: composed }, frame?.signal);
 	}
 
-	async ls(args: Parameters<NonNullable<ICursorExecHandlers["ls"]>>[0]) {
+	async ls(args: LsArgs, frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		// Redirect ls to read tool, which handles directories
-		const toolResultMessage = await executeTool(this.options, "read", toolCallId, { path: args.path });
+		const toolResultMessage = await executeTool(this.options, "read", toolCallId, { path: args.path }, frame?.signal);
 		return toolResultMessage;
 	}
 
@@ -932,7 +953,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * "use skip=N for the next page" advice counts in — so an unforwarded
 	 * offset re-runs the identical search and returns page one forever.
 	 */
-	async grep(args: Parameters<NonNullable<ICursorExecHandlers["grep"]>>[0]) {
+	async grep(args: GrepArgs, frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const searchPath = args.glob ? `${args.path || "."}/${args.glob}` : args.path || ".";
 		const scoped = this.options.createGrepTool?.({
@@ -949,19 +970,25 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				case: args.caseInsensitive === true ? false : undefined,
 				skip: piGrepSkip(args.offset),
 			},
+			frame?.signal,
 			scoped,
 		);
 		return toolResultMessage;
 	}
 
-	async write(args: Parameters<NonNullable<ICursorExecHandlers["write"]>>[0], frame?: CursorExecFrameContext) {
+	async write(args: WriteArgs, frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const content = args.fileText ?? new TextDecoder().decode(args.fileBytes ?? new Uint8Array());
-		if (frame?.editMaterialization) return await materializeEdit(this.options, toolCallId, args.path, content);
-		const toolResultMessage = await executeTool(this.options, "write", toolCallId, {
-			path: args.path,
-			content,
-		});
+		if (frame?.editMaterialization) {
+			return await materializeEdit(this.options, toolCallId, args.path, content, frame.signal);
+		}
+		const toolResultMessage = await executeTool(
+			this.options,
+			"write",
+			toolCallId,
+			{ path: args.path, content },
+			frame?.signal,
+		);
 		return toolResultMessage;
 	}
 
@@ -976,27 +1003,30 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		});
 	}
 
-	async delete(args: Parameters<NonNullable<ICursorExecHandlers["delete"]>>[0], frame?: CursorExecFrameContext) {
+	async delete(args: DeleteArgs, frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const toolResultMessage = await executeDelete(this.options, args.path, toolCallId, frame?.signal);
 		return toolResultMessage;
 	}
 
-	async shell(args: Parameters<NonNullable<ICursorExecHandlers["shell"]>>[0]) {
+	async shell(args: ShellArgs, frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const timeoutSeconds = shellDeadlineSeconds(args);
-		const toolResultMessage = await executeTool(this.options, "bash", toolCallId, {
-			command: args.command,
-			cwd: args.workingDirectory || undefined,
-			timeout: timeoutSeconds,
-		});
+		const toolResultMessage = await executeTool(
+			this.options,
+			"bash",
+			toolCallId,
+			{
+				command: args.command,
+				cwd: args.workingDirectory || undefined,
+				timeout: timeoutSeconds,
+			},
+			frame?.signal,
+		);
 		return toolResultMessage;
 	}
 
-	async shellStream(
-		args: Parameters<NonNullable<ICursorExecHandlers["shellStream"]>>[0],
-		callbacks: CursorShellStreamCallbacks,
-	) {
+	async shellStream(args: ShellArgs, callbacks: CursorShellStreamCallbacks, frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const toolName = "bash";
 		const tool = this.options.tools.get(toolName);
@@ -1053,7 +1083,15 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		};
 
 		const bridgeContext = createBridgeToolContext(this.options, toolCallId, toolName, tool.name, toolName);
-		const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
+		const outcome = runBridgedTool(
+			tool,
+			toolCallId,
+			toolName,
+			toolArgs,
+			frame?.signal,
+			onUpdate,
+			bridgeContext.context,
+		);
 		const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
 		// onUpdate may not fire for every chunk — flush any remaining output
@@ -1085,12 +1123,15 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		return bridgeContext.attach(createToolResultMessage(toolCallId, toolName, result, isError));
 	}
 
-	async diagnostics(args: Parameters<NonNullable<ICursorExecHandlers["diagnostics"]>>[0]) {
+	async diagnostics(args: DiagnosticsArgs, frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
-		const toolResultMessage = await executeTool(this.options, "lsp", toolCallId, {
-			action: "diagnostics",
-			file: args.path,
-		});
+		const toolResultMessage = await executeTool(
+			this.options,
+			"lsp",
+			toolCallId,
+			{ action: "diagnostics", file: args.path },
+			frame?.signal,
+		);
 		return toolResultMessage;
 	}
 	/**
@@ -1109,7 +1150,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * the range has to be composed onto the path or ranged reads silently
 	 * return the whole file.
 	 */
-	async piRead(call: Parameters<NonNullable<ICursorExecHandlers["piRead"]>>[0]) {
+	async piRead(call: CursorPiCall<PiReadExecArgs>, frame?: CursorExecFrameContext) {
 		const { path: readPath, offset, limit } = call.args;
 		const composed = piReadPath(readPath, await resolveCursorReadOffset(this.options, readPath, offset), limit);
 		// A present `limit: 0` asks for zero lines. The reference slices an empty
@@ -1118,14 +1159,18 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		if (composed === null) {
 			return createToolResultMessage(call.toolCallId, "read", { content: [{ type: "text", text: "" }] }, false);
 		}
-		return await executeTool(this.options, "read", call.toolCallId, { path: cursorRawReadPath(composed) });
+		const args = { path: cursorRawReadPath(composed) };
+		return await executeTool(this.options, "read", call.toolCallId, args, frame?.signal);
 	}
 
-	async piBash(call: Parameters<NonNullable<ICursorExecHandlers["piBash"]>>[0]) {
-		return await executeTool(this.options, "bash", call.toolCallId, {
-			command: call.args.command,
-			timeout: piTimeout(call.args.timeout),
-		});
+	async piBash(call: CursorPiCall<PiBashExecArgs>, frame?: CursorExecFrameContext) {
+		return await executeTool(
+			this.options,
+			"bash",
+			call.toolCallId,
+			{ command: call.args.command, timeout: piTimeout(call.args.timeout) },
+			frame?.signal,
+		);
 	}
 
 	/**
@@ -1140,17 +1185,27 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * from {@link CursorExecBridgeOptions.tools}: the registry's `edit` is in
 	 * the session's configured mode, whose schema rejects these arguments.
 	 */
-	async piEdit(call: Parameters<NonNullable<ICursorExecHandlers["piEdit"]>>[0]) {
+	async piEdit(call: CursorPiCall<PiEditExecArgs>, frame?: CursorExecFrameContext) {
 		const edits = call.args.edits.map(edit => ({ old_string: edit.oldText, new_string: edit.newText }));
 		const args = edits.length === 1 ? { path: call.args.path, ...edits[0] } : { path: call.args.path, edits };
-		return await executeTool(this.options, "edit", call.toolCallId, args, this.options.getEditReplaceTool?.());
+		return await executeTool(
+			this.options,
+			"edit",
+			call.toolCallId,
+			args,
+			frame?.signal,
+			this.options.getEditReplaceTool?.(),
+		);
 	}
 
-	async piWrite(call: Parameters<NonNullable<ICursorExecHandlers["piWrite"]>>[0]) {
-		return await executeTool(this.options, "write", call.toolCallId, {
-			path: call.args.path,
-			content: call.args.content,
-		});
+	async piWrite(call: CursorPiCall<PiWriteExecArgs>, frame?: CursorExecFrameContext) {
+		return await executeTool(
+			this.options,
+			"write",
+			call.toolCallId,
+			{ path: call.args.path, content: call.args.content },
+			frame?.signal,
+		);
 	}
 
 	/**
@@ -1165,7 +1220,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * so a present `0` context means "no context lines", not "use the default".
 	 * Without the factory the shared instance runs with session defaults.
 	 */
-	async piGrep(call: Parameters<NonNullable<ICursorExecHandlers["piGrep"]>>[0]) {
+	async piGrep(call: CursorPiCall<PiGrepExecArgs>, frame?: CursorExecFrameContext) {
 		const { pattern, path, glob, ignoreCase, literal, context, limit } = call.args;
 		const scoped =
 			context !== undefined || limit !== undefined
@@ -1183,6 +1238,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				path: glob ? piJoinPath(path, glob) : path || ".",
 				case: ignoreCase === true ? false : undefined,
 			},
+			frame?.signal,
 			scoped,
 		);
 	}
@@ -1196,20 +1252,24 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * reference clamps it with `Math.max(1, limit ?? 1000)`, and an unset limit
 	 * leaves the local tool's own default in place.
 	 */
-	async piFind(call: Parameters<NonNullable<ICursorExecHandlers["piFind"]>>[0]) {
+	async piFind(call: CursorPiCall<PiFindExecArgs>, frame?: CursorExecFrameContext) {
 		const { pattern, path, limit } = call.args;
-		return await executeTool(this.options, "glob", call.toolCallId, {
-			path: piJoinPath(path, pattern),
-			limit: piLimit(limit),
-		});
+		return await executeTool(
+			this.options,
+			"glob",
+			call.toolCallId,
+			{ path: piJoinPath(path, pattern), limit: piLimit(limit) },
+			frame?.signal,
+		);
 	}
 
 	/**
 	 * Redirected to `read`, which lists directories — same as the legacy `ls`.
 	 * The frame's entry `limit` is not mapped; see {@link piLsPath}.
 	 */
-	async piLs(call: Parameters<NonNullable<ICursorExecHandlers["piLs"]>>[0]) {
-		return await executeTool(this.options, "read", call.toolCallId, { path: piLsPath(call.args.path) });
+	async piLs(call: CursorPiCall<PiLsExecArgs>, frame?: CursorExecFrameContext) {
+		const args = { path: piLsPath(call.args.path) };
+		return await executeTool(this.options, "read", call.toolCallId, args, frame?.signal);
 	}
 
 	/**
@@ -1457,7 +1517,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		return result;
 	}
 
-	async mcp(call: CursorMcpCall) {
+	async mcp(call: CursorMcpCall, frame?: CursorExecFrameContext) {
 		const toolName = call.toolName || call.name;
 		const toolCallId = decodeToolCallId(call.toolCallId);
 		const args = mcpCallArgs(call);
@@ -1469,7 +1529,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(message), true);
 			}
 			const replaceArgs = normalizeCursorReplaceArgs(args);
-			return await executeTool(this.options, "edit", toolCallId, replaceArgs, tool, toolName);
+			return await executeTool(this.options, "edit", toolCallId, replaceArgs, frame?.signal, tool, toolName);
 		}
 		if (!tool) {
 			const availableTools = Array.from(this.options.tools.keys()).filter(name => name.startsWith("mcp__"));
@@ -1478,7 +1538,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			return createToolResultMessage(toolCallId, toolName, result, true);
 		}
 
-		const toolResultMessage = await executeTool(this.options, toolName, toolCallId, args);
+		const toolResultMessage = await executeTool(this.options, toolName, toolCallId, args, frame?.signal);
 		return toolResultMessage;
 	}
 
