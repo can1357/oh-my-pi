@@ -47,6 +47,7 @@ import type { Settings } from "./config/settings";
 import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-replace-args";
 import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
+import type { ToolGuardCall } from "./extensibility/extensions/runner";
 import type { MCPResourceReadResult } from "./mcp/types";
 import nativeDeleteDescription from "./prompts/tools/cursor-native-delete.md" with { type: "text" };
 import nativeReadResourceDescription from "./prompts/tools/cursor-native-read-resource.md" with { type: "text" };
@@ -120,7 +121,7 @@ interface CursorExecBridgeOptions {
 	getToolContext?: () => AgentToolContext | undefined;
 	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
 	/** The session's tool guard (`tools.guard`): its refusal of a call approval allowed, or undefined to run it. */
-	runToolGuard?: (tool: AgentTool, args: unknown, tier: ToolTier, signal?: AbortSignal) => Promise<string | undefined>;
+	runToolGuard?: (call: ToolGuardCall, signal?: AbortSignal) => Promise<string | undefined>;
 	emitEvent?: (event: AgentEvent) => void;
 	/**
 	 * Whether frames that mutate the filesystem WITHOUT running a registry tool
@@ -594,7 +595,7 @@ async function refuseByToolGuard(
 		AgentTool,
 		"name" | "customWireName" | "description" | "parameters" | "approvalCacheTargets" | "matcherSections"
 	>,
-	args: unknown,
+	args: Record<string, unknown>,
 	tier: ToolTier,
 	target: FrameTarget | undefined,
 	signal?: AbortSignal,
@@ -607,7 +608,16 @@ async function refuseByToolGuard(
 			throw new Error(`The native "${frame.name}" frame runs outside the tool registry.`);
 		},
 	};
-	if (!target) return { refusal: await options.runToolGuard?.(tool, args, tier, signal) };
+	const secrets = options.getToolContext?.()?.toolSecrets;
+	const call: ToolGuardCall = {
+		toolCallId: `cursor:${frame.name}`,
+		tool,
+		args,
+		judgmentArgs: secrets?.sanitizeArguments(args, frame.name),
+		sanitizeText: secrets?.sanitizeText,
+		tier,
+	};
+	if (!target) return { refusal: await options.runToolGuard?.(call, signal) };
 	const { path: pathArg, location, destination } = target;
 	let judged: EditTarget[] | undefined;
 	const findingTool: AgentTool & TargetFindingTool = {
@@ -632,7 +642,7 @@ async function refuseByToolGuard(
 			return judged;
 		},
 	};
-	const refusal = await options.runToolGuard?.(findingTool, args, tier, signal);
+	const refusal = await options.runToolGuard?.({ ...call, tool: findingTool }, signal);
 	return { refusal, judged };
 }
 

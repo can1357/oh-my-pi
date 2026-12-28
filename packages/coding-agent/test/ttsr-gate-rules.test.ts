@@ -1427,8 +1427,8 @@ describe("TTSR gate rules", () => {
 				cwd,
 				tools: new Map(),
 				getToolContext: () => ({ settings }) as AgentToolContext,
-				runToolGuard: async (tool, args) => {
-					const { refusal } = await coordinator.gateToolCall({ tool, args, toolCallId: "call-1" });
+				runToolGuard: async call => {
+					const { refusal } = await coordinator.gateToolCall(call);
 					await meanwhile?.();
 					return refusal;
 				},

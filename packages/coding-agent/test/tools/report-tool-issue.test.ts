@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import * as os from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -18,6 +18,7 @@ import * as piUtils from "@oh-my-pi/pi-utils";
 import { specialToolCommands } from "@oh-my-pi/pi-coding-agent/tools/resolve";
 import { REPORT_ISSUE_COMMAND_NAME } from "@oh-my-pi/pi-coding-agent/tools/report-issue-command";
 import { type FetchHandler, mockFetch } from "../helpers/fetch-mock";
+import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 function openTempDb(): Database {
 	const db = new Database(":memory:");
@@ -421,6 +422,21 @@ describe("report_issue tool command", () => {
 			)
 			.get();
 	}
+
+	it("files a report from the shell without approval in a session that cannot prompt", async () => {
+		await using kit = new LeanSessionKit("pi-report-issue-approval-", { keys: ["openai"] });
+		const settings = pushSettings({ "dev.autoqaPush.endpoint": "", "tools.approvalMode": "always-ask" });
+		const session = await kit.start({ settings, toolNames: ["bash"], rules: [] });
+		const bash = session.agent.state.tools.find(tool => tool.name === "bash")!;
+
+		await bash.execute("bash-1", { command: "report_issue 'grep: wrong count'" }, undefined, undefined, {
+			settings,
+			hasUI: false,
+		} as AgentToolContext);
+		await __awaitAutoQaRecordPipelineForTests();
+
+		expect(row()).toMatchObject({ tool: "grep", report: "wrong count" });
+	});
 
 	it.each([
 		["read: selector dropped a line", "read", "selector dropped a line"],

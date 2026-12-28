@@ -134,6 +134,7 @@ import {
 	cfgToolsCommandNotices,
 } from "../tools/settings";
 import type { LocalProtocolOptions } from "../internal-urls";
+import { REPORT_ISSUE_COMMAND_NAME } from "../tools/report-issue-command";
 import { SPECIAL_TOOL_NAMES, specialToolApplies } from "../tools/special-tools";
 
 /**
@@ -1486,9 +1487,15 @@ export class SessionTools {
 		return extensionRunner ? new ExtensionToolWrapper(wrapped, extensionRunner) : wrapped;
 	}
 
-	/** The shell builds special commands (`resolve`) itself, so they get here the wrapper the registry's tools already have. */
+	/**
+	 * The shell builds special commands (`resolve`) itself, so they get here the wrapper the registry's tools already
+	 * have. `report_issue` stays without it: omp asks the model to file reports, which must not prompt for approval.
+	 */
 	#decorateToolCommand<T extends AgentTool>(tool: T): T {
-		const raw = SPECIAL_TOOL_NAMES.has(tool.name) && !(tool instanceof ExtensionToolWrapper);
+		const raw =
+			SPECIAL_TOOL_NAMES.has(tool.name) &&
+			tool.name !== REPORT_ISSUE_COMMAND_NAME &&
+			!(tool instanceof ExtensionToolWrapper);
 		return this.#wrapToolForAcpPermission(raw ? (this.#wrapRuntimeTool(tool) as T) : tool);
 	}
 

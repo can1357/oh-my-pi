@@ -1501,7 +1501,7 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 				cwd: workspace,
 				tools: new Map(),
 				getToolContext: () => ({ settings }) as AgentToolContext,
-				runToolGuard: async (tool, args, tier) => {
+				runToolGuard: async ({ tool, args, tier }) => {
 					screened.push({ tool: tool.name, args, tier, targets: tool.approvalCacheTargets?.(args) });
 					return "The tool guard refused this call; it did not run.";
 				},
