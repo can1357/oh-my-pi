@@ -681,13 +681,15 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 			k: [{ s: "muted", t: "Notes" }],
 			v: sanitizeDisplayLine(notes.join(" • ")),
 		});
+	// Not kv items: a key as long as an account label leaves its value no width in Tern.
+	const accountFacts: TspSpan[][] = [];
 	for (const [index, report] of reports.entries()) {
 		const credits = summarizeUsageCredits(report);
 		if (!credits) continue;
-		facts.push({
-			k: [{ s: "muted", t: `Credits · ${sanitizeDisplayLine(creditAccountLabel(report, reports, index))}` }],
-			v: [{ s: credits.tone ?? "muted", t: credits.text }],
-		});
+		accountFacts.push([
+			{ s: "muted", t: `Credits · ${sanitizeDisplayLine(creditAccountLabel(report, reports, index))}: ` },
+			{ s: credits.tone ?? "muted", t: credits.text },
+		]);
 	}
 	for (const [index, report] of reports.entries()) {
 		const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
@@ -714,15 +716,10 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 				t: ` · unavailable: ${sanitizeDisplayLine(resets.unavailableReason)}`,
 			});
 		const first = report.limits[0];
-		facts.push({
-			k: [
-				{
-					s: "muted",
-					t: `Resets · ${accountLabel(report, first?.scope.projectId, index)}`,
-				},
-			],
-			v: value,
-		});
+		accountFacts.push([
+			{ s: "muted", t: `Resets · ${accountLabel(report, first?.scope.projectId, index)}: ` },
+			...value,
+		]);
 	}
 	const buckets = new Map<string, { label: string; window?: string; rows: Record<string, TspText>[] }>();
 	const limitNotes = new Set<string>();
@@ -789,6 +786,9 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 				/>
 			))}
 			{facts.length > 0 && <kv key="facts" items={facts} layout="grid" role="omp.usage.facts" />}
+			{accountFacts.map((spans, index) => (
+				<text key={`account-fact${index}`} spans={spans} wrap="word" />
+			))}
 			{card.provider === "google-ai-ultra"
 				? card.windows.map((row, index) => (
 						<col key={`account${index}`}>
