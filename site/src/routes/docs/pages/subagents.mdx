@@ -108,7 +108,11 @@ Prefer a follow-up to the same agent over starting a new one: it already holds t
 
 ## Background jobs and waiting
 
-Subagents run as background jobs. The main agent gets a confirmation right away, continues with other work, and receives each result when it is ready. When it has nothing else to do, it waits for the next result instead of polling. Long shell commands can run as background jobs the same way; see [Files & shell](/docs/files).
+Non-blocking subagents run as background jobs. The main agent gets a job ID right away and can continue working until the result arrives. When it needs the result to proceed, it calls `wait` instead of polling. Long shell commands and eval cells also move to the background after a 60-second foreground window by default; see [Files & shell](/docs/files).
+
+While a background shell command or eval cell runs, it shows as one line under the working row: what it is for, its latest output line, and how long it has run. Two lines show at most, then a `+N more` count; the jobs the turn is waiting on come first.
+
+If a wait window elapses, `wait` can show a `<tail>` with new complete output lines. Its `src` identifies the output to read and its `offset` gives the 1-based line number of the first line shown. The next wait shows only newer lines. Earlier captured lines may no longer be available; for redirected output, the file is the full source.
 
 | Command | What it does |
 |---|---|
@@ -118,7 +122,7 @@ Subagents run as background jobs. The main agent gets a confirmation right away,
 | `/jobs kill all` | Cancel every running job. |
 | `/pause` | Freeze all agents (main, subagents, advisor) until you resume. |
 
-To make each delegation block until its subagents finish, set `async.enabled` to `false`.
+A custom agent with `blocking: true` returns its result inline. In a mixed batch, other agents still run in the background.
 
 ## See which model ran a subagent
 
@@ -175,10 +179,10 @@ Every subagent is a separate model session, so parallel work multiplies requests
 | `task.maxConcurrency` | `32` | How many subagents run at once. Extra ones queue. `0` is unlimited. |
 | `task.softRequestBudget` | `200` | Requests a subagent may make before omp asks it to wrap up. At 1.5 times the budget, omp stops it and takes its partial findings. `0` disables the guard. `scout` and `sonic` are capped at 100. |
 | `task.maxRuntimeMs` | `0` | Wall-clock limit per subagent in milliseconds. `0` means no limit. |
-| `task.agentIdleTtlMs` | `420000` | How long an idle subagent stays in memory before it is parked (7 minutes). `0` keeps idle agents live until exit. |
+| `task.agentIdleTtlMs` | `420000` | How long an idle subagent stays in memory before it is parked (7 minutes). `0` turns the timer off; `task.maxIdleAgents` still applies. |
+| `task.maxIdleAgents` | `16` | How many finished subagents stay in memory at once. Past this, the ones idle longest are parked right away, before their idle timer runs out. `0` removes the limit. |
 | `task.maxRecursionDepth` | `1` | Generations of subagents allowed. |
 | `task.eager` | `default` | How strongly the main agent is pushed to delegate: `default`, `preferred`, or `always`. |
-| `async.enabled` | `true` | Runs subagents and long commands in the background. |
 
 A subagent has no prompt to ask you on, so it does not stop for per-call approval. Scope each assignment, and prefer a read-only agent such as `scout` for research. See [Tool approvals](/docs/approvals).
 

@@ -1,0 +1,18 @@
+// The API key determines which models and prices are visible.
+provider "neuralwatt" {
+	default-model "nw-flash"
+	base-url "https://api.neuralwatt.com/v1"
+	env "NEURALWATT_API_KEY" "NW_API_KEY"
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="Neuralwatt"
+
+	thinking-format "openai"
+	max-tokens-field "max_tokens"
+	supports-store #false
+	// Advertised efforts are wire values, not aliases for a family's native scale.
+	models "*" {
+		reasoning-effort-map {}
+		thinking-effort-map {}
+	}
+}

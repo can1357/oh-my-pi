@@ -31,9 +31,10 @@
 //!   call reports `NAME: <reason>` on stderr with status 1.
 //! - A `TERM`, `INT`, `KILL`, `HUP` or `QUIT` cancels the command like an extra
 //!   (status 130), and the reply of the call it abandons is ignored.
-//! - The commands are scoped to one `Shell::run`: once it ends, calls in flight
-//!   end and later ones fail with status 1 without reaching the handler (a
-//!   background job that outlived its run), and the names no longer resolve.
+//! - The commands are scoped to one `Shell::run` and the background jobs it
+//!   leaves running: a job keeps them after its run returned. Once the run and
+//!   the last of those jobs ended, calls in flight end and fail with status 1;
+//!   other runs and their jobs never see them.
 
 use std::{
 	fmt,
@@ -131,8 +132,21 @@ pub struct SessionCommands {
 	/// [`FIRST_REF`] plus its index.
 	names:   Arc<[BString]>,
 	handler: Arc<dyn SessionCommandHandler>,
-	/// Cancelled once the run these commands belong to ended ([`RunLease`]).
+	/// Cancelled once the run these commands belong to and its jobs ended
+	/// ([`RunLease`]).
 	ended:   CancellationToken,
+	/// A run's lease, held only to be dropped: the last clone holding it ends
+	/// the commands.
+	_lease:  Option<Arc<LeaseEnd>>,
+}
+
+/// Ends a run's commands when the last holder of its lease lets go.
+struct LeaseEnd(CancellationToken);
+
+impl Drop for LeaseEnd {
+	fn drop(&mut self) {
+		self.0.cancel();
+	}
 }
 
 impl fmt::Debug for SessionCommands {
@@ -152,7 +166,7 @@ impl SessionCommands {
 		let mut names: Vec<BString> = names.into_iter().map(BString::from).collect();
 		names.sort_unstable();
 		names.dedup();
-		Self { names: names.into(), handler, ended: CancellationToken::new() }
+		Self { names: names.into(), handler, ended: CancellationToken::new(), _lease: None }
 	}
 
 	/// The [`NativeRef`] of the command `name`, if it is one of these.
@@ -271,28 +285,25 @@ fn command_index(cmd: NativeRef) -> Option<usize> {
 }
 
 /// The session commands of one [`Shell::run`](crate::Shell::run): the
-/// commands it hands out end when it is dropped.
+/// commands it hands out end once it and every clone of them (the host keeps
+/// one for each session run while the run or a job it left runs) are dropped.
 pub(crate) struct RunLease(SessionCommands);
 
 impl RunLease {
 	/// A lease on `commands` for one run.
 	pub(crate) fn new(commands: &SessionCommands) -> Self {
+		let ended = CancellationToken::new();
 		Self(SessionCommands {
-			names:   Arc::clone(&commands.names),
+			names: Arc::clone(&commands.names),
 			handler: Arc::clone(&commands.handler),
-			ended:   CancellationToken::new(),
+			_lease: Some(Arc::new(LeaseEnd(ended.clone()))),
+			ended,
 		})
 	}
 
 	/// The commands, for the session runs of this run.
 	pub(crate) fn commands(&self) -> SessionCommands {
 		self.0.clone()
-	}
-}
-
-impl Drop for RunLease {
-	fn drop(&mut self) {
-		self.0.ended.cancel();
 	}
 }
 

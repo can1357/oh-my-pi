@@ -1,7 +1,15 @@
-import { describe, expect, it } from "bun:test";
-import { type AssistantMessage, type AssistantMessageEvent, type TextContent, type ToolCall } from "@oh-my-pi/pi-ai";
+import { setImmediate } from "node:timers/promises";
+import { describe, expect, it, spyOn } from "bun:test";
+import {
+	type AssistantMessage,
+	type AssistantMessageEvent,
+	type TextContent,
+	type ThinkingContent,
+	type ToolCall,
+} from "@oh-my-pi/pi-ai";
 import { parseStreamingJson } from "@oh-my-pi/pi-utils";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import {
 	getStreamingPartialJson,
@@ -9,16 +17,32 @@ import {
 	kCursorExecResolved,
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import * as reasoningSource from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { builtinCredentialSecretEntries } from "@oh-my-pi/pi-coding-agent/secrets";
 import { deobfuscateToolArguments } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
-import { obfuscateProviderError, obfuscateProviderStream } from "@oh-my-pi/pi-coding-agent/secrets/provider-stream";
+import {
+	maskAssistantMessage,
+	obfuscateProviderError,
+	obfuscateProviderStream,
+} from "@oh-my-pi/pi-coding-agent/secrets/provider-stream";
 import { CostCapError } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 
 const LITERAL = 'synthetic-stream-"credential"';
 const REGEX_VALUE = "FGHJKLMN";
 
-function fixture(stopReason: AssistantMessage["stopReason"] = "stop") {
+/** Resolve the request alias `$$SEC1$$` to a keyed placeholder, as `SecretWireRequest.canonicalize` does. */
+const canonicalizeAlias = (text: string) => text.replaceAll("$$SEC1$$", () => "$$APIKEY_RT0Z93TAQ025:L$$");
+
+function fixture({
+	stopReason = "stop",
+	healThinking = false,
+	canonicalize,
+}: {
+	stopReason?: AssistantMessage["stopReason"];
+	healThinking?: boolean;
+	canonicalize?: (text: string) => string;
+} = {}) {
 	const raw: AssistantMessage = {
 		role: "assistant",
 		content: [],
@@ -44,7 +68,12 @@ function fixture(stopReason: AssistantMessage["stopReason"] = "stop") {
 		"Q".repeat(43),
 	);
 	const inner = new AssistantMessageEventStream();
-	return { raw, obfuscator, inner, stream: obfuscateProviderStream(obfuscator, inner) };
+	const stream = obfuscateProviderStream(
+		obfuscator,
+		healThinking ? wrapLeakedThinkingStream(inner) : inner,
+		canonicalize,
+	);
+	return { raw, obfuscator, inner, stream };
 }
 
 async function collect(stream: AssistantMessageEventStream): Promise<AssistantMessageEvent[]> {
@@ -83,6 +112,56 @@ function deltasOf(events: AssistantMessageEvent[], type: "text_delta" | "thinkin
 }
 
 describe("provider secret stream", () => {
+	it("settles the redacted text at the provider's text_end while the turn stays open", async () => {
+		const { raw, obfuscator, inner, stream } = fixture({ healThinking: true });
+		const events: AssistantMessageEvent[] = [];
+		const drained = (async () => {
+			for await (const event of stream) events.push(event);
+		})();
+		const text = `Alpha beta gamma ${LITERAL} <thi`;
+		inner.push({ type: "start", partial: raw });
+		pushBlockDeltas(inner, raw, "text", text, text.length);
+		// Both projectors drain on microtasks; take the snapshot on the next event-loop turn.
+		await setImmediate();
+		const beforeDone = events.slice();
+		inner.push({ type: "done", reason: "stop", message: raw });
+		await drained;
+
+		const masked = obfuscator.obfuscate(text);
+		expect(beforeDone.at(-1)).toMatchObject({
+			type: "text_end",
+			content: masked,
+			partial: { content: [{ type: "text", text: masked }] },
+		});
+		expect(
+			deltasOf(beforeDone, "text_delta")
+				.map(event => event.delta)
+				.join(""),
+		).toBe(masked);
+		expect(events.slice(beforeDone.length)).toMatchObject([{ type: "done" }]);
+	});
+
+	// The next title can be many seconds away: holding a tail back would show a cut-off title until then.
+	it("sends each thinking title whole as it arrives, marked and masked", async () => {
+		const { raw, obfuscator, inner, stream } = fixture();
+		const titles = ["Checking when the timer gets cleared.\n", `Testing ${LITERAL} on the key.\n`, "Wrapping up.\n"];
+		const block = { type: "thinking" as const, thinking: "", titles: true };
+		raw.content.push(block);
+		inner.push({ type: "start", partial: raw });
+		inner.push({ type: "thinking_start", contentIndex: 0, partial: raw });
+		for (const delta of titles) {
+			block.thinking += delta;
+			inner.push({ type: "thinking_delta", contentIndex: 0, delta, partial: snapshot(raw) });
+		}
+		inner.push({ type: "thinking_end", contentIndex: 0, content: block.thinking, partial: raw });
+		inner.push({ type: "done", reason: "stop", message: raw });
+
+		const deltas = deltasOf(await collect(stream), "thinking_delta");
+		expect(deltas.map(event => event.delta)).toEqual(titles.map(title => obfuscator.obfuscate(title)));
+		expect(deltas[1]!.delta).not.toContain(LITERAL);
+		expect(deltas.map(event => event.partial.content[0])).toMatchObject(titles.map(() => ({ titles: true })));
+	});
+
 	it("holds split text and lookaround matches out of deltas and mutable partials", async () => {
 		const { raw, obfuscator, inner, stream } = fixture();
 		const text = `visible ${LITERAL}`;
@@ -128,7 +207,7 @@ describe("provider secret stream", () => {
 	});
 
 	it("rebuilds the tool JSON from sanitized arguments and drops unsafe duplicate native replay", async () => {
-		const { raw, obfuscator, inner, stream } = fixture("toolUse");
+		const { raw, obfuscator, inner, stream } = fixture({ stopReason: "toolUse" });
 		const call: ToolCall = {
 			type: "toolCall",
 			id: "call-1",
@@ -197,7 +276,7 @@ describe("provider secret stream", () => {
 	});
 
 	it("streams compact redacted tool JSON that the finished arguments extend", async () => {
-		const { raw, obfuscator, inner, stream } = fixture("toolUse");
+		const { raw, obfuscator, inner, stream } = fixture({ stopReason: "toolUse" });
 		const args = { command: `echo one two three ${LITERAL} four five six seven eight`, i: "print the words" };
 		const wire = JSON.stringify(args, null, 2);
 		const call: ToolCall = { type: "toolCall", id: "call-1", name: "bash", arguments: {} };
@@ -267,7 +346,7 @@ describe("provider secret stream", () => {
 	});
 
 	it("redacts error events and releases pending text from the terminal message only", async () => {
-		const { raw, obfuscator, inner, stream } = fixture("error");
+		const { raw, obfuscator, inner, stream } = fixture({ stopReason: "error" });
 		raw.content.push({ type: "text", text: LITERAL });
 		raw.errorMessage = `provider echoed ${LITERAL}`;
 		raw.stopDetails = { type: "error", explanation: LITERAL };
@@ -283,6 +362,32 @@ describe("provider secret stream", () => {
 			{ type: "error", error: { content: [{ text: masked }], errorMessage: `provider echoed ${masked}` } },
 		]);
 		expect((await stream.result()).stopDetails?.explanation).toBe(masked);
+	});
+
+	it("forwards a retried attempt's balancing end after the provider reset its message", async () => {
+		const { raw, obfuscator, inner, stream } = fixture();
+		const collected = collect(stream);
+		inner.push({ type: "start", partial: raw });
+		// Codex opens an empty reasoning block, hits a retryable error, balances the
+		// open block, then resets the live message before the consumer reads either event.
+		raw.content.push({ type: "thinking", thinking: "" });
+		inner.push({ type: "thinking_start", contentIndex: 0, partial: raw });
+		inner.push({ type: "thinking_end", contentIndex: 0, content: "", partial: raw });
+		raw.content.length = 0;
+		// The retry delay lets the consumer drain the queued events against the reset message.
+		await setImmediate();
+		pushBlockDeltas(inner, raw, "text", `retried ${LITERAL}`, 4);
+		inner.push({ type: "done", reason: "stop", message: raw });
+
+		const masked = obfuscator.obfuscate(`retried ${LITERAL}`);
+		const events = await collected;
+		expect(events.find(event => event.type === "thinking_end")).toMatchObject({ content: "" });
+		expect(
+			deltasOf(events, "text_delta")
+				.map(event => event.delta)
+				.join(""),
+		).toBe(masked);
+		expect(await stream.result()).toMatchObject({ stopReason: "stop", content: [{ type: "text", text: masked }] });
 	});
 
 	it("keeps receiver redaction and local work attached when outbound policy changes midstream", async () => {
@@ -337,11 +442,15 @@ describe("provider secret stream", () => {
 		inner.push({ type: "text_start", contentIndex: 2, partial: raw });
 		inner.push({ type: "text_end", contentIndex: 2, content: clean, partial: raw });
 		raw.providerPayload = {
-			type: "geminiNativeContent",
+			type: "cursorHistory",
+			wireRoute: "test-route",
 			digest: "replay-digest",
-			content: {
-				parts: [{ text: thinking.thinking, thoughtSignature: LITERAL }, { inlineData: { data: LITERAL } }],
-			},
+			records: [
+				JSON.stringify({
+					role: "assistant",
+					content: [{ type: "reasoning", text: thinking.thinking, providerOptions: { signature: LITERAL } }],
+				}),
+			],
 		};
 		raw.ttft = 17;
 		raw.usage.output = 13;
@@ -357,6 +466,105 @@ describe("provider secret stream", () => {
 		expect(result.content.slice(0, 2)).toEqual([thinking, encrypted]);
 		expect(result.providerPayload).toEqual(raw.providerPayload);
 		expect(result).toMatchObject({ ttft: 17, usage: { output: 13 } });
+	});
+
+	it("does not reparse settled reasoning signatures for every subsequent text delta", async () => {
+		const { raw, obfuscator, inner, stream } = fixture();
+		const signatures = Array.from({ length: 4 }, (_, i) =>
+			JSON.stringify({ type: "reasoning", id: `rs_${i}`, summary: [], encrypted_content: `cipher-${i}` }),
+		);
+		const readable = JSON.stringify({
+			reasoningDetails: [{ type: "reasoning.text", text: LITERAL }],
+			field: "reasoning",
+		});
+		const spy = spyOn(reasoningSource, "parseReasoningDetailsSignature");
+		try {
+			inner.push({ type: "start", partial: raw });
+			for (const signature of [...signatures, readable]) {
+				const index = raw.content.push({ type: "thinking", thinking: "", thinkingSignature: signature }) - 1;
+				inner.push({ type: "thinking_start", contentIndex: index, partial: snapshot(raw) });
+				inner.push({ type: "thinking_end", contentIndex: index, content: "", partial: snapshot(raw) });
+			}
+			const text = `${"visible output ".repeat(20)}${LITERAL}`;
+			pushBlockDeltas(inner, raw, "text", text, 16);
+			inner.push({ type: "done", reason: "stop", message: raw });
+
+			const events = await collect(stream);
+			const result = await stream.result();
+			expect(JSON.stringify(events)).not.toContain(JSON.stringify(LITERAL).slice(1, -1));
+			expect(result.content.at(-1)).toMatchObject({ type: "text", text: obfuscator.obfuscate(text) });
+			expect(
+				result.content.filter(block => block.type === "thinking").map(block => block.thinkingSignature),
+			).toEqual([...signatures, "reasoning"]);
+			// Prove the spy observes the projector even if opaque signatures need no parsing.
+			expect(spy).toHaveBeenCalledWith(readable);
+			// Allow a parse for each streamed block and another for its distinct final copy.
+			const parses = spy.mock.calls.filter(([value]) => value !== undefined && signatures.includes(value));
+			expect(parses.length).toBeLessThanOrEqual(signatures.length * 2);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("rechecks a replaced signature and redacts its details when a secret is registered later", () => {
+		const { raw, obfuscator } = fixture();
+		const block: ThinkingContent = { type: "thinking", thinking: "", thinkingSignature: '{"encrypted_content":"x"}' };
+		raw.content.push(block);
+		maskAssistantMessage(obfuscator, raw);
+
+		const late = "synthetic-late-credential";
+		// Escape the key so a raw substring check would miss the reasoningDetails that JSON parsing reveals.
+		const signature = JSON.stringify({
+			reasoningDetails: [{ type: "reasoning.text", text: late }],
+			field: "reasoning",
+		}).replace("reasoningDetails", "reasoning\\u0044etails");
+		block.thinkingSignature = signature;
+		expect(maskAssistantMessage(obfuscator, raw).content[0]).toMatchObject({ thinkingSignature: signature });
+		obfuscator.registerNamedSecret("late", late);
+		expect(maskAssistantMessage(obfuscator, raw).content[0]).toMatchObject({ thinkingSignature: "reasoning" });
+		expect(block.thinkingSignature).toBe(signature);
+	});
+
+	it.each([
+		["an opaque signature", "signed-reasoning"],
+		[
+			"a reasoning_details envelope",
+			JSON.stringify({
+				reasoningDetails: [{ type: "reasoning.text", text: "Check $$SEC1$$", signature: "signed-reasoning" }],
+			}),
+		],
+	])("keeps aliased thinking under %s and still streams its whole text", async (_kind, thinkingSignature) => {
+		const { raw, inner, stream } = fixture({ canonicalize: canonicalizeAlias });
+		const thinking = "Check $$SEC1$$ against the server before running the final command.";
+		const block: Extract<AssistantMessage["content"][number], { type: "thinking" }> = {
+			type: "thinking",
+			thinking: "",
+		};
+		inner.push({ type: "start", partial: raw });
+		raw.content.push(block);
+		inner.push({ type: "thinking_start", contentIndex: 0, partial: raw });
+		for (const delta of [thinking.slice(0, 40), thinking.slice(40)]) {
+			block.thinking += delta;
+			inner.push({ type: "thinking_delta", contentIndex: 0, delta, partial: snapshot(raw) });
+		}
+		block.thinkingSignature = thinkingSignature;
+		inner.push({ type: "thinking_end", contentIndex: 0, content: thinking, partial: raw });
+		inner.push({ type: "done", reason: "stop", message: raw });
+
+		const deltas = deltasOf(await collect(stream), "thinking_delta");
+		expect(deltas.length).toBeGreaterThan(1);
+		expect(deltas.map(event => event.delta).join("")).toBe(canonicalizeAlias(thinking));
+		expect((await stream.result()).content).toMatchObject([{ type: "thinking", thinking, thinkingSignature }]);
+	});
+
+	it("drops the signature when aliased thinking also holds a plaintext secret", async () => {
+		const { raw, inner, stream } = fixture({ canonicalize: canonicalizeAlias });
+		raw.content.push({ type: "thinking", thinking: `$$SEC1$$ is ${LITERAL}`, thinkingSignature: "signed" });
+		inner.push({ type: "done", reason: "stop", message: raw });
+
+		const [block] = (await stream.result()).content;
+		expect(JSON.stringify(block)).not.toContain(JSON.stringify(LITERAL).slice(1, -1));
+		expect(block).toMatchObject({ type: "thinking", thinkingSignature: undefined });
 	});
 
 	it("projects result-only completion and rejected transports without leaking the failure cause", async () => {

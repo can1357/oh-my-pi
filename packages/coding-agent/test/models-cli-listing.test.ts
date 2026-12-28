@@ -115,7 +115,7 @@ describe("omp models image support column", () => {
 			.find(line => line.includes(spec.id))
 			?.split("│")
 			.map(cell => cell.trim());
-		expect(cells?.filter(Boolean).at(-1)).toBe(images);
+		expect(cells?.filter(Boolean).at(-2)).toBe(images);
 	});
 });
 

@@ -132,8 +132,6 @@ export interface PythonExecutorOptions {
 	 * cell finishes.
 	 */
 	onStatus?: (event: JsStatusEvent) => void;
-	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
-	onReply?: (text: string) => void;
 	/** Each file the cell changed: its own file I/O and Python it started, `sh()` and `write()`. */
 	onFileChange?: (change: FileChange) => void;
 	/** @internal Bridge session id, set by `executePython` before delegating. */

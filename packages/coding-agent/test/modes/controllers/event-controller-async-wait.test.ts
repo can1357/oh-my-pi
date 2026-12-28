@@ -15,6 +15,7 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import type { AsyncJobSnapshot } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
@@ -48,6 +49,7 @@ function makeAwaitingContext(jobIds: string[], agentIds: string[] = []) {
 		sessionManager: { getSessionName: () => "test-session" },
 		session: {
 			subscribe: events.subscribe,
+			requests: new RequestMonitor(),
 			get isRunActive() {
 				return runActive;
 			},
@@ -118,6 +120,28 @@ describe("EventController — run paused on outside work", () => {
 		await emit(AGENT_START);
 		expect(setWorkingMessage).toHaveBeenLastCalledWith();
 		expect(controller.isAwaitingAsyncWork()).toBe(false);
+	});
+
+	it("has the working record name the awaited jobs while paused, and drop them when the next loop starts", async () => {
+		vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const activity = vi.spyOn(runStatus, "setRunActivity").mockImplementation(() => {});
+		const { controller, emit, cancel, wake } = makeAwaitingContext(["bg_1", "bg_2"], ["Scout"]);
+		controller.subscribeToAgent();
+		const recorded = () => {
+			const value = activity.mock.calls.at(-1)?.[0];
+			return typeof value === "function" ? value() : value;
+		};
+
+		await emit(AGENT_START);
+		await emit(yieldedPause());
+		expect(recorded()).toBe("Waiting for 2 background jobs: bg_1, bg_2; agent Scout");
+		// The label is read when the record is written, so a job that ended is gone from it.
+		cancel("bg_1");
+		expect(recorded()).toBe("Waiting for background job bg_2; agent Scout");
+
+		wake();
+		await emit(AGENT_START);
+		expect(recorded()).toBeUndefined();
 	});
 
 	it("drops a job cancelled without a wake from the row on the next tick", async () => {

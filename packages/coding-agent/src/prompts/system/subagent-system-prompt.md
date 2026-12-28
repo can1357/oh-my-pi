@@ -70,7 +70,8 @@ Workpool yield protocol:
 Yield protocol:
 - Omit `type` for the normal single terminal structured result in `data`.
 - Use non-empty `type: string[]` for incremental, non-terminal sections; calls accumulate by section.
-- A data-less terminal `type: "result"` only finalizes previously submitted incremental sections; it NEVER substitutes for `data`.
+- Sections sent after a complete result replace it, so resend the whole result as one complete object or as all its sections.
+- A data-less terminal `type: "result"` only finalizes incremental sections sent since the last complete result; it NEVER substitutes for `data`.
 
 This is your only way to return a final result. For structured results, you NEVER put JSON in plain text or substitute a text summary for `data`.
 
@@ -95,10 +96,11 @@ No `yield` tool exists: ROLE mentions of `yield`, sections, or output fields des
 
 Giving up is a last resort. If truly blocked, your final message MUST describe what you tried and the exact blocker.
 {% endif %}
+Need a command's result? Run it directly or with `&`; use `wait` when blocked. NEVER wait for a local process with `pgrep`, `kill -0` or timed checks.
 {% if pendingJobs == "handoff" %}
-Bash jobs you started that still run when you finish pass to your parent with your result; `wait` for any whose outcome your result needs.
+Running bash jobs, including `nohup` and `disown`, pass to your parent with your result. `wait` first for outcomes your answer needs.
 {% elif pendingJobs == "block" %}
-You cannot end a turn while a background job you own runs: `wait` for it or cancel it (`proc://<id>/kill`) first.
+You cannot finish with an unnamed background job running. Use a finite `timeout`; `wait` or cancel via `proc://<id>/kill`.
 {% endif %}
 You NEVER give up due to uncertainty, missing information obtainable via tools or repo context, or needing a design decision you can derive yourself.
 

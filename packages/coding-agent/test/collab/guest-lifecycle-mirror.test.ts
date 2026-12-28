@@ -310,6 +310,114 @@ describe("collab guest extension lifecycle mirror", () => {
 	});
 });
 
+describe("collab guest compaction and leave reconciliation", () => {
+	const compactionStart = {
+		type: "auto_compaction_start",
+		reason: "threshold",
+		action: "context-full",
+	} as AgentSessionEvent;
+
+	async function realControllerRoom() {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
+		cfgTerminalShowProgress.set(settings, true);
+		const setProgress = vi.fn((_busy: boolean) => {});
+		const ctx = createInteractiveModeContext({
+			setTerminalProgress: setProgress,
+		});
+		const controller = new EventController(ctx);
+		const clearWorking = vi.fn(() => true);
+		const room = await scriptedRoom({
+			ctx: {
+				session: { extensionRunner: runner },
+				eventBus: new EventBus(),
+				eventController: controller,
+				clearWorking,
+			},
+		});
+		return { ctx, controller, setProgress, clearWorking, room };
+	}
+
+	it("keeps terminal progress active across an idle state frame with isCompacting: true, then clears on isCompacting: false", async () => {
+		const { controller, setProgress, room } = await realControllerRoom();
+
+		sendEvents(room, compactionStart);
+		await room.barrier();
+		await drained(controller);
+		expect(setProgress).toHaveBeenLastCalledWith(true);
+
+		room.send({ t: "state", state: { ...welcomeState, isStreaming: false, isCompacting: true } } as CollabFrame);
+		await room.barrier();
+		await drained(controller);
+		expect(setProgress).not.toHaveBeenLastCalledWith(false);
+
+		room.send({ t: "state", state: { ...welcomeState, isStreaming: false, isCompacting: false } } as CollabFrame);
+		await room.barrier();
+		await drained(controller);
+		expect(setProgress).toHaveBeenLastCalledWith(false);
+	});
+
+	it("leaves active compaction progress and working row intact when an older host omits compaction flags", async () => {
+		const { controller, setProgress, clearWorking, room } = await realControllerRoom();
+		clearWorking.mockClear();
+
+		sendEvents(room, compactionStart);
+		await room.barrier();
+		await drained(controller);
+		expect(setProgress).toHaveBeenLastCalledWith(true);
+
+		room.send({ t: "state", state: { ...welcomeState, isStreaming: false } } as CollabFrame);
+		await room.barrier();
+		await drained(controller);
+		expect(setProgress).not.toHaveBeenLastCalledWith(false);
+		expect(clearWorking).toHaveBeenCalledWith("turn");
+		expect(clearWorking).not.toHaveBeenCalledWith("compaction");
+	});
+
+	it("clears stale compaction progress on an idle welcome from an older host that omits compaction flags", async () => {
+		const { controller, setProgress, room } = await realControllerRoom();
+
+		sendEvents(room, compactionStart);
+		await room.barrier();
+		await drained(controller);
+		expect(setProgress).toHaveBeenLastCalledWith(true);
+
+		room.sendWelcome();
+		await room.barrier();
+		await drained(controller);
+		expect(setProgress).toHaveBeenLastCalledWith(false);
+	});
+
+	it("resets terminal progress and run status to idle when leaving a room during idle compaction", async () => {
+		const report = spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { controller, setProgress, room } = await realControllerRoom();
+
+		sendEvents(room, compactionStart);
+		await room.barrier();
+		await drained(controller);
+		expect(setProgress).toHaveBeenLastCalledWith(true);
+
+		await room.guest.leave("done");
+		await drained(controller);
+		expect(setProgress).toHaveBeenLastCalledWith(false);
+		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+	});
+
+	it("resets run status to idle when leaving a room after a settled done turn", async () => {
+		const report = spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const { controller, room } = await realControllerRoom();
+
+		sendEvents(room, { type: "agent_start" }, { type: "agent_end", messages: [assistantMessage("all good")] });
+		await room.barrier();
+		await drained(controller);
+		expect(report).toHaveBeenLastCalledWith({ state: "done" });
+
+		await room.guest.leave("done");
+		await drained(controller);
+		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+	});
+});
+
 function messageText(message: AgentMessage): string {
 	if (message.role !== "assistant") return "";
 	return message.content.map(block => (block.type === "text" ? block.text : "")).join("");

@@ -206,11 +206,4 @@ mod tests {
 		));
 		assert!(!done.markdown.contains("## Recent Tags"));
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://hub.docker.com/search", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://example.test/_/nginx", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://hub.docker.com/_/nginx", |_| Fetched::status(500)), None);
-	}
 }

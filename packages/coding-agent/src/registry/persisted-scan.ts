@@ -1,16 +1,26 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { ConcatSink, tryParseJson } from "@oh-my-pi/pi-utils";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { resolveExplicitModelRole } from "../config/model-resolver";
+import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { assistantTurnProducedOutput, usageContextTokens } from "../session/messages";
 import { modelRoleOf } from "../session/session-entries";
-import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
-import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
+import { sessionIdFromContent } from "../session/session-header-id";
+import { loadEntriesFromFile, readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
+import {
+	customSessionStorage,
+	directChildKeyName,
+	type SessionStorage,
+	type SessionStorageStat,
+} from "../session/session-storage";
+import { isSubSessionTranscriptName } from "../session/sub-sessions";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
 import { persistedVibeChildIds } from "../vibe/lifecycle";
 import {
+	agentTranscriptStorage,
 	type AgentHistorySummary,
 	type AgentMetricsSummary,
 	type AgentRef,
@@ -51,12 +61,51 @@ interface PersistedTranscript {
 /** Size and mtime of a transcript when a ref's history was last read from it; an unchanged transcript is not read again. */
 const historyStamps = new WeakMap<AgentRef, string>();
 
-async function transcriptStamp(sessionFile: string): Promise<string | undefined> {
+async function transcriptStamp(sessionFile: string, storage?: SessionStorage): Promise<string | undefined> {
 	try {
-		const stat = await fs.promises.stat(sessionFile);
+		const stat = storage ? storage.statSync(sessionFile) : await fs.promises.stat(sessionFile);
 		return `${stat.size}:${stat.mtimeMs}`;
 	} catch (error) {
 		// A vanished transcript reads as empty history, as before.
+		if (isFilesystemError(error)) throw error;
+		return undefined;
+	}
+}
+
+async function visitPersistedRecords(
+	sessionFile: string,
+	visit: (entry: unknown) => void | boolean,
+	options: { shouldContinue?: () => boolean; maxRecords?: number },
+	storage?: SessionStorage,
+): Promise<void> {
+	if (!storage) {
+		await visitEntriesFromFileStream(sessionFile, visit, options);
+		return;
+	}
+	let records = 0;
+	const maxRecords = options.maxRecords ?? Infinity;
+	if (storage.scanLines) {
+		await storage.scanLines(sessionFile, line => {
+			if (options.shouldContinue?.() === false || records >= maxRecords) return true;
+			const entry = tryParseJson(line);
+			// A fixed title slot or blank line is not a transcript record.
+			if (entry == null) return false;
+			records++;
+			return visit(entry) === false || records >= maxRecords;
+		});
+	} else {
+		for (const entry of await loadEntriesFromFile(sessionFile, storage)) {
+			if (options.shouldContinue?.() === false || records++ >= maxRecords || visit(entry) === false) break;
+		}
+	}
+}
+
+async function readPersistedHeaderId(sessionFile: string, storage?: SessionStorage): Promise<string | undefined> {
+	if (!storage) return readSessionHeaderId(sessionFile);
+	try {
+		const [prefix] = await storage.readTextSlices(sessionFile, 1024 * 1024, 0);
+		return sessionIdFromContent(prefix);
+	} catch (error) {
 		if (isFilesystemError(error)) throw error;
 		return undefined;
 	}
@@ -165,6 +214,7 @@ function isFilesystemError(error: unknown): boolean {
 async function readPersistedAgentHistory(
 	transcript: PersistedTranscript,
 	shouldContinue: () => boolean,
+	storage?: SessionStorage,
 ): Promise<AgentHistorySummary> {
 	const parents = new Map<string, string | undefined>();
 	const assistantById = new Map<string, AssistantMetrics>();
@@ -177,7 +227,7 @@ async function readPersistedAgentHistory(
 	const directAiu: AiuTotals = { nano: 0, unknownCalls: 0 };
 	// Direct cost and credits mirror lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
 	try {
-		await visitEntriesFromFileStream(
+		await visitPersistedRecords(
 			transcript.sessionFile,
 			entry => {
 				const record = recordOf(entry);
@@ -234,6 +284,7 @@ async function readPersistedAgentHistory(
 					? MAX_ADVISOR_HISTORY_LINES
 					: undefined,
 			},
+			storage,
 		);
 	} catch (error) {
 		// Malformed and truncated records are skipped in-band; a vanished file
@@ -338,6 +389,7 @@ function nestedPatchFilesFor(dir: string, transcriptName: string, entries: reado
 async function readPersistedAgentMetadata(
 	sessionFile: string,
 	nestedPatchPaths: readonly string[] = [],
+	storage?: SessionStorage,
 ): Promise<PersistedAgentMetadata> {
 	// Settle immediately instead of leaving a rejecting promise pending while
 	// the transcript stream runs: a stat fault (EACCES/EMFILE/EIO) must not
@@ -346,14 +398,18 @@ async function readPersistedAgentMetadata(
 	// by readdir can vanish before its metadata is read); the fault is captured
 	// and rethrown only after the stream has settled, so the roster latch drops
 	// and the next call retries.
-	const stat: Promise<{ file?: fs.Stats; error?: unknown }> = fs.promises.stat(sessionFile).then(
-		file => ({ file }),
-		error => (isFilesystemError(error) ? { error } : { file: undefined }),
-	);
+	const stat: Promise<{ file?: SessionStorageStat & { birthtimeMs?: number }; error?: unknown }> = Promise.resolve()
+		.then(() => (storage ? storage.statSync(sessionFile) : fs.promises.stat(sessionFile)))
+		.then(
+			file => ({ file }),
+			error => (isFilesystemError(error) ? { error } : { file: undefined }),
+		);
 	const artifactBase = sessionFile.slice(0, -".jsonl".length);
 	const outputPath = `${artifactBase}.md`;
 	const patchPath = `${artifactBase}.patch`;
-	const artifactFiles = Promise.all([Bun.file(outputPath).exists(), Bun.file(patchPath).exists()]);
+	const artifactFiles = storage
+		? [false, false]
+		: Promise.all([Bun.file(outputPath).exists(), Bun.file(patchPath).exists()]);
 	let createdAt: number | undefined;
 	let activity: string | undefined;
 	let history: AgentHistorySummary = {};
@@ -361,7 +417,7 @@ async function readPersistedAgentMetadata(
 	let hasConversation = false;
 	let ranElsewhere = false;
 	try {
-		await visitEntriesFromFileStream(
+		await visitPersistedRecords(
 			sessionFile,
 			entry => {
 				const record = recordOf(entry);
@@ -407,6 +463,7 @@ async function readPersistedAgentMetadata(
 				return false;
 			},
 			{ maxRecords: MAX_METADATA_LINES },
+			storage,
 		);
 	} catch (error) {
 		// Malformed and truncated records are skipped in-band by the stream
@@ -437,21 +494,197 @@ async function readPersistedAgentMetadata(
 	};
 }
 
-async function readPersistedVibeChildIds(sessionFile: string, shouldContinue: () => boolean): Promise<Set<string>> {
+async function readStoredVibeChildIds(
+	sessionFile: string,
+	shouldContinue: () => boolean,
+	storage: SessionStorage,
+): Promise<Set<string>> {
 	const ids = new Set<string>();
 	try {
-		await visitEntriesFromFileStream(
+		await visitPersistedRecords(
 			sessionFile,
 			entry => {
 				for (const id of persistedVibeChildIds([entry])) ids.add(id);
 			},
 			{ shouldContinue },
+			storage,
 		);
 		return ids;
 	} catch (error) {
 		if (isFilesystemError(error)) throw error;
 		return new Set();
 	}
+}
+
+/** Bytes per positional read of a root transcript while indexing its Vibe children. */
+const VIBE_INDEX_READ_BYTES = 1024 * 1024;
+/** Bytes before an index's offset that must still be there for the indexed prefix to count as unchanged. */
+const VIBE_INDEX_BOUNDARY_BYTES = 64;
+/** Root transcripts whose Vibe children stay indexed; the least recently scanned are forgotten first. */
+const MAX_VIBE_CHILD_INDEXES = 32;
+const LF = new Uint8Array([0x0a]);
+/** Bytes parsed at once after a malformed record, doubled while the records after it keep parsing. */
+const VIBE_INDEX_RECOVERY_WINDOW = 64 * 1024;
+
+/**
+ * Vibe child ids recorded in the first `offset` bytes of one root transcript. Apart from the title
+ * slot on its first line, the session writer changes a file in place only by appending (and by
+ * truncating a failed append), and replaces it by rename; so while the file keeps its identity, is at
+ * least `offset` long and still ends that prefix with `boundary`, only the bytes past `offset` can hold
+ * new spawn records.
+ */
+interface VibeChildIndex {
+	dev: bigint;
+	ino: bigint;
+	/** Bytes indexed, always just past a whole record. */
+	offset: number;
+	/** The bytes just before `offset`. */
+	boundary: Buffer;
+	ids: ReadonlySet<string>;
+}
+
+/** One scan's Vibe child ids, and the index the next scan extends. */
+interface VibeChildScan {
+	index: VibeChildIndex | undefined;
+	/** The index's ids, plus any named by a final record not yet ended by a newline. */
+	ids: ReadonlySet<string>;
+}
+
+/** Each root transcript's index after its latest scan; a scan extends the one before it, so concurrent scans take turns. */
+const vibeChildIndexes = new Map<string, Promise<VibeChildIndex | undefined>>();
+
+/**
+ * Add the Vibe children named by the records in `bytes`, parsed and skipped as the session stream
+ * visitor does, and return how many bytes were consumed: a record still unfinished at the end stays
+ * unread.
+ */
+function collectVibeChildIds(bytes: Uint8Array, ids: Set<string>): number {
+	let consumed = 0;
+	// `parseChunk` costs time in its whole input even when it stops at the first bad line, so after a
+	// malformed record each parse gets a newline-cut window, not the rest of the buffer.
+	let window = Number.POSITIVE_INFINITY;
+	while (consumed < bytes.length) {
+		let input = bytes.subarray(consumed);
+		if (window < input.length) {
+			const cut = input.indexOf(0x0a, window - 1);
+			if (cut !== -1) input = input.subarray(0, cut + 1);
+		}
+		const partial = consumed + input.length < bytes.length;
+		const { values, error, read, done } = Bun.JSONL.parseChunk(input);
+		for (const id of persistedVibeChildIds(values)) ids.add(id);
+		if (error) {
+			// A malformed record is skipped through the next newline.
+			const newline = input.indexOf(0x0a, read);
+			if (newline === -1) break;
+			consumed += newline + 1;
+			window = VIBE_INDEX_RECOVERY_WINDOW;
+			continue;
+		}
+		if (read === 0) {
+			// A record longer than the window: widen it. Otherwise the record is unfinished.
+			if (!partial) break;
+			window *= 2;
+			continue;
+		}
+		consumed += done ? input.length : read;
+		if (partial) window *= 2;
+	}
+	return consumed;
+}
+
+/** The last {@link VIBE_INDEX_BOUNDARY_BYTES} of `before` followed by `bytes`, copied out of the read buffer. */
+function boundaryAfter(before: Buffer, bytes: Uint8Array): Buffer {
+	if (bytes.length >= VIBE_INDEX_BOUNDARY_BYTES) return Buffer.from(bytes.subarray(-VIBE_INDEX_BOUNDARY_BYTES));
+	return Buffer.concat([before, bytes]).subarray(-VIBE_INDEX_BOUNDARY_BYTES);
+}
+
+/**
+ * `previous` extended with the records appended to `sessionFile` since, or the whole file indexed
+ * afresh once it no longer starts with what `previous` indexed. A stopped scan leaves `previous` as
+ * it was.
+ */
+async function indexVibeChildIds(
+	sessionFile: string,
+	previous: VibeChildIndex | undefined,
+	shouldContinue: () => boolean,
+): Promise<VibeChildScan> {
+	let handle: fs.promises.FileHandle;
+	try {
+		handle = await fs.promises.open(sessionFile, "r");
+	} catch (error) {
+		if (isFilesystemError(error)) throw error;
+		return { index: undefined, ids: new Set() };
+	}
+	try {
+		const stat = await handle.stat({ bigint: true });
+		const size = Number(stat.size);
+		let base = previous;
+		if (base && (base.dev !== stat.dev || base.ino !== stat.ino || size < base.offset)) base = undefined;
+		if (base && base.boundary.length > 0) {
+			const boundary = Buffer.allocUnsafe(base.boundary.length);
+			const { bytesRead } = await handle.read(boundary, 0, boundary.length, base.offset - boundary.length);
+			if (bytesRead !== boundary.length || !boundary.equals(base.boundary)) base = undefined;
+		}
+		if (base?.offset === size) return { index: base, ids: base.ids };
+		const ids = new Set(base?.ids);
+		let offset = base?.offset ?? 0;
+		let boundary = base?.boundary ?? Buffer.alloc(0);
+		let position = offset;
+		// Bytes read past `offset` that are not a whole record yet.
+		const sink = new ConcatSink();
+		const chunk = Buffer.allocUnsafe(VIBE_INDEX_READ_BYTES);
+		while (position < size) {
+			if (!shouldContinue()) return { index: previous, ids: previous?.ids ?? new Set() };
+			const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - position), position);
+			if (bytesRead === 0) break;
+			position += bytesRead;
+			const bytes = chunk.subarray(0, bytesRead);
+			sink.append(bytes);
+			// Only newline-ended bytes are parsed, and only once a read ends a line: an unfinished record
+			// is not re-parsed on every read.
+			if (bytes.lastIndexOf(0x0a) === -1) continue;
+			const pending = sink.flush()!;
+			const consumed = collectVibeChildIds(pending.subarray(0, pending.lastIndexOf(0x0a) + 1), ids);
+			if (consumed === 0) continue;
+			boundary = boundaryAfter(boundary, pending.subarray(0, consumed));
+			offset += consumed;
+			sink.consume(consumed);
+		}
+		const index = { dev: stat.dev, ino: stat.ino, offset, boundary, ids };
+		const rest = sink.flush();
+		if (!rest) return { index, ids };
+		// The stream visitor also reads a final record that has no newline yet. It counts for this scan; the
+		// index stops before it, so the next scan reads it again once it is complete or gone.
+		const scanIds = new Set(ids);
+		collectVibeChildIds(Buffer.concat([rest, LF]), scanIds);
+		return { index, ids: scanIds };
+	} finally {
+		await handle.close();
+	}
+}
+
+/** Vibe child ids the root transcript's spawn records name, reading only what it appended since the last scan. */
+async function readPersistedVibeChildIds(
+	sessionFile: string,
+	shouldContinue: () => boolean,
+): Promise<ReadonlySet<string>> {
+	const key = path.resolve(sessionFile);
+	const previous = vibeChildIndexes.get(key);
+	const next = (async () => indexVibeChildIds(key, await previous, shouldContinue))();
+	// Re-inserted as the most recent. A failed read is rethrown to this scan and leaves the file to be indexed afresh.
+	vibeChildIndexes.delete(key);
+	vibeChildIndexes.set(
+		key,
+		next.then(
+			scan => scan.index,
+			() => undefined,
+		),
+	);
+	for (const oldest of vibeChildIndexes.keys()) {
+		if (vibeChildIndexes.size <= MAX_VIBE_CHILD_INDEXES) break;
+		vibeChildIndexes.delete(oldest);
+	}
+	return (await next).ids;
 }
 
 export async function scanPersistedSubagents(
@@ -461,14 +694,18 @@ export async function scanPersistedSubagents(
 ): Promise<void> {
 	const shouldContinue = options.shouldContinue ?? (() => true);
 	const hydrateHistory = options.hydrateHistory ?? true;
+	const storage = customSessionStorage(options.storage);
 	if (!shouldContinue()) return;
-	// The main transcript can be large: read it once, and only for a transcript the registry does not hold yet.
-	let vibeOwnedIds: Promise<Set<string>> | undefined;
-	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue));
+	// The main transcript can be large: index it at most once per scan, and only for a transcript the registry does not hold yet.
+	let vibeOwnedIds: Promise<ReadonlySet<string>> | undefined;
+	const vibeOwned = () =>
+		(vibeOwnedIds ??= storage
+			? readStoredVibeChildIds(sessionFile, shouldContinue, storage)
+			: readPersistedVibeChildIds(sessionFile, shouldContinue));
 	const root = sessionFile.slice(0, -6);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
 	let rootSessionId: Promise<string | undefined> | undefined;
-	const readRootSessionId = () => (rootSessionId ??= readSessionHeaderId(sessionFile));
+	const readRootSessionId = () => (rootSessionId ??= readPersistedHeaderId(sessionFile, storage));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
 		registry,
@@ -479,6 +716,7 @@ export async function scanPersistedSubagents(
 		transcripts,
 		shouldContinue,
 		sessionFile,
+		storage,
 		options.owned,
 		options.onCopiedRef,
 	);
@@ -491,11 +729,12 @@ export async function scanPersistedSubagents(
 			const transcript = transcripts[index];
 			if (!transcript) return;
 			const ref = registry.get(transcript.id);
-			if (!ref || ref.sessionFile !== transcript.sessionFile) continue;
-			const stamp = await transcriptStamp(transcript.sessionFile);
+			if (!ref || ref.sessionFile !== transcript.sessionFile || agentTranscriptStorage(ref) !== storage) continue;
+			const stamp = await transcriptStamp(transcript.sessionFile, storage);
 			if (stamp !== undefined && historyStamps.get(ref) === stamp) continue;
-			const history = await readPersistedAgentHistory(transcript, shouldContinue);
+			const history = await readPersistedAgentHistory(transcript, shouldContinue, storage);
 			if (!shouldContinue()) return;
+			if (registry.get(transcript.id) !== ref) continue;
 			if (registry.setHistory(transcript.id, history, transcript.sessionFile) && stamp !== undefined) {
 				historyStamps.set(ref, stamp);
 			}
@@ -513,13 +752,16 @@ async function registerPersistedSubagentsFromDir(
 	transcripts: PersistedTranscript[],
 	shouldContinue: () => boolean,
 	rootSessionFile: string,
+	storage: SessionStorage | undefined,
 	owned?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
 ): Promise<void> {
 	if (!shouldContinue()) return;
-	let entries: fs.Dirent[];
+	let entries: readonly (fs.Dirent | string)[];
 	try {
-		entries = await fs.promises.readdir(dir, { withFileTypes: true });
+		entries = storage
+			? storage.listFilesSync(dir, "*.jsonl")
+			: await fs.promises.readdir(dir, { withFileTypes: true });
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "ENOENT" || code === "ENOTDIR") return;
@@ -528,8 +770,9 @@ async function registerPersistedSubagentsFromDir(
 	if (!shouldContinue()) return;
 	const childDirectories = new Set<string>();
 	for (const entry of entries) {
-		if (entry.isDirectory()) childDirectories.add(entry.name);
+		if (typeof entry !== "string" && entry.isDirectory()) childDirectories.add(entry.name);
 	}
+	const resolvedDir = storage ? path.resolve(dir) : dir;
 	let entriesSinceYield = 0;
 	for (const entry of entries) {
 		if (!shouldContinue()) return;
@@ -538,25 +781,29 @@ async function registerPersistedSubagentsFromDir(
 			await Bun.sleep(0);
 		}
 		if (!shouldContinue()) return;
-		if (!entry.isFile() || !entry.name.endsWith(".jsonl") || entry.name.includes(".bak")) continue;
-		const sessionFile = path.join(dir, entry.name);
+		const name =
+			typeof entry === "string" ? directChildKeyName(resolvedDir, entry) : entry.isFile() ? entry.name : undefined;
+		if (!name || !isSubSessionTranscriptName(name, { includeAdvisors: true })) continue;
+		const sessionFile = typeof entry === "string" ? entry : path.join(dir, name);
 		// The advisor transcript is observability-only: register it as a non-peer
 		// `advisor` kind under its owning session so the Hub can show its read-only
 		// transcript, but it never joins agent-facing rosters and is not revivable.
-		if (isAdvisorTranscriptName(entry.name)) {
+		if (isAdvisorTranscriptName(name)) {
 			const owner = parentId ?? MAIN_AGENT_ID;
 			// `__advisor.jsonl` → the default advisor (no slug); `__advisor.<slug>.jsonl`
 			// → a named advisor, keyed and labeled by its slug.
-			const slug =
-				entry.name === ADVISOR_TRANSCRIPT_FILENAME ? "" : entry.name.slice("__advisor.".length, -".jsonl".length);
+			const slug = name === ADVISOR_TRANSCRIPT_FILENAME ? "" : name.slice("__advisor.".length, -".jsonl".length);
 			const advisorId = slug ? `${owner}/advisor:${slug}` : `${owner}/advisor`;
 			const displayName = slug ? `advisor:${slug}` : "advisor";
 			const existing = registry.get(advisorId);
 			// Never clobber a non-advisor ref that happens to share this id (a freak
 			// user task literally named `<owner>/advisor`): leave it, skip the advisor.
 			if (existing && existing.kind !== "advisor") continue;
-			if (existing?.sessionFile !== sessionFile) {
-				const [metadata, rootId] = await Promise.all([readPersistedAgentMetadata(sessionFile), rootSessionId()]);
+			if (!existing || existing.sessionFile !== sessionFile || agentTranscriptStorage(existing) !== storage) {
+				const [metadata, rootId] = await Promise.all([
+					readPersistedAgentMetadata(sessionFile, [], storage),
+					rootSessionId(),
+				]);
 				if (!shouldContinue()) return;
 				// The id is reused across `/new`; refresh it to the current session's file.
 				if (existing) registry.unregister(advisorId);
@@ -567,6 +814,7 @@ async function registerPersistedSubagentsFromDir(
 					parentId: owner,
 					session: null,
 					sessionFile,
+					sessionStorage: storage,
 					activity: metadata.activity,
 					createdAt: metadata.createdAt,
 					lastActivity: metadata.lastActivity,
@@ -591,13 +839,17 @@ async function registerPersistedSubagentsFromDir(
 			}
 			continue;
 		}
-		const id = entry.name.slice(0, -6);
+		const id = name.slice(0, -6);
 		const existing = registry.get(id);
-		if (existing?.sessionFile !== sessionFile && (await vibeOwned()).has(id)) continue;
+		const sameStorage = !!existing && agentTranscriptStorage(existing) === storage;
+		if ((!sameStorage || existing?.sessionFile !== sessionFile) && (await vibeOwned()).has(id)) continue;
 		let tombstoned = false;
 		try {
-			await fs.promises.access(getAgentTombstonePath(sessionFile));
-			tombstoned = true;
+			if (storage) tombstoned = await storage.exists(getAgentTombstonePath(sessionFile));
+			else {
+				await fs.promises.access(getAgentTombstonePath(sessionFile));
+				tombstoned = true;
+			}
 		} catch (error) {
 			// A missing tombstone is the normal case. Any other fault (EACCES/
 			// EMFILE/EIO) is transient: surface it so the roster latch drops and
@@ -611,7 +863,7 @@ async function registerPersistedSubagentsFromDir(
 			existing.status === "parked" &&
 			existing.session === null &&
 			typeof existing.sessionFile === "string" &&
-			!sessionFileBelongsToRoot(existing.sessionFile, rootSessionFile);
+			(!sameStorage || !sessionFileBelongsToRoot(existing.sessionFile, rootSessionFile));
 		if (existing && !replaceable) {
 			// A fork or rewind can copy a running, idle or killed transcript without
 			// detaching its source ref (a killed one revived after the copy runs again
@@ -619,21 +871,22 @@ async function registerPersistedSubagentsFromDir(
 			// separately created same-id agent does not. Report only proven copies,
 			// and never replace the live owner.
 			if (
+				sameStorage &&
 				existing.kind === "sub" &&
 				existing.sessionFile !== null &&
 				existing.sessionFile !== sessionFile &&
 				existing.status !== "parked"
 			) {
 				const [sourceHeaderId, copiedHeaderId] = await Promise.all([
-					readSessionHeaderId(existing.sessionFile),
-					readSessionHeaderId(sessionFile),
+					readPersistedHeaderId(existing.sessionFile, storage),
+					readPersistedHeaderId(sessionFile, storage),
 				]);
 				if (!shouldContinue()) return;
 				if (sourceHeaderId !== undefined && sourceHeaderId === copiedHeaderId && registry.get(id) === existing) {
 					onCopiedRef?.(existing);
 				}
 			}
-			if (existing.sessionFile === sessionFile) {
+			if (sameStorage && existing.sessionFile === sessionFile) {
 				// A fork that copied this tree moved the live ref onto its own id; its transcript still names this root.
 				const rootId = await rootSessionId();
 				if (!shouldContinue()) return;
@@ -651,7 +904,11 @@ async function registerPersistedSubagentsFromDir(
 		} else {
 			const expected = existing ?? null;
 			const [metadata, rootId] = await Promise.all([
-				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, entry.name, entries)),
+				readPersistedAgentMetadata(
+					sessionFile,
+					storage ? [] : nestedPatchFilesFor(dir, name, entries as readonly fs.Dirent[]),
+					storage,
+				),
 				rootSessionId(),
 			]);
 			if (!shouldContinue()) return;
@@ -673,6 +930,7 @@ async function registerPersistedSubagentsFromDir(
 					parentId: parentId ?? MAIN_AGENT_ID,
 					session: null,
 					sessionFile,
+					sessionStorage: storage,
 					activity: metadata.activity,
 					createdAt: metadata.createdAt,
 					lastActivity: metadata.lastActivity,
@@ -695,16 +953,17 @@ async function registerPersistedSubagentsFromDir(
 		}
 		// A transcript stem is not proof of a child directory: "." and ".."
 		// revisit ancestors, and symlinks can point back into the same tree.
-		if (childDirectories.has(id)) {
+		if (storage ? id && id !== "." && id !== ".." : childDirectories.has(id)) {
 			await registerPersistedSubagentsFromDir(
 				registry,
-				path.join(dir, id),
+				sessionFile.slice(0, -6),
 				id,
 				vibeOwned,
 				rootSessionId,
 				transcripts,
 				shouldContinue,
 				rootSessionFile,
+				storage,
 				owned,
 				onCopiedRef,
 			);

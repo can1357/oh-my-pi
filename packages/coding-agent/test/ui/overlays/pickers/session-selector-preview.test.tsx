@@ -81,13 +81,13 @@ describe("session picker for Tern", () => {
 		}
 	});
 
-	test("the placeholder names the project folder, but not under a heading of its own", () => {
+	test("the placeholder names the project folder, under an import picker's heading too", () => {
 		const named = mount({ projectName: "work" });
 		const titled = mount({ projectName: "work", title: "Import Codex Session" });
 		const bare = mount({});
 		try {
 			expect(named.picker().p?.placeholder).toBe("Search sessions in work…");
-			expect(titled.picker().p?.placeholder).toBe("Search sessions…");
+			expect(titled.picker().p?.placeholder).toBe("Search sessions in work…");
 			expect(bare.picker().p?.placeholder).toBe("Search sessions…");
 		} finally {
 			named.dispose();

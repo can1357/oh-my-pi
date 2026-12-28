@@ -15,15 +15,18 @@ import type { AdvisorMessageDetails } from "../../advisor";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../atoms";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "../../collab/protocol";
 import type { MessageRenderer } from "../../extensibility/extensions/render-types";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
 import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
+	BTW_INJECT_MESSAGE_TYPE,
 	type SkillPromptDetails,
 	TAN_RESULT_MESSAGE_TYPE,
 	type TanResultDetails,
 } from "../../session/messages";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../../session/compaction/labels";
 import type { LateDiagnosticsFile } from "../../session/transcript/late-diagnostics-message";
 import {
 	ASYNC_NOTIFY_MESSAGE_TYPE,
@@ -33,6 +36,7 @@ import {
 import { imageContent, textContent } from "../../session/transcript/transcript-entry";
 import { extensionTheme, isCompactOutput, renderExtension } from "../../ui/extensions/render-output";
 import { CollabPrompt } from "../../ui/transcript/figures/collab";
+import { BtwToMain, shownInAsideCard } from "../../ui/transcript/btw-aside";
 import { AdvisorMessage } from "../../ui/transcript/messages/advisor-message";
 import {
 	AsyncNotify,
@@ -46,6 +50,7 @@ import {
 import { FileMentions } from "../../ui/transcript/messages/file-mention";
 import { CustomMessageBlock, type FrameRenderer, HookMessageBlock } from "../../ui/transcript/messages/frame";
 import { LateDiagnostics } from "../../ui/transcript/messages/late-diagnostics";
+import { IdleCompactionMarker } from "../../ui/transcript/messages/markers";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
 import { TangentDispatch, TangentResult } from "../../ui/transcript/messages/notices";
 import { SkillMessage } from "../../ui/transcript/messages/skill-message";
@@ -56,6 +61,7 @@ import {
 } from "../../ui/transcript/messages/summaries";
 import { type SentPrompt, UserMessage } from "../../ui/transcript/messages/user-message";
 import { FleetReceipt, FleetSent } from "../../ui/fleet/thread";
+import type { TangentView } from "../../ui/fleet/tangent";
 import {
 	FLEET_RECEIPT_MESSAGE_TYPE,
 	FLEET_SENT_MESSAGE_TYPE,
@@ -80,6 +86,8 @@ export interface MessageFaceEnv {
 	onRenderError(customType: string, error: unknown): void;
 	/** Files of a prompt's attached images (chips and thumbnails open them). */
 	imageLinks(message: AgentMessage, images: readonly ImageContent[]): (string | undefined)[] | undefined;
+	/** File of a prompt's attached recording, from its stored source (the session's `local://` copy). */
+	audioFile(sourcePath: string): string | undefined;
 	/** Whether a prompt's attached images show as pictures (`terminal.showImages`); shown when absent. */
 	readonly showImages?: Accessor<boolean>;
 	/** SKILL.md of a skill chip. */
@@ -96,6 +104,10 @@ export interface MessageFaceEnv {
 	onUserAction(act: string, prompt: SentPrompt): void;
 	/** The session's fleet: a prompt's agent chips show their state and open their thread. */
 	readonly fleet?: FleetView;
+	/** The session's tangents: a tangent's card rings while the composer talks to it, and acts on it. */
+	readonly tangents?: TangentView;
+	/** The current view's local obfuscator, when available: names the secrets a message holds placeholders of. */
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 }
 
 /** A message's face and how the transcript mounts it. */
@@ -106,6 +118,8 @@ export interface MessageFace {
 	readonly presented?: CustomOrHookMessage;
 	/** Packs against compact neighbours (an extension renderer's one-row output). */
 	readonly compact?: Accessor<boolean>;
+	/** Verify the mount-time inputs not carried by the message itself. */
+	readonly matches?: (options?: MessageFaceOptions) => boolean;
 	/** A prompt bubble's reaction: the next reply's opening emoji lands here. */
 	readonly reaction?: Signal<string | undefined>;
 }
@@ -127,11 +141,15 @@ export function messageFace(
 			return message.display ? customFace(message, env, options) : undefined;
 		case "compactionSummary":
 			return {
-				face: () => <CompactionSummaryBlock message={message} expanded={env.expanded} />,
+				face: () => (
+					<CompactionSummaryBlock message={message} expanded={env.expanded} obfuscator={env.obfuscator} />
+				),
 			};
 		case "branchSummary":
 			return {
-				face: () => <BranchSummaryBlock summary={message.summary} expanded={env.expanded} />,
+				face: () => (
+					<BranchSummaryBlock summary={message.summary} expanded={env.expanded} obfuscator={env.obfuscator} />
+				),
 			};
 		case "fileMention":
 			return message.files.length > 0
@@ -163,6 +181,7 @@ function customFace(
 					{...(frameRenderer ? { renderer: frameRenderer } : {})}
 				/>
 			),
+			matches: () => env.renderer(customType) === renderer,
 			presented: message,
 			...(renderer ? { compact: () => isCompactOutput(output()) } : {}),
 		};
@@ -192,26 +211,42 @@ function customFace(
 	}
 	if (customType === COLLAB_PROMPT_MESSAGE_TYPE) {
 		const prompt = message as CustomMessage<{ from?: string }>;
-		return { face: () => <CollabPrompt message={prompt} /> };
+		return { face: () => <CollabPrompt message={prompt} obfuscator={env.obfuscator} /> };
+	}
+	if (customType === BTW_INJECT_MESSAGE_TYPE) {
+		// Its aside card shows it, through rebuilds during its run too; once a later rebuild dropped the card, it draws here.
+		if (shownInAsideCard(message)) return undefined;
+		const content = message.content;
+		return { face: () => <BtwToMain content={content} obfuscator={env.obfuscator} /> };
 	}
 	if (customType === SKILL_PROMPT_MESSAGE_TYPE) {
 		const skill = message as CustomMessage<SkillPromptDetails>;
-		const imageLinks = options?.imageLinks ?? env.imageLinks(skill, imageContent(skill.content));
+		const images = imageContent(skill.content);
+		const imageLinks = options?.imageLinks ?? env.imageLinks(skill, images);
 		return {
 			face: fold => (
 				<SkillMessage
 					content={skill.content}
 					details={skill.details}
 					imageLinks={imageLinks}
+					magicKeywords={env.magicKeywords}
 					{...(fold ?? { expanded: env.expanded })}
 				/>
 			),
+			matches: next => Bun.deepEquals(imageLinks, next?.imageLinks ?? env.imageLinks(skill, images)),
 			presented: message,
 		};
 	}
 	if (isIrcMessageType(customType)) {
 		return {
-			face: () => <IrcMessageBlock message={message} expanded={env.expanded} visible={env.activityVisible} />,
+			face: () => (
+				<IrcMessageBlock
+					message={message}
+					expanded={env.expanded}
+					visible={env.activityVisible}
+					obfuscator={env.obfuscator}
+				/>
+			),
 		};
 	}
 	if (customType === "advisor") {
@@ -222,10 +257,15 @@ function customFace(
 					details={details}
 					{...(fold ?? { expanded: env.expanded })}
 					collapsedLines={env.advisorCollapsedLines}
+					obfuscator={env.obfuscator}
 				/>
 			),
 			presented: message,
 		};
+	}
+	if (customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE) {
+		const { details } = message;
+		return isIdleCompactionMarkerInfo(details) ? { face: () => <IdleCompactionMarker info={details} /> } : undefined;
 	}
 	if (customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Record<string, unknown>>).details;
@@ -233,10 +273,14 @@ function customFace(
 	}
 	if (customType === TAN_RESULT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Partial<TanResultDetails>>).details;
-		return { face: () => <TangentResult details={details} /> };
+		return { face: () => <TangentResult details={details} tangents={env.tangents} obfuscator={env.obfuscator} /> };
 	}
 	if (customType === "handoff") {
-		return { face: () => <HandoffSummaryBlock content={message.content} expanded={env.expanded} /> };
+		return {
+			face: () => (
+				<HandoffSummaryBlock content={message.content} expanded={env.expanded} obfuscator={env.obfuscator} />
+			),
+		};
 	}
 	if (customType === FLEET_RECEIPT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Receipt>).details;
@@ -255,22 +299,26 @@ function customFace(
 			face: () => (
 				<HookMessageBlock
 					message={message}
+					obfuscator={env.obfuscator}
 					expanded={env.expanded}
 					{...(frameRenderer ? { renderer: frameRenderer } : {})}
 				/>
 			),
 			compact,
+			matches: () => env.renderer(customType) === renderer,
 		};
 	}
 	return {
 		face: () => (
 			<CustomMessageBlock
 				message={message}
+				obfuscator={env.obfuscator}
 				expanded={env.expanded}
 				{...(frameRenderer ? { renderer: frameRenderer } : {})}
 			/>
 		),
 		compact,
+		matches: () => env.renderer(customType) === renderer,
 	};
 }
 
@@ -300,16 +348,39 @@ function promptFace(
 	if (message.parentIrc) {
 		const parentIrc = message.parentIrc;
 		return {
-			face: () => <ParentIrcMessage parentIrc={parentIrc} timestamp={message.timestamp} expanded={env.expanded} />,
+			face: () => (
+				<ParentIrcMessage
+					parentIrc={parentIrc}
+					timestamp={message.timestamp}
+					expanded={env.expanded}
+					obfuscator={env.obfuscator}
+				/>
+			),
 		};
 	}
 	const images = imageContent(message.content);
+	let skillPaths: Map<string, string | undefined> | undefined;
 	const richText =
-		message.richText ?? legacyTextToRichText(textContent(message.content), { skillPath: env.skillPath });
+		message.richText ??
+		legacyTextToRichText(textContent(message.content), {
+			keepMath: true,
+			skillPath(name) {
+				const path = env.skillPath(name);
+				(skillPaths ??= new Map()).set(name, path);
+				return path;
+			},
+		});
 	if (richText.length === 0 && images.length === 0) return undefined;
 	const imageLinks = options?.imageLinks ?? env.imageLinks(message, images);
+	const audioFiles =
+		typeof message.content === "string"
+			? []
+			: message.content.flatMap(block =>
+					block.type === "audio" ? [block.sourcePath ? env.audioFile(block.sourcePath) : undefined] : [],
+				);
 	const reaction = signal<string | undefined>(undefined);
 	const synthetic = message.synthetic ?? false;
+	const liveSteered = message.liveSteered === true;
 	return {
 		face: () => (
 			<UserMessage
@@ -317,9 +388,10 @@ function promptFace(
 					richText,
 					images,
 					...(imageLinks ? { imageLinks } : {}),
+					...(audioFiles.length > 0 ? { audioFiles } : {}),
 					showImages: env.showImages,
 					synthetic,
-					liveSteered: message.liveSteered === true,
+					liveSteered,
 					timestamp: message.timestamp,
 					hour12: env.hour12,
 					reaction,
@@ -339,5 +411,13 @@ function promptFace(
 			/>
 		),
 		reaction,
+		matches(next) {
+			// Provider steering can mark the original prompt object after it was mounted.
+			if (liveSteered !== (message.liveSteered === true)) return false;
+			if (skillPaths) {
+				for (const [name, path] of skillPaths) if (env.skillPath(name) !== path) return false;
+			}
+			return Bun.deepEquals(imageLinks, next?.imageLinks ?? env.imageLinks(message, images));
+		},
 	};
 }

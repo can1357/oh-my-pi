@@ -1062,6 +1062,36 @@ export const cfgComputerMaxHeight = register({
 	},
 });
 
+export const cfgAgentCursorStyle = register({
+	id: "tools.agentCursorStyle",
+	type: "enum",
+	values: ["raster", "umbra"] as const,
+	default: "raster",
+	ui: {
+		tab: "tools",
+		group: "Computer",
+		label: "Agent Cursor Style",
+		description: "Arrow style for computer use and the Chrome relay, independent of the terminal theme",
+		options: [
+			{ value: "raster", label: "Raster", description: "Light arrow with a dark outline" },
+			{ value: "umbra", label: "Umbra", description: "Dark arrow with a light tip and a bright inner edge" },
+		],
+	},
+});
+
+export const cfgComputerAgentCursor = register({
+	id: "computer.agentCursor",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Computer",
+		label: "Computer Agent Cursor",
+		description:
+			"Show a separate animated cursor where the agent points, clicks and drags (never moves your pointer; hidden from screenshots). Applies to the next desktop session",
+	},
+});
+
 export const cfgComputerTakeover = register({
 	id: "computer.takeover",
 	type: "enum",
@@ -1111,7 +1141,7 @@ export const cfgImagesQuestionTimeoutMs = register({
 		group: "Execution",
 		label: "Image Question Timeout",
 		description:
-			"Per-request timeout for the vision-model call behind read's ?q= image questions, in milliseconds. A stalled provider fails fast with a timeout error instead of blocking until manual abort. Set to 0 to disable the timeout.",
+			"Per-request timeout for the model call behind read's ?q= image questions and :transcript, in milliseconds. A stalled provider fails fast with a timeout error instead of blocking until manual abort. Set to 0 to disable the timeout.",
 		options: [
 			{ value: "0", label: "Disabled" },
 			{ value: "60000", label: "1 minute" },
@@ -1132,17 +1162,17 @@ export const cfgImagesQuestionRouting = register({
 		group: "Execution",
 		label: "Image Question Routing",
 		description:
-			"Which model answers read's ?q= image questions. Auto tries the vision role, the default role and the active model, then any available vision model, possibly on another provider. Active only uses the active model and fails if it cannot read images.",
+			"Which model answers read's ?q= image questions and writes its :transcript of a recording. Auto sends images to the vision role, the default role, the active model, then any available vision model, possibly on another provider; recordings go to the active model, else only to a model you set for the vision or default role. Active only uses the active model and fails if it cannot.",
 		options: [
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Vision role, default role, active model, then any vision model.",
+				description: "Images: any available vision model. Recordings: only the active model or one you configured.",
 			},
 			{
 				value: "active",
 				label: "Active Model Only",
-				description: "Never send images to another model or provider.",
+				description: "Never send images or recordings to another model or provider.",
 			},
 		],
 	},
@@ -1286,19 +1316,6 @@ export const cfgAskEnabled = register({
 	},
 });
 
-export const cfgOutEnabled = register({
-	id: "out.enabled",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "tools",
-		group: "Available Tools",
-		label: "Out",
-		description:
-			"Let the agent reply mid-task by writing to out://, shown like a response without ending its turn. Unset: on in the interactive TUI, off in print, RPC, and ACP",
-	},
-});
-
 // Tool execution
 export const cfgToolsIntentTracing = register({
 	id: "tools.intentTracing",
@@ -1347,21 +1364,6 @@ export const cfgToolsMaxTimeout = register({
 	},
 });
 
-// Async jobs. RPC hosts start from the neutral background-job defaults (`protocolDefault`), as do the
-// bash/eval auto-background settings.
-export const cfgAsyncEnabled = register({
-	id: "async.enabled",
-	protocolDefault: ["rpc"],
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "tools",
-		group: "Execution",
-		label: "Async Execution",
-		description: "Enable async bash commands and background task execution",
-	},
-});
-
 export const cfgAsyncMaxJobs = register({
 	id: "async.maxJobs",
 	protocolDefault: ["rpc"],
@@ -1371,7 +1373,7 @@ export const cfgAsyncMaxJobs = register({
 
 // Print mode waits for the run's background jobs by default: each job's async-result wakes the
 // same session, as the TUI does, and `-p` exits once nothing can resume the run. Turning it off
-// makes `-p` single-shot again: it disposes after the last prompt, cancelling running jobs
+// makes `-p` single-shot again: it disposes after the last prompt
 // (issues #10363, #20971).
 export const cfgAsyncPrintWake = register({
 	id: "async.printWake",
@@ -1382,7 +1384,7 @@ export const cfgAsyncPrintWake = register({
 		group: "Execution",
 		label: "Wake Print Mode on Job Results",
 		description:
-			"In print mode (-p, --mode json), keep running after the last prompt while this run's background jobs are active, and start another turn in the same session with each job's result; exits once no job or result is pending. Off: print mode exits after its prompts and cancels running jobs, and slow bash/eval calls are not auto-backgrounded",
+			"In print mode (-p, --mode json), keep running after the last prompt for managed job results and wake the session to handle them. Shell children left running with & do not hold the final answer. Off: print mode exits after its prompts, and slow bash/eval calls stay in the foreground",
 	},
 });
 
@@ -1571,7 +1573,6 @@ export const cfgBuiltinToolGates = combine({
 	ask: cfgAskEnabled,
 	astEdit: cfgAstEditEnabled,
 	astGrep: cfgAstGrepEnabled,
-	async: cfgAsyncEnabled,
 	autolearn: cfgAutolearnEnabled,
 	bash: cfgBashEnabled,
 	checkpoint: cfgCheckpointEnabled,

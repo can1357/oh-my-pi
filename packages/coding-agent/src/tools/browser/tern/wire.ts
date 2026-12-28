@@ -52,6 +52,17 @@ export class TernError extends ToolError {
 	}
 }
 
+/** A navigation ran out of time after its document had committed: the block shows that page, still loading. */
+export class TernPageUnfinishedError extends ToolError {
+	constructor(
+		message: string,
+		/** Address of the committed document. */
+		readonly url: string,
+	) {
+		super(message);
+	}
+}
+
 /** Whether `error` says Tern cannot host a browser at all (auto mode falls back to Chromium). */
 export function isTernUnavailable(error: unknown): error is TernError {
 	return error instanceof TernError && UNAVAILABLE_KINDS[error.kind] === true;
@@ -74,7 +85,7 @@ export type TernChannel = "browser" | "fork" | "stencil";
 
 /** A reply the client understands; a kind it does not know (a newer Tern's) is `other`. */
 export type TernReply =
-	| { type: "welcome"; ops: string[] }
+	| { type: "welcome"; ops: string[]; revision?: number }
 	| { type: TernChannel; id: number; answer: unknown }
 	| { type: "other" };
 
@@ -91,10 +102,14 @@ export function decodeTernReply(payload: Uint8Array, product = "Tern"): TernRepl
 	}
 	if ("welcome" in reply) {
 		const welcome = reply.welcome;
+		if (!welcome || typeof welcome !== "object") return { type: "welcome", ops: [] };
 		const ops =
-			welcome && typeof welcome === "object" && "ops" in welcome && Array.isArray(welcome.ops)
+			"ops" in welcome && Array.isArray(welcome.ops)
 				? welcome.ops.filter((op): op is string => typeof op === "string")
 				: [];
+		if ("revision" in welcome && typeof welcome.revision === "number") {
+			return { type: "welcome", ops, revision: welcome.revision };
+		}
 		return { type: "welcome", ops };
 	}
 	const channel =
@@ -301,6 +316,7 @@ export class TernSocketClient {
 	#connecting: Promise<void> | undefined;
 	#welcomed = false;
 	#ops: ReadonlySet<string> = new Set();
+	#revision = 0;
 	#closed = false;
 	#closeError: TernError | undefined;
 	#nextId = 1;
@@ -328,6 +344,11 @@ export class TernSocketClient {
 	/** Whether the connection is up and welcomed. */
 	get connected(): boolean {
 		return this.#welcomed && !this.#closed;
+	}
+
+	/** Protocol revision advertised by the host; hosts that omit it are revision 0. */
+	get protocolRevision(): number {
+		return this.#revision;
 	}
 
 	/** Whether the welcome listed request kind `op` (an older Tern lists none, yet answers `browser`). */
@@ -494,6 +515,7 @@ export class TernSocketClient {
 			}
 			if (reply.type === "welcome") {
 				this.#ops = new Set(reply.ops);
+				this.#revision = reply.revision ?? 0;
 				this.#welcomed = true;
 				this.#greeting?.resolve();
 			} else if (reply.type !== "other") {

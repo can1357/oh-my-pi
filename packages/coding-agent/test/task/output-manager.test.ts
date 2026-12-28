@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -83,6 +84,18 @@ describe("AgentOutputManager", () => {
 			expect(await mgr.allocate("bob")).toBe("Anna.bob-2");
 			expect(await mgr.allocate("Carol")).toBe("Anna.Carol");
 		});
+	});
+
+	it("reserves remote transcript names when the local artifacts are gone", async () => {
+		using tmp = TempDir.createSync("omp-output-manager-");
+		const storage = new MemorySessionStorage();
+		await storage.writeText(tmp.join("Anna", "anna.Bob.jsonl"), "prior transcript");
+		const manager = new AgentOutputManager(() => tmp.path(), {
+			parentPrefix: "Anna",
+			getSessionFile: () => tmp.join("Anna.jsonl"),
+			sessionStorage: storage,
+		});
+		expect(await manager.allocate("bob")).toBe("Anna.bob-2");
 	});
 
 	it("matches its parent prefix in reserved ids without regard to letter case", async () => {

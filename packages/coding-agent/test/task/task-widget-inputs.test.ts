@@ -63,7 +63,7 @@ describe("task job widget inputs", () => {
 			});
 		});
 		const session = taskSession(
-			{ "async.enabled": true, "task.batch": true },
+			{ "task.batch": true },
 			{
 				getAgentId: () => "Main",
 				getToolCallIntent: (toolCallId: string) =>

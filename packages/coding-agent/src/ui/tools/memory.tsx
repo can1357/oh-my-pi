@@ -219,6 +219,51 @@ export const reflectPresenter: ToolPresenter<QueryArgs> = {
 	},
 };
 
+/** Learn args: the lesson, its source context and scope (a managed skill rides along). */
+export interface LearnArgs {
+	readonly memory?: string;
+	readonly context?: string;
+	readonly scope?: string;
+	readonly skill?: { readonly name?: string };
+}
+
+/** Learn: the lesson as Markdown and its source context muted, so the card opens onto what was stored. */
+function learnView(args: LearnArgs | undefined, outcome: string | undefined, result: boolean): ToolView {
+	const memory = args?.memory?.trim() ?? "";
+	const context = args?.context?.trim() ?? "";
+	const scope = args?.scope === "global" ? "global" : undefined;
+	const skill = args?.skill?.name?.trim();
+	return {
+		label: label("Learn", scope, skill ? `skill ${skill}` : undefined, outcome),
+		preview: { lines: RETAIN_PREVIEW },
+		body:
+			memory || context ? (
+				<col>
+					{memory ? <md role="omp.memory.learn" text={memory} stream={!result} /> : undefined}
+					{context ? <text spans={[{ s: "muted", t: replaceTabs(context) }]} wrap="word" /> : undefined}
+				</col>
+			) : undefined,
+		term: {
+			look: "memory",
+			result,
+			title: "Learn",
+			outcome,
+			items: memory ? [replaceTabs(memory)] : [],
+		} satisfies MemoryTerm,
+	};
+}
+
+export const learnPresenter: ToolPresenter<LearnArgs> = {
+	inline: true,
+	merge: true,
+	call: args => learnView(args, undefined, false),
+	result(result, _state, args) {
+		if (result.isError) return errorView("Learn", result, undefined);
+		return learnView(args, undefined, true);
+	},
+};
+
+registerToolPresenter("learn", learnPresenter);
 registerToolPresenter("retain", retainPresenter);
 registerToolPresenter("recall", recallPresenter);
 registerToolPresenter("reflect", reflectPresenter);

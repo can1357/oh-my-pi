@@ -103,3 +103,14 @@ describe("Gemini 4 Hydrogen xhigh thinking level", () => {
 		expect(config?.thinkingConfig?.thinkingLevel).toBe("xhigh");
 	});
 });
+
+describe("Gemini Helium thinking levels", () => {
+	it.each([
+		[Effort.Minimal, "MINIMAL"],
+		[Effort.XHigh, "xhigh"],
+	] as const)("sends %s as %s on google-generative-ai", async (reasoning, expected) => {
+		const config = await captureGenerationConfig(bundled("google", "gemini-helium"), 512, { reasoning });
+
+		expect(config?.thinkingConfig?.thinkingLevel).toBe(expected);
+	});
+});

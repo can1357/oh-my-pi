@@ -229,7 +229,8 @@ interface TreeNode extends ConversationStep {
  * branches of one session share their entries): where branches part, each split snapped to the user turn it
  * lies in (splits within one turn merge), and where each path ends. Paths ending on the same entry share one
  * leaf. Paths sharing no entry with the first (a fork back to the start, a copy that renumbered its entries) part
- * from it at a split before any prompt. Branches keep the order their paths came in.
+ * from it at a split before any prompt. Where the first path goes on, its branch comes first; elsewhere the largest
+ * branch (the newest of equals) does, the rest keeping the order their paths came in.
  */
 export function buildConversationTree(paths: readonly ConversationPath[]): ConversationNode | undefined {
 	const nodes = new Map<string, TreeNode>();
@@ -292,8 +293,31 @@ export function buildConversationTree(paths: readonly ConversationPath[]): Conve
 			midTurn,
 		};
 	};
-	/** The branches leaving `id`, splits later in the same turn folded in, and a leaf for paths ending at it. */
+	const firstPath = new Set(paths[0]?.steps.map(step => step.id));
+	const sizes = new Map<ConversationNode, number>();
+	/** Rows under and at `node`: its splits and leaves. */
+	const sizeOf = (node: ConversationNode): number => {
+		let size = sizes.get(node);
+		if (size === undefined) {
+			size = node.kind === "leaf" ? 1 : node.children.reduce((sum, child) => sum + sizeOf(child), 1);
+			sizes.set(node, size);
+		}
+		return size;
+	};
+	/**
+	 * The branches leaving `id`, splits later in the same turn folded in, and a leaf for paths ending at it. The
+	 * first path's branch stays first where it passes; elsewhere the largest branch (the newest of equals) goes first,
+	 * so the line that went on, not an abandoned stub beside it, is the one a lane layout continues.
+	 */
 	const branches = (id: string): ConversationNode[] => {
+		const out = parting(id);
+		// Where the first path goes on below `id`, its branch is already first (paths are inserted in order).
+		if (firstPath.has(nodes.get(id)!.children[0]!) || out.length < 2) return out;
+		let main = 0;
+		for (let at = 1; at < out.length; at++) if (sizeOf(out[at]!) >= sizeOf(out[main]!)) main = at;
+		return main === 0 ? out : [out[main]!, ...out.slice(0, main), ...out.slice(main + 1)];
+	};
+	const parting = (id: string): ConversationNode[] => {
 		const node = nodes.get(id)!;
 		const out: ConversationNode[] = [];
 		for (const child of node.children) {

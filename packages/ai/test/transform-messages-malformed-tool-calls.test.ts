@@ -123,6 +123,48 @@ describe("transformMessages drops malformed tool calls", () => {
 		expect(survivors(messages, googleModel).callIds).toEqual(["call_64", "call_65"]);
 	});
 
+	// A Gemini call cut off as `malformed_tool_call` persists as its parse
+	// diagnostic; replayed, Gemini reads it as a call it really made.
+	const unparsed: ToolCall = {
+		type: "toolCall",
+		id: "call_task",
+		name: "task",
+		arguments: { __parseError: "Unterminated string", __rawJson: '{"context":"# Goal' },
+	};
+	const notRun = (id: string) =>
+		toolResultMessage(id, "Tool call was not executed because the provider stream ended with an error", {
+			isError: true,
+		});
+	const failedGeminiTurn = (calls: ToolCall[]) =>
+		assistantMessage([{ type: "thinking", thinking: "Dispatching the edit and the task." }, ...calls], {
+			api: "google-generative-ai",
+			provider: "google",
+			model: "gemini-2.5-pro",
+			stopReason: "error",
+		});
+
+	it("drops a call whose arguments never parsed, with its result, only for Gemini", () => {
+		const messages = [
+			user("go"),
+			failedGeminiTurn([call("call_edit", "edit"), unparsed]),
+			notRun("call_edit"),
+			notRun("call_task"),
+			user("continue"),
+		];
+		const gemini = survivors(messages, googleModel);
+		expect(gemini.callIds).toEqual(["call_edit"]);
+		expect(gemini.results.map(r => r.toolCallId)).toEqual(["call_edit"]);
+		expect(survivors(messages).callIds).toEqual(["call_edit", "call_task"]);
+	});
+
+	it("drops a failed Gemini turn left with only its thinking", () => {
+		const { transformed } = survivors(
+			[user("go"), failedGeminiTurn([unparsed]), notRun("call_task"), user("continue")],
+			googleModel,
+		);
+		expect(transformed.map(m => m.role)).toEqual(["user", "user"]);
+	});
+
 	// PR #3459 review: a tool-call id can repeat across history (composite Responses
 	// ids). Only the malformed occurrence's result may be dropped — whether it has a
 	// result or never got one — so the valid sibling's real output reaches the wire.

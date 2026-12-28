@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as zlib from "node:zlib";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
@@ -13,27 +12,18 @@ import {
 	showProviderIconsFrom,
 	writeProviderIconValue,
 } from "@oh-my-pi/pi-coding-agent/config/provider-icons";
+import { readRgba } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
-/** RGBA at (`x`, `y`) of an unfiltered 8-bit RGBA PNG (what `providerIconPng` writes). */
-function pixelAt(png: Uint8Array, x: number, y: number): number[] {
-	const view = Buffer.from(png);
-	let width = 0;
-	const idat: Buffer[] = [];
-	for (let offset = 8; offset < view.length;) {
-		const length = view.readUInt32BE(offset);
-		const type = view.toString("latin1", offset + 4, offset + 8);
-		const data = view.subarray(offset + 8, offset + 8 + length);
-		if (type === "IHDR") {
-			width = data.readUInt32BE(0);
-			expect([data[8], data[9]]).toEqual([8, 6]);
-		} else if (type === "IDAT") idat.push(data);
-		offset += 12 + length;
-	}
-	const raw = zlib.inflateSync(Buffer.concat(idat));
-	const at = y * (width * 4 + 1) + 1 + x * 4;
-	return [...raw.subarray(at, at + 4)];
+/** RGBA at (`x`, `y`) of a decoded PNG. */
+async function pixelReader(png: Uint8Array): Promise<(x: number, y: number) => number[]> {
+	const image = await readRgba(new Bun.Image(png));
+	if (!image) throw new Error("expected an 8-bit RGB(A) PNG");
+	return (x, y) => {
+		const at = (y * image.width + x) * 4;
+		return [...image.pixels.subarray(at, at + 4)];
+	};
 }
 
 /** A one-entry ICO holding a 2×2 32-bit bitmap: red, clear / green, blue (rows top-down). */
@@ -59,13 +49,13 @@ function bitmapIco(): Uint8Array {
 
 describe("providerIconPng", () => {
 	test("decodes an .ico bitmap entry upright with its alpha", async () => {
-		const png = await providerIconPng(bitmapIco());
+		const pixelAt = await pixelReader(await providerIconPng(bitmapIco()));
 		const dominant = (pixel: number[]) => pixel.slice(0, 3).indexOf(Math.max(...pixel.slice(0, 3)));
-		const topLeft = pixelAt(png, 8, 8);
-		const bottomLeft = pixelAt(png, 8, 56);
-		const bottomRight = pixelAt(png, 56, 56);
+		const topLeft = pixelAt(8, 8);
+		const bottomLeft = pixelAt(8, 56);
+		const bottomRight = pixelAt(56, 56);
 		expect([dominant(topLeft), topLeft[3]]).toEqual([0, 255]);
-		expect(pixelAt(png, 56, 8)[3]).toBe(0);
+		expect(pixelAt(56, 8)[3]).toBe(0);
 		expect([dominant(bottomLeft), bottomLeft[3]]).toEqual([1, 255]);
 		expect([dominant(bottomRight), bottomRight[3]]).toEqual([2, 255]);
 	});
@@ -73,10 +63,10 @@ describe("providerIconPng", () => {
 	test("centers a wide picture on a transparent square", async () => {
 		const red = new Uint8Array(4 * 2 * 3);
 		for (let i = 0; i < red.length; i += 3) red[i] = 255;
-		const png = await providerIconPng(encodeRawPng(red, 4, 2, 3));
-		expect(pixelAt(png, 32, 4)[3]).toBe(0);
-		expect(pixelAt(png, 32, 60)[3]).toBe(0);
-		expect(pixelAt(png, 32, 32)).toEqual([255, 0, 0, 255]);
+		const pixelAt = await pixelReader(await providerIconPng(encodeRawPng(red, 4, 2, 3)));
+		expect(pixelAt(32, 4)[3]).toBe(0);
+		expect(pixelAt(32, 60)[3]).toBe(0);
+		expect(pixelAt(32, 32)).toEqual([255, 0, 0, 255]);
 	});
 });
 

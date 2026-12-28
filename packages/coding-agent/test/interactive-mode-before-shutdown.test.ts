@@ -235,8 +235,11 @@ describe("InteractiveMode pre-quit extension gate", () => {
 		const quitting = h.mode.shutdown();
 		await stopEntered.promise;
 		expect(h.mode.isInitialized).toBe(false);
-		await Promise.resolve();
-		await Bun.sleep(10);
+		// With no worktree to remove, only promise callbacks separate the hand-back from the quit: a teardown that
+		// does not await it has quit before the event loop turns.
+		const turned = Promise.withResolvers<void>();
+		setImmediate(turned.resolve);
+		await turned.promise;
 		expect(postmortem.quit).not.toHaveBeenCalled();
 
 		stopGate.resolve();
@@ -307,6 +310,7 @@ async function createShutdownHost() {
 					return state.runActive;
 				},
 				async waitForIdle() {},
+				onBeforeSessionSwitchHooks: () => () => {},
 				waitForAdmittedSubmissions() {
 					if (state.admitted === 0) return Promise.resolve();
 					const settled = Promise.withResolvers<void>();

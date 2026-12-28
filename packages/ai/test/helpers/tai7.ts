@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import {
 	type AuthGatewayBootOptions,
 	type AuthGatewayServerHandle,
@@ -65,7 +66,7 @@ export async function startGateway(options: GatewayOptions = {}): Promise<Gatewa
 		...(upstream && {
 			fetch: async (input, init) => {
 				const headers = new Headers(init?.headers);
-				const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : init?.body;
+				const body = requestBodyText(init);
 				const call: UpstreamCall = {
 					url: String(input),
 					method: init?.method ?? "GET",

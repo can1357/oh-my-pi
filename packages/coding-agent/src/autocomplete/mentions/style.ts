@@ -18,7 +18,7 @@ export const MENTION_STYLES: Readonly<Record<MentionCategoryId, MentionCategoryS
 	models: { symbol: "mention.model", color: "statusLineModel" },
 	chat: { symbol: "mention.session", color: "customMessageLabel" },
 	vcs: { symbol: "mention.git", color: "statusLineGitClean" },
-	mcp: { symbol: "mention.mcp", color: "syntaxType" },
+	integrations: { symbol: "mention.integration", color: "syntaxType" },
 	ssh: { symbol: "mention.ssh", color: "mdLink" },
 	secrets: { symbol: "mention.secret", color: "warning" },
 };

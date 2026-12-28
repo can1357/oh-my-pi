@@ -20,7 +20,11 @@ def _make_browser():
             return {"__omp_re": {"source": value.pattern, "flags": flags}}
         # Patterns nested in dicts and lists (`requests(filter=re.compile(...))` inside options) are encoded too.
         if isinstance(value, dict):
-            return {key: _encode_arg(item) for key, item in value.items()}
+            encoded = {key: _encode_arg(item) for key, item in value.items()}
+            # A dict already shaped like a marker (page data can be) is sent as a literal, never run.
+            if len(encoded) == 1 and next(iter(encoded)) in ("__omp_fn", "__omp_re", "__omp_lit"):
+                return {"__omp_lit": encoded}
+            return encoded
         if isinstance(value, (list, tuple)):
             return [_encode_arg(item) for item in value]
         return value
@@ -289,6 +293,9 @@ def _make_browser():
 
         async def ariaSnapshot(self, *args, **kwargs):
             return await self._method("ariaSnapshot", args, kwargs)
+
+        # The name other browser tools give this look, and what some models call before they have read the guide.
+        snapshot = ariaSnapshot
 
         async def a11y(self, *args, **kwargs):
             return await self._method("a11y", args, kwargs)

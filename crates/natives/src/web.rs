@@ -299,11 +299,12 @@ impl From<reader::Output> for ReaderOutput {
 				extension:    None,
 				status:       (page.status != 0).then_some(page.status),
 			},
-			reader::Output::Blob { mime, url, extension } => Self {
+			reader::Output::Blob { mime, url, extension, notes } => Self {
 				kind: "blob".into(),
 				url,
 				mime: Some(mime),
 				extension: Some(extension),
+				notes,
 				..Self::default()
 			},
 			reader::Output::Failed { status, url, verdict, wall, notes } => Self {

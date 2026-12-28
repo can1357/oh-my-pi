@@ -26,6 +26,11 @@ const INPUT_METHODS: MethodPolicies = {
 /** Helpers callable on the `desktop` root; `window` and `ref` also anchor one-hop handle chains. */
 export const DESKTOP_METHODS: MethodPolicies = {
 	capabilities: "read",
+	features: "read",
+	"systemAudio.backend": "read",
+	"systemAudio.record": "exec",
+	"systemAudio.stop": "exec",
+	dismissCanvas: "exec",
 	displays: "read",
 	display: "read",
 	"apps.list": "read",
@@ -48,8 +53,20 @@ export const DESKTOP_METHODS: MethodPolicies = {
 	"clipboard.write": "exec",
 };
 
-/** Display handles expose only capture and input, never window-specific AX or activation. */
+/** Observation-bound helpers shared by a window and one explicitly named display. */
+const FRAME_METHODS: MethodPolicies = {
+	captureScoped: "read",
+	frames: "read",
+	canvas: "exec",
+	canvases: "read",
+	renderCanvas: "read",
+	presentCanvas: "exec",
+};
+
+/** Displays can observe only their wholly contained, focused AX window, not arbitrary AX refs. */
 export const DISPLAY_METHODS: MethodPolicies = {
+	...FRAME_METHODS,
+	observe: "read",
 	screenshot: "read",
 	zoom: "read",
 	...INPUT_METHODS,
@@ -59,6 +76,16 @@ export const DISPLAY_METHODS: MethodPolicies = {
 
 /** Helpers callable on a window handle resolved through `desktop.window(id)`. */
 export const WINDOW_METHODS: MethodPolicies = {
+	...FRAME_METHODS,
+	canvasBasis: "read",
+	axDelta: "read",
+	gesture: "exec",
+	startGesture: "exec",
+	advanceGesture: "exec",
+	refreshGesture: "exec",
+	finishGesture: "exec",
+	paste: "exec",
+	viewerScreenshot: "read",
 	observe: "read",
 	// Reading a macOS menu makes its window key first.
 	"menu.items": "exec",

@@ -332,7 +332,7 @@ OMP probes each server once: a server that answers `server/discover` is treated 
 - A 2026-07-28 server runs as **one process for all of a user's sessions** with the same configuration, is started on first use, and is stopped after `mcp.idleStopMinutes` idle. It must keep no per-connection state: return explicit handles from tools and accept them as arguments, as the specification requires. State kept in process memory is lost on an idle stop and is visible to every session sharing the process.
 - Declare honest `ttlMs` on `tools/list`, `prompts/list` and `resources/list`. OMP serves those lists from its store for that long without starting your server; `ttlMs: 0` makes every new session start it.
 - Send `notifications/tools/list_changed` on a `subscriptions/listen` stream when your tool set changes; OMP fans it out to every attached session.
-- A handshake-era server gets one process per session and is never idle-stopped, so in-process state keeps working, at the cost of one process per session that calls it.
+- A handshake-era `stdio` server is shared by sessions attached at the same time and stops when the last one disconnects; a handshake-era remote server gets one session per OMP session. Neither is idle-stopped while attached, so in-process state keeps working.
 
 ## Implementation files
 

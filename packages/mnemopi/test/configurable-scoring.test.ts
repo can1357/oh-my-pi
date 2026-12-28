@@ -2,7 +2,7 @@ import { expect, it } from "bun:test";
 import { normalizedRecallWeights } from "@oh-my-pi/pi-mnemopi/config";
 import { BeamMemory, type BeamMemoryOptions } from "@oh-my-pi/pi-mnemopi/core/beam";
 
-import { closing, env } from "./helpers/Umnemopi2";
+import { owned as closing, environment as env } from "./helpers/Umnemopi1";
 
 function weights(vector?: string, fts?: string, importance?: string): Disposable {
 	return env({ MNEMOPI_VEC_WEIGHT: vector, MNEMOPI_FTS_WEIGHT: fts, MNEMOPI_IMPORTANCE_WEIGHT: importance });
