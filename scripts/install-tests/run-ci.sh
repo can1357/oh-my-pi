@@ -123,15 +123,31 @@ bun --cwd=packages/natives run gen:npm --tag "$host_tag" >/dev/null
 # 2. Pack the core with its *published* manifest: the same rewrite release uses
 #    drops `.node` from `files` and adds the leaf `optionalDependencies`. Always
 #    restore the working-tree manifest so local runs aren't left mutated.
+#
+# Non-PR runs sit on the release_gate critical path: pack the real release
+# core including the WASM artifact so a broken wasm build fails before
+# release_gate and before any release channel goes live. PR runs keep the
+# fast topology-only smoke.
+core_build_wasm=false
+if [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]; then
+   core_build_wasm=true
+fi
 natives_pkg_backup="$WORK_DIR/natives-package.json.orig"
 cp "$ROOT_DIR/packages/natives/package.json" "$natives_pkg_backup"
 core_rc=0
 {
-   bun -e 'import { prepareNativeCorePackage } from "./scripts/ci-release-publish.ts"; await prepareNativeCorePackage("packages/natives", true);' &&
+   bun -e "import { prepareNativeCorePackage } from './scripts/ci-release-publish.ts'; await prepareNativeCorePackage('packages/natives', true, { buildWasm: $core_build_wasm });" &&
       (cd "$ROOT_DIR/packages/natives" && bun pm pack --destination "$TARBALL_DIR" --quiet >/dev/null)
 } || core_rc=$?
 cp "$natives_pkg_backup" "$ROOT_DIR/packages/natives/package.json"
 [ "$core_rc" -eq 0 ] || exit "$core_rc"
+if [ "$core_build_wasm" = "true" ]; then
+   core_tgz="$(find_tarball "$TARBALL_DIR"/oh-my-pi-pi-natives-[0-9]*.tgz)"
+   if ! tar -tzf "$core_tgz" | grep -x 'package/native/pi_natives.wasm32-wasip1.wasm' >/dev/null; then
+      echo "Packed pi-natives core is missing native/pi_natives.wasm32-wasip1.wasm" >&2
+      exit 1
+   fi
+fi
 
 # 3. Pack the remaining workspace packages (natives core and coding-agent
 #    handled separately). `collab-web` is private but still packed here so its

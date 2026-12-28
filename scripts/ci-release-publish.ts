@@ -319,11 +319,56 @@ function nativeLeafSpecs(manifest: PackageManifest): PackageSpec[] {
 	return specs;
 }
 
+/** The WASM artifact the core package's `./wasm.wasm` export and `native/wasm.js` loader default point at. */
+const WASM_ARTIFACT_REL = "native/pi_natives.wasm32-wasip1.wasm";
+
+async function wasmArtifactPresent(pkgDir: string): Promise<boolean> {
+	try {
+		return (await fs.stat(path.join(pkgDir, WASM_ARTIFACT_REL))).size > 0;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Build the WASM artifact when it is not already staged beside the loader.
+ * The artifact is gitignored build output, so a fresh release checkout has
+ * none; without this step the published manifest advertises `./wasm.wasm`
+ * and `wasm.js` defaults to a file the tarball does not contain. A build
+ * failure aborts the publish instead of shipping the broken export.
+ */
+async function ensureWasmArtifact(pkgDir: string): Promise<void> {
+	if (await wasmArtifactPresent(pkgDir)) return;
+	const addTarget = await $`rustup target add wasm32-wasip1`.quiet().nothrow();
+	if (addTarget.exitCode !== 0) {
+		throw new Error(
+			`rustup target add wasm32-wasip1 failed (exit ${addTarget.exitCode}); cannot build ${WASM_ARTIFACT_REL} for the ./wasm.wasm export: ${addTarget.stderr.toString().trim()}`,
+		);
+	}
+	const build = await $`bun run build:wasm`.cwd(pkgDir).nothrow();
+	if (build.exitCode !== 0) {
+		throw new Error(
+			`bun run build:wasm failed (exit ${build.exitCode}); refusing to publish @oh-my-pi/pi-natives without ${WASM_ARTIFACT_REL}`,
+		);
+	}
+	if (!(await wasmArtifactPresent(pkgDir))) {
+		throw new Error(`build:wasm finished but ${WASM_ARTIFACT_REL} is missing or empty`);
+	}
+}
+
 /** Prepares the native core manifest and legal payloads for publication. */
-export async function prepareNativeCorePackage(pkgDir: string, write: boolean): Promise<PackageManifest> {
+export async function prepareNativeCorePackage(
+	pkgDir: string,
+	write: boolean,
+	{ buildWasm = true }: { buildWasm?: boolean } = {},
+): Promise<PackageManifest> {
 	const manifestPath = path.join(pkgDir, "package.json");
 	const manifest = (await Bun.file(manifestPath).json()) as PackageManifest;
 	if (typeof manifest.version !== "string") throw new Error(`Missing version in ${manifestPath}`);
+	// The smoke pack in scripts/install-tests/run-ci.sh opts out: it proves the
+	// published topology without paying for a wasm build, and the real
+	// publish flow (prepareNativePackage) always builds.
+	if (write && buildWasm) await ensureWasmArtifact(pkgDir);
 	const legalFiles = await stageLegalPayloads(pkgDir, manifest.license, write);
 	manifest.optionalDependencies = buildNativeOptionalDependencies(manifest.version);
 	manifest.files = [
@@ -333,6 +378,7 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
 		"native/browser.d.ts",
 		"native/wasm.js",
 		"native/wasm.d.ts",
+		WASM_ARTIFACT_REL,
 		"native/clipboard.js",
 		"native/clipboard.d.ts",
 		"native/clipboard.browser.js",
@@ -444,6 +490,8 @@ interface PublishTarget {
 	dependsOn?: readonly string[];
 	/** Versions the registry must serve before this publishes (the native core's leaves). */
 	awaitServed?: readonly PackageSpec[];
+	/** Files the packed tarball must contain, or the pack fails before anything publishes. */
+	requiredPackedFiles?: readonly string[];
 }
 
 /** The registry installers resolve releases from (setup-node's `registry-url`). */
@@ -562,6 +610,26 @@ function publishTargetJob(target: PublishTarget, packLocks: KeyedMutex): Publish
 				throw new Error(`bun pm pack produced no tarball for ${name} (${path.relative(repoRoot, dir)})`);
 			}
 			packed = await inspectPackedTarball(path.join(destination, tarball));
+			if (target.requiredPackedFiles?.length) {
+				const listing = await $`tar -tzf ${path.join(destination, tarball)}`.quiet().nothrow();
+				if (listing.exitCode !== 0) {
+					throw new Error(`Could not list packed tarball for ${name}: ${listing.stderr.toString().trim()}`);
+				}
+				const entries = new Set(
+					listing.stdout
+						.toString()
+						.split("\n")
+						.map(entry => entry.trim())
+						.filter(Boolean),
+				);
+				for (const file of target.requiredPackedFiles) {
+					if (!entries.has(`package/${file}`)) {
+						throw new Error(
+							`Packed tarball for ${name} is missing ${file}, advertised by its exports; refusing to publish`,
+						);
+					}
+				}
+			}
 		},
 		async publish(log) {
 			if (isDryRun) return;
@@ -773,6 +841,7 @@ async function publishWorkspacePackages(): Promise<string[]> {
 					version,
 					packLock: pkg.packLock,
 					awaitServed: pkg.kind === "native" ? nativeLeafSpecs(manifest) : undefined,
+					requiredPackedFiles: pkg.kind === "native" ? [WASM_ARTIFACT_REL] : undefined,
 				},
 				prepack: typeof (manifest.scripts as JsonObject | undefined)?.prepack === "string",
 				manifest,

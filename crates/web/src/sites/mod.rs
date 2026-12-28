@@ -479,7 +479,14 @@ pub fn gunzip(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
 /// Decode a zstd body; `None` when it is malformed or decodes to more than
 /// `max_bytes`.
 pub fn unzstd(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-	read_bounded(zstd::stream::read::Decoder::with_buffer(bytes).ok()?, max_bytes)
+	#[cfg(not(target_family = "wasm"))]
+	{
+		read_bounded(zstd::stream::read::Decoder::with_buffer(bytes).ok()?, max_bytes)
+	}
+	#[cfg(target_family = "wasm")]
+	{
+		read_bounded(ruzstd::decoding::StreamingDecoder::new(bytes).ok()?, max_bytes)
+	}
 }
 
 fn read_bounded(reader: impl Read, max_bytes: usize) -> Option<Vec<u8>> {
