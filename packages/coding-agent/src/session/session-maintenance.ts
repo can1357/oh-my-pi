@@ -6530,6 +6530,9 @@ export class SessionMaintenance {
 		continuation: CompactionContinuationOptions,
 	): Promise<CompactionCheckResult> {
 		const { last } = pass;
+		const model = this.#model;
+		const sessionId = this.#host.sessionId();
+		const navigation = this.#host.sessionManager.branchNavigationRevision;
 		const manager = this.#host.sessionManager;
 		const compactionBefore = manager.getLatestCompaction();
 		const archive = snapcompact.getPreservedArchive(compactionBefore?.preserveData);
@@ -6566,8 +6569,13 @@ export class SessionMaintenance {
 			const latest = manager.getLatestCompaction();
 			const rebuilt = latest && latest.id !== compactionBefore?.id ? latest : undefined;
 			const rewritten = rebuilt !== undefined || stored() < storedBefore;
-			// A cancelled rescue says nothing about what the methods can still do.
-			const cancelled = controller.signal.aborted;
+			// A cancelled rescue says nothing about what the methods can still do, nor does one that a switch of the
+			// model, session or branch overtook: its pause would hold back what is active now.
+			const cancelled =
+				controller.signal.aborted ||
+				!routedModelsAreEqual(this.#model, model) ||
+				this.#host.sessionId() !== sessionId ||
+				manager.branchNavigationRevision !== navigation;
 			const repeated = last !== undefined && !last.helped;
 			if (!cancelled) this.#noteTrimOnlyRescue(!recovered || repeated);
 			if (announced) {

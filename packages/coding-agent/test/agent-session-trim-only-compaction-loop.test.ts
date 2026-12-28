@@ -458,6 +458,32 @@ describe("trim-only compaction that cannot free enough", () => {
 		expect(state.warnings).toHaveLength(ending === "dead end" ? 1 : 0);
 	});
 
+	it("starts no pause when the model changes during the final rescue", async () => {
+		const state = start({
+			methodOrder: ["smolscan"],
+			smol: true,
+			trigger: 100_000,
+			seededReads: 6,
+			imageTokens: 100_000,
+			calls: ["read", "read"],
+			readLines: 1_000,
+		});
+		const { session, sessionManager: manager } = state;
+		const next = createMockModel({ id: "next-model", contextWindow: 400_000 });
+		const append = manager.appendShakeDelta.bind(manager);
+		const rescue = vi.spyOn(manager, "appendShakeDelta").mockImplementationOnce(async (delta, assertCurrent) => {
+			await session.setModelTemporary(next);
+			return append(delta, assertCurrent);
+		});
+		// No new prompt, which would open a second turn for smolscan.
+		await session.agent.continue();
+		await session.waitForIdle();
+		expect(session.model?.id).toBe("next-model");
+		// The new model gets a pass of its own, whose dead end is the only one reported.
+		expect(rescue.mock.calls.length).toBeGreaterThan(1);
+		expect(state.warnings).toHaveLength(1);
+	});
+
 	it("keeps the pause when an empty stop is dropped and retried", async () => {
 		const state = start({
 			methodOrder: ["spotlight"],
