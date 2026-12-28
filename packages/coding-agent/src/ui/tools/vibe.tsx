@@ -323,12 +323,11 @@ function resultView(
 	const head: TspSpan[] = [{ s: "toolTitle strong", t: "Vibe" }, { t: " " }, { s: "muted", t: title }];
 	if (running > 0) head.push({ s: "accent", t: ` · ${running} on air` });
 	if (settledById.size > 0) head.push({ s: "success", t: ` · ${settledById.size} settled` });
-	if (details.wait?.timedOut) head.push({ s: "warning", t: " · timed out" });
+	if (details.wait?.timedOut) head.push({ s: "dim", t: " · timed out" });
 	if (killedMeta) head.push(killedMeta);
 	const now = Date.now();
 	return {
 		label: head,
-		tone: details.wait?.timedOut ? "warning" : undefined,
 		body: screens.map(screen => (
 			<ScreenCard screen={screen} settled={settledById.get(screen.id)} now={now} frozen={frozen} />
 		)),

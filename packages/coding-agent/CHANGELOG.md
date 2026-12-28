@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- `/vibe` waits see workers spawned earlier in the same batch, can return results that haven't reached the director yet, and no longer report queued interrupts as errors. Normal wait expiry is shown without a warning, oversized timeouts no longer expire immediately, and worker follow-ups honor the configured runtime cap ([#24687](https://github.com/can1357/oh-my-pi/issues/24687)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
