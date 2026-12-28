@@ -1,4 +1,4 @@
-import { flattenRichText, type RichText } from "@oh-my-pi/pi-wire";
+import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { richTextToLlmText } from "../atoms/format";
 import { obfuscateRichText } from "../atoms/transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -36,8 +36,7 @@ export function draftRequest(text: string, document: RichText | undefined, obfus
 /** {@link draftRequest} of a long draft with pastes; undefined for any other, which needs no cut of its own. */
 export function fitPastes(document: RichText | undefined, obfuscator?: SecretObfuscator): string | undefined {
 	if (document === undefined || typeof document === "string") return undefined;
-	const isPaste = (part: ReturnType<typeof flattenRichText>[number]) =>
-		typeof part !== "string" && part.type === "paste";
+	const isPaste = (part: RichTextPart) => typeof part !== "string" && part.type === "paste";
 	if (!flattenRichText(document).some(isPaste)) return undefined;
 	const parts = obfuscateRichText(document, obfuscator).map(part => ({
 		paste: isPaste(part),
