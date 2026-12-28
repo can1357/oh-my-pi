@@ -748,9 +748,14 @@ export function buildBranchContext(
 	let thinkingFromFallbackHop = false;
 	let hasSavedThinkingEntry = false;
 	let previous: SessionEntry | undefined;
+	// Track the latest /clear during the metadata pass. Full exports ignore it.
+	let resetBoundaryIdx = -1;
 
-	for (const entry of path) {
-		if (entry.type === "thinking_level_change") {
+	for (let i = 0; i < path.length; i++) {
+		const entry = path[i]!;
+		if (entry.type === "reset_boundary") {
+			resetBoundaryIdx = i;
+		} else if (entry.type === "thinking_level_change") {
 			thinkingLevel = entry.thinkingLevel ?? "off";
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
 			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
@@ -807,12 +812,6 @@ export function buildBranchContext(
 		compaction = getReadableCompactionEntry(path, options.model);
 	}
 	const injectedTtsrRules = Array.from(injectedTtsrRulesSet);
-
-	// Index on the path of the latest `/clear` boundary, or -1 when none. The
-	// collapsed live transcript and the model-context rebuild start emission
-	// after it (see the emission branch below); the full-history export path
-	// ignores it.
-	const resetBoundaryIdx = path.reduce((latest, entry, i) => (entry.type === "reset_boundary" ? i : latest), -1);
 
 	// Build messages and collect corresponding entries
 	// When there's a compaction, we need to:
@@ -891,7 +890,9 @@ export function buildBranchContext(
 			if (
 				!options?.transcript &&
 				entry.message.role === "assistant" &&
-				(entry.message.retryRecovery || isEmptyErrorTurn(entry.message))
+				(entry.message.retryRecovery ||
+					isEmptyErrorTurn(entry.message) ||
+					(entry.message.stopReason === "error" && entry.message.errorRequiresCompaction === true))
 			) {
 				return;
 			}

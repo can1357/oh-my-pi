@@ -14,7 +14,7 @@ import { InternalUrlRouter } from "../../internal-urls";
 import type { AgentSession } from "../../session/agent-session";
 import {
 	type AgentViewSession,
-	isLocalAgentSession,
+	localObfuscator,
 	type ToolExecutionUpdateEvent,
 } from "../../session/agent-session-handle";
 import type { QueueSnapshot } from "../../session/agent-session-types";
@@ -632,6 +632,7 @@ export class UiHelpers {
 		irc?: IrcExpiryReplay,
 	): Generator<void, void, void> {
 		const transcript = ctx.shell.transcript;
+		const { viewSession } = ctx;
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		if (!resume) ctx.pendingTools.clear();
 		// Each rewind column is a snapshot. Live frames belong to the viewed session, not its siblings.
@@ -654,12 +655,16 @@ export class UiHelpers {
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
-		const entries = rewind?.path ?? resume?.addedEntries ?? ctx.viewSession.sessionManager.getEntries();
+		const entries = rewind?.path ?? resume?.addedEntries ?? ctx.viewSession.sessionManager.getEntriesView();
 		// A subagent's view opens with its spawn's shared context; a replica shows history only.
 		const sharedContext = replica || resume ? undefined : extractSessionInit(entries)?.context;
 		if (sharedContext) {
 			presentKeyedRow(ctx, `shared:${sharedContext}`, () =>
-				jsx(SharedContextBlock, { context: sharedContext, expanded: () => this.ctx.toolOutputExpanded }),
+				jsx(SharedContextBlock, {
+					context: sharedContext,
+					expanded: () => this.ctx.toolOutputExpanded,
+					obfuscator: () => localObfuscator(viewSession),
+				}),
 			);
 		}
 		const toolStarts = toolExecutionStartTimes(entries);
@@ -694,8 +699,7 @@ export class UiHelpers {
 		const items = usageItems(ctx.settings);
 		// Captions come from the `step-summary` usage entries of the selected branch's steps; one saved for a step
 		// a rewind left off the branch stays hidden.
-		const { viewSession } = ctx;
-		const obfuscator = isLocalAgentSession(viewSession) ? viewSession.obfuscator : undefined;
+		const obfuscator = localObfuscator(viewSession);
 		const stepSummaries = cfgDisplayStepSummaries.get(ctx.settings)
 			? stepSummariesFromUsage(
 					rewind?.path ?? branch ?? viewSession.sessionManager.getBranch(),
@@ -1099,6 +1103,8 @@ export class UiHelpers {
 						ctx.pendingTools.delete(message.toolCallId);
 						backgroundCallIds.delete(message.toolCallId);
 						if (renderToolName === "wait" && displaceableBy(pending) === "wait") {
+							// A parallel wait of the same message is still tracked: it seals in place, as live.
+							resolveWaitingPoll();
 							waitingPoll = pending;
 						} else if (renderToolName === "todo" && displaceableBy(pending) === "todo") {
 							// A successful todo result supersedes the prior live snapshot; a failed

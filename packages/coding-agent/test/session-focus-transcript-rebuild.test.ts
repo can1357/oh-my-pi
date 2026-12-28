@@ -226,7 +226,9 @@ function makeSession(
 		sessionManager: {
 			getCwd: () => process.cwd(),
 			getEntries: () => messages,
-			getEntriesView: () => messages,
+			getEntriesView() {
+				return this.getEntries();
+			},
 			getLeafId: () => null,
 			getSessionId: () => "fixture",
 			bodyRevision: 0,

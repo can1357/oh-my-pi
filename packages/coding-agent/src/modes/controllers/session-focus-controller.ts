@@ -11,6 +11,7 @@ import {
 } from "../../registry/agent-registry";
 import {
 	type AgentViewSession,
+	hasOpenRun,
 	isAgentViewSession,
 	type ToolExecutionUpdateEvent,
 } from "../../session/agent-session-handle";
@@ -155,7 +156,7 @@ function hiddenReplayEvents(
 	// Compare journal positions, since dispatch may have rewritten the tool args.
 	const added = attachedAt ? new Set<AgentMessage>() : undefined;
 	if (added) {
-		const branch = target.sessionManager.getBranch();
+		const branch = target.sessionManager.getBranchView();
 		const boundary = branch.findLastIndex(entry => entry.id === attachedAt);
 		if (boundary >= 0) {
 			for (let i = boundary + 1; i < branch.length; i++) {
@@ -571,7 +572,7 @@ export class SessionFocusController {
 		const statusRead = queue.length;
 		// A run paused between loops (awaiting jobs, child agents or queued input) is
 		// still active: its working row stays, not idle because nothing streams.
-		const runOpen = target.isStreaming || target.runStartedAt !== undefined;
+		const runOpen = hasOpenRun(target);
 		this.ctx.eventController.retargetView(target, runOpen);
 		if (runOpen) {
 			await this.ctx.eventController.handleEvent({ type: "agent_start" });
@@ -586,7 +587,7 @@ export class SessionFocusController {
 			if (tracked) {
 				this.ctx.showWorking(tracked.kind, {
 					...tracked.spec,
-					interruptKey: this.ctx.maintenanceInterruptKey(),
+					interruptKey: this.ctx.viewInterruptKey(),
 				});
 			}
 		}

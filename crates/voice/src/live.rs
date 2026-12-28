@@ -21,7 +21,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use opus::{Channels, Decoder};
+use etude::{Channels, Decoder};
 use parking_lot::Mutex;
 use rtc::{
 	media::Sample,
@@ -1169,7 +1169,7 @@ struct OutputDecoder {
 }
 
 impl OutputDecoder {
-	fn new() -> Result<Self, opus::Error> {
+	fn new() -> Result<Self, etude::Error> {
 		Ok(Self {
 			decoder:           Decoder::new(OUTPUT_SAMPLE_RATE, Channels::Mono)?,
 			decoded:           vec![0.0; MAX_DECODED_OPUS_SAMPLES].into_boxed_slice(),
@@ -1285,7 +1285,7 @@ fn write_output(playback_tx: &PlaybackWriter, samples: &[f32], core: &Weak<LiveP
 
 #[cfg(test)]
 mod tests {
-	use opus::{Application, Encoder};
+	use etude::{Application, Encoder};
 
 	use super::*;
 
@@ -1300,7 +1300,7 @@ mod tests {
 		for lost in [&[5u16][..], &[3, 4, 5]] {
 			let mut encoder = Encoder::new(OUTPUT_SAMPLE_RATE, Channels::Mono, Application::Voip)
 				.expect("Opus encoder initializes");
-			encoder.set_inband_fec(true).expect("FEC enables");
+			encoder.set_inband_fec(true);
 			encoder.set_packet_loss_perc(10).expect("loss hint applies");
 			let mut decoder = OutputDecoder::new().expect("Opus decoder initializes");
 			let mut played = 0;
