@@ -18,8 +18,6 @@
 
 ### Fixed
 
-- Reading several PDF pages at once no longer sometimes times out after 30 seconds when omp falls back to Chromium to render them
-- On Chromium, following a download, `mailto:` or other link that opens no page no longer makes the next browser call take 5 seconds when the current page is still loading ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz))
 - `history://` and `session://` now accept `?turns=3-5` as well as `?turns=3,5` and explain how to read nonconsecutive turns when you pass a list ([#24187](https://github.com/can1357/oh-my-pi/pull/24187) by [@wolfiesch](https://github.com/wolfiesch))
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
