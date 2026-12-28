@@ -57,6 +57,7 @@ import type {
 	QueueSnapshot,
 	ResolvedRoleModel,
 	RestoredQueuedMessage,
+	RoleModelChainCycleResult,
 	RoleModelCycleResult,
 	SessionStats,
 	SteerOptions,
@@ -467,6 +468,10 @@ export type SessionHostProtocol = {
 	cycleRoleModels: RpcMethod<
 		[roleOrder: readonly string[], direction?: "forward" | "backward"],
 		RoleModelCycleResult | undefined
+	>;
+	cycleRoleChainModels: RpcMethod<
+		[roleOrder: readonly string[], direction?: "forward" | "backward"],
+		RoleModelChainCycleResult | undefined
 	>;
 	applyRoleModel: RpcMethod<[entry: ResolvedRoleModel], void>;
 	fetchUsageReports: RpcMethod<[signal?: AbortSignal, background?: boolean], UsageReport[] | null>;

@@ -26,12 +26,14 @@ import {
 	findScopedModelIndex,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	normalizeModelPatternList,
 	pickDefaultAvailableModel,
 	type ResolvedModelRoleValue,
 	resolveImplicitDefaultRole,
 	resolveModelOverride,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
+import { isKindRole } from "../config/model-roles";
 import {
 	type FastServiceTier,
 	MODEL_SPEED_TIERS,
@@ -63,12 +65,24 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { AgentKindModelChange, TemporaryModelOptions } from "./agent-session-handle";
-import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle, RoleModelCycleResult } from "./agent-session-types";
+import type {
+	ModelCycleResult,
+	ResolvedRoleModel,
+	RoleModelChainCycleResult,
+	RoleModelCycle,
+	RoleModelCycleResult,
+} from "./agent-session-types";
+import { expandRetryFallbackWildcard, isRetryFallbackWildcardKey } from "./retry-fallback-chains";
 import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
-import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE, TEMPORARY_MODEL_CHANGE_ROLE } from "./session-entries";
+import {
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	modelRoleOf,
+	PREWALK_MODEL_CHANGE_ROLE,
+	TEMPORARY_MODEL_CHANGE_ROLE,
+} from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
-import { cfgDefaultThinkingLevel, cfgProvidersFireworksTier, cfgTiers } from "./settings";
+import { cfgDefaultThinkingLevel, cfgProvidersFireworksTier, cfgRetryFallbackChains, cfgTiers } from "./settings";
 import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
 
 /**
@@ -108,13 +122,167 @@ export function resolveRoleModelCycle(
 	// stale slot lands on the wrong neighbor and reads as a skipped entry.
 	let currentIndex = lastRole ? models.findIndex(entry => entry.role === lastRole) : -1;
 	if (currentIndex !== -1 && !routedModelsAreEqual(models[currentIndex].model, currentModel)) {
-		currentIndex = -1;
+		// Keep the recorded role when the session manually stepped onto another model
+		// in that role's chain, so role cycling (Ctrl+P) moves on from this role.
+		if (!isModelInRoleChain(settings, availableModels, models[currentIndex].role, currentModel)) {
+			currentIndex = -1;
+		}
 	}
 	if (currentIndex === -1) {
 		currentIndex = models.findIndex(entry => routedModelsAreEqual(entry.model, currentModel));
 	}
 	if (currentIndex === -1) currentIndex = 0;
 	return { models, currentIndex };
+}
+
+/**
+ * Resolve all usable models listed under a single role: first every candidate in
+ * `modelRoles.<role>` (supporting ordered comma-separated lists), then every
+ * entry in `retry.fallbackChains.<role>` (the list shown under the role in
+ * `/models` -> Roles). Exact-model and `provider/*` chain keys are ignored.
+ */
+function resolveRoleModelChain(
+	settings: Settings,
+	availableModels: Model[],
+	role: string,
+	implicitDefaultPrimary?: Model,
+): ResolvedRoleModel[] {
+	const disabled = disabledProviderIds(settings);
+	const pool = disabled.size === 0 ? availableModels : availableModels.filter(m => !disabled.has(m.provider));
+	if (pool.length === 0) return [];
+
+	const matchPreferences = getModelMatchPreferences(settings);
+	const configuredRole = settings.getModelRole(role);
+	const fallbackChain = cfgRetryFallbackChains.get(settings)[role] ?? [];
+	const resolvedEntries: ResolvedModelRoleValue[] =
+		!configuredRole && role === "default" && implicitDefaultPrimary
+			? [resolveImplicitDefaultRole(implicitDefaultPrimary, pool, matchPreferences)]
+			: [];
+
+	for (const raw of [...(configuredRole ? normalizeModelPatternList(configuredRole) : []), ...fallbackChain]) {
+		const entry = raw.trim();
+		if (!entry) continue;
+		if (isRetryFallbackWildcardKey(entry)) {
+			const expanded = expandRetryFallbackWildcard(
+				entry,
+				(resolvedEntries.find(r => r.model)?.model ?? implicitDefaultPrimary)?.id,
+				provider => pool.some(m => m.provider === provider),
+				(provider, id) => pool.some(m => m.provider === provider && m.id === id),
+			);
+			const matched = expanded && pool.find(m => m.provider === expanded.provider && m.id === expanded.id);
+			if (matched) {
+				resolvedEntries.push({
+					model: matched,
+					thinkingLevel: undefined,
+					explicitThinkingLevel: false,
+					warning: undefined,
+				});
+			}
+			continue;
+		}
+		resolvedEntries.push(resolveModelRoleValue(entry, pool, { settings, matchPreferences }));
+	}
+
+	// Symmetric deduplication: when the same routed model appears both bare and with an
+	// explicit thinking suffix (in either order), drop the bare entry so cycling cannot
+	// trap or land on an ambiguous no-op slot.
+	const routesWithExplicitThinking = new Set<string>();
+	for (const resolved of resolvedEntries) {
+		if (resolved.model && resolved.explicitThinkingLevel) {
+			routesWithExplicitThinking.add(formatModelStringWithRouting(resolved.model));
+		}
+	}
+
+	const models: ResolvedRoleModel[] = [];
+	const seen = new Set<string>();
+	for (const resolved of resolvedEntries) {
+		if (!resolved.model) continue;
+		const routeKey = formatModelStringWithRouting(resolved.model);
+		if (!resolved.explicitThinkingLevel && routesWithExplicitThinking.has(routeKey)) continue;
+		const key = `${routeKey}:${resolved.explicitThinkingLevel ? (resolved.thinkingLevel ?? "") : ""}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		models.push({
+			role,
+			model: resolved.model,
+			thinkingLevel: resolved.thinkingLevel,
+			explicitThinkingLevel: resolved.explicitThinkingLevel,
+		});
+	}
+	return models;
+}
+
+/** Whether `model` is a usable member of `role`'s configured chain (primary candidates or role fallback chain). */
+export function isModelInRoleChain(
+	settings: Settings,
+	availableModels: Model[],
+	role: string,
+	model: Model,
+	implicitDefaultPrimary?: Model,
+): boolean {
+	return resolveRoleModelChain(settings, availableModels, role, implicitDefaultPrimary).some(entry =>
+		routedModelsAreEqual(entry.model, model),
+	);
+}
+
+/**
+ * Resolve the active role's model chain cycle for a session running `currentModel`
+ * (at `currentThinkingLevel`) whose newest non-ephemeral model change used `lastRole`.
+ *
+ * Returns `undefined` when there is no active model, no available models, or the
+ * active model belongs to no role (e.g. a temporary pick via Alt+P or a model
+ * absent from every configured role).
+ */
+function resolveRoleModelChainCycle(
+	settings: Settings,
+	availableModels: Model[],
+	currentModel: Model | undefined,
+	lastRole: string | undefined,
+	roleOrder: readonly string[],
+	currentThinkingLevel?: ConfiguredThinkingLevel,
+	implicitDefaultPrimary?: Model,
+): (RoleModelCycle & { role: string }) | undefined {
+	if (availableModels.length === 0 || !currentModel || lastRole === TEMPORARY_MODEL_CHANGE_ROLE) return undefined;
+
+	const defaultPrimary = implicitDefaultPrimary ?? currentModel;
+	const matchRole = (role: string): (RoleModelCycle & { role: string }) | undefined => {
+		const models = resolveRoleModelChain(settings, availableModels, role, defaultPrimary);
+		const exactIndex =
+			currentThinkingLevel !== undefined
+				? models.findIndex(
+						entry =>
+							routedModelsAreEqual(entry.model, currentModel) &&
+							entry.explicitThinkingLevel &&
+							entry.thinkingLevel === currentThinkingLevel,
+					)
+				: -1;
+		const currentIndex =
+			exactIndex !== -1 ? exactIndex : models.findIndex(entry => routedModelsAreEqual(entry.model, currentModel));
+		return currentIndex !== -1 ? { role, models, currentIndex } : undefined;
+	};
+
+	const recordedRole = modelRoleOf(lastRole);
+	if (recordedRole) {
+		const recorded = matchRole(recordedRole);
+		if (recorded) return recorded;
+	}
+
+	let fallbackMatch: (RoleModelCycle & { role: string }) | undefined;
+	for (const role of new Set(["default", ...roleOrder, ...Object.keys(settings.getModelRoles())])) {
+		if (isKindRole(role) || modelRoleOf(role) === undefined) continue;
+		if (
+			role === "default" &&
+			!settings.getModelRole("default") &&
+			!cfgRetryFallbackChains.get(settings).default?.length
+		) {
+			continue;
+		}
+		const resolved = matchRole(role);
+		if (!resolved) continue;
+		if (resolved.currentIndex === 0) return resolved;
+		fallbackMatch ??= resolved;
+	}
+	return fallbackMatch;
 }
 
 /**
@@ -173,6 +341,9 @@ export class ModelControls {
 	#serviceTierByFamily: ServiceTierByFamily;
 	/** Families whose latest turn ran without its tier because the serving account does not offer it. */
 	#withheldTierFamilies = new Set<ServiceTierFamily>();
+	/** Starting model pinned while cycling an unconfigured `default` role so wrapping returns to it. */
+	#implicitDefaultPrimary: Model | undefined;
+	#cyclingRoleChain = false;
 
 	constructor(
 		host: ModelControlsHost,
@@ -296,6 +467,7 @@ export class ModelControls {
 
 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
 
+		if (!this.#cyclingRoleChain) this.#implicitDefaultPrimary = undefined;
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(targetModel);
@@ -349,6 +521,7 @@ export class ModelControls {
 			if (error) throw new Error(error);
 		}
 
+		this.#implicitDefaultPrimary = undefined;
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(
@@ -478,14 +651,104 @@ export class ModelControls {
 		direction: "forward" | "backward" = "forward",
 	): Promise<RoleModelCycleResult | undefined> {
 		const cycle = this.getRoleModelCycle(roleOrder);
-		if (!cycle || cycle.models.length <= 1) return undefined;
+		if (!cycle || cycle.models.length === 0) return undefined;
 
 		const step = direction === "backward" ? -1 : 1;
-		const next = cycle.models[(cycle.currentIndex + step + cycle.models.length) % cycle.models.length];
+		const next =
+			this.#nextRoleAfterUnavailablePrimary(cycle.models, roleOrder, step) ??
+			(cycle.models.length > 1
+				? cycle.models[(cycle.currentIndex + step + cycle.models.length) % cycle.models.length]
+				: undefined);
+		if (!next) return undefined;
 
 		await this.applyRoleModel(next);
 
 		return { model: next.model, thinkingLevel: this.thinkingLevel, role: next.role };
+	}
+
+	/**
+	 * When the recorded role's primary is unavailable (omitted from `models`) while the
+	 * session runs one of its backups, advance from that role's slot in `roleOrder`.
+	 */
+	#nextRoleAfterUnavailablePrimary(
+		models: readonly ResolvedRoleModel[],
+		roleOrder: readonly string[],
+		step: 1 | -1,
+	): ResolvedRoleModel | undefined {
+		const lastRole = this.#host.sessionManager.getLastModelChangeRole({ skipEphemeral: true });
+		const orderIndex = lastRole ? roleOrder.indexOf(lastRole) : -1;
+		if (orderIndex === -1 || !this.#model || models.some(entry => entry.role === lastRole)) return undefined;
+		const available = this.#host.modelRegistry.getAvailable();
+		if (!isModelInRoleChain(this.#host.settings, available, lastRole!, this.#model, this.#implicitDefaultPrimary)) {
+			return undefined;
+		}
+		for (let offset = 1; offset < roleOrder.length; offset++) {
+			const candidateRole = roleOrder[(orderIndex + step * offset + roleOrder.length) % roleOrder.length];
+			const match = models.find(entry => entry.role === candidateRole);
+			if (match) return match;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Step through the active role's configured models (its `modelRoles.<role>`
+	 * candidates followed by `retry.fallbackChains.<role>`) in order, wrapping
+	 * around. Changes only this session and preserves the active role.
+	 *
+	 * Returns `undefined` when the active model belongs to no role (e.g. a
+	 * temporary `Alt+P` pick), or `{ changed: false }` when the role has only
+	 * one usable model.
+	 */
+	async cycleRoleChainModels(
+		roleOrder: readonly string[],
+		direction: "forward" | "backward" = "forward",
+	): Promise<RoleModelChainCycleResult | undefined> {
+		const availableModels = this.#host.modelRegistry.getAvailable();
+		if (availableModels.length === 0 || !this.#model) return undefined;
+		const cycle = resolveRoleModelChainCycle(
+			this.#host.settings,
+			availableModels,
+			this.#model,
+			this.#host.sessionManager.getLastModelChangeRole({ skipEphemeral: true }),
+			roleOrder,
+			this.configuredThinkingLevel(),
+			this.#implicitDefaultPrimary,
+		);
+		if (!cycle) return undefined;
+		if (cycle.models.length <= 1) {
+			return {
+				model: cycle.models[0]!.model,
+				thinkingLevel: this.thinkingLevel,
+				role: cycle.role,
+				models: cycle.models,
+				index: 0,
+				changed: false,
+			};
+		}
+
+		if (cycle.role === "default" && !this.#host.settings.getModelRole("default")) {
+			this.#implicitDefaultPrimary ??= this.#model;
+		}
+
+		const step = direction === "backward" ? -1 : 1;
+		const nextIndex = (cycle.currentIndex + step + cycle.models.length) % cycle.models.length;
+		const next = cycle.models[nextIndex]!;
+
+		this.#cyclingRoleChain = true;
+		try {
+			await this.applyRoleModel(next);
+		} finally {
+			this.#cyclingRoleChain = false;
+		}
+
+		return {
+			model: next.model,
+			thinkingLevel: this.thinkingLevel,
+			role: next.role,
+			models: cycle.models,
+			index: nextIndex,
+			changed: true,
+		};
 	}
 
 	async #getScopedModelsWithApiKey(): Promise<Array<{ model: Model; thinkingLevel?: ThinkingLevel }>> {

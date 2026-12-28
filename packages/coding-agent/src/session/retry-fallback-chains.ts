@@ -3,7 +3,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
 import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
-import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
+import { formatModelString, formatModelStringWithRouting, normalizeModelPatternList } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { AUTO_THINKING, concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -63,6 +63,8 @@ export interface ActiveRetryFallbackState extends InitialRetryFallbackState {
 	 * model, so no observer may report the run as having used it.
 	 */
 	served?: boolean;
+	/** Preserve wrap-around across hops when the walk started from a manual in-role step. */
+	wrapAround?: boolean;
 }
 
 /** The model a usage fallback stands in for, as the session's status shows it. */
@@ -399,15 +401,24 @@ export function retryFallbackAdmits(fallbackOn: RetrySettings["fallbackOn"], usa
 	}
 }
 
-/** Resolves the primary selector represented by a fallback-chain key. */
-function getRetryFallbackPrimarySelector(
+/** Resolves the ordered primary selector(s) represented by a fallback-chain key. */
+function getRetryFallbackPrimarySelectors(
 	context: RetryFallbackResolutionContext,
 	chainKey: string,
-): RetryFallbackSelector | undefined {
-	if (isRetryFallbackWildcardKey(chainKey)) return undefined;
-	if (isRetryFallbackModelKey(chainKey)) return parseRetryFallbackSelector(chainKey, context.modelLookup);
+): RetryFallbackSelector[] {
+	if (isRetryFallbackWildcardKey(chainKey)) return [];
+	if (isRetryFallbackModelKey(chainKey)) {
+		const parsed = parseRetryFallbackSelector(chainKey, context.modelLookup);
+		return parsed ? [parsed] : [];
+	}
 	const configuredSelector = context.getModelRole(chainKey);
-	return configuredSelector ? parseRetryFallbackSelector(configuredSelector, context.modelLookup) : undefined;
+	if (!configuredSelector) return [];
+	const selectors: RetryFallbackSelector[] = [];
+	for (const candidate of normalizeModelPatternList(configuredSelector)) {
+		const parsed = parseRetryFallbackSelector(candidate, context.modelLookup);
+		if (parsed) selectors.push(parsed);
+	}
+	return selectors;
 }
 
 /** How a chain key's primary selector matches the current selector. */
@@ -496,7 +507,7 @@ export function resolveRetryFallbackChainKey(
 	for (const key in context.chains) {
 		if (!isRetryFallbackModelKey(key) || isRetryFallbackWildcardKey(key)) continue;
 		const kind = selectorMatchKind(
-			getRetryFallbackPrimarySelector(context, key),
+			getRetryFallbackPrimarySelectors(context, key)[0],
 			parsedCurrent,
 			parsedPlainCurrent,
 			currentModel,
@@ -542,14 +553,18 @@ export function resolveRetryFallbackChainKey(
 	let effortRole: string | undefined;
 	for (const key in context.chains) {
 		if (isRetryFallbackModelKey(key) || isKindRole(key)) continue;
-		const kind = selectorMatchKind(
-			getRetryFallbackPrimarySelector(context, key),
-			parsedCurrent,
-			parsedPlainCurrent,
-			currentModel,
-		);
-		if (kind === "none") continue;
-		if (kind === "effort") {
+		let bestKind: SelectorMatchKind = "none";
+		for (const primary of getRetryFallbackPrimarySelectors(context, key)) {
+			const kind = selectorMatchKind(primary, parsedCurrent, parsedPlainCurrent, currentModel);
+			if (kind === "none") continue;
+			if (kind !== "effort") {
+				bestKind = kind;
+				break;
+			}
+			bestKind = "effort";
+		}
+		if (bestKind === "none") continue;
+		if (bestKind === "effort") {
 			if (key === "default" || effortRole === undefined) effortRole = key;
 			continue;
 		}
@@ -571,39 +586,51 @@ export function resolveRetryFallbackChainKey(
 }
 
 /**
- * Parse one configured chain entry. A `provider/*` entry keeps the failing
- * model's id and swaps the provider (openrouter/x → google/x); an
- * id-prefixed `provider/prefix/*` entry re-prefixes the failing model's
- * bare id instead (openrouter/google/* : google-vertex/x →
- * openrouter/google/x). Ids the target provider lacks are skipped by the
- * candidate loop's registry lookup.
+ * Expand a `provider/*` or `provider/prefix/*` wildcard chain entry against
+ * `sourceId` (swapping provider, or re-prefixing the bare model id).
  */
+export function expandRetryFallbackWildcard(
+	entry: string,
+	sourceId: string | undefined,
+	hasProvider: (provider: string) => boolean,
+	hasModel: (provider: string, id: string) => boolean,
+): { provider: string; id: string } | undefined {
+	if (!sourceId) return undefined;
+	const { provider, idPrefix } = parseRetryFallbackWildcard(entry, hasProvider);
+	const bareId = sourceId.slice(sourceId.lastIndexOf("/") + 1);
+	let id: string;
+	if (idPrefix !== undefined) {
+		id = `${idPrefix}/${bareId}`;
+	} else if (bareId !== sourceId && !hasModel(provider, sourceId) && hasModel(provider, bareId)) {
+		// Aggregator → direct: the source id carries a vendor prefix the
+		// target provider does not use (openrouter/google/x → google-vertex/x).
+		id = bareId;
+	} else {
+		id = sourceId;
+	}
+	return { provider, id };
+}
+
+/** Parse one configured chain entry, expanding `provider/*` wildcards against `current`. */
 function parseRetryFallbackChainEntry(
 	context: RetryFallbackResolutionContext,
 	entry: string,
 	current: RetryFallbackSelector | undefined,
 ): RetryFallbackSelector | undefined {
 	if (!isRetryFallbackWildcardKey(entry)) return parseRetryFallbackSelector(entry, context.modelLookup);
-	if (!current) return undefined;
-	const { provider, idPrefix } = parseRetryFallbackWildcard(entry, candidate =>
-		context.modelLookup.hasProvider(candidate),
+	const expanded = expandRetryFallbackWildcard(
+		entry,
+		current?.id,
+		candidate => context.modelLookup.hasProvider(candidate),
+		(provider, id) => context.modelLookup.find(provider, id) !== undefined,
 	);
-	const bareId = current.id.slice(current.id.lastIndexOf("/") + 1);
-	let id: string;
-	if (idPrefix !== undefined) {
-		id = `${idPrefix}/${bareId}`;
-	} else if (
-		bareId !== current.id &&
-		!context.modelLookup.find(provider, current.id) &&
-		context.modelLookup.find(provider, bareId)
-	) {
-		// Aggregator → direct: the failing id carries a vendor prefix the
-		// target provider does not use (openrouter/google/x → google-vertex/x).
-		id = bareId;
-	} else {
-		id = current.id;
-	}
-	return { raw: `${provider}/${id}`, provider, id, thinkingLevel: undefined };
+	if (!expanded) return undefined;
+	return {
+		raw: `${expanded.provider}/${expanded.id}`,
+		provider: expanded.provider,
+		id: expanded.id,
+		thinkingLevel: undefined,
+	};
 }
 
 /** Builds a fallback chain beginning with its effective primary selector. */
@@ -636,10 +663,14 @@ function getRetryFallbackEffectiveChain(
 			seen.add(identity(parsedCurrent));
 		}
 	} else {
-		const primarySelector = getRetryFallbackPrimarySelector(context, chainKey);
-		if (primarySelector) {
-			chain.push(primarySelector);
-			seen.add(identity(primarySelector));
+		const primarySelectors = getRetryFallbackPrimarySelectors(context, chainKey);
+		if (primarySelectors.length > 0) {
+			for (const primarySelector of primarySelectors) {
+				const key = identity(primarySelector);
+				if (seen.has(key)) continue;
+				seen.add(key);
+				chain.push(primarySelector);
+			}
 		} else if ((chainKey === "default" || allowMissingPrimary) && parsedCurrent) {
 			chain.push(parsedCurrent);
 			seen.add(identity(parsedCurrent));

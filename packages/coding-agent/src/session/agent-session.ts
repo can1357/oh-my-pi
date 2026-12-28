@@ -446,6 +446,7 @@ import type {
 	HeadReload,
 	ReloadHost,
 	ReloadOutcome,
+	RoleModelChainCycleResult,
 	RoleModelCycle,
 	RoleModelCycleResult,
 	SendUserMessageOptions,
@@ -16515,6 +16516,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		direction: "forward" | "backward" = "forward",
 	): Promise<RoleModelCycleResult | undefined> {
 		return this.#models.cycleRoleModels(roleOrder, direction);
+	}
+
+	/** Steps through the models within the active role, wrapping around. */
+	cycleRoleChainModels(
+		roleOrder: readonly string[],
+		direction: "forward" | "backward" = "forward",
+	): Promise<RoleModelChainCycleResult | undefined> {
+		return this.#models.cycleRoleChainModels(roleOrder, direction);
 	}
 
 	/** Lists available models after applying the configured enabled-model filter; see {@link ModelControls.getAvailableModels}. */

@@ -91,6 +91,8 @@ These are typed as the first character of the prompt, or inline where noted.
 |---|---|---|
 | `Ctrl+P` | Cycle forward through your role models (`slow`, `default`, `smol`). | `app.model.cycleForward` |
 | `Shift+Ctrl+P` | Cycle backward. | `app.model.cycleBackward` |
+| `Ctrl+Alt+P` | Cycle forward through the models within your current role (`modelRoles.<role>` candidates followed by `retry.fallbackChains.<role>`), for this session only. Keeps the active role and ignores temporary (`Alt+P`) or off-role models. | `app.model.cycleInRoleForward` |
+| `Ctrl+Alt+Shift+P` | Cycle backward within the current role (session-only; remap in `keybindings.yml` on legacy terminals that drop Shift on `Ctrl+Alt`). | `app.model.cycleInRoleBackward` |
 | `Alt+P` | Pick a model for this session only. | `app.model.selectTemporary` |
 | `Alt+M` | Open the model picker and assign roles. | `app.model.select` |
 | `Shift+Tab` | Cycle the thinking level. | `app.thinking.cycle` |

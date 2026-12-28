@@ -15,6 +15,8 @@ interface AppKeybindings {
 	"app.thinking.toggle": true;
 	"app.model.cycleForward": true;
 	"app.model.cycleBackward": true;
+	"app.model.cycleInRoleForward": true;
+	"app.model.cycleInRoleBackward": true;
 	"app.model.select": true;
 	"app.model.selectTemporary": true;
 	"app.tools.expand": true;
@@ -129,6 +131,14 @@ export const KEYBINDINGS = {
 	"app.model.cycleBackward": {
 		defaultKeys: "shift+ctrl+p",
 		description: "Cycle to previous model",
+	},
+	"app.model.cycleInRoleForward": {
+		defaultKeys: "ctrl+alt+p",
+		description: "Cycle to next model in current role",
+	},
+	"app.model.cycleInRoleBackward": {
+		defaultKeys: "ctrl+alt+shift+p",
+		description: "Cycle to previous model in current role",
 	},
 	"app.model.select": {
 		defaultKeys: "alt+m",

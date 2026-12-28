@@ -38,7 +38,11 @@ import {
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
+import {
+	formatModelStringWithRouting,
+	normalizeModelPatternList,
+	resolveModelOverride,
+} from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
@@ -86,6 +90,7 @@ import {
 	isUserAuthoredMessage,
 	operatorTitleText,
 } from "./messages";
+import { isModelInRoleChain } from "./model-controls";
 import {
 	type ActiveRetryFallbackState,
 	calculateRetryBackoffDelayMs,
@@ -2547,8 +2552,38 @@ export class TurnRecovery {
 		if (!role || !currentModel) return undefined;
 		const configured = this.#host.settings.getModelRole(role);
 		if (!configured) return undefined;
-		const resolved = resolveModelOverride([configured], this.#host.modelRegistry, this.#host.settings);
-		return resolved.model && routedModelsAreEqual(resolved.model, currentModel) ? role : undefined;
+		if (this.#matchesRolePrimary(configured, currentModel)) return role;
+		// A manual in-role model switch keeps the role while running a candidate from its chain.
+		// Never apply this during an active automatic fallback so a fallback target that is
+		// itself another role's primary can still hand off to that role's chain.
+		if (this.#activeRetryFallback) return undefined;
+		return isModelInRoleChain(this.#host.settings, this.#host.modelRegistry.getAvailable(), role, currentModel)
+			? role
+			: undefined;
+	}
+
+	/** Whether `currentModel` matches the first resolvable primary in `configured` (not a later chain entry). */
+	#matchesRolePrimary(configured: string, currentModel: Model): boolean {
+		const patterns = normalizeModelPatternList(configured);
+		const first = patterns[0];
+		if (!first) return false;
+		const resolved = resolveModelOverride([first], this.#host.modelRegistry, this.#host.settings);
+		return resolved.model !== undefined && routedModelsAreEqual(resolved.model, currentModel);
+	}
+
+	/**
+	 * Whether a fallback walk on `role` should wrap around to earlier entries in the chain:
+	 * explicitly requested (long usage limit), already persisted on the active fallback walk,
+	 * or starting fresh from a manual in-role selection onto a non-primary entry of `role`.
+	 */
+	#shouldWrapRetryFallback(role: string, currentModel: Model | null | undefined, explicitWrap?: boolean): boolean {
+		if (explicitWrap) return true;
+		if (this.#activeRetryFallback) {
+			return this.#activeRetryFallback.wrapAround === true && this.#activeRetryFallback.role === role;
+		}
+		if (!currentModel || this.#liveRetryRoleHint(currentModel) !== role) return false;
+		const configured = this.#host.settings.getModelRole(role);
+		return configured !== undefined && !this.#matchesRolePrimary(configured, currentModel);
 	}
 
 	/** Finds fallback candidates that follow the active selector. */
@@ -2707,7 +2742,10 @@ export class TurnRecovery {
 	): Promise<{ role: string; selector: RetryFallbackSelector; apiKey: string } | undefined> {
 		const stale = () => signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel);
 		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel)) {
-			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
+			const wrapAround = this.#shouldWrapRetryFallback(role, currentModel);
+			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel, {
+				wrapAround,
+			})) {
 				if (this.isRetryFallbackSelectorSuppressed(candidate)) continue;
 				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
@@ -2800,6 +2838,7 @@ export class TurnRecovery {
 		options: {
 			pinFallback?: boolean;
 			usageResetAt?: number | null;
+			wrapAround?: boolean;
 			apiKey?: string;
 			signal?: AbortSignal;
 			cause: RetryFallbackCause;
@@ -2876,10 +2915,12 @@ export class TurnRecovery {
 				lastAppliedFallbackThinkingLevel: nextThinkingLevel,
 				pinned: options.pinFallback === true,
 				usageResetAt: options.usageResetAt,
+				...(options.wrapAround ? { wrapAround: true } : {}),
 			};
 		} else {
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
 			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options.pinFallback === true;
+			if (options.wrapAround) this.#activeRetryFallback.wrapAround = true;
 		}
 		await this.#host.reconcileHead();
 		await this.#host.emitSessionEvent({
@@ -2943,7 +2984,10 @@ export class TurnRecovery {
 			? this.#fallbackWalkKey(sourceModel, this.#host.configuredThinkingLevel())
 			: undefined;
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
-			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
+			const shouldWrap = this.#shouldWrapRetryFallback(role, sourceModel, options?.wrapAround);
+			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, {
+				wrapAround: shouldWrap,
+			})) {
 				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
 				// A refusal walk visits any one model at most once per turn. Without this a
 				// pair of chains naming each other alternates: each hop is a model the walk
@@ -2956,9 +3000,9 @@ export class TurnRecovery {
 				// A model this saga already left is not a fresh chance: its failure was
 				// not the cooldown's, so re-entering it only re-runs the same failed
 				// request while the switch resets the retry budget (`A -> B -> A`).
-				// `wrapAround` is the long-usage-limit last resort: it deliberately
-				// revisits earlier cross-provider entries, whose cooldowns keep those
-				// revisits finite instead of this walk set.
+				// Explicit `options.wrapAround` is the long-usage-limit last resort (which
+				// deliberately revisits earlier cross-provider entries bounded by cooldowns);
+				// manual-step wrap-around stays bounded by `#fallbackWalkTried`.
 				if (
 					!options?.wrapAround &&
 					this.#fallbackWalkTried.has(this.#fallbackWalkKey(candidate, selector.thinkingLevel))
@@ -3057,6 +3101,7 @@ export class TurnRecovery {
 				const previousWireTools = this.#host.agent.wireTools?.tools;
 				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
 					...options,
+					wrapAround: shouldWrap,
 					cause: failedTurnFallbackCause(failedMessage),
 				});
 				// Redemption replays the refused request's frozen `system` and `tools`. If the
@@ -3181,9 +3226,10 @@ export class TurnRecovery {
 		}
 		if (this.#hasReplayUnsafeOutput(message)) return false;
 		const currentSelector = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
-		return this.retryFallbackChainKeys(currentSelector).some(
-			role => this.findRetryFallbackCandidates(role, currentSelector).length > 0,
-		);
+		return this.retryFallbackChainKeys(currentSelector).some(role => {
+			const wrapAround = this.#shouldWrapRetryFallback(role, model);
+			return this.findRetryFallbackCandidates(role, currentSelector, undefined, { wrapAround }).length > 0;
+		});
 	}
 
 	/**

@@ -100,6 +100,8 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("app.thinking.cycle")], action: "Cycle thinking level" },
 				{ keys: [act("app.model.cycleForward")], action: "Cycle role models (slow/default/smol)" },
 				{ keys: [act("app.model.cycleBackward")], action: "Cycle role models (backward)" },
+				{ keys: [act("app.model.cycleInRoleForward")], action: "Cycle models within the current role" },
+				{ keys: [act("app.model.cycleInRoleBackward")], action: "Cycle models within the current role (backward)" },
 				{ keys: [act("app.model.selectTemporary")], action: "Select model (temporary)" },
 				{ keys: [act("app.model.select")], action: "Select model (set roles)" },
 				{ keys: [act("app.plan.toggle")], action: "Toggle plan mode" },

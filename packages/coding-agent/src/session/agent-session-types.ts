@@ -737,6 +737,13 @@ export interface RoleModelCycle {
 	currentIndex: number;
 }
 
+/** Result from cycleRoleChainModels(). `changed` is false when the active role has only one usable model. */
+export interface RoleModelChainCycleResult extends RoleModelCycleResult {
+	models: ResolvedRoleModel[];
+	index: number;
+	changed: boolean;
+}
+
 /** Token breakdown for the current provider context. */
 export interface ContextUsageBreakdown {
 	contextWindow: number;

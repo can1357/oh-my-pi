@@ -46,6 +46,7 @@ import type {
 	PromptOptions,
 	QueueSnapshot,
 	ResolvedRoleModel,
+	RoleModelChainCycleResult,
 	RoleModelCycle,
 	RoleModelCycleResult,
 	SessionStats,
@@ -418,6 +419,11 @@ export interface AgentViewSession extends AgentSessionHandle {
 		roleOrder: readonly string[],
 		direction?: "forward" | "backward",
 	): Promise<RoleModelCycleResult | undefined>;
+	/** Cycle through the models within the active role. */
+	cycleRoleChainModels(
+		roleOrder: readonly string[],
+		direction?: "forward" | "backward",
+	): Promise<RoleModelChainCycleResult | undefined>;
 	/** Apply a resolved role model. */
 	applyRoleModel(entry: ResolvedRoleModel): Promise<void>;
 	/** Service tier in effect for `model`. */

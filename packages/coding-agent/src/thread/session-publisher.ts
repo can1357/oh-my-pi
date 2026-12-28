@@ -808,6 +808,8 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		),
 	cycleRoleModels: async (publisher, roleOrder, direction) =>
 		toWireData(await settle(publisher, publisher.session.cycleRoleModels(roleOrder, direction))),
+	cycleRoleChainModels: async (publisher, roleOrder, direction) =>
+		toWireData(await settle(publisher, publisher.session.cycleRoleChainModels(roleOrder, direction))),
 	applyRoleModel: async (publisher, entry) =>
 		settle(
 			publisher,

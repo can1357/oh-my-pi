@@ -83,6 +83,7 @@ import type {
 	PromptOptions,
 	QueueSnapshot,
 	ResolvedRoleModel,
+	RoleModelChainCycleResult,
 	RoleModelCycle,
 	RoleModelCycleResult,
 	SessionStats,
@@ -707,6 +708,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		direction?: "forward" | "backward",
 	): Promise<RoleModelCycleResult | undefined> {
 		return this.#command("cycleRoleModels", roleOrder, direction);
+	}
+
+	cycleRoleChainModels(
+		roleOrder: readonly string[],
+		direction?: "forward" | "backward",
+	): Promise<RoleModelChainCycleResult | undefined> {
+		return this.#command("cycleRoleChainModels", roleOrder, direction);
 	}
 
 	applyRoleModel(entry: ResolvedRoleModel): Promise<void> {

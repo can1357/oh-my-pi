@@ -6,7 +6,7 @@ import { createRoot, effect, type KeyEvent, type PasteEvent, type UiNode, untrac
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import {
 	compactAudioAtoms,
@@ -30,7 +30,8 @@ import { createModelMentionSource } from "../../autocomplete/model-mention";
 import { createPromptActionAutocompleteProvider } from "../../autocomplete/prompt-actions";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
-import { resolveModelRoleValue } from "../../config/model-resolver";
+import { formatModelStringWithRouting, resolveModelRoleValue } from "../../config/model-resolver";
+import { formatModelSelectorValue } from "../../config/model-selector";
 import { formatModelRoleAlias, roleCandidatePool } from "../../config/model-roles";
 import { cfgCycleOrder } from "../../config/model-settings";
 import { isSettingsInitialized, settings } from "../../config/settings";
@@ -64,6 +65,8 @@ import { addressPrefix, draftAddress, stripAddress } from "../../ui/composer/add
 import { BACK_ACTION, CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
+import { formatStatusModelLabel } from "../../ui/status/segments";
+import { sanitizeStatusText } from "../view-model/chrome/shared";
 import { feedback } from "../view-model/chrome/status-notice";
 import { MacOSSpellingProvider } from "../view-model/prompt/macos-spelling";
 import { actionKey, formatDoubleTap } from "../../ui/keys/hints";
@@ -839,6 +842,15 @@ export class InputController {
 		}
 		if (km.matches(key, "app.model.cycleForward")) {
 			void this.cycleRoleModel("forward");
+			return true;
+		}
+		// Backward before forward: Ctrl+Alt+Shift+P must not read as Ctrl+Alt+P.
+		if (km.matches(key, "app.model.cycleInRoleBackward")) {
+			void this.cycleRoleChainModel("backward");
+			return true;
+		}
+		if (km.matches(key, "app.model.cycleInRoleForward")) {
+			void this.cycleRoleChainModel("forward");
 			return true;
 		}
 		if (km.matches(key, "app.thinking.cycle") && !this.ctx.composer.completing()) {
@@ -4387,6 +4399,36 @@ export class InputController {
 			);
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	async cycleRoleChainModel(direction: "forward" | "backward" = "forward"): Promise<void> {
+		try {
+			const cycleOrder = cfgCycleOrder.get(settings);
+			const result = await this.ctx.viewSession.cycleRoleChainModels(cycleOrder, direction);
+			if (!result) {
+				this.ctx.showStatus("Current model is not in a role");
+				return;
+			}
+			if (!result.changed) {
+				this.ctx.showStatus(`Only one model available in ${result.role} role`);
+				return;
+			}
+
+			this.ctx.statusLine.refresh();
+			this.ctx.updateEditorBorderColor();
+			const labels = result.models.map(entry => formatStatusModelLabel(entry.model));
+			const segments = result.models.map((entry, i) => {
+				const label = labels[i]!;
+				if (labels.indexOf(label) === labels.lastIndexOf(label)) return { label };
+				const thinking = entry.explicitThinkingLevel ? entry.thinkingLevel : undefined;
+				return {
+					label: sanitizeStatusText(formatModelSelectorValue(formatModelStringWithRouting(entry.model), thinking)),
+				};
+			});
+			this.ctx.showModelCycleTrack(segments, result.index);
+		} catch (error) {
+			this.ctx.showError(errorMessage(error));
 		}
 	}
 
