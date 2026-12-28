@@ -7,6 +7,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadCustomTools } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/loader";
+import { handleRpcSessionChange } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -252,11 +253,11 @@ test("profile reload updates idle hosts, preserves an open question and reports 
 		session.subscribe(event => {
 			if (event.type === "notice" && event.level === "warning") warnings.push(event.message);
 		});
-		await Bun.write(file, "export default () => { throw new Error('broken extension'); }");
+		await Bun.write(file, "export default () => { throw new Error('broken\\nextension\\t' + 'x'.repeat(5000)); }");
 		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "failed" }]);
-		expect(warnings.some(message => message.includes("control.ts") && message.includes("broken extension"))).toBe(
-			true,
-		);
+		const warning = warnings.find(message => message.includes("control.ts"));
+		expect(warning).toContain("broken extension");
+		expect(warning).not.toMatch(/[\r\n\t]|x{5000}/);
 		expect(session.getAllToolNames()).toContain("extension_answered");
 		expect(session.messages).toEqual([]);
 		setAgentDir(dir.join("unrelated"));
@@ -304,6 +305,86 @@ test("a profile reload follows the host through /new and waits for a late dialog
 		dialog = false;
 		expect((await manual).errors).toEqual([]);
 		expect(swaps).toEqual([current]);
+	} finally {
+		restore();
+	}
+});
+
+test("a session switch waits for a paused swap without blocking a switch from its own hook", async () => {
+	await using dir = await TempDir.create("@omp-reload-transition-");
+	const events: string[] = [];
+	await using host = await createTestSession(dir.path(), {
+		extensions: [
+			pi =>
+				pi.on("session_before_switch", () => {
+					events.push("switch");
+				}),
+		],
+	});
+	const { session } = host;
+	const started = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	const swap = session.reloadAll(async () => {
+		started.resolve();
+		await resume.promise;
+		events.push("nested");
+		await session.newSession();
+		events.push("swapped");
+	}, true);
+	await started.promise;
+	const outside = handleRpcSessionChange(session, { type: "new_session" });
+	resume.resolve();
+	await swap;
+	expect(await outside).toEqual({ type: "new_session", data: { cancelled: false } });
+	expect(events).toEqual(["nested", "switch", "swapped", "switch"]);
+});
+
+test("revoking a queued host reload leaves the prompt head untouched", async () => {
+	await using dir = await TempDir.create("@omp-reload-revoked-");
+	const restore = __saveDirsForTests();
+	try {
+		setAgentDir(dir.path());
+		await using host = await createTestSession(dir.path());
+		const { session, settings } = host;
+		const requests = vi.spyOn(session, "reloadAll");
+		const fold = vi.spyOn(session, "foldHead");
+		await listenForSessionReload(
+			session,
+			() => session.reloadSources(true),
+			() => false,
+			() => true,
+		);
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "queued" }]);
+		cfgTaskCrossInstance.set(settings, false);
+		await requests.mock.results[0].value;
+		expect(fold).not.toHaveBeenCalled();
+	} finally {
+		restore();
+	}
+});
+
+test("applied reports a successful swap even when the host reports a startup hook error", async () => {
+	await using dir = await TempDir.create("@omp-reload-start-");
+	const restore = __saveDirsForTests();
+	try {
+		setAgentDir(dir.path());
+		const file = dir.join("start.ts");
+		await Bun.write(file, extensionSource("before"));
+		await using host = await createTestSession(dir.path(), { additionalExtensionPaths: [file] });
+		const { session, errors } = host;
+		await listenForSessionReload(
+			session,
+			() => session.reloadSources(true),
+			() => false,
+			() => false,
+		);
+		await Bun.write(
+			file,
+			`export default pi => pi.on("session_start", () => { throw new Error("startup failed"); });`,
+		);
+		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "applied" }]);
+		expect(session.getAllToolNames()).not.toContain("extension_before");
+		expect(errors).toContainEqual(expect.objectContaining({ event: "session_start" }));
 	} finally {
 		restore();
 	}

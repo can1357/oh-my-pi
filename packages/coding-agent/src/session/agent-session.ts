@@ -8500,11 +8500,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * and applies the result ({@link foldHead}). New submissions wait until it is done. A call made
 	 * while one is still queued joins it, and folds if either asked to. A host may defer the
 	 * swap for a dialog or transition without holding the gate needed to finish that work.
+	 * A cancelled host request leaves the prompt head alone unless a local reload joined it.
 	 */
 	reloadAll(
 		reload: () => Promise<ExtensionReloadResult | null | void>,
 		keepCache = false,
-		defer?: () => Promise<void> | undefined,
+		defer?: () => Promise<void> | "cancel" | undefined,
 	): Promise<ReloadOutcome> {
 		const joined = this.#queuedReload;
 		if (joined) {
@@ -8524,7 +8525,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #runQueuedReload(
 		queued: { keepCache: boolean; local?: () => Promise<ExtensionReloadResult | null | void> },
 		reload: () => Promise<ExtensionReloadResult | null | void>,
-		defer?: () => Promise<void> | undefined,
+		defer?: () => Promise<void> | "cancel" | undefined,
 	): Promise<ReloadOutcome> {
 		const { promise: gate, resolve: open } = Promise.withResolvers<void>();
 		try {
@@ -8537,6 +8538,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#reloadGate || this.#admittedSubmissionCount > 0 || this.isStreaming) continue;
 				// No await between the last readiness check and claiming the gate.
 				const delay = !this.#isDisposed && defer?.();
+				if (delay === "cancel") {
+					if (!queued.local) return { head: "unchanged", errors: [] };
+					break;
+				}
 				if (!delay) break;
 				await delay;
 			}
@@ -8762,7 +8767,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * itself. A transition hands its queue on once those nested in it have settled too, awaited or not.
 	 */
 	#enterSessionTransition<T>(rerun: () => Promise<T>): Promise<T> | undefined {
-		if (this.#projectMoveInput) return this.#projectMoveInput.promise.then(rerun);
+		// Wait outside the transition queue: a reload hook may itself need a
+		// transition, and must not queue behind a caller waiting for that hook.
+		const blocked = this.#inputBlocked;
+		if (blocked) {
+			const disposedWhenRequested = this.#isDisposed;
+			return blocked.then(() => {
+				this.#checkTransitionDisposal(disposedWhenRequested);
+				return rerun();
+			});
+		}
 		const store = sessionTransitionTurnScope.getStore();
 		const body = store?.body;
 		if (body && body.session === this && !body.entered) {
@@ -8774,6 +8788,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let parent = store?.turns.get(this);
 		while (parent?.released) parent = parent.parent;
 		return this.#runSessionTransition(rerun, parent ?? this.#sessionTransitionRoot, store?.turns);
+	}
+
+	#checkTransitionDisposal(disposedWhenRequested: boolean): void {
+		if (this.#isDisposed && !disposedWhenRequested) {
+			throw new Error("The session was disposed before this session transition could run.");
+		}
 	}
 
 	/**
@@ -8798,9 +8818,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const run = (async () => {
 			try {
 				await previous;
-				if (this.#isDisposed && !disposedWhenRequested) {
-					throw new Error("The session was disposed before this session transition could run.");
-				}
+				this.#checkTransitionDisposal(disposedWhenRequested);
 				return await sessionTransitionTurnScope.run({ turns, body: { session: this, entered: false } }, rerun);
 			} finally {
 				void this.#releaseSessionTransitionTurn(turn, done, fromOutside);

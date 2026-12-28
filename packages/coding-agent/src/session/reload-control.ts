@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { IpcConnection, IpcServer, ipcEndpoint } from "@oh-my-pi/pi-natives";
 import { getActiveProfile, getAgentDir, isEnoent, isFsError, logger, toError } from "@oh-my-pi/pi-utils";
+import { sanitizeErrorLine } from "../modes/view-model/chrome/error-block";
 import { cfgTaskCrossInstance } from "../task/settings";
 import type { AgentSession } from "./agent-session";
 import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
@@ -74,24 +75,24 @@ export async function listenForSessionReload(
 			hostBusy() || session.isCompacting || session.isBackgroundCompacting || session.isSessionTransitioning;
 		const apply = async (): Promise<Reply> => {
 			try {
-				const outcome = await session.reloadAll(
-					async () => (unavailable() ? null : reload()),
-					true,
-					() => (!unavailable() && blocked() ? Bun.sleep(200) : undefined),
-				);
+				const outcome = await session.reloadAll(reload, true, () => {
+					if (unavailable()) return "cancel";
+					return blocked() ? Bun.sleep(200) : undefined;
+				});
 				if (unavailable()) return "unsupported";
 				if (!outcome.errors.length) return "applied";
 				for (const { path, error } of outcome.errors) logger.warn("Session reload failed", { path, error });
 				const first = outcome.errors[0];
 				session.emitNotice(
 					"warning",
-					`Reload failed for ${path.basename(first.path)}: ${first.error}`,
+					sanitizeErrorLine(`Reload failed for ${path.basename(first.path)}: ${first.error}`),
 					"session-reload",
 				);
 			} catch (error) {
 				const message = toError(error).message;
 				logger.warn("Session reload failed", { error: message });
-				if (!unavailable()) session.emitNotice("warning", `Session reload failed: ${message}`, "session-reload");
+				if (!unavailable())
+					session.emitNotice("warning", sanitizeErrorLine(`Session reload failed: ${message}`), "session-reload");
 			}
 			return "failed";
 		};
