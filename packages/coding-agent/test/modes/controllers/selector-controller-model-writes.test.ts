@@ -321,7 +321,7 @@ describe("SelectorController model selector writes", () => {
 		{
 			how: "set as the default level by the agent",
 			pick: (controller: SelectorController) =>
-				controller.handleSettingChange(cfgDefaultThinkingLevel.id, AUTO_THINKING, false),
+				controller.handleSettingChange(cfgDefaultThinkingLevel.id, AUTO_THINKING, { chosen: false }),
 			remembered: undefined,
 		},
 	])("keeps the effort a turn was classified at when auto, already on, is $how", async ({ pick, remembered }) => {

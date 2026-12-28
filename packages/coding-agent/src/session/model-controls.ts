@@ -327,8 +327,13 @@ export interface ModelControlsHost {
 	notePickedThinkingLevel(): void;
 	/** Whether auto-prewalk moved the running task, so the next one returns to the level this one started on. */
 	taskMoved(): boolean;
-	/** `chillax` lowered the pinned effort to `effort`: one asked for before a prewalk handoff drops with it. */
-	lowerRequestBeforeHandoff(effort: Effort): void;
+	/**
+	 * `chillax` lowered the pinned effort to `effort`: one asked for before a prewalk handoff drops with it.
+	 * Returns the handoff's source and the level asked for there now, if a handoff is active.
+	 */
+	lowerRequestBeforeHandoff(effort: Effort): { model: Model; level: ConfiguredThinkingLevel } | undefined;
+	/** The primary an active retry fallback stands in for; `model` is undefined while the registry lacks it. */
+	retryFallbackPrimary(): { selector: string; model: Model | undefined } | undefined;
 	/** Called before a thinking change lands; the next model call decides whether the inherited prompt-cache key still fits. */
 	notePromptShapeChanging(): void;
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
@@ -507,10 +512,34 @@ export class ModelControls {
 		const model = this.#model;
 		if (level === undefined || level === ThinkingLevel.Inherit) return undefined;
 		const key = model ? formatModelStringWithRouting(model) : NO_MODEL;
-		if (!Object.hasOwn(this.#sessionEfforts, key) || this.#sessionEfforts[key] !== level) {
-			this.#sessionEfforts = { ...this.#sessionEfforts, [key]: level };
-		}
+		this.#setSessionEffort(key, level);
 		return model && key;
+	}
+
+	#setSessionEffort(key: string, level: ConfiguredThinkingLevel): void {
+		if (Object.hasOwn(this.#sessionEfforts, key) && this.#sessionEfforts[key] === level) return;
+		this.#sessionEfforts = { ...this.#sessionEfforts, [key]: level };
+	}
+
+	/**
+	 * Keeps the effort `chillax` lowered for switches back in this session, over the user's earlier choice. It is not
+	 * remembered for later sessions. A retry fallback or a prewalk target only stands in for the model the effort was
+	 * asked for on, so that one is lowered too.
+	 */
+	#noteLowered(handoffSource: { model: Model; level: ConfiguredThinkingLevel } | undefined): void {
+		const level = this.#requestedLevel;
+		this.#noteChoice(level);
+		const primary = this.#host.retryFallbackPrimary();
+		if (primary) {
+			const { model, selector } = primary;
+			this.#setSessionEffort(
+				model ? formatModelStringWithRouting(model) : `${MISSING_PRIMARY}${selector}`,
+				level,
+			);
+		}
+		if (handoffSource && toReasoningEffort(concreteThinkingLevel(handoffSource.level)) !== undefined) {
+			this.#setSessionEffort(formatModelStringWithRouting(handoffSource.model), handoffSource.level);
+		}
 	}
 
 	/** Makes `model` the active one; a session's first model takes over the level chosen before it. */
@@ -540,7 +569,10 @@ export class ModelControls {
 	 * they make the switch; from another agent or an extension it does not raise the effort ceiling for the switches
 	 * after it.
 	 */
-	#startSwitch(model: Model, startFrom?: ConfiguredThinkingLevel, userSwitch: boolean = true): void {
+	#startSwitch(
+		model: Model,
+		{ startFrom, userSwitch = true }: { startFrom?: ConfiguredThinkingLevel; userSwitch?: boolean } = {},
+	): void {
 		const userLevel = userSwitch
 			? userLevelForSwitch(model, this.#switchEffortState, this.#userLevel)
 			: this.#userLevel;
@@ -675,7 +707,7 @@ export class ModelControls {
 		// Requested before the model is published: a level the user picks while the switch settles replaces it.
 		const startFrom = options?.startFromThinkingLevel;
 		if (!options?.keepRequestedLevel) {
-			this.#startSwitch(targetModel, startFrom, options?.userSwitch);
+			this.#startSwitch(targetModel, { startFrom, userSwitch: options?.userSwitch });
 		}
 		await this.#publishModel(targetModel);
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role);
@@ -694,8 +726,8 @@ export class ModelControls {
 		}
 		this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
 
-		if (startFrom !== undefined || !reselected || !this.#keepRunningLevel(options?.userSwitch)) {
-			this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel, undefined, options?.userSwitch);
+		if (startFrom !== undefined || !reselected || !this.#keepRunningLevel(options)) {
+			this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel, undefined, options);
 		}
 		await this.#host.reconcileHead();
 		return { switched: true };
@@ -741,7 +773,10 @@ export class ModelControls {
 			selection !== "automatic" &&
 			!options?.ephemeral
 		) {
-			this.#startSwitch(targetModel, options?.startFromThinkingLevel, selection === "explicit");
+			this.#startSwitch(targetModel, {
+				startFrom: options?.startFromThinkingLevel,
+				userSwitch: selection === "explicit",
+			});
 		}
 		await this.#publishModel(targetModel, selection === "automatic" ? "automatic" : "explicit");
 		// Identity, not object equality: the agent's resolver and metadata rebinds swap in refitted rows of the
@@ -775,9 +810,11 @@ export class ModelControls {
 				requested !== undefined ||
 				options?.startFromThinkingLevel !== undefined ||
 				!reselected ||
-				!this.#keepRunningLevel(selection === "explicit")
+				!this.#keepRunningLevel({ userSwitch: selection === "explicit" })
 			) {
-				this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel, requested, selection === "explicit");
+				this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel, requested, {
+					userSwitch: selection === "explicit",
+				});
 			}
 			if (speed) this.setModelSpeed(speed);
 		}
@@ -1279,7 +1316,7 @@ export class ModelControls {
 	#reapplyThinkingLevel(
 		fallback?: ThinkingLevel,
 		requested: ConfiguredThinkingLevel = this.#requestedLevel,
-		userSwitch: boolean = true,
+		{ userSwitch = true }: { userSwitch?: boolean } = {},
 	): void {
 		const level = carriedThinkingLevel(this.#model, requested, fallback);
 		if (userSwitch) this.#setLevel(this.#withinUserCeiling(level), level);
@@ -1290,7 +1327,7 @@ export class ModelControls {
 	 * Selecting the active model again without a level keeps what it runs at, a retry fallback's own level
 	 * included. False when it runs at none.
 	 */
-	#keepRunningLevel(userSwitch: boolean = true): boolean {
+	#keepRunningLevel({ userSwitch = true }: { userSwitch?: boolean } = {}): boolean {
 		const running = this.selectedThinkingLevel();
 		if (running === undefined) return false;
 		if (userSwitch) this.#setLevel(running, this.#requestedLevel);
@@ -1409,7 +1446,8 @@ export class ModelControls {
 	 * effort between steps without rewriting the cached prefix, so a steer relaxes the running turn. It never
 	 * raises effort, and off stays off.
 	 *
-	 * A pinned effort also stays lowered after the task, whatever a retry fallback made of it meanwhile. Auto stays
+	 * A pinned effort also stays lowered after the task, whatever a retry fallback made of it meanwhile, and when the
+	 * session switches away and back; only in this session, so later ones still start at the user's pick. Auto stays
 	 * the request, and a task auto-prewalk moved returns to the level it started on, so for those it ends with the task.
 	 * @returns Whether the keyword applied, so auto classification must not run for the turn.
 	 */
@@ -1424,8 +1462,9 @@ export class ModelControls {
 		let level = this.selectedThinkingLevel();
 		let requested = this.#requestedLevel;
 		let settled = false;
+		let handoffSource: { model: Model; level: ConfiguredThinkingLevel } | undefined;
 		if (requested !== AUTO_THINKING && !this.#host.taskMoved()) {
-			this.#host.lowerRequestBeforeHandoff(floor);
+			handoffSource = this.#host.lowerRequestBeforeHandoff(floor);
 			// Auto here is a retry fallback's or a handoff's own level, not what the user asked for.
 			const lowered = level === AUTO_THINKING ? floor : loweredThinkingLevel(level, floor);
 			// With nothing asked for, the level that ran is what gets lowered.
@@ -1436,6 +1475,7 @@ export class ModelControls {
 			settled = toReasoningEffort(requested) !== undefined;
 		}
 		this.#setLevel(level, requested, { picked: settled });
+		if (settled) this.#noteLowered(handoffSource);
 		return true;
 	}
 

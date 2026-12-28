@@ -2591,7 +2591,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					: this.#promptCfgChange(request, options?.signal),
 			applied: change => {
 				if (change.settings !== this.session.settings) return;
-				this.#selectorController.handleSettingChange(change.path, change.value, false);
+				this.#selectorController.handleSettingChange(change.path, change.value, { chosen: false });
 			},
 			persistentSettings: Settings.instance,
 		});

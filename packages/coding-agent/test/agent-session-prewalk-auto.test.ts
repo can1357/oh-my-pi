@@ -1281,6 +1281,16 @@ describe("AgentSession auto-prewalk", () => {
 				expect(f.session.requestedThinkingLevel()).toBe(Effort.Low);
 			});
 
+			it("after a manual handoff holds when the user switches back to the planning model", async () => {
+				stubJudge([DIRECT, DIRECT]);
+				const { f } = await relaxedAfterManualHandoff(Effort.High);
+				await f.session.prompt("chillax, wrap it up");
+
+				await f.session.setModelTemporary(opus);
+
+				expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([opus.id, Effort.Low]);
+			});
+
 			it.each([
 				["the level in prewalk.from", "/prewalk restart", Effort.Low],
 				["the level of a typed role", "/prewalk restart @slow", Effort.Low],

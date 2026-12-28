@@ -930,7 +930,7 @@ export class SelectorController {
 	 * setting applies through handle listeners owned by the session and InteractiveMode.
 	 * `chosen` is false for a change the agent made: approving it does not make the level the user's pick.
 	 */
-	handleSettingChange(id: string, value: unknown, chosen: boolean = true): void {
+	handleSettingChange(id: string, value: unknown, { chosen = true }: { chosen?: boolean } = {}): void {
 		if (id !== cfgDefaultThinkingLevel.id || typeof value !== "string") return;
 		const level = parseConfiguredThinkingLevel(value);
 		if (level === undefined) return;

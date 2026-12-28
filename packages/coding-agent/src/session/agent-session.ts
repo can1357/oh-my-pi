@@ -3199,6 +3199,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			notePickedThinkingLevel: () => this.#recovery.notePickedThinkingLevel(),
 			taskMoved: () => this.#prewalk.taskMoved,
 			lowerRequestBeforeHandoff: effort => this.#prewalk.lowerRequestBeforeHandoff(effort),
+			retryFallbackPrimary: () => this.#recovery.fallbackPrimary(),
 			notePromptShapeChanging: () => this.#notePromptShapeChanging(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),

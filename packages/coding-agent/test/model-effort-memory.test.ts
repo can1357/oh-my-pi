@@ -24,6 +24,7 @@ import { toolSession } from "./helpers/ucodingagen7";
 
 const GPT = "openai/gpt-5.6";
 const OPUS = "anthropic/claude-opus-5-6";
+const SONNET_55 = "anthropic/claude-sonnet-5-5";
 const SONNET_45 = "anthropic/claude-sonnet-4-5";
 /** Ladder ends at `high`. */
 const HIGH_ONLY = "anthropic/claude-sonnet-4-6";
@@ -290,8 +291,8 @@ describe("effort remembered per model", () => {
 	it.each([
 		["starting an idle turn", false],
 		["joining a running turn", true],
-	])("does not remember the effort of a chillax aside %s", async (_name, queued) => {
-		const model = "anthropic/claude-sonnet-5-5";
+	])("keeps the effort of a chillax aside %s for this session only", async (_name, queued) => {
+		const model = SONNET_55;
 		const db = database();
 		const session = await open(db, Effort.High, { model: bundled(model), agent: { convertToLlm } });
 		session.pickThinkingLevel(Effort.High);
@@ -314,12 +315,57 @@ describe("effort remembered per model", () => {
 		} else await passOn();
 		expect(session.thinkingLevel).toBe(Effort.Low);
 
-		expect<Record<string, unknown>>(session.sessionEfforts).toEqual({ [model]: Effort.High });
 		expect((await AgentStorage.open(db)).getModelEffort(model)).toBe(Effort.High);
 		await session.prompt("the next task");
 		await go(session, GPT);
 		await go(session, model);
-		expect(session.thinkingLevel).toBe(Effort.High);
+		expect(session.thinkingLevel).toBe(Effort.Low);
+
+		const later = await open(db, Effort.Medium);
+		await go(later, model);
+		expect(later.thinkingLevel).toBe(Effort.High);
+	});
+
+	it.each<{
+		name: string;
+		stored?: ConfiguredThinkingLevel;
+		pick?: ConfiguredThinkingLevel;
+		midTask?: boolean;
+		back: ConfiguredThinkingLevel;
+	}>([
+		{ name: "a level never picked", back: Effort.Low },
+		{ name: "a level picked in an earlier session", stored: Effort.High, back: Effort.Low },
+		{ name: "a picked level", pick: Effort.High, back: Effort.Low },
+		{ name: "a picked level, before the next task", pick: Effort.High, midTask: true, back: Effort.Low },
+		{ name: "auto", pick: AUTO_THINKING, back: AUTO_THINKING },
+		{ name: "off", pick: "off", back: "off" },
+	])("switches back after chillax on $name at $back", async ({ stored, pick, midTask, back }) => {
+		const db = database();
+		if (stored) (await AgentStorage.open(db)).rememberModelEffort(SONNET_55, stored);
+		const session = await open(db, Effort.High, { model: bundled(SONNET_55), agent: { convertToLlm } });
+		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+		if (pick) session.pickThinkingLevel(pick);
+		await session.prompt("chillax, wrap it up");
+		if (!midTask) await session.prompt("the next task");
+
+		await go(session, GPT);
+		// Another model's level must not follow the session back.
+		session.pickThinkingLevel(Effort.XHigh);
+		await go(session, SONNET_55);
+		expect(session.configuredThinkingLevel()).toBe(back);
+		expect<unknown>((await AgentStorage.open(db)).getModelEffort(SONNET_55)).toBe(stored ?? pick);
+	});
+
+	it("returns to a level picked after chillax", async () => {
+		const db = database();
+		const session = await open(db, Effort.High, { model: bundled(SONNET_55), agent: { convertToLlm } });
+		session.pickThinkingLevel(Effort.High);
+		await session.prompt("chillax, wrap it up");
+		session.pickThinkingLevel(Effort.Medium);
+		await go(session, GPT);
+		await go(session, SONNET_55);
+		expect(session.thinkingLevel).toBe(Effort.Medium);
+		expect((await AgentStorage.open(db)).getModelEffort(SONNET_55)).toBe(Effort.Medium);
 	});
 
 	it("cycles a model scope to the chosen level, unless the scope entry names one", async () => {
@@ -665,4 +711,31 @@ describe("effort memory and retry fallbacks", () => {
 		expect([requested.at(-1), session.configuredThinkingLevel()]).toEqual([OPUS, row.returnsAt]);
 		expect<Record<string, unknown>>(session.sessionEfforts).toEqual(row.remembered);
 	});
+
+	it.each([{ returned: true }, { returned: false }])(
+		"keeps the primary at the effort chillax lowered on its fallback (returned first: $returned)",
+		async ({ returned }) => {
+			const { session, requested } = h.fallback({
+				model: HIGH_ONLY,
+				chains: [OPUS],
+				session: { thinkingLevel: Effort.Medium },
+				respond: { [HIGH_ONLY]: [{ throw: "rate limit exceeded retry-after-ms=200" }] },
+			});
+			session.pickThinkingLevel(Effort.High);
+			let now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			await turn(session, "Fall back");
+			await turn(session, "chillax, wrap it up");
+			expect([requested.at(-1), session.thinkingLevel]).toEqual([OPUS, Effort.Low]);
+			if (returned) {
+				now += 60_000;
+				await turn(session, "Return");
+				expect(requested.at(-1)).toBe(HIGH_ONLY);
+			}
+
+			await session.setModelTemporary(bundled(GPT));
+			await session.setModelTemporary(bundled(HIGH_ONLY));
+			expect(session.thinkingLevel).toBe(Effort.Low);
+		},
+	);
 });

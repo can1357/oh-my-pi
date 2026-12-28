@@ -266,20 +266,26 @@ export class PrewalkCoordinator {
 	/**
 	 * `chillax` is about to lower the session's pinned effort to `effort` for good: the one asked for before a manual
 	 * handoff drops with it, and the handoff's target still counts as such at the lowered level.
+	 * @returns The handoff's source and the level asked for there now, if a handoff is active.
 	 */
-	lowerRequestBeforeHandoff(effort: Effort): void {
+	lowerRequestBeforeHandoff(effort: Effort): { model: Model; level: ConfiguredThinkingLevel } | undefined {
 		const request = this.#requestBeforeHandoff;
 		if (request !== undefined) {
 			this.#requestBeforeHandoff =
 				request === ThinkingLevel.Inherit ? effort : loweredThinkingLevel(request, effort);
 		}
 		const handoff = this.#handoff;
-		if (!handoff) return;
+		if (!handoff) return undefined;
+		const lowered = this.#requestBeforeHandoff;
+		const source = lowered === undefined ? undefined : { model: handoff.restoreTo.target, level: lowered };
 		// The target's model at another effort (a resumed transcript's) is not the handoff's. Another model may be a
 		// retry fallback, whose return to the target carries the lowered effort over.
-		if (routedModelsAreEqual(this.#host.model(), handoff.target) && !this.#onHandoffTarget(handoff)) return;
+		if (routedModelsAreEqual(this.#host.model(), handoff.target) && !this.#onHandoffTarget(handoff)) {
+			return source;
+		}
 		const level = handoff.targetThinkingLevel;
 		handoff.targetThinkingLevel = level === AUTO_THINKING ? effort : loweredThinkingLevel(level, effort);
+		return source;
 	}
 
 	/** The session resumed another transcript: its own requested effort holds, and the task left behind arms nothing. */

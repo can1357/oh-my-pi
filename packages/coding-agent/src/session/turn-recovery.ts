@@ -2467,6 +2467,18 @@ export class TurnRecovery {
 		if (this.#activeRetryFallback) this.#activeRetryFallback.levelPicked = true;
 	}
 
+	/** The primary the active fallback stands in for; `model` is undefined while the registry lacks it. */
+	fallbackPrimary(): { selector: string; model: Model | undefined } | undefined {
+		const selector = this.#activeRetryFallback?.originalSelector;
+		if (selector === undefined) return undefined;
+		const { modelRegistry, settings } = this.#host;
+		const parsed = parseRetryFallbackSelector(selector, modelRegistry);
+		const model =
+			resolveModelOverride([selector], modelRegistry, settings).model ??
+			(parsed && modelRegistry.find(parsed.provider, parsed.id));
+		return { selector, model };
+	}
+
 	/** Clears fallback ownership after an explicit model change or a restore. */
 	clearActiveRetryFallback(): void {
 		this.#activeRetryFallback = undefined;
