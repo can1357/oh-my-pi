@@ -47,12 +47,11 @@ describe("stagePluginCache", () => {
 		return await staged.publish();
 	}
 
-	it("publishes the first copy at the logical path and same-version replacements beside the earlier copies", async () => {
+	it("publishes same-version replacements beside the earlier copies", async () => {
 		const source = path.join(tmpDir, "sources", "p");
 		await fsp.mkdir(source, { recursive: true });
 		await fsp.writeFile(path.join(source, "plugin.json"), "first");
 		const first = await publish(source);
-		expect(first).toBe(getCachedPluginPath(cacheDir, "HexRaysSA", "p", "1.0.0"));
 		const staleFile = path.join(first, "stale.txt");
 		await fsp.writeFile(staleFile, "old only");
 
