@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-base64.workspace = true
+stencil-encoding.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
 html5ever.workspace = true
