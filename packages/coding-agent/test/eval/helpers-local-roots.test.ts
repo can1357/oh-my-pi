@@ -59,6 +59,17 @@ describe("eval js helpers internal-url resolution", () => {
 		expect(await helpers.read("local://12.log", { offset: 2, limit: 1 })).toBe("second");
 	});
 
+	it("selects no lines for zero and negative limits", async () => {
+		using tmp = TempDir.createSync("eval-helpers-limit-");
+		await Bun.write(path.join(tmp.path(), "lines.txt"), "one\ntwo\nthree\n");
+		const helpers = helpersIn(tmp.path(), {});
+
+		expect(await helpers.read("lines.txt", { limit: -1 })).toBe("");
+		expect(await helpers.read("lines.txt", { offset: 2, limit: -1 })).toBe("");
+		expect(await helpers.read("lines.txt", { limit: 0 })).toBe("");
+		expect(await helpers.read("lines.txt", { limit: 1 })).toBe("one");
+	});
+
 	it("serves a session's spills from the local:// root its artifacts dir implies", async () => {
 		using tmp = TempDir.createSync("eval-helpers-session-spills-");
 		await Bun.write(path.join(tmp.path(), "local", "12.log"), "spill text");

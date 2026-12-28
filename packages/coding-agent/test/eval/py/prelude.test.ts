@@ -311,6 +311,22 @@ describe("python prelude", () => {
 		expect(requests).toEqual([]);
 	});
 
+	it("selects no lines from a local file for zero and negative limits", async () => {
+		using tmp = TempDir.createSync("omp-py-prelude-limit-");
+		const file = tmp.join("lines.txt");
+		await Bun.write(file, "one\ntwo\nthree\n");
+		const output = await runPrelude(
+			[
+				`path = ${JSON.stringify(file)}`,
+				"print([read(path, limit=n) for n in (-1, 0, 1)])",
+				"print([read(path, offset=2, limit=n) for n in (-1, 0, 1)])",
+				"print([read(path, offset=2)])",
+			].join("\n"),
+			{},
+		);
+		expect(output).toBe("['', '', 'one\\n']\n['', '', 'two\\n']\n['two\\nthree\\n']\n");
+	});
+
 	it("bypasses discovered proxies for loopback bridge calls", async () => {
 		let proxyRequests = 0;
 		const proxy = Bun.serve({

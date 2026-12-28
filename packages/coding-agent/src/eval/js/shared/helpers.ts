@@ -57,7 +57,7 @@ export function createHelpers(ctx: HelperContext): HelperBundle {
 			if (offset > 1 || limit !== undefined) {
 				const lines = text.split(/\r?\n/);
 				const start = Math.max(0, offset - 1);
-				const end = limit !== undefined ? start + limit : lines.length;
+				const end = limit !== undefined ? start + Math.max(0, limit) : lines.length;
 				text = lines.slice(start, end).join("\n");
 			}
 			ctx.emitStatus({ op: "read", path: filePath, bytes: size, chars: text.length });
