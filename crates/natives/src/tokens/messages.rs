@@ -24,17 +24,21 @@
 use std::{
 	cell::{Cell, RefCell},
 	collections::HashMap,
-	mem, slice,
+	mem, ptr, slice,
 };
 
-use napi::{Env, Error, JsValue, Result, Status, bindgen_prelude::Unknown, sys};
+use napi::{
+	Env, Error, JsValue, Result, Status,
+	bindgen_prelude::{This, Unknown},
+	check_status, sys,
+};
 use napi_derive::napi;
 use xxhash_rust::xxh64::xxh64;
 
 use super::{
 	Encoding,
 	json::{self, Json},
-	walk::{Hook, HookRef, Js, Key, Tag},
+	walk::{Hook, Js, Key, Tag, define_element},
 };
 use crate::{js, utok};
 
@@ -202,37 +206,141 @@ fn utf8_len(units: &[u16]) -> usize {
 	len
 }
 
+/// A counter's hooks, at these indices of the array that keeps them.
+#[derive(Clone, Copy)]
+enum HookSlot {
+	Image,
+	Frame,
+	Demote,
+	KeepsThinking,
+	Json,
+}
+
+const HOOK_COUNT: usize = HookSlot::Json as usize + 1;
+
+/// Description of the registered symbol under which a counter's object keeps
+/// its hooks. One key for every counter keeps every counter at the same shape;
+/// a fresh symbol per counter would give each its own hidden class.
+const HOOKS_KEY: &str = "pi-natives.MessageCounter.hooks";
+
+/// A weak reference to the array of a counter's hooks; the counter's own
+/// object keeps the array, under [`HOOKS_KEY`]. A strong reference made here
+/// would be a root: a realm that keeps its counter (a cached tokenizer) and
+/// hooks that keep their realm would then never be collected. Kept by the
+/// object, the hooks live at least as long as the counter, and the cycle is
+/// plain JS, which the collector frees.
+struct Hooks {
+	env:   sys::napi_env,
+	array: sys::napi_ref,
+}
+
+impl Hooks {
+	/// Keeps `options`' hooks on `counter`, the object under construction.
+	fn keep(
+		env: sys::napi_env,
+		counter: sys::napi_value,
+		options: &MessageCounterOptions<'_>,
+	) -> Result<Self> {
+		let mut array = ptr::null_mut();
+		// SAFETY: `env` is the live env of the constructor call.
+		let status = unsafe { sys::napi_create_array_with_length(env, HOOK_COUNT, &mut array) };
+		check_status!(status, "Failed to keep the message counter hooks")?;
+		let hooks = [
+			(HookSlot::Image, &options.image),
+			(HookSlot::Frame, &options.frame),
+			(HookSlot::Demote, &options.demote),
+			(HookSlot::KeepsThinking, &options.keeps_thinking),
+			(HookSlot::Json, &options.json),
+		];
+		for (slot, hook) in hooks {
+			define_element(env, array, slot as u32, hook.raw())?;
+		}
+		// SAFETY: `array` is the fresh array of `env` filled above.
+		let status = unsafe { sys::napi_object_freeze(env, array) };
+		check_status!(status, "Failed to keep the message counter hooks")?;
+		let mut key = ptr::null_mut();
+		// SAFETY: `env` is the live env of the constructor call; the description
+		// is ASCII of the given length.
+		let status = unsafe {
+			sys::node_api_symbol_for(
+				env,
+				HOOKS_KEY.as_ptr().cast(),
+				HOOKS_KEY.len() as isize,
+				&mut key,
+			)
+		};
+		check_status!(status, "Failed to keep the message counter hooks")?;
+		// Neither enumerable, writable nor configurable, over a frozen array
+		// whose elements are its own: JS can read the hooks but cannot replace or
+		// remove them, nor stand in for one through `Array.prototype`.
+		let property = sys::napi_property_descriptor {
+			utf8name:   ptr::null(),
+			name:       key,
+			method:     None,
+			getter:     None,
+			setter:     None,
+			value:      array,
+			attributes: sys::PropertyAttributes::default,
+			data:       ptr::null_mut(),
+		};
+		// SAFETY: `counter` is the object under construction, and the descriptor
+		// holds live handles of `env`.
+		let status = unsafe { sys::napi_define_properties(env, counter, 1, &property) };
+		check_status!(status, "Failed to keep the message counter hooks")?;
+		let mut reference = ptr::null_mut();
+		// SAFETY: `array` is a live object of `env`; a count of 0 makes the
+		// reference weak.
+		let status = unsafe { sys::napi_create_reference(env, array, 0, &mut reference) };
+		check_status!(status, "Failed to keep the message counter hooks")?;
+		Ok(Self { env, array: reference })
+	}
+
+	/// The hooks, in [`HookSlot`] order. Every hook runs inside a synchronous
+	/// `count` call on the counter, whose object keeps them alive meanwhile.
+	fn load(&self) -> Result<sys::napi_value> {
+		let mut array = ptr::null_mut();
+		// SAFETY: `self.array` was made on `self.env`, the env of the counter's
+		// calls, and only `drop` deletes it.
+		let status = unsafe { sys::napi_get_reference_value(self.env, self.array, &mut array) };
+		check_status!(status, "Failed to load the message counter hooks")?;
+		if array.is_null() {
+			return Err(Error::new(
+				Status::GenericFailure,
+				"MessageCounter: its hooks were collected",
+			));
+		}
+		Ok(array)
+	}
+}
+
+impl Drop for Hooks {
+	fn drop(&mut self) {
+		// SAFETY: a counter is dropped by its finalizer, or in its constructor
+		// call when wrapping it fails: on its env's thread, with the env alive.
+		unsafe { sys::napi_delete_reference(self.env, self.array) };
+	}
+}
+
 /// Prices agent messages as the requests that carry them, one message per
 /// `count` call.
 #[napi]
 pub struct MessageCounter {
-	metric:         Metric,
-	counts:         RefCell<CountCache>,
-	image:          HookRef,
-	frame:          HookRef,
-	demote:         HookRef,
-	keeps_thinking: HookRef,
-	json:           HookRef,
+	metric: Metric,
+	counts: RefCell<CountCache>,
+	hooks:  Hooks,
 }
 
 #[napi]
 impl MessageCounter {
 	#[napi(constructor)]
-	pub fn new(options: MessageCounterOptions<'_>) -> Result<Self> {
+	pub fn new(env: &Env, this: This<'_>, options: MessageCounterOptions<'_>) -> Result<Self> {
+		let hooks = Hooks::keep(env.raw(), this.raw(), &options)?;
 		let metric = if options.estimate == Some(true) {
 			Metric::Bytes
 		} else {
 			Metric::Tokens(Encoding::utok(options.encoding))
 		};
-		Ok(Self {
-			metric,
-			counts: RefCell::default(),
-			image: options.image.create_ref()?,
-			frame: options.frame.create_ref()?,
-			demote: options.demote.create_ref()?,
-			keeps_thinking: options.keeps_thinking.create_ref()?,
-			json: options.json.create_ref()?,
-		})
+		Ok(Self { metric, counts: RefCell::default(), hooks })
 	}
 
 	/// Tokens in one fragment; a long one seen before comes from the cache.
@@ -267,8 +375,9 @@ impl MessageCounter {
 	#[napi(ts_args_type = "message: { readonly role: string }, plan?: ReplayPlan | undefined | null")]
 	pub fn count(&self, env: &Env, message: Unknown<'_>, plan: Option<ReplayPlan>) -> Result<f64> {
 		let js = Js::new(env)?;
+		let hooks = self.hooks.load()?;
 		let message = message.raw();
-		let mut tally = Tally { js: &js, counter: self, tokens: 0, extra: 0.0 };
+		let mut tally = Tally { js: &js, counter: self, hooks, tokens: 0, extra: 0.0 };
 		let role = js.tag(js.get(message, Key::Role)?)?;
 		match role.as_bytes() {
 			b"user" | b"developer" | b"custom" | b"hookMessage" | b"toolResult" => {
@@ -324,6 +433,8 @@ impl MessageCounter {
 struct Tally<'a, 'e> {
 	js:      &'a Js<'e>,
 	counter: &'a MessageCounter,
+	/// The counter's hooks, in [`HookSlot`] order.
+	hooks:   sys::napi_value,
 	tokens:  u64,
 	extra:   f64,
 }
@@ -331,6 +442,11 @@ struct Tally<'a, 'e> {
 impl Tally<'_, '_> {
 	fn total(&self) -> f64 {
 		self.tokens as f64 + self.extra
+	}
+
+	/// The counter's hook in `slot`, called with `arg`.
+	fn call(&self, slot: HookSlot, arg: sys::napi_value) -> Result<sys::napi_value> {
+		self.js.call(self.js.element(self.hooks, slot as u32)?, arg)
 	}
 
 	/// Count `value` as one fragment when it is a string.
@@ -356,8 +472,7 @@ impl Tally<'_, '_> {
 				Ok(())
 			},
 			Ok(Json::Unsupported) => self
-				.js
-				.call(&self.counter.json, value)
+				.call(HookSlot::Json, value)
 				.and_then(|text| self.text(text)),
 			Err(error) => Err(error),
 		};
@@ -368,7 +483,7 @@ impl Tally<'_, '_> {
 	}
 
 	fn image(&mut self, value: sys::napi_value) -> Result<()> {
-		let tokens = self.js.call(&self.counter.image, value)?;
+		let tokens = self.call(HookSlot::Image, value)?;
 		self.extra += self.js.number(tokens)?;
 		Ok(())
 	}
@@ -455,7 +570,7 @@ impl Tally<'_, '_> {
 	fn frame(&mut self, frame: sys::napi_value) -> Result<()> {
 		let data = self.js.get(frame, Key::Data)?;
 		if self.js.kind(data)? == napi::ValueType::String {
-			let tokens = self.js.call(&self.counter.frame, data)?;
+			let tokens = self.call(HookSlot::Frame, data)?;
 			self.extra += self.js.number(tokens)?;
 		}
 		Ok(())
@@ -493,7 +608,7 @@ impl Tally<'_, '_> {
 					let mode = match plan.thinking {
 						ThinkingReplay::SignatureGated => {
 							let value = js.get(block, Key::ThinkingSignature)?;
-							if !js.boolean(js.call(&tally.counter.keeps_thinking, value)?)? {
+							if !js.boolean(tally.call(HookSlot::KeepsThinking, value)?)? {
 								return Ok(());
 							}
 							signature = Some(value);
@@ -507,7 +622,7 @@ impl Tally<'_, '_> {
 						ThinkingReplay::Demoted => {
 							let thinking = js.get(block, Key::Thinking)?;
 							if js.kind(thinking)? == napi::ValueType::String {
-								tally.text(js.call(&tally.counter.demote, thinking)?)?;
+								tally.text(tally.call(HookSlot::Demote, thinking)?)?;
 							}
 						},
 						ThinkingReplay::Native | ThinkingReplay::SignatureGated => {
