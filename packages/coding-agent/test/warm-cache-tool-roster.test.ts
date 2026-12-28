@@ -15,6 +15,7 @@ import { listenForSessionReload, reloadSessions } from "@oh-my-pi/pi-coding-agen
 import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgSessionAllowCrossInstanceReload } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 const ADDED_NOTICE = "Enabled, callable once the next context refresh declares them: bash.";
 const REMOVED_NOTICE = "No longer available; calls are refused: bash.";
@@ -677,6 +678,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 			setAgentDir(dir.path());
 			const harness = await firstTurn();
 			const { session } = harness;
+			cfgSessionAllowCrossInstanceReload.set(session.settings, true);
 			await listenForSessionReload(
 				session,
 				async () => {

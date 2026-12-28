@@ -168,8 +168,12 @@ describe("RPC extension UI over a live process", () => {
 		};
 		expect((await cli("reload")).stderr).toContain("reload --all");
 		expect((await cli("lease", "--all")).stderr).toContain("--all only applies to reload");
+		const config = temp.join("operator.yml");
+		await Bun.write(config, "session: { allowCrossInstanceReload: true }\n");
 		const child = spawnChild(temp, [
 			CLI,
+			"--config",
+			config,
 			"--offline",
 			"--mode",
 			"rpc",

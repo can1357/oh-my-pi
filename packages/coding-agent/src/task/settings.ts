@@ -523,8 +523,7 @@ export const cfgTaskCrossInstance = register({
 		tab: "tasks",
 		group: "Subagents",
 		label: "Cross-Instance Agent Messaging",
-		description:
-			"Let local omp instances read agent outputs, send messages that can wake agents, and request extension reloads in this profile",
+		description: "Let other omp instances on this machine read agent outputs and send messages that can wake agents",
 	},
 });
 

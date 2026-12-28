@@ -86,7 +86,9 @@ export default class Session extends Command {
 	static flags = {
 		cwd: Flags.string({ description: "Directory to continue in (unpack, import-claude)" }),
 		to: Flags.string({ description: "Where the session went, e.g. a machine name (moved)" }),
-		all: Flags.boolean({ description: "Request a reload in every participating local session of this profile" }),
+		all: Flags.boolean({
+			description: "Reload local sessions started with session.allowCrossInstanceReload enabled in this profile",
+		}),
 		json: Flags.boolean({ description: "Print the lease or reload report as JSON" }),
 	};
 

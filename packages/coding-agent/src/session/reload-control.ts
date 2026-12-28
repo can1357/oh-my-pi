@@ -5,6 +5,7 @@ import { getActiveProfile, getAgentDir, isEnoent, isFsError, logger, toError } f
 import { sanitizeErrorLine } from "../modes/view-model/chrome/error-block";
 import { cfgTaskCrossInstance } from "../task/settings";
 import type { AgentSession } from "./agent-session";
+import { cfgSessionAllowCrossInstanceReload } from "./settings";
 import type { ExtensionReloadResult } from "../extensibility/extensions/runner";
 
 // The native local transport checks peer credentials on both ends. No TCP,
@@ -59,7 +60,16 @@ export async function listenForSessionReload(
 	closing: () => boolean,
 	hostBusy: () => boolean,
 ): Promise<void> {
-	if (session.agentKind === "sub" || !cfgTaskCrossInstance.get(session.settings)) return;
+	// A project may disable cross-instance work, but cannot authorize it.
+	const permitted = () => {
+		const operator = session.settings.grantAuthority();
+		return (
+			cfgSessionAllowCrossInstanceReload.get(operator) &&
+			cfgTaskCrossInstance.get(operator) &&
+			cfgTaskCrossInstance.get(session.settings)
+		);
+	};
+	if (session.agentKind === "sub" || !permitted()) return;
 	try {
 		const dir = await registry();
 		const key = `${process.pid}-${crypto.randomUUID()}`;
@@ -67,8 +77,7 @@ export async function listenForSessionReload(
 		const endpoint = ipcEndpoint(dir, key);
 		const clients = new Set<IpcConnection>();
 		let stopped = false;
-		const unavailable = () =>
-			stopped || session.isDisposed || closing() || !cfgTaskCrossInstance.get(session.settings);
+		const unavailable = () => stopped || session.isDisposed || closing() || !permitted();
 		// The publication belongs to the host, not the transcript that happened
 		// to be open on receipt. A switch or a late dialog delays the same request.
 		const blocked = () =>

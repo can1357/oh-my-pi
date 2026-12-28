@@ -13,6 +13,7 @@ import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { listenForSessionReload, reloadSessions } from "@oh-my-pi/pi-coding-agent/session/reload-control";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgSessionAllowCrossInstanceReload } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { cfgTaskCrossInstance } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -228,6 +229,7 @@ test("profile reload updates idle hosts, preserves an open question and reports 
 		await Bun.write(file, extensionSource("before"));
 		await using host = await createTestSession(dir.path(), { additionalExtensionPaths: [file] });
 		const { session } = host;
+		cfgSessionAllowCrossInstanceReload.set(session.settings, true);
 		let asking = false;
 		const applied = Promise.withResolvers<void>();
 		await listenForSessionReload(
@@ -276,6 +278,7 @@ test("a profile reload follows the host through /new and waits for a late dialog
 		const { session } = host;
 		const original = session.sessionManager.getSessionId();
 		const swaps: string[] = [];
+		cfgSessionAllowCrossInstanceReload.set(session.settings, true);
 		const sawDialog = Promise.withResolvers<void>();
 		let switching = true;
 		let dialog = false;
@@ -346,6 +349,7 @@ test("revoking a queued host reload leaves the prompt head untouched", async () 
 		setAgentDir(dir.path());
 		await using host = await createTestSession(dir.path());
 		const { session, settings } = host;
+		cfgSessionAllowCrossInstanceReload.set(settings, true);
 		const requests = vi.spyOn(session, "reloadAll");
 		const fold = vi.spyOn(session, "foldHead");
 		await listenForSessionReload(
@@ -355,7 +359,7 @@ test("revoking a queued host reload leaves the prompt head untouched", async () 
 			() => true,
 		);
 		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "queued" }]);
-		cfgTaskCrossInstance.set(settings, false);
+		cfgSessionAllowCrossInstanceReload.set(settings, false);
 		await requests.mock.results[0].value;
 		expect(fold).not.toHaveBeenCalled();
 	} finally {
@@ -372,6 +376,7 @@ test("applied reports a successful swap even when the host reports a startup hoo
 		await Bun.write(file, extensionSource("before"));
 		await using host = await createTestSession(dir.path(), { additionalExtensionPaths: [file] });
 		const { session, errors } = host;
+		cfgSessionAllowCrossInstanceReload.set(session.settings, true);
 		await listenForSessionReload(
 			session,
 			() => session.reloadSources(true),
@@ -385,6 +390,28 @@ test("applied reports a successful swap even when the host reports a startup hoo
 		expect(await reloadSessions()).toEqual([{ pid: process.pid, status: "applied" }]);
 		expect(session.getAllToolNames()).not.toContain("extension_before");
 		expect(errors).toContainEqual(expect.objectContaining({ event: "session_start" }));
+	} finally {
+		restore();
+	}
+});
+
+test("a project cannot opt its host into reloads", async () => {
+	await using dir = await TempDir.create("@omp-reload-project-");
+	const restore = __saveDirsForTests();
+	try {
+		setAgentDir(dir.join("agent"));
+		await Bun.write(dir.join(".omp", "config.yml"), "session: { allowCrossInstanceReload: true }\n");
+		const settings = await Settings.loadReadOnly({ cwd: dir.path(), agentDir: dir.join("agent") });
+		expect(cfgSessionAllowCrossInstanceReload.provenance(settings)).toBe("project");
+		await using host = await createTestSession(dir.path(), { settings });
+		const { session } = host;
+		await listenForSessionReload(
+			session,
+			() => session.reloadSources(true),
+			() => false,
+			() => false,
+		);
+		expect(await reloadSessions()).toEqual([]);
 	} finally {
 		restore();
 	}
@@ -408,6 +435,10 @@ test("turning off cross-instance requests cannot cancel a joined local reload", 
 				() => false,
 				() => true,
 			);
+		cfgTaskCrossInstance.set(settings, true);
+		await listen();
+		expect(await reloadSessions()).toEqual([]);
+		cfgSessionAllowCrossInstanceReload.set(settings, true);
 		cfgTaskCrossInstance.set(settings, false);
 		await listen();
 		expect(await reloadSessions()).toEqual([]);
@@ -466,6 +497,7 @@ test("a reload during a reply waits for the agent to yield and holds new prompts
 	});
 	try {
 		setAgentDir(dir.path());
+		cfgSessionAllowCrossInstanceReload.set(session.settings, true);
 		await listenForSessionReload(
 			session,
 			reload("first"),
