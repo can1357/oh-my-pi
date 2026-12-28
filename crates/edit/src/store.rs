@@ -735,9 +735,9 @@ fn carried_seen_lines(parent: &str, child: &str, seen: Option<&BTreeSet<u32>>) -
 	let seen = seen.filter(|seen| !seen.is_empty());
 	let old_lines: Vec<&str> = parent.split('\n').collect();
 	let new_lines: Vec<&str> = child.split('\n').collect();
-	let (old_ids, new_ids) = omp_diff::intern(&old_lines, &new_lines);
+	let (old_ids, new_ids) = stencil_diff::intern(&old_lines, &new_lines);
 	let mut unshifted = Vec::new();
-	if let Some(runs) = omp_diff::myers_diff_within(&old_ids, &new_ids, CARRY_MAX_EDITS) {
+	if let Some(runs) = stencil_diff::myers_diff_bounded(&old_ids, &new_ids, CARRY_MAX_EDITS) {
 		let (mut old_line, mut new_line) = (1_u32, 1_u32);
 		for run in runs {
 			if run.added {
