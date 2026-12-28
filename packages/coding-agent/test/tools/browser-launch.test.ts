@@ -79,7 +79,7 @@ describe("shared browser launch", () => {
 			});
 
 			expect(launch?.args).toContain("--no-startup-window");
-			expect(launch?.args).toContain("--disk-cache-size=104857600");
+			expect(launch?.args.includes("--disk-cache-size=104857600")).toBe(process.platform !== "win32");
 		} finally {
 			if (previousExecutable === undefined) delete process.env.PUPPETEER_EXECUTABLE_PATH;
 			else process.env.PUPPETEER_EXECUTABLE_PATH = previousExecutable;

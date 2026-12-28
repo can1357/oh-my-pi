@@ -279,12 +279,15 @@ export function ownedChromiumProfile(exe: string, appArgs: string[]): string | n
 /**
  * Caps Chromium's HTTP cache and its compiled-script cache at 100 MB each, in a profile omp keeps between launches.
  * Chromium otherwise sizes them from the free disk space, and omp keeps one profile per project and per `app` browser.
- * Cookies and site storage are not caches and stay as they are.
+ * Cookies and site storage are not caches and stay as they are. None on Windows: Chromium's cache there is emptied at
+ * the next start, not trimmed, once it has gone over a cap.
  */
-export const KEPT_PROFILE_CACHE_ARG = `--disk-cache-size=${100 * 1024 * 1024}`;
+export function keptProfileCacheArgs(platform: NodeJS.Platform = process.platform): string[] {
+	return platform === "win32" ? [] : [`--disk-cache-size=${100 * 1024 * 1024}`];
+}
 
-/** A caller's own cache size or folder, in any switch prefix Chromium accepts (`/` on Windows). */
-const CALLER_CACHE_ARG = /^(?:--?|\/)disk-cache-(?:size|dir)(?:=|$)/;
+/** A caller's own cache size or folder, in either switch prefix Chromium accepts. */
+const CALLER_CACHE_ARG = /^--?disk-cache-(?:size|dir)(?:=|$)/;
 
 /** Switches for a new process only. A running app need not have these defaults to be driven over CDP. */
 export function buildSpawnArgs(exe: string, appArgs: string[]): string[] {
@@ -299,7 +302,7 @@ export function buildSpawnArgs(exe: string, appArgs: string[]): string[] {
 	}
 	if (!appArgs.some(arg => arg.startsWith("--password-store"))) launchArgs.push("--password-store=basic");
 	// `--disk-cache-dir` moves both caches to a folder of the caller's, which is not omp's to trim.
-	if (!appArgs.some(arg => CALLER_CACHE_ARG.test(arg))) launchArgs.push(KEPT_PROFILE_CACHE_ARG);
+	if (!appArgs.some(arg => CALLER_CACHE_ARG.test(arg))) launchArgs.push(...keptProfileCacheArgs());
 	launchArgs.push(`--user-data-dir=${owned}`);
 	return launchArgs;
 }

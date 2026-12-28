@@ -55,7 +55,7 @@ import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import {
 	findUserDataDirInArgs,
 	gracefulKillTreeOnce,
-	KEPT_PROFILE_CACHE_ARG,
+	keptProfileCacheArgs,
 	killTreeOnce,
 	probeCdpResponse,
 } from "./attach";
@@ -1277,7 +1277,7 @@ export async function resolveSharedBrowserLaunchSpec(opts: {
 		executablePath,
 		args: [
 			...defaults.filter(arg => !ignored.has(arg)),
-			KEPT_PROFILE_CACHE_ARG,
+			...keptProfileCacheArgs(),
 			"--no-startup-window",
 			"--remote-debugging-port=0",
 		],
