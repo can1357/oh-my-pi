@@ -1,0 +1,2 @@
+[diff]
+	external = ./.env-hook

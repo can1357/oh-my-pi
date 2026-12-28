@@ -86,4 +86,9 @@ describe("truncate", () => {
 		expect(truncate("😀😀😀", 4)).toBe("😀…");
 		expect(truncate("x𠮷yz", 3, "")).toBe("x𠮷");
 	});
+
+	it("returns empty text for non-positive widths", () => {
+		expect(truncate("hello", 0)).toBe("");
+		expect(truncate("hello", -1)).toBe("");
+	});
 });

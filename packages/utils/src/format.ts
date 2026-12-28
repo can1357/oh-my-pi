@@ -101,6 +101,7 @@ export function flattenLine(text: string): string {
  * For display-width-aware truncation (terminals), use `truncate` from @oh-my-pi/pi-tui/text/width.
  */
 export function truncate(str: string, maxLen: number, ellipsis = "…"): string {
+	if (maxLen <= 0) return "";
 	if (str.length <= maxLen) return str;
 	let sliceLen = Math.max(0, maxLen - ellipsis.length);
 	// Don't cut between the two halves of a surrogate pair (emoji, many CJK
