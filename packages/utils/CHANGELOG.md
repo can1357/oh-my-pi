@@ -5,6 +5,9 @@
 ### Fixed
 
 - Fixed hangs and out-of-memory errors when terminal output contains oversized scroll counts or unterminated CSI escape sequences ([#24683](https://github.com/can1357/oh-my-pi/pull/24683) by [@eggpeat](https://github.com/eggpeat)).
+### Changed
+
+- `isUnexpectedSocketCloseMessage` also recognizes a dropped connection worded as `connection lost after …, no response received` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.15] - 2026-12-27
 
