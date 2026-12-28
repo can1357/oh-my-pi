@@ -60,6 +60,7 @@ import {
 } from "../view-model/prompt/word-completion";
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
+import { computeSessionContextCategories } from "../../session/context-view";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
@@ -3266,6 +3267,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await session.hydratePersistedSubagents();
 				const stats = session.getSessionStats();
 				return success(id, "get_session_stats", stats);
+			}
+
+			case "get_context_breakdown": {
+				const breakdown = computeSessionContextCategories(session);
+				if (!breakdown) {
+					return error(
+						id,
+						"get_context_breakdown",
+						"Context usage is unavailable: no model is selected or its context window is unknown",
+					);
+				}
+				return success(id, "get_context_breakdown", breakdown);
 			}
 
 			case "get_session_lease": {

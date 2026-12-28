@@ -141,6 +141,11 @@ _ADVISOR_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "paused", 
 _decode_advisor_status = cast("Decoder[AdvisorStatus]", literal(_ADVISOR_STATUS_VALUES))
 
 
+ContextCategory: TypeAlias = Literal["system-prompt", "instruction-files", "skills", "built-in-tools", "custom-tools", "user-messages", "assistant-messages", "assistant-thinking", "tool-calls", "tool-output"]
+_CONTEXT_CATEGORY_VALUES: Final[frozenset[str]] = frozenset({"system-prompt", "instruction-files", "skills", "built-in-tools", "custom-tools", "user-messages", "assistant-messages", "assistant-thinking", "tool-calls", "tool-output"})
+_decode_context_category = cast("Decoder[ContextCategory]", literal(_CONTEXT_CATEGORY_VALUES))
+
+
 BtwStatus: TypeAlias = Literal["running", "complete", "cancelled", "error", "interrupted"]
 """Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran."""
 _BTW_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "complete", "cancelled", "error", "interrupted"})
@@ -1034,6 +1039,28 @@ class SessionStats:
     edit_rejections: dict[str, float] | None = None
     """Failed edits by the engine's `errorKind`."""
     context_usage: ContextUsage | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ContextCategoryUsage:
+    id: ContextCategory
+    label: str
+    tokens: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ContextCategoryBreakdown:
+    """Context usage by the categories of the `/context` panel."""
+    context_window: int
+    used_tokens: int
+    auto_compact_buffer_tokens: int
+    """Tokens kept free above the automatic compaction threshold."""
+    free_tokens: int
+    """What is left of the window after the used tokens and the buffer."""
+    categories: tuple[ContextCategoryUsage, ...]
+    """Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`."""
+    threshold_tokens: int | None = None
+    """Where automatic compaction runs; absent when omp will not compact on its own."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2688,6 +2715,27 @@ def parse_session_stats(value: object, path: str = "SessionStats") -> SessionSta
     )
 
 
+def parse_context_category_usage(value: object, path: str = "ContextCategoryUsage") -> ContextCategoryUsage:
+    payload = expect_object(value, path)
+    return ContextCategoryUsage(
+        id=required(payload, "id", _decode_context_category, path),
+        label=required(payload, "label", decode_str, path),
+        tokens=required(payload, "tokens", decode_int, path),
+    )
+
+
+def parse_context_category_breakdown(value: object, path: str = "ContextCategoryBreakdown") -> ContextCategoryBreakdown:
+    payload = expect_object(value, path)
+    return ContextCategoryBreakdown(
+        context_window=required(payload, "contextWindow", decode_int, path),
+        used_tokens=required(payload, "usedTokens", decode_int, path),
+        auto_compact_buffer_tokens=required(payload, "autoCompactBufferTokens", decode_int, path),
+        free_tokens=required(payload, "freeTokens", decode_int, path),
+        categories=required(payload, "categories", array(parse_context_category_usage), path),
+        threshold_tokens=optional(payload, "thresholdTokens", decode_int, path),
+    )
+
+
 def parse_messages_page(value: object, path: str = "MessagesPage") -> MessagesPage:
     payload = expect_object(value, path)
     return MessagesPage(
@@ -4215,6 +4263,11 @@ class WireClient:
         params: dict[str, object] = {}
         return parse_session_stats(self._command("get_session_stats", params), "get_session_stats")
 
+    def get_context_breakdown(self) -> ContextCategoryBreakdown:
+        """What fills the context window, by the categories of the `/context` panel. Counts every message, so request it when it is shown instead of polling. Fails when no model is selected or its context window is unknown."""
+        params: dict[str, object] = {}
+        return parse_context_category_breakdown(self._command("get_context_breakdown", params), "get_context_breakdown")
+
     def get_session_lease(self, session_ids: Sequence[str]) -> GetSessionLeaseResult:
         """Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed."""
         params: dict[str, object] = {}
@@ -4686,6 +4739,9 @@ __all__ = [
     "ConfigWarningsChangedEvent",
     "ConfiguredThinkingLevel",
     "ConfirmUiRequest",
+    "ContextCategory",
+    "ContextCategoryBreakdown",
+    "ContextCategoryUsage",
     "ContextUsage",
     "CustomMessage",
     "DeveloperMessage",
@@ -4903,6 +4959,8 @@ __all__ = [
     "parse_config_update_event",
     "parse_config_warnings_changed_event",
     "parse_confirm_ui_request",
+    "parse_context_category_breakdown",
+    "parse_context_category_usage",
     "parse_context_usage",
     "parse_custom_message",
     "parse_developer_message",

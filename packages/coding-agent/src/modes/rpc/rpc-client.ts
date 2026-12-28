@@ -18,6 +18,7 @@ import type { AgentSessionEvent, SessionStats } from "../../session/agent-sessio
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
+import type { ContextCategoryBreakdown } from "../../session/context-view-model";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
@@ -1222,6 +1223,15 @@ export class RpcClient {
 	 */
 	async getSessionStats(): Promise<SessionStats> {
 		const response = await this.#send({ type: "get_session_stats" });
+		return this.#getData(response);
+	}
+
+	/**
+	 * What fills the context window, by the categories of the `/context` panel.
+	 * Rejects when no model is selected or its context window is unknown.
+	 */
+	async getContextBreakdown(): Promise<ContextCategoryBreakdown> {
+		const response = await this.#send({ type: "get_context_breakdown" });
 		return this.#getData(response);
 	}
 

@@ -617,6 +617,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_context_breakdown",
+				"doc": "What fills the context window, by the categories of the `/context` panel. Counts every message, so request it when it is shown instead of polling. Fails when no model is selected or its context window is unknown.",
+				"params": null,
+				"result": "ContextCategoryBreakdown",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "get_session_lease",
 				"doc": "Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed.",
 				"params": "GetSessionLeaseParams",
@@ -3752,6 +3763,78 @@
 				"premiumRequests",
 				"cost"
 			]
+		},
+		"ContextCategory": {
+			"enum": [
+				"system-prompt",
+				"instruction-files",
+				"skills",
+				"built-in-tools",
+				"custom-tools",
+				"user-messages",
+				"assistant-messages",
+				"assistant-thinking",
+				"tool-calls",
+				"tool-output"
+			],
+			"type": "string"
+		},
+		"ContextCategoryUsage": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"$ref": "#/$defs/ContextCategory"
+				},
+				"label": {
+					"type": "string"
+				},
+				"tokens": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"id",
+				"label",
+				"tokens"
+			]
+		},
+		"ContextCategoryBreakdown": {
+			"type": "object",
+			"properties": {
+				"contextWindow": {
+					"type": "integer"
+				},
+				"usedTokens": {
+					"type": "integer"
+				},
+				"autoCompactBufferTokens": {
+					"type": "integer",
+					"description": "Tokens kept free above the automatic compaction threshold."
+				},
+				"freeTokens": {
+					"type": "integer",
+					"description": "What is left of the window after the used tokens and the buffer."
+				},
+				"categories": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ContextCategoryUsage"
+					},
+					"description": "Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`."
+				},
+				"thresholdTokens": {
+					"type": "integer",
+					"description": "Where automatic compaction runs; absent when omp will not compact on its own."
+				}
+			},
+			"required": [
+				"contextWindow",
+				"usedTokens",
+				"autoCompactBufferTokens",
+				"freeTokens",
+				"categories"
+			],
+			"description": "Context usage by the categories of the `/context` panel."
 		},
 		"MessagesPage": {
 			"type": "object",

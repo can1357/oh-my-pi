@@ -71,6 +71,11 @@ import type * as Wire from "@oh-my-pi/pi-coding-agent/modes/rpc/wire/rpc-wire.ge
 import type { RestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { BtwHistoryTurn } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import type {
+	ContextCategoryBreakdown,
+	ContextCategoryId,
+	ContextCategoryUsage,
+} from "@oh-my-pi/pi-coding-agent/session/context-view-model";
 import type { UsageLimitState } from "@oh-my-pi/pi-coding-agent/session/usage-limit";
 import type { ContextUsage } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
@@ -289,6 +294,9 @@ export type State = Assert<
 		sessionStats: Outbound<SessionStats, Wire.SessionStats>;
 		sessionStatsTokens: Outbound<SessionStats["tokens"], Wire.TokenUsage>;
 		sessionCredits: Outbound<NonNullable<SessionStats["credits"]>, Wire.SessionCredits>;
+		contextBreakdown: Outbound<ContextCategoryBreakdown, Wire.ContextCategoryBreakdown>;
+		contextCategoryUsage: Outbound<ContextCategoryUsage, Wire.ContextCategoryUsage>;
+		contextCategories: Same<ContextCategoryId, Wire.ContextCategory>;
 		messagesPage: Outbound<RpcMessagesPage, Wire.MessagesPage>;
 		openSession: Outbound<RpcOpenSessionResult, Wire.OpenSessionResult>;
 		abortAndRestoreQueue: Outbound<RpcAbortAndRestoreQueueResult, Wire.AbortAndRestoreQueueResult>;

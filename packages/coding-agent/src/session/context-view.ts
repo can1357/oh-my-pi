@@ -2,7 +2,9 @@ import type { AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { AnthropicServerToolContent, AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
+	allocateUsage,
 	CONTEXT_CATEGORIES,
+	type ContextCategoryBreakdown,
 	type ContextCategoryId,
 	type ContextThinkingGroup,
 	type ContextViewCategory,
@@ -446,4 +448,24 @@ export function buildSessionContextView(
 	finalizeToolOutputGroups(state);
 
 	return { breakdown, categories, notices };
+}
+
+/** The numbers of the `/context` Overview, without its entries. Undefined when the context window is unknown. */
+export function computeSessionContextCategories(session: AgentSession): ContextCategoryBreakdown | undefined {
+	const { breakdown, categories } = buildSessionContextView(session);
+	const { contextWindow, usedTokens, autoCompactBufferTokens, freeTokens, thresholdTokens } = breakdown;
+	if (!(contextWindow > 0) || !Number.isFinite(contextWindow)) return undefined;
+	const allocation = allocateUsage(categories, usedTokens);
+	return {
+		contextWindow,
+		usedTokens,
+		autoCompactBufferTokens,
+		freeTokens,
+		thresholdTokens,
+		categories: categories.map(category => ({
+			id: category.id,
+			label: category.label,
+			tokens: allocation?.get(category) ?? 0,
+		})),
+	};
 }

@@ -11,7 +11,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { ScopeLike } from "../config/registry";
 import { cfgImagesEvictionStep } from "../modes/settings";
 import type { AgentSession } from "./agent-session";
-import { resolveSpeculationMethod } from "./compaction";
+import { resolveCompactionMethodOrder, resolveSpeculationMethod } from "./compaction";
 import { estimateInlineSavings } from "./snapcompact-inline";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { resolveSpeculationLeadTokens } from "./speculation-lead";
@@ -72,8 +72,13 @@ export function computeSessionContextBreakdown(
 	session: AgentSession,
 	snapcompact?: ContextSavingsEstimate,
 ): ContextBreakdown {
+	const compaction = resolveModelCompactionSettings(session.settings, session.model);
 	return computeContextBreakdown(session, {
-		compaction: resolveModelCompactionSettings(session.settings, session.model),
+		// An empty method order turns automatic compaction off just as `compaction.enabled: false` does.
+		compaction:
+			resolveCompactionMethodOrder(compaction.methodOrder).length > 0
+				? compaction
+				: { ...compaction, enabled: false },
 		sourceRevision: session.settings.revision,
 		snapcompact,
 	});

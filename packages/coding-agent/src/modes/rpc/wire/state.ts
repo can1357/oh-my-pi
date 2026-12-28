@@ -429,6 +429,26 @@ export const stateDefs = {
 		"editRejections?": doc("Record<string, number>", "Failed edits by the engine's `errorKind`."),
 		"contextUsage?": "ContextUsage",
 	},
+	ContextCategory:
+		"'system-prompt' | 'instruction-files' | 'skills' | 'built-in-tools' | 'custom-tools' | 'user-messages' | 'assistant-messages' | 'assistant-thinking' | 'tool-calls' | 'tool-output'",
+	ContextCategoryUsage: { id: "ContextCategory", label: "string", tokens: "number.integer" },
+	ContextCategoryBreakdown: doc(
+		{
+			contextWindow: "number.integer",
+			usedTokens: "number.integer",
+			autoCompactBufferTokens: doc("number.integer", "Tokens kept free above the automatic compaction threshold."),
+			freeTokens: doc("number.integer", "What is left of the window after the used tokens and the buffer."),
+			"thresholdTokens?": doc(
+				"number.integer",
+				"Where automatic compaction runs; absent when omp will not compact on its own.",
+			),
+			categories: doc(
+				"ContextCategoryUsage[]",
+				"Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`.",
+			),
+		},
+		"Context usage by the categories of the `/context` panel.",
+	),
 	MessagesPage: {
 		messages: "AgentMessage[]",
 		totalMessages: "number.integer",

@@ -7,7 +7,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "../../src/config/settings";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
-import { buildSessionContextView } from "../../src/session/context-view";
+import { buildSessionContextView, computeSessionContextCategories } from "../../src/session/context-view";
 import { buildSystemPrompt } from "../../src/system-prompt";
 import {
 	computeNonMessageBreakdown,
@@ -139,6 +139,58 @@ describe("context snapshot capacity and savings", () => {
 		expect(breakdown.usedTokens).toBe(100);
 		expect(breakdown.autoCompactBufferTokens).toBeGreaterThan(0);
 		expect(breakdown.freeTokens + breakdown.autoCompactBufferTokens).toBe(breakdown.contextWindow - 100);
+	});
+});
+
+describe("context categories without entries", () => {
+	const messages: AgentMessage[] = [
+		{ role: "user", content: "hello", timestamp: 1 },
+		{
+			...reply([
+				{ type: "text", text: "visible answer" },
+				{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } },
+			]),
+			usage: { ...reply([]).usage, input: 50_000, totalTokens: 50_024 },
+		},
+	];
+
+	it("scales the category estimates to the usage the provider reported", () => {
+		const session = sessionWith({ messages });
+		const result = computeSessionContextCategories(session)!;
+		const tokens = (id: string) => result.categories.find(category => category.id === id)!.tokens;
+
+		expect(result.usedTokens).toBeGreaterThanOrEqual(50_000);
+		expect(result.usedTokens).toBe(session.getContextUsage()!.tokens);
+		expect(result.categories.reduce((sum, category) => sum + category.tokens, 0)).toBe(result.usedTokens);
+		expect(tokens("tool-calls")).toBeGreaterThan(0);
+		expect(tokens("assistant-messages")).toBeGreaterThan(0);
+		expect(tokens("tool-output")).toBe(0);
+	});
+
+	it("reports the compaction threshold only while omp compacts on its own", () => {
+		const breakdownWith = (methodOrder: string[]) =>
+			computeSessionContextCategories(
+				sessionWith({
+					messages,
+					settings: Settings.isolated({
+						"compaction.enabled": true,
+						"compaction.thresholdTokens": 100_000,
+						"compaction.methodOrder": methodOrder,
+						"todo.enabled": false,
+					}),
+				}),
+			)!;
+
+		expect(breakdownWith(["soft"])).toMatchObject({ thresholdTokens: 100_000, autoCompactBufferTokens: 100_000 });
+		const off = breakdownWith([]);
+		expect(off.thresholdTokens).toBeUndefined();
+		expect(off.autoCompactBufferTokens).toBe(0);
+	});
+
+	it("reports nothing when the context window is unknown", () => {
+		expect(
+			computeSessionContextCategories(sessionWith({ model: { ...model, contextWindow: null } })),
+		).toBeUndefined();
 	});
 });
 

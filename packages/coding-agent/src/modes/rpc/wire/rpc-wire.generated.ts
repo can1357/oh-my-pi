@@ -848,6 +848,28 @@ export interface SessionStats {
 	contextUsage?: ContextUsage;
 }
 
+export type ContextCategory = "system-prompt" | "instruction-files" | "skills" | "built-in-tools" | "custom-tools" | "user-messages" | "assistant-messages" | "assistant-thinking" | "tool-calls" | "tool-output";
+
+export interface ContextCategoryUsage {
+	id: ContextCategory;
+	label: string;
+	tokens: number;
+}
+
+/** Context usage by the categories of the `/context` panel. */
+export interface ContextCategoryBreakdown {
+	contextWindow: number;
+	usedTokens: number;
+	/** Tokens kept free above the automatic compaction threshold. */
+	autoCompactBufferTokens: number;
+	/** What is left of the window after the used tokens and the buffer. */
+	freeTokens: number;
+	/** Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`. */
+	categories: ContextCategoryUsage[];
+	/** Where automatic compaction runs; absent when omp will not compact on its own. */
+	thresholdTokens?: number;
+}
+
 export interface MessagesPage {
 	messages: AgentMessage[];
 	totalMessages: number;
@@ -2255,6 +2277,7 @@ export interface RpcWireCommands {
 	bash: { params: BashParams; result: BashResult };
 	abort_bash: { params: undefined; result: undefined };
 	get_session_stats: { params: undefined; result: SessionStats };
+	get_context_breakdown: { params: undefined; result: ContextCategoryBreakdown };
 	get_session_lease: { params: GetSessionLeaseParams; result: GetSessionLeaseResult };
 	export_html: { params: ExportHtmlParams; result: ExportHtmlResult };
 	switch_session: { params: SwitchSessionParams; result: CancellationResult };
