@@ -1445,7 +1445,9 @@ describe("tool guard", () => {
 		];
 		for (const edit of edits) await session.extensionRunner!.runToolGuard(call(editor, patch(edit), "write"));
 		expect(judge.requests).toHaveLength(edits.length);
-		await session.extensionRunner!.runToolGuard(call(editor, patch(section("own.md", "*** Move to: moved.md\n")), "write"));
+		await session.extensionRunner!.runToolGuard(
+			call(editor, patch(section("own.md", "*** Move to: moved.md\n")), "write"),
+		);
 		expect(judge.requests).toHaveLength(edits.length);
 	});
 
@@ -1597,7 +1599,9 @@ describe("tool guard", () => {
 				const decision = (built as AgentTool).approval as (args: unknown) => ToolTier | { tier: ToolTier };
 				const tier = decision(args);
 				const before = judge.requests.length;
-				await session.extensionRunner!.runToolGuard(call(built as AgentTool, args, typeof tier === "string" ? tier : tier.tier));
+				await session.extensionRunner!.runToolGuard(
+					call(built as AgentTool, args, typeof tier === "string" ? tier : tier.tier),
+				);
 				const judged = judge.requests.length > before;
 				await (built as AgentTool).execute("call", args as never).catch(() => {});
 				const written = fs.readdirSync(outside).filter(name => {
@@ -3955,9 +3959,12 @@ describe("tool guard", () => {
 		const writer = new WriteTool(toolSession(cwd, { settings: Settings.isolated({}) })) as AgentTool;
 		const earlierWrite = { id: "w", name: "write", args: { path: "local://PLAN.md" }, effect: "write", tool: writer };
 		let waited = false;
-		await guard.check({ ...call(writer, { path: "local://./PLAN.md#x", content: "x" }, "read"), earlier: async matches => {
-			waited = matches(earlierWrite as never);
-		} });
+		await guard.check({
+			...call(writer, { path: "local://./PLAN.md#x", content: "x" }, "read"),
+			earlier: async matches => {
+				waited = matches(earlierWrite as never);
+			},
+		});
 		expect(waited).toBe(true);
 	});
 
