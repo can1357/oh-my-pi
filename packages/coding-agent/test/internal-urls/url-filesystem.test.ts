@@ -1,10 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { type LocalProtocolOptions, resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import {
+	InternalUrlRouter,
+	type LocalProtocolOptions,
+	resolveLocalRoot,
+} from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { executeShell, ShellFsFileType, ShellFsOp } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { $ } from "bun";
 
 const READ = { read: true, write: false, append: false, truncate: false, create: false, createNew: false };
 const CREATE = { read: false, write: true, append: false, truncate: true, create: true, createNew: false };
@@ -38,6 +43,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await tmp.remove();
 });
 
@@ -51,6 +57,109 @@ async function ompDocumentUrl(filesystem: InternalUrlFilesystem) {
 	if (!entry) throw new Error("omp:// listed no documents");
 	return `omp://${entry.name}`;
 }
+
+describe("InternalUrlFilesystem immutable virtual cache", () => {
+	it("reuses rendered git blobs between metadata and reads, with exact byte lengths and per-filesystem isolation", async () => {
+		await $`git init -q -b main`.cwd(tempDir).quiet();
+		await Bun.write(path.join(tempDir, "plain.txt"), "éclair\n");
+		await Bun.write(path.join(tempDir, "bom.txt"), "\uFEFF你好\n");
+		await $`git add plain.txt bom.txt`.cwd(tempDir).quiet();
+		// Stage a symlink blob directly, including on platforms that cannot create host symlinks.
+		const target = (await $`printf 'plain.txt' | git hash-object -w --stdin`.cwd(tempDir).quiet()).text().trim();
+		await $`git update-index --add --cacheinfo ${`120000,${target},link`}`.cwd(tempDir).quiet();
+		await $`git -c user.name=Test -c user.email=test@example.com commit -qm fixture`.cwd(tempDir).quiet();
+		const context = { cwd: tempDir, snapshot: true };
+		const filesystem = new InternalUrlFilesystem({ context, tier: "read" });
+		const resolve = vi.spyOn(InternalUrlRouter.instance(), "resolve");
+		const files = {
+			"plain.txt": "éclair\n",
+			"bom.txt": "你好\n",
+			link: "Symlink at link (HEAD) -> plain.txt",
+		};
+		for (const [name, content] of Object.entries(files)) {
+			const url = `git://show/HEAD:${name}`;
+			const bytes = Buffer.from(content);
+			const metadata = await filesystem.handle({ op: ShellFsOp.Metadata, path: url });
+			expect(metadata.metadata).toEqual({ fileType: ShellFsFileType.File, size: bytes.length, mode: 0o444 });
+			const opened = await filesystem.handle({ op: ShellFsOp.Open, path: url, open: READ });
+			if (opened.handle === undefined) throw new Error(`open ${url} failed: ${opened.error?.message}`);
+			const read = await filesystem.handle({
+				op: ShellFsOp.Read,
+				handle: opened.handle,
+				offset: 0n,
+				length: Number(metadata.metadata!.size),
+			});
+			expect(Buffer.from(read.data ?? [])).toEqual(bytes);
+			await filesystem.handle({ op: ShellFsOp.Close, handle: opened.handle });
+		}
+		expect(resolve).toHaveBeenCalledTimes(3);
+		const other = new InternalUrlFilesystem({ context, tier: "read" });
+		await other.handle({ op: ShellFsOp.Metadata, path: "git://show/HEAD:plain.txt" });
+		expect(resolve).toHaveBeenCalledTimes(4);
+
+		const status = "git://status";
+		const clean = await filesystem.handle({ op: ShellFsOp.Metadata, path: status });
+		await Bun.write(path.join(tempDir, "untracked.txt"), "change");
+		const dirty = await filesystem.handle({ op: ShellFsOp.Metadata, path: status });
+		expect(dirty.metadata?.size).toBeGreaterThan(clean.metadata!.size);
+		expect(resolve).toHaveBeenCalledTimes(6);
+	});
+
+	it("reads updated HEAD metadata and bytes in the same live filesystem after a commit", async () => {
+		await $`git init -q -b main`.cwd(tempDir).quiet();
+		const filesystem = new InternalUrlFilesystem({ context: { cwd: tempDir }, tier: "read" });
+		const url = "git://show/HEAD:README.md";
+		for (const content of ["initial\n", "updated commit content\n"]) {
+			await Bun.write(path.join(tempDir, "README.md"), content);
+			await $`git add README.md`.cwd(tempDir).quiet();
+			await $`git -c user.name=Test -c user.email=test@example.com commit -qm update`.cwd(tempDir).quiet();
+			const metadata = await filesystem.handle({ op: ShellFsOp.Metadata, path: url });
+			expect(metadata.metadata).toEqual({
+				fileType: ShellFsFileType.File,
+				size: Buffer.byteLength(content),
+				mode: 0o444,
+			});
+			const opened = await filesystem.handle({ op: ShellFsOp.Open, path: url, open: READ });
+			if (opened.handle === undefined) throw new Error(`open ${url} failed: ${opened.error?.message}`);
+			const read = await filesystem.handle({ op: ShellFsOp.Read, handle: opened.handle, offset: 0n, length: 1024 });
+			expect(Buffer.from(read.data ?? []).toString("utf-8")).toBe(content);
+			await filesystem.handle({ op: ShellFsOp.Close, handle: opened.handle });
+		}
+	});
+
+	it("evicts least recently used nodes at the entry and byte limits and bypasses oversized nodes", async () => {
+		const router = InternalUrlRouter.instance();
+		const resolve = vi.spyOn(router, "resolve").mockImplementation(async url => {
+			const size = url.includes("oversized") ? 16 * 1024 * 1024 + 1 : url.includes("large") ? 8 * 1024 * 1024 : 1;
+			return { url, content: Buffer.alloc(size, 65), contentType: "application/octet-stream", immutable: true };
+		});
+		const filesystem = new InternalUrlFilesystem({ context: { snapshot: true }, tier: "read" });
+		const metadata = async (name: string) => {
+			const result = await filesystem.handle({ op: ShellFsOp.Metadata, path: `git://show/HEAD:${name}` });
+			expect(result.error).toBeUndefined();
+		};
+		for (let i = 0; i < 128; i++) await metadata(`file-${i}.txt`);
+		await metadata("file-0.txt");
+		await metadata("file-128.txt");
+		await metadata("file-0.txt");
+		expect(resolve).toHaveBeenCalledTimes(129);
+		await metadata("file-1.txt");
+		expect(resolve).toHaveBeenCalledTimes(130);
+
+		await metadata("large-a");
+		await metadata("large-b");
+		await metadata("large-a");
+		await metadata("large-c");
+		await metadata("large-a");
+		expect(resolve).toHaveBeenCalledTimes(133);
+		await metadata("large-b");
+		expect(resolve).toHaveBeenCalledTimes(134);
+		await metadata("oversized");
+		await metadata("oversized");
+		await metadata("large-a");
+		expect(resolve).toHaveBeenCalledTimes(136);
+	});
+});
 
 describe("InternalUrlFilesystem local://", () => {
 	it("creates write targets in the session root, which exists like a mount point", async () => {

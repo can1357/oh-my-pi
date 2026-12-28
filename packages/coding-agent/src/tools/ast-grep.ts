@@ -191,7 +191,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			const skip = params.skip === undefined ? 0 : Math.floor(params.skip);
 			if (!Number.isFinite(skip) || skip < 0) throw new ToolError("skip must be a non-negative number");
 			const scopedPaths = toPathList(params.path);
-			const resolveContext = sessionResolveContext(this.session, { signal });
+			const resolveContext = sessionResolveContext(this.session, { signal, snapshot: true });
 			// Internal URLs resolve inside the native search, bounded by the tier this call was approved at.
 			const urlFilesystem = new InternalUrlFilesystem({
 				context: resolveContext,

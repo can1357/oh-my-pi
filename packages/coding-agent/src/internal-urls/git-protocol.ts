@@ -1034,12 +1034,25 @@ async function resolveTag(
 	return buildResource(url, lines.join("\n"), { immutable: false });
 }
 
-async function resolveShowRev(repo: VcsGitRepo, rev: string, signal: AbortSignal | undefined): Promise<string> {
+interface ShowRepoCache {
+	readonly repo: VcsGitRepo;
+	readonly revs: Map<string, Promise<string>>;
+}
+
+function resolveShowRev(cache: ShowRepoCache, rev: string, signal: AbortSignal | undefined): Promise<string> {
 	// Reftable repositories resolve through `git rev-parse`, where a leading `-` reads as an option.
 	if (rev.startsWith("-")) throw new Error(`Invalid git revision: ${rev}`);
-	const sha = await repo.resolveRef(rev, signal);
-	if (!sha) throw new Error(`Git revision not found: ${rev}`);
-	return sha;
+	const cached = cache.revs.get(rev);
+	if (cached) return cached;
+	const promise = cache.repo.resolveRef(rev, signal).then(sha => {
+		if (!sha) throw new Error(`Git revision not found: ${rev}`);
+		return sha;
+	});
+	cache.revs.set(rev, promise);
+	void promise.catch(() => {
+		if (cache.revs.get(rev) === promise) cache.revs.delete(rev);
+	});
+	return promise;
 }
 
 /**
@@ -1050,13 +1063,15 @@ async function resolveShowRev(repo: VcsGitRepo, rev: string, signal: AbortSignal
  * Throws when `<rev>` does not resolve, `<path>` is missing at `<rev>`, or the blob exceeds 32 MiB.
  */
 async function resolveShow(
-	repo: VcsGitRepo,
+	cache: ShowRepoCache,
 	rev: string,
 	entryPath: string,
 	url: InternalUrl,
-	signal: AbortSignal | undefined,
+	context: ResolveContext | undefined,
 ): Promise<InternalResource<string | Buffer>> {
-	const sha = await resolveShowRev(repo, rev, signal);
+	const { repo } = cache;
+	const signal = context?.signal;
+	const sha = await resolveShowRev(cache, rev, signal);
 	const shown = entryPath || ".";
 	const entry = await repo.treeEntryInfo(sha, entryPath, signal);
 	if (!entry) throw new Error(`Path not found at git revision ${rev}: ${shown}`);
@@ -1071,10 +1086,13 @@ async function resolveShow(
 	});
 	switch (entry.kind) {
 		case VcsTreeNodeKind.Tree: {
-			const entries = await repo.readTreeDir(sha, entryPath, signal);
-			const listing = formatDirectoryListing(
-				entries.map(item => ({ name: item.name, isDirectory: item.kind === VcsTreeNodeKind.Tree })),
-			);
+			let listing = "";
+			if (!context?.skipDirectoryListing) {
+				const entries = await repo.readTreeDir(sha, entryPath, signal);
+				listing = formatDirectoryListing(
+					entries.map(item => ({ name: item.name, isDirectory: item.kind === VcsTreeNodeKind.Tree })),
+				);
+			}
 			const directory = resource(listing, "text/plain");
 			directory.isDirectory = true;
 			return directory;
@@ -1112,6 +1130,24 @@ async function resolveShow(
 export class GitProtocolHandler implements ProtocolHandler {
 	readonly scheme = "git";
 	readonly spec: SchemeSpec = { backing: "virtual", selectors: "lines", immutable: false };
+	readonly #showCaches = new WeakMap<ResolveContext, Map<string, ShowRepoCache>>();
+
+	#showRepo(cwd: string, context: ResolveContext | undefined): ShowRepoCache {
+		let caches = context?.snapshot === true ? this.#showCaches.get(context) : undefined;
+		const cached = caches?.get(cwd);
+		if (cached) return cached;
+		const repo = vcs.git(cwd);
+		if (!repo) throw new Error(`git:// requires a git repository (not found from '${cwd}')`);
+		const cache: ShowRepoCache = { repo, revs: new Map() };
+		if (context?.snapshot === true) {
+			if (!caches) {
+				caches = new Map();
+				this.#showCaches.set(context, caches);
+			}
+			caches.set(cwd, cache);
+		}
+		return cache;
+	}
 
 	promptDoc(): string {
 		return gitDoc.trim();
@@ -1124,6 +1160,9 @@ export class GitProtocolHandler implements ProtocolHandler {
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource<string | Buffer>> {
 		const parsed = parseGitUrl(url);
 		const cwd = resolveCwd(context);
+		if (parsed.kind === "show") {
+			return resolveShow(this.#showRepo(cwd, context), parsed.rev, parsed.path, url, context);
+		}
 		const repo = vcs.git(cwd);
 		if (!repo) {
 			throw new Error(`git:// requires a git repository (not found from '${cwd}')`);
@@ -1145,8 +1184,6 @@ export class GitProtocolHandler implements ProtocolHandler {
 				return resolveTag(repo, parsed.name, url, signal);
 			case "diff":
 				return resolveDiff(repo, parsed.mode, parsed.base, parsed.head, url, context, signal);
-			case "show":
-				return resolveShow(repo, parsed.rev, parsed.path, url, signal);
 		}
 	}
 
@@ -1155,11 +1192,10 @@ export class GitProtocolHandler implements ProtocolHandler {
 		const parsed = parseGitUrl(url);
 		if (parsed.kind !== "show") throw new Error(`Not a directory: ${url.rawHref ?? url.href}`);
 		const cwd = resolveCwd(context);
-		const repo = vcs.git(cwd);
-		if (!repo) throw new Error(`git:// requires a git repository (not found from '${cwd}')`);
+		const cache = this.#showRepo(cwd, context);
 		const signal = context?.signal;
-		const sha = await resolveShowRev(repo, parsed.rev, signal);
-		const entries = await repo.readTreeDir(sha, parsed.path, signal);
+		const sha = await resolveShowRev(cache, parsed.rev, signal);
+		const entries = await cache.repo.readTreeDir(sha, parsed.path, signal);
 		return entries.map(item => ({
 			name: item.name,
 			fileType: item.kind === VcsTreeNodeKind.Tree ? ShellFsFileType.Dir : ShellFsFileType.File,

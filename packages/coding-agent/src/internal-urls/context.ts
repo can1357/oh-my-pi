@@ -46,6 +46,7 @@ export function sessionResolveContext(
 		signal?: AbortSignal;
 		elicit?: MCPElicitHandler;
 		skipDirectoryListing?: boolean;
+		snapshot?: boolean;
 		containSkillPaths?: boolean;
 	} = {},
 ): ResolveContext {
@@ -67,6 +68,7 @@ export function sessionResolveContext(
 		rules: session.activeRules,
 		session,
 		skipDirectoryListing: options.skipDirectoryListing,
+		snapshot: options.snapshot,
 	};
 }
 

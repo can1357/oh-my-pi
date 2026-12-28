@@ -381,6 +381,12 @@ export interface ResolveContext {
 	 * content. Filesystem consumers list through `readDirectory` when needed.
 	 */
 	skipDirectoryListing?: boolean;
+	/**
+	 * Only enable for read-only traversals that do not mutate state during the call.
+	 * Virtual handlers and the URL filesystem may reuse repository handles, resolved
+	 * revisions, and immutable rendered resources for the lifetime of this context.
+	 */
+	snapshot?: boolean;
 }
 
 /**

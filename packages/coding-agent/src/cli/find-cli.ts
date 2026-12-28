@@ -102,7 +102,7 @@ export async function runFindCommand(cmd: FindCommandArgs): Promise<void> {
 	const log = cmd.quiet ? () => {} : (message: string) => console.error(chalk.dim(message));
 	const cwd = process.cwd();
 	// Internal URLs (`omp://`, `local://`, …) are searched in place; `find` only reads.
-	const filesystem = new InternalUrlFilesystem({ context: { cwd }, tier: "read" });
+	const filesystem = new InternalUrlFilesystem({ context: { cwd, snapshot: true }, tier: "read" });
 	let root: SearchRoot;
 	try {
 		root = await resolveSearchRoot(filesystem, cmd.path, cwd);

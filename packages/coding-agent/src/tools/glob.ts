@@ -245,7 +245,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			const internalRouter = InternalUrlRouter.instance();
 			// Internal URLs resolve inside the native walk, bounded by the tier this call was approved at.
 			const urlFilesystem = new InternalUrlFilesystem({
-				context: sessionResolveContext(this.session, { signal, containSkillPaths: true }),
+				context: sessionResolveContext(this.session, { signal, containSkillPaths: true, snapshot: true }),
 				tier: resolveToolTier(this, params),
 			});
 			const rawPatternInputs = this.#customOps

@@ -58,6 +58,8 @@ const MAX_SYMLINK_HOPS = 40;
 const VIRTUAL_FILE_MODE = 0o444;
 const VIRTUAL_DIR_MODE = 0o555;
 const SINK_FILE_MODE = 0o222;
+const MAX_VIRTUAL_CACHE_ENTRIES = 128;
+const MAX_VIRTUAL_CACHE_BYTES = 16 * 1024 * 1024;
 const ERRNO_CODE_RE = /^E[A-Z0-9]+$/;
 const DENIED_MESSAGE_RE = /\b(?:not allowed|escapes|outside)\b/i;
 const INVALID_MESSAGE_RE = /\b(?:requires? an?|invalid|malformed|must be numeric)\b/i;
@@ -349,6 +351,8 @@ export class InternalUrlFilesystem {
 	readonly #onAccess: ((access: ShellAccess) => void) | undefined;
 	readonly #toolCallId: string | undefined;
 	readonly #handles = new Map<number, VirtualNode | WriteSink>();
+	readonly #virtualCache = new Map<string, VirtualNode>();
+	#virtualCacheBytes = 0;
 	#nextHandle = 1;
 	/** Sandbox schemes whose session root this run has already created. */
 	readonly #sandboxRoots = new Set<string>();
@@ -914,6 +918,12 @@ export class InternalUrlFilesystem {
 				return { kind: "virtual", url, spec, directory: true, bytes: new Uint8Array(), entries };
 			}
 		}
+		const cached = this.#context.snapshot === true ? this.#virtualCache.get(url) : undefined;
+		if (cached) {
+			this.#virtualCache.delete(url);
+			this.#virtualCache.set(url, cached);
+			return cached;
+		}
 		let resource: InternalResource<string | Buffer>;
 		try {
 			resource = await this.#router.resolve(url, this.#context);
@@ -923,24 +933,53 @@ export class InternalUrlFilesystem {
 			const message = error instanceof Error ? error.message : String(error);
 			throw new UrlFsError(message.startsWith("MCP resource read error") ? "EIO" : "ENOENT", message);
 		}
-		if (resource.isDirectory) {
-			return {
-				kind: "virtual",
-				url,
-				spec,
-				directory: true,
-				bytes: new Uint8Array(),
-				sourcePath: resource.sourcePath,
-			};
+		const node: VirtualNode = resource.isDirectory
+			? {
+					kind: "virtual",
+					url,
+					spec,
+					directory: true,
+					bytes: new Uint8Array(),
+					sourcePath: resource.sourcePath,
+				}
+			: {
+					kind: "virtual",
+					url,
+					spec,
+					directory: false,
+					bytes: typeof resource.content === "string" ? Buffer.from(resource.content, "utf-8") : resource.content,
+					...(resource.absent === true ? { absent: true } : {}),
+				};
+		if (
+			this.#context.snapshot === true &&
+			spec.backing === "virtual" &&
+			spec.write === undefined &&
+			resource.immutable === true &&
+			node.bytes.byteLength <= MAX_VIRTUAL_CACHE_BYTES
+		) {
+			this.#cacheVirtualNode(node);
 		}
-		return {
-			kind: "virtual",
-			url,
-			spec,
-			directory: false,
-			bytes: typeof resource.content === "string" ? Buffer.from(resource.content, "utf-8") : resource.content,
-			...(resource.absent === true ? { absent: true } : {}),
-		};
+		return node;
+	}
+
+	#cacheVirtualNode(node: VirtualNode): void {
+		const previous = this.#virtualCache.get(node.url);
+		if (previous) {
+			this.#virtualCacheBytes -= previous.bytes.byteLength;
+			this.#virtualCache.delete(node.url);
+		}
+		this.#virtualCache.set(node.url, node);
+		this.#virtualCacheBytes += node.bytes.byteLength;
+		for (const [url, oldest] of this.#virtualCache) {
+			if (
+				this.#virtualCache.size <= MAX_VIRTUAL_CACHE_ENTRIES &&
+				this.#virtualCacheBytes <= MAX_VIRTUAL_CACHE_BYTES
+			) {
+				break;
+			}
+			this.#virtualCache.delete(url);
+			this.#virtualCacheBytes -= oldest.bytes.byteLength;
+		}
 	}
 
 	#enumerated(scheme: string): Promise<Map<string, string>> {

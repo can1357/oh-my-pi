@@ -23,7 +23,9 @@ import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { cfgReadSummarizeEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { ShellFsOp } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { $ } from "bun";
 import { AstGrepTool } from "../../src/tools/ast-grep";
 import { GlobTool } from "../../src/tools/glob";
 import { GrepTool } from "../../src/tools/grep";
@@ -120,6 +122,55 @@ describe("GrepTool internal URL resolution", () => {
 		const result = await new GrepTool(session).execute("grep", { pattern, path: target });
 		return { text: getResultText(result), details: result.details };
 	}
+
+	it("greps a Git revision tree with one repository and revision lookup and one read per blob", async () => {
+		await $`git init -q -b main`.cwd(tmpDir).quiet();
+		await writeFiles(tmpDir, {
+			"docs/a.txt": "top needle\n",
+			"docs/b.txt": "no match\n",
+			"docs/nested/c.txt": "nested needle\n",
+			"docs/nested/deep/d.txt": "deep needle\n",
+		});
+		await $`git add docs`.cwd(tmpDir).quiet();
+		await $`git -c user.name=Test -c user.email=test@example.com commit -qm fixture`.cwd(tmpDir).quiet();
+		const repo = vcs.requireGit(tmpDir);
+		const open = vi.spyOn(vcs, "git").mockReturnValue(repo);
+		const ref = vi.spyOn(repo, "resolveRef");
+		const blob = vi.spyOn(repo, "readTreeBlob");
+		const root = "git://show/HEAD:docs";
+		const all = await grep("needle", root);
+		expect(all.details?.files?.sort()).toEqual([
+			`${root}/a.txt`,
+			`${root}/nested/c.txt`,
+			`${root}/nested/deep/d.txt`,
+		]);
+		for (const match of ["top needle", "nested needle", "deep needle"]) expect(all.text).toContain(match);
+		// With default gitignore enabled, native walk may also probe git://.git and git://.jj at the scheme root once.
+		expect(open.mock.calls.length).toBeLessThanOrEqual(3);
+		expect(ref.mock.calls.filter(call => call[0] === "HEAD")).toHaveLength(1);
+		expect(blob.mock.calls.map(call => call[1]).sort()).toEqual([
+			"docs/a.txt",
+			"docs/b.txt",
+			"docs/nested/c.txt",
+			"docs/nested/deep/d.txt",
+		]);
+
+		open.mockClear();
+		ref.mockClear();
+		blob.mockClear();
+		const shallowResult = await new GrepTool(createSession()).execute("grep", {
+			pattern: "needle",
+			path: `${root}/*.txt`,
+			gitignore: false,
+		});
+		const shallow = { text: getResultText(shallowResult), details: shallowResult.details };
+		expect(shallow.details?.files).toEqual([`${root}/a.txt`]);
+		expect(shallow.text).toContain("top needle");
+		expect(shallow.text).not.toContain("deep needle");
+		expect(open).toHaveBeenCalledTimes(1);
+		expect(ref).toHaveBeenCalledTimes(1);
+		expect(blob.mock.calls.map(call => call[1]).sort()).toEqual(["docs/a.txt", "docs/b.txt"]);
+	});
 
 	it("says when an invalid regex was searched as literal text, with or without matches", async () => {
 		const pattern = "Nothing selected|++attempt";
