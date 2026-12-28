@@ -276,9 +276,17 @@ export function ownedChromiumProfile(exe: string, appArgs: string[]): string | n
 		: null;
 }
 
+export function hasHeadlessSwitch(args: string[]): boolean {
+	for (const arg of args) {
+		if (arg === "--") break;
+		if (arg === "--headless" || arg.startsWith("--headless=")) return true;
+	}
+	return false;
+}
+
 /** Switches for a new process only. A running app need not have these defaults to be driven over CDP. */
-export function buildSpawnArgs(exe: string, appArgs: string[]): string[] {
-	const launchArgs = [...appArgs];
+export function buildSpawnArgs(exe: string, appArgs: string[], headed?: boolean): string[] {
+	const launchArgs = headed === false && !hasHeadlessSwitch(appArgs) ? ["--headless=new", ...appArgs] : [...appArgs];
 	if (!appArgs.includes("--allow-file-access-from-files")) launchArgs.push("--allow-file-access-from-files");
 	const owned = ownedChromiumProfile(exe, appArgs);
 	if (owned === null) return launchArgs;
@@ -423,7 +431,7 @@ export async function findProfileLockOwner(
 export async function findReusableCdp(
 	exe: string,
 	options: { signal?: AbortSignal; appArgs?: string[] } = {},
-): Promise<{ cdpUrl: string; pid: number } | null> {
+): Promise<{ cdpUrl: string; pid: number; headed?: boolean } | null> {
 	const isChromium = isChromiumBrowserExecutable(exe);
 	const requestedUserDataDir =
 		findUserDataDirInArgs(options.appArgs) ?? (isChromium ? defaultChromiumProfile(exe) : null);
@@ -490,7 +498,11 @@ export async function findReusableCdp(
 					`${name} (pid ${process.pid}) is already running on this profile without the requested args ${missing.join(" ")}; Chromium cannot apply new args to a running process. Quit it and open again, or pass a different --user-data-dir.`,
 				);
 			}
-			return { cdpUrl: `http://127.0.0.1:${port}`, pid: process.pid };
+			return {
+				cdpUrl: `http://127.0.0.1:${port}`,
+				pid: process.pid,
+				headed: isChromium ? !hasHeadlessSwitch(args) : undefined,
+			};
 		}
 	}
 	const canLaunchIsolatedProfile =

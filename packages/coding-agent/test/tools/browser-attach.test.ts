@@ -602,6 +602,7 @@ describe("pickElectronTarget", () => {
 		expect(await findReusableCdp(wrapper, { appArgs: [profile] })).toEqual({
 			cdpUrl: `http://127.0.0.1:${cdp.port}`,
 			pid: child.pid,
+			headed: true,
 		});
 	});
 
@@ -628,6 +629,7 @@ describe("pickElectronTarget", () => {
 			expect(await findReusableCdp(launcher, { appArgs: [profile] })).toEqual({
 				cdpUrl: `http://127.0.0.1:${cdp.port}`,
 				pid: child.pid,
+				headed: true,
 			});
 		},
 	);
@@ -665,6 +667,7 @@ describe("pickElectronTarget", () => {
 			expect(await findReusableCdp(wrapper, { appArgs: [profile] })).toEqual({
 				cdpUrl: `http://127.0.0.1:${cdp.port}`,
 				pid: child.pid,
+				headed: true,
 			});
 		},
 	);
@@ -692,6 +695,7 @@ describe("pickElectronTarget", () => {
 			expect(await findReusableCdp(launcher, { appArgs: [`--user-data-dir=${profile}`] })).toEqual({
 				cdpUrl: `http://127.0.0.1:${cdp.port}`,
 				pid: child.pid,
+				headed: true,
 			});
 			// Another Chromium-family browser holding the profile is refused, not adopted.
 			await expect(
@@ -804,20 +808,31 @@ describe("pickElectronTarget", () => {
 			await using prelude = makePrelude("spawned-owner");
 			const ownerId = `owner-${crypto.randomUUID()}`;
 			prelude.session.getEvalKernelOwnerId = () => ownerId;
-			const argv = [...CHROME_FLAGS, `--user-data-dir=${root.join("profile")}`];
+			const argv = [
+				...CHROME_FLAGS.filter(arg => arg !== "--headless=new"),
+				`--user-data-dir=${root.join("profile")}`,
+			];
 			const name = uniqueName("spawned-owner");
 			const url = "data:text/html,<title>Spawned owner</title>";
-			const openTab = async () => {
-				await prelude.invoke({ action: "open", name, app: exe, argv, url });
+			const openTab = async (mode: { headed?: boolean } = {}) => {
+				await prelude.invoke({ action: "open", name, app: exe, argv, url, ...mode });
 				const tab = getTab(name);
 				if (tab?.backend !== "worker" || !("subprocess" in tab.browser)) throw new Error("Expected a spawned tab");
 				const { subprocess } = tab.browser;
 				if (!subprocess) throw new Error("Expected omp to own the spawned app");
 				return subprocess;
 			};
-			const spawned = await openTab();
+			const spawned = await openTab({ headed: false });
+			expect(Process.fromPid(spawned.pid)?.args()).toContain("--headless=new");
+			expect(await openTab()).toBe(spawned);
+			expect(await rejectionOf(openTab({ headed: true }))).toMatchObject({
+				message: expect.stringContaining("browser.close({ name, kill: true })"),
+			});
 			await prelude.invoke({ action: "close", name });
 			expect(spawned.exitCode).toBeNull();
+			expect(await rejectionOf(openTab({ headed: true }))).toMatchObject({
+				message: expect.stringContaining("browser.close({ all: true, kill: true })"),
+			});
 			// Reopening adopts the still-running app as omp's, not as a borrowed CDP endpoint.
 			expect(await openTab()).toBe(spawned);
 			await prelude.invoke({ action: "close", name });
@@ -1120,6 +1135,43 @@ try {
 });
 
 describe("spawned app arguments", () => {
+	test("honors explicit Chromium window mode without changing Electron or omitted mode", async () => {
+		const session = makeSession();
+		const chrome = "/usr/bin/chromium";
+		const launch = async (headed?: boolean, argv: string[] = [], app = chrome) => {
+			const kind = await resolveBrowserKind({ action: "open", app, argv, headed }, session, {});
+			if (kind.kind !== "spawned") throw new Error("Expected an executable app");
+			return buildSpawnArgs(kind.path, kind.args ?? [], kind.headed);
+		};
+		const headless = (args: string[]) => args.filter(arg => arg.startsWith("--headless"));
+		expect(headless(await launch(false))).toEqual(["--headless=new"]);
+		expect(headless(await launch(false, ["--headless"]))).toEqual(["--headless"]);
+		expect(headless(await launch(true))).toEqual([]);
+		expect(headless(await launch())).toEqual([]);
+		expect(headless(await launch(false, [], "/opt/Electron"))).toEqual([]);
+		await expect(launch(true, ["--headless=new"])).rejects.toThrow("conflicts with --headless");
+	});
+
+	test("refuses to borrow a Chromium profile in the opposite window mode", async () => {
+		await using root = await TempDir.create("omp-browser-mode-");
+		const app = await copyBun(root.join(process.platform === "win32" ? "chrome.exe" : "chrome"));
+		using cdp = serveJson();
+		const session = makeSession();
+		for (const headed of [false, true]) {
+			const profile = `--user-data-dir=${root.join(String(headed))}`;
+			const flags = headed ? ["--headless"] : [];
+			await using child = await spawnReady(app, [profile, `--remote-debugging-port=${cdp.port}`, ...flags]);
+			const kind = await resolveBrowserKind({ action: "open", app, argv: [profile], headed }, session, {});
+			const mode = headed ? "headless" : "with a window";
+			const refusal = await rejectionOf(acquireBrowser(kind, { cwd: session.cwd }));
+			expect(refusal).toMatchObject({
+				message: expect.stringContaining(`(pid ${child.pid}) is already running ${mode}`),
+			});
+			expect(refusal).toMatchObject({ message: expect.not.stringContaining("kill: true") });
+			expect(Process.fromPid(child.pid)?.status()).toBe(ProcessStatus.Running);
+		}
+	});
+
 	test("normalizes separated and relative Chromium profiles into an absolute switch value", () => {
 		const args = normalizeAppArgs(
 			"/usr/bin/google-chrome-stable",
