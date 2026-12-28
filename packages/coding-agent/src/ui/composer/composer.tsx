@@ -561,8 +561,10 @@ export class Composer {
 		| undefined;
 	readonly #predictions = signal<ComposerPredictions | undefined>(undefined);
 	readonly #words = signal<ComposerWordCompletion | undefined>(undefined);
-	/** The draft a prediction insert produced: equal to one of several, Tab lists them instead. */
+	/** The last prediction as offered, before any model selectors became chips. */
 	#insertedPrediction: string | undefined;
+	/** A chip survives surrounding edits and relabeling. Its canonical selector can differ from the offer. */
+	readonly #predictionSpellings = new WeakMap<RichTextAtom, string>();
 	/** The open popup lists predictions (accepting replaces the whole draft). */
 	#predictionPopup = false;
 
@@ -1330,7 +1332,7 @@ export class Composer {
 	#collapseTyped(
 		before: AtomDocument,
 		cursor: number,
-		options: ParseTypedRichTextOptions,
+		options: ParseTypedRichTextOptions & { spellings?: WeakMap<RichTextAtom, string> },
 		start: number,
 		end: number,
 		complete: boolean,
@@ -1357,6 +1359,7 @@ export class Composer {
 			const position = before.atoms[existing];
 			if (position && position.from < to) continue;
 			const insert = document.insertRichText(from + move, to + move, atom, this.#symbols);
+			options.spellings?.set(atom, text.slice(from, to));
 			const delta = insert.document.text.length - document.text.length;
 			if (cursor >= to + move) cursor += delta;
 			else if (cursor > from + move) cursor = insert.cursor;
@@ -1571,13 +1574,30 @@ export class Composer {
 		return !!range && range.from < range.to;
 	}
 
+	/** Match the current draft against offers without treating a chip label as typed text. */
+	readonly #predictionText = computed(() => {
+		const { text, atoms } = this.#document();
+		let result = "";
+		let at = 0;
+		for (const { from, to, data } of atoms) {
+			const spelling = this.#predictionSpellings.get(data);
+			if (spelling === undefined) continue;
+			result += text.slice(at, from) + spelling;
+			at = to;
+		}
+		return at ? result + text.slice(at) : text;
+	});
+
 	/** The prediction shown as ghost text: its index and the part not yet typed. */
 	readonly #shownPrediction = computed((): { index: number; suffix: string } | undefined => {
 		const choices = this.#predictions()?.choices();
 		if (!choices?.length || this.#completion() !== null || this.#hasSelection()) return undefined;
 		const typed = this.#text();
 		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
-		if (choices.length > 1 && typed === this.#insertedPrediction && choices.includes(typed)) return undefined;
+		if (choices.length > 1) {
+			const offered = this.#predictionText();
+			if ((offered !== typed || offered === this.#insertedPrediction) && choices.includes(offered)) return undefined;
+		}
 		const index = choices.findIndex(choice => typed.length < choice.length && choice.startsWith(typed));
 		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
 	});
@@ -1591,19 +1611,45 @@ export class Composer {
 	#acceptPrediction(): boolean {
 		const shown = this.#shownPrediction();
 		if (!shown) return false;
-		this.#insert(shown.suffix);
-		this.#insertedPrediction = this.#text();
+		this.#insertPrediction(this.#text().length, shown.suffix);
 		this.#predictions.peek()?.accepted(shown.index);
 		return true;
 	}
 
+	#insertPrediction(from: number, insert: string): void {
+		const before = this.#document.peek();
+		const edited = before.applyEdit(from, before.text.length, insert, from + insert.length);
+		const value = edited.document.text;
+		const resolveModel = this.#typedRichText?.resolveModel;
+		// The typed prefix can end partway through a selector. Leave other reference kinds alone.
+		const result =
+			resolveModel && value.includes("^")
+				? this.#collapseTyped(
+						edited.document,
+						edited.cursor,
+						{ resolveModel, resolveMention: () => undefined, spellings: this.#predictionSpellings },
+						0,
+						value.length,
+						true,
+					)
+				: edited;
+		this.#insertedPrediction = value;
+		this.#commitEdit(result.document, result.cursor, "edit");
+	}
+
+	#alternatives() {
+		const choices = this.#predictions()?.choices();
+		const typed = this.#text();
+		if (!choices || choices.length < 2 || typed.includes("\n") || this.#cursor() !== typed.length) return;
+		const index = choices.indexOf(this.#predictionText());
+		if (index >= 0) return { choices, index };
+	}
+
 	/** Over a draft equal to one of two or more predictions: list them all, that one selected. */
 	#listPredictions(): boolean {
-		const choices = this.#predictions.peek()?.choices();
-		const typed = this.#text();
-		if (!choices || choices.length < 2 || typed.includes("\n") || this.#cursor() !== typed.length) return false;
-		const index = choices.indexOf(typed);
-		if (index < 0) return false;
+		const alternatives = this.#alternatives();
+		if (!alternatives) return false;
+		const { choices, index } = alternatives;
 		this.#closeCompletion();
 		this.#predictionPopup = true;
 		this.#completion.set({ items: choices.map(value => ({ value, label: value })), prefix: "", selected: index });
@@ -1666,18 +1712,20 @@ export class Composer {
 	 * Tab lists; the provider's argument hint; the word completion.
 	 */
 	readonly #ghost = computed((): string | undefined => {
+		const open = this.#completion();
+		// Prediction hints depend on the whole draft, not on whether its last chip is a word.
+		if (!open) {
+			const prediction = this.#shownPrediction();
+			if (prediction) return prediction.suffix;
+			const alternatives = this.#alternatives();
+			if (alternatives && !this.#hasSelection()) {
+				const tab = actionKey("tui.input.tab");
+				if (tab) return ` ${tab} ${alternatives.choices.length - 1} more`;
+			}
+		}
 		const at = this.#wordQuery();
 		if (!at) return undefined;
-		const open = this.#completion();
 		if (open) return this.#predictionPopup || this.#replacing ? undefined : open.items[open.selected]?.hint;
-		const prediction = this.#shownPrediction();
-		if (prediction) return prediction.suffix;
-		const choices = this.#predictions()?.choices();
-		const typed = this.#text();
-		if (choices && choices.length > 1 && !this.#hasSelection() && !typed.includes("\n") && choices.includes(typed)) {
-			const tab = actionKey("tui.input.tab");
-			if (tab) return ` ${tab} ${choices.length - 1} more`;
-		}
 		const provider = this.#autocomplete;
 		const hint = provider?.getInlineHint && untrack(() => provider.getInlineHint!(at.lines, at.line, at.col));
 		return hint || this.#shownWord();
@@ -2318,8 +2366,7 @@ export class Composer {
 		}
 		if (this.#predictionPopup) {
 			this.#closeCompletion();
-			this.#change(0, this.#text().length, value, value.length, "edit");
-			this.#insertedPrediction = value;
+			this.#insertPrediction(0, value);
 			const rank = this.#predictions.peek()?.choices()?.indexOf(value) ?? -1;
 			if (rank >= 0) this.#predictions.peek()?.accepted(rank);
 			return;
