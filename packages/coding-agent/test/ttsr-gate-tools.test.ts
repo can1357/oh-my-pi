@@ -119,6 +119,102 @@ const guardSecret = (fields: Partial<Rule> = {}, judge?: Judge) => {
 const refuses = async (tool: AgentTool, args: Record<string, unknown>, fields?: Partial<Rule>) =>
 	(await guardSecret(fields).gateToolCall({ tool, args, toolCallId: "call-1" })).refusal !== undefined;
 
+/** Unicode spaces, which typed paths have replaced by a plain one. */
+const SPACES = [
+	["U+00A0", "\u00A0"],
+	["U+3000", "\u3000"],
+] as const;
+
+/** Moves the working directory into a folder with `space` in its name. */
+const enterSpacedFolder = async (space: string) => {
+	cwd = path.join(cwd, `Mon${space}Projet`);
+	await Bun.write(path.join(cwd, SECRET), "target()\n");
+	await Bun.write(path.join(cwd, OPEN), "target()\n");
+};
+
+describe.each(SPACES)("a gate in a folder whose path holds %s", (_name, space) => {
+	let parent: string;
+
+	beforeEach(async () => {
+		parent = cwd;
+		await enterSpacedFolder(space);
+	});
+
+	// The outer hook removes the whole temporary directory.
+	afterEach(() => {
+		cwd = parent;
+	});
+
+	it("[gate-210] judges an lsp call that names the file by its absolute path", async () => {
+		const { judge, requests } = fakeJudge({ "Is this file guarded?": 1 });
+		const asked = async (file: string) => {
+			const args = { action: "code_actions", file: path.join(cwd, file), apply: true };
+			const { refusal } = await guardSecret({}, judge).gateToolCall({ tool: lsp(), args, toolCallId: "call-1" });
+			return [refusal !== undefined, requests.length];
+		};
+		expect(await asked(OPEN)).toEqual([false, 0]);
+		expect(await asked(SECRET)).toEqual([true, 1]);
+	});
+
+	it("[gate-211] covers a rename_file by the bare name it moves the file to", async () => {
+		const args = { action: "rename_file", file: "src/secret.ts", new_name: "b.ts" };
+		expect(await refuses(lsp(), args, { globs: ["src/b.ts"] })).toBe(true);
+		expect(await refuses(lsp(), args, { globs: ["src/c.ts"] })).toBe(false);
+	});
+
+	it("[gate-212] covers a debugged program found from the call's own cwd", async () => {
+		const tool = new DebugTool(session()) as unknown as AgentTool;
+		expect(await refuses(tool, { action: "launch", program: "secret/a", cwd: "src" })).toBe(true);
+		expect(await refuses(tool, { action: "launch", program: "open/a", cwd: "src" })).toBe(false);
+	});
+
+	it("[gate-213] covers the paths a security scan reads", async () => {
+		const tool = new SecurityScanTool(session()) as unknown as AgentTool;
+		for (const key of ["include_paths", "knowledge_base_paths"]) {
+			expect([key, await refuses(tool, { action: "preflight", [key]: [SECRET] })]).toEqual([key, true]);
+			expect([key, await refuses(tool, { action: "preflight", [key]: [OPEN] })]).toEqual([key, false]);
+		}
+	});
+
+	it("[gate-214] covers the file of the other codec a tts call can write", async () => {
+		await using kit = new LeanSessionKit("ttsr-gate-tools-");
+		const live = await kit.start({ cwd, settings: Settings.isolated({ "speechgen.enabled": true }) });
+		const args = { text: "x", output_path: "src/a.mp3" };
+		expect(await refuses(live.getToolByName("tts")!, args, { globs: ["src/a.wav"] })).toBe(true);
+		expect(await refuses(live.getToolByName("tts")!, args, { globs: ["src/b.wav"] })).toBe(false);
+	});
+
+	it("[gate-215] covers a read by the file a missing path is recovered to and by the one behind conflict://", async () => {
+		const reading = toolSession(cwd, { settings: Settings.isolated() });
+		const read = new ReadTool(reading);
+		const tool = read as unknown as AgentTool;
+		expect(await refuses(tool, { path: `secret/a${EXT}` })).toBe(true);
+		expect(await refuses(tool, { path: `open/a${EXT}` })).toBe(false);
+
+		await Bun.write(path.join(cwd, SECRET), "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n");
+		await read.execute("call-1", { path: SECRET });
+		expect(await refuses(tool, { path: "conflict://1" })).toBe(true);
+		expect(await refuses(tool, { path: "conflict://1" }, { globs: ["src/open/**"] })).toBe(false);
+	});
+
+	it("[gate-216] names the archive a write changes as it lies below the working directory", async () => {
+		const { judge, requests } = fakeJudge({ "Is this file guarded?": 1 });
+		const tool = new WriteTool(session()) as unknown as AgentTool;
+		const args = { path: "src/secret/a.zip:b.txt", content: "b" };
+		const coordinator = guardSecret({ globs: ["src/secret/a.zip"] }, judge);
+		const { refusal } = await coordinator.gateToolCall({ tool, args, toolCallId: "call-1" });
+		expect(refusal).toBeDefined();
+		expect(requests).toHaveLength(1);
+		expect(JSON.stringify(requests[0].state)).toContain("(writes `src/secret/a.zip`");
+	});
+
+	it("[gate-217] covers a tool from outside OMP by the absolute path it opens as it is", async () => {
+		const tool = { ...lsp(), name: "mcp__fs__open" } as AgentTool;
+		expect(await refuses(tool, { path: path.join(cwd, SECRET) })).toBe(true);
+		expect(await refuses(tool, { path: path.join(cwd, OPEN) })).toBe(false);
+	});
+});
+
 describe("a gate on the files a built-in tool names", () => {
 	/** `args` name a file the gate covers, `other` one it does not. */
 	const calls: Record<
@@ -875,6 +971,27 @@ describe("a gate on the files a language server changes", () => {
 		expect(await textOf(OPEN)).toBe("target()\n");
 		expect(await textOf(SECRET)).toBe("target()\n");
 	});
+
+	it.each(SPACES.flatMap(([name, space]) => Object.keys(cases).map(row => [row, name, space] as const)))(
+		"[gate-218] asks once about a %s that changes a guarded file below a folder with %s, before any write",
+		async (row, _name, space) => {
+			const parent = cwd;
+			await enterSpacedFolder(space);
+			try {
+				const { judge, requests } = fakeJudge({ "Is this file guarded?": 1 });
+				const [args, responses] = cases[row];
+				await expect(run(args, responses(edit(OPEN, SECRET)), undefined, { judge })).rejects.toThrow(refused);
+				expect(requests).toHaveLength(1);
+				expect(await textOf(OPEN)).toBe("target()\n");
+				expect(await textOf(SECRET)).toBe("target()\n");
+				expect((await fs.readdir(parent)).filter(entry => entry.startsWith("Mon"))).toEqual([path.basename(cwd)]);
+			} finally {
+				await shutdownAll();
+				configCache.delete(cwd);
+				cwd = parent;
+			}
+		},
+	);
 
 	it.each(Object.keys(cases))("[gate-126] runs a %s that changes other files only", async row => {
 		const [args, responses] = cases[row];

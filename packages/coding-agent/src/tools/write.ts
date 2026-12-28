@@ -71,6 +71,7 @@ import { outputMeta } from "./output-meta";
 import { hasColumnTruncationClause, isColumnTruncationNotice } from "./output-meta-format";
 import {
 	formatPathRelativeToCwd,
+	formatResolvedPathRelativeToCwd,
 	probeLiteralPathExists,
 	resolveToCwd,
 	specialFileKind,
@@ -551,7 +552,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	/** The files a write of `content` to `target` changes, resolved as {@link execute} resolves them. */
 	async #filesOf(target: string, named: string, content: string): Promise<WrittenFile[]> {
 		const router = InternalUrlRouter.instance();
-		const display = (location: string) => formatPathRelativeToCwd(location, this.session.cwd);
+		const display = (location: string) => formatResolvedPathRelativeToCwd(location, this.session.cwd);
 		const url = router.writeTarget(target);
 		if (url?.spec.write?.via === "handler") {
 			const files = await router.changedFiles(target, content, this.session);

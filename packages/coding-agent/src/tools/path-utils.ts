@@ -816,21 +816,23 @@ async function isProvenNotSymlink(target: string): Promise<boolean> {
 	}
 }
 
+/** {@link formatPathRelativeToCwd} for the absolute path of a file, which is not expanded like typed text. */
+export function formatResolvedPathRelativeToCwd(filePath: string, cwd: string): string {
+	const relative = path.relative(path.resolve(cwd), filePath);
+	const isWithinCwd = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+	return normalizePosixPath(isWithinCwd ? relative || "." : filePath);
+}
+
 export function formatPathRelativeToCwd(
 	filePath: string,
 	cwd: string,
 	options: { trailingSlash?: boolean } = {},
 ): string {
-	const resolvedCwd = path.resolve(cwd);
 	const normalized = InternalUrlRouter.instance().normalize(filePath);
 	if (isInternalUrlPath(normalized)) {
 		return options.trailingSlash && !normalized.endsWith("/") ? `${normalized}/` : normalized;
 	}
-	const expanded = expandPath(normalized);
-	const resolvedPath = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(cwd, expanded);
-	const relative = path.relative(resolvedCwd, resolvedPath);
-	const isWithinCwd = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-	let displayPath = normalizePosixPath(isWithinCwd ? relative || "." : resolvedPath);
+	let displayPath = formatResolvedPathRelativeToCwd(path.resolve(cwd, expandPath(normalized)), cwd);
 	if (options.trailingSlash && displayPath !== "." && !displayPath.endsWith("/")) {
 		displayPath += "/";
 	}

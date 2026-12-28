@@ -82,6 +82,14 @@ function linkedFiles(name: string, cwd: string, cache: Map<string, PathSpellings
 /** What of a session tells the files its paths name. */
 type NamingSession = Pick<ToolSession, "cwd" | "state">;
 
+/** The files a call names. */
+export interface NamedFiles {
+	/** Path arguments as the call spells them. */
+	entries: readonly string[];
+	/** Absolute paths the tool resolved already, or that were found on disk: opened as they are, never expanded again. */
+	resolved?: readonly string[];
+}
+
 /** The local file a `conflict://N` URL shows, when its handler can name it. */
 function fileBehindUrl(url: string, session: NamingSession): string | undefined {
 	try {
@@ -99,6 +107,8 @@ interface EntryNames {
 	local: Set<string>;
 	/** Those of entries that no reading finds a local file for. */
 	missing: Set<string>;
+	/** The files behind internal URLs, see {@link NamedFiles.resolved}. */
+	resolved: Set<string>;
 }
 
 function entryNames(entries: readonly string[], session: NamingSession): EntryNames {
@@ -107,6 +117,7 @@ function entryNames(entries: readonly string[], session: NamingSession): EntryNa
 	const names = new Set<string>();
 	const local = new Set<string>();
 	const missing = new Set<string>();
+	const resolved = new Set<string>();
 	const seen = new Set<string>();
 	const pending = [...entries];
 	const addLocal = (name: string) => {
@@ -132,7 +143,7 @@ function entryNames(entries: readonly string[], session: NamingSession): EntryNa
 		const add = isUrl ? (name: string) => names.add(name) : addLocal;
 		const file = internal ? router.split(target).path : splitPathAndSel(target).path;
 		const behind = internal ? fileBehindUrl(file, session) : undefined;
-		if (behind !== undefined) addLocal(behind);
+		if (behind !== undefined) resolved.add(behind);
 		const readings = new Set([file, target]);
 		// An archive member, a database row and a view of a file follow its name after a `:`.
 		const pathStart = spelledUrl ? target.indexOf("/", target.indexOf("://") + 3) : 0;
@@ -159,7 +170,7 @@ function entryNames(entries: readonly string[], session: NamingSession): EntryNa
 		if (internal || (queried !== undefined && existsLiterally(splitPathAndSel(queried).path, cwd))) continue;
 		for (const separator of LOCAL_LIST_SEPARATORS) pending.push(...splitTopLevelDelimitedPath(target, separator));
 	}
-	return { names, local, missing };
+	return { names, local, missing, resolved };
 }
 
 /** The local names `entries` can have, see {@link openedPaths}, of the entries that no file exists for. */
@@ -174,16 +185,20 @@ export function missingNames(entries: readonly string[], session: ToolSession): 
  * a tool takes depends on the files that exist when it runs. `undefined` when there are no entries.
  *
  * `moved` is for paths the tool moves instead of opening: only the links of their directories are followed, since moving
- * a link leaves the file it leads to alone.
+ * a link leaves the file it leads to alone. `resolved` as for {@link NamedFiles}.
  */
 export function openedPaths(
 	entries: readonly string[],
 	session: NamingSession,
-	{ moved = false }: { moved?: boolean } = {},
+	{ moved = false, resolved = [] }: { moved?: boolean; resolved?: readonly string[] } = {},
 ): string[] | undefined {
 	const { cwd } = session;
-	const { names, local } = entryNames(entries, session);
+	const { names, local, resolved: found } = entryNames(entries, session);
 	const links = new Map<string, PathSpellings>();
+	for (const file of [...found, ...resolved]) {
+		const spellings = spellingsOf(file, links);
+		for (const name of [file, ...(moved ? spellings.entries : spellings.paths)]) names.add(name);
+	}
 	for (const name of local) {
 		for (const file of linkedFiles(name, cwd, links, moved)) names.add(file);
 	}
