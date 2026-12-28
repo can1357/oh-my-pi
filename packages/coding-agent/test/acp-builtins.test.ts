@@ -400,7 +400,10 @@ describe("ACP builtin slash commands", () => {
 
 	it("forces a tool and returns remaining prompt text", async () => {
 		const { output, runtime, session } = createRuntime();
-		expect(await run("/force read inspect package.json", runtime)).toEqual({ prompt: "inspect package.json" });
+		expect(await run("/force read inspect package.json", runtime)).toEqual({
+			prompt: "inspect package.json",
+			typedRequest: true,
+		});
 		expect(session.forcedToolChoice).toBe("read");
 		expect(output).toEqual(["Next turn forced to use read."]);
 	});
@@ -1287,7 +1290,7 @@ describe("/plan in text-mode hosts", () => {
 		const { runtime, switches } = planRuntime();
 		expect(await run("/plan", runtime)).toEqual(CONSUMED);
 		expect(await run("/plan", runtime)).toEqual(CONSUMED);
-		expect(await run("/plan add login", runtime)).toEqual({ prompt: "add login" });
+		expect(await run("/plan add login", runtime)).toEqual({ prompt: "add login", typedRequest: true });
 		expect(switches).toEqual([true, false, true]);
 	});
 

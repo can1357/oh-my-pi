@@ -10,13 +10,13 @@ import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-comm
 
 test.each([
 	["10min", undefined, true],
-	["10m fix the tests", "fix the tests", { prompt: "fix the tests" }],
+	["10m fix the tests", "fix the tests", { prompt: "fix the tests", typedRequest: true }],
 ] as const)("forwards the full /loop residual %s", async (residual, prompt, result) => {
 	const handleLoopCommand = vi.fn(async (_args?: string) => prompt);
 	const clearDraft = vi.fn();
 	const runtime = { ctx: { handleLoopCommand, composer: { clearDraft } } } as unknown as BuiltinSlashCommandRuntime;
 	expect(await executeBuiltinSlashCommand(`/loop ${residual}`, runtime)).toEqual(result);
-	expect(handleLoopCommand).toHaveBeenCalledWith(residual);
+	expect(handleLoopCommand).toHaveBeenCalledWith(residual, undefined);
 	if (prompt) expect(clearDraft).toHaveBeenCalledWith({ recall: false });
 });
 

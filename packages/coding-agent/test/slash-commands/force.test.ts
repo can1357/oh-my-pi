@@ -14,9 +14,9 @@ const sessions = useSessionHarness();
 describe("/force slash command", () => {
 	it.each([
 		["/force:write", true],
-		["/force:write fix the tests", { prompt: "fix the tests" }],
+		["/force:write fix the tests", { prompt: "fix the tests", typedRequest: true }],
 		["/force write", true],
-		["/force write fix the tests", { prompt: "fix the tests" }],
+		["/force write fix the tests", { prompt: "fix the tests", typedRequest: true }],
 	])("forces the next turn's tool for %j and returns the remaining prompt", async (input, result) => {
 		const h = harness();
 		expect(await h.run(input)).toEqual(result);

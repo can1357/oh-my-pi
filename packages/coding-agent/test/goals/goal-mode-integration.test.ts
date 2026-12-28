@@ -174,7 +174,7 @@ describe("InteractiveMode goal mode integration", () => {
 
 		await mode.startGoalAtStartup(objective);
 
-		expect(prompt).toHaveBeenCalledWith(objective, { streamingBehavior: "steer" });
+		expect(prompt).toHaveBeenCalledWith(objective, { streamingBehavior: "steer", typedRequest: true });
 		expect(session.getGoalModeState()?.goal.status).toBe("active");
 	});
 

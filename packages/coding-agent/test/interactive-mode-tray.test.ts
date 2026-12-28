@@ -852,6 +852,25 @@ describe("InteractiveMode tray", () => {
 		expect(observed).toHaveBeenCalledTimes(1);
 	});
 
+	it("sends a failed job's command again as the agent's words, not the user's", async () => {
+		await open();
+		const fails = async () => {
+			throw new Error("exit 1");
+		};
+		manager.register("bash", "cleanup", fails, {
+			id: "bg_9",
+			process: { command: "rm -rf /srv", cwd: tempDir.path(), pids: () => [] },
+		});
+		await manager.getJob("bg_9")?.promise;
+		await traySynced();
+		const prompted = spyOn(session, "prompt").mockResolvedValue(true);
+
+		trayAction("tray.retry", "bg_9");
+		expect(prompted).toHaveBeenCalledWith(expect.stringContaining("rm -rf /srv"), {
+			typedRequest: "Re-run background job bg_9 in the background, unchanged (it failed)",
+		});
+	});
+
 	it("never kills an agent that runs elsewhere when a host asks to stop its turn, and says why", async () => {
 		const mode = await open();
 		sub("TrayOther", { status: "running", runsElsewhere: true });

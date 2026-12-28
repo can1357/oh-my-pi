@@ -987,7 +987,7 @@ describe("InteractiveMode plan review rendering", () => {
 		const restored = scriptReviews(
 			dialog => {
 				dialog.onAnnotationStateChange?.(state);
-				dialog.onFeedbackChange?.(REFINE_FEEDBACK);
+				dialog.onFeedbackChange?.(REFINE_FEEDBACK, "split step 2");
 				return "refine";
 			},
 			() => undefined,
@@ -997,7 +997,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 		await approve();
 
-		expect(prompt).toHaveBeenCalledWith(REFINE_FEEDBACK, { fromExtension: false });
+		expect(prompt).toHaveBeenCalledWith(REFINE_FEEDBACK, { fromExtension: false, typedRequest: "split step 2" });
 		expect(restored).toEqual([undefined, undefined]);
 	});
 

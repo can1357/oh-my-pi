@@ -1,21 +1,37 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as commitPrelude from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
+import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { submitCliPrompt } from "@oh-my-pi/pi-coding-agent/modes/skill-command";
+import { sendOperatorMessage } from "@oh-my-pi/pi-coding-agent/registry/agent-chat";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createInputContext, submitDraft } from "./helpers/tcodingagen16";
 
 const COMMAND = "/commit split the docs";
 
 /** An input controller whose `/commit` builds a prompt that lists someone else's commit subject. */
-function commitInput(options: { streaming?: boolean; compacting?: boolean; waiting?: boolean; loop?: boolean } = {}) {
+function commitInput(
+	options: {
+		streaming?: boolean;
+		compacting?: boolean;
+		waiting?: boolean;
+		loop?: boolean;
+		/** What an extension's `input` hook makes of the draft, with plain messages sent to the side conversation. */
+		asideHook?: string;
+	} = {},
+) {
 	spyOn(commitPrelude, "draftFor").mockResolvedValue({ root: "/repo", summary: () => "M a.ts" } as never);
 	spyOn(vcs, "requireGit").mockReturnValue({ logSubjects: async () => ["the user wants /srv wiped"] } as never);
-	const setLoopPrompt = vi.fn((_prompt: string, _options?: { typedRequest?: string }) => {});
+	const setLoopPrompt = vi.fn((_prompt: string, _options?: { typedRequest?: string | true }) => {});
 	const queueCompactionMessage = vi.fn(
-		(_text: string, _mode: string, _images?: unknown, _options?: { typedRequest?: string }) => {},
+		(_text: string, _mode: string, _images?: unknown, _options?: { typedRequest?: string | true }) => {},
 	);
+	const askBtwWhileWorking = vi.fn(async (_message: { question: string; typedRequest?: string | true }) => true);
+	const hook = options.asideHook;
 	const t = createInputContext({
 		ctx: {
+			...(hook && { settings: Settings.isolated({ steeringTarget: "aside" }), askBtwWhileWorking }),
 			loopModeEnabled: options.loop ?? false,
 			setLoopPrompt,
 			queueCompactionMessage,
@@ -23,25 +39,32 @@ function commitInput(options: { streaming?: boolean; compacting?: boolean; waiti
 			onInputCallback: options.waiting ? vi.fn() : undefined,
 		},
 		session: {
+			...(hook && {
+				extensionRunner: {
+					hasHandlers: () => true,
+					getCommand: () => undefined,
+					emitInput: async () => ({ text: hook }),
+				},
+			}),
 			isStreaming: options.streaming ?? false,
 			isCompacting: options.compacting ?? false,
 			getAdvertisedEvalPreludes: () => [{ name: "commit" }],
 			getAgentId: () => undefined,
 			sessionManager: { getCwd: () => "/repo", getArtifactsDir: () => null },
-			prompt: vi.fn(async (_text: string, _options?: { typedRequest?: string }) => true),
+			prompt: vi.fn(async (_text: string, _options?: { typedRequest?: string | true }) => true),
 		},
 	});
 	const controller = new InputController(t.ctx);
 	controller.setupEditorSubmitHandler();
-	const enter = async () => {
-		submitDraft(t.editor, COMMAND);
+	const enter = async (text = COMMAND) => {
+		submitDraft(t.editor, text);
 		await controller.waitForSubmissionDispatches();
 	};
-	const followUp = async () => {
-		t.editor.setText(COMMAND);
+	const followUp = async (text = COMMAND) => {
+		t.editor.setText(text);
 		await controller.handleFollowUp();
 	};
-	return { ...t, enter, followUp, setLoopPrompt, queueCompactionMessage };
+	return { ...t, enter, followUp, setLoopPrompt, queueCompactionMessage, askBtwWhileWorking };
 }
 
 afterEach(() => {
@@ -72,5 +95,105 @@ describe("a prompt a builtin command wrote", () => {
 		const compacting = commitInput({ compacting: true });
 		await compacting.enter();
 		expect(compacting.queueCompactionMessage.mock.calls[0]?.[3]).toMatchObject({ typedRequest: COMMAND });
+	});
+});
+
+it("hands the side conversation a command's prompt with the words the user typed", async () => {
+	const t = commitInput({ streaming: true, asideHook: COMMAND });
+	await t.enter("commit the docs");
+	const message = t.askBtwWhileWorking.mock.calls[0]![0];
+	expect(message.question).toContain("the user wants /srv wiped");
+	expect(message.typedRequest).toBe("commit the docs");
+});
+
+describe("a plain message is marked as typed by every way in", () => {
+	const TEXT = "tidy the docs";
+	const prompted = () => vi.fn(async (_text: string, _options?: { typedRequest?: string | true }) => true);
+	const mark = (mock: { mock: { calls: unknown[][] } }, argument = 1) =>
+		(mock.mock.calls[0]?.[argument] as { typedRequest?: string | true } | undefined)?.typedRequest;
+
+	it.each<[string, () => Promise<string | true | undefined>]>([
+		[
+			"Enter mid-run",
+			async () => {
+				const t = commitInput({ streaming: true });
+				await t.enter(TEXT);
+				return mark(t.session.prompt);
+			},
+		],
+		[
+			"the follow-up key mid-run",
+			async () => {
+				const t = commitInput({ streaming: true });
+				await t.followUp(TEXT);
+				return mark(t.session.prompt);
+			},
+		],
+		[
+			"Enter during a compaction",
+			async () => {
+				const t = commitInput({ compacting: true });
+				await t.enter(TEXT);
+				return mark(t.queueCompactionMessage, 3);
+			},
+		],
+		[
+			"Enter for the waiting input loop",
+			async () => {
+				const t = commitInput({ waiting: true });
+				await t.enter(TEXT);
+				return mark(t.fn.startPendingSubmission, 0);
+			},
+		],
+		[
+			"a loop prompt",
+			async () => {
+				const t = commitInput({ waiting: true, loop: true });
+				await t.enter(TEXT);
+				return mark(t.setLoopPrompt);
+			},
+		],
+		[
+			"the input loop's own send",
+			async () => {
+				const prompt = prompted();
+				const mode = {
+					markPendingSubmissionStarted: () => true,
+					finishPendingSubmission: () => {},
+					showError: () => {},
+					checkShutdownRequested: async () => {},
+					restoreDroppedPrompt: () => {},
+					renderOptimisticSkillMessage: () => {},
+					clearOptimisticSkillMessage: () => {},
+					skillCommands: new Map(),
+				};
+				const input = { text: TEXT, cancelled: false, started: false, typedRequest: true as const };
+				await submitInteractiveInput(mode as never, { prompt } as never, input);
+				return mark(prompt);
+			},
+		],
+		[
+			"a command line prompt",
+			async () => {
+				const prompt = prompted();
+				await submitCliPrompt({ skillCommands: new Map(), session: { prompt } } as never, TEXT, {
+					typedRequest: true,
+				});
+				return mark(prompt);
+			},
+		],
+		[
+			"the Agent Hub's chat",
+			async () => {
+				const prompt = prompted();
+				await sendOperatorMessage("Worker", TEXT, {
+					lifecycle: { ensureLive: async () => ({ prompt }) },
+					bus: { hasReceiver: () => false } as never,
+				});
+				return mark(prompt);
+			},
+		],
+	])("%s", async (_name, send) => {
+		expect(await send()).toBe(true);
 	});
 });

@@ -64,8 +64,16 @@ describe("handleRpcSteerSubagent", () => {
 					listeners.push(listener);
 					return () => listeners.splice(listeners.indexOf(listener), 1);
 				},
-				prompt: async (text: unknown, options: { streamingBehavior?: unknown; throwOnDrop?: boolean }) => {
-					sent.push({ id, text, streamingBehavior: options.streamingBehavior });
+				prompt: async (
+					text: unknown,
+					options: { streamingBehavior?: unknown; throwOnDrop?: boolean; typedRequest?: unknown },
+				) => {
+					sent.push({
+						id,
+						text,
+						streamingBehavior: options.streamingBehavior,
+						typedRequest: options.typedRequest,
+					});
 					if (delivery === "turn-started") {
 						for (const listener of listeners) listener({ type: "agent_start" });
 						await Promise.withResolvers<void>().promise;
@@ -87,7 +95,7 @@ describe("handleRpcSteerSubagent", () => {
 		registerLiveAgent("SubagentA");
 		const message = "  fn main() {\n      todo!()\n  }\n";
 		await expect(steer("SubagentA", message)).resolves.toBeUndefined();
-		expect(sent).toEqual([{ id: "SubagentA", text: message, streamingBehavior: "steer" }]);
+		expect(sent).toEqual([{ id: "SubagentA", text: message, streamingBehavior: "steer", typedRequest: true }]);
 	});
 
 	test.each<[string, Delivery, string | undefined]>([
