@@ -3702,6 +3702,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onSseEvent: this.#onSseEvent,
 			obfuscator: () => this.#obfuscator,
 			runToolCallIds: () => this.#runToolCallIds,
+			keepRanFailedTurns: () => this.#maintenance.compactingForTarget,
 		};
 		this.#providerBoundary = new SessionProviderBoundary(providerBoundaryHost);
 		const streamGuardsHost: StreamGuardsHost = {

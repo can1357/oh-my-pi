@@ -861,6 +861,8 @@ export interface CompactForTargetOptions {
 	failedTurn?: AssistantMessage;
 	/** The retried request still carries `failedTurn`. */
 	preserveFailedTurn?: boolean;
+	/** Branch entry of a `failedTurn` the compaction rebuild will not keep; the cut is chosen without it. */
+	omittedEntryId?: string;
 	signal?: AbortSignal;
 }
 
@@ -873,6 +875,7 @@ interface FallbackCompactionTarget {
 	model: Model;
 	fits: () => boolean;
 	failedTurn?: AssistantMessage;
+	omittedEntryId?: string;
 	/** Cancels the pass, on top of the pass's own abort. */
 	signal?: AbortSignal;
 }
@@ -903,6 +906,7 @@ export class SessionMaintenance {
 	#fixedContextDeadEndNotifiedSessionId: string | undefined;
 	/** In-flight or armed background speculative compaction, if any. */
 	#speculation: SpeculationRun | undefined;
+	#compactingForTarget = false;
 	/**
 	 * Methods whose speculative request failed for a reason a retry would hit
 	 * again (a native request's exhausted output budget, tool call or refusal, a
@@ -1011,7 +1015,13 @@ export class SessionMaintenance {
 			resolveFrameData: data => this.#host.sessionManager.resolveFrameData(data),
 			model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
+			keepRanFailedTurns: this.#compactingForTarget,
 		};
+	}
+
+	/** A compaction ahead of a retry switch is running; see `BuildSessionContextOptions.keepRanFailedTurns`. */
+	get compactingForTarget(): boolean {
+		return this.#compactingForTarget;
 	}
 
 	get #goalModeState(): GoalModeState | undefined {
@@ -6181,11 +6191,16 @@ export class SessionMaintenance {
 		const excludedMessage = preserveFailedTurn ? undefined : failedTurn;
 		const fits = () => this.contextFitsModel(model, excludedMessage);
 		if (signal?.aborted) return false;
-		await this.runAutoCompaction("threshold", false, {
-			suppressContinuation: true,
-			target: { model, fits, failedTurn, signal },
-		});
-		return !signal?.aborted && fits();
+		this.#compactingForTarget = true;
+		try {
+			await this.runAutoCompaction("threshold", false, {
+				suppressContinuation: true,
+				target: { model, fits, failedTurn, omittedEntryId: options.omittedEntryId, signal },
+			});
+			return !signal?.aborted && fits();
+		} finally {
+			this.#compactingForTarget = false;
+		}
 	}
 
 	/**
@@ -7559,12 +7574,19 @@ export class SessionMaintenance {
 
 			let pathEntriesForCompaction = pathEntries;
 			const reader = target ? { model: target.model, tokenizer: this.#tokenizerForModel(target.model) } : undefined;
-			let preparation = prepareCompaction(
-				pathEntriesForCompaction,
-				effectiveSettings,
-				compactionModel,
-				reader?.tokenizer ?? this.#tokenizer,
-			);
+			// The cut is chosen over what the retry sends: a failed reply the rebuild drops must not use up
+			// the kept tail and push the retried prompt into the summary.
+			const omittedEntryId = target?.omittedEntryId;
+			const prepare = () =>
+				prepareCompaction(
+					omittedEntryId
+						? pathEntriesForCompaction.filter(entry => entry.id !== omittedEntryId)
+						: pathEntriesForCompaction,
+					effectiveSettings,
+					compactionModel,
+					reader?.tokenizer ?? this.#tokenizer,
+				);
+			let preparation = prepare();
 			if (!preparation) {
 				// prepareCompaction found nothing to summarize because the kept region
 				// is a single oversized recent turn — findCutPoint never cuts inside a
@@ -7622,12 +7644,7 @@ export class SessionMaintenance {
 								rescueRewroteHistory = true;
 								pathEntriesForCompaction = this.#host.sessionManager.getModelBranch();
 								if (target?.fits()) return true;
-								preparation = prepareCompaction(
-									pathEntriesForCompaction,
-									effectiveSettings,
-									compactionModel,
-									reader?.tokenizer ?? this.#tokenizer,
-								);
+								preparation = prepare();
 								return preparation !== undefined;
 							},
 						});

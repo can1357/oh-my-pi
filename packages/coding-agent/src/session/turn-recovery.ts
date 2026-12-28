@@ -3080,9 +3080,29 @@ export class TurnRecovery {
 					this.#retrySagaCompactedWindow = 0;
 					// `abortRetry()` cancels the summary request along with the retry.
 					const wait = this.#armRetryWait();
+					// The rebuild after a compaction keeps a failed turn only when one of its calls ran.
+					const ranCall = failedMessage.content.some(
+						block =>
+							block.type === "toolCall" &&
+							this.#host.agent.state.messages.some(
+								message =>
+									message.role === "toolResult" &&
+									message.toolCallId === block.id &&
+									!isSyntheticToolResultMessage(message),
+							),
+					);
+					let omittedEntryId: string | undefined;
+					if (!ranCall) {
+						await this.#host.waitForSessionMessagePersistence(failedMessage);
+						omittedEntryId = this.#assistantBranchEntry(
+							this.#host.sessionManager.getBranchView(),
+							failedMessage,
+						)?.id;
+					}
 					const fits = await this.#host.compactForTargetModel(candidate, {
 						failedTurn: failedMessage,
 						preserveFailedTurn: options?.preserveFailedTurn,
+						omittedEntryId,
 						signal: wait.signal,
 					});
 					if (this.#retryAbortController === wait) this.#retryAbortController = undefined;

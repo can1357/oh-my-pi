@@ -58,6 +58,8 @@ export interface SessionProviderBoundaryHost {
 	obfuscator(): SecretObfuscator | undefined;
 	/** Tool calls emitted by assistant turns of the current agent run. */
 	runToolCallIds(): ReadonlySet<string>;
+	/** See `BuildSessionContextOptions.keepRanFailedTurns`. */
+	keepRanFailedTurns(): boolean;
 }
 
 /** Owns the transformations at the session/provider boundary. */
@@ -121,6 +123,7 @@ export class SessionProviderBoundary {
 	buildDisplaySessionContext(model = this.#host.model()): SessionContext {
 		return this.#host.sessionManager.buildSessionContext({
 			inFlightToolCallIds: this.#inFlightToolCallIds(),
+			keepRanFailedTurns: this.#host.keepRanFailedTurns(),
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(model),
 			model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),

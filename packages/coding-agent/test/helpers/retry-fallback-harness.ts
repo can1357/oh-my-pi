@@ -2,7 +2,15 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "bun:test
 import * as path from "node:path";
 import { Agent, type AgentOptions, type AgentState } from "@oh-my-pi/pi-agent-core";
 import { createCompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Api, AssistantMessage, Context, Model, ModelUsageHealth, ToolCall } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	Model,
+	ModelUsageHealth,
+	SimpleStreamOptions,
+	ToolCall,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { CodexApiError } from "@oh-my-pi/pi-ai/providers/openai-codex/response-handler";
@@ -50,6 +58,7 @@ export interface CallInfo {
 	/** Zero-based index of this call among calls to the same selector. */
 	attempt: number;
 	context: Context;
+	options?: SimpleStreamOptions;
 }
 export type Responder = (model: Model<Api>, call: CallInfo) => Reply;
 /** Per-selector replies: a single reply answers every call; a list answers successive calls, then `ok:<selector>`. */
@@ -92,7 +101,7 @@ export function scriptedAgent(
 			const attempt = requested.filter(entry => entry === selector).length;
 			requested.push(selector);
 			contexts.push(context);
-			const reply = responder(target, { attempt, context });
+			const reply = responder(target, { attempt, context, options: streamOptions });
 			if (reply instanceof AssistantMessageEventStream) return reply;
 			mock.push(reply);
 			return mock.stream(target, context, streamOptions);

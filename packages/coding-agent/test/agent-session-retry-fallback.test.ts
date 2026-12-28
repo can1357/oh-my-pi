@@ -14,6 +14,7 @@ import {
 	type FetchImpl,
 	type Message,
 } from "@oh-my-pi/pi-ai";
+import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -3517,6 +3518,119 @@ describe("AgentSession retry fallback", () => {
 			expect(JSON.stringify(contexts.at(-1)?.messages)).toContain(summary.slice(0, 46));
 		},
 	);
+
+	/** A reply that streams `content` and then fails with `errorMessage`; `before` runs ahead of the stream. */
+	function diesMidReply(
+		model: Model<Api>,
+		content: AssistantMessage["content"],
+		errorMessage: string,
+		before?: () => unknown,
+	): AssistantMessageEventStream {
+		const stream = new AssistantMessageEventStream();
+		queueMicrotask(async () => {
+			await before?.();
+			const partial: AssistantMessage = {
+				role: "assistant",
+				content,
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: emptyUsage(),
+				stopReason: "stop",
+				timestamp: Date.now(),
+			};
+			stream.push({ type: "start", partial });
+			for (const [contentIndex, block] of content.entries()) {
+				if (block.type === "thinking") {
+					stream.push({ type: "thinking_start", contentIndex, partial });
+					stream.push({ type: "thinking_delta", contentIndex, delta: block.thinking, partial });
+				} else if (block.type === "toolCall") {
+					stream.push({ type: "toolcall_start", contentIndex, partial });
+					stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial });
+				}
+			}
+			stream.push({ type: "error", reason: "error", error: { ...partial, stopReason: "error", errorMessage } });
+		});
+		return stream;
+	}
+
+	const PARTIAL_REASONING = { type: "thinking" as const, thinking: "partial reasoning ".repeat(400) };
+	const UNRUN_CALL: ToolCall = { type: "toolCall", id: "unrun-1", name: "shell", arguments: { command: "pwd" } };
+
+	it.each([
+		["a partial reply larger than the kept tail", [PARTIAL_REASONING]],
+		["a partial reply holding a call that never ran", [PARTIAL_REASONING, UNRUN_CALL]],
+		["nothing", []],
+	])("sends the retried prompt and its image to the fallback after %s", async (_case, partialReply) => {
+		const windowed = await useWindowedRegistry(h);
+		vi.spyOn(h.registry, "getAvailable").mockReturnValue([windowed(SONNET), windowed(HAIKU)]);
+		const { session, requested, contexts, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [HAIKU],
+			agent: { convertToLlm },
+			session: { sideStreamFn: summarizeForFallback("Earlier turns, summarized.") },
+			settings: { ...PRE_SWAP_COMPACTION, "compaction.keepRecentTokens": 200, "retry.baseDelayMs": 1 },
+			respond: (model, { attempt }) => {
+				if (sel(model) !== SONNET) return { content: ["answer"] };
+				if (attempt === 0) return { content: [BIG_TEXT] };
+				return diesMidReply(model, partialReply, OVERLOADED_503);
+			},
+		});
+		await turn(session, "Build a large turn");
+		await session.prompt("Look at this screenshot", {
+			images: [{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" }],
+		});
+		await session.waitForIdle();
+
+		expect(events("auto_compaction_start")).toHaveLength(1);
+		expect(requested).toEqual([SONNET, SONNET, HAIKU]);
+		const sent = JSON.stringify(contexts.at(-1)?.messages);
+		expect(sent).toContain("Look at this screenshot");
+		expect(sent).toContain('"type":"image"');
+		expect(sent).not.toContain("partial reasoning");
+	});
+
+	it("keeps a stalled turn's executed tool results through pre-fallback compaction", async () => {
+		const windowed = await useWindowedRegistry(h);
+		vi.spyOn(h.registry, "getAvailable").mockReturnValue([windowed(SONNET), windowed(MINI)]);
+		const call: ToolCall = Object.assign(
+			{ type: "toolCall" as const, id: "cursor-shell-1", name: "shell", arguments: { command: "deploy" } },
+			{ [kCursorExecResolved]: true as const },
+		);
+		const { session, requested, contexts, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			agent: { convertToLlm, cursorOnToolResult: message => message },
+			session: { sideStreamFn: summarizeForFallback("Earlier turns, summarized.") },
+			settings: { ...PRE_SWAP_COMPACTION, "retry.baseDelayMs": 1 },
+			respond: (model, { attempt, options }) => {
+				if (sel(model) !== SONNET) return { content: ["answer"] };
+				if (attempt === 0) return { content: [BIG_TEXT] };
+				return diesMidReply(model, [call], "Provider stream stalled while waiting for the next event", () =>
+					options?.cursorOnToolResult?.({
+						role: "toolResult",
+						toolCallId: call.id,
+						toolName: call.name,
+						content: [{ type: "text", text: "deployed once" }],
+						isError: false,
+						timestamp: Date.now(),
+					}),
+				);
+			},
+		});
+		await turn(session, "Build a large turn");
+		await turn(session, "Deploy it");
+
+		expect(events("auto_compaction_start")).toHaveLength(1);
+		expect(requested).toEqual([SONNET, SONNET, MINI]);
+		const messages = contexts.at(-1)?.messages ?? [];
+		const callIndex = messages.findIndex(
+			message => message.role === "assistant" && JSON.stringify(message.content).includes(call.id),
+		);
+		expect(callIndex).toBeGreaterThanOrEqual(0);
+		expect(messages[callIndex + 1]).toMatchObject({ role: "toolResult", toolCallId: call.id });
+		expect(messages.filter(message => message.role === "toolResult")).toHaveLength(1);
+	});
 
 	it("keeps attached images when compaction still cannot fit the fallback", async () => {
 		const windowed = await useWindowedRegistry(h);
