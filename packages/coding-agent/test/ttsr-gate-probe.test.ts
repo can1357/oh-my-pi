@@ -307,6 +307,21 @@ describe("TTSR gate command probes", () => {
 		},
 	);
 
+	// A script stands in for cmd.exe, so this covers the command line it gets, not how it parses it.
+	it.skipIf(process.platform === "win32")("[probe-25] hands cmd.exe a quoted command verbatim", async () => {
+		const shell = path.join(dir, "cmd.exe");
+		fs.writeFileSync(shell, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		const spawn = vi.spyOn(Bun, "spawn");
+		const command = String.raw`"C:\Program Files\checks\check-rm.exe" --strict`;
+		const { coordinator } = probeSetup([probeRule("no-rm", command)], Settings.isolated({ shellPath: shell }));
+
+		expect(await coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-1" })).toEqual({ covered: true });
+		expect(spawn).toHaveBeenCalledWith(
+			[shell, "/d", "/s", "/c", String.raw`""C:\Program Files\checks\check-rm.exe" --strict"`],
+			expect.objectContaining({ windowsVerbatimArguments: true }),
+		);
+	});
+
 	it.each([
 		["a call", "write"],
 		["a call", "exec"],

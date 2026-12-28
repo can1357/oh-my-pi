@@ -15,6 +15,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Judge, ToolCall } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, prompt, ptree, relativePathWithinRoot, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
+import { isCmdShell } from "@oh-my-pi/pi-utils/procmgr";
 import { BUILTIN_DEFAULTS_PROVIDER_ID, type Rule } from "../capability/rule";
 import type { Settings } from "../config/settings";
 import { InternalUrlRouter } from "../internal-urls";
@@ -142,11 +143,15 @@ async function runGateProbe(
 	try {
 		// Operator layers only, like the gate's wait: a project cannot pick the shell that runs the probe.
 		const { shell, args, env } = (settings.grantAuthority?.() ?? settings).getShellConfig();
+		// cmd.exe does not understand argv escaping: it gets the command verbatim, in the quote pair /s strips.
+		const cmdShell = isCmdShell(shell);
+		const argv = cmdShell ? [shell, "/d", "/s", "/c", `"${command}"`] : [shell, ...args, command];
 		// No subreaper: it reports the exit only once every descendant is gone, and a shell it cannot spawn
 		// as an exit of its own. The shell's exit is the verdict, whatever it leaves running.
-		const child = ptree.spawn([shell, ...args, command], {
+		const child = ptree.spawn(argv, {
 			cwd,
 			env,
+			windowsVerbatimArguments: cmdShell,
 			stdin: Buffer.from(input),
 			signal,
 			detached: true,
