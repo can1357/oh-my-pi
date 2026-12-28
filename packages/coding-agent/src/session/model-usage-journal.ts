@@ -62,8 +62,10 @@ export interface CompletionJournalOptions {
 	purpose: string;
 	/** Model role the call resolved through, such as `smol`. */
 	role?: string;
-	/** Journal usage and timing only, for a call whose result the session already stores (a compaction summary). */
+	/** Omit `completion` (prompt/reply payloads) while still recording usage, timing, and error status (e.g. compaction summaries or calls carrying file content). */
 	usageOnly?: boolean;
+	/** The request replays the live conversation: records {@link ModelUsageEntry.conversationReadAt}. */
+	readsConversation?: boolean;
 }
 
 /** Receives each settled attempt of a side-channel completion, with the user-turn text it was sent. */
@@ -97,6 +99,7 @@ export function journalCompletion(
 					errorMessage: message.errorMessage,
 					duration: message.duration,
 					ttft: message.ttft,
+					...(options.readsConversation ? { conversationReadAt: message.timestamp } : {}),
 					...(options.usageOnly ? {} : { completion: completionRecord(prompt, message) }),
 				},
 				owner,

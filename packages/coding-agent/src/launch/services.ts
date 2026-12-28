@@ -21,6 +21,7 @@ import {
 	type UnitSnapshot,
 } from "../daemon/protocol";
 import { shellProcessCommand } from "../exec/shell-process";
+import { shellJobController } from "../exec/shell-job-controller";
 import { isUrlPath } from "../internal-urls/url-filesystem";
 import type { ToolSession } from "../tools";
 import { isSharedBrowserUnit } from "../tools/browser/shared-daemon";
@@ -114,6 +115,11 @@ export function hasLiveOwnedService(session: ToolSession): boolean {
 	return ((session as ServiceSession)[serviceStateKey]?.owned.size ?? 0) > 0;
 }
 
+/** Names already tracked by this session; reading them makes no daemon request. */
+export function liveOwnedServiceNames(session: ToolSession): string[] {
+	return [...serviceState(session).owned.keys()];
+}
+
 export function waitForOwnedServiceCompletion(session: ToolSession, signal?: AbortSignal): Promise<void> {
 	if (signal?.aborted || !hasLiveOwnedService(session)) return Promise.resolve();
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -170,6 +176,18 @@ function notifyListeners(session: ToolSession): void {
 	for (const listener of serviceState(session).listeners) listener();
 }
 
+/** Give back a lease a reconnect retake must not keep. A missing lease is already gone. */
+function releaseLease(client: DaemonClient, lease: string | undefined): void {
+	if (lease !== undefined) void client.request({ op: "release", lease }).catch(() => undefined);
+}
+
+function warnRetakeFailed(key: string, error: unknown): void {
+	logger.warn("Failed to retake a service lease after a daemon reconnect", {
+		service: key,
+		error: error instanceof Error ? error.message : String(error),
+	});
+}
+
 function subscribe(session: ToolSession, client: DaemonClient): void {
 	const owner = serviceOwner(session);
 	if (!owner) return;
@@ -201,17 +219,28 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 	});
 	// Leases died with the old connection: retake them before the units' idle grace runs out.
 	const unsubscribeReconnect = client.onReconnect(() => {
-		for (const [key, service] of serviceState(session).owned) {
-			if (!service.leased) continue;
+		for (const [key, { leased, scope, id }] of serviceState(session).owned) {
+			if (!leased) continue;
 			client
-				.open({ kind: SERVICE_KIND, scope: service.scope, key, owner, awaitReady: false })
-				.then(result => track(session, result.unit))
-				.catch(error => {
-					logger.warn("Failed to retake a service lease after a daemon reconnect", {
-						service: key,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				});
+				.open({ kind: SERVICE_KIND, scope, key, owner, awaitReady: false })
+				.then(result => {
+					const owned = serviceState(session).owned;
+					// A completion settled this entry while the open was in flight: writing the older
+					// running snapshot back would block wait.
+					if (owned.get(key)?.id !== id) return releaseLease(client, result.lease);
+					// The name now holds a different unit (another session's replacement): not ours to keep.
+					if (result.unit.id !== id) {
+						owned.delete(key);
+						notifyListeners(session);
+						return releaseLease(client, result.lease);
+					}
+					track(session, result.unit);
+					// The unit changed owner or stopped living on leases: give the lease back.
+					if (result.unit.owner !== owner || result.unit.policy.hold !== "leases") {
+						releaseLease(client, result.lease);
+					}
+				})
+				.catch(error => warnRetakeFailed(key, error));
 		}
 		// Retaken without an owner, so opting out of owner notifications stays in force.
 		for (const [key, { scope, id }] of serviceState(session).unownedLeases) {
@@ -224,26 +253,15 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 						// same name while the retake was pending is tracked under its own id and stays.
 						const leases = serviceState(session).unownedLeases;
 						if (leases.get(key)?.id === id) leases.delete(key);
-						if (result.lease !== undefined) {
-							void client.request({ op: "release", lease: result.lease }).catch(() => undefined);
-						}
-						return;
+						return releaseLease(client, result.lease);
 					}
 					trackUnownedLease(session, result.unit);
 					// The unit turned owned or stopped living on leases: give the lease back.
-					if (
-						result.lease !== undefined &&
-						(result.unit.owner !== undefined || result.unit.policy.hold !== "leases")
-					) {
-						void client.request({ op: "release", lease: result.lease }).catch(() => undefined);
+					if (result.unit.owner !== undefined || result.unit.policy.hold !== "leases") {
+						releaseLease(client, result.lease);
 					}
 				})
-				.catch(error => {
-					logger.warn("Failed to retake a service lease after a daemon reconnect", {
-						service: key,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				});
+				.catch(error => warnRetakeFailed(key, error));
 		}
 	});
 	const detach = (): void => {
@@ -278,6 +296,13 @@ async function serviceRef(
 	name: string,
 ): Promise<{ kind: string; scope: UnitScope; key: string }> {
 	return { kind: SERVICE_KIND, scope: await sessionScope(session), key: name };
+}
+
+/** Exclusions for leftover cleanup, across projects. Does not subscribe or change a session's owned units. */
+export async function listRegisteredServicePids(signal: AbortSignal): Promise<number[]> {
+	const client = await untilAborted(signal, daemonClient);
+	const { units } = await client.request({ op: "list", kind: SERVICE_KIND }, signal);
+	return units.flatMap(unit => unit.pids);
 }
 
 export async function listServices(session: ToolSession, signal?: AbortSignal): Promise<UnitSnapshot[]> {
@@ -517,10 +542,15 @@ export async function adoptService(
 	name: string,
 	pid: number,
 	signal?: AbortSignal,
-): Promise<UnitSnapshot> {
+): Promise<{ unit: UnitSnapshot; retiredJobId?: string }> {
 	if (!cfgLaunchEnabled.get(session.settings)) throw new ToolError("Service launch is disabled in this session.");
 	if (!SERVICE_NAME.test(name)) throw new ToolError(SERVICE_NAME_RULE);
 	if (pid === process.pid) throw new ToolError(`pid ${pid} is this omp process`);
+	const retire =
+		session.asyncJobManager &&
+		shellJobController(session.asyncJobManager).prepareAdoption(pid, {
+			ownerId: session.getAgentId?.() ?? undefined,
+		});
 	const persist = cfgLaunchPersist.get(session.settings);
 	const { unit } = await request(
 		session,
@@ -537,9 +567,10 @@ export async function adoptService(
 		},
 		signal,
 	);
+	const retiredJobId = retire?.();
 	track(session, unit);
 	trackUnownedLease(session, unit);
-	return unit;
+	return { unit, retiredJobId };
 }
 
 export async function sendService(

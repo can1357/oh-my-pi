@@ -88,7 +88,7 @@ Reading a known URL is part of `read`. See [Web & browser](/docs/web).
 | Tool | What it lets omp do | Default | Setting |
 |---|---|---|---|
 | `task` | Start subagents that work in parallel and report back. | On | `task.maxRecursionDepth` (default `1`): the main session can start subagents; subagents cannot start their own. |
-| `wait` | Pause until a background job or subagent finishes. | On | Follows `async.enabled` |
+| `wait` | Wait for a job result or a message. If the wait window elapses, show any new complete output lines from running jobs. | On | — |
 | `todo` | Keep a visible task list for multi-step work. | On | `todo.enabled` |
 | `ask` | Ask you a question with choices when it cannot decide alone. Interactive sessions only. | On | `ask.enabled` |
 

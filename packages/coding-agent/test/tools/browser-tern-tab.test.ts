@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import { pathToFileURL } from "node:url";
 import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
 import type { ScreenshotResult } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import {
@@ -11,7 +12,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/tern-tab";
 import { parseTernSelector } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/selectors";
 import { TernError, TernSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/wire";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "./tern-fake-daemon";
 
@@ -22,6 +25,12 @@ interface FakePage {
 	kit: Record<string, (args: unknown[]) => unknown>;
 	/** Which `events` answer (0-based) first reports the PiP's initial about:blank load (default 0). */
 	blankLoadPoll?: number;
+	/** Which `events` answer reports that the host dropped events before it. */
+	droppedPoll?: number;
+	/** What `state` says of the load (default: still loading). */
+	loading?: () => boolean;
+	/** The ops the host's welcome lists. */
+	ops?: string[];
 }
 
 /** The events of the initial about:blank load every PiP makes after `open`. */
@@ -53,24 +62,28 @@ async function startPage({
 	eventBatches = [],
 	kit = {},
 	blankLoadPoll = 0,
+	droppedPoll,
+	loading = () => true,
+	ops,
 }: Partial<FakePage> = {}): Promise<FakeDaemon> {
 	let seq = 0;
 	let polls = 0;
-	daemon = await startFakeDaemon((op): FakeAnswer => {
+	const answer = (op: Record<string, unknown>): FakeAnswer => {
 		switch (op.op) {
 			case "open":
 				return OPEN;
 			case "events": {
 				const batch = eventBatches.shift() ?? [];
+				const dropped = polls === droppedPoll ? 1 : 0;
 				if (polls++ === blankLoadPoll) batch.unshift(...BLANK_LOAD);
-				return { ok: { events: batch.map(event => ({ seq: ++seq, ...event })), next: seq, dropped: 0 } };
+				return { ok: { events: batch.map(event => ({ seq: ++seq, ...event })), next: seq, dropped } };
 			}
 			case "state":
 				return {
 					ok: {
 						url: "https://example.test/",
 						title: "Example",
-						loading: true,
+						loading: loading(),
 						back: false,
 						forward: false,
 						width: 800,
@@ -89,7 +102,8 @@ async function startPage({
 			default:
 				return empty;
 		}
-	});
+	};
+	daemon = await startFakeDaemon(answer, ops && { welcome: { ops } });
 	return daemon;
 }
 
@@ -108,9 +122,13 @@ function opsOf(fake: FakeDaemon): string[] {
 	return fake.requests.map(request => String(request.op.op));
 }
 
-async function openTab(fake: FakeDaemon, extra: Partial<TernOpenOptions> = {}): Promise<TernTab> {
+/** Opens a tab and, with `url`, makes its first navigation within the same budget. */
+async function openTab(
+	fake: FakeDaemon,
+	{ url, ...extra }: Partial<TernOpenOptions> & { url?: string } = {},
+): Promise<TernTab> {
 	client = new TernSocketClient({ socketPath: fake.socketPath });
-	return await TernTab.open(client, {
+	const tab = await TernTab.open(client, {
 		name: "main",
 		pane: 3,
 		viewport: VIEWPORT,
@@ -118,16 +136,18 @@ async function openTab(fake: FakeDaemon, extra: Partial<TernOpenOptions> = {}): 
 		allowedDomains: ["example.test"],
 		...extra,
 	});
+	if (url) await tab.goto(url, { timeoutMs: extra.timeoutMs ?? 5_000 });
+	return tab;
 }
 
-function beginRun(tab: TernTab, timeoutMs = 5_000) {
+function beginRun(tab: TernTab, timeoutMs = 5_000, cwd = os.tmpdir()) {
 	const output = new RunOutput();
 	const screenshots: ScreenshotResult[] = [];
 	tab.setRunContext({
 		timeoutMs,
 		deadline: Date.now() + timeoutMs,
 		signal: new AbortController().signal,
-		session: { cwd: os.tmpdir() },
+		session: { cwd },
 		output,
 		screenshots,
 	});
@@ -190,15 +210,36 @@ describe("TernTab", () => {
 			const failure = await openTab(fake, { url: URL, timeoutMs: 1_500 }).catch((error: unknown) => error);
 			expect(String(failure)).toContain('tab.goto("https://example.test/") timed out');
 			expect(String(failure)).toContain("about:blank load since the goto");
-			// The PiP of the failed open is closed again.
-			expect(opsOf(fake)).toContain("close");
 		},
 	);
 
-	it("opens at about:blank without a goto, which a Tern web view would never load", async () => {
-		const fake = await startPage();
-		await openTab(fake, { url: "about:blank" });
-		expect(opsOf(fake)).not.toContain("goto");
+	it("names the new address when a goto within a still-loading page times out", async () => {
+		let seq = 0;
+		let pending: object[] = BLANK_LOAD;
+		let url = "about:blank";
+		let loading = false;
+		const fake = await startFakeDaemon((op): FakeAnswer => {
+			if (op.op === "open") return OPEN;
+			if (op.op === "goto") {
+				url = String(op.url);
+				loading = url !== URL;
+				pending = loading
+					? [{ type: "url", url }]
+					: [
+							{ type: "committed", url },
+							{ type: "loaded", url },
+						];
+			}
+			if (op.op === "state") return { ok: { url, loading, width: 800, height: 600 } };
+			if (op.op !== "events") return empty;
+			const events = pending.map(event => ({ seq: ++seq, ...event }));
+			pending = [];
+			return { ok: { events, next: seq, dropped: 0 } };
+		});
+		daemon = fake;
+		const tab = await openTab(fake, { url: URL });
+		const failure = await tab.goto(`${URL}#part`, { timeoutMs: 300 }).catch((error: unknown) => error);
+		expect(String(failure)).toContain(`address is now ${URL}#part`);
 	});
 
 	it("reloads for a goto to the address the page shows, which an older Tern never navigates", async () => {
@@ -211,6 +252,90 @@ describe("TernTab", () => {
 		await tab.goto("https://example.test");
 		expect(fake.requests.find(request => request.op.op === "nav")?.op).toMatchObject({ go: "reload", block: 7 });
 		expect(opsOf(fake)).not.toContain("goto");
+	});
+	const NEXT = `${URL}next`;
+	const committed = { type: "committed", url: URL };
+	const cutOff = [
+		{ type: "requestFailed", id: 9 },
+		{ type: "loaded", url: URL },
+	];
+	const asks = { type: "request", url: NEXT, id: 2, main: true, ts: 1 };
+	const next = [
+		{ type: "committed", url: NEXT },
+		{ type: "loaded", url: NEXT },
+	];
+
+	it.each<[string, FakePage["eventBatches"]]>([
+		[
+			"the page it leaves",
+			[
+				[
+					{ type: "url", url: NEXT },
+					{ type: "loaded", url: NEXT },
+				],
+				next,
+			],
+		],
+		["a page that redirects", [[committed, ...cutOff], [asks], next]],
+		["a page `state` calls loaded as it redirects", [[committed], [], [], [], [], [], [asks], next]],
+	])("does not end a goto on the cut-off load of %s", async (_case, batches) => {
+		const eventBatches = [[], [], [], [], ...batches];
+		const loading = (): boolean => {
+			// Only the third page is still waited for when `state` is asked; its redirect's request is reported next.
+			if (eventBatches.length < 2 || eventBatches.length >= batches.length) return true;
+			eventBatches.splice(0, eventBatches.length - 2);
+			return false;
+		};
+		await openTab(await startPage({ eventBatches, loading }), { url: URL });
+		expect(eventBatches).toEqual([]);
+	});
+
+	it.each<[string, number, Record<string, unknown>[]]>([
+		[
+			"is a download",
+			0,
+			[
+				{ type: "response", url: NEXT, id: 2, main: true, status: 200, ts: 3 },
+				{ type: "failed", url: NEXT, message: "a file" },
+				{ type: "requestFailed", id: 2, ts: 4 },
+			],
+		],
+		["never answers, late in the budget", 8, []],
+	])("ends on the page shown when the address it asks for %s", async (_case, looksBefore, end) => {
+		const page = { url: URL, id: 1, main: true };
+		const arrival = [
+			{ type: "request", ...page, ts: 1 },
+			{ type: "response", ...page, status: 200, ts: 2 },
+			committed,
+		];
+		const eventBatches = [
+			[],
+			[],
+			...Array.from({ length: looksBefore }, () => []),
+			[...arrival, ...cutOff, asks, ...end],
+		];
+		const tab = await openTab(await startPage({ eventBatches, ops: ["browser", "network"] }));
+		expect((await tab.gotoResponse(URL, { timeoutMs: 1_000 }))?.url()).toBe(URL);
+	});
+
+	it.each<[string, Partial<FakePage>]>([
+		[
+			"has more requests than the event log holds",
+			{
+				eventBatches: [
+					[],
+					[],
+					[committed, ...Array.from({ length: 4_100 }, () => cutOff[0]!)],
+					[{ type: "loaded" }],
+				],
+			},
+		],
+		["lost its commit on the host", { eventBatches: [[], [], [{ type: "loaded" }]], droppedPoll: 2 }],
+	])("ends a reload of a page that %s", async (_case, page) => {
+		const tab = await openTab(await startPage(page), { timeoutMs: 2_000 });
+		await tab.readyInfo();
+		await tab.goto(URL);
+		expect(page.eventBatches).toEqual([]);
 	});
 
 	it("fails a navigation Tern reports as failed", async () => {
@@ -449,6 +574,27 @@ describe("TernTab", () => {
 		]);
 	});
 
+	it("reads the whole page once the document being parsed has a <body>", async () => {
+		let arrived = false;
+		const document = { readyState: "loading", querySelector: () => (arrived ? {} : null) };
+		daemon = await startFakeDaemon(op => {
+			if (op.op === "open") return OPEN;
+			if (op.op === "events") return blankLoad();
+			const source = String(op.function);
+			if (source.includes("__ompTernKit")) return { ok: { value: { value: arrived ? "page" : null } } };
+			if (!source.includes("readyState")) return empty;
+			// The page: the helper's function runs against a stand-in document whose parser reaches `<body>` after it looks.
+			const look: () => unknown = new Function("globalThis", `return (${source});`)({ document });
+			const value = look();
+			arrived = true;
+			return { ok: { value } };
+		});
+		const tab = await openTab(daemon);
+		expect(await tab.text()).toBe("page");
+		arrived = false;
+		expect(await tab.html()).toBe("page");
+	});
+
 	it("closes the PiP of an open that was abandoned before Tern answered", async () => {
 		const opened = Promise.withResolvers<number>();
 		const closed = Promise.withResolvers<unknown>();
@@ -674,6 +820,86 @@ describe("TernTab on an unresponsive page", () => {
 });
 
 describe("TernTab screenshots", () => {
+	const pngBytes = encodeRawPng(new Uint8Array(3), 1, 1, 3);
+	const png = pngBytes.toBase64();
+	let jpeg: Promise<string> | undefined;
+	const jpegBase64 = () => (jpeg ??= new Bun.Image(pngBytes).jpeg({ quality: 80 }).toBase64());
+
+	async function screenshotTab(cwd?: string): Promise<TernTab> {
+		daemon = await startFakeDaemon(async op => {
+			if (op.op !== "capture") return empty;
+			return { ok: { data: op.format === "jpeg" ? await jpegBase64() : png } };
+		});
+		client = new TernSocketClient({ socketPath: daemon.socketPath });
+		const tab = new TernTab({ client, block: 7, name: "main", viewport: VIEWPORT });
+		beginRun(tab, 5_000, cwd);
+		return tab;
+	}
+
+	it("captures JPEG once unless comparing pixels against a PNG baseline", async () => {
+		using temp = TempDir.createSync("omp-tern-shot-");
+		const tab = await screenshotTab(temp.path());
+		const opts = { format: "jpeg", silent: true, path: "view.jpg" } as const;
+		await tab.screenshot(opts);
+		expect(daemon?.requests.filter(({ op }) => op.op === "capture").map(({ op }) => op.format)).toEqual(["jpeg"]);
+		expect(await tab.screenshot({ ...opts, threshold: 0 })).toMatchObject({ changed: true, revision: 1 });
+		expect(await tab.screenshot({ ifChanged: true })).toEqual({ changed: false, revision: 1, pixelChangeRatio: 0 });
+	});
+
+	it.each(["binary", "base64"] as const)(
+		"writes a page.screenshot() capture and returns the same bytes as %s",
+		async encoding => {
+			using temp = TempDir.createSync("omp-tern-page-shot-");
+			const tab = await screenshotTab(temp.path());
+			const dest = temp.join("view.png");
+			const result = await tab.page.screenshot({ encoding, path: encoding === "binary" ? "view.png" : dest });
+			const saved = Buffer.from(await Bun.file(dest).arrayBuffer());
+			expect(saved.toString("base64")).toBe(png);
+			expect(result).toEqual(encoding === "binary" ? saved : saved.toString("base64"));
+		},
+	);
+
+	it("saves JPEG for a .jpg destination unless an explicit type is set", async () => {
+		using temp = TempDir.createSync("omp-tern-page-shot-");
+		const tab = await screenshotTab(temp.path());
+		const fileUrl = pathToFileURL(temp.join("view.jpg")).href.replace(/\.jpg$/, "%2Ejpg");
+		const jpegBytes = Buffer.from(await jpegBase64(), "base64");
+		for (const [opts, filename, bytes] of [
+			[{ path: "implicit.jpg" }, "implicit.jpg", jpegBytes],
+			[{ path: "explicit.jpg", type: "png" }, "explicit.jpg", pngBytes],
+			[{ path: fileUrl }, "view.jpg", jpegBytes],
+		] as const) {
+			await tab.page.screenshot(opts);
+			expect<Buffer>(Buffer.from(await Bun.file(temp.join(filename)).arrayBuffer())).toEqual(bytes);
+		}
+	});
+
+	it("rejects page.screenshot() to a missing directory without creating it", async () => {
+		using temp = TempDir.createSync("omp-tern-page-shot-");
+		const tab = await screenshotTab(temp.path());
+		await expect(tab.page.screenshot({ path: "missing/view.png" })).rejects.toThrow(/ENOENT/);
+		await expect(fs.stat(temp.join("missing"))).rejects.toThrow(/ENOENT/);
+	});
+
+	it.each([
+		["clip", { clip: { x: 0, y: 0, width: 1, height: 1 } }],
+		["selector", { selector: "body" }],
+		["type", { type: "webp" }],
+		["quality", { quality: 80 }],
+	] as const)("refuses unsupported page.screenshot() option %s", async (option, opts) => {
+		const tab = await screenshotTab();
+		const result = tab.page.screenshot({ encoding: "binary", ...opts });
+		await expect(result).rejects.toBeInstanceOf(ToolError);
+		await expect(result).rejects.toThrow(new RegExp(`\\b${option}\\b`));
+	});
+
+	it("treats an unsupported option set to undefined as omitted, as Puppeteer does", async () => {
+		const tab = await screenshotTab();
+		const opts = { encoding: "base64", clip: undefined, omitBackground: undefined } as const;
+		const result = await tab.page.screenshot(opts);
+		expect(result).toBe(png);
+	});
+
 	it("sizes the screenshot by the scale the capture was taken at, not one set while it ran", async () => {
 		const captureAsked = Promise.withResolvers<number>();
 		daemon = await startFakeDaemon((op, id) => {

@@ -13,7 +13,10 @@ import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { tabAt } from "@oh-my-pi/pi-tui/term/painters/tabs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { ExtensionDashboardRuntime } from "../../../extensibility/inventory/extension-dashboard";
+import type {
+	ExtensionDashboardRuntime,
+	ExtensionToggleBlocks,
+} from "../../../extensibility/inventory/extension-dashboard";
 import { applyFilter } from "../../../extensibility/inventory/state-manager";
 import { type Extension, isShadowedExtension } from "../../../extensibility/inventory/types";
 import { type DashboardLayout, dashboardLayout } from "../../styles/panels/extensions";
@@ -69,9 +72,8 @@ export class ExtensionDashboardModel {
 	activeTab = 0;
 	hoverTab: string | null = null;
 	extensions: Extension[];
+	/** Full inventory of the active tab, before the list applies its search. */
 	tabFiltered: Extension[];
-	searchFiltered: Extension[];
-	searchQuery = "";
 	selected: Extension | null;
 	/** The inspector's terminal scroll. */
 	inspectorScroll = 0;
@@ -82,6 +84,8 @@ export class ExtensionDashboardModel {
 	#refresh = 0;
 	#unsubscribers: (() => void)[] = [];
 	#rev = 0;
+	/** Items the panel's global writes cannot switch, and why. */
+	#blocks: ExtensionToggleBlocks;
 
 	private constructor(
 		readonly runtime: ExtensionDashboardRuntime,
@@ -90,18 +94,18 @@ export class ExtensionDashboardModel {
 		readonly options: ExtensionDashboardOptions,
 		extensions: Extension[],
 	) {
+		this.#blocks = runtime.getToggleBlocks();
 		this.expandKey = options.expandKey ?? "ctrl+o";
 		this.expandGlyph = keyGlyph(this.expandKey);
 		this.extensions = extensions;
 		this.tabs = providerTabs(extensions, runtime.getProviders());
 		this.tabFiltered = extensions;
-		this.searchFiltered = extensions;
 		this.selected = extensions[0] ?? null;
 		this.inspector = new ExtensionInspectorModel(runtime.inspectorSource);
 		this.inspector.setMcpSource(runtime.mcpSource);
 		this.inspector.setToolSource(toolSource);
 		this.list = new ExtensionListModel(
-			this.searchFiltered,
+			this.tabFiltered,
 			{
 				getProviders: () => this.runtime.getProviders(),
 				onSelectionChange: ext => {
@@ -111,6 +115,7 @@ export class ExtensionDashboardModel {
 				},
 				onToggle: (id, enabled) => this.#toggleExtension(id, enabled),
 				onMasterToggle: id => this.#toggleProvider(id),
+				blockedReason: ext => this.#blockedReason(ext),
 				masterSwitchProvider: null,
 				mcpSource: runtime.mcpSource,
 				toolSource,
@@ -182,14 +187,10 @@ export class ExtensionDashboardModel {
 
 	#selectProvider(id: string): void {
 		this.tabFiltered = filterByProvider(this.extensions, id);
-		this.searchFiltered = applyFilter(this.tabFiltered, this.searchQuery);
 		this.#listIndex = 0;
-		this.selected = this.searchFiltered[0] ?? null;
-		this.list.setExtensions(this.searchFiltered);
+		this.list.setExtensions(this.tabFiltered);
 		this.list.setMasterSwitchProvider(this.activeProviderId());
 		this.list.resetSelection();
-		if (this.selected) this.inspector.setExtension(this.selected);
-		this.inspectorScroll = 0;
 	}
 
 	// ─── Toggles ────────────────────────────────────────────────────────────
@@ -228,17 +229,16 @@ export class ExtensionDashboardModel {
 			void this.#toggleMcp(id, enabled);
 			return;
 		}
-		const disabled = this.runtime.getDisabledExtensions().slice();
-		const at = disabled.indexOf(id);
-		if (enabled && at !== -1) {
-			disabled.splice(at, 1);
-			this.runtime.setDisabledExtensions(disabled);
-		} else if (!enabled && at === -1) {
-			disabled.push(id);
-			this.runtime.setDisabledExtensions(disabled);
-		}
-		this.#applyDisabled(disabled);
+		this.runtime.setExtensionDisabled(id, !enabled);
+		this.#blocks = this.runtime.getToggleBlocks();
+		this.#applyDisabled(this.runtime.getDisabledExtensions());
 		void this.#reload();
+	}
+
+	#blockedReason(ext: Extension): string | undefined {
+		// MCP servers switch in mcp.json; only a legacy `mcp:<name>` entry in the list pins them.
+		if (ext.kind === "mcp" && !this.runtime.getDisabledExtensions().includes(ext.id)) return undefined;
+		return this.#blocks.all ?? this.#blocks.ids.get(ext.id);
 	}
 
 	async #toggleMcp(id: string, enabled: boolean): Promise<void> {
@@ -259,12 +259,9 @@ export class ExtensionDashboardModel {
 			logger.warn("Failed to apply MCP toggle to live manager", { name, enabled, error: String(error) });
 		}
 		// A legacy `mcp:<name>` disable flag must not outlive a re-enable.
-		const stored = this.runtime.getDisabledExtensions().slice();
-		const at = stored.indexOf(id);
-		if (enabled && at !== -1) {
-			stored.splice(at, 1);
-			this.runtime.setDisabledExtensions(stored);
-			this.#applyDisabled(stored);
+		if (enabled && this.runtime.getDisabledExtensions().includes(id)) {
+			this.runtime.setExtensionDisabled(id, false);
+			this.#applyDisabled(this.runtime.getDisabledExtensions());
 		}
 		await this.#reload();
 	}
@@ -275,9 +272,8 @@ export class ExtensionDashboardModel {
 		const update = (ext: Extension) => withDisabledIds(ext, disabled, providers);
 		this.extensions = this.extensions.map(update);
 		this.tabFiltered = this.tabFiltered.map(update);
-		this.searchFiltered = this.searchFiltered.map(update);
 		this.selected = this.selected ? update(this.selected) : null;
-		this.list.setExtensions(this.searchFiltered);
+		this.list.setExtensions(this.tabFiltered);
 		if (this.selected) this.inspector.setExtension(this.selected);
 		this.touch();
 	}
@@ -287,20 +283,22 @@ export class ExtensionDashboardModel {
 		const current = this.tabs[this.activeTab]?.id;
 		const extensions = await this.runtime.loadExtensions(this.runtime.getDisabledExtensions());
 		if (token !== this.#refresh) return;
+		this.#blocks = this.runtime.getToggleBlocks();
 		const providerId = current ?? "all";
 		this.tabs = providerTabs(extensions, this.runtime.getProviders());
 		this.extensions = extensions;
 		this.tabFiltered = filterByProvider(extensions, providerId);
-		this.searchFiltered = applyFilter(this.tabFiltered, this.searchQuery);
+		const searchFiltered = applyFilter(this.tabFiltered, this.list.query);
 		const selectedId = this.selected?.id;
-		let selected = selectedId ? this.searchFiltered.find(ext => ext.id === selectedId) : undefined;
-		if (!selected && this.searchFiltered.length > 0)
-			selected = this.searchFiltered[Math.min(this.#listIndex, this.searchFiltered.length - 1)];
+		let selected = selectedId ? searchFiltered.find(ext => ext.id === selectedId) : undefined;
+		if (!selected && searchFiltered.length > 0) {
+			selected = searchFiltered[Math.min(this.#listIndex, searchFiltered.length - 1)];
+		}
 		this.selected = selected ?? null;
-		this.#listIndex = selected ? this.searchFiltered.indexOf(selected) : 0;
+		this.#listIndex = selected ? searchFiltered.indexOf(selected) : 0;
 		const index = this.tabs.findIndex(tab => tab.id === current);
 		this.activeTab = index >= 0 ? index : Math.max(0, Math.min(this.activeTab, this.tabs.length - 1));
-		this.list.setExtensions(this.searchFiltered);
+		this.list.setExtensions(this.tabFiltered);
 		this.list.setMasterSwitchProvider(this.activeProviderId());
 		if (this.selected) this.inspector.setExtension(this.selected);
 		this.touch();
@@ -314,9 +312,6 @@ export class ExtensionDashboardModel {
 	}
 
 	clearSearch(): void {
-		this.searchQuery = "";
-		this.searchFiltered = this.tabFiltered;
-		this.list.setExtensions(this.searchFiltered);
 		this.list.clearSearch();
 		this.touch();
 	}
@@ -344,7 +339,7 @@ export class ExtensionDashboardModel {
 		this.list.maxVisible = Math.max(3, this.#reference().contentRows - 2);
 		if (id === "ctrl+c") return this.#close();
 		if (matchesAppInterrupt(id)) {
-			if (this.searchQuery.length > 0) this.clearSearch();
+			if (this.list.query.length > 0) this.clearSearch();
 			else this.#close();
 			return;
 		}
@@ -364,13 +359,7 @@ export class ExtensionDashboardModel {
 		}
 		if (id === "tab" || id === "right") this.#stepTab(1);
 		else if (id === "shift+tab" || id === "left") this.#stepTab(-1);
-		else {
-			this.list.key(id, text);
-			if (this.list.query !== this.searchQuery) {
-				this.searchQuery = this.list.query;
-				this.searchFiltered = applyFilter(this.tabFiltered, this.searchQuery);
-			}
-		}
+		else this.list.key(id, text);
 		this.touch();
 	}
 

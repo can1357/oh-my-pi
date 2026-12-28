@@ -107,6 +107,15 @@ describe("streaming reveal budget", () => {
 			true,
 		],
 		[
+			"excludes a Responses reasoning filler but keeps the real thought",
+			[thinking("reasoning unavailable"), thinking("Check.")],
+			false,
+			6,
+			1,
+			["reasoning unavailable", "C"],
+			false,
+		],
+		[
 			"keeps pure-code thinking visible as an ascii ellipsis",
 			[thinking("```js\nconst x = 1;\n```"), { type: "text", text: "answer" }],
 			false,

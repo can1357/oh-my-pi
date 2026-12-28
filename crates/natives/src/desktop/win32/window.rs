@@ -82,6 +82,20 @@ pub(super) fn root(hwnd: HWND) -> HWND {
 	if root.is_null() { hwnd } else { root }
 }
 
+/// Refuses a control's top-level `window` when it is disabled: a modal dialog,
+/// for one, disables its owner, not the controls in it, which still read
+/// enabled. `undone` names what was not done ("pressed", "written").
+pub(super) fn ensure_window_enabled(window: HWND, undone: &str) -> CoreResult<()> {
+	// SAFETY: IsWindowEnabled only queries the handle.
+	if unsafe { IsWindowEnabled(window) } != 0 {
+		return Ok(());
+	}
+	Err(DesktopError::input_failed(format!(
+		"window {} is disabled (behind a dialog, for instance); nothing was {undone}",
+		window.expose_provenance()
+	)))
+}
+
 /// Class name of `hwnd`, or `<unknown>` when Win32 cannot report one.
 pub(super) fn class_name(hwnd: HWND) -> String {
 	with_class_name(hwnd, |class| {
@@ -175,6 +189,63 @@ pub(super) fn fully_covered(hwnd: HWND) -> bool {
 	walk.kind == NULLREGION
 }
 
+/// The shown top-level windows in front of top-level `target`, front to back:
+/// visible, not minimized and not cloaked. Empty when the walk does not reach
+/// `target`, whose place in the z-order is then unknown.
+pub(super) fn shown_in_front(target: HWND) -> Vec<super::capture::Surface> {
+	struct Walk {
+		target: HWND,
+		found:  bool,
+		front:  Vec<super::capture::Surface>,
+	}
+
+	unsafe extern "system" fn visit(window: HWND, state: LPARAM) -> BOOL {
+		// SAFETY: `state` is the exposed address of the walk owned by the
+		// enclosing call, which outlives this synchronous enumeration.
+		let walk = unsafe { &mut *with_exposed_provenance_mut::<Walk>(state as usize) };
+		if window == walk.target {
+			walk.found = true;
+			return BOOL::from(false);
+		}
+		let mut cloaked = 0u32;
+		let mut frame = RECT::default();
+		// SAFETY: every call validates the handle; the out-pointers are writable
+		// locals of the advertised size.
+		let (shown, style, owner) = unsafe {
+			let shown = IsWindowVisible(window) != 0
+				&& IsIconic(window) == 0
+				&& !(DwmGetWindowAttribute(
+					window,
+					DWMWA_CLOAKED as u32,
+					(&raw mut cloaked).cast(),
+					size_of::<u32>() as u32,
+				) >= 0
+					&& cloaked != 0)
+				&& GetWindowRect(window, &raw mut frame) != 0;
+			(shown, GetWindowLongW(window, GWL_STYLE) as u32, GetWindow(window, GW_OWNER))
+		};
+		if shown && frame.right > frame.left && frame.bottom > frame.top {
+			walk.front.push(super::capture::Surface {
+				id: window.expose_provenance() as u32,
+				pid: process_id(window),
+				class: with_class_name(window, str::to_owned),
+				popup: style & WS_POPUP != 0,
+				owned: !owner.is_null(),
+				frame,
+			});
+		}
+		BOOL::from(true)
+	}
+
+	let mut walk = Walk { target, found: false, front: Vec::new() };
+	// SAFETY: `visit` runs only during this synchronous call and receives the
+	// address of `walk`, which outlives it.
+	unsafe {
+		EnumWindows(Some(visit), (&raw mut walk).expose_provenance() as LPARAM);
+	}
+	if walk.found { walk.front } else { Vec::new() }
+}
+
 /// The union of every display's rectangle, `None` when one cannot be read.
 fn displays() -> Option<Region> {
 	unsafe extern "system" fn add(_: HMONITOR, _: HDC, rect: *mut RECT, state: LPARAM) -> BOOL {
@@ -265,7 +336,7 @@ fn occluder(hwnd: HWND) -> Option<RECT> {
 
 /// The part of `hwnd` Windows draws on screen, in physical pixels: DWM's
 /// frame bounds, which leave out the invisible resize borders.
-fn frame_bounds(hwnd: HWND) -> Option<RECT> {
+pub(super) fn frame_bounds(hwnd: HWND) -> Option<RECT> {
 	let mut rect = RECT::default();
 	// SAFETY: both calls validate the handle and write one RECT.
 	let read = unsafe {
@@ -505,6 +576,43 @@ pub(super) fn process_id(hwnd: HWND) -> Option<u32> {
 	// SAFETY: `pid` is writable; Win32 validates the handle.
 	unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
 	(pid != 0).then_some(pid)
+}
+
+/// An application's process and its visible top-level windows, minimized ones
+/// included, at one moment: those someone could switch to.
+pub(super) struct AppWindows {
+	process: u32,
+	shown:   Vec<HWND>,
+}
+
+impl AppWindows {
+	/// Those of the application that owns `window`, or `None` when it is gone
+	/// or the windows cannot be listed.
+	pub(super) fn of(window: HWND) -> Option<Self> {
+		unsafe extern "system" fn visit(window: HWND, state: LPARAM) -> BOOL {
+			// SAFETY: `state` is the exposed address of the list owned by the
+			// enclosing call, which outlives this synchronous enumeration.
+			let app = unsafe { &mut *with_exposed_provenance_mut::<AppWindows>(state as usize) };
+			// SAFETY: IsWindowVisible validates the handle.
+			if process_id(window) == Some(app.process) && unsafe { IsWindowVisible(window) } != 0 {
+				app.shown.push(window);
+			}
+			1
+		}
+
+		let mut app = Self { process: process_id(window)?, shown: Vec::new() };
+		// SAFETY: `visit` runs only during this synchronous call and receives
+		// the address of `app`, which outlives it.
+		let listed =
+			unsafe { EnumWindows(Some(visit), (&raw mut app).expose_provenance() as LPARAM) };
+		(listed != 0).then_some(app)
+	}
+
+	/// Whether `window` is the application's and was not visible then, so
+	/// nobody could have switched to it.
+	pub(super) fn opened_since(&self, window: HWND) -> bool {
+		process_id(window) == Some(self.process) && !self.shown.contains(&window)
+	}
 }
 
 /// Refuses higher-integrity targets and unreadable tokens. An OS enqueue
@@ -924,9 +1032,9 @@ pub(super) mod tests {
 				GWL_STYLE, GWLP_WNDPROC, GetClassInfoW, GetParent, HWND_TOPMOST, PostMessageW,
 				RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
 				SendMessageW, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowLongW,
-				SetWindowPos, WM_APP, WM_COMMAND, WM_LBUTTONDOWN, WM_LBUTTONUP, WNDCLASSW, WNDPROC,
-				WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW,
-				WS_POPUP,
+				SetWindowPos, WM_APP, WM_COMMAND, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP,
+				WNDCLASSW, WNDPROC, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED,
+				WS_OVERLAPPEDWINDOW, WS_POPUP,
 			},
 		},
 	};
@@ -1017,7 +1125,7 @@ pub(super) mod tests {
 	/// An ordinary opaque top-level window of class `class` whose visible frame
 	/// is `frame`, shown without activation in the topmost band above every
 	/// window made before it, so the desktop's own windows never cover it.
-	fn window(class: &str, frame: RECT) -> HWND {
+	pub(in crate::desktop::win32) fn window(class: &str, frame: RECT) -> HWND {
 		let class = wide(class);
 		// SAFETY: the class name outlives the call; no parent, menu or data.
 		let hwnd = unsafe {
@@ -1076,7 +1184,12 @@ pub(super) mod tests {
 		}
 	}
 
-	const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+	pub(in crate::desktop::win32) const fn rect(
+		left: i32,
+		top: i32,
+		right: i32,
+		bottom: i32,
+	) -> RECT {
 		RECT { left, top, right, bottom }
 	}
 
@@ -1159,6 +1272,7 @@ pub(super) mod tests {
 		static DESTROY_ON_CLICK: Cell<bool> = const { Cell::new(false) };
 		static CLICK_MESSAGES: Cell<usize> = const { Cell::new(0) };
 		static PRESSED_AT: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+		static OBJECT_REQUESTS: Cell<Vec<LPARAM>> = const { Cell::new(Vec::new()) };
 	}
 
 	unsafe extern "system" fn counting_parent(
@@ -1209,7 +1323,8 @@ pub(super) mod tests {
 		unsafe { CallWindowProcW(BUTTON_PROC.with(Cell::get), hwnd, message, wparam, lparam) }
 	}
 
-	/// A button that records its click messages and where it was pressed.
+	/// A button that records its click messages, where it was pressed and which
+	/// accessibility objects it was asked for.
 	unsafe extern "system" fn recording_button(
 		hwnd: HWND,
 		message: u32,
@@ -1222,6 +1337,11 @@ pub(super) mod tests {
 		if message == WM_LBUTTONDOWN {
 			let point = (i32::from(lparam as i16), i32::from((lparam >> 16) as i16));
 			PRESSED_AT.with(|pressed| pressed.set(Some(point)));
+		}
+		if message == WM_GETOBJECT {
+			let mut requests = object_requests();
+			requests.push(lparam);
+			OBJECT_REQUESTS.with(|all| all.set(requests));
 		}
 		// SAFETY: the test saved this button's original procedure.
 		unsafe { CallWindowProcW(BUTTON_PROC.with(Cell::get), hwnd, message, wparam, lparam) }
@@ -1324,8 +1444,8 @@ pub(super) mod tests {
 		NAME
 	}
 
-	/// Records `button`'s click messages ([`click_messages`]) and where it is
-	/// pressed ([`pressed_at`]) from now on.
+	/// Records `button`'s click messages ([`click_messages`]), where it is
+	/// pressed ([`pressed_at`]) and its [`object_requests`] from now on.
 	pub(in crate::desktop::win32) fn record(button: HWND) {
 		CLICK_MESSAGES.with(|clicks| clicks.set(0));
 		PRESSED_AT.with(|pressed| pressed.set(None));
@@ -1338,6 +1458,12 @@ pub(super) mod tests {
 
 	pub(in crate::desktop::win32) fn click_messages() -> usize {
 		CLICK_MESSAGES.with(Cell::get)
+	}
+
+	/// Takes the object ids of the `WM_GETOBJECT` messages recorded since the
+	/// last call: UI Automation sends them to look a window up.
+	pub(in crate::desktop::win32) fn object_requests() -> Vec<LPARAM> {
+		OBJECT_REQUESTS.with(Cell::take)
 	}
 
 	/// Client point of the last `WM_LBUTTONDOWN` a recorded button received.
@@ -1465,6 +1591,32 @@ pub(super) mod tests {
 		};
 		assert!(!hwnd.is_null());
 		hwnd
+	}
+
+	#[test]
+	fn only_a_window_shown_since_counts_as_opened() {
+		use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+
+		let show = |window| {
+			let flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+			// SAFETY: this thread owns the window.
+			assert_ne!(unsafe { SetWindowPos(window, null_mut(), 0, 0, 0, 0, flags) }, 0);
+		};
+		let (open, hidden) = (popup(null_mut(), 0), popup(null_mut(), 0));
+		show(open);
+		let app = AppWindows::of(open).unwrap();
+		show(hidden);
+		let created = popup(null_mut(), 0);
+		assert!(!app.opened_since(open));
+		assert!(app.opened_since(hidden));
+		assert!(app.opened_since(created));
+		// SAFETY: GetDesktopWindow has no preconditions; the desktop is another
+		// process's window.
+		assert!(!app.opened_since(unsafe { GetDesktopWindow() }));
+		for window in [open, hidden, created] {
+			// SAFETY: this thread owns the window.
+			unsafe { DestroyWindow(window) };
+		}
 	}
 
 	#[test]
@@ -1698,7 +1850,8 @@ public static class Fixture {
 			}
 		};
 		let (main, dialog, other) = (handle(&ready[1]), handle(&ready[2]), handle(&ready[3]));
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default());
+		let mut worker =
+			Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), Default::default());
 		let token = CancellationSource::default().token();
 		// SAFETY: GetForegroundWindow has no preconditions.
 		let foreground = || unsafe { GetForegroundWindow() };
@@ -1710,9 +1863,10 @@ public static class Fixture {
 				query,
 				reply: flume::unbounded().0,
 			};
-			let Response::Nodes(nodes) = worker.execute(&request, &token).unwrap() else {
-				panic!("AxQuery returns nodes");
+			let Response::Found(found) = worker.execute(&request, &token).unwrap() else {
+				panic!("AxQuery returns a find result");
 			};
+			let nodes = found.nodes;
 			nodes[0].ref_.clone()
 		};
 		// The menu's popup has no title, so its item is found by its point:

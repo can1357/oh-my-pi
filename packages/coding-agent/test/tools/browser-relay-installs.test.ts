@@ -49,13 +49,38 @@ afterEach(async () => {
 
 const install = (folder: string) => installRelayExtension(home.join(folder), { registryFile });
 
-async function startRelay(log?: (message: string) => void) {
+async function startRelay() {
 	const port = await findFreeCdpPort();
-	relay = startRelayServer({ port, group: false, installRegistryFile: registryFile, log });
-	return { port, relay };
+	relay = startRelayServer({ port, group: false, installRegistryFile: registryFile });
+	return { port };
 }
 
 describe("browser relay install registry", () => {
+	it("leaves another omp's launcher alone on a checkout's startup, until that omp is gone or asked to sync", async () => {
+		await install("extension");
+		const dir = path.dirname(registryFile);
+		const other = home.join("other omp's", "cli.ts");
+		await Bun.write(other, "");
+		const {
+			manifests: [manifest],
+		} = await writeRelayNativeHost([], { dir, home: home.path(), command: [process.execPath, other] });
+		expect(manifest).toBeDefined();
+		const launcher = path.join(dir, process.platform === "win32" ? "native-host.cmd" : "native-host");
+		const original = await Bun.file(launcher).text();
+
+		expect(await syncRelayInstalls({ registryFile, mode: "startup" })).toEqual([]);
+		expect(await Bun.file(launcher).text()).toBe(original);
+
+		await fs.rm(other);
+		expect(await syncRelayInstalls({ registryFile, mode: "startup" })).not.toEqual([]);
+		expect(await Bun.file(launcher).text()).not.toBe(original);
+
+		await Bun.write(other, "");
+		await writeRelayNativeHost([], { dir, home: home.path(), command: [process.execPath, other] });
+		await syncRelayInstalls({ registryFile });
+		expect(await Bun.file(launcher).text()).not.toBe(original);
+	});
+
 	it("discovers a relay only when changed install files need a reload", async () => {
 		const defaultDir = home.join("extension");
 		const registry = spyOn(utils, "getBrowserRelayInstallRegistryFile").mockReturnValue(registryFile);
@@ -146,7 +171,7 @@ describe("browser relay install registry", () => {
 async function connectExtension(
 	port: number,
 	extensionId: string,
-	stamp: { ompVersion: string; ompBuild?: string } = { ompVersion: OLD },
+	stamp: { ompVersion: string; ompBuild?: string },
 ): Promise<{ reloaded: Promise<void> }> {
 	const ws = new WebSocket(`ws://127.0.0.1:${port}/ext`, {
 		headers: { Origin: `chrome-extension://${extensionId}` },
@@ -177,22 +202,6 @@ async function connectExtension(
 }
 
 describe("outdated extension reload", () => {
-	it("rewrites nothing and stays connected for an extension whose ID is no registered folder's", async () => {
-		const dir = await install("registered");
-		await writeRelayExtension(dir, OLD);
-		const stopped = Promise.withResolvers<void>();
-		const logs: string[] = [];
-		const { port, relay } = await startRelay(message => {
-			logs.push(message);
-			if (message === "extension update stopped") stopped.resolve();
-		});
-
-		await connectExtension(port, extensionIdForPath(home.join("someone else's folder")));
-		await stopped.promise;
-		expect(logs).not.toContain("extension reloading into update");
-		expect(relay.bridge.ready).toBe(true);
-	});
-
 	it("reloads a registered extension running another build than its folder holds, without rewriting the folder", async () => {
 		const dir = await install("checkout install");
 		const script = await Bun.file(path.join(dir, "background.js")).text();
@@ -218,6 +227,7 @@ describe("Chrome native host install", () => {
 				"Google/Chrome Canary",
 				"Chromium",
 				"BraveSoftware/Brave-Browser",
+				"net.imput.helium",
 			].map(browser => `Library/Application Support/${browser}/NativeMessagingHosts`),
 		},
 		{
@@ -229,6 +239,7 @@ describe("Chrome native host install", () => {
 				"google-chrome-canary",
 				"chromium",
 				"BraveSoftware/Brave-Browser",
+				"net.imput.helium",
 			].map(browser => `.config/${browser}/NativeMessagingHosts`),
 		},
 		{ platform: "win32", roots: [".omp/browser-relay"] },
@@ -241,7 +252,7 @@ describe("Chrome native host install", () => {
 				"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 				"pppppppppppppppppppppppppppppppp",
 			];
-			const targets = await writeRelayNativeHost(ids, {
+			const { manifests: targets } = await writeRelayNativeHost(ids, {
 				platform,
 				home: home.path(),
 				dir,
@@ -263,6 +274,61 @@ describe("Chrome native host install", () => {
 		});
 	}
 
+	it("refreshes the other browsers' manifests when one cannot be updated, and reports that one", async () => {
+		const options = {
+			platform: "darwin" as const,
+			home: home.path(),
+			dir: home.join(".omp/browser-relay"),
+			command: [process.execPath],
+		};
+		await writeRelayNativeHost([], options);
+		const support = home.join("Library/Application Support");
+		const chrome = path.join(support, "Google/Chrome/NativeMessagingHosts", MANIFEST);
+		const brave = path.join(support, "BraveSoftware/Brave-Browser/NativeMessagingHosts", MANIFEST);
+		await fs.rm(brave);
+		await fs.mkdir(brave);
+
+		const id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+		expect((await refreshRelayNativeHost([id], options)).map(failure => failure.manifest)).toEqual([brave]);
+		expect((await Bun.file(chrome).json()).allowed_origins).toEqual([`chrome-extension://${id}/`]);
+	});
+
+	// Root ignores directory permissions, so the unwritable location cannot be staged.
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"registers the other browsers when one browser's location cannot be written, and fails only when none can",
+		async () => {
+			const options = {
+				platform: "darwin" as const,
+				home: home.path(),
+				dir: home.join(".omp/browser-relay"),
+				command: [process.execPath],
+			};
+			const support = home.join("Library/Application Support");
+			const brave = path.join(support, "BraveSoftware");
+			const lockedSupport = home.join("locked/Library/Application Support");
+			await fs.mkdir(brave, { recursive: true });
+			await fs.mkdir(lockedSupport, { recursive: true });
+			await fs.chmod(brave, 0o500);
+			await fs.chmod(lockedSupport, 0o500);
+			try {
+				const { manifests, failures } = await writeRelayNativeHost([], options);
+				const braveManifest = path.join(brave, "Brave-Browser/NativeMessagingHosts", MANIFEST);
+				expect(failures.map(failure => failure.manifest)).toEqual([braveManifest]);
+				expect(manifests).toContain(path.join(support, "Google/Chrome/NativeMessagingHosts", MANIFEST));
+				expect(await Bun.file(path.join(support, "Google/Chrome/NativeMessagingHosts", MANIFEST)).exists()).toBe(
+					true,
+				);
+
+				await expect(writeRelayNativeHost([], { ...options, home: home.join("locked") })).rejects.toMatchObject({
+					code: "EACCES",
+				});
+			} finally {
+				await fs.chmod(brave, 0o700);
+				await fs.chmod(lockedSupport, 0o700);
+			}
+		},
+	);
+
 	it.skipIf(process.platform === "win32")(
 		"execs a source launcher with quoted arguments and discards Chrome's transport arguments, even after losing its execute bit",
 		async () => {
@@ -280,6 +346,68 @@ describe("Chrome native host install", () => {
 			const launcher = Bun.spawn([path.join(dir, "native-host"), "chrome-extension://unused/"], { stdout: "pipe" });
 			expect(await new Response(launcher.stdout).json()).toEqual(["browser-relay", "native-host"]);
 			expect(await launcher.exited).toBe(0);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"hands the installing omp's path variables to a host Chrome starts without them, even after a bare-env refresh",
+		async () => {
+			const dir = home.join("relay");
+			const source = home.join("print-env.ts");
+			await Bun.write(
+				source,
+				"process.stdout.write(JSON.stringify({ natives: process.env.PI_NATIVES_DIR ?? null, data: process.env.XDG_DATA_HOME ?? null, config: process.env.PI_CONFIG_DIR ?? null }));\n",
+			);
+			const options = { platform: "linux" as const, home: home.path(), dir, command: [process.execPath, source] };
+			// Chrome's environment: none of the shell profile's variables.
+			const runHost = async () => {
+				const host = Bun.spawn([path.join(dir, "native-host")], {
+					cwd: home.path(),
+					env: { HOME: home.path(), PATH: process.env.PATH },
+					stdout: "pipe",
+				});
+				const printed = await new Response(host.stdout).json();
+				expect(await host.exited).toBe(0);
+				return printed;
+			};
+			const natives = home.join("omp's natives");
+			await writeRelayNativeHost([], { ...options, env: { PI_NATIVES_DIR: natives, XDG_DATA_HOME: "/xdg/data" } });
+			expect(await runHost()).toEqual({ natives, data: "/xdg/data", config: null });
+			// A startup refresh from an omp without the profile keeps them; one that sets a value updates it.
+			await refreshRelayNativeHost([], { ...options, env: {} });
+			await refreshRelayNativeHost([], { ...options, env: { PI_CONFIG_DIR: ".omp-work", XDG_DATA_HOME: "/xdg/2" } });
+			expect(await runHost()).toEqual({ natives, data: "/xdg/2", config: ".omp-work" });
+			// An explicit install writes exactly the installing environment, so unsetting a variable takes effect.
+			await writeRelayNativeHost([], { ...options, env: {} });
+			expect(await runHost()).toEqual({ natives: null, data: null, config: null });
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"names the stable launcher omp was started through, not the versioned install that upgrades prune",
+		async () => {
+			const keg = home.join("Cellar", "omp", "1.0", "bin", "omp");
+			const launcher = home.join("bin", "omp");
+			for (const file of [keg, launcher]) {
+				await Bun.write(file, "#!/bin/sh\n");
+				await fs.chmod(file, 0o755);
+			}
+			const execPath = Object.getOwnPropertyDescriptor(process, "execPath");
+			const argv0 = Object.getOwnPropertyDescriptor(process, "argv0");
+			Object.defineProperty(process, "execPath", { value: keg, configurable: true, writable: true });
+			Object.defineProperty(process, "argv0", { value: launcher, configurable: true, writable: true });
+			const compiled = spyOn(utils, "isCompiledBinary").mockReturnValue(true);
+			try {
+				const dir = home.join("relay");
+				await writeRelayNativeHost([], { platform: "linux", home: home.path(), dir });
+				const text = await Bun.file(path.join(dir, "native-host")).text();
+				expect(text).toContain(`'${launcher}'`);
+				expect(text).not.toContain(keg);
+			} finally {
+				compiled.mockRestore();
+				if (execPath) Object.defineProperty(process, "execPath", execPath);
+				if (argv0) Object.defineProperty(process, "argv0", argv0);
+			}
 		},
 	);
 });

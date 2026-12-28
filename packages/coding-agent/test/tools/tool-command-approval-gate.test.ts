@@ -10,6 +10,8 @@ import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createAcpToolApprovals } from "@oh-my-pi/pi-coding-agent/session/acp-tool-approvals";
+import type { ClientBridgePermissionOutcome } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import {
@@ -78,6 +80,17 @@ describe("bash gate for tool-command lines", () => {
 		});
 	});
 
+	it("treats quoted and escaped shell characters as argument text", () => {
+		for (const command of [
+			`${COMMENT_TOOL} '^(Startup|Shutdown|AutoPaused)$'`,
+			`${COMMENT_TOOL} 'a < b > c \`d\` $(e)'`,
+			`${COMMENT_TOOL} "a -> b costs \\$5"`,
+			`${COMMENT_TOOL} \\$HOME`,
+		]) {
+			expect(bashApproval(command)).toBe("read");
+		}
+	});
+
 	it("keeps its normal decision for anything the scan cannot vouch for", () => {
 		// No `bash.patterns` rule matches, so a plain line resolves to exec tier.
 		for (const command of [
@@ -90,6 +103,11 @@ describe("bash gate for tool-command lines", () => {
 			`${COMMENT_TOOL} body=\`cat note.txt\``,
 			`${COMMENT_TOOL} body=hi & ${ISSUE_TOOL} title=bug`,
 			`${COMMENT_TOOL} body=hi # note`,
+			`${COMMENT_TOOL} "'$HOME'"`,
+			`${COMMENT_TOOL} "\`cat note.txt\`"`,
+			`${COMMENT_TOOL} '$'$HOME`,
+			// The shell reads `#'` as a comment here, so the middle line runs.
+			`${COMMENT_TOOL} hi \\\n#'\necho $HOME\n#'`,
 			"unmounted_tool body=hi",
 		]) {
 			expect(bashApproval(command)).toBe("exec");
@@ -189,6 +207,67 @@ it.each([
 	expect(executed).toEqual(denied ? [] : [args]);
 });
 
+describe("ACP tool-command approval inside a bash run", () => {
+	function acpRunner(
+		sessionManager: SessionManager,
+		request: (signal: AbortSignal | undefined) => Promise<ClientBridgePermissionOutcome>,
+	): ExtensionRunner {
+		const runner = runnerWith(sessionManager, async () => undefined);
+		runner.acpToolApprovals = createAcpToolApprovals(
+			{
+				agent: { getInterruptMode: () => "immediate" } as never,
+				steeringArrivalSignal: () => new AbortController().signal,
+				steeringArrivalPromote: () => false,
+				waitForUser: dialog => dialog(),
+			},
+			{
+				capabilities: { requestPermission: true },
+				requestPermission: (_call, _options, signal) => request(signal),
+			},
+		);
+		return runner;
+	}
+
+	it("cancels the ACP permission dialog when its bash run is cancelled", async () => {
+		const manager = SessionManager.inMemory(root.path());
+		const executed: unknown[] = [];
+		const opened = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+		let dialogSignal: AbortSignal | undefined;
+		const runner = acpRunner(manager, async signal => {
+			dialogSignal = signal;
+			opened.resolve();
+			return await answer.promise;
+		});
+		const state = commandState(runner, mountedTool(COMMENT_TOOL, executed, "exec"));
+		const settings = { "tools.approvalMode": "write", "tools.approval": { [COMMENT_TOOL]: "prompt" } };
+		const bash = new BashTool(
+			toolSession(root.path(), {
+				settings: Settings.isolated(),
+				toolCommands: state,
+				isToolActive: name => name === "bash",
+			}),
+		);
+		const abort = new AbortController();
+		const run = bash.execute(
+			"acp-cancel",
+			{ command: `${COMMENT_TOOL} --body hi`, timeout: 0 },
+			abort.signal,
+			undefined,
+			context(manager, settings),
+		);
+		try {
+			await opened.promise;
+			abort.abort();
+			await run.catch(() => undefined);
+			expect(dialogSignal?.aborted).toBe(true);
+			expect(executed).toEqual([]);
+		} finally {
+			answer.resolve({ outcome: "cancelled" });
+		}
+	});
+});
+
 describe("tool-command approval inside a bash run", () => {
 	it("pauses the run's deadline while the approval dialog is open (#22214)", async () => {
 		const sessionManager = SessionManager.inMemory(root.path());
@@ -203,7 +282,7 @@ describe("tool-command approval inside a bash run", () => {
 		const settings = { "tools.approvalMode": "write", "tools.approval": { [COMMENT_TOOL]: "prompt" } };
 		const bash = new BashTool(
 			toolSession(root.path(), {
-				settings: Settings.isolated({ "bash.autoBackground.enabled": false }),
+				settings: Settings.isolated(),
 				toolCommands: state,
 				isToolActive: name => name === "bash",
 			}),

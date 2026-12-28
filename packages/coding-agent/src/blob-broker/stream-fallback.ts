@@ -6,6 +6,7 @@
 
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Context } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { logger } from "@oh-my-pi/pi-utils";
 import { clampProviderContextImageBytes } from "../session/provider-image-budget";
@@ -21,11 +22,14 @@ function imageSource(context: Context): ImageSource {
 
 /**
  * Wrap `base` with provider-file then URL then inline recovery. `resolveBroker`
- * is consulted per request so live settings changes swap the service.
+ * is consulted per request so live settings changes swap the service;
+ * `evictionStepPercent` (`images.evictionStep`, read per retry) sizes the
+ * byte-budget clamp of a retry, as it does the first request's.
  */
 export function wrapStreamFnWithBlobUrlFallback(
 	base: StreamFn,
 	resolveBroker: () => ImageUrlService | undefined,
+	evictionStepPercent?: () => number,
 ): StreamFn {
 	return (model, context, options) => {
 		if (!contextHasProviderFiles(context) && !contextHasImageUrls(context)) return base(model, context, options);
@@ -52,10 +56,18 @@ export function wrapStreamFnWithBlobUrlFallback(
 						}
 						continue;
 					}
-					if (event.type === "error" && !sawAttemptContent && event.error.stopReason === "error") {
+					// A request over the context window fails whatever carries its images, and inline data only
+					// makes it larger: that error goes to the caller's overflow recovery as it is.
+					if (
+						event.type === "error" &&
+						!sawAttemptContent &&
+						event.error.stopReason === "error" &&
+						!AIError.isContextOverflow(event.error, model.contextWindow ?? undefined)
+					) {
 						const fallback = clampProviderContextImageBytes(
 							await broker.fallbackContext(attemptContext, model),
 							model,
+							evictionStepPercent?.(),
 						);
 						const fallbackSource = imageSource(fallback);
 						if (source !== "inline" && fallbackSource !== source) {

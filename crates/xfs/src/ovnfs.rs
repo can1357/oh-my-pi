@@ -48,8 +48,10 @@ pub(crate) async fn glob(
 ) -> Option<Vec<GlobMatch>> {
 	// The daemon never follows links, cannot see a caller's stop flag,
 	// descends into `node_modules` whenever the pattern names it, and always
-	// prunes `.git`; a zero depth is unlimited to it.
+	// prunes `.git`; a zero depth is unlimited to it. Its glob takes no
+	// exclusions.
 	if opts.walk.follow_links
+		|| !opts.exclude.is_empty()
 		|| opts.walk.stop.is_some()
 		|| selector.mentions_git()
 		|| opts.walk.max_depth == Some(0)
@@ -640,6 +642,7 @@ mod tests {
 			max_results:          Some(5),
 			sort_by_mtime:        true,
 			include_node_modules: Some(true),
+			exclude:              Vec::new(),
 			walk:                 walk::Options {
 				hidden: true,
 				gitignore: false,

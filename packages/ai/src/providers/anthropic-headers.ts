@@ -5,7 +5,7 @@ import { NO_AUTH_SENTINEL } from "../auth-retry";
 import * as AIError from "../error";
 import { getHeaderCaseInsensitive } from "../utils";
 import { isFoundryEnabled } from "../utils/foundry";
-import { RESUMPTION_BETA, THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
+import { THINKING_BINDING_CONTROLS_BETA } from "./anthropic-wire";
 import { claudeCodeSdkVersion, getClaudeCodeUserAgent } from "./claude-code-fingerprint";
 import { type ClaudeCodeTurn, claudeCodeTurnHeaders } from "./claude-code-turn";
 
@@ -23,8 +23,6 @@ export type AnthropicHeaderOptions = {
 	claudeCodeTurn?: ClaudeCodeTurn;
 	/** Allow explicit fingerprint headers to replace OAuth defaults on non-official endpoints. */
 	allowAnthropicHeaderOverrides?: boolean;
-	/** Leave Claude Code's `x-app` and browser-access headers off API-key requests. */
-	omitClaudeCodeAppHeaders?: boolean;
 };
 
 // Build deduplicated beta header string
@@ -60,6 +58,8 @@ const claudeCodeBeta = "claude-code-20250219";
 const oauthAuthBeta = "oauth-2025-04-20";
 export const midConversationSystemClearAtBeta = "mid-conversation-system-clear-at-2026-08-21";
 export const midConversationToolChangesBeta = "mid-conversation-tool-changes-2026-07-01";
+/** Gates `tool_addition` blocks that define a tool by value; rides only on requests that carry one. */
+export const inlineToolsBeta = "inline-tools-2026-09-15";
 /** Gates per-message `output_config`: the documented name, sent everywhere but the OAuth profile. */
 export const midConversationOutputConfigBeta = "mid-conversation-output-config-2026-07-01";
 /** Claude Code's name for {@link midConversationOutputConfigBeta}, used only by its OAuth profile. */
@@ -101,8 +101,6 @@ export type ClaudeCodeBetaProfile = {
 	supportsMidConversationToolChanges?: boolean;
 	supportsTurnScopedSystem?: boolean;
 	supportsThinkingBindingControls?: boolean;
-	/** The reply opts into resumption tokens (`resumption-2026-10-08`). */
-	resumption?: boolean;
 	/** The request asks for a cache keepalive record. */
 	cacheKeepalive?: boolean;
 	/** A prompt-cache breakpoint carries `ttl: "1h"`. */
@@ -143,7 +141,6 @@ export function buildClaudeCodeBetas(profile: ClaudeCodeBetaProfile): string[] {
 	if (thinkingTurn) betas.push(effortBeta);
 	if (!agentRequest && !profile.disableStrictTools) betas.push(structuredOutputsBeta);
 	if (thinkingTurn && profile.supportsThinkingBindingControls) betas.push(THINKING_BINDING_CONTROLS_BETA);
-	if (agentRequest && profile.resumption) betas.push(RESUMPTION_BETA);
 	if (profile.extendedCacheTtl && !dropPromptCacheBetas) betas.push(extendedCacheTtlBeta);
 	betas.push(cacheDiagnosisBeta);
 	if (agentRequest && profile.cacheKeepalive) betas.push(cacheKeepaliveBeta);
@@ -158,14 +155,10 @@ function isClaudeCodeClientUserAgent(userAgent: string | undefined): userAgent i
 	return userAgent.toLowerCase().startsWith("claude-cli");
 }
 
-const transportHeaders = {
+const sharedHeaders = {
 	"Accept-Encoding": "gzip, deflate, br, zstd",
 	Connection: "keep-alive",
 	"Content-Type": "application/json",
-};
-
-const sharedHeaders = {
-	...transportHeaders,
 	"anthropic-dangerous-direct-browser-access": "true",
 	"x-app": "cli",
 };
@@ -174,7 +167,6 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 	const oauthToken = options.isOAuth ?? isAnthropicOAuthToken(options.apiKey);
 	const extraBetas = options.extraBetas ?? [];
 	const stream = options.stream ?? false;
-	const apiKeyHeaders = options.omitClaudeCodeAppHeaders ? transportHeaders : sharedHeaders;
 	// `enforcedHeaderKeys` strips User-Agent / X-Api-Key / Authorization out of
 	// modelHeaders so a case-insensitive spread can't produce duplicate keys; each
 	// branch re-adds the caller's value explicitly. User-Agent and X-Api-Key are
@@ -242,7 +234,7 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 		return {
 			...modelHeaders,
 			Accept: acceptHeader,
-			...apiKeyHeaders,
+			...sharedHeaders,
 			"anthropic-version": apiVersion,
 			...(incomingUserAgent ? { "User-Agent": incomingUserAgent } : {}),
 			...(betaHeader ? { "anthropic-beta": betaHeader } : {}),
@@ -282,7 +274,7 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 			...modelHeaders,
 			Accept: acceptHeader,
 			...(bearer ? { Authorization: bearer } : {}),
-			...apiKeyHeaders,
+			...sharedHeaders,
 			"anthropic-version": apiVersion,
 			...(incomingUserAgent ? { "User-Agent": incomingUserAgent } : {}),
 			...(betaHeader ? { "anthropic-beta": betaHeader } : {}),
@@ -292,7 +284,7 @@ export function buildAnthropicHeaders(options: AnthropicHeaderOptions): Record<s
 		return {
 			...modelHeaders,
 			Accept: acceptHeader,
-			...apiKeyHeaders,
+			...sharedHeaders,
 			"anthropic-version": apiVersion,
 			...(incomingUserAgent ? { "User-Agent": incomingUserAgent } : {}),
 			...(betaHeader ? { "anthropic-beta": betaHeader } : {}),

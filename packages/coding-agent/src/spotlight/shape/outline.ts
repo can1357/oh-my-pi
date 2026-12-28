@@ -3,6 +3,8 @@
  * passages. Each passage carries its enclosing signature to the final window. The remaining folds name exact file
  * coordinates both for the agent's readback markers and for the session's fold recovery state.
  */
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import type { SpotlightReason } from "../../tools/details/spotlight";
 import { countNewlines } from "@oh-my-pi/pi-utils";
 import { fileLines, readTargets, resolveTarget, SOURCE_PATH } from "./command";
@@ -348,10 +350,91 @@ export async function outlineWindow(
 	return { view, folded: spans.map(r => [first + r.from, first + r.to]) };
 }
 
-/** A later read overlapping a span folded earlier is the agent paging folded code back in. */
-function isRecovery(run: Run, abs: string, first: number, last: number): boolean {
-	const overlaps = ([a, b]: [number, number]) => first <= b && a <= last;
-	return (run.state.folded.get(abs) ?? []).some(overlaps) || (run.folds.get(abs) ?? []).some(overlaps);
+/** Locate each previously folded part of a source window on the original input's rows, before any shaping. */
+function trackWindowRecovery(run: Run, abs: string, first: number, count: number, row: number): boolean {
+	const last = first + count - 1;
+	const saved = run.state.folded.get(abs);
+	const pending = run.folds.get(abs);
+	if (!saved && !pending) return false;
+	let found = false;
+	for (const spans of [saved, pending]) {
+		if (!spans) continue;
+		for (const [a, b] of spans) {
+			const lo = Math.max(first, a);
+			const hi = Math.min(last, b);
+			if (lo > hi) continue;
+			const byPath = (run.recoveries ??= new Map());
+			const range = { first: lo, last: hi, row: row + lo - first };
+			const ranges = byPath.get(abs);
+			if (ranges) ranges.push(range);
+			else byPath.set(abs, [range]);
+			found = true;
+		}
+	}
+	if (found) bump(run, "outlineRecoveries");
+	return found;
+}
+
+async function readPath(cwd: string, file: string): Promise<string> {
+	const abs = path.resolve(cwd, file);
+	try {
+		return await fs.realpath(abs);
+	} catch {
+		return abs;
+	}
+}
+
+/** Record recovery even when the ordinary outline step is bypassed (e.g. explicit raw or closed-range reads). */
+export async function trackReadRecovery(run: Run): Promise<boolean> {
+	const read = run.input.read;
+	if (!read || !run.state.folded.size) return false;
+	return trackWindowRecovery(run, await readPath(run.cwd, read.path), read.firstLine, read.shown.length, 0);
+}
+
+/**
+ * Consume only recovered file rows that reached the agent. Called after any new folds are committed, since one
+ * bash window can page back a fold made by an earlier window of the same output. With no mask, all rows were shown.
+ */
+export function settleFoldRecovery(run: Run, kept?: readonly boolean[]): void {
+	if (!run.recoveries) return;
+	for (const [abs, ranges] of run.recoveries) {
+		const folded = run.state.folded.get(abs);
+		if (!folded?.length) continue;
+		const shown: [number, number][] = [];
+		for (const { first, last, row } of ranges) {
+			if (!kept) {
+				shown.push([first, last]);
+				continue;
+			}
+			let line = first;
+			while (line <= last) {
+				if (!kept[row + line - first]) {
+					line++;
+					continue;
+				}
+				const start = line++;
+				while (line <= last && kept[row + line - first]) line++;
+				shown.push([start, line - 1]);
+			}
+		}
+		if (!shown.length) continue;
+		shown.sort((a, b) => a[0] - b[0]);
+		folded.sort((a, b) => a[0] - b[0]);
+		const left: [number, number][] = [];
+		let i = 0;
+		for (const [first, last] of folded) {
+			while (i < shown.length && shown[i][1] < first) i++;
+			let start = first;
+			for (let j = i; start <= last && j < shown.length && shown[j][0] <= last; j++) {
+				const [a, b] = shown[j];
+				if (a > start) left.push([start, a - 1]);
+				start = Math.max(start, b + 1);
+			}
+			if (start <= last) left.push([start, last]);
+		}
+		if (left.length) run.state.folded.set(abs, left);
+		else run.state.folded.delete(abs);
+	}
 }
 
 function rememberFolds(run: Run, abs: string, folded: [number, number][]): void {
@@ -371,17 +454,15 @@ export interface Outlined {
  * `whole` characters, the size the valve leaves a source read uncut at: outlined, 49% of such reads were followed at
  * once by a read of the folded lines, against 5% of the same reads shown whole, for ~600 tokens saved per read.
  */
-export async function outlineRead(run: Run, abs: string, whole: number): Promise<Outlined> {
+export async function outlineRead(run: Run, whole: number): Promise<Outlined> {
 	const read = run.input.read;
 	if (!read) return { recovery: false };
-	if (isRecovery(run, abs, read.firstLine, read.firstLine + read.lines.length - 1)) {
-		bump(run, "outlineRecoveries");
-		return { recovery: true };
-	}
+	const abs = run.state.folded.size ? await readPath(run.cwd, read.path) : undefined;
+	if (abs && trackWindowRecovery(run, abs, read.firstLine, read.shown.length, 0)) return { recovery: true };
 	if (read.shown.reduce((chars, line) => chars + line.length + 1, 0) <= whole) return { recovery: false };
 	const o = await outlineWindow(run, read.lines, read.shown, read.firstLine, shifted(0));
 	if (!o) return { recovery: false };
-	rememberFolds(run, abs, o.folded);
+	rememberFolds(run, abs ?? (await readPath(run.cwd, read.path)), o.folded);
 	return { view: o.view, recovery: false };
 }
 
@@ -390,6 +471,8 @@ interface CodeWindow {
 	first: number;
 	content: string[];
 	shown: string[];
+	/** 0-based line of the output where `first` was printed. */
+	row: number;
 	/** Offset of the window's first character in the output, and its length. */
 	at: number;
 	len: number;
@@ -400,6 +483,7 @@ async function codeWindows(command: string, output: string, cwd: string): Promis
 	const out: CodeWindow[] = [];
 	const targets = readTargets(command).filter(t => /[*?[]/.test(t.arg) || SOURCE_PATH.test(t.arg));
 	let cursor = 0;
+	let row = 0;
 	for (const t of targets) {
 		for (const abs of await resolveTarget(t, cwd)) {
 			if (!SOURCE_PATH.test(abs)) continue;
@@ -409,13 +493,22 @@ async function codeWindows(command: string, output: string, cwd: string): Promis
 				const lo = Math.max(1, a);
 				const hi = Math.min(lines.length, b);
 				if (hi < lo) continue;
-				const content = lines.slice(lo - 1, hi);
+				const content: string[] = lines.slice(lo - 1, hi);
 				const shown = t.numbered ? content.map((l, i) => `${String(lo + i).padStart(6)}\t${l}`) : content;
 				const block = shown.join("\n");
-				const at = output.indexOf(block, cursor);
-				if (at < 0) continue;
-				out.push({ abs, first: lo, content, shown, at, len: block.length });
-				cursor = at + block.length;
+				// A partial-line substring isn't the file row. In particular a blank row must match a printed newline.
+				let at = output.indexOf(block, cursor);
+				while (at >= 0 && at < output.length) {
+					const end = at + block.length;
+					if ((!at || output[at - 1] === "\n") && (end === output.length || output[end] === "\n")) break;
+					const newline = output.indexOf("\n", at);
+					at = newline < 0 ? -1 : output.indexOf(block, newline + 1);
+				}
+				if (at < 0 || at >= output.length) continue;
+				row += countNewlines(output.slice(cursor, at));
+				out.push({ abs, first: lo, content, shown, row, at, len: block.length });
+				cursor = at + block.length + 1;
+				row += shown.length;
 			}
 		}
 	}
@@ -451,6 +544,7 @@ async function codeWindows(command: string, output: string, cwd: string): Promis
 				out.push({
 					abs: resolved[0] ?? file,
 					first: Number(m[2]),
+					row: i,
 					content: shown.map(l => parse(l)?.[3] ?? ""),
 					shown,
 					at: starts[i],
@@ -479,13 +573,12 @@ export async function outlineBash(
 	let recovery = false;
 	for (const w of windows) {
 		if (w.at < pos) continue;
-		if (isRecovery(run, w.abs, w.first, w.first + w.content.length - 1)) {
-			bump(run, "outlineRecoveries");
+		if (trackWindowRecovery(run, w.abs, w.first, w.content.length, w.row)) {
 			recovery = true;
 			continue;
 		}
 		// The output is the result's own text (outlining runs first), so a window's lines are base lines from its row.
-		const origin = output === run.input.text ? shifted(countNewlines(output.slice(0, w.at))) : null;
+		const origin = output === run.input.text ? shifted(w.row) : null;
 		const o = await outlineWindow(run, w.content, w.shown, w.first, origin);
 		if (!o) continue;
 		rememberFolds(run, w.abs, o.folded);

@@ -75,7 +75,7 @@ async function createFixture(overrides?: Record<string, unknown>) {
 		settings,
 		model,
 		modelRegistry,
-		refreshBaseSystemPrompt: vi.fn(async () => settled.resolve()),
+		proposeHeadRefresh: vi.fn(async () => settled.resolve()),
 	};
 	const start = (taskDepth = 0) =>
 		startMemoryStartupTask({
@@ -110,7 +110,7 @@ function answer(payload: object): AssistantMessage {
 // Resolve any already-scheduled microtasks/macrotasks without a fixed wall delay.
 const flushAsync = (): Promise<void> => new Promise<void>(resolve => setTimeout(resolve, 0));
 
-// Await the pipeline's completion signal (its final `refreshBaseSystemPrompt`)
+// Await the pipeline's completion signal (its final `proposeHeadRefresh`)
 // instead of polling, racing a generous timeout so a stalled regression fails
 // loudly rather than hanging.
 async function settle(promise: Promise<void>, label: string, timeoutMs = 3000): Promise<void> {
@@ -307,7 +307,7 @@ describe("memories runtime", () => {
 		for (const [file, expected] of Object.entries(files)) {
 			expect((await Bun.file(path.join(fx.root, file)).text()).trim()).toBe(expected);
 		}
-		expect(fx.session.refreshBaseSystemPrompt).toHaveBeenCalledTimes(1);
+		expect(fx.session.proposeHeadRefresh).toHaveBeenCalledTimes(1);
 		expect(complete.mock.calls.map(call => [call[2]?.reasoning, call[2]?.cacheRetention])).toEqual([
 			[Effort.High, "none"],
 			[Effort.High, "none"],
@@ -364,6 +364,50 @@ describe("memories runtime", () => {
 		expect(files).toEqual(expect.arrayContaining(["thread-a-alpha.md", "thread-b-beta.md"]));
 		const raw = await fs.readFile(path.join(memoryRoot, "raw_memories.md"), "utf8");
 		expect(raw.indexOf("## thread-b")).toBeLessThan(raw.indexOf("## thread-a"));
+	});
+
+	test("phase2 input drops the oldest raw memories as whole entries when over budget", async () => {
+		const fx = await createFixture();
+		const complete = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValue(answer({ memory_md: "# Memory\n\nMerged", memory_summary: "Merged summary", skills: [] }));
+		// Three ~30k-char entries overflow the ~80k-char phase 2 raw-memory budget.
+		const entries = [
+			["thread-old", 100],
+			["thread-mid", 200],
+			["thread-new", 300],
+		] as const;
+		const rawMemory = (id: string) => `BEGIN-${id}\n${"x".repeat(30_000)}\nEND-${id}`;
+		const db = memoryStorage.openMemoryDb(getAgentDbPath(fx.agentDir));
+		memoryStorage.upsertThreads(
+			db,
+			entries.map(([id, updatedAt]) => ({
+				id,
+				updatedAt,
+				rolloutPath: `/tmp/${id}.jsonl`,
+				cwd: fx.agentDir,
+				sourceKind: "cli",
+			})),
+		);
+		for (const [id, updatedAt] of entries) {
+			db.prepare(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, ?, ?, ?, ?)",
+			).run(id, updatedAt, rawMemory(id), `summary-${id}`, null, updatedAt);
+		}
+		memoryStorage.enqueueGlobalWatermark(db, 300, fx.agentDir, { forceDirtyWhenNotAdvanced: true });
+		memoryStorage.closeMemoryDb(db);
+
+		fx.start();
+		await settle(fx.whenSettled, "phase2 bounded raw memories");
+
+		const content = complete.mock.calls[0]?.[1].messages[0]?.content;
+		const input = Array.isArray(content) && content[0]?.type === "text" ? content[0].text : "";
+		expect(input).toContain(rawMemory("thread-new"));
+		expect(input).toContain(rawMemory("thread-mid"));
+		expect(input).not.toContain("BEGIN-thread-old");
+		expect(input).not.toContain("END-thread-old");
+		// The on-disk corpus stays complete; only the model input is bounded.
+		expect(await Bun.file(path.join(fx.root, "raw_memories.md")).text()).toContain("END-thread-old");
 	});
 
 	test("phase2 empty-input cleanup removes consolidated files and skills dir", async () => {

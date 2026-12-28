@@ -14,7 +14,7 @@ import {
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import type { EmbeddingModel } from "fastembed";
+import type { EmbeddingModel, FlagEmbedding } from "fastembed";
 import { loadFastembed, withEmbedSessionBudget } from "./fastembed-runtime";
 import {
 	type EmbeddingOutput,
@@ -124,7 +124,7 @@ export async function defaultLocalModelInitializer(options: LocalModelInitOption
 	const cacheDir = options.cacheDir ?? getFastembedCacheDir();
 	const initOptions = options.cacheDir === undefined ? { ...options, cacheDir } : options;
 	const { FlagEmbedding } = await loadFastembed();
-	return withEmbedSessionBudget(cacheDir, async () => {
+	const encoder = await withEmbedSessionBudget(cacheDir, async () => {
 		try {
 			return await FlagEmbedding.init(initOptions);
 		} catch (error) {
@@ -135,6 +135,26 @@ export async function defaultLocalModelInitializer(options: LocalModelInitOption
 			throw error;
 		}
 	});
+	return unpadded(encoder);
+}
+
+/**
+ * Run each text through `encoder` at its own token length (#22355).
+ *
+ * fastembed 3.0.0 pads every input to the full 512-token window, so a short recall
+ * query paid for a whole window. Its `embed` sizes the batch tensor from the first
+ * row, so unpadded rows cannot share a pass; one text per pass measured faster than
+ * padding each batch to its longest row, for both mixed and full-window batches.
+ * Vectors are unchanged: pooling already ignores padded positions.
+ */
+function unpadded(encoder: FlagEmbedding): LocalEmbeddingModel {
+	// `tokenizer` is private in fastembed's typings; fastembed is pinned (package.json peerDependencies).
+	encoder["tokenizer"].disablePadding();
+	return {
+		async *embed(texts) {
+			for (const text of texts) yield* encoder.embed([text]);
+		},
+	};
 }
 
 function activeEmbeddingOptions() {
@@ -192,6 +212,27 @@ function effectiveMaxInputChars(): number {
 	const envValue = Number.parseInt($env.MNEMOPI_EMBEDDING_MAX_INPUT_CHARS ?? "", 10);
 	if (Number.isFinite(envValue) && envValue >= 0) return envValue;
 	return DEFAULT_INPUT_CHARS;
+}
+
+/** Dense-cosine floor by model family: Qwen3 and Harrier embedders score relevant memories lower. */
+export function denseMinCosineForModel(model: string): number {
+	return /qwen3|harrier/i.test(model) ? 0.5 : 0.65;
+}
+
+/**
+ * Cosine a stored memory needs to count as a dense hit for `model`. Reads (in order): the active
+ * runtime scope's `embeddings.denseMinCosine`, then `MNEMOPI_DENSE_MIN_COSINE`, then the model
+ * family default. A value that is not finite or not positive is ignored and the next source is
+ * read; a finite positive value is capped at 1.
+ */
+export function effectiveDenseMinCosine(model: string): number {
+	const usable = (value: number | undefined): value is number =>
+		value !== undefined && Number.isFinite(value) && value > 0;
+	const override = activeEmbeddingOptions()?.denseMinCosine;
+	if (usable(override)) return Math.min(1, override);
+	const envValue = Number.parseFloat($env.MNEMOPI_DENSE_MIN_COSINE ?? "");
+	if (usable(envValue)) return Math.min(1, envValue);
+	return denseMinCosineForModel(model);
 }
 
 /**

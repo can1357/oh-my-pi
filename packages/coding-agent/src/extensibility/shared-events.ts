@@ -14,7 +14,7 @@
  */
 import { type AgentMessage, isNonBlankContext, joinAdditionalContext } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation, CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantRetryRecovery, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantRetryRecovery, ToolResultMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import type { Rule } from "../capability/rule";
 import type { Goal } from "../tools/details/goal";
 import type { GoalModeState } from "../goals/state";
@@ -26,6 +26,7 @@ import type { EditToolDetails } from "../tools/details/edit";
 import type { GlobToolDetails } from "../tools/details/glob";
 import type { GrepToolDetails } from "../tools/details/grep";
 import type { ReadToolDetails } from "../tools/details/read";
+import type { WriteToolDetails } from "../tools/details/write";
 
 // ============================================================================
 // Session Events
@@ -118,9 +119,19 @@ export interface SessionBeforeShutdownEvent {
 	signal: AbortSignal;
 }
 
-/** Fired on process exit (SIGINT/SIGTERM) */
+/**
+ * Fired on process exit (SIGINT/SIGTERM), and before an extension is torn down
+ * for a reload.
+ *
+ * `reason` distinguishes the two. Handlers that announce the session ending,
+ * flush a transcript, or otherwise tell something outside the process that the
+ * work is over should check it: on `"reload"` the session continues, only this
+ * extension instance is being replaced. Absent means `"shutdown"`, so existing
+ * handlers keep their current behaviour.
+ */
 export interface SessionShutdownEvent {
 	type: "session_shutdown";
+	reason?: "shutdown" | "reload";
 }
 
 /** Fired when a main-agent turn is about to settle; handlers may request one continuation turn. */
@@ -289,13 +300,13 @@ export interface TurnEndEvent {
 export interface AutoCompactionStartEvent {
 	type: "auto_compaction_start";
 	reason: "threshold" | "overflow" | "idle" | "incomplete";
-	action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+	action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 }
 
 /** Fired when auto-compaction ends */
 export interface AutoCompactionEndEvent {
 	type: "auto_compaction_end";
-	action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+	action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 	result: CompactionResult | undefined;
 	aborted: boolean;
 	willRetry: boolean;
@@ -381,8 +392,8 @@ interface ToolResultEventBase extends ToolEventIdentity {
 	type: "tool_result";
 	/** Tool input parameters */
 	input: Record<string, unknown>;
-	/** Full content array (text and images) */
-	content: (TextContent | ImageContent)[];
+	/** Full content array (text, images, audio, and video references) */
+	content: UserContentBlock[];
 	/** Whether the tool execution was an error */
 	isError: boolean;
 }
@@ -408,7 +419,7 @@ export interface EditToolResultEvent extends ToolResultEventBase {
 /** Tool result event for write tool */
 export interface WriteToolResultEvent extends ToolResultEventBase {
 	toolName: "write";
-	details: undefined;
+	details: WriteToolDetails | undefined;
 }
 
 /** Tool result event for grep tool */
@@ -524,8 +535,8 @@ export function buildAggregatedToolCallResult(
  * Allows handlers to modify tool results and attach passive context.
  */
 export interface ToolResultEventResult {
-	/** Replacement content array (text and images) */
-	content?: (TextContent | ImageContent)[];
+	/** Replacement content array (text, images, audio, and video references) */
+	content?: UserContentBlock[];
 	/** Replacement details */
 	details?: unknown;
 	/** Override isError flag */
@@ -556,9 +567,9 @@ export interface SessionBeforeSwitchResult {
 export interface CacheWarmingDecisionEvent {
 	type: "cache_warming_decision";
 	/**
-	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed) or "replay" (one-token
-	 * replay cut off at its first output). Absent when the request cannot be refreshed without changing its
-	 * cache key.
+	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed) or "replay" (under the
+	 * API's minimum output cap). Absent when the request cannot be refreshed: refreshing would
+	 * change its cache key, or the endpoint refuses its pre-warm.
 	 */
 	method?: CacheWarmingRentMethod;
 	/** Price of this refresh: a cache read of the prompt, plus the expected billed output for a replay. */

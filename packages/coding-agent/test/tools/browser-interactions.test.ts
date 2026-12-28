@@ -12,6 +12,7 @@ import {
 	clickQueryHandlerText,
 	ElementDetachedError,
 	fillViaHandle,
+	isClickActionable,
 	resolveActionableQueryHandlerClickTarget,
 	setElementChecked,
 	TypingInterruptedError,
@@ -526,6 +527,8 @@ const refused = {
 };
 const tern = await aim("#name", ["fill", "type", "press"]);
 return { ...refused, received: await tab.evaluate(() => window.received), name: await tab.value("#name"), tern };`;
+		const modal = '<dialog#modal> saying "Stay signed in"; its buttons: "Stay signed in"';
+		const framed = '<dialog#framed> saying "OK"; its buttons: "OK"';
 		expect(await runInTab(modalHtml, code, 30)).toEqual({
 			disabledPress: 'tab.press("Enter", { selector: "#off" }) blocked: the element is disabled',
 			banner: {
@@ -540,20 +543,54 @@ return { ...refused, received: await tab.evaluate(() => window.received), name: 
 			offscreenPressScrolled: false,
 			farDrag: "sent",
 			farDragMisses: [],
-			fill: 'tab.fill("#name") blocked: covered by <dialog#modal> saying "Stay signed in"',
-			type: 'tab.type("#name") blocked: covered by <dialog#modal> saying "Stay signed in"',
-			press: 'tab.press("Enter", { selector: "#name" }) blocked: covered by <dialog#modal> saying "Stay signed in"',
-			handleFill: 'handle.fill() blocked: covered by <dialog#modal> saying "Stay signed in"',
-			handleType: 'handle.type() blocked: covered by <dialog#modal> saying "Stay signed in"',
-			handlePress: 'handle.press() blocked: covered by <dialog#modal> saying "Stay signed in"',
-			frameFill: 'frame.fill("#deep") blocked: covered by <dialog#framed> saying "OK"',
-			framePress: 'frame.press("Enter", { selector: "#deep" }) blocked: covered by <dialog#framed> saying "OK"',
-			drag: 'tab.drag() from "#src" blocked: covered by <dialog#modal> saying "Stay signed in"',
+			fill: `tab.fill("#name") blocked: covered by ${modal}`,
+			type: `tab.type("#name") blocked: covered by ${modal}`,
+			press: `tab.press("Enter", { selector: "#name" }) blocked: covered by ${modal}`,
+			handleFill: `handle.fill() blocked: covered by ${modal}`,
+			handleType: `handle.type() blocked: covered by ${modal}`,
+			handlePress: `handle.press() blocked: covered by ${modal}`,
+			frameFill: `frame.fill("#deep") blocked: covered by ${framed}`,
+			framePress: `frame.press("Enter", { selector: "#deep" }) blocked: covered by ${framed}`,
+			drag: `tab.drag() from "#src" blocked: covered by ${modal}`,
 			received: [],
 			name: "",
-			tern: { fill: "<dialog#modal>", type: "<dialog#modal>", press: "<dialog#modal>" },
+			tern: { fill: modal, type: modal, press: modal },
 		});
 	});
+
+	test("clicks and waits on the buttons a cover refusal names by the label shown, exact matches first", async () => {
+		const html = `<!doctype html><meta charset="utf-8"><style>dialog button { text-transform: uppercase }</style>
+<script>window.clicked = []; addEventListener("click", event => clicked.push(event.composedPath()[0].id));</script>
+<button id="under">Under</button>
+<dialog><button id="styled">Not now</button><br><button id="spaced">Save&nbsp;and&nbsp;exit</button><button id="tabbed" style="white-space: pre">Save&#9;draft</button><x-more></x-more>
+<table><tr><td>Keep</td><td>all</td></tr></table></dialog>
+<script>
+const dialog = document.querySelector("dialog");
+dialog.querySelector("x-more").attachShadow({ mode: "open" }).innerHTML = '<button id="shadowed" style="text-transform: uppercase">Learn&nbsp;more</button>';
+dialog.showModal();
+</script>`;
+		const code = `const refusal = await tab.click("#under").then(() => "clicked", error => error.message);
+const named = JSON.parse("[" + /its buttons: ((?:"[^"]*"(?:, )?)+)/.exec(refusal)[1] + "]");
+for (const label of named) await tab.click("text/" + label);
+const counts = {};
+for (const query of ["NOT NOW", "Not now", "not now", " OT NOW", "NOT NOW SAVE", "Keep all"]) counts[query] = await tab.count("text/" + query);
+// An element whose own text is the query wins over an earlier one that only shows it, which keeps waits going after it.
+await tab.evaluate(() => { dialog.insertAdjacentHTML("beforeend", '<button id="exact">NOT NOW</button>'); });
+await tab.click("text/NOT NOW");
+await tab.evaluate(() => { document.getElementById("exact").remove(); });
+const gone = (state, timeout) => tab.waitForSelector("text/NOT NOW", { state, timeout }).then(() => true, () => false);
+const goneWhileShown = [await gone("hidden", 300), await gone("detached", 300)];
+await tab.evaluate(() => { document.getElementById("styled").hidden = true; });
+const goneOnceHidden = [await gone("hidden", 10_000), await gone("detached", 10_000)];
+return { named, counts, goneWhileShown, goneOnceHidden, clicked: await tab.evaluate(() => window.clicked) };`;
+		expect(await runInTab(html, code)).toEqual({
+			named: ["NOT NOW", "SAVE AND EXIT", "SAVE DRAFT", "LEARN MORE"],
+			counts: { "NOT NOW": 1, "Not now": 1, "not now": 0, " OT NOW": 0, "NOT NOW SAVE": 0, "Keep all": 0 },
+			goneWhileShown: [false, false],
+			goneOnceHidden: [true, true],
+			clicked: ["styled", "spaced", "tabbed", "shadowed", "exact"],
+		});
+	}, 30_000);
 
 	test("a click under a backdrop names its hidden dialog's text, and waitUnobscured clicks once the backdrop goes", async () => {
 		const html = `<!doctype html><meta charset="utf-8">
@@ -945,7 +982,9 @@ return { value: await tab.value("#msg"), text: await tab.text("#composer"), sent
 	test("fill ends with key events on the field for pages that search on them, typing nothing twice", async () => {
 		// `#q` searches only on `keyup`, as CyberChef's operation search does, and its input spends the page's user
 		// activation on a popup; input in `#opens` and a keydown in `#hops` move focus to a button; a keydown in `#flip`
-		// makes it a checkbox; `#box` is a MathML element named like a text field.
+		// makes it a checkbox; `#box` is a MathML element named like a text field. Chrome does not always spend the
+		// activation on the popup (a loaded host shows it still active right after `window.open`), and with it intact
+		// a renewal would not show; such a fill is retried, so the keyup reports on one whose activation was spent.
 		const html = `<!doctype html><input id="q" value="old"><p id="results"></p><input id="opens"><input id="hops">
 <input id="flip"><button id="ok">OK</button><math><textarea id="box" tabindex="0"></textarea></math>
 <script>
@@ -953,22 +992,33 @@ window.events = [];
 for (const type of ["keydown", "keypress", "beforeinput", "input", "keyup", "click"]) {
   addEventListener(type, event => events.push([type, event.target.id, event.key ?? "", event.target.value].join(":")), true);
 }
-q.addEventListener("input", () => window.open()?.close());
-q.addEventListener("keyup", () => { results.textContent = q.value + " active:" + navigator.userActivation.isActive; });
+let spent = false;
+q.addEventListener("input", () => {
+  const popup = window.open();
+  spent = !navigator.userActivation.isActive;
+  popup?.close();
+});
+q.addEventListener("keyup", () => {
+  results.textContent = q.value + (spent ? " renewed:" + navigator.userActivation.isActive : " unspent");
+});
 opens.addEventListener("input", () => ok.focus());
 hops.addEventListener("keydown", () => ok.focus());
 flip.addEventListener("keydown", () => { flip.type = "checkbox"; });
 </script>`;
 		const code = `await tab.fill("#box", "x");
 const boxKeys = await tab.evaluate(() => window.events.splice(0).filter(event => event.startsWith("key")));
-await tab.fill("#q", "to base64");
-const results = await tab.text("#results");
+let results = "";
+for (let attempt = 0; attempt < 5 && !results.includes("renewed:"); attempt++) {
+  if (attempt > 0) await tab.evaluate(() => void window.events.splice(0));
+  await tab.fill("#q", "to base64");
+  results = await tab.text("#results");
+}
 await tab.fill("#opens", " ");
 await tab.fill("#hops", "x");
 const flip = await tab.fill("#flip", "x").then(() => "", error => error.message);
 return { boxKeys, results, flip, events: await tab.evaluate(() => window.events) };`;
 		expect(await runInTab(html, code, 25)).toEqual({
-			results: "to base64 active:false",
+			results: "to base64 renewed:false",
 			flip: expect.stringContaining("could not verify the value"),
 			events: [
 				"beforeinput:q::",
@@ -1109,6 +1159,130 @@ return {
 			],
 		});
 	}, 30_000);
+
+	test("accepts a value the page only formatted and says so, but not one it changed", async () => {
+		// `data-to` is the script each field runs on its text (`v`) and digits (`d`) at every input.
+		const html = `<!doctype html>
+<input id="card" data-to="d.replace(/(.{4})(?=.)/g, '$1 ')">
+<input id="phone" type="tel" data-to="d.length > 6 ? '(' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6) : d">
+<input id="date" data-to="d.replace(/^(..)(..)/, '$1.$2.')">
+<input id="dotted" type="tel" data-to="d.replace(/^(...)(...)/, '$1.$2.')">
+<input id="usd" data-to="'$' + Number(v).toLocaleString('en-US', { minimumFractionDigits: 2 })">
+<input id="brl" data-to="Number(v).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })">
+<input id="code" data-to="v.toUpperCase()">
+<input id="mail" type="email" data-to="v.toLowerCase()">
+<input id="passport" data-to="v.replace(/^R(....)/, 'R $1 ')">
+<input id="cents" data-to="(Number(d) / 100).toFixed(2)">
+<input id="thousandths" data-to="(Number(d) / 1000).toFixed(3)">
+<input id="padded" data-to="v + '.000'">
+<input id="undotted" data-to="Number(d).toLocaleString('en-US')">
+<input id="points" data-to="d.replace(/^(.)(...)/, '$1.$2.')">
+<input id="commas" data-to="d.replace(/^(.)(...)/, '$1,$2,')">
+<input id="month" data-to="d.replace(/^(..)(..)/, '$1/$2/')">
+<input id="range" data-to="v.replaceAll('.', '-')">
+<input id="unsigned" data-to="v.replace('-', '')">
+<input id="negative" data-to="'(' + v + ')'">
+<input id="minus" data-to="v.replace('CHF', 'CHF-')">
+<input id="country" type="tel" data-to="'+' + d.replace(/^(..)/, '$1 ')">
+<input id="cut" data-to="v.slice(0, 8).replace(/^(.{4})/, '$1 ')">
+<input id="secret" type="password" data-to="v.toUpperCase()">
+<iframe id="inner" srcdoc="<input id='amount' oninput='this.value = Number(this.value).toLocaleString(&quot;en-US&quot;)'>"></iframe>
+<script>
+for (const field of document.querySelectorAll("[data-to]")) {
+  const to = new Function("v", "d", "return " + field.dataset.to);
+  field.addEventListener("input", () => { field.value = to(field.value, field.value.replace(/\\D/g, "")); });
+}
+</script>`;
+		const code = `const phone = await tab.waitFor("#phone");
+const frame = await tab.frame("#inner");
+const shown = [];
+for (const [enter, read] of [
+  [() => tab.fill("#card", "4242424242424242"), () => tab.value("#card")],
+  [() => phone.type("415-555-0123"), () => phone.value()],
+  [() => tab.type("#date", "25122026"), () => tab.value("#date")],
+  [() => tab.fill("#date", "010203"), () => tab.value("#date")],
+  [() => tab.fill("#dotted", "4155550123"), () => tab.value("#dotted")],
+  [() => tab.fill("#usd", "1234567.5"), () => tab.value("#usd")],
+  [() => tab.fill("#brl", "1234.5"), () => tab.value("#brl")],
+  [() => frame.fill("#amount", "70000"), () => frame.value("#amount")],
+  [() => tab.type("#code", "sw1a1aa"), () => tab.value("#code")],
+  [() => tab.fill("#mail", "Ann@Example.com"), () => tab.value("#mail")],
+  [() => tab.fill("#passport", "R12345678"), () => tab.value("#passport")],
+]) {
+  await enter();
+  shown.push(await read());
+}
+const changed = {};
+for (const [id, value] of Object.entries({
+  cents: "1000", thousandths: "1234", padded: "459", undotted: "70000.00", points: "123456", commas: "12345", month: "12/2026", range: "1.5-2.5", unsigned: "-50", negative: "50.00", minus: "CHF50",
+  country: "4155550123", cut: "4242424242424242", secret: "hunter",
+})) changed[id] = await tab.fill("#" + id, value).then(() => "", error => error.message);
+return { shown, changed };`;
+		const session = makeSession();
+		const prelude = createBrowserPrelude(session);
+		const printed: string[] = [];
+		const context = {
+			session,
+			toolCallId: `browser-${crypto.randomUUID()}`,
+			print: (text: string) => void printed.push(text),
+		};
+		const name = `formatted-${crypto.randomUUID()}`;
+		await prelude.invoke({ name, action: "open", url: `data:text/html,${encodeURIComponent(html)}` }, context);
+		try {
+			const result = await prelude.invoke({ name, action: "run", code, timeout: 25 }, context);
+			const mismatch = expect.stringContaining("did not retain the requested value");
+			expect(valueFrom<{ shown: string[]; changed: Record<string, string> }>(result)).toEqual({
+				shown: [
+					"4242 4242 4242 4242",
+					"(415) 555-0123",
+					"25.12.2026",
+					"01.02.03",
+					"415.555.0123",
+					"$1,234,567.50",
+					"R$\u00a01.234,50",
+					"70,000",
+					"SW1A1AA",
+					"ann@example.com",
+					"R 1234 5678",
+				],
+				changed: {
+					cents: mismatch,
+					thousandths: mismatch,
+					padded: mismatch,
+					undotted: mismatch,
+					points: mismatch,
+					commas: mismatch,
+					month: mismatch,
+					range: mismatch,
+					unsigned: mismatch,
+					negative: mismatch,
+					minus: mismatch,
+					country: mismatch,
+					cut: mismatch,
+					secret: mismatch,
+				},
+			});
+		} finally {
+			await prelude.invoke({ name, action: "close", kill: true }, context).catch(() => undefined);
+		}
+		// Each notice names its own call, and none the value.
+		expect(printed).toEqual(
+			[
+				'tab.fill("#card")',
+				"handle.type()",
+				'tab.type("#date")',
+				'tab.fill("#date")',
+				'tab.fill("#dotted")',
+				'tab.fill("#usd")',
+				'tab.fill("#brl")',
+				'frame.fill("#amount")',
+				'tab.type("#code")',
+				'tab.fill("#mail")',
+				'tab.fill("#passport")',
+			].map(call => expect.stringContaining(call)),
+		);
+		expect(printed.join()).not.toMatch(/\d/);
+	}, 40_000);
 
 	test("verifies Chromium fills against native normalization but not a page resetting a picker", async () => {
 		const html = `<!doctype html>
@@ -1589,6 +1763,108 @@ return await tab.evaluate(() => ({
 }));`;
 		// One trusted change per click: each one really reached its input.
 		expect(await runInTab(radiosHtml, code)).toEqual({ leave: "paternity", agree: true, changes: 3 });
+	}, 30_000);
+
+	test("names the exact label of a checkbox or radio hidden from the pointer when its click times out", async () => {
+		// Design-system inputs the page keeps from the pointer, whose labels draw the control. #zero's and #decoy's labels
+		// share #pe's text. #terms's first label is a link, #nap's is inert, #veil's is covered, #shade's is under its
+		// wrapper's ::after and #mapped's holds an image map, so each hint names the second; #agreed's label id would
+		// read as Playwright syntax (`:visible`), so its hint falls back to `for`; React's `:r0:`/`:r1:` ids go in quoted.
+		// The frame's #pe would resolve to the top one by a bare selector, so it gets no hint.
+		const hiddenHtml = `<!doctype html><style>
+.pe { pointer-events: none }
+.off { position: absolute; left: -999em }
+.zero { width: 0; height: 0; margin: 0; border: 0; appearance: none }
+.shade { position: relative; display: inline-block }
+.shade::after { content: ""; position: absolute; inset: 0 }
+</style>
+<div><input type="checkbox" class="pe" id="pe"><label for="pe">Accept</label></div>
+<div><label><input type="radio" class="off" id="off">Off screen</label></div>
+<div><label><input type="checkbox" class="zero" id="zero">Accept</label></div>
+<div><label><input type="radio" class="off" name="contact" value="post">Post</label></div>
+<div><label><input type="checkbox" id="decoy">Accept</label></div>
+<div><input type="checkbox" class="pe" id="terms"><label id="terms-link" for="terms"><a href="#terms-page">Terms</a></label> <label id="agree" for="terms">I agree</label></div>
+<div><input type="checkbox" class="pe" id="nap"><div inert><label id="nap-inert" for="nap">Nap</label></div><label id="nap-live" for="nap">Nap now</label></div>
+<div><input type="checkbox" class="pe" id="veil"><span style="position: relative; display: inline-block"><label id="veil-under" for="veil">Veil</label><span style="position: absolute; inset: 0"></span></span> <label id="veil-open" for="veil">Veil open</label></div>
+<div><input type="checkbox" class="pe" id="agreed"><label id="form:visible" for="agreed">Agreed</label></div>
+<div><input type="checkbox" class="pe" id=":r0:"><label for=":r0:">React for</label></div>
+<div><label><input type="checkbox" class="zero" id=":r1:">React wrap</label></div>
+<div><input type="checkbox" class="pe" id="shade"><span class="shade"><label id="shade-under" for="shade">Shade</label></span> <label id="shade-open" for="shade">Shade open</label></div>
+<div><input type="checkbox" class="pe" id="mapped"><label id="mapped-map" for="mapped"><img usemap="#spots" width="60" height="20" alt="Map"></label> <label id="mapped-open" for="mapped">Mapped</label></div>
+<map name="spots"><area href="#spot" shape="default" alt="Spot"></map>
+<iframe id="frame" srcdoc='<input type="checkbox" id="pe" style="pointer-events:none"><label for="pe">Framed</label>'></iframe>
+<script>
+window.changes = {};
+document.addEventListener("change", ({ isTrusted, target }) => { if (isTrusted) changes[target.id || target.value] = (changes[target.id || target.value] ?? 0) + 1; });
+</script>`;
+		const hint = `error => error.message.match(/click its label instead: (.+?)(?:; selector|\\)$)/)?.[1] ?? (error.message.includes("never became clickable") ? "none" : error.message)`;
+		await withTab(hiddenHtml, async tab => {
+			// A 4 s cell gives each click a 3 s deadline; they run out together.
+			const named = await tab.run<string[]>(
+				`return await Promise.all(["#pe", "#off", "#zero", "[value=post]", "#terms", "#nap", "#veil", "#agreed", "#shade", "#mapped", '[id=":r0:"]', '[id=":r1:"]'].map(selector =>
+	tab.click(selector).then(() => "clicked", ${hint}),
+));`,
+				4,
+			);
+			expect(named).toEqual([
+				'label[for="pe"]',
+				'label:has([id="off"])',
+				'label:has([id="zero"])',
+				'label:has(input[name="contact"][value="post"])',
+				'label[id="agree"]',
+				'label[id="nap-live"]',
+				'label[id="veil-open"]',
+				'label[for="agreed"]',
+				'label[id="shade-open"]',
+				'label[id="mapped-open"]',
+				'label[for=":r0:"]',
+				'label:has([id=":r1:"])',
+			]);
+			const framed = await tab.run(
+				`const frame = await tab.frame("#frame");
+return await frame.click("#pe").then(() => "clicked", ${hint});`,
+				4,
+			);
+			expect(framed).toBe("none");
+			const changes = await tab.run(`for (const selector of ${JSON.stringify(named)}) await tab.click(selector);
+return await tab.evaluate(() => window.changes);`);
+			expect(changes).toEqual({
+				pe: 1,
+				off: 1,
+				zero: 1,
+				post: 1,
+				terms: 1,
+				nap: 1,
+				veil: 1,
+				agreed: 1,
+				shade: 1,
+				mapped: 1,
+				":r0:": 1,
+				":r1:": 1,
+			});
+		});
+	}, 40_000);
+
+	test("leaves a hidden checkbox's refusal as it was when the page breaks the label lookup", async () => {
+		await withPage(async page => {
+			await page.setContent(
+				`<input type="checkbox" id="box" style="pointer-events:none"><label for="box">Box</label>`,
+			);
+			const box = await page.$("#box");
+			if (!box) throw new Error("#box missing");
+			// In the realm the click's own reads run in, where a page script that replaced it would be seen.
+			await box.evaluate(
+				`void Object.defineProperty(HTMLInputElement.prototype, "labels", { get() { throw new Error("the page broke labels"); } })`,
+			);
+			const hidden = await isClickActionable(box, undefined, { labelHint: true });
+			await page.evaluate(`document.getElementById("box").style.pointerEvents = "auto"`);
+			const shown = await isClickActionable(box, undefined, { labelHint: true });
+			await box.dispose();
+			expect({ hidden, shown: shown.ok }).toEqual({
+				hidden: { ok: false, reason: "pointer-events:none" },
+				shown: true,
+			});
+		});
 	}, 30_000);
 
 	test("scrolls below-the-fold text matches into view and clicks shadow-DOM buttons", async () => {

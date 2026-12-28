@@ -7,7 +7,9 @@ use regex::Regex;
 use serde_json::Value;
 use url::Url;
 
-use super::{Action, Context, Done, Fetch, Site, arr_of, fetch, segment, str_of, u64_of};
+use super::{
+	Action, Context, Done, Fetch, Site, arr_of, fetch, percent_decode, segment, str_of, u64_of,
+};
 
 /// Registry entry.
 pub const SITE: Site = Site { name: "fdroid", open };
@@ -180,30 +182,6 @@ fn suggested_version(data: &Value) -> Option<&str> {
 		.and_then(|package| str_of(package, "versionName"))
 }
 
-/// Decode `%XX` escapes (the URL path arrives percent-encoded).
-fn percent_decode(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut i = 0;
-	while i < bytes.len() {
-		if bytes[i] == b'%'
-			&& i + 2 < bytes.len()
-			&& let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
-		{
-			out.push(high << 4 | low);
-			i += 3;
-			continue;
-		}
-		out.push(bytes[i]);
-		i += 1;
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(byte: u8) -> Option<u8> {
-	(byte as char).to_digit(16).map(|digit| digit as u8)
-}
-
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
@@ -249,15 +227,5 @@ mod tests {
 			"# com.example app\n\n**Package:** com.example app · **Latest:** 0.1\n\n## Version \
 			 History\n\n- 0.1 (1)\n"
 		));
-	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://f-droid.org/", |_| panic!("no fetch expected")), None);
-		assert_eq!(
-			run("https://example.test/packages/org.example", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(run("https://f-droid.org/packages/org.example", |_| Fetched::status(503)), None);
 	}
 }

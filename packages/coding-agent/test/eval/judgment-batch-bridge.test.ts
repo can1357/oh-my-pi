@@ -46,7 +46,6 @@ const managers = new Set<AsyncJobManager>();
 
 function makeSession(opts: { agentId?: string; jobs?: boolean; vision?: boolean; cwd?: string } = {}) {
 	const settings = Settings.isolated({
-		"async.enabled": false,
 		"task.isolation.enabled": false,
 		modelRoles: { judge: "p/smol" },
 	});
@@ -430,7 +429,7 @@ import { ModelRegistry } from ${resolve("../../src/config/model-registry.ts")};
 import { createInMemoryAuthStorage } from ${resolve("../helpers/agent-session-setup.ts")};
 
 const VISION = { ...${JSON.stringify(SMOL)}, input: ["text", "image"] };
-const settings = Settings.isolated({ "async.enabled": false, "task.isolation.enabled": false, modelRoles: { judge: "p/smol" } });
+const settings = Settings.isolated({ "task.isolation.enabled": false, modelRoles: { judge: "p/smol" } });
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("p", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/judgment-batch-py-models.yml");

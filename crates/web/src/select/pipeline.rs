@@ -69,18 +69,37 @@ fn mark_hidden(
 	range: Range<usize>,
 ) {
 	let mut index = range.start;
+	let mut pre_end = 0;
+	let mut source_targets = HashSet::new();
 	while index < range.end {
 		if dropped[index] {
 			index = end(nodes, index);
 			continue;
 		}
 		if let Node::Tag(tag) = &nodes[index] {
-			if (is_hidden(tag, hidden) && !(reveal && is_collapsed_panel(tag)))
-				|| matches!(tag.name(), "script" | "style" | "title" | "svg")
+			if (is_hidden(tag, hidden)
+				&& !(reveal && is_collapsed_panel(tag))
+				&& !(index < pre_end && is_controlled_source(tag, &source_targets)))
+				|| matches!(tag.name(), "style" | "title" | "svg")
+				|| (tag.name() == "script" && tag.math_script().is_none())
+				|| (hidden != Hidden::All && is_hidden_editor_surface(nodes, tag, range.end))
 			{
 				dropped[index] = true;
 				index = tag.children.end;
 				continue;
+			}
+			if hidden == Hidden::Drop {
+				if index < pre_end && matches!(tag.name(), "a" | "button") {
+					source_targets.extend(
+						tag.attr("aria-controls")
+							.into_iter()
+							.flat_map(str::split_ascii_whitespace),
+					);
+					source_targets.extend(legacy_control_target(tag));
+				} else if index >= pre_end && tag.name() == "pre" {
+					pre_end = tag.children.end;
+					source_targets.clear();
+				}
 			}
 			if tag.name() == "head" {
 				// The text writer displays toolbar links and refresh notices.
@@ -126,6 +145,54 @@ fn mark_hidden(
 		}
 		index += 1;
 	}
+}
+
+/// A collapsed part of a source listing is content when a visible control in
+/// the same listing names it. Neither hidden ancestors nor decorative
+/// `aria-hidden` spans can be exposed by this exception.
+fn is_controlled_source(tag: &Element, targets: &HashSet<&str>) -> bool {
+	!targets.is_empty()
+		&& matches!(tag.name(), "span" | "div" | "code")
+		&& tag.attr("id").is_some_and(|id| targets.contains(id))
+		&& !tag
+			.attr("aria-hidden")
+			.is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+}
+
+/// Older disclosure controls name their target in an inline DOM lookup.
+/// Recognize the literal reference only; never evaluate the handler.
+fn legacy_control_target(tag: &Element) -> Option<&str> {
+	let (_, argument) = tag.attr("onclick")?.split_once("document.getElementById")?;
+	let argument = argument.trim_start().strip_prefix('(')?.trim_start();
+	let quote = argument
+		.chars()
+		.next()
+		.filter(|ch| matches!(ch, '\'' | '"'))?;
+	let (id, rest) = argument[1..].split_once(quote)?;
+	rest.trim_start().starts_with(')').then_some(id)
+}
+
+/// Alternate editor surfaces that remain mounted while hidden by widget CSS.
+fn is_hidden_editor_surface(nodes: &[Node], tag: &Element, end: usize) -> bool {
+	if !matches!(tag.name(), "pre" | "div") {
+		return false;
+	}
+	let mut classes = tag
+		.attr("class")
+		.unwrap_or_default()
+		.split_ascii_whitespace();
+	if tag.name() == "div" {
+		// mavon-editor keeps a separate read-only copy mounted, but its
+		// stylesheet shows that copy only after adding the `show` class.
+		return classes.clone().any(|class| class == "v-note-read-model")
+			&& !classes.clone().any(|class| class == "show")
+			|| classes.any(|class| class == "v-show-content-html") && is_hidden(tag, Hidden::Drop);
+	}
+	classes.any(|class| class == "auto-textarea-block")
+		&& nodes[tag.children.end..end]
+			.iter()
+			.find(|node| !matches!(node, Node::Text(text) if text.trim().is_empty()))
+			.is_some_and(|node| matches!(node, Node::Tag(input) if input.name() == "textarea"))
 }
 
 /// Content a page control expands: a hidden block whose id a control names

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	cmuxSnapshotToObservation,
 	mapWaitUntil,
@@ -8,15 +10,21 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { CmuxTab } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
 import { serializeEvalWithEnvelope, unwrapEvalEnvelope } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/rpc";
+import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { rejectionOf } from "../helpers/rejection";
 
 const SOCKET = "/tmp/cmux.sock";
+const PNG = encodeRawPng(new Uint8Array(3), 1, 1, 3).toBase64();
 
 /** A cmux tab whose socket requests are recorded as `[method, params, options]`. */
 function cmuxTab(): { tab: CmuxTab; calls: unknown[][] } {
 	const calls: unknown[][] = [];
 	const request = async (...args: unknown[]) => {
 		calls.push(args);
+		if (args[0] === "browser.screenshot") return { png_base64: PNG };
 		return {};
 	};
 	return { tab: new CmuxTab({ client: { request } as never, surfaceId: "s" }), calls };
@@ -97,6 +105,88 @@ describe("cmux observation and RPC helpers", () => {
 	});
 });
 
+describe("cmux page screenshots", () => {
+	function screenshotTab(cwd: string) {
+		const fixture = cmuxTab();
+		fixture.tab.setRunContext({
+			timeoutMs: 5_000,
+			deadline: Date.now() + 5_000,
+			signal: new AbortController().signal,
+			session: { cwd },
+			output: new RunOutput(),
+			screenshots: [],
+		});
+		return fixture;
+	}
+
+	it.each(["binary", "base64"] as const)(
+		"writes a page.screenshot() capture and returns the same bytes as %s",
+		async encoding => {
+			using temp = TempDir.createSync("omp-cmux-page-shot-");
+			const { tab } = screenshotTab(temp.path());
+			const dest = temp.join("view.png");
+			const result = await tab.page.screenshot({
+				encoding,
+				fullPage: false,
+				path: encoding === "binary" ? "view.png" : dest,
+				type: "png",
+			});
+			const saved = Buffer.from(await Bun.file(dest).arrayBuffer());
+			expect(saved.toString("base64")).toBe(PNG);
+			expect(result).toEqual(encoding === "binary" ? saved : saved.toString("base64"));
+		},
+	);
+
+	it.each([
+		["without a path", undefined],
+		["with a path", "view.png"],
+	] as const)("scrolls to the selector before capturing the viewport %s", async (_, filename) => {
+		using temp = TempDir.createSync("omp-cmux-page-shot-");
+		const { tab, calls } = screenshotTab(temp.path());
+		const result = await tab.page.screenshot({ selector: "#below-fold", path: filename, encoding: "base64" });
+		expect(calls.map(([method, params]) => [method, params])).toEqual([
+			["browser.scroll_into_view", { surface_id: "s", selector: "#below-fold" }],
+			["browser.screenshot", { surface_id: "s" }],
+		]);
+		expect(result).toBe(PNG);
+		if (filename !== undefined) {
+			const dest = temp.join(filename);
+			expect(Buffer.from(await Bun.file(dest).arrayBuffer()).toString("base64")).toBe(PNG);
+		}
+	});
+
+	it("rejects JPEG inferred from a decoded file URL but honors an explicit PNG type", async () => {
+		using temp = TempDir.createSync("omp-cmux-page-shot-");
+		const { tab } = screenshotTab(temp.path());
+		const dest = temp.join("view.jpg");
+		const fileUrl = pathToFileURL(dest).href.replace(/\.jpg$/, "%2Ejpg");
+		await expect(tab.page.screenshot({ path: fileUrl })).rejects.toThrow(/type "jpeg"/);
+		await expect(Bun.file(dest).exists()).resolves.toBe(false);
+		await tab.page.screenshot({ path: fileUrl, type: "png" });
+		expect(Buffer.from(await Bun.file(dest).arrayBuffer()).toString("base64")).toBe(PNG);
+	});
+
+	it("rejects page.screenshot() to a missing directory without creating it", async () => {
+		using temp = TempDir.createSync("omp-cmux-page-shot-");
+		const { tab } = screenshotTab(temp.path());
+		await expect(tab.page.screenshot({ path: "missing/view.png" })).rejects.toThrow(/ENOENT/);
+		await expect(fs.stat(temp.join("missing"))).rejects.toThrow(/ENOENT/);
+	});
+
+	it.each([
+		["fullPage", { fullPage: true }],
+		["type", { type: "jpeg" }],
+		["type inferred from path", { path: "view.jpg" }],
+		["quality", { quality: 80 }],
+	] as const)("refuses unsupported page.screenshot() option %s", async (option, opts) => {
+		using temp = TempDir.createSync("omp-cmux-page-shot-");
+		const { tab } = screenshotTab(temp.path());
+		const result = tab.page.screenshot({ encoding: "binary", ...opts });
+		await expect(result).rejects.toBeInstanceOf(ToolError);
+		await expect(result).rejects.toThrow(new RegExp(`\\b${option.split(" ", 1)[0]}\\b`));
+	});
+});
+
 describe("CmuxTab", () => {
 	it("refuses a button or click count it cannot press instead of clicking once", async () => {
 		const { tab, calls } = cmuxTab();
@@ -116,6 +206,14 @@ describe("CmuxTab", () => {
 			["browser.focus", { surface_id: "s", selector: "body" }, { timeoutMs: undefined }],
 			["browser.press", { surface_id: "s", key: "Escape" }, { timeoutMs: undefined }],
 		]);
+	});
+
+	it("ends waitForText at its timeout while the page never answers", async () => {
+		const request = () => new Promise<never>(() => {});
+		const tab = new CmuxTab({ client: { request } as never, surfaceId: "s" });
+		expect(await rejectionOf(tab.waitForText(/x/, { timeout: 50 }))).toMatchObject({
+			message: "tab.waitForText(/x/) timed out after 50ms",
+		});
 	});
 
 	// A subprocess: bun test itself fails on any unhandled rejection, which would hide whether the host survived.

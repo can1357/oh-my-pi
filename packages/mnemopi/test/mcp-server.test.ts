@@ -2,7 +2,7 @@ import { expect, it } from "bun:test";
 import { callToolJson, handleJsonRpc, runStdio } from "@oh-my-pi/pi-mnemopi/mcp-server";
 import { handleToolCall } from "@oh-my-pi/pi-mnemopi/mcp-tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { env } from "./helpers/Umnemopi2";
+import { environment as env } from "./helpers/Umnemopi1";
 
 function toolEnv(root: TempDir, bank?: string): Disposable {
 	return env({ MNEMOPI_DATA_DIR: root.path(), MNEMOPI_NO_EMBEDDINGS: "1", MNEMOPI_MCP_BANK: bank });
@@ -15,7 +15,8 @@ it("stdio skips notifications, emits parse errors, and serves the next request",
 		JSON.stringify(notification),
 		'{"jsonrpc":"2.0",bad}',
 		JSON.stringify({ ...listing, id: 8 }),
-		"",
+		// The transport closed without committing this last request with LF.
+		JSON.stringify({ ...listing, id: 9 }),
 	].join("\n");
 	let output = "";
 	await runStdio(new Blob([input]).stream(), {

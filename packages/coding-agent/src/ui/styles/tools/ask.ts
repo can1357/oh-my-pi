@@ -8,7 +8,7 @@ import type { CellSize } from "@oh-my-pi/pi-tui/driver/images/fit";
 import { releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { type Block, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { FormBlock, FormField, HtmlForm } from "../../../tools/html-form/parse";

@@ -25,6 +25,7 @@ export function createSessionDefaults() {
 		isAdvisorActive: () => false,
 		subscribeRunState: () => () => {},
 		addDisposer: () => {},
+		setProjectMoveScope: () => {},
 		getWorkPoolYieldItems: () => [],
 		settings: Settings.isolated(),
 	} satisfies Partial<AgentSession>;

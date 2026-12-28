@@ -47,7 +47,15 @@ export class SessionSecrets {
 		await this.#serialize(async () => {
 			const named = new Map(inherited.map(entry => [entry.id, entry]));
 			if (!this.enabled) {
-				this.restore(undefined);
+				// As `reconfigure` does when switched off: placeholders already handed out keep resolving,
+				// nothing new is obfuscated, and no references are read from the branch.
+				if (named.size === 0) {
+					this.restore(undefined);
+					return;
+				}
+				const obfuscator = await this.#build([...named.values()]);
+				obfuscator?.setObfuscating(false);
+				this.restore(obfuscator);
 				return;
 			}
 			const ids = new Set<string>();

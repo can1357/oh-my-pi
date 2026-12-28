@@ -11,12 +11,21 @@
 
 use std::sync::LazyLock;
 
-use tokenizers::{Encoding, Tokenizer};
+use tokenizers::{
+	DecoderWrapper, Encoding, NormalizerWrapper, PostProcessorWrapper, PreTokenizerWrapper,
+	TokenizerImpl, models::bpe::BPE,
+};
 
-static TOKENIZER: LazyLock<Tokenizer> = LazyLock::new(|| {
+/// Read with the model typed as [`BPE`], not through `Tokenizer::from_bytes`:
+/// its `ModelWrapper` buffers the whole model (262k-entry vocabulary, 515k
+/// merges) as generic JSON values before building it, which roughly doubles
+/// load time and peak memory growth.
+static TOKENIZER: LazyLock<
+	TokenizerImpl<BPE, NormalizerWrapper, PreTokenizerWrapper, PostProcessorWrapper, DecoderWrapper>,
+> = LazyLock::new(|| {
 	let json = zstd::bulk::decompress(include_bytes!("../../data/gemma4.bin.zst"), 32_156_428)
 		.expect("invalid embedded Gemma 4 zstd frame");
-	Tokenizer::from_bytes(json).expect("invalid embedded Gemma 4 tokenizer.json")
+	serde_json::from_slice(&json).expect("invalid embedded Gemma 4 tokenizer.json")
 });
 
 fn tokenize(text: &str) -> Encoding {

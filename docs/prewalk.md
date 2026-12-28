@@ -55,7 +55,7 @@ A model or thinking-level selection made while the handoff is still switching wi
 
 ## Handoff trigger
 
-An armed prewalk injects a planning nudge. When the `todo` tool is active, any successful `todo` call—including the read-only `view` operation—opens the handoff gate. Without an active `todo` tool, the gate is already open.
+An armed prewalk injects a planning nudge after the first completed assistant turn, never into the task's first request, so the planning model can look at the code before it is asked for a plan. That nudge asks for a todo list, so prewalk adds the `todo` tool even when `todo.enabled` is `false`; it keeps it for the rest of the session, so the target can work through the list, until `/new`. Any successful `todo` call, including the read-only `view` operation, opens the handoff gate. A session limited to an exact tool list without `todo` has no gate.
 
 OMP switches at the completed assistant-turn boundary containing the first eligible `edit` or `write` result, after persisting that turn's assistant message and tool results. Unlike the todo gate, the edit/write trigger does not require a successful result.
 
@@ -149,7 +149,7 @@ Auto-prewalk: direct (prewalk 0.06)
 Auto-prewalk: prewalk 0.55 (below threshold)
 ```
 
-Under `on`, a confident decision shows the usual `Prewalk: armed for …` notice; other decisions are only logged. The plan nudge travels with the task's first request, and the existing handoff does the switching, with its todo gate and first `edit`/`write` trigger unchanged. Like a configured prewalk, an armed task skips the `todo.eager` reminder, since the plan nudge owns todo creation.
+Under `on`, a confident decision shows the usual `Prewalk: armed for …` notice; other decisions are only logged. The plan nudge follows the task's first completed turn, and the existing handoff does the switching, with its todo gate and first `edit`/`write` trigger unchanged. Like a configured prewalk, an armed task skips the `todo.eager` reminder, since the plan nudge owns todo creation.
 
 ### One task at a time
 

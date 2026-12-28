@@ -1,5 +1,6 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { Ellipsis } from "@oh-my-pi/pi-natives";
+import type { AutocompleteProvider } from "../../../ui/composer/autocomplete";
 import { replaceTabs, truncateToWidth, wrapTextWithAnsi } from "../../../utils/text-width";
 
 /** Most title rows the terminal prompt shows, so a long question cannot push the input row off-screen. */
@@ -57,4 +58,6 @@ export interface HookEditorOptions {
 	 * hint out of view.
 	 */
 	maxHeight?: number;
+	/** The composer's completion source: `@` completes paths in the field as it does in the composer. */
+	autocomplete?: AutocompleteProvider;
 }

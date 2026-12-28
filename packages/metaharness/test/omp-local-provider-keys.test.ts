@@ -1,56 +1,15 @@
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
-import { $ } from "bun";
+import { runOmpLocal } from "./omp-local-python";
 
 /**
  * Exercises `OmpLocal._collect_provider_keys` in agent/omp_local.py — the code
  * that decides which host env vars a task container receives in --no-gateway
- * (direct-auth) mode. The module imports `harbor`, which is only present where
- * benchmarks run, so the driver below stubs the harbor modules it touches and
- * then loads the real file.
+ * (direct-auth) mode.
  */
 
-const AGENT_DIR = path.resolve(import.meta.dir, "../agent");
-const PYTHON = Bun.which("python3") ?? Bun.which("python");
-
 const DRIVER = String.raw`
-import importlib.util
-import json
-import os
-import sys
-import types
-import typing
-
-if not hasattr(typing, "override"):
-    typing.override = lambda fn: fn
-
-def _identity(fn):
-    return fn
-
-mods = {}
-for name in """harbor harbor.agents harbor.agents.installed harbor.agents.installed.base
-    harbor.environments harbor.environments.base harbor.environments.apple_container
-    harbor.models harbor.models.agent harbor.models.agent.context harbor.trial harbor.trial.trial""".split():
-    mods[name] = types.ModuleType(name)
-    sys.modules[name] = mods[name]
-
-mods["harbor.agents.installed.base"].BaseInstalledAgent = type("BaseInstalledAgent", (), {})
-mods["harbor.agents.installed.base"].with_prompt_template = _identity
-mods["harbor.environments.base"].BaseEnvironment = type("BaseEnvironment", (), {})
-mods["harbor.environments.apple_container"].AppleContainerEnvironment = type("AppleContainerEnvironment", (), {})
-mods["harbor.models.agent.context"].AgentContext = type("AgentContext", (), {})
-mods["harbor.trial.trial"].Trial = type("Trial", (), {})
-
-# The file reads env at import time; strip it so the module and each case see
-# exactly the env they set.
-os.environ.clear()
-spec = importlib.util.spec_from_file_location("omp_local", os.path.join(sys.argv[2], "omp_local.py"))
-module = importlib.util.module_from_spec(spec)
-sys.modules["omp_local"] = module
-spec.loader.exec_module(module)
-
 out = []
-for case in json.loads(sys.argv[1]):
+for case in payload:
     os.environ.clear()
     os.environ.update(case.get("host", {}))
     agent = module.OmpLocal.__new__(module.OmpLocal)
@@ -105,13 +64,8 @@ const CASES: Case[] = [
 
 describe("OmpLocal._collect_provider_keys (direct-auth env forwarding)", () => {
 	it("forwards exactly the credential env vars omp would read for each provider", async () => {
-		if (!PYTHON) throw new Error("python3 is required to exercise agent/omp_local.py");
-		const payload = JSON.stringify(CASES.map(([provider, host, forward]) => ({ provider, host, forward })));
-		const result = await $`${PYTHON} -c ${DRIVER} ${payload} ${AGENT_DIR}`.quiet().nothrow();
-		if (result.exitCode !== 0) {
-			throw new Error(`python driver failed (${result.exitCode}): ${result.stderr.toString()}`);
-		}
-		const actual = JSON.parse(result.text()) as Env[];
+		const payload = CASES.map(([provider, host, forward]) => ({ provider, host, forward }));
+		const actual = (await runOmpLocal(DRIVER, payload)) as Env[];
 		expect(CASES.map(([provider, host, forward], i) => ({ provider, host, forward, keys: actual[i] }))).toEqual(
 			CASES.map(([provider, host, forward, keys]) => ({ provider, host, forward, keys })),
 		);
