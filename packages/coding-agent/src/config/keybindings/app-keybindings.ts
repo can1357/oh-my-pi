@@ -70,6 +70,7 @@ interface AppKeybindings {
 	"app.tree.nextBranch": true;
 	"app.tree.graph": true;
 	"app.plan.toggle": true;
+	"app.todo.toggle": true;
 	"app.history.search": true;
 	"app.links.hint": true;
 	"app.stt.pushToTalk": true;
@@ -362,6 +363,12 @@ export const KEYBINDINGS = {
 	"app.plan.toggle": {
 		defaultKeys: "alt+shift+p",
 		description: "Toggle plan mode",
+	},
+	"app.todo.toggle": {
+		// Alt+T is the todo panel's letter and free everywhere else: the editor's Alt chords are word
+		// motions, and the tree picker's Alt+T is a filter inside an overlay, which takes keys first.
+		defaultKeys: "alt+t",
+		description: "Expand or collapse the TODO HUD",
 	},
 	"app.history.search": {
 		defaultKeys: "ctrl+r",

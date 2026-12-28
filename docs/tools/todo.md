@@ -128,7 +128,7 @@ The same file also exposes non-tool helpers used by `/todo`:
    - Transcript block is rendered by `todoToolRenderer` and merged with the call line.
    - `event-controller` updates the visible todo panel from successful results.
    - On error, `event-controller` shows `Todo update failed...`; the visible panel may stay stale until a later successful call.
-   - `/todo expand` shows every phase and task in the sticky HUD; `/todo collapse` restores its bounded preview. Both are display-only and leave todo state unchanged.
+   - In the terminal TUI, `/todo expand` shows every phase and task in the sticky HUD; `/todo collapse` folds it to a compact, fixed-height status summary. `Alt+T` (`app.todo.toggle`) toggles the same two terminal states. The summary names the selected task's stage, the `closed/total` fraction (`closed` counts both `completed` and `abandoned`), and the task; it also counts other active work, including pending tasks matched to live subagents. Long labels are truncated because the full task tree is one toggle away. Native hosts keep their checklist or bounded tree presentation. These are display-only and leave todo state unchanged.
 - Background work / cancellation
    - When every task is `completed` or `abandoned`, the TUI hides the HUD after `tasks.todoClearDelay`. Canonical phases are not removed. The dismissal is persisted as a `todo_hud_state` custom entry tied to the exact canonical snapshot (`packages/coding-agent/src/modes/interactive-mode.ts`).
 

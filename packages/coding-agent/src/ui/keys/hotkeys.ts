@@ -103,6 +103,7 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("app.model.selectTemporary")], action: "Select model (temporary)" },
 				{ keys: [act("app.model.select")], action: "Select model (set roles)" },
 				{ keys: [act("app.plan.toggle")], action: "Toggle plan mode" },
+				{ keys: [act("app.todo.toggle")], action: "Expand or collapse the TODO HUD" },
 				{ keys: [act("app.history.search")], action: "Search prompt history" },
 				{ keys: [act("app.tools.expand")], action: "Toggle tool output expansion" },
 				{ keys: [act("app.btw.fold")], action: "Fold / expand the latest aside or /btw note" },

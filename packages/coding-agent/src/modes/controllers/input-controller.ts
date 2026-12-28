@@ -998,6 +998,11 @@ export class InputController {
 			this.cycleToolActivity();
 			return true;
 		}
+		// The todo HUD's own expand/collapse: the keyboard twin of `/todo expand` and `/todo collapse`.
+		if (km.matches(key, "app.todo.toggle")) {
+			this.ctx.toggleTodoExpansion();
+			return true;
+		}
 		if (km.matches(key, "app.display.reset")) {
 			this.ctx.resetDisplayAfterAppearanceRefresh();
 			return true;

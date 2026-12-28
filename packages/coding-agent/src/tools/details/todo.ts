@@ -178,7 +178,7 @@ export function todoTaskTargets(
  * collapsed views (transient tool result + sticky HUD) run this same policy so
  * they can never disagree about what the agent is doing (#5873).
  */
-function isActiveTodo<T extends { status: TodoStatus }>(task: T, isMatched: (task: T) => boolean): boolean {
+export function isActiveTodo<T extends { status: TodoStatus }>(task: T, isMatched: (task: T) => boolean): boolean {
 	return task.status === "in_progress" || (task.status === "pending" && isMatched(task));
 }
 
@@ -298,8 +298,9 @@ function forDisplay(text: string): string {
  * the name may carry provider or session text holding control sequences. The
  * raw `phase.name` stays the lookup key everywhere else.
  */
-export function formatPhaseDisplayName(name: string, oneBasedIndex: number): string {
-	return `${romanNumeral(oneBasedIndex)}. ${forDisplay(name)}`;
+export function formatPhaseDisplayName(name: string, oneBasedIndex?: number): string {
+	const displayName = forDisplay(name);
+	return oneBasedIndex === undefined ? displayName : `${romanNumeral(oneBasedIndex)}. ${displayName}`;
 }
 
 /** Frames held before revealing a completion strike. */

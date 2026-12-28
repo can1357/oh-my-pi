@@ -8451,6 +8451,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	toggleTodoExpansion(): void {
+		// A dismissed HUD is hidden regardless of its remembered expansion flag.
+		// The first toggle must reveal it, not merely flip an invisible flag.
+		if (this.#todoHudHidden) {
+			this.setTodoExpanded(true);
+			return;
+		}
 		this.setTodoExpanded(!this.todoExpanded);
 	}
 
