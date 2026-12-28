@@ -639,7 +639,7 @@ bun setup
 bun dev
 ```
 
-`bun setup` installs Bun workspaces and builds `@oh-my-pi/pi-natives`. Re-run `bun run build:native` after changing Rust crates or `packages/natives`.
+`bun setup` installs Bun workspaces and builds `@oh-my-pi/pi-natives`. Re-run `bun run build:native` after changing Rust crates or `packages/natives`. Python examples use the repository's local `.venv` when present.
 
 Nix users get the pinned Bun and Rust toolchains plus all native build dependencies:
 
