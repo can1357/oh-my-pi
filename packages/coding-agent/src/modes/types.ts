@@ -110,6 +110,8 @@ export type CompactionQueuedMessage = {
 	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	/** See `PromptOptions.typedRequest`. */
+	typedRequest?: string;
 };
 
 /**
@@ -149,6 +151,8 @@ export type SubmittedUserInput = {
 	followUps?: PromptFollowUp[];
 	/** An extension wrote the text (a loop prompt, plan feedback). See `PromptOptions.fromExtension`. */
 	fromExtension?: boolean;
+	/** What of the text the user typed, when a command wrote the rest. See `PromptOptions.typedRequest`. */
+	typedRequest?: string;
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
 	cancelled: boolean;
@@ -879,7 +883,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; typedRequest?: string },
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -931,6 +935,7 @@ export interface InteractiveModeContext {
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
 			fromExtension?: boolean;
+			typedRequest?: string;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
@@ -1223,6 +1228,7 @@ export interface InteractiveModeContext {
 		leafId: string,
 		sessionId: string,
 		images?: ImageContent[],
+		typedRequest?: string,
 	): Promise<void>;
 	handleOmfgCommand(complaint: string): Promise<void>;
 	hasActiveOmfg(): boolean;
@@ -1276,7 +1282,7 @@ export interface InteractiveModeContext {
 	/** True while `/guided-goal` is interviewing the user and no goal record exists yet. */
 	isGuidedGoalInterviewActive(): boolean;
 	handleLoopCommand(args?: string): Promise<string | undefined>;
-	setLoopPrompt(prompt: string): void;
+	setLoopPrompt(prompt: string, options?: Pick<SubmittedUserInput, "fromExtension" | "typedRequest">): void;
 	armLoopAutoSubmit(): void;
 	disableLoopMode(message?: string): void;
 	cancelGoalContinuation(): void;

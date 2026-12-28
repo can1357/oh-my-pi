@@ -405,7 +405,7 @@ function redactShareMessage(
 			return {
 				...message,
 				providerPayload: undefined,
-				// Its words are in the content too, redacted there.
+				// Only the tool guard reads it; the shared view shows the content.
 				typedRequest: undefined,
 				content: redactShareContent(o, message.content, sharedRegexSecretValues),
 			} as AgentMessage;

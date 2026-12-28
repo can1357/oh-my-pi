@@ -1780,8 +1780,8 @@ export interface UserMessage {
 	/** Text an extension sent: no proof the user asked for it. Never sent to the provider. */
 	fromExtension?: true;
 	/**
-	 * What the user typed into the slash command that built this message (`/ratchet`, `/guided-goal`); the rest of the
-	 * content is omp's template. Never sent to the provider.
+	 * What the user typed when a slash command or prompt template built this message (`/review`, an MCP prompt); omp, a
+	 * repository or a server wrote the rest of the content. Never sent to the provider.
 	 */
 	typedRequest?: string;
 	/** True when the provider delivered this steer into the response it was streaming (`response.steer`). Display-only; never sent. */

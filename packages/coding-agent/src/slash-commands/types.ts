@@ -53,15 +53,20 @@ export interface ParsedSlashCommand {
 	text: string;
 }
 
+/** The new user input a command hands on; `typedRequest` is what of it the user typed, where the command wrote the rest. */
+export interface SlashCommandPrompt {
+	prompt: string;
+	typedRequest?: string;
+}
+
 /**
  * Result returned by a slash-command handler: `undefined` (or a plain `return`) and
- * `{ consumed: true }` mean handled; `{ prompt }` passes `prompt` on as the new user input;
- * `typedRequest` is what of it the user typed, where the rest is omp's template.
+ * `{ consumed: true }` mean handled; `{ prompt }` passes `prompt` on as the new user input.
  */
 export type SlashCommandResult =
 	| undefined
 	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
-	| { prompt: string; typedRequest?: string };
+	| SlashCommandPrompt;
 
 /** Runtime for text/ACP-mode handlers; implementations MUST NOT depend on TUI-only state. */
 export interface SlashCommandRuntime {
@@ -174,4 +179,4 @@ export type SlashCommandHostFeature = "plan" | "loop" | "goal";
 export type AcpBuiltinSlashCommandResult =
 	| false
 	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
-	| { prompt: string; typedRequest?: string };
+	| SlashCommandPrompt;

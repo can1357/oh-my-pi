@@ -452,8 +452,9 @@ export class BtwController {
 		this.#bumpCard(request.record.id);
 		try {
 			await this.flush();
-			const { question, sessionId, images } = request;
-			await this.ctx.handleBtwBranch(question, completed.assistantMessage, leafId, sessionId, images);
+			const { question, sessionId, images, record } = request;
+			// A titled topic's question is a command's template: the user typed only the title.
+			await this.ctx.handleBtwBranch(question, completed.assistantMessage, leafId, sessionId, images, record.title);
 			return true;
 		} catch (error) {
 			return this.#error(`Cannot branch /btw: ${toError(error).message}`);

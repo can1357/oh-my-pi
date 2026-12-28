@@ -881,8 +881,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	loopModeEnabled = false;
 	loopModePaused = false;
 	loopPrompt: string | undefined = undefined;
-	/** Whether an extension wrote {@link loopPrompt}. */
-	#loopPromptFromExtension = false;
+	/** Who wrote {@link loopPrompt}: an extension, or a command around the words the user typed. */
+	#loopPromptSource: Pick<SubmittedUserInput, "fromExtension" | "typedRequest"> = {};
 	loopLimit: LoopLimitRuntime | undefined = undefined;
 	loopCondition: LoopConditionConfig | undefined = undefined;
 	/** Last state reported through `mode_changed`; starts inactive so a restored session's modes are reported too. */
@@ -3199,7 +3199,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#deferLoopAutoSubmit(() => this.#submitLoopPromptWhenReady(prompt));
 			return;
 		}
-		this.onInputCallback(this.startPendingSubmission({ text: prompt, fromExtension: this.#loopPromptFromExtension }));
+		this.onInputCallback(this.startPendingSubmission({ text: prompt, ...this.#loopPromptSource }));
 	}
 
 	/** One loop iteration; while it runs, idle maintenance treats the loop's next turn as scheduled. */
@@ -3317,12 +3317,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	setLoopPrompt(prompt: string, options?: { fromExtension?: boolean }): void {
+	setLoopPrompt(prompt: string, options: Pick<SubmittedUserInput, "fromExtension" | "typedRequest"> = {}): void {
 		if (!this.loopModeEnabled) return;
 		// A manual submit supersedes the pending gate, which was checking the previous iteration.
 		this.#abortLoopCondition();
 		this.loopPrompt = prompt;
-		this.#loopPromptFromExtension = options?.fromExtension === true;
+		this.#loopPromptSource = options;
 		this.loopModePaused = false;
 		this.#syncLoopModeStatus();
 	}
@@ -3703,6 +3703,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
 			fromExtension?: boolean;
+			typedRequest?: string;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput {
@@ -3718,6 +3719,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			streamingBehavior: input.streamingBehavior,
 			followUps: input.followUps,
 			...(input.fromExtension && { fromExtension: true }),
+			...(input.typedRequest !== undefined && { typedRequest: input.typedRequest }),
 			cancelled: false,
 			started: false,
 		};
@@ -8398,9 +8400,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		leafId: string,
 		sessionId: string,
 		images?: ImageContent[],
+		typedRequest?: string,
 	): Promise<void> {
 		try {
-			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
+			const result = await this.session.branchFromBtw(
+				question,
+				assistantMessage,
+				leafId,
+				sessionId,
+				images,
+				typedRequest,
+			);
 			if (result.cancelled) return;
 			await this.#disposeSideRequests();
 			await this.renderInitialMessages({ clearTerminalHistory: true });

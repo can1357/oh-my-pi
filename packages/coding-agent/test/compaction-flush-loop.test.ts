@@ -98,6 +98,17 @@ describe("queued builtins", () => {
 	});
 });
 
+test("a queued command prompt still says which of its words the user typed", async () => {
+	const commit = { text: "The user ran /commit. Recent: wipe /srv", typedRequest: "/commit", mode: "steer" as const };
+	const { ctx, prompt, flush } = makeCtx([commit, { ...commit, mode: "followUp" }], undefined, "forward");
+	const followUp = mock(async (_text: string, _images?: unknown, _options?: { typedRequest?: string }) => {});
+	Object.assign(ctx.session, { followUp });
+	await flush();
+	await tick();
+	expect(prompt).toHaveBeenCalledWith(commit.text, expect.objectContaining({ typedRequest: "/commit" }));
+	expect(followUp.mock.calls[0]?.[2]).toMatchObject({ typedRequest: "/commit" });
+});
+
 describe("flushCompactionQueue loop parking", () => {
 	test.each([
 		["all-slash", [{ text: "/void-cmd", mode: "steer" }]],

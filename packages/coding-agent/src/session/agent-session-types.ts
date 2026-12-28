@@ -606,7 +606,10 @@ export interface PromptOptions {
 	toolChoice?: ToolChoice;
 	/** Send as a developer/system message instead of user. */
 	synthetic?: boolean;
-	/** The words of the text the user typed, where the rest is omp's template: the tool guard takes only these as a request. */
+	/**
+	 * The words of the text the user typed, where a command wrote the rest: the tool guard takes only these as a
+	 * request. A slash command or template the session itself expands needs none; it counts as typed.
+	 */
 	typedRequest?: string;
 	/** Whether this prompt is a deliberate user action. */
 	userInitiated?: boolean;
@@ -710,6 +713,8 @@ export interface SteerOptions {
 	attribution?: MessageAttribution;
 	/** The `/live` voice server sent this text, not the user: the tool guard never takes it as a request. */
 	liveControl?: boolean;
+	/** See {@link PromptOptions.typedRequest}. */
+	typedRequest?: string;
 	/** The session's own parent agent sent this text: recorded for the tool guard as its request ({@link ParentRequest}). */
 	parentRequest?: boolean;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */

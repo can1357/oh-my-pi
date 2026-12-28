@@ -14,12 +14,12 @@ const sessions = useSessionHarness();
 describe("/force slash command", () => {
 	it.each([
 		["/force:write", true],
-		["/force:write fix the tests", "fix the tests"],
+		["/force:write fix the tests", { prompt: "fix the tests" }],
 		["/force write", true],
-		["/force write fix the tests", "fix the tests"],
+		["/force write fix the tests", { prompt: "fix the tests" }],
 	])("forces the next turn's tool for %j and returns the remaining prompt", async (input, result) => {
 		const h = harness();
-		expect(await h.run(input)).toBe(result);
+		expect(await h.run(input)).toEqual(result);
 		expect(h.setForcedToolChoice).toHaveBeenCalledWith("write");
 		expect(h.showStatus).toHaveBeenCalledWith("Next turn forced to use write.");
 		expect(h.showError).not.toHaveBeenCalled();

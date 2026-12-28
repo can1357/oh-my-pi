@@ -11878,15 +11878,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Expand `text` — typed as `richText` describes, or a command's rewrite of it — keeping the atoms
 	 * the user chose explicitly: they are masked so the expansion cannot mangle or re-resolve them.
-	 * Text that `expand` leaves as typed keeps its whole document.
+	 * Text that `expand` leaves as typed keeps its whole document. `typedRequest` is `typed` when `expand`
+	 * replaced the text: a repository or plugin may have written the rest.
 	 */
 	#expandKeepingAtoms(
 		text: string,
 		typed: string,
 		richText: readonly RichTextPart[] | undefined,
 		expand: (text: string) => string,
-	): { text: string; richText: readonly RichTextPart[] | undefined } {
-		if (richText === undefined) return { text: expand(text), richText: undefined };
+	): { text: string; richText: readonly RichTextPart[] | undefined; typedRequest?: string } {
+		if (richText === undefined) {
+			const expanded = expand(text);
+			return { text: expanded, richText: undefined, typedRequest: expanded === text ? undefined : typed };
+		}
 		// Commands and templates only expand `/…` text; a typed prompt has nothing to rewrite.
 		if (text === typed && !text.startsWith("/")) return { text, richText };
 		// The command name stays visible to the expander; only its arguments are masked.
@@ -11895,9 +11899,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const input = masked?.text ?? text;
 		const expanded = expand(input);
 		if (expanded === input && text === typed) return { text, richText };
-		if (!masked) return { text: expanded, richText: undefined };
+		const typedRequest = expanded === input ? undefined : typed;
+		if (!masked) return { text: expanded, richText: undefined, typedRequest };
 		const parts = unmaskAtoms(expanded, masked.atoms);
-		return { text: richTextToLlmText(parts), richText: parts };
+		return { text: richTextToLlmText(parts), richText: parts, typedRequest };
 	}
 
 	async #prepareUserInput(
@@ -11983,6 +11988,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return false;
 		}
 
+		// What of the prompt the user typed, once a command or template wrote the rest of it. A synthetic
+		// prompt is omp's own: only its caller can say that some of its words are the user's.
+		let commandRequest: string | undefined;
+
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
@@ -11998,11 +12007,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Try custom commands (TypeScript slash commands)
 				const customResult = await this.#tryExecuteCustomCommand(text);
 				if (customResult !== null) {
-					if (customResult === "") {
+					if (customResult.prompt === "") {
 						followUps?.release();
 						return false;
 					}
-					text = customResult;
+					text = customResult.prompt;
+					commandRequest = [typedText, ...customResult.typed].join("\n");
 				}
 			}
 		}
@@ -12019,6 +12029,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return expandPromptTemplate(command, [...this.#promptTemplates]);
 			},
 		);
+		const typedRequest =
+			options?.typedRequest ?? (options?.synthetic ? undefined : (commandRequest ?? expanded.typedRequest));
 		const preflightGeneration = this.#promptGeneration;
 		const input = await this.#prepareUserInput(
 			expanded.text,
@@ -12077,7 +12089,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
 				fromExtension: options?.fromExtension,
-				typedRequest: options?.typedRequest,
+				typedRequest,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -12160,7 +12172,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
 				fromExtension: options?.fromExtension,
-				typedRequest: options?.typedRequest,
+				typedRequest,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -12181,7 +12193,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				now: true,
 			});
 		}
-		const typedRequest = this.#providerBoundary.obfuscateText(options?.typedRequest);
+		const maskedRequest = this.#providerBoundary.obfuscateText(typedRequest);
 		const message = options?.synthetic
 			? {
 					role: "developer" as const,
@@ -12189,14 +12201,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					attribution: promptAttribution,
 					timestamp: submittedAt,
 					synthetic: true,
-					...(typedRequest && { typedRequest }),
+					...(maskedRequest && { typedRequest: maskedRequest }),
 					userInitiated: options?.userInitiated === true ? true : undefined,
 				}
 			: {
 					role: "user" as const,
 					content: userContent,
 					...(input.richText && { richText: input.richText }),
-					...(typedRequest !== undefined && { typedRequest }),
+					...(maskedRequest !== undefined && { typedRequest: maskedRequest }),
 					...(options?.fromExtension && { fromExtension: true as const }),
 					attribution: promptAttribution,
 					timestamp: submittedAt,
@@ -13280,10 +13292,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Try to execute a custom command. Returns the prompt string if found, null otherwise.
-	 * If the command returns void, returns empty string to indicate it was handled.
+	 * Try to execute a custom command. Returns its prompt if found, null otherwise.
+	 * If the command returns void, the prompt is empty to indicate it was handled.
+	 * `typed` is what the user wrote in the dialogs of one of omp's own commands.
 	 */
-	async #tryExecuteCustomCommand(text: string): Promise<string | null> {
+	async #tryExecuteCustomCommand(text: string): Promise<{ prompt: string; typed: readonly string[] } | null> {
 		if (this.#customCommands.length === 0 && this.#mcpPromptCommands.length === 0) return null;
 
 		// Parse command name and args
@@ -13301,10 +13314,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const baseCtx = this.#createCommandContext();
 		const controller = new AbortController();
 		this.#commandAbortControllers.add(controller);
+		const typed: string[] = [];
 		const ctx = {
 			...baseCtx,
 			hasQueuedMessages: baseCtx.hasPendingMessages,
 			signal: controller.signal,
+			// Only omp's own commands: a project's command could pass off any text as the user's.
+			...(loaded.source === "bundled" && { userTyped: (words: string) => void typed.push(words) }),
 		} as unknown as CustomCommandContext;
 
 		try {
@@ -13314,13 +13330,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const result = await withActiveSettings(this.settings, () => loaded.command.execute(args, ctx, argsString));
 			// If result is a string, it's a prompt to send to LLM
 			// If void/undefined, command handled everything
-			return result ?? "";
+			return { prompt: result ?? "", typed };
 		} catch (err) {
 			// The command's own abort ends it without an error; anything else it throws is still reported.
 			const aborted =
 				controller.signal.aborted &&
 				(err === controller.signal.reason || (err instanceof Error && err.name === "AbortError"));
-			if (aborted) return "";
+			if (aborted) return { prompt: "", typed };
 			// Emit error via extension runner
 			if (this.#extensionRunner) {
 				this.#extensionRunner.emitError({
@@ -13332,7 +13348,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const message = err instanceof Error ? err.message : String(err);
 				logger.error("Custom command failed", { commandName, error: message });
 			}
-			return ""; // Command was handled (with error)
+			return { prompt: "", typed }; // Command was handled (with error)
 		} finally {
 			this.#commandAbortControllers.delete(controller);
 		}
@@ -13356,13 +13372,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
 			liveControl: options?.liveControl,
+			typedRequest: options?.typedRequest ?? expanded.typedRequest,
 			richText: expanded.richText,
 			audios: options?.audios,
 			rawText: text,
 			onPromptQueued: queued => {
 				if (options?.parentRequest) {
+					// What the parent wrote, not the template it named.
 					const request: ParentRequest = {
-						text: this.#providerBoundary.obfuscateText(expanded.text) ?? expanded.text,
+						text: this.#providerBoundary.obfuscateText(text) ?? text,
 						timestamp: submittedAt,
 					};
 					this.sessionManager.appendCustomEntry(PARENT_REQUEST_ENTRY, request);
@@ -13433,6 +13451,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: submittedAt,
 				attribution: options?.attribution,
 				liveControl: options?.liveControl,
+				typedRequest: options?.typedRequest ?? expanded.typedRequest,
 				richText: expanded.richText,
 				audios: options?.audios,
 				rawText: text,
@@ -13547,8 +13566,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		const mode = options?.queue === "followUp" ? "followUp" : "steer";
-		return await this.#queueUserMessage(expandPromptTemplate(text, [...this.#promptTemplates]), images, mode, {
+		const expanded = this.#expandKeepingAtoms(text, text, undefined, value =>
+			expandPromptTemplate(value, [...this.#promptTemplates]),
+		);
+		return await this.#queueUserMessage(expanded.text, images, mode, {
 			timestamp: Date.now(),
+			typedRequest: expanded.typedRequest,
 			rawText: text,
 			requireActiveRun: true,
 			skipIdleDrain: true,
@@ -13707,11 +13730,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (mode === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			const records: AgentMessage[] = [...prependMessages, ...attachmentSourceNotices];
+			const typedRequest = this.#providerBoundary.obfuscateText(options?.typedRequest);
 			const userMessage: AgentMessage = {
 				role: "user",
 				content,
 				...(richText && { richText }),
 				...(options?.fromExtension && { fromExtension: true as const }),
+				...(typedRequest !== undefined && { typedRequest }),
 				attribution,
 				timestamp: timestamp ?? Date.now(),
 			};
@@ -13816,6 +13841,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					timestamp,
 					item.rawText,
 					rich,
+					{ typedRequest: item.typedRequest },
 				);
 			}
 			this.#scheduleIdleQueueDrain();
@@ -13839,6 +13865,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return {
 				rawText: this.#providerBoundary.obfuscateText(text) ?? text,
 				modelText: input.model,
+				typedRequest: expanded.typedRequest,
 				richText: input.richText,
 				content: [{ type: "text", text: input.display }, ...(normalized ?? [])],
 				images,
@@ -19231,16 +19258,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Promotes a completed /btw answer from the explicitly authorized session and leaf. */
+	/**
+	 * Promotes a completed /btw answer from the explicitly authorized session and leaf. `typedRequest` is what the
+	 * user typed when a command's template wrote the question ({@link PromptOptions.typedRequest}).
+	 */
 	async branchFromBtw(
 		question: string,
 		assistantMessage: AssistantMessage,
 		leafId: string,
 		sessionId: string,
 		images?: ImageContent[],
+		typedRequest?: string,
 	): Promise<{ cancelled: boolean; sessionFile: string | undefined }> {
 		const queued = this.#enterSessionTransition(() =>
-			this.branchFromBtw(question, assistantMessage, leafId, sessionId, images),
+			this.branchFromBtw(question, assistantMessage, leafId, sessionId, images, typedRequest),
 		);
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
@@ -19322,9 +19353,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#clearSessionScopedToolState();
 
 			this.#rehydrateCheckpointRewindState();
+			const maskedRequest = this.#providerBoundary.obfuscateText(typedRequest);
 			this.sessionManager.appendMessage({
 				role: "user",
 				content: [{ type: "text", text: question }, ...(promotedImages ?? [])],
+				...(maskedRequest !== undefined && { typedRequest: maskedRequest }),
 				attribution: "user",
 				timestamp: Date.now(),
 			});

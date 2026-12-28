@@ -814,6 +814,22 @@ describe("BtwController", () => {
 		});
 	});
 
+	it("branches a side command with the typed command beside the template it asked", async () => {
+		const ctx = makeCtx(fakeSession(answering("Status answer")));
+		const controller = track(new BtwController(ctx));
+		await controller.start("Sitrep template: list milestones.", undefined, "/sitrep");
+		await drain();
+		expect(await controller.handleBranch()).toBe(true);
+		expect(ctx.handleBtwBranch).toHaveBeenCalledWith(
+			"Sitrep template: list milestones.",
+			expect.anything(),
+			"leaf-1",
+			"session-1",
+			undefined,
+			"/sitrep",
+		);
+	});
+
 	it("keeps rendering a focused answer after returning to main, parking follow-ups until re-focus", async () => {
 		const { pending, turn } = held();
 		const ctx = focus(makeCtx(fakeSession(answering())), focusedSession(turn));
@@ -903,6 +919,7 @@ describe("BtwController", () => {
 			"leaf-1",
 			"session-1",
 			[screenshot],
+			undefined,
 		);
 	});
 

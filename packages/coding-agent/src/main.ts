@@ -508,6 +508,7 @@ export async function submitInteractiveInput(
 					streamingBehavior,
 					followUps: input.followUps,
 					...(input.fromExtension && { fromExtension: true }),
+					...(input.typedRequest !== undefined && { typedRequest: input.typedRequest }),
 				});
 			} catch (error: unknown) {
 				mode.showError(unknownErrorMessage(error));

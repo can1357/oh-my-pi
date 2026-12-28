@@ -640,8 +640,8 @@ interface GuardRequest {
 }
 
 /**
- * What the user typed of a command's kickoff (`/ratchet`), whose other text is omp's template: empty when they typed
- * nothing, undefined for any other message.
+ * What the sender typed of a message a command or template built (`/review`, an MCP prompt, `/ratchet`), whose other
+ * text omp, a repository or a server wrote: empty when they typed nothing, undefined for any other message.
  */
 function typedRequest(message: AgentMessage): string | undefined {
 	return message.role === "user" || message.role === "developer" ? message.typedRequest : undefined;
@@ -652,7 +652,9 @@ function userRequest(message: AgentMessage): GuardRequest | undefined {
 	if (isInjected(message)) return undefined;
 	const typed = typedRequest(message);
 	if (typed !== undefined) {
-		return typed ? { timestamp: message.timestamp, text: mask => mask(typed) } : undefined;
+		// A parent agent may name a template too; its words are the assignment's, not the user's.
+		if (!typed || (userRole(message) && message.attribution !== "user")) return undefined;
+		return { timestamp: message.timestamp, text: mask => mask(typed) };
 	}
 	if (!(operatorTitleText(message) ?? btwSteerRequest(message))) return undefined;
 	return {
@@ -671,8 +673,8 @@ function userRequest(message: AgentMessage): GuardRequest | undefined {
 }
 
 /**
- * What the session asked for, oldest first: the user's own messages, the words typed into a command that sends a
- * kickoff and the /btw steers the user sent; in a session with none (a subagent), the assignment and step prompts its
+ * What the session asked for, oldest first: the user's own messages, the words typed into a command that builds a
+ * prompt and the /btw steers the user sent; in a session with none (a subagent), the assignment and step prompts its
  * parent sent, and `parentRequests`, the harness's records of the parent's later messages. Harness-injected messages
  * never count, nor steers sent into a subagent's run: its request budget notice is one, and an extension can shape a
  * message like a parent's.
@@ -684,10 +686,15 @@ function sessionRequests(
 	const own = messages.flatMap(message => userRequest(message) ?? []);
 	if (own.length > 0) return own;
 	const assigned = messages.flatMap((message): GuardRequest[] => {
-		if (!userRole(message) || isInjected(message) || message.steering || typedRequest(message) !== undefined)
-			return [];
-		if (!textFromContent(message.content)) return [];
-		return [{ timestamp: message.timestamp, text: mask => maskedText(message.content, mask) }];
+		if (!userRole(message) || isInjected(message) || message.steering) return [];
+		const typed = typedRequest(message);
+		if (!(typed ?? textFromContent(message.content))) return [];
+		return [
+			{
+				timestamp: message.timestamp,
+				text: mask => (typed === undefined ? maskedText(message.content, mask) : mask(typed)),
+			},
+		];
 	});
 	const later = parentRequests.map(({ text, timestamp }) => ({ timestamp, text: (mask: Mask) => mask(text) }));
 	return [...assigned, ...later].sort((a, b) => a.timestamp - b.timestamp);

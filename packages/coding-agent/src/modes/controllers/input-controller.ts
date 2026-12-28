@@ -49,6 +49,7 @@ import {
 	executeBuiltinSlashCommand,
 	executeInlineBuiltinSlashCommand,
 	lookupBuiltinSlashCommand,
+	type SlashCommandPrompt,
 } from "../../slash-commands/builtin-registry";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
@@ -670,11 +671,19 @@ export class InputController {
 		onForwarded: (forwarded: boolean) => void,
 		onError?: () => void,
 		audios?: AudioContent[],
+		typedRequest?: string,
 	): Promise<void> {
 		try {
 			const forwarded = await this.ctx.withLocalSubmission(
 				text,
-				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, audios, richText }),
+				() =>
+					this.ctx.session.prompt(text, {
+						streamingBehavior: "steer",
+						images,
+						audios,
+						richText,
+						...(typedRequest !== undefined && { typedRequest }),
+					}),
 				{ imageCount: images?.length ?? 0, richText },
 			);
 			onForwarded(forwarded);
@@ -685,12 +694,16 @@ export class InputController {
 	}
 
 	/**
-	 * Records a handled builtin slash command in history. Returns the prompt text to continue
+	 * Records a handled builtin slash command in history. Returns the prompt to continue
 	 * with (the input itself when unhandled, the remainder a command returned), or `undefined`
 	 * when the command consumed the input.
 	 */
-	#settleSlashCommand(text: string, result: string | boolean, richText?: readonly RichTextPart[]): string | undefined {
-		if (result === false) return text;
+	#settleSlashCommand(
+		text: string,
+		result: SlashCommandPrompt | boolean,
+		richText?: readonly RichTextPart[],
+	): SlashCommandPrompt | undefined {
+		if (result === false) return { prompt: text };
 		if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text, richText);
 		return result === true ? undefined : result;
 	}
@@ -1917,10 +1930,11 @@ export class InputController {
 			if (bareSlashCommand) text = bareSlashCommand.command;
 
 			// Handle built-in slash commands
+			let typedRequest: string | undefined;
 			if (text) {
 				this.#recordSlashCommandUsage(text);
 				const input = { richText, images: inputImages, imageLinks: inputImageLinks };
-				let slashResult: string | boolean;
+				let slashResult: SlashCommandPrompt | boolean;
 				try {
 					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
 				} catch (error) {
@@ -1933,15 +1947,16 @@ export class InputController {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 					return;
 				}
-				// A returned string is the remaining prompt; history keeps the original
+				// A returned prompt is what remains to send; history keeps the original
 				// slash command so Up Arrow recalls "/loop 10 fix bug", not "fix bug".
 				const remaining = this.#settleSlashCommand(text, slashResult, richText);
 				if (remaining === undefined) return;
-				if (remaining !== text) {
-					richText = text.endsWith(remaining)
-						? stripDraftPrefix(richText, text.length - remaining.length)
+				if (remaining.prompt !== text) {
+					richText = text.endsWith(remaining.prompt)
+						? stripDraftPrefix(richText, text.length - remaining.prompt.length)
 						: undefined;
-					text = remaining;
+					text = remaining.prompt;
+					typedRequest = remaining.typedRequest;
 				}
 			}
 
@@ -2056,7 +2071,10 @@ export class InputController {
 			// Queue input during compaction
 			if (this.ctx.session.isCompacting) {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.ctx.queueCompactionMessage(text, "steer", images, { richText });
+				this.ctx.queueCompactionMessage(text, "steer", images, {
+					richText,
+					...(typedRequest !== undefined && { typedRequest }),
+				});
 				// An inline `/loop` body queued here arms the loop only when it is
 				// an actual model prompt. Skill/bash/python bodies never reach this
 				// branch, but an extension-command body would otherwise be retained
@@ -2140,6 +2158,7 @@ export class InputController {
 					},
 					undefined,
 					inputAudios,
+					typedRequest,
 				);
 				this.ctx.updatePendingMessagesDisplay();
 				return;
@@ -2152,7 +2171,8 @@ export class InputController {
 			// consume, rejection) park the loop at their own dispatch sites, so a
 			// failed body degrades to idle instead of looping errors.
 			if (this.#capturesLoopPrompt()) {
-				this.ctx.setLoopPrompt(text);
+				if (typedRequest === undefined) this.ctx.setLoopPrompt(text);
+				else this.ctx.setLoopPrompt(text, { typedRequest });
 			}
 			// First, move any pending bash components to chat
 			this.ctx.flushPendingExecRuns();
@@ -2167,7 +2187,15 @@ export class InputController {
 				// streaming-branch Enter (above) and keeps the message from throwing
 				// AgentBusyError on that race.
 				const submission = this.ctx.startPendingSubmission(
-					{ text, richText, images, imageLinks: inputImageLinks, audios: inputAudios, streamingBehavior: "steer" },
+					{
+						text,
+						richText,
+						images,
+						imageLinks: inputImageLinks,
+						audios: inputAudios,
+						streamingBehavior: "steer",
+						...(typedRequest !== undefined && { typedRequest }),
+					},
 					{ clearEditor: false },
 				);
 				this.ctx.onInputCallback(submission);
@@ -2193,6 +2221,7 @@ export class InputController {
 					},
 					parkLoop,
 					inputAudios,
+					typedRequest,
 				);
 				this.ctx.updatePendingMessagesDisplay();
 			}
@@ -2385,6 +2414,7 @@ export class InputController {
 			}
 			return;
 		}
+		let typedRequest: string | undefined;
 		if (text?.startsWith("/")) {
 			const input = { richText, images, imageLinks };
 			const result = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input }, "focused");
@@ -2395,10 +2425,10 @@ export class InputController {
 					return;
 				}
 				// A residual prompt (a command that expands to one) steers the focused agent.
-				if (typeof result === "string") {
-					richText = text.endsWith(result) ? stripDraftPrefix(richText, text.length - result.length) : undefined;
-					text = result;
-				}
+				const { prompt } = result;
+				richText = text.endsWith(prompt) ? stripDraftPrefix(richText, text.length - prompt.length) : undefined;
+				text = prompt;
+				typedRequest = result.typedRequest;
 			}
 		}
 		// Builtins keep precedence over side file commands, matching the main
@@ -2427,7 +2457,14 @@ export class InputController {
 			} else {
 				await this.ctx.withLocalSubmission(
 					text,
-					() => target.prompt(text, { streamingBehavior, images, richText, throwOnDrop: true }),
+					() =>
+						target.prompt(text, {
+							streamingBehavior,
+							images,
+							richText,
+							throwOnDrop: true,
+							...(typedRequest !== undefined && { typedRequest }),
+						}),
 					{
 						imageCount: images?.length ?? 0,
 						richText,
@@ -3068,6 +3105,7 @@ export class InputController {
 			return;
 		}
 
+		let typedRequest: string | undefined;
 		if (text) {
 			try {
 				const input = { richText, images, imageLinks };
@@ -3079,11 +3117,12 @@ export class InputController {
 				});
 				const remaining = this.#settleSlashCommand(text, slashResult, richText);
 				if (remaining === undefined) return;
-				if (remaining !== text) {
-					richText = text.endsWith(remaining)
-						? stripDraftPrefix(richText, text.length - remaining.length)
+				if (remaining.prompt !== text) {
+					richText = text.endsWith(remaining.prompt)
+						? stripDraftPrefix(richText, text.length - remaining.prompt.length)
 						: undefined;
-					text = remaining;
+					text = remaining.prompt;
+					typedRequest = remaining.typedRequest;
 				}
 			} catch (error) {
 				restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
@@ -3120,6 +3159,7 @@ export class InputController {
 							images,
 							audios,
 							richText,
+							...(typedRequest !== undefined && { typedRequest }),
 						});
 						admitted();
 						return pending;
@@ -3139,7 +3179,12 @@ export class InputController {
 			await this.ctx.withLocalSubmission(
 				text,
 				() => {
-					const pending = this.ctx.session.prompt(text, { images, audios, richText });
+					const pending = this.ctx.session.prompt(text, {
+						images,
+						audios,
+						richText,
+						...(typedRequest !== undefined && { typedRequest }),
+					});
 					admitted();
 					return pending;
 				},

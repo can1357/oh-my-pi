@@ -32,6 +32,7 @@ import { isSubagentCommand } from "./subagent-commands";
 import type {
 	BuiltinSlashCommand,
 	ParsedSlashCommand,
+	SlashCommandPrompt,
 	SlashCommandResult,
 	SlashCommandRuntime,
 	SlashCommandSpec,
@@ -194,14 +195,14 @@ export const BUILTIN_SLASH_COMMANDS_INTERNAL: ReadonlyArray<SlashCommandSpec> = 
  * Execute a builtin slash command in the interactive TUI.
  *
  * Returns `false` when no builtin matched. Returns `true` when a command
- * consumed the input entirely. Returns a `string` when the command was handled
- * but remaining text should be sent as a prompt.
+ * consumed the input entirely. Returns a prompt when the command was handled
+ * but remaining text should be sent to the model.
  */
 export async function executeBuiltinSlashCommand(
 	text: string,
 	runtime: BuiltinSlashCommandRuntime,
 	target: "main" | "focused" = "main",
-): Promise<string | boolean> {
+): Promise<SlashCommandPrompt | boolean> {
 	const parsed = parseSlashCommand(text);
 	return parsed ? dispatchBuiltinSlashCommand(parsed, runtime, target) : false;
 }
@@ -212,7 +213,7 @@ export function executeInlineBuiltinSlashCommand(
 	args: string,
 	ctx: InteractiveModeContext,
 	target: "main" | "focused",
-): Promise<string | boolean> {
+): Promise<SlashCommandPrompt | boolean> {
 	return dispatchBuiltinSlashCommand(
 		{ name, args, text: args ? `/${name} ${args}` : `/${name}` },
 		{ ctx, inline: true },
@@ -224,7 +225,7 @@ async function dispatchBuiltinSlashCommand(
 	parsed: ParsedSlashCommand,
 	runtime: BuiltinSlashCommandRuntime,
 	target: "main" | "focused",
-): Promise<string | boolean> {
+): Promise<SlashCommandPrompt | boolean> {
 	const command = BUILTIN_SLASH_COMMAND_LOOKUP.get(parsed.name);
 	if (!command) return false;
 	if (parsed.args.length > 0 && !command.allowArgs) return false;
@@ -289,8 +290,8 @@ function buildTuiSlashCommandRuntime(ctx: InteractiveModeContext, session: Agent
 	};
 }
 
-function promptOrConsumed(result: SlashCommandResult | void): string | true {
-	return result && "prompt" in result ? result.prompt : true;
+function promptOrConsumed(result: SlashCommandResult | void): SlashCommandPrompt | true {
+	return result && "prompt" in result ? result : true;
 }
 
 /** Look up a unified spec by name or alias. Used by the ACP dispatcher. */
@@ -298,4 +299,11 @@ export function lookupBuiltinSlashCommand(name: string): SlashCommandSpec | unde
 	return BUILTIN_SLASH_COMMAND_LOOKUP.get(name);
 }
 
-export type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime };
+export type {
+	ParsedSlashCommand,
+	SlashCommandPrompt,
+	SlashCommandResult,
+	SlashCommandRuntime,
+	SlashCommandSpec,
+	TuiSlashCommandRuntime,
+};

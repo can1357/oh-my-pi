@@ -7,6 +7,8 @@ import type { PromptFollowUp } from "./agent-session-types";
 export interface PreparedFollowUp {
 	modelText: string;
 	rawText: string;
+	/** See `PromptOptions.typedRequest`. */
+	typedRequest?: string;
 	richText?: readonly RichTextPart[];
 	content: (TextContent | ImageContent)[];
 	images?: readonly ImageContent[];

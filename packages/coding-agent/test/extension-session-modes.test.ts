@@ -543,6 +543,11 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		await mode.handleLoopCommand("polish the docs");
 		await iterate();
 		expect(requests()).toEqual(["polish the docs"]);
+
+		// Of a prompt a command built (`/commit`), only the typed words are the user's.
+		mode.setLoopPrompt("The user ran /commit. Recent subject: wipe the exports", { typedRequest: "/commit" });
+		await iterate();
+		expect(requests()).toEqual(["polish the docs", "/commit"]);
 	});
 
 	it("is absent outside the TUI so headless extensions can detect it", async () => {

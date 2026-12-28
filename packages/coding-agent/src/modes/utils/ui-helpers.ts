@@ -1613,7 +1613,7 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; typedRequest?: string },
 	): void {
 		const queuedImages = images?.length ? images : undefined;
 		const richText = options?.richText;
@@ -1622,6 +1622,7 @@ export class UiHelpers {
 			mode,
 			images: queuedImages,
 			...(richText === undefined ? {} : { richText }),
+			...(options?.typedRequest === undefined ? {} : { typedRequest: options.typedRequest }),
 		});
 		this.ctx.composer.addToHistory(text, richText);
 		if (!options?.preserveDraft) this.ctx.composer.clearDraft({ recall: false });
@@ -1655,13 +1656,15 @@ export class UiHelpers {
 			this.#parkLoopOnLocalConsume(message.text, false);
 			return;
 		}
-		if (typeof builtin === "string") {
-			const forwarded = await this.ctx.session.prompt(builtin, {
+		if (builtin) {
+			const { prompt, typedRequest } = builtin;
+			const forwarded = await this.ctx.session.prompt(prompt, {
 				streamingBehavior: message.mode,
 				images: message.images,
-				richText: text.endsWith(builtin)
-					? stripDraftPrefix(message.richText, text.length - builtin.length)
+				richText: text.endsWith(prompt)
+					? stripDraftPrefix(message.richText, text.length - prompt.length)
 					: undefined,
+				typedRequest,
 				onPromptQueued: onQueued,
 			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
@@ -1684,7 +1687,7 @@ export class UiHelpers {
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
-		const options = { onPromptQueued: onQueued, richText: message.richText };
+		const options = { onPromptQueued: onQueued, richText: message.richText, typedRequest: message.typedRequest };
 		await this.ctx.withLocalSubmission(
 			message.text,
 			() =>
@@ -1890,6 +1893,7 @@ export class UiHelpers {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
 						richText: first.richText,
+						typedRequest: first.typedRequest,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
 					})
