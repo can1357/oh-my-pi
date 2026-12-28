@@ -605,10 +605,12 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDe
 	openedPaths(args: unknown): readonly string[] | undefined {
 		const { action, program, file, cwd, arguments: request } = args as Partial<DebugParams>;
 		const names = typeof file === "string" ? [file] : [];
+		const resolved: string[] = [];
 		if (typeof program === "string") {
-			names.push(cwd ? resolveToCwd(program, resolveToCwd(cwd, this.session.cwd)) : program);
+			if (cwd) resolved.push(resolveToCwd(program, resolveToCwd(cwd, this.session.cwd)));
+			else names.push(program);
 		}
-		const opened = openedPaths(names, this.session);
+		const opened = openedPaths(names, this.session, { resolved });
 		if (action !== "custom_request" || !request) return opened;
 		const running = loadedSessions?.listSessions().map(session => session.cwd) ?? [];
 		return [...(opened ?? []), ...payloadPaths(request, [this.session.cwd, ...running])];

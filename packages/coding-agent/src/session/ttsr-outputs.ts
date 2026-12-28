@@ -8,7 +8,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
-import { isRecord, logger, pathIsWithinLexical, relativePathWithinNormalizedRoot } from "@oh-my-pi/pi-utils";
+import {
+	isRecord,
+	logger,
+	pathIsWithinLexical,
+	relativePathWithinNormalizedRoot,
+	stripWindowsExtendedLengthPathPrefix,
+} from "@oh-my-pi/pi-utils";
 import type { TtsrMatchContext, TtsrOutput } from "../export/ttsr";
 import type { NameLookup } from "../export/ttsr-scope";
 import { InternalUrlRouter } from "../internal-urls";
@@ -21,7 +27,7 @@ export type TtsrTool = Pick<
 	AgentTool,
 	"name" | "customWireName" | "matcherPaths" | "matcherDigest" | "matcherEntries" | "matcherSections"
 > & {
-	/** Every path the call could open, for gates only: it looks at the disk. */
+	/** Every path the call could open, for gates only: it looks at the disk. An absolute one is where a file is. */
 	openedPaths?(args: unknown): readonly string[] | undefined;
 	/** The files the call opens in place of paths that do not exist, for gates only: none is looked for yet. */
 	nameLookups?(args: unknown, signal: AbortSignal): NameLookup[];
@@ -201,7 +207,7 @@ export class TtsrToolInspector {
 				...base,
 				filePaths: filePaths.length > 0 ? filePaths : [filePath],
 				languagePaths: this.#gate && this.#openedNames(filePath, followed),
-				unresolved: this.#unresolved([filePath]),
+				unresolved: this.#unresolved([filePath], followed),
 				streamKey: base.streamKey ? `${base.streamKey}#${filePath}` : undefined,
 			};
 			cache.byPath.set(filePath, context);
@@ -262,7 +268,7 @@ export class TtsrToolInspector {
 		const lookups = tool.nameLookups?.(args, signal) ?? [];
 		return lookups.map(lookup => ({
 			...lookup,
-			load: async () => (await lookup.load())?.flatMap(name => this.#normalizePathCandidates(name, true)),
+			load: async () => (await lookup.load())?.flatMap(name => this.#normalizePathCandidates(name, true, true)),
 		}));
 	}
 
@@ -292,8 +298,8 @@ export class TtsrToolInspector {
 				const followed = this.#gate && !spellingsOf(location, this.#gate.spellings).entries.includes(canonical);
 				entry = {
 					names: new Set(),
-					spellings: this.#normalizePathCandidates(location, followed),
-					languagePaths: paths.flatMap(name => this.#normalizePathCandidates(name)),
+					spellings: this.#normalizePathCandidates(location, followed, true),
+					languagePaths: paths.flatMap(name => this.#normalizePathCandidates(name, false, true)),
 				};
 				changed.set(location, entry);
 			}
@@ -302,7 +308,7 @@ export class TtsrToolInspector {
 			const inner = `${file}:${member}`;
 			if (member !== undefined && inner !== named) names.add(inner);
 			const opened = path.normalize(location).replaceAll("\\", "/");
-			if (![named, file].some(name => this.#normalizePathCandidates(name).includes(opened))) {
+			if (!this.#normalizePathCandidates(named).includes(opened) && !this.#foundNames(file).includes(opened)) {
 				// The tool reads the name as another path than `#openedNames` (`%2F` in a `file://` URL).
 				const below = path.relative(this.#cwd(), location);
 				names.add(below.startsWith("..") ? location : below);
@@ -322,7 +328,7 @@ export class TtsrToolInspector {
 		const resolved = renamed.map(({ names, spellings, languagePaths }) => {
 			const files = [...names];
 			const shown = files.map(file => `\`${sanitizeText?.(file) ?? file}\``).join(", ");
-			const written = files.flatMap(file => this.#normalizePathCandidates(file));
+			const written = files.flatMap(file => this.#foundNames(file));
 			return {
 				output: {
 					...output,
@@ -352,7 +358,7 @@ export class TtsrToolInspector {
 					content: section.text,
 					context: {
 						...this.perFileContext(context, section.path, !findsTargets(tool)),
-						...(section.paths && this.#namedPaths(section.paths)),
+						...(section.paths && this.#namedPaths(section.paths, false, true)),
 						partial: section.partial,
 					},
 					subject: `\`${toolCall.name}\` call on \`${section.path}\``,
@@ -433,7 +439,7 @@ export class TtsrToolInspector {
 	#callPaths(toolCall: ToolCall, tool: TtsrTool | undefined): NamedPaths {
 		const args = toolCall.arguments ?? {};
 		// `openedPaths` names the file a link leads to itself, unless the call moves the link.
-		const opened = this.#gate && this.#namedPaths(this.#callHook(tool, "openedPaths", args));
+		const opened = this.#gate && this.#namedPaths(this.#callHook(tool, "openedPaths", args), false, true);
 		// So does `findTargets`, unless the call removes the link; any other tool may open what a link leads to.
 		const followed = !findsTargets(tool);
 		return (
@@ -444,13 +450,14 @@ export class TtsrToolInspector {
 		);
 	}
 
-	#namedPaths(named: readonly string[] = [], followed = false): NamedPaths | undefined {
-		const filePaths = new Set(named.flatMap(filePath => this.#normalizePathCandidates(filePath, followed)));
+	/** `followed` and `resolved` as for {@link #openedNames}. */
+	#namedPaths(named: readonly string[] = [], followed = false, resolved = false): NamedPaths | undefined {
+		const filePaths = new Set(named.flatMap(filePath => this.#normalizePathCandidates(filePath, followed, resolved)));
 		if (filePaths.size === 0) return undefined;
 		return {
 			filePaths: Array.from(filePaths),
-			languagePaths: this.#gate && named.flatMap(filePath => this.#openedNames(filePath, followed)),
-			unresolved: this.#unresolved(named),
+			languagePaths: this.#gate && named.flatMap(filePath => this.#openedNames(filePath, followed, resolved)),
+			unresolved: this.#unresolved(named, followed, resolved),
 		};
 	}
 
@@ -473,15 +480,21 @@ export class TtsrToolInspector {
 
 	/**
 	 * The names globs match `rawPath` by: as the call spells it, and as the file it names, for a gate the one its tool
-	 * opens; `followed` as for {@link #openedNames}.
+	 * opens; `followed` and `resolved` as for {@link #openedNames}.
 	 */
-	#normalizePathCandidates(rawPath: string, followed = false): string[] {
+	#normalizePathCandidates(rawPath: string, followed = false, resolved = false): string[] {
 		const spelled = rawPath.trim().replaceAll("\\", "/");
 		if (spelled.length === 0) return [];
 		const candidates = new Set<string>([spelled]);
 		if (spelled.startsWith("./")) candidates.add(spelled.slice(2));
-		for (const name of this.#openedNames(rawPath, followed)) candidates.add(name);
+		for (const name of this.#openedNames(rawPath, followed, resolved)) candidates.add(name);
 		return Array.from(candidates);
+	}
+
+	/** The names of `file`, absolute or from the working directory, that was found on disk. */
+	#foundNames(file: string): string[] {
+		const location = path.isAbsolute(file) ? file : `${this.#cwd()}/${file}`;
+		return [file.replaceAll("\\", "/"), ...this.#openedNames(location, false, true)];
 	}
 
 	/**
@@ -489,15 +502,19 @@ export class TtsrToolInspector {
 	 * which the spelling can hide. A gate also learns where the tool found a local file, see {@link withTargets}, and
 	 * matches a file by each path the links of its directory and of the working directory give it. With `followed`, a
 	 * link that `rawPath` itself is also counts as the file it leads to, which comes first and so tells the language.
+	 *
+	 * With `resolved`, an absolute `rawPath` is where a file is and stays as it is: expanded like typed text, it would
+	 * name another file (a no-break space in a folder's name becomes a plain one).
 	 */
-	#openedNames(rawPath: string, followed = false): string[] {
-		const urls = this.#gate && InternalUrlRouter.instance().openedNames(rawPath, this.#gate.context);
+	#openedNames(rawPath: string, followed = false, resolved = false): string[] {
+		const urls = this.#urlNames(rawPath, resolved);
 		if (urls) return urls;
-		const absolutePath = this.#absolutePath(rawPath);
-		if (absolutePath === undefined) return [];
 		const cwd = this.#cwd();
-		const spellings = this.#gate && spellingsOf(absolutePath, this.#gate.spellings);
-		const files = (followed ? spellings?.paths : spellings?.entries) ?? [absolutePath];
+		const files = this.#absolutePaths(rawPath, followed, resolved).flatMap(file => {
+			const spellings = this.#gate && spellingsOf(file, this.#gate.spellings);
+			return (followed ? spellings?.paths : spellings?.entries) ?? [file];
+		});
+		if (files.length === 0) return [];
 		const roots = this.#gate ? spellingsOf(cwd, this.#gate.spellings).paths : [cwd];
 		const names = new Set<string>();
 		for (const file of files) {
@@ -515,21 +532,44 @@ export class TtsrToolInspector {
 	/**
 	 * Whether a gate cannot tell where one of `named` leads: a link loop, a directory that may not be searched, or on
 	 * Windows a path outside the working directory when either is on a network share, since a share can be a local
-	 * directory under another name.
+	 * directory under another name. `followed` and `resolved` as for {@link #openedNames}.
 	 */
-	#unresolved(named: readonly string[]): boolean | undefined {
+	#unresolved(named: readonly string[], followed = false, resolved = false): boolean | undefined {
 		if (!this.#gate) return undefined;
-		const { context, spellings } = this.#gate;
-		return named.some(name => {
-			if (InternalUrlRouter.instance().openedNames(name, context)) return false;
-			const file = this.#absolutePath(name);
-			if (file === undefined) return false;
+		const { spellings } = this.#gate;
+		const files = named.flatMap(name =>
+			this.#urlNames(name, resolved) ? [] : this.#absolutePaths(name, followed, resolved),
+		);
+		return files.some(file => {
 			const { paths, unresolved } = spellingsOf(file, spellings);
 			if (unresolved || process.platform !== "win32") return unresolved;
 			const roots = spellingsOf(this.#cwd(), spellings).paths;
 			if (![...paths, ...roots].some(name => name.startsWith("\\\\"))) return false;
 			return !paths.some(name => roots.some(root => pathIsWithinLexical(root, name)));
 		});
+	}
+
+	/** The names of the internal URL `rawPath`, for a gate; undefined when it is none. */
+	#urlNames(rawPath: string, resolved: boolean): string[] | undefined {
+		if (!this.#gate || (resolved && path.isAbsolute(rawPath))) return undefined;
+		return InternalUrlRouter.instance().openedNames(rawPath, this.#gate.context);
+	}
+
+	/**
+	 * The local files `rawPath` can name; `resolved` as for {@link #openedNames}. A tool from outside OMP, whose names a
+	 * gate has `followed`, may open the text as it is instead of expanding it as OMP's tools do, so both count.
+	 */
+	#absolutePaths(rawPath: string, followed: boolean, resolved: boolean): string[] {
+		if (resolved && path.isAbsolute(rawPath)) {
+			return [
+				process.platform === "win32" ? path.normalize(stripWindowsExtendedLengthPathPrefix(rawPath)) : rawPath,
+			];
+		}
+		const expanded = this.#absolutePath(rawPath);
+		if (expanded === undefined) return [];
+		if (!this.#gate || !followed) return [expanded];
+		const typed = path.isAbsolute(rawPath) ? rawPath : `${this.#cwd()}/${rawPath}`;
+		return Array.from(new Set([expanded, process.platform === "win32" ? path.normalize(typed) : typed]));
 	}
 
 	/**

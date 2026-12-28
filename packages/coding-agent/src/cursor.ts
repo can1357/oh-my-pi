@@ -77,7 +77,7 @@ import {
 	restrictedFolderReason,
 } from "./tools/approval";
 import { approvalTargetKey } from "./tools/approval-targets";
-import { getApprovalGrants } from "./tools/approval-cache";
+import { approvalCacheKeyForPath, getApprovalGrants } from "./tools/approval-cache";
 import { assertJudgedTarget, type TargetFindingTool } from "./tools/earlier-calls";
 import { openedPaths } from "./tools/opened-paths";
 import {
@@ -657,8 +657,12 @@ async function refuseByToolGuard(
 		touchedFiles: () => {
 			const cwd = options.getCwd?.() ?? options.cwd;
 			const settings = options.getToolContext?.()?.settings;
-			const key = approvalTargetKey(cwd, pathArg, settings && guardedCwdOf(settings, cwd));
-			return key === undefined ? undefined : [key];
+			try {
+				return [approvalCacheKeyForPath(location(), settings && guardedCwdOf(settings, cwd))];
+			} catch {
+				// The path names no file on disk, which the frame then reports.
+				return [];
+			}
 		},
 		findTargets: async () => {
 			let absolutePath: string;

@@ -10,7 +10,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import { isEnoent, isFsError, logger, prompt, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import { earlierCalls, type JudgeFiles, OBSERVED_BY } from "../tools/earlier-calls";
-import { openedPaths, payloadPaths } from "../tools/opened-paths";
+import { type NamedFiles, openedPaths, payloadPaths } from "../tools/opened-paths";
 import { findRepoRoot } from "../capability/fs";
 import lspDescription from "../prompts/tools/lsp.md" with { type: "text" };
 import type { ToolSession } from "../tools";
@@ -393,9 +393,16 @@ function payloadFiles(payload: string, cwd: string): string[] {
 	return payloadPaths(params, [cwd]);
 }
 
-/** The path `rename_file` moves `source` to: a bare name renames in place, so it stays next to the source. */
-function renameDestination(source: string, newName: string): string {
-	return /[\\/]/.test(newName) ? newName : path.join(path.dirname(source), newName);
+/**
+ * The absolute path `rename_file` moves the absolute `source` to: a bare name renames in place, so it stays next to the
+ * source, whose path is resolved already and is not expanded again.
+ */
+function renameDestination(source: string, newName: string, cwd: string): string {
+	return hasSeparator(newName) ? resolveToCwd(newName, cwd) : path.join(path.dirname(source), newName);
+}
+
+function hasSeparator(name: string): boolean {
+	return /[\\/]/.test(name);
 }
 
 export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Theme> {
@@ -427,7 +434,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 	/** The file or glob the call names, both ends of a `rename_file`, and the files in the payload of a `request`. */
 	openedPaths(args: unknown): readonly string[] | undefined {
 		const ends = this.#renameEnds(args);
-		if (ends) return openedPaths(ends, this.session, { moved: true });
+		if (ends) return this.#endPaths(ends);
 		const { action, file, payload } = args as Partial<LspParams>;
 		const names = typeof file === "string" && file !== "*" ? [file] : [];
 		const opened = openedPaths(names, this.session);
@@ -443,21 +450,35 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		const ends = this.#renameEnds(args);
 		if (!ends) return undefined;
 		const text = JSON.stringify(args);
-		return Array.from(Map.groupBy(ends, end => path.extname(end).toLowerCase()).values(), names => ({
-			path: names[0],
-			paths: openedPaths(names, this.session, { moved: true }),
+		const nameOf = ({ entries, resolved = [] }: NamedFiles) => entries[0] ?? resolved[0];
+		return Array.from(Map.groupBy(ends, end => path.extname(nameOf(end)).toLowerCase()).values(), same => ({
+			path: nameOf(same[0]),
+			paths: this.#endPaths(same),
 			text,
 			partial: true,
 		}));
 	}
 
+	#endPaths(ends: readonly NamedFiles[]): string[] | undefined {
+		const resolved = ends.flatMap(end => end.resolved ?? []);
+		return openedPaths(
+			ends.flatMap(end => end.entries),
+			this.session,
+			{ moved: true, resolved },
+		);
+	}
+
 	/** The source of a `rename_file` and the destination `execute` moves it to; undefined for another action. */
-	#renameEnds(args: unknown): string[] | undefined {
+	#renameEnds(args: unknown): NamedFiles[] | undefined {
 		const { action, file, new_name: newName } = args as Partial<LspParams>;
 		if (action !== "rename_file" || typeof file !== "string" || !file) return undefined;
-		// `execute` refuses to move an internal URL.
-		if (typeof newName !== "string" || isInternalUrlPath(file)) return [file];
-		return [file, renameDestination(resolveToCwd(file, this.session.cwd), newName)];
+		const source = { entries: [file] };
+		// `execute` refuses to move an internal URL, or anything to one.
+		if (typeof newName !== "string" || isInternalUrlPath(file)) return [source];
+		if (isInternalUrlPath(newName)) return [source, { entries: [newName] }];
+		const { cwd } = this.session;
+		const resolved = [renameDestination(resolveToCwd(file, cwd), newName, cwd)];
+		return [source, { entries: hasSeparator(newName) ? [newName] : [], resolved }];
 	}
 
 	readonly waitsFor = () => OBSERVED_BY.read;
@@ -866,7 +887,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			}
 
 			const source = resolveToCwd(file, this.session.cwd);
-			const dest = resolveToCwd(renameDestination(source, new_name), this.session.cwd);
+			const dest = renameDestination(source, new_name, this.session.cwd);
 
 			if (source === dest) {
 				return {

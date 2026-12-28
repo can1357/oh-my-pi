@@ -109,9 +109,9 @@ export class SecurityScanTool implements AgentTool<typeof securityScanSchema, Se
 		const names = include_paths.map(name => name.replaceAll("\\", "/")).concat(knowledge_base_paths);
 		const { cwd } = this.session;
 		const root = names.length > 0 ? (vcs.git(cwd)?.info().repoRoot ?? cwd) : cwd;
-		const files = names.map(name => path.resolve(root, name));
-		if (output_root) files.push(output_root);
-		return openedPaths(files, this.session);
+		// The scan opens these as they are; only `output_root` is expanded.
+		const resolved = names.map(name => path.resolve(root, name));
+		return openedPaths(output_root ? [output_root] : [], this.session, { resolved });
 	}
 
 	/** The scan starts without waiting. */

@@ -1572,6 +1572,28 @@ describe("TTSR gate rules", () => {
 			expect(await send("download", URI, { scope: ["tool:write(out.txt)"], globs: [URI] })).toEqual(refused);
 		});
 
+		it("[gate-219] orders a download by the file it writes, whose name can hold a no-break space", async () => {
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const touched: unknown[] = [];
+			const handlers = new CursorExecHandlers({
+				cwd,
+				tools: new Map(),
+				getToolContext: () => ({ settings }) as AgentToolContext,
+				runToolGuard: async ({ tool }) => {
+					touched.push((tool as unknown as { touchedFiles(args: unknown): unknown }).touchedFiles({}));
+					return "stop";
+				},
+				mcpResources: {
+					serverNames: () => ["files"],
+					getServerResources: async () => undefined,
+					readServerResource: async () => undefined,
+				},
+			});
+			const downloadPath = "a\u00A0b.txt";
+			await expect(handlers.readMcpResource({ server: "files", uri: URI, downloadPath })).rejects.toThrow("stop");
+			expect(touched).toEqual([[path.join(await fs.realpath(cwd), downloadPath)]]);
+		});
+
 		it.each(["read", "download"] as const)(
 			"[gate-203] runs a %s under a rule on another resource without a judge request",
 			async frame => {

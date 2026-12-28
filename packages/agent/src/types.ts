@@ -1287,7 +1287,8 @@ export interface AgentTool<
 	 * the call also writes text to that its arguments do not hold (the rest of a
 	 * moved file, say), so no prefilter can rule it out. `paths` are the names a
 	 * gate matches the section by instead of `path`; it does not follow a link
-	 * among them, since the call may move the link itself. Returns `undefined` (or
+	 * among them, since the call may move the link itself, and takes an absolute one
+	 * as where the file is, never expanded like typed text. Returns `undefined` (or
 	 * empty) when the whole payload is about one file and holds all it writes.
 	 */
 	matcherSections?: (

@@ -256,7 +256,8 @@ test("ttsFiles names the file every backend writes", async () => {
 			const file = String(written.mock.lastCall?.[0]);
 			written.mockRestore();
 			expect([output_path, result.isError ?? false]).toEqual([output_path, false]);
-			expect(ttsFiles({ output_path }, tempDir).map(name => resolveToCwd(name, tempDir))).toContain(file);
+			const { entries, resolved = [] } = ttsFiles({ output_path }, tempDir);
+			expect([...entries.map(name => resolveToCwd(name, tempDir)), ...resolved]).toContain(file);
 		}
 	}
 });

@@ -2347,6 +2347,26 @@ describe("lsp regressions", () => {
 		for (const fragment of text) expect(textResult(result)).toContain(fragment);
 	});
 
+	it.each([
+		["U+00A0", "\u00A0"],
+		["U+3000", "\u3000"],
+	])("rename_file with a bare name keeps the file in a folder whose path holds %s", async (_name, space) => {
+		const folder = `Mon${space}Projet`;
+		const parent = cwd;
+		cwd = path.join(parent, folder);
+		await Bun.write(path.join(cwd, "src", "old.ts"), "export const value = 42;\n");
+		const server = renameServer({ result: null });
+
+		expect(textResult(await renameFile("src/old.ts", "new.ts"))).toContain("Renamed");
+
+		expect(await fs.promises.readdir(path.join(cwd, "src"))).toEqual(["new.ts"]);
+		expect(await fs.promises.readdir(parent)).toEqual([folder]);
+		const file = (name: string) => fileToUri(path.join(cwd, "src", name));
+		expect(server.messages("workspace/willRenameFiles").map(message => message.params)).toEqual([
+			{ files: [{ oldUri: file("old.ts"), newUri: file("new.ts") }] },
+		]);
+	});
+
 	it("rename_file enumerates every file inside a directory rename", async () => {
 		const srcDir = path.join(cwd, "old");
 		const dstDir = path.join(cwd, "new");

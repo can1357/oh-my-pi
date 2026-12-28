@@ -24,6 +24,7 @@ import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "te
 import { journalCompletion } from "../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../session/role-models";
 import { saveImagesToTemp } from "../utils/image-temp";
+import type { NamedFiles } from "./opened-paths";
 import { resolveReadPath, specialFileKind } from "./path-utils";
 
 const IMAGE_TIMEOUT = 3 * 60 * 1000;
@@ -56,9 +57,9 @@ export const imageGenSchema = type({
 export type ImageGenParams = typeof imageGenSchema.infer;
 
 /** The files a call reads. */
-export function imageGenFiles(args: unknown): string[] {
+export function imageGenFiles(args: unknown): NamedFiles {
 	const { input = [] } = args as Partial<ImageGenParams>;
-	return input.flatMap(({ path }) => path ?? []);
+	return { entries: input.flatMap(({ path }) => path ?? []) };
 }
 
 interface ImageGenToolDetails {

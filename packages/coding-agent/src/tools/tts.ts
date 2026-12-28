@@ -25,6 +25,7 @@ import { DEFAULT_TTS_VOICE, TTS_LOCAL_VOICES } from "../tts/models";
 import { cfgTtsLocalSpeed, cfgTtsLocalVoice } from "../tts/settings";
 import { ttsClient } from "../tts/tts-client";
 import { encodeWav } from "../tts/wav";
+import type { NamedFiles } from "./opened-paths";
 import { formatPathRelativeToCwd, isInternalUrlPath, resolveToCwd } from "./path-utils";
 
 // Built-in voices per xAI Tier-1 docs (2026-05-16). xAI also accepts custom voice IDs,
@@ -55,13 +56,13 @@ const ttsSchema = type({
  * The files a call can write: the one it names, and its siblings in each codec, since the speech model that answers
  * decides which codec is written.
  */
-export function ttsFiles(args: unknown, cwd: string): string[] {
+export function ttsFiles(args: unknown, cwd: string): NamedFiles {
 	const { output_path: file } = args as Partial<typeof ttsSchema.infer>;
-	if (!file) return [];
+	if (!file) return { entries: [] };
 	// `execute` refuses to write an internal URL.
-	if (isInternalUrlPath(file)) return [file];
+	if (isInternalUrlPath(file)) return { entries: [file] };
 	const outputPath = resolveToCwd(file, cwd);
-	return [file, ...TTS_CODECS.map(codec => resolveCodecPath(outputPath, codec))];
+	return { entries: [file], resolved: TTS_CODECS.map(codec => resolveCodecPath(outputPath, codec)) };
 }
 
 type TtsResult = AgentToolResult<TtsToolDetails, typeof ttsSchema.infer>;
