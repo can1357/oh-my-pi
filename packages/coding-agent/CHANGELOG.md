@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- In the terminal, Ctrl+O on an approval prompt that already shows every detail (such as an edit's file name) expands the transcript's tool output, so a pending edit's diff preview grows, instead of toggling the prompt's details ([#22375](https://github.com/can1357/oh-my-pi/pull/22375) by [@itsvedantkumar](https://github.com/itsvedantkumar)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.

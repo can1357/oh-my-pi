@@ -4,12 +4,14 @@
  * rest as scrolling details, command segments tinted by whether a rule
  * allowed them), the choices (remember across sessions, per-grant scopes,
  * once, for the session, deny), and Deny/Approve buttons; `Details` swaps in
- * the full prompt when there is one. Drawn natively, the call is a small
- * terminal (the tool's icon and name as its title, the origin/reason as
- * comments, a `bash` command after a `$` as the transcript draws it, Show all
- * only where the full prompt holds more) and each choice shows once: Approve
- * Once and Deny are only the buttons (the highlighted one filled), the list
- * holds only the other scopes.
+ * the full prompt when there is one. When the prompt already shows every
+ * detail whole (nothing added, no row cut where the terminal painted it),
+ * the expand key stays the transcript's tool-output toggle. Drawn natively,
+ * the call is a small terminal (the tool's icon and name as its title, the
+ * origin/reason as comments, a `bash` command after a `$` as the transcript
+ * draws it, Show all only where the full prompt holds more) and each choice
+ * shows once: Approve Once and Deny are only the buttons (the highlighted one
+ * filled), the list holds only the other scopes.
  *
  * Enter and the approve keys are ignored for {@link APPROVE_ARM_MS} after the
  * prompt opens, so a key already in flight cannot answer it. With a draft
@@ -153,8 +155,14 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const summary = promptLines(props.prompt);
 	const title = summary[0] ?? "";
 	const full = options.fullPrompt === undefined ? undefined : promptLines(options.fullPrompt).slice(1);
+	const rows = summary.slice(1);
 	const grants = options.grants ?? [];
 	const expanded = signal(false);
+	// Ctrl+O reveals something when the full details add rows, or wrap a row the terminal cut where it last
+	// painted the box (a long command; unpainted, under the native renderer, any row may be cut). Otherwise
+	// (an edit's `File:` row that fits) it stays the transcript's, which grows the call's diff there (#11638).
+	const adds = full !== undefined && full.join("\n") !== rows.join("\n");
+	const clip: { cut?: boolean } = {};
 	const remember = signal(false);
 	const scroll = signal<ScrollRequest>({ by: "start", n: 0 });
 	const ids = [
@@ -228,10 +236,10 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		expanded.set(!untrack(expanded));
 		offset.set(0);
 	};
-	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
+	const details = (): string[] => (expanded() && full ? full : rows);
 	/** The header notes natively shown under the title (the same in the summary and the full prompt). */
 	const notes: string[] = [];
-	for (const line of summary.slice(1)) {
+	for (const line of rows) {
 		if (!HEADER_NOTE.test(line)) break;
 		notes.push(line);
 	}
@@ -242,8 +250,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	// What the shell command stands in for of the prompt: the rule each compound segment met.
 	const segments = shellCommand === undefined ? [] : (full ?? summary).filter(line => SEGMENT.test(line));
 	// Show all only where it shows more: the shell command is already whole.
-	const nativeExpandable =
-		shellCommand === undefined && full !== undefined && full.join("\n") !== summary.slice(1).join("\n");
+	const nativeExpandable = shellCommand === undefined && adds;
 	const rowLabel = (id: string): TspSpan[] => {
 		if (id !== "remember") return [{ t: labelOf(id) }];
 		const on = remember();
@@ -281,6 +288,8 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				draftHost: options.draft !== undefined,
 				strict,
 				expandable: full !== undefined,
+				adds,
+				clip,
 				expanded: expanded(),
 				offset: offset(),
 			})}
@@ -292,7 +301,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					return true;
 				}
 				if (matchesAnyKey(key, appToolsExpandKeys())) {
-					if (!full) return false;
+					if (!full || (!untrack(expanded) && !adds && clip.cut === false)) return false;
 					toggle();
 					return true;
 				}
