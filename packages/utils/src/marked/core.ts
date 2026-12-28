@@ -584,16 +584,44 @@ function matchEmphasis(rest: string, output: Token[], closers: InlineClosers): N
 	};
 }
 
+const BARE_URL_OPEN_PUNCTUATION = "（「『《〈【〔［｛“";
+const BARE_URL_CLOSE_PUNCTUATION = "）」』》〉】〕］｝”";
+const BARE_URL_SENTENCE_PUNCTUATION = "。，";
+
 function trimBareUrl(candidate: string): string {
 	// A URL runs to the next space, so in text without spaces between words (Korean, Japanese, Chinese) an unbalanced
-	// ")" closing the parentheses around the URL is followed by the next word: the URL ends at that ")".
+	// ")" or non-ASCII closer before the next word ends the URL. CJK sentence punctuation ends it as well.
 	let depth = 0;
+	let nonAsciiDepths: number[] | undefined;
 	let end = candidate.length;
 	for (let i = 0; i < end; i++) {
 		const char = candidate[i]!;
 		if (char === "(") depth++;
-		else if (char === ")" && depth > 0) depth--;
-		else if (char === ")" && i + 1 < end && candidate.charCodeAt(i + 1) > 0x7f) end = i;
+		else if (char === ")") {
+			if (depth > 0) depth--;
+			else if (i + 1 < end && candidate.charCodeAt(i + 1) > 0x7f) {
+				end = i;
+				break;
+			}
+		} else if (BARE_URL_SENTENCE_PUNCTUATION.includes(char)) {
+			end = i;
+			break;
+		} else {
+			const opener = BARE_URL_OPEN_PUNCTUATION.indexOf(char);
+			if (opener !== -1) {
+				nonAsciiDepths ??= [];
+				nonAsciiDepths[opener] = (nonAsciiDepths[opener] ?? 0) + 1;
+			} else {
+				const closer = BARE_URL_CLOSE_PUNCTUATION.indexOf(char);
+				if (closer !== -1) {
+					if (nonAsciiDepths?.[closer]) nonAsciiDepths[closer]--;
+					else {
+						end = i;
+						break;
+					}
+				}
+			}
+		}
 	}
 	candidate = candidate.slice(0, end);
 	end = candidate.length;

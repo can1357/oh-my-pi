@@ -127,6 +127,19 @@ describe("marked compatibility", () => {
 		expect(find(Lexer.lexInline(source), "link").map(t => t.href)).toEqual([href]);
 	});
 
+	// CJK prose wraps URLs in fullwidth/CJK quotes or follows them with sentence punctuation without a space.
+	test.each([
+		["（https://e.com/a）", "https://e.com/a"],
+		["（https://e.com/a）后面的文字", "https://e.com/a"],
+		["「https://e.com/a」", "https://e.com/a"],
+		["“https://e.com/a”", "https://e.com/a"],
+		["见：https://e.com/a。然后", "https://e.com/a"],
+		["见：https://e.com/a，然后", "https://e.com/a"],
+		["https://e.com/a（b）", "https://e.com/a（b）"],
+	])("bare URL in %j ends before non-ASCII punctuation", (source, href) => {
+		expect(find(Lexer.lexInline(source), "link").map(t => t.href)).toEqual([href]);
+	});
+
 	// The lexer asks for a hint at its own position after a rejected opener and must drop it, so the span after it
 	// stays text.
 	test("an inline extension's startFrom hint tokenizes like its start hint", () => {

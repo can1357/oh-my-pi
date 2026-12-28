@@ -152,7 +152,8 @@ const mathExtension: TokenizerAndRendererExtension = {
 };
 
 const AUTOLINK_SCHEME = /^(?:www\.|https?:\/\/|ftp:\/\/)/i;
-const AUTOLINK_BOUNDARY = /[\s*_~(]/;
+/** GFM boundaries, plus non-ASCII Unicode punctuation: CJK prose writes `：` directly before a URL. */
+const AUTOLINK_BOUNDARY = /[\s*_~(]|(?![\x00-\x7f])\p{P}/u;
 
 /** Escape sequences are terminal control, not Markdown: a pre-painted hyperlink's OSC 8 target stays opaque. */
 const ansiEscapeExtension: TokenizerAndRendererExtension = {
