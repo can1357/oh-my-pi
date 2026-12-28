@@ -167,24 +167,20 @@ describe("context categories without entries", () => {
 		expect(tokens("tool-output")).toBe(0);
 	});
 
-	it("reports the compaction threshold only while omp compacts on its own", () => {
-		const breakdownWith = (methodOrder: string[]) =>
-			computeSessionContextCategories(
-				sessionWith({
-					messages,
-					settings: Settings.isolated({
-						"compaction.enabled": true,
-						"compaction.thresholdTokens": 100_000,
-						"compaction.methodOrder": methodOrder,
-						"todo.enabled": false,
-					}),
+	it("reports whole tokens that add up to the window for a fractional threshold", () => {
+		const result = computeSessionContextCategories(
+			sessionWith({
+				messages,
+				settings: Settings.isolated({
+					"compaction.enabled": true,
+					"compaction.thresholdTokens": 100_000.5,
+					"todo.enabled": false,
 				}),
-			)!;
+			}),
+		)!;
 
-		expect(breakdownWith(["soft"])).toMatchObject({ thresholdTokens: 100_000, autoCompactBufferTokens: 100_000 });
-		const off = breakdownWith([]);
-		expect(off.thresholdTokens).toBeUndefined();
-		expect(off.autoCompactBufferTokens).toBe(0);
+		expect(result).toMatchObject({ thresholdTokens: 100_000, autoCompactBufferTokens: 100_000 });
+		expect(result.usedTokens + result.freeTokens + result.autoCompactBufferTokens).toBe(result.contextWindow);
 	});
 
 	it("reports nothing when the context window is unknown", () => {

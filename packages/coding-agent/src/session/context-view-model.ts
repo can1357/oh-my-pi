@@ -79,7 +79,7 @@ export interface ContextCategoryUsage {
 	readonly tokens: number;
 }
 
-/** What fills the context window, by the categories of the `/context` panel, without their entries. */
+/** What fills the context window, by the categories of the `/context` panel, without their entries. All counts are integers. */
 export interface ContextCategoryBreakdown extends Pick<
 	ContextBreakdown,
 	"contextWindow" | "usedTokens" | "autoCompactBufferTokens" | "freeTokens" | "thresholdTokens"

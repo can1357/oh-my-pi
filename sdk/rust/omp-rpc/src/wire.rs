@@ -3821,7 +3821,7 @@ pub struct ContextCategoryBreakdown {
 	pub context_window: i64,
 	#[serde(rename = "usedTokens")]
 	pub used_tokens: i64,
-	/// Tokens kept free above the automatic compaction threshold.
+	/// Tokens kept free above the configured compaction threshold.
 	#[serde(rename = "autoCompactBufferTokens")]
 	pub auto_compact_buffer_tokens: i64,
 	/// What is left of the window after the used tokens and the buffer.
@@ -3829,7 +3829,7 @@ pub struct ContextCategoryBreakdown {
 	pub free_tokens: i64,
 	/// Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`.
 	pub categories: Vec<ContextCategoryUsage>,
-	/// Where automatic compaction runs; absent when omp will not compact on its own.
+	/// The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model.
 	#[serde(rename = "thresholdTokens", default, skip_serializing_if = "Option::is_none")]
 	pub threshold_tokens: Option<i64>,
 }

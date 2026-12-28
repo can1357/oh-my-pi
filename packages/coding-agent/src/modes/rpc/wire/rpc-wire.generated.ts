@@ -860,13 +860,13 @@ export interface ContextCategoryUsage {
 export interface ContextCategoryBreakdown {
 	contextWindow: number;
 	usedTokens: number;
-	/** Tokens kept free above the automatic compaction threshold. */
+	/** Tokens kept free above the configured compaction threshold. */
 	autoCompactBufferTokens: number;
 	/** What is left of the window after the used tokens and the buffer. */
 	freeTokens: number;
 	/** Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`. */
 	categories: ContextCategoryUsage[];
-	/** Where automatic compaction runs; absent when omp will not compact on its own. */
+	/** The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model. */
 	thresholdTokens?: number;
 }
 

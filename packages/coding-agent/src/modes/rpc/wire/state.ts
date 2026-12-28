@@ -436,11 +436,11 @@ export const stateDefs = {
 		{
 			contextWindow: "number.integer",
 			usedTokens: "number.integer",
-			autoCompactBufferTokens: doc("number.integer", "Tokens kept free above the automatic compaction threshold."),
+			autoCompactBufferTokens: doc("number.integer", "Tokens kept free above the configured compaction threshold."),
 			freeTokens: doc("number.integer", "What is left of the window after the used tokens and the buffer."),
 			"thresholdTokens?": doc(
 				"number.integer",
-				"Where automatic compaction runs; absent when omp will not compact on its own.",
+				"The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model.",
 			),
 			categories: doc(
 				"ContextCategoryUsage[]",

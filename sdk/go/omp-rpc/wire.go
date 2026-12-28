@@ -3684,13 +3684,13 @@ func (v *ContextCategoryUsage) decodeFrom(raw map[string]json.RawMessage) error 
 type ContextCategoryBreakdown struct {
 	ContextWindow int64 `json:"contextWindow"`
 	UsedTokens    int64 `json:"usedTokens"`
-	// Tokens kept free above the automatic compaction threshold.
+	// Tokens kept free above the configured compaction threshold.
 	AutoCompactBufferTokens int64 `json:"autoCompactBufferTokens"`
 	// What is left of the window after the used tokens and the buffer.
 	FreeTokens int64 `json:"freeTokens"`
 	// Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`.
 	Categories []ContextCategoryUsage `json:"categories"`
-	// Where automatic compaction runs; absent when omp will not compact on its own.
+	// The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model.
 	ThresholdTokens *int64 `json:"thresholdTokens,omitempty"`
 }
 

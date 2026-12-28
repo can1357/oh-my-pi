@@ -278,9 +278,23 @@ func TestSmokeModel(t *testing.T) {
 			return nil
 		},
 	}
+	// Settings accept a fractional threshold; the counts derived from it must still decode as integers.
+	if err := os.WriteFile(filepath.Join(agentDir, "config.yml"), []byte("compaction:\n  thresholdTokens: 100000.5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	client, _, finish := startServer(t, root, agentDir, []string{"--model", "fake/fake-model"}, WithHostTools(echoHost), WithHostUris(notes))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+
+	breakdown, err := client.GetContextBreakdown(ctx)
+	if err != nil {
+		t.Fatalf("get_context_breakdown: %v", err)
+	}
+	if deref(breakdown.ThresholdTokens) != 100000 ||
+		breakdown.UsedTokens+breakdown.FreeTokens+breakdown.AutoCompactBufferTokens != breakdown.ContextWindow {
+		t.Fatalf("get_context_breakdown: %+v", breakdown)
+	}
+	t.Logf("get_context_breakdown: used=%d of %d", breakdown.UsedTokens, breakdown.ContextWindow)
 
 	turn, err := client.PromptAndWait(ctx, PromptCommand{Message: "say hi"}, 0)
 	if err != nil {
