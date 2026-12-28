@@ -278,7 +278,7 @@ Related APIs:
 - `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn? })`
 - `abort()`
 
-`typedRequest` says what of the text your user typed: `true` for all of it, a string for only those words, `""` for none. The [tool guard](./approval-mode.md#what-counts-as-asking) takes nothing else as the user's request, so without it a risky call the user asked for can be refused. Do not set it for text from a file, a web page or another program.
+`typedRequest` says what of the text your user typed: `true` for all of it, a string for only those words, `""` for none. The [tool guard](./approval-mode.md#what-counts-as-asking) takes nothing else as the user's request, so without it a risky call the user asked for can be refused. Do not set it for text from a file, a web page or another program. `buildUserSkillPrompt` takes it in its input for a `/skill:` prompt.
 
 ```ts
 await session.prompt(input, { typedRequest: true });

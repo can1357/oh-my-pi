@@ -169,9 +169,10 @@ A message counts as your request only when the way it reached omp says that you 
 - **Plan review**: your notes count. The plan text they quote does not.
 - **`/schedule`**: the prompt counts while the omp process you typed it into runs. After a restart it is still sent, but does not count.
 - **Collab**: a guest's prompt counts whole. An `input` handler on the guest's side is not known to the host.
-- **Resumed sessions**: messages saved before omp kept this record do not count. Type the request again.
+- **Skills**: a `/skill:` prompt follows the same rules. What you typed counts, the skill's own text never does.
+- **Resumed sessions**: messages saved before omp kept this record do not count, `/skill:` and collab prompts included. Type the request again.
 
-The judge still sees a message that does not count, labelled as not known to be typed by you.
+The judge still sees a plain message that does not count, labelled as not known to be typed by you.
 
 After `/clear`, only what you ask for and answer from then on counts; in a subagent, only what its parent sends from then on. The plan you approved last still counts, since `/clear` keeps it in force and omp gives it to the agent again; approve another plan or type a request that changes it to replace it.
 
