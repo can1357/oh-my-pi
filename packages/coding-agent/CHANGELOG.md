@@ -15,7 +15,7 @@
 
 - Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
-- SDK: `findSessionContinuation()` and `findRecentSessionContinuation()` read the headers of the later sessions in batches on SQL and Redis session storage, instead of one at a time
+- SDK: `findSessionContinuation()` and `findRecentSessionContinuation()` read the headers of the later sessions in batches on SQL and Redis session storage, instead of one at a time ([#24775](https://github.com/can1357/oh-my-pi/pull/24775) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
