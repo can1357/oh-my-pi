@@ -1,3 +1,4 @@
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { MCPErrorCode } from "./protocol";
 import type { JsonRpcError } from "./types";
@@ -85,6 +86,37 @@ export class MCPTransportError extends Error {
 		this.data = options.data;
 		this.traceId = options.traceId;
 		this.rpc = options.rpc;
+	}
+}
+
+/** Why a stored MCP OAuth login can no longer authorize requests. */
+export type MCPOAuthLoginRequiredCause =
+	| { reason: "expired_without_refresh"; expires: number; missing: "refresh_token" | "token_endpoint" }
+	| { reason: "refresh_rejected" };
+
+function describeMcpOAuthLoginRequired(cause: MCPOAuthLoginRequiredCause): string {
+	if (cause.reason === "refresh_rejected") {
+		return "MCP OAuth login was refused by its authorization server on refresh and has been cleared; log in again";
+	}
+	const unrenewable =
+		cause.missing === "refresh_token"
+			? "holds no refresh token to renew it"
+			: "cannot be refreshed: no token endpoint is known for it";
+	return `MCP OAuth login expired at ${new Date(cause.expires).toISOString()} and ${unrenewable}; log in again`;
+}
+
+/**
+ * A stored MCP OAuth login exists for the server but cannot authorize a request, so the server needs a new login.
+ * The message names no credential id: a URL-keyed id embeds the server URL, query string included.
+ */
+export class MCPOAuthLoginRequiredError extends Error {
+	readonly reason: MCPOAuthLoginRequiredCause["reason"];
+
+	constructor(cause: MCPOAuthLoginRequiredCause) {
+		super(describeMcpOAuthLoginRequired(cause));
+		this.name = "MCPOAuthLoginRequiredError";
+		this.reason = cause.reason;
+		AIError.attach(this, AIError.create(AIError.Flag.AuthFailed));
 	}
 }
 

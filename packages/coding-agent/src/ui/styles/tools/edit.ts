@@ -20,6 +20,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { EditBodyPart, EditCard, EditTerm } from "../../tools/edit";
 import { displayPath } from "../../tools/file-common";
+import { shortenEmbeddedPaths } from "../../../utils/render-utils";
 import { diagnosticsRows, fileLink } from "./file-common";
 import { edgeRow, expandHint, PREVIEW_WINDOW_ROWS, spinnerGlyph } from "./frame";
 import { defineToolLook, toolProps } from "./look";
@@ -336,7 +337,7 @@ function partRows(state: PaintState, part: EditBodyPart, inner: number, width: n
 				if (!file.diff && !file.error && !file.notice) continue;
 				// The rule's dim color opened on the blank rows before it: the rule itself reads plain.
 				rows.push(...(rows.length === 0 ? ["", ""] : [""]), `── ${headPath(file.path)} ──`);
-				if (file.error) rows.push(theme.fg("error", replaceTabs(file.error)));
+				if (file.error) rows.push(theme.fg("error", shortenEmbeddedPaths(replaceTabs(file.error))));
 				else if (file.notice) rows.push(theme.fg("dim", replaceTabs(file.notice)));
 				else rows.push(...streamRows(theme, file.diff!, file.path, state.expanded, inner).slice(1));
 			}
@@ -350,11 +351,11 @@ function partRows(state: PaintState, part: EditBodyPart, inner: number, width: n
 			return diffRows(theme, part.diff, part.path, state.expanded, inner);
 		case "error":
 			// Only the first line takes the error color (the old renderer colored the text before splitting it).
-			return replaceTabs(part.text)
+			return shortenEmbeddedPaths(replaceTabs(part.text))
 				.split("\n")
 				.map((line, index) => (index === 0 ? theme.fg("error", line) : line));
 		case "patchError":
-			return [theme.fg("error", truncate(replaceTabs(part.text), Math.max(1, width - 2)))];
+			return [theme.fg("error", truncate(shortenEmbeddedPaths(replaceTabs(part.text)), Math.max(1, width - 2)))];
 		case "note":
 			return [theme.fg("dim", part.text)];
 		case "diagnostics":
@@ -367,11 +368,10 @@ function partRows(state: PaintState, part: EditBodyPart, inner: number, width: n
 	}
 }
 
-/** A row filled with a background that survives the row's own resets. */
-function fillRow(theme: Theme, key: string, row: string, width: number): string {
-	const padded = padTo(row, width);
+/** A row as wide as its card, filled with a background that survives the row's own resets. */
+function fillRow(theme: Theme, key: string, row: string): string {
 	const fill = (theme as { bgFill?: (color: string, text: string) => string }).bgFill;
-	return fill ? fill.call(theme, key, padded) : theme.bg(key, padded);
+	return fill ? fill.call(theme, key, row) : theme.bg(key, row);
 }
 
 const PHASE_BG: Record<EditCard["phase"], string> = {
@@ -393,21 +393,30 @@ function cardRows(state: PaintState, card: EditCard, width: number): string[] {
 	const border = card.phase === "error" ? "error" : "borderMuted";
 	const box = theme.symbols.box;
 	const v = theme.fg(border, box.vertical);
-	const rows = [edgeRow(theme, width, box.topLeft, box.topRight, head, border)];
-	for (const line of lines)
-		for (const row of line === "" ? [""] : wrapDiffRow(line, inner))
-			rows.push(`${v}${padTo(truncate(row, inner), inner)}${v}`);
+	const bg = PHASE_BG[card.phase];
+	// Body rows are the inner width between one-cell rules: exactly `width`, nothing to cut or pad.
+	const bodyExact = width >= 3 && visibleWidth(box.vertical) === 1;
+	const edge = (row: string): string => fillRow(theme, bg, padTo(truncate(row, width, ""), width));
+	const rows = [edge(edgeRow(theme, width, box.topLeft, box.topRight, head, border))];
+	for (const line of lines) {
+		for (const row of line === "" ? [""] : wrapDiffRow(line, inner)) {
+			const body = `${v}${padTo(truncate(row, inner), inner)}${v}`;
+			rows.push(bodyExact ? fillRow(theme, bg, body) : edge(body));
+		}
+	}
 	rows.push(
-		edgeRow(
-			theme,
-			width,
-			box.bottomLeft,
-			box.bottomRight,
-			card.footer ? theme.fg("dim", card.footer) : undefined,
-			border,
+		edge(
+			edgeRow(
+				theme,
+				width,
+				box.bottomLeft,
+				box.bottomRight,
+				card.footer ? theme.fg("dim", card.footer) : undefined,
+				border,
+			),
 		),
 	);
-	return rows.map(row => fillRow(theme, PHASE_BG[card.phase], truncate(row, width, ""), width));
+	return rows;
 }
 
 function paintEdit(node: UiNode, cx: PaintContext): Block {

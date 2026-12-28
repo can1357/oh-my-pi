@@ -127,6 +127,9 @@ pub struct VfsFs {
 	fs:        Arc<RwLock<omp_vfs::Fs>>,
 	/// The filesystem as [`VfsFs::set_filesystem`] gave it.
 	installed: Arc<RwLock<omp_vfs::Fs>>,
+	/// The session's own filesystem, served while no run's is
+	/// ([`VfsFs::set_base`]).
+	base:      Arc<RwLock<omp_vfs::Fs>>,
 	/// URL paths the session maps onto host entries (`urlmap`).
 	mounts:    Mounts,
 	rt:        Handle,
@@ -142,10 +145,29 @@ impl VfsFs {
 	pub fn with_mounts(fs: omp_vfs::Fs, rt: Handle, mounts: Mounts) -> Self {
 		Self {
 			fs: Arc::new(RwLock::new(mounts.over(&fs))),
+			base: Arc::new(RwLock::new(fs.clone())),
 			installed: Arc::new(RwLock::new(fs)),
 			mounts,
 			rt,
 		}
+	}
+
+	/// `fs` with the session's mounts in front of it, as operations would see
+	/// it installed.
+	pub fn over(&self, fs: &omp_vfs::Fs) -> omp_vfs::Fs {
+		self.mounts.over(fs)
+	}
+
+	/// Make `fs` the session's own filesystem and install it.
+	pub fn set_base(&self, fs: omp_vfs::Fs) {
+		self.base.write().clone_from(&fs);
+		self.set_filesystem(fs);
+	}
+
+	/// Install the session's own filesystem ([`VfsFs::set_base`]).
+	pub fn install_base(&self) {
+		let base = self.base.read().clone();
+		self.set_filesystem(base);
 	}
 
 	/// The session's URL mounts. After changing them, [`VfsFs::remount`].

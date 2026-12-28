@@ -58,6 +58,17 @@ describe("transformMessages credential redaction", () => {
 		]);
 	});
 
+	it("redacts changed text when a caller reuses the same content block", () => {
+		const block = { type: "text" as const, text: "clean" };
+		const messages: Message[] = [{ role: "user", content: [block], timestamp: 0 }];
+		expect(transformMessages(messages, model)[0]).toMatchObject({ content: [{ text: "clean" }] });
+
+		block.text = `Token: ghp_${"a1".repeat(18)}`;
+		expect(transformMessages(messages, model)[0]).toMatchObject({
+			content: [{ text: "Token: [github_token_redacted]" }],
+		});
+	});
+
 	it("drops an Anthropic thinking signature when redacting its signed content", () => {
 		const claude = testModel("anthropic-messages", "anthropic", "claude-test", {
 			baseUrl: "https://api.anthropic.com",

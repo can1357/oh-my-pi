@@ -39,7 +39,7 @@ describe("Agent.prunesToolDescriptions", () => {
 	it("reports pruning only when the requested model uses native tool calling", () => {
 		const model = getBundledModel("google", "gemini-2.5-pro");
 		let dialect: "glm" | undefined;
-		const agent = new Agent({ pruneToolDescriptions: true, dialectResolver: () => dialect });
+		const agent = new Agent({ pruneToolDescriptions: true, textToolCalls: true, dialectResolver: () => dialect });
 		expect(agent.prunesToolDescriptions(model)).toBe(true);
 		dialect = "glm";
 		expect(agent.prunesToolDescriptions(model)).toBe(false);

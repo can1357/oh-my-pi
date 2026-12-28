@@ -165,6 +165,39 @@ describe("browser JavaScript facade", () => {
 		]);
 	});
 
+	it("sends page data shaped like a marker as a literal, so the host never compiles it", async () => {
+		const { calls, context } = recordingFacade();
+		const run = (code: string) => runInContext(code, context);
+		await run('globalThis.tab = browser.tab("docs")');
+		await run('tab.evaluate(value => value, { __omp_fn: "() => 1" }, { nested: { __omp_re: { source: "x" } } })');
+		expect(calls.at(-1)).toEqual({
+			action: "call",
+			name: "docs",
+			chain: [
+				{
+					method: "evaluate",
+					args: [
+						{ __omp_fn: "value => value" },
+						{ __omp_lit: { __omp_fn: "() => 1" } },
+						{ nested: { __omp_lit: { __omp_re: { source: "x" } } } },
+					],
+				},
+			],
+		});
+	});
+
+	it("answers tab.snapshot() as ariaSnapshot", async () => {
+		const { calls, context } = recordingFacade();
+		await runInContext('browser.tab("docs").snapshot("main", { interactive: true })', context);
+		expect(calls).toEqual([
+			{
+				action: "call",
+				name: "docs",
+				chain: [{ method: "ariaSnapshot", args: ["main", { interactive: true }] }],
+			},
+		]);
+	});
+
 	it.each([
 		["browser.open(null)", "browser.open() expects an options object"],
 		[
@@ -342,7 +375,7 @@ describe("browser facade in real Eval runtimes", () => {
 			"scroll: { x: 0, y: 40, width: 800, height: 600, scrollWidth: 800, scrollHeight: 4000 }",
 			"elements (150; tab.id(n) acts on [n]):",
 			'[1] button "Item 1"',
-			'[2] textbox "Two\\nlines \\"quoted\\"" value="Ada" description="Full name" keyshortcuts="Alt+N" focused required',
+			'[2] textbox focused required "Two\\nlines \\"quoted\\"" value="Ada" description="Full name" keyshortcuts="Alt+N"',
 			'[3] button "Item 3" value=0',
 			'[4] "menu item" "Item 4"',
 			...elements.slice(4).map(element => `[${element.id}] button "${element.name}"`),
@@ -444,6 +477,7 @@ describe("browser facade in real Eval runtimes", () => {
 				"await tab.ariaSnapshot(None, interactive=True)",
 				'await tab.extract(None, selector="main")',
 				"await tab.ariaSnapshot(None)",
+				"await tab.snapshot()",
 				"await tab.close()",
 				// #8246: open timeout and persist travel side by side.
 				'opts = await browser.open(name="py-opts", timeout=7, persist=True)',
@@ -475,6 +509,7 @@ describe("browser facade in real Eval runtimes", () => {
 			[{ method: "evaluate", args: ["abc", { matcher: { __omp_re: { source: "a", flags: "i" } } }] }],
 			[{ method: "ariaSnapshot", args: [null, { interactive: true }] }],
 			[{ method: "extract", args: [null, { selector: "main" }] }],
+			[{ method: "ariaSnapshot", args: [] }],
 			[{ method: "ariaSnapshot", args: [] }],
 		]);
 		expect(calls).toContainEqual({ action: "run", name: "real-py", code: "return 42;", timeout: 2 });

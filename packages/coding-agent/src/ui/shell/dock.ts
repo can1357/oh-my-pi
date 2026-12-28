@@ -3,11 +3,14 @@
  *
  * Both renderers show the same slots in different orders. In a plain
  * terminal everything stacks above the composer, most transient last, so it
- * reads next to the prompt. Tern leads with the HUD pills, keeps queued
- * messages next to the composer, and flows the deferred shell runs and a
- * waiting ask at the transcript's end instead (see {@link NATIVE_TAIL}).
+ * reads next to the prompt; the draft's attachments go above the status row,
+ * so the working row and its idle trailer stay put on the composer as cards
+ * come and go. Tern leads with the HUD pills, shows queued messages above
+ * the activity rows (progress, working row, jobs) so those stay on the
+ * tray and composer, and flows the deferred shell runs, running tangents and
+ * a waiting ask at the transcript's end instead (see {@link NATIVE_TAIL}).
  */
-import { type JSXNode, jsx } from "@oh-my-pi/pi-tui";
+import { type Accessor, type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import { Slot } from "./views";
 
 /** Every dock position. */
@@ -25,8 +28,10 @@ export type DockSlot =
 	| "errorBanner"
 	| "modelCycle"
 	| "deferredCommand"
-	/** Judge batches and downloads, right above the working row. */
+	/** Judge batches and downloads, above the working row. */
 	| "progress"
+	/** Native only: running `/tan` tangents' cards, at the transcript's end. */
+	| "tangents"
 	/** The ask waiting for answers, over the working row and the composer. */
 	| "ask"
 	/** Working loader / transient status row. */
@@ -61,9 +66,9 @@ export const TERMINAL_DOCK: readonly DockSlot[] = [
 	"deferredCommand",
 	"progress",
 	"ask",
+	"attachments",
 	"status",
 	"jobs",
-	"attachments",
 	"editorGap",
 	"widgetsAbove",
 	"composer",
@@ -79,18 +84,18 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 	"errorBanner",
 	"modelCycle",
 	"deferredCommand",
+	"pendingMessages",
 	"progress",
 	"widgetsAbove",
 	"status",
 	"jobs",
 	"tray",
-	"pendingMessages",
 	"composer",
 	"widgetsBelow",
 ];
 
 /** Slots Tern shows at the transcript's end rather than in the dock. */
-export const NATIVE_TAIL: readonly DockSlot[] = ["pendingShell", "ask"];
+export const NATIVE_TAIL: readonly DockSlot[] = ["pendingShell", "tangents", "ask"];
 
 /**
  * Slots drawn over the live transcript in a plain terminal. The live rows they
@@ -103,6 +108,12 @@ export const COVERING: readonly DockSlot[] = ["report"];
 /** The dock's slots. */
 export class Dock {
 	readonly #slots = new Map<DockSlot, Slot>();
+	/**
+	 * Whether a plain terminal's dock, once at the screen bottom, keeps its rows while the content
+	 * above it shrinks (`SurfaceTemplate.holdDock`). The frame holds it while work runs, so the composer
+	 * stays put under streaming output; idle, it rises under the transcript instead of leaving a gap.
+	 */
+	held: Accessor<boolean> = () => true;
 
 	/** The slot at `name`. */
 	slot(name: DockSlot): Slot {

@@ -7,6 +7,8 @@ export type ProviderResponseErrorKind =
 	| "incomplete-stream"
 	/** Terminal event carried an error / unexpected stop reason. */
 	| "output"
+	/** The model could not match a strict tool or output schema; the response must be discarded and resent. */
+	| "schema-mismatch"
 	/** Response body was empty/missing when content was required. */
 	| "empty-body"
 	/** Response completed without actionable output (for example, thoughts only). */
@@ -45,6 +47,7 @@ export class ProviderResponseError extends Error {
 		// stay on the generic transient retry/model-fallback path.
 		else if (this.kind === "empty-output") attach(this, create(Flag.Transient, Flag.EmptyResponse));
 		else if (this.kind === "incomplete-stream" || this.kind === "empty-body") attach(this, create(Flag.Transient));
+		else if (this.kind === "schema-mismatch") attach(this, create(Flag.ProviderFinishError));
 	}
 }
 

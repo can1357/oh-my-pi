@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { errorMessage } from "@oh-my-pi/pi-utils";
+import { errorMessage, openSqliteReader } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../sdk";
 import type { ReadToolDetails } from "./details/read";
 import { applyListLimit } from "./list-limit";
@@ -113,7 +113,7 @@ function renderSelection(
 				return `${output}\n[Output capped at ${sqlite.MAX_RAW_QUERY_ROWS} rows; add a LIMIT/OFFSET clause to the query to page through more]`;
 			}
 			const offset = String(page.offset + result.rows.length);
-			const next = new URLSearchParams({ q: sql, limit: String(page.limit), offset });
+			const next = `q=${encodeURIComponent(sql)}&limit=${page.limit}&offset=${offset}`;
 			return `${output}\n[More rows; append ?${next} to the database path to continue]`;
 		}
 	}
@@ -147,7 +147,7 @@ export async function readSqlite(
 
 	let db: Database | null = null;
 	try {
-		db = await sqlite.openSqliteReadConnection(absolutePath);
+		db = openSqliteReader(absolutePath);
 		throwIfAborted(signal);
 		if (selector.kind !== "list") {
 			const output = renderSelection(db, selector, absolutePath);

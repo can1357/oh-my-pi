@@ -513,7 +513,7 @@ impl Interp<'_> {
 				}
 				Value::str(name.strip_suffix("::").unwrap_or(name))
 			}
-			ExprKind::Special(Special::File) => Value::str(&e.location.file),
+			ExprKind::Special(Special::File) => Value::native(&e.location.file),
 			ExprKind::Special(Special::Line) => Value::Int(i64::from(e.location.line)),
 			ExprKind::Special(Special::Package(pkg)) => Value::str(pkg),
 			ExprKind::Special(Special::Sub) => self.active_subs.last().map_or(Value::Undef, |(cv, _, _)| Value::Ref(Ref::Code(cv.clone()))),
@@ -717,8 +717,15 @@ impl Interp<'_> {
 			}
 			Isa => {
 				let value = self.eval_scalar_async(left).await?;
-				let class = if let ExprKind::Bareword(name) = &ungroup(right).kind { name.clone() }
-				else { let v = self.eval_scalar_async(right).await?; Rc::from(self.stringify(&v)?.to_string_lossy().as_ref()) };
+				let pstr;
+				let lossy;
+				let class: &str = if let ExprKind::Bareword(name) = &ungroup(right).kind { name }
+				else {
+					let v = self.eval_scalar_async(right).await?;
+					pstr = self.stringify(&v)?;
+					lossy = pstr.to_string_lossy();
+					&lossy
+				};
 				// pp_isa calls the object's `isa` method when it is overridden, else checks the hierarchy directly.
 				let yes = if let Value::Ref(r) = &value && let Some(pkg) = r.blessed() {
 					let overridden = self.find_method(&pkg, "isa").filter(|cv| !matches!(*cv.body.borrow(), CodeImpl::Native(_)));

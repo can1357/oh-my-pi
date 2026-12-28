@@ -123,10 +123,25 @@ describe("normalizeGeneratedTitle", () => {
 		expect(normalizeGeneratedTitle(output)).toBe(expected);
 	});
 
-	it.each(['"None."', "<title/>", "<title>", "<title></title>", "<title>none</title>", "   ", null, "..", "---"])(
-		"defers unusable title %s",
-		output => expect(normalizeGeneratedTitle(output)).toBeNull(),
-	);
+	it.each([
+		'"None."',
+		"<title/>",
+		"<title>",
+		"<title></title>",
+		"<title>none</title>",
+		"   ",
+		null,
+		"..",
+		"---",
+		"<|open|>response",
+		"Fix login<|end|>",
+	])("defers unusable title %s", output => expect(normalizeGeneratedTitle(output)).toBeNull());
+
+	it("keeps a control token the user's own message is about", () => {
+		const title = "Handle <|endoftext|> in tokenizer";
+		expect(normalizeGeneratedTitle(title, "handle <|endoftext|> in the tokenizer")).toBe(title);
+		expect(normalizeGeneratedTitle("<|open|>response", "fix the login flow")).toBeNull();
+	});
 
 	it("rejects overlong answers by character or word count (#7303)", () => {
 		const answer =

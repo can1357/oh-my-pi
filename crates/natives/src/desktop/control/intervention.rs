@@ -454,6 +454,21 @@ impl Default for Listener {
 }
 
 impl Listener {
+	/// Observe presses made by the user, including during a held gesture's idle
+	/// interval.
+	pub(crate) fn gesture_guard(
+		&mut self,
+	) -> CoreResult<impl Fn() -> bool + Send + 'static + use<>> {
+		if !self.listening() {
+			return Err(DesktopError::permission_denied(
+				"physical input monitoring is required for window gestures",
+			));
+		}
+		let inputs = Arc::clone(&self.inputs);
+		let presses = inputs.0.lock().presses;
+		Ok(move || inputs.0.lock().presses == presses)
+	}
+
 	/// Whether the tap runs, starting it if it does not yet.
 	pub(crate) fn listening(&mut self) -> bool {
 		if let Tap::Stopped(start) = self.tap

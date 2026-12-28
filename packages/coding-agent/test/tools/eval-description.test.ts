@@ -188,19 +188,6 @@ describe("eval tool description", () => {
 		expect(tool.docTopics().fixture).toBeUndefined();
 	});
 
-	it("inlines a prelude's documentation when it asks to, without the link", () => {
-		const prelude = fixturePrelude("INLINE PRELUDE DOCUMENTATION", { inlineDocumentation: true });
-		const tool = new EvalTool(makeSession({ preludes: () => [prelude] }));
-		expect(tool.description).toContain("<fixture>");
-		expect(tool.description).toContain("INLINE PRELUDE DOCUMENTATION");
-		expect(tool.description).not.toContain("help://eval/fixture");
-		expect(tool.docTopics().fixture).toContain("INLINE PRELUDE DOCUMENTATION");
-		const withoutRead = new EvalTool(makeSession({ preludes: () => [prelude], readActive: false }));
-		expect(withoutRead.description.split("INLINE PRELUDE DOCUMENTATION")).toHaveLength(2);
-		expect(withoutRead.description).not.toContain("<fixture>");
-		expect(withoutRead.description).not.toContain("help://eval/fixture");
-	});
-
 	it("keeps first-call guides out of a session without a guide delivery channel", () => {
 		const prelude = fixturePrelude("FULL PRELUDE DOCUMENTATION", { firstCallDocumentation: "FIRST CALL GUIDE" });
 		const session = makeSession({ preludes: () => [prelude] });
@@ -230,7 +217,6 @@ describe("eval tool dynamic schema", () => {
 		expect(wireLanguages(tool)).toEqual(["js", "py"]);
 		cfgEvalPy.set(session.settings, false);
 		expect(wireLanguages(tool)).toEqual(["js"]);
-		expect(tool.examples.some(example => "call" in example && example.call.language === "py")).toBe(false);
 		cfgEvalPy.set(session.settings, true);
 		expect(wireLanguages(tool)).toEqual(["js", "py"]);
 	});

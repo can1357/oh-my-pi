@@ -7,6 +7,16 @@ import type { FileEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent/session
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { applyMoveControl } from "@oh-my-pi/pi-coding-agent/session/live-project-move";
+import { Agent, agentPauseGate } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { stripOuterDoubleQuotes } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { getConfigRootDir, setAgentDir, spillFileName } from "@oh-my-pi/pi-utils";
@@ -108,6 +118,169 @@ describe("SessionManager.moveTo", () => {
 		await session.ensureOnDisk();
 		const oldFile = session.getSessionFile()!;
 		return { session, oldFile, oldArtifacts: oldFile.slice(0, -".jsonl".length) };
+	}
+
+	it("refuses a partly cooperative batch without treating the missing raw writer as paused", async () => {
+		const journal = await persistedSession();
+		const token = crypto.randomUUID();
+		try {
+			await expect(
+				applyMoveControl({ phase: "freeze", token, ids: [journal.getSessionId(), "raw-writer"] }),
+			).rejects.toThrow("raw-writer");
+			await applyMoveControl({ phase: "thaw", token });
+			journal.appendMessage({ role: "user", content: "still at source", timestamp: 3 });
+			await journal.flush();
+			expect(await fsp.readFile(journal.getSessionFile()!, "utf8")).toContain("still at source");
+		} finally {
+			await journal.close();
+		}
+	});
+
+	it("keeps a user's pause on rollback and reopens the original journal without losing a turn", async () => {
+		const session = await persistedSession();
+		const file = session.getSessionFile()!;
+		const token = crypto.randomUUID();
+		agentPauseGate.pause();
+		try {
+			await applyMoveControl({ phase: "freeze", token, ids: [session.getSessionId()] });
+			expect(() => session.appendMessage({ role: "user", content: "blocked", timestamp: 2 })).toThrow("frozen");
+			await applyMoveControl({ phase: "thaw", token });
+			expect(agentPauseGate.paused).toBe(true);
+			session.appendMessage({ role: "user", content: "after rollback", timestamp: 3 });
+			await session.flush();
+			const text = await fsp.readFile(file, "utf8");
+			expect(text).toContain("after rollback");
+			expect(text).not.toContain("blocked");
+		} finally {
+			await applyMoveControl({ phase: "thaw", token });
+			agentPauseGate.resume();
+			await session.close();
+		}
+	});
+
+	it("parks non-loop input and delivers it to the same turn after the moved runtime thaws", async () => {
+		const journal = SessionManager.create(cwdA);
+		const id = journal.getSessionId();
+		const bucket = journal.getSessionDir();
+		const newBucket = path.join(testAgentDir, "parked-bucket");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const auth = await AuthStorage.create(":memory:");
+		auth.keys.setRuntime("anthropic", "test-key");
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+			getApiKey: () => "test-key",
+			streamFn: createMockModel({ responses: [{ content: ["first reply"] }, { content: ["second reply"] }] }).stream,
+			convertToLlm,
+		});
+		const jobs = new AsyncJobManager({});
+		const session = new AgentSession({
+			agent,
+			sessionManager: journal,
+			ownedAsyncJobManager: jobs,
+			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+			modelRegistry: new ModelRegistry(auth),
+		});
+		const parked = Promise.withResolvers<void>();
+		const stop = agent.onPauseChange(value => {
+			if (value) parked.resolve();
+		});
+		const token = crypto.randomUUID();
+		agentPauseGate.pause();
+		try {
+			const turn = session.prompt("first turn");
+			await parked.promise;
+			const complete = Promise.withResolvers<string>();
+			const job = jobs.register("bash", "filesystem work", () => complete.promise);
+			try {
+				await expect(applyMoveControl({ phase: "freeze", token, ids: [id] })).rejects.toThrow("active");
+			} finally {
+				await applyMoveControl({ phase: "thaw", token });
+				complete.resolve("finished");
+				await jobs.getJob(job)?.promise;
+			}
+			await applyMoveControl({ phase: "freeze", token, ids: [id] });
+			expect(() => jobs.register("bash", "too late", async () => "wrote")).toThrow("frozen");
+			const queued = session.followUp("follow-up while frozen");
+			expect(agent.peekFollowUpQueue()).toHaveLength(0);
+			await fsp.rename(bucket, newBucket);
+			await applyMoveControl({
+				phase: "moved",
+				token,
+				paths: [
+					{ from: bucket, to: newBucket },
+					{ from: cwdA, to: cwdB },
+				],
+			});
+			await applyMoveControl({ phase: "thaw", token });
+			await queued;
+			expect(agent.isPaused).toBe(true);
+			agentPauseGate.resume();
+			await turn;
+			await session.waitForIdle();
+			await journal.flush();
+			const file = journal.getSessionFile()!;
+			expect(path.dirname(file)).toBe(newBucket);
+			expect((await headerOf(file))?.id).toBe(id);
+			const transcript = await fsp.readFile(file, "utf8");
+			expect(transcript).toContain("first turn");
+			expect(transcript).toContain("follow-up while frozen");
+			expect(fs.existsSync(bucket)).toBe(false);
+		} finally {
+			stop();
+			await applyMoveControl({ phase: "thaw", token });
+			agentPauseGate.resume();
+			await session.dispose();
+			auth.close();
+		}
+	});
+
+	for (const draft of [false, true]) {
+		it(`adopts a moved ${draft ? "lazy draft" : "persisted journal"} without recreating the old bucket`, async () => {
+			const session = draft ? SessionManager.create(cwdA) : await persistedSession();
+			const id = session.getSessionId();
+			const file = session.getSessionFile()!;
+			const bucket = session.getSessionDir();
+			const newBucket = path.join(testAgentDir, "new-bucket");
+			const newFile = path.join(newBucket, path.basename(file));
+			const artifacts = session.getArtifactManager();
+			const token = crypto.randomUUID();
+			const paths = [
+				{ from: bucket, to: newBucket },
+				{ from: cwdA, to: cwdB },
+			];
+			try {
+				await applyMoveControl({ phase: "freeze", token, ids: [id] });
+				await expect(session.saveDraft("blocked")).rejects.toThrow("frozen");
+				await expect(artifacts.save("blocked")).rejects.toThrow("frozen");
+				await fsp.rename(bucket, newBucket);
+				if (!draft) {
+					const bytes = await fsp.readFile(newFile, "utf8");
+					// The coordinator already published the new header. A wrong destination must
+					// never be accepted, even when the path (and all original bytes) match in size.
+					await fsp.writeFile(newFile, bytes.replace(id, "x".repeat(id.length)));
+					await expect(applyMoveControl({ phase: "moved", token, paths })).rejects.toThrow("identify");
+					await expect(applyMoveControl({ phase: "thaw", token })).rejects.toThrow("not adopted");
+					await fsp.writeFile(newFile, bytes.replace(JSON.stringify(cwdA), JSON.stringify(cwdB)));
+				}
+				await applyMoveControl({ phase: "moved", token, paths });
+				expect(session.isSessionOnDisk()).toBe(!draft);
+				expect(session.getRecordedCwd()).toBe(cwdB);
+				expect(session.getSessionFile()).toBe(newFile);
+				await applyMoveControl({ phase: "thaw", token });
+				session.appendMessage({ role: "user", content: "post-move turn", timestamp: 4 });
+				session.appendMessage(makeAssistantMessage());
+				await session.flush();
+				const contents = await fsp.readFile(newFile, "utf8");
+				expect(contents).toContain("post-move turn");
+				expect((await headerOf(newFile))?.id).toBe(id);
+				const spill = await artifacts.save("moved artifact");
+				expect(await fsp.readFile((await artifacts.getPath(spill))!, "utf8")).toBe("moved artifact");
+				expect(fs.existsSync(bucket)).toBe(false);
+			} finally {
+				await applyMoveControl({ phase: "thaw", token });
+				await session.close();
+			}
+		});
 	}
 
 	/** Move to cwdB, pausing right after the session file rename to run `duringRename(dest)`. */

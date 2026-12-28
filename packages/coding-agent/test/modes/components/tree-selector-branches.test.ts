@@ -29,9 +29,10 @@ describe("/tree Branches tab", () => {
 			{ columns: 120, rows: 40 },
 		);
 		const at = (text: string): number => rows.findIndex(row => row.includes(text));
-		// Top to bottom: each split above its branches, the current branch first. A regression lists every entry,
-		// or names the branches by the conversation's first prompt.
-		const order = ["after “refactor”", "after “add tests”", "run them", "property tests", "table-driven"].map(at);
+		// Top to bottom: each split above its branches, side branches before the line they left goes on (the current
+		// branch last, in the leftmost lane). A regression lists every entry, or names the branches by the
+		// conversation's first prompt.
+		const order = ["after “refactor”", "table-driven", "after “add tests”", "property tests", "run them"].map(at);
 		expect(order.every(index => index >= 0)).toBe(true);
 		expect([...order].sort((a, b) => a - b)).toEqual(order);
 		expect(rows.some(row => row.includes("user: refactor"))).toBe(false);
@@ -97,7 +98,8 @@ describe("/tree Branches tab", () => {
 			{ columns: 120, rows: 40 },
 		);
 		try {
-			term.press("end");
+			term.press("home");
+			term.press("down");
 			term.press("enter");
 			// A regression lands on `table-driven`'s reply, dropping the HUD state off the active path.
 			expect(picked).toEqual([hud.entry.id]);
@@ -124,9 +126,10 @@ describe("/tree Branches tab", () => {
 			{ columns: 120, rows: 40 },
 		);
 		try {
-			// The prompt sits above its reply, the last entry listed.
-			term.press("end");
-			term.press("up");
+			// The side branch's prompt sits right under the fork, before the current branch goes on.
+			term.press("home");
+			term.press("down");
+			term.press("down");
 			term.press("alt+b");
 			term.press("enter");
 			// A regression loses the row under the usage record and selects another branch.
@@ -160,12 +163,36 @@ describe("/tree Branches tab", () => {
 			{ columns: 120, rows: 40 },
 		);
 		try {
-			// The picker opens on the current branch's end; the last row is `table-driven`, the first the top split.
-			term.press("end");
+			// The first row is the top split, `table-driven` (the side branch leaving it) right under it.
+			term.press("home");
+			term.press("down");
 			term.press("enter");
 			term.press("home");
 			term.press("enter");
 			expect(picked).toEqual([table.entry.id, fork.entry.id]);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("draws a graph wider than the sheet as the lanes around the selected row, the rest behind `…`", () => {
+		const root = messageNode("user", "start");
+		const fork = messageNode("assistant", "ok", root);
+		const ends = Array.from({ length: 40 }, (_, at) =>
+			messageChain(fork, ["user", `alt ${at}`], ["assistant", `reply ${at}`]),
+		);
+		const term = mountTreeSelector(
+			{ roots: [root], currentLeafId: ends[0]!.entry.id, initialFilterMode: "branches" },
+			{ columns: 90, rows: 20 },
+		);
+		try {
+			// Above the current branch's end: the last side branch, in the 40th lane.
+			term.press("up");
+			const line = term.screen().find(row => row.includes("›"))!;
+			// A regression draws all 40 lanes, pushing the row's node and name off the sheet.
+			expect(line).toContain("alt 39 · → reply 39");
+			expect(line.indexOf("…")).toBeGreaterThan(-1);
+			expect(line.indexOf("…")).toBeLessThan(line.indexOf("•"));
 		} finally {
 			term.dispose();
 		}
@@ -184,9 +211,10 @@ describe("/tree Branches tab", () => {
 			{ columns: 120, rows: 40 },
 		);
 		try {
-			// The last entry listed is `table-driven`'s prompt; in the graph its branch's end takes the selection.
-			term.press("end");
-			term.press("up");
+			// `table-driven`'s prompt sits right under the fork; in the graph its branch's end takes the selection.
+			term.press("home");
+			term.press("down");
+			term.press("down");
 			term.press("alt+b");
 			term.press("enter");
 			// Back out, the list keeps its filter (`no-tools`) and the graph row's entry stays selected.

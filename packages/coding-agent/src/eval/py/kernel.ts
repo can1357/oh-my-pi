@@ -10,7 +10,16 @@
  */
 import * as path from "node:path";
 import type { Subprocess } from "bun";
-import { $env, $flag, getSafeProjectCwd, isBunTestRuntime, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	$flag,
+	getSafeProjectCwd,
+	isBunTestRuntime,
+	isRecord,
+	logger,
+	raiseOomScore,
+	Snowflake,
+} from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
 import { registerOnBoard } from "../../daemon/client";
 import {
@@ -266,6 +275,9 @@ export class PythonKernel extends BaseKernel {
 			interruptPayload: msgId => JSON.stringify({ type: "interrupt", id: msgId }),
 			interruptEscalationMs: INTERRUPT_ESCALATION_MS,
 			shutdownGraceMs: SHUTDOWN_GRACE_MS,
+			// `_serve_windows` reads stdin only between cells and `interrupt()` signals a process-wide
+			// event: hold queued cells on the host so cancelling one never signals the active cell.
+			serializeExecutions: () => process.platform === "win32",
 			buildPayload: (code, msgId, opts) =>
 				JSON.stringify({
 					id: msgId,
@@ -457,6 +469,7 @@ export class PythonKernel extends BaseKernel {
 			interruptEvent?.close();
 			throw err;
 		}
+		raiseOomScore(proc.pid);
 
 		kernel.setProcess(proc);
 		const board = registerOnBoard({
