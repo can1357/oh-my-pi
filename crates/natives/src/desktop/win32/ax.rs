@@ -813,6 +813,38 @@ fn readback_error(
 	))
 }
 
+/// How long a text write's read-back waits for the value to show: Chromium
+/// answers the write before its page has applied it.
+const WRITE_SETTLE: Duration = Duration::from_millis(500);
+
+/// The interval between a text write's read-backs.
+const WRITE_POLL: Duration = Duration::from_millis(25);
+
+/// Judges a sent write by `confirm`, which returns whether the value could be
+/// read and the verdict on it, reading again while the value does not hold and
+/// `settling` paused for another try. A value that cannot be read says nothing
+/// about the write, unless another value was read before: the write is then
+/// unconfirmed.
+fn confirm_settled(
+	mut confirm: impl FnMut() -> (bool, CoreResult<()>),
+	mut settling: impl FnMut() -> bool,
+) -> CoreResult<()> {
+	let mut mismatched = false;
+	loop {
+		let (readable, verdict) = confirm();
+		if mismatched && !readable {
+			return Err(readback_error(
+				format_args!("wrote the text"),
+				format_args!("the field showed another value and then could not be read"),
+			));
+		}
+		if verdict.is_ok() || !settling() {
+			return verdict;
+		}
+		mismatched = true;
+	}
+}
+
 fn confirm_number(text: &str, value: f64, read: f64) -> CoreResult<()> {
 	if real_reached(value, read) {
 		Ok(())
@@ -1781,21 +1813,33 @@ impl AxBackend for Win32Ax {
 		}
 		// Password providers cannot supply evidence, so do not query hidden
 		// or protected representations just to discard them.
-		let pattern = if password == Some(true) {
-			None
-		} else {
-			pattern_value(element)
+		let confirm = || {
+			let pattern = if password == Some(true) {
+				None
+			} else {
+				pattern_value(element)
+			};
+			let legacy = if password != Some(true) && pattern.is_none() {
+				legacy_value(element)
+			} else {
+				None
+			};
+			let read = pattern.as_deref().or(legacy.as_deref());
+			if read.is_some_and(|read| super::value_write::rich_edit_holds(&class, text, read)) {
+				return (true, Ok(()));
+			}
+			let verdict =
+				super::value_write::verdict(text, pattern.as_deref(), legacy.as_deref(), password);
+			(read.is_some(), verdict)
 		};
-		let legacy = if password != Some(true) && pattern.is_none() {
-			legacy_value(element)
-		} else {
-			None
-		};
-		let read = pattern.as_deref().or(legacy.as_deref());
-		if read.is_some_and(|read| super::value_write::rich_edit_holds(&class, text, read)) {
-			return Ok(());
-		}
-		super::value_write::verdict(text, pattern.as_deref(), legacy.as_deref(), password)
+		let deadline = Instant::now() + WRITE_SETTLE;
+		confirm_settled(confirm, || {
+			let pause = Instant::now() < deadline && control::check().is_ok();
+			if pause {
+				control::settle(WRITE_POLL);
+			}
+			pause
+		})
 	}
 
 	fn focus(&mut self, handle: &AxHandle) -> CoreResult<()> {
@@ -1921,6 +1965,32 @@ mod tests {
 		assert_eq!(error.code, ErrorCode::InputFailed);
 		let axes = wheel_axes([(true, 1, 3), (false, 91, 3)]).unwrap();
 		assert_eq!((axes[0].1, axes[1].1), (3, 273));
+	}
+
+	#[test]
+	fn a_write_is_judged_by_the_value_it_settles_on() {
+		let judge = |reads: &[Option<&str>]| {
+			let read = std::cell::Cell::new(0);
+			confirm_settled(
+				|| {
+					let value = reads[read.get()];
+					let verdict = super::super::value_write::verdict("new", value, None, Some(false));
+					(value.is_some(), verdict)
+				},
+				|| {
+					read.set(read.get() + 1);
+					read.get() < reads.len()
+				},
+			)
+		};
+		// Chromium still shows the old value right after answering the write.
+		assert!(judge(&[Some("old"), Some("old"), Some("new")]).is_ok());
+		let error = judge(&[Some("old"), Some("NEW")]).unwrap_err();
+		assert_eq!(error.code, ErrorCode::AxFailed);
+		assert!(error.message.contains("NEW"), "{error}");
+		// The page removed the field: nothing shows it took the value.
+		let error = judge(&[Some("old"), None]).unwrap_err();
+		assert_eq!(error.code, ErrorCode::AxUnconfirmed);
 	}
 
 	#[test]

@@ -10,6 +10,10 @@
 
 - `structuredPatchHunks()` and `DiffStream` are much faster past 5,120 added plus removed lines; files with moved or repeated blocks can show more changed lines there ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
 
+### Fixed
+
+- Fixed `setValue()` on Windows reporting a failure for text, number and slider controls in Chrome, Edge and other Chromium apps whose value it had set.
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
