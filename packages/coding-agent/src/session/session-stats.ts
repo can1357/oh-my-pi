@@ -36,6 +36,8 @@ interface PendingContextSnapshot {
 	nonMessageTokens: number;
 	toolSchemaTokens: number;
 	cutoffCount: number;
+	/** The reply whose billed usage `promptTokens` was derived from; absent for a local count. */
+	anchor?: AssistantMessage;
 	/**
 	 * Compaction epoch at rebase time. Distinguishes a genuinely fresh in-turn
 	 * anchor (same epoch) from a post-cutoff anchor that predates a mid-run
@@ -336,12 +338,13 @@ export class SessionStatsTracker {
 		tokenizer: Tokenizer,
 		current: Required<NonMessageSnapshot>,
 		pendingMessages?: AgentMessage[],
-	): { usedTokens: number; anchored: boolean } {
+	): { usedTokens: number; anchored: boolean; anchor?: AssistantMessage } {
 		const branchEntries = this.#host.sessionManager.getBranchView();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
 		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
 		let usedTokens = 0;
 		let anchored = false;
+		let anchor: AssistantMessage | undefined;
 		const pendingTokens =
 			pendingMessages && pendingMessages.length > 0 ? tokenizer.countMessages(pendingMessages) : 0;
 		const pending = this.#pendingContextSnapshot;
@@ -378,6 +381,7 @@ export class SessionStatsTracker {
 			this.#sharesEncoding(anchorAssistant, tokenizer);
 		if (useAnchor && anchorAssistant) {
 			anchored = true;
+			anchor = anchorAssistant;
 			usedTokens = this.#anchoredUsedTokens(
 				correctedPromptTokens(anchorAssistant),
 				anchorAssistant.contextSnapshot ?? current,
@@ -389,6 +393,7 @@ export class SessionStatsTracker {
 			);
 		} else if (pending) {
 			anchored = true;
+			anchor = pending.anchor;
 			usedTokens = this.#anchoredUsedTokens(
 				pending.promptTokens,
 				pending,
@@ -413,12 +418,13 @@ export class SessionStatsTracker {
 					tokenizer,
 				);
 				anchored = true;
+				anchor = liveAnchor.message;
 			}
 		}
 		if (!anchored) {
 			usedTokens = current.nonMessageTokens + tokenizer.countMessages(activeMessages) + pendingTokens;
 		}
-		return { usedTokens, anchored };
+		return { usedTokens, anchored, anchor };
 	}
 
 	/**
@@ -502,10 +508,11 @@ export class SessionStatsTracker {
 			nonMessageTokens: computeNonMessageTokens(this.#host.session, tokenizer, revision),
 			toolSchemaTokens: toolsTokens,
 		};
-		const { usedTokens, anchored } = this.#computeUsedTokens(tokenizer, current, options?.pendingMessages);
+		const { usedTokens, anchored, anchor } = this.#computeUsedTokens(tokenizer, current, options?.pendingMessages);
 		return {
 			contextWindow,
 			anchored,
+			anchor,
 			usedTokens,
 			systemPromptTokens,
 			systemToolsTokens: toolsTokens,

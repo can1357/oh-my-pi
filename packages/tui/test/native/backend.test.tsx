@@ -364,6 +364,17 @@ describe("native reconciler", () => {
 		expect(h.doc().tree("main/0").p).toEqual({ stream: true, text: "Bye" });
 	});
 
+	it("splices whole emoji when a neighbour shares half of their surrogate pair", async () => {
+		const text = signal("Thank you! 🙂😊");
+		const h = await mount(() => ({ dock: <editor text={text} /> }));
+		// 🙂, 😊 and 💜 share their first half; 🔥 and 🤥 share their second.
+		expect(h.run(() => text.set("Thank you! 😊"))).toEqual([["splice", "dock/0", 11, 2, ""]]);
+		for (const next of ["Thank you! 💜😊", "Thank you! 💜🔥", "Thank you! 💜🤥", "Thank you! 🤥"]) {
+			h.run(() => text.set(next));
+			expect(h.doc().tree("dock/0").p).toMatchObject({ text: next });
+		}
+	});
+
 	it("holds a streaming md's partial table row until its line ends", async () => {
 		const text = signal("| a | b |\n|---|---|\n| 1 | 2 |\n| 3");
 		const h = await mount(() => ({ main: <md stream={true}>{text}</md> }));
@@ -795,6 +806,15 @@ describe("native reconciler", () => {
 		// Rebuilt with the same request (a key moving the highlight): no reveal.
 		expect(reveals(() => rev.set(1))).toEqual([]);
 		expect(reveals(() => n.set(2))).toEqual([["reveal", "main/q", "start"]]);
+	});
+
+	it("scrolls a rebuilt node on a new request, never on the one its predecessor had", async () => {
+		const state = signal<{ text: string; scroll: ScrollRequest }>({ text: "a", scroll: { by: "end", n: 1 } });
+		const h = await mount(() => ({ main: () => <ansi key="log" scroll={state().scroll} text={state().text} /> }));
+		const scrolls = (next: { text: string; scroll: ScrollRequest }) =>
+			h.run(() => state.set(next)).filter(op => op[0] === "scroll");
+		expect(scrolls({ text: "b", scroll: { by: "end", n: 1 } })).toEqual([]);
+		expect(scrolls({ text: "c", scroll: { by: "page-down", n: 2 } })).toEqual([["scroll", "main/log", "page-down"]]);
 	});
 
 	it("scrolls on the first request an existing node gets, never on the one it was added with", async () => {
