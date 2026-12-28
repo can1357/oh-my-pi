@@ -2,9 +2,9 @@ import { describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageFetchContext, UsageFetchParams, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { zaiRankingStrategy, zaiUsageProvider } from "@oh-my-pi/pi-ai/usage/zai";
-import { withEnv } from "./helpers";
 
 const API_KEY: UsageFetchParams["credential"] = { type: "api_key", apiKey: "zai-test-key" };
+const TEAM_KEY = { ...API_KEY, orgId: "org-test", projectId: "project-test" };
 const OAUTH: UsageFetchParams["credential"] = {
 	type: "oauth",
 	accessToken: "minted-id.minted-secret",
@@ -94,34 +94,32 @@ describe("zai usage provider", () => {
 	});
 
 	it("reads Team credit windows and model usage in the same project", async () => {
-		await withEnv({ ZAI_ORGANIZATION_ID: "org-test", ZAI_PROJECT_ID: "project-test" }, async () => {
-			const calls: string[] = [];
-			const fetch: FetchImpl = async (input, init) => {
-				const url = new URL(String(input));
-				const headers = new Headers(init?.headers);
-				calls.push(url.pathname);
-				if (
-					headers.get("bigmodel-organization") !== "org-test" ||
-					headers.get("bigmodel-project") !== "project-test"
-				) {
-					return new Response(null, { status: 403 });
-				}
-				if (url.pathname.endsWith("/model-usage")) return Response.json({ success: true, data: {} });
-				if (url.searchParams.get("type") !== "2") return Response.json({ success: false, msg: "no coding plan" });
-				const limits = [
-					{ type: "CREDIT_LIMIT", unit: 3, number: 5, usage: 15000, currentValue: 0 },
-					{ type: "CREDIT_LIMIT", unit: 6, number: 1, usage: 66000, currentValue: 20000 },
-				];
-				return Response.json({ success: true, data: { limits } });
-			};
-			const report = await zaiUsageProvider.fetchUsage({ provider: "zai", credential: API_KEY }, { fetch });
-			expect(report?.limits.map(limit => [limit.window?.id, limit.amount.used])).toEqual([
-				["5h", 0],
-				["1w", 20000],
-			]);
-			expect(report?.metadata?.modelUsage).toEqual({ success: true, data: {} });
-			expect(calls).toEqual(["/api/monitor/usage/quota/limit", "/api/monitor/usage/model-usage"]);
-		});
+		const calls: string[] = [];
+		const fetch: FetchImpl = async (input, init) => {
+			const url = new URL(String(input));
+			const headers = new Headers(init?.headers);
+			calls.push(url.pathname);
+			if (
+				headers.get("bigmodel-organization") !== "org-test" ||
+				headers.get("bigmodel-project") !== "project-test"
+			) {
+				return new Response(null, { status: 403 });
+			}
+			if (url.pathname.endsWith("/model-usage")) return Response.json({ success: true, data: {} });
+			if (url.searchParams.get("type") !== "2") return Response.json({ success: false, msg: "no coding plan" });
+			const limits = [
+				{ type: "CREDIT_LIMIT", unit: 3, number: 5, usage: 15000, currentValue: 0 },
+				{ type: "CREDIT_LIMIT", unit: 6, number: 1, usage: 66000, currentValue: 20000 },
+			];
+			return Response.json({ success: true, data: { limits } });
+		};
+		const report = await zaiUsageProvider.fetchUsage({ provider: "zai", credential: TEAM_KEY }, { fetch });
+		expect(report?.limits.map(limit => [limit.window?.id, limit.amount.used])).toEqual([
+			["5h", 0],
+			["1w", 20000],
+		]);
+		expect(report?.metadata?.modelUsage).toEqual({ success: true, data: {} });
+		expect(calls).toEqual(["/api/monitor/usage/quota/limit", "/api/monitor/usage/model-usage"]);
 	});
 
 	it("keeps personal requests unscoped and never forwards Team IDs to custom hosts", async () => {
@@ -131,13 +129,11 @@ describe("zai usage provider", () => {
 			requests.push([String(input), headers.get("bigmodel-organization"), headers.get("bigmodel-project")]);
 			return Response.json({ success: false, msg: "no coding plan" });
 		};
-		const params = { provider: "zai", credential: API_KEY } as const;
-		await withEnv({ ZAI_ORGANIZATION_ID: undefined, ZAI_PROJECT_ID: undefined }, async () => {
-			await zaiUsageProvider.fetchUsage(params, { fetch });
-		});
-		await withEnv({ ZAI_ORGANIZATION_ID: "org-test", ZAI_PROJECT_ID: "project-test" }, async () => {
-			await zaiUsageProvider.fetchUsage({ ...params, baseUrl: "https://proxy.example.com/v1" }, { fetch });
-		});
+		await zaiUsageProvider.fetchUsage({ provider: "zai", credential: API_KEY }, { fetch });
+		await zaiUsageProvider.fetchUsage(
+			{ provider: "zai", credential: TEAM_KEY, baseUrl: "https://proxy.example.com/v1" },
+			{ fetch },
+		);
 		expect(requests).toEqual([
 			["https://api.z.ai/api/monitor/usage/quota/limit", null, null],
 			["https://proxy.example.com/api/monitor/usage/quota/limit", null, null],
@@ -145,10 +141,9 @@ describe("zai usage provider", () => {
 	});
 
 	it("does not query a personal quota with incomplete Team settings", async () => {
-		await withEnv({ ZAI_ORGANIZATION_ID: "org-test", ZAI_PROJECT_ID: undefined }, async () => {
-			const ctx = makeCtx({ success: true, data: { limits: [{ type: "CREDIT_LIMIT", percentage: 20 }] } });
-			expect(await zaiUsageProvider.fetchUsage({ provider: "zai", credential: API_KEY }, ctx)).toBeNull();
-		});
+		const ctx = makeCtx({ success: true, data: { limits: [{ type: "CREDIT_LIMIT", percentage: 20 }] } });
+		const credential = { ...API_KEY, orgId: "org-test" };
+		expect(await zaiUsageProvider.fetchUsage({ provider: "zai", credential }, ctx)).toBeNull();
 	});
 
 	it("parses GLM Coding Plan credit windows (5h + weekly) and the plan tier", async () => {

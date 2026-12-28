@@ -1,5 +1,5 @@
 import { toNumber } from "@oh-my-pi/pi-catalog/utils";
-import { $env, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import type {
 	CredentialRankingStrategy,
 	UsageFetchContext,
@@ -226,14 +226,14 @@ async function fetchZaiUsage(params: UsageFetchParams, ctx: UsageFetchContext): 
 	// ZCode scopes both monitor calls to the project. Without type=2 the quota
 	// endpoint still checks the personal plan, even with a Team Plan key.
 	if (baseUrl === DEFAULT_ENDPOINT && credential.type === "api_key") {
-		const organization = $env.ZAI_ORGANIZATION_ID?.trim();
-		const project = $env.ZAI_PROJECT_ID?.trim();
+		const organization = credential.orgId?.trim();
+		const project = credential.projectId?.trim();
 		if (organization && project) {
 			url += "?type=2";
 			headers["bigmodel-organization"] = organization;
 			headers["bigmodel-project"] = project;
 		} else if (organization || project) {
-			ctx.logger?.warn("ZAI Team usage requires both ZAI_ORGANIZATION_ID and ZAI_PROJECT_ID");
+			ctx.logger?.warn("ZAI Team usage requires both an organization and a project");
 			return null;
 		}
 	}
@@ -391,7 +391,7 @@ async function fetchZaiUsage(params: UsageFetchParams, ctx: UsageFetchContext): 
 /** Fetches the account-wide quota windows for ZAI credentials. */
 export const zaiUsageProvider: UsageProvider = {
 	id: "zai",
-	cacheVersion: 2,
+	cacheVersion: 3,
 	fetchUsage: fetchZaiUsage,
 	supports: params =>
 		params.provider === "zai" &&

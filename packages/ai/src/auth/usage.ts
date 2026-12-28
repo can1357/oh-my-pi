@@ -969,21 +969,8 @@ export class UsageService implements UsageApi {
 			}
 
 			for (const entry of entries) {
-				const credential = entry.credential;
-				let request: UsageRequestDescriptor;
-				if (credential.type === "api_key") {
-					// Stored keys may be references (env var name, "!command") —
-					// resolve to the actual secret before it reaches a provider
-					// fetcher's Authorization header. Unresolvable references are
-					// skipped: probing with the literal reference string would
-					// 401 and flag a working credential as bad.
-					const apiKey = await this.#deps.overrides.resolve(credential.key);
-					if (!apiKey) continue;
-					request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
-				} else {
-					request = oauthUsageRequest(provider, credential, baseUrl);
-				}
-				if (!this.supports(providerImpl, request)) continue;
+				const request = await this.#localUsageRequest(provider, entry.credential, baseUrl);
+				if (!request || !this.supports(providerImpl, request)) continue;
 				request.credentialId = entry.id;
 				requests.push(request);
 			}

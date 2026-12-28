@@ -113,6 +113,7 @@ export function buildUsageCredential(credential: AuthCredential): UsageCredentia
 		return {
 			type: "api_key",
 			apiKey: credential.key,
+			...credential.zaiTeam,
 		};
 	}
 	return {
@@ -146,12 +147,10 @@ export function usageCacheIdentity(credential: UsageCredential): string {
 	const enterpriseUrl = credential.enterpriseUrl?.trim().toLowerCase();
 	if (enterpriseUrl) parts.push(`enterprise:${enterpriseUrl}`);
 	if (credential.region) parts.push(`region:${credential.region}`);
-	// Only fall back to a secret-derived key when a stable account identifier is
-	// unavailable. Including the token hash when accountId/email/orgId are present
-	// causes cache misses on every OAuth refresh — usage data is per-account (or
-	// per-org for org-only OAuth rows), not per-token.
+	// Keep OAuth reports across token refreshes when a stable account ID exists.
 	const hasStableIdentifier = Boolean(accountId || email || orgId);
-	if (!hasStableIdentifier) {
+	// Separate API keys can share a Team project but have different seat quotas.
+	if (credential.type === "api_key" || !hasStableIdentifier) {
 		const secret = credential.apiKey?.trim() || credential.refreshToken?.trim() || credential.accessToken?.trim();
 		if (secret) {
 			parts.push(`secret:${Bun.hash(secret).toString(16)}`);

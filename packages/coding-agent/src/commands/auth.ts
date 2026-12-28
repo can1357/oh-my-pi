@@ -5,8 +5,8 @@
  * store (`agent.db`) as JSON — API keys and OAuth logins, refresh tokens
  * included. `omp auth import <file>` merges such a file into the local store:
  * an imported OAuth login replaces the stored login of the same provider
- * account, an imported API key replaces the provider's stored API key, and
- * everything else is kept. `omp auth key` prints the master key that encrypts
+ * account, an imported API key replaces the provider's stored API key (only
+ * the matching key for Z.AI). `omp auth key` prints the master key that encrypts
  * `agent.db`; `omp auth key <key|->` installs one and re-encrypts under it.
  */
 import {
@@ -69,15 +69,28 @@ export function exportAuthCredentials(store: Pick<AuthCredentialStore, "listAuth
 	};
 }
 
-function parseCredential(value: unknown, where: string): AuthCredential {
+function parseCredential(value: unknown, where: string, provider: string): AuthCredential {
 	if (!isRecord(value)) throw new AuthTransferError(`${where}: credential is not an object.`);
 	if (value.type === "api_key") {
 		if (typeof value.key !== "string" || value.key.length === 0) {
 			throw new AuthTransferError(`${where}: API key credential has no key.`);
 		}
-		return value.source === "login"
-			? { type: "api_key", key: value.key, source: "login" }
-			: { type: "api_key", key: value.key };
+		const credential: AuthCredential = { type: "api_key", key: value.key };
+		if (value.source === "login") credential.source = "login";
+		if (provider === "zai" && value.zaiTeam !== undefined) {
+			const team = value.zaiTeam;
+			if (
+				!isRecord(team) ||
+				typeof team.orgId !== "string" ||
+				!team.orgId.trim() ||
+				typeof team.projectId !== "string" ||
+				!team.projectId.trim()
+			) {
+				throw new AuthTransferError(`${where}: Z.AI Team requires an organization and a project.`);
+			}
+			credential.zaiTeam = { orgId: team.orgId.trim(), projectId: team.projectId.trim() };
+		}
+		return credential;
 	}
 	if (value.type === "oauth") {
 		if (typeof value.access !== "string" || typeof value.refresh !== "string" || typeof value.expires !== "number") {
@@ -122,7 +135,7 @@ export function parseAuthExport(text: string, source = "credential file"): AuthE
 		}
 		return {
 			provider: entry.provider,
-			credential: parseCredential(entry.credential, `${where} (${entry.provider})`),
+			credential: parseCredential(entry.credential, `${where} (${entry.provider})`, entry.provider),
 		};
 	});
 	return { version: AUTH_EXPORT_VERSION, credentials };
@@ -130,11 +143,12 @@ export function parseAuthExport(text: string, source = "credential file"): AuthE
 
 /**
  * Whether importing `incoming` for `provider` replaces the stored `existing`
- * credential: an API key replaces the provider's API key; an OAuth login
- * replaces the stored login of the same account.
+ * credential. Z.AI keys can represent different seats even in one project.
  */
 function replacesCredential(provider: string, existing: AuthCredential, incoming: AuthCredential): boolean {
-	if (incoming.type === "api_key") return existing.type === "api_key";
+	if (incoming.type === "api_key") {
+		return existing.type === "api_key" && (provider !== "zai" || existing.key === incoming.key);
+	}
 	if (existing.type !== "oauth") return false;
 	return (
 		matchesReplacementCredential(provider, existing, resolveCredentialIdentityKey(provider, existing), incoming) ||
