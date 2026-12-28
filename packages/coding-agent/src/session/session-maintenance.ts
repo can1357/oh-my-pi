@@ -7914,15 +7914,30 @@ export class SessionMaintenance {
 					return false;
 				};
 
-				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+				// The candidate that handed its rate limit on after one request, until a
+				// later candidate is sent. When the walk ends without sending one (each
+				// later key went missing after the look-ahead counted it), it returns to
+				// that candidate once, as its last, with the provider's retries.
+				let handedOn: number | undefined;
+				let returned = false;
+				for (let candidateIndex = 0; ; candidateIndex++) {
+					if (returned || candidateIndex === candidates.length) {
+						if (returned || handedOn === undefined) break;
+						returned = true;
+						candidateIndex = handedOn;
+						logger.warn("Auto-compaction sent no later model, retrying the rate-limited one", {
+							model: `${candidates[handedOn].provider}/${candidates[handedOn].id}`,
+						});
+					}
 					const candidate = candidates[candidateIndex];
-					const hasMoreCandidates = candidateIndex < candidates.length - 1;
+					const hasMoreCandidates = !returned && candidateIndex < candidates.length - 1;
 					const hasMoreMethods = methodIndex + 1 < methods.length;
 					// With no candidate sent, a failed lookup is the error compaction reports.
 					const apiKey = await resolveKey(candidate, false, error => {
 						lastError ??= error;
 					});
 					if (!apiKey) continue;
+					handedOn = undefined;
 					throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
 
 					let attempt = 0;
@@ -7932,6 +7947,7 @@ export class SessionMaintenance {
 						// transport when one is set, and a provider-native request can continue
 						// only on a native route of the same provider.
 						const nextCandidateUsable =
+							!returned &&
 							supportsRateLimitRetryControl(candidate) &&
 							!(preparation.settings.remoteEnabled !== false && preparation.settings.remoteEndpoint) &&
 							!shouldUseProviderNativeCompaction(candidate, preparation.settings) &&
@@ -8054,6 +8070,7 @@ export class SessionMaintenance {
 									model: `${candidate.provider}/${candidate.id}`,
 								});
 								lastError = error;
+								handedOn = candidateIndex;
 								break;
 							}
 

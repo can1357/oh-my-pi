@@ -494,6 +494,28 @@ describe("auto-compaction's candidate walk", () => {
 		expect(fs.existsSync(ran)).toBe(true);
 	});
 
+	// B's key resolves for the look-ahead that lets A hand its rate limit on and
+	// is gone by B's own attempt. No model was sent after A, so the walk returns
+	// to A with the provider's retries, which outlast its short cap.
+	it("returns to the refusing candidate with the provider's retries when the next one loses its key", async () => {
+		const { upstream, summary, refusedRequests } = await compactAfterTwoTurns(
+			[A, B],
+			[],
+			{ smol: selector(PROVIDER, B) },
+			SHORT_CAP_MS,
+			{
+				beforeCompaction: (kit, upstream) => {
+					const requestedBefore = upstream.requests[A] ?? 0;
+					withoutKey(kit, model => model.id === B && (upstream.requests[A] ?? 0) > requestedBefore);
+				},
+			},
+		);
+
+		expect(summary).toContain(`served by ${A}`);
+		expect(refusedRequests).toBeGreaterThan(2);
+		expect(upstream.requests[B] ?? 0).toBe(0);
+	});
+
 	// The look-ahead only asks whether B has a key, so its lookup does not make
 	// B's credential the session's; the lookup of B's own attempt does.
 	it.each<{ name: string; healthyA: boolean }>([
