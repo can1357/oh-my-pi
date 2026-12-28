@@ -160,11 +160,14 @@ impl GitRepo {
 
 	/// Prepare the shared index before publishing a selective commit. The
 	/// caller holds the returned lock across the HEAD compare-and-swap.
+	/// `selection` leads to `selected_tree`, `hook_patch` from there to `tree`.
 	pub(super) fn prepare_commit_index(
 		repo: &gix::Repository,
 		selection: &str,
 		hook_patch: &str,
 		parent_commit: Option<gix::hash::ObjectId>,
+		selected_tree: gix::ObjectId,
+		tree: gix::ObjectId,
 	) -> Result<(gix::lock::File, Vec<String>)> {
 		let selection = parse_patch(selection).map_err(ApplyFailure::into_error)?;
 		let hook_patches = if hook_patch.is_empty() {
@@ -186,9 +189,29 @@ impl GitRepo {
 		// Read only for a moved path: the parent commit holds the blob a
 		// staged `git mv` left under the new path.
 		let mut parent_tree = None;
-		for patch in selection.iter().chain(&hook_patches) {
+		let read_tree = |id| {
+			repo
+				.find_tree(id)
+				.map_err(|err| Error::backend("git commit read tree", err))
+		};
+		let (selected_tree, tree) = (read_tree(selected_tree)?, read_tree(tree)?);
+		let selected = selection.iter().map(|patch| (patch, &selected_tree));
+		let hooked = hook_patches.iter().map(|patch| (patch, &tree));
+		for (patch, result) in selected.chain(hooked) {
 			let paths = [patch.old_path.as_deref(), patch.new_path.as_deref()];
 			if paths.iter().flatten().any(|path| kept.contains(path)) {
+				continue;
+			}
+			// The file may be staged as committed already. Applying the patch does
+			// not tell: lines added at its end also apply above themselves.
+			if patch.old_path == patch.new_path
+				&& let Some(path) = patch.new_path.as_deref()
+				&& let Some(staged) = state.get(path)
+				&& let Some(entry) = result
+					.lookup_entry_by_path(path)
+					.map_err(|err| Error::backend("git commit read tree", err))?
+				&& *staged == FileEntry::new(entry.object_id(), entry.mode().into())
+			{
 				continue;
 			}
 			let options = ApplyOptions { cached: true, ..Default::default() };

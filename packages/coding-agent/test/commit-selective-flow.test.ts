@@ -469,6 +469,31 @@ describe("selective commit flow", () => {
 		expect(await repo.git("show", "HEAD:dir/a.txt")).toBe(after);
 	});
 
+	it("leaves lines added at the end of a file staged once when they were staged already (#24529)", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "notes.txt": "one\n" });
+		await repo.edit({ "notes.txt": "one\ntwo\n" });
+		await repo.git("add", "notes.txt");
+
+		await repo.commit(await repo.draft(), "docs: added two");
+
+		expect(await repo.git("show", "HEAD:notes.txt")).toBe("one\ntwo\n");
+		expect(await repo.git("status", "--short")).toBe("");
+	});
+
+	posixOnly("follows a hook's rewrite of lines that were staged already", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "notes.txt": "one\n" });
+		await repo.edit({ "notes.txt": "one\ntwo\n" });
+		await repo.git("add", "notes.txt");
+		await installHook(repo.root, "pre-commit", ["printf 'one\\nTWO\\n' > notes.txt", "git add notes.txt"]);
+
+		await repo.commit(await repo.draft(), "docs: added two");
+
+		expect(await repo.git("show", "HEAD:notes.txt")).toBe("one\nTWO\n");
+		expect(await repo.git("status", "--short")).toBe("");
+	});
+
 	it("deletes a git mv's old path that a symlink to the new location now covers (#23214)", async () => {
 		const repo = await emptyRepo();
 		await repo.seed({ "a/skills/X/SKILL.md": "hi\n" });
