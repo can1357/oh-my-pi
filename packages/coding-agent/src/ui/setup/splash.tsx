@@ -5,7 +5,7 @@
  * app. Natively it is the lockup and the hint; the terminal draws the
  * animated backdrop (`../styles/setup/splash.ts`).
  */
-import { type Accessor, effect, type JSXNode, type KeyEvent, untrack } from "@oh-my-pi/pi-tui";
+import { effect, type JSXNode, type KeyEvent, untrack } from "@oh-my-pi/pi-tui";
 import "../styles/setup";
 import type { SplashTerm } from "../styles/setup/splash";
 
@@ -70,8 +70,8 @@ export function SplashView(props: {
 
 export interface StartupSplashProps {
 	readonly version: string;
-	/** Clock (ms) the animation and the time-out read. */
-	readonly now: Accessor<number>;
+	/** Read the clock, waking the reader at the supplied deadline. */
+	readonly now: (deadline?: number) => number;
 	/** The splash ended (a key, a click, or the time ran out). */
 	onDone(): void;
 }
@@ -86,7 +86,8 @@ export function StartupSplash(props: StartupSplashProps): JSXNode {
 		props.onDone();
 	};
 	effect(() => {
-		if (props.now() - start >= SPLASH_MS) untrack(finish);
+		const end = start + SPLASH_MS;
+		if (props.now(end) >= end) untrack(finish);
 	});
 	return (
 		<SplashView

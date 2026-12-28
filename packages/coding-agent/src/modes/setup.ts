@@ -57,9 +57,6 @@ export { ALL_SCENES, CURRENT_SETUP_VERSION, defaultChangePromptsAllowed, setupWi
 /** The setup page (wizard and startup splash) as Tern draws it: a screen of its own role, all `main`. */
 const SETUP_PAGE: PageProps = { role: "omp.app.setup" };
 
-/** Animation clock of the setup screens (ms). */
-const SETUP_FRAME_MS = 33;
-
 /**
  * Scenes that ask about the terminal renderer's own look (glyphs, composer frame, theme): Tern
  * draws the UI itself, so they are skipped there.
@@ -215,17 +212,27 @@ export async function selectDefaultChangeScenes(
 	);
 }
 
-/** A clock frozen at its start, for setup without animation. */
-function stillClock(): { now: () => number; stop(): void } {
-	const start = Date.now();
-	return { now: () => start, stop: () => {} };
-}
-
-/** A ticking clock for setup animations; `stop` ends it. */
-function setupClock(): { now: () => number; stop(): void } {
-	const now = signal(Date.now());
-	const timer = setInterval(() => now.set(Date.now()), SETUP_FRAME_MS);
-	return { now, stop: () => clearInterval(timer) };
+/** Terminal painters animate on their own clock. Wake the model only at phase boundaries. */
+function setupClock() {
+	const wake = signal(0, { equals: false });
+	let timer: Timer | undefined;
+	let next = Infinity;
+	function now(deadline?: number): number {
+		const time = Date.now();
+		if (deadline !== undefined && time < deadline) {
+			wake();
+			if (deadline < next) {
+				clearTimeout(timer);
+				next = deadline;
+				timer = setTimeout(() => {
+					next = Infinity;
+					wake.set(0);
+				}, deadline - time);
+			}
+		}
+		return time;
+	}
+	return { now, stop: () => clearTimeout(timer) };
 }
 
 /**
@@ -243,9 +250,9 @@ export async function runSetupWizard(
 	const shown = ctx.shell.native() ? scenes.filter(scene => !TERMINAL_ONLY_SCENES[scene.id]) : scenes;
 	if (shown.length > 0) {
 		const host = createSetupHost(ctx);
-		// Reduced/no motion or lightweight prompts: no splash, dissolve or outro, so no ticking clock.
+		// Reduced/no motion and lightweight prompts have no animated phases.
 		const animate = chrome === "onboarding" && cfgMotionResolved.get(ctx.settings).effects;
-		const clock = animate ? setupClock() : stillClock();
+		const clock = setupClock();
 		await presentFullscreen<void>(ctx.shell, screen => {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			return {

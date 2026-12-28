@@ -35,7 +35,7 @@ import type { SceneResult, SetupHost } from "../src/ui/setup/types";
 import { findProblems } from "../scripts/setting-defaults";
 import { galleryStatusFacts, galleryStatusSettings } from "../src/cli/gallery-fixtures/status-facts";
 import { changedDefaultScene } from "../src/ui/setup/scenes/changed-default";
-import { SetupWizard, type SetupWizardModel } from "../src/ui/setup/wizard";
+import { DISSOLVE_MS, OUTRO_MS, SetupWizard, type SetupWizardModel } from "../src/ui/setup/wizard";
 import type { SetupSceneSelectionOptions } from "../src/modes/view-model/setup/wizard";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
@@ -557,6 +557,43 @@ describe("setup wizard persistence", () => {
 		await runSetupWizard(ctx, [theme], complete ? undefined : { markComplete: false, playWelcomeIntro: false });
 		expect(cfgSetupVersion.get(settings)).toBe(complete ? CURRENT_SETUP_VERSION : 0);
 		expect(playWelcomeIntro).toHaveBeenCalledTimes(complete ? 1 : 0);
+	});
+});
+
+describe("setup wizard animation boundaries", () => {
+	it("reveals the whole scene without another paint tick and times the outro from exit after an idle pause", () => {
+		const now = signal(0);
+		const onDone = vi.fn();
+		const host = createSetupHost({
+			settings: Settings.isolated(),
+			session: { modelRegistry: { getAvailable: () => [], getAll: () => [] } },
+		} as unknown as InteractiveModeContext);
+		const term = mountLayer(
+			() =>
+				SetupWizard({
+					host,
+					scenes: [testScene("visible choice", 1)],
+					version: "0.0.0",
+					now,
+					rows: () => 24,
+					onDone,
+				}),
+			{ columns: 80, rows: 24 },
+		);
+		try {
+			term.press("enter");
+			expect(term.text()).not.toContain("visible choice");
+			now.set(DISSOLVE_MS);
+			expect(term.text()).toContain("visible choice");
+			now.set(60000);
+			term.press("ctrl+c");
+			now.set(60000 + OUTRO_MS - 1);
+			expect(onDone).not.toHaveBeenCalled();
+			now.set(60000 + OUTRO_MS);
+			expect(onDone).toHaveBeenCalledTimes(1);
+		} finally {
+			term.dispose();
+		}
 	});
 });
 

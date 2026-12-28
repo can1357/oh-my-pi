@@ -29,7 +29,7 @@ export type SceneFrameTerm = {
 	/** Key hints on the last row. */
 	readonly footer: string;
 	/** The splash dissolving into the frame: from when, for how long, and when the splash started. */
-	readonly dissolve: { readonly from: number; readonly ms: number; readonly splashStart: number };
+	readonly dissolve: { readonly from: number; readonly ms: number; readonly splashStart: number } | null;
 };
 
 /** Terminal facts of the outro: when it began and how long it lasts. */
@@ -85,12 +85,15 @@ function paintScene(node: UiNode, cx: PaintContext): Block {
 	rows.push(centered(cx.theme.fg("dim", term.footer), cx.width));
 	const frameHits = hits.map(hit => ({ ...hit, row: hit.row + head.length }));
 	// Dissolve: rows of the frame replace the splash from the top while it plays.
-	const { from, ms, splashStart } = term.dissolve;
-	const elapsed = cx.reduceMotion ? ms : cx.now() - from;
-	if (elapsed >= 0 && elapsed < ms) {
-		const splash = splashRows(cx.theme, cx.width, height, cx.now() - splashStart);
-		const shown = Math.floor((elapsed / ms) * height);
-		return { rows: rows.map((row, y) => (y < shown ? row : splash[y]!)), hits: frameHits };
+	if (term.dissolve && !cx.reduceMotion) {
+		const { from, ms, splashStart } = term.dissolve;
+		const now = cx.now();
+		const elapsed = now - from;
+		if (elapsed >= 0 && elapsed < ms) {
+			const splash = splashRows(cx.theme, cx.width, height, now - splashStart);
+			const shown = Math.floor((elapsed / ms) * height);
+			return { rows: rows.map((row, y) => (y < shown ? row : splash[y]!)), hits: frameHits };
+		}
 	}
 	return { rows, hits: [{ row: 0, col: 0, width: cx.width, height, node }, ...frameHits] };
 }
