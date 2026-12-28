@@ -8,6 +8,8 @@ use std::{
 	},
 };
 
+use bstr::BString;
+
 use crate::minimizer::{
 	MinimizerConfig, MinimizerCtx, MinimizerOutput, detect, filters,
 	pipeline::{self, CompiledPipeline, PipelineRegistry},
@@ -187,6 +189,28 @@ fn chain_has_eligible_segment(segments: &[plan::ChainSegment], config: &Minimize
 /// redirection semantics.
 fn chain_mutates_shell_fds(segments: &[plan::ChainSegment]) -> bool {
 	segments.iter().any(is_shell_fd_mutating_segment)
+}
+
+/// True when `command` is a chain with a segment that changes one of `env`, the
+/// variables set for this run alone (`export CI=`, `unset PAGER`). Every
+/// segment runs with those variables set anew, so the rest of the chain would
+/// not see the change.
+pub(crate) fn chain_changes_run_env(command: &str, env: &[(BString, BString)]) -> bool {
+	let plan::CommandPlan::Chain { segments } = plan::analyze(command) else {
+		return false;
+	};
+	segments.iter().any(|segment| {
+		let mut words = segment
+			.command
+			.split_whitespace()
+			.skip_while(|word| matches!(*word, "command" | "builtin"));
+		matches!(words.next(), Some("export" | "unset" | "declare" | "typeset" | "readonly"))
+			&& words.any(|word| {
+				let word = word.trim_start_matches(['"', '\'']);
+				let name = word.split_once('=').map_or(word, |(name, _)| name);
+				env.iter().any(|(run_name, _)| run_name == name)
+			})
+	})
 }
 
 /// True when a segment's effective command can mutate the shell parse/runtime
@@ -1259,6 +1283,18 @@ strip_lines_matching = [".*"]
 		let cfg = MinimizerConfig::default();
 		assert!(!cfg.enabled);
 		assert_eq!(mode_for("git diff ; printf done", &cfg), MinimizerMode::None);
+	}
+
+	#[test]
+	fn only_a_changed_run_variable_keeps_a_chain_whole() {
+		let env = [(BString::from("CI"), BString::from("true"))];
+		for command in ["export CI= && make", "unset PAGER CI ; ls", "builtin export \"CI=no\" ; ls"]
+		{
+			assert!(chain_changes_run_env(command, &env), "{command}");
+		}
+		for command in ["export FOO=1 && make", "echo CI ; ls", "CI=no make ; ls"] {
+			assert!(!chain_changes_run_env(command, &env), "{command}");
+		}
 	}
 
 	#[test]

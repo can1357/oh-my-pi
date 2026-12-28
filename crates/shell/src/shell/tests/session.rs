@@ -1937,6 +1937,29 @@ replace = [{ pattern = "^.+$", replacement = "PWD" }]
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
+async fn a_minimized_chain_keeps_a_change_to_a_run_variable() {
+	let _guard = shell_test_lock().lock().await;
+	for (command, expected) in [
+		("export CI=no; echo \"$CI\"", "no\n"),
+		("command unset CI && echo \"${CI-unset}\"", "unset\n"),
+	] {
+		let (tx, rx) = flume::unbounded::<String>();
+		let options = ShellExecuteOptions {
+			command: command.to_owned(),
+			env: Some(HashMap::from([("CI".to_owned(), "true".to_owned())])),
+			minimizer: Some(minimizer::MinimizerOptions { enabled: Some(true), ..Default::default() }),
+			..Default::default()
+		};
+		let result = execute_shell(options, Some(tx), CancelToken::default())
+			.await
+			.expect("execute_shell");
+		let output = rx.iter().collect::<String>();
+		assert_eq!((result.exit_code, output.as_str()), (Some(0), expected), "{command}");
+	}
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
 async fn whole_command_exceeding_capture_cap_streams_raw_without_minimized() {
 	let root = unique_temp_dir("whole-cap");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), Some(1024));
