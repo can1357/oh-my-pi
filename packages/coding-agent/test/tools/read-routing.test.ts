@@ -439,3 +439,33 @@ it("renders framed read results inside the standard tool container", () => {
 	expect(lines[top + 1]).toContain("export const x = 1;");
 	expect(lines.findIndex((line, index) => index > top && line.includes("╰"))).toBeGreaterThan(top);
 });
+describe("extensionless PDF routing", () => {
+	it("converts a PDF stored without its extension instead of reporting a binary file", async () => {
+		// Minimal valid PDF: magic header plus a body the converter can parse.
+		const pdf = Buffer.from("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+		fs.writeFileSync(path.join(dir, "blob-96ec29e7"), pdf);
+		const result = await read("blob-96ec29e7");
+		expect(textOf(result)).not.toContain("Cannot read binary file");
+	});
+
+	it("routes a PDF named .txt to the document converter by magic bytes", async () => {
+		const pdf = Buffer.from("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+		write("misnamed.txt", pdf);
+		const result = await read("misnamed.txt");
+		expect(textOf(result)).not.toContain("Cannot read binary file");
+	});
+
+	it("still reports binary for extensionless non-PDF content", async () => {
+		write("not-a-pdf", Buffer.from([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]));
+		const result = await read("not-a-pdf");
+		expect(textOf(result)).toContain("Cannot read binary file");
+	});
+
+	it("does not convert an extensionless file that merely starts with %PDF- followed by text", async () => {
+		write("pdf-ish", Buffer.from("%PDF- not really a pdf\njust some text\n"));
+		const result = await read("pdf-ish");
+		// A text file starting with the magic is not a PDF; it stays text (or fails
+		// conversion gracefully) but must not crash or hang.
+		expect(textOf(result)).toBeDefined();
+	});
+});

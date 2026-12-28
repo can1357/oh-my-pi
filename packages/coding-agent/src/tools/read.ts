@@ -78,7 +78,7 @@ import {
 	webpExclusionForModel,
 } from "../utils/image-input";
 import { askImageQuestion, resolveImageQuestionModel } from "../utils/image-question";
-import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "../utils/markit";
+import { CONVERTIBLE_EXTENSIONS, convertBufferWithMarkit, convertFileWithMarkit } from "../utils/markit";
 import { isSampleProfilePath, renderSampleProfile } from "../utils/sample-profile";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
 import {
@@ -3394,6 +3394,38 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				// A database without a `.db`/`.sqlite` name (`state.vscdb`, Chrome's `History`) lists its tables.
 				if (parsed.kind === "none" && (await isSqliteFile(absolutePath))) {
 					return readSqlite({ absolutePath, sqliteSubPath: "", queryString: "", suffixResolution }, signal);
+				}
+				// `%PDF-`: a PDF stored without its extension (content-addressed
+				// blobs, git objects, pruned downloads) is still a document the
+				// markit converter handles; the fetch path reaches the same
+				// fallback for octet-stream bodies without a usable name.
+				const pdfHeader = wholeFileBytes ?? (await peekFile(absolutePath, 5, header => header));
+				if (
+					pdfHeader &&
+					Buffer.from(pdfHeader.buffer, pdfHeader.byteOffset, Math.min(pdfHeader.byteLength, 5)).toString(
+						"latin1",
+					) === "%PDF-"
+				) {
+					// The path name carries no extension, so route the bytes through
+					// the converter as `.pdf` explicitly, like an archive's PDF member.
+					const bytes = wholeFileBytes ?? new Uint8Array(await Bun.file(absolutePath).bytes());
+					const result = await convertBufferWithMarkit(bytes, ".pdf", signal);
+					if (result.ok) {
+						return buildInMemorySelectorResult(this.session, result.content, parsed, {
+							details: {
+								resolvedPath: absolutePath,
+								contentType: cfgReadRenderMarkdown.get(this.session.settings) ? "text/markdown" : undefined,
+							},
+							sourcePath: absolutePath,
+							entityLabel: "document",
+							programmatic,
+							immutable,
+						});
+					}
+					return toolResult<ReadToolDetails>({ resolvedPath: absolutePath, suffixResolution })
+						.text(`[Cannot read .pdf file: ${result.error || "conversion failed"}]`)
+						.sourcePath(absolutePath)
+						.done();
 				}
 				return toolResult<ReadToolDetails>({ resolvedPath: absolutePath, suffixResolution })
 					.text(
