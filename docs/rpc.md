@@ -169,7 +169,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "get_subagents" }`
 - `{ id?, type: "get_subagent_messages", subagentId?: string, sessionFile?: string, fromByte?: number }`
 - `{ id?, type: "cancel_subagent", subagentId: string }`
-- `{ id?, type: "steer_subagent", subagentId: string, message: string }`
+- `{ id?, type: "steer_subagent", subagentId: string, message: string, typedRequest?: string }`
 
 ### Model
 
@@ -1221,7 +1221,9 @@ way Agent Hub chat does: a mid-turn subagent is steered at its next step
 boundary, and one between turns starts its next turn. The message is recorded
 in the subagent's own transcript; it is not attributed to the parent agent,
 and the parent sees only the subagent's eventual result. Isolated (worktree)
-subagents run in-process and are steered the same way.
+subagents run in-process and are steered the same way. `typedRequest` names the
+words your user typed, as for [`prompt`](#prompting); an agent an extension runs
+elsewhere gets only the message.
 
 ```json
 { "id": "req_1", "type": "steer_subagent", "subagentId": "OmpWorker", "message": "Drop the glob, keep the direct path." }

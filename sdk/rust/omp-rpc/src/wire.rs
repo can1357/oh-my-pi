@@ -5976,6 +5976,9 @@ pub struct SteerSubagentParams {
 	#[serde(rename = "subagentId")]
 	pub subagent_id: String,
 	pub message: String,
+	/// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	#[serde(rename = "typedRequest", default, skip_serializing_if = "Option::is_none")]
+	pub typed_request: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7362,6 +7365,9 @@ pub struct SteerSubagentCommand {
 	#[serde(rename = "subagentId")]
 	pub subagent_id: String,
 	pub message: String,
+	/// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	#[serde(rename = "typedRequest", default, skip_serializing_if = "Option::is_none")]
+	pub typed_request: Option<String>,
 }
 
 impl Command for SteerSubagentCommand {

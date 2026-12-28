@@ -4056,11 +4056,13 @@ class WireClient:
         params["subagentId"] = subagent_id
         return required(expect_object(self._command("cancel_subagent", params), "cancel_subagent"), "cancelled", decode_bool, "cancel_subagent")
 
-    def steer_subagent(self, subagent_id: str, message: str) -> None:
+    def steer_subagent(self, subagent_id: str, message: str, *, typed_request: str | None = None) -> None:
         """Send a message to a running subagent as its user."""
         params: dict[str, object] = {}
         params["subagentId"] = subagent_id
         params["message"] = message
+        if typed_request is not None:
+            params["typedRequest"] = typed_request
         self._command("steer_subagent", params)
 
     def live_start(self, *, voice: str | None = None, instructions: str | None = None) -> str:

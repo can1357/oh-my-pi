@@ -1062,10 +1062,10 @@ export class RpcClient {
 	 * chat does: a mid-turn subagent is steered at its next step boundary and one
 	 * between turns starts its next turn. Resolves once the message is queued or
 	 * the subagent's turn starts; rejects when the subagent is not running or the
-	 * message is dropped or refused before that.
+	 * message is dropped or refused before that. `typedRequest` as for {@link prompt}.
 	 */
-	async steerSubagent(subagentId: string, message: string): Promise<void> {
-		this.#getData(await this.#send({ type: "steer_subagent", subagentId, message }));
+	async steerSubagent(subagentId: string, message: string, typedRequest?: string): Promise<void> {
+		this.#getData(await this.#send({ type: "steer_subagent", subagentId, message, typedRequest }));
 	}
 
 	/**

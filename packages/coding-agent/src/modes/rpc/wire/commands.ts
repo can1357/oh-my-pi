@@ -213,7 +213,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "steer_subagent",
 		doc: "Send a message to a running subagent as its user.",
-		params: { subagentId: "string", message: "string" },
+		params: { subagentId: "string", message: "string", "typedRequest?": TYPED_REQUEST },
 	},
 	{
 		name: "live_start",

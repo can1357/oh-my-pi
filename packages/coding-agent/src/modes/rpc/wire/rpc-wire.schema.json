@@ -7388,6 +7388,10 @@
 				},
 				"message": {
 					"type": "string"
+				},
+				"typedRequest": {
+					"type": "string",
+					"description": "The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed."
 				}
 			},
 			"required": [

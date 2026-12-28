@@ -1962,6 +1962,8 @@ export interface CancelSubagentResult {
 export interface SteerSubagentParams {
 	subagentId: string;
 	message: string;
+	/** The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed. */
+	typedRequest?: string;
 }
 
 export interface LiveStartParams {

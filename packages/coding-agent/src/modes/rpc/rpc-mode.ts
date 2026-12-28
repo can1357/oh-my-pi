@@ -908,6 +908,7 @@ export async function handleRpcCancelSubagent(
  * custom and file slash commands run and prompt templates expand as in Agent
  * Hub chat (unlike RPC `steer`, which rejects extension commands). The message
  * is recorded in the subagent's transcript, never attributed to the parent.
+ * `typedRequest` is what of it the user typed (`PromptOptions.typedRequest`).
  *
  * Only running subagents this session lists in `get_subagents` are reachable
  * (see {@link resolveOwnedRunningSubagent}); one whose result the parent already
@@ -927,6 +928,7 @@ export async function handleRpcSteerSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
 	subagentId: string,
 	message: string,
+	typedRequest: TypedRequest,
 ): Promise<string | undefined> {
 	const notRunning = `Subagent not running: ${subagentId}`;
 	// An agent an extension runs elsewhere takes the message through its bus receiver, as Agent Hub chat does.
@@ -955,7 +957,7 @@ export async function handleRpcSteerSubagent(
 	const unsubscribe = session.subscribe(event => {
 		if (event.type === "agent_start") accepted.resolve();
 	});
-	session.prompt(message, { streamingBehavior: "steer", typedRequest: true, throwOnDrop: true }).then(
+	session.prompt(message, { streamingBehavior: "steer", typedRequest, throwOnDrop: true }).then(
 		() => accepted.resolve(),
 		err => {
 			accepted.reject(err);
@@ -3128,7 +3130,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (typeof command.message !== "string" || !command.message.trim()) {
 					return error(id, "steer_subagent", "`message` is required for steer_subagent.");
 				}
-				const failure = await handleRpcSteerSubagent(subagentRegistry, command.subagentId, command.message);
+				const failure = await handleRpcSteerSubagent(
+					subagentRegistry,
+					command.subagentId,
+					command.message,
+					command.typedRequest ?? true,
+				);
 				return failure ? error(id, "steer_subagent", failure) : success(id, "steer_subagent");
 			}
 

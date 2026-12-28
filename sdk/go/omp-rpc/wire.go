@@ -9012,6 +9012,8 @@ func (c Commands) CancelSubagent(ctx context.Context, p CancelSubagentCommand) (
 type SteerSubagentCommand struct {
 	SubagentID string `json:"subagentId"`
 	Message    string `json:"message"`
+	// The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed.
+	TypedRequest *string `json:"typedRequest,omitempty"`
 }
 
 // SteerSubagent sends "steer_subagent": Send a message to a running subagent as its user.
