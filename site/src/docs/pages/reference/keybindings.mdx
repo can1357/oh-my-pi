@@ -1,0 +1,255 @@
+---
+group: Reference & help
+slug: keybindings
+title: Keybindings
+lede: Learn the default shortcuts for each part of omp and remap the ones you want.
+---
+
+Shortcuts depend on what has focus: the prompt box, the transcript, a picker, or a dialog. This page lists the defaults by place, then shows how to change them.
+
+Inside a session, `/hotkeys` shows the same list with your remaps applied and your platform's key names.
+
+## The shortcuts to learn first
+
+| Key | What it does |
+|---|---|
+| <Kbd>Enter</Kbd> | Send the prompt. |
+| <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>J</Kbd>, <Kbd>Alt</Kbd>+<Kbd>Enter</Kbd> | Insert a new line. |
+| <Kbd>Esc</Kbd> | Close a menu, or interrupt omp while it works. |
+| <Kbd>Ctrl</Kbd>+<Kbd>Q</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>Enter</Kbd> | Queue a follow-up message for after the current turn. |
+| <Kbd>Ctrl</Kbd>+<Kbd>O</Kbd> | Expand or collapse tool output. |
+| <Kbd>Ctrl</Kbd>+<Kbd>R</Kbd> | Search your prompt history. |
+| <Kbd>Shift</Kbd>+<Kbd>Tab</Kbd> | Cycle the thinking level. |
+| <Kbd>Ctrl</Kbd>+<Kbd>P</Kbd> | Cycle between your role models. |
+| <Kbd>Ctrl</Kbd>+<Kbd>C</Kbd> | Clear the prompt. Press again to quit. |
+| <Kbd>Ctrl</Kbd>+<Kbd>D</Kbd> | Quit when the prompt is empty. |
+
+## Prompt box
+
+The **ID** column is the name you use to remap a shortcut. Rows marked *fixed* cannot be remapped.
+
+### Send and steer
+
+| Key | What it does | ID |
+|---|---|---|
+| <Kbd>Enter</Kbd> | Send the prompt. | *fixed* |
+| <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>J</Kbd> | Insert a new line. <Kbd>Alt</Kbd>+<Kbd>Enter</Kbd> also works and is fixed. | `tui.input.newLine` |
+| <Kbd>Ctrl</Kbd>+<Kbd>Q</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>Enter</Kbd> | Queue a follow-up message. | `app.message.followUp` |
+| <Kbd>Alt</Kbd>+<Kbd>Up</Kbd>, <Kbd>Shift</Kbd>+<Kbd>Up</Kbd> | Pull the last queued message back into the prompt. | `app.message.dequeue` |
+| <Kbd>Esc</Kbd> | Close autocomplete, or interrupt the running turn. | `app.interrupt` |
+| <Kbd>Esc</Kbd> <Kbd>Esc</Kbd> | With an empty prompt, rewind to an earlier message. Change it with the `doubleEscapeAction` setting (`rewind`, `tree`, or `none`). | *fixed* |
+| <Kbd>F5</Kbd>, <Kbd>Alt</Kbd>+<Kbd>R</Kbd> | Retry the last failed turn. | `app.retry` |
+| <Kbd>Ctrl</Kbd>+<Kbd>C</Kbd> | Clear the prompt; press again to quit. Press <Kbd>Up</Kbd> after clearing to get the draft back. | `app.clear` |
+| <Kbd>Ctrl</Kbd>+<Kbd>D</Kbd> | Quit when the prompt is empty. With text in the prompt it deletes the next character. | `app.exit` |
+| <Kbd>Ctrl</Kbd>+<Kbd>Z</Kbd> | Suspend omp to the background. Resume with `fg`. | `app.suspend` |
+
+### Edit text
+
+| Key | What it does | ID |
+|---|---|---|
+| <Kbd>Up</Kbd>, <Kbd>Down</Kbd> | Move the cursor. In an empty prompt, browse earlier prompts. | `tui.editor.cursorUp`, `tui.editor.cursorDown` |
+| <Kbd>Left</Kbd>, <Kbd>Right</Kbd> (<Kbd>Ctrl</Kbd>+<Kbd>B</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>F</Kbd>) | Move one character. | `tui.editor.cursorLeft`, `tui.editor.cursorRight` |
+| <Kbd>Alt</Kbd>+<Kbd>Left</Kbd>, <Kbd>Alt</Kbd>+<Kbd>Right</Kbd> (<Kbd>Ctrl</Kbd>+<Kbd>Left</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>Right</Kbd>, <Kbd>Alt</Kbd>+<Kbd>B</Kbd>, <Kbd>Alt</Kbd>+<Kbd>F</Kbd>) | Move one word. | `tui.editor.cursorWordLeft`, `tui.editor.cursorWordRight` |
+| <Kbd>Home</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>A</Kbd> | Go to the start of the line. | `tui.editor.cursorLineStart` |
+| <Kbd>End</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>E</Kbd> | Go to the end of the line. | `tui.editor.cursorLineEnd` |
+| <Kbd>Ctrl</Kbd>+<Kbd>W</Kbd>, <Kbd>Alt</Kbd>+<Kbd>Backspace</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>Backspace</Kbd> | Delete the previous word. | `tui.editor.deleteWordBackward` |
+| <Kbd>Alt</Kbd>+<Kbd>D</Kbd>, <Kbd>Alt</Kbd>+<Kbd>Delete</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>Delete</Kbd> | Delete the next word. | `tui.editor.deleteWordForward` |
+| <Kbd>Ctrl</Kbd>+<Kbd>U</Kbd> | Delete to the start of the line. | `tui.editor.deleteToLineStart` |
+| <Kbd>Ctrl</Kbd>+<Kbd>K</Kbd> | Delete to the end of the line. | `tui.editor.deleteToLineEnd` |
+| <Kbd>Ctrl</Kbd>+<Kbd>Y</Kbd> | Paste back the last deleted text. <Kbd>Alt</Kbd>+<Kbd>Y</Kbd> cycles through older deletions. | `tui.editor.yank`, `tui.editor.yankPop` |
+| <Kbd>Ctrl</Kbd>+<Kbd>-</Kbd> | Undo. | `tui.editor.undo` |
+| <Kbd>Ctrl</Kbd>+<Kbd>]</Kbd> | Jump forward to the next character you type. <Kbd>Ctrl</Kbd>+<Kbd>Alt</Kbd>+<Kbd>]</Kbd> jumps backward. | `tui.editor.jumpForward`, `tui.editor.jumpBackward` |
+| <Kbd>Ctrl</Kbd>+<Kbd>.</Kbd> | Show spelling suggestions. | `tui.editor.spellingSuggestions` |
+| <Kbd>Tab</Kbd> | Complete a path or accept the highlighted suggestion. | `tui.input.tab` |
+| <Kbd>Ctrl</Kbd>+<Kbd>G</Kbd> | Edit the draft in `$VISUAL` or `$EDITOR`. | `app.editor.external` |
+| <Kbd>Ctrl</Kbd>+<Kbd>R</Kbd> | Search prompt history. | `app.history.search` |
+
+### Copy and paste
+
+| Key | What it does | ID |
+|---|---|---|
+| <Kbd>Ctrl</Kbd>+<Kbd>V</Kbd> | Paste from the clipboard. An image is attached; otherwise text is pasted. Also <Kbd>Cmd</Kbd>+<Kbd>V</Kbd> on macOS and <Kbd>Alt</Kbd>+<Kbd>V</Kbd> on Windows. | `app.clipboard.pasteImage` |
+| <Kbd>Ctrl</Kbd>+<Kbd>Shift</Kbd>+<Kbd>V</Kbd>, <Kbd>Alt</Kbd>+<Kbd>Shift</Kbd>+<Kbd>V</Kbd> | Paste text as is, without collapsing a large paste. | `app.clipboard.pasteTextRaw` |
+| <Kbd>Alt</Kbd>+<Kbd>Shift</Kbd>+<Kbd>L</Kbd> | Copy the current line of the prompt. | `app.clipboard.copyLine` |
+| <Kbd>Alt</Kbd>+<Kbd>Shift</Kbd>+<Kbd>C</Kbd> | Copy the whole prompt. | `app.clipboard.copyPrompt` |
+
+### Characters that start something
+
+These are typed as the first character of the prompt, or inline where noted.
+
+| Type | What it does |
+|---|---|
+| `/` | Open the [slash command](/docs/slash) menu. |
+| `!` | Run a shell command. `!!` runs it without adding the output to the conversation. |
+| `$` | Run Python in the shared kernel. `$$` runs it without adding the output to the conversation. |
+| `#` | Open prompt actions: copy, undo, or move the cursor. |
+| `#123` | Reference a GitHub issue or pull request by number. |
+
+## Models, thinking, and modes
+
+| Key | What it does | ID |
+|---|---|---|
+| <Kbd>Ctrl</Kbd>+<Kbd>P</Kbd> | Cycle forward through your role models (`slow`, `default`, `smol`). | `app.model.cycleForward` |
+| <Kbd>Shift</Kbd>+<Kbd>Ctrl</Kbd>+<Kbd>P</Kbd> | Cycle backward. | `app.model.cycleBackward` |
+| <Kbd>Ctrl</Kbd>+<Kbd>Alt</Kbd>+<Kbd>P</Kbd> | Cycle forward through the models within your current role (`modelRoles.<role>` candidates followed by `retry.fallbackChains.<role>`), for this session only. Keeps the active role and ignores temporary (<Kbd>Alt</Kbd>+<Kbd>P</Kbd>) or off-role models. | `app.model.cycleInRoleForward` |
+| <Kbd>Ctrl</Kbd>+<Kbd>Alt</Kbd>+<Kbd>Shift</Kbd>+<Kbd>P</Kbd> | Cycle backward within the current role (session-only; remap in `keybindings.yml` on legacy terminals that drop Shift on <Kbd>Ctrl</Kbd>+<Kbd>Alt</Kbd>). | `app.model.cycleInRoleBackward` |
+| <Kbd>Alt</Kbd>+<Kbd>P</Kbd> | Pick a model for this session only. | `app.model.selectTemporary` |
+| <Kbd>Alt</Kbd>+<Kbd>M</Kbd> | Open the model picker and assign roles. | `app.model.select` |
+| <Kbd>Shift</Kbd>+<Kbd>Tab</Kbd> | Cycle the thinking level. | `app.thinking.cycle` |
+| <Kbd>Ctrl</Kbd>+<Kbd>T</Kbd> | Show or hide thinking blocks. | `app.thinking.toggle` |
+| <Kbd>Alt</Kbd>+<Kbd>Shift</Kbd>+<Kbd>P</Kbd> | Toggle plan mode. | `app.plan.toggle` |
+
+## Transcript
+
+| Key | What it does | ID |
+|---|---|---|
+| <Kbd>Ctrl</Kbd>+<Kbd>O</Kbd> | Expand or collapse tool output. | `app.tools.expand` |
+| <Kbd>Ctrl</Kbd>+<Kbd>Shift</Kbd>+<Kbd>O</Kbd> | Cycle how much tool activity is shown: detailed, concise, hidden. | `app.tools.toggleVisibility` |
+| <Kbd>Alt</Kbd>+<Kbd>O</Kbd> | Tag the links on screen so you can pick one by typing its tag. Press again to browse every link in the transcript. | `app.links.hint` |
+| <Kbd>Alt</Kbd>+<Kbd>L</Kbd> | Redraw the screen. | `app.display.reset` |
+
+> [!NOTE]
+> The keys below work in fullscreen mode (`tui.screen: fullscreen`). In the default inline mode your terminal scrolls the transcript, and these keys go to the prompt box.
+
+| Key | What it does | ID |
+|---|---|---|
+| <Kbd>PageUp</Kbd>, <Kbd>PageDown</Kbd> | Scroll one page. | `app.transcript.pageUp`, `app.transcript.pageDown` |
+| <Kbd>Ctrl</Kbd>+<Kbd>Up</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>Down</Kbd> | Scroll one line. <Kbd>Ctrl</Kbd>+<Kbd>Shift</Kbd>+<Kbd>Up</Kbd> and <Kbd>Ctrl</Kbd>+<Kbd>Shift</Kbd>+<Kbd>Down</Kbd> also work. | `app.transcript.lineUp`, `app.transcript.lineDown` |
+| <Kbd>Ctrl</Kbd>+<Kbd>Home</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>End</Kbd> | Jump to the start, or to the end and follow new output. | `app.transcript.top`, `app.transcript.bottom` |
+| <Kbd>Alt</Kbd>+<Kbd>PageUp</Kbd>, <Kbd>Alt</Kbd>+<Kbd>PageDown</Kbd> | Jump to the previous or next prompt you sent. | `app.transcript.previousPrompt`, `app.transcript.nextPrompt` |
+| <Kbd>Alt</Kbd>+<Kbd>/</Kbd> | Find text in the transcript. | `app.transcript.search` |
+| <Kbd>Alt</Kbd>+<Kbd>C</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>Shift</Kbd>+<Kbd>C</Kbd>, <Kbd>Cmd</Kbd>+<Kbd>C</Kbd> | Copy the selected text. | `app.transcript.copySelection` |
+
+## Pickers and menus
+
+Every list uses the same keys: the command menu, model picker, settings, and dialogs.
+
+| Key | What it does | ID |
+|---|---|---|
+| <Kbd>Up</Kbd>, <Kbd>Down</Kbd> | Move the selection. | `tui.select.up`, `tui.select.down` |
+| <Kbd>PageUp</Kbd>, <Kbd>PageDown</Kbd> | Move one page. | `tui.select.pageUp`, `tui.select.pageDown` |
+| <Kbd>Enter</Kbd> | Confirm. | `tui.select.confirm` |
+| <Kbd>Esc</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>C</Kbd> | Cancel. | `tui.select.cancel` |
+
+Typing filters most lists.
+
+## Resume picker
+
+These keys apply in the session list that `/resume` and `omp --resume` open.
+
+| Key | What it does | ID |
+|---|---|---|
+| <Kbd>Enter</Kbd> | Open the selected session. | `tui.select.confirm` |
+| <Kbd>Tab</Kbd> | Switch between sessions for this folder and all projects. | *fixed* |
+| <Kbd>F2</Kbd> | Rename the selected session. | *fixed* |
+| <Kbd>Alt</Kbd>+<Kbd>K</Kbd> | Pin the selected session to the top. | `app.session.pin` |
+| <Kbd>Alt</Kbd>+<Kbd>Shift</Kbd>+<Kbd>K</Kbd> | Unpin it. | `app.session.unpin` |
+| <Kbd>Backspace</Kbd>, <Kbd>Delete</Kbd> | Delete the selected session, after a confirmation. While you are typing a search, <Kbd>Backspace</Kbd> edits the search instead. | `app.session.delete` |
+| <Kbd>Esc</Kbd> | Close the picker. | `app.interrupt` |
+
+In the session tree (`/tree`), <Kbd>Alt</Kbd>+<Kbd>Up</Kbd> and <Kbd>Alt</Kbd>+<Kbd>Down</Kbd> jump between turns, and <Kbd>Ctrl</Kbd>+<Kbd>O</Kbd> cycles the filter. See [Session tree](/docs/session-tree).
+
+## Questions and approvals
+
+| Key | What it does | ID |
+|---|---|---|
+| <Kbd>Ctrl</Kbd>+<Kbd>Enter</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>Q</Kbd> | Approve a pending tool call. <Kbd>Esc</Kbd> denies it. | `app.approval.approve` |
+| <Kbd>Alt</Kbd>+<Kbd>H</Kbd> | Shrink a pending question from omp to one line, or bring it back. | `app.ask.hide` |
+| <Kbd>N</Kbd>, <Kbd>Alt</Kbd>+<Kbd>N</Kbd> | Add a note to the highlighted answer. | `app.ask.note` |
+
+## Agents
+
+| Key | What it does | ID |
+|---|---|---|
+| <Kbd>Alt</Kbd>+<Kbd>A</Kbd>, <Kbd>Ctrl</Kbd>+<Kbd>S</Kbd> | Open the Agent Hub, the view of your subagents. | `app.agents.hub`, `app.session.observe` |
+| <Kbd>Left</Kbd> <Kbd>Left</Kbd> | With an empty prompt, also opens the Agent Hub. | *fixed* |
+| <Kbd>Alt</Kbd>+<Kbd>G</Kbd> | Pick one of the session's `local://` scratch files and open it in your editor. | `app.local.open` |
+| <Kbd>Alt</Kbd>+<Kbd>I</Kbd> | Send the suggested follow-up from a `/btw` answer to the main session. Needs the `btw.inject` setting. | `app.btw.inject` |
+| <Kbd>Alt</Kbd>+<Kbd>S</Kbd> | Minimize the latest mid-turn aside or, in Tern, `/btw` note to one line, or expand it again. | `app.btw.fold` |
+
+## Voice
+
+| Key | What it does | ID |
+|---|---|---|
+| Hold <Kbd>Space</Kbd> | Record while held, transcribe on release. Works when `stt.enabled` is on. A quick tap still types a space. | `app.stt.pushToTalk` |
+| Unbound | Start or stop dictation with one press. | `app.stt.toggle` |
+| <Kbd>Ctrl</Kbd>+<Kbd>L</Kbd> | Start or stop live voice mode, like `/live`. | `app.live.toggle` |
+
+See [Voice](/docs/voice).
+
+## Change a shortcut
+
+Shortcuts live in their own file, not in your settings file:
+
+```text
+~/.omp/agent/keybindings.yml
+```
+
+Each line maps an ID from the tables above to one key, a list of keys, or an empty list:
+
+```yaml
+# One key
+app.plan.toggle: f7
+
+# Several keys
+app.message.followUp: [ctrl+q, f6]
+
+# Turn a shortcut off
+app.history.search: []
+```
+
+Restart omp, then run `/hotkeys` to check the result.
+
+- **A remap replaces the defaults.** List every key you want to keep.
+- **Key names are not case-sensitive.** Join keys with `+`: `ctrl+p`, `alt+shift+p`, `shift+enter`. Modifier order does not matter.
+- **Modifiers** are `ctrl`, `shift`, `alt`, and `super`. On macOS, `alt` is <Kbd>Option</Kbd> and `super` is <Kbd>Command</Kbd>.
+- **Named keys** include `enter`, `escape`, `tab`, `space`, `backspace`, `delete`, `home`, `end`, `pageUp`, `pageDown`, the arrows `up` `down` `left` `right`, and `f1` to `f12`. `esc` and `return` also work.
+- **Key sequences are not supported.** A shortcut is one key press with modifiers.
+- **A named profile** reads the default profile's file first, then its own, which wins line by line.
+
+### Shortcuts with no default key
+
+These actions do nothing until you give them a key.
+
+| ID | What it does |
+|---|---|
+| `app.session.new` | Start a new session. |
+| `app.session.resume` | Open the resume picker. |
+| `app.session.tree` | Open the session tree. |
+| `app.session.fork` | Fork the session. |
+| `app.tree.previousBranch`, `app.tree.nextBranch` | Jump between branches in `/tree`. |
+| `app.stt.toggle` | Start or stop dictation. |
+| `app.transcript.halfPageUp`, `app.transcript.halfPageDown` | Scroll the fullscreen transcript half a page. |
+| `app.transcript.selectLeft`, `selectRight`, `selectUp`, `selectDown`, `selectLineStart`, `selectLineEnd`, `clearSelection` | Change or clear the fullscreen text selection from the keyboard. Each ID starts with `app.transcript.`. |
+
+Example: dictate with a toggle instead of holding <Kbd>Space</Kbd>.
+
+```yaml
+app.stt.pushToTalk: []
+app.stt.toggle: ctrl+shift+s
+```
+
+## Use Vim keys in the prompt
+
+Vim editing is off by default. Turn on **Vim Editing Mode** in `/settings`, or set `tui.vimMode: true`. The prompt then starts in Insert mode, and <Kbd>Esc</Kbd> switches to Normal mode. <Kbd>Ctrl</Kbd> shortcuts, <Kbd>Enter</Kbd>, and <Kbd>Tab</Kbd> keep working in every mode.
+
+## Fix a shortcut that does not work
+
+| Symptom | Fix |
+|---|---|
+| <Kbd>Shift</Kbd>+<Kbd>Enter</Kbd> sends instead of adding a line | Your terminal does not report the key. Use <Kbd>Ctrl</Kbd>+<Kbd>J</Kbd> or <Kbd>Alt</Kbd>+<Kbd>Enter</Kbd>. |
+| <Kbd>Ctrl</Kbd>+<Kbd>Enter</Kbd> does nothing in Windows Terminal | Use <Kbd>Ctrl</Kbd>+<Kbd>Q</Kbd>. |
+| <Kbd>Ctrl</Kbd>+<Kbd>V</Kbd> does not paste an image on Windows | The terminal takes the key. Use <Kbd>Alt</Kbd>+<Kbd>V</Kbd>. |
+| <Kbd>Alt</Kbd>+<Kbd>Up</Kbd> does nothing in macOS Terminal | Terminal uses <Kbd>Option</Kbd> to type special characters. Use <Kbd>Shift</Kbd>+<Kbd>Up</Kbd>. |
+| A remap has no effect | Check that the file is `keybindings.yml` in `~/.omp/agent`, that the ID matches a table above exactly, and that you restarted omp. |
+| A key does something else | Another surface has focus. Press <Kbd>Esc</Kbd> to close it and try again. |
+| The key never reaches omp | Your terminal, multiplexer, or desktop uses it. Change that binding or pick another key in omp. |
+
+## Related
+
+<Cards>
+<CardLink href="/docs/slash" title="Slash commands">Commands for the same actions</CardLink>
+<CardLink href="/docs/using" title="Using omp">The prompt, the transcript, and steering a turn</CardLink>
+<CardLink href="/docs/settings" title="Settings">Settings mentioned here, such as `tui.screen` and `tui.vimMode`</CardLink>
+<CardLink href="/docs/voice" title="Voice">Set up dictation and live voice</CardLink>
+</Cards>
