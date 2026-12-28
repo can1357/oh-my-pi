@@ -148,6 +148,45 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		}
 	});
 
+	it("refuses adoption of an auto-backgrounded foreground command without changing its deadline", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		const manager = new AsyncJobManager({});
+		const tool = new BashTool(
+			bashSession([], {
+				asyncJobManager: manager,
+				settings: Settings.isolated({ "launch.enabled": true, "bashInterceptor.enabled": false }),
+			}),
+		);
+		try {
+			const background = await run(tool, '/bin/sleep 30 >/dev/null 2>&1 & echo "$!"', undefined, 2);
+			const backgroundPid = Number(/^\d+$/m.exec(background.text)?.[0]);
+			expect(backgroundPid).toBeGreaterThan(0);
+			daemon.track(backgroundPid);
+			const adopted = await run(tool, `o2ctl services add probe-bg ${backgroundPid}`);
+			expect(adopted.text).toContain("adopted → service probe-bg");
+
+			const foreground = await tool.execute("foreground", {
+				command: `/bin/sh -c 'echo "$$" > foreground.pid; exec sleep 30'`,
+				timeout: 3,
+			});
+			const jobId = foreground.details?.async?.jobId;
+			const job = jobId && manager.getJob(jobId);
+			if (!job || foreground.details?.async?.state !== "running") throw new Error("expected timer promotion");
+			const pid = Number(await Bun.file(path.join(cwd, "foreground.pid")).text());
+			const refused = await run(tool, `o2ctl services add probe-fg ${pid}`);
+
+			await job.promise;
+			expect(job.errorText).toContain("timed out after 3s");
+			expect(isAlive(pid)).toBe(false);
+			expect(isAlive(backgroundPid)).toBe(true);
+			expect(refused.result.isError, refused.text).toBe(true);
+			expect(refused.text).toContain("foreground bash command");
+			expect((await run(tool, "o2ctl services list")).text).not.toContain("probe-fg");
+		} finally {
+			await manager.dispose();
+		}
+	}, 15_000);
+
 	it("restarts a managed service from its command and can stop its replacement", async () => {
 		const daemon = await IsolatedDaemon.create();
 		try {
