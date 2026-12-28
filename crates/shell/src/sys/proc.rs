@@ -61,6 +61,12 @@ pub fn info(pid: i32) -> Option<ProcInfo> {
 	sys::info(pid)
 }
 
+/// [`info`], with the reason when there is none: a caller short of
+/// descriptors learns nothing about whether `pid` runs.
+pub fn read(pid: i32) -> io::Result<ProcInfo> {
+	sys::read(pid)
+}
+
 /// The current instant in [`ProcInfo::start`] units: every process that
 /// exists has `start <= now()`, and one started after the call has
 /// `start >= ` the returned value (a "since" mark for containment checks).
@@ -279,18 +285,22 @@ mod sys {
 	}
 
 	pub fn info(pid: i32) -> Option<ProcInfo> {
-		let mut file = fs::File::open(format!("/proc/{pid}/stat")).ok()?;
+		read(pid).ok()
+	}
+
+	pub fn read(pid: i32) -> io::Result<ProcInfo> {
+		let mut file = fs::File::open(format!("/proc/{pid}/stat"))?;
 		// The kernel hands over the whole line in one read when it fits (52
 		// numbers and a name of at most 64 bytes do); `fs::read` grows from
 		// 32 bytes a read at a time (a spawn reads its child's).
 		let mut buf = [0; 1024];
-		let n = file.read(&mut buf).ok()?;
+		let n = file.read(&mut buf)?;
 		if n < buf.len() {
-			return parse_stat(pid, &buf[..n]);
+			return parse_stat(pid, &buf[..n]).ok_or_else(|| io::ErrorKind::InvalidData.into());
 		}
 		let mut line = buf.to_vec();
-		file.read_to_end(&mut line).ok()?;
-		parse_stat(pid, &line)
+		file.read_to_end(&mut line)?;
+		parse_stat(pid, &line).ok_or_else(|| io::ErrorKind::InvalidData.into())
 	}
 
 	pub fn now() -> io::Result<u64> {
@@ -403,6 +413,11 @@ mod sys {
 		// SAFETY: `c_char` and `u8` have the same size and alignment.
 		let bytes: &[u8] = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast(), raw.len()) };
 		CStr::from_bytes_until_nul(bytes).map_or(bytes, CStr::to_bytes)
+	}
+
+	pub fn read(pid: i32) -> io::Result<ProcInfo> {
+		// `info` fails only once `proc_pidinfo` has, which sets `errno`.
+		info(pid).ok_or_else(io::Error::last_os_error)
 	}
 
 	pub fn info(pid: i32) -> Option<ProcInfo> {

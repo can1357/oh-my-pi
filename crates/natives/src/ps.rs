@@ -349,8 +349,13 @@ pub fn list_processes_with_env_prefix(name: String, prefix: String) -> Result<Ve
 	scan::with_env_prefix(&name, &prefix).map_err(|err| napi::Error::from_reason(err.to_string()))
 }
 
-/// The record of each of `pids` that is alive (zombies and unknown pids
-/// skipped), from one process-table scan. Empty on Windows.
+/// The record of each of `pids` that is alive. Each is read by itself, so
+/// the cost does not grow with the number of processes on the machine.
+///
+/// A pid has no record when it is unknown, a zombie's, or when the system
+/// refuses the read, as it can for another user's process. Throws when a
+/// read fails for any other reason, such as no free file descriptor. Empty
+/// on Windows.
 #[napi]
 pub fn process_info(pids: Vec<i32>) -> Result<Vec<TaggedProcess>> {
 	scan::info(&pids).map_err(|err| napi::Error::from_reason(err.to_string()))
@@ -398,29 +403,51 @@ mod scan {
 	}
 
 	pub fn info(pids: &[i32]) -> io::Result<Vec<TaggedProcess>> {
-		live(|p| pids.contains(&p.pid).then_some(None))
+		let record = records()?;
+		let mut found = Vec::with_capacity(pids.len());
+		for &pid in pids {
+			match proc::read(pid) {
+				Ok(p) if p.state != ProcState::Zombie => found.push(record(p, None)),
+				Ok(_) => {},
+				// A refusal lasts as long as the process does: as an error it would
+				// fail every call that asks for this pid.
+				Err(error)
+					if matches!(
+						error.raw_os_error(),
+						Some(libc::ESRCH | libc::ENOENT | libc::EACCES | libc::EPERM)
+					) => {},
+				Err(error) => return Err(error),
+			}
+		}
+		Ok(found)
 	}
 
 	/// The records of the live (not zombie) processes `select` picks, from
 	/// one process-table scan; `select` also gives the record's `env_value`.
 	fn live(select: impl Fn(&ProcInfo) -> Option<Option<String>>) -> io::Result<Vec<TaggedProcess>> {
-		let epoch_ms = super::start_to_epoch_ms()
-			.ok_or_else(|| io::Error::other("the kernel boot time is unavailable"))?;
+		let record = records()?;
 		Ok(proc::list()?
 			.into_iter()
 			.filter(|p| p.state != ProcState::Zombie)
-			.filter_map(|p| select(&p).map(|env_value| (p, env_value)))
-			.map(|(p, env_value)| TaggedProcess {
-				pid: p.pid,
-				ppid: p.ppid,
-				sid: p.sid,
-				started_at: epoch_ms(p.start),
-				command: command_line(&p),
-				ignores_hangup: proc_sys::ignores_hangup(p.pid).unwrap_or(false),
-				stopped: p.state == ProcState::Stopped,
-				env_value,
-			})
+			.filter_map(|p| select(&p).map(|env_value| record(p, env_value)))
 			.collect())
+	}
+
+	/// Makes the record of a process and its `env_value`, with every start
+	/// time on one reading of the boot time.
+	fn records() -> io::Result<impl Fn(ProcInfo, Option<String>) -> TaggedProcess> {
+		let epoch_ms = super::start_to_epoch_ms()
+			.ok_or_else(|| io::Error::other("the kernel boot time is unavailable"))?;
+		Ok(move |p: ProcInfo, env_value| TaggedProcess {
+			pid: p.pid,
+			ppid: p.ppid,
+			sid: p.sid,
+			started_at: epoch_ms(p.start),
+			command: command_line(&p),
+			ignores_hangup: proc_sys::ignores_hangup(p.pid).unwrap_or(false),
+			stopped: p.state == ProcState::Stopped,
+			env_value,
+		})
 	}
 
 	/// argv joined by spaces; the command name when argv is unreadable.
@@ -513,6 +540,12 @@ mod tests {
 	const SLEEPER: &str = "OMP_PS_TEST_SLEEPER";
 	/// [`sleeper`]'s libtest name.
 	const SLEEPER_TEST: &str = "ps::tests::sleeper";
+	/// Set in [`short_of_descriptors`]'s environment when its test runs it.
+	#[cfg(target_os = "linux")]
+	const SHORT: &str = "OMP_PS_TEST_SHORT";
+	/// [`short_of_descriptors`]'s libtest name.
+	#[cfg(target_os = "linux")]
+	const SHORT_TEST: &str = "ps::tests::short_of_descriptors";
 
 	/// The child process of these tests: this test binary re-run for this
 	/// test alone. macOS withholds the environment of Apple platform binaries
@@ -725,6 +758,45 @@ mod tests {
 		let now = now_ms();
 		assert!((now - 60_000.0..=now + 60_000.0).contains(&p.started_at));
 		assert!(process_info(Vec::new()).unwrap().is_empty());
+		// macOS refuses the record of root's `launchd`, which is no failure.
+		assert!(process_info(vec![1]).is_ok());
+	}
+
+	/// If this regresses, an omp short of descriptors takes a service's
+	/// process for a leftover and kills it: the parent between them looks gone.
+	///
+	/// With one descriptor left no scan of the table can work, since it holds
+	/// `/proc` open while it reads each process.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_info_works_with_one_descriptor_left_and_fails_with_none() {
+		let child = Command::new(test_binary())
+			.args([SHORT_TEST, "--exact", "--ignored", "--nocapture"])
+			.env(SHORT, "1")
+			.output()
+			.expect("run the child test");
+		let output = String::from_utf8_lossy(&child.stdout) + String::from_utf8_lossy(&child.stderr);
+		assert!(child.status.success() && output.contains("1 passed"), "{output}");
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "takes every descriptor of its process; the test above starts one for it"]
+	fn short_of_descriptors() {
+		if std::env::var_os(SHORT).is_none() {
+			return;
+		}
+		let limit = libc::rlimit { rlim_cur: 64, rlim_max: 64 };
+		// SAFETY: `limit` is readable for the call; this process only.
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
+		let open = || std::fs::File::open("/dev/null");
+		let mut taken: Vec<_> = std::iter::from_fn(|| open().ok()).collect();
+		drop(taken.pop().expect("a descriptor under the limit"));
+		let pids = vec![std::process::id() as i32, std::os::unix::process::parent_id() as i32];
+		let found = process_info(pids.clone()).unwrap();
+		assert_eq!(found.iter().map(|p| p.pid).collect::<Vec<_>>(), pids);
+		let _last = open().unwrap();
+		assert!(process_info(pids).is_err());
 	}
 
 	#[test]
