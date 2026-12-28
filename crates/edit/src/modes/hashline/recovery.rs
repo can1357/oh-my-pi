@@ -79,7 +79,7 @@ struct UnchangedRun {
 fn unchanged_runs(previous: &str, current: &str) -> (Vec<UnchangedRun>, u32) {
 	let mut runs = Vec::new();
 	let (mut old, mut new) = (1_u32, 1_u32);
-	for run in omp_diff::line_runs_str(previous, current) {
+	for run in stencil_diff::line_runs(previous, current) {
 		if run.added {
 			new += run.count;
 		} else if run.removed {

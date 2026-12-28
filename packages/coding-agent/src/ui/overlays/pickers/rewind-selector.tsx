@@ -60,7 +60,7 @@ import type { JobResultData } from "../../../session/transcript/tool-execution";
 import "../../styles/pickers/rewind";
 import type { RewindLookTerm } from "../../styles/pickers/rewind";
 import type { LaneItem } from "../../styles/pickers/transcript-view";
-import { editLine, type LineState } from "../settings/line-edit";
+import type { LineState } from "../settings/line-edit";
 import type { Keybinding } from "../../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import {
@@ -75,6 +75,7 @@ import { applyEdit } from "../panels/common";
 import { keyTitle } from "../../styles/panels/common";
 import { turnSearchText } from "./copy-selector";
 import { TurnViews } from "./transcript-turns";
+import { filterPatterns, handleTurnFilterKey, restOnMatch, stepShown, type TurnFilterHandlers } from "./turn-filter";
 import { ActionButton } from "../panels/common";
 
 export interface RewindSelectorProps extends RewindOpen {
@@ -178,20 +179,6 @@ function termTail(entries: readonly TranscriptEntryLike[]): readonly TranscriptE
 	if (tail.some(isRewindPoint)) return tail;
 	const newest = entries.findLastIndex(isRewindPoint);
 	return newest < 0 ? tail : entries.slice(newest);
-}
-
-/** Word patterns of a filter query, matched against lowercased text: whole Latin words, substrings otherwise. */
-function filterPatterns(query: string): RegExp[] {
-	return query
-		.toLowerCase()
-		.split(/\s+/)
-		.filter(Boolean)
-		.map(word => {
-			const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-			return /^[\p{Script=Latin}\p{N}_]+$/u.test(word)
-				? new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "u")
-				: new RegExp(escaped, "u");
-		});
 }
 
 /**
@@ -448,6 +435,11 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	const variant = signal(0);
 	const siblingSelected = signal(0);
 	const filter = signal<LineState | undefined>(undefined);
+	/**
+	 * The turn outlined when typing began, until a step or click moves on: each edit rests from it, so a
+	 * half-typed word matching some old turn does not drag the outline there.
+	 */
+	let typedFrom: number | undefined;
 	/** The filter field is up: one field for the whole query, whatever is typed into it. */
 	const filtering = computed(() => filter() !== undefined);
 
@@ -457,6 +449,8 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		const previous = main.peek();
 		const turnId = previous.turns[selected.peek()]?.turnId;
 		const next = laneOf(props.entries, false);
+		// Indices shift. The first word typed loads the branch, so the outline has not left its start yet.
+		typedFrom = undefined;
 		const restored = turnId === undefined ? -1 : next.turns.findIndex(turn => turn.turnId === turnId);
 		batch(() => {
 			main.set(next);
@@ -576,8 +570,8 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	};
 	const stepFiltered = (delta: -1 | 1, userTurnsOnly: boolean): void => {
 		const turns = main().turns;
-		const shown = matches().filter(index => !userTurnsOnly || turns[index]!.isUserTurn);
-		const next = delta < 0 ? shown.findLast(index => index < selected()) : shown.find(index => index > selected());
+		const next = stepShown(matches(), selected(), delta, index => !userTurnsOnly || turns[index]!.isUserTurn);
+		typedFrom = undefined;
 		if (next !== undefined) selected.set(next);
 		else if (delta < 0 && truncated()) {
 			// An open filter without a query still steps above the replayed tail.
@@ -589,23 +583,23 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		const target = filter() ? (matches().includes(selected()) ? main().turns[selected()] : undefined) : outlined();
 		if (target) props.onSelect(target.entryId, target.part);
 	};
-	const openFilter = (): void =>
+	const openFilter = (): void => {
+		typedFrom = undefined;
 		batch(() => {
 			filter.set({ text: "", cursor: 0 });
 			variant.set(0);
 			siblingSelected.set(0);
 		});
-	/** A typed query: an outline the query no longer matches rests on the newest match above it. */
+	};
+	/** A typed query: the outline rests where typing began, or on the newest match above it. */
 	const setFilter = (line: LineState): void => {
 		// A query searches the whole branch, not just the replayed tail.
 		if (line.text.trim()) loadFull();
+		const from = (typedFrom ??= selected());
 		batch(() => {
 			const changed = line.text !== filter()?.text;
 			filter.set(line);
-			if (!changed) return;
-			const shown = matches();
-			if (!shown.includes(selected()))
-				selected.set(shown.findLast(index => index < selected()) ?? shown.at(-1) ?? selected());
+			if (changed) selected.set(restOnMatch(matches(), from));
 		});
 	};
 	const toggleExpanded = (): void => {
@@ -617,6 +611,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	const pick = (place: BlockPlace): void => {
 		if (place.turn < 0) return;
 		if (place.column === "main") {
+			typedFrom = undefined;
 			if (variant() !== 0 || selected() !== place.turn) toMain(place.turn);
 			return;
 		}
@@ -628,6 +623,13 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		});
 	};
 
+	const filterKeys: TurnFilterHandlers = {
+		close: () => filter.set(undefined),
+		accept: rewind,
+		toggleExpanded,
+		step: stepFiltered,
+		edit: setFilter,
+	};
 	let ignoreEscapeUntil = props.ignoreEscapeUntil;
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return false;
@@ -635,40 +637,11 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		ignoreEscapeUntil = undefined;
 		if (key.id === "escape" && deadline !== undefined && Date.now() < deadline) return true;
 		const line = filter();
-		const cancel = matchesSelectCancel(key);
-		const id = selectKeyId(key);
 		if (line) {
-			if (cancel) {
-				filter.set(undefined);
-				return true;
-			}
-			if (matchesAnyKey(key, appToolsExpandKeys())) {
-				toggleExpanded();
-				return true;
-			}
-			switch (id) {
-				case "enter":
-					rewind();
-					return true;
-				case "up":
-				case "left":
-					stepFiltered(-1, id === "left");
-					return true;
-				case "down":
-				case "right":
-					stepFiltered(1, id === "right");
-					return true;
-				case "backspace":
-					if (line.text.length === 0) {
-						filter.set(undefined);
-						return true;
-					}
-			}
-			const next = editLine(line, key);
-			if (next) setFilter(next);
+			handleTurnFilterKey(line, key, filterKeys);
 			return true;
 		}
-		if (cancel) {
+		if (matchesSelectCancel(key)) {
 			props.onCancel();
 			return true;
 		}
@@ -676,7 +649,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			toggleExpanded();
 			return true;
 		}
-		switch (id) {
+		switch (selectKeyId(key)) {
 			case "f":
 				openFilter();
 				return true;
