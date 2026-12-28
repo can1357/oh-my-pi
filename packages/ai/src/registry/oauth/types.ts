@@ -19,7 +19,7 @@ export type OAuthCredentials = {
 	tokenBasedBilling?: boolean;
 	/**
 	 * Organization/workspace the token is scoped to (e.g. an Anthropic org
-	 * UUID or canonical Factory org ID). Lets one account email hold
+	 * UUID). Lets one account email hold
 	 * credentials for multiple subscriptions.
 	 */
 	orgId?: string;
@@ -33,10 +33,6 @@ export type OAuthCredentials = {
 	 * API region the login routes to.
 	 */
 	region?: string;
-	/** Factory organization inference scope, independent of account residency. */
-	inferenceRegion?: "global" | "eu" | "us";
-	/** WorkOS selected organization; never used as a Factory API organization header. */
-	activeOrganizationId?: string;
 	/**
 	 * Kiro AWS SSO-OIDC client binding (IAM Identity Center / Builder ID). Refresh
 	 * must reuse the registered client at `oidc.{kiroOidcRegion}`; a row without

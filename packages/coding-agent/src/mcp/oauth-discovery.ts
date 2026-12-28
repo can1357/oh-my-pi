@@ -8,6 +8,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { withTimeoutSignal } from "../utils/fetch-timeout";
+import { MCPOAuthLoginRequiredError } from "./errors";
 
 /** Per-request abort deadline for each OAuth discovery metadata fetch. */
 const DISCOVERY_FETCH_TIMEOUT_MS = 10_000;
@@ -267,6 +268,17 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 	// the path-inserted protected-resource URL. Origin-root authorization-server
 	// documents on shared gateways often name a different issuer.
 	const resourceMetadataUrl = resourceMetaMatch?.[1] ?? rfc9728ProtectedResourceMetadataUrl(serverUrl);
+
+	// A known OAuth login that can no longer authorize: the cure is a new OAuth login, whatever its text mentions.
+	if (error instanceof MCPOAuthLoginRequiredError) {
+		return {
+			requiresAuth: true,
+			authType: "oauth",
+			authServerUrl,
+			resourceMetadataUrl,
+			message: error.message,
+		};
+	}
 
 	// Try to extract OAuth endpoints
 	const oauth = extractOAuthEndpoints(error);
@@ -534,7 +546,9 @@ export async function discoverOAuthEndpoints(
 	 * advertised authorization servers as issuer candidates.
 	 */
 	const adoptResourceMetadata = (meta: Record<string, unknown>, authServers: string[], metadataUrl: string): void => {
-		protectedScopes = readMetadataScopes(meta) ?? protectedScopes;
+		// MCP Scope Selection Strategy: the challenge's `scope` comes first; `scopes_supported` only fills in
+		// without one. A challenge may add scopes the resource does not list, such as `offline_access`.
+		protectedScopes = opts?.protectedScopes ?? readMetadataScopes(meta) ?? protectedScopes;
 		if (typeof meta.resource === "string" && meta.resource.trim() !== "") {
 			protectedResource = meta.resource;
 		}

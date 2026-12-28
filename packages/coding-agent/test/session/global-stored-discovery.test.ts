@@ -90,6 +90,7 @@ const NESTED_ID = "019ea530-5e55-7000-8000-00000000a104";
 const ROOT_LEVEL_ID = "019ea530-5e55-7000-8000-00000000a105";
 const CUSTOM_DIR_ID = "019ea530-5e55-7000-8000-00000000a106";
 const LOCAL_FILE_ID = "019ea530-5e55-7000-8000-00000000a107";
+const ROOT_CHILD_ID = "019ea530-5e55-7000-8000-00000000a108";
 // Another store's writes after this one opened, and this store's own queued writes.
 const MOVED_ID = "019ea530-5e55-7000-8000-00000000a201";
 const REMOVED_ID = "019ea530-5e55-7000-8000-00000000a202";
@@ -578,11 +579,13 @@ for (const { name: backend, url } of BACKENDS) {
 				// A raw spelling lists in the bucket its directory resolves to, under the key as stored.
 				const aliasKey = [root, "-alias-bucket", "sub", "..", fileName(STAMP, ALIAS_ID)].join(sep);
 				await store.writer.writeText(aliasKey, answered(ALIAS_ID, "/alias", "alias question", "alias answer"));
-				// Below a bucket (a subagent transcript in a session's artifact directory), directly in the root, and in
-				// a custom directory outside it: none is a project bucket's session.
+				// Below a bucket (a subagent transcript in a session's artifact directory), directly in the root, in that
+				// session's artifact directory, and in a custom directory outside it: none is a project bucket's session.
+				const looseKey = [root, fileName(STAMP, ROOT_LEVEL_ID)].join(sep);
 				const outside: Array<[string, string]> = [
 					[NESTED_ID, [privateKey.slice(0, -".jsonl".length), fileName(STAMP, NESTED_ID)].join(sep)],
-					[ROOT_LEVEL_ID, [root, fileName(STAMP, ROOT_LEVEL_ID)].join(sep)],
+					[ROOT_LEVEL_ID, looseKey],
+					[ROOT_CHILD_ID, [looseKey.slice(0, -".jsonl".length), fileName(STAMP, ROOT_CHILD_ID)].join(sep)],
 					[CUSTOM_DIR_ID, path.join(dirs.dir, "custom", "thread", fileName(STAMP, CUSTOM_DIR_ID))],
 				];
 				for (const [id, key] of outside) {
@@ -608,9 +611,12 @@ for (const { name: backend, url } of BACKENDS) {
 					firstMessage: "alias question",
 				});
 
-				const rows = await (await listAllSessionsForPicker(reader, new Set(), root)).complete;
+				const rows = await (await listAllSessionsForPicker(reader, new Set())).complete;
 				expect(idsOf(rows)).toEqual(expected);
 				expect(rows.find(session => session.id === PRIVATE_ID)?.firstMessage).toBe("private question");
+				// The same directory given by name is a root of its own, whose loose transcripts belong to the listing.
+				const named = await (await listAllSessionsForPicker(reader, new Set(), root)).complete;
+				expect(idsOf(named)).toEqual([...expected, ROOT_LEVEL_ID]);
 
 				// The SessionManager wrappers read the managed sessions root.
 				expect(idsOf(await SessionManager.listAll(reader))).toEqual(expected);

@@ -2,7 +2,6 @@ import { describe, expect, it } from "bun:test";
 import { hyperlink, stripHyperlinks, textSized, textSizedRows } from "@oh-my-pi/pi-tui/text/osc";
 import {
 	displayLines,
-	flattenLine,
 	normalizeLineEndings,
 	shortenHome,
 	shortenHomeIn,
@@ -33,7 +32,6 @@ describe("line handling", () => {
 
 	it("confines text to one row", () => {
 		expect(singleLine("a\tb\r\nc\nd")).toBe("a   b c d");
-		expect(flattenLine("  a \t b\n\n c  ")).toBe("a b c");
 	});
 });
 

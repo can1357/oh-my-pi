@@ -302,7 +302,6 @@ describe("ExtensionToolWrapper pre-approval interception across tools", () => {
 			"tools.approvalMode": "always-ask",
 			"toolInterceptor.enabled": true,
 			"toolInterceptor.rules": DEFAULT_TOOL_INTERCEPTOR_RULES,
-			"eval.autoBackground.enabled": false,
 		});
 		const session = {
 			cwd: process.cwd(),
@@ -314,6 +313,7 @@ describe("ExtensionToolWrapper pre-approval interception across tools", () => {
 		const runner = {
 			hasHandlers: () => false,
 			consumeToolCallEmitted: () => false,
+			continuesSession: () => true,
 			hasUI: () => true,
 			getUIContext: () => ({ select }),
 			hasSessionApproval: () => false,
@@ -374,6 +374,7 @@ describe("ExtensionToolWrapper pre-approval interception across tools", () => {
 		const runner = {
 			hasHandlers: () => false,
 			consumeToolCallEmitted: () => false,
+			continuesSession: () => true,
 			hasUI: () => true,
 			getUIContext: () => ({ select }),
 			hasSessionApproval: () => false,
@@ -431,6 +432,7 @@ describe("ExtensionToolWrapper pre-approval interception across tools", () => {
 		const runner = {
 			hasHandlers: () => false,
 			consumeToolCallEmitted: () => false,
+			continuesSession: () => true,
 			hasUI: () => true,
 			getUIContext: () => ({ select }),
 			hasSessionApproval: () => false,
@@ -649,6 +651,7 @@ describe("ExtensionToolWrapper pre-approval interception across tools", () => {
 		const runner = {
 			hasHandlers: () => false,
 			consumeToolCallEmitted: () => false,
+			continuesSession: () => true,
 			runToolCallPreflightBefore: async () => undefined,
 			cancelToolCallPreflight: cancelPreflight,
 			hasUI: () => false,

@@ -22,9 +22,6 @@ function makeSession(settings: Record<string, unknown> = {}): ToolSession {
 		skills: [],
 		getSessionFile: () => null,
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
-			"bash.autoBackground.thresholdMs": 60_000,
 			"bashInterceptor.enabled": false,
 			"astGrep.enabled": false,
 			"astEdit.enabled": false,
@@ -213,6 +210,7 @@ describe("BashTool execution results", () => {
 					errexit: false,
 					exited: false,
 					outputIncomplete: false,
+					jobs: [],
 					minimized: { filter: "lint", text, originalText, inputBytes, outputBytes },
 				};
 			});

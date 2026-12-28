@@ -37,6 +37,7 @@ import { OAuthRefresher } from "./auth/refresh";
 import { ResetCredits } from "./auth/resets";
 import { RateLimits } from "./auth/rotation";
 import { CredentialSelector } from "./auth/select";
+import { CredentialSources, SourcedCredentialStore } from "./auth/sources";
 import { SqliteAuthCredentialStore } from "./auth/sqlite-credential-store";
 import type { AuthCredentialStore } from "./auth/store";
 import type {
@@ -202,7 +203,7 @@ export class AuthStorage {
 	 * Loads `store` into fresh store-bound state — pins, blocks, and usage caches are
 	 * keyed by the old store's row ids — then retires the previous store like
 	 * {@link AuthStorage.close}. Runtime key overrides, account policies, session
-	 * account restrictions, usage-provider overrides, and credential event
+	 * account restrictions, usage-provider overrides, credential sources, and credential event
 	 * subscribers carry over. On a load failure
 	 * `store` is closed and the current store stays active.
 	 */
@@ -248,6 +249,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 	readonly #overrides: KeyOverrides;
 	readonly #policies: AccountPolicies;
 	readonly #restrictions: SessionRestrictions = new Map();
+	readonly #sources = new CredentialSources();
 	#modules: AuthStorageModules;
 
 	constructor(store: AuthCredentialStore, options: AuthStorageOptions) {
@@ -256,6 +258,12 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 		this.#policies = new AccountPolicies(options.accountPolicies ?? [], options.defaultReservePct);
 		this.#modules = this.#compose(store, options.sourceLabel);
 		if (options.onCredentialDisabled) this.#modules.pool.onDisabled(options.onCredentialDisabled);
+		// Lent logins change without any store write; re-read the pool so selection and listeners see them.
+		this.#sources.onChange(() => {
+			this.#modules.pool.reload().catch(error => {
+				logger.warn("Reloading credentials after a credential source changed failed", { error: String(error) });
+			});
+		});
 	}
 
 	get credentials(): CredentialsApi {
@@ -309,15 +317,18 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 		next.pool.bump("store-replaced");
 	}
 
-	#compose(store: AuthCredentialStore, sourceLabel: string | undefined): AuthStorageModules {
+	#compose(base: AuthCredentialStore, sourceLabel: string | undefined): AuthStorageModules {
 		const options = this.#options;
 		const overrides = this.#overrides;
 		const policies = this.#policies;
+		const sources = this.#sources;
+		const store = new SourcedCredentialStore(base, sources);
 		const blockHealth = new BlockStoreHealth(sourceLabel);
 		const strategies = options.rankingStrategyResolver ?? defaultRankingStrategy;
 		const pool = new CredentialPool(store, {
 			policies,
 			blockHealth,
+			sources,
 			onReset: provider => {
 				selector.resetRoundRobin(provider);
 				affinity.clearProvider(provider);
@@ -407,6 +418,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 	}
 
 	close(): void {
+		this.#sources.close();
 		retire(this.#modules);
 	}
 }

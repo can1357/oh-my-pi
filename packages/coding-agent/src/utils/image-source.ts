@@ -4,11 +4,15 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 /** How an image attachment's backing file entered the session. */
 export type ImageAttachmentSourceKind = "image" | "video";
 
-/** Local file backing an image attachment. */
+/** Local file backing an image or video attachment. */
 export interface ImageAttachmentSource {
 	/** Absolute filesystem path, or a session-relative `local://` URL for images committed to the session. */
 	readonly path: string;
 	readonly kind: ImageAttachmentSourceKind;
+	/** Durable session-owned copy (`local://` URL) kept for client-side `video_read` inspection. */
+	readonly keptPath?: string;
+	/** Optional pre-assigned client video ID (`vid_…`) for `input_video_reference`. */
+	readonly videoId?: string;
 }
 
 const kImageAttachmentSource = Symbol("image.attachmentSource");
@@ -23,12 +27,18 @@ export function tagImageAttachmentSource(
 	image: ImageContent,
 	path: string,
 	kind: ImageAttachmentSourceKind,
+	extra?: { readonly keptPath?: string; readonly videoId?: string },
 ): SourceTaggedImage {
 	return {
 		type: "image",
 		data: image.data,
 		mimeType: image.mimeType,
-		[kImageAttachmentSource]: { path, kind },
+		[kImageAttachmentSource]: {
+			path,
+			kind,
+			...(extra?.keptPath ? { keptPath: extra.keptPath } : {}),
+			...(extra?.videoId ? { videoId: extra.videoId } : {}),
+		},
 	};
 }
 

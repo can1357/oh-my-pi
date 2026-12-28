@@ -1,6 +1,6 @@
 {
   "name": "@oh-my-pi/pi-natives",
-  "version": "19.4.9",
+  "version": "19.8.15",
   "description": "Native Rust bindings for PDF conversion, audio, WebRTC, grep, clipboard, image processing, syntax highlighting, PTY, and shell operations via N-API",
   "type": "module",
   "homepage": "https://omp.sh",
@@ -31,6 +31,7 @@
   "scripts": {
     "build": "bun ../../scripts/bazel-natives.ts host --dest native",
     "build:bindings": "bun scripts/build-bindings.ts",
+    "build:wasm": "bun scripts/build-wasm.ts",
     "check": "oxlint . && oxfmt --check --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts' && bun run check:types",
     "check:types": "bun check --no-script -p tsconfig.json",
     "lint": "oxlint .",
@@ -42,10 +43,25 @@
     "bench:text": "bun bench/text.ts",
     "bench:ipc": "bun bench/ipc.ts"
   },
+  "peerDependencies": {
+    "@emnapi/core": "2.0.0-beta.3",
+    "@emnapi/runtime": "2.0.0-beta.3"
+  },
+  "peerDependenciesMeta": {
+    "@emnapi/core": {
+      "optional": true
+    },
+    "@emnapi/runtime": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@emnapi/core": "2.0.0-beta.3",
+    "@emnapi/runtime": "2.0.0-beta.3",
     "@napi-rs/cli": "catalog:",
     "@types/bun": "catalog:",
     "cli-truncate": "6.2.0",
+    "emnapi": "2.0.0-beta.3",
     "gpt-tokenizer": "4.1.2",
     "mitata": "1.0.34",
     "slice-ansi": "10.0.1",
@@ -67,37 +83,55 @@
   ],
   "exports": {
     ".": {
+      "browser": "./native/browser.js",
       "types": "./native/index.d.ts",
       "import": "./native/index.js",
       "default": "./native/index.js"
     },
     "./THIRD-PARTY-NOTICES.txt": "./THIRD-PARTY-NOTICES.txt",
+    "./wasm": {
+      "types": "./native/wasm.d.ts",
+      "import": "./native/wasm.js",
+      "default": "./native/wasm.js"
+    },
+    "./wasm.wasm": "./native/pi_natives.wasm32-wasip1.wasm",
+    "./browser": {
+      "types": "./native/browser.d.ts",
+      "import": "./native/browser.js",
+      "default": "./native/browser.js"
+    },
     "./path": {
+      "browser": "./native/path.browser.js",
       "types": "./native/path.d.ts",
       "import": "./native/path.js",
       "default": "./native/path.js"
     },
     "./desktop": {
+      "browser": "./native/desktop.browser.js",
       "types": "./native/desktop.d.ts",
       "import": "./native/desktop.js",
       "default": "./native/desktop.js"
     },
     "./clipboard": {
+      "browser": "./native/clipboard.browser.js",
       "types": "./native/clipboard.d.ts",
       "import": "./native/clipboard.js",
       "default": "./native/clipboard.js"
     },
     "./vcs": {
+      "browser": "./native/vcs.browser.js",
       "types": "./native/vcs.d.ts",
       "import": "./native/vcs.js",
       "default": "./native/vcs.js"
     },
     "./file-poll": {
+      "browser": "./native/file-poll.browser.js",
       "types": "./native/file-poll.d.ts",
       "import": "./native/file-poll.js",
       "default": "./native/file-poll.js"
     },
     "./sqlite-locks": {
+      "browser": "./native/sqlite-locks.browser.js",
       "types": "./native/sqlite-locks.d.ts",
       "import": "./native/sqlite-locks.js",
       "default": "./native/sqlite-locks.js"

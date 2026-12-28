@@ -1,3 +1,4 @@
+mod pinned;
 pub(super) mod share;
 
 use std::{
@@ -46,13 +47,15 @@ struct ScreenCast {
 	fd:       OwnedFd,
 	position: Option<(i32, i32)>,
 	size:     Option<(i32, i32)>,
-	session:  Session<Screencast>,
+	session:  std::sync::Arc<Session<Screencast>>,
+	pin:      Option<pinned::Pin>,
 }
 
 struct CapturedFrame {
-	image:  Option<RgbaImage>,
-	width:  u32,
-	height: u32,
+	received: Option<Instant>,
+	image:    Option<RgbaImage>,
+	width:    u32,
+	height:   u32,
 }
 
 async fn portal_request<T>(request: impl Future<Output = Result<T, String>>) -> CoreResult<T> {
@@ -80,7 +83,7 @@ fn picker_request<'a, T: 'a>(
 	}
 }
 
-async fn open_screencast() -> CoreResult<ScreenCast> {
+async fn open_screencast(retained: bool) -> CoreResult<ScreenCast> {
 	let portal = portal_request(async {
 		Screencast::new()
 			.await
@@ -94,7 +97,11 @@ async fn open_screencast() -> CoreResult<ScreenCast> {
 			.map_err(|err| format!("ScreenCast CreateSession: {err}"))
 	})
 	.await?;
+	let session = std::sync::Arc::new(session);
 	let opened = async {
+		let mut pin = retained
+			.then(|| pinned::Pin::watch(std::sync::Arc::clone(&session)))
+			.flatten();
 		let restore_token = read_token(SCREENCAST_TOKEN);
 		picker_request(async {
 			portal
@@ -111,6 +118,12 @@ async fn open_screencast() -> CoreResult<ScreenCast> {
 				.map_err(|err| format!("ScreenCast SelectSources: {err}"))
 		})
 		.await?;
+		// Only a listener registered before Start can attest that this source
+		// was not revoked. Do not postpone the ordinary snapshot/picker to
+		// obtain optional strict continuity metadata.
+		if pin.as_ref().is_some_and(|p| p.generation().is_none()) {
+			pin = None;
+		}
 		let response = picker_request(async {
 			portal
 				.start(&session, None, StartCastOptions::default())
@@ -128,6 +141,15 @@ async fn open_screencast() -> CoreResult<ScreenCast> {
 		let node = stream.pipe_wire_node_id();
 		let position = stream.position();
 		let size = stream.size();
+		if !pinned::identified_monitor(
+			response.streams().len(),
+			stream.source_type(),
+			node,
+			position,
+			size,
+		) {
+			pin = None;
+		}
 		let fd = portal_request(async {
 			portal
 				.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -135,11 +157,13 @@ async fn open_screencast() -> CoreResult<ScreenCast> {
 				.map_err(|err| format!("ScreenCast OpenPipeWireRemote: {err}"))
 		})
 		.await?;
-		Ok::<_, DesktopError>((node, fd, position, size))
+		Ok::<_, DesktopError>((node, fd, position, size, pin))
 	}
 	.await;
 	match opened {
-		Ok((node, fd, position, size)) => Ok(ScreenCast { node, fd, position, size, session }),
+		Ok((node, fd, position, size, pin)) => {
+			Ok(ScreenCast { node, fd, position, size, session, pin })
+		},
 		Err(error) => {
 			let _ = tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, session.close()).await;
 			Err(error)
@@ -229,28 +253,46 @@ fn rgba_from_buffer(
 		.ok_or_else(|| "failed to construct PipeWire RGBA frame".to_string())
 }
 
+/// Copy a dequeued frame out as RGBA, waiting for its producer to finish it no
+/// later than `deadline`.
+fn rgba_from_plane(
+	plane: &pipewire::Plane<'_>,
+	format: VideoFormat,
+	deadline: Instant,
+) -> CoreResult<RgbaImage> {
+	plane
+		.with_memory(format, deadline, |chunk, bytes| rgba_from_buffer(format, chunk, bytes))
+		.unwrap_or_else(|| {
+			Err(if Instant::now() >= deadline {
+				"PipeWire frame timed out".to_string()
+			} else {
+				"PipeWire frame buffer is not memory-mapped readable".to_string()
+			})
+		})
+		.map_err(DesktopError::capture_failed)
+}
+
 /// What the stream callbacks share with the loop waiting for a frame.
 struct Listener {
-	pw:     &'static PipeWire,
-	stream: *mut pipewire::Stream,
-	pixels: bool,
-	format: Option<VideoFormat>,
-	frame:  Option<CoreResult<CapturedFrame>>,
+	pw:       &'static PipeWire,
+	stream:   *mut pipewire::Stream,
+	pixels:   bool,
+	format:   Option<VideoFormat>,
+	frame:    Option<CoreResult<CapturedFrame>>,
+	deadline: Instant,
 }
 
 static STREAM_EVENTS: StreamEvents = StreamEvents::new(on_param_changed, on_process);
 
 unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const SpaPod) {
-	if id != pipewire::SPA_PARAM_FORMAT || param.is_null() {
+	if id != pipewire::SPA_PARAM_FORMAT {
 		return;
 	}
 	// SAFETY: `data` is the stream's live `Listener`, and PipeWire calls back
 	// only from inside `pipewire::iterate`, while nothing else borrows it.
 	let listener = unsafe { &mut *data.cast::<Listener>() };
-	// SAFETY: PipeWire passes a valid POD for the duration of the call.
-	if let Some(format) = pipewire::parse_video_format(unsafe { pipewire::pod_bytes(param) }) {
-		listener.format = Some(format);
-	}
+	// SAFETY: a non-null format POD is valid for the duration of this callback.
+	listener.format = unsafe { pipewire::negotiated_format(param) };
 }
 
 unsafe extern "C" fn on_process(data: *mut c_void) {
@@ -265,29 +307,28 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 	if buffer.is_null() {
 		return;
 	}
+	let received = Instant::now();
 	// SAFETY: `buffer` stays dequeued until it is queued back below.
 	if let Some(plane) = unsafe { pipewire::first_plane(buffer) } {
-		let format = listener
-			.format
-			.unwrap_or(VideoFormat { format: 0, width: 0, height: 0 });
+		let format = listener.format.unwrap_or_default();
 		listener.frame = Some(if format.width == 0 || format.height == 0 {
 			Err(DesktopError::capture_failed("PipeWire negotiated an empty frame"))
 		} else if listener.pixels {
-			plane
-				.with_memory(|bytes| rgba_from_buffer(format, plane.chunk, bytes))
-				.unwrap_or_else(|| {
-					Err("PipeWire frame buffer is not memory-mapped readable".to_string())
-				})
-				.map(|image| CapturedFrame {
-					image:  Some(image),
-					width:  format.width,
-					height: format.height,
-				})
-				.map_err(DesktopError::capture_failed)
+			rgba_from_plane(&plane, format, listener.deadline).map(|image| CapturedFrame {
+				received: Some(received),
+				image:    Some(image),
+				width:    format.width,
+				height:   format.height,
+			})
 		} else {
 			// Validation needs the negotiated pixel extent, not a copy or
 			// conversion of the compositor's image buffer.
-			Ok(CapturedFrame { image: None, width: format.width, height: format.height })
+			Ok(CapturedFrame {
+				received: None,
+				image:    None,
+				width:    format.width,
+				height:   format.height,
+			})
 		});
 	}
 	// SAFETY: `buffer` was dequeued from this stream and is no longer read.
@@ -405,8 +446,8 @@ impl<L: StreamListener> Connection<L> {
 		}
 		connection.hook = Box::into_raw(Box::new(SpaHook::new()));
 		connection.listener = Box::into_raw(Box::new(listener(connection.stream)));
-		let format = pipewire::enum_format();
-		let mut params = [format.as_ptr().cast::<SpaPod>()];
+		let formats = pipewire::enum_formats();
+		let mut params = formats.each_ref().map(|pod| pod.as_ptr().cast::<SpaPod>());
 		// SAFETY: the stream is live; the hook and listener stay allocated until
 		// `Connection::drop` has destroyed the stream; the events table is
 		// static and reads `data` as `L`; the stream copies `params` during the
@@ -444,15 +485,15 @@ fn grab_pipewire_frame(
 	pixels: bool,
 ) -> CoreResult<CapturedFrame> {
 	control::check()?;
+	let deadline = Instant::now() + FRAME_TIMEOUT;
 	let connection = Connection::open(
 		pw,
 		node,
 		fd,
 		pipewire::PW_STREAM_FLAG_AUTOCONNECT | pipewire::PW_STREAM_FLAG_MAP_BUFFERS,
-		|stream| Listener { pw, stream, pixels, format: None, frame: None },
+		|stream| Listener { pw, stream, pixels, format: None, frame: None, deadline },
 	)?;
 	let pw_loop = connection.pw_loop;
-	let deadline = Instant::now() + FRAME_TIMEOUT;
 	loop {
 		control::check()?;
 		// SAFETY: the callbacks run only inside `pipewire::iterate`, so nothing
@@ -485,7 +526,8 @@ fn capture_stream(
 	control::check()?;
 	let pw = loaded(pw)?;
 	let runtime = super::portal::portal_runtime()?;
-	let ScreenCast { node, fd, position, size, session } = runtime.block_on(open_screencast())?;
+	let ScreenCast { node, fd, position, size, session, .. } =
+		runtime.block_on(open_screencast(false))?;
 	let captured = grab_pipewire_frame(pw, node, fd, pixels);
 	let _ = runtime.block_on(async {
 		tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, session.close()).await
@@ -496,12 +538,14 @@ fn capture_stream(
 	Ok((captured, geometry))
 }
 
-pub(super) fn capture(pw: pipewire::Loaded) -> CoreResult<(RgbaImage, super::PortalGeometry)> {
+pub(super) fn capture(
+	pw: pipewire::Loaded,
+) -> CoreResult<(RgbaImage, super::PortalGeometry, Option<Instant>)> {
 	let (frame, geometry) = capture_stream(pw, true)?;
 	let image = frame
 		.image
 		.ok_or_else(|| DesktopError::internal("PipeWire capture omitted pixels"))?;
-	Ok((image, geometry))
+	Ok((image, geometry, frame.received))
 }
 
 pub(super) fn geometry(pw: pipewire::Loaded) -> CoreResult<super::PortalGeometry> {

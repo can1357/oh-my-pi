@@ -68,6 +68,7 @@ import type {
 	ServiceTier,
 	StoredAuthCredential,
 	StoredCredentialBlock,
+	UsageHeaderIngestOptions,
 	UsageHistoryEntry,
 	UsageHistoryQuery,
 	UsageLimitMarkResult,
@@ -131,6 +132,7 @@ export type AuthAvailabilityTable = Record<string, ProviderAuthAvailability>;
 /** `usage.reports` options on the wire. */
 export interface WireUsageReportsOptions {
 	provider?: Provider;
+	background?: boolean;
 	baseUrls?: BaseUrlTable;
 	signal?: AbortSignal;
 }
@@ -168,6 +170,7 @@ export type AuthStorageProtocol = {
 	"credentials.list": RpcMethod<[provider?: string], StoredAuthCredential[]>;
 	"credentials.has": RpcMethod<[provider: string], boolean>;
 	"credentials.hasOAuth": RpcMethod<[provider: string], boolean>;
+	"credentials.isSealed": RpcMethod<[provider: string], boolean>;
 	"credentials.hasSubscription": RpcMethod<[provider: string], boolean>;
 	"credentials.getOAuth": RpcMethod<[provider: string], OAuthCredential | undefined>;
 	"credentials.set": RpcMethod<[provider: string, credential: AuthCredentialEntry], void>;
@@ -248,11 +251,7 @@ export type AuthStorageProtocol = {
 
 	"usage.reports": RpcMethod<[options?: WireUsageReportsOptions], UsageReport[] | null>;
 	"usage.ingestHeaders": RpcMethod<
-		[
-			provider: Provider,
-			headers: Record<string, string>,
-			options?: { sessionId?: string; baseUrl?: string; responseStatus?: number },
-		],
+		[provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions],
 		boolean
 	>;
 	"usage.invalidate": RpcMethod<[provider?: string, signal?: AbortSignal], void>;
@@ -328,7 +327,7 @@ export type MainStreamSimple = (
  */
 export interface WireProviderConfig extends Omit<
 	ProviderConfigInput,
-	"streamSimple" | "stream" | "generateImage" | "webSearch" | "discoverModels" | "usage"
+	"streamSimple" | "stream" | "generateImage" | "webSearch" | "discoverModels" | "usage" | "credentials"
 > {
 	streamOnMain?: MainStreamSimple;
 	/** The provider `stream` hook, run on main like {@link streamOnMain}. */
@@ -470,4 +469,6 @@ export type SlowModeLaneProtocol = {
 		[failure: AnthropicSlowModeFailure, options: WireSlowModeHookOptions],
 		AnthropicSlowModeRetry | undefined
 	>;
+	/** Returns a sync unsubscribe (`rpcSync`). */
+	onStatusChange: RpcMethod<[listener: () => void], () => void>;
 };

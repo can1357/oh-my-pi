@@ -8,9 +8,9 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
-import { readImageHeaderDimensions } from "../../../utils/image-resize";
+import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 
 /** An image content part (base64 bytes). */
 export interface ImagePart {
@@ -25,12 +25,20 @@ const blobIds = new Map<string, string>();
 export function imageBlob(image: ImagePart): string {
 	const cacheKey = `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
 	let id = blobIds.get(cacheKey);
-	if (id === undefined) {
+	if (id === undefined || !getBlob(id)) {
 		id = registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
 		blobIds.set(cacheKey, id);
 	}
 	return id;
 }
+
+interface ImageSource extends ImagePart {
+	readonly blob: string;
+	readonly size: ImageHeaderDimensions | undefined;
+}
+
+// Streaming answers rebuild nodes around the same attachments. Reuse their metadata, not the nodes.
+const imageSources = new WeakMap<ImagePart, ImageSource>();
 
 /** Props that let a terminal open `filePath` from the image (a click zooms; the menu opens the file). */
 export function openableImage(filePath: string | undefined): {
@@ -131,11 +139,19 @@ export function ImageNode(props: {
 	/** Terminal-only look facts. */
 	readonly term?: Readonly<Record<string, unknown>>;
 }): JSXNode {
-	const size = readImageHeaderDimensions(Buffer.from(props.image.data, "base64"));
+	const { image } = props;
+	let source = imageSources.get(image);
+	if (!source || source.data !== image.data || source.mimeType !== image.mimeType || !getBlob(source.blob)) {
+		const blob = imageBlob(image);
+		const size = readImageHeaderDimensions(getBlob(blob)!.bytes);
+		source = { data: image.data, mimeType: image.mimeType, blob, size };
+		imageSources.set(image, source);
+	}
+	const { blob, size } = source;
 	return (
 		<image
 			key={props.nodeKey}
-			blob={imageBlob(props.image)}
+			blob={blob}
 			w={size?.width}
 			h={size?.height}
 			alt={props.alt}

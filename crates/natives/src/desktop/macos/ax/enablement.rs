@@ -12,14 +12,19 @@
 
 use std::{
 	cell::RefCell,
-	collections::{HashSet, VecDeque},
+	collections::{HashMap, VecDeque},
 	time::{Duration, Instant},
 };
 
+use objc2_app_kit::NSRunningApplication;
 use objc2_application_services::AXUIElement;
 use objc2_core_foundation::{CFBoolean, CFString, Type};
+use objc2_foundation::{NSBundle, NSString, ns_string};
 
-use super::{copy_elements_optional, copy_string};
+use super::{
+	TextSurface, copy_attribute, copy_bool, copy_string, copy_strings_from_action_names,
+	element_list, element_pid, supported_action, text_surface,
+};
 use crate::desktop::{control, error::CoreResult, macos::process};
 
 const MANUAL_ACCESSIBILITY: &str = "AXManualAccessibility";
@@ -50,10 +55,17 @@ impl Process {
 	}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Warmup {
+	/// The first read ran out of time. Allow one more wait, never a
+	/// second write, in case the renderer was still starting up.
+	Pending,
+	Finished,
+}
+
 thread_local! {
-	/// The apps this thread's session has read. Each session runs on its own
-	/// worker thread.
-	static READ: RefCell<HashSet<Process>> = RefCell::new(HashSet::new());
+	/// Each session has its own worker thread.
+	static READ: RefCell<HashMap<Process, Warmup>> = RefCell::new(HashMap::new());
 }
 
 /// Which web-content activation an app answers to.
@@ -67,16 +79,66 @@ enum Family {
 	Electron,
 }
 
+/// Chromium forks can use an unrecognized bundle ID. The declared app
+/// class is enough to wait for a renderer, not to write a persistent flag.
+fn family(pid: libc::pid_t) -> Family {
+	if process::is_electron(pid) {
+		return Family::Electron;
+	}
+	if process::is_chromium(pid) {
+		return Family::Chromium;
+	}
+	let class = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+		.and_then(|app| app.bundleURL())
+		.and_then(|url| NSBundle::bundleWithURL(&url))
+		.and_then(|bundle| bundle.objectForInfoDictionaryKey(ns_string!("NSPrincipalClass")))
+		.and_then(|name| name.downcast::<NSString>().ok());
+	if class.as_deref().is_some_and(|name| {
+		name == ns_string!("BrowserCrApplication") || name == ns_string!("AtomApplication")
+	}) {
+		Family::Chromium
+	} else {
+		Family::Other
+	}
+}
+
 /// Queries the application's `AXRole`, which switches on the web
 /// accessibility of Chrome and Electron 23 and later.
 pub(super) fn activate(app: &AXUIElement) {
 	let _ = copy_string(app, "AXRole");
 }
 
+/// The first Electron whose web content takes `AXPress` only on an element
+/// whose default action the page sent.
+const PRESS_NEEDS_DEFAULT_ACTION: u32 = 35;
+
+/// Whether `element`, web content of an Electron app in the mode [`activate`]
+/// switches on, would answer `AXPress` with success and do nothing.
+///
+/// In that mode the page leaves out each element's default action, which a
+/// press needs since Electron 35, while up to Electron 44 the element still
+/// lists `AXPress` for its role; later ones do not list it. The page leaves
+/// out its language in the same mode and sends one in every fuller mode, so an
+/// empty `AXLanguage`, which web content inherits, tells the two apart. A
+/// disabled element is left to the press, which refuses it.
+pub(super) fn drops_press(element: &AXUIElement) -> bool {
+	// Read from the bundle, so a press in any other app asks that app nothing.
+	element_pid(element)
+		.ok()
+		.and_then(process::electron_major)
+		.is_some_and(|major| major >= PRESS_NEEDS_DEFAULT_ACTION)
+		&& copy_string(element, "AXLanguage").is_some_and(|language| language.is_empty())
+		&& text_surface(element) == TextSurface::Web
+		&& copy_bool(element, "AXEnabled") != Some(false)
+		&& copy_strings_from_action_names(element)
+			.is_ok_and(|actions| supported_action(&actions, "AXPress").is_some())
+}
+
 /// On this session's first read of a Chromium-family `pid`, waits at most
 /// [`READY_WAIT`] for `window` to show web content; an Electron window that
-/// shows none gets `AXManualAccessibility` and as long again. Fails only when
-/// the call is cancelled, which leaves the next read to wait.
+/// shows none gets `AXManualAccessibility` and as long again. A startup
+/// timeout permits one further wait on the next read. Cancellation preserves
+/// the previous status.
 pub(super) fn before_first_read(
 	pid: libc::pid_t,
 	app: &AXUIElement,
@@ -85,18 +147,19 @@ pub(super) fn before_first_read(
 	let Some(process) = Process::of(pid) else {
 		return Ok(());
 	};
-	if READ.with(|read| read.borrow().contains(&process)) {
+	let previous = READ.with_borrow(|read| read.get(&process).copied());
+	if previous == Some(Warmup::Finished) {
 		return Ok(());
 	}
-	let family = if process::is_electron(pid) {
-		Family::Electron
-	} else if process::is_chromium(pid) {
-		Family::Chromium
-	} else {
-		Family::Other
-	};
-	await_web_content(family, || wait_for_web_content(window), || enable_manual(app))?;
-	READ.with(|read| read.borrow_mut().insert(process));
+	let status = await_web_content(
+		previous,
+		|| family(pid),
+		|| wait_for_web_content(window),
+		|| enable_manual(app),
+	)?;
+	READ.with_borrow_mut(|read| {
+		read.insert(process, status);
+	});
 	Ok(())
 }
 
@@ -107,19 +170,32 @@ pub(super) fn before_first_read(
 /// request ends it empty rather than cancelled, so the call checks once more
 /// before the app counts as read.
 fn await_web_content(
-	family: Family,
+	previous: Option<Warmup>,
+	classify: impl FnOnce() -> Family,
 	mut wait: impl FnMut() -> CoreResult<bool>,
 	enable: impl FnOnce(),
-) -> CoreResult<()> {
-	if family == Family::Other {
-		return Ok(());
+) -> CoreResult<Warmup> {
+	if previous == Some(Warmup::Pending) {
+		wait()?;
+		control::check()?;
+		return Ok(Warmup::Finished);
 	}
-	if !wait()? && family == Family::Electron {
+	let family = classify();
+	if family == Family::Other {
+		return Ok(Warmup::Finished);
+	}
+	let mut ready = wait()?;
+	if !ready && family == Family::Electron {
 		control::check()?;
 		enable();
-		wait()?;
+		ready = wait()?;
 	}
-	control::check()
+	control::check()?;
+	Ok(if ready {
+		Warmup::Finished
+	} else {
+		Warmup::Pending
+	})
 }
 
 /// Sets `AXManualAccessibility`. Electron before 23 answers the write with an
@@ -154,20 +230,30 @@ fn has_web_content(window: &AXUIElement, deadline: Instant) -> CoreResult<bool> 
 	let mut visited = 0;
 	while let Some((element, depth)) = queue.pop_front() {
 		visited += 1;
-		if visited > READY_SEARCH_NODES || !budget(&element, deadline)? {
+		if !budget(&element, deadline)? {
 			return Ok(false);
 		}
-		let children = copy_elements_optional(&element, "AXChildren").unwrap_or_default();
-		if !children.is_empty() {
-			if !budget(&element, deadline)? {
-				return Ok(false);
-			}
-			if copy_string(&element, "AXRole").as_deref() == Some("AXWebArea") {
-				return Ok(true);
-			}
+		let Some(children) = copy_attribute(&element, "AXChildren").and_then(element_list) else {
+			continue;
+		};
+		if children.is_empty() {
+			continue;
+		}
+		if !budget(&element, deadline)? {
+			return Ok(false);
+		}
+		if copy_string(&element, "AXRole").as_deref() == Some("AXWebArea") {
+			return Ok(true);
 		}
 		if depth < READY_SEARCH_DEPTH {
-			queue.extend(children.into_iter().map(|child| (child, depth + 1)));
+			let remaining = READY_SEARCH_NODES - visited - queue.len();
+			queue.extend(
+				children
+					.iter()
+					.take(remaining)
+					.filter_map(|child| child.downcast::<AXUIElement>().ok())
+					.map(|child| (child, depth + 1)),
+			);
 		}
 	}
 	Ok(false)
@@ -190,7 +276,7 @@ fn budget(element: &AXUIElement, deadline: Instant) -> CoreResult<bool> {
 mod tests {
 	use std::cell::Cell;
 
-	use super::{Family, Process, READY_POLL, await_web_content};
+	use super::{Family, Process, READY_POLL, Warmup, await_web_content};
 	use crate::desktop::{
 		control::{self, CancellationSource},
 		error::{CoreResult, ErrorCode},
@@ -199,10 +285,11 @@ mod tests {
 	/// Runs [`await_web_content`] on a window whose content appears on the
 	/// `appears`-th wait (never when 0): its result, the waits and the flag
 	/// writes.
-	fn run(family: Family, appears: usize) -> (CoreResult<()>, usize, usize) {
+	fn run(family: Family, appears: usize) -> (CoreResult<Warmup>, usize, usize) {
 		let (waits, writes) = (Cell::new(0), Cell::new(0));
 		let result = await_web_content(
-			family,
+			None,
+			|| family,
 			|| {
 				waits.update(|v| v + 1);
 				Ok(waits.get() == appears)
@@ -214,19 +301,37 @@ mod tests {
 
 	#[test]
 	fn a_chromium_window_is_waited_for_and_never_written_to() {
-		assert!(matches!(run(Family::Chromium, 1), (Ok(()), 1, 0)));
-		assert!(matches!(run(Family::Chromium, 0), (Ok(()), 1, 0)));
+		assert!(matches!(run(Family::Chromium, 1), (Ok(Warmup::Finished), 1, 0)));
+		assert!(matches!(run(Family::Chromium, 0), (Ok(Warmup::Pending), 1, 0)));
 	}
 
 	#[test]
 	fn electron_gets_the_flag_only_when_its_content_never_appeared() {
-		assert!(matches!(run(Family::Electron, 1), (Ok(()), 1, 0)));
-		assert!(matches!(run(Family::Electron, 0), (Ok(()), 2, 1)));
+		assert!(matches!(run(Family::Electron, 1), (Ok(Warmup::Finished), 1, 0)));
+		assert!(matches!(run(Family::Electron, 2), (Ok(Warmup::Finished), 2, 1)));
+		assert!(matches!(run(Family::Electron, 0), (Ok(Warmup::Pending), 2, 1)));
+	}
+
+	#[test]
+	fn a_cold_electron_timeout_allows_one_more_read_without_rewriting_the_flag() {
+		let (status, ..) = run(Family::Electron, 0);
+		let waits = Cell::new(0);
+		let result = await_web_content(
+			Some(status.unwrap()),
+			|| Family::Electron,
+			|| {
+				waits.update(|n| n + 1);
+				Ok(false)
+			},
+			|| panic!("the previous read already enabled this app"),
+		);
+		assert_eq!(waits.get(), 1);
+		assert_eq!(result.unwrap(), Warmup::Finished);
 	}
 
 	#[test]
 	fn other_apps_are_neither_waited_for_nor_written_to() {
-		assert!(matches!(run(Family::Other, 1), (Ok(()), 0, 0)));
+		assert!(matches!(run(Family::Other, 1), (Ok(Warmup::Finished), 0, 0)));
 	}
 
 	#[test]
@@ -246,7 +351,8 @@ mod tests {
 		let writes = Cell::new(0);
 		let result = control::with_token_for_test(&source.token(), || {
 			await_web_content(
-				Family::Electron,
+				None,
+				|| Family::Electron,
 				|| {
 					source.cancel();
 					control::wait(READY_POLL)?;
@@ -267,7 +373,8 @@ mod tests {
 		let writes = Cell::new(0);
 		let result = control::with_token_for_test(&source.token(), || {
 			await_web_content(
-				Family::Electron,
+				None,
+				|| Family::Electron,
 				|| {
 					source.cancel();
 					Ok(false)
@@ -284,7 +391,8 @@ mod tests {
 		let source = CancellationSource::default();
 		let result = control::with_token_for_test(&source.token(), || {
 			await_web_content(
-				Family::Chromium,
+				None,
+				|| Family::Chromium,
 				|| {
 					source.cancel();
 					Ok(false)

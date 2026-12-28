@@ -27,13 +27,16 @@ import {
 	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { PREFS_MENU_FOOTER_ROLE, PREFS_SEARCH_ROLE } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import type { PrefsTerm } from "@oh-my-pi/pi-tui/term/painters/prefs-model";
 import { slugify } from "@oh-my-pi/pi-utils";
 import type { TspPrefsControl, TspPrefsProps, TspPrefsRow, TspPrefsSection, TspSpan } from "@oh-my-pi/pi-wire";
 import {
+	editedValues,
 	getSettingDef,
 	getSettingsForTab,
+	offeredOptions,
 	SETTING_TABS,
 	type SettingDef,
 	type SettingsHost,
@@ -51,10 +54,7 @@ import { composerShape, composerShapeIds } from "../../styles/composer/shapes";
 import { listKeyId } from "../../../config/keybindings/matchers";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import type { ShapeTarget } from "@oh-my-pi/snapcompact";
-import type { StatusFacts } from "../../status/facts";
-import { createStatusLine, shapePlacement, type StatusChrome } from "../../status/status-line";
-import type { StatusLineSettings } from "../../../modes/view-model/status-line/types";
-import { ComposerShapePreview, PREVIEW_TITLE } from "../composer-shape-preview";
+import { ComposerShapePreview, type PreviewStatusSource, previewStatusChrome } from "../composer-shape-preview";
 import { SnapcompactSamples, SnapcompactShapePreview } from "../panels/snapcompact-shape-preview";
 
 /** The plugins page id. */
@@ -94,10 +94,7 @@ export interface SettingsContext {
 	/** Provider ids for the in-flight limits editor. */
 	readonly providers: readonly string[];
 	/** The live status line's settings and facts: the composer shape preview draws its own line from them. */
-	readonly composerPreviewStatus?: {
-		readonly settings: Accessor<StatusLineSettings>;
-		readonly facts: Accessor<StatusFacts>;
-	};
+	readonly composerPreviewStatus?: PreviewStatusSource;
 	/** The active model: what the snapcompact shape `auto` resolves to. */
 	readonly model?: ShapeTarget;
 	/** The terminal can display the snapcompact sample page. */
@@ -226,11 +223,7 @@ function matchChoices(choices: MenuChoice[], query: string): MenuChoice[] {
 
 /** Text as a page row carries it: no styles, one line, trimmed. */
 function prefsLine(text: string): string {
-	return text
-		.replace(/\x1b\[[0-9;:]*m/g, "")
-		.replace(/[\r\n]+/g, " ")
-		.replace(/\s+/g, " ")
-		.trim();
+	return Bun.stripANSI(text).replace(/\s+/g, " ").trim();
 }
 
 function searchText(item: Item): string {
@@ -289,17 +282,7 @@ export function SettingsWindow(props: {
 		return open?.kind === "menu" && open.row === "composer.shape" ? open.option : "band";
 	};
 	const liveStatus = context.composerPreviewStatus;
-	/** The shape preview's status line: the live one placed for the previewed shape, an unnamed session titled as a stand-in. */
-	const shapeStatus: StatusChrome | undefined = liveStatus
-		? createStatusLine({
-				settings: liveStatus.settings,
-				facts: () => {
-					const facts = liveStatus.facts();
-					return facts.sessionName ? facts : { ...facts, sessionName: PREVIEW_TITLE };
-				},
-				placement: () => shapePlacement(composerShape(previewedShape()), false),
-			}).chrome
-		: undefined;
+	const shapeStatus = liveStatus && previewStatusChrome(liveStatus, previewedShape);
 	/** Sample pages of the snapcompact shape preview, rendered once each for this window. */
 	const snapcompactSamples = new SnapcompactSamples();
 	const pluginsPage = signal<SettingsPluginsPage | null>(null);
@@ -381,10 +364,11 @@ export function SettingsWindow(props: {
 	};
 
 	const multiValue = (def: SettingDef & { type: "multiselect" }, value: unknown): string => {
+		const offered = offeredOptions(def);
 		const labels = Array.isArray(value)
 			? value.flatMap(entry => {
 					const option =
-						typeof entry === "string" ? def.options.find(candidate => candidate.value === entry) : undefined;
+						typeof entry === "string" ? offered.find(candidate => candidate.value === entry) : undefined;
 					return option ? [option.label] : [];
 				})
 			: [];
@@ -396,7 +380,7 @@ export function SettingsWindow(props: {
 		const limits = settings.normalizeProviderLimits(value);
 		const pairs = Object.entries(limits).sort(([a], [b]) => a.localeCompare(b));
 		if (pairs.length === 0) return "Unlimited";
-		return pairs.map(([provider, limit]) => `${provider}: ${limit}`).join(", ");
+		return pairs.map(([provider, limit]) => `${providerDisplayName(provider)}: ${limit}`).join(", ");
 	};
 
 	const defaultLabel = (def: SettingDef): string => {
@@ -718,7 +702,7 @@ export function SettingsWindow(props: {
 				return;
 			}
 			case "multiselect":
-				editing.set({ kind: "multi", row: id, option: def.options[0]?.value ?? "" });
+				editing.set({ kind: "multi", row: id, option: offeredOptions(def)[0]?.value ?? "" });
 				return;
 			case "providerLimits":
 				editing.set({
@@ -786,7 +770,7 @@ export function SettingsWindow(props: {
 	const applyMulti = (id: string, values: readonly string[]): void => {
 		const def = getSettingDef(entries, id);
 		if (def?.type !== "multiselect") return;
-		const next = values.filter(value => def.options.some(option => option.value === value));
+		const next = editedValues(def, settings.get(def.path), values);
 		settings.set(def.path, next);
 		callbacks.onChange(def.path, next);
 		if (editing()?.row === id) live.set(live() + 1);
@@ -1189,17 +1173,23 @@ export function SettingsWindow(props: {
 				};
 			case "providerLimits":
 				return { k: "action", label: "Edit…", act: "edit" };
-			case "multiselect":
+			case "multiselect": {
+				const offered = offeredOptions(def);
 				return {
 					k: "multi",
-					values: Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [],
-					options: def.options.map(option => ({
+					values: Array.isArray(value)
+						? value.filter(
+								(v): v is string => typeof v === "string" && offered.some(option => option.value === v),
+							)
+						: [],
+					options: offered.map(option => ({
 						value: option.value,
 						label: option.label,
 						detail: option.description,
 					})),
 					ordered: def.ordered || undefined,
 				};
+			}
 		}
 	};
 

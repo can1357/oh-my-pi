@@ -4,6 +4,8 @@
 //! (`strtoimax`, `'c` character codes, `Result too large`), and `%ls %lc`
 //! (`%S %C`) count characters in a UTF-8 locale.
 
+use std::fmt::NumBuffer;
+
 use bstr::{BString, ByteSlice};
 
 use super::{
@@ -411,15 +413,26 @@ impl<'x> Fmt<'x, '_, '_> {
 				} else {
 					""
 				};
-				self.c_int(sign, "", &v.unsigned_abs().to_string(), spec)
+				self.c_int(sign, "", v.unsigned_abs().format_into(&mut NumBuffer::new()), spec)
 			},
 			b'o' | b'u' | b'x' | b'X' => {
 				let v = self.getuintmax();
-				let (digits, prefix) = match conv {
-					b'u' => (v.to_string(), ""),
-					b'o' => (format!("{v:o}"), ""),
-					b'x' => (format!("{v:x}"), if spec.flags.alt && v != 0 { "0x" } else { "" }),
-					_ => (format!("{v:X}"), if spec.flags.alt && v != 0 { "0X" } else { "" }),
+				let mut buf = NumBuffer::new();
+				let owned;
+				let (digits, prefix): (&str, &str) = match conv {
+					b'u' => (v.format_into(&mut buf), ""),
+					b'o' => {
+						owned = format!("{v:o}");
+						(&owned, "")
+					},
+					b'x' => {
+						owned = format!("{v:x}");
+						(&owned, if spec.flags.alt && v != 0 { "0x" } else { "" })
+					},
+					_ => {
+						owned = format!("{v:X}");
+						(&owned, if spec.flags.alt && v != 0 { "0X" } else { "" })
+					},
 				};
 				if conv == b'o' && spec.flags.alt {
 					// `#` makes the first digit a 0.
@@ -430,16 +443,16 @@ impl<'x> Fmt<'x, '_, '_> {
 						digits.len().max(prec)
 					};
 					if shown == 0 || (shown == digits.len() && !digits.starts_with('0')) {
-						return self.c_int("", "0", &digits, spec);
+						return self.c_int("", "0", digits, spec);
 					}
 				}
-				self.c_int("", prefix, &digits, spec)
+				self.c_int("", prefix, digits, spec)
 			},
 			b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A' => {
 				let v = self.getfloat();
 				let mut body = float(v.abs(), conv, spec.flags.alt, c_prec(spec));
 				if self.point != b'.' {
-					body = body.replace('.', &char::from(self.point).to_string());
+					body = body.replace('.', char::from(self.point).encode_utf8(&mut [0; 4]));
 				}
 				let sign = if v.is_sign_negative() {
 					"-"
@@ -1262,7 +1275,7 @@ fn exp(v: f64, prec: usize, alt: bool) -> String {
 	if a < 10 {
 		out.push('0');
 	}
-	out.push_str(&a.to_string());
+	out.push_str(a.format_into(&mut NumBuffer::new()));
 	out
 }
 
@@ -1324,8 +1337,10 @@ fn hex_float_text(v: f64, prec: Option<usize>, alt: bool) -> String {
 			s
 		},
 		None => {
-			let s = format!("{frac:013x}");
-			s.trim_end_matches('0').to_owned()
+			let mut s = format!("{frac:013x}");
+			let kept = s.trim_end_matches('0').len();
+			s.truncate(kept);
+			s
 		},
 	};
 	if lead == 2 {

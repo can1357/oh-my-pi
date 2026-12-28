@@ -1,4 +1,4 @@
-import { Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { Snowflake, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { JsRuntime } from "../../../eval/js/shared/runtime";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
 import { resolveToCwd } from "../../path-utils";
@@ -42,7 +42,7 @@ import {
 	pushStateInPage,
 	reloadInPage,
 } from "../navigation";
-import { DEFAULT_STYLE_PROPERTIES } from "../queries";
+import { DEFAULT_STYLE_PROPERTIES, textMatches, waitTextLabel, waitTextPattern } from "../queries";
 import type {
 	HarContentPolicy,
 	NetworkPattern,
@@ -60,6 +60,8 @@ import { readStorageInPage } from "../storage-state";
 import {
 	type ExtractOptions,
 	extractArgs,
+	filterObservation,
+	type ObserveOptions,
 	optionalSelectorArgs,
 	type PendingElement,
 	pendingElement,
@@ -90,8 +92,11 @@ import {
 	type DiffScreenshotOptions,
 	type DiffScreenshotResult,
 	emitScreenshot,
+	type PageScreenshotOptions,
+	pageScreenshotType,
 	type PdfOptions,
 	type ScreenshotOptions,
+	validatePageScreenshotOptions,
 	validateScreenshotOptions,
 } from "../screenshot";
 import type { InProcessRunContext, InProcessRunTab } from "../in-process-run";
@@ -111,15 +116,9 @@ import {
 } from "./rpc";
 import type { CmuxSocketClient } from "./socket-client";
 
-interface PageScreenshotOptions extends ScreenshotOptions {
-	encoding?: "base64" | "binary";
-}
-
-interface ObserveOptions {
-	includeAll?: boolean;
-	viewportOnly?: boolean;
+interface CmuxPageScreenshotOptions extends PageScreenshotOptions {
+	/** Scroll this selector into view before capturing the viewport. */
 	selector?: string;
-	compact?: boolean;
 }
 
 type WaitUntil = "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
@@ -323,7 +322,8 @@ const findElement = spec => {
 		const wanted = spec.value;
 		const scan = root => {
 			for (const el of Array.from(root.querySelectorAll("*"))) {
-				if (el._ariaRef && el._ariaRef.ref === wanted) return el;
+				const issued = el[Symbol.for("omp.ariaRef")];
+				if (issued && issued.ref === wanted && issued.document === document) return el;
 				if (el.shadowRoot) {
 					const found = scan(el.shadowRoot);
 					if (found) return found;
@@ -859,7 +859,7 @@ export class CmuxTab implements InProcessRunTab {
 		this.#lastUrl = observation.url;
 		this.#lastTitle = observation.title;
 		this.#rememberObservedElements(observation);
-		return observation;
+		return filterObservation(observation, opts?.filter);
 	}
 
 	async ariaSnapshot(
@@ -892,8 +892,11 @@ export class CmuxTab implements InProcessRunTab {
 	async #ref(id: string): Promise<CmuxElementHandle> {
 		const refId = /^e\d+$/.test(id.trim()) ? id.trim() : id.trim().replace(/^(?:aria-ref=|aria-ref\/|ariaref\/)/, "");
 		const selector = `aria-ref=${refId}`;
-		const timeoutMs = this.#runContext?.timeoutMs ?? 30_000;
-		await this.#waitForSelector(selector, timeoutMs);
+		if (!(await this.elementExists(selector))) {
+			throw new ToolError(
+				`Unknown ARIA ref ${JSON.stringify(refId)}: no element on the page has it now. Run tab.ariaSnapshot() for current refs.`,
+			);
+		}
 		return new CmuxElementHandle(this, selector);
 	}
 
@@ -1512,21 +1515,26 @@ export class CmuxTab implements InProcessRunTab {
 		);
 	}
 
-	async waitForText(text: string, opts: { timeout?: number; selector?: string; exact?: boolean } = {}): Promise<void> {
+	async waitForText(
+		text: string | RegExp,
+		opts: { timeout?: number; selector?: string; exact?: boolean } = {},
+	): Promise<void> {
 		const timeoutMs = opts.timeout ?? this.#runContext?.timeoutMs ?? 30_000;
 		const signal = this.#runContext?.signal;
 		const deadline = Date.now() + timeoutMs;
+		const timedOut = new ToolError(`${waitTextLabel(text)} timed out after ${timeoutMs}ms`);
+		const { source, flags, inShadow } = waitTextPattern(text, opts.exact);
 		while (Date.now() <= deadline) {
-			const content = opts.selector
-				? await this.text(opts.selector)
-				: await this.#evalScript<string>("document.body?.innerText || ''");
-			if (content !== null) {
-				const candidate = content.trim();
-				if (opts.exact ? candidate === text : candidate.includes(text)) return;
-			}
+			const check = opts.selector
+				? this.queryElement<boolean>(opts.selector, textMatches.toString(), [source, flags, inShadow])
+				: this.#evalScript<boolean>(
+						`(${textMatches.toString()})(null, ${JSON.stringify(source)}, ${JSON.stringify(flags)}, ${inShadow})`,
+					);
+			// A busy page can answer past the deadline; a check begun near it still gets one poll interval.
+			if (await withTimeout(check, Math.max(100, deadline - Date.now()), timedOut, signal)) return;
 			await untilAborted(signal, () => Bun.sleep(100));
 		}
-		throw new ToolError(`tab.waitForText(${JSON.stringify(text)}) timed out after ${timeoutMs}ms`);
+		throw timedOut;
 	}
 
 	async waitForNavigation(opts?: { waitUntil?: WaitUntil; timeout?: number }): Promise<null> {
@@ -1774,10 +1782,32 @@ export class CmuxTab implements InProcessRunTab {
 		return await this.#evalScript<string>("document.documentElement.outerHTML");
 	}
 
-	async pageScreenshot(opts: PageScreenshotOptions = {}): Promise<Buffer | string> {
+	async pageScreenshot(opts: CmuxPageScreenshotOptions = {}): Promise<Buffer | string> {
+		validatePageScreenshotOptions(opts, "cmux", "selector");
+		if (opts.fullPage) {
+			throw new ToolError(
+				"page.screenshot() fullPage is not supported on the cmux backend; it captures the viewport",
+			);
+		}
+		const dest =
+			opts.path === undefined
+				? undefined
+				: resolveToCwd(opts.path, this.#requireRunContext("page.screenshot()").session.cwd);
+		const format = pageScreenshotType(dest, opts.type);
+		if (format !== "png") {
+			throw new ToolError(
+				`page.screenshot() type "${format}" is not supported on the cmux backend; it captures PNG`,
+			);
+		}
+		if (opts.quality !== undefined) {
+			throw new ToolError("page.screenshot() quality is not supported on the cmux backend; it captures PNG");
+		}
 		if (opts.selector) await this.scrollIntoView(opts.selector);
-		const result = await this.#captureScreenshotPng(this.#runContext?.timeoutMs ?? 30_000);
-		return opts.encoding === "base64" ? result.png_base64 : Buffer.from(result.png_base64, "base64");
+		const { png_base64: png } = await this.#captureScreenshotPng(this.#runContext?.timeoutMs ?? 30_000);
+		if (opts.encoding === "base64" && dest === undefined) return png;
+		const bytes = Buffer.from(png, "base64");
+		if (dest !== undefined) await Bun.write(dest, bytes, { createPath: false });
+		return opts.encoding === "base64" ? png : bytes;
 	}
 
 	async waitForFunction(
@@ -2469,7 +2499,7 @@ class CmuxPageFacade {
 		return await this.#tab.waitForResponse(pattern, opts);
 	}
 
-	async screenshot(opts: PageScreenshotOptions = {}): Promise<Buffer | string> {
+	async screenshot(opts: CmuxPageScreenshotOptions = {}): Promise<Buffer | string> {
 		return await this.#tab.pageScreenshot(opts);
 	}
 }

@@ -30,6 +30,7 @@ import "./eval";
 import "./ast-grep";
 import "./ast-edit";
 import "./edit";
+import "./changes";
 import "./proc-read";
 import "./task";
 import "./wait";

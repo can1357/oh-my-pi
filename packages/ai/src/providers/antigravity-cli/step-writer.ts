@@ -45,6 +45,11 @@ export class StepWriter {
 		return this.#stream.done;
 	}
 
+	/** Track local work (e.g. a managed download) so stream watchdogs do not read its silence as a provider stall. */
+	async trackLocalWork<T>(work: Promise<T>): Promise<T> {
+		return this.#stream.trackLocalWork(work);
+	}
+
 	/** Append a visible text delta, ending any open thinking block first. */
 	text(delta: string): void {
 		if (!delta || this.done) return;
@@ -93,8 +98,8 @@ export class StepWriter {
 	}
 
 	/**
-	 * Records occupied context; a turn end also carries the turn's token totals,
-	 * which agy reports only once for all of the turn's steps.
+	 * Records occupied context and any token totals no earlier step published: agy
+	 * reports each prompt's totals once, when the prompt ends, for all of its steps.
 	 */
 	usage(contextTokens: number, turn?: PromptResponse["usage"]): void {
 		if (this.done) return;

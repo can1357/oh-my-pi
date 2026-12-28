@@ -21,16 +21,15 @@ afterEach(async () => {
 	await fs.rm(tempDir, { recursive: true, force: true });
 });
 
-const harness = (activeSessionId: string, sessionDir = tempDir) =>
-	tuiSlash({
-		sessionManager: {
-			getCwd: () => tempDir,
-			getSessionDir: () => sessionDir,
-			getSessionId: () => activeSessionId,
-			getLookupStorage: () => new FileSessionStorage(),
-		},
-		applySessionPin: vi.fn(),
-	});
+const harness = (activeSessionId: string, sessionDir = tempDir) => {
+	const sessionManager = {
+		getCwd: () => tempDir,
+		getSessionDir: () => sessionDir,
+		getSessionId: () => activeSessionId,
+		getLookupStorage: () => new FileSessionStorage(),
+	};
+	return tuiSlash({ session: { sessionManager }, sessionManager, applySessionPin: vi.fn() });
+};
 const pinned = async (id: string) => (await loadPinnedSessionIds(path.join(tempDir, "agent"))).has(id);
 
 describe("/pin and /unpin slash commands", () => {
@@ -71,6 +70,6 @@ describe("/pin and /unpin slash commands", () => {
 	])("reports a missing target for session %j and %j", async (active, input, message) => {
 		const h = harness(active);
 		expect(await h.run(input)).toBe(true);
-		expect(h.showStatus).toHaveBeenCalledWith(message);
+		expect(h.showWarning).toHaveBeenCalledWith(message);
 	});
 });

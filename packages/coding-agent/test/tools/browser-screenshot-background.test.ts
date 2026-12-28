@@ -35,7 +35,7 @@ async function repaintAndCapture(name: string, color: string): Promise<[number, 
 		timeoutMs: 15_000,
 		session,
 	});
-	const { pixels } = decodePng(await fs.readFile(result.returnValue as string));
+	const { pixels } = await decodePng(await fs.readFile(result.returnValue as string));
 	return [pixels[0], pixels[1], pixels[2]];
 }
 

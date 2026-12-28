@@ -5,7 +5,16 @@ import type { ExtensionCustomFactory } from "@oh-my-pi/pi-coding-agent/extensibi
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { SpotlightDetails, SpotlightOriginal } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
-import { createRoot, effect, type JSXNode, nativeRendering, signal } from "@oh-my-pi/pi-tui";
+import {
+	createRoot,
+	effect,
+	type JSXNode,
+	type KeyEvent,
+	nativeRendering,
+	signal,
+	type TextEdit,
+} from "@oh-my-pi/pi-tui";
+import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { createDashboardController } from "../../src/autoresearch/dashboard";
@@ -26,6 +35,7 @@ import { useModeHarness } from "../helpers/tcodingagen19";
 
 const ESCAPE = "\x1b[27u";
 const ENTER = "\r";
+const FORM = `<form><label><input type="radio" name="db" value="sqlite" checked> SQLite</label></form>`;
 
 interface NativeUi {
 	node(kind: string, key?: string): NativeNode;
@@ -87,8 +97,8 @@ describe("sheets Tern draws", () => {
 		};
 	}
 
-	async function openCustom(factory: ExtensionCustomFactory<void>, fullscreen = false) {
-		const shown = harness.mode.showHookCustom<void>(factory, { overlay: true, fullscreen });
+	async function openCustom(factory: ExtensionCustomFactory<void>, fullscreen = false, overlay = true) {
+		const shown = harness.mode.showHookCustom<void>(factory, { overlay, fullscreen });
 		await Promise.resolve();
 		await Promise.resolve();
 		return { shown };
@@ -106,7 +116,6 @@ describe("sheets Tern draws", () => {
 			"",
 			theme.style("strong", "Messages"),
 			`${theme.fg("dim", "User:")} 2`,
-			`${theme.fg("dim", "Append-Only:")} on`,
 			"",
 			theme.style("strong", "MCP Servers"),
 			theme.fg("dim", "None connected"),
@@ -115,15 +124,12 @@ describe("sheets Tern draws", () => {
 
 		const screen = expectLayout(ui, "sessionInfo", "md", "center", "Session info");
 		expect(screen.k).toBe("col");
-		// The id leads the identity fields; a provider fact printed with the counts joins the provider.
+		// The id leads the identity fields.
 		const [identity] = ui.children(screen);
 		expect(ui.children(identity!).map(field => field.id.split("/").at(-1))).toEqual(["id", "file"]);
 		expect(ui.node("kv").p).toMatchObject({
 			role: "omp.info.kv",
-			items: [
-				{ k: "Name", v: [{ s: "mono", t: "parity" }] },
-				{ k: "Append-only", v: [{ s: "mono", t: "on" }] },
-			],
+			items: [{ k: "Name", v: [{ s: "mono", t: "parity" }] }],
 		});
 		// A line that is no `Key: value` pair is a note of its group.
 		const servers = ui.children(screen).at(-2)!;
@@ -170,17 +176,46 @@ describe("sheets Tern draws", () => {
 		expect(ui.node("item", "ultrafast").p.icon).toBe("rocket");
 	});
 
-	it("mounts the jobs sheet as Background jobs and closes it from its Close control", async () => {
+	it("mounts the jobs sheet as Background jobs and closes it on Escape", async () => {
 		const { session } = harness;
 		await using ui = await nativeShell(mode.shell);
 		vi.spyOn(session, "getAsyncJobTree").mockReturnValue({ running: [], recent: [], agents: [] });
 		const closed = await overDraft(ui, () => mode.showJobsSheet());
 
-		const screen = expectLayout(ui, "jobs", "lg", "center", "Background jobs");
+		expect(sheetOf(ui).props).toEqual({
+			role: "omp.overlay.jobs",
+			size: "lg",
+			anchor: "center",
+			modal: true,
+			aria: "Background jobs",
+		});
 
-		const close = ui.children(ui.children(screen).at(-1)!).at(-1)!;
-		ui.send({ ev: "action", sf: ui.sf, id: close.id, act: "close" });
+		ui.type(ESCAPE);
 		closed();
+	});
+
+	// Regression: the ask took the keys from under the modal sheet, so Esc cancelled the hidden ask and
+	// left the sheet open with no key reaching it.
+	it("leaves the keys with the jobs sheet while an ask arrives under it, then hands them to the ask", async () => {
+		const { session } = harness;
+		await using ui = await nativeShell(mode.shell);
+		await mode.initHooksAndCustomTools();
+		vi.spyOn(session, "getAsyncJobTree").mockReturnValue({ running: [], recent: [], agents: [] });
+		mode.showJobsSheet();
+		const sheet = mode.shell.focused();
+		const abort = new AbortController();
+		const form = mode.getToolUIContext()?.formDialog?.(FORM, { signal: abort.signal });
+		if (!form) throw new Error("the interactive mode offers no form dialog");
+		try {
+			expect(mode.shell.focused()).toBe(sheet);
+
+			ui.type(ESCAPE);
+			expect(mode.shell.overlays.open()).toBe(false);
+			expect(mode.shell.focused()?.props().role).toBe("omp.ask.card");
+		} finally {
+			abort.abort();
+			await form;
+		}
 	});
 
 	it("titles the plan review sheet by the plan's heading and cancels it on Escape", async () => {
@@ -318,6 +353,54 @@ describe("sheets Tern draws", () => {
 		closed();
 	});
 
+	it("updates the native pause sheet when outstanding work changes, settles, and resumes waiting", async () => {
+		await using ui = await nativeShell(mode.shell);
+		const work = signal({ unsettledTurns: 2, unfinishedJobs: 1 });
+		const resumed = Promise.withResolvers<void>();
+		let done: Promise<void> | undefined;
+		const closed = await overDraft(ui, () => {
+			done = presentFullscreen(mode.shell, () => ({
+				view: () =>
+					PauseScreen({
+						since: () => 0,
+						work,
+						onResume: () => resumed.resolve(),
+					}),
+				sheet: PAUSE_SHEET,
+				done: resumed.promise,
+			}));
+		});
+
+		expect(ui.node("text", "settlement").p.spans).toEqual([
+			{ s: "warning", t: "Pausing — waiting for work to settle" },
+		]);
+		expect(ui.node("text", "unsettled-turns").p.spans).toEqual([{ s: "muted", t: "Unsettled turns: 2" }]);
+		expect(ui.node("text", "unfinished-jobs").p.spans).toEqual([{ s: "muted", t: "Unfinished jobs: 1" }]);
+
+		work.set({ unsettledTurns: 1, unfinishedJobs: 0 });
+		expect(ui.node("text", "settlement").p.spans).toEqual([
+			{ s: "warning", t: "Pausing — waiting for work to settle" },
+		]);
+		expect(ui.node("text", "unsettled-turns").p.spans).toEqual([{ s: "muted", t: "Unsettled turns: 1" }]);
+		expect(ui.node("text", "unfinished-jobs").p.spans).toEqual([{ s: "muted", t: "Unfinished jobs: 0" }]);
+
+		work.set({ unsettledTurns: 0, unfinishedJobs: 0 });
+		expect(ui.node("text", "settlement").p.spans).toEqual([{ s: "success", t: "Paused — ready to suspend" }]);
+		expect(() => ui.node("text", "unsettled-turns")).toThrow();
+		expect(() => ui.node("text", "unfinished-jobs")).toThrow();
+
+		work.set({ unsettledTurns: 1, unfinishedJobs: 0 });
+		expect(ui.node("text", "settlement").p.spans).toEqual([
+			{ s: "warning", t: "Pausing — waiting for work to settle" },
+		]);
+		expect(ui.node("text", "unsettled-turns").p.spans).toEqual([{ s: "muted", t: "Unsettled turns: 1" }]);
+		expect(ui.node("text", "unfinished-jobs").p.spans).toEqual([{ s: "muted", t: "Unfinished jobs: 0" }]);
+
+		ui.type(ENTER);
+		await done;
+		closed();
+	});
+
 	it("gives an extension overlay a modal bottom sheet and its view the keys", async () => {
 		await using ui = await nativeShell(mode.shell);
 		const keys: string[] = [];
@@ -339,6 +422,47 @@ describe("sheets Tern draws", () => {
 		closed();
 	});
 
+	it.each([
+		["a sheet", true],
+		["a view in the composer's place", false],
+	])("lets clicking a nested extension search field take focus from the shortcuts of %s", async (_where, overlay) => {
+		await using ui = await nativeShell(mode.shell);
+		const query = signal("");
+		const shortcut = vi.fn();
+		await openCustom(
+			() =>
+				jsx("col", {
+					onKey: (key: KeyEvent) => {
+						if (key.text !== "A" || mode.shell.focused()?.kind === "input") return false;
+						shortcut();
+						return true;
+					},
+					children: jsx("row", {
+						children: jsx("input", {
+							key: "search",
+							text: query,
+							onEdit: ({ from, to, text }: TextEdit) =>
+								query.update(value => value.slice(0, from) + text + value.slice(to)),
+						}),
+					}),
+				}),
+			false,
+			overlay,
+		);
+
+		const field = ui.node("input", "search");
+		const initialFocus = ui.surface().focus;
+		ui.type("A");
+		// Tern only emits a focus event on a pointer click if its focused node changes.
+		if (initialFocus !== field.id) ui.send({ ev: "focus", sf: ui.sf, id: field.id });
+		ui.type("ADR-0001");
+
+		expect(ui.node("input", "search").p.text).toBe("ADR-0001");
+		expect(shortcut).toHaveBeenCalledTimes(1);
+		expect(initialFocus).toBeNull();
+		expect(ui.surface().focus).toBe(field.id);
+	});
+
 	it("opens a fullscreen extension overlay as a page of its own", async () => {
 		await using ui = await nativeShell(mode.shell);
 		let finish: (() => void) | undefined;
@@ -356,7 +480,7 @@ describe("sheets Tern draws", () => {
 		expect(mode.shell.overlays.open()).toBe(false);
 	});
 
-	it("mounts the interactive console as the full Console sheet and forwards keys to the program", async () => {
+	it("floats the interactive console at the pane's top and forwards keys to the program", async () => {
 		await using ui = await nativeShell(mode.shell);
 		const input: string[] = [];
 		const kill = vi.fn();
@@ -375,9 +499,11 @@ describe("sheets Tern draws", () => {
 			}));
 		});
 
-		expectLayout(ui, "console", "full", "bottom", "Console");
-		// The screen is fixed to the PTY grid, which leaves the sheet's padding free.
-		expect(ui.node("ansi").p.cols).toBe(mode.shell.size().columns - 8);
+		// Modal: nothing under the card may take the program's keys.
+		expect(sheetOf(ui).props).toMatchObject({ role: "omp.overlay.console", anchor: "top", modal: true });
+		// The card is as wide as the PTY grid, which leaves its margins free.
+		const cols = Math.min(100, mode.shell.size().columns - 8);
+		expect(ui.node("ansi").p).toMatchObject({ cols, min: { w: `${cols}ch` } });
 		expect(ui.node("button", "kill").p).toMatchObject({ title: "Force kill  esc", actions: { click: "kill" } });
 
 		ui.type("y");

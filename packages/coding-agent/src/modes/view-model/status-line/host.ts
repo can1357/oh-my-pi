@@ -51,11 +51,20 @@ export interface PromptCacheWarming {
 	reason?: string;
 }
 
-/** What the next request finds in the prompt cache: the `cache` segment's marker and its details. */
+/** The provider's usage report on a reply: what it read from the prompt cache, 0 on a miss. */
+export interface PromptCacheReport {
+	/** Prompt tokens the provider reported reading from the cache. */
+	cachedTokens: number;
+	/** Prompt tokens the reply sent: input, cache read and cache write. */
+	promptTokens: number;
+}
+
+/** Local cache policy and the provider's most recent cache report. */
 export interface PromptCacheStatus {
-	/** `cold`: the next request rewrites the cached prefix. */
+	/** Expiry and invalidation verdict for the idle gate. Without a tracked expiry or invalidation,
+	 * `promptCacheLook` displays `lastReply` instead: a warm entry can coexist with a reported miss. */
 	state: "warm" | "cold";
-	/** Why it is cold; absent while warm. */
+	/** Why the entry is cold. A report without a cache entry is cold with no reason, like no entry at the idle gate. */
 	reason?: PromptCacheColdReason;
 	/** Read off the transcript of a reopened session, not a response this process saw: thinking level, tools and credential are unknown. */
 	inferred: boolean;
@@ -63,12 +72,16 @@ export interface PromptCacheStatus {
 	tier: "short" | "long";
 	/** Send time of the last request that read or wrote the entry. */
 	touchedAt: number;
-	/** Lifetime after the last touch; undefined when the provider never expires the entry. */
+	/** Lifetime after the last touch; undefined when omp tracks none for the provider (`prompt-cache-persistent`). */
 	ttlMs?: number;
+	/** When the entry lapses: its lifetime after the last touch, or later while a keepalive holds it. Undefined with `ttlMs`. */
+	expiresAt?: number;
 	/** Prompt tokens of the request that wrote or last read the entry: what a warm cache serves. */
 	cachedTokens: number;
 	/** Estimated prompt tokens of the next request. */
 	nextTokens: number;
+	/** The branch's newest reply's report, when that reply came from the entry's model and reported its prompt. */
+	lastReply?: PromptCacheReport;
 	/** Absent when the entry was inferred. */
 	warming?: PromptCacheWarming;
 }
@@ -126,6 +139,7 @@ export interface StatusLineSession {
 			/** Portion of `cost` carried by completed subagent task results. */
 			subagentCost?: number;
 		};
+		getAssistantCacheStatistics(): { input: number; cacheRead: number; cacheWrite: number };
 	};
 	modelRegistry: {
 		isUsingSubscription(model: Model): boolean;
@@ -166,7 +180,7 @@ export interface StatusLineHost<TSession extends StatusLineSession = StatusLineS
 	/** Usage refresh interval in milliseconds (`usage.refreshInterval`); `null` when polling is off. */
 	usageRefreshIntervalMs(): number | null;
 	canFetchUsageReports(session: TSession): boolean;
-	fetchUsageReports(session: TSession, signal: AbortSignal): Promise<unknown>;
+	fetchUsageReports(session: TSession, signal: AbortSignal, background: boolean): Promise<unknown>;
 	resolveActiveRepo(cwd: string): ActiveRepoContext | null;
 	lookupPullRequest(cwd: string): Promise<{ stdout: string; exitCode: number }>;
 	calculateTokensPerSecond(messages: readonly AgentMessage[], isStreaming: boolean): number | null;

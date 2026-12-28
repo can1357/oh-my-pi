@@ -355,6 +355,8 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	/** `undefined` is the aggregate scope; provider scopes never stand in for it. */
 	#usageCache = new Map<Provider | undefined, UsageCacheEntry>();
 	#usageInflight = new Map<Provider | undefined, Promise<UsageReport[] | null>>();
+	/** Newest successful `/v1/usage` answer per scope: outlives the TTL and failed fetches; see {@link knownUsageReport}. */
+	#usageKnown = new Map<Provider | undefined, { reports: UsageReport[]; fetchedAt: number }>();
 	#credentialBlockReconcileAfter: Map<string, number> = new Map();
 	/** Exact deleted rows suppressed until their old deadline, including snapshots racing the DELETE acknowledgement. */
 	#deletedCredentialBlocks: Map<string, CredentialBlockSnapshot> = new Map();
@@ -1327,11 +1329,21 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#cache.delete(key);
 	}
 
-	/** Drop all cache rows whose keys start with the supplied prefix. */
-	deleteCachePrefix(prefix: string): void {
+	/** Drop all cache rows whose keys start with `prefix`, sparing keys that start with any of `except`. */
+	deleteCachePrefix(prefix: string, except?: readonly string[]): void {
 		for (const key of this.#cache.keys()) {
-			if (key.startsWith(prefix)) this.#deleteCache(key);
+			if (key.startsWith(prefix) && !except?.some(spared => key.startsWith(spared))) this.#deleteCache(key);
 		}
+	}
+
+	/** Keys of the unexpired cache rows that start with `prefix`. */
+	listCacheKeys(prefix: string): string[] {
+		const now = Date.now();
+		const keys: string[] = [];
+		for (const [key, entry] of this.#cache) {
+			if (key.startsWith(prefix) && entry.expiresAtSec * 1000 > now) keys.push(key);
+		}
+		return keys;
 	}
 
 	cleanExpiredCache(): void {
@@ -1344,6 +1356,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	async invalidateUsageCache(provider?: string, signal?: AbortSignal): Promise<void> {
 		this.#noteActivity();
 		this.#invalidateUsageCache();
+		this.#forgetKnownUsage(provider);
 		try {
 			await this.#client.notifyUsageStale(provider, signal);
 		} catch (err) {
@@ -1352,6 +1365,27 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			// A concurrent read may have reached the broker before it processed the
 			// notification. That response cannot seed the post-notification cache.
 			this.#invalidateUsageCache();
+			this.#forgetKnownUsage(provider);
+		}
+	}
+
+	/**
+	 * Drop the known reports an explicit invalidation (a redeemed reset, a user
+	 * refresh) declares stale, so selection reads nothing rather than limits
+	 * that no longer hold until the next fetch lands.
+	 */
+	#forgetKnownUsage(provider: string | undefined): void {
+		if (provider === undefined) {
+			this.#usageKnown.clear();
+			return;
+		}
+		this.#usageKnown.delete(provider);
+		const aggregate = this.#usageKnown.get(undefined);
+		if (aggregate) {
+			this.#usageKnown.set(undefined, {
+				...aggregate,
+				reports: aggregate.reports.filter(report => report.provider !== provider),
+			});
 		}
 	}
 
@@ -1457,6 +1491,28 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	): Promise<UsageReport | null> {
 		this.#noteActivity();
 		const reports = await raceSignal(this.#loadUsageReports(provider), signal, "auth-broker request aborted");
+		return this.#credentialUsage(provider, credential, reports);
+	}
+
+	/**
+	 * Store hook consumed by `UsageService.known()`: the credential's report in the
+	 * newest successful broker answer covering `provider` (scoped or aggregate),
+	 * with its live header overlay, without a broker round trip.
+	 */
+	knownUsageReport(provider: Provider, credential: OAuthCredential): UsageReport | null {
+		this.#noteActivity();
+		const scoped = this.#usageKnown.get(provider);
+		const aggregate = this.#usageKnown.get(undefined);
+		const newest = scoped && (!aggregate || scoped.fetchedAt >= aggregate.fetchedAt) ? scoped : aggregate;
+		return this.#credentialUsage(provider, credential, newest?.reports ?? null);
+	}
+
+	/** `credential`'s report among `reports` (account-pool filtered), merged with its live header overlay. */
+	#credentialUsage(
+		provider: Provider,
+		credential: OAuthCredential,
+		reports: UsageReport[] | null,
+	): UsageReport | null {
 		const visibleReports = reports ? this.#filterUsageReports(reports) : null;
 		const matched = visibleReports ? matchUsageReport(visibleReports, provider, credential) : null;
 		const overlay = this.#getActiveUsageOverlay(provider, credential);
@@ -1606,7 +1662,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				// Keep it scoped locally; a scoped response is never an aggregate cache.
 				const reports =
 					provider === undefined ? body.reports : body.reports.filter(report => report.provider === provider);
-				this.#usageCache.set(provider, { reports, fetchedAt: Date.now() });
+				const fetchedAt = Date.now();
+				this.#usageCache.set(provider, { reports, fetchedAt });
+				this.#usageKnown.set(provider, { reports, fetchedAt });
 				return reports;
 			})
 			.catch(error => {
@@ -1749,6 +1807,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#cache.clear();
 		this.#cacheCharacters = 0;
 		this.#usageOverlays.clear();
+		this.#usageKnown.clear();
 	}
 }
 

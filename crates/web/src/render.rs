@@ -8,7 +8,7 @@ use url::Url;
 use crate::{
 	Hidden, dom, embedded,
 	facts::{self, Facts},
-	select,
+	select, strategy,
 	wall::{self, Verdict},
 	write,
 };
@@ -93,6 +93,14 @@ pub struct Rendered {
 	pub facts:    Facts,
 }
 
+impl Rendered {
+	pub(crate) fn renders_to_nothing(&self) -> bool {
+		self.strategy != "embedded"
+			&& (!matches!(self.verdict, Verdict::Ok)
+				|| !strategy::longer_than(&self.content, wall::MIN_RENDERED_CHARS))
+	}
+}
+
 /// Render `html` fetched from `page_url` under `options`.
 pub fn render(html: &str, page_url: Option<&Url>, options: &Options) -> Rendered {
 	// Parsing fails only past the tokenizer's 4 GiB capacity; such input
@@ -102,12 +110,11 @@ pub fn render(html: &str, page_url: Option<&Url>, options: &Options) -> Rendered
 		Some(url) => facts::collect(&nodes, url),
 		None => facts::collect(&nodes, &Url::parse("about:blank").expect("valid URL")),
 	};
-	let hidden = options.hidden;
-	let (selection, strategy) = match options.mode {
-		Mode::Reader => (select::reader(&nodes, hidden), "reader"),
-		Mode::Full => (select::full(&nodes, hidden), "full"),
-	};
 	let base = facts.base.as_ref().or(page_url);
+	let (selection, strategy) = match options.mode {
+		Mode::Reader => (select::reader(&nodes, options.hidden), "reader"),
+		Mode::Full => (select::full(&nodes, options.hidden), "full"),
+	};
 	let content = match options.format {
 		Format::Markdown => write::markdown::write(&nodes, &selection, base, options.images),
 		Format::Text => write::text::write(&nodes, &selection, options.width),
@@ -474,6 +481,42 @@ fn visible_in(nodes: &[dom::Node], root: Range<usize>, dropped: &[bool]) -> Stri
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn source_listing_keeps_rows_that_its_own_controls_reveal() {
+		let rendered = render(
+			"<pre><code>first\n<a href='#' \
+			 onclick=\"show(document.getElementById('rest'))\">+</a><span id='rest' \
+			 style='display:none'>\n    second</span><span hidden>decorative</span><button \
+			 aria-controls='accessible duplicate'>More</button><span id='accessible' hidden>\n    \
+			 third</span><span id='duplicate' \
+			 aria-hidden='true'>duplicate</span></code></pre><pre><span id='rest' \
+			 hidden>unrelated</span>last</pre>",
+			None,
+			&Options { mode: Mode::Full, ..Options::default() },
+		);
+		assert_eq!(rendered.content, "```\nfirst\n+\n    second\n    third\n```\n\n```\nlast\n```\n");
+	}
+
+	#[test]
+	fn hidden_editor_surfaces_are_not_source_blocks() {
+		for hidden in [Hidden::Drop, Hidden::Reachable] {
+			let rendered = render(
+				"<div><pre class='auto-textarea-block'>measurement copy</pre>\n<textarea>editable \
+				 copy</textarea></div><pre>visible sample</pre><div \
+				 class='v-note-read-model'><pre>inactive copy</pre></div><div \
+				 class='v-show-content-html' style='display:none'>&lt;code&gt;alternate \
+				 source&lt;/code&gt;</div><div class='v-note-read-model show'><pre>active read \
+				 view</pre></div>",
+				None,
+				&Options { mode: Mode::Full, hidden, ..Options::default() },
+			);
+			assert_eq!(
+				rendered.content,
+				"editable copy\n\n```\nvisible sample\n```\n\n```\nactive read view\n```\n",
+			);
+		}
+	}
 
 	fn page() -> String {
 		let prose: String = (0..8).fold(String::new(), |mut prose, i| {

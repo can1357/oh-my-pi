@@ -1,6 +1,6 @@
 /**
  * The page overlay for one document: owns the single host element the overlay ever adds to a page, and routes the
- * worker's {@link OverlayCommand}s to the arrow, the presence chrome, the favicon and the pickers.
+ * worker's {@link OverlayCommand}s to the arrow, the presence chrome and the pickers.
  *
  * The host is appended once and then left alone (no attributes, no re-insertion) until `unmount`: a click's
  * delivery check watches the page for mutations, and everything the overlay draws happens inside the closed shadow
@@ -15,7 +15,6 @@ import {
 	type TabActivity,
 } from "../messages";
 import { afterFrames, el } from "./dom";
-import { Favicon } from "./favicon";
 import { Picker } from "./picker";
 import { Pointer } from "./pointer";
 import { Presence } from "./presence";
@@ -51,7 +50,6 @@ interface Mounted {
 	pointer: Pointer;
 	presence: Presence;
 	picker: Picker;
-	favicon: Favicon;
 	listeners: AbortController;
 }
 
@@ -175,7 +173,6 @@ export class Overlay {
 			pointer,
 			presence,
 			picker: new Picker(pickerLayer, host, () => presence.occupied()),
-			favicon: new Favicon(),
 			listeners,
 		};
 		this.#mounted = mounted;
@@ -192,7 +189,7 @@ export class Overlay {
 		this.#activity = { state: "idle" };
 		mounted.listeners.abort();
 		mounted.picker.cancel();
-		mounted.favicon.dispose();
+		mounted.pointer.dispose();
 		mounted.host.remove();
 	}
 
@@ -209,7 +206,6 @@ export class Overlay {
 		const activity = this.#activity;
 		const working = activity.state === "working" && this.#role === "main";
 		mounted.presence.setActivity(activity, this.#role);
-		mounted.favicon.set(working && this.#switches.enabled);
 		mounted.pointer.setPersistent(working);
 		// The arrow belongs to a turn: it leaves when the turn ends or waits on the user.
 		if (activity.state !== "working") mounted.pointer.clear();
@@ -221,7 +217,6 @@ export class Overlay {
 		if (!mounted) return;
 		mounted.stage.classList.toggle("off", !switches.enabled);
 		mounted.presence.setEdgeEnabled(switches.edge);
-		mounted.favicon.set(switches.enabled && this.#role === "main" && this.#activity.state === "working");
 		if (!switches.enabled || !switches.arrow) mounted.pointer.clear();
 	}
 

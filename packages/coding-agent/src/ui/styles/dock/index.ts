@@ -2,6 +2,7 @@
 import "./covering";
 import "./working";
 import "./status";
+import "./jobs";
 import "./todo";
 import "./subagents";
 import "./queue";

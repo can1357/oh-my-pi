@@ -1,11 +1,4 @@
-import type * as Zlib from "node:zlib";
 import type { BoxEdges, ImageContent } from "@oh-my-pi/pi-ai";
-
-let zlibCache: typeof Zlib | undefined;
-function inflateSync(buf: Zlib.InputType): Buffer {
-	if (!zlibCache) zlibCache = require("node:zlib") as typeof Zlib;
-	return zlibCache.inflateSync(buf);
-}
 import { JUDGMENT_IMAGE_PATCH_SIDE, judgmentImagePatches } from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import { parseImageMetadata } from "@oh-my-pi/pi-utils/mime";
 import { encodeRawPng } from "./png-encode";
@@ -137,49 +130,153 @@ export interface RgbaPixels {
  * so this reads its uncompressed PNG, whose rows it leaves unfiltered; `undefined` for any
  * other layout.
  */
-async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined> {
-	const png = await image.png({ compressionLevel: 0 }).bytes();
-	let width = 0;
-	let height = 0;
-	let channels = 0;
-	const idat: Uint8Array[] = [];
-	for (let offset = 8; offset + 12 <= png.length; offset += 12 + readUint32BE(png, offset)) {
-		const type = String.fromCharCode(...png.subarray(offset + 4, offset + 8));
-		const data = png.subarray(offset + 8, offset + 8 + readUint32BE(png, offset));
-		if (type === "IHDR") {
-			width = readUint32BE(data, 0);
-			height = readUint32BE(data, 4);
-			// 8-bit depth, RGBA (6) or RGB (2), not interlaced.
-			const layout = data[8] === 8 && data[12] === 0 ? data[9] : undefined;
-			channels = layout === 6 ? 4 : layout === 2 ? 3 : 0;
-		} else if (type === "IDAT") {
-			idat.push(data);
-		} else if (type === "IEND") {
-			break;
+export async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined> {
+	const png = (await image.png({ compressionLevel: 0 }).bytes()) as Uint8Array<ArrayBuffer>;
+	const width = readUint32BE(png, 16);
+	const height = readUint32BE(png, 20);
+	const channels = png[25] === 6 ? 4 : png[25] === 2 ? 3 : 0;
+	if (!channels || png[24] !== 8 || png[28] !== 0) return undefined;
+	// Bun emits many small IDAT chunks. The PNG is private to this readback; gather
+	// their zlib stream in its own buffer, always writing behind the next chunk.
+	let length = 0;
+	for (let offset = 33; offset + 12 <= png.length;) {
+		const size = readUint32BE(png, offset);
+		if (readUint32BE(png, offset + 4) === 0x49444154) {
+			png.copyWithin(length, offset + 8, offset + 8 + size);
+			length += size;
 		}
+		offset += 12 + size;
 	}
-	if (channels === 0) return undefined;
-	const raw = inflateSync(Buffer.concat(idat));
 	const stride = width * channels;
+	// This is our native encoder's zlib stream, not untrusted input. Skip its
+	// two-byte header and four-byte Adler-32 footer for one-shot raw inflate.
+	const raw = Bun.inflateSync(png.subarray(2, length - 4), { library: "libdeflate" });
 	if (raw.length !== (stride + 1) * height) return undefined;
-	const pixels = new Uint8Array(width * 4 * height);
-	for (let y = 0; y < height; y++) {
-		const row = y * (stride + 1);
-		if (raw[row] !== 0) return undefined;
-		const line = raw.subarray(row + 1, row + 1 + stride);
-		if (channels === 4) {
-			pixels.set(line, y * stride);
-			continue;
+	if (channels === 4) {
+		for (let y = 0; y < height; y++) {
+			const row = y * (stride + 1);
+			if (raw[row] !== 0) return undefined;
+			raw.copyWithin(y * stride, row + 1, row + 1 + stride);
 		}
-		for (let x = 0; x < width; x++) {
-			const at = (y * width + x) * 4;
-			pixels[at] = line[x * 3]!;
-			pixels[at + 1] = line[x * 3 + 1]!;
-			pixels[at + 2] = line[x * 3 + 2]!;
-			pixels[at + 3] = 255;
+		return { width, height, pixels: raw.subarray(0, height * stride) };
+	}
+	const pixels = new Uint8Array(width * 4 * height);
+	let out = 0;
+	for (let row = 0; row < raw.length; row += stride + 1) {
+		if (raw[row] !== 0) return undefined;
+		for (let i = row + 1, end = i + stride; i < end; i += 3) {
+			pixels[out++] = raw[i];
+			pixels[out++] = raw[i + 1];
+			pixels[out++] = raw[i + 2];
+			pixels[out++] = 255;
 		}
 	}
 	return { width, height, pixels };
+}
+
+/** Base64 length past which {@link isBlankImage} skips decoding: one colour compresses far smaller in every web format. */
+const BLANK_IMAGE_MAX_BASE64 = 64 * 1024;
+/**
+ * Levels a channel of a lossy image (JPEG, lossy WebP) may span and still count as one colour: the
+ * codec shades a flat colour unevenly, by up to 10 levels at quality 50. A lossless image counts
+ * only when it is exactly one colour.
+ */
+const LOSSY_BLANK_SPREAD = 12;
+
+/**
+ * Whether `image` decodes to one colour, or to nothing visible: what a web page shows while the
+ * picture it stands for loads (a chat app's grey box, a 1×1 spacer). An animation is never blank,
+ * its later frames unseen, and neither is an image that does not decode or whose decode would
+ * take more than `budget.pixels`; a decode spends its pixels from `budget`.
+ */
+export async function isBlankImage(image: ImageContent, budget: { pixels: number }): Promise<boolean> {
+	if (image.data.length > BLANK_IMAGE_MAX_BASE64) return false;
+	const bytes = Buffer.from(image.data, "base64");
+	const metadata = parseImageMetadata(bytes);
+	const size = (metadata?.width ?? 0) * (metadata?.height ?? 0);
+	if (size === 0 || size > budget.pixels || isAnimated(bytes)) return false;
+	budget.pixels -= size;
+	let decoded: RgbaPixels | undefined;
+	try {
+		decoded = await readRgba(new Bun.Image(bytes));
+	} catch {
+		return false;
+	}
+	if (!decoded) return false;
+	const spread = isLossy(bytes) ? LOSSY_BLANK_SPREAD : 0;
+	const { pixels } = decoded;
+	const low = pixels.slice(0, 4);
+	const high = pixels.slice(0, 4);
+	let varied = false;
+	let visible = false;
+	for (let i = 0; i < pixels.length && !(varied && visible); i++) {
+		const channel = i & 3;
+		const value = pixels[i];
+		if (value < low[channel]) low[channel] = value;
+		else if (value > high[channel]) high[channel] = value;
+		varied ||= high[channel] - low[channel] > spread;
+		visible ||= channel === 3 && value !== 0;
+	}
+	return !(varied && visible);
+}
+
+/** The `length` ASCII characters of `bytes` at `offset`: a format's magic or a chunk's type. */
+function fourcc(bytes: Uint8Array, offset: number, length = 4): string {
+	return String.fromCharCode(...bytes.subarray(offset, offset + length));
+}
+
+/** Whether `bytes` are a JPEG or a lossy (`VP8 `) WebP. */
+function isLossy(bytes: Uint8Array): boolean {
+	if (bytes[0] === 0xff && bytes[1] === 0xd8) return true;
+	if (fourcc(bytes, 0) !== "RIFF" || fourcc(bytes, 8) !== "WEBP") return false;
+	// Walk the RIFF chunks: an extended (`VP8X`) WebP holds its image in a later one.
+	let offset = 12;
+	while (offset + 8 <= bytes.length) {
+		const type = fourcc(bytes, offset);
+		if (type === "VP8 ") return true;
+		if (type === "VP8L") return false;
+		const size =
+			(bytes[offset + 4] | (bytes[offset + 5] << 8) | (bytes[offset + 6] << 16) | (bytes[offset + 7] << 24)) >>> 0;
+		offset += 8 + size + (size & 1);
+	}
+	return false;
+}
+
+/** Whether `bytes` hold more than one frame: an APNG, an animated WebP, or a GIF with several images. */
+function isAnimated(bytes: Uint8Array): boolean {
+	if (readPngHeaderDimensions(bytes)) {
+		// An APNG declares its animation (`acTL`) before its first image data.
+		for (let offset = 8; offset + 8 <= bytes.length; offset += 12 + readUint32BE(bytes, offset)) {
+			const type = fourcc(bytes, offset + 4);
+			if (type === "acTL") return true;
+			if (type === "IDAT") return false;
+		}
+		return false;
+	}
+	if (fourcc(bytes, 0) === "RIFF" && fourcc(bytes, 8) === "WEBP")
+		return fourcc(bytes, 12) === "VP8X" && (bytes[20] & 0x02) !== 0;
+	if (fourcc(bytes, 0, 6) !== "GIF87a" && fourcc(bytes, 0, 6) !== "GIF89a") return false;
+	// Walk the GIF's blocks, counting image descriptors; a block no decoder reads ends the walk unsure.
+	let offset = 13;
+	if (bytes[10] & 0x80) offset += 3 << ((bytes[10] & 7) + 1);
+	let frames = 0;
+	while (offset < bytes.length) {
+		const block = bytes[offset];
+		if (block === 0x3b) break;
+		if (block === 0x2c) {
+			if (++frames > 1) return true;
+			const packed = bytes[offset + 9];
+			offset += 11 + (packed & 0x80 ? 3 << ((packed & 7) + 1) : 0);
+		} else if (block === 0x21) {
+			offset += 2;
+		} else {
+			return true;
+		}
+		// Data sub-blocks, up to an empty one.
+		while (offset < bytes.length && bytes[offset] !== 0) offset += bytes[offset] + 1;
+		offset++;
+	}
+	return false;
 }
 
 /**
@@ -317,11 +414,6 @@ function pickSmallest(...candidates: Array<{ buffer: Uint8Array; mimeType: strin
 } {
 	return candidates.reduce((best, c) => (c.buffer.length < best.buffer.length ? c : best));
 }
-
-/** Polyfill for Buffer.toBase64, technically since it derives from Uint8Array it should exist but Bun reasons... */
-Buffer.prototype.toBase64 = function (this: Buffer) {
-	return new Uint8Array(this.buffer, this.byteOffset, this.byteLength).toBase64();
-};
 
 interface EncodedCandidate {
 	buffer: Uint8Array;

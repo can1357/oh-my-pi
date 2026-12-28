@@ -112,6 +112,114 @@ async fn builtins_read_process_substitution_fds() {
 	assert_eq!((result.exit_code, output.as_str()), (Some(0), "x\n1\nb\n"));
 }
 
+/// An external inherits the shell's pipes and here-documents whether or not it
+/// reads them. The bytes read ahead for it were missing from what the shell
+/// read meanwhile: `diff - <(…)` compared a stream with a hole in it, and a
+/// loop that starts background commands ended early, both without an error
+/// (#23555).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_external_that_ignores_its_input_takes_none_of_it() {
+	// The foreground external gives the background one's feed time to fill.
+	let command = concat!(
+		"idle() { /bin/sleep 0.1 </dev/null; \"$@\"; kill $!; }\n",
+		"count() { local n=0; while read -r x; do n=$((n + 1)); /bin/sleep 0 </dev/null; done; ",
+		"echo \"$1 $n\"; }\n",
+		// More than the engine pipe, the OS pipe and the pump hold together.
+		"a=$(seq 60000 | { /bin/sleep 30 <&0 & idle cat; } | cksum)\n",
+		"[ \"$a\" = \"$(seq 60000 | cksum)\" ] && echo same\n",
+		"seq 20 | { /bin/sleep 30 <&0 & idle count pipe; }\n",
+		"{ /bin/sleep 30 <&0 & idle count here-string; } <<< \"$(seq 20)\"\n",
+		// What was read ahead for the external is still input to the shell.
+		"ready() { read -t 0 && read -r x && echo \"ready $x\"; }\n",
+		"{ echo a; /bin/sleep 1; } | { /bin/sleep 30 <&0 & idle ready; }\n",
+		// `read -t` has no effect on a file, which a long here-string is.
+		"long() { read -t 0.001 -r x; echo \"$? ${#x}\"; }\n",
+		"{ /bin/sleep 30 <&0 & idle long; } <<< \"$(printf '%0200000d' 0)\"",
+	);
+	let (result, output) = run_command_capture_within(
+		Duration::from_secs(20),
+		command,
+		None,
+		None,
+		CancelToken::default(),
+	)
+	.await
+	.expect("the idle externals are killed");
+
+	assert_eq!(
+		(result.exit_code, output.as_str()),
+		(Some(0), "same\npipe 20\nhere-string 20\nready a\n0 200000\n")
+	);
+}
+
+/// An external and the shell share one input, as in bash: the shell takes the
+/// first line though the pipe was filled for the external before, and the
+/// external, which reads once the shell did, finds the rest. So it does when a
+/// builtin reads more than that line and gives the rest back, with a document
+/// the pump had read to its end and with one it had not.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_external_reads_what_the_shell_left_of_a_shared_input() {
+	let root = tempfile::tempdir().expect("scratch directory");
+	let command = concat!(
+		"share() { /bin/sh -c 'until [ -e go ]; do sleep 0.02; done; cat' <&0 & ",
+		"/bin/sleep 0.1 </dev/null; \"$@\"; : > go; wait; rm go; }\n",
+		"line() { read -r x; echo \"$x\"; }\n",
+		"printf 'a\\nb\\nc\\n' | { share line; }\n",
+		"{ share line; } <<< $'d\\ne\\nf'\n",
+		"{ share head -n 1; } <<< $'g\\nh\\ni'\n",
+		"{ share head -n 1; } <<< \"$(seq 60000)\" | cmp - <(seq 60000) && echo same",
+	);
+	let (result, output) = run_command_capture_within(
+		Duration::from_secs(20),
+		command,
+		Some(root.path()),
+		None,
+		CancelToken::default(),
+	)
+	.await
+	.expect("the external reads to the end of its input");
+
+	assert_eq!((result.exit_code, output.as_str()), (Some(0), "a\nb\nc\nd\ne\nf\ng\nh\ni\nsame\n"));
+}
+
+/// The same with Windows programs, whose pipes work differently: `ping` never
+/// reads the input it inherits, `findstr` reads all of it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_externals_share_input_with_the_shell() {
+	let root = std::env::var("SystemRoot")
+		.expect("Windows sets it")
+		.replace('\\', "/");
+	let command = concat!(
+		"idle() { \"$sys/ping.exe\" -n 30 127.0.0.1 <&0 >/dev/null & sleep 0.3; \"$@\"; kill $!; }\n",
+		"count() { local n=0; while read -r x; do n=$((n + 1)); done; echo \"$1 $n\"; }\n",
+		"a=$(seq 60000 | { idle cat; } | cksum)\n",
+		"[ \"$a\" = \"$(seq 60000 | cksum)\" ] && echo same\n",
+		"seq 2000 | { idle count pipe; }\n",
+		"{ idle count here-string; } <<< \"$(seq 2000)\"\n",
+		"seq 60000 | cmp - <(\"$sys/ping.exe\" -n 1 127.0.0.1 >/dev/null; seq 60000) && echo \
+		 identical\n",
+		// The shell takes a line, the external the rest.
+		"printf 'a\\nc\\nb\\n' | { read -r x; echo \"$x\"; \"$sys/findstr.exe\" . | tr -d '\\r'; }\n",
+	);
+	let (result, output) = run_command_capture_within(
+		Duration::from_secs(60),
+		&format!("sys='{root}/System32'\n{command}"),
+		None,
+		None,
+		CancelToken::default(),
+	)
+	.await
+	.expect("the idle externals are killed");
+
+	assert_eq!(
+		(result.exit_code, output.as_str()),
+		(Some(0), "same\npipe 2000\nhere-string 2000\nidentical\na\nc\nb\n")
+	);
+}
+
 /// Every run reads through a cancellable filesystem, and its redirects must
 /// still open a FIFO as a blocking open does. A non-blocking open let a
 /// reader that reads the descriptor itself (an external `cat`, `$(< f)`)
@@ -1280,7 +1388,6 @@ async fn pids_reports_in_flight_children_until_run_returns() {
 }
 
 /// Run `command` on `shell`, which must succeed; its output.
-#[cfg(unix)]
 async fn run_ok(shell: &Shell, command: &str) -> String {
 	let (tx, rx) = flume::unbounded();
 	let result = shell
@@ -1329,6 +1436,53 @@ async fn release_held(owner: JoinHandle<String>, gate: &Path) {
 		.expect("held command task");
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_fork_keeps_its_own_units_after_adoption() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release-root");
+	let shell = Arc::new(Shell::new(None));
+	let launch = || ShellRunOptions {
+		command: "/bin/sleep 15 & pid=$!".into(),
+		observe_jobs: true,
+		..Default::default()
+	};
+	let [source]: [crate::units::UnitInfo; 1] = shell
+		.run(launch(), None, CancelToken::default())
+		.await
+		.unwrap()
+		.jobs
+		.try_into()
+		.unwrap();
+	let held = run_held(&shell, ":", &gate).await;
+	let fork = shell.fork();
+	let [branch]: [crate::units::UnitInfo; 1] = fork
+		.run(launch(), None, CancelToken::default())
+		.await
+		.unwrap()
+		.jobs
+		.try_into()
+		.unwrap();
+	assert_eq!(source.token, branch.token, "separate shells allocate independently");
+	assert_ne!(source.pid, branch.pid);
+	assert!(shell.adopt(&fork));
+	assert!(fork.cancel_job(branch.token));
+	let waited = fork
+		.run(
+			ShellRunOptions { command: "wait \"$pid\"".into(), ..Default::default() },
+			None,
+			CancelToken::default(),
+		)
+		.await
+		.unwrap();
+	assert!(waited.exit_code.is_some_and(|s| s > 128));
+	assert!(fork.job_exit(branch.token).is_some());
+	assert!(shell.job_exit(source.token).is_none());
+	assert!(shell.cancel_job(source.token), "the busy source can control its own unit");
+	release_held(held, &gate).await;
+}
+
 /// A fork taken while a command runs starts from the state that command
 /// started from (variables, functions, cwd), without waiting for it; what the
 /// fork sets stays in the fork; sibling forks draw different `$RANDOM`s.
@@ -1366,6 +1520,136 @@ async fn fork_starts_from_the_state_before_the_running_command() {
 
 	release_held(owner, &gate).await;
 	assert_eq!(run_ok(&shell, "printf %s \"$PI_FORK_VAR\"").await, "during");
+}
+
+/// A fork of a busy shell leaves the jobs that shell still runs out of its
+/// listings. Named, they say whose they are; the fork cannot wait for them
+/// and can signal only one that is a program.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_hides_the_jobs_the_busy_shell_still_runs() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release");
+	let shell = Arc::new(Shell::new(None));
+	run_ok(&shell, "serve() { sleep 60; }; serve api & /bin/sleep 60 &").await;
+	let owner = run_held(&shell, ":", &gate).await;
+	for (command, expected) in [
+		("jobs; jobs -l; emulate zsh; jobs; jobs -p; jobs -r; echo end", "end\n"),
+		("jobs %1 | grep -c 'Running .* &  (from another session)$'", "1\n"),
+		("sleep 9 & jobs | grep -c Running; jobs | grep -c another; kill $!", "1\n0\n"),
+		(
+			"m=$(wait %1 2>&1; wait $! 2>&1); echo \"$m\" | grep -c 'it runs in another session$'",
+			"2\n",
+		),
+		("wait %1 2> /dev/null; echo $?", "127\n"),
+		("wait $! 2> /dev/null; echo $?", "127\n"),
+		("wait -n %1 2> /dev/null; echo $?", "127\n"),
+		("wait -n; echo $?", "127\n"),
+		("jobs -p; jobs -r; jobs -s; echo end", "end\n"),
+		("(exit 3) & for pid in $(jobs -p); do wait $pid; echo $?; done", "3\n"),
+		("emulate zsh; : & disown %3; echo $?", "0\n"),
+		// Its own job is all a plain `wait` waits for, without a complaint.
+		("(exit 3) & wait; echo $?", "0\n"),
+		("kill %1 2> /dev/null; echo $?", "1\n"),
+		("kill -0 %2 && kill -0 $! && kill %2; echo $?", "0\n"),
+	] {
+		let seen = time::timeout(Duration::from_secs(5), run_ok(&shell.fork(), command))
+			.await
+			.unwrap_or_else(|_| panic!("{command} hung"));
+		assert_eq!(seen, expected, "{command}");
+	}
+	release_held(owner, &gate).await;
+	assert_eq!(run_ok(&shell, "wait %2; echo $?; kill %1; wait %1; echo $?").await, "143\n143\n");
+}
+
+/// A fork follows the busy shell's jobs while it runs, and that shell's end.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_sees_jobs_that_end_while_it_runs() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release");
+	let shell = Arc::new(Shell::new(None));
+	let cwd = quote_arg(&dir.path().to_string_lossy());
+	run_ok(
+		&shell,
+		&format!("cd {cwd}; (while [ ! -e go ]; do sleep 0.01; done; exit 3) & /bin/sleep 60 &"),
+	)
+	.await;
+	let owner = run_held(&shell, ":", &gate).await;
+	let fork = shell.fork();
+	let poll = async |command: &str| {
+		time::timeout(Duration::from_secs(5), run_ok(&fork, command))
+			.await
+			.expect("the job never ended for the fork")
+	};
+	let seen =
+		poll("jobs; : > go; until jobs | grep -q 'Exit 3'; do sleep 0.01; done; wait %1; echo $?")
+			.await;
+	assert_eq!(seen, "3\n");
+	release_held(owner, &gate).await;
+	drop(shell);
+	let lost = poll("until jobs | grep -q 'sleep 60'; do sleep 0.01; done; wait %2; echo $?").await;
+	assert_eq!(lost, "137\n");
+}
+
+/// A fork of a fork follows a job from the shell that runs it, not from the
+/// idle fork between them.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_fork_follows_the_shell_that_runs_the_job() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let shell = Shell::new(None);
+	let cwd = quote_arg(&dir.path().to_string_lossy());
+	run_ok(
+		&shell,
+		&format!(
+			"cd {cwd}; serve() {{ while [ ! -e go ]; do sleep 0.01; done; return 3; }}; serve &"
+		),
+	)
+	.await;
+	let fork = shell.fork();
+	assert_eq!(run_ok(&fork, "jobs").await, "");
+	let nested = fork.fork();
+	let seen = time::timeout(
+		Duration::from_secs(5),
+		run_ok(
+			&nested,
+			"jobs; : > go; until jobs | grep -q 'Exit 3 .*  (from another session)$'; do sleep 0.01; \
+			 done; wait %1; echo $?",
+		),
+	)
+	.await
+	.expect("the job never ended for the nested fork");
+	assert_eq!(seen, "3\n");
+	assert_eq!(run_ok(&shell, "wait %1; echo $?").await, "3\n");
+}
+
+/// A job that ends while the shell is busy has ended in the next fork too,
+/// with its status, whether or not the running command waited for it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_sees_jobs_that_ended_during_the_running_command() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release");
+	let shell = Arc::new(Shell::new(None));
+	let cwd = quote_arg(&dir.path().to_string_lossy());
+	let wait_for_go = "while [ ! -e go ]; do sleep 0.01; done";
+	run_ok(&shell, &format!("cd {cwd}; ({wait_for_go}; exit 3) & ({wait_for_go}; exit 4) &")).await;
+	let owner = run_held(
+		&shell,
+		"set_by_owner=1; : > go; wait %2; while [ \"$(jobs -r)\" ]; do :; done",
+		&gate,
+	)
+	.await;
+	let seen =
+		run_ok(&shell.fork(), "jobs -r; wait %1; echo $?; wait %2; echo $? ${set_by_owner-unset}")
+			.await;
+	release_held(owner, &gate).await;
+	assert_eq!(seen, "3\n4 unset\n");
+	assert_eq!(run_ok(&shell, "wait %1; echo $?").await, "3\n");
 }
 
 /// `adopt` carries what a fork of a busy shell set back into it: forks taken
@@ -1715,6 +1999,26 @@ async fn quoted_heredoc_in_chain_runs_via_single_path() {
 	// trailing command still runs in order.
 	assert_eq!(output, "hello $USER\nafter\n");
 	assert!(!output.contains("unterminated"));
+}
+
+/// Regression for #23554: an EXIT trap set in a chain, directly or through
+/// `command` / `builtin`, runs after the whole chain, not after its segment.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_trap_in_chain_runs_after_the_chain() {
+	let root = unique_temp_dir("trap-chain");
+	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
+	for command in [
+		"trap 'echo EXIT' EXIT ; echo start ; echo end",
+		"command trap 'echo EXIT' EXIT ; echo start ; echo end",
+		"builtin trap 'echo EXIT' EXIT ; echo start ; echo end",
+	] {
+		let (result, output) =
+			run_command_capture(command, None, Some(minimizer.clone()), CancelToken::default()).await;
+		assert_eq!(result.exit_code, Some(0), "{command}");
+		assert_eq!(output, "start\nend\nEXIT\n", "{command}");
+	}
+	let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Regression: a `&&` / `;` chain whose later pipeline stage is a compound
@@ -3054,7 +3358,7 @@ async fn pipe_tap_lists_the_file_a_command_redirects_into() {
 	assert!(rx.try_recv().is_err(), "redirected output reached the run's own");
 	// `/dev/null` is no file to read back.
 	let [stream] = taps.list().try_into().expect("one stream");
-	assert!(stream.file);
+	assert_eq!(stream.kind, crate::taps::StreamKind::File);
 	assert_eq!(std::path::Path::new(&stream.consumer), root.path().join("run.log"));
 	assert!(stream.producer.contains("printf"), "command text: {}", stream.producer);
 	assert_eq!(stream.node, None, "a run without a trace names no node");
@@ -3149,7 +3453,13 @@ async fn pipe_tap_names_a_loop_body_s_files_by_one_trace_node() {
 	);
 	let node = streams[0].node.expect("the first file names its command");
 	assert_eq!(streams[1].node, Some(node), "both iterations ran one command");
-	assert_eq!(traced_text(&trace.snapshot(), node), "echo $i > \"$dir/f$i\"");
+	let snapshot = trace.snapshot();
+	assert_eq!(traced_text(&snapshot, node), "echo $i > \"$dir/f$i\"");
+	assert_eq!(
+		snapshot.units[node.unit as usize].nodes[node.node.0 as usize].k,
+		crate::bash::event::NodeKind::Simple,
+		"the command a step selects, not the pipeline or list of the same span"
+	);
 	assert!(
 		streams
 			.iter()

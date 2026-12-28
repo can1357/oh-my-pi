@@ -226,12 +226,21 @@ it("lists models and refreshes the displayed selection after switching", async (
 	expect(snap().state?.model).toMatchObject(selection);
 });
 
-it("publishes the start and end of auto-compaction", async () => {
+it("publishes method-specific compaction progress and still surfaces failures", async () => {
 	const { worker, snap } = await attached();
-	worker.line("auto_compaction_start", { reason: "threshold", action: "context-full" });
-	worker.line("auto_compaction_end", { action: "context-full", aborted: false, willRetry: false });
-	const notices = snap().notices.map(notice => notice.message);
-	expect(notices).toEqual(["compacting context (threshold)", "context compacted"]);
+	worker.line("auto_compaction_start", { reason: "threshold", action: "shake" });
+	worker.line("auto_compaction_end", {
+		action: "shake",
+		aborted: false,
+		willRetry: false,
+		result: { summary: "ok", tokensBefore: 1000, firstKeptEntryId: "e1" },
+	});
+	worker.line("manual_compaction_end", { aborted: false, errorMessage: "provider offline" });
+	expect(snap().notices).toMatchObject([
+		{ compaction: "running", message: expect.stringContaining("🫨 Shaking") },
+		{ compaction: "ended", message: expect.stringContaining("🫨 Shaken") },
+		{ compaction: "ended", level: "error", message: expect.stringContaining("provider offline") },
+	]);
 });
 
 it("detaches without publishing more snapshots or stopping the process", async () => {

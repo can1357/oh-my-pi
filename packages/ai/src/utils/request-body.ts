@@ -1,4 +1,5 @@
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
+import { asUnsharedBytes } from "@oh-my-pi/pi-utils/bytes";
 
 /**
  * Bytes of a request body as the server reads them: the `gzip`/`zstd`
@@ -8,7 +9,7 @@ import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 export function decodeRequestBodyBytes(bytes: Uint8Array, contentEncoding: string | null): Uint8Array {
 	switch (contentEncoding?.trim().toLowerCase()) {
 		case "gzip":
-			return Bun.gunzipSync(bytes as Uint8Array<ArrayBuffer>);
+			return Bun.gunzipSync(asUnsharedBytes(bytes));
 		case "zstd":
 			return Bun.zstdDecompressSync(bytes);
 		default:

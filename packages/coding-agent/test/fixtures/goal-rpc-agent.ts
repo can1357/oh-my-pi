@@ -17,7 +17,6 @@ import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-type
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 // Real SDK session (goal tool registered as in production), RPC dispatch and goal
 // runtime; only the model is scripted.
@@ -36,6 +35,8 @@ import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 // GOAL_RPC_MEMORY="mnemopi": the local Mnemopi memory backend (no embeddings, no LLM), so switching to another
 // session rebuilds the system prompt after it has cancelled the session's background jobs.
 // While the open session file is named `goaltest-prompt-fails*.jsonl`, the system prompt rebuild throws.
+// /skill:goaltest: a skill whose prompt is "goaltest skill body".
+// /goaltest-drop-key, /goaltest-restore-key: remove and restore the anthropic key, so prompts fail their preflight.
 // /goaltest-hook-turn: the next session_switch hook starts a turn with a triggerTurn message; that turn's model call
 // stalls until /goaltest-release-hook.
 const cwd = process.cwd();
@@ -43,7 +44,6 @@ const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
 const settings = await Settings.init({ inMemory: true, cwd });
-cfgAsyncEnabled.set(settings, false);
 cfgGoalContinuationModes.set(settings, Bun.env.GOAL_RPC_CONTINUATION === "1" ? ["rpc"] : ["interactive"]);
 if (Bun.env.GOAL_RPC_MEMORY === "mnemopi") {
 	cfgMemoryBackend.set(settings, "mnemopi");
@@ -58,6 +58,8 @@ const slowTurnStalled = Promise.withResolvers<void>();
 let hookTurnArmed = false;
 let hookStallPending = false;
 const hookRelease = Promise.withResolvers<void>();
+const skillPath = path.join(cwd, "goaltest-skill", "SKILL.md");
+await Bun.write(skillPath, "---\nname: goaltest\ndescription: goaltest skill\n---\n\ngoaltest skill body\n");
 // GOAL_RPC_PERSIST=1: a file-backed session, so /goaltest-reload really reopens it.
 const sessionManager = Bun.env.GOAL_RPC_PERSIST === "1" ? SessionManager.create(cwd) : SessionManager.inMemory(cwd);
 const { session } = await createAgentSession({
@@ -69,7 +71,15 @@ const { session } = await createAgentSession({
 	settings,
 	model: getBundledModel("anthropic", "claude-sonnet-4-5"),
 	disableExtensionDiscovery: true,
-	skills: [],
+	skills: [
+		{
+			name: "goaltest",
+			description: "goaltest skill",
+			filePath: skillPath,
+			baseDir: path.dirname(skillPath),
+			source: "project",
+		},
+	],
 	contextFiles: [],
 	workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 	promptTemplates: [],
@@ -158,6 +168,18 @@ const { session } = await createAgentSession({
 					heldJob.resolve("goaltest held job done");
 				},
 			});
+			pi.registerCommand("goaltest-drop-key", {
+				description: "remove the anthropic key, so prompts fail their preflight",
+				handler: async () => {
+					authStorage.keys.removeRuntime("anthropic");
+				},
+			});
+			pi.registerCommand("goaltest-restore-key", {
+				description: "restore the anthropic key",
+				handler: async () => {
+					authStorage.keys.setRuntime("anthropic", "test-key");
+				},
+			});
 			pi.registerCommand("goaltest-hook-turn", {
 				description: "make the next session_switch hook start a turn whose model call stalls",
 				handler: async () => {
@@ -231,4 +253,5 @@ if (Bun.env.GOAL_RPC_MEMORY === "mnemopi") {
 if (Bun.env.GOAL_RPC_PLAN === "1") {
 	session.setPlanModeState({ enabled: true, planFilePath: path.join(cwd, "plan.md") });
 }
-await runRpcMode(session);
+// GOAL_RPC_HEADLESS="1": the host runs with `--no-ui`.
+await runRpcMode(session, { headless: Bun.env.GOAL_RPC_HEADLESS === "1" });

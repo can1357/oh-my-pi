@@ -9,8 +9,7 @@
  * sends them as spans (identity colours are terminal-only). Widths are
  * cells; `Infinity` leaves rows whole.
  */
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
-import { formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine, formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import { toolIntentLabel, type TspSpan, type TspText } from "@oh-my-pi/pi-wire";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type {
@@ -40,6 +39,7 @@ import {
 	resultOutcome,
 	type ReviewVerdict,
 	reviewVerdict,
+	standingYields,
 	type RunTally,
 	taskFirstLine,
 	yieldLabels,
@@ -533,7 +533,7 @@ function findingRows(cx: RowContext, findings: readonly FindingDetails[], cp: Li
 
 /** `yield[label]: preview` rows of a structured agent's typed yields (the last three while collapsed). */
 function typedYieldRows(cx: RowContext, value: unknown, cp: Line): Line[] {
-	const typed = yieldRecords(value)
+	const typed = standingYields(yieldRecords(value))
 		.map(item => ({ item, labels: yieldLabels(item.type) }))
 		.filter(entry => entry.labels.length > 0);
 	const shown = cx.expanded ? typed.length : 3;

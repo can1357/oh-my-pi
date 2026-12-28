@@ -2,10 +2,10 @@ import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getFastembedCacheDir, TempDir } from "@oh-my-pi/pi-utils";
-import { defaultLocalModelInitializer, type LocalEmbeddingModel } from "../src/core/embeddings";
+import { defaultLocalModelInitializer } from "../src/core/embeddings";
 import * as runtime from "../src/core/fastembed-runtime";
 
-const fakeModel = { embed: async function* () {} } satisfies LocalEmbeddingModel;
+const fakeEncoder = { tokenizer: { disablePadding() {} }, embed: async function* () {} };
 
 test.each(["recovered", "default", "still-corrupt"] as const)(
 	"retries corrupt model initialization at most once: %s",
@@ -26,7 +26,7 @@ test.each(["recovered", "default", "still-corrupt"] as const)(
 					calls.push(options.cacheDir);
 					if (calls.length === 1 || mode === "still-corrupt")
 						throw new Error(`Load model from ${file} failed:Protobuf parsing failed.`);
-					return fakeModel;
+					return fakeEncoder;
 				},
 			},
 		} as never);
@@ -36,7 +36,7 @@ test.each(["recovered", "default", "still-corrupt"] as const)(
 				cacheDir: defaultRoot ? undefined : cacheDir,
 			});
 			if (mode === "still-corrupt") await expect(result).rejects.toThrow(/Protobuf parsing failed/);
-			else expect(await result).toBe(fakeModel);
+			else await result;
 			expect(calls).toEqual([cacheDir, cacheDir]);
 			if (!defaultRoot)
 				expect(await fs.readdir(modelDir)).toEqual([expect.stringMatching(/^model_optimized\.onnx\.corrupt-/)]);

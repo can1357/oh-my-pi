@@ -162,6 +162,22 @@ describe("error-id classification", () => {
 		expect(AIError.isProviderRetryableError(new AIError.ProviderHttpError(errorMessage, 400))).toBe(false);
 	});
 
+	it("retries a relay's upstream HTTP/2 stream failure but not a 400 rejection with the same wording", () => {
+		const errorMessage = "Error Code upstream_http2_stream_error: Upstream HTTP/2 stream failed";
+		const id = AIError.classifyMessage(message({ api: "openai-responses", errorMessage }));
+		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.retriable(id)).toBe(true);
+		expect(
+			AIError.isProviderRetryableError(
+				new AIError.ProviderResponseError(errorMessage, { provider: "relay", kind: "output" }),
+			),
+		).toBe(true);
+
+		const denied = AIError.classifyMessage(message({ errorMessage, errorStatus: 400 }));
+		expect(AIError.retriable(denied)).toBe(false);
+		expect(AIError.isProviderRetryableError(new AIError.ProviderHttpError(errorMessage, 400))).toBe(false);
+	});
+
 	it("keeps a stream-drop phrase riding on a terminal 4xx terminal", () => {
 		const errorMessage = "stream closed before response.completed";
 		const id = AIError.classifyMessage(message({ errorStatus: 400, errorMessage }));
@@ -441,4 +457,56 @@ describe("error-id classification", () => {
 		expect(AIError.is(clientDenied, AIError.Flag.Timeout)).toBe(false);
 		expect(AIError.retriable(clientDenied)).toBe(false);
 	});
+});
+
+describe("gateway read-body-failed classification (#22302)", () => {
+	const gateway400 =
+		"The request is invalid: read body failed. Please check the request body, required fields, and request format. (type=invalid_request_error param=400001)";
+
+	it("classifies a 400 read body failed as context overflow", () => {
+		const id = classifyMessage(gateway400, { errorStatus: 400 });
+		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
+		expect(AIError.retriable(id)).toBe(false);
+	});
+
+	it("reports a persisted read-body-failed 400 as overflow from its text and in-band status", () => {
+		// An assistant error stored before this classification carries no overflow flag in its id.
+		const message = { stopReason: "error" as const, errorMessage: `400 ${gateway400}` };
+		expect(AIError.isContextOverflow(message)).toBe(true);
+		expect(AIError.isContextOverflow({ ...message, errorMessage: `500 ${gateway400}` })).toBe(false);
+	});
+
+	it("does not flag non-400 statuses carrying the same phrase", () => {
+		for (const errorStatus of [408, 429, 500]) {
+			const id = classifyMessage(gateway400, { errorStatus });
+			expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(false);
+		}
+	});
+});
+
+describe("websocket tunnel close classification", () => {
+	it.each([
+		"websocket closed (1001)",
+		"websocket closed (1006)",
+		"websocket closed (1012)",
+		"websocket closed (1013)",
+		"tunnel closed before the response ended",
+		"tunnel response was cut short",
+	])("classifies %j as a retriable transient stream drop", errorMessage => {
+		for (const id of [
+			AIError.classify(new Error(errorMessage), "openai-codex-responses"),
+			AIError.classifyMessage(message({ errorMessage })),
+		]) {
+			expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
+			expect(AIError.retriable(id)).toBe(true);
+		}
+	});
+
+	it.each(["websocket closed (released)", "websocket closed (1000)", "websocket closed (4001)"])(
+		"keeps non-transient close %j non-retriable",
+		errorMessage => {
+			const id = AIError.classify(new Error(errorMessage), "openai-codex-responses");
+			expect(AIError.retriable(id)).toBe(false);
+		},
+	);
 });

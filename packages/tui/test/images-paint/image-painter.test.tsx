@@ -62,7 +62,8 @@ describe("image painter", () => {
 			const node = one(<image blob={BLOB} w={100} h={100} alt="a" max={{ w: "4ch" }} />);
 			const rows = paint(env, node, 40);
 			expect(images.settle()).toBe(false);
-			const sequences = images.takeSequences();
+			const { uploads, commands } = images.takeSequences("main", rows);
+			const sequences = uploads + commands;
 			const id = Number(/i=(\d+)/.exec(sequences)?.[1]);
 			expect(sequences).toBe(kittyTransmit(PNG_1PX, id));
 			expect(rows).toEqual(kittyPlacementRows({ id, widthPx: 100, heightPx: 100 }, 4, 2, 1));

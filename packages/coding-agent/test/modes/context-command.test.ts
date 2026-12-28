@@ -93,3 +93,46 @@ it("keeps /context focused fullscreen during a live turn and restores the draft"
 		}
 	}
 });
+
+// Regression: without blockUnderlyingFocus, a tool approval popping up under a fullscreen report
+// took the keys from the /context page, so approval keys landed invisibly behind the report.
+it("keeps the keys with the /context page when a tool approval arrives under it, then hands them to the ask", async () => {
+	const harness = await createModeHarness({
+		terminal: { columns: 100, rows: 30 },
+		startTerminal: true,
+		setup: ({ authStorage }) => {
+			authStorage.keys.setRuntime("anthropic", "test-key");
+		},
+		sessionManager: dir => SessionManager.inMemory(dir),
+		session: () => ({
+			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+			autoTitle: false,
+		}),
+	});
+	const { mode, term: screen } = harness;
+	try {
+		await mode.init({ suppressWelcomeIntro: true });
+		mode.shell.focus(mode.composer.field);
+		await mode.handleContextCommand();
+		const overlay = mode.shell.overlays.top()!;
+
+		const abort = new AbortController();
+		const FORM = `<form><label><input type="radio" name="db" value="sqlite" checked> SQLite</label></form>`;
+		const form = mode.getToolUIContext()?.formDialog?.(FORM, { signal: abort.signal });
+		if (!form) throw new Error("the interactive mode offers no form dialog");
+		try {
+			expect(within(overlay.node, mode.shell.focused())).toBe(true);
+
+			screen.press("escape");
+			await screen.settle();
+			expect(mode.shell.overlays.open()).toBe(false);
+			expect(mode.shell.focused()?.props().role).toBe("omp.ask.card");
+		} finally {
+			abort.abort();
+			await form;
+		}
+	} finally {
+		HistoryStorage.close();
+		await harness.dispose();
+	}
+});

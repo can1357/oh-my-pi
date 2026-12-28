@@ -2,16 +2,15 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { createRoot, signal } from "@oh-my-pi/pi-tui";
+import { signal } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { RequestMonitor, RequestTrace } from "../../../../src/session/request-trace";
+import { RequestTrace } from "../../../../src/session/request-trace";
 import {
 	AssistantMessageBlock,
 	type AssistantMessageModel,
 } from "../../../../src/ui/transcript/messages/assistant-message";
-import { RequestReport } from "../../../../src/ui/transcript/messages/request-line";
 import { single } from "./harness";
 
 const T = 1_800_000_000_000;
@@ -47,7 +46,7 @@ function reply(content: AssistantMessage["content"], extra: Partial<AssistantMes
 /** A trace begun at `T`; `at(ms)` moves the clock to `T + ms`. */
 function trace() {
 	setSystemTime(new Date(T));
-	const traced = new RequestTrace(model);
+	const traced = RequestTrace.forModel(model);
 	traces.push(traced);
 	return { trace: traced, hooks: traced.instrument({}), at: (ms: number) => setSystemTime(new Date(T + ms)) };
 }
@@ -62,16 +61,37 @@ function rows(model: AssistantMessageModel): string {
 }
 
 describe("the live connection line", () => {
-	test("a pending retry shows its failure and remaining countdown at twenty seconds", () => {
+	test("a pending retry shows its failure and remaining countdown at a minute", () => {
 		const { trace: request, hooks, at } = trace();
-		at(8_000);
-		hooks.onProviderRetry?.({ at: T + 8_000, attempt: 2, maxAttempts: 11, status: 529, delayMs: 20_000 });
-		at(19_999);
+		at(50_000);
+		hooks.onProviderRetry?.({ at: T + 50_000, attempt: 2, maxAttempts: 11, status: 529, delayMs: 20_000 });
+		at(59_999);
 		const early = rows({ message: signal(undefined), request: signal(request) });
 		expect(early).not.toContain("retry 2/10");
-		at(20_000);
+		at(60_000);
 
-		expect(rows({ message: signal(undefined), request: signal(request) })).toContain("529 · retry 2/10 in 8s");
+		expect(rows({ message: signal(undefined), request: signal(request) })).toContain("529 · retry 2/10 in 10s");
+	});
+
+	test("a configured delay shows the line sooner, and silence under a reply's content only once it lasts that delay", () => {
+		const { trace: request, hooks, at } = trace();
+		at(2_000);
+		hooks.onSseEvent?.({ event: "content_block_delta", data: "{}", raw: [] });
+		const streaming = {
+			message: signal(reply([{ type: "text", text: "Walking the PEB" }])),
+			request: signal(request),
+			requestDelayMs: 30_000,
+		};
+		at(31_000);
+		expect(rows(streaming)).not.toContain("no data");
+		at(32_000);
+		expect(rows(streaming)).toContain("no data 30s");
+
+		const { trace: waiting, at: later } = trace();
+		later(30_000);
+		expect(rows({ message: signal(undefined), request: signal(waiting), requestDelayMs: 30_000 })).toContain(
+			"waiting for a response 30s",
+		);
 	});
 
 	test("a fast reply shows no line; a silent stream reports the gap and its last ping", () => {
@@ -87,12 +107,14 @@ describe("the live connection line", () => {
 			request: signal(request),
 		};
 		at(3_000);
-		expect(rows(streaming)).not.toContain(model.id);
+		expect(rows(streaming)).not.toContain("receiving");
 
-		at(40_000);
-		hooks.onSseEvent?.({ event: "ping", data: "{}", raw: [] });
 		at(45_000);
-		expect(rows(streaming)).toContain("no data 43s · ping 5s ago");
+		expect(rows(streaming)).not.toContain("no data");
+		at(60_000);
+		hooks.onSseEvent?.({ event: "ping", data: "{}", raw: [] });
+		at(65_000);
+		expect(rows(streaming)).toContain("no data 1m3s · ping 5s ago");
 	});
 
 	test("expanded, the line lists the request id, timeline and each retry", () => {
@@ -101,10 +123,10 @@ describe("the live connection line", () => {
 		hooks.onProviderRetry?.({ at: T + 1_000, attempt: 1, maxAttempts: 11, status: 529, delayMs: 2_000 });
 		at(5_000);
 		void hooks.onResponse?.({ status: 200, headers: {}, requestId: "req_011CV8x" });
-		at(20_000);
+		at(60_000);
 		const painted = rows({ message: signal(undefined), request: signal(request), requestExpanded: true });
 
-		expect(painted).toContain("200 · waiting for the first event 15s");
+		expect(painted).toContain("200 · waiting for the first event 55s");
 		expect(painted).toContain("request req_011CV8x");
 		expect(painted).toContain("headers +2.0s (200)");
 		expect(painted).toContain("retry 1/10 · 529 · waited 2.0s");
@@ -118,12 +140,12 @@ describe("the live connection line", () => {
 			{ type: "thinking", thinking: "**Diagnosing ETW create counts**", thinkingSignature: "x" },
 		]);
 		const open = { message: signal(thinking), request: signal(request), requestExpanded: true };
-		at(20_999);
+		at(60_999);
 		expect(rows(open)).not.toContain(model.id);
-		at(21_000);
-		expect(rows(open)).toContain("no data 20s");
+		at(61_000);
+		expect(rows(open)).toContain("no data 1m");
 		hooks.onSseEvent?.({ event: "response.reasoning_summary_text.delta", data: "{}", raw: [] });
-		at(22_000);
+		at(62_000);
 		expect(rows(open)).not.toContain(model.id);
 	});
 
@@ -134,41 +156,6 @@ describe("the live connection line", () => {
 		expect(rows({ message: signal(reply([])), request: signal(request), finalized: true })).not.toContain(
 			"waiting for a response",
 		);
-	});
-});
-
-describe("/debug request", () => {
-	function report(monitor: RequestMonitor): string {
-		return createRoot(dispose => {
-			const painted = paintNode(
-				staticEnvironment(loadThemeSync("dark")),
-				single(<RequestReport monitor={monitor} />),
-				120,
-			);
-			dispose();
-			return stripEscapes(painted.rows.join("\n"));
-		});
-	}
-
-	test("follows the session's latest request with its headers, and keeps it once it ended", () => {
-		setSystemTime(new Date(T));
-		const monitor = new RequestMonitor();
-		expect(report(monitor)).toContain("No request yet");
-
-		const request = monitor.begin(model);
-		const hooks = request.instrument({});
-		setSystemTime(new Date(T + 2_000));
-		void hooks.onResponse?.({ status: 200, headers: { "cf-ray": "8f1e" }, requestId: "req_1" });
-		setSystemTime(new Date(T + 15_000));
-		const live = report(monitor);
-		expect(live).toContain("200 · waiting for the first event 13s");
-		expect(live).toContain("cf-ray: 8f1e");
-
-		monitor.finish(reply([]));
-		setSystemTime(new Date(T + 20_000));
-		const ended = report(monitor);
-		expect(ended).toContain("ended 5s ago");
-		expect(ended).toContain("took 15.0s");
 	});
 });
 

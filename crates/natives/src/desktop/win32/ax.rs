@@ -16,19 +16,16 @@ use uiautomation::{
 };
 use windows_sys::Win32::{
 	Foundation::{HWND, POINT},
-	UI::{
-		Input::KeyboardAndMouse::IsWindowEnabled,
-		WindowsAndMessaging::{
-			GA_PARENT, GetAncestor, GetDesktopWindow, IsWindow, SPI_GETWHEELSCROLLCHARS,
-			SPI_GETWHEELSCROLLLINES, SystemParametersInfoW, WindowFromPoint,
-		},
+	UI::WindowsAndMessaging::{
+		GA_PARENT, GetAncestor, GetDesktopWindow, IsWindow, SPI_GETWHEELSCROLLCHARS,
+		SPI_GETWHEELSCROLLLINES, SystemParametersInfoW, WindowFromPoint,
 	},
 };
 
 use super::{
 	super::{
 		ax::{
-			AxBounds, AxHandle, AxProps, decimal_value, normalize_role_uia, plain_decimal,
+			AxBounds, AxHandle, AxProps, WalkBounds, decimal_value, normalize_role_uia, plain_decimal,
 			real_reached,
 		},
 		backend::AxBackend,
@@ -88,6 +85,59 @@ impl Win32Ax {
 
 	fn walker(&mut self) -> CoreResult<uiautomation::UITreeWalker> {
 		self.automation()?.get_raw_view_walker().map_err(ax_error)
+	}
+
+	/// Reads `element` in one request to its app and lists its children once.
+	/// The children are asked for one at a time, so no single request grows
+	/// with the app's list.
+	fn read_node(&mut self, element: &UIElement) -> CoreResult<(AxProps, Vec<UIElement>)> {
+		let automation = self.automation()?;
+		let request = automation.create_cache_request().map_err(ax_error)?;
+		for property in NODE_PROPERTIES {
+			request.add_property(property).map_err(ax_error)?;
+		}
+		let cached = element.build_updated_cache(&request).map_err(ax_error)?;
+		let control_type = cached.get_cached_control_type().map_err(ax_error)?;
+		let children = automation
+			.get_raw_view_walker()
+			.map_err(ax_error)?
+			.get_children(element)
+			.unwrap_or_default();
+		let native_role = control_type.to_string();
+		// UIA rectangles already use physical desktop pixels, the same
+		// native coordinate space as window metadata and capture geometry.
+		let bounds = cached
+			.get_cached_bounding_rectangle()
+			.ok()
+			.map(|rect| AxBounds {
+				x:      f64::from(rect.get_left()),
+				y:      f64::from(rect.get_top()),
+				width:  f64::from(rect.get_right()) - f64::from(rect.get_left()),
+				height: f64::from(rect.get_bottom()) - f64::from(rect.get_top()),
+			});
+		let props = AxProps {
+			#[cfg(test)]
+			read_as_fingerprint: None,
+			role: normalize_role_uia(&native_role),
+			native_role,
+			title: cached_text(&cached, UIProperty::Name),
+			value: cached_text(&cached, UIProperty::ValueValue)
+				.or_else(|| cached_text(&cached, UIProperty::LegacyIAccessibleValue)),
+			description: cached_text(&cached, UIProperty::HelpText),
+			url: None,
+			enabled: cached.is_cached_enabled().unwrap_or(false),
+			focused: cached.has_cached_keyboard_focus().unwrap_or(false),
+			bounds,
+			actions: actions(&cached, control_type),
+			child_count: u32::try_from(children.len()).unwrap_or(u32::MAX),
+			identity: None,
+			partial: false,
+			label_complete: false,
+			selected: None,
+			role_name: None,
+			unread_children: 0,
+		};
+		Ok((props, children))
 	}
 
 	/// Top-level window hosting `element`, found through the nearest ancestor
@@ -166,7 +216,8 @@ impl Win32Ax {
 	/// Only controls whose click does the same thing wherever it lands inside
 	/// them qualify, so canvases and panes keep pixel semantics and stay
 	/// refused. The point must hit `root`'s visible window tree, so an
-	/// occluding window is never pressed.
+	/// occluding window is never pressed. Where containment refuses `root`, a
+	/// WPF button takes its [`LegacyPress`] default action.
 	pub(super) fn invoke_at_point(&mut self, root: HWND, point: POINT) -> CoreResult<bool> {
 		// SAFETY: WindowFromPoint takes a scalar point.
 		let visible = unsafe { WindowFromPoint(point) };
@@ -202,13 +253,13 @@ impl Win32Ax {
 				if window::root(unsafe { WindowFromPoint(point) }) != root {
 					return Ok(false);
 				}
-				window::ensure_pattern_safe(root)?;
-				press.run().map_err(|error| {
-					DesktopError::ax_failed(format!(
-						"UIA coordinate action failed and may already have taken effect; do not replay \
-						 it automatically: {error}"
-					))
-				})?;
+				if let Err(refusal) = window::ensure_pattern_safe(root) {
+					return match LegacyPress::prepare(&element, root, Some(point)) {
+						Some(legacy) => legacy.run(&element, root, refusal).map(|()| true),
+						None => Err(refusal),
+					};
+				}
+				press.run().map_err(coordinate_failure)?;
 				return Ok(true);
 			}
 			// Only decorative content may inherit a parent's primary click.
@@ -624,6 +675,9 @@ impl Win32Ax {
 		let automation = run.call(|| self.automation())?;
 		let walker = run.call(|| automation.get_raw_view_walker())?;
 		let mut eligible = false;
+		// A requested axis with no scroll container keeps an unsent scroll for
+		// the real wheel, even when the other axis is already at its end.
+		let mut unserved = false;
 		for (across, notches, per_notch) in axes {
 			if notches == 0 || per_notch == 0 {
 				continue;
@@ -690,6 +744,7 @@ impl Win32Ax {
 						format!("no WPF scroll container under the point for the {axis} scroll"),
 					));
 				}
+				unserved = true;
 				continue;
 			};
 			// An ineligible route still leaves the scroll to takeover. Once a
@@ -744,7 +799,7 @@ impl Win32Ax {
 				}
 			}
 		}
-		run.finish(eligible)
+		run.finish(eligible, unserved)
 	}
 }
 
@@ -930,8 +985,15 @@ impl<N: Fn() -> Instant> ScrollRun<N> {
 		DesktopError::new(code, format!("{reason}; nothing was sent"))
 	}
 
-	fn finish(&self, eligible: bool) -> CoreResult<bool> {
+	fn finish(&self, eligible: bool, unserved: bool) -> CoreResult<bool> {
 		if eligible && !self.sent {
+			if unserved {
+				return Err(self.failure(
+					ErrorCode::BackgroundUnavailable,
+					"one axis is already at its end and the other has no scroll container under the \
+					 point",
+				));
+			}
 			return Err(DesktopError::input_failed("already at the end; nothing was sent"));
 		}
 		Ok(self.sent)
@@ -1096,7 +1158,7 @@ fn pattern_error(name: &'static str) -> impl Fn(uiautomation::Error) -> DesktopE
 /// Handle for `element` carrying the `RuntimeId` that identifies it across
 /// reads, or none when the element reports none. Read as a property:
 /// `UIElement::get_runtime_id` leaks the array UI Automation returns.
-fn uia_handle(element: UIElement) -> AxHandle {
+pub(in super::super) fn uia_handle(element: UIElement) -> AxHandle {
 	let runtime_id = match element
 		.get_property_value(UIProperty::RuntimeId)
 		.and_then(|value| value.get_value())
@@ -1170,32 +1232,50 @@ const LEGACY_READBACK: Duration = Duration::from_millis(500);
 /// behind. A Chromium/`WebView2` child HWND excludes the window; visually
 /// hosted `WebView2` composition controls have no child HWND and are not
 /// detected. Web elements are excluded by framework ID. XAML hosts stay
-/// refused.
-fn legacy_window(root: HWND) -> bool {
-	is_wpf_class(&window::class_name(root)) && !window::has_chromium_descendant(root)
+/// refused. For a click, `root` must also show its `point`: a point under
+/// another window is no evidence of what lies there.
+fn legacy_window(root: HWND, point: Option<POINT>) -> bool {
+	is_wpf_class(&window::class_name(root))
+		&& !window::has_chromium_descendant(root)
+		&& point.is_none_or(|point| shows_at(root, point))
+}
+
+/// A coordinate action's failed send, which may already have taken effect.
+fn coordinate_failure(error: impl std::fmt::Display) -> DesktopError {
+	DesktopError::ax_failed(format!(
+		"UIA coordinate action failed and may already have taken effect; do not replay it \
+		 automatically: {error}"
+	))
 }
 
 /// A WPF button's `Invoke` or check box's `Toggle` through
-/// `LegacyIAccessible`'s default action, for a [`legacy_window`] that
-/// [`window::ensure_pattern_safe`] refused.
+/// `LegacyIAccessible`'s default action, pressed or (a button) clicked at
+/// `point`, for a [`legacy_window`] that [`window::ensure_pattern_safe`]
+/// refused.
 struct LegacyPress {
 	action: UILegacyIAccessiblePattern,
 	toggle: Option<UITogglePattern>,
+	point:  Option<POINT>,
 }
 
 impl LegacyPress {
+	/// Whether a control of `kind` takes its default action for a press
+	/// (`point` is `None`) or a click at `point`: only a button's or check
+	/// box's default action is that same press (a list item's may be "Double
+	/// Click", a combo box's "Open"), and only a button's that same click: a
+	/// check box's toggles it without raising its `Click`.
+	const fn qualifies(kind: ControlType, point: Option<POINT>) -> bool {
+		matches!((kind, point), (ControlType::Button, _) | (ControlType::CheckBox, None))
+	}
+
 	/// `None` where the window or element does not qualify, so the caller
-	/// keeps its refusal: only a button's or check box's default action is
-	/// that same press (a list item's may be "Double Click", a combo box's
-	/// "Open"). Nothing is sent here.
-	fn prepare(element: &UIElement, root: HWND) -> Option<Self> {
-		if !legacy_window(root) {
+	/// keeps its refusal ([`Self::qualifies`]). Nothing is sent here.
+	fn prepare(element: &UIElement, root: HWND, point: Option<POINT>) -> Option<Self> {
+		if !legacy_window(root, point) {
 			return None;
 		}
 		let kind = element.get_control_type().ok()?;
-		if !matches!(kind, ControlType::Button | ControlType::CheckBox)
-			|| element.get_framework_id().ok()? != "WPF"
-		{
+		if !Self::qualifies(kind, point) || element.get_framework_id().ok()? != "WPF" {
 			return None;
 		}
 		let toggle = if kind == ControlType::CheckBox {
@@ -1208,19 +1288,23 @@ impl LegacyPress {
 		if action.get_default_action().ok()?.trim().is_empty() {
 			return None;
 		}
-		Some(Self { action, toggle })
+		Some(Self { action, toggle, point })
 	}
 
 	/// Sends the default action, unless the host stopped qualifying during the
-	/// provider reads (`refusal` stands) or a modal dialog disabled it. A check
-	/// box is polled for its new state for at most [`LEGACY_READBACK`] within
-	/// the call's deadline; a change not seen by then reports the sent action
-	/// as unconfirmed. A read already in flight is not interrupted.
+	/// provider reads (`refusal` stands) or a modal dialog disabled it. A
+	/// control disabled meanwhile keeps a click's refusal, as before the
+	/// provider reads. A check box is polled for its new state for at most
+	/// [`LEGACY_READBACK`] within the call's deadline; a change not seen by
+	/// then reports the sent action as unconfirmed. A read already in flight
+	/// is not interrupted.
 	fn run(self, element: &UIElement, root: HWND, refusal: DesktopError) -> CoreResult<()> {
 		if !element.is_enabled().map_err(ax_error)? {
-			return Err(DesktopError::input_failed(
-				"the WPF control is disabled; nothing was pressed",
-			));
+			return Err(if self.point.is_some() {
+				refusal
+			} else {
+				DesktopError::input_failed("the WPF control is disabled; nothing was pressed")
+			});
 		}
 		let before = self
 			.toggle
@@ -1229,21 +1313,23 @@ impl LegacyPress {
 			.transpose()
 			.map_err(ax_error)?;
 		// After the provider reads, which run app code: a Chromium child
-		// attached meanwhile takes the window out of this route, and a modal
-		// dialog disables the host window, not the control.
-		if !legacy_window(root) {
+		// attached meanwhile or a window moved over the point takes the window
+		// out of this route, and a modal dialog disables the host window, not
+		// the control.
+		if !legacy_window(root, self.point) {
 			return Err(refusal);
 		}
-		// SAFETY: IsWindowEnabled only queries the handle.
-		if unsafe { IsWindowEnabled(root) } == 0 {
-			return Err(DesktopError::input_failed(format!(
-				"window {} is disabled (behind a dialog, for instance); nothing was pressed",
-				root.expose_provenance()
-			)));
-		}
+		window::ensure_window_enabled(root, "pressed")?;
 		control::check()?;
 		control::dispatching()?;
-		self.action.do_default_action().map_err(ax_error)?;
+		let point = self.point;
+		self.action.do_default_action().map_err(|error| {
+			if point.is_some() {
+				coordinate_failure(error)
+			} else {
+				ax_error(error)
+			}
+		})?;
 		let (Some(toggle), Some(before)) = (self.toggle, before) else {
 			return Ok(());
 		};
@@ -1404,25 +1490,53 @@ const fn coordinate_click_supported(control_type: ControlType) -> bool {
 	)
 }
 
-fn optional(value: Result<String, uiautomation::Error>) -> Option<String> {
-	value.ok().filter(|value| !value.is_empty())
+/// Everything [`AxProps`] reports of an element, fetched in one request:
+/// each property or pattern asked for alone is a round trip to the app.
+const NODE_PROPERTIES: [UIProperty; 14] = [
+	UIProperty::ControlType,
+	UIProperty::Name,
+	UIProperty::HelpText,
+	UIProperty::BoundingRectangle,
+	UIProperty::IsEnabled,
+	UIProperty::HasKeyboardFocus,
+	UIProperty::ValueValue,
+	UIProperty::LegacyIAccessibleValue,
+	UIProperty::LegacyIAccessibleDefaultAction,
+	UIProperty::IsInvokePatternAvailable,
+	UIProperty::IsTogglePatternAvailable,
+	UIProperty::IsSelectionItemPatternAvailable,
+	UIProperty::IsExpandCollapsePatternAvailable,
+	UIProperty::IsScrollItemPatternAvailable,
+];
+
+/// Text `cached` holds for `property`; `None` when it is empty or the app
+/// failed to answer it.
+fn cached_text(cached: &UIElement, property: UIProperty) -> Option<String> {
+	match cached.get_cached_property_value(property).ok()?.get_value() {
+		Ok(Value::STRING(text)) if !text.is_empty() => Some(text),
+		_ => None,
+	}
 }
 
-fn actions(element: &UIElement) -> Vec<String> {
-	let can_invoke = element.get_pattern::<UIInvokePattern>().is_ok();
-	let can_toggle = element.get_pattern::<UITogglePattern>().is_ok();
-	let can_select = element.get_pattern::<UISelectionItemPattern>().is_ok();
-	let can_expand = element.get_pattern::<UIExpandCollapsePattern>().is_ok();
-	let can_legacy_press = element
-		.get_pattern::<UILegacyIAccessiblePattern>()
-		.and_then(|pattern| pattern.get_default_action())
-		.is_ok_and(|action| !action.is_empty());
+fn cached_flag(cached: &UIElement, property: UIProperty) -> bool {
+	cached
+		.get_cached_property_value(property)
+		.and_then(|value| value.get_value())
+		.is_ok_and(|value| matches!(value, Value::BOOL(true)))
+}
+
+fn actions(cached: &UIElement, control_type: ControlType) -> Vec<String> {
+	let can_invoke = cached_flag(cached, UIProperty::IsInvokePatternAvailable);
+	let can_toggle = cached_flag(cached, UIProperty::IsTogglePatternAvailable);
+	let can_select = cached_flag(cached, UIProperty::IsSelectionItemPatternAvailable);
+	let can_expand = cached_flag(cached, UIProperty::IsExpandCollapsePatternAvailable);
+	let can_legacy_press = cached_text(cached, UIProperty::LegacyIAccessibleDefaultAction).is_some();
 	let mut actions = Vec::with_capacity(8);
 	if can_invoke
 		|| can_toggle
 		|| can_select
 		|| can_legacy_press
-		|| (can_expand && element.get_control_type().ok() == Some(ControlType::MenuItem))
+		|| (can_expand && control_type == ControlType::MenuItem)
 	{
 		actions.push("press".to_string());
 	}
@@ -1439,7 +1553,7 @@ fn actions(element: &UIElement) -> Vec<String> {
 	if can_select {
 		actions.push("select".to_string());
 	}
-	if element.get_pattern::<UIScrollItemPattern>().is_ok() {
+	if cached_flag(cached, UIProperty::IsScrollItemPatternAvailable) {
 		actions.push("scrollintoview".to_string());
 	}
 	actions
@@ -1457,12 +1571,6 @@ fn legacy_value(element: &UIElement) -> Option<String> {
 		.get_pattern::<UILegacyIAccessiblePattern>()
 		.and_then(|pattern| pattern.get_value())
 		.ok()
-}
-
-fn value(element: &UIElement) -> Option<String> {
-	pattern_value(element)
-		.filter(|value| !value.is_empty())
-		.or_else(|| legacy_value(element).filter(|value| !value.is_empty()))
 }
 
 fn truncate(value: impl ToString) -> String {
@@ -1483,11 +1591,14 @@ impl AxBackend for Win32Ax {
 		let root = self.host_root(Self::element(handle)?).ok_or_else(|| {
 			DesktopError::ax_failed("cannot establish the native window hosting this UIA element")
 		})?;
+		let address = root.expose_provenance();
 		// SAFETY: IsWindow validates the provider-supplied native handle.
 		if unsafe { IsWindow(root) } == 0 {
-			return Err(DesktopError::window_not_found("the UIA element's window no longer exists"));
+			return Err(
+				DesktopError::window_not_found("the UIA element's window no longer exists")
+					.name_missing_window(&address.to_string()),
+			);
 		}
-		let address = root.expose_provenance();
 		windows
 			.iter()
 			.find(|window| window.id.parse::<usize>().ok() == Some(address))
@@ -1496,6 +1607,7 @@ impl AxBackend for Win32Ax {
 				DesktopError::window_not_found(
 					"the UIA element's exact native window is not an available target",
 				)
+				.name_missing_window(&address.to_string())
 			})
 	}
 
@@ -1512,41 +1624,17 @@ impl AxBackend for Win32Ax {
 	}
 
 	fn props(&mut self, handle: &AxHandle) -> CoreResult<AxProps> {
-		let element = Self::element(handle)?;
-		let control_type = element.get_control_type().map_err(ax_error)?;
-		let native_role = control_type.to_string();
-		let walker = self.walker()?;
-		let child_count = walker
-			.get_children(element)
-			.map_or(0, |children| children.len().min(u32::MAX as usize) as u32);
-		// UIA rectangles already use physical desktop pixels, the same
-		// native coordinate space as window metadata and capture geometry.
-		let bounds = element.get_bounding_rectangle().ok().map(|rect| AxBounds {
-			x:      f64::from(rect.get_left()),
-			y:      f64::from(rect.get_top()),
-			width:  f64::from(rect.get_right()) - f64::from(rect.get_left()),
-			height: f64::from(rect.get_bottom()) - f64::from(rect.get_top()),
-		});
-		Ok(AxProps {
-			#[cfg(test)]
-			read_as_fingerprint: None,
-			role: normalize_role_uia(&native_role),
-			native_role,
-			title: optional(element.get_name()),
-			value: value(element),
-			description: optional(element.get_help_text()),
-			enabled: element.is_enabled().unwrap_or(false),
-			focused: element.has_keyboard_focus().unwrap_or(false),
-			bounds,
-			actions: actions(element),
-			child_count,
-			identity: None,
-			partial: false,
-			label_complete: false,
-			selected: false,
-			role_name: None,
-			unread_children: 0,
-		})
+		Ok(self.read_node(Self::element(handle)?)?.0)
+	}
+
+	fn walk_node(
+		&mut self,
+		handle: &AxHandle,
+		_bounds: WalkBounds,
+		_max_children: u32,
+	) -> CoreResult<(AxProps, Vec<AxHandle>)> {
+		let (props, children) = self.read_node(Self::element(handle)?)?;
+		Ok((props, children.into_iter().map(uia_handle).collect()))
 	}
 
 	fn children(&mut self, handle: &AxHandle) -> CoreResult<Vec<AxHandle>> {
@@ -1604,7 +1692,7 @@ impl AxBackend for Win32Ax {
 		// its default action instead; anything else keeps the refusal.
 		let refused = |root: HWND, refusal: DesktopError| {
 			if action == "press"
-				&& let Some(press) = LegacyPress::prepare(element, root)
+				&& let Some(press) = LegacyPress::prepare(element, root, None)
 			{
 				return press.run(element, root, refusal);
 			}
@@ -1800,8 +1888,15 @@ mod tests {
 
 	use super::{
 		super::{
-			super::error::ErrorCode,
-			window::tests::{ButtonThread, button, button_parent, click_messages, clicks, record},
+			super::{
+				ax::{AxRegistry, RootState, WindowRoot, query},
+				error::ErrorCode,
+				types::AxQuery,
+			},
+			window::tests::{
+				ButtonThread, button, button_parent, click_messages, clicks, object_requests, record,
+				rect, window as topmost,
+			},
 		},
 		*,
 	};
@@ -1896,6 +1991,46 @@ mod tests {
 		let error = ax.perform(&handle, "press").unwrap_err();
 		assert!(matches!(error.code, ErrorCode::InputFailed), "{error:?}");
 		assert_eq!(fixture.run(|| (clicks(), click_messages())), (2, 2));
+		// SAFETY: the fixture thread owns the window.
+		fixture.run(move || unsafe { DestroyWindow(parent_id as HWND) });
+	}
+
+	#[test]
+	fn find_looks_a_control_up_once_and_reads_it_whole() {
+		let fixture = ButtonThread::new();
+		let (parent_id, button_id) = fixture.run(|| {
+			let parent = button_parent();
+			let button = button(parent, "BUTTON", BS_PUSHBUTTON as u32);
+			record(button);
+			(parent as usize, button as usize)
+		});
+		let mut ax = Win32Ax::new();
+		let element = ax
+			.automation()
+			.unwrap()
+			.element_from_handle(Handle::from(button_id as isize))
+			.unwrap();
+		let root = WindowRoot {
+			id:      button_id.to_string(),
+			app:     String::new(),
+			state:   RootState::Visible { focused: false },
+			element: uia_handle(element),
+		};
+		fixture.run(object_requests);
+
+		let found = query(&mut ax, &mut AxRegistry::default(), &root, &AxQuery::default()).unwrap();
+
+		let mut requests = fixture.run(object_requests);
+		let sent = requests.len();
+		requests.sort_unstable();
+		requests.dedup();
+		assert_ne!(sent, 0);
+		assert_eq!(requests.len(), sent, "an object was asked for twice");
+		let [node] = &found.nodes[..] else {
+			panic!("{found:?}")
+		};
+		assert_eq!((node.role.as_str(), node.title.as_deref()), ("button", Some("b")));
+		assert_eq!(node.actions.as_deref(), Some(&["press".to_string(), "invoke".to_string()][..]));
 		// SAFETY: the fixture thread owns the window.
 		fixture.run(move || unsafe { DestroyWindow(parent_id as HWND) });
 	}
@@ -2067,7 +2202,8 @@ public static class Fixture {
 		let (window, other): (HWND, HWND) = (handle(words[1]), handle(words[2]));
 		let off_side: HWND = handle(words[3]);
 		app.window = window;
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default());
+		let mut worker =
+			Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), Default::default());
 		let token = CancellationSource::default().token();
 		// SAFETY: GetForegroundWindow has no preconditions.
 		let foreground = || unsafe { GetForegroundWindow() };
@@ -2082,9 +2218,10 @@ public static class Fixture {
 				query,
 				reply: flume::unbounded().0,
 			};
-			let Response::Nodes(nodes) = worker.execute(&request, &token).unwrap() else {
-				panic!("AxQuery returns nodes");
+			let Response::Found(found) = worker.execute(&request, &token).unwrap() else {
+				panic!("AxQuery returns a find result");
 			};
+			let nodes = found.nodes;
 			let request = Request::AxSetValue {
 				reference: nodes[0].ref_.clone(),
 				value:     value.to_string(),
@@ -2227,6 +2364,15 @@ public static class Fixture {
 	}
 
 	#[test]
+	fn a_mixed_wpf_scroll_with_an_axis_without_a_container_falls_back_only_unsent() {
+		// One axis's container is at its end; the other requested axis has none.
+		for (sent, expected) in [(false, Err(ErrorCode::BackgroundUnavailable)), (true, Ok(true))] {
+			let run = ScrollRun { cutoff: None, now: Instant::now, sent };
+			assert_eq!(run.finish(true, true).map_err(|error| error.code), expected, "sent: {sent}");
+		}
+	}
+
+	#[test]
 	fn wpf_scroll_deadline_and_offset_readback() {
 		use std::cell::Cell;
 
@@ -2308,7 +2454,13 @@ public static class Fixture {
 					Ok(())
 				},
 			);
-			let result = result.and_then(|moved| if moved { Ok(true) } else { run.finish(true) });
+			let result = result.and_then(|moved| {
+				if moved {
+					Ok(true)
+				} else {
+					run.finish(true, false)
+				}
+			});
 			assert_eq!(result.map_err(|error| error.code), expected, "{case}");
 			assert_eq!((read_count.get(), send_count.get()), (reads, sends), "{case}");
 		}
@@ -2355,15 +2507,26 @@ public static class Fixture {
 		let hosting = create(&wpf, WS_POPUP, std::ptr::null_mut());
 		create(&chromium, WS_CHILD, hosting);
 		let other = create(&wide("STATIC"), WS_POPUP, std::ptr::null_mut());
-		assert!(legacy_window(wpf_window));
-		assert!(!legacy_window(hosting), "a WebView2 or CEF child");
-		assert!(!legacy_window(other));
+		assert!(legacy_window(wpf_window, None));
+		assert!(!legacy_window(hosting, None), "a WebView2 or CEF child");
+		assert!(!legacy_window(other, None));
+		// A click qualifies only where no window, even disabled, covers it.
+		let behind = topmost("HwndWrapper[omp-test;;legacy]", rect(450, 100, 550, 200));
+		let front = topmost("HwndWrapper[omp-test;;legacy]", rect(500, 100, 600, 200));
+		let (shown, covered) = (POINT { x: 475, y: 150 }, POINT { x: 525, y: 150 });
+		assert!(legacy_window(behind, Some(shown)));
+		assert!(!legacy_window(behind, Some(covered)), "a covered point");
+		// SAFETY: this thread owns `front`.
+		unsafe { EnableWindow(front, 0) };
+		assert!(!legacy_window(behind, Some(covered)), "a point a disabled window covers");
 		// SAFETY: this thread owns the windows; destroying `hosting` destroys
 		// its child.
 		unsafe {
 			DestroyWindow(wpf_window);
 			DestroyWindow(hosting);
 			DestroyWindow(other);
+			DestroyWindow(behind);
+			DestroyWindow(front);
 		}
 	}
 
@@ -2374,7 +2537,8 @@ public static class Fixture {
 	/// (`checked` when the check box's state changes, `clicked` for its
 	/// `Click`, which a UI Automation toggle does not raise), `activated`
 	/// whenever the window becomes active, `mark` for each mark posted to it,
-	/// and `modal` once the dialog [`PRESS_MODAL`] opens over it shows.
+	/// and `modal` once the dialog [`PRESS_MODAL`] opens over it shows; also
+	/// `covered` once [`PRESS_COVER`] moved the other window.
 	const WPF_PRESS: &str = r#"
 Add-Type -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml,UIAutomationProvider,UIAutomationTypes -TypeDefinition @'
 using System;
@@ -2401,6 +2565,11 @@ public static class Fixture {
 			var dialog = new Window { Owner = window, Title = "omp test: wpf modal", Width = 200, Height = 100, Content = "modal" };
 			dialog.ContentRendered += (sender, e) => Say("modal");
 			dialog.ShowDialog();
+		}));
+		else if (message == 0x8009) window.Dispatcher.BeginInvoke(new Action(() => {
+			other.Left = window.Left;
+			other.Top = window.Top;
+			window.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() => Say("covered")));
 		}));
 		return IntPtr.Zero;
 	}
@@ -2453,7 +2622,10 @@ public static class Fixture {
 
 	impl WpfPress {
 		fn line(&self) -> String {
-			self.output.recv().expect("the WPF fixture closed")
+			self
+				.output
+				.recv_timeout(Duration::from_secs(60))
+				.expect("the WPF fixture closed or printed nothing for 60 s")
 		}
 
 		/// The lines the window prints until `line`.
@@ -2498,6 +2670,8 @@ public static class Fixture {
 	/// Posted to the WPF window: it opens a modal dialog it owns, which
 	/// disables it.
 	const PRESS_MODAL: u32 = 0x8008;
+	/// Posted to the WPF window: it moves its app's other window over it.
+	const PRESS_COVER: u32 = 0x8009;
 
 	#[test]
 	#[ignore = "moves the foreground between windows it opens; run with --ignored from a focused \
@@ -2508,7 +2682,7 @@ public static class Fixture {
 		use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 		use crate::desktop::{
-			Request, Response, Worker,
+			ParsedPointerOptions, Request, Response, Worker,
 			control::{self, CancellationSource},
 			error::ErrorCode,
 			types::{AxQuery, DisplaySelector, Target},
@@ -2540,22 +2714,35 @@ public static class Fixture {
 		let (window, other): (HWND, HWND) = (handle(words[1]), handle(words[2]));
 		app.window = window;
 		app.until("other activated");
-		let mut worker = Worker::new(DisplaySelector::Active, Arc::default(), Arc::default());
+		let mut worker =
+			Worker::new(DisplaySelector::Active, Arc::default(), Arc::default(), Default::default());
 		let token = CancellationSource::default().token();
 		let target = Target::Window(window.expose_provenance().to_string());
 		// SAFETY: GetForegroundWindow has no preconditions.
 		let foreground = || unsafe { GetForegroundWindow() };
-		let press = |worker: &mut Worker, name: &str| {
+		let find = |worker: &mut Worker, name: &str| {
 			let query = AxQuery { title: Some(name.to_string()), ..AxQuery::default() };
 			let request =
 				Request::AxQuery { target: target.clone(), query, reply: flume::unbounded().0 };
-			let Response::Nodes(nodes) = worker.execute(&request, &token).unwrap() else {
-				panic!("AxQuery returns nodes");
+			let Response::Found(found) = worker.execute(&request, &token).unwrap() else {
+				panic!("AxQuery returns a find result");
 			};
+			let nodes = found.nodes;
+			nodes[0].ref_.clone()
+		};
+		let press = |worker: &mut Worker, name: &str| {
 			let request = Request::AxPerform {
-				reference: nodes[0].ref_.clone(),
+				reference: find(worker, name),
 				action:    "press".to_string(),
 				menu:      None,
+				reply:     flume::unbounded().0,
+			};
+			worker.execute(&request, &token).map(drop)
+		};
+		let click = |worker: &mut Worker, name: &str| {
+			let request = Request::AxClick {
+				reference: find(worker, name),
+				options:   ParsedPointerOptions::parse(None).unwrap(),
 				reply:     flume::unbounded().0,
 			};
 			worker.execute(&request, &token).map(drop)
@@ -2590,6 +2777,21 @@ public static class Fixture {
 		);
 		assert_eq!(foreground(), other);
 
+		// A button clicked where the window shows takes the same route. A check
+		// box's default action would skip its `Click`, and a control another
+		// window covers is not what the caller saw: both send nothing.
+		click(&mut worker, "Bump").unwrap();
+		assert_eq!(app.printed(2, 1), ["bumped"]);
+		let error = click(&mut worker, "Check").unwrap_err();
+		assert_eq!(error.code, ErrorCode::BackgroundUnavailable, "{error}");
+		assert_eq!(app.printed(2, 1), Vec::<String>::new());
+		app.post(PRESS_COVER);
+		assert_eq!(app.until("covered"), Vec::<String>::new());
+		let error = click(&mut worker, "Bump").unwrap_err();
+		assert_eq!(error.code, ErrorCode::BackgroundUnavailable, "{error}");
+		assert_eq!(app.printed(2, 1), Vec::<String>::new());
+		assert_eq!(foreground(), other);
+
 		// Behind its own modal dialog the window is disabled while its controls
 		// still report themselves enabled: nothing is sent.
 		app.post(PRESS_MODAL);
@@ -2599,7 +2801,15 @@ public static class Fixture {
 			assert_eq!(error.code, ErrorCode::InputFailed, "{name}: {error}");
 			assert!(error.message.contains("behind a dialog"), "{name}: {error}");
 		}
-		assert_eq!(app.printed(1, 1), Vec::<String>::new());
+		assert_eq!(app.printed(2, 1), Vec::<String>::new());
+	}
+
+	#[test]
+	fn a_check_box_takes_its_default_action_for_a_press_not_a_click() {
+		let point = Some(POINT { x: 1, y: 1 });
+		assert!(LegacyPress::qualifies(ControlType::Button, point));
+		assert!(!LegacyPress::qualifies(ControlType::CheckBox, point), "its action skips Click");
+		assert!(LegacyPress::qualifies(ControlType::CheckBox, None));
 	}
 
 	#[test]

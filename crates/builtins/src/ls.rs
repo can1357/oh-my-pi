@@ -3300,47 +3300,58 @@ fn write_grid<W: Write>(
 		return Ok(());
 	}
 
-	// Pick the largest column count whose widest cells still fit. A single
-	// column always fits, even when one cell is wider than the terminal.
-	let mut columns = 1;
-	for candidate in (2..=count).rev() {
-		if grid_fits(widths, candidate, width, direction) {
-			columns = candidate;
+	// Even zero-width names need a separator between columns. Try the
+	// remaining layouts widest first: changing the fill can move wide cells
+	// into the same column, so a narrower layout need not fit better.
+	let max_columns = count.min(width / GRID_SEPARATOR.len() + 1);
+	let mut column_widths = vec![0; max_columns];
+	while column_widths.len() > 1 {
+		let columns = column_widths.len();
+		let rows = count.div_ceil(columns);
+		let mut total = GRID_SEPARATOR.len() * (columns - 1);
+		for (index, &cell_width) in widths.iter().enumerate() {
+			let column = match direction {
+				GridDirection::TopToBottom => index / rows,
+				GridDirection::LeftToRight => index % columns,
+			};
+			let widest = &mut column_widths[column];
+			if cell_width > *widest {
+				total += cell_width - *widest;
+				if total > width {
+					break;
+				}
+				*widest = cell_width;
+			}
+		}
+		if total <= width {
 			break;
 		}
+		column_widths.pop();
+		column_widths.fill(0);
 	}
 
+	let columns = column_widths.len();
 	let rows = count.div_ceil(columns);
-	let column_of = |index: usize| match direction {
-		GridDirection::TopToBottom => index / rows,
-		GridDirection::LeftToRight => index % columns,
-	};
 	let cell_of = |row: usize, column: usize| match direction {
 		GridDirection::TopToBottom => column * rows + row,
 		GridDirection::LeftToRight => row * columns + column,
 	};
 
-	// Each column is as wide as its widest cell.
-	let mut column_widths = vec![0usize; columns];
-	for (index, &cell_width) in widths.iter().enumerate() {
-		let column = column_of(index);
-		column_widths[column] = column_widths[column].max(cell_width);
-	}
-
 	for row in 0..rows {
-		let indices: Vec<usize> = (0..columns)
+		let mut indices = (0..columns)
 			.map(|column| cell_of(row, column))
-			.filter(|&index| index < count)
-			.collect();
-		for (position, &index) in indices.iter().enumerate() {
+			.take_while(|&index| index < count)
+			.enumerate()
+			.peekable();
+		while let Some((position, index)) = indices.next() {
 			if position > 0 {
 				write!(out, "{GRID_SEPARATOR}")?;
 			}
 			write_os_str(out, OsStr::new(&cells[index]))?;
 			// Pad to the column width so the next column lines up, but leave
 			// the last cell of a row unpadded to avoid trailing spaces.
-			if position + 1 < indices.len() {
-				let pad = column_widths[column_of(index)].saturating_sub(widths[index]);
+			if indices.peek().is_some() {
+				let pad = column_widths[position] - widths[index];
 				for _ in 0..pad {
 					out.write_all(b" ")?;
 				}
@@ -3349,23 +3360,6 @@ fn write_grid<W: Write>(
 		writeln!(out)?;
 	}
 	Ok(())
-}
-
-/// Whether cells of the given widths, laid out in `columns` columns, fit
-/// within `width` display columns.
-fn grid_fits(widths: &[usize], columns: usize, width: usize, direction: GridDirection) -> bool {
-	let rows = widths.len().div_ceil(columns);
-	let mut column_widths = vec![0usize; columns];
-	for (index, &cell_width) in widths.iter().enumerate() {
-		let column = match direction {
-			GridDirection::TopToBottom => index / rows,
-			GridDirection::LeftToRight => index % columns,
-		};
-		column_widths[column] = column_widths[column].max(cell_width);
-	}
-	let total: usize =
-		column_widths.iter().sum::<usize>() + GRID_SEPARATOR.len() * (columns - 1);
-	total <= width
 }
 
 fn display_additional_leading_info(
@@ -4302,6 +4296,19 @@ fn os_str_starts_with(haystack: &OsStr, needle: &[u8]) -> bool {
 
 fn write_os_str<W: Write>(writer: &mut W, string: &OsStr) -> std::io::Result<()> {
 	writer.write_all(&os_bytes_lossy(string))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn grid_fits_zero_width_names_when_only_the_separator_takes_space() {
+		let names = ["\u{200b}", "\u{200c}"].into_iter().map(OsString::from);
+		let mut out = Vec::new();
+		display_grid(names, 2, GridDirection::TopToBottom, &mut out, false, 0).unwrap();
+		assert_eq!(out, "\u{200b}  \u{200c}\n".as_bytes());
+	}
 }
 }
 
@@ -6037,6 +6044,25 @@ mod integration_tests {
 			assert_eq!(code, 0, "{width}: {}", capture.err());
 			assert_eq!(capture.out(), expected, "{width}");
 			assert!(capture.err().is_empty(), "{width}: {}", capture.err());
+		}
+	}
+
+	#[test]
+	fn grid_uses_the_widest_fitting_layout_and_leaves_short_rows_unpadded() {
+		let dir = tempfile::tempdir().unwrap();
+		for name in ["aaaaaa", "b", "c", "dddddd", "e", "f", "g"] {
+			File::create(dir.path().join(name)).unwrap();
+		}
+
+		for (mode, width, expected) in [
+			("-C", "9", "aaaaaa  e\nb       f\nc       g\ndddddd\n"),
+			// Across, three columns fit exactly even though two would not.
+			("-x", "12", "aaaaaa  b  c\ndddddd  e  f\ng\n"),
+			("-x", "1", "aaaaaa\nb\nc\ndddddd\ne\nf\ng\n"),
+		] {
+			let (code, capture) = run_util::<Ls>(&[mode, "-w", width], "", dir.path());
+			assert_eq!(code, 0, "{mode} -w {width}: {}", capture.err());
+			assert_eq!(capture.out(), expected, "{mode} -w {width}");
 		}
 	}
 

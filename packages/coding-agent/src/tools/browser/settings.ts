@@ -12,7 +12,7 @@ export const cfgBrowserEnabled = register({
 		tab: "tools",
 		group: "Available Tools",
 		label: "Browser",
-		description: "Enable the browser eval prelude for scripted browser automation",
+		description: "Enable the browser eval prelude and the headless browser fallback for URL reads",
 	},
 });
 
@@ -52,6 +52,47 @@ export const cfgBrowserRelayUrl = register({
 		label: "Browser Relay URL",
 		description:
 			"Override local browser relay discovery, for example to reach a relay forwarded from another machine.",
+	},
+});
+
+/** Chromium browsers `omp browser-relay` can install into and restart, as `browser.relayBrowser` names them. */
+export const RELAY_BROWSER_IDS = [
+	"chrome",
+	"chrome-beta",
+	"chrome-dev",
+	"chrome-canary",
+	"chromium",
+	"brave",
+	"helium",
+] as const;
+
+/** A browser `browser.relayBrowser` names. */
+export type RelayBrowserId = (typeof RELAY_BROWSER_IDS)[number];
+
+/** `browser.relayBrowser`: one browser, or `auto`. */
+export type RelayBrowserPreference = "auto" | RelayBrowserId;
+
+export const cfgBrowserRelayBrowser = register({
+	id: "browser.relayBrowser",
+	type: "enum",
+	values: ["auto", ...RELAY_BROWSER_IDS] as const,
+	default: "auto",
+	ui: {
+		tab: "tools",
+		group: "Grep & Browser",
+		label: "Browser Relay Browser",
+		description:
+			"The browser `omp browser-relay install` registers the extension in and `omp browser-relay chill` restarts. Auto picks Google Chrome when installed, else the first supported browser found; a named browser that is not installed is reported, never replaced by another.",
+		options: [
+			{ value: "auto", label: "Auto", description: "Google Chrome when installed, else the first browser found" },
+			{ value: "chrome", label: "Google Chrome" },
+			{ value: "chrome-beta", label: "Google Chrome Beta" },
+			{ value: "chrome-dev", label: "Google Chrome Dev" },
+			{ value: "chrome-canary", label: "Google Chrome Canary" },
+			{ value: "chromium", label: "Chromium" },
+			{ value: "brave", label: "Brave" },
+			{ value: "helium", label: "Helium" },
+		],
 	},
 });
 

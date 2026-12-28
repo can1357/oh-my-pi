@@ -327,6 +327,11 @@ pub trait File: Send {
 	fn stat(&self) -> io::Result<Stat> {
 		Err(io::ErrorKind::Unsupported.into())
 	}
+	/// A background unit's replacement for an inherited stdout/stderr. A nested
+	/// unit redirects these again, but never redirects a pipe or regular file.
+	fn unit_output(&self) -> Option<crate::bash::StdFd> {
+		None
+	}
 	/// Whether writes must pass through the engine to observe visible output.
 	fn observes_output(&self) -> bool {
 		false
