@@ -32,6 +32,7 @@ feature-unification = "workspace"
 # git checkouts and no-op formatter rewrites stop invalidating artifacts whose
 # sources did not change (as in stencil).
 fingerprint = "content"
+rustc = "tools/rustc"
 
 # Remap compiler paths in objects and crate metadata; downstream units depend
 # on that metadata. `object` alone leaves local source paths in .rmeta files.
