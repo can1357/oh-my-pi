@@ -230,7 +230,7 @@ export function PageSky(props: { hole: HTMLElement | undefined }) {
          class="oh-pagesky"
          aria-hidden="true"
       >
-         <Eclipse shape={shape()} hue={OMP_HUE} ground="auto" />
+         <Eclipse shape={shape()} hue={OMP_HUE} ground="auto" quiet />
          <OmpMark
             ref={element => {
                rider = element;
