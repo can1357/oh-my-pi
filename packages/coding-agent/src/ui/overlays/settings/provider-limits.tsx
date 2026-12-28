@@ -100,6 +100,21 @@ export function createProviderLimitsEditor(
 		callbacks.onClose();
 	};
 
+	const choose = (index: number): void => {
+		const choice = list()[index];
+		if (!choice) return;
+		if (choice.value === CLEAR_ALL) {
+			apply({});
+			return;
+		}
+		selected.set(index);
+		const text = limits()[choice.value]?.toString() ?? "";
+		line.set({ text, cursor: text.length });
+		provider.set(choice.value);
+	};
+
+	const chooseItem = (id: string): void => choose(list().findIndex(choice => choice.value === id));
+
 	const submit = (id: string): void => {
 		const value = line().text.trim();
 		const next = { ...limits() };
@@ -149,18 +164,9 @@ export function createProviderLimitsEditor(
 				selected.set((selected() + 1) % items.length);
 				return;
 			case "enter":
-			case "ctrl+j": {
-				const choice = items[selected()];
-				if (!choice) return;
-				if (choice.value === CLEAR_ALL) {
-					apply({});
-					return;
-				}
-				const text = limits()[choice.value]?.toString() ?? "";
-				line.set({ text, cursor: text.length });
-				provider.set(choice.value);
+			case "ctrl+j":
+				choose(selected());
 				return;
-			}
 		}
 	};
 
@@ -197,6 +203,8 @@ export function createProviderLimitsEditor(
 									empty="No items"
 									max={() => ({ lines: Math.min(list().length || 1, LIST_ROWS) })}
 									selected={() => list()[selected()]?.value ?? null}
+									onSelect={chooseItem}
+									onActivate={chooseItem}
 								>
 									{() =>
 										list().map(choice => (
