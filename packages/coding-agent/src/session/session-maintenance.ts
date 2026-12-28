@@ -7503,7 +7503,7 @@ export class SessionMaintenance {
 			detachPostCommit?: boolean;
 			/** Index to resume from after an earlier preferred method failed. */
 			methodIndex?: number;
-			/** A preceding shake already rewrote history before this fallback attempt. */
+			/** A preceding shake already trimmed what it could before this fallback attempt. */
 			fallbackFromShake?: boolean;
 			/** A preceding method's request failed, so what it could have freed is unknown. */
 			methodFailed?: boolean;
@@ -7593,7 +7593,7 @@ export class SessionMaintenance {
 		if (reason === "threshold" && !options.methodIndex && !options.bridgeSpeculation) {
 			if (!canPause) this.forgetTrimOnlyPasses();
 			else if (this.#trimOnlyPauseHolds(nextRequestTokens)) {
-				// A failing summarizer does not stop the session from continuing, paused or not.
+				// The same result as for the failed passes that led here.
 				return trimOnly ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
 			} else if (this.#trimOnlyFailure && this.#trimOnlyFailure.key !== this.#trimOnlyKey()) {
 				this.#trimOnlyFailure = undefined;
@@ -7681,7 +7681,9 @@ export class SessionMaintenance {
 				// Nor may it block the active model: the mid-turn check would take that for a dead end.
 				if (overtaken()) return COMPACTION_CHECK_NONE;
 				this.#noteFailedPass(trimOnly ? TRIM_ONLY_DEAD_END_WARNING : FAILED_METHODS_WARNING);
-				return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+				// A failing summarizer never stops the session from continuing, whatever method comes after it: the pause
+				// already ends the retries, and it lets a pass run before the window is full.
+				return trimOnly ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
 			}
 			if (trimOnlyPass && (options.fallbackFromShake || options.smolscanTried)) {
 				const band =
@@ -7749,7 +7751,8 @@ export class SessionMaintenance {
 					nextRequestTokens: Math.max(0, options.nextRequestTokens - tokensFreed),
 				}),
 				methodIndex: methodIndex + 1,
-				fallbackFromShake: fallbackFromShake || inlineShake !== undefined,
+				// A failed one trimmed nothing, so a rescue must still elide text before it drops images.
+				fallbackFromShake: fallbackFromShake || (inlineShake !== undefined && !failed),
 				smolscanTried: options.smolscanTried || smolscanTried,
 				methodFailed: methodFailed || failed,
 				overtaken,
@@ -9437,9 +9440,10 @@ export class SessionMaintenance {
 				},
 				detachPostCommit,
 			);
-			if (reason === "threshold" && !(error instanceof CompactionCancelledError)) return "failed";
 			// Overflow still needs recovery even if shake threw.
-			return reason === "overflow" ? { tokensFreed: 0 } : COMPACTION_CHECK_NONE;
+			return reason === "overflow" || (reason === "threshold" && !(error instanceof CompactionCancelledError))
+				? "failed"
+				: COMPACTION_CHECK_NONE;
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;

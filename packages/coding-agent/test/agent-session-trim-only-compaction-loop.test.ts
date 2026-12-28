@@ -13,6 +13,7 @@ import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as spotlightAccess from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient, SpotlightError } from "@oh-my-pi/pi-coding-agent/spotlight/client";
@@ -68,8 +69,10 @@ interface Scenario {
 	earlierTurn?: boolean;
 	/** `@smol` has a model to run on. */
 	smol?: boolean;
-	/** All seeded screenshots come from one tool call instead of one each. */
-	singleStep?: boolean;
+	/** All seeded screenshots come from one tool call instead of one each, with `run` from the first `look` of the run. */
+	singleStep?: boolean | "run";
+	/** Lines of text beside the screenshots of a `singleStep`, about 5 tokens each. */
+	stepLines?: number;
 	readLines?: number;
 	/** What the provider bills for a request the local counter puts at `local`. */
 	bill?: (local: number) => number;
@@ -236,11 +239,16 @@ describe("trim-only compaction that cannot free enough", () => {
 		}
 		const count = Math.ceil((scenario.imageTokens ?? trigger + 3_000) / perImage);
 		const shots = Array.from({ length: count }, (_, id) => screenshot(id));
-		if (scenario.singleStep) seedStep(0, shots);
+		const stepText = Array.from({ length: scenario.stepLines ?? 1 }, (_, n) => `screenshot ${n * 7919}`).join("\n");
+		if (scenario.singleStep === "run") seeded.push(...shots.map(shot => shot.data));
+		else if (scenario.singleStep) seedStep(0, shots, stepText);
 		else for (const [id, shot] of shots.entries()) seedStep(id, [shot]);
 
 		const look = stubTool("look", async () => ({
-			content: [{ type: "text", text: "page" }, screenshot(10_000 + requests.length)],
+			content:
+				scenario.singleStep === "run" && requests.length === 1
+					? [{ type: "text", text: stepText }, ...shots]
+					: [{ type: "text", text: "page" }, screenshot(10_000 + requests.length)],
 		}));
 		const read = stubTool("read", async () => {
 			await queueDuring("steering", requests.length - 1);
@@ -1739,6 +1747,64 @@ describe("trim-only compaction that cannot free enough", () => {
 				// Two passes, each with the session's model and one fallback.
 				expect(compact).toHaveBeenCalledTimes(4);
 				expect(state.warnings).toEqual([expect.stringContaining(FAILED_WARNING)]);
+			},
+		);
+
+		it.each([
+			{ failure: "throws", error: new Error("socket closed"), overflow: false },
+			{ failure: "times out", error: new SpotlightError("timed out", 0, "timeout"), overflow: false },
+			{ failure: "throws", error: new Error("socket closed"), overflow: true },
+		])(
+			"elides text before it drops images when Spotlight $failure: overflow $overflow",
+			async ({ error, overflow }) => {
+				const { state, summarizer } = startFailing(
+					{
+						methodOrder: ["spotlight", "soft"],
+						// Over the trigger, or below it and too much for a retry.
+						...(overflow ? { trigger: 390_000, overflowAt: 1 } : {}),
+						seededReads: 2,
+						singleStep: "run",
+						stepLines: 20_000,
+						imageTokens: overflow ? 250_000 : 150_000,
+						calls: ["look"],
+					},
+					() => false,
+				);
+				vi.mocked(SpotlightClient.prototype.rank).mockRejectedValue(error);
+				await state.session.prompt("go on");
+				expect(state.overflows).toEqual(overflow ? [1] : []);
+				expect(summarizer.committed).toBe(1);
+				const { images, text } = state.requests.at(-1)!;
+				expect(images).toEqual(state.seeded);
+				expect(text).not.toContain("screenshot 7919");
+				expect(state.warnings).toEqual([]);
+			},
+		);
+
+		it.each([
+			{ methodOrder: ["soft"], blocked: false },
+			{ methodOrder: ["soft", "shake"], blocked: false },
+			{ methodOrder: ["shake"], blocked: true },
+		] as const)(
+			"decides on automatic continuation the same before and during a pause: $methodOrder",
+			async ({ methodOrder, blocked }) => {
+				const check = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
+				const { state } = startFailing({ methodOrder: [...methodOrder], calls: [] });
+				const warnings: number[] = [];
+				// The pass before the first reply is the first failure, the one after it starts the pause.
+				for (let turn = 0; turn < 3; turn++) {
+					await state.session.prompt(`question ${turn}`);
+					warnings.push(state.warnings.length);
+				}
+				expect(warnings).toEqual([1, 1, 1]);
+				const results = await Promise.all(
+					check.mock.results.map(({ value }) => value as ReturnType<SessionMaintenance["checkCompaction"]>),
+				);
+				expect(results.map(result => result.automaticContinuationBlocked === true)).toEqual([
+					blocked,
+					blocked,
+					blocked,
+				]);
 			},
 		);
 
