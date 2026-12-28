@@ -7,7 +7,7 @@
  * client cannot supply one; without a server-side owner every remote turn
  * re-pays the rejected round-trip that already taught the lesson.
  */
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import {
 	AUTH_GATEWAY_MAX_SESSION_STATES,
@@ -295,7 +295,7 @@ describe("auth-gateway provider session state", () => {
 	});
 
 	it("closes the provider state it evicts at the session ceiling", () => {
-		const store = new AuthGatewaySessionStateStore(1);
+		const store = new AuthGatewaySessionStateStore({ max: 1 });
 		const closed: string[] = [];
 		const first = store.acquire(stateRequest("session-a"));
 		first.states.set("probe", { close: () => closed.push("session-a") });
@@ -314,7 +314,7 @@ describe("auth-gateway provider session state", () => {
 	});
 
 	it("leaves an entry a request is still holding alone, and closes it on release", () => {
-		const store = new AuthGatewaySessionStateStore(1);
+		const store = new AuthGatewaySessionStateStore({ max: 1 });
 		const closed: string[] = [];
 		const live = store.acquire(stateRequest("session-live"));
 		live.states.set("probe", { close: () => closed.push("live") });
@@ -327,6 +327,34 @@ describe("auth-gateway provider session state", () => {
 		expect([closed, store.size]).toEqual([["live"], 1]);
 		next.release();
 		expect([closed, store.size]).toEqual([["live"], 1]);
+	});
+
+	it("closes a session once it has been idle too long, never while a request holds it", () => {
+		vi.useFakeTimers();
+		try {
+			const store = new AuthGatewaySessionStateStore({ idleMs: 1_000 });
+			const closed: string[] = [];
+			const first = store.acquire(stateRequest("session-a"));
+			first.states.set("probe", { close: () => closed.push("session-a") });
+			// A turn may outlast the idle lifetime.
+			vi.advanceTimersByTime(5_000);
+			first.release();
+			vi.advanceTimersByTime(999);
+			// The next turn cancels the pending expiry; overlapping turns both hold the entry.
+			const second = store.acquire(stateRequest("session-a"));
+			const third = store.acquire(stateRequest("session-a"));
+			expect(second.states).toBe(first.states);
+			second.release();
+			vi.advanceTimersByTime(5_000);
+			expect(closed).toEqual([]);
+			third.release();
+			vi.advanceTimersByTime(999);
+			expect([closed, store.size]).toEqual([[], 1]);
+			vi.advanceTimersByTime(1);
+			expect([closed, store.size]).toEqual([["session-a"], 0]);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("hands the retained state back when a request throws, so the ceiling still applies", async () => {

@@ -721,7 +721,7 @@ describe("Cursor runs relayed across an external executor's requests", () => {
 		{
 			cause: "the gateway evicting its session",
 			setup: () => {
-				const store = new AuthGatewaySessionStateStore(1);
+				const store = new AuthGatewaySessionStateStore({ max: 1 });
 				const session = (clientKey: string) =>
 					store.acquire({ clientKey, model: model(), context: { messages: [user], tools }, account: "key:test" });
 				const lease = session("relay-a");

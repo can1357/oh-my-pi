@@ -18,10 +18,10 @@
  *
  * A plain `Map<sessionId, …>` in a long-lived server process is a leak: nothing
  * ever reclaims an entry, and the entries own timers and sockets. This store is
- * an LRU with a hard entry ceiling that calls `close()` on everything it drops
- * and on everything it still holds at shutdown — but it only ever drops an
- * entry no request is holding, because `close()` on a live entry tears down
- * state an in-flight stream is still streaming through.
+ * an LRU with a hard entry ceiling and an idle lifetime that calls `close()` on
+ * everything it drops and on everything it still holds at shutdown — but it
+ * only ever drops an entry no request is holding, because `close()` on a live
+ * entry tears down state an in-flight stream is still streaming through.
  */
 
 import { logger } from "@oh-my-pi/pi-utils";
@@ -29,16 +29,32 @@ import { resetAccountScopedProviderSessionState } from "../provider-session-stat
 import type { Api, Context, Message, Model, ProviderSessionState } from "../types";
 
 /**
- * Retained logical sessions. Each entry is a handful of small provider records
- * plus, for Codex, a WebSocket session — cheap to keep, but not free, so the
- * ceiling is what turns "one entry per session id forever" into a bounded cost.
- * Eviction is least-recently-used, so the ceiling only ever drops sessions that
- * have been quiet longer than the 256 most recent ones.
+ * Retained logical sessions. Eviction is least-recently-used, so the ceiling
+ * only ever drops sessions that have been quiet longer than the 256 most recent
+ * ones. It bounds the entry count, not memory: a chained transport (Codex,
+ * OpenAI Responses, Anthropic threads) keeps the conversation's whole last
+ * request as its append baseline, so one entry can hold megabytes. Finished
+ * conversations are reclaimed by {@link AUTH_GATEWAY_SESSION_IDLE_MS}.
  */
 export const AUTH_GATEWAY_MAX_SESSION_STATES = 256;
 
+/**
+ * How long a session no request holds stays retained. Matches the longest wait
+ * a provider allows a client between turns (Cursor's parked runs); a
+ * conversation resumed later replays in full over a fresh transport.
+ */
+export const AUTH_GATEWAY_SESSION_IDLE_MS = 30 * 60_000;
+
 /** Why an entry's provider records were closed. Logged on teardown failure. */
-type SessionDisposeReason = "evict" | "shutdown";
+type SessionDisposeReason = "evict" | "idle" | "shutdown";
+
+/** Bounds of an {@link AuthGatewaySessionStateStore}. */
+export interface AuthGatewaySessionStateLimits {
+	/** Retained sessions. Default {@link AUTH_GATEWAY_MAX_SESSION_STATES}. */
+	max?: number;
+	/** Lifetime of a session no request holds. Default {@link AUTH_GATEWAY_SESSION_IDLE_MS}. */
+	idleMs?: number;
+}
 
 /**
  * One request's claim on a retained session.
@@ -102,6 +118,8 @@ interface RetainedSession {
 	account: string;
 	/** Requests currently holding this entry. Eviction never takes one of these. */
 	leases: number;
+	/** Drops the entry once it has been idle too long; armed only while `leases` is 0. */
+	idleTimer?: NodeJS.Timeout;
 }
 
 /**
@@ -250,10 +268,15 @@ export class AuthGatewaySessionStateStore {
 	/** Least recently acquired first — insertion order is the LRU order. */
 	readonly #sessions = new Map<string, RetainedSession>();
 	readonly #max: number;
+	readonly #idleMs: number;
 
-	constructor(max: number = AUTH_GATEWAY_MAX_SESSION_STATES) {
+	constructor({
+		max = AUTH_GATEWAY_MAX_SESSION_STATES,
+		idleMs = AUTH_GATEWAY_SESSION_IDLE_MS,
+	}: AuthGatewaySessionStateLimits = {}) {
 		if (!Number.isInteger(max) || max < 1) throw new TypeError("max must be a positive integer");
 		this.#max = max;
+		this.#idleMs = idleMs;
 	}
 
 	/** Retained logical sessions. */
@@ -297,8 +320,12 @@ export class AuthGatewaySessionStateStore {
 				if (released) return;
 				released = true;
 				session.leases--;
+				// Shutdown drops leased entries; their late release must not arm a timer.
+				if (session.leases > 0 || this.#sessions.get(session.key) !== session) return;
+				session.idleTimer = setTimeout(() => this.#drop(session, "idle"), this.#idleMs);
+				session.idleTimer.unref();
 				// This entry may be the victim the bound has been waiting for.
-				if (session.leases === 0) this.#evict();
+				this.#evict();
 			},
 		};
 	}
@@ -308,8 +335,14 @@ export class AuthGatewaySessionStateStore {
 		// The only place a leased entry is torn down: the listener is already
 		// down, every in-flight stream is being cancelled with it, and the
 		// process cannot settle while a Codex WebSocket or Duo workflow is open.
-		for (const session of this.#sessions.values()) closeSessionState(session.states, session.key, "shutdown");
-		this.#sessions.clear();
+		for (const session of this.#sessions.values()) this.#drop(session, "shutdown");
+	}
+
+	/** Forget `session` and close what its providers retained. */
+	#drop(session: RetainedSession, reason: SessionDisposeReason): void {
+		clearTimeout(session.idleTimer);
+		this.#sessions.delete(session.key);
+		closeSessionState(session.states, session.key, reason);
 	}
 
 	/**
@@ -331,6 +364,7 @@ export class AuthGatewaySessionStateStore {
 			this.#sessions.delete(candidate);
 			session.key = key;
 			this.#sessions.set(key, session);
+			clearTimeout(session.idleTimer);
 			session.leases++;
 			if (session.account !== account) {
 				resetAccountScopedProviderSessionState(session.states);
@@ -361,8 +395,7 @@ export class AuthGatewaySessionStateStore {
 		for (const session of this.#sessions.values()) {
 			if (this.#sessions.size <= this.#max) return;
 			if (session.leases > 0) continue;
-			this.#sessions.delete(session.key);
-			closeSessionState(session.states, session.key, "evict");
+			this.#drop(session, "evict");
 		}
 	}
 }
