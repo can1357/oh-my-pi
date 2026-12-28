@@ -2,11 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the Frustration page merging GPT tiers into one row, DeepSeek releases into one row, and Kimi K3 splitting on provider namespaces; Muse Glimmer now shows as class meta ([#24203](https://github.com/can1357/oh-my-pi/issues/24203), [#24221](https://github.com/can1357/oh-my-pi/pull/24221) by [@koeria](https://github.com/koeria)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Fixed
 
-- Fixed the Frustration page merging GPT tiers into one row, DeepSeek releases into one row, and Kimi K3 splitting on provider namespaces; Muse Glimmer now shows as class meta ([#24203](https://github.com/can1357/oh-my-pi/issues/24203), [#24221](https://github.com/can1357/oh-my-pi/pull/24221) by [@koeria](https://github.com/koeria)).
 - Fixed a delay in the `omp stats` dashboard on macOS: new requests from active sessions now appear within about a second instead of taking up to five minutes ([#24433](https://github.com/can1357/oh-my-pi/pull/24433) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.13] - 2026-12-24
