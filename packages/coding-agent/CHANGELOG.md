@@ -15,10 +15,14 @@
 
 - Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
+- Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
+- `/copy` no longer lists hidden context messages, so pressing `Enter` right after resuming a session copies the last reply
+- `/copy` and `/annotate session` now navigate like `/rewind`: `←`/`→` jump between user turns and `f` filters turns by words. Browse a turn's blocks with `Tab` instead of `→`
 - `--continue` and RPC `open_session` read the newest sessions first and stop at the one they open, instead of reading every session in the directory ([#24777](https://github.com/can1357/oh-my-pi/pull/24777) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
+- `/review pr://<N>` now reviews that PR in the checkout's repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
