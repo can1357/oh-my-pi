@@ -139,6 +139,8 @@ export function splitVideoReadTarget(rawPath: string): { path: string; sel: stri
 /** Stream-level facts surfaced in the text details block. */
 export interface VideoMetadata {
 	readonly durationSec: number | undefined;
+	/** Container time of the first sample. ffmpeg seeks count from it; frame timestamps do not. */
+	readonly startSec?: number;
 	readonly videoCodec: string | undefined;
 	readonly audioCodec: string | undefined;
 	readonly width: number | undefined;
@@ -238,6 +240,7 @@ interface FfprobeStream {
 
 interface FfprobeFormat {
 	duration?: string;
+	start_time?: string;
 	format_name?: string;
 }
 
@@ -267,7 +270,7 @@ export async function probeVideo(absolutePath: string, signal?: AbortSignal): Pr
 			"-v",
 			"error",
 			"-show_entries",
-			"format=duration,format_name:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate",
+			"format=duration,start_time,format_name:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate",
 			"-of",
 			"json",
 			absolutePath,
@@ -289,8 +292,10 @@ export async function probeVideo(absolutePath: string, signal?: AbortSignal): Pr
 	const video = parsed.streams?.find(stream => stream.codec_type === "video");
 	const audio = parsed.streams?.find(stream => stream.codec_type === "audio");
 	const duration = parsed.format?.duration === undefined ? undefined : Number.parseFloat(parsed.format.duration);
+	const start = Number.parseFloat(parsed.format?.start_time ?? "");
 	return {
 		durationSec: duration !== undefined && Number.isFinite(duration) && duration > 0 ? duration : undefined,
+		startSec: Number.isFinite(start) ? start : undefined,
 		videoCodec: video?.codec_name,
 		audioCodec: audio?.codec_name,
 		width: video?.width,
@@ -563,6 +568,51 @@ const CONTACT_SHEET_PORTRAIT_COLS = 4;
 const CONTACT_SHEET_THUMB_SIZE = 512;
 const THUMB_LABEL_HEIGHT = 30;
 
+/**
+ * When the frames on screen at `times` appeared, in order and without repeats. A recording can hold one picture for
+ * seconds, and seeking into such a gap finds the next frame, not the one on screen. Reads packets, so nothing is decoded.
+ */
+async function framesOnScreen(
+	absolutePath: string,
+	times: readonly number[],
+	startSec: number,
+	signal?: AbortSignal,
+): Promise<number[]> {
+	if (signal?.aborted) throw new VideoError("Video operation aborted.");
+	// Each interval seeks back to a keyframe. The extra second covers frames stored out of display order.
+	const intervals = times.map(time => `${(startSec + time).toFixed(6)}%${(startSec + time + 1).toFixed(6)}`).join(",");
+	const child = Bun.spawn(
+		[
+			requireMediaBinary("ffprobe"),
+			"-v",
+			"error",
+			"-select_streams",
+			"v:0",
+			"-read_intervals",
+			intervals,
+			"-show_entries",
+			"packet=pts_time,dts_time,flags",
+			"-of",
+			"csv=p=0",
+			absolutePath,
+		],
+		{ stdout: "pipe", stderr: "pipe" },
+	);
+	const [stdout] = await waitForMediaProcess(child, signal);
+	const frames: number[] = [];
+	for (const line of stdout.split("\n")) {
+		const [pts, dts, flags] = line.split(",");
+		// AVI leaves out some display times.
+		const seconds = Number.parseFloat(pts === "N/A" ? dts! : pts!) - startSec;
+		// `D` marks packets that are decoded but never shown.
+		if (Number.isFinite(seconds) && !flags?.includes("D")) frames.push(seconds);
+	}
+	// Some containers carry no timestamps.
+	if (frames.length === 0) return [...times];
+	frames.sort((a, b) => a - b);
+	return [...new Set(times.map(time => frames.findLast(frame => frame <= time + 1e-6) ?? frames[0]!))];
+}
+
 /** Extract the frame starting at `seconds` through an ffmpeg `filter`, with `labelSeconds` stamped along its bottom edge. */
 async function extractLabeledThumb(
 	absolutePath: string,
@@ -595,29 +645,24 @@ async function extractLabeledThumb(
 }
 
 /**
- * Build a contact-sheet preview: evenly spaced frames across the duration,
- * each stamped with its time, tiled into one PNG. Input seeks keep each
- * extraction cheap even on long files; the tile pass only ever sees
- * thumbnail-sized inputs. `startSec` is where the file begins in the
- * recording it was cut from, so a clip's frames keep the recording's times.
+ * Build a contact-sheet preview of a video, or the `range` of it: the frames on
+ * screen at evenly spaced times, each stamped with when it appeared, tiled into
+ * one PNG. Input seeks keep each extraction cheap even on long files; the tile
+ * pass only ever sees thumbnail-sized inputs.
  */
 export async function buildVideoContactSheetPng(
 	absolutePath: string,
 	meta: VideoMetadata,
 	signal?: AbortSignal,
-	startSec = 0,
+	range?: MediaRange,
 ): Promise<ContactSheet> {
 	const tmp = await TempDir.create("omp-video-sheet-");
 	try {
-		const { durationSec: duration, fps } = meta;
-		const frames = duration && fps ? Math.max(1, Math.round(duration * fps)) : CONTACT_SHEET_THUMBS;
-		const thumbs = Math.min(CONTACT_SHEET_THUMBS, frames);
-		const times = Array.from({ length: thumbs }, (_, i) => {
-			if (!duration || duration < 0) return i;
-			const time = (duration * (i + 0.5)) / thumbs;
-			// Step back to the start of the frame on screen: seeking past the last frame's start finds nothing.
-			return fps ? Math.floor(time * fps) / fps : time;
-		});
+		const from = range?.start ?? 0;
+		const end = Math.min(range?.end ?? Infinity, meta.durationSec ?? Infinity);
+		const step = Number.isFinite(end) ? (end - from) / CONTACT_SHEET_THUMBS : 1;
+		const samples = Array.from({ length: CONTACT_SHEET_THUMBS }, (_, i) => from + step * (i + 0.5));
+		const times = await framesOnScreen(absolutePath, samples, meta.startSec ?? 0, signal);
 		const thumbPaths = times.map((_, i) => tmp.join(`thumb-${i}.png`));
 		// The time goes in a strip below the frame, where subtitles and terminal output stay readable.
 		// RGB because `pad` rejects the odd sizes scaling produces in subsampled formats.
@@ -628,7 +673,7 @@ export async function buildVideoContactSheetPng(
 				extractLabeledThumb(
 					absolutePath,
 					time,
-					startSec + time,
+					Math.max(from, time),
 					filter,
 					CONTACT_SHEET_THUMB_SIZE,
 					thumbPaths[i]!,

@@ -1973,6 +1973,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const convert =
 			range !== undefined ||
 			(inline && frame === null && !isInlineVideoMime(mimeType) && base64Length(fileSize) <= inlineBudget);
+		// The preview grid reads the source: a clip can lose the picture on screen where it starts.
+		const sourceMeta = meta;
 		using tmp = convert ? TempDir.createSync("@pi-video-clip-") : undefined;
 		if (tmp) {
 			const output = tmp.join(`${path.basename(absolutePath, path.extname(absolutePath))}.mp4`);
@@ -2002,7 +2004,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const videoId = `vid_r_${Bun.hash(identity).toString(36).slice(0, 12)}`;
 			let preview: ImageContent | undefined;
 			try {
-				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal, range?.start);
+				const sheet = await buildVideoContactSheetPng(sourceFile, sourceMeta, signal, range);
 				preview = { type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType };
 			} catch {
 				// Contact sheet is only needed as a fallback when switching to a model that takes no video.
@@ -2068,7 +2070,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						? `Video frame: ${resolvedDisplayPath} @ ${frame.raw}`
 						: `Video frame: ${resolvedDisplayPath} (frame ${frame.frame})`;
 			} else {
-				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal, range?.start);
+				const sheet = await buildVideoContactSheetPng(sourceFile, sourceMeta, signal, range);
 				png = sheet.png;
 				label = `Video preview grid: ${resolvedDisplayPath} (${sheet.thumbs} frames, ${sheet.cols}x${sheet.rows})`;
 			}
