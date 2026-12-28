@@ -1060,7 +1060,7 @@ class ContextCategoryBreakdown:
     categories: tuple[ContextCategoryUsage, ...]
     """Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`."""
     threshold_tokens: int | None = None
-    """The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model."""
+    """The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)

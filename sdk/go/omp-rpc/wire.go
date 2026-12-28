@@ -3690,7 +3690,7 @@ type ContextCategoryBreakdown struct {
 	FreeTokens int64 `json:"freeTokens"`
 	// Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`.
 	Categories []ContextCategoryUsage `json:"categories"`
-	// The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model.
+	// The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover.
 	ThresholdTokens *int64 `json:"thresholdTokens,omitempty"`
 }
 

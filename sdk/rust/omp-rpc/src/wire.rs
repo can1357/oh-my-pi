@@ -3829,7 +3829,7 @@ pub struct ContextCategoryBreakdown {
 	pub free_tokens: i64,
 	/// Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`.
 	pub categories: Vec<ContextCategoryUsage>,
-	/// The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model.
+	/// The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover.
 	#[serde(rename = "thresholdTokens", default, skip_serializing_if = "Option::is_none")]
 	pub threshold_tokens: Option<i64>,
 }

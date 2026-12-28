@@ -440,7 +440,7 @@ export const stateDefs = {
 			freeTokens: doc("number.integer", "What is left of the window after the used tokens and the buffer."),
 			"thresholdTokens?": doc(
 				"number.integer",
-				"The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model.",
+				"The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover.",
 			),
 			categories: doc(
 				"ContextCategoryUsage[]",

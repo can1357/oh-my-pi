@@ -3824,7 +3824,7 @@
 				},
 				"thresholdTokens": {
 					"type": "integer",
-					"description": "The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model."
+					"description": "The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover."
 				}
 			},
 			"required": [
