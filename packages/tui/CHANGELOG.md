@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- In Tern, restarting many sessions at once no longer leaves them in plain terminal mode: omp now waits up to 5 seconds for Tern to answer.
+- In Tern, restarting many sessions at once no longer leaves them in plain terminal mode: omp now waits up to 5 seconds for Tern to answer ([#24696](https://github.com/can1357/oh-my-pi/pull/24696) by [@camjac251](https://github.com/camjac251)).
 
 ## [19.8.15] - 2026-12-27
 
