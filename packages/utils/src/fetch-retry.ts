@@ -612,11 +612,17 @@ export function isRetryableStatus(status: number): boolean {
 
 /**
  * `true` if the message describes an unexpected socket closure — Bun and some
- * proxies surface these for any HTTP/2 stream reset.
+ * proxies surface these for any HTTP/2 stream reset — or pi-ai's rewording of
+ * one that hit before the response (`connection lost after 41.0s, 32.0MB request
+ * body, no response received`). The Anthropic client's `Connection error:`
+ * sentence around that rewording is a connection error, not a socket close.
  */
 export function isUnexpectedSocketCloseMessage(message: string): boolean {
 	return (
 		/\b(?:the\s+)?socket connection (?:was )?closed unexpectedly\b/i.test(message) ||
+		/(?<!connection error: )\bconnection lost after [\w.]+(?:, [\w.]+ request body)?, no response received\b/i.test(
+			message,
+		) ||
 		/^(?:error:\s*)?socket is closed\.?$/i.test(message.trim())
 	);
 }

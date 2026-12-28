@@ -18,10 +18,13 @@ async function rejectionOf(promise: Promise<unknown>): Promise<Error> {
 }
 
 describe("isUnexpectedSocketCloseMessage", () => {
-	it.each(["Socket is closed", "Error: Socket is closed.", "The socket connection was closed unexpectedly"])(
-		"recognizes %s",
-		message => expect(isUnexpectedSocketCloseMessage(message)).toBe(true),
-	);
+	it.each([
+		"Socket is closed",
+		"Error: Socket is closed.",
+		"The socket connection was closed unexpectedly",
+		"connection lost after 41.0s, 32.0MB request body, no response received (ECONNRESET)",
+		"connection lost after 2.0s, no response received (ECONNRESET)",
+	])("recognizes %s", message => expect(isUnexpectedSocketCloseMessage(message)).toBe(true));
 
 	it("does not match socket wording embedded in an application error", () => {
 		expect(isUnexpectedSocketCloseMessage("validation failed because socket is closed to remote control")).toBe(

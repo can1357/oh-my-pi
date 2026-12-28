@@ -6,6 +6,10 @@
 
 - `fetchWithRetry` takes `beforeRetry`, a last gate that sees only a response every other check would retry ([#22885](https://github.com/can1357/oh-my-pi/pull/22885) by [@sjawhar](https://github.com/sjawhar))
 
+### Changed
+
+- `isUnexpectedSocketCloseMessage` also recognizes a dropped connection worded as `connection lost after …, no response received` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Added
