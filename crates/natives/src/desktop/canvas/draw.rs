@@ -4,14 +4,13 @@ use std::{
 	sync::Arc,
 };
 
-use resvg::{
-	tiny_skia::{
-		FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, PathSegment, Pixmap, PixmapPaint,
-		Point as SkPoint, Rect, Stroke, StrokeDash, Transform,
-	},
-	usvg,
-};
 use serde::Deserialize;
+use stencil_path::Seg;
+use stencil_svg::{Group, Node, Tree};
+use tiny_skia::{
+	FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, PathSegment, Pixmap, PixmapPaint,
+	Point as SkPoint, Rect, Stroke, StrokeDash, Transform,
+};
 
 use super::{CoreResult, DesktopError, invalid};
 
@@ -58,15 +57,25 @@ fn closed(path: Path, fill: Option<Color>, width: Option<f32>, color: Color) -> 
 }
 
 /// Outline points of every path in a shaped label.
-fn outline_points(group: &usvg::Group) -> usize {
+fn outline_points(group: &Group) -> usize {
 	group
-		.children()
+		.children
 		.iter()
 		.map(|node| match node {
-			usvg::Node::Group(group) => outline_points(group),
-			usvg::Node::Path(path) => path.data().points().len(),
-			usvg::Node::Text(text) => outline_points(text.flattened()),
-			usvg::Node::Image(_) => 0,
+			Node::Group(group) => outline_points(group),
+			Node::Path(path) => path
+				.data
+				.segs()
+				.iter()
+				.map(|seg| match seg {
+					Seg::Move(_) | Seg::Line(_) => 1usize,
+					Seg::Quad(..) => 2,
+					Seg::Cubic(..) => 3,
+					Seg::Close => 0,
+				})
+				.sum(),
+			Node::Text(text) => outline_points(&text.flattened),
+			Node::Image(_) => 0,
 		})
 		.sum()
 }
@@ -149,16 +158,35 @@ struct Vector {
 	/// Stroked path length in canvas pixels; 0 without a stroke.
 	length: f32,
 }
-/// Escaped SVG before and after the label text, so a live presentation can
-/// shape a typed-in prefix with exactly the label's font and style.
+/// A live prefix and the complete label use the same font and style.
 struct Typing {
 	head: String,
 	text: Vec<char>,
 }
+
+impl Typing {
+	fn shape(&self, count: usize) -> CoreResult<Arc<Tree>> {
+		const END: &str = "</text></svg>";
+		let mut svg = String::with_capacity(self.head.len() + count + END.len());
+		svg.push_str(&self.head);
+		for &ch in &self.text[..count] {
+			match ch {
+				'<' => svg.push_str("&lt;"),
+				'>' => svg.push_str("&gt;"),
+				'&' => svg.push_str("&amp;"),
+				_ => svg.push(ch),
+			}
+		}
+		svg.push_str(END);
+		stencil_raster::parse_svg(svg.as_bytes())
+			.map(|doc| Arc::clone(doc.tree()))
+			.map_err(|e| invalid(format!("cannot shape canvas label: {e}")))
+	}
+}
 enum Content {
 	Vector(Vector),
 	Text {
-		tree:    Box<usvg::Tree>,
+		tree:    Arc<Tree>,
 		origin:  Point,
 		platter: Option<(Rect, Color)>,
 		typing:  Typing,
@@ -182,7 +210,7 @@ pub(super) struct Look<'a> {
 	pub drawn:   f32,
 	pub fill:    f32,
 	pub opacity: f32,
-	pub prefix:  Option<&'a usvg::Tree>,
+	pub prefix:  Option<&'a Tree>,
 }
 impl Look<'_> {
 	pub(super) const FULL: Look<'static> =
@@ -308,17 +336,14 @@ impl Ink {
 
 	/// Shape the first `count` characters of a label with its own style;
 	/// `None` for vector marks, an empty prefix or a complete label.
-	pub(super) fn prefix(&self, count: usize) -> Option<usvg::Tree> {
+	pub(super) fn prefix(&self, count: usize) -> Option<Arc<Tree>> {
 		let Content::Text { typing, .. } = &self.content else {
 			return None;
 		};
 		if count == 0 || count >= typing.text.len() {
 			return None;
 		}
-		let mut svg = typing.head.clone();
-		escape_into(&mut svg, typing.text[..count].iter().copied());
-		svg.push_str("</text></svg>");
-		usvg::Tree::from_str(&svg, &label_options()).ok()
+		typing.shape(count).ok()
 	}
 
 	/// Area of the paint bounds intersecting the raster. Bounds are used for
@@ -333,10 +358,15 @@ impl Ink {
 
 	/// Paint with `ts` mapping canvas pixels (already offset by the mark's
 	/// translation) onto `pixels`.
-	pub(super) fn paint(&self, pixels: &mut Pixmap, ts: Transform, look: Look<'_>) {
+	pub(super) fn paint(
+		&self,
+		pixels: &mut Pixmap,
+		ts: Transform,
+		look: Look<'_>,
+	) -> CoreResult<()> {
 		let (drawn, opacity) = (look.drawn.clamp(0., 1.), look.opacity.clamp(0., 1.));
 		if opacity <= 0. {
-			return;
+			return Ok(());
 		}
 		match &self.content {
 			Content::Vector(v) => {
@@ -372,17 +402,23 @@ impl Ink {
 					pixels.fill_rect(*rect, &paint_color(*color, look.fill * opacity), ts, None);
 				}
 				let glyphs = if drawn >= 1. {
-					Some(look.prefix.unwrap_or(&**tree))
+					Some(look.prefix.unwrap_or(tree))
 				} else {
 					look.prefix
 				};
 				let Some(glyphs) = glyphs else {
-					return;
+					return Ok(());
+				};
+				let render = |target: &mut Pixmap| {
+					stencil_raster::svg::render(glyphs, ts, target)
+						.map_err(|e| DesktopError::internal(format!("cannot render canvas label: {e}")))
 				};
 				if opacity >= 1. {
-					resvg::render(glyphs, ts, &mut pixels.as_mut());
-				} else if let Some(mut layer) = Pixmap::new(pixels.width(), pixels.height()) {
-					resvg::render(glyphs, ts, &mut layer.as_mut());
+					render(pixels)?;
+				} else {
+					let mut layer = Pixmap::new(pixels.width(), pixels.height())
+						.ok_or_else(|| DesktopError::internal("cannot allocate canvas label layer"))?;
+					render(&mut layer)?;
 					pixels.draw_pixmap(
 						0,
 						0,
@@ -394,21 +430,7 @@ impl Ink {
 				}
 			},
 		}
-	}
-}
-
-fn label_options() -> usvg::Options<'static> {
-	usvg::Options { fontdb: Arc::clone(crate::svg::system_font_db()), ..usvg::Options::default() }
-}
-
-fn escape_into(svg: &mut String, text: impl Iterator<Item = char>) {
-	for ch in text {
-		match ch {
-			'<' => svg.push_str("&lt;"),
-			'>' => svg.push_str("&gt;"),
-			'&' => svg.push_str("&amp;"),
-			_ => svg.push(ch),
-		}
+		Ok(())
 	}
 }
 
@@ -589,22 +611,18 @@ impl Label {
 		};
 		let mut head = String::new();
 		write!(head,r##"<svg xmlns="http://www.w3.org/2000/svg" width="32768" height="512"><text xml:space="preserve" x="0" y="{size}" font-size="{size}" font-family="sans-serif" font-weight="{weight}" font-style="{style}" fill="#{red:02x}{green:02x}{blue:02x}" fill-opacity="{}">"##, f32::from(alpha)/255.).expect("String write");
-		let mut svg = head.clone();
-		escape_into(&mut svg, self.text.chars());
-		svg.push_str("</text></svg>");
-		let tree = usvg::Tree::from_str(&svg, &label_options())
-			.map_err(|e| invalid(format!("cannot shape canvas label: {e}")))?;
-		let bbox = tree
-			.root()
-			.abs_bounding_box()
-			.filter(|bounds| bounds.width() > 0. && bounds.height() > 0.)
-			.ok_or_else(|| DesktopError::unsupported("no renderable glyphs for canvas label"))?;
+		let typing = Typing { head, text: self.text.chars().collect() };
+		let tree = typing.shape(typing.text.len())?;
+		let bbox = tree.root().abs_bounding_box;
+		if bbox.is_empty() {
+			return Err(DesktopError::unsupported("no renderable glyphs for canvas label"));
+		}
 		let background = self
 			.background
 			.or(if platter { Some(PLATTER) } else { None });
 		let pad = if background.is_some() { pad } else { 0. };
-		let left = bbox.left() - pad;
-		let top = bbox.top() - pad;
+		let left = bbox.x - pad;
+		let top = bbox.y - pad;
 		let right = bbox.right() + pad;
 		let bottom = bbox.bottom() + pad;
 		let [x, y] = self.at;
@@ -616,11 +634,11 @@ impl Label {
 		Ok(Ink {
 			bounds:  [x + left - 1., y + top - 1., x + right + 1., y + bottom + 1.],
 			content: Content::Text {
-				points:  outline_points(tree.root()),
-				tree:    Box::new(tree),
-				origin:  self.at,
+				points: outline_points(tree.root()),
+				tree,
+				origin: self.at,
 				platter: backdrop,
-				typing:  Typing { head, text: self.text.chars().collect() },
+				typing,
 			},
 		})
 	}
