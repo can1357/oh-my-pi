@@ -1,4 +1,9 @@
-import { type AgentMessage, ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
+import {
+	type AgentMessage,
+	AgentBusyError,
+	ASIDE_MESSAGE_COMMIT,
+	ASIDE_MESSAGE_DISCARD,
+} from "@oh-my-pi/pi-agent-core";
 import { errorMessage, logger, toError } from "@oh-my-pi/pi-utils";
 
 /** Rejection message for a queued entry whose dispatcher's `isStale` dropped it. */
@@ -19,6 +24,11 @@ export interface YieldQueueOptions {
 	isStreaming: () => boolean;
 	injectStreaming?(msg: AgentMessage): void;
 	injectIdle(messages: AgentMessage[]): Promise<void>;
+	/**
+	 * Keeps in context, without a turn, the receiptless deliveries of an idle turn that could not start
+	 * for another reason than a busy agent. Without it they are dropped.
+	 */
+	recordWithoutTurn?(messages: AgentMessage[]): void;
 	scheduleIdleFlush(run: () => Promise<void>): void;
 }
 
@@ -46,12 +56,23 @@ interface Settlement {
 	discard(error: Error): void;
 }
 
+interface EntrySettlement extends Settlement {
+	/** Unhooks the entries without settling them; undefined once they have settled. */
+	take(): StoredEntry[] | undefined;
+}
+
 /**
  * Messages {@link YieldQueue.takeIdle} built for a turn about to start. The agent loop settles
- * their entries as it commits the messages; `commit` and `discard` settle them when no loop does.
+ * their entries as it commits the messages; `commit`, `discard` and `takeReceiptless` settle them
+ * when no loop does.
  */
 export interface IdleDelivery extends Settlement {
 	readonly messages: AgentMessage[];
+	/**
+	 * Settles the entries of a turn that could not start: rejects those with a receipt, whose senders
+	 * resend them, and returns the others rebuilt for the caller to record.
+	 */
+	takeReceiptless(error: Error): AgentMessage[];
 }
 
 export class YieldQueue {
@@ -155,7 +176,15 @@ export class YieldQueue {
 				await this.#options.injectIdle(delivery.messages);
 				delivery.commit();
 			} catch (error) {
-				delivery.discard(toError(error));
+				const failure = toError(error);
+				const recordWithoutTurn = this.#options.recordWithoutTurn;
+				// A busy agent is streaming a turn of its own: a record now would land inside that turn.
+				if (error instanceof AgentBusyError || !recordWithoutTurn) {
+					delivery.discard(failure);
+				} else {
+					const unsent = delivery.takeReceiptless(failure);
+					if (unsent.length > 0) recordWithoutTurn(unsent);
+				}
 				logger.warn("Yield queue idle dispatch failed", { error: errorMessage(error) });
 			}
 			return;
@@ -184,7 +213,7 @@ export class YieldQueue {
 	 */
 	takeIdle(): IdleDelivery {
 		const messages: AgentMessage[] = [];
-		const settlements: Settlement[] = [];
+		const taken: { kind: string; dispatcher: StoredDispatcher; settlement: EntrySettlement }[] = [];
 		for (const [kind, dispatcher] of this.#dispatchers) {
 			if (dispatcher.skipIdleFlush) continue;
 			const entries = this.#drain(kind);
@@ -192,15 +221,30 @@ export class YieldQueue {
 			const built = this.#build(kind, dispatcher, entries);
 			if (!built) continue;
 			messages.push(built.message);
-			settlements.push(this.#attachEntrySettlement(built));
+			taken.push({ kind, dispatcher, settlement: this.#attachEntrySettlement(built) });
 		}
 		return {
 			messages,
 			commit: () => {
-				for (const settlement of settlements) settlement.commit();
+				for (const { settlement } of taken) settlement.commit();
 			},
 			discard: error => {
-				for (const settlement of settlements) settlement.discard(error);
+				for (const { settlement } of taken) settlement.discard(error);
+			},
+			takeReceiptless: error => {
+				const unsent: AgentMessage[] = [];
+				for (const { kind, dispatcher, settlement } of taken) {
+					const receiptless: StoredEntry[] = [];
+					for (const entry of settlement.take() ?? []) {
+						if (entry.reject) entry.reject(error);
+						else receiptless.push(entry);
+					}
+					if (receiptless.length === 0) continue;
+					// Rebuilt without the receipted entries; a source that went stale since is dropped.
+					const rebuilt = this.#build(kind, dispatcher, receiptless);
+					if (rebuilt) unsent.push(rebuilt.message);
+				}
+				return unsent;
 			},
 		};
 	}
@@ -305,7 +349,7 @@ export class YieldQueue {
 		}
 	}
 
-	#attachEntrySettlement(built: BuiltMessage): Settlement {
+	#attachEntrySettlement(built: BuiltMessage): EntrySettlement {
 		const { message } = built;
 		// The message stays in the agent's context for the session's life, and an idle flush holds
 		// `built` until the whole turn its injection started has ended. Once the message settles, the
@@ -323,7 +367,7 @@ export class YieldQueue {
 			Reflect.deleteProperty(message, ASIDE_MESSAGE_DISCARD);
 			return entries;
 		};
-		const settlement: Settlement = {
+		const settlement: EntrySettlement = {
 			commit: () => {
 				const entries = settle();
 				if (entries) this.#resolveEntries(entries);
@@ -332,6 +376,7 @@ export class YieldQueue {
 				const entries = settle();
 				if (entries) this.#rejectEntries(entries, error);
 			},
+			take: settle,
 		};
 		Object.defineProperties(message, {
 			[ASIDE_MESSAGE_COMMIT]: { configurable: true, value: settlement.commit },
