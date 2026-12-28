@@ -338,6 +338,16 @@ export interface ModelControlsHost {
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 }
 
+/** What the first `chillax` found on a model. */
+interface LoweredEffort {
+	/** The model's {@link SessionEfforts} entry then, or when plan mode last began. */
+	own: ConfiguredThinkingLevel | undefined;
+	/** Whether the model still runs at what `chillax` left: false once an entry, an extension or an agent set a level. */
+	held: boolean;
+	/** {@link held} when plan mode last began, for the return from it. */
+	heldBeforePlan: boolean;
+}
+
 /** Thinking state a failed session switch rolls back to. */
 export interface ThinkingSnapshot {
 	level: ThinkingLevel | undefined;
@@ -348,7 +358,7 @@ export interface ThinkingSnapshot {
 	chillaxCeiling: Effort | undefined;
 	userLevel: ConfiguredThinkingLevel | undefined;
 	sessionEfforts: SessionEfforts;
-	loweredSincePlan: ReadonlyMap<string, ConfiguredThinkingLevel | undefined>;
+	loweredEfforts: ReadonlyMap<string, LoweredEffort>;
 }
 
 /** Owns model selection, thinking effort, role cycling, and service tiers. */
@@ -381,8 +391,8 @@ export class ModelControls {
 	#recordedUserLevel: ConfiguredThinkingLevel | undefined;
 	/** Replaced, never mutated, so mirrors can compare it. */
 	#sessionEfforts: SessionEfforts = {};
-	/** The {@link #sessionEfforts} entries `chillax` lowered since plan mode last began, as they were. Replaced, never mutated. */
-	#loweredSincePlan: ReadonlyMap<string, ConfiguredThinkingLevel | undefined> = new Map();
+	/** The models `chillax` was said on since their last pick, by {@link #sessionEfforts} key. Replaced, never mutated. */
+	#loweredEfforts: ReadonlyMap<string, LoweredEffort> = new Map();
 	#serviceTierByFamily: ServiceTierByFamily;
 	/** Families whose latest turn ran without its tier because the serving account does not offer it. */
 	#withheldTierFamilies = new Set<ServiceTierFamily>();
@@ -499,7 +509,7 @@ export class ModelControls {
 
 	/** Drops the choices of the transcript this session left; `launch` is the user's launch choice, where it still counts. */
 	resetSessionEfforts(launch?: LaunchChoice): void {
-		this.#loweredSincePlan = new Map();
+		this.#loweredEfforts = new Map();
 		this.#sessionEfforts =
 			launch?.primary === undefined ? {} : { [`${MISSING_PRIMARY}${launch.primary}`]: launch.level };
 		if (launch?.startingModel) this.#noteChoice(launch.level);
@@ -513,10 +523,10 @@ export class ModelControls {
 		const model = this.#model;
 		if (level === undefined || level === ThinkingLevel.Inherit) return undefined;
 		const key = model ? formatModelStringWithRouting(model) : NO_MODEL;
-		if (this.#loweredSincePlan.has(key)) {
-			const lowered = new Map(this.#loweredSincePlan);
+		if (this.#loweredEfforts.has(key)) {
+			const lowered = new Map(this.#loweredEfforts);
 			lowered.delete(key);
-			this.#loweredSincePlan = lowered;
+			this.#loweredEfforts = lowered;
 		}
 		this.#setSessionEffort(key, level);
 		return model && key;
@@ -531,30 +541,47 @@ export class ModelControls {
 	/**
 	 * Lowers the user's choice for the active model to `floor` for switches back in this session; later sessions keep
 	 * the choice. Where the request was not what `model` `ranAt` by itself, its own choice counts, and `auto` or off
-	 * stays: on a retry fallback, a prewalk target, or a role or scope entry that names `auto` or off.
+	 * stays: on a retry fallback, a prewalk target, or a role or scope entry that names `auto` or off. Said again while
+	 * the model runs at the `floor` the first one left, it changes nothing: that level tells nothing about the choice.
 	 */
 	#noteLowered(model: Model, floor: Effort, ranAt: ConfiguredThinkingLevel | undefined): void {
+		const key = formatModelStringWithRouting(model);
+		const first = this.#loweredEfforts.get(key);
+		if (first?.held && ranAt === floor) return;
+		this.#loweredEfforts = new Map(this.#loweredEfforts).set(key, {
+			own: first ? first.own : this.#sessionEfforts[key],
+			held: true,
+			heldBeforePlan: first?.heldBeforePlan ?? false,
+		});
 		const ownCounts = ranAt === AUTO_THINKING || ranAt === ThinkingLevel.Off || this.#host.runsForAnotherModel();
 		const chosen = ownCounts ? this.rememberedLevel(model) : undefined;
 		const level = loweredThinkingLevel(chosen ?? this.#requestedLevel, floor);
-		if (toReasoningEffort(concreteThinkingLevel(level)) === undefined) return;
-		const key = formatModelStringWithRouting(model);
-		const own = this.#sessionEfforts[key];
-		if (own === level) return;
-		// The first one is the choice to return to: a second "chillax" finds the level the first one left.
-		if (!this.#loweredSincePlan.has(key)) this.#loweredSincePlan = new Map(this.#loweredSincePlan).set(key, own);
-		this.#setSessionEffort(key, level);
+		if (toReasoningEffort(concreteThinkingLevel(level)) !== undefined) this.#setSessionEffort(key, level);
 	}
 
 	/** Plan mode captured the selection it returns to; `chillax` from here on ends with {@link restorePrePlanEffort}. */
 	beginPlanEfforts(): void {
-		this.#loweredSincePlan = new Map();
+		const lowered = new Map<string, LoweredEffort>();
+		for (const [key, { held }] of this.#loweredEfforts) {
+			lowered.set(key, { own: this.#sessionEfforts[key], held, heldBeforePlan: held });
+		}
+		this.#loweredEfforts = lowered;
 	}
 
 	/** Leaving plan mode returns to `model`: gives it back the choice `chillax` lowered while planning. */
 	restorePrePlanEffort(model: Model): void {
 		const key = formatModelStringWithRouting(model);
-		if (this.#loweredSincePlan.has(key)) this.#setSessionEffort(key, this.#loweredSincePlan.get(key));
+		const lowered = this.#loweredEfforts.get(key);
+		if (!lowered) return;
+		this.#loweredEfforts = new Map(this.#loweredEfforts).set(key, { ...lowered, held: lowered.heldBeforePlan });
+		this.#setSessionEffort(key, lowered.own);
+	}
+
+	/** Something other than a pick or a return sets the active model's level: the next `chillax` decides anew. */
+	#releaseLowered(): void {
+		const key = this.#model && formatModelStringWithRouting(this.#model);
+		const lowered = key && this.#loweredEfforts.get(key);
+		if (lowered) this.#loweredEfforts = new Map(this.#loweredEfforts).set(key, { ...lowered, held: false });
 	}
 
 	/** Makes `model` the active one; a session's first model takes over the level chosen before it. */
@@ -663,7 +690,7 @@ export class ModelControls {
 			chillaxCeiling: this.#chillaxCeiling,
 			userLevel: this.#userLevel,
 			sessionEfforts: this.#sessionEfforts,
-			loweredSincePlan: this.#loweredSincePlan,
+			loweredEfforts: this.#loweredEfforts,
 		};
 	}
 
@@ -677,7 +704,7 @@ export class ModelControls {
 		this.#recordedRequest = snapshot.requested;
 		this.#recordedUserLevel = snapshot.userLevel;
 		this.#sessionEfforts = snapshot.sessionEfforts;
-		this.#loweredSincePlan = snapshot.loweredSincePlan;
+		this.#loweredEfforts = snapshot.loweredEfforts;
 		this.#chillaxCeiling = snapshot.chillaxCeiling;
 		this.#userLevel = snapshot.userLevel;
 		this.#applyThinkingLevelToAgent(snapshot.level);
@@ -1115,10 +1142,11 @@ export class ModelControls {
 	setThinkingLevel(
 		level: ConfiguredThinkingLevel | undefined,
 		persist: boolean = false,
-		requested: ConfiguredThinkingLevel | undefined = level,
+		requested?: ConfiguredThinkingLevel,
 	): void {
+		if (requested === undefined) this.#releaseLowered();
 		if (level !== undefined) this.#userLevel = level;
-		this.#setLevel(level, requested, { persist });
+		this.#setLevel(level, requested ?? level, { persist });
 	}
 
 	/**
@@ -1130,6 +1158,7 @@ export class ModelControls {
 		level: ConfiguredThinkingLevel | undefined,
 		requested?: ConfiguredThinkingLevel,
 	): void {
+		if (requested === undefined) this.#releaseLowered();
 		const model = this.#model;
 		const ceiling = this.thinkingLevelCeilingFor(model);
 		const own = automaticThinkingLevel(model, level);
@@ -1144,6 +1173,7 @@ export class ModelControls {
 
 	/** A role or scope entry sets only what runs here, not the request made for later switches. */
 	applyEntryThinkingLevel(level: ConfiguredThinkingLevel): void {
+		this.#releaseLowered();
 		this.#setLevel(this.#withinUserCeiling(level), this.#requestedLevel);
 	}
 
