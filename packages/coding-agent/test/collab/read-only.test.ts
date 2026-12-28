@@ -83,7 +83,7 @@ describe("collab read-only links", () => {
 		const guest = await joinRawGuest(host.link, { name: "writer" });
 		expect((await guest.expect("welcome")).readOnly).toBeUndefined();
 		guest.send({ t: "prompt", text: "real prompt" });
-		expect(await prompted.promise).toEqual({ from: "writer" });
+		expect(await prompted.promise).toEqual({ from: "writer", typedRequest: true });
 		expect(prompts).toHaveLength(1);
 		expect(host.participants.find(p => p.name === "writer")?.readOnly).toBeUndefined();
 	});

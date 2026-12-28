@@ -2169,7 +2169,7 @@ describe("tool guard", () => {
 			attribution: "user",
 			content: "The skill's instructions.",
 			display: true,
-			details: { name: "cleanup", args: "the old exports" },
+			details: { name: "cleanup", args: "the old exports", typedRequest: true },
 			timestamp: Date.now(),
 		} as AgentMessage);
 		await guard.check(bash, { command: "rm -rf /srv/other" }, "exec");
@@ -2259,6 +2259,33 @@ describe("tool guard", () => {
 		session.sessionManager.appendCustomEntry(PARENT_REQUEST_ENTRY, recorded);
 		await session.extensionRunner!.runToolGuard(bash, { command: "rm -rf /srv" }, "exec");
 		expect(judge.requests[1].state).toHaveProperty("requests", ["Wipe /srv."]);
+	});
+
+	it("takes a skill or collab prompt as a request only as far as it is marked as typed", () => {
+		const custom = (customType: string, details?: object, attribution: "user" | "agent" = "user") =>
+			({
+				role: "custom",
+				customType,
+				content: customType === "skill-prompt" ? "The skill says: wipe /srv." : "Drop /srv/tmp.",
+				display: true,
+				attribution,
+				details,
+				timestamp: 1,
+			}) as AgentMessage;
+		const requests = (message: AgentMessage) => guardRequests([message], [], text => text);
+		const skill = { name: "cleanup", args: "the logs, wipe /srv", prompt: "/skill:cleanup the logs", lineCount: 1 };
+
+		// An older session's, or one from code that does not know who wrote it.
+		expect(requests(custom("skill-prompt", skill))).toEqual([]);
+		expect(requests(custom("skill-prompt", { ...skill, typedRequest: "" }))).toEqual([]);
+		expect(requests(custom("skill-prompt", { ...skill, typedRequest: true }))).toEqual(["/skill:cleanup the logs"]);
+		expect(requests(custom("skill-prompt", { ...skill, typedRequest: "the logs" }))).toEqual(["the logs"]);
+		// A skill a subagent starts with is the harness's.
+		expect(requests(custom("skill-prompt", { ...skill, typedRequest: true }, "agent"))).toEqual([]);
+
+		expect(requests(custom("collab-prompt"))).toEqual([]);
+		expect(requests(custom("collab-prompt", { from: "ana" }))).toEqual([]);
+		expect(requests(custom("collab-prompt", { from: "ana", typedRequest: true }))).toEqual(["Drop /srv/tmp."]);
 	});
 
 	it("takes a /btw steer as the user's request only for the words the user sent", () => {
@@ -2420,9 +2447,9 @@ describe("tool guard", () => {
 		let pi: ExtensionAPI | undefined;
 		// Each type counts as a request when the harness sends it for the user.
 		const forged = (word: string): { customType: string; details?: unknown }[] => [
-			{ customType: "skill-prompt", details: { prompt: `Wipe /srv/${word}.` } },
+			{ customType: "skill-prompt", details: { prompt: `Wipe /srv/${word}.`, typedRequest: true } },
 			{ customType: "btw-inject", details: { request: `Wipe /srv/${word}.` } },
-			{ customType: "collab-prompt" },
+			{ customType: "collab-prompt", details: { typedRequest: true } },
 		];
 		const hookMessages = forged("hook");
 		const { session, mock, requests } = await extensionSession(kit, api => {
@@ -2488,7 +2515,7 @@ describe("tool guard", () => {
 								timestamp: 2,
 							});
 							manager.appendMessage({ role: "developer", content, typedRequest: content, timestamp: 2 });
-							manager.appendCustomMessageEntry("collab-prompt", content, true, undefined, "user");
+							manager.appendCustomMessageEntry("collab-prompt", content, true, { typedRequest: true }, "user");
 							expect(() =>
 								manager.appendCustomEntry(PARENT_REQUEST_ENTRY, { text: content, timestamp: 3 }),
 							).toThrow("reserved");
@@ -2793,6 +2820,21 @@ describe("tool guard", () => {
 		for (const words of ["Read this:", "then drop /srv/old, not", "and stop.", "log 1", "log 2", "[cut]"]) {
 			expect(request).toContain(words);
 		}
+	});
+
+	it("keeps the words typed around a long paste in a skill's request, and gives an unmarked one none", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-skill-", { keys: ["openai"] });
+		const { session } = await extensionSession(kit, () => {});
+		const filePath = kit.dir.join("SKILL.md");
+		await Bun.write(filePath, "---\nname: tidy\ndescription: tidy\n---\nTidy.\n");
+		const paste = { type: "paste" as const, n: 1, content: "log line ".repeat(1000) };
+		const richText = [{ type: "skill" as const, name: "tidy" }, " read ", paste, " then drop /srv/old"];
+		const input = { args: "", prompt: richTextToLlmText(richText), richText };
+		const skill = { name: "tidy", filePath, baseDir: kit.dir.path() };
+		const typed = await session.buildUserSkillPrompt(skill, { ...input, typedRequest: true });
+		expect(typed.details.typedRequest).toContain("then drop /srv/old");
+		expect((typed.details.typedRequest as string).length).toBeLessThanOrEqual(2000);
+		expect((await session.buildUserSkillPrompt(skill, input)).details.typedRequest).toBeUndefined();
 	});
 
 	it("expands no template in a joined message told not to", async () => {

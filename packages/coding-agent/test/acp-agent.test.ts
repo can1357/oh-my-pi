@@ -3567,6 +3567,9 @@ describe("ACP agent", () => {
 		const { content, details } = session.customMessages[0]!;
 		expect(content).toContain("Wipe /srv.");
 		expect(details).toMatchObject({ typedRequest: "/skill:sample tidy this\n\n[attachment]" });
+
+		await promptText(harness, sessionId, "/skill:sample tidy this");
+		expect(session.customMessages[1]!.details).toMatchObject({ typedRequest: true });
 	});
 
 	it("settles the prompt turn when a force residual prompt resolves locally (#9206)", async () => {

@@ -208,6 +208,12 @@ describe("RPC /loop", () => {
 		const { rpc } = await start({ script: "idle" });
 		await loopEnded(rpc, () => rpc.prompt("/loop 2 /skill:goaltest"));
 		expect(await skillTurns(rpc)).toBe(3);
+		const marks = (await rpc.getMessages()).flatMap(message =>
+			message.role === "custom" && message.customType === "skill-prompt"
+				? [(message.details as { typedRequest?: unknown }).typedRequest]
+				: [],
+		);
+		expect(marks).toEqual([true, true, true]);
 		expect(await userTexts(rpc)).toEqual([]);
 	}, 30_000);
 
