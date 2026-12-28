@@ -20,7 +20,6 @@ export declare const ICONS: {
    readonly "key": string;
    readonly "layers": string;
    readonly "menu": string;
-   readonly "message": string;
    readonly "moon": string;
    readonly "note": string;
    readonly "refresh": string;
