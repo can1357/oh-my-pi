@@ -89,7 +89,12 @@ import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
-import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
+import {
+	isEmptySession,
+	listNewestSessions,
+	listProjectActivity,
+	type SessionInfo as StoredSessionInfo,
+} from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
@@ -1793,42 +1798,13 @@ export class AcpAgent implements Agent {
 			case SPEECH_MODELS_LIST_METHOD:
 				return buildAcpSpeechModelsCatalog();
 			case "_omp/sessions/listAll": {
-				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(5000, params.limit as number)) : 1000;
-				const sessions = await SessionManager.listAll();
-				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
-				return {
-					sessions: sorted.map(s => this.#toSessionInfo(s)),
-					total: sessions.length,
-				};
+				const limit =
+					typeof params.limit === "number" ? Math.trunc(Math.max(1, Math.min(5000, params.limit))) : 1000;
+				const { sessions, total } = await listNewestSessions(limit);
+				return { sessions: sessions.map(s => this.#toSessionInfo(s)), total };
 			}
-			case "_omp/projects/list": {
-				const sessions = await SessionManager.listAll();
-				const buckets = new Map<
-					string,
-					{ cwd: string; sessionCount: number; lastActivityAt: number; lastTitle: string }
-				>();
-				for (const s of sessions) {
-					if (!s.cwd) continue;
-					const ts = s.modified.getTime();
-					const existing = buckets.get(s.cwd);
-					if (existing) {
-						existing.sessionCount += 1;
-						if (ts > existing.lastActivityAt) {
-							existing.lastActivityAt = ts;
-							existing.lastTitle = s.title ?? "";
-						}
-					} else {
-						buckets.set(s.cwd, {
-							cwd: s.cwd,
-							sessionCount: 1,
-							lastActivityAt: ts,
-							lastTitle: s.title ?? "",
-						});
-					}
-				}
-				const projects = Array.from(buckets.values()).sort((a, b) => b.lastActivityAt - a.lastActivityAt);
-				return { projects, totalSessions: sessions.length };
-			}
+			case "_omp/projects/list":
+				return await listProjectActivity();
 			case "_omp/chats/byCwd": {
 				const cwd = typeof params.cwd === "string" ? (params.cwd as string) : undefined;
 				if (!cwd) throw new Error("cwd required");

@@ -15,6 +15,7 @@
 
 - Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
+- ACP `_omp/sessions/listAll` and `_omp/projects/list` no longer read every saved session to list the newest ones or the projects. The project counts, and the total once the limit is reached, now count session files
 
 ### Fixed
 
