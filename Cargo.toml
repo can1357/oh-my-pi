@@ -278,18 +278,18 @@ omp-web = { path = "crates/web" }
 
 # Tern's headless libraries. Keep their source identical so Cargo shares one
 # checkout and one set of types across the document and terminal adapters.
-stencil-clipboard = { git = "https://github.com/stencil-hq/tern", rev = "d9a2b3fab3667e2d4f622729142d8508d510423a" }
-stencil-diff = { git = "https://github.com/stencil-hq/tern", rev = "d9a2b3fab3667e2d4f622729142d8508d510423a" }
-stencil-encoding = { git = "https://github.com/stencil-hq/tern", rev = "d9a2b3fab3667e2d4f622729142d8508d510423a" }
-stencil-hash = { git = "https://github.com/stencil-hq/tern", rev = "d9a2b3fab3667e2d4f622729142d8508d510423a" }
-stencil-hpatch = { git = "https://github.com/stencil-hq/tern", rev = "d9a2b3fab3667e2d4f622729142d8508d510423a" }
-stencil-image = { git = "https://github.com/stencil-hq/tern", rev = "d9a2b3fab3667e2d4f622729142d8508d510423a" }
-stencil-path = { git = "https://github.com/stencil-hq/tern", rev = "d9a2b3fab3667e2d4f622729142d8508d510423a" }
-stencil-pdf = { git = "https://github.com/stencil-hq/tern", rev = "d9a2b3fab3667e2d4f622729142d8508d510423a" }
-stencil-raster = { git = "https://github.com/stencil-hq/tern", rev = "d9a2b3fab3667e2d4f622729142d8508d510423a" }
-stencil-sixel = { git = "https://github.com/stencil-hq/tern", rev = "d9a2b3fab3667e2d4f622729142d8508d510423a" }
-stencil-svg = { git = "https://github.com/stencil-hq/tern", rev = "d9a2b3fab3667e2d4f622729142d8508d510423a" }
-stencil-syntax = { git = "https://github.com/stencil-hq/tern", rev = "d9a2b3fab3667e2d4f622729142d8508d510423a" }
+stencil-clipboard = { git = "https://github.com/stencil-hq/tern", branch = "main" }
+stencil-diff = { git = "https://github.com/stencil-hq/tern", branch = "main" }
+stencil-encoding = { git = "https://github.com/stencil-hq/tern", branch = "main" }
+stencil-hash = { git = "https://github.com/stencil-hq/tern", branch = "main" }
+stencil-hpatch = { git = "https://github.com/stencil-hq/tern", branch = "main" }
+stencil-image = { git = "https://github.com/stencil-hq/tern", branch = "main" }
+stencil-path = { git = "https://github.com/stencil-hq/tern", branch = "main" }
+stencil-pdf = { git = "https://github.com/stencil-hq/tern", branch = "main" }
+stencil-raster = { git = "https://github.com/stencil-hq/tern", branch = "main" }
+stencil-sixel = { git = "https://github.com/stencil-hq/tern", branch = "main" }
+stencil-svg = { git = "https://github.com/stencil-hq/tern", branch = "main" }
+stencil-syntax = { git = "https://github.com/stencil-hq/tern", branch = "main" }
 
 # Third-party crates of omp's shell engine (`crates/shell/src/bash`),
 # at the versions of the workspace it came from.

@@ -1470,29 +1470,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cssparser"
-version = "0.38.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11119743ad110e8c1bdccd930d7f5c30c99e5fc76a7b63ec9807e84eef0c5f59"
-dependencies = [
- "cssparser-macros",
- "dtoa-short",
- "itoa",
- "phf",
- "smallvec",
-]
-
-[[package]]
-name = "cssparser-macros"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
-dependencies = [
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "ctor"
 version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1877,21 +1854,6 @@ checksum = "ecc8e1361066d91f5ffccff060a3c3be9c3ecde15be2959c1937595f7a82a9f8"
 dependencies = [
  "libc",
  "linux-raw-sys 0.9.4",
-]
-
-[[package]]
-name = "dtoa"
-version = "1.0.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c3cf4824e2d5f025c7b531afcb2325364084a16806f6d47fbc1f5fbd9960590"
-
-[[package]]
-name = "dtoa-short"
-version = "0.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd1511a7b6a56299bd043a9c167a6d2bfb37bf84a6dfceaba651168adfb43c87"
-dependencies = [
- "dtoa",
 ]
 
 [[package]]
@@ -8015,12 +7977,12 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "stencil-cfg"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 
 [[package]]
 name = "stencil-clipboard"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "flume",
  "libc",
@@ -8044,19 +8006,17 @@ dependencies = [
 [[package]]
 name = "stencil-color"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "bytemuck",
- "cssparser",
  "stencil-math",
 ]
 
 [[package]]
 name = "stencil-css"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
- "cssparser",
  "parking_lot",
  "servo_arc",
  "smallvec",
@@ -8066,12 +8026,13 @@ dependencies = [
  "stencil-path",
  "thiserror 2.0.21",
  "tracing",
+ "xutf",
 ]
 
 [[package]]
 name = "stencil-diff"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "stencil-hash",
  "tracing",
@@ -8081,7 +8042,7 @@ dependencies = [
 [[package]]
 name = "stencil-encoding"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "base64 0.23.1",
  "base64-simd",
@@ -8092,7 +8053,7 @@ dependencies = [
 [[package]]
 name = "stencil-filetype"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "memchr",
  "serde",
@@ -8104,12 +8065,12 @@ dependencies = [
 [[package]]
 name = "stencil-fonts-geist"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 
 [[package]]
 name = "stencil-hash"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "foldhash 0.2.0",
  "xxhash-rust",
@@ -8118,7 +8079,7 @@ dependencies = [
 [[package]]
 name = "stencil-hpatch"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "ruzstd",
  "stencil-i18n",
@@ -8128,7 +8089,7 @@ dependencies = [
 [[package]]
 name = "stencil-i18n"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "parking_lot",
  "stencil-hash",
@@ -8140,7 +8101,7 @@ dependencies = [
 [[package]]
 name = "stencil-i18n-macros"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "stencil-hash",
 ]
@@ -8148,7 +8109,7 @@ dependencies = [
 [[package]]
 name = "stencil-image"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "bytemuck",
  "gif",
@@ -8176,7 +8137,7 @@ dependencies = [
 [[package]]
 name = "stencil-math"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "bytemuck",
 ]
@@ -8184,7 +8145,7 @@ dependencies = [
 [[package]]
 name = "stencil-media"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "parking_lot",
  "stencil-color",
@@ -8200,7 +8161,7 @@ dependencies = [
 [[package]]
 name = "stencil-path"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "stencil-math",
  "tiny-skia-path",
@@ -8209,7 +8170,7 @@ dependencies = [
 [[package]]
 name = "stencil-pdf"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -8234,7 +8195,7 @@ dependencies = [
 [[package]]
 name = "stencil-raster"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "bytemuck",
  "stencil-color",
@@ -8253,7 +8214,7 @@ dependencies = [
 [[package]]
 name = "stencil-sixel"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "bytemuck",
  "image",
@@ -8266,7 +8227,7 @@ dependencies = [
 [[package]]
 name = "stencil-svg"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "bytemuck",
  "flate2",
@@ -8288,7 +8249,7 @@ dependencies = [
 [[package]]
 name = "stencil-syntax"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "syntect",
  "two-face",
@@ -8297,7 +8258,7 @@ dependencies = [
 [[package]]
 name = "stencil-text"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "block2",
  "fontconfig-parser",
@@ -8336,7 +8297,7 @@ dependencies = [
 [[package]]
 name = "stencil-thread"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "flume",
  "libc",
@@ -8350,7 +8311,7 @@ dependencies = [
 [[package]]
 name = "stencil-xml"
 version = "0.1.0"
-source = "git+https://github.com/stencil-hq/tern?rev=d9a2b3fab3667e2d4f622729142d8508d510423a#d9a2b3fab3667e2d4f622729142d8508d510423a"
+source = "git+https://github.com/stencil-hq/tern?branch=main#13af02eae3032e7a8e4fc8a018760a189957ecbb"
 dependencies = [
  "stencil-hash",
  "thiserror 2.0.21",
