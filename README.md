@@ -372,7 +372,7 @@ Anthropic `oauth` · OpenAI · OpenAI Codex `oauth` · Google Gemini · Google V
 
 Subscription-routed. `/login` attaches the session.
 
-Cursor `oauth` · GitHub Copilot `oauth` · GitLab Duo · Devin `oauth` · Kiro `oauth` · Kimi Code `plan` · Moonshot · MiniMax Coding Plan `plan` · MiniMax Coding Plan CN `plan` · Alibaba Coding Plan `plan` · Qwen Portal `oauth` · Z.AI / GLM Coding Plan `plan` · Zhipu Coding Plan `plan` · Xiaomi MiMo · Qianfan · Umans `plan` · NanoGPT · Novita · Venice · Kilo · ZenMux · OpenCode Go · OpenCode Zen
+Cursor `oauth` · GitHub Copilot `oauth` · GitLab Duo · Devin `oauth` · Kiro `oauth` · Kimi Code `plan` · Moonshot · MiniMax Coding Plan `plan` · MiniMax Coding Plan CN `plan` · Alibaba Coding Plan `plan` · Qwen Portal `oauth` · Z.AI / GLM Coding Plan `plan` · Zhipu Coding Plan `plan` · StepFun Step Plan `plan` · StepFun Step Plan CN `plan` · Xiaomi MiMo · Qianfan · Umans `plan` · NanoGPT · Novita · Venice · Kilo · ZenMux · OpenCode Go · OpenCode Zen
 
 ### Run it yourself
 
@@ -623,6 +623,8 @@ mcp:
 ```
 
 Use `--no-extensions` to skip ambient extension discovery; or use `--trusted-extension /absolute/path/to/file.ts` for an exact extension allowlist. `--no-tools` disables built-in tools, but project tool modules remain a separate discovery surface. These flags narrow inputs without changing the repository-trust model.
+
+To work on code you do not trust, such as a stranger's pull request, start omp from a directory you control and point it at the checkout: `omp --cwd /path/to/checkout --untrusted-project`. omp then ignores every project input listed above, including context files and `SYSTEM.md`, and turns LSP off; your user-level configuration still applies. Start it elsewhere because Bun and omp read `.env` and `bunfig.toml` from the launch directory before any flag is parsed. Relative paths in `--config`, `--extension` and your user-level configuration resolve against the agent directory (`~/.omp/agent`) instead of the project, so pass absolute ones. The flag does not sandbox the agent: commands it runs, such as the project's tests, still execute the project's code.
 
 ---
 
