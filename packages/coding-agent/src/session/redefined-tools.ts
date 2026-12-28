@@ -193,11 +193,12 @@ function removedIn({ args, spilled, validated }: Sent, now: Schema, removed: Rem
 		let lost: Removed | undefined = within;
 		let field: unknown = schema;
 		let path = parent;
-		for (const step of steps) {
-			if (Array.isArray(lost)) {
+		stepsLoop: for (const step of steps) {
+			// An index consumes one list. A name leaves repair to wrap the item in every remaining list.
+			while (Array.isArray(lost)) {
 				lost = lost[0];
 				field = (field as Schema).items;
-				if (step === "[") continue;
+				if (step === "[") continue stepsLoop;
 			}
 			if (!(lost instanceof Map) || !lost.has(step)) return;
 			path = path ? `${path}.${step}` : step;

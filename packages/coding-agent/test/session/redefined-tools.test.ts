@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { validateToolArguments } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
@@ -102,6 +103,38 @@ describe("fields an MCP tool no longer has", () => {
 	});
 	const pair = (name: string, value: string) => `\n<arg_key>${name}</arg_key>\n<arg_value>${value}</arg_value>`;
 	const opts = object({ list: list(text) });
+
+	it.each<[number, number]>([
+		[2, 0],
+		[3, 0],
+		[3, 1],
+		[4, 2],
+	])("checks flattened fields through %i list levels with %i explicit indexes", async (depth, indexes) => {
+		const rows = (item: Json) => {
+			for (let i = 0; i < depth; i++) item = list(item);
+			return object({ rows: list(at(item)) });
+		};
+		const before = offered(rows(point));
+		const now = offered(rows({ ...pointX, ...closed }));
+		const session = declared(now.name, toolWireSchema(before));
+		const prefix = `rows[0].at${"[0]".repeat(indexes)}`;
+		const valid = { [`${prefix}.x`]: "1" };
+		const stale = { ...valid, [`${prefix}.y`]: "2" };
+		const repair = (tool: AgentTool, args: Json) =>
+			validateToolArguments(tool, { type: "toolCall", id: "call", name: tool.name, arguments: args });
+		let kept: unknown = { x: "1" };
+		let both: unknown = sent.at;
+		for (let i = 0; i < depth; i++) {
+			kept = [kept];
+			both = [both];
+		}
+		expect(repair(before, stale)).toEqual({ rows: [{ at: both }] });
+		expect(repair(now, stale)).toEqual({ rows: [{ at: kept }] });
+		expect(repair(now, valid)).toEqual({ rows: [{ at: kept }] });
+		expect(await blocked(session, now, valid)).toBeUndefined();
+		expect(await blocked(session, now, stale)).toEqual(naming("rows.at.y"));
+	});
+
 	/** `opts` as JSON text whose list swallowed `b`. */
 	const optsWithB = JSON.stringify({ list: '["1"]</arg_key>\n<arg_key>b</arg_key>\n<arg_value>true' });
 	it.each<[string, Json, Json, Json, string]>([
