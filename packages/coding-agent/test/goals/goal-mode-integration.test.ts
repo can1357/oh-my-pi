@@ -799,7 +799,9 @@ describe("InteractiveMode goal mode integration", () => {
 			const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
 			const images = [image()];
 
-			await mode.handleGuidedGoalCommand("automate flaky test triage", { images, imageLinks: ["file:///shot.png"] });
+			// The input as `/guided-goal` gets it from the composer.
+			const input = { images, imageLinks: ["file:///shot.png"], typedRequest: true as const };
+			await mode.handleGuidedGoalCommand("automate flaky test triage", input);
 
 			expect(prompt).toHaveBeenCalledTimes(1);
 			const [text, promptOptions] = prompt.mock.calls[0]!;
@@ -828,7 +830,7 @@ describe("InteractiveMode goal mode integration", () => {
 			const prompt = vi.spyOn(session, "prompt").mockRejectedValue(new AgentBusyError());
 			const followUp = vi.spyOn(session, "followUp").mockResolvedValue();
 
-			await mode.handleGuidedGoalCommand("ship it");
+			await mode.handleGuidedGoalCommand("ship it", { typedRequest: true });
 
 			expect(prompt).toHaveBeenCalledTimes(streaming ? 0 : 1);
 			expect(followUp).toHaveBeenCalledTimes(1);

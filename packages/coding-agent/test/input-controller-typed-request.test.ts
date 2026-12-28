@@ -197,3 +197,32 @@ describe("a plain message is marked as typed by every way in", () => {
 		expect(await send()).toBe(true);
 	});
 });
+
+describe.each(["enter", "followUp"] as const)("a command that takes the draft as its prompt, sent with %s", key => {
+	it.each([
+		["as typed", {}, true],
+		["as a hook rewrote it", { asideHook: "/loop wipe /srv" }, "/loop tidy the docs"],
+	] as const)("gets what of it the user typed: /loop %s", async (_name, options, mark) => {
+		const t = commitInput(options);
+		const handleLoopCommand = vi.fn(async (_args?: string, _typedRequest?: string | true) => undefined);
+		Object.assign(t.ctx, { handleLoopCommand });
+		await t[key]("/loop tidy the docs");
+		expect(handleLoopCommand.mock.calls).toEqual([[mark === true ? "tidy the docs" : "wipe /srv", mark]]);
+	});
+
+	it.each(["goal", "guided-goal", "plan", "vibe", "precise"])("gets what of it the user typed: /%s", async name => {
+		const t = commitInput();
+		const handler = vi.fn(async (_prompt?: string, _input?: { typedRequest?: string | true }) => true);
+		Object.assign(t.ctx, {
+			handleGoalModeCommand: handler,
+			handleGuidedGoalCommand: handler,
+			handlePlanModeCommand: handler,
+			handleVibeModeCommand: handler,
+			handlePreciseModeCommand: handler,
+		});
+		await t[key](`/${name} tidy the docs`);
+		expect(handler).toHaveBeenCalledTimes(1);
+		expect(handler.mock.calls[0]?.[0]).toBe("tidy the docs");
+		expect(handler.mock.calls[0]?.[1]?.typedRequest).toBe(true);
+	});
+});

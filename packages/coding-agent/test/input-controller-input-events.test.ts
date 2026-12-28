@@ -382,6 +382,8 @@ describe("interactive native input ingress", () => {
 			images: [originalImage],
 			imageLinks: ["local://original.png"],
 			richText: ["fix ", { type: "image", n: 1, link: "local://original.png" }],
+			// The hook changed nothing: all of it is the user's.
+			typedRequest: true,
 		});
 		expect(h.editor.expandedText()).toBe(
 			'/plan fix <IMG id="2" path="local://original.png"/>\n\nnewer <IMG id="1" path="local://newer.jpg"/>',

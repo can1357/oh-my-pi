@@ -539,8 +539,8 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(session.messages.some(message => message.role === "user")).toBe(true);
 		expect(requests()).toEqual([]);
 
-		// What the user types into `/loop` replaces it.
-		await mode.handleLoopCommand("polish the docs");
+		// What the user types into `/loop` replaces it; the `/loop` command passes on the composer's mark.
+		await mode.handleLoopCommand("polish the docs", true);
 		await iterate();
 		expect(requests()).toEqual(["polish the docs"]);
 
