@@ -3121,6 +3121,76 @@ describe("AgentSession retry fallback", () => {
 		expect(session.servingModel).toEqual(servedBy(SONNET, false));
 	});
 
+	it("doubles a hintless 429 primary's cooldown after each restore that fails again", async () => {
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 0 },
+			respond: { [SONNET]: { throw: "rate limit exceeded" } },
+		});
+		const advance = frozenClock();
+		const primaryRequests = () => requested.filter(selector => selector === SONNET).length;
+
+		await turn(session, "Fail over on a 429 with no retry hint");
+		expect(primaryRequests()).toBe(1);
+
+		// Base cooldown 30s, then 60s and 120s after each failed restore.
+		for (const [cooldownMs, restores] of [
+			[30_000, 2],
+			[60_000, 3],
+			[120_000, 4],
+		] as const) {
+			advance(cooldownMs - 1_000);
+			await turn(session, "Still inside the backed-off cooldown");
+			expect(primaryRequests()).toBe(restores - 1);
+			expect(sel(session.model!)).toBe(MINI);
+
+			advance(1_000);
+			await turn(session, "Cooldown ended: restore and fail again");
+			expect(primaryRequests()).toBe(restores);
+			expect(sel(session.model!)).toBe(MINI);
+		}
+	});
+
+	it("forgets earlier failed restores once the restored primary answers", async () => {
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 0 },
+			respond: {
+				[SONNET]: [
+					{ throw: "rate limit exceeded" },
+					{ throw: "rate limit exceeded" },
+					{ content: ["ok:primary"] },
+					{ throw: "rate limit exceeded" },
+					{ throw: "rate limit exceeded" },
+				],
+			},
+		});
+		const advance = frozenClock();
+		const primaryRequests = () => requested.filter(selector => selector === SONNET).length;
+
+		await turn(session, "Fail over");
+		advance(30_000);
+		await turn(session, "Restore fails: the next cooldown is 60s");
+		advance(60_000);
+		await turn(session, "Restore answers");
+		expect(sel(session.model!)).toBe(SONNET);
+		await turn(session, "A new outage on the primary");
+		expect(primaryRequests()).toBe(4);
+		expect(sel(session.model!)).toBe(MINI);
+
+		advance(30_000);
+		await turn(session, "Restore after the base cooldown fails: first failed restore of this outage");
+		expect(primaryRequests()).toBe(5);
+
+		// One failed restore since the primary answered: 60s, not the 120s a carried count gives.
+		advance(59_000);
+		await turn(session, "Still cooling");
+		expect(primaryRequests()).toBe(5);
+		advance(1_000);
+		await turn(session, "Restored after 60s");
+		expect(primaryRequests()).toBe(6);
+	});
+
 	it("keeps credit with the fallback when a restored primary fails without serving", async () => {
 		const { session, requested } = h.fallback({
 			chains: [MINI],
