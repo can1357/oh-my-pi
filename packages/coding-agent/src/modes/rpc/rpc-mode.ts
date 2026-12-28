@@ -85,7 +85,8 @@ import type { SlashCommandHostFeature } from "../../slash-commands/types";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
 import { isDictationAvailable } from "../../stt/stt-controller";
-import { canTurnThinkingOff } from "../../thinking/levels";
+import { selectorThinkingLevel } from "../../config/model-resolver";
+import { canTurnThinkingOff, namedThinkingLevel } from "../../thinking/levels";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
@@ -3121,15 +3122,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
 				}
-				// A quick-role pick carries the role's configured level, not a level the user chose.
+				// A quick-role pick carries the role's configured level, which is not the user's choice for the model.
 				const role = command.role === undefined ? undefined : session.resolveRoleModelWithThinking(command.role);
-				const roleLevel =
-					role?.explicitThinkingLevel && modelsAreEqual(role.model, model)
-						? (role.requestedThinkingLevel ?? role.thinkingLevel)
-						: undefined;
-				await session.setModel(model, command.role);
-				if (command.thinkingLevel !== undefined) {
-					const level = command.thinkingLevel;
+				const roleLevel = role && modelsAreEqual(role.model, model) ? selectorThinkingLevel(role) : undefined;
+				const level = namedThinkingLevel(command.thinkingLevel);
+				await session.setModel(model, command.role, {
+					keepRequestedLevel: level !== undefined && level === roleLevel,
+				});
+				if (level !== undefined) {
 					if (level === roleLevel) session.applyRoleThinkingLevel(level);
 					else session.pickThinkingLevel(level);
 				}

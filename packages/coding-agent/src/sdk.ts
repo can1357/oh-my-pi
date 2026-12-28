@@ -18,6 +18,7 @@ import {
 	telemetrySessionId,
 	wireModelKey,
 } from "@oh-my-pi/pi-agent-core";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type {
 	AssistantMessageEventStream,
 	Context,
@@ -91,6 +92,7 @@ import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	getStartupModelRoleSelector,
+	isLiteralModelId,
 	modelSelectorProviderHint,
 	parseModelPattern,
 	pickDefaultAvailableModel,
@@ -100,11 +102,19 @@ import {
 	resolveConfiguredModelPatterns,
 	type ResolvedModelRoleValue,
 	resolveModelRoleValue,
+	resolveModelScope,
+	resolveSessionCliModel,
 	resolveSessionModelSelector,
+	selectorThinkingLevel,
 	sessionModelDiscoveryProviders,
 	tryResolveStartupModelRole,
 } from "./config/model-resolver";
-import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
+import {
+	formatModelSelectorValue,
+	MAX_THINKING_SUFFIX_OPTIONS,
+	parseModelString,
+	splitThinkingSuffix,
+} from "./config/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
 import { bindEffects, combine } from "./config/registry";
 import {
@@ -366,6 +376,7 @@ import {
 	AUTO_THINKING,
 	automaticThinkingLevel,
 	concreteThinkingLevel,
+	namedThinkingLevel,
 	newSessionThinkingLevel,
 	parseConfiguredThinkingLevel,
 	resolveConfiguredThinkingLevel,
@@ -854,14 +865,21 @@ export interface CreateAgentSessionOptions {
 	 * of re-deriving tiers from settings.
 	 */
 	resolveServiceTierByFamily?: (model: Model | undefined) => ServiceTierByFamily;
-	/** Models available for cycling (Ctrl+P in interactive mode); one without a level keeps the level asked for. */
-	scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
+	/** Models available for cycling (Ctrl+P in interactive mode); one without a level switches like any other pick. */
+	scopedModels?: Array<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel }>;
 	/** The cycling scope was derived from enabledModels rather than an explicit override. */
 	scopedModelsFromSettings?: boolean;
+	/** @internal The `--models` patterns `scopedModels` was resolved from before extensions registered their providers. */
+	scopedModelPatterns?: string[];
 	/** @internal The CLI seeded `model` from the startup scope or `default` role, not `--model`. */
 	modelFromSettings?: boolean;
 	/** @internal The CLI seeded `thinkingLevel` from the startup scope or `default` role, not `--thinking`. */
 	thinkingLevelFromSettings?: boolean;
+	/**
+	 * @internal A level the launch names (`thinkingLevel`, or a `:level` on `modelPattern`) is one the user typed,
+	 * not a role's or an agent's: their choice for the starting model in this session.
+	 */
+	thinkingLevelChosen?: boolean;
 	/** Prewalk from the starting model to a fast/cheap target at the first edit/write once the todo list exists. */
 	prewalk?: Prewalk;
 	/** CLI prewalk selector awaiting extension provider registration; patterns retain role fallback order. */
@@ -2715,6 +2733,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// On a startup retry fallback, the level its primary would have started at: what was asked for,
 	// whatever the fallback itself runs at.
 	let fallbackPrimaryThinkingLevel: ConfiguredThinkingLevel | undefined;
+	let launchThinkingLevel = options.thinkingLevel;
+	let launchNamesLevel = launchThinkingLevel !== undefined;
+	let launchLevelChosen = options.thinkingLevelChosen === true;
+	// What a startup retry fallback runs at when the launch level was typed for its primary.
+	let launchFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
 	if (!hasExplicitModel && !model && sessionModelStrings.length > 0) {
 		logger.time("restoreSessionModel", () => {
 			let failedSessionModel: string | undefined;
@@ -2750,7 +2773,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	// Resolves the session/agent thinking level using the same precedence we
 	// apply at startup: explicit option → persisted session entry → restored
-	// model selector suffix → default role's explicit selector → the host
+	// model selector suffix → the model's scope entry → default role's explicit selector → the host
 	// session preset's defaultThinkingLevel → selected model's defaultLevel →
 	// global settings default. A global `auto` is always
 	// an explicit user choice (the setting defaults to a concrete level), so it
@@ -2763,10 +2786,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const pickInitialThinking = (selectedModel: Model | undefined): SavedThinkingSelection => {
 		const requestOn = (requested: ConfiguredThinkingLevel | undefined) =>
 			initialRetryFallback ? requested : automaticThinkingLevel(selectedModel, requested);
-		if (options.thinkingLevel !== undefined) {
+		if (launchThinkingLevel !== undefined) {
 			return {
-				level: options.thinkingLevel,
-				requested: options.requestedThinkingLevel ?? requestOn(options.thinkingLevel),
+				level: launchFallbackThinkingLevel ?? launchThinkingLevel,
+				requested: options.requestedThinkingLevel ?? requestOn(launchThinkingLevel),
 				userLevel: savedUserLevel(sessionManager),
 			};
 		}
@@ -2788,16 +2811,29 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			userLevel: savedUserLevel(sessionManager),
 		};
 	};
+	let startupScope = options.scopedModels;
+	// The caller resolved its scope before extensions and discovery could add models: resolve it again before
+	// a model that may come from them takes its entry's level.
+	const refreshStartupScope = async (): Promise<void> => {
+		const patterns =
+			options.scopedModelPatterns ?? (options.scopedModelsFromSettings ? cfgEnabledModels.get(settings) : []);
+		if (patterns.length === 0 || hasExistingSession) return;
+		const scope = await resolveModelScope(patterns, modelRegistry, modelMatchPreferences, settings);
+		startupScope = scope.map(entry => ({ model: entry.model, thinkingLevel: selectorThinkingLevel(entry) }));
+	};
+	const startupScopeLevel = (selectedModel: Model | undefined): ConfiguredThinkingLevel | undefined =>
+		hasExistingSession
+			? undefined
+			: startupScope?.find(entry => routedModelsAreEqual(entry.model, selectedModel))?.thinkingLevel;
 	const pickNewSessionThinkingLevel = (selectedModel: Model | undefined): ConfiguredThinkingLevel | undefined => {
-		const roleLevel =
-			!hasExplicitModel && !hasThinkingEntry && defaultRoleSpec.explicitThinkingLevel
-				? (defaultRoleSpec.requestedThinkingLevel ?? defaultRoleSpec.thinkingLevel)
-				: undefined;
+		// The caller seeds the level of an `options.model` itself; one resolved here takes its own scope entry's.
+		const scopeLevel = options.model === undefined ? startupScopeLevel(selectedModel) : undefined;
+		const roleLevel = !hasExplicitModel && !hasThinkingEntry ? selectorThinkingLevel(defaultRoleSpec) : undefined;
 		const presetLevel =
 			sessionModelPreset && !hasThinkingEntry ? sessionModelPresetThinkingLevel(settings) : undefined;
 		return newSessionThinkingLevel(
 			selectedModel,
-			roleLevel ?? presetLevel,
+			scopeLevel ?? roleLevel ?? presetLevel,
 			parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings)),
 		);
 	};
@@ -2881,7 +2917,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Re-derives the thinking level whenever startup settles on a different
 	// model than the one (possibly none) the level above was resolved against,
 	// so the settings default is clamped to the model's actual effort ladder.
-	const adoptThinkingForModel = (selectedModel: Model): void => {
+	const adoptThinkingForModel = (selectedModel: Model | undefined): void => {
 		({
 			level: thinkingLevel,
 			requested: requestedThinkingLevel,
@@ -3924,6 +3960,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					modelRegistry.refresh("online-if-uncached"),
 				);
 			}
+			await refreshStartupScope();
 			const allEnabledModels =
 				disabledProviders.size === 0
 					? modelRegistry.getAll()
@@ -3932,24 +3969,28 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				disabledProviders.size === 0
 					? modelRegistry.getAvailable()
 					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider));
+			type ExpandedPattern = {
+				pattern: string;
+				retryFallback: InitialRetryFallbackState | undefined;
+				primaryThinkingLevel?: ConfiguredThinkingLevel;
+				/** The level on `pattern` comes from a role or an absent model's id, not from the user. */
+				levelNotTyped?: boolean;
+			};
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
-				pattern.split(",").flatMap(selector => {
+				pattern.split(",").flatMap((selector): ExpandedPattern[] => {
 					const trimmedSelector = selector.trim();
 					if (!trimmedSelector) return [];
-					const resolved = resolveCliModel({
+					const resolved = resolveSessionCliModel({
 						cliModel: trimmedSelector,
 						modelRegistry,
 						settings,
 						preferences: matchPreferences,
 					});
 					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
-						const primaryPatterns: Array<{
-							pattern: string;
-							retryFallback: InitialRetryFallbackState | undefined;
-							primaryThinkingLevel?: ConfiguredThinkingLevel;
-						}> = resolved.configuredPatterns.map(pattern => ({
+						const primaryPatterns: ExpandedPattern[] = resolved.configuredPatterns.map(pattern => ({
 							pattern,
 							retryFallback: undefined,
+							levelNotTyped: resolved.thinkingLevelNotTyped,
 						}));
 						if (!resolved.configuredRole || !cfgRetryModelFallback.get(settings)) {
 							return primaryPatterns;
@@ -3979,7 +4020,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						const retryFallback: InitialRetryFallbackState = {
 							role: chainKey,
 							originalSelector,
-							originalThinkingLevel: matchedOriginal.writtenThinkingLevel,
+							originalThinkingLevel: namedThinkingLevel(matchedOriginal.writtenThinkingLevel),
 						};
 						const primaryThinkingLevel =
 							retryFallback.originalThinkingLevel ?? pickNewSessionThinkingLevel(originalModel);
@@ -3987,7 +4028,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							...primaryPatterns,
 							...findRetryFallbackCandidates(fallbackContext, chainKey, originalSelector, originalModel, {
 								allowMissingPrimary: true,
-							}).map(candidate => ({ pattern: candidate.raw, retryFallback, primaryThinkingLevel })),
+							}).map(candidate => ({
+								pattern: candidate.raw,
+								retryFallback,
+								primaryThinkingLevel,
+								levelNotTyped: resolved.thinkingLevelNotTyped,
+							})),
 						];
 					}
 					if (resolved.model) {
@@ -3998,6 +4044,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 									resolved.thinkingLevel,
 								),
 								retryFallback: undefined,
+								levelNotTyped: resolved.thinkingLevelNotTyped,
 							},
 						];
 					}
@@ -4033,9 +4080,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				});
 			};
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback, primaryThinkingLevel } = expandedModelPatterns[patternIndex];
+				const { pattern, retryFallback, primaryThinkingLevel, levelNotTyped } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
 				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
+				const primaryLevel = namedThinkingLevel(primary.thinkingLevel);
 				let hasUsageFallbackCandidate = false;
 				for (
 					let candidateIndex = patternIndex + 1;
@@ -4080,7 +4128,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							);
 						}
 						if (modelFallbackEnabled) {
-							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
+							noteUsageFallback(pattern, primary.model, primaryLevel, usageHealth);
 							continue;
 						}
 					}
@@ -4094,14 +4142,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							modelFallbackEnabled &&
 							(usageReservePolicy === "auto" || (!options.hasUI && !options.deferUsageReserveConfirmation))
 						) {
-							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
+							noteUsageFallback(pattern, primary.model, primaryLevel, usageHealth);
 							continue;
 						}
 					}
 				}
 				let selectedModel = primary.model;
-				let selectedThinkingLevel = primary.thinkingLevel;
-				let selectedExplicitThinkingLevel = primary.explicitThinkingLevel;
+				let selectedThinkingLevel = primaryLevel;
+				let selectedExplicitThinkingLevel = primary.explicitThinkingLevel && primaryLevel !== undefined;
 				// A chain entry without its own `:level` suffix inherits the
 				// unavailable primary's configured thinking level, matching
 				// runtime fallback-chain semantics.
@@ -4177,8 +4225,31 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						: retryFallback;
 				const usageFallbackReason = primarySkip ?? usageSkips?.values().next().value;
 				modelFallbackMessage = undefined;
+				if (levelNotTyped && launchThinkingLevel === undefined) launchLevelChosen = false;
 				if (selectedExplicitThinkingLevel) {
 					restoredSessionThinkingLevel = selectedThinkingLevel;
+					// As if the caller had resolved the selector: a level the user typed outranks a resumed session's
+					// saved one, a role's or an agent's does not. A fallback's level is not the one asked for.
+					if (
+						!Array.isArray(options.modelPattern) &&
+						!retryFallback &&
+						!authFallbackUsed &&
+						(launchLevelChosen || !hasThinkingEntry)
+					) {
+						launchThinkingLevel ??= selectedThinkingLevel;
+						launchNamesLevel = true;
+					}
+				}
+				// A level typed after a role stays the launch level on the role's fallback, whose own entry may
+				// still name another one to run at.
+				if (
+					launchLevelChosen &&
+					launchThinkingLevel === undefined &&
+					retryFallback?.originalThinkingLevel !== undefined
+				) {
+					launchThinkingLevel = retryFallback.originalThinkingLevel;
+					launchNamesLevel = true;
+					launchFallbackThinkingLevel = selectedThinkingLevel;
 				}
 				fallbackPrimaryThinkingLevel = primaryThinkingLevel;
 				adoptThinkingForModel(selectedModel);
@@ -4218,6 +4289,29 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					adoptThinkingForModel(parentFallback.model);
 					void prewarmModelConnection(parentFallback.model);
 					modelFallbackMessage += `. Using parent model ${parentFallback.model.provider}/${parentFallback.model.id}`;
+				} else if (options.thinkingLevelChosen) {
+					let taken = launchThinkingLevel && `--thinking ${launchThinkingLevel}`;
+					if (taken === undefined) {
+						// No extension registered an id this `:level` suffix is part of, so it counts like `--thinking`; of a
+						// comma list, the first level named does. An unreachable provider may still have such an id
+						// (`phi3:mini`, `phi3:medium`): only a full level name counts, and the message says so.
+						for (const selector of deferredModelPatterns.flatMap(pattern => pattern.split(","))) {
+							const { level } = splitThinkingSuffix(selector.trim(), -1, MAX_THINKING_SUFFIX_OPTIONS);
+							// `:inherit` names no level.
+							if (level === undefined || level === ThinkingLevel.Inherit) continue;
+							if (!selector.trim().endsWith(`:${level}`)) continue;
+							if (isLiteralModelId(selector.trim(), modelRegistry.getAll("all"), matchPreferences)) continue;
+							taken = `:${level}`;
+							launchThinkingLevel = level;
+							launchNamesLevel = true;
+							adoptThinkingForModel(undefined);
+							break;
+						}
+					}
+					// Any other run without a model exits after the message.
+					if (taken !== undefined && options.hasUI === true && options.allowSessionModelFallback !== false) {
+						modelFallbackMessage += `${hint ? "" : "."} Took "${taken}" as the effort for the first model you use.`;
+					}
 				}
 			}
 		}
@@ -4243,6 +4337,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// Re-resolve the allowed set: extension factories and discovery
 				// refreshes above may have registered models not visible earlier.
 				const fallbackCandidates = await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences);
+				await refreshStartupScope();
 				const reResolvedRoleSpec = resolveModelRoleValue(settings.getModelRole("default"), fallbackCandidates, {
 					settings,
 					matchPreferences: modelMatchPreferences,
@@ -4304,7 +4399,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const retryFallback: InitialRetryFallbackState = {
 					role: chainKey,
 					originalSelector,
-					originalThinkingLevel: primary.writtenThinkingLevel,
+					originalThinkingLevel: namedThinkingLevel(primary.writtenThinkingLevel),
 					selectorNamesLevel: options.thinkingLevel === undefined && !hasThinkingEntry,
 				};
 				// `fallbackCandidates` is the default-availability pool, which ignores
@@ -4333,10 +4428,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					model = resolved.model;
 					initialRetryFallback = retryFallback;
 					modelFallbackMessage = undefined;
-					if (resolved.explicitThinkingLevel) {
-						restoredSessionThinkingLevel = resolved.thinkingLevel;
-					} else if (retryFallback.originalThinkingLevel !== undefined) {
-						restoredSessionThinkingLevel = retryFallback.originalThinkingLevel;
+					const candidateLevel = namedThinkingLevel(resolved.thinkingLevel);
+					if (resolved.explicitThinkingLevel && candidateLevel !== undefined) {
+						restoredSessionThinkingLevel = candidateLevel;
+					} else {
+						// As for any starting model, its scope entry's level outranks the default role's.
+						restoredSessionThinkingLevel =
+							startupScopeLevel(resolved.model) ??
+							retryFallback.originalThinkingLevel ??
+							restoredSessionThinkingLevel;
 					}
 					fallbackPrimaryThinkingLevel =
 						retryFallback.originalThinkingLevel ?? pickNewSessionThinkingLevel(primary.model);
@@ -6418,7 +6518,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			launchModel:
 				hasExplicitModel && !options.modelFromSettings && !Array.isArray(options.modelPattern) ? model : undefined,
 			launchModelPreset: options.modelPreset,
-			launchThinkingLevel: options.thinkingLevelFromSettings ? undefined : options.thinkingLevel,
+			launchThinkingLevel: options.thinkingLevelFromSettings ? undefined : launchThinkingLevel,
+			thinkingLevelChosen: launchLevelChosen && launchNamesLevel && !options.thinkingLevelFromSettings,
+			// The CLI seeds `thinkingLevel` without a model only from `--thinking`.
+			thinkingLevelForAnyModel: options.thinkingLevel !== undefined,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			userThinkingLevel,
 			assertDispatchModel: options.assertDispatchModel,

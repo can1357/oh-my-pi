@@ -3194,7 +3194,7 @@ type ModelPickerRow struct {
 	Roles []ModelPickerRole `json:"roles,omitempty"`
 	// Steps of the model's thinking slider, low to high: `auto`, `off`, then its efforts. Absent when it has no effort to pick.
 	Thinking []ConfiguredThinkingLevel `json:"thinking,omitempty"`
-	// Model rows: the session's level as this model would run it (the untouched slider). Quick-role rows: the role's explicit level, which `set_model` should carry.
+	// Model rows: the level `set_model` without one runs this model at (the untouched slider): the level last chosen for the model, else the session's. Quick-role rows: the role's explicit level, which `set_model` should carry.
 	ThinkingLevel *ConfiguredThinkingLevel `json:"thinkingLevel,omitempty"`
 	// The session's context exceeds the model's window.
 	OverContext *bool `json:"overContext,omitempty"`
@@ -9076,9 +9076,9 @@ func (c Commands) DictationStop(ctx context.Context) (string, error) {
 type SetModelCommand struct {
 	Provider string `json:"provider"`
 	ModelID  string `json:"modelId"`
-	// Thinking level to run the model at, clamped to it; omitted re-applies the session's level.
+	// Thinking level to run the model at, clamped to it, and remembered as the user's choice for the model in this and later sessions unless it is the level configured on `role`. Omitted starts the model at the level last chosen for it, else at the session's level.
 	ThinkingLevel *ConfiguredThinkingLevel `json:"thinkingLevel,omitempty"`
-	// Model role the switch records (a quick-role pick passes its role); default `default`. Nothing is persisted.
+	// Model role the switch records (a quick-role pick passes its role); default `default`. Role assignments do not change.
 	Role *string `json:"role,omitempty"`
 }
 

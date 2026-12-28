@@ -65,7 +65,7 @@ describe("defaultThinkingLevel on running sessions", () => {
 		await Promise.resolve();
 		expect(session.thinkingLevel).toBe(Effort.Low);
 
-		// The settings panel (and approved `cfg://` writes) apply the user's choice live.
+		// The settings panel applies the user's choice live.
 		const controller = new SelectorController(createInteractiveModeContext({ session, settings }));
 		cfgDefaultThinkingLevel.set(settings, Effort.Medium);
 		controller.handleSettingChange(cfgDefaultThinkingLevel.id, Effort.Medium);

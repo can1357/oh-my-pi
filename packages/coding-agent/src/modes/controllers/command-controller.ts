@@ -1697,8 +1697,11 @@ export class CommandController {
 			if (activeProfile) childArgs.push("--profile", activeProfile);
 			if (activeModel) childArgs.push("--model", `${activeModel.provider}/${activeModel.id}`);
 			// The level asked for, not the one a shorter ladder left running: the fork's later switches start from it.
+			// One a role, preset, plan mode or retry fallback brought must not become the user's choice there.
 			const requestedLevel = this.ctx.session.requestedThinkingLevel();
-			if (requestedLevel !== ThinkingLevel.Inherit) childArgs.push("--thinking", requestedLevel);
+			if (requestedLevel !== ThinkingLevel.Inherit) {
+				childArgs.push(this.ctx.session.requestedLevelChosen ? "--thinking" : "--fork-thinking", requestedLevel);
+			}
 			// Forcing --model/--thinking marks the fork's cache shape as changed, which would
 			// drop the inherited key. Automatic candidates travel in the source header;
 			// forwarding them as --prompt-cache-key would bypass their model gate.

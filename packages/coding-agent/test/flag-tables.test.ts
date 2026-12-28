@@ -133,6 +133,7 @@ describe("restartArgv", () => {
 			["--resume=old", "-r", "old2", "--continue", "-c", "--fork", "xyz", "--from-claude", "--session-id", "sid"],
 			[],
 		],
+		["drops the level a fork started at", ["--fork", "xyz", "--fork-thinking", "low", "--no-tools"], ["--no-tools"]],
 		["keeps unknown extension values", ["--myext-flag", "val", "--no-tools"], ["--myext-flag", "val", "--no-tools"]],
 		["drops everything after --", ["--print-thoughts", "--", "--model", "opus"], ["--print-thoughts"]],
 		["replaces a stale --restore", ["--restore", "/s/a.jsonl", "--model", "x"], ["--model", "x"]],

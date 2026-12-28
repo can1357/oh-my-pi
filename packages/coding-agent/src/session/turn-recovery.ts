@@ -38,7 +38,7 @@ import {
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
+import { formatModelStringWithRouting, resolveModelOverride, selectorThinkingLevel } from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
@@ -364,11 +364,16 @@ export interface TurnRecoveryHost {
 	requestedThinkingLevel(): ConfiguredThinkingLevel;
 	/** Runs at `level` and makes `requested` what later model switches start from. */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, requested: ConfiguredThinkingLevel | undefined): void;
-	/** What a session starting now on `model` runs at, when its role entry names `entryLevel`. */
-	newSessionThinkingLevel(
+	/**
+	 * What a session that started on a fallback runs its primary `model` at on the first return, when the role entry
+	 * names `entryLevel`: a level configuration names, else the one remembered for the model, else a new session's.
+	 */
+	startupReturnThinkingLevel(
 		model: Model,
 		entryLevel: ConfiguredThinkingLevel | undefined,
 	): ConfiguredThinkingLevel | undefined;
+	/** Re-resolves the model scope, whose levels {@link startupReturnThinkingLevel} reads; never rejects. */
+	refreshScopedModels(): Promise<void>;
 	/** Hard per-session effort ceiling on `model`; fallback recovery must never raise thinking above it. */
 	thinkingLevelCeiling(model: Model): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
@@ -3308,8 +3313,15 @@ export class TurnRecovery {
 				primaryModel = adopted.model;
 			}
 		}
-		// The lookup awaited: an abort, or an explicit model choice since then wins.
-		if (signal?.aborted || this.#activeRetryFallback !== active || this.#host.model() !== currentModel) {
+		// The scope lists only models that had a login when it was last resolved, so it can lack the primary's entry.
+		if (active.selectorNamesLevel) await this.#host.refreshScopedModels();
+		// The lookup awaited: an abort, or an explicit model choice since then wins. The refresh can swap in a
+		// newer row of the same model; choosing that model again clears the active fallback.
+		if (
+			signal?.aborted ||
+			this.#activeRetryFallback !== active ||
+			!routedModelsAreEqual(this.#host.model(), currentModel)
+		) {
 			return false;
 		}
 
@@ -3322,11 +3334,9 @@ export class TurnRecovery {
 		let level = levelReplaced ? requestedThinkingLevel : active.originalThinkingLevel;
 		let requested: ConfiguredThinkingLevel | undefined = requestedThinkingLevel;
 		if (active.selectorNamesLevel && !levelReplaced) {
-			// Nothing ran on the selector yet, so its entry now in use starts as a new session on it would.
-			const entryLevel = resolvedPrimary.explicitThinkingLevel
-				? (resolvedPrimary.requestedThinkingLevel ?? resolvedPrimary.thinkingLevel)
-				: undefined;
-			level = this.#host.newSessionThinkingLevel(primaryModel, entryLevel);
+			// Nothing ran on the selector yet: its entry now in use gives the level, not the one named first.
+			const entryLevel = selectorThinkingLevel(resolvedPrimary);
+			level = this.#host.startupReturnThinkingLevel(primaryModel, entryLevel);
 			requested = level;
 		}
 		// Persistent effort asked for at launch or on the fallback ends on a primary without it.

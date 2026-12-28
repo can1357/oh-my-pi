@@ -700,6 +700,7 @@ export class SessionPublisher {
 			autoResolvedThinkingLevel: session.autoResolvedThinkingLevel(),
 			configuredThinkingLevel: session.configuredThinkingLevel(),
 			requestedThinkingLevel: session.requestedThinkingLevel(),
+			sessionEfforts: session.sessionEfforts,
 			thinkingLevelCeiling: session.thinkingLevelCeiling,
 			userThinkingLevel: session.userThinkingLevel,
 			chillaxCeiling: session.chillaxCeiling,

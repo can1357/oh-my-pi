@@ -241,11 +241,11 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 			modelId: "string",
 			"thinkingLevel?": doc(
 				"ConfiguredThinkingLevel",
-				"Thinking level to run the model at, clamped to it; omitted re-applies the session's level.",
+				"Thinking level to run the model at, clamped to it, and remembered as the user's choice for the model in this and later sessions unless it is the level configured on `role`. Omitted starts the model at the level last chosen for it, else at the session's level.",
 			),
 			"role?": doc(
 				"string",
-				"Model role the switch records (a quick-role pick passes its role); default `default`. Nothing is persisted.",
+				"Model role the switch records (a quick-role pick passes its role); default `default`. Role assignments do not change.",
 			),
 		},
 		result: "ModelInfo",

@@ -144,6 +144,8 @@ describe("askImageQuestion", () => {
 
 	it.each([
 		{ vision: "seer:high", known: undefined, pattern: "myproxy/seer:high" },
+		// `:inherit` names no level; a role keeps its own.
+		{ vision: "@slow:inherit", known: undefined, pattern: "myproxy/seer:high" },
 		// The id of another provider's known model, not a level.
 		{ vision: "seer:high", known: "seer:high", pattern: undefined },
 	])("sends a recording at the level $vision names (known: $known)", ({ vision, known, pattern }) => {
@@ -153,7 +155,11 @@ describe("askImageQuestion", () => {
 			thinking: { mode: "effort", efforts: ["low", "medium", "high"] },
 			compat: undefined,
 		} as unknown as ModelSpec);
-		const session = makeSession(model, [model, seer], Settings.isolated({ modelRoles: { vision } }));
+		const session = makeSession(
+			model,
+			[model, seer],
+			Settings.isolated({ modelRoles: { vision, slow: "seer:high" } }),
+		);
 		const catalog = known ? [model, seer, { ...seer, provider: "elsewhere", id: known }] : [model, seer];
 		session.modelRegistry!.getAll = () => catalog;
 		const resolved = resolveMediaModel(session, {

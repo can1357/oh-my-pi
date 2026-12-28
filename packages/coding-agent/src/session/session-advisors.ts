@@ -105,6 +105,7 @@ import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import {
 	AUTO_THINKING,
 	concreteThinkingLevel,
+	namedThinkingLevel,
 	resolveThinkingLevelForModel,
 	shouldDisableReasoning,
 	toReasoningEffort,
@@ -1286,7 +1287,9 @@ export class SessionAdvisors {
 				});
 				model = resolved.model;
 				autoThinking = resolved.thinkingLevel === AUTO_THINKING;
-				thinkingLevel = concreteThinkingLevel(resolved.requestedThinkingLevel ?? resolved.thinkingLevel);
+				thinkingLevel = concreteThinkingLevel(
+					namedThinkingLevel(resolved.requestedThinkingLevel ?? resolved.thinkingLevel),
+				);
 				if (!model) {
 					this.#advisorStatuses.set(slug, {
 						name: config.name,
@@ -1317,7 +1320,7 @@ export class SessionAdvisors {
 				}
 				model = sel.model;
 				autoThinking = sel.thinkingLevel === AUTO_THINKING;
-				thinkingLevel = concreteThinkingLevel(sel.requestedThinkingLevel ?? sel.thinkingLevel);
+				thinkingLevel = concreteThinkingLevel(namedThinkingLevel(sel.requestedThinkingLevel ?? sel.thinkingLevel));
 			}
 			// Clamp the effort against the resolved model. Historically we defaulted
 			// to `ThinkingLevel.Medium` unconditionally, which threw at first stream

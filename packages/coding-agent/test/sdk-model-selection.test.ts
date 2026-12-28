@@ -36,7 +36,9 @@ import {
 	type ExtensionFactory,
 	loadSessionExtensions,
 } from "@oh-my-pi/pi-coding-agent/sdk";
+import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { RpcModelPicker } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -757,6 +759,53 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	);
 
 	const OPUS = "anthropic/claude-opus-5-6";
+	test("a return from a startup fallback starts at the model's remembered effort, a new session does not", async () => {
+		const storage = await AgentStorage.open(path.join(tempDir, "efforts.db"));
+		storage.rememberModelEffort(OPUS, Effort.High);
+		const env = authed(["openai"]);
+		hideEnvAuth(env.authStorage);
+		const settings = withRoles(
+			{ default: `${MISSING}:xhigh,${OPUS}` },
+			{ "compaction.enabled": false, "retry.fallbackChains": { default: ["openai/gpt-5.5:low"] } },
+		);
+		settings.getStorage = () => storage;
+		const { session } = await start({ ...env, settings });
+		expect(modelKey(session.model)).toBe("openai/gpt-5.5");
+
+		env.authStorage.keys.setRuntime("anthropic", "test-key");
+		session.agent.streamFn = createMockModel({ responses: [{ content: ["ok"] }] }).stream;
+		await session.prompt("Return");
+		await session.waitForIdle();
+		expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual([OPUS, Effort.High]);
+
+		const { session: fresh } = await start({ ...env, settings });
+		expect([modelKey(fresh.model), fresh.configuredThinkingLevel()]).toEqual([OPUS, Effort.Medium]);
+	});
+
+	test("a level picked again on a startup fallback holds on return and is remembered for the fallback only", async () => {
+		const FALLBACK = "openai/gpt-5.5";
+		const storage = await AgentStorage.open(path.join(tempDir, "efforts.db"));
+		storage.rememberModelEffort(OPUS, Effort.High);
+		const env = authed(["openai"]);
+		hideEnvAuth(env.authStorage);
+		const settings = withRoles(
+			{ default: `${MISSING}:low,${OPUS}` },
+			{ "compaction.enabled": false, "retry.fallbackChains": { default: [`${FALLBACK}:low`] } },
+		);
+		settings.getStorage = () => storage;
+		const { session } = await start({ ...env, settings });
+		expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual([FALLBACK, Effort.Low]);
+		session.pickThinkingLevel(Effort.Low);
+
+		env.authStorage.keys.setRuntime("anthropic", "test-key");
+		session.agent.streamFn = createMockModel({ responses: [{ content: ["ok"] }] }).stream;
+		await session.prompt("Return");
+		await session.waitForIdle();
+
+		expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual([OPUS, Effort.Low]);
+		expect([storage.getModelEffort(FALLBACK), storage.getModelEffort(OPUS)]).toEqual([Effort.Low, Effort.High]);
+	});
+
 	const pick = (selector: string) => {
 		const slash = selector.indexOf("/");
 		return getBundledModel(selector.slice(0, slash), selector.slice(slash + 1)) as Model<Api>;
@@ -907,18 +956,77 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		return { env: { authStorage, modelRegistry: new ModelRegistry(authStorage, modelsPath()) }, login };
 	}
 
-	test("a return from a startup fallback keeps the role's level when another process signed in", async () => {
+	test.each([
+		{ names: "the role's level", role: `${OPUS}:high`, returns: Effort.High },
+		{ names: "the scope entry's level", role: OPUS, scope: `${OPUS}:high`, returns: Effort.High },
+		{
+			names: "the scope entry's level over the role's",
+			role: `${OPUS}:medium`,
+			scope: `${OPUS}:high`,
+			returns: Effort.High,
+		},
+		{ names: "the remembered effort when neither names one", role: OPUS, scope: OPUS, returns: Effort.Low },
+		{
+			names: "the role's level when the scope entry ends in :inherit",
+			role: `${OPUS}:high`,
+			scope: `${OPUS}:inherit`,
+			returns: Effort.High,
+		},
+		{ names: "the remembered effort when the role ends in :inherit", role: `${OPUS}:inherit`, returns: Effort.Low },
+	])("a return from a startup fallback uses $names when another process signed in", async row => {
+		const { role, scope, returns } = row;
 		const { env, login } = await sharedLogins();
-		const { session } = await start({
-			...env,
-			settings: withRoles(
-				{ default: `${OPUS}:high` },
-				{ "compaction.enabled": false, "retry.fallbackChains": { default: ["openai/gpt-5.5:low"] } },
-			),
+		const storage = await AgentStorage.open(path.join(tempDir, "efforts.db"));
+		storage.rememberModelEffort(OPUS, Effort.Low);
+		const settings = withRoles(
+			{ default: role },
+			{
+				"compaction.enabled": false,
+				"retry.fallbackChains": { default: ["openai/gpt-5.5"] },
+				...(scope ? { enabledModels: [scope, "openai/gpt-5.5:low"] } : {}),
+			},
+		);
+		settings.getStorage = () => storage;
+		const parsed = parseArgs([]);
+		const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
+		const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
+		const { session } = await start({ ...env, settings }, cli);
+		session.setScopedModelsRefresher(async () => {
+			await rebuildScopedModels(session, parsed, env.modelRegistry, settings);
 		});
 		expect(modelKey(session.model)).toBe("openai/gpt-5.5");
 
 		await login();
+		session.agent.streamFn = createMockModel({ responses: [{ content: ["ok"] }] }).stream;
+		await session.prompt("Return");
+		await session.waitForIdle();
+		expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual([OPUS, returns]);
+	});
+
+	test("a startup fallback whose catalog row changed still returns on the next prompt", async () => {
+		const env = authed(["stencil"]);
+		hideEnvAuth(env.authStorage);
+		const registerStencil = (contextWindow: number) =>
+			env.modelRegistry.registerProvider("stencil", {
+				baseUrl: "https://pass.example.test/v1",
+				apiKey: "test-key",
+				api: "openai-completions",
+				models: [{ ...inlineModel("vendor/chat"), contextWindow }],
+			});
+		registerStencil(128_000);
+		const { session } = await start({
+			...env,
+			settings: withRoles(
+				{ default: `${OPUS}:high` },
+				{ "compaction.enabled": false, "retry.fallbackChains": { default: ["stencil/vendor/chat"] } },
+			),
+		});
+		expect([modelKey(session.model), session.model?.contextWindow]).toEqual(["stencil/vendor/chat", 128_000]);
+
+		// Another part of omp refreshes the registry: the session keeps the old row until its scope refresh.
+		registerStencil(64_000);
+		expect(session.model?.contextWindow).toBe(128_000);
+		env.authStorage.keys.setRuntime("anthropic", "test-key");
 		session.agent.streamFn = createMockModel({ responses: [{ content: ["ok"] }] }).stream;
 		await session.prompt("Return");
 		await session.waitForIdle();
@@ -2021,10 +2129,91 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		},
 	);
 
+	const GPT = "openai/gpt-5.6";
+	test.each<{ name: string; flags: string[]; launch?: string; enabledModels?: string[]; back: Effort }>([
+		{ name: "--thinking", flags: ["--model", GPT, "--thinking", "xhigh"], back: Effort.XHigh },
+		{ name: "a --model suffix", flags: ["--model", `${GPT}:xhigh`], back: Effort.XHigh },
+		{ name: "a suffix typed after a role", flags: ["--model", "@smol:xhigh"], back: Effort.XHigh },
+		{ name: "a role's own level", flags: ["--model", "@smol"], back: Effort.Low },
+		{
+			name: "a suffix on a model an extension registers",
+			flags: ["--model", `${RUNTIME_FALLBACK}:high`],
+			launch: RUNTIME_FALLBACK,
+			back: Effort.High,
+		},
+		{
+			name: "a suffix on a model an extension registers, over the first scope entry's level",
+			flags: ["--model", `${RUNTIME_FALLBACK}:high`],
+			launch: RUNTIME_FALLBACK,
+			enabledModels: [`${OPUS}:medium`],
+			back: Effort.High,
+		},
+	])("returning to the launch model in the same session: $name", async ({ flags, launch = GPT, back, ...row }) => {
+		const env = authed(["openai", "anthropic"]);
+		const settings = withRoles({ smol: `${GPT}:medium` }, { enabledModels: row.enabledModels ?? [] });
+		const storage = await AgentStorage.open(path.join(tempDir, "efforts.db"));
+		storage.rememberModelEffort(launch, Effort.Low);
+		settings.getStorage = () => storage;
+		const parsed = parseArgs([...flags]);
+		const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
+		const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
+		const { session } = await start({ ...env, settings, extensions: [providerExtension] }, cli);
+		const launched = session.model!;
+		expect(modelKey(launched)).toBe(launch);
+		expect(storage.getModelEffort(launch)).toBe(Effort.Low);
+
+		await session.setModelTemporary(sonnet());
+		await session.setModelTemporary(launched);
+		expect(session.configuredThinkingLevel()).toBe(back);
+	});
+
+	test.each<{ first: string; signIn: boolean; flags: string[]; enabledModels?: string[] }>([
+		{ first: "the user picks", signIn: false, flags: ["--model", MISSING, "--thinking", "xhigh"] },
+		{ first: "a sign-in brings", signIn: true, flags: ["--model", MISSING, "--thinking", "xhigh"] },
+		{ first: "the user picks", signIn: false, flags: ["--model", `${MISSING}:xhigh`] },
+		{ first: "a sign-in brings", signIn: true, flags: ["--model", `${MISSING}:xhigh`] },
+		{
+			first: "the user picks from a scope with its own level",
+			signIn: false,
+			flags: ["--model", `${MISSING}:xhigh`],
+			enabledModels: [`${OPUS}:medium`, GPT],
+		},
+	])(
+		"a level named at launch without a model is the session's choice for the first one $first: $flags",
+		async ({ signIn, flags, enabledModels = [] }) => {
+			const env = authed(["openai", "anthropic"]);
+			const settings = withRoles({ default: `${OPUS}:medium` }, { enabledModels });
+			const storage = await AgentStorage.open(path.join(tempDir, "efforts.db"));
+			storage.rememberModelEffort(OPUS, Effort.Low);
+			settings.getStorage = () => storage;
+			const parsed = parseArgs([...flags]);
+			const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
+			const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
+			const { session } = await start({ ...env, settings }, cli);
+			expect(session.model).toBeUndefined();
+			const opus = pick(OPUS);
+			expect(session.thinkingLevelOn(opus)).toBe(Effort.XHigh);
+
+			if (signIn) {
+				vi.spyOn(env.modelRegistry, "refreshProvider").mockResolvedValue(undefined);
+				await session.refreshAfterLogin("anthropic");
+			} else {
+				await session.setModelTemporary(opus);
+			}
+			expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual([OPUS, Effort.XHigh]);
+
+			await session.setModelTemporary(pick(GPT), Effort.Medium);
+			await session.setModelTemporary(opus);
+			expect(session.configuredThinkingLevel()).toBe(Effort.XHigh);
+			expect(storage.getModelEffort(OPUS)).toBe(Effort.Low);
+		},
+	);
+
 	test.each([
 		{ flags: ["--model", `${SONNET}:low`], model: SONNET, thinking: Effort.Low },
 		// No default role: like startup, a fresh transcript takes the scope's first entry at its own level.
 		{ flags: ["--models", `${SONNET}:low,openai/gpt-4o-mini`], model: SONNET, thinking: Effort.Low },
+		{ flags: ["--models", `${SONNET}:auto,openai/gpt-4o-mini`], model: SONNET, thinking: "auto" },
 		{ flags: ["--models", `${OPUS},openai/gpt-4o-mini`], model: OPUS, thinking: Effort.Medium },
 	])("with session storage, /new after a preset switch starts on the launch selection again: $flags", async row => {
 		const env = authed(["openai", "anthropic"]);
@@ -2042,7 +2231,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelKey(session.model)).toBe("openai/gpt-4o-mini");
 		expect(await session.newSession()).toBe(true);
 		expect(modelKey(session.model)).toBe(row.model);
-		expect(session.thinkingLevel).toBe(row.thinking);
+		expect<string | undefined>(session.configuredThinkingLevel()).toBe(row.thinking);
 	});
 
 	test.each([
@@ -2071,13 +2260,18 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	const levels = (session: AgentSession) => [modelKey(session.model), session.configuredThinkingLevel()];
 
 	/** A session started as the CLI starts one with `flags`. */
-	async function launch(flags: string[], values: Record<string, unknown> = {}, roles: Record<string, string> = {}) {
+	async function launch(
+		flags: string[],
+		values: Record<string, unknown> = {},
+		roles: Record<string, string> = {},
+		overrides: CreateAgentSessionOptions = {},
+	) {
 		const env = authed(["anthropic", "openai"]);
-		const settings = withRoles(roles, values);
+		const settings = overrides.settings ?? withRoles(roles, values);
 		const parsed = parseArgs(flags);
 		const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
 		const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
-		return { settings, ...(await start({ ...env, settings }, cli)) };
+		return { settings, ...(await start({ ...env, settings, ...overrides }, cli)) };
 	}
 
 	test.each<{ name: string; flags: string[]; roles: Record<string, string> }>([
@@ -2126,11 +2320,564 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(levels(session)).toEqual([opus, Effort.XHigh]);
 	});
 
+	test.each([
+		{ name: "a role's level does not replace the one the user chose", flags: [], forked: Effort.High, back: "high" },
+		{
+			name: "a level named at the parent's launch stays the user's choice",
+			flags: ["--model", GPT, "--thinking", "xhigh"],
+			forked: Effort.XHigh,
+			back: "xhigh",
+		},
+	])("in a /fork pane child, $name", async ({ flags, forked, back }) => {
+		const storage = await AgentStorage.open(path.join(tempDir, "efforts.db"));
+		storage.rememberModelEffort(GPT, Effort.High);
+		const roles = { default: GPT, smol: `${GPT}:low` };
+		const sessionDir = path.join(tempDir, "sessions");
+		const sessionManager = SessionManager.create(tempDir, sessionDir);
+		const settings = withRoles(roles);
+		settings.getStorage = () => storage;
+		const parent = await launch([...flags], {}, roles, { sessionManager, settings });
+		if (flags.length === 0) {
+			parent.session.pickThinkingLevel(Effort.High);
+			await parent.session.cycleRoleModels(["default", "smol"]);
+		}
+		expect<unknown[]>(levels(parent.session)).toEqual([GPT, flags.length ? forked : "low"]);
+		expect(parent.session.requestedThinkingLevel()).toBe(forked);
+
+		let command: readonly string[] = [];
+		const ctx = {
+			session: parent.session,
+			sessionManager,
+			settings: parent.settings,
+			showStatus: () => {},
+			showError: (message: string) => {
+				throw new Error(message);
+			},
+		} as unknown as InteractiveModeContext;
+		const controller = new CommandController(ctx, {
+			environment: () => ({ TMUX: "server,1,0", TMUX_PANE: "%1" }),
+			launchTerminal: async request => {
+				command = request.command;
+				return { multiplexer: request.multiplexer, placement: request.placement };
+			},
+			resolveCliEntryCmd: () => ["omp-entry"],
+			getActiveProfile: () => undefined,
+			argv: () => [...flags],
+		});
+		await controller.handleForkCommand("pane");
+		const childFlags = command.slice(command.indexOf("omp-entry") + 1);
+
+		const childSettings = withRoles(roles);
+		childSettings.getStorage = () => storage;
+		const child = await launch(childFlags, {}, roles, {
+			settings: childSettings,
+			sessionManager: await SessionManager.forkFrom(parseArgs(childFlags).fork!, tempDir, sessionDir, undefined, {
+				suppressBreadcrumb: true,
+			}),
+		});
+		expect<Record<string, unknown>>(child.session.sessionEfforts).toEqual({ [GPT]: forked });
+		expect(storage.getModelEffort(GPT)).toBe(Effort.High);
+		expect<unknown[]>(levels(child.session)).toEqual([GPT, forked]);
+		await child.session.setModelTemporary(pick(OPUS));
+		await child.session.setModelTemporary(pick(GPT));
+		expect<unknown[]>(levels(child.session)).toEqual([GPT, back]);
+	});
+
 	test("the RPC picker lists a quick role at its level as written", async () => {
 		const { session } = await launch([], {}, { default: OPUS, smol: `${HIGH_ONLY}:max` });
 		expect(new RpcModelPicker(session).query("@smol", 5).rows).toMatchObject([
 			{ role: "smol", thinkingLevel: "max" },
 		]);
+	});
+
+	describe("which level a launch starts at, and whether it is the user's choice", () => {
+		const LISTED = `${MISSING},${SONNET}`;
+		const scope = { enabledModels: [`${SONNET}:low`, OPUS] };
+		interface Row {
+			name: string;
+			flags: string[];
+			values?: Record<string, unknown>;
+			roles?: Record<string, string>;
+			model?: string;
+			level: string;
+			chosen?: boolean;
+		}
+		const rows: Row[] = [
+			{ name: "--model x:level", flags: ["--model", `${SONNET}:low`], level: "low", chosen: true },
+			{ name: "an inherited fork request", flags: ["--model", SONNET, "--fork-thinking", "low"], level: "low" },
+			{
+				name: "--thinking over --model x:level",
+				flags: ["--model", `${SONNET}:low`, "--thinking", "medium"],
+				level: "medium",
+				chosen: true,
+			},
+			{ name: "--model without a level", flags: ["--model", SONNET], level: "high" },
+			{ name: "--model x, scope entry with a level", flags: ["--model", SONNET], values: scope, level: "low" },
+			{
+				name: "a deferred --model x:level",
+				flags: ["--model", `${RUNTIME_FALLBACK}:low`],
+				model: RUNTIME_FALLBACK,
+				level: "low",
+				chosen: true,
+			},
+			{ name: "a role of one model", flags: ["--model", "@slow"], roles: { slow: `${SONNET}:low` }, level: "low" },
+			{
+				name: "a role list whose first model is missing",
+				flags: ["--model", "slow"],
+				roles: { slow: `${LISTED}:low` },
+				level: "low",
+			},
+			{
+				name: "a level typed after such a role",
+				flags: ["--model", "@slow:low"],
+				roles: { slow: LISTED },
+				level: "low",
+				chosen: true,
+			},
+			{
+				name: "such a role list, scope entry with a level",
+				flags: ["--model", "slow"],
+				roles: { slow: LISTED },
+				values: scope,
+				level: "low",
+			},
+			{
+				name: "such a role list with a level, over the scope entry's",
+				flags: ["--model", "slow"],
+				roles: { slow: `${LISTED}:medium` },
+				values: scope,
+				level: "medium",
+			},
+			{ name: "--models x:level", flags: ["--models", `${SONNET}:low,${OPUS}`], level: "low" },
+			{ name: "--models x", flags: ["--models", `${SONNET},${OPUS}`], level: "high" },
+			{
+				name: "a deferred --models x:level",
+				flags: ["--models", `${RUNTIME_FALLBACK}:low`],
+				model: RUNTIME_FALLBACK,
+				level: "low",
+			},
+			{ name: "enabledModels x:level", flags: [], values: scope, level: "low" },
+			{
+				name: "the scope entry of a default role model an extension registers",
+				flags: [],
+				roles: { default: RUNTIME_FALLBACK },
+				values: { enabledModels: [`${RUNTIME_FALLBACK}:low`, SONNET] },
+				model: RUNTIME_FALLBACK,
+				level: "low",
+			},
+			{
+				name: "a scope glob for a --model an extension registers",
+				flags: ["--model", RUNTIME_FALLBACK],
+				values: { enabledModels: ["runtime-provider/*:low", SONNET] },
+				model: RUNTIME_FALLBACK,
+				level: "low",
+			},
+			{
+				name: "a --models entry for a --model an extension registers",
+				flags: ["--model", RUNTIME_FALLBACK, "--models", `${SONNET},${RUNTIME_FALLBACK}:low`],
+				model: RUNTIME_FALLBACK,
+				level: "low",
+			},
+			{ name: "the default role's level", flags: [], roles: { default: `${SONNET}:low` }, level: "low" },
+			{
+				name: "the scope entry's level over the default role's",
+				flags: [],
+				roles: { default: `${SONNET}:medium` },
+				values: scope,
+				level: "low",
+			},
+			{
+				name: "the default role's level when the scope entry ends in :inherit",
+				flags: [],
+				roles: { default: `${SONNET}:low` },
+				values: { enabledModels: [`${SONNET}:inherit`] },
+				level: "low",
+			},
+			{
+				name: "such a role and entry for a model an extension registers",
+				flags: [],
+				roles: { default: `${RUNTIME_FALLBACK}:low` },
+				values: { enabledModels: [`${RUNTIME_FALLBACK}:inherit`, SONNET] },
+				model: RUNTIME_FALLBACK,
+				level: "low",
+			},
+			{
+				name: "the default for a role ending in :inherit",
+				flags: [],
+				roles: { default: `${SONNET}:inherit` },
+				level: "high",
+			},
+			{
+				name: "the scope entry's level under --model x:inherit",
+				flags: ["--model", `${SONNET}:inherit`],
+				values: scope,
+				level: "low",
+			},
+			{
+				name: "a role's own level under --model @role:inherit",
+				flags: ["--model", "@slow:inherit"],
+				roles: { slow: `${SONNET}:low` },
+				level: "low",
+			},
+			{
+				name: "the default under a deferred --model x:inherit",
+				flags: ["--model", `${RUNTIME_FALLBACK}:inherit`],
+				model: RUNTIME_FALLBACK,
+				level: "high",
+			},
+			{
+				name: "the scope entry picked for a missing default role",
+				flags: [],
+				roles: { default: MISSING },
+				values: { enabledModels: [`${SONNET}:low`] },
+				level: "low",
+			},
+			{
+				name: "a startup retry fallback's own level",
+				flags: ["--model", "slow"],
+				roles: { slow: `${MISSING}:medium` },
+				values: { "retry.fallbackChains": { slow: [`${SONNET}:low`] } },
+				level: "low",
+			},
+			{
+				name: "the scope entry of the default role's retry fallback, over the role's level",
+				flags: [],
+				roles: { default: `${MISSING}:medium` },
+				values: { "retry.fallbackChains": { default: [SONNET] }, enabledModels: [`${SONNET}:low`] },
+				level: "low",
+			},
+			{
+				name: "the default role's retry fallback's own level, over its scope entry's",
+				flags: [],
+				roles: { default: `${MISSING}:medium` },
+				values: { "retry.fallbackChains": { default: [`${SONNET}:high`] }, enabledModels: [`${SONNET}:low`] },
+				level: "high",
+			},
+		];
+		test.each([
+			{ name: "a listed model", selector: "claude-sonnet-4-5:low", runs: SONNET, listed: true },
+			{ name: "a model an extension registers", selector: "runtime-fallback-model:low", runs: RUNTIME_FALLBACK },
+			{ name: "no other model", selector: "unlisted-model:low", runs: undefined },
+		])("the id of an absent model ending in a level, matching $name, is not the user's choice", async row => {
+			const router = {
+				baseUrl: "https://router.example.com/v1",
+				apiKey: "ROUTER_KEY",
+				api: "openai-completions" as const,
+				models: [inlineModel(row.selector, true)],
+			};
+			if (row.listed) await Bun.write(modelsPath(), JSON.stringify({ providers: { router } }));
+			const { session } = await launch(
+				["--model", row.selector],
+				{ disabledProviders: ["router"] },
+				{},
+				{
+					extensions: row.listed ? [] : [providerExtension, pi => pi.registerProvider("router", router)],
+				},
+			);
+			expect(session.model && modelKey(session.model)).toBe(row.runs);
+			expect(session.sessionEfforts).toEqual({});
+			await session.setModelTemporary(pick(OPUS));
+			expect(session.sessionEfforts).toEqual({});
+		});
+
+		test("the default role's level stays the one asked for while its retry fallback runs at its scope entry's", async () => {
+			const { session } = await launch(
+				[],
+				{ "retry.fallbackChains": { default: [SONNET] }, enabledModels: [`${SONNET}:low`] },
+				{ default: `${MISSING}:medium` },
+			);
+			expect(session.requestedThinkingLevel()).toBe(Effort.Medium);
+		});
+
+		test.each([
+			{ name: "--thinking", flags: ["--thinking", "high"], back: "high" },
+			{ name: "a level typed for the unavailable role", flags: ["--model", "@slow:high"], back: "low" },
+		])("switching back to a startup retry fallback after $name runs it at $back", async ({ flags, back }) => {
+			const storage = await AgentStorage.open(path.join(tempDir, "efforts.db"));
+			storage.rememberModelEffort(SONNET, Effort.Low);
+			const settings = withRoles(
+				{ default: MISSING, slow: MISSING },
+				{ "retry.fallbackChains": { default: [SONNET], slow: [SONNET] } },
+			);
+			settings.getStorage = () => storage;
+			const { session } = await launch([...flags], {}, {}, { settings });
+			expect<unknown[]>(levels(session)).toEqual([SONNET, "high"]);
+
+			await session.setModelTemporary(pick(OPUS), Effort.Medium);
+			await session.setModelTemporary(pick(SONNET));
+			expect<unknown[]>(levels(session)).toEqual([SONNET, back]);
+			// A fallback does not write a preference for its missing primary or itself.
+			expect(storage.getModelEffort(SONNET)).toBe(Effort.Low);
+		});
+
+		test.each([
+			{ name: "a level typed after its role", flags: ["--model", "@slow:low"], returns: "by itself" },
+			{ name: "a level typed after its role", flags: ["--model", "@slow:low"], returns: "by the user's pick" },
+			{ name: "--thinking", flags: ["--model", "@slow", "--thinking", "low"], returns: "by itself" },
+			{
+				name: "a level typed after its role, which spells the id in another case,",
+				flags: ["--model", "@slow:low"],
+				slow: "Missing-Provider/Missing-Model",
+				returns: "by itself",
+			},
+			{
+				name: "a level typed after its role, which spells the id in another case,",
+				flags: ["--model", "@slow:low"],
+				slow: "Missing-Provider/Missing-Model",
+				returns: "by the user's pick",
+			},
+			{
+				name: "a level typed after its role, which names no provider,",
+				flags: ["--model", "@slow:low"],
+				slow: MISSING.split("/")[1],
+				returns: "by the user's pick",
+			},
+		])("$name stays the choice for a primary that was missing at launch and returns $returns", async row => {
+			const storage = await AgentStorage.open(path.join(tempDir, "efforts.db"));
+			storage.rememberModelEffort(MISSING, Effort.High);
+			const { session, settings } = await launch(
+				[...row.flags],
+				{ "compaction.enabled": false, "retry.fallbackChains": { slow: [SONNET] } },
+				{ slow: row.slow ?? MISSING },
+			);
+			settings.getStorage = () => storage;
+			expect<unknown[]>(levels(session)).toEqual([SONNET, "low"]);
+
+			const [provider, id] = MISSING.split("/");
+			session.modelRegistry.registerProvider(provider, {
+				baseUrl: "https://missing.example.com/v1",
+				apiKey: "MISSING_KEY",
+				api: "openai-completions",
+				models: [inlineModel(id, true)],
+			});
+			const primary = session.modelRegistry.find(provider, id)!;
+			if (row.returns === "by itself") {
+				session.agent.streamFn = createMockModel({ responses: [{ content: ["ok"] }] }).stream;
+				await session.prompt("Return");
+				await session.waitForIdle();
+				expect<unknown[]>(levels(session)).toEqual([MISSING, "low"]);
+			}
+			await session.setModelTemporary(pick(OPUS), Effort.Medium);
+			await session.setModelTemporary(primary);
+			expect<unknown[]>(levels(session)).toEqual([MISSING, "low"]);
+			expect(session.requestedLevelChosen).toBe(true);
+			expect(storage.getModelEffort(MISSING)).toBe(Effort.High);
+			expect(storage.getModelEffort(SONNET)).toBeUndefined();
+		});
+
+		test("/new with session storage keeps a level typed for a missing role model off its retry fallback", async () => {
+			const { session } = await launch(
+				["--model", "@slow:low"],
+				{ modelRoleStorage: "session", "retry.fallbackChains": { slow: [SONNET] } },
+				{ slow: MISSING },
+			);
+			expect(await session.newSession()).toBe(true);
+			expect(modelKey(session.model)).toBe(SONNET);
+			expect(Object.hasOwn(session.sessionEfforts, SONNET)).toBe(false);
+		});
+
+		test.each([
+			{ name: "its model", slow: `${SONNET}:medium` },
+			{ name: "its retry fallback", slow: `${MISSING}:medium` },
+		])("a role's own level in a --model list is not the user's choice when $name starts", async ({ slow }) => {
+			const { session } = await launch(
+				["--model", "nowhere/none,slow"],
+				{ "retry.fallbackChains": { slow: [SONNET] } },
+				{ slow },
+			);
+			expect<unknown[]>(levels(session)).toEqual([SONNET, "medium"]);
+			expect(session.sessionEfforts).toEqual({});
+		});
+
+		test.each(rows)("$name", async ({ flags, values = {}, roles = {}, model = SONNET, level, chosen = false }) => {
+			const storage = await AgentStorage.open(path.join(tempDir, "efforts.db"));
+			const settings = withRoles(roles, { defaultThinkingLevel: Effort.High, ...values });
+			settings.getStorage = () => storage;
+			const { session } = await launch(flags, {}, roles, { settings, extensions: [providerExtension] });
+			expect(storage.getModelEffort(model)).toBeUndefined();
+			expect<unknown[]>(levels(session)).toEqual([model, level]);
+			expect<Record<string, unknown>>(session.sessionEfforts).toEqual(chosen ? { [model]: level } : {});
+		});
+
+		test.each([
+			{ name: "a typed level wins", flags: ["--model", `${RUNTIME_FALLBACK}:low`], level: "low", chosen: true },
+			{ name: "--thinking wins", flags: ["--thinking", "low"], level: "low", chosen: true },
+			{
+				name: "the saved level wins without one",
+				flags: ["--model", RUNTIME_FALLBACK],
+				level: "medium",
+				chosen: false,
+			},
+			{ name: "a scope entry's level does not count", flags: [], level: "medium", chosen: false },
+		])("resuming: $name", async ({ flags, level, chosen }) => {
+			const sessionManager = SessionManager.inMemory();
+			sessionManager.appendModelChange(RUNTIME_FALLBACK);
+			sessionManager.appendThinkingLevelChange(Effort.Medium, Effort.Medium);
+			sessionManager.appendMessage({ role: "user", content: "hi", timestamp: Date.now() });
+			const { session } = await launch(
+				["--continue", ...flags],
+				{ enabledModels: [`${SONNET}:high`] },
+				{},
+				{
+					extensions: [providerExtension],
+					sessionManager,
+				},
+			);
+			expect<unknown[]>(levels(session)).toEqual([RUNTIME_FALLBACK, level]);
+			expect<Record<string, unknown>>(session.sessionEfforts).toEqual(chosen ? { [RUNTIME_FALLBACK]: level } : {});
+		});
+
+		test.each([
+			{ chain: SONNET, runs: "low" },
+			{ chain: `${SONNET}:high`, runs: "high" },
+		])("resuming on a role's retry fallback $chain keeps the level typed after the role", async ({ chain, runs }) => {
+			const sessionManager = SessionManager.inMemory();
+			sessionManager.appendModelChange(SONNET);
+			sessionManager.appendThinkingLevelChange(Effort.Medium, Effort.Medium);
+			sessionManager.appendMessage({ role: "user", content: "hi", timestamp: Date.now() });
+			const { session } = await launch(
+				["--continue", "--model", "@slow:low"],
+				{ "retry.fallbackChains": { slow: [chain] } },
+				{ slow: MISSING },
+				{ sessionManager },
+			);
+			expect<unknown[]>(levels(session)).toEqual([SONNET, runs]);
+			expect(session.requestedThinkingLevel()).toBe(Effort.Low);
+		});
+
+		test.each([
+			{ name: "its scope entry's level over the role's", entry: ":low", flags: [], level: "low" },
+			{
+				name: "the role's level when its scope entry ends in :inherit",
+				entry: ":inherit",
+				flags: [],
+				level: "high",
+			},
+			{
+				name: "--thinking over its scope entry's level",
+				entry: ":low",
+				flags: ["--thinking", "medium"],
+				level: "medium",
+			},
+		])("a default model a sign-in brings starts at $name", async ({ entry, flags, level }) => {
+			const env = authed();
+			hideEnvAuth(env.authStorage);
+			const settings = withRoles(
+				{ default: `${SONNET}:high` },
+				{ enabledModels: [`${SONNET}${entry}`], defaultThinkingLevel: Effort.Medium },
+			);
+			const parsed = parseArgs([...flags]);
+			const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
+			const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
+			const { session } = await start({ ...env, settings }, cli);
+			expect(session.model).toBeUndefined();
+			session.setScopedModelsRefresher(async () => {
+				await rebuildScopedModels(session, parsed, env.modelRegistry, settings);
+			});
+
+			env.authStorage.keys.setRuntime("anthropic", "test-key");
+			vi.spyOn(env.modelRegistry, "refreshProvider").mockResolvedValue(undefined);
+			await session.refreshAfterLogin("anthropic");
+			expect<unknown[]>(levels(session)).toEqual([SONNET, level]);
+		});
+
+		test.each<Row>([
+			{
+				name: "a typed level on a model an extension registers",
+				flags: ["--model", `${RUNTIME_FALLBACK}:low`],
+				model: RUNTIME_FALLBACK,
+				level: "low",
+				chosen: true,
+			},
+			{ name: "the launch model's scope entry", flags: ["--model", SONNET], values: scope, level: "low" },
+			{
+				name: "the default role model's scope entry",
+				flags: [],
+				roles: { default: OPUS },
+				values: { enabledModels: [SONNET, `${OPUS}:low`] },
+				model: OPUS,
+				level: "low",
+			},
+		])("/new with session storage starts again at the level of $name", async row => {
+			const { flags, values = {}, roles = {}, model = SONNET, level, chosen = false } = row;
+			const { session } = await launch(
+				flags,
+				{ modelRoleStorage: "session", defaultThinkingLevel: Effort.High, ...values },
+				roles,
+				{ extensions: [providerExtension] },
+			);
+			session.setThinkingLevel(Effort.Medium);
+			expect(await session.newSession()).toBe(true);
+			expect<unknown[]>(levels(session)).toEqual([model, level]);
+			expect<Record<string, unknown>>(session.sessionEfforts).toEqual(chosen ? { [model]: level } : {});
+		});
+
+		test.each([
+			{ edit: "edited", target: `${SONNET}:medium`, level: "medium" },
+			{ edit: "removed", target: SONNET, level: "high" },
+			{ edit: "changed to :inherit", target: `${SONNET}:inherit`, level: "high" },
+		])("/new follows a scope entry's level $edit while the session runs", async ({ target, level }) => {
+			const env = authed(["anthropic"]);
+			const settings = withRoles(
+				{ default: `${SONNET}:high` },
+				{ enabledModels: [`${SONNET}:low`, OPUS], modelRoleStorage: "session" },
+			);
+			const parsed = parseArgs([]);
+			const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
+			const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
+			const { session } = await start({ ...env, settings }, cli);
+			session.setScopedModelsRefresher(async () => {
+				await rebuildScopedModels(session, parsed, env.modelRegistry, settings);
+			});
+			expect<unknown[]>(levels(session)).toEqual([SONNET, "low"]);
+
+			cfgEnabledModels.override(settings, [target, OPUS]);
+			expect(await session.newSession()).toBe(true);
+			expect<unknown[]>(levels(session)).toEqual([SONNET, level]);
+		});
+
+		test.each([
+			{ selector: "ollama/phi3:mini", level: Effort.High, took: undefined },
+			{ selector: "ollama/phi3:medium", level: Effort.Medium, took: ":medium" },
+			{ selector: `${MISSING}:xhigh`, level: Effort.XHigh, took: ":xhigh" },
+			{ selector: `${MISSING}:auto`, level: "auto", took: ":auto" },
+			// `:inherit` names no level, so the configured default stays the request.
+			{ selector: `${MISSING}:inherit`, model: SONNET, level: "auto", took: undefined },
+			{ selector: MISSING, flags: ["--thinking", "xhigh"], level: Effort.XHigh, took: "--thinking xhigh" },
+		])(
+			"an unresolved --model $selector $flags starts the first model picked at $level",
+			async ({ selector, flags = [], model = OPUS, level, took }) => {
+				const storage = await AgentStorage.open(path.join(tempDir, "efforts.db"));
+				storage.rememberModelEffort(OPUS, Effort.High);
+				const { session, settings, modelFallbackMessage } = await launch(
+					["--model", selector, ...flags],
+					{ defaultThinkingLevel: "auto" },
+					{},
+					{ hasUI: true },
+				);
+				settings.getStorage = () => storage;
+				expect(session.model).toBeUndefined();
+				expect(modelFallbackMessage).toContain(`Model "${selector}" not found`);
+				if (took) expect(modelFallbackMessage).toContain(`Took "${took}" as the effort`);
+				else expect(modelFallbackMessage).not.toContain("effort");
+
+				await session.setModelTemporary(pick(model));
+				expect<unknown[]>(levels(session)).toEqual([model, level]);
+			},
+		);
+	});
+
+	test.each([
+		{ run: "print", hasUI: false },
+		{ run: "rpc-ui", hasUI: true },
+	])("a $run run that cannot find --model reports only that", async ({ hasUI }) => {
+		for (const flags of [
+			["--model", `${MISSING}:high`],
+			["--model", MISSING, "--thinking", "high"],
+		]) {
+			const { modelFallbackMessage } = await launch(flags, {}, {}, { hasUI, allowSessionModelFallback: false });
+			expect(modelFallbackMessage).toBe(`Model "${flags[1]}" not found`);
+		}
 	});
 
 	test("a level named by a preset's default role reaches the next model as written", async () => {

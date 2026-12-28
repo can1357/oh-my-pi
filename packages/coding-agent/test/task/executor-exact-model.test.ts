@@ -193,6 +193,7 @@ describe("per-call exact selection after background discovery", () => {
 		{ suffix: "", hookSuffix: ":low", reasoning: Effort.High },
 		{ suffix: "", reasoning: Effort.High },
 		{ suffix: ":auto", reasoning: Effort.High },
+		{ suffix: ":inherit", reasoning: Effort.High },
 	])(
 		"resolves caller suffix '$suffix' and effort: hi against routing hooks",
 		async ({ suffix, hookSuffix, reasoning }) => {

@@ -40,6 +40,9 @@ describe("/model and /switch slash commands", () => {
 		["/model sonnet:high", MODELS[1], "high", undefined, true],
 		["/switch opus:fast:low", MODELS[0], "low", "fast", true],
 		["/model ^anthropic/claude-opus-4-5:low:std", MODELS[0], "low", "std", true],
+		// `:inherit` names no level; a role keeps its own.
+		["/switch sonnet:inherit", MODELS[1], undefined, undefined, false],
+		["/switch @slow:inherit", MODELS[2], "high", undefined, false],
 		["/model gpt-5.2:ultra", MODELS[2], undefined, "ultrafast", false],
 	])("%s resolves the model and switches session-only", async (input, model, thinking, speed, levelChosen) => {
 		const h = harness();

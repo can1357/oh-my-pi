@@ -3,7 +3,6 @@
  * (deps, callbacks, live stats), the one-line summaries every view shares,
  * and the model catalogue the model picker browses.
  */
-import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model, UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Accessor } from "@oh-my-pi/pi-tui";
@@ -13,6 +12,7 @@ import type {
 	AdvisorSyncBacklog,
 	WatchdogConfigDoc,
 } from "../../../advisor/advisor-config-types";
+import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 
 /** One live advisor's usage, as the session reports it. */
 export interface AdvisorConfigStat {
@@ -59,7 +59,7 @@ export interface AdvisorConfigDeps {
 	/** Ctrl+G in the instructions editor. */
 	externalEditor?(text: string): Promise<string | null>;
 	/** When set, the model picker offers only these. */
-	readonly scopedModels: ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }>;
+	readonly scopedModels: ReadonlyArray<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel }>;
 	readonly availableToolNames: readonly string[];
 	/** The global catch-up policy advisors inherit. */
 	readonly syncBacklog?: AdvisorSyncBacklog;

@@ -15,6 +15,8 @@
 
 - Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
+- Switching to a model without naming a level starts it at the effort you last chose for that model, in this or an earlier session; a model you never chose one for keeps the current level
+- A level typed in full in a `--model` that matches nothing (`--model typo:high`) now applies to the first model you use, and the "not found" message says so
 
 ### Fixed
 
@@ -46,6 +48,13 @@
 - Fixed commit messages, `edit.magic`, web search and other helper calls taking an effort from a model id that ends in a level name, such as `:max`, when that model has no credentials ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix))
 - Fixed setup keeping a role's `persistent` effort when you assign a model that does not support it ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix))
 - Fixed a retry fallback without its own level running at the failing model's lower effort instead of the one you asked for ([#24704](https://github.com/can1357/oh-my-pi/pull/24704) by [@Xytronix](https://github.com/Xytronix))
+- Fixed cycling to a scoped model with its own `:level` ignoring that level when the session was on `auto`
+- Fixed `:auto` on a `--models` or `enabledModels` entry being ignored, both at startup and when cycling to it
+- Fixed the level typed in `--model` for a model an extension provides: the first `enabledModels` entry, a resumed session's saved level or `/new` replaced it
+- Fixed the level typed after a role in `--model` (`@slow:low`) losing to a resumed session's saved level when the role starts on a retry fallback
+- Fixed the `:level` of a `--models` or `enabledModels` entry being ignored when omp or `/new` picks that model itself
+- Fixed changing only the `:level` of an `enabledModels` entry having no effect until omp restarts
+- Fixed an `:inherit` suffix on a model selector clearing the effort or turning `auto` off; it now names no level, and `@role:inherit` keeps the role's own
 
 ## [19.8.15] - 2026-12-27
 

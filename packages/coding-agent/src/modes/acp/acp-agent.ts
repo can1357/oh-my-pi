@@ -68,7 +68,7 @@ import {
 	getExtensionUISelectOptionLabel,
 	timedOutAskDialogResult,
 } from "../../extensibility/extensions";
-import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
+import { runExtensionCompact, runExtensionSetModel } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
@@ -435,8 +435,8 @@ type ManagedSessionRecord = {
 				model: Model;
 				thinkingLevel: ConfiguredThinkingLevel | undefined;
 				requestedThinkingLevel: ConfiguredThinkingLevel;
-				/** The level the plan role in use named, if any. */
-				planRoleThinkingLevel?: ConfiguredThinkingLevel;
+				/** The request the last switch to a plan role left; another one is the user's choice. */
+				planAppliedThinkingLevel?: ConfiguredThinkingLevel;
 		  }
 		| undefined;
 	planModelSync: Promise<void> | undefined;
@@ -2984,18 +2984,23 @@ export class AcpAgent implements Agent {
 				// The role's level, not a pick: `chillax` keeps capping the running task.
 				session.restoreThinkingLevel(transition.thinkingLevel);
 			} else if (transition.kind === "apply") {
-				// Re-entered before the restore ran, the session may still ask for the old plan role's level.
-				const requestedThinkingLevel =
-					transition.thinkingLevel ??
-					planModelRequest(
-						session,
-						record.prePlanModel?.planRoleThinkingLevel,
-						record.prePlanModel?.requestedThinkingLevel,
-					);
-				await session.setModelTemporary(transition.model, transition.thinkingLevel, { requestedThinkingLevel });
+				// Re-entered before the restore ran, the session may still ask for what the old plan role's switch left. A
+				// role without a level starts at its model's remembered effort, else from the request before planning.
+				const startFromThinkingLevel =
+					transition.thinkingLevel === undefined
+						? planModelRequest(
+								session,
+								record.prePlanModel?.planAppliedThinkingLevel,
+								record.prePlanModel?.requestedThinkingLevel,
+							)
+						: undefined;
+				await session.setModelTemporary(transition.model, transition.thinkingLevel, {
+					requestedThinkingLevel: transition.thinkingLevel,
+					startFromThinkingLevel,
+				});
 			}
 			if (record.prePlanModel && transition.kind !== "none") {
-				record.prePlanModel.planRoleThinkingLevel = transition.thinkingLevel;
+				record.prePlanModel.planAppliedThinkingLevel = session.requestedThinkingLevel();
 			}
 		} else if (record.prePlanModel) {
 			try {
@@ -3647,14 +3652,7 @@ export class AcpAgent implements Agent {
 				getAllTools: () => record.session.getAllToolInfos(),
 				setActiveTools: toolNames => record.session.setActiveToolsByName(toolNames),
 				getCommands: () => getSessionSlashCommands(record.session),
-				setModel: async model => {
-					const apiKey = await record.session.modelRegistry.getApiKey(model);
-					if (!apiKey) {
-						return false;
-					}
-					await record.session.setModel(model);
-					return true;
-				},
+				setModel: model => runExtensionSetModel(record.session, model),
 				getThinkingLevel: () => record.session.thinkingLevel,
 				setThinkingLevel: level => record.session.setThinkingLevel(level),
 				getServiceTiers: () => record.session.serviceTierByFamily,

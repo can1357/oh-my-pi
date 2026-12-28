@@ -290,6 +290,11 @@ export function getConfiguredThinkingLevelMetadata(level: ConfiguredThinkingLeve
 	return level === AUTO_THINKING ? AUTO_THINKING_METADATA : getThinkingLevelMetadata(level);
 }
 
+/** The level a selector names: `:inherit` names none, like a selector without a suffix. */
+export function namedThinkingLevel(level: ConfiguredThinkingLevel | undefined): ConfiguredThinkingLevel | undefined {
+	return level === ThinkingLevel.Inherit ? undefined : level;
+}
+
 /**
  * Parses a `--thinking` CLI value. Accepts every {@link parseConfiguredThinkingLevel}
  * selector (`off`, `auto`, `minimal`..`max`, `persistent`) but rejects
@@ -298,8 +303,7 @@ export function getConfiguredThinkingLevelMetadata(level: ConfiguredThinkingLeve
  * to the provider default, which is never what the user means.
  */
 export function parseCliThinkingLevel(value: string | null | undefined): ConfiguredThinkingLevel | undefined {
-	const level = parseConfiguredThinkingLevel(value);
-	return level === ThinkingLevel.Inherit ? undefined : level;
+	return namedThinkingLevel(parseConfiguredThinkingLevel(value));
 }
 
 /**

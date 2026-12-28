@@ -108,7 +108,12 @@ import {
 import { BlobStore, type BlobPutOptions, type BlobPutResult, lazyImageDataSync } from "../session/blob-store";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
-import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-controls";
+import {
+	resolveRoleModelCycle,
+	serviceTierForModel,
+	thinkingLevelForSwitch,
+	userLevelForSwitch,
+} from "../session/model-controls";
 import { computeOwnerWake, hasOwnerWake } from "../session/owner-wake";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import {
@@ -245,6 +250,7 @@ function emptyViewState(): SessionViewState {
 		autoResolvedThinkingLevel: undefined,
 		configuredThinkingLevel: undefined,
 		requestedThinkingLevel: ThinkingLevel.Inherit,
+		sessionEfforts: {},
 		thinkingLevelCeiling: undefined,
 		userThinkingLevel: undefined,
 		chillaxCeiling: undefined,
@@ -685,10 +691,21 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (routedModelsAreEqual(this.#state.model, model)) {
 			return view.autoResolvedThinkingLevel ?? view.configuredThinkingLevel;
 		}
+		const state = {
+			current: this.#state.model,
+			requested: view.requestedThinkingLevel,
+			efforts: view.sessionEfforts,
+			storage: this.settings.getStorage(),
+			settings: this.settings,
+			modelRegistry: () => this.modelRegistry,
+		};
 		return previewCarriedThinkingLevel(
 			model,
-			view.requestedThinkingLevel,
-			raisedEffortCeiling(effortCeilingFor(view.thinkingLevelCeiling, model), view.userThinkingLevel),
+			thinkingLevelForSwitch(model, state),
+			raisedEffortCeiling(
+				effortCeilingFor(view.thinkingLevelCeiling, model),
+				userLevelForSwitch(model, state, view.userThinkingLevel),
+			),
 			view.chillaxCeiling,
 		);
 	}

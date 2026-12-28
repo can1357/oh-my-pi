@@ -41,7 +41,7 @@ import {
 } from "../task/settings";
 import { spawnDenial } from "../task/spawn-policy";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
-import { parseCliThinkingLevel } from "../thinking/levels";
+import { namedThinkingLevel, parseCliThinkingLevel } from "../thinking/levels";
 import type { ToolSession } from "../tools";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
@@ -334,7 +334,7 @@ async function resolveModelChange(session: ToolSession, selector: string): Promi
 		activeModelPattern: session.getActiveModelString?.(),
 		fallbackModelPattern: session.getModelString?.(),
 	});
-	return { patterns, kind, thinkingLevel: level, defaultThinkingLevel: agent.thinkingLevel };
+	return { patterns, kind, thinkingLevel: namedThinkingLevel(level), defaultThinkingLevel: agent.thinkingLevel };
 }
 
 /** Largest output still read whole to tell a whitespace-only one from content. */

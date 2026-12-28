@@ -13,7 +13,12 @@ import { joinText } from "@oh-my-pi/pi-tui/text/spans";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspPickerColumn, TspPickerMark, TspText } from "@oh-my-pi/pi-wire";
 import { configuredProviderIcon, logoIcon } from "../../../config/provider-icons";
-import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../../../thinking/levels";
+import {
+	AUTO_THINKING,
+	automaticThinkingLevel,
+	namedThinkingLevel,
+	parseConfiguredThinkingLevel,
+} from "../../../thinking/levels";
 import { type FuzzyFilterResult, type FuzzyMatch, FuzzyQuery, FuzzyText, fuzzyRank } from "../../../utils/fuzzy";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { drainWork } from "../../../utils/sliced-work";
@@ -303,7 +308,8 @@ function* roleAssignmentsWork(
 		role: string,
 		resolved: { model?: Model; explicitThinkingLevel: boolean; thinkingLevel?: ConfiguredThinkingLevel },
 	): ConfiguredThinkingLevel => {
-		if (resolved.explicitThinkingLevel && resolved.thinkingLevel !== undefined) return resolved.thinkingLevel;
+		const named = resolved.explicitThinkingLevel ? namedThinkingLevel(resolved.thinkingLevel) : undefined;
+		if (named !== undefined) return named;
 		if (role === "default") {
 			const level = parseConfiguredThinkingLevel(settings.defaultThinkingLevel);
 			return automaticThinkingLevel(resolved.model, level) ?? ThinkingLevel.Inherit;

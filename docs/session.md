@@ -371,7 +371,7 @@ can echo request content.
 
 `configured` may additionally preserve the selected level (`"auto"` or a concrete level); it is above `thinkingLevel` while `chillax` lowers the running task only. Readers of older entries fall back to `thinkingLevel`. Both fields can be `null`; a null/missing resolved level reconstructs as `"off"`.
 
-`requestedThinkingLevel` is present only when the selector the user asked for differs from `configured`, because the model supports fewer levels or a retry fallback runs at its own. After a resume, switching models without a level starts from it.
+`requestedThinkingLevel` is present only when the selector the user asked for differs from `configured`, because the model supports fewer levels or a retry fallback runs at its own. After a resume, switching without a level to a model that has no [remembered effort](./settings.md#remembered-effort) starts from it.
 
 `picked: true` marks an entry where the user settled the requested level, by picking one or by `chillax` on a pinned level. Picking the level already in use writes such an entry too, so it can be told from an equal level a role set.
 

@@ -56,6 +56,7 @@ import {
 	resolveExplicitModelRole,
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
+	selectorThinkingLevel,
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
 import {
@@ -127,6 +128,7 @@ import {
 	automaticThinkingLevel,
 	capEffortCeilingAtParent,
 	effortCeilingFor,
+	namedThinkingLevel,
 	prewalkWouldBeNoop,
 	resolveTaskEffortLevel,
 	resolveThinkingLevelForModelWithinCeiling,
@@ -5861,9 +5863,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					: undefined;
 			const {
 				model,
-				thinkingLevel: resolvedThinkingLevel,
+				thinkingLevel: patternThinkingLevel,
 				requestedThinkingLevel: writtenThinkingLevel,
-				explicitThinkingLevel,
+				explicitThinkingLevel: patternHasSuffix,
 				authFallbackUsed,
 				warning: modelResolutionWarning,
 			} = await awaitAbortable(
@@ -5876,6 +5878,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
 				),
 			);
+			// `:inherit` names no level: the caller's hint and the agent's own level apply as without a suffix.
+			const resolvedThinkingLevel = namedThinkingLevel(patternThinkingLevel);
+			const explicitThinkingLevel = patternHasSuffix && patternThinkingLevel !== ThinkingLevel.Inherit;
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
@@ -6121,13 +6126,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 				const resolvedPrewalk = resolveModelOverride([prewalkPattern], modelRegistry, settings);
 				const target = resolvedPrewalk.model;
+				const targetThinkingLevel = selectorThinkingLevel(resolvedPrewalk);
 				if (!target || !modelRegistry.hasConfiguredAuth(target)) {
 					logger.warn("Subagent prewalk target unavailable; skipping prewalk", {
 						agent: agent.name,
 						pattern: prewalkPattern,
 						warning: resolvedPrewalk.warning,
 					});
-				} else if (prewalkWouldBeNoop(model, effectiveThinkingLevel, target, resolvedPrewalk.thinkingLevel)) {
+				} else if (prewalkWouldBeNoop(model, effectiveThinkingLevel, target, targetThinkingLevel)) {
 					// Same model AND same effective thinking level: switching would only
 					// inject the plan/checklist nudges for no gain — skip. An effort-only
 					// delta on the same model still arms (it is a real cheapening hand-off).
@@ -6152,7 +6158,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					if (armed) {
 						prewalk = {
 							target,
-							thinkingLevel: resolvedPrewalk.requestedThinkingLevel ?? resolvedPrewalk.thinkingLevel,
+							thinkingLevel: targetThinkingLevel,
 						};
 					}
 				}

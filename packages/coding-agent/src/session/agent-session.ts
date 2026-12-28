@@ -192,8 +192,9 @@ import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	type ResolvedModelRoleValue,
-	resolveCliModel,
+	resolveSessionCliModel,
 	resolveSessionModelSelector,
+	selectorThinkingLevel,
 	sessionModelDiscoveryProviders,
 	withUpstreamPinOf,
 } from "../config/model-resolver";
@@ -587,9 +588,11 @@ import {
 } from "./messages";
 import { snapcompactRecoveryHint } from "./snapcompact-recovery";
 import {
+	type LaunchChoice,
 	ModelControls,
 	type ModelControlsHost,
 	type SavedThinkingSelection,
+	type SessionEfforts,
 	savedThinkingSelection,
 	savedUserLevel,
 } from "./model-controls";
@@ -1490,6 +1493,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		model: Model | undefined;
 		modelPreset: string | undefined;
 		thinkingLevel: ConfiguredThinkingLevel | undefined;
+		/** `thinkingLevel` when the user named it. */
+		choice: LaunchChoice | undefined;
 	};
 	readonly #tools: SessionTools;
 	readonly #sessionToolsHost: SessionToolsHost;
@@ -3201,17 +3206,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		// The launch role flags are the runtime role overrides the session starts under.
 		const launchRoles = this.settings.ownOverrideValue(cfgModelRoles);
+		const startupFallback = config.initialRetryFallback;
+		const launchChoice: LaunchChoice | undefined =
+			config.thinkingLevelChosen && config.launchThinkingLevel !== undefined
+				? {
+						level: config.launchThinkingLevel,
+						// A startup fallback runs a model the user did not name a `--model` level for.
+						startingModel: config.thinkingLevelForAnyModel === true || startupFallback === undefined,
+						primary: startupFallback?.originalSelector,
+					}
+				: undefined;
 		this.#launch = {
 			modelRoles: isRecord(launchRoles) ? { ...launchRoles } : undefined,
 			model: config.launchModel,
 			modelPreset: config.launchModelPreset,
 			thinkingLevel: config.launchThinkingLevel,
+			choice: launchChoice,
 		};
 		this.#models = new ModelControls(modelControlsHost, {
 			scopedModels: config.scopedModels,
 			thinkingLevel: config.thinkingLevel,
 			requestedThinkingLevel: config.requestedThinkingLevel,
 			userThinkingLevel: config.userThinkingLevel,
+			launchChoice,
 			thinkingLevelCeiling: config.thinkingLevelCeiling,
 			serviceTierByFamily: config.serviceTierByFamily,
 		});
@@ -3249,7 +3266,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			selectedThinkingLevel: () => this.#models.selectedThinkingLevel(),
 			requestedThinkingLevel: () => this.requestedThinkingLevel(),
 			setThinkingLevel: (level, requested) => this.#models.setRecoveryThinkingLevel(level, requested),
-			newSessionThinkingLevel: (model, entryLevel) => this.#newSessionThinkingLevel(model, entryLevel),
+			refreshScopedModels: () => this.refreshScopedModels(),
+			startupReturnThinkingLevel: (model, entryLevel) =>
+				this.#namedStartLevel(model, entryLevel) ??
+				this.#models.rememberedLevel(model) ??
+				this.#newSessionThinkingLevel(model, undefined),
 			thinkingLevelCeiling: model => this.#models.thinkingLevelCeilingFor(model),
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			isDisposed: () => this.#isDisposed,
@@ -3291,7 +3312,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
 		this.#recovery = new TurnRecovery(recoveryHost, {
-			initialRetryFallback: config.initialRetryFallback,
+			initialRetryFallback: startupFallback,
 			deferFallbackChainValidation: this.#fallbackChainValidationDeferred,
 			unexpectedStopJudgeTimeoutMs: config.unexpectedStopJudgeTimeoutMs,
 		});
@@ -4298,7 +4319,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Resolves a prewalk target selector like `--prewalk-into`: role aliases, scoped models, match preferences. */
 	#resolvePrewalkTarget(selector: string): Prewalk | string {
 		const scoped = this.scopedModels.map(entry => entry.model);
-		const resolved = resolveCliModel({
+		const resolved = resolveSessionCliModel({
 			cliModel: selector,
 			modelRegistry: this.#modelRegistry,
 			availableModels: scoped.length > 0 ? scoped : undefined,
@@ -10972,12 +10993,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Scoped models for cycling (from --models flag) */
-	get scopedModels(): ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }> {
+	get scopedModels(): ReadonlyArray<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel }> {
 		return this.#models.scopedModels;
 	}
 
 	/** Replace the Ctrl+P/`/models` cycle scope (post-discovery rebuild; see {@link ModelControls.setScopedModels}). */
-	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>): void {
+	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel }>): void {
 		this.#models.setScopedModels(scopedModels);
 	}
 
@@ -15978,11 +15999,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const model = launchModel ?? role?.model;
 		const thinkingLevel =
 			this.#launch.thinkingLevel ??
-			this.#newSessionThinkingLevel(
-				model,
-				role?.explicitThinkingLevel ? (role.requestedThinkingLevel ?? role.thinkingLevel) : undefined,
-			);
+			this.#newSessionThinkingLevel(model, this.#namedStartLevel(model, role && selectorThinkingLevel(role)));
 		return { model, thinkingLevel: automaticThinkingLevel(model, thinkingLevel) };
+	}
+
+	/** The level configuration names for starting on `model`: its scope entry's, else its role entry's (`entryLevel`). */
+	#namedStartLevel(
+		model: Model | undefined,
+		entryLevel: ConfiguredThinkingLevel | undefined,
+	): ConfiguredThinkingLevel | undefined {
+		return this.scopedModels.find(entry => routedModelsAreEqual(entry.model, model))?.thinkingLevel ?? entryLevel;
 	}
 
 	/** What a session starting now on `model` runs at without a launch level, when its role entry names `entryLevel`. */
@@ -16106,6 +16132,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#models.userThinkingLevel,
 				);
 			}
+			this.#models.resetSessionEfforts(fresh ? this.#launch.choice : undefined);
 			// The new transcript has no head of its own yet: its first request folds one.
 			this.#restartHeads();
 			this.#memory.rekeyForCurrentSessionId();
@@ -16553,6 +16580,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			selector?: string;
 			thinkingLevel?: ConfiguredThinkingLevel;
 			persist?: boolean;
+			/** A role naming its own level leaves the request for later switches alone. */
+			keepRequestedLevel?: boolean;
+			/** False when the user did not make the switch (an extension did): it stays within the effort ceiling. */
+			userSwitch?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
 		return this.#models.setModel(model, role, options);
@@ -16593,8 +16624,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Applies a resolved role model without changing global settings. */
-	applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
-		return this.#models.applyRoleModel(entry);
+	applyRoleModel(entry: ResolvedRoleModel, startFromThinkingLevel?: ConfiguredThinkingLevel): Promise<void> {
+		return this.#models.applyRoleModel(entry, startFromThinkingLevel);
 	}
 
 	/** Cycles the configured role models in the supplied order. */
@@ -16641,6 +16672,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	pickThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist = false): void {
 		this.#prewalk.releaseHandoff();
 		this.#models.pickThinkingLevel(level, persist);
+	}
+
+	/** Thinking selectors the user chose in this session, by routed model selector. */
+	get sessionEfforts(): SessionEfforts {
+		return this.#models.sessionEfforts;
+	}
+
+	/** Whether {@link requestedThinkingLevel} is the user's own choice for the active model in this session. */
+	get requestedLevelChosen(): boolean {
+		return this.#models.requestedLevelChosen;
 	}
 
 	/** Advances through the thinking selectors supported by the active model. */
@@ -18803,7 +18844,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#memory.resetContextForNewTranscript();
 			}
 			// The switch has committed: a rolled-back one must not write the target's journal.
-			if (switchingToDifferentSession) this.#recovery.clearActiveRetryFallback();
+			if (switchingToDifferentSession) {
+				this.#recovery.clearActiveRetryFallback();
+				this.#models.resetSessionEfforts(
+					freshSelection && !sessionContext.hasSavedThinkingEntry ? this.#launch.choice : undefined,
+				);
+			}
 			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
 			if (switchingToDifferentSession || didReloadConversationChange) {
 				this.#clearSessionScopedToolState({ sameSession: !switchingToDifferentSession });

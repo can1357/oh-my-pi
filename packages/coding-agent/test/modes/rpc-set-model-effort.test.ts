@@ -47,6 +47,62 @@ it("returns to the effort picked over RPC after a quick role with its own level"
 	expect(level).toBe(Effort.XHigh);
 }, 30_000);
 
+const gpt = { type: "set_model", provider: "openai", modelId: "gpt-5.6" } as const;
+const opus = { type: "set_model", provider: "anthropic", modelId: "claude-opus-5-6" } as const;
+
+it("set_model applies a quick role's level without replacing the user's choice for the model", async () => {
+	const pickRole: RpcCommand[] = [
+		{ ...gpt, thinkingLevel: Effort.High },
+		opus,
+		{ ...gpt, role: "smol", thinkingLevel: Effort.Low },
+	];
+	expect(await finalLevel(pickRole)).toBe("low");
+	expect(await finalLevel([...pickRole, opus, gpt])).toBe("high");
+}, 30_000);
+
+it("a quick role does not carry its model's remembered effort to a third model", async () => {
+	const level = await finalLevel([
+		{ ...gpt, thinkingLevel: Effort.High },
+		{ ...opus, thinkingLevel: Effort.Medium },
+		{ ...gpt, role: "smol", thinkingLevel: Effort.Low },
+		{ type: "set_model", provider: "anthropic", modelId: "claude-sonnet-4-6" },
+	]);
+	expect(level).toBe(Effort.Medium);
+}, 30_000);
+
+it("set_model remembers a level that is not the role's own", async () => {
+	expect(
+		await finalLevel([
+			{ ...gpt, role: "smol", thinkingLevel: Effort.XHigh },
+			{ ...opus, thinkingLevel: Effort.Medium },
+			gpt,
+		]),
+	).toBe("xhigh");
+}, 30_000);
+
+it("set_model does not remember a role's level the model cannot run", async () => {
+	const sonnet = { type: "set_model", provider: "anthropic", modelId: "claude-sonnet-4-6" } as const;
+	expect(
+		await finalLevel([
+			{ ...sonnet, thinkingLevel: Effort.Low },
+			opus,
+			{ ...sonnet, role: "slow", thinkingLevel: Effort.Max },
+			opus,
+			sonnet,
+		]),
+	).toBe("low");
+}, 30_000);
+
+it("set_model with inherit starts at the remembered level", async () => {
+	expect(
+		await finalLevel([
+			{ ...opus, thinkingLevel: Effort.Medium },
+			{ ...gpt, thinkingLevel: Effort.High },
+			{ ...opus, thinkingLevel: "inherit" },
+		]),
+	).toBe("medium");
+}, 30_000);
+
 it.each([
 	{ level: "a quick role's own", role: "slow", thinkingLevel: Effort.Max, runs: "low" },
 	{ level: "a chosen", role: undefined, thinkingLevel: Effort.High, runs: "high" },

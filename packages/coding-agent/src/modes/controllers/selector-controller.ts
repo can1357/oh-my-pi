@@ -30,7 +30,12 @@ import {
 	saveSessionModelPreset,
 	unsavedModelPresetWarning,
 } from "../../config/model-presets";
-import { resolveAdvisorRoleSelection, resolveModelOverride, resolveModelRoleValue } from "../../config/model-resolver";
+import {
+	resolveAdvisorRoleSelection,
+	resolveModelOverride,
+	resolveModelRoleValue,
+	selectorThinkingLevel,
+} from "../../config/model-resolver";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { formatModelSelectorValue } from "../../config/model-selector";
 import { configuredProviderIconValue, saveProviderIcon } from "../../config/provider-icons";
@@ -918,17 +923,28 @@ export class SelectorController {
 	}
 
 	/**
-	 * Apply the side effects of a setting change the user made in this process
-	 * (settings selector, approved `cfg://` writes); the value is already stored.
+	 * Apply the side effects of a setting change made in this process (settings
+	 * selector, approved `cfg://` writes); the value is already stored.
 	 * Only `defaultThinkingLevel` needs this: it also switches the live session,
 	 * which config reloads and parent-session writes must not do. Every other
 	 * setting applies through handle listeners owned by the session and InteractiveMode.
+	 * `chosen` is false for a change the agent made: approving it does not make the level the user's pick.
 	 */
-	handleSettingChange(id: string, value: unknown): void {
+	handleSettingChange(id: string, value: unknown, chosen: boolean = true): void {
 		if (id !== cfgDefaultThinkingLevel.id || typeof value !== "string") return;
 		const level = parseConfiguredThinkingLevel(value);
 		if (level === undefined) return;
-		this.ctx.session.pickThinkingLevel(level);
+		const { session } = this.ctx;
+		if (chosen) {
+			session.pickThinkingLevel(level);
+			return;
+		}
+		// Auto that is already on keeps the effort the running turn was classified at.
+		const keepsAuto =
+			level === AUTO_THINKING &&
+			session.configuredThinkingLevel() === AUTO_THINKING &&
+			session.requestedThinkingLevel() === AUTO_THINKING;
+		if (!keepsAuto) session.setThinkingLevel(level);
 	}
 
 	/**
@@ -1007,7 +1023,7 @@ export class SelectorController {
 		{ thinkingLevel, levelChosen }: SessionModelSwitchOptions,
 	): Promise<void> {
 		const focusedAgentId = this.ctx.focusedAgentId;
-		// Without a slider level, the session's level carries over (clamped to the model).
+		// Without a slider level, the session decides: see `thinkingLevelForSwitch`.
 		await this.ctx.viewSession.setModelTemporary(model, thinkingLevel, {
 			fromRole: !levelChosen,
 		});
@@ -1096,7 +1112,7 @@ export class SelectorController {
 			onPick: (model, selector, { thinkingLevel, speed }) =>
 				queuePick(`model:${selector}:${thinkingLevel ?? ""}:${speed ?? ""}`, async isLatest => {
 					if (targets) {
-						const options = speed ? { speed } : undefined;
+						const options = { speed };
 						const errors = await Promise.all(
 							targets.map(async ({ id, session }) => {
 								try {
@@ -1377,9 +1393,7 @@ export class SelectorController {
 							if (resolved.model && (fallbackRoleValue !== previousEffectiveRoleValue || liveDiffers)) {
 								const fallbackModel = resolved.model;
 								// A role without a level names none: the switch starts from the effort asked for.
-								const level = resolved.explicitThinkingLevel
-									? (resolved.requestedThinkingLevel ?? resolved.thinkingLevel)
-									: undefined;
+								const level = selectorThinkingLevel(resolved);
 								const { switched } = await this.ctx.session.setModel(fallbackModel, "default", {
 									persist: false,
 								});

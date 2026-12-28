@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Effort } from "@oh-my-pi/pi-ai";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
@@ -29,7 +30,6 @@ import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { authService } from "../../src/thread/services/auth";
 import { identityThreadService } from "../../src/thread/services/identity";
-import { Effort } from "@oh-my-pi/pi-ai";
 import { taskEffortCeiling } from "../../src/task/settings";
 import { AUTO_THINKING } from "../../src/thinking/levels";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
@@ -414,6 +414,58 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(remote.isAutoThinking).toBe(true);
 		expect(remote.autoResolvedThinkingLevel()).toBeUndefined();
 		expect(remote.thinkingLevelOn(next)).toBe(AUTO_THINKING);
+	});
+
+	it("answers from the mirror which level a switch back to a model starts with", async () => {
+		const probe = await startWorker();
+		const registry = await mainRegistry();
+		await probe.open("W1", registry, {});
+		const remote = mirrorOf("W1");
+		const view = focusHarness();
+		await view.controller.focusAgent("W1");
+		const home = remote.model!;
+		const other = registry.getAvailable().find(model => model.reasoning && model.id !== home.id)!;
+		remote.pickThinkingLevel(ThinkingLevel.Low);
+		await waitFor(() => remote.state.thinkingLevel === ThinkingLevel.Low);
+
+		await remote.setModelTemporary(other, ThinkingLevel.High);
+		await waitFor(() => remote.model?.id === other.id && remote.configuredThinkingLevel() === ThinkingLevel.High);
+		expect(remote.thinkingLevelOn(home)).toBe(ThinkingLevel.Low);
+		await remote.setModelTemporary(home);
+		await waitFor(() => remote.model?.id === home.id && remote.configuredThinkingLevel() === ThinkingLevel.Low);
+	});
+
+	it("shows from the mirror the level a capped subagent carries a pick above its cap at", async () => {
+		const probe = await startWorker();
+		const registry = await mainRegistry();
+		const other = registry.getAvailable().find(model => model.id === "claude-opus-4-7")!;
+		await probe.open(
+			"W1",
+			registry,
+			{},
+			{
+				parent: Effort.High,
+				max: Effort.Medium,
+				byModel: [{ patternLower: "opus", value: Effort.Low }],
+			},
+		);
+		const remote = mirrorOf("W1");
+		await focusHarness().controller.focusAgent("W1");
+		remote.pickThinkingLevel(ThinkingLevel.Medium);
+		await waitFor(() => remote.state.thinkingLevel === ThinkingLevel.Medium);
+
+		expect(remote.thinkingLevelOn(remote.model!)).toBe(ThinkingLevel.Medium);
+		expect(remote.thinkingLevelOn(other)).toBe(ThinkingLevel.Medium);
+		await remote.setModelTemporary(other);
+		await waitFor(() => remote.model?.id === other.id && remote.configuredThinkingLevel() === ThinkingLevel.Medium);
+
+		// A level chosen for a model stays the user's own there after they set a lower one elsewhere.
+		const home = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		await remote.setModelTemporary(home, ThinkingLevel.High);
+		await waitFor(() => remote.model?.id === home.id && remote.configuredThinkingLevel() === ThinkingLevel.High);
+		await remote.setModelTemporary(other, ThinkingLevel.Low);
+		await waitFor(() => remote.model?.id === other.id && remote.configuredThinkingLevel() === ThinkingLevel.Low);
+		expect(remote.thinkingLevelOn(home)).toBe(ThinkingLevel.High);
 	});
 
 	it("shows from the mirror what a capped subagent runs after the user picks a level above its cap", async () => {

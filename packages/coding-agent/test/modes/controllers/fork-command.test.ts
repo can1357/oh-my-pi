@@ -69,6 +69,7 @@ function createContext(options: ContextOptions = {}) {
 		// The model runs lower than what was asked for; the fork must get the latter.
 		configuredThinkingLevel: () => (options.thinkingLevel === undefined ? undefined : "low"),
 		requestedThinkingLevel: () => options.thinkingLevel ?? "inherit",
+		requestedLevelChosen: options.thinkingLevel !== undefined,
 	};
 	const launchTerminal = vi.fn(async (request: TerminalLaunchRequest): Promise<TerminalLaunchResult> => ({
 		multiplexer: request.multiplexer,

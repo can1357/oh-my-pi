@@ -3700,6 +3700,12 @@ describe("AgentSession retry fallback", () => {
 		},
 		{ name: "preserves auto thinking for a bare fallback", primary: "auto", suffix: "", expected: "auto" },
 		{
+			name: "preserves auto thinking for an :inherit fallback",
+			primary: "auto",
+			suffix: ":inherit",
+			expected: "auto",
+		},
+		{
 			name: "applies an explicit concrete fallback effort instead of auto",
 			primary: "auto",
 			suffix: ":low",

@@ -3369,7 +3369,7 @@
 				},
 				"thinkingLevel": {
 					"$ref": "#/$defs/ConfiguredThinkingLevel",
-					"description": "Model rows: the session's level as this model would run it (the untouched slider). Quick-role rows: the role's explicit level, which `set_model` should carry."
+					"description": "Model rows: the level `set_model` without one runs this model at (the untouched slider): the level last chosen for the model, else the session's. Quick-role rows: the role's explicit level, which `set_model` should carry."
 				},
 				"overContext": {
 					"type": "boolean",
@@ -7481,11 +7481,11 @@
 				},
 				"thinkingLevel": {
 					"$ref": "#/$defs/ConfiguredThinkingLevel",
-					"description": "Thinking level to run the model at, clamped to it; omitted re-applies the session's level."
+					"description": "Thinking level to run the model at, clamped to it, and remembered as the user's choice for the model in this and later sessions unless it is the level configured on `role`. Omitted starts the model at the level last chosen for it, else at the session's level."
 				},
 				"role": {
 					"type": "string",
-					"description": "Model role the switch records (a quick-role pick passes its role); default `default`. Nothing is persisted."
+					"description": "Model role the switch records (a quick-role pick passes its role); default `default`. Role assignments do not change."
 				}
 			},
 			"required": [

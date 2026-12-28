@@ -483,6 +483,127 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		]);
 	});
 
+	it("runs a reassigned plan model at its remembered effort and leaves planning at the one asked for", async () => {
+		await createHarness({
+			settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-4-5:low" } },
+		});
+		await init();
+		const [before, planner] = [findModel("claude-sonnet-4-6"), "claude-opus-5-6"];
+		await session.setModelTemporary(findModel(planner), Effort.Medium);
+		await session.setModelTemporary(before, Effort.Max);
+		await mode.handlePlanModeCommand();
+		expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+
+		const switched = Promise.withResolvers<void>();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "model_changed") switched.resolve();
+		});
+		session.settings.setModelRole("plan", `anthropic/${planner}`);
+		await switched.promise;
+		await Bun.sleep(0);
+		unsubscribe();
+		expect([session.model?.id, session.configuredThinkingLevel()]).toEqual([planner, Effort.Medium]);
+
+		vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+		await mode.handlePlanModeCommand();
+		expect([session.model?.id, session.configuredThinkingLevel()]).toEqual([before.id, Effort.High]);
+		expect(session.requestedThinkingLevel()).toBe(Effort.Max);
+	});
+
+	it.each([
+		{ name: "the pre-plan effort", runs: Effort.XHigh },
+		{ name: "the pre-plan effort after a reopen", reopened: true, runs: Effort.XHigh },
+		{ name: "the effort picked on the first planner", pick: "before" as const, runs: Effort.Low },
+		{ name: "the effort picked while the switch settled", pick: "during" as const, runs: Effort.Low },
+		{
+			name: "the effort picked on the first planner after a reopen",
+			pick: "before" as const,
+			reopened: true,
+			runs: Effort.Low,
+		},
+	])("starts a second reassigned plan model from $name, not from the first one's remembered effort", async row => {
+		await createHarness({
+			settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-4-5:low" } },
+		});
+		await init();
+		const reassign = async (id: string) => {
+			const switched = Promise.withResolvers<void>();
+			const unsubscribe = session.subscribe(event => {
+				if (event.type !== "model_changed") return;
+				if (row.pick === "during" && id === "claude-opus-5-6") session.pickThinkingLevel(Effort.Low);
+				switched.resolve();
+			});
+			session.settings.setModelRole("plan", `anthropic/${id}`);
+			await switched.promise;
+			await Bun.sleep(0);
+			unsubscribe();
+			expect(session.model?.id).toBe(id);
+		};
+		await session.setModelTemporary(findModel("claude-opus-5-6"), Effort.Medium);
+		await session.setModelTemporary(findModel("claude-sonnet-4-6"), Effort.Max);
+		await mode.handlePlanModeCommand();
+		if (row.pick === "before") {
+			session.settings.setModelRole("plan", "anthropic/claude-opus-4-5:medium");
+			await Bun.sleep(0);
+			session.pickThinkingLevel(Effort.Low);
+		}
+
+		await reassign("claude-opus-5-6");
+		expect(session.configuredThinkingLevel()).toBe(row.pick === "during" ? Effort.Low : Effort.Medium);
+		if (row.reopened) {
+			mode.stop();
+			mode = new InteractiveMode(
+				session,
+				"test",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				createModeTerminal().frame,
+			);
+			await mode.init({ suppressWelcomeIntro: true });
+			expect(mode.planModeEnabled).toBe(true);
+		}
+		try {
+			await reassign("claude-sonnet-4-5");
+			expect(session.configuredThinkingLevel()).toBe(row.runs);
+		} finally {
+			// The harness disposes only the mode it created.
+			if (row.reopened) mode.stop();
+		}
+	});
+
+	it("starts from the effort asked for before planning when the plan role is reassigned while the last switch settles", async () => {
+		await createHarness({
+			settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-4-5:low" } },
+		});
+		await init();
+		await session.setModelTemporary(findModel("claude-opus-5-6"), Effort.Medium);
+		await session.setModelTemporary(findModel("claude-sonnet-4-6"), Effort.Max);
+		await mode.handlePlanModeCommand();
+
+		const switched = Promise.withResolvers<void>();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type !== "model_changed") return;
+			if (session.model?.id === "claude-opus-5-6") {
+				session.settings.setModelRole("plan", "anthropic/claude-sonnet-4-5");
+			} else if (session.model?.id === "claude-sonnet-4-5") switched.resolve();
+		});
+		session.settings.setModelRole("plan", "anthropic/claude-opus-5-6");
+		await switched.promise;
+		unsubscribe();
+		await Bun.sleep(0);
+		expect([session.model?.id, session.configuredThinkingLevel()]).toEqual(["claude-sonnet-4-5", Effort.XHigh]);
+		expect(session.requestedThinkingLevel()).toBe(Effort.Max);
+
+		// The overlap leaves nothing behind that the next reassignment takes for the user's pick.
+		session.settings.setModelRole("plan", "anthropic/claude-opus-5-6");
+		await Bun.sleep(0);
+		session.settings.setModelRole("plan", "anthropic/claude-sonnet-4-5");
+		await Bun.sleep(0);
+		expect([session.model?.id, session.requestedThinkingLevel()]).toEqual(["claude-sonnet-4-5", Effort.Max]);
+	});
+
 	it("starts from the effort asked for before planning when the plan role is reassigned twice while streaming", async () => {
 		await createHarness({
 			settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-4-5:low" } },

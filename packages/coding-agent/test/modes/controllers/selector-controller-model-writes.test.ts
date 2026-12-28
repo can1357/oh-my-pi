@@ -20,7 +20,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { AUTO_THINKING, capEffortCeilingAtParent } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
@@ -66,27 +66,23 @@ describe("SelectorController model selector writes", () => {
 		tempDir.removeSync();
 	});
 
-	function createSession(
-		settings: Settings,
-		initial: Model,
-		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
-	): AgentSession {
+	function createSession(settings: Settings, initial: Model, config?: Partial<AgentSessionConfig>): AgentSession {
 		return new AgentSession({
 			agent: new Agent({ initialState: { model: initial, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			modelRegistry: new ModelRegistry(authStorage),
 			obfuscator: new SecretObfuscator([]),
-			...scope,
+			...config,
 		});
 	}
 
 	function start(
 		settings: Settings,
 		initial: Model,
-		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
+		config?: Partial<AgentSessionConfig>,
 	): { controller: SelectorController; showError: () => unknown } {
-		const live = createSession(settings, initial, scope);
+		const live = createSession(settings, initial, config);
 		session = live;
 		const showError = vi.fn();
 		const focused = signal<UiNode | null>(null);
@@ -245,6 +241,49 @@ describe("SelectorController model selector writes", () => {
 		expect([session!.configuredThinkingLevel(), session!.agent.state.thinkingLevel]).toEqual([AUTO_THINKING, own]);
 	});
 
+	it.each([
+		{ asked: AUTO_THINKING, shown: AUTO_THINKING },
+		{ asked: Effort.High, shown: Effort.Low },
+	])("remembers $shown, already shown in a task that said chillax, once the user picks it", async row => {
+		const settings = Settings.isolated();
+		const storage = await AgentStorage.open(tempDir.join("effort.db"));
+		settings.getStorage = () => storage;
+		const opus = model("claude-opus-5-6");
+		const { controller, showError } = start(settings, opus);
+		const mock = createMockModel({ responses: [{ content: ["relaxed"] }] });
+		session!.agent.streamFn = mock.stream;
+		session!.setThinkingLevel(row.asked);
+		await session!.prompt("chillax, wrap it up");
+		await session!.waitForIdle();
+		expect(session!.configuredThinkingLevel()).toBe(row.shown);
+		expect(storage.getModelEffort(formatModelStringWithRouting(opus))).toBeUndefined();
+
+		openModelPicker(controller).callbacks.onKeepThinking?.(row.shown);
+
+		expect(showError).not.toHaveBeenCalled();
+		expect([session!.chillaxCeiling, session!.configuredThinkingLevel()]).toEqual([undefined, row.shown]);
+		expect(storage.getModelEffort(formatModelStringWithRouting(opus))).toBe(row.shown);
+	});
+
+	it("returns to a level its role gave the model once the user keeps it by closing the model picker", async () => {
+		const settings = Settings.isolated();
+		const storage = await AgentStorage.open(tempDir.join("effort.db"));
+		settings.getStorage = () => storage;
+		const opus = model("claude-opus-4-5");
+		const key = formatModelStringWithRouting(opus);
+		storage.rememberModelEffort(key, Effort.Low);
+		const { controller, showError } = start(settings, opus);
+		session!.setThinkingLevel(Effort.High);
+
+		openModelPicker(controller).callbacks.onKeepThinking?.(Effort.High);
+		await session!.setModelTemporary(model("claude-sonnet-4-5"));
+		await session!.setModelTemporary(opus);
+
+		expect(showError).not.toHaveBeenCalled();
+		expect(session!.configuredThinkingLevel()).toBe(Effort.High);
+		expect(storage.getModelEffort(key)).toBe(Effort.High);
+	});
+
 	it("shows and keeps the session's own level on its current model, not its role's", async () => {
 		const sonnet = model("claude-sonnet-4-5");
 		const settings = Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-4-5:high" } });
@@ -271,17 +310,29 @@ describe("SelectorController model selector writes", () => {
 			how: "kept by closing the model picker",
 			pick: (controller: SelectorController) =>
 				openModelPicker(controller).callbacks.onKeepThinking?.(AUTO_THINKING),
+			remembered: AUTO_THINKING,
 		},
 		{
 			how: "set as the default level",
 			pick: (controller: SelectorController) =>
 				controller.handleSettingChange(cfgDefaultThinkingLevel.id, AUTO_THINKING),
+			remembered: AUTO_THINKING,
 		},
-	])("keeps the effort a turn was classified at when auto, already on, is $how", async ({ pick }) => {
-		const { controller } = start(Settings.isolated(), model("claude-opus-5-6"));
+		{
+			how: "set as the default level by the agent",
+			pick: (controller: SelectorController) =>
+				controller.handleSettingChange(cfgDefaultThinkingLevel.id, AUTO_THINKING, false),
+			remembered: undefined,
+		},
+	])("keeps the effort a turn was classified at when auto, already on, is $how", async ({ pick, remembered }) => {
+		const settings = Settings.isolated();
+		const storage = await AgentStorage.open(tempDir.join("effort.db"));
+		settings.getStorage = () => storage;
+		const opus = model("claude-opus-5-6");
+		const { controller } = start(settings, opus);
 		vi.spyOn(session!.agent, "prompt").mockResolvedValue(undefined);
 		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
-		session!.pickThinkingLevel(AUTO_THINKING);
+		session!.restoreThinkingLevel(AUTO_THINKING);
 		await session!.prompt("Implement a focused parser fix");
 		const running = () => [
 			session!.configuredThinkingLevel(),
@@ -294,7 +345,9 @@ describe("SelectorController model selector writes", () => {
 
 		expect(running()).toEqual([AUTO_THINKING, Effort.Low, Effort.Low]);
 		const recorded = session!.sessionManager.getBranch().findLast(entry => entry.type === "thinking_level_change");
-		expect(recorded).toMatchObject({ configured: AUTO_THINKING, picked: true });
+		expect(recorded).toMatchObject({ configured: AUTO_THINKING });
+		expect(recorded?.picked === true).toBe(remembered !== undefined);
+		expect(storage.getModelEffort(formatModelStringWithRouting(opus))).toBe(remembered);
 	});
 
 	it("shows auto's resolved level once a turn settles it, and an untouched pick keeps auto", async () => {
@@ -340,6 +393,107 @@ describe("SelectorController model selector writes", () => {
 		expect(options.thinkingLevelFor?.(opus)).toBe(Effort.Max);
 		await callbacks.onPick(opus, "anthropic/claude-opus-5-6", {});
 		expect(session!.configuredThinkingLevel()).toBe(Effort.Max);
+	});
+
+	it("shows and applies the level last picked for a model when it is picked again untouched", async () => {
+		const opus = model("claude-opus-4-7");
+		const sonnet = model("claude-sonnet-4-5");
+		const { controller, showError } = start(Settings.isolated({}), sonnet);
+		session!.pickThinkingLevel(Effort.High);
+
+		await openModelPicker(controller).callbacks.onPick(opus, "anthropic/claude-opus-4-7", {
+			thinkingLevel: Effort.Medium,
+		});
+		expect(session!.configuredThinkingLevel()).toBe(Effort.Medium);
+		await openModelPicker(controller).callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
+		expect(session!.configuredThinkingLevel()).toBe(Effort.High);
+
+		const { callbacks, options } = openModelPicker(controller);
+		expect(options.thinkingLevelFor?.(opus)).toBe(Effort.Medium);
+		expect(options.thinkingLevelFor?.(sonnet)).toBe(Effort.High);
+		await callbacks.onPick(opus, "anthropic/claude-opus-4-7", {});
+		expect(session!.configuredThinkingLevel()).toBe(Effort.Medium);
+		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it("shows a capped subagent the levels its picks apply, and keeps the level asked for", async () => {
+		const opus = model("claude-opus-4-7");
+		const sonnet = model("claude-sonnet-4-5");
+		const { controller } = start(Settings.isolated(), sonnet, {
+			thinkingLevel: Effort.Low,
+			requestedThinkingLevel: Effort.Medium,
+			thinkingLevelCeiling: capEffortCeilingAtParent(undefined, Effort.Low),
+		});
+		expect(session!.configuredThinkingLevel()).toBe(Effort.Low);
+
+		const { callbacks, options } = openModelPicker(controller);
+		expect(options.thinkingLevelFor?.(sonnet)).toBe(Effort.Low);
+		expect(options.thinkingLevelFor?.(opus)).toBe(Effort.Low);
+		await callbacks.onPick(opus, "anthropic/claude-opus-4-7", {});
+		expect(session!.configuredThinkingLevel()).toBe(Effort.Low);
+		expect(session!.requestedThinkingLevel()).toBe(Effort.Medium);
+	});
+
+	it("keeps each model's level when the default is picked in the model hub", async () => {
+		const opus = model("claude-opus-4-7");
+		const sonnet = model("claude-sonnet-4-5");
+		const { controller, showError } = start(await projectSettings(), sonnet);
+		session!.setThinkingLevel(Effort.High);
+		const hub = openModelHub(controller);
+
+		await hub.onAssign(opus, "default", Effort.Medium, "anthropic/claude-opus-4-7", { levelPicked: true });
+		expect(session!.configuredThinkingLevel()).toBe(Effort.Medium);
+		await hub.onAssign(sonnet, "default", undefined, "anthropic/claude-sonnet-4-5");
+		session!.setThinkingLevel(Effort.Low);
+		await hub.onAssign(opus, "default", undefined, "anthropic/claude-opus-4-7");
+		expect(session!.configuredThinkingLevel()).toBe(Effort.Medium);
+		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it.each(["global", "session"] as const)(
+		"does not remember the level a default assignment carries over (%s storage)",
+		async modelRoleStorage => {
+			const opus = model("claude-opus-4-7");
+			const sonnet = model("claude-sonnet-4-5");
+			const { controller, showError } = start(Settings.isolated({ modelRoleStorage }), opus);
+			session!.pickThinkingLevel(Effort.Medium);
+			await session!.setModel(sonnet);
+
+			await openModelHub(controller).onAssign(opus, "default", Effort.High, "anthropic/claude-opus-4-7");
+			expect(session!.configuredThinkingLevel()).toBe(Effort.High);
+
+			await session!.setModel(sonnet);
+			await session!.setModel(opus);
+			expect(session!.configuredThinkingLevel()).toBe(Effort.Medium);
+			expect(showError).not.toHaveBeenCalled();
+		},
+	);
+
+	it("remembers a level picked in the model hub as the user's, but not one kept from the role or a cleared role", async () => {
+		const settings = await projectSettings({ modelRoles: { default: "anthropic/claude-sonnet-4-5:low" } });
+		settings.setModelRole("default", "anthropic/claude-opus-4-7:max");
+		cfgModelRoleStorage.override(settings, "project");
+		const [opus, shorter] = [model("claude-opus-4-7"), model("claude-sonnet-4-6")];
+		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+		const hub = openModelHub(controller);
+
+		// The role's level as written: the model runs less of it.
+		await hub.onAssign(shorter, "default", Effort.Max, "anthropic/claude-sonnet-4-6", { scope: "project" });
+		expect([session!.model?.id, session!.configuredThinkingLevel()]).toEqual([shorter.id, Effort.High]);
+		expect(session!.sessionEfforts).toEqual({});
+
+		await hub.onAssign(shorter, "default", Effort.Medium, "anthropic/claude-sonnet-4-6", {
+			scope: "project",
+			levelPicked: true,
+		});
+		const picked = { "anthropic/claude-sonnet-4-6": Effort.Medium };
+		expect(session!.sessionEfforts).toEqual(picked);
+
+		hub.onUnassign("default", "project");
+		await vi.waitFor(() => expect(session!.configuredThinkingLevel()).toBe(Effort.Max));
+		expect(session!.model?.id).toBe(opus.id);
+		expect(session!.sessionEfforts).toEqual(picked);
+		expect(showError).not.toHaveBeenCalled();
 	});
 
 	it("carries the session's level to a picked model, clamped to its ladder, over a role's level for it", async () => {

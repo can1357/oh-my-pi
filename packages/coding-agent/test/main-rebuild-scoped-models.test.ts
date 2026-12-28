@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AuthStorage, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -18,6 +17,7 @@ import {
 	watchScopedModelSettings,
 } from "@oh-my-pi/pi-coding-agent/main";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -66,13 +66,13 @@ class FakeRegistry {
 
 class FakeSession implements ScopedModelSink {
 	isDisposed = false;
-	scopedModels: ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }>;
+	scopedModels: ReadonlyArray<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel }>;
 	setCalls = 0;
 	disposers: Array<() => void> = [];
-	constructor(initial: ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }>) {
+	constructor(initial: ReadonlyArray<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel }>) {
 		this.scopedModels = initial;
 	}
-	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>): void {
+	setScopedModels(scopedModels: Array<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel }>): void {
 		this.setCalls += 1;
 		this.scopedModels = scopedModels;
 	}
@@ -114,6 +114,27 @@ describe("watchScopedModelSettings", () => {
 		await watch(session, registry, settings, () => cfgEnabledModels.set(settings, [target]));
 		expect(session.setCalls).toBe(1);
 		expect(routed()).toEqual([target]);
+	});
+
+	it.each([
+		{ edit: "edited", target: ":medium", level: Effort.Medium },
+		{ edit: "removed", target: "", level: undefined },
+	])("applies an enabled model's :level when only that is $edit", async ({ target, level }) => {
+		const sonnet = "anthropic/claude-sonnet-4-5";
+		const opus = "anthropic/claude-opus-4-5";
+		const settings = Settings.isolated({ enabledModels: [`${sonnet}:low`, opus] });
+		const registry = new FakeRegistry([
+			getBundledModel("anthropic", "claude-sonnet-4-5"),
+			getBundledModel("anthropic", "claude-opus-4-5"),
+		]);
+		const session = new FakeSession(await startupScope([`${sonnet}:low`, opus], registry, settings));
+		expect(session.scopedModels[0]?.thinkingLevel).toBe(Effort.Low);
+
+		await watch(session, registry, settings, () => cfgEnabledModels.override(settings, [`${sonnet}${target}`, opus]));
+		expect(session.scopedModels.map(entry => [entry.model.id, entry.thinkingLevel])).toEqual([
+			["claude-sonnet-4-5", level],
+			["claude-opus-4-5", undefined],
+		]);
 	});
 
 	it("re-resolves an enabledModels role alias when the role is reassigned", async () => {

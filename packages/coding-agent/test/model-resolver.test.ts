@@ -1228,6 +1228,11 @@ describe("role alias helpers", () => {
 		["@smol:max", { smol: "nanogpt/coding-router:max" }, ["nanogpt/coding-router:max"], Effort.Max],
 		["@smol:max", { smol: "p/a" }, ["p/a"], Effort.Max],
 		["pi/smol", { smol: "p/a:max,p/b:low" }, ["p/a", "p/b"], Effort.Max],
+		// `:inherit` names no level, so the role keeps its own, also as another role's value.
+		["@smol:inherit", { smol: "p/a:max" }, ["p/a"], Effort.Max],
+		["@slow", { smol: "p/a:max", slow: "@smol:inherit" }, ["p/a"], Effort.Max],
+		["@slow:inherit", { smol: "p/a:max", slow: "@smol:inherit" }, ["p/a"], Effort.Max],
+		["@slow:low", { smol: "p/a:max", slow: "@smol:inherit" }, ["p/a"], Effort.Low],
 		// The entry that matches names the level; without a match, the first one named.
 		["p/a:max,p/b:low", undefined, ["p/a", "p/b"], Effort.Max],
 		["p/a:max,p/b:low", undefined, ["p/b"], Effort.Low],

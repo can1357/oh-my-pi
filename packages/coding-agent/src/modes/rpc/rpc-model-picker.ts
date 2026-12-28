@@ -22,6 +22,7 @@ import {
 } from "../view-model/overlays/model-browser";
 import { thinkingSlider } from "../view-model/overlays/model-picker";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import { selectorThinkingLevel } from "../../config/model-resolver";
 import { cfgCycleOrder } from "../../config/model-settings";
 import type { AgentSession } from "../../session/agent-session";
 import { createModelBrowserSource } from "../model-browser-source";
@@ -49,7 +50,7 @@ export interface RpcModelPickerRow {
 	roles?: RpcModelPickerRole[];
 	/** Steps of the model's thinking slider, low to high; absent when it has no effort to pick. */
 	thinking?: ConfiguredThinkingLevel[];
-	/** Model rows: the session's level as this model would run it. Quick-role rows: the role's explicit level. */
+	/** Model rows: the level an untouched pick runs the model at. Quick-role rows: the role's explicit level. */
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** The session's context exceeds the model's window. */
 	overContext?: boolean;
@@ -155,12 +156,11 @@ export class RpcModelPicker {
 		const matched = query.trim() ? fuzzyRank(items, query, modelSearchText).map(result => result.item) : items;
 		const rows = matched.slice(0, limit).map(({ index }): RpcModelPickerRow => {
 			const entry = cycle.models[index]!;
+			const level = selectorThinkingLevel(entry);
 			return {
 				...modelFields(entry.model),
 				role: entry.role,
-				...(entry.explicitThinkingLevel && entry.thinkingLevel !== undefined
-					? { thinkingLevel: entry.requestedThinkingLevel ?? entry.thinkingLevel }
-					: {}),
+				...(level !== undefined ? { thinkingLevel: level } : {}),
 				...(index === cycle.currentIndex ? { current: true } : {}),
 			};
 		});

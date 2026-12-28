@@ -276,8 +276,8 @@ export interface AgentSessionConfig {
 	autoApprove?: boolean;
 	/** User-authorized model agents inherited from the parent session for nested delegation. */
 	inheritedSessionAgents?: readonly AgentDefinition[];
-	/** Models to cycle through with Ctrl+P (from --models flag); one without a level keeps the level asked for. */
-	scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
+	/** Models to cycle through with Ctrl+P (from --models flag); one without a level switches like any other pick. */
+	scopedModels?: Array<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel }>;
 	/** Whether the cycle scope is derived from enabledModels rather than supplied explicitly. */
 	scopedModelsFromSettings?: boolean;
 	/** Initial session thinking selector. */
@@ -293,6 +293,10 @@ export interface AgentSessionConfig {
 	launchModelPreset?: string;
 	/** `--thinking` (or an SDK `thinkingLevel`): the selector a fresh transcript starts at with `modelRoleStorage: session`. */
 	launchThinkingLevel?: ConfiguredThinkingLevel;
+	/** The user named the starting level at launch, so it is their choice for the starting model in this session. */
+	thinkingLevelChosen?: boolean;
+	/** The starting level was named for whichever model starts (`--thinking`), a startup retry fallback included. */
+	thinkingLevelForAnyModel?: boolean;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); every later change, including retry-fallback recovery, is re-clamped to it. */
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
 	/** Level the user set themselves in the resumed transcript, which their model switches may run at above the ceiling. */

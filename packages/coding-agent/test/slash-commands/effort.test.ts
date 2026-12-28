@@ -42,6 +42,7 @@ function harness(
 	const controls = new ModelControls(
 		{
 			agent: { setThinkingLevel: () => {}, setDisableReasoning: () => {} },
+			settings: { getStorage: () => null },
 			model: () => model,
 			promptGeneration: () => 0,
 			sessionManager: { appendThinkingLevelChange: () => Promise.resolve(), getBranchView: () => [] },

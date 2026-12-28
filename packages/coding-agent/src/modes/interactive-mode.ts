@@ -52,6 +52,7 @@ import {
 	type ResolvedModelRoleValue,
 	resolveExactModelIdentity,
 	resolveModelRoleValue,
+	selectorThinkingLevel,
 } from "../config/model-resolver";
 import { layoutCell } from "@oh-my-pi/pi-tui/driver/images/fit";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
@@ -104,8 +105,16 @@ import {
 } from "../eval/judgment-batch-events";
 import { onDownloadActivity } from "../downloads/activity";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
-import { planModelRequest, prePlanJournalData, readPrePlanJournalData } from "../plan-mode/journal";
+import {
+	levelPickedWhilePlanning,
+	type PlanEffort,
+	planEffortJournalData,
+	prePlanJournalData,
+	readPlanEffortJournalData,
+	readPrePlanJournalData,
+} from "../plan-mode/journal";
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
+import type { SessionEfforts } from "../session/model-controls";
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
@@ -1497,8 +1506,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	#previousGoalContinuationActivity: string | undefined;
 	#goalSuppressNextContinuation = false;
 	#planModePreviousModelState: PlanPreModelState | undefined;
-	/** Level the plan role last set, so its reassignment can tell it from one that came from elsewhere while planning. */
-	#planRoleThinkingLevel: ConfiguredThinkingLevel | undefined;
+	#planEffort: PlanEffort = { startFrom: undefined, applied: undefined };
+	/** Plan-role switches still settling; the session's request may already be one of theirs. */
+	#planSwitches = 0;
+	/** The user's choices when the newest of them started: another value means a pick since. */
+	#planSwitchChoices: SessionEfforts | undefined;
 	#pendingModelSwitch: (PlanPreModelState & { model: Model }) | undefined;
 	#pendingPlanModelSwitch = false;
 	#planModeHasEntered = false;
@@ -2227,7 +2239,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const contextWindow = model.contextWindow ?? 0;
 		const thinking = newSessionThinkingLevel(
 			model,
-			role.explicitThinkingLevel ? role.thinkingLevel : undefined,
+			selectorThinkingLevel(role),
 			parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings)),
 		);
 		const thinkingLevel = resolveConfiguredThinkingLevel(model, thinking);
@@ -2570,7 +2582,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			grievance => this.session.waitForUser(() => this.#promptAutoQaConsent(grievance)),
 			Settings.instance,
 		);
-		// cfg:// writes are confirmed here; this session's changes get the settings panel's side effects.
+		// cfg:// writes are confirmed here; this session's changes also apply live, but as the agent's, not the user's.
 		setCfgApprovalHost({
 			// A timed prompt settles on its own, so it stays agent time like a timed `ask`.
 			approve: (request, options) =>
@@ -2579,7 +2591,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					: this.#promptCfgChange(request, options?.signal),
 			applied: change => {
 				if (change.settings !== this.session.settings) return;
-				this.#selectorController.handleSettingChange(change.path, change.value);
+				this.#selectorController.handleSettingChange(change.path, change.value, false);
 			},
 			persistentSettings: Settings.instance,
 		});
@@ -4738,15 +4750,16 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async #applyPlanModeModel(): Promise<void> {
 		const currentModel = this.session.model;
+		const requested = this.session.requestedThinkingLevel();
+		this.#planEffort = { startFrom: requested, applied: requested };
 		const resolved = this.session.resolveRoleModelWithThinking("plan");
 		if (!resolved.model) return;
 		// Only an entry captures this; role changes while planning must not overwrite it.
 		this.#planModePreviousModelState = {
 			...(currentModel ? { model: currentModel, identity: formatModelStringWithRouting(currentModel) } : {}),
 			thinkingLevel: this.session.selectedThinkingLevel(),
-			requestedThinkingLevel: this.session.requestedThinkingLevel(),
+			requestedThinkingLevel: requested,
 		};
-		this.#planRoleThinkingLevel = undefined;
 
 		await this.#applyPlanModelTransition(currentModel, resolved);
 	}
@@ -4759,7 +4772,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#clearPendingPlanModelSwitch();
 			return;
 		}
-		await this.#applyPlanModelTransition(this.session.model, resolved);
+		if (await this.#applyPlanModelTransition(this.session.model, resolved)) this.#journalPlanEffort();
+	}
+
+	/** A reopened session continues planning from the newest plan entry, so a switch made while planning adds one. */
+	#journalPlanEffort(): void {
+		if (!this.planModeEnabled || this.planModePlanFilePath === undefined) return;
+		this.sessionManager.appendModeChange("plan", this.#planModeJournalData(this.planModePlanFilePath));
 	}
 
 	/** Drop a stale deferred switch queued for a previous plan-role assignment (others stay). */
@@ -4769,41 +4788,72 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#pendingPlanModelSwitch = false;
 	}
 
-	/** Apply (or defer) the model/thinking change implied by the resolved plan role. */
-	async #applyPlanModelTransition(currentModel: Model | undefined, resolved: ResolvedModelRoleValue): Promise<void> {
+	/** Apply (or defer) the model/thinking change implied by the resolved plan role; true once one is applied. */
+	async #applyPlanModelTransition(
+		currentModel: Model | undefined,
+		resolved: ResolvedModelRoleValue,
+	): Promise<boolean> {
 		const transition = resolvePlanModelTransition(currentModel, resolved, this.session.isStreaming);
 		if (transition.kind !== "apply" || !transition.deferred) this.#clearPendingPlanModelSwitch();
-		if (transition.kind === "none") return;
+		if (transition.kind === "none") return false;
 		if (transition.kind === "thinking") {
-			this.#planRoleThinkingLevel = transition.thinkingLevel;
+			this.#planEffort = { startFrom: this.#planStartLevel(), applied: transition.thinkingLevel };
 			// The role's level, not a pick: `chillax` keeps capping the running task.
 			this.session.restoreThinkingLevel(transition.thinkingLevel);
-		} else if (transition.deferred) {
+			return true;
+		}
+		if (transition.deferred) {
 			this.#pendingModelSwitch = { model: transition.model, thinkingLevel: transition.thinkingLevel };
 			this.#pendingPlanModelSwitch = true;
 		} else {
 			try {
 				await this.#switchToPlanModel(transition.model, transition.thinkingLevel);
+				return true;
 			} catch (error) {
 				this.showWarning(`Failed to switch to plan model for plan mode: ${errorMessage(error)}`);
 			}
 		}
+		return false;
+	}
+
+	/** What a plan role without a level starts from now: the user's choice since plan mode's last switch, if any. */
+	#planStartLevel(): ConfiguredThinkingLevel | undefined {
+		const requested = this.session.requestedThinkingLevel();
+		const own =
+			this.#planSwitches > 0
+				? this.session.sessionEfforts === this.#planSwitchChoices
+				: requested === this.#planEffort.applied;
+		if (!own) return requested;
+		// Picking the level plan mode itself set leaves the request as it was; only the journal tells.
+		return levelPickedWhilePlanning(this.sessionManager.getBranchView()) ?? this.#planEffort.startFrom;
 	}
 
 	/**
-	 * Run the plan role's model. A reassigned role without a level starts from what was asked for before planning,
-	 * not from the old role's level, unless the user chose one while planning, the old role's own included.
+	 * Run the plan role's model. A reassigned role without a level starts at its model's remembered effort, else from
+	 * what was asked for before planning, not from the old plan model's level, unless the user chose another one while
+	 * planning.
 	 */
 	async #switchToPlanModel(model: Model, thinkingLevel: ConfiguredThinkingLevel | undefined): Promise<void> {
-		const requestedThinkingLevel =
-			thinkingLevel ??
-			planModelRequest(
-				this.session,
-				this.#planRoleThinkingLevel,
-				this.#planModePreviousModelState?.requestedThinkingLevel,
-			);
-		await this.session.setModelTemporary(model, thinkingLevel, { requestedThinkingLevel });
-		this.#planRoleThinkingLevel = thinkingLevel;
+		const startFrom = this.#planStartLevel();
+		// A switch still settling can change the request before this one reads it.
+		const requestMoves = this.#planSwitches > 0 || startFrom !== this.session.requestedThinkingLevel();
+		const startFromThinkingLevel = thinkingLevel === undefined && requestMoves ? startFrom : undefined;
+		this.#planEffort = { ...this.#planEffort, startFrom };
+		this.#planSwitchChoices = this.session.sessionEfforts;
+		this.#planSwitches++;
+		try {
+			await this.session.setModelTemporary(model, thinkingLevel, {
+				requestedThinkingLevel: thinkingLevel,
+				startFromThinkingLevel,
+			});
+		} finally {
+			this.#planSwitches--;
+			const applied = this.session.requestedThinkingLevel();
+			// A level the user picked while the switch settled is their choice, unless the role's own replaced it.
+			const picked = thinkingLevel === undefined && this.session.sessionEfforts !== this.#planSwitchChoices;
+			this.#planEffort = { startFrom: picked ? applied : this.#planEffort.startFrom, applied };
+			this.#planSwitchChoices = this.session.sessionEfforts;
+		}
 	}
 
 	/** Apply any deferred model switch after the current stream ends. */
@@ -4815,8 +4865,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!pending) return;
 		try {
 			const { model, thinkingLevel, requestedThinkingLevel } = pending;
-			if (toPlanModel) await this.#switchToPlanModel(model, thinkingLevel);
-			else await this.#switchToPrePlanModel(model, thinkingLevel, requestedThinkingLevel);
+			if (toPlanModel) {
+				await this.#switchToPlanModel(model, thinkingLevel);
+				this.#journalPlanEffort();
+			} else {
+				await this.#switchToPrePlanModel(model, thinkingLevel, requestedThinkingLevel);
+			}
 		} catch (error) {
 			this.showWarning(`Failed to switch model after streaming: ${errorMessage(error)}`);
 		}
@@ -4962,6 +5016,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#enterPlanMode({
 				planFilePath,
 				preserveRestoredModel: true,
+				restoredEffort: readPlanEffortJournalData(sessionContext.modeData),
 				previousModelState: prePlan
 					? {
 							...(previousModel ? { model: previousModel } : {}),
@@ -4985,6 +5040,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		planFilePath?: string;
 		workflow?: "parallel" | "iterative";
 		preserveRestoredModel?: boolean;
+		restoredEffort?: PlanEffort;
 		previousModelState?: PlanPreModelState;
 	}): Promise<void> {
 		if (this.planModeEnabled) return;
@@ -5029,15 +5085,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.session.setPlanProposalHandler?.(title => this.session.preparePlanForReview(title));
 		if (this.session.isStreaming) await this.session.sendPlanModeContext({ deliverAs: "steer" });
 		this.#planModeHasEntered = true;
-		if (options?.previousModelState) {
-			this.#planModePreviousModelState = options.previousModelState;
-			const role = this.session.resolveRoleModelWithThinking("plan");
-			this.#planRoleThinkingLevel = role.explicitThinkingLevel
-				? (role.requestedThinkingLevel ?? role.thinkingLevel)
-				: undefined;
-		}
+		if (options?.previousModelState) this.#planModePreviousModelState = options.previousModelState;
 		// Resume already restored the active plan model.
-		if (!options?.preserveRestoredModel) await this.#applyPlanModeModel();
+		if (options?.preserveRestoredModel) {
+			const role = this.session.resolveRoleModelWithThinking("plan");
+			this.#planEffort = options.restoredEffort ?? {
+				startFrom: options.previousModelState?.requestedThinkingLevel,
+				applied: selectorThinkingLevel(role),
+			};
+		} else {
+			await this.#applyPlanModeModel();
+		}
 		this.#updatePlanModeStatus();
 		this.sessionManager.appendModeChange("plan", this.#planModeJournalData(planFilePath));
 		this.showStatus(`Plan mode enabled. Plan file: ${planFilePath}`, feedback.state);
@@ -5049,6 +5107,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			previous?.identity ?? (previous?.model ? formatModelStringWithRouting(previous.model) : undefined);
 		return {
 			planFilePath,
+			...planEffortJournalData(this.#planEffort),
 			...prePlanJournalData(
 				identity
 					? {
@@ -5676,10 +5735,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #applyPlanExecutionModel(entry: ResolvedRoleModel | undefined): Promise<void> {
+	async #applyPlanExecutionModel(
+		entry: ResolvedRoleModel | undefined,
+		startFromThinkingLevel?: ConfiguredThinkingLevel,
+	): Promise<void> {
 		if (!entry) return;
 		try {
-			await this.session.applyRoleModel(entry);
+			await this.session.applyRoleModel(entry, startFromThinkingLevel);
 			this.statusLine.refresh();
 			this.updateEditorBorderColor();
 		} catch (error) {
@@ -5719,10 +5781,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (outcome === "failed") {
 				if (deferredPrev) await this.#restorePlanPreviousModel({ ...deferredPrev, model: undefined });
 			} else if (options.executionModel) {
-				// The tier starts from the effort asked for before planning, as after a restored pre-plan model.
+				// The tier starts from the effort asked for before planning, as after a restored pre-plan model,
+				// unless its model has a remembered one.
 				const requested = deferredPrev?.requestedThinkingLevel;
 				if (requested !== undefined) this.session.restoreThinkingLevel(requested);
-				await this.#applyPlanExecutionModel(options.executionModel);
+				await this.#applyPlanExecutionModel(options.executionModel, requested);
 			} else if (deferredPrev) {
 				await this.#restorePlanPreviousModel(deferredPrev);
 			}
@@ -6725,7 +6788,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					cycle && restoredState?.model
 						? cycle.models.findIndex(entry => {
 								if (!routedModelsAreEqual(entry.model, restoredState.model)) return false;
-								if (!entry.explicitThinkingLevel) return true;
+								if (selectorThinkingLevel(entry) === undefined) return true;
 								return (
 									entry.thinkingLevel === restoredState.thinkingLevel &&
 									(entry.requestedThinkingLevel ?? entry.thinkingLevel) ===

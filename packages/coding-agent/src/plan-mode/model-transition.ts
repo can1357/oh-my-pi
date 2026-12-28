@@ -13,7 +13,7 @@
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import type { ResolvedModelRoleValue } from "../config/model-resolver";
+import { type ResolvedModelRoleValue, selectorThinkingLevel } from "../config/model-resolver";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 
 /** The action implied by resolving the `plan` role against the active model. */
@@ -42,9 +42,7 @@ export function resolvePlanModelTransition(
 	isStreaming: boolean,
 ): PlanModelTransition {
 	if (!resolved.model) return { kind: "none" };
-	const planThinkingLevel = resolved.explicitThinkingLevel
-		? (resolved.requestedThinkingLevel ?? resolved.thinkingLevel)
-		: undefined;
+	const planThinkingLevel = selectorThinkingLevel(resolved);
 	if (routedModelsAreEqual(currentModel, resolved.model)) {
 		return planThinkingLevel ? { kind: "thinking", thinkingLevel: planThinkingLevel } : { kind: "none" };
 	}

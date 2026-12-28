@@ -35,6 +35,8 @@ export interface Args extends TableFlagFields {
 	warnCost?: number;
 	maxCost?: number;
 	thinking?: ConfiguredThinkingLevel;
+	/** `--fork-thinking`: {@link thinking} is the level the forked session was at, not one the user chose. */
+	forkedThinking?: boolean;
 	serviceTier?: ServiceTierOpenAISettingValue;
 	resume?: string | true;
 	/** `--restore`: resume the session {@link resume} names, then go on with what its last process left unfinished. */

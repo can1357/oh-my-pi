@@ -50,7 +50,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import {
 	AUTO_THINKING,
 	automaticThinkingLevel,
-	concreteThinkingLevel,
+	namedThinkingLevel,
 	parseConfiguredThinkingLevel,
 	resolveThinkingLevelForModel,
 } from "../thinking/levels";
@@ -130,27 +130,34 @@ export function pickDefaultAvailableModel(
 
 export interface ScopedModel {
 	model: Model<Api>;
-	thinkingLevel?: ThinkingLevel;
+	thinkingLevel?: ConfiguredThinkingLevel;
 	/** The explicit level as written, only when `model` cannot run it and `thinkingLevel` is another. */
 	requestedThinkingLevel?: ThinkingLevel;
 	explicitThinkingLevel: boolean;
 }
 
+/**
+ * The `:level` a resolved scope entry or role names, as written, whatever the model supports of it; undefined without
+ * one and for `:inherit`.
+ */
+export function selectorThinkingLevel(
+	resolved: Pick<ScopedModel, "thinkingLevel" | "requestedThinkingLevel" | "explicitThinkingLevel">,
+): ConfiguredThinkingLevel | undefined {
+	return resolved.explicitThinkingLevel
+		? namedThinkingLevel(resolved.requestedThinkingLevel ?? resolved.thinkingLevel)
+		: undefined;
+}
+
 function resolveGlobScopePattern(
 	pattern: string,
 	availableModels: readonly Model<Api>[],
-): { models: Model<Api>[]; thinkingLevel?: ThinkingLevel; explicitThinkingLevel: boolean } {
-	// Glob scopes describe which models are enabled, not per-role thinking.
-	// Coerce the `auto` sentinel to a concrete-only view so scope callers stay
-	// typed on `ThinkingLevel` and `enabledModels: [\"openai/*:auto\"]` doesn't
-	// pin a stray per-model level.
+): { models: Model<Api>[]; thinkingLevel?: ConfiguredThinkingLevel; explicitThinkingLevel: boolean } {
 	const strictSuffix = splitThinkingSuffix(pattern);
 	if (strictSuffix.level !== undefined) {
-		const thinkingLevel = concreteThinkingLevel(strictSuffix.level);
 		return {
 			models: availableModels.filter(compileModelGlob(strictSuffix.base)),
-			thinkingLevel,
-			explicitThinkingLevel: thinkingLevel !== undefined,
+			thinkingLevel: strictSuffix.level,
+			explicitThinkingLevel: true,
 		};
 	}
 
@@ -160,11 +167,10 @@ function resolveGlobScopePattern(
 		if (literalMatches.length > 0) {
 			return { models: literalMatches, thinkingLevel: undefined, explicitThinkingLevel: false };
 		}
-		const thinkingLevel = concreteThinkingLevel(maxSuffix.level);
 		return {
 			models: availableModels.filter(compileModelGlob(maxSuffix.base)),
-			thinkingLevel,
-			explicitThinkingLevel: thinkingLevel !== undefined,
+			thinkingLevel: maxSuffix.level,
+			explicitThinkingLevel: true,
 		};
 	}
 
@@ -1400,11 +1406,8 @@ function resolveNestedRolePatterns(
 			continue;
 		}
 		if (visited.has(aliasRole)) {
-			resolved.push(
-				...(thinkingLevel
-					? roleDefaults.map(defaultPattern => `${defaultPattern}:${thinkingLevel}`)
-					: roleDefaults),
-			);
+			const level = namedThinkingLevel(thinkingLevel);
+			resolved.push(...(level ? roleDefaults.map(defaultPattern => `${defaultPattern}:${level}`) : roleDefaults));
 			continue;
 		}
 
@@ -1471,7 +1474,9 @@ function resolveConfiguredRolePattern(
 		return undefined;
 	}
 
-	return thinkingLevel ? resolved.map(pattern => `${pattern}:${thinkingLevel}`) : resolved;
+	// `@role:inherit` names no level, so the role keeps its own.
+	const level = namedThinkingLevel(thinkingLevel);
+	return level ? resolved.map(pattern => `${pattern}:${level}`) : resolved;
 }
 
 /**
@@ -1740,7 +1745,7 @@ export function resolveImplicitDefaultRole(
 }
 
 /** Whether `pattern` is, in full, the id of a model in `catalog` that ends like a level (`router:max`). */
-function isLiteralModelId(
+export function isLiteralModelId(
 	pattern: string,
 	catalog: Model<Api>[],
 	preferences: ModelMatchPreferences | undefined,
@@ -2246,7 +2251,7 @@ export async function resolveModelScope(
 	const matchPreferences = mergeModelMatchPreferences(settings, preferences);
 	const context = buildPreferenceContext(availableModels, matchPreferences);
 	const scopedModels: ScopedModel[] = [];
-	const addScopedModel = (model: Model<Api>, level: ThinkingLevel | undefined, explicit: boolean) => {
+	const addScopedModel = (model: Model<Api>, level: ConfiguredThinkingLevel | undefined, explicit: boolean) => {
 		if (scopedModels.some(sm => routedModelsAreEqual(sm.model, model))) return;
 		scopedModels.push({
 			model,
@@ -2298,21 +2303,20 @@ export async function resolveModelScope(
 		// entry exactly like `--model` would pick. (Bare `*` stays a match-all
 		// glob above; scope semantics, not the default-role alias.)
 		if (settings && modelRoleAliasPrefixLength(pattern) !== undefined) {
-			const resolved = resolveModelRoleValue(pattern, availableModels, { settings, matchPreferences: preferences });
+			const resolved = resolveModelRoleValue(pattern, availableModels, {
+				settings,
+				matchPreferences: preferences,
+			});
 			if (resolved.warning) logger.warn(resolved.warning);
 			if (!resolved.model) {
 				logger.warn(`No models match pattern "${pattern}"`);
 				continue;
 			}
-			if (resolved.thinkingLevel === AUTO_THINKING) {
-				addScopedModel(resolved.model, undefined, false);
-			} else {
-				addScopedModel(
-					resolved.model,
-					resolved.requestedThinkingLevel ?? resolved.thinkingLevel,
-					resolved.explicitThinkingLevel,
-				);
-			}
+			addScopedModel(
+				resolved.model,
+				resolved.requestedThinkingLevel ?? resolved.thinkingLevel,
+				resolved.explicitThinkingLevel,
+			);
 			continue;
 		}
 
@@ -2331,13 +2335,7 @@ export async function resolveModelScope(
 			continue;
 		}
 
-		// Scoped models (Ctrl+P cycling) carry concrete per-model overrides;
-		// `auto` lives on the session, so drop the sentinel here.
-		if (thinkingLevel === AUTO_THINKING) {
-			addScopedModel(model, undefined, false);
-		} else {
-			addScopedModel(model, thinkingLevel, explicitThinkingLevel);
-		}
+		addScopedModel(model, thinkingLevel, explicitThinkingLevel);
 	}
 
 	return scopedModels;
@@ -2817,6 +2815,20 @@ export function tryResolveExplicitProviderCliModel(
 	return undefined;
 }
 
+/**
+ * {@link resolveCliModel} for the model a session starts on or switches to. `:inherit` names no level there: a role
+ * keeps its own, and any other model starts as if the suffix were missing.
+ */
+export function resolveSessionCliModel(options: CliModelOptions): ResolveCliModelResult {
+	let resolved = resolveCliModel(options);
+	const { base, level } = splitThinkingSuffix(options.cliModel?.trim() ?? "");
+	// Any other result matched a model whose id ends in the suffix.
+	if (level === ThinkingLevel.Inherit && (!resolved.model || resolved.thinkingLevel === ThinkingLevel.Inherit)) {
+		resolved = resolveCliModel({ ...options, cliModel: base });
+	}
+	return resolved.thinkingLevel === ThinkingLevel.Inherit ? { ...resolved, thinkingLevel: undefined } : resolved;
+}
+
 function resolveCliModelInScope(
 	options: CliModelOptions & { cliModel: string },
 	scope: CliModelScope,
@@ -2905,7 +2917,7 @@ function resolveCliModelInScope(
 				MAX_THINKING_SUFFIX_OPTIONS,
 			);
 			const configuredRole = getModelRoleAlias(roleAlias, settings);
-			const thinkingLevelNotTyped = typedLevel === undefined || typedLevel === ThinkingLevel.Inherit;
+			const thinkingLevelNotTyped = namedThinkingLevel(typedLevel) === undefined;
 			configuredPatterns = resolveConfiguredModelPatterns([roleSelector], settings);
 			const availableResolved = resolveModelRoleValue(roleSelector, availableModels, {
 				settings,
@@ -2938,6 +2950,7 @@ function resolveCliModelInScope(
 					configuredRole,
 					selector: undefined,
 					thinkingLevel: undefined,
+					thinkingLevelNotTyped,
 					warning: resolved.warning,
 					error: `Model "${trimmedModel}" not found. Run "omp models" to see available models.`,
 				};

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Effort } from "@oh-my-pi/pi-ai";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CfgProtocolHandler, setCfgApprovalHost } from "@oh-my-pi/pi-coding-agent/internal-urls/cfg-protocol";
@@ -111,15 +112,36 @@ describe("cfg:// approval prompt wiring", () => {
 		}
 	}
 
-	function driveWrite(signal?: AbortSignal): Promise<unknown> {
+	function driveWrite(signal?: AbortSignal, url = "cfg://advisor/enabled", content = "true"): Promise<unknown> {
 		const session = toolSession(testSession!.tempDir, {
 			hasUI: true,
 			settingsApproval: true,
 			taskDepth: 0,
 			settings: testSession!.session.settings,
 		});
-		return new CfgProtocolHandler().write(parseInternalUrl("cfg://advisor/enabled"), "true", { session, signal });
+		return new CfgProtocolHandler().write(parseInternalUrl(url), content, { session, signal });
 	}
+
+	it.each(["cfg://defaultThinkingLevel", "cfg://defaultThinkingLevel/save"])(
+		"runs the level an agent writes to %s without replacing the effort the user chose",
+		async url => {
+			await startMode(undefined);
+			const { session } = testSession!;
+			const storage = await AgentStorage.open(path.join(tmp, "effort.db"));
+			session.settings.getStorage = () => storage;
+			const model = "anthropic/claude-sonnet-4-5";
+			session.pickThinkingLevel(Effort.High);
+			expect(storage.getModelEffort(model)).toBe(Effort.High);
+
+			expect(outcomeOf(await driveWrite(undefined, url, Effort.Low))).toBe("applied");
+
+			expect(session.thinkingLevel).toBe(Effort.Low);
+			expect(storage.getModelEffort(model)).toBe(Effort.High);
+			// `/fork` passes a level on as the user's choice only when this holds.
+			expect(session.requestedLevelChosen).toBe(false);
+		},
+		60_000,
+	);
 
 	// #15080: the actual dialog must use the configured deadline, not a fixed 10s.
 	it.each([

@@ -338,6 +338,11 @@ export interface TemporaryModelOptions {
 	 * start from. `chillax` keeps capping such a level.
 	 */
 	requestedThinkingLevel?: ConfiguredThinkingLevel;
+	/**
+	 * Without a level, for a model that has no remembered effort: what it starts from instead of the session's
+	 * current request, e.g. the one from before plan mode.
+	 */
+	startFromThinkingLevel?: ConfiguredThinkingLevel;
 }
 
 /** Extra surface the TUI reads on a focused subagent (`ctx.viewSession`). */

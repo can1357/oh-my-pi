@@ -743,6 +743,19 @@ describe("ModelHub", () => {
 			]);
 		});
 
+		test("only a level picked in the thinking strip is reported as the user's pick", () => {
+			const settings = { modelRoles: { default: "openai/gpt-5.6:high" } };
+			const { hub, onAssign } = createHub([GPT_55, GPT_56], { scoped: true, settings });
+			press(hub, "\t");
+			for (let step = 0; step < 5 && !rowWith(hub, "❯").includes("gpt-5.5"); step++) press(hub, DOWN);
+			press(hub, ENTER, ENTER); // assign to default: keeps the level the role names
+			press(hub, RIGHT, ENTER); // then pick the next level up
+			expect(onAssign.mock.calls.map(([, , level, , options]) => [level, options?.levelPicked === true])).toEqual([
+				[ThinkingLevel.High, false],
+				[ThinkingLevel.XHigh, true],
+			]);
+		});
+
 		// After assigning the first chip, the thinking strip follows the model's real ladder: no invented
 		// max tier, a reasoner without an effort dial still gets the always-on levels, and a model with
 		// no reasoning surface (STT: first chip dictation) completes without a strip (#13111).

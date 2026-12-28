@@ -16,6 +16,14 @@ export interface PrePlanSelection {
 	requestedThinkingLevel?: ConfiguredThinkingLevel;
 }
 
+/** How plan mode tells the effort its own switches ask for from the one the user wants. */
+export interface PlanEffort {
+	/** What a plan role without a level starts from: asked for before planning, or chosen by the user since. */
+	startFrom: ConfiguredThinkingLevel | undefined;
+	/** The request plan mode's last switch left; another one is the user's choice. */
+	applied: ConfiguredThinkingLevel | undefined;
+}
+
 /** The journal fields for `selection`; none without one. */
 export function prePlanJournalData(selection: PrePlanSelection | undefined): Record<string, unknown> {
 	if (!selection) return {};
@@ -31,7 +39,7 @@ export function prePlanJournalData(selection: PrePlanSelection | undefined): Rec
 }
 
 /** The level the user last settled since `branch` entered the plan mode it is in, if any. */
-function levelPickedWhilePlanning(branch: readonly SessionEntry[]): ConfiguredThinkingLevel | undefined {
+export function levelPickedWhilePlanning(branch: readonly SessionEntry[]): ConfiguredThinkingLevel | undefined {
 	let picked: ConfiguredThinkingLevel | undefined;
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const entry = branch[i];
@@ -50,16 +58,16 @@ function levelPickedWhilePlanning(branch: readonly SessionEntry[]): ConfiguredTh
 }
 
 /**
- * What a switch to a plan role without a level starts from: the request before planning when an earlier plan role's
- * own level replaced it. Undefined keeps the current request, as does a level the user chose while planning, the
+ * What a switch to a plan role without a level starts from: the request before planning when an earlier switch
+ * to a plan role left the current one (`applied`). Undefined keeps the current request, as does a level the user chose while planning, the
  * old role's own included.
  */
 export function planModelRequest(
 	session: Pick<AgentSession, "requestedThinkingLevel" | "sessionManager">,
-	previousRoleLevel: ConfiguredThinkingLevel | undefined,
+	applied: ConfiguredThinkingLevel | undefined,
 	prePlanRequest: ConfiguredThinkingLevel | undefined,
 ): ConfiguredThinkingLevel | undefined {
-	if (previousRoleLevel === undefined || session.requestedThinkingLevel() !== previousRoleLevel) return undefined;
+	if (applied === undefined || session.requestedThinkingLevel() !== applied) return undefined;
 	return levelPickedWhilePlanning(session.sessionManager.getBranchView()) ?? prePlanRequest;
 }
 
@@ -67,12 +75,27 @@ export function planModelRequest(
 export function readPrePlanJournalData(data: Record<string, unknown> | undefined): PrePlanSelection | undefined {
 	const identity = data?.prePlanModelIdentity;
 	if (typeof identity !== "string") return undefined;
-	const level = (value: unknown) => (typeof value === "string" ? parseConfiguredThinkingLevel(value) : undefined);
-	const thinkingLevel = level(data?.prePlanThinkingLevel);
+	const thinkingLevel = readLevel(data?.prePlanThinkingLevel);
 	return {
 		identity,
 		thinkingLevel,
 		// Left out when it says no more than the level; an unset one must not pick up the plan role's.
-		requestedThinkingLevel: level(data?.prePlanRequestedThinkingLevel) ?? thinkingLevel ?? ThinkingLevel.Inherit,
+		requestedThinkingLevel: readLevel(data?.prePlanRequestedThinkingLevel) ?? thinkingLevel ?? ThinkingLevel.Inherit,
 	};
+}
+
+/** The journal fields for `effort`. */
+export function planEffortJournalData(effort: PlanEffort): Record<string, unknown> {
+	return { planStartThinkingLevel: effort.startFrom, planAppliedThinkingLevel: effort.applied };
+}
+
+/** The plan effort a `mode_change` entry's data carries; ACP and older entries have none. */
+export function readPlanEffortJournalData(data: Record<string, unknown> | undefined): PlanEffort | undefined {
+	const startFrom = readLevel(data?.planStartThinkingLevel);
+	const applied = readLevel(data?.planAppliedThinkingLevel);
+	return startFrom !== undefined && applied !== undefined ? { startFrom, applied } : undefined;
+}
+
+function readLevel(value: unknown): ConfiguredThinkingLevel | undefined {
+	return typeof value === "string" ? parseConfiguredThinkingLevel(value) : undefined;
 }

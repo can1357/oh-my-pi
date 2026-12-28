@@ -23,6 +23,7 @@
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import type { SessionEfforts } from "../session/model-controls";
 import type { TaskEffortCeiling } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
@@ -378,6 +379,7 @@ export interface SessionViewState {
 	autoResolvedThinkingLevel: Effort | undefined;
 	configuredThinkingLevel: ConfiguredThinkingLevel | undefined;
 	requestedThinkingLevel: ConfiguredThinkingLevel;
+	sessionEfforts: SessionEfforts;
 	thinkingLevelCeiling: TaskEffortCeiling | undefined;
 	userThinkingLevel: ConfiguredThinkingLevel | undefined;
 	chillaxCeiling: Effort | undefined;

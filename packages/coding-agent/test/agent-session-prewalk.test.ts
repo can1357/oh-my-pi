@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { type Api, type Context, Effort, type Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -1197,14 +1197,12 @@ describe("AgentSession prewalk", () => {
 	});
 
 	// [case, model, session effort, prewalk effort, effort after the run, announced as no-op]
-	it.each<[string, string, ConfiguredThinkingLevel, ConfiguredThinkingLevel, Effort | undefined, boolean]>([
+	it.each<[string, string, ConfiguredThinkingLevel, ConfiguredThinkingLevel, Effort, boolean]>([
 		// Regression (#6659): a same-model target at a cheaper effort is a real downgrade, not a no-op.
 		["an effort-only downgrade", "claude-sonnet-4-5", Effort.Medium, Effort.Low, Effort.Low, false],
 		["a genuine no-op", "claude-sonnet-4-5", Effort.Medium, Effort.Medium, Effort.Medium, true],
 		// claude-sonnet-4-6 caps at high, so an xhigh target resolves back to the active effort.
 		["a target effort clamped to the active one", "claude-sonnet-4-6", Effort.High, Effort.XHigh, Effort.High, true],
-		// `auto` and `:inherit` both resolve to an undefined effort, but `:inherit` clears per-turn classification.
-		["clearing auto mode via :inherit", "claude-sonnet-4-5", AUTO_THINKING, ThinkingLevel.Inherit, undefined, false],
 	])("same-model prewalk on %s", async (_case, model, effort, into, after, noop) => {
 		const same = modelOrThrow(model);
 		const created = createSession(run("t", "record", "write"), {
@@ -1214,14 +1212,53 @@ describe("AgentSession prewalk", () => {
 			into,
 			tools: [recordTool, writeTool],
 		});
-		expect(created.session.isAutoThinking).toBe(effort === AUTO_THINKING);
 
 		await created.session.prompt("do the task");
 
 		expect(created.session.model?.id).toBe(same.id);
-		expect(created.session.isAutoThinking).toBe(false);
-		if (after) expect(created.session.thinkingLevel).toBe(after);
+		expect(created.session.thinkingLevel).toBe(after);
 		expect(created.notices.some(message => message.includes("nothing to switch"))).toBe(noop);
+	});
+
+	it.each([
+		{
+			how: "/prewalk to a model",
+			smol: undefined,
+			into: "anthropic/claude-sonnet-4-6:inherit",
+			asked: AUTO_THINKING,
+			runs: AUTO_THINKING,
+		},
+		{
+			how: "/prewalk to a role",
+			smol: "anthropic/claude-sonnet-4-6:inherit",
+			into: "@smol",
+			asked: Effort.Medium,
+			runs: Effort.Medium,
+		},
+		{
+			how: "/prewalk to @smol:inherit",
+			smol: "anthropic/claude-sonnet-4-6:low",
+			into: "@smol:inherit",
+			asked: AUTO_THINKING,
+			runs: Effort.Low,
+		},
+		{
+			how: "prewalk.enabled",
+			smol: "anthropic/claude-sonnet-4-6:inherit",
+			into: undefined,
+			asked: AUTO_THINKING,
+			runs: AUTO_THINKING,
+		},
+	])("$how reads :inherit as no level: asked for $asked, runs $runs", async ({ smol, into, asked, runs }) => {
+		const created = createSession(run("t", "todo", "write"), { armed: false, enabled: false, effort: asked });
+		if (smol) created.settings.setModelRole("smol", smol);
+		if (into) await slash(created).run(`/prewalk ${into}`);
+		else cfgPrewalkEnabled.override(created.settings, true);
+
+		await created.session.prompt("do the task");
+
+		expect(created.session.model?.id).toBe("claude-sonnet-4-6");
+		expect(created.session.configuredThinkingLevel()).toBe(runs);
 	});
 
 	// With `todo.eager=always`, an armed prewalk's plan flow owns todo creation, so the forced

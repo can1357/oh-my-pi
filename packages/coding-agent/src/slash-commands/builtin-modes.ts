@@ -11,7 +11,7 @@ import {
 	formatModelString,
 	getModelMatchPreferences,
 	type ResolveCliModelResult,
-	resolveCliModel,
+	resolveSessionCliModel,
 	splitCliModelSpeed,
 } from "../config/model-resolver";
 import {
@@ -77,7 +77,7 @@ function resolveSessionModelSelector(
 	settings: Settings,
 ): ResolveCliModelResult {
 	const scoped = session.scopedModels.map(entry => entry.model);
-	return resolveCliModel({
+	return resolveSessionCliModel({
 		cliModel: modelMentionSelector(selector),
 		modelRegistry: session.modelRegistry,
 		availableModels: scoped.length > 0 ? scoped : undefined,
@@ -604,7 +604,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const speedError = speed && modelSpeedError(match, speed);
 			if (speedError) return usage(speedError, runtime);
 			return changeModel(runtime, "Failed to set model", async () => {
-				await runtime.session.setModel(match);
+				if (thinkingLevel !== undefined && !levelChosen) {
+					await runtime.session.setModel(match, undefined, { keepRequestedLevel: true });
+				} else await runtime.session.setModel(match);
 				if (thinkingLevel !== undefined) {
 					if (levelChosen) runtime.session.pickThinkingLevel(thinkingLevel);
 					else runtime.session.applyRoleThinkingLevel(thinkingLevel);

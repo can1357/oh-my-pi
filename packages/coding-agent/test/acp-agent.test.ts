@@ -342,10 +342,10 @@ class FakeAgentSession {
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { requestedThinkingLevel?: ConfiguredThinkingLevel },
+		options?: { requestedThinkingLevel?: ConfiguredThinkingLevel; startFromThinkingLevel?: ConfiguredThinkingLevel },
 	): Promise<void> {
 		await this.setModel(model);
-		const requested = options?.requestedThinkingLevel;
+		const requested = options?.requestedThinkingLevel ?? options?.startFromThinkingLevel;
 		const level = thinkingLevel ?? requested;
 		if (level !== undefined) {
 			if (requested === undefined) this.pickThinkingLevel(level);

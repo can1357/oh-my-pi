@@ -5,7 +5,12 @@ import { cfgModelRoles } from "../config/model-settings";
 import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
-import { AUTO_THINKING, concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
+import {
+	AUTO_THINKING,
+	concreteThinkingLevel,
+	namedThinkingLevel,
+	resolveThinkingLevelForModel,
+} from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import {
 	type ResolvedModelRoleValue,
@@ -13,6 +18,7 @@ import {
 	resolveModelRoleValue,
 	resolveRoutedModelSelector,
 	revisionSpellingKey,
+	selectorThinkingLevel,
 } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 
@@ -416,10 +422,10 @@ export function retryFallbackCandidateLevel(
 	},
 	settings: Settings | undefined,
 ): ConfiguredThinkingLevel | undefined {
-	if (!resolved.model) return selector.thinkingLevel;
+	if (!resolved.model) return namedThinkingLevel(selector.thinkingLevel);
 	const patterns = resolveConfiguredModelPatterns(selector.raw, settings);
-	if (patterns.length === 1 && patterns[0] === selector.raw) return selector.thinkingLevel;
-	return resolved.explicitThinkingLevel ? (resolved.requestedThinkingLevel ?? resolved.thinkingLevel) : undefined;
+	if (patterns.length === 1 && patterns[0] === selector.raw) return namedThinkingLevel(selector.thinkingLevel);
+	return selectorThinkingLevel(resolved);
 }
 
 /** Resolves the primary selector represented by a fallback-chain key. */

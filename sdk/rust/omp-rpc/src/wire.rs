@@ -3581,7 +3581,7 @@ pub struct ModelPickerRow {
 	/// Steps of the model's thinking slider, low to high: `auto`, `off`, then its efforts. Absent when it has no effort to pick.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub thinking: Option<Vec<ConfiguredThinkingLevel>>,
-	/// Model rows: the session's level as this model would run it (the untouched slider). Quick-role rows: the role's explicit level, which `set_model` should carry.
+	/// Model rows: the level `set_model` without one runs this model at (the untouched slider): the level last chosen for the model, else the session's. Quick-role rows: the role's explicit level, which `set_model` should carry.
 	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
 	pub thinking_level: Option<ConfiguredThinkingLevel>,
 	/// The session's context exceeds the model's window.
@@ -6025,10 +6025,10 @@ pub struct SetModelParams {
 	pub provider: String,
 	#[serde(rename = "modelId")]
 	pub model_id: String,
-	/// Thinking level to run the model at, clamped to it; omitted re-applies the session's level.
+	/// Thinking level to run the model at, clamped to it, and remembered as the user's choice for the model in this and later sessions unless it is the level configured on `role`. Omitted starts the model at the level last chosen for it, else at the session's level.
 	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
 	pub thinking_level: Option<ConfiguredThinkingLevel>,
-	/// Model role the switch records (a quick-role pick passes its role); default `default`. Nothing is persisted.
+	/// Model role the switch records (a quick-role pick passes its role); default `default`. Role assignments do not change.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub role: Option<String>,
 }
@@ -7461,10 +7461,10 @@ pub struct SetModelCommand {
 	pub provider: String,
 	#[serde(rename = "modelId")]
 	pub model_id: String,
-	/// Thinking level to run the model at, clamped to it; omitted re-applies the session's level.
+	/// Thinking level to run the model at, clamped to it, and remembered as the user's choice for the model in this and later sessions unless it is the level configured on `role`. Omitted starts the model at the level last chosen for it, else at the session's level.
 	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
 	pub thinking_level: Option<ConfiguredThinkingLevel>,
-	/// Model role the switch records (a quick-role pick passes its role); default `default`. Nothing is persisted.
+	/// Model role the switch records (a quick-role pick passes its role); default `default`. Role assignments do not change.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub role: Option<String>,
 }
