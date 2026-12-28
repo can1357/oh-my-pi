@@ -74,15 +74,22 @@ export function getPublishedCacheVersion(prefix: string, cachePath: string): str
 	return isValidVersionForCache(version) ? version : undefined;
 }
 
-/** Enumerate physical copies of the specified retired logical keys, not other versions. */
-export async function listPublishedCacheCopies(prefix: string, logicalKeys: ReadonlySet<string>): Promise<string[]> {
+/**
+ * Enumerate the physical copies (directories) of the specified logical keys, not other versions, or with
+ * `kind` "links", the links a reinstall leaves at their former paths.
+ */
+export async function listPublishedCacheCopies(
+	prefix: string,
+	logicalKeys: ReadonlySet<string>,
+	kind: "copies" | "links" = "copies",
+): Promise<string[]> {
 	if (logicalKeys.size === 0) return [];
 	const cacheDir = path.dirname(prefix);
 	try {
 		const entries = await fs.readdir(cacheDir, { withFileTypes: true });
 		const copies: string[] = [];
 		for (const entry of entries) {
-			if (!entry.isDirectory()) continue;
+			if (kind === "copies" ? !entry.isDirectory() : !entry.isSymbolicLink()) continue;
 			const candidate = path.resolve(cacheDir, entry.name);
 			if (
 				getPublishedCacheVersion(prefix, candidate) !== undefined &&

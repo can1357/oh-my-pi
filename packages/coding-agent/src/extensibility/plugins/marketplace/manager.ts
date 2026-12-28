@@ -69,6 +69,8 @@ import { buildPluginId, nameSegmentCollisionKey, parsePluginId } from "./types";
 
 const RUNTIME_PACKAGE_NAME_RE = /^(?:@[a-zA-Z0-9][a-zA-Z0-9._~-]*\/)?[a-zA-Z0-9][a-zA-Z0-9._~-]*$/;
 const MAX_RUNTIME_PACKAGE_NAME_LENGTH = 214;
+/** Prefix of a cache copy moved aside while a link replaces it; the rest of the name is the copy's path. */
+const FORWARDING_PREFIX = ".forward-";
 
 /** Whether a write failed because the path does not accept writes from this process. */
 function isUnwritable(error: unknown): boolean {
@@ -696,21 +698,19 @@ export class MarketplaceManager {
 			}
 		}
 
-		// Before the project index, installs linked projects to the version's path without a generation,
-		// and main replaced that directory in place. This install cannot see those projects, so the path
-		// stays, as a link to the new copy.
-		await this.#linkBasePath(staged.logicalPath, cachePath);
-
 		// Both the registries and the verified runtime links can name departing copies after an
 		// interrupted handoff. Reclaim each copy of this key and of the keys left behind that no
-		// registry or runtime link names, including one an install published before it stopped.
+		// registry or runtime link names, including one an install published before it stopped. Main
+		// replaced this version's directory in place, so a project this install cannot see (installed
+		// before the project index, or moved since) loads the new copy through the link left at each
+		// former path of this version.
 		const retired = new Set([staged.logicalPath]);
 		for (const runtimePaths of [previousRuntimePaths, ...followers.map(follower => follower.runtimePaths)]) {
 			for (const paths of runtimePaths.values()) {
 				for (const target of paths) retired.add(logicalCachePath(target));
 			}
 		}
-		await this.#removeUnreferencedCachePaths(cachePrefix, retired);
+		await this.#removeUnreferencedCachePaths(cachePrefix, retired, { logicalPath: staged.logicalPath, cachePath });
 
 		this.#clearCache();
 
@@ -720,22 +720,10 @@ export class MarketplaceManager {
 
 	/** Log that the scope at `registryPath` keeps its copy: this install cannot move it. */
 	#keepFollowerCopy(registryPath: string, error: unknown): void {
-		logger.warn("Leaving a scope's marketplace plugin on its cache copy", { path: registryPath, error: String(error) });
-	}
-
-	/**
-	 * Point `logicalPath`, the version's path without a generation, at `cachePath`. A directory cannot
-	 * become a link in one rename, so it first moves aside as a copy of this version, which the reclaim
-	 * after it removes.
-	 */
-	async #linkBasePath(logicalPath: string, cachePath: string): Promise<void> {
-		if (samePluginDirectoryTarget(logicalPath, cachePath)) return;
-		const existing = await fs.lstat(logicalPath).catch(error => {
-			if (isEnoent(error)) return undefined;
-			throw error;
+		logger.warn("Leaving a scope's marketplace plugin on its cache copy", {
+			path: registryPath,
+			error: String(error),
 		});
-		if (existing?.isDirectory()) await fs.rename(logicalPath, `${logicalPath}@${crypto.randomUUID().slice(0, 6)}`);
-		await publishPluginDirectoryLink(cachePath, logicalPath);
 	}
 
 	async #validateEmbeddedConfigPaths(entry: MarketplacePluginEntry, sourcePath: string | undefined): Promise<void> {
@@ -1607,8 +1595,36 @@ export class MarketplaceManager {
 		return linksIntoCache;
 	}
 
-	/** Retire physical copies for the exact logical keys from departing registrations and verified links. */
-	async #removeUnreferencedCachePaths(cachePrefix: string, retiredKeys: ReadonlySet<string>): Promise<void> {
+	/**
+	 * Retire physical copies for the exact logical keys from departing registrations and verified links,
+	 * and remove the links left at their former paths once their copy is gone. After an install, pass its
+	 * new copy as `current`: every other path of that version, a copy or a link, then links to it, as main
+	 * replaced the version's directory in place. A scope this install could not move or cannot see (not
+	 * writable, holding a conflicting name, installed before the project index, moved since) loads the
+	 * new copy through it.
+	 */
+	async #removeUnreferencedCachePaths(
+		cachePrefix: string,
+		retiredKeys: ReadonlySet<string>,
+		current?: { logicalPath: string; cachePath: string },
+	): Promise<void> {
+		// A reclaim that stopped while a link replaced a copy left that copy aside. Put it back when its
+		// path is empty, so a project using that path loads again; this reclaim then links or removes it.
+		const cacheDir = this.#opts.pluginsCacheDir;
+		const cacheEntries = await fs.readdir(cacheDir).catch(error => {
+			if (isEnoent(error)) return [];
+			throw error;
+		});
+		for (const entry of cacheEntries) {
+			if (!entry.startsWith(FORWARDING_PREFIX)) continue;
+			const original = path.join(cacheDir, entry.slice(FORWARDING_PREFIX.length));
+			const occupied = await fs.lstat(original).catch(error => {
+				if (isEnoent(error)) return undefined;
+				throw error;
+			});
+			if (occupied) await fs.rm(path.join(cacheDir, entry), { recursive: true, force: true });
+			else await fs.rename(path.join(cacheDir, entry), original);
+		}
 		const candidates = await listPublishedCacheCopies(cachePrefix, retiredKeys);
 		const cacheRoot = await fs.realpath(this.#opts.pluginsCacheDir).catch(error => {
 			if (isEnoent(error)) return undefined;
@@ -1658,24 +1674,31 @@ export class MarketplaceManager {
 				}
 			}
 			for (const candidate of candidates) {
-				if (!referenced.has(path.join(cacheRoot, path.basename(candidate)))) {
+				if (current && logicalCachePath(candidate) === current.logicalPath) {
+					if (samePluginDirectoryTarget(candidate, current.cachePath)) continue;
+					// A directory cannot become a link in one rename, so it first moves aside.
+					const aside = path.join(path.dirname(candidate), `${FORWARDING_PREFIX}${path.basename(candidate)}`);
+					await fs.rename(candidate, aside);
+					await publishPluginDirectoryLink(current.cachePath, candidate);
+					await fs.rm(aside, { recursive: true, force: true });
+				} else if (!referenced.has(path.join(cacheRoot, path.basename(candidate)))) {
 					await fs.rm(candidate, { recursive: true, force: true });
 				}
 			}
 		}
-		// A version's path without a generation can be a link to its current copy; it goes with that copy.
-		for (const key of retiredKeys) {
-			if (getPublishedCacheVersion(cachePrefix, key) === undefined) continue;
-			const link = await fs.lstat(key).catch(error => {
+		for (const link of await listPublishedCacheCopies(cachePrefix, retiredKeys, "links")) {
+			if (current && logicalCachePath(link) === current.logicalPath) {
+				const linked = await readPluginDirectoryLink(link);
+				if (typeof linked !== "string" || !samePluginDirectoryTarget(linked, current.cachePath)) {
+					await publishPluginDirectoryLink(current.cachePath, link);
+				}
+				continue;
+			}
+			const target = await fs.stat(link).catch(error => {
 				if (isEnoent(error)) return undefined;
 				throw error;
 			});
-			if (!link?.isSymbolicLink()) continue;
-			const target = await fs.stat(key).catch(error => {
-				if (isEnoent(error)) return undefined;
-				throw error;
-			});
-			if (!target) await fs.rm(key, { force: true });
+			if (!target) await fs.rm(link, { force: true });
 		}
 	}
 
