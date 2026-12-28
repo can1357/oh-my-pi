@@ -24,7 +24,7 @@ import type {
 	UrlCompletion,
 } from "./types";
 
-import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgActiveMemoryBackend } from "../memory-backend/settings";
 
 const DEFAULT_MEMORY_FILE = "memory_summary.md";
 const MEMORY_NAMESPACE = "root";
@@ -174,7 +174,7 @@ function mnemopiSessionStatesFromRegistry(): MnemopiSessionStateApi[] {
 }
 
 function memoryBackendFromContext(context?: ResolveContext): string | undefined {
-	return context?.settings ? cfgMemoryBackend.get(context.settings) : undefined;
+	return context?.settings ? cfgActiveMemoryBackend.get(context.settings) : undefined;
 }
 
 /**
@@ -221,7 +221,7 @@ function resolveMemoryCaller(context?: ResolveContext): MemoryCallerBinding {
 	// its settings blob, and a same-cwd peer's backend is not an answer. The
 	// caller runs on its session's home thread, so a match is the local object.
 	if (session && isLocalAgentSession(session)) {
-		return { session, backend: cfgMemoryBackend.get(session.settings), legacy: false };
+		return { session, backend: cfgActiveMemoryBackend.get(session.settings), legacy: false };
 	}
 	if (session) return { session, backend: memoryBackendFromContext(context), legacy: false };
 	if (context.sessionFile !== undefined || context.sessionId !== undefined) {
