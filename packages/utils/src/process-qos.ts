@@ -13,7 +13,17 @@
  * Neither reaches child processes: a build omp runs starts role-less and
  * capped as before.
  */
-import { dlopen, FFIType, ptr } from "bun:ffi";
+import { ffi } from "./bun/builtin";
+
+interface LibSystem {
+	close(): void;
+	symbols: {
+		pthread_set_qos_class_self_np(...args: unknown[]): number;
+		task_self_trap(): number;
+		task_policy_get(...args: unknown[]): number;
+		task_policy_set(...args: unknown[]): number;
+	};
+}
 
 /** `QOS_CLASS_USER_INITIATED`: work the user is waiting on. */
 const QOS_CLASS_USER_INITIATED = 0x19;
@@ -34,19 +44,22 @@ const TASK_DEFAULT_APPLICATION = 7;
  * thread keeps its class.
  */
 export function raiseInteractiveQos(): void {
-	if (process.platform !== "darwin") return;
+	if (process.platform !== "darwin" || !ffi.isAvailable) return;
 	try {
-		const libSystem = dlopen("libSystem.B.dylib", {
-			pthread_set_qos_class_self_np: { args: [FFIType.u32, FFIType.i32], returns: FFIType.i32 },
+		const libSystem = ffi.dlopen("libSystem.B.dylib", {
+			pthread_set_qos_class_self_np: { args: [ffi.FFIType.u32, ffi.FFIType.i32], returns: ffi.FFIType.i32 },
 			// `mach_task_self()` is a macro over a data symbol bun:ffi cannot
 			// read; the trap answers the same port name (one more reference).
-			task_self_trap: { args: [], returns: FFIType.u32 },
+			task_self_trap: { args: [], returns: ffi.FFIType.u32 },
 			task_policy_get: {
-				args: [FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr],
-				returns: FFIType.i32,
+				args: [ffi.FFIType.u32, ffi.FFIType.u32, ffi.FFIType.ptr, ffi.FFIType.ptr, ffi.FFIType.ptr],
+				returns: ffi.FFIType.i32,
 			},
-			task_policy_set: { args: [FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
-		});
+			task_policy_set: {
+				args: [ffi.FFIType.u32, ffi.FFIType.u32, ffi.FFIType.ptr, ffi.FFIType.u32],
+				returns: ffi.FFIType.i32,
+			},
+		}) as LibSystem;
 		try {
 			const lib = libSystem.symbols;
 			// First: once the cap is gone, a main thread whose class was never
@@ -57,11 +70,12 @@ export function raiseInteractiveQos(): void {
 			const count = new Uint32Array([1]);
 			// False: the role the task has, not the one it would start with.
 			const getDefault = new Int32Array(1);
-			if (lib.task_policy_get(task, TASK_CATEGORY_POLICY, ptr(role), ptr(count), ptr(getDefault)) !== 0) return;
+			if (lib.task_policy_get(task, TASK_CATEGORY_POLICY, ffi.ptr(role), ffi.ptr(count), ffi.ptr(getDefault)) !== 0)
+				return;
 			// A role the system gave (Launch Services, RunningBoard) stays.
 			if (role[0] !== TASK_UNSPECIFIED) return;
 			role[0] = TASK_DEFAULT_APPLICATION;
-			lib.task_policy_set(task, TASK_CATEGORY_POLICY, ptr(role), 1);
+			lib.task_policy_set(task, TASK_CATEGORY_POLICY, ffi.ptr(role), 1);
 		} finally {
 			libSystem.close();
 		}

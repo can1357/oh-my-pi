@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [19.8.15] - 2026-12-27
+
+### Fixed
+
+- Fixed Snapcompact handoff benchmarks sending raw template tags to the model when no additional focus was specified ([#24353](https://github.com/can1357/oh-my-pi/issues/24353)).
+
+## [19.8.12] - 2026-12-23
+
 ### Fixed
 
 - Fixed snapcompact pairing tool calls and results globally by ID when older Ollama sessions contain duplicate IDs; calls and results now pair chronologically ([#23520](https://github.com/can1357/oh-my-pi/pull/23520) by [@robbietherobot64](https://github.com/robbietherobot64)).

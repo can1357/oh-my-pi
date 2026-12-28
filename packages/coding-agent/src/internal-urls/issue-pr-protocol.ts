@@ -25,7 +25,6 @@ import issueDoc from "../prompts/internal-urls/issue.md" with { type: "text" };
 import issueReferenceDoc from "../prompts/internal-urls/issue-reference.md" with { type: "text" };
 import {
 	formatRepoRef,
-	GITHUB_REPO_SEGMENT_PATTERN,
 	getOrFetchIssue,
 	getOrFetchPr,
 	getOrFetchPrDiff,
@@ -34,6 +33,7 @@ import {
 	parsePositiveDecimalInt,
 	resolveDefaultRepoMemoized,
 } from "../tools/gh";
+import { GITHUB_REPO_SEGMENT_PATTERN } from "../tools/gh-common";
 import { type CacheStatus, formatFreshnessNote } from "../tools/github-cache";
 import { github } from "../utils/github";
 import { renderDiffFamilyResource, resolveCwd, splitInternalUrlSegments } from "./forge-diff";

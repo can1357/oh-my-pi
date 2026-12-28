@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.12] - 2026-12-23
+
 ### Fixed
 
 - Fixed resumed embedding rebuilds overwhelming the embedding worker and repeatedly timing out without progress; completed batches are saved before the next batch starts ([#23911](https://github.com/can1357/oh-my-pi/issues/23911)).
