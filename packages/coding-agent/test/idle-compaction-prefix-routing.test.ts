@@ -322,6 +322,42 @@ describe("prefix-aware idle compaction routing", () => {
 		});
 	});
 
+	it.each([
+		{ managed: true, source: "server", tokens: 500, pending: false },
+		{ managed: true, source: "server", tokens: 25_000, pending: true },
+		{ managed: true, source: "estimate", tokens: 500, pending: true },
+		{ managed: false, source: "server", tokens: 500, pending: true },
+	] as const)("checks idle pressure on cache expiry: %o", async ({ managed, source, tokens, pending }) => {
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		const timestamp = Date.now() - 86_400_000;
+		sessionManager.appendMessage({ ...userMessage("old task ".repeat(20_000)), timestamp });
+		const answer = assistantMessage("old reply", { timestamp: timestamp + 1_000 });
+		answer.usage.contextTokens = tokens;
+		answer.usage.contextTokensSource = source;
+		sessionManager.appendMessage(answer);
+		const { session } = harness.create({
+			sessionManager,
+			settings: {
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["shake"],
+				"compaction.idleThresholdTokens": 20_000,
+				"compaction.idleTimeoutSeconds": 300,
+			},
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		session.providerSessionState.set("stateful", { close() {}, managesServerContext: () => managed });
+		const shake = vi.spyOn(session, "shake").mockResolvedValue({
+			mode: "elide",
+			toolResultsDropped: 1,
+			blocksDropped: 0,
+			tokensFreed: 100,
+		});
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		expect(session.getPendingColdCompaction()?.method).toBe(pending ? "shake" : undefined);
+		await session.prompt("resume");
+		expect(shake).toHaveBeenCalledTimes(pending ? 1 : 0);
+	});
+
 	it("surfaces and cancels pending cold-resume compaction on a resumed old session without any model switch", async () => {
 		const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
 		const sessionManager = SessionManager.inMemory(harness.cwd);

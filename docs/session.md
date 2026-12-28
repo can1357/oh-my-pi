@@ -228,6 +228,8 @@ Optional fields describe the call without copying the static prompt, which is
 identified by `purpose`.
 
 - `duration` / `ttft`: request wall time and time to first token, in ms.
+- `conversationReadAt`: when a side turn that replayed the live conversation was sent (epoch ms). If it
+  read the whole cached prompt, the prompt cache lifetime restarts then.
 - `judgment`: a native judge query (TypeSafe jev and other judgment APIs).
   `state` is the `sha256` of the canonical state. The judgment answer cache
   (`~/.omp/cache/judgment-cache.db`) stores its compressed text once under

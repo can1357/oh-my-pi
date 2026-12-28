@@ -248,32 +248,38 @@ describe("a session review overtaken by something else", () => {
 	});
 
 	type Gate = { runner: ExtensionRunner; session: SessionManager; file: string; reviewer: ApprovalReviewer };
-	it.each<[string, "deny" | undefined, (gate: Gate) => unknown]>([
-		["removed", "deny", ({ runner }) => void (runner.approvalReviewer = undefined)],
-		["left behind by /new", "deny", ({ session }) => session.newSession()],
+	it.each<[string, "deny" | undefined, RegExp, number, (gate: Gate) => unknown]>([
+		["removed", "deny", /denied by user/, 2, ({ runner }) => void (runner.approvalReviewer = undefined)],
+		["left behind by /new", "deny", /Session or working directory changed/, 0, ({ session }) => session.newSession()],
 		[
 			"left behind before its transcript reopens",
 			undefined,
+			/no interactive UI/,
+			2,
 			({ session, file }) => session.newSession().then(() => session.setSessionFile(file)),
 		],
 		[
 			"installed again in a new session",
 			undefined,
+			/no interactive UI/,
+			0,
 			({ runner, session, reviewer }) => session.newSession().then(() => void (runner.approvalReviewer = reviewer)),
 		],
-	])("is dropped when its reviewer is %s", async (_name, person, retire) => {
+	])("is dropped when its reviewer is %s", async (_name, person, told, recorded, retire) => {
 		using dir = TempDir.createSync("approval-reviewer-");
 		const session = SessionManager.create(dir.path(), dir.path());
 		const file = (await session.newSession())!;
 		const verdict = Promise.withResolvers<void>();
 		const reviewer = scriptedReviewer(allow, { until: verdict.promise });
-		const { runner, run, ran, dialogs } = await approvalGate({ reviewer, session, person });
+		const { runner, run, ran, dialogs, records } = await approvalGate({ reviewer, session, person });
 		const call = run(args);
 		await reviewer.started;
 
 		await retire({ runner, session, file, reviewer });
 		verdict.resolve();
-		await expect(call).rejects.toThrow(person ? /denied by user/ : /no interactive UI/);
+		await expect(call).rejects.toThrow(told);
+		// The journal open now holds both records or, when it belongs to a later session, neither.
+		expect(records()).toHaveLength(recorded);
 		expect(reviewer.commit).not.toHaveBeenCalled();
 		expect(dialogs.filter(prompt => "review" in prompt)).toEqual([]);
 

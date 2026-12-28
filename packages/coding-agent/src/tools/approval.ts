@@ -1037,6 +1037,8 @@ export interface ApprovalRequestOptions {
 	onDialog?: () => void;
 	resolved: ResolvedApproval;
 	call?: ApprovalCall;
+	/** Runs on an approving answer before it is reported; throwing rejects the request and reports it unapproved. */
+	checkApproved?: () => void;
 }
 
 export type ApprovalOutcome =
@@ -1059,7 +1061,7 @@ export interface ApprovalBrokerReporting {
 interface PendingReview {
 	reviewer: ApprovalReviewer;
 	request: ReviewableApproval;
-	recordRequested(): Promise<void>;
+	recordRequested(): Promise<unknown>;
 	escalation?: ApprovalReview & { decision: "ask" };
 }
 
@@ -1093,7 +1095,8 @@ export class ApprovalBroker {
 	 *
 	 * The journal's requested record marks a call waiting on a person. It is written first, except for a
 	 * request the reviewer answers, which records it once the review ends. Either way every request gets
-	 * exactly one requested and one resolved record, also when the prompt throws or the call aborts.
+	 * exactly one requested and one resolved record, also when the prompt throws or the call aborts. Once the
+	 * session is replaced nothing more is recorded, as its journal is no longer open.
 	 *
 	 * Rejects when the call is aborted, also when an answer lands in the same tick as the abort or while
 	 * `tool_approval_resolved` handlers run; in that last case the answer is already recorded.
@@ -1110,9 +1113,13 @@ export class ApprovalBroker {
 		if (signal?.aborted) throw new AbortError(signal);
 		const reviewer = reporting.reviewer?.();
 		const reviewable = reviewableApproval(options, reviewer);
-		let requested: Promise<void> | undefined;
-		const recordRequested = (): Promise<void> => {
-			requested ??= recordToolApprovalRequested(reporting.records(), {
+		const records = reporting.records();
+		const journalSessionId = records.getSessionId();
+		let requested: Promise<string | undefined> | undefined;
+		const recordRequested = async (): Promise<string | undefined> => {
+			// A review can outlast its session, and the next session's journal must not get its record.
+			if (!requested && !records.continuesSession(journalSessionId)) return undefined;
+			requested ??= recordToolApprovalRequested(records, {
 				approvalId: subject.approvalId,
 				toolCallId: subject.toolCallId,
 				...(subject.parentToolCallId !== undefined && { parentToolCallId: subject.parentToolCallId }),
@@ -1131,8 +1138,7 @@ export class ApprovalBroker {
 			review?: ApprovalReview,
 		): Promise<void> => {
 			const reason = rawReason === undefined ? undefined : (options.sanitizeText?.(rawReason) ?? rawReason);
-			await recordRequested();
-			await recordToolApprovalResolved(reporting.records(), {
+			await recordToolApprovalResolved(records, await recordRequested(), {
 				approvalId: subject.approvalId,
 				toolCallId: subject.toolCallId,
 				toolName: subject.toolName,
@@ -1176,6 +1182,7 @@ export class ApprovalBroker {
 				if (signal?.aborted) throw new AbortError(signal);
 				announced = true;
 				outcome = await this.#settle(ui, prompt, options, requestedHandlers, review);
+				if (outcome.answer !== "deny") options.checkApproved?.();
 			} else {
 				// No prompt means nobody could read it: no UI and no approval handlers, so the call is refused.
 				outcome = { answer: "deny", by: "local" };

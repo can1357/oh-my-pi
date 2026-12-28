@@ -103,6 +103,8 @@ export interface StatusQuota {
 		readonly unavailableReason?: string;
 		readonly expiring?: { readonly tier: "soon" | "imminent"; readonly count: number };
 	};
+	/** Purchased credit balance, present while credits pay for the active account's requests. */
+	readonly paidCredits?: { readonly balance: string };
 }
 
 /** Advisor roster summary (the eye after the model name). */
