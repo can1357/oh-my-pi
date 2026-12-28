@@ -93,8 +93,8 @@ import {
 } from "./extensibility/extensions/session-discovery";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
 import {
-	scheduleMarketplaceAutoUpdate,
 	type MarketplaceAutoUpdateOptions,
+	runMarketplaceAutoUpdate,
 } from "./extensibility/plugins/marketplace-auto-update";
 import type { MCPManager } from "./mcp";
 import { cfgMcpAllowedServers } from "./mcp/settings";
@@ -717,6 +717,7 @@ async function runInteractiveMode(
 	version: string,
 	notifs: (InteractiveModeNotify | null)[],
 	versionCheckPromise: Promise<string | undefined>,
+	pluginUpdateNoticePromise: Promise<string | undefined>,
 	initialMessages: string[],
 	setExtensionUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void,
 	lspServers: LspStartupServerInfo[] | undefined,
@@ -859,6 +860,11 @@ async function runInteractiveMode(
 				if (newVersion) notifyNewVersion(newVersion);
 			});
 		}
+
+		void pluginUpdateNoticePromise.then(notice => {
+			// Kept: a later status line must not replace a notice shown once per launch.
+			if (notice) mode.showStatus(notice, { collapse: false, dim: false });
+		});
 
 		const advisorConfigWarnings = session.getAdvisorConfigWarnings();
 		if (advisorConfigWarnings.length > 0) {
@@ -2333,7 +2339,7 @@ export async function runRootCommand(
 				createSession,
 			});
 			const runAcpMode = deps.runAcpMode ?? (await import("./modes/acp/acp-mode")).runAcpMode;
-			scheduleMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
+			void runMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
 			stopStartupWatchdog();
 			// Stop recording spans, or every later session appends to the timing tree for the server's life.
 			logger.endTiming();
@@ -2547,7 +2553,7 @@ export async function runRootCommand(
 			throw error;
 		}
 		recordSessionActivation(session.sessionManager);
-		scheduleMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
+		const pluginUpdateNoticePromise = runMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
 
 		// Cold revive: a `parked` subagent restored from disk has no in-memory reviver, so install one bound to
 		// this top-level session that rebuilds it from its JSONL. Not in ACP: one global factory cannot serve
@@ -2728,6 +2734,7 @@ export async function runRootCommand(
 					VERSION,
 					notifs,
 					versionCheckPromise,
+					pluginUpdateNoticePromise,
 					initialArgs.messages,
 					setToolUIContext,
 					lspServers,
