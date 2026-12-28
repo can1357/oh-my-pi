@@ -18,6 +18,11 @@ export function copyToClipboard(text) {
 	return clipboard.writeText(String(text));
 }
 
+/** Browser clipboards do not expose Finder paths. */
+export async function readMacFileUrlsFromClipboard() {
+	return [];
+}
+
 /** Reading image data from the clipboard requires native platform access and is unavailable in browsers. */
 export function readImageFromClipboard() {
 	throw new Error("Clipboard image reads are unavailable in browser environments.");

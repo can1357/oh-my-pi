@@ -1364,6 +1364,7 @@ Tool / message normalization:
 - `requiresThinkingAsText` — convert thinking blocks to text wrapped in `<thinking>` delimiters (Mistral). Default: auto.
 - `requiresMistralToolIds` — normalize tool-call ids to exactly 9 alphanumeric chars. Default: auto.
 - `supportsStrictMode` — accept the per-tool `strict` field on tool schemas. Default: conservative auto-detect per provider/baseUrl.
+- `supportsArgumentGrammars` — the host enforces a grammar sent as `x-grammar` (`{ syntax, definition }`) in a string argument's schema (chat completions only). Default: `false`.
 - `toolStrictMode` — `"all_strict"` forces strict on every tool, `"none"` forces it off; unset uses endpoint/model policy (normally mixed, all-strict on Cerebras hosts).
 
 Gateway routing (only applied when `baseUrl` matches the gateway):

@@ -68,17 +68,19 @@ There is no native `PhotonImage` class or `image.rs` in the addon. General-purpo
 - **Compositing boundary**: after resizing, premultiplied RGB is composited against `backgroundRgb` without applying alpha again. Unscaled images retain straight-alpha blending. Partially transparent output pixels become opaque before palette quantization; fully transparent pixels remain transparent.
 - **Output boundary**: `encodeSixel(...)` returns a SIXEL escape string synchronously. `encodeSixelAsync(...)` performs the same conversion on the native blocking pool and returns `Promise<string>`.
 
-The configured `image` features enable PNG, JPEG, WebP, GIF, and BMP decoding. Invalid target dimensions (`0` width or height) fail with `Target SIXEL dimensions must be greater than zero`; an out-of-range RGB value fails with `SIXEL background must be a packed 24-bit RGB color`. Re-encode when the terminal background RGB changes.
+SIXEL accepts PNG, JPEG, WebP, GIF, and BMP. Invalid target dimensions (`0` width or height) fail with `Target SIXEL dimensions must be greater than zero`; an out-of-range RGB value fails with `SIXEL background must be a packed 24-bit RGB color`. Re-encode when the terminal background RGB changes.
 
 `decodeSixelToPng(bytes)` synchronously converts one SIXEL control string into PNG bytes. It preflights raster declarations, repeats, and row advances before decoding, then checks the decoded dimensions again. Limits are 20 MiB input/output, 8192 pixels per edge, and 4,194,304 decoded pixels; malformed or oversized input throws.
 
 ### SVG rasterization
 
-`rasterizeSvg(bytes, maxWidthPx, maxHeightPx)` accepts SVG/SVGZ and returns PNG bytes from `task::blocking("svg.rasterize", (), ...)`. It preserves aspect ratio, never upscales, and fits the intrinsic image within the supplied bounds. Bounds must be positive and their product must not exceed 16,777,216 pixels. File-backed image references are disabled; embedded data URLs remain supported. System fonts are loaded once. Invalid input, allocation, and PNG encoding failures reject; there is no timeout/signal option.
+`rasterizeSvg(bytes, maxWidthPx, maxHeightPx, scale?, cell?)` accepts SVG/SVGZ and returns PNG bytes from `task::blocking("svg.rasterize", (), ...)`. It preserves aspect ratio, fits the scaled image within the supplied bounds, and optionally pads to whole terminal cells. Bounds must be positive and their product must not exceed 16,777,216 pixels. File-backed image references are disabled; embedded data URLs remain supported. Text falls back to bundled Geist when no matching font is installed. Invalid input, allocation, and PNG encoding failures reject; there is no timeout/signal option.
 
 ### PDF conversion
 
-`pdfToMarkdown(bytes)` copies the input before dispatching `task::blocking("pdf.to_markdown", (), ...)`. `pdf-inspector` extracts Markdown with page numbers and returns `{ markdown, title?, pageCount, pagesNeedingOcr, hasEncodingIssues }`. OCR page numbers are one-indexed; the function reports pages needing OCR rather than performing OCR. Missing Markdown is accepted as an empty string only when OCR pages were identified; otherwise it rejects. Parse/conversion errors reject with `PDF conversion failed: ...`; there is no timeout/signal option.
+`pdfToMarkdown(bytes)` copies the input before dispatching conversion. It extracts Markdown with page markers and returns `{ markdown, title?, pageCount, pagesNeedingOcr, hasEncodingIssues }`. OCR page numbers are one-indexed; the function reports pages needing OCR rather than performing OCR. Parse/conversion errors reject with `PDF conversion failed: ...`; there is no timeout/signal option.
+
+`renderPdfPage(path, page, longSidePx)` renders one page on white paper without a graphics driver. Page numbers start at one. The longer side must be between 1 and 8192 pixels.
 
 ### Snapcompact PNG rendering
 
@@ -128,12 +130,10 @@ judging.
 
 ### Clipboard (`clipboard`)
 
-- `copyToClipboard(text)` is a synchronous native call using `arboard::Clipboard::set_text`. On Linux a single process-lifetime `Clipboard` instance is kept alive (X11/Wayland selection ownership); macOS/Windows use a transient instance per call.
-- `readImageFromClipboard()` runs in `task::blocking("clipboard.read_image", (), ...)`.
-- Image read returns `null`/`undefined` when `arboard` reports `ContentNotAvailable`.
-- Successful image read converts clipboard RGBA data into PNG bytes and returns `{ data: Uint8Array, mimeType: "image/png" }`.
-- On Windows, an operational `arboard` image-read error triggers a raw `CF_DIB` decoding fallback for bitmap layouts such as those produced by Qt screenshot tools. If fallback fails, the original image-read error is retained.
-- Clipboard access or image encoding failures reject/throw as native errors.
+- `copyToClipboard(text)` writes plain text synchronously. `readTextFromClipboard()` reads it off the JavaScript thread.
+- `readMacFileUrlsFromClipboard()` returns Finder selections as POSIX paths, not their generated bitmap icons. Plain text is never interpreted as a file URL.
+- `readImageFromClipboard()` returns `{ data: Uint8Array, mimeType: "image/png" }` by default. Pass `{ preserveEncoding: true }` to keep supported Linux clipboard images in their copied format, including animated GIFs.
+- Missing text or image data resolves empty. A failed transfer or undecodable bitmap rejects instead. Windows reads registered PNG, DIBV5 and DIB formats, including Qt screenshot bitfields.
 
 There is no current `packages/natives` TS wrapper that emits OSC52, handles Termux, or suppresses native clipboard failures. Any best-effort clipboard policy must live in consumers.
 
@@ -198,8 +198,8 @@ Failure transitions (the synchronous form throws; the asynchronous form rejects)
 
 ### Clipboard lifecycle
 
-- Text copy calls `set_text` synchronously; macOS/Windows construct a transient `arboard::Clipboard` per call, while Linux initializes one process-lifetime instance on first copy and reuses it.
-- Image read constructs an `arboard::Clipboard`, calls `get_image`, encodes PNG on success, maps `ContentNotAvailable` to `None`, and tries the Windows raw-DIB fallback before rejecting other image-read errors.
+- macOS and Windows keep the written data after the caller exits. Linux uses a persistent selection owner to serve X11 and Wayland requests.
+- Image and text reads run on the native blocking pool. Windows serializes clipboard operations across workers.
 
 ### Work profiling lifecycle
 
@@ -241,6 +241,6 @@ Failure transitions:
 
 ## Platform caveats
 
-- Clipboard access depends on OS/session support exposed through `arboard`.
+- Native Linux clipboard access requires an X11 display or a Wayland compositor with data-control support.
 - macOS appearance and power helpers intentionally return no-op/null behavior on unsupported platforms.
 - ProjFS is not exposed by this media/system native utility surface. Isolation backend selection, including any ProjFS support, lives in the separate `iso` subsystem.

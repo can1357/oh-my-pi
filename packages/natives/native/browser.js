@@ -243,6 +243,7 @@ export const processInfo = (...args) => callWasmExport("processInfo", args);
 export const processOutputFiles = (...args) => callWasmExport("processOutputFiles", args);
 export const rasterizeSvg = (...args) => callWasmExport("rasterizeSvg", args);
 export const readImageFromClipboard = (...args) => callWasmExport("readImageFromClipboard", args);
+export const readMacFileUrlsFromClipboard = (...args) => callWasmExport("readMacFileUrlsFromClipboard", args);
 export const readTextFromClipboard = (...args) => callWasmExport("readTextFromClipboard", args);
 export const reapChild = (...args) => callWasmExport("reapChild", args);
 export const renderHtml = (...args) => callWasmExport("renderHtml", args);
