@@ -1,16 +1,18 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, tokenUsage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { PROCESS_WATCH_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { cfgAsyncPrintWake } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 function assistant(text: string): AssistantMessage {
@@ -170,11 +172,17 @@ describe("print mode async-result wake with a real session", () => {
 		AsyncJobManager.resetForTests();
 	});
 
-	async function realSession(printWake: boolean, holdsRun?: boolean, settleBeforeAnswer = false) {
+	async function realSession(
+		printWake: boolean,
+		holdsRun?: boolean,
+		settleBeforeAnswer = false,
+		watchNoticeBeforeAnswer = false,
+	) {
 		const manager = new AsyncJobManager({});
 		AsyncJobManager.setInstance(manager);
 		// The job finishes only once print mode waits for the run's end, so only that wait can deliver it.
 		const firstRunIdle = Promise.withResolvers<void>();
+		const noticeQueued = Promise.withResolvers<void>();
 		const mock = createMockModel({
 			handler: async context => {
 				const resultDelivered = context.messages.some(message =>
@@ -201,6 +209,7 @@ describe("print mode async-result wake with a real session", () => {
 					firstRunIdle.resolve();
 					await manager.getJob("print-job")!.promise;
 				}
+				if (watchNoticeBeforeAnswer) await noticeQueued.promise;
 				return { content: ["STARTED"] };
 			},
 		});
@@ -213,7 +222,11 @@ describe("print mode async-result wake with a real session", () => {
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		const settings = Settings.isolated();
+		const settings = Settings.isolated(
+			watchNoticeBeforeAnswer
+				? { "async.processWatch.enabled": true, "async.processWatch.schedule": [0.01] }
+				: undefined,
+		);
 		if (!printWake) cfgAsyncPrintWake.override(settings, false);
 		const session = new AgentSession({
 			agent,
@@ -223,6 +236,21 @@ describe("print mode async-result wake with a real session", () => {
 			agentId: "Main",
 			asyncJobManager: manager,
 		});
+		if (watchNoticeBeforeAnswer) {
+			const answer = { type: "choice", choice: "ready", probabilities: { ready: 0.9 }, confidence: 1 };
+			vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(async () => ({
+				api: "fake",
+				provider: "fake",
+				model: "judge",
+				answers: { p0: answer } as never,
+				usage: tokenUsage(0, 0),
+			}));
+			const enqueue = session.yieldQueue.enqueue.bind(session.yieldQueue);
+			vi.spyOn(session.yieldQueue, "enqueue").mockImplementation((kind, entry) => {
+				enqueue(kind, entry);
+				if (kind === PROCESS_WATCH_MESSAGE_TYPE) noticeQueued.resolve();
+			});
+		}
 		// Without the wake the job must still be running at dispose: keep its gate shut.
 		if (printWake && holdsRun !== false) {
 			const waitForRunEnd = session.waitForRunEnd.bind(session);
@@ -242,6 +270,19 @@ describe("print mode async-result wake with a real session", () => {
 			expect(lines.join("")).toBe("STARTED\n");
 			expect(mock.calls).toHaveLength(1);
 		} finally {
+			await manager.dispose();
+		}
+	});
+
+	test("a process-watch notice pending at the final answer cannot start another print turn", async () => {
+		const { lines } = captureOutput();
+		const { session, manager, mock, finish } = await realSession(true, false, false, true);
+		try {
+			expect(await runPrintMode(session, { mode: "text", messages: ["go"] })).toBe(0);
+			expect(lines.join("")).toBe("STARTED\n");
+			expect(mock.calls).toHaveLength(1);
+		} finally {
+			finish();
 			await manager.dispose();
 		}
 	});

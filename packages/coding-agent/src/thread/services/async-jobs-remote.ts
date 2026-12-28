@@ -123,11 +123,13 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly errorText?: string;
 	readonly structured?: AsyncJob["structured"];
 	readonly progressText?: string;
+	readonly lastProgressAt?: number;
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
 	readonly agentId?: string;
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
+	readonly dequeuedAt?: number;
 	readonly foreground?: boolean;
 	readonly deliveryGroup?: string;
 	readonly waveHeldUntil?: number;
@@ -159,11 +161,13 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.errorText = wire.errorText;
 		this.structured = wire.structured;
 		this.progressText = wire.progressText;
+		this.lastProgressAt = wire.lastProgressAt;
 		this.latestDetails = wire.latestDetails;
 		this.ownerId = wire.ownerId;
 		this.agentId = wire.agentId;
 		this.agentOutputPublished = wire.agentOutputPublished;
 		this.queued = wire.queued;
+		this.dequeuedAt = wire.dequeuedAt;
 		this.foreground = wire.foreground;
 		this.deliveryGroup = wire.deliveryGroup;
 		this.waveHeldUntil = wire.waveHeldUntil;
@@ -331,6 +335,10 @@ export class RemoteAsyncJobManager
 		return localUnsubscribe(this.#remote.callSync("onDeliverySettled", listener));
 	}
 
+	onJobStarted(ownerId: string, listener: () => void): () => void {
+		return localUnsubscribe(this.#remote.callSync("onJobStarted", ownerId, listener));
+	}
+
 	onJobsChanged(listener: () => void, ids?: readonly string[]): () => void {
 		return localUnsubscribe(this.#remote.callSync("onJobsChanged", listener, ids));
 	}
@@ -382,6 +390,7 @@ export class RemoteAsyncJobManager
 			outputs: options?.outputs && {
 				list: () => options.outputs!.list(),
 				readLines: (stream, request) => options.outputs!.readLines(stream, request),
+				readTail: (stream, maxBytes) => options.outputs!.readTail(stream, maxBytes),
 			},
 		};
 		const row = this.#remote.callSync("register", type, label, wired, wireOptions);
@@ -433,6 +442,7 @@ export class RemoteAsyncJobManager
 		return {
 			list: async () => (await this.#remote.call("listOutputs", id, generation)) ?? [],
 			readLines: (stream, request) => this.#remote.call("readOutputLines", id, stream, request, generation),
+			readTail: (stream, maxBytes) => this.#remote.call("readOutputTail", id, stream, maxBytes, generation),
 		};
 	}
 

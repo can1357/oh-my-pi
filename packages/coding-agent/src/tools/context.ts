@@ -15,7 +15,8 @@ export interface ToolSecretBoundary {
 		toolName: string,
 		deliver: (update: AgentToolResult<unknown>) => void,
 	): void;
-	sanitizeText(text: string): string;
+	/** `"shown"`: `text` is never written back, so secrets are masked in more forms (`SecretObfuscator.obfuscateShown`). */
+	sanitizeText(text: string, use?: "shown"): string;
 }
 
 declare module "@oh-my-pi/pi-agent-core" {

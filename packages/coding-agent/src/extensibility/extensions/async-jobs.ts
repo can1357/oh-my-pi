@@ -20,15 +20,20 @@ import type { ExtensionAsyncJobRunContext } from "./types";
 /** Where an extension job registers and whom it delivers to. */
 export interface ExtensionJobHost {
 	manager: Pick<AsyncJobManagerApi, "register">;
+	/**
+	 * Masks the session's secrets in the job's label, intent and progress, and in an agent's name, description and
+	 * activity.
+	 */
+	mask?: (text: string) => string;
 	/** Agent that owns the job: waits on it, receives its result, may cancel it. */
 	ownerId: string;
 	settings: Settings | undefined;
 	sessionManager: Pick<SessionManager, "saveArtifact">;
 }
 
-/** An extension-supplied label or intent as one bounded, escape-free display line. */
-export function extensionJobText(text: string): string {
-	return formatAsyncJobLabel(sanitizeDisplayLine(text));
+/** An extension-supplied label or intent as one bounded, escape-free display line; `mask` applies before the cut. */
+export function extensionJobText(text: string, mask?: (text: string) => string): string {
+	return formatAsyncJobLabel(sanitizeDisplayLine(mask?.(text) ?? text));
 }
 
 /**
@@ -85,13 +90,14 @@ export function extensionJobRunContext(
 	jobId: string,
 	signal: AbortSignal,
 	reportProgress: (text: string) => Promise<void>,
+	mask?: (text: string) => string,
 ): ExtensionAsyncJobRunContext {
 	return {
 		jobId,
 		signal,
 		isShutdown: () => isShutdownAbort(signal),
-		// Bounded like a background `bash` job's live output: job views paint all of it.
-		reportProgress: text => reportProgress(truncateTail(text).content),
+		// Bounded like a background `bash` job's live output: job views paint all of it. Masked before the cut.
+		reportProgress: text => reportProgress(truncateTail(mask?.(text) ?? text).content),
 	};
 }
 
@@ -107,9 +113,9 @@ export function startExtensionJob(
 ): string {
 	const cap = extensionJobResultCap(host);
 	const body: AsyncJobRun = ({ jobId, signal, reportProgress }) =>
-		capExtensionJobOutcome(() => run(extensionJobRunContext(jobId, signal, reportProgress)), cap);
-	return host.manager.register("extension", extensionJobText(label), body, {
+		capExtensionJobOutcome(() => run(extensionJobRunContext(jobId, signal, reportProgress, host.mask)), cap);
+	return host.manager.register("extension", extensionJobText(label, host.mask), body, {
 		ownerId: host.ownerId,
-		intent: options?.intent ? extensionJobText(options.intent) : undefined,
+		intent: options?.intent ? extensionJobText(options.intent, host.mask) : undefined,
 	});
 }

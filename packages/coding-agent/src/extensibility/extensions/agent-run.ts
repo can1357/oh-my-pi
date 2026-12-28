@@ -97,11 +97,11 @@ export async function startExtensionAgent(
 ): Promise<ExtensionAgentStarted> {
 	const { registry, manager, ownerId } = host;
 	const agent = (spec.agent && extensionJobText(spec.agent)) || "external";
-	const description = (spec.description && extensionJobText(spec.description)) || undefined;
+	const description = (spec.description && extensionJobText(spec.description, host.mask)) || undefined;
 	const model = (spec.model && extensionJobText(spec.model)) || undefined;
 
 	await host.outputManager.reserve(registry.list().map(ref => ref.id));
-	const id = await host.outputManager.allocate(spec.name);
+	const id = await host.outputManager.allocate(spec.name && (host.mask?.(spec.name) ?? spec.name));
 	const ownerSessionFile = host.sessionManager.getSessionFile();
 	// Where a spawned subagent's transcript goes: the owner's session folder.
 	const sessionFile = ownerSessionFile ? path.join(ownerSessionFile.slice(0, -6), `${id}.jsonl`) : null;
@@ -465,7 +465,7 @@ export async function startExtensionAgent(
 				},
 				setActivity: text => {
 					if (turnEnded) return;
-					const line = extensionJobText(text);
+					const line = extensionJobText(text, host.mask);
 					progress.lastIntent = line || undefined;
 					registry.setActivity(id, line, ref);
 					publishProgress();

@@ -6,7 +6,7 @@ import {
 	type AgentToolUpdateCallback,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
-import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
+import { formatDuration, prompt } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../irc/bus";
 import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
@@ -37,7 +37,7 @@ import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { PromptCacheEntry } from "../session/cache-warmer";
 import { stalledWaiters } from "../session/stalled-waiters";
-import { RpcTimeoutError } from "../thread/rpc";
+import { skipLateRead } from "../thread/rpc";
 import type { IrcMessage } from "../irc/irc-types";
 import { earlierCalls, everyCall } from "./earlier-calls";
 import type { CoordinationDetails } from "./details/wait";
@@ -393,16 +393,6 @@ async function nextReport(read: () => readonly AsyncJob[], signal: AbortSignal):
 	} finally {
 		signal.removeEventListener("abort", onAbort);
 	}
-}
-
-/**
- * Swallow a sync read main did not answer in time, from a check a timer or listener runs while a
- * wait blocks. On a worker every job row and registry read is a sync call to main; thrown from there,
- * the timeout is an uncaught error that ends the worker and fails every agent homed on it.
- */
-function skipLateRead(error: unknown, what: string): void {
-	if (!(error instanceof RpcTimeoutError)) throw error;
-	logger.warn(`${what} skipped: main did not answer in time`, { error: error.message });
 }
 
 /**

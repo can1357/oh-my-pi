@@ -309,6 +309,16 @@ export class RpcTimeoutError extends Error {
 	}
 }
 
+/**
+ * Swallow a sync read main did not answer in time, from a check a timer or listener runs. On a
+ * worker every job row and registry read is a sync call to main; thrown from there, the timeout is
+ * an uncaught error that ends the worker and fails every agent homed on it.
+ */
+export function skipLateRead(error: unknown, what: string): void {
+	if (!(error instanceof RpcTimeoutError)) throw error;
+	logger.warn(`${what} skipped: main did not answer in time`, { error: error.message });
+}
+
 const DEFAULT_SYNC_TIMEOUT_MS = 120_000;
 const TAG = "__rpc";
 const FN_METHOD = "\u0000fn";

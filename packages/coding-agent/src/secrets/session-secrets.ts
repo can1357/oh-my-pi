@@ -6,13 +6,15 @@ import type { Settings } from "../config/settings";
 import type { SessionEntry } from "../session/session-entries";
 import { buildSecretObfuscator, getSecretPlaceholderKey } from "./index";
 import { SECRET_ID_RE } from "./id";
-import { type NamedSecretEntry, SecretObfuscator } from "./obfuscator";
+import { FoundSecretValues, type NamedSecretEntry, SecretObfuscator } from "./obfuscator";
 import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./settings";
 import { UserSecretStore } from "./store";
 
 /** A session's authorized values, independent of all other sessions using the same store. */
 export class SessionSecrets {
-	#obfuscator: SecretObfuscator | undefined;
+	#current: SecretObfuscator | undefined;
+	/** The values secret patterns found in this session; kept while its obfuscator is replaced. */
+	#found: FoundSecretValues;
 	#store: Promise<UserSecretStore> | undefined;
 	#closed = false;
 	#ephemeralIndex = 0;
@@ -25,7 +27,31 @@ export class SessionSecrets {
 		readonly keyDir?: string,
 		initial?: SecretObfuscator,
 	) {
-		this.#obfuscator = initial;
+		this.#found = initial?.foundValues ?? new FoundSecretValues();
+		this.#current = initial;
+	}
+
+	get #obfuscator(): SecretObfuscator | undefined {
+		return this.#current;
+	}
+
+	set #obfuscator(obfuscator: SecretObfuscator | undefined) {
+		this.#current = obfuscator;
+		obfuscator?.shareFoundValues(this.#found);
+	}
+
+	/** {@link SecretObfuscator.setRecordingFoundValues} for the active registry and every one that replaces it. */
+	setRecordingFoundValues(enabled: boolean): void {
+		if (this.#current) this.#current.setRecordingFoundValues(enabled);
+		else {
+			this.#found.recording = enabled;
+			if (!enabled) this.#found.clear();
+		}
+	}
+
+	/** The values found in the active transcript, for {@link restore} when a session switch rolls back. */
+	get foundValues(): FoundSecretValues {
+		return this.#found;
 	}
 
 	/** The registry for the active transcript; its values never go over the session mirror. */
@@ -42,20 +68,30 @@ export class SessionSecrets {
 		}));
 	}
 
-	/** Build a new transcript's registry using only its authorized references and explicit parent grants. */
-	async load(branch: readonly SessionEntry[], inherited: readonly NamedSecretEntry[] = []): Promise<void> {
+	/**
+	 * Build a new transcript's registry using only its authorized references and explicit parent grants. The values
+	 * found so far stay known when the transcript `continues` the active session, whose jobs may still run, and are
+	 * dropped otherwise.
+	 */
+	async load(
+		branch: readonly SessionEntry[],
+		inherited: readonly NamedSecretEntry[] = [],
+		{ continues = false }: { continues?: boolean } = {},
+	): Promise<void> {
 		await this.#serialize(async () => {
+			const restore = (obfuscator: SecretObfuscator | undefined): void =>
+				this.restore(obfuscator, continues ? this.#found : new FoundSecretValues());
 			const named = new Map(inherited.map(entry => [entry.id, entry]));
 			if (!this.enabled) {
 				// As `reconfigure` does when switched off: placeholders already handed out keep resolving,
 				// nothing new is obfuscated, and no references are read from the branch.
 				if (named.size === 0) {
-					this.restore(undefined);
+					restore(undefined);
 					return;
 				}
 				const obfuscator = await this.#build([...named.values()]);
 				obfuscator?.setObfuscating(false);
-				this.restore(obfuscator);
+				restore(obfuscator);
 				return;
 			}
 			const ids = new Set<string>();
@@ -86,14 +122,18 @@ export class SessionSecrets {
 					logger.warn("Saved secrets could not be opened for this session");
 				}
 			}
-			this.restore(await this.#build([...named.values()]));
+			restore(await this.#build([...named.values()]));
 		});
 	}
 
 	/** Preserve the departing scope only if a session switch rolls back. */
-	restore(obfuscator: SecretObfuscator | undefined): void {
+	restore(obfuscator: SecretObfuscator | undefined, found: FoundSecretValues = this.#found): void {
 		if (this.#closed) return;
+		const { recording } = this.#found;
+		this.#found = found;
 		this.#obfuscator = obfuscator;
+		// The watch may have been switched while the other values were in use.
+		this.setRecordingFoundValues(recording);
 		this.#ephemeralIndex = 0;
 		for (const entry of obfuscator?.getNamedSecrets() ?? []) {
 			this.#ephemeralIndex = Math.max(this.#ephemeralIndex, entry.n ?? 0);

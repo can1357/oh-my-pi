@@ -710,6 +710,8 @@ export interface ExtensionAsyncJobAccess {
 	cancel(id: string): boolean;
 	/** The session's job manager; without it `ctx.startAsyncJob` and `ctx.startAgent` are absent. */
 	manager?: AsyncJobManagerApi;
+	/** Masks the session's secrets in a job's label and intent before they are cut to one line. */
+	mask?(text: string): string;
 	/** Agent registry, bus and output naming `ctx.startAgent` uses; without it `ctx.startAgent` is absent. */
 	agents?: ExtensionAgentAccess;
 }

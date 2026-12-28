@@ -135,6 +135,8 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			const job = manager(args[0]).getJob(String(args[1]));
 			return (await job?.outputs?.readLines(0, { from: 1, max: 1 }))?.lines;
 		}
+		case "tail":
+			return await manager(args[0]).getJob(String(args[1]))?.outputs?.readTail(0, 7);
 		case "progress":
 			await body(args[0]).report?.(String(args[1]), typeof args[2] === "string" ? args[2] : undefined);
 			return true;

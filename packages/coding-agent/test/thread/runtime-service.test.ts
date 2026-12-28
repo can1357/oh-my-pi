@@ -135,6 +135,8 @@ describe("runtime thread services: async jobs", () => {
 		expect(row.resultTail?.lines).toEqual(["from worker"]);
 		expect((await row.outputs?.readLines(0, { from: 1, max: 1 }))?.lines).toEqual(["from worker"]);
 		expect(await reader("firstLine", manager, id)).toEqual(["from worker"]);
+		expect(await row.outputs?.readTail(0, 7)).toEqual({ text: "worker\n", cut: true });
+		expect(await reader("tail", manager, id)).toEqual({ text: "worker\n", cut: true });
 		expect(pins).toBe(1);
 		done.resolve("finished");
 		await manager.waitForAll();

@@ -7,6 +7,7 @@ import {
 	type AsyncJobFilter,
 	type AsyncJobManagerApi,
 } from "../async/job-manager";
+import { deriveBashJobSlug } from "../async/job-id";
 import { jobOutputSources, primaryOutputSource, RESULT_TAIL_LINES, shellJobOutputs } from "../async/job-output";
 import { type NotifyAllowance, type NotifyPattern, OutputNotifier } from "../async/notify";
 import bashPromoted from "../prompts/tools/bash-promoted.md" with { type: "text" };
@@ -37,7 +38,8 @@ export interface ShellJobLaunch {
 	notify?: NotifyPattern;
 	notifyAllowance?: NotifyAllowance;
 	openAsyncNotify?: ToolSession["openAsyncNotify"];
-	sanitize?: (text: string) => string;
+	/** `"shown"`: see `ToolSecretBoundary.sanitizeText`. */
+	sanitize?: (text: string, use?: "shown") => string;
 	parentJobId?: string;
 	/** Saves a settled child's full output as a session artifact (`local://<id>.log`), returning its id. */
 	saveArtifact?: (text: string) => Promise<string | undefined>;
@@ -257,7 +259,9 @@ export class ShellJobController {
 		const wasListening = !!shell[kTransport];
 		const state = transport(shell);
 		const command = sanitizeText(launch.sanitize?.(info.command) ?? info.command);
-		const label = formatAsyncJobLabel(command);
+		// The label and the job id are cut from the command: a value cut there can no longer be masked.
+		const shownCommand = sanitizeText(launch.sanitize?.(info.command, "shown") ?? info.command);
+		const label = formatAsyncJobLabel(shownCommand);
 		const streams = shell.jobStreams(token) ?? undefined;
 		const outputs = shellJobOutputs(shell, token, launch.sanitize);
 		// Only an interactive host, or an external one that asked to wait (`-p --wait-async`, #22422),
@@ -381,6 +385,7 @@ export class ShellJobController {
 				}
 			},
 			{
+				slug: deriveBashJobSlug(shownCommand),
 				origin: "shellChild",
 				ownerId,
 				startTime: info.startedAt,

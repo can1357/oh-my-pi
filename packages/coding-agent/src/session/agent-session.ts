@@ -162,7 +162,7 @@ import {
 	SessionAtomRefs,
 } from "../atoms";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
-import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
+import { ASYNC_NOTIFY_MESSAGE_TYPE, PROCESS_WATCH_MESSAGE_TYPE } from "./transcript/messages";
 import {
 	asyncJobState,
 	isSettledJobFrame,
@@ -180,6 +180,8 @@ import {
 	type JobNotify,
 	type NotifyBatch,
 } from "../async";
+import { readHostPressure } from "../async/host-pressure";
+import { ProcessWatch, registerProcessWatchDelivery } from "../async/process-watch";
 import { planParallel } from "../auto-parallel/planner";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
 import { reset as resetCapabilities } from "../capability";
@@ -836,6 +838,8 @@ import {
 } from "../utils/title-settings";
 import {
 	cfgArchiveEnabled,
+	cfgAsyncProcessWatchEnabled,
+	cfgAsyncProcessWatchTiming,
 	cfgCommitEnabled,
 	cfgComputerEnabled,
 	cfgRatchetEnabled,
@@ -1689,6 +1693,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #asyncJobManager: AsyncJobManagerApi | undefined;
 	/** Clears this session's owner delivery sink registration; set when a manager + agent id exist. */
 	#unregisterAsyncDeliverySink: (() => void) | undefined;
+	/** Judge-driven watch over this agent's running jobs; set when a manager + agent id exist. */
+	#processWatch: ProcessWatch | undefined;
 	/**
 	 * Async-delivery generation, bumped on every session transition that evicts
 	 * this owner's jobs (see {@link AgentSession.#cancelOwnAsyncJobs}). Stamped
@@ -2014,6 +2020,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resolve?.();
 			// Deliveries held while the transcript was swapped go to whichever session it settled on.
 			this.yieldQueue.requestIdleFlush();
+			this.#inLogContext(() => this.#processWatch?.resume());
 		},
 	};
 	#promptSequence = 0;
@@ -3489,17 +3496,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// peek so `wait` can return early before the boundary drains them.
 		this.agent.hasIrcInterrupts = () => this.#irc.hasInterrupts();
 		// Background notices (finished background jobs, exited supervised
-		// processes, output a running job was asked to report) queue here for
-		// the same boundary; peeking them lets a `wait` return early rather than
-		// miss a queued notice. Entries consumed elsewhere since they queued (an
-		// eval cell awaiting the job) are dropped by the drain, so they must not
-		// cut a wait short.
+		// processes, output a running job was asked to report) and process-watch
+		// notices (a running job that looks stalled, failing, or ready) queue here
+		// for the same boundary; peeking them lets a `wait` return early rather
+		// than miss a queued notice or sit on a job that will not end. Entries
+		// consumed elsewhere since they queued (an eval cell awaiting the job) are
+		// dropped by the drain, so they must not cut a wait short.
 		this.agent.hasBackgroundCompletions = () =>
 			this.yieldQueue.hasDeliverable(LAUNCH_COMPLETION_MESSAGE_TYPE) ||
 			this.yieldQueue.hasDeliverable(ASYNC_NOTIFY_MESSAGE_TYPE) ||
 			this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE) ||
 			this.yieldQueue.hasDeliverable("passive-job-result") ||
-			this.yieldQueue.hasDeliverable("passive-job-notify");
+			this.yieldQueue.hasDeliverable("passive-job-notify") ||
+			this.yieldQueue.hasDeliverable(PROCESS_WATCH_MESSAGE_TYPE);
 		// Passive asides (`deliverAs: "aside"`) also end an interruptible `wait`
 		// instead of sitting behind it. Deferred wakes are not peeked: no
 		// boundary injection would drain them. Foreground tools are unaffected.
@@ -3515,9 +3524,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// one: that turn's text is its result.
 			const keepPeerMessages =
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
+			// Nor does a process-watch notice extend a turn whose text a parent or an external host
+			// takes as the result. It waits for a later tool batch, as one queued between runs does.
+			const keepProcessWatch =
+				boundary === "stop" && (this.#agentKind === "sub" || this.backgroundLifecycle === "externalHost");
 			let hasDelivery = false;
 			const queued: AsideMessage[] = this.#irc.drainPending({ keepPeerMessages }).map(record => () => record);
-			queued.push(...this.yieldQueue.drainLazy());
+			queued.push(...this.yieldQueue.drainLazy(keepProcessWatch ? PROCESS_WATCH_MESSAGE_TYPE : undefined));
 			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
 			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
 			// A description that settled after its image was sent rides the next model call.
@@ -3754,6 +3767,60 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				...dispatch,
 				skipIdleFlush: this.backgroundLifecycle === "externalHost",
 			});
+			// Process watch (`async.processWatch.*`): the judge looks at this agent's running
+			// jobs on a schedule and its notices ride this session's yield queue.
+			const ownerId = this.#agentId;
+			const mask = (text: string) => this.#obfuscator?.obfuscateShown(text) ?? text;
+			this.#processWatch = new ProcessWatch({
+				settings: this.settings,
+				// A `/tan` and its later turns are the user's work: this agent is not told to check on or stop them.
+				runningJobs: () =>
+					manager
+						.getRunningJobs({ ownerId })
+						.filter(
+							job => job.request === undefined && (job.agentId === undefined || !this.#isTangent(job.agentId)),
+						),
+				// A job can start in another agent's async context: the look belongs to this session's.
+				onJobStarted: listener => manager.onJobStarted(ownerId, () => this.#inLogContext(listener)),
+				judge: () => {
+					const judge = resolveJudge({
+						settings: this.settings,
+						registry: this.#modelRegistry,
+						sessionModel: this.model,
+						sessionId: this.sessionId,
+						metadataResolver: provider => this.agent.metadataForProvider(provider),
+						purpose: "process-watch",
+						onUsage: journalJudgmentUsage(this.sessionManager),
+						telemetry: this.agent.telemetry,
+						costGate: this.#costGate,
+					});
+					// The judgment carries user text and output, so it follows the session's credential redaction.
+					const redact = isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings));
+					return {
+						label: judge.label,
+						judge: (request, options) => withCredentialRedaction(redact, () => judge.judge(request, options)),
+					};
+				},
+				recent: () => buildTitleDriftTurns(this.agent.state.messages, mask),
+				mask,
+				hostPressure: () => readHostPressure(this.sessionManager.getCwd()),
+				notify: registerProcessWatchDelivery(this.yieldQueue, (jobId, generation) => {
+					if (!cfgAsyncProcessWatchEnabled.get(this.settings)) return false;
+					const job = manager.getJob(jobId);
+					return job?.status === "running" && job.generation === generation && job.ownerId === ownerId;
+				}),
+			});
+			// Only the watch masks a value found in one text in the others.
+			this.#secrets.setRecordingFoundValues(cfgAsyncProcessWatchEnabled.get(this.settings));
+			// A `wait` can block with no job starting and no tool call ending: a change applies at once.
+			cfgAsyncProcessWatchTiming.listen(this, ({ enabled }) =>
+				this.#inLogContext(() => {
+					// Dropped, not only held back: turned on again, the watch must not deliver an old verdict.
+					if (!enabled) this.yieldQueue.clear(PROCESS_WATCH_MESSAGE_TYPE);
+					this.#secrets.setRecordingFoundValues(enabled);
+					this.#processWatch?.poke();
+				}),
+			);
 		}
 		// Wake sources that change without a session event: a job settling (cancelled ones
 		// deliver nothing), a delivery ending without starting a turn (stale, suppressed, folded)
@@ -4770,6 +4837,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.yieldQueue.clear(ASYNC_NOTIFY_MESSAGE_TYPE);
 		this.yieldQueue.clear("passive-job-result");
 		this.yieldQueue.clear("passive-job-notify");
+		this.yieldQueue.clear(PROCESS_WATCH_MESSAGE_TYPE);
 	}
 
 	/**
@@ -5247,21 +5315,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether agent `id` is a `/tan` clone of this session: a `/tan` job ran it, or the shown
-	 * branch records its dispatch or its result.
+	 * Whether agent `id` is a `/tan` clone of this session: a `/tan` job ran it, or a row records its
+	 * dispatch or its result. The job goes soon after its result is delivered, while a row sent during a run
+	 * waits for the run's end, then is shown before it is saved to the branch: each place is checked.
 	 */
 	#isTangent(id: string): boolean {
 		if (this.#asyncJobManager?.getAllJobs().some(job => job.request !== undefined && job.agentId === id)) return true;
-		return this.sessionManager
-			.getBranch()
-			.some(
-				entry =>
-					entry.type === "custom_message" &&
-					(entry.customType === TAN_RESULT_MESSAGE_TYPE ||
-						entry.customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) &&
-					isRecord(entry.details) &&
-					entry.details.agentId === id,
-			);
+		const records = (row: { customType: string; details?: unknown }) =>
+			(row.customType === TAN_RESULT_MESSAGE_TYPE || row.customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) &&
+			isRecord(row.details) &&
+			row.details.agentId === id;
+		return (
+			this.#pendingExcludedRows.some(records) ||
+			this.agent.state.messages.some(message => message.role === "custom" && records(message)) ||
+			this.sessionManager.getBranch().some(entry => entry.type === "custom_message" && records(entry))
+		);
 	}
 
 	/**
@@ -8722,6 +8790,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Before anything awaits: a reload keeps the session id, so only the transition itself can supersede
 		// a pending idle check or an in-flight recap that belong to the transcript being replaced.
 		this.#idleMaintenance?.invalidate();
+		// A look still reading the outgoing session's jobs would mask them with the next session's secrets.
+		this.#processWatch?.hold();
 		if (this.#sessionTransitionDepth++ === 0) {
 			const settled = Promise.withResolvers<void>();
 			this.#sessionTransitionSettled = settled.promise;
@@ -9104,6 +9174,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.hasBackgroundCompletions = undefined;
 		this.agent.hasQueuedAsides = undefined;
 		this.#advisors.stopRuntime();
+		this.#processWatch?.dispose();
 		this.#eval.beginDispose();
 	}
 
@@ -18408,6 +18479,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.sessionManager.flush();
 		const previousSessionState = this.sessionManager.captureState();
 		const previousObfuscator = this.#obfuscator;
+		const previousFoundValues = this.#secrets.foundValues;
 		const bashTransition = this.#bash.beginSessionTransition();
 		// Only same-session reloads compare against the prior context to detect
 		// rollback edits (`#didSessionMessagesChange` below). Building it for a
@@ -18590,6 +18662,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#secrets.load(
 				this.sessionManager.getBranch(),
 				switchingToDifferentSession ? undefined : previousObfuscator?.getNamedSecrets(),
+				{ continues: !switchingToDifferentSession },
 			);
 			uiTeardown = this.#beginSessionUiTeardown();
 			// Emit session_switch event to hooks
@@ -18757,7 +18830,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.sessionManager.restoreState(previousSessionState);
 			uiTeardown?.rollback();
-			this.#secrets.restore(previousObfuscator);
+			this.#secrets.restore(previousObfuscator, previousFoundValues);
 			this.#restoreSamplingOverrides();
 			this.#freshProviderSessionId = previousFreshProviderSessionId;
 			this.#syncAgentSessionId(previousSessionState.sessionId, false);
@@ -19555,7 +19628,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: this.model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 		});
-		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
+		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets(), {
+			continues: true,
+		});
 		const displayContext = this.#withEvalStateContext(stateContext);
 		// Re-seed the announced mounts from the retained branch, so the next mount delta is
 		// measured against what this branch's model was told. Eval prelude calls stay: their

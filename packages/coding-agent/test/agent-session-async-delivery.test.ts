@@ -568,6 +568,38 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(contexts).not.toContain("run the migration");
 	});
 
+	it("keeps a tangent's later answer from the owner after the tangent's job row is evicted during a run", async () => {
+		let calls = 0;
+		const mock = createMockModel({
+			handler: async () => {
+				if (++calls > 1) return { content: ["Done"] };
+				const filter = { ownerId: MAIN_AGENT_ID };
+				manager.register("task", "/tan check the docs", async () => "Checked.", {
+					...filter,
+					agentId: "Docs",
+					request: "check the docs",
+				});
+				await manager.waitForOwnerJobs(MAIN_AGENT_ID);
+				await manager.drainDeliveries({ filter });
+				expect(manager.evictCompletedJobs(filter)).toBe(1);
+				// The user messaged the finished tangent; its answer settles as a job that carries no request.
+				manager.publishCompleted(
+					"task",
+					"Docs",
+					{ text: "LATER-ANSWER" },
+					{ ...filter, id: "Docs", agentId: "Docs" },
+				);
+				return { content: ["Working"] };
+			},
+		});
+		const { manager } = await startSession({ agentId: MAIN_AGENT_ID, mock });
+
+		await session.prompt("do the work");
+		await settleOwnedJobs(manager);
+		expect(mock.calls).toHaveLength(1);
+		expect(asyncResultMessages()).toEqual([]);
+	});
+
 	it("keeps ACP follow-ups visible during final output and folds only completions after end_turn", async () => {
 		await using temp = await TempDir.create("acp-async-delivery-");
 		const mock = createMockModel({

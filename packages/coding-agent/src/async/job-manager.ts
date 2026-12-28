@@ -128,6 +128,11 @@ export interface AsyncJobDetails extends Record<string, unknown> {
 	images?: ImageContent[];
 	/** Tool output metadata needed when a completion is delivered or recovered later. */
 	meta?: OutputMeta;
+	/**
+	 * What the process watch shows instead of the progress text, when that text holds a part that was cut before
+	 * this session could mask its secrets.
+	 */
+	watchText?: string;
 }
 
 /**
@@ -220,6 +225,8 @@ export interface AsyncJob {
 	structured?: StructuredSubagentOutput;
 	/** Latest progress text the running job reported (a bash job's output tail). */
 	progressText?: string;
+	/** When the job last reported something new: changed {@link progressText} or a subagent `progress` record. */
+	lastProgressAt?: number;
 	/** Latest tool-render details reported by the running job. */
 	latestDetails?: AsyncJobDetails;
 	/**
@@ -255,6 +262,8 @@ export interface AsyncJob {
 	 * until the caller invokes `markRunning()` from the run context.
 	 */
 	queued?: boolean;
+	/** When a job registered as queued left the queue; unset for one that never queued, which ran from `startTime`. */
+	dequeuedAt?: number;
 	/**
 	 * Job backs a foreground tool call that may still auto-background. It is
 	 * hidden from job listings and its delivery is suppressed until
@@ -516,6 +525,12 @@ export interface AsyncJobManagerApi {
 	 * background, had its result consumed, or was evicted. Pass ids to watch only those jobs.
 	 */
 	onJobsChanged(listener: () => void, ids?: readonly string[]): () => void;
+	/**
+	 * Calls `listener` whenever a job of `ownerId` starts to run in the background: it was
+	 * registered running, left the queue, was promoted from a foreground call, or was handed
+	 * over by another owner. Returns the unsubscribe.
+	 */
+	onJobStarted(ownerId: string, listener: () => void): () => void;
 	/** Start tracking `run` as a job; returns its id. */
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string;
 	/** Deliver an already-completed result without consuming a running-job slot. */
@@ -678,6 +693,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #settleListeners = new Set<() => void>();
 	readonly #deliverySettleListeners = new Set<() => void>();
 	readonly #changeListeners = new Set<(id: string) => void>();
+	readonly #startListeners = new Set<{ ownerId: string; listener: () => void }>();
 
 	/**
 	 * Calls `listener` whenever a job settles (completed, failed or cancelled), so
@@ -720,6 +736,31 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return () => {
 			this.#changeListeners.delete(notify);
 		};
+	}
+
+	onJobStarted(ownerId: string, listener: () => void): () => void {
+		const entry = { ownerId, listener };
+		this.#startListeners.add(entry);
+		return () => {
+			this.#startListeners.delete(entry);
+		};
+	}
+
+	/** Tell the owner's start listeners about a job that now runs in the background; any other state is not a start. */
+	#notifyJobStarted(jobId: string): void {
+		const job = this.#jobs.get(jobId);
+		if (job?.status !== "running" || job.queued || job.foreground) return;
+		for (const { ownerId, listener } of this.#startListeners) {
+			if (ownerId !== job.ownerId) continue;
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("Async job start listener failed", {
+					jobId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 	}
 
 	#notifyJobsChanged(jobId: string): void {
@@ -878,6 +919,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		};
 
 		const reportProgress = async (text: string, details?: AsyncJobDetails): Promise<void> => {
+			// A subagent job repeats one status line while it works; each of its
+			// `progress` reports comes from an agent event, so it counts as output.
+			if (text !== job.progressText || details?.progress !== undefined) job.lastProgressAt = Date.now();
 			job.progressText = text;
 			if (details) job.latestDetails = details;
 			this.#notifyJobsChanged(id);
@@ -903,7 +947,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					markRunning: () => {
 						if (!job.queued) return;
 						job.queued = false;
+						job.dequeuedAt = Date.now();
 						this.#notifyJobsChanged(id);
+						this.#notifyJobStarted(id);
 					},
 				});
 				if (this.#jobs.get(id) !== job) return;
@@ -956,6 +1002,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		})();
 
 		this.#notifyJobsChanged(id);
+		this.#notifyJobStarted(id);
 		return id;
 	}
 
@@ -1095,6 +1142,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#enqueueDelivery(jobId, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
 		}
 		this.#notifyJobsChanged(jobId);
+		this.#notifyJobStarted(jobId);
 		return true;
 	}
 
@@ -1254,7 +1302,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#watchedJobs.delete(job.id);
 			moved.push({ id: job.id, label: job.label, deadlineAt: job.deadlineAt, observeOnly: job.holdsRun === false });
 		}
-		for (const job of moved) this.#notifyJobsChanged(job.id);
+		for (const { id } of moved) {
+			this.#notifyJobsChanged(id);
+			this.#notifyJobStarted(id);
+		}
 		return moved;
 	}
 

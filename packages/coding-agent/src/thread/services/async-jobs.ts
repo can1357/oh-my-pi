@@ -159,11 +159,13 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 		errorText: job.errorText,
 		structured: job.structured,
 		progressText: job.progressText,
+		lastProgressAt: job.lastProgressAt,
 		latestDetails: job.latestDetails,
 		ownerId: job.ownerId,
 		agentId: job.agentId,
 		agentOutputPublished: job.agentOutputPublished,
 		queued: job.queued,
+		dequeuedAt: job.dequeuedAt,
 		foreground: job.foreground,
 		deliveryGroup: job.deliveryGroup,
 		waveHeldUntil: job.waveHeldUntil,
@@ -245,6 +247,10 @@ function serveManager(
 			const job = manager.getJob(id);
 			if (job?.generation === generation) return job.outputs?.readLines(stream, request);
 		},
+		readOutputTail: (manager, id, stream, maxBytes, generation) => {
+			const job = manager.getJob(id);
+			if (job?.generation === generation) return job.outputs?.readTail(stream, maxBytes);
+		},
 		setEndTime: (manager, id, generation, time) => {
 			const job = manager.getJob(id);
 			if (job?.generation === generation) job.endTime = time;
@@ -263,6 +269,11 @@ function serveManager(
 			subscriptions.track(
 				threadId,
 				manager.onDeliverySettled(() => ignoreSettle(listener())),
+			),
+		onJobStarted: (manager, ownerId, listener) =>
+			subscriptions.track(
+				threadId,
+				manager.onJobStarted(ownerId, () => ignoreSettle(listener())),
 			),
 		onJobsChanged: (manager, listener, ids) =>
 			subscriptions.track(

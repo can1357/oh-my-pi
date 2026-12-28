@@ -2607,6 +2607,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	const secretKeyDir = options.inheritedSecretKeyDir ?? options.agentDir;
 	const secrets = new SessionSecrets(settings, agentDir, () => sessionManager.getCwd(), secretKeyDir);
+	/**
+	 * Masks the session's secrets, found values included, in texts that are cut or flattened for display: a part of a
+	 * value left by the cut can no longer be recognized. Every such text goes through this or `sanitizeText(…, "shown")`.
+	 */
+	const maskJobText = (text: string): string => secrets.obfuscator?.obfuscateShown(text) ?? text;
 	startupCleanup.defer(() => secrets.dispose());
 
 	// An abnormal process exit after a non-terminal message tail is durable
@@ -2963,7 +2968,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getSessionProvider: () => (agent?.state.model ?? model)?.provider,
 			obfuscate: () => {
 				const obfuscator = secrets.obfuscator;
-				return obfuscator?.obfuscates() ? text => obfuscator.obfuscate(text) : undefined;
+				return obfuscator?.obfuscates() ? text => obfuscator.obfuscateShown(text) : undefined;
 			},
 		};
 		// Unset, only a UI renders job widgets and captions, so headless sessions
@@ -3068,7 +3073,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// sessions inherit stored affinity into the child's own provider session.
 			getApiKey: options.getApiKey,
 			getCredentialSourceSessionId: options.getApiKey ? undefined : () => agent.sessionId,
-			obfuscate: text => secrets.obfuscator?.obfuscate(text) ?? text,
+			obfuscate: maskJobText,
 			get additionalDirectories() {
 				return sessionManager.getAdditionalDirectories();
 			},
@@ -3221,7 +3226,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getWorkPoolYieldItems: () => session?.getWorkPoolYieldItems() ?? [],
 			workPoolWorker:
 				options.workPoolWorker ?? extractSessionInit(sessionManager.getEntries())?.workPoolYieldItems !== undefined,
-			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),
+			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId, maskJobText),
 			getCallContext: (toolCallId, source) => {
 				const messages = session?.messages ?? [];
 				return buildCallContext(messages, toolCallId, source, resolveToolCallIntent(messages, toolCallId));
@@ -4441,6 +4446,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				getSnapshot: () => (hasSession ? session.getAsyncJobSnapshot() : null),
 				cancel: id => hasSession && session.cancelAsyncJob(id),
 				manager: scopedAsyncJobManager,
+				mask: maskJobText,
 				agents: toolSession.agentOutputManager && {
 					registry: agentRegistry,
 					bus: () => IrcBus.global(),
@@ -4522,8 +4528,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						deliveringDetails = undefined;
 					}
 				},
-				sanitizeText: text =>
-					redactOutput ? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)) : text,
+				sanitizeText: (text, use) =>
+					redactOutput
+						? obfuscator.withOutputRedaction(() =>
+								use === "shown" ? obfuscator.obfuscateShown(text) : obfuscator.obfuscate(text),
+							)
+						: text,
 			};
 		};
 		const getSessionContext = () => ({
