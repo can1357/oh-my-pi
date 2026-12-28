@@ -32,7 +32,28 @@ export async function generateImage(
 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
 	assertProviderEnabled(model.provider);
 	const hooks = getProviderHooks(model.provider);
-	if (hooks?.generateImage) return hooks.generateImage(model, request, options);
+	const result = hooks?.generateImage
+		? await hooks.generateImage(model, request, options)
+		: await generateImageWithApi(model, request, options);
+	// Providers that bill per image may omit a monetary cost; estimate it from the catalog charge.
+	const imageCost = model.cost.image;
+	if (imageCost && result.usage.cost.total === 0) {
+		const output = (imageCost.output ?? 0) * result.images.length;
+		const input = (imageCost.input ?? 0) * (request.inputImages?.length ?? 0);
+		if (output > 0 || input > 0) {
+			result.usage.cost.input += input;
+			result.usage.cost.output += output;
+			result.usage.cost.total += input + output;
+		}
+	}
+	return result;
+}
+
+async function generateImageWithApi(
+	model: Model<Api>,
+	request: ImageGenerationRequest,
+	options: ImageGenerationOptions,
+): Promise<ImageGenerationResult> {
 	switch (model.api) {
 		case "openai-images":
 			return generateOpenAIImage(model, request, options);

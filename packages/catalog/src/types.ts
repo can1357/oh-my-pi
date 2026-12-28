@@ -1743,10 +1743,28 @@ export interface TimeBasedCost {
  */
 export type ModelPromptCache = Partial<Record<"short" | "long", number>>;
 
-/** Base token rates plus optional long-context and time-based pricing. */
+/** Billing unit of a per-unit image-generation charge. */
+export type ImageCostUnit = "image" | "megapixel" | "request";
+
+/**
+ * Flat per-unit charge for models billed per output unit (image, megapixel, or
+ * request) instead of tokens. OpenRouter's image endpoint and rerank pricing
+ * report these units directly.
+ */
+export interface ImageCost {
+	/** USD per generated image (or per `unit` when set). */
+	output?: number;
+	/** USD per input/reference image (or per `unit`). */
+	input?: number;
+	/** Unit `output` and `input` are quoted in; defaults to `"image"`. */
+	unit?: ImageCostUnit;
+}
+
+/** Base token rates plus optional long-context, time-based, and per-unit image pricing. */
 export interface ModelCost extends TokenCost {
 	longContext?: LongContextTokenCost;
 	timeBased?: TimeBasedCost;
+	image?: ImageCost;
 }
 
 /** A model's fast lane on a host that serves it under separate wire ids; see {@link Model.priorityLane}. */

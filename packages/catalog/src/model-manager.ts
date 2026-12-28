@@ -11,7 +11,7 @@ import {
 	getBundledProviderModelHash,
 	isBundledModelSlice,
 } from "./models";
-import { TimeBasedCostShape } from "./pricing";
+import { ImageCostShape, TimeBasedCostShape } from "./pricing";
 import {
 	type Api,
 	INPUT_MODALITIES,
@@ -843,6 +843,7 @@ function mergeDynamicModel<TApi extends Api>(
 function mergeDiscoveryCost(live: ModelCost, fallback: ModelCost, zeroIsPrice: boolean): ModelCost {
 	const longContext = live.longContext ?? fallback.longContext;
 	const timeBased = live.timeBased ?? fallback.timeBased;
+	const image = mergeDiscoveryImageCost(live.image, fallback.image, zeroIsPrice);
 	return {
 		input: preferDiscoveryCost(live.input, fallback.input, zeroIsPrice),
 		output: preferDiscoveryCost(live.output, fallback.output, zeroIsPrice),
@@ -850,6 +851,27 @@ function mergeDiscoveryCost(live: ModelCost, fallback: ModelCost, zeroIsPrice: b
 		cacheWrite: preferDiscoveryCost(live.cacheWrite, fallback.cacheWrite, zeroIsPrice),
 		...(longContext && { longContext }),
 		...(timeBased && { timeBased }),
+		...(image && { image }),
+	};
+}
+
+/** Merge the per-unit image price axis field by field; a zero discovery price is not a quote. */
+function mergeDiscoveryImageCost(
+	live: ModelCost["image"],
+	fallback: ModelCost["image"],
+	zeroIsPrice: boolean,
+): ModelCost["image"] {
+	const output =
+		live?.output !== undefined
+			? preferDiscoveryCost(live.output, fallback?.output ?? 0, zeroIsPrice)
+			: fallback?.output;
+	const input =
+		live?.input !== undefined ? preferDiscoveryCost(live.input, fallback?.input ?? 0, zeroIsPrice) : fallback?.input;
+	if (!((output ?? 0) > 0) && !((input ?? 0) > 0)) return undefined;
+	return {
+		...(output !== undefined && output > 0 && { output }),
+		...(input !== undefined && input > 0 && { input }),
+		...(live?.unit !== undefined || fallback?.unit !== undefined ? { unit: live?.unit ?? fallback?.unit } : {}),
 	};
 }
 
@@ -942,6 +964,7 @@ const ModelSpecShape = type({
 	cost: FiniteTokenCost.and({
 		"timeBased?": TimeBasedCostShape.or("undefined"),
 		"longContext?": FiniteTokenCost.and({ inputThreshold: "number > 0" }).or("undefined"),
+		"image?": ImageCostShape.or("undefined"),
 	}),
 	contextWindow: "number > 0 | null",
 	maxTokens: "number > 0 | null",

@@ -17,6 +17,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import rules from "./compat/rules.json" with { type: "json" };
+import { ImageCostShape } from "./pricing";
 import type { Api, Model } from "./types";
 
 // Rows persist fully materialized Models so compatible warm-cache reads do not
@@ -918,7 +919,13 @@ const MaterializedModel = type({
 	"compat?": type("object")
 		.narrow(compat => !Array.isArray(compat))
 		.or("undefined"),
-	cost: { input: "number", output: "number", cacheRead: "number", cacheWrite: "number" },
+	cost: {
+		input: "number",
+		output: "number",
+		cacheRead: "number",
+		cacheWrite: "number",
+		"image?": ImageCostShape.or("undefined"),
+	},
 });
 
 function isMaterializedModel(value: unknown): value is PersistedModel<Api> {

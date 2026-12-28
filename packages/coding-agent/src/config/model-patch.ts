@@ -332,12 +332,14 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.speechFormats !== undefined) result.speechFormats = patch.speechFormats;
 	if (patch.cost) {
 		const longContext = patch.cost.longContext ?? base.cost.longContext;
+		const image = patch.cost.image || base.cost.image ? { ...base.cost.image, ...patch.cost.image } : undefined;
 		result.cost = {
 			input: patch.cost.input ?? base.cost.input,
 			output: patch.cost.output ?? base.cost.output,
 			cacheRead: patch.cost.cacheRead ?? base.cost.cacheRead,
 			cacheWrite: patch.cost.cacheWrite ?? base.cost.cacheWrite,
 			...(longContext ? { longContext } : {}),
+			...(image ? { image } : {}),
 		};
 	}
 	let compat: ModelSpec<Api>["compat"];

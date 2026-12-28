@@ -140,6 +140,7 @@ export function getBundledModelSliceHash(models: readonly unknown[]): string | u
 export function getModelPricingStatus(model: Pick<Model<Api>, "cost" | "pricingStatus">): ModelPricingStatus {
 	const cost = getEffectiveTokenCost(model.cost);
 	if (cost.input !== 0 || cost.output !== 0 || cost.cacheRead !== 0 || cost.cacheWrite !== 0) return "fixed";
+	if ((model.cost.image?.output ?? 0) > 0 || (model.cost.image?.input ?? 0) > 0) return "fixed";
 	return model.pricingStatus ?? "unknown";
 }
 

@@ -6800,7 +6800,13 @@ export interface ProviderConfigInput {
 		supportsTools?: boolean;
 		/** Snapcompact frame shape, replacing the model line's default (see `Model.snapcompactShape`). */
 		snapcompactShape?: Model<Api>["snapcompactShape"];
-		cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
+		cost: {
+			input: number;
+			output: number;
+			cacheRead: number;
+			cacheWrite: number;
+			image?: Model<Api>["cost"]["image"];
+		};
 		contextWindow: number;
 		/** Optional larger window selected by the extended-context policy. */
 		maxContextWindow?: number;

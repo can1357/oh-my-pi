@@ -34,11 +34,31 @@
  */
 import { buildModel } from "../build";
 import { Effort, STANDARD_EFFORTS } from "../effort";
-import { type Api, INPUT_MODALITIES, type Model, type ModelSpec, type Provider, type ThinkingConfig } from "../types";
+import {
+	type Api,
+	INPUT_MODALITIES,
+	type Model,
+	type ModelCost,
+	type ModelSpec,
+	type Provider,
+	type ThinkingConfig,
+} from "../types";
 import { resolveModelPolicy } from "./resolve";
 import { parseRevision, parseRevisionConstraint, type RevisionTerm, revisionSatisfies } from "./revision";
 import { collapseVariantId, collapseVocabulary, stripThinkingVariantSuffix } from "./taxonomy";
 import { type CompiledVariantFamily, REVISION_PLACEHOLDER } from "./types";
+
+/** Whether a card quotes any price (token rates or a per-unit image charge). */
+function hasAnyPrice(cost: ModelCost): boolean {
+	return (
+		cost.input !== 0 ||
+		cost.output !== 0 ||
+		cost.cacheRead !== 0 ||
+		cost.cacheWrite !== 0 ||
+		(cost.image?.output ?? 0) > 0 ||
+		(cost.image?.input ?? 0) > 0
+	);
+}
 
 const VARIANT_ROUTING_KEYS: readonly (Effort | "off")[] = ["off", ...STANDARD_EFFORTS];
 const DEFAULT_PAIR_EFFORTS: readonly Effort[] = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High];
@@ -540,15 +560,18 @@ export function deriveThinkingPairFamilies<TSpec extends VariantSpecLike>(
 			continue;
 		}
 		if (spec.api !== base.api) continue;
-		const specPriced = spec.cost.input !== 0 || spec.cost.output !== 0;
-		const basePriced = base.cost.input !== 0 || base.cost.output !== 0;
+		const specPriced = hasAnyPrice(spec.cost);
+		const basePriced = hasAnyPrice(base.cost);
 		if (
 			specPriced &&
 			basePriced &&
 			(spec.cost.input !== base.cost.input ||
 				spec.cost.output !== base.cost.output ||
 				spec.cost.cacheRead !== base.cost.cacheRead ||
-				spec.cost.cacheWrite !== base.cost.cacheWrite)
+				spec.cost.cacheWrite !== base.cost.cacheWrite ||
+				spec.cost.image?.output !== base.cost.image?.output ||
+				spec.cost.image?.input !== base.cost.image?.input ||
+				spec.cost.image?.unit !== base.cost.image?.unit)
 		) {
 			continue;
 		}

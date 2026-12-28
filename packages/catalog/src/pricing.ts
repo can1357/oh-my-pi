@@ -5,6 +5,12 @@ import { isRecord, utcInstant } from "./utils";
 // Schedules are also checked on in-memory discovery output, where absent optionals may be explicit `undefined`.
 const Rate = type("number >= 0");
 const Rates = type({ input: Rate, output: Rate, cacheRead: Rate, cacheWrite: Rate });
+/** Serialized per-unit image cost (USD per image/megapixel/request). */
+export const ImageCostShape = type({
+	"output?": Rate.or("undefined"),
+	"input?": Rate.or("undefined"),
+	"unit?": "'image' | 'megapixel' | 'request' | undefined",
+});
 const LongContext = Rates.and({ inputThreshold: "number > 0", "inputThresholdInclusive?": "boolean | undefined" });
 const PeakWindow = type({
 	weekdays: type("0 <= number.integer <= 6").array().atLeastLength(1),

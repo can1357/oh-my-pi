@@ -8,7 +8,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { getEffectiveTokenCost, getModelPricingStatus, modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
+import { type ImageCostUnit, type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { joinText } from "@oh-my-pi/pi-tui/text/spans";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspPickerColumn, TspPickerMark, TspText } from "@oh-my-pi/pi-wire";
@@ -988,18 +988,47 @@ function listPrice(model: Model, text: string): TspText {
 	return pricingDeclaration(model) === "included" ? [{ s: "strike", t: text }] : text;
 }
 
-/** What follows a price's rates: their unit, and that the plan covers them. */
-function priceUnit(model: Model): string {
-	return pricingDeclaration(model) === "included" ? " per M (included)" : " per M";
+const IMAGE_COST_UNITS: Record<ImageCostUnit, { short: string; long: string }> = {
+	image: { short: "/img", long: " per image" },
+	megapixel: { short: "/MP", long: " per megapixel" },
+	request: { short: "/req", long: " per request" },
+};
+
+/** The model's per-unit image charge when it quotes one and has no token rates. */
+function imagePricing(model: Model): { output?: number; input?: number; unit: ImageCostUnit } | undefined {
+	const image = model.cost?.image;
+	if (!image || !((image.output ?? 0) > 0 || (image.input ?? 0) > 0)) return undefined;
+	const cost = getEffectiveTokenCost(model.cost);
+	if (cost.input !== 0 || cost.output !== 0 || cost.cacheRead !== 0 || cost.cacheWrite !== 0) return undefined;
+	return {
+		...(image.output !== undefined ? { output: image.output } : {}),
+		...(image.input !== undefined ? { input: image.input } : {}),
+		unit: image.unit ?? "image",
+	};
 }
 
-/** No token price (unless a pricing state is declared). */
+function imagePriceLabel(pricing: { output?: number; input?: number; unit: ImageCostUnit }): string {
+	const amount = pricing.output ?? pricing.input ?? 0;
+	return `$${formatCostLeg(amount)}${IMAGE_COST_UNITS[pricing.unit].short}`;
+}
+
+/** What follows a price's rates: their unit, and that the plan covers them. */
+function priceUnit(model: Model): string {
+	const included = pricingDeclaration(model) === "included";
+	const image = imagePricing(model);
+	if (image && !included) return "";
+	const unit = image ? IMAGE_COST_UNITS[image.unit].long : " per M";
+	return included ? `${unit} (included)` : unit;
+}
+
+/** No token or image price (unless a pricing state is declared). */
 export function isFreeModel(model: Model): boolean {
 	const declared = declaredPricingStatus(model);
 	return declared === undefined ? hasFreeRates(model) : declared === "free";
 }
 
 function hasFreeRates(model: Model): boolean {
+	if (imagePricing(model)) return false;
 	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
 	return !cost || (cost.input === 0 && cost.output === 0);
 }
@@ -1023,6 +1052,8 @@ const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: stri
 function priceWith(model: Model, sep: string): TspText {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].short;
+	const image = imagePricing(model);
+	if (image) return listPrice(model, imagePriceLabel(image));
 	if (hasFreeRates(model)) return "free";
 	const cost = getEffectiveTokenCost(model.cost);
 	return listPrice(model, `$${formatCostLeg(cost.input)}${sep}${formatCostLeg(cost.output)}`);
@@ -1064,6 +1095,18 @@ export function pickerPrice(model: Model): TspText {
 export function previewPrice(model: Model): TspText {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].detail;
+	const image = imagePricing(model);
+	if (image) {
+		const rate = (price: number): TspText => listPrice(model, `$${formatCostLeg(price)}`);
+		const parts: TspText[] = [];
+		if (image.output !== undefined) parts.push(rate(image.output), " out");
+		if (image.input !== undefined) {
+			if (parts.length > 0) parts.push(" · ");
+			parts.push(rate(image.input), " in");
+		}
+		parts.push(IMAGE_COST_UNITS[image.unit].long);
+		return joinText(parts, "");
+	}
 	if (hasFreeRates(model)) return "free";
 	const cost = getEffectiveTokenCost(model.cost);
 	const rate = (perMillion: number): TspText => listPrice(model, `$${formatCostLeg(perMillion)}`);

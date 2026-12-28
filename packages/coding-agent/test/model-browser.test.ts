@@ -481,6 +481,27 @@ describe("ModelBrowser native model metadata", () => {
 		expect(freeCount(browser)).toBe(0);
 	});
 
+	test("shows per-image, per-megapixel, and per-request charges with their units", () => {
+		const seedream = makeModel("openrouter/bytedance-seed/seedream-5-5", {
+			cost: { ...FREE, image: { output: 0.02, input: 0.008, unit: "image" } },
+		});
+		expect(detailLine([seedream])).toContain("$0.02/img");
+		expect(previewText(makeBrowser([seedream]), "full")).toContain("$0.02 out · $0.008 in per image");
+		expect(freeCount(makeBrowser([seedream]))).toBe(0);
+		const [seedreamItem] = makeBrowser([seedream]).pickerItems(buildBrowserItems([seedream])).items;
+		expect(seedreamItem?.facts?.price).toBe("$0.02/img");
+
+		const flux = makeModel("openrouter/black-forest-labs/flux.2-pro", {
+			cost: { ...FREE, image: { output: 0.03, unit: "megapixel" } },
+		});
+		expect(detailLine([flux])).toContain("$0.03/MP");
+
+		const rerank = makeModel("openrouter/amazon/rerank-v1", {
+			cost: { ...FREE, image: { output: 0.001, unit: "request" } },
+		});
+		expect(detailLine([rerank])).toContain("$0.001/req");
+	});
+
 	test("free search on the offline Stencil roster finds Glimmer, not the pass default", () => {
 		const seeds = catalog.seedModels("stencil");
 		const glimmer = buildModel(seeds.find(seed => seed.id === "meta/muse-glimmer-1.5")!);

@@ -50,16 +50,21 @@ function metered(
 	};
 }
 
-function host(routes: Record<string, object[] | Error>, apiKey?: string) {
+function host(routes: Record<string, object[] | object | Error>, apiKey?: string) {
 	const requests: string[] = [];
 	const fetch: FetchImpl = async input => {
 		const url = String(input);
 		requests.push(url);
 		const rows = url.startsWith(baseUrl) ? routes[url.slice(baseUrl.length)] : undefined;
 		if (rows instanceof Error) throw rows;
-		return rows ? Response.json({ data: rows }) : new Response(null, { status: 404 });
+		if (!rows) return new Response(null, { status: 404 });
+		return Response.json(Array.isArray(rows) ? { data: rows } : rows);
 	};
 	return { requests, options: openrouterModelManagerOptions({ apiKey, fetch }) };
+}
+
+function imageEndpoints(pricing: object[]) {
+	return { endpoints: [{ provider_name: "Seed", pricing }] };
 }
 
 it("discovers endpoint-specific kinds and lets the image listing win chat id collisions", async () => {
@@ -76,6 +81,13 @@ it("discovers endpoint-specific kinds and lets the image listing win chat id col
 			},
 		],
 		[images]: [imageRow(collision), imageRow(imageOnly)],
+		[`${images}/${collision}/endpoints`]: imageEndpoints([
+			{ billable: "output_image", unit: "image", cost_usd: 0.14 },
+			{ billable: "input_image", unit: "image", cost_usd: 0.008 },
+		]),
+		[`${images}/${imageOnly}/endpoints`]: imageEndpoints([
+			{ billable: "output_image", unit: "image", cost_usd: 0.02 },
+		]),
 		[decisions]: [
 			metered(alias, "decisions", 32_000, 28_800, "0.000000042"),
 			metered(judge, "decisions", 32_000, 28_800, "0"),
@@ -150,7 +162,53 @@ it("discovers endpoint-specific kinds and lets the image listing win chat id col
 			supportsTools: false,
 		}),
 	]);
-	expect(get(imageOnly)).toMatchObject({ api: "openrouter-images", kind: "image" });
+	expect(get(imageOnly)).toMatchObject({
+		api: "openrouter-images",
+		kind: "image",
+		cost: { image: { output: 0.02, unit: "image" } },
+	});
+	expect(get(collision)).toMatchObject({
+		api: "openrouter-images",
+		kind: "image",
+		cost: { image: { output: 0.14, input: 0.008, unit: "image" } },
+	});
+});
+
+it("prices image models from the chat roster and from per-endpoint token or megapixel quotes", async () => {
+	const fromChat = "img/from-chat";
+	const tokenBilled = "img/token-billed";
+	const megapixelBilled = "img/megapixel-billed";
+	const { options } = host({
+		[chat]: [
+			{
+				...chatRow(fromChat, { input_modalities: ["text"], output_modalities: ["image"] }),
+				supported_parameters: [],
+				pricing: { prompt: "0.0000005", completion: "0.000003" },
+			},
+		],
+		[images]: [imageRow(fromChat), imageRow(tokenBilled), imageRow(megapixelBilled)],
+		[`${images}/${tokenBilled}/endpoints`]: imageEndpoints([
+			{ billable: "input_image", unit: "token", cost_usd: 0.000008 },
+			{ billable: "input_text", unit: "token", cost_usd: 0.000005 },
+			{ billable: "output_image", unit: "token", cost_usd: 0.00003 },
+		]),
+		[`${images}/${megapixelBilled}/endpoints`]: {
+			endpoints: [
+				{ provider_name: "A", pricing: [{ billable: "output_image", unit: "megapixel", cost_usd: 0.06 }] },
+				{ provider_name: "B", pricing: [{ billable: "output_image", unit: "megapixel", cost_usd: 0.1 }] },
+			],
+		},
+	});
+	const models = await options.fetchDynamicModels?.();
+	const get = (id: string) => models?.find(model => model.id === id);
+	expect(get(fromChat)?.cost).toMatchObject({ input: 0.5, output: 3 });
+	expect(get(tokenBilled)?.cost).toMatchObject({ input: 8, output: 30 });
+	expect(get(megapixelBilled)?.cost).toMatchObject({ image: { output: 0.08, unit: "megapixel" } });
+
+	const built = buildModel(get(megapixelBilled)!);
+	expect(built.cost.image).toEqual({ output: 0.08, unit: "megapixel" });
+	const { models: resolved } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
+	expect(resolved.find(model => model.id === megapixelBilled)?.cost.image?.output).toBe(0.08);
 });
 
 it("preserves discovered chat rows when the image endpoint fails", async () => {
