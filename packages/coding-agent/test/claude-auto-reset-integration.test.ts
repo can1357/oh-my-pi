@@ -124,6 +124,7 @@ interface SessionOptions {
 	maxDelayMs?: number;
 	quota?: { restored: boolean };
 	autoRedeem?: "unset" | "yes" | "no";
+	codexAutoRedeem?: "unset" | "no";
 	salvageHorizonHours?: number;
 	keepCredits?: number;
 	/** Answers the auto-redeem consent prompt; without it the session has no prompt UI. */
@@ -211,7 +212,7 @@ describe("Claude saved-reset trigger integration", () => {
 			"retry.baseDelayMs": 5,
 			"retry.maxDelayMs": options.maxDelayMs ?? 100,
 			"retry.maxRetries": 1,
-			"codexResets.autoRedeem": "no",
+			"codexResets.autoRedeem": options.codexAutoRedeem ?? "no",
 			"claudeResets.autoRedeem": options.autoRedeem ?? "yes",
 			"claudeResets.salvageHorizonHours": options.salvageHorizonHours ?? 12,
 			"claudeResets.keepCredits": options.keepCredits ?? 0,
@@ -771,6 +772,58 @@ describe("Claude saved-reset trigger integration", () => {
 				expect(targets).toHaveLength(autoRedeem === "yes" ? 1 : 0);
 			},
 		);
+
+		it("keeps salvaging Claude resets while a Codex prompt waits for an answer", async () => {
+			const opened = Promise.withResolvers<void>();
+			const answer = Promise.withResolvers<string | undefined>();
+			const { session, coordinator, targets } = heartbeat(claudeStatus(false), {
+				codexAutoRedeem: "unset",
+				consent: () => {
+					opened.resolve();
+					return answer.promise;
+				},
+			});
+			const codex = { provider: "openai-codex", accountId: "codex-account", email: "codex@example.com" };
+			const codexStatus: ResetCreditAccountStatus = {
+				...codex,
+				credentialId: 9,
+				active: true,
+				availableCount: 1,
+				credits: [
+					{ id: "codex-credit", status: "available", expiresAt: new Date(Date.now() + HOUR).toISOString() },
+				],
+			};
+			const codexReport: UsageReport = {
+				provider: "openai-codex",
+				fetchedAt: Date.now(),
+				limits: [
+					{
+						id: "openai-codex:secondary",
+						label: "Weekly",
+						scope: { provider: "openai-codex", accountId: codex.accountId },
+						window: { id: "7d", label: "Weekly", resetsAt: Date.now() + 72 * HOUR },
+						amount: { usedFraction: 0.5, unit: "percent" },
+					},
+				],
+				metadata: { accountId: codex.accountId, email: codex.email },
+			};
+			const claudeReports = await authStorage.usage.reports({});
+			vi.spyOn(authStorage.usage, "reports").mockResolvedValueOnce([codexReport]).mockResolvedValue(claudeReports);
+			vi.spyOn(authStorage.resets, "list").mockImplementation(async request =>
+				request?.provider === "openai-codex" ? [codexStatus] : [claudeStatus(false)],
+			);
+
+			await session.fetchUsageReports();
+			const codexSweep = coordinator.sweepPromise;
+			await opened.promise;
+			coordinator.lastSweepAt = 0;
+			await session.fetchUsageReports();
+			if (coordinator.sweepPromise !== codexSweep) await coordinator.sweepPromise;
+			expect(targets).toEqual([TARGET]);
+
+			answer.resolve("Not now");
+			await codexSweep;
+		});
 
 		it("does not spend headlessly before independent Claude consent", async () => {
 			// Codex being disabled does not enable Claude, and short of a reset about to expire an unset

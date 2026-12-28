@@ -799,21 +799,24 @@ export interface ResetRecoveryResult {
  * - `inFlightByAccount`: serializes blocked passes per account — a second
  *   session for the same account adopts the in-flight promise instead of
  *   starting a second consume, unless that pass could not serve its account pool.
- * - `sweepInFlight` / `lastSweepAt` / `sweepPromise`: re-entrancy guard, floor,
- *   and settlement handle for the combined provider salvage sweep (a redeem refreshes usage,
+ * - `sweepsInFlight` / `lastSweepAt` / `sweepPromise`: per-provider re-entrancy guard,
+ *   shared floor, and settlement handle for salvage sweeps (a redeem refreshes usage,
  *   which would recurse into a sweep; the promise lets tests and diagnostics
  *   await a fire-and-forget sweep instead of polling).
  * - `notifiedKeys`: headless "run /usage reset" notices already emitted, so a
  *   5-minute sweep cadence can't spam the transcript.
  */
 export interface CodexAutoRedeemCoordinator {
+	/** Names this process in the decline records other processes read. */
+	readonly id: string;
 	attemptedKeys: Set<string>;
 	deferredUntilByKey: Map<string, number>;
 	lastAttemptAtByAccount: Map<string, number>;
 	/** Alternate lock root for isolated sessions (production uses the shared agent database path). */
 	resetLockPath?: string;
 	inFlightByAccount: Map<string, Promise<ResetRecoveryResult>>;
-	sweepInFlight: boolean;
+	/** Providers whose sweep is running or waiting for consent. */
+	sweepsInFlight: Set<string>;
 	lastSweepAt: number;
 	/** Settlement of the most recently scheduled sweep (never rejects). */
 	sweepPromise: Promise<void> | undefined;
@@ -823,11 +826,12 @@ export interface CodexAutoRedeemCoordinator {
 /** Fresh, empty coordinator: backs the process-wide default; inject one per test for isolation. */
 export function createCodexAutoRedeemCoordinator(): CodexAutoRedeemCoordinator {
 	return {
+		id: crypto.randomUUID(),
 		attemptedKeys: new Set(),
 		deferredUntilByKey: new Map(),
 		lastAttemptAtByAccount: new Map(),
 		inFlightByAccount: new Map(),
-		sweepInFlight: false,
+		sweepsInFlight: new Set(),
 		lastSweepAt: 0,
 		sweepPromise: undefined,
 		notifiedKeys: new Set(),

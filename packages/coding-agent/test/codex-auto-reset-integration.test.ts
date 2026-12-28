@@ -7,6 +7,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionUIDialogOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { createAcpExtensionUiContext } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -45,7 +46,7 @@ function codexReport(): UsageReport {
 	};
 }
 
-describe("Codex saved-reset consent without a prompt UI", () => {
+describe("Codex saved-reset consent", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let sessions: AgentSession[];
@@ -143,7 +144,68 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		session.subscribe(event => {
 			if (event.type === "notice") notices.push(event.message);
 		});
-		return { session, targets, notices };
+		return { session, coordinator, targets, notices };
+	}
+
+	/** One saved reset at a fixed expiry, as every process sees it; `available` drops when it is gone. */
+	function bankCredit(expiresInMs: number): { available: number } {
+		const expiresAt = new Date(Date.now() + expiresInMs).toISOString();
+		const bank = { available: 1 };
+		vi.spyOn(authStorage.resets, "list").mockImplementation(async request =>
+			request?.provider !== "openai-codex"
+				? []
+				: [
+						{
+							provider: "openai-codex",
+							credentialId: 1,
+							accountId: ACCOUNT_ID,
+							email: EMAIL,
+							active: true,
+							availableCount: bank.available,
+							credits: bank.available > 0 ? [{ id: "credit-1", status: "available", expiresAt }] : [],
+						},
+					],
+		);
+		return bank;
+	}
+
+	/** A session of its own omp process (own coordinator, shared lock files) whose prompts wait for `answer`. */
+	function buildPromptingSession() {
+		const built = buildSession(4 * MINUTE, true);
+		const runner = built.session.extensionRunner!;
+		const asked: { answer: (choice: string) => void; closed: boolean }[] = [];
+		let opened = Promise.withResolvers<void>();
+		vi.spyOn(runner, "hasUI").mockReturnValue(true);
+		vi.spyOn(runner, "getUIContext").mockReturnValue(
+			Object.create(runner.getUIContext(), {
+				select: {
+					value: (_question: string, _options: unknown, dialog?: ExtensionUIDialogOptions) => {
+						const { promise, resolve } = Promise.withResolvers<string | undefined>();
+						const prompt = { answer: resolve as (choice: string) => void, closed: false };
+						dialog?.signal?.addEventListener("abort", () => {
+							prompt.closed = true;
+							resolve(undefined);
+						});
+						asked.push(prompt);
+						opened.resolve();
+						return promise;
+					},
+				},
+			}),
+		);
+		const sweep = async () => {
+			built.coordinator.lastSweepAt = 0;
+			await built.session.fetchUsageReports();
+			return built.coordinator.sweepPromise;
+		};
+		/** Runs `start` until it opens a prompt; `settled` is what `start` returned. */
+		const ask = async (start: () => Promise<void> | undefined = sweep) => {
+			opened = Promise.withResolvers<void>();
+			const settled = start();
+			await opened.promise;
+			return { prompt: asked.at(-1)!, settled };
+		};
+		return { ...built, asked, sweep, ask };
 	}
 
 	/** Initializes extensions with ACP's elicitation-bridged UI context, installed whether or not the client can show forms. */
@@ -203,5 +265,76 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		expect(elicitations).toEqual([expect.stringContaining("Spend a saved Codex rate-limit reset?")]);
 		expect(targets).toEqual([]);
 		expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+	});
+
+	it("closes the prompt when the reset it offers expires", async () => {
+		const omp = buildPromptingSession();
+		bankCredit(1_000);
+		const { prompt, settled } = await omp.ask();
+		await settled;
+		expect(prompt.closed).toBe(true);
+		expect(omp.targets).toEqual([]);
+	});
+
+	it("closes and suppresses other processes' prompts once one declines, but asks again there next time", async () => {
+		const [first, second, third] = [buildPromptingSession(), buildPromptingSession(), buildPromptingSession()];
+		bankCredit(4 * MINUTE);
+		const answered = await first.ask();
+		const open = await second.ask();
+
+		answered.prompt.answer("Not now");
+		await Promise.all([answered.settled, open.settled]);
+		expect(open.prompt.closed).toBe(true);
+
+		await third.sweep();
+		expect(third.asked).toEqual([]);
+
+		const again = await first.ask();
+		again.prompt.answer("Not now");
+		await again.settled;
+		expect(first.asked).toHaveLength(2);
+	});
+
+	it("closes a blocked turn's prompt and resumes the turn once another process spends the reset", async () => {
+		mockSchedulerWaitWithClock();
+		const spender = buildPromptingSession();
+		const blocked = buildPromptingSession();
+		bankCredit(4 * MINUTE);
+		const turn = await blocked.ask(async () => {
+			await blocked.session.prompt("trigger a codex usage limit");
+			await blocked.session.waitForIdle();
+		});
+		const sweep = await spender.ask();
+
+		sweep.prompt.answer("Redeem once");
+		await Promise.all([sweep.settled, turn.settled]);
+		expect(turn.prompt.closed).toBe(true);
+		// The later session's redeem mock records every process's spends.
+		expect(blocked.targets).toHaveLength(1);
+		expect(blocked.session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+	});
+
+	it("spends nothing and says so when the answer lands after the reset expired", async () => {
+		const omp = buildPromptingSession();
+		// A later credit stays banked, so the live balance alone would let the redeem through.
+		bankCredit(4 * MINUTE);
+		const { prompt, settled } = await omp.ask();
+		const wallNow = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => wallNow() + 5 * MINUTE);
+		prompt.answer("Redeem once");
+		await settled;
+		expect(omp.targets).toEqual([]);
+		expect(omp.notices).toEqual([expect.stringContaining("expired before it was redeemed")]);
+	});
+
+	it("tells the user when the reset they chose to redeem is already gone", async () => {
+		const omp = buildPromptingSession();
+		const bank = bankCredit(4 * MINUTE);
+		const { prompt, settled } = await omp.ask();
+		bank.available = 0;
+		prompt.answer("Redeem once");
+		await settled;
+		expect(omp.targets).toEqual([]);
+		expect(omp.notices).toEqual([expect.stringContaining("already gone")]);
 	});
 });
