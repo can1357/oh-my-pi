@@ -5,7 +5,7 @@
 import type { ChangedFile } from "../../../cli/git-tui/model/state";
 
 /** A file list row: a folder (tree view) or a file. */
-export type FileEntry =
+export type FileEntry<F extends ChangedFile = ChangedFile> =
 	| {
 			readonly kind: "dir";
 			/** `<section>:<folder path>`; the fold state and selection identity. */
@@ -17,7 +17,7 @@ export type FileEntry =
 	| {
 			readonly kind: "file";
 			readonly key: string;
-			readonly file: ChangedFile;
+			readonly file: F;
 			/** Tree depth; absent in the flat path view. */
 			readonly depth?: number;
 	  };
@@ -27,14 +27,14 @@ export function fileKey(file: ChangedFile): string {
 	return `file:${file.area}:${file.path}`;
 }
 
-interface Folder {
+interface Folder<F> {
 	name: string;
-	folders: Map<string, Folder>;
-	files: ChangedFile[];
+	folders: Map<string, Folder<F>>;
+	files: F[];
 }
 
 /** Rows of `files` in the flat path view (input order). */
-export function pathEntries(files: readonly ChangedFile[]): FileEntry[] {
+export function pathEntries<F extends ChangedFile>(files: readonly F[]): FileEntry<F>[] {
 	return files.map(file => ({ kind: "file", key: fileKey(file), file }));
 }
 
@@ -43,12 +43,12 @@ export function pathEntries(files: readonly ChangedFile[]): FileEntry[] {
  * input order; a folder holding only one folder merges with it; children of
  * folders in `collapsed` are hidden.
  */
-export function treeEntries(
-	files: readonly ChangedFile[],
+export function treeEntries<F extends ChangedFile>(
+	files: readonly F[],
 	section: string,
 	collapsed: ReadonlySet<string>,
-): FileEntry[] {
-	const root: Folder = { name: "", folders: new Map(), files: [] };
+): FileEntry<F>[] {
+	const root: Folder<F> = { name: "", folders: new Map(), files: [] };
 	for (const file of files) {
 		const parts = file.path.split("/");
 		let folder = root;
@@ -63,8 +63,8 @@ export function treeEntries(
 		}
 		folder.files.push(file);
 	}
-	const out: FileEntry[] = [];
-	const walk = (folder: Folder, prefix: string, depth: number): void => {
+	const out: FileEntry<F>[] = [];
+	const walk = (folder: Folder<F>, prefix: string, depth: number): void => {
 		const children = [...folder.folders.values()].map(child => {
 			let merged = child;
 			while (merged.files.length === 0 && merged.folders.size === 1) {

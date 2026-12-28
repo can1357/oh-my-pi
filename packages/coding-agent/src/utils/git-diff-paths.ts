@@ -223,5 +223,6 @@ export function patchSectionPaths(section: string): string[] {
 }
 
 export function splitPatchSections(patch: string): string[] {
-	return patch.split(/^(?=diff --git )/m);
+	// With the `m` flag, `^` also matches after a carriage return or U+2028 inside a changed line.
+	return patch.split(/(?<=^|\n)(?=diff --git )/);
 }

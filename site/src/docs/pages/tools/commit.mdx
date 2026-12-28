@@ -137,6 +137,31 @@ The header of the unstaged list also has a wand: describe what belongs in the co
 
 `omp git` needs an interactive terminal. In a script it exits with **omp git is interactive and requires a TTY**.
 
+## See everything a session changed
+
+```text
+/changes
+```
+
+`/changes` opens a fullscreen view of all changes the session and its subagents made, in every repository and worktree they worked in. The folder you started omp in does not have to be a Git repository. Files outside any repository are listed under **Outside a repository**.
+
+The tree on the right groups files by repository and worktree, and names the subagents that worked in each worktree. SSH hosts and deleted folders follow, each folded into one row. Press `f` to list one worker's changes only. Press `s` to change what the selected worktree is compared with:
+
+| Scope | Shows |
+|---|---|
+| **Session** | What this session changed in each file, from its first edit to its last. |
+| **Uncommitted** | Everything not committed yet, including untracked files. |
+| **Branch** | The branch since it left the remote's default branch. |
+| **Commits** | The commits, one diff at a time. A dot and a name mark the commits this session is known to have made. |
+
+The diff keys are the same as in `/git`. `/changes` only shows changes: it does not stage, discard, or commit.
+
+A commit is marked only if the session recorded that a subagent's own `git commit`, or omp's commit helper, reported it. A commit without a mark can still come from the session: `git commit -q` reports nothing, commits made on SSH hosts are never marked, and neither are commits recorded before omp 18.17. If two subagents reported the same commit, it stays unmarked.
+
+Folders on SSH hosts that commands changed into, or that `git -C` named, are listed too, whether or not they hold a repository. A folder inside one where a `git` command that needs a repository ran is not listed on its own. A home folder or `/` is listed only if such a command ran there, and does not hide the folders inside it. Folders that a command names only in the path of a file, with a variable, with an option such as `env -C` or `sudo -D`, or only in a script that `ssh` gets through a pipe or from a file, are not listed. Commands behind `sudo` and `doas` on the host are read, except for the home folder of the other account; those behind `su`, `xargs`, `uv run` or `docker exec` are not. An `ssh` command that is itself run with `sudo`, or stands in a rarer place, such as the word list of a `for` loop or a `< <(...)` redirection, is not read either. omp contacts a host only when you open one of its folders, and only reads from it. Edits made by commands over SSH are not recorded line by line, so the totals say **recorded edits**, and an opened folder shows the latest commits on its branch, whoever made them.
+
+If a worktree was deleted or a host cannot be reached, the recorded edits still open. Files of a worktree that was deleted from inside its own repository are listed under that repository.
+
 ## Move a session into a worktree with `/wt`
 
 A worktree is a second checkout of the same repository on its own branch. `/wt` creates one and moves the running session into it, uncommitted changes included, so the work no longer touches your main checkout.

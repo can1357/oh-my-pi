@@ -363,6 +363,8 @@ export interface ComposerOptions {
 	readonly dictating?: Accessor<boolean>;
 	/** Something drawn over the composer holds its keys (Tern: a dialog in its place): Tern folds it, as under an ask. */
 	readonly held?: Accessor<boolean>;
+	/** The app opens the session's changes on `changes.open` (Tern shows its button for them). */
+	readonly changes?: Accessor<boolean>;
 	/** Ready to accept an atomic `send` (Tern). */
 	readonly sendable?: boolean;
 	readonly autocomplete?: AutocompleteProvider;
@@ -3536,6 +3538,7 @@ export class Composer {
 					return this.#state().btw ? "omp.editor.btw" : "omp.editor";
 				}}
 				tone={() => (this.#state().running ? "pending" : undefined)}
+				changes={() => this.#options.changes?.() || undefined}
 				folded={() => (this.#faint() || this.#options.held?.() ? true : undefined)}
 				term={composerTerm}
 				onAction={(act, event) => {

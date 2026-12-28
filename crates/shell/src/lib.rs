@@ -61,6 +61,7 @@ mod ascii;
 pub mod cancel;
 mod child_session;
 mod cmd_dialect;
+pub mod directories;
 pub mod minimizer;
 pub mod output_decode;
 mod paths;

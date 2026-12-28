@@ -43,20 +43,52 @@ struct Rendered {
 	skipped: bool,
 }
 
+/// Keeps `git diff` from rewriting the index, which `--no-optional-locks` does
+/// not. Without the refresh, its raw output names files that were only touched.
+const NO_REFRESH: [&str; 2] = ["-c", "diff.autoRefreshIndex=false"];
+
+/// How git pairs renames without any config: half of the content alike, empty
+/// files too, and no copies.
+pub(super) const FIXED_RENAMES: gix::diff::Rewrites = gix::diff::Rewrites {
+	copies:      None,
+	percentage:  Some(0.5),
+	limit:       1000,
+	track_empty: true,
+};
+
 impl GitRepo {
 	/// Render changes as a git patch.
 	pub fn diff_text(&self, options: &DiffOptions) -> Result<String> {
 		if self.is_reftable() {
 			// Pin the `a/`/`b/` headers callers parse against `diff.noprefix` and
 			// friends.
-			let mut args = vec![
-				"diff".to_owned(),
-				"--no-ext-diff".to_owned(),
-				"--no-textconv".to_owned(),
-				"--no-color".to_owned(),
-				"--src-prefix=a/".to_owned(),
-				"--dst-prefix=b/".to_owned(),
-			];
+			let mut args = NO_REFRESH.map(str::to_owned).to_vec();
+			args.extend(
+				[
+					"diff",
+					"--no-ext-diff",
+					"--no-textconv",
+					"--no-color",
+					"--src-prefix=a/",
+					"--dst-prefix=b/",
+					"--submodule=short",
+				]
+				.map(str::to_owned),
+			);
+			let mut text = String::new();
+			let mut skipped = Vec::new();
+			if options.skip_large_files
+				&& let Some(limit) = options.max_input_bytes
+			{
+				let (large, changed) = self.cli_oversized(options, limit)?;
+				for change in large {
+					push_skip_notice(&mut text, &change, limit);
+					if change.old_path != change.new_path {
+						skipped.push(exact_exclusion(&change.old_path, &changed));
+					}
+					skipped.push(exact_exclusion(&change.new_path, &changed));
+				}
+			}
 			if options.binary {
 				args.push("--binary".to_owned());
 			}
@@ -64,13 +96,18 @@ impl GitRepo {
 				args.push(format!("--unified={context}"));
 			}
 			push_cli_diff_scope(self, &mut args, options)?;
+			args.append(&mut skipped);
 			let limit = options.max_bytes.unwrap_or(cli::OUTPUT_LIMIT_BYTES);
 			let output = cli::run_sync_capped(self.root(), &args, cli::COMMAND_TIMEOUT, limit)?
 				.into_checked(&args)?;
 			if cli::is_truncated(&output.stdout) {
 				return Err(Error::OutputTooLarge { operation: "diffText", limit });
 			}
-			return Ok(output.stdout);
+			if text.is_empty() {
+				return Ok(output.stdout);
+			}
+			text.push_str(&output.stdout);
+			return Ok(text);
 		}
 		let repo = self.gix()?;
 		let changes = collect_changes(&repo, options)?;
@@ -80,9 +117,8 @@ impl GitRepo {
 			options.context.unwrap_or(3),
 			options.binary,
 			options.max_bytes,
-			options.max_input_bytes,
-			options.skip_large_files,
 			true,
+			options,
 		)?;
 		// Reuse the first patch's allocation; single-file requests need no
 		// joining copy. Reserve the remaining bytes once for multi-file patches.
@@ -96,6 +132,101 @@ impl GitRepo {
 			text.push_str(&item.text);
 		}
 		Ok(text)
+	}
+
+	/// Changes whose two sides together have more than `limit` bytes, for a
+	/// repository only the CLI can compare, and the paths of all changes.
+	fn cli_oversized(
+		&self,
+		options: &DiffOptions,
+		limit: usize,
+	) -> Result<(Vec<FileChange>, Vec<String>)> {
+		let mut args = NO_REFRESH.map(str::to_owned).to_vec();
+		args.extend(["diff", "--raw", "-z", "--no-abbrev"].map(str::to_owned));
+		push_cli_diff_scope(self, &mut args, options)?;
+		let output = cli::run_sync(self.root(), &args, cli::COMMAND_TIMEOUT)?.into_checked(&args)?;
+		if cli::is_truncated(&output.stdout) {
+			return Err(Error::OutputTooLarge {
+				operation: "diffText",
+				limit:     cli::OUTPUT_LIMIT_BYTES,
+			});
+		}
+		let repo = self.gix_objects()?;
+		let against_worktree = options.head.is_none() && (options.base.is_some() || !options.cached);
+		let mut large = Vec::new();
+		let mut changed = Vec::new();
+		let mut fields = output.stdout.split('\0');
+		// `:<old mode> <new mode> <old id> <new id> <status>`, then one path, or
+		// two of a rename or copy. The source of a copy is no part of that
+		// change.
+		while let Some(head) = fields.next().and_then(|field| field.strip_prefix(':')) {
+			let mut parts = head.split(' ');
+			let (old_mode, new_mode) = (parts.next(), parts.next());
+			let mut id = || {
+				gix::ObjectId::from_hex(parts.next().unwrap_or_default().as_bytes())
+					.map_err(|err| Error::backend("git diff --raw", err))
+			};
+			let (old_id, new_id) = (id()?, id()?);
+			let status = parts.next().unwrap_or_default();
+			// Only renamed: there is no content to show.
+			let only_renamed = options.fixed_renames && status.starts_with('R') && old_id == new_id;
+			let mut old_path = fields.next().unwrap_or_default().to_owned();
+			let new_path = if status.starts_with(['R', 'C']) {
+				fields.next().unwrap_or_default().to_owned()
+			} else {
+				old_path.clone()
+			};
+			if status.starts_with('C') {
+				old_path.clone_from(&new_path);
+			}
+			if old_path != new_path {
+				changed.push(old_path.clone());
+			}
+			changed.push(new_path.clone());
+			// Looking for renames, git hashes files on disk: the id then names no
+			// stored object.
+			let worktree_new =
+				against_worktree && status != "D" && (new_id.is_null() || !repo.has_object(new_id));
+			// Only a file that one side lacks needs its mode: the notice tells it
+			// by that. Conflicts have a zero mode too.
+			let added = status.starts_with(['A', 'C']);
+			let change = FileChange {
+				old_path,
+				new_path,
+				old_id,
+				new_id,
+				old_mode: parse_blob_mode(old_mode.filter(|_| status == "D"))?,
+				new_mode: parse_blob_mode(new_mode.filter(|_| added))?,
+				similarity: None,
+				worktree_new,
+			};
+			if !only_renamed
+				&& change_input_bytes(&repo, &change) > limit
+				&& (!change.worktree_new
+					|| status != "M"
+					|| self.cli_differs(options, &change.new_path)?)
+			{
+				large.push(change);
+			}
+		}
+		Ok((large, changed))
+	}
+
+	/// Whether the file at `path` differs from the old side of `options`. The
+	/// raw diff also names files that were only touched, or changed back after
+	/// they were staged.
+	fn cli_differs(&self, options: &DiffOptions, path: &str) -> Result<bool> {
+		let mut args = NO_REFRESH.map(str::to_owned).to_vec();
+		// As binary files, their lines are not compared.
+		args.extend(
+			["-c", "core.bigFileThreshold=1", "diff", "--no-ext-diff", "--no-textconv"]
+				.map(str::to_owned),
+		);
+		let only =
+			DiffOptions { files: vec![path.to_owned()], exclude: Vec::new(), ..options.clone() };
+		push_cli_diff_scope(self, &mut args, &only)?;
+		let output = cli::run_sync(self.root(), &args, cli::COMMAND_TIMEOUT)?.into_checked(&args)?;
+		Ok(!output.stdout.is_empty())
 	}
 
 	/// Return changed paths, using the destination path for renames.
@@ -144,24 +275,16 @@ impl GitRepo {
 		let changes = collect_changes(&repo, options)?;
 		// `max_bytes` caps patch text, which numstat never returns; drop each
 		// patch as soon as it is counted so peak memory stays at one file.
-		let rendered = render_changes(
-			&repo,
-			&changes,
-			0,
-			false,
-			None,
-			options.max_input_bytes,
-			options.skip_large_files,
-			false,
-		)?;
+		let rendered = render_changes(&repo, &changes, 0, false, None, false, options)?;
 		Ok(changes
 			.into_iter()
 			.zip(rendered)
 			.map(|(change, rendered)| NumstatEntry {
-				path:    change.new_path,
-				added:   rendered.added,
-				removed: rendered.removed,
-				skipped: rendered.skipped,
+				old_path: (change.old_path != change.new_path).then_some(change.old_path),
+				path:     change.new_path,
+				added:    rendered.added,
+				removed:  rendered.removed,
+				skipped:  rendered.skipped,
 			})
 			.collect())
 	}
@@ -316,8 +439,10 @@ impl GitRepo {
 		} else {
 			None
 		};
-		let changes = tree_changes(&repo, parent_tree.as_ref(), Some(&tree), &[])?;
-		for rendered in render_changes(&repo, &changes, 3, false, None, None, false, true)? {
+		let changes = tree_changes(&repo, parent_tree.as_ref(), Some(&tree), &[], false)?;
+		for rendered in
+			render_changes(&repo, &changes, 3, false, None, true, &DiffOptions::default())?
+		{
 			text.push_str(&rendered.text);
 		}
 
@@ -336,6 +461,9 @@ fn push_cli_diff_scope(
 	args: &mut Vec<String>,
 	options: &DiffOptions,
 ) -> Result<()> {
+	if options.fixed_renames {
+		args.push("--find-renames".to_owned());
+	}
 	if let Some(base) = &options.base {
 		args.push("--end-of-options".to_owned());
 		args.push(base.clone());
@@ -355,8 +483,76 @@ fn push_cli_diff_scope(
 	// Always end the revisions, so a branch named like a path is not
 	// ambiguous.
 	args.push("--".to_owned());
-	args.extend(options.files.iter().map(|file| literal_pathspec(file)));
+	args.extend(pathspecs(options, true));
 	Ok(())
+}
+
+/// The pathspecs of a diff over `options`; `literal` takes its files literally.
+fn pathspecs(options: &DiffOptions, literal: bool) -> Vec<String> {
+	let files = options.files.iter().map(|file| {
+		if literal {
+			literal_pathspec(file)
+		} else {
+			file.clone()
+		}
+	});
+	files
+		.chain(
+			options
+				.exclude
+				.iter()
+				.map(|file| format!(":(exclude,literal){file}")),
+		)
+		.collect()
+}
+
+/// A pathspec that leaves out `path`, but none of the other paths in `changed`.
+fn exact_exclusion(path: &str, changed: &[String]) -> String {
+	let is_below = |name: &str, folder: &str| {
+		name
+			.strip_prefix(folder)
+			.is_some_and(|rest| rest.starts_with('/'))
+	};
+	// A literal one also leaves out all below it, which is there when a folder
+	// took the place of a file.
+	if !changed.iter().any(|name| is_below(name, path)) {
+		return format!(":(exclude,literal){path}");
+	}
+	// A glob has to match the whole name, but one without a wildcard is literal
+	// too. On Windows git reads a backslash as a slash.
+	let push_marked = |out: &mut String, char: char| {
+		let _ = if cfg!(windows) {
+			write!(out, "[{char}]")
+		} else {
+			write!(out, "\\{char}")
+		};
+	};
+	let pattern_marking = |at: usize| {
+		let mut out = String::with_capacity(path.len() + 4);
+		for (index, char) in path.char_indices() {
+			if index == at || matches!(char, '\\' | '*' | '?' | '[') {
+				push_marked(&mut out, char);
+			} else {
+				out.push(char);
+			}
+		}
+		out
+	};
+	// Git also takes a glob for the name it spells, which another file may have.
+	let is_free = |pattern: &String| {
+		!changed
+			.iter()
+			.any(|name| name == pattern || is_below(name, pattern))
+	};
+	path
+		.char_indices()
+		.filter(|(_, char)| *char != '/' && (!cfg!(windows) || char.is_ascii_alphanumeric()))
+		.map(|(at, _)| pattern_marking(at))
+		.find(is_free)
+		.map_or_else(
+			|| format!(":(exclude,literal){path}"),
+			|pattern| format!(":(exclude,glob){pattern}"),
+		)
 }
 
 fn parse_blob_id(id: Option<&str>) -> Result<Option<gix::ObjectId>> {
@@ -387,24 +583,25 @@ fn render_blob_change(repo: &gix::Repository, change: &FileChange, binary: bool)
 }
 
 fn collect_changes(repo: &gix::Repository, options: &DiffOptions) -> Result<Vec<FileChange>> {
+	let paths = pathspecs(options, options.literal_paths);
 	if let Some(base) = options.base.as_deref() {
 		let old = revision_tree(repo, base)?;
 		if let Some(head) = options.head.as_deref() {
 			let new = revision_tree(repo, head)?;
-			return tree_changes(repo, Some(&old), Some(&new), &options.files);
+			return tree_changes(repo, Some(&old), Some(&new), &paths, options.fixed_renames);
 		}
-		return base_worktree_changes(repo, old.id, &options.files);
+		return base_worktree_changes(repo, old.id, &paths, options.fixed_renames);
 	}
 	if let Some(head) = options.head.as_deref()
 		&& !options.cached
 	{
 		let new = revision_tree(repo, head)?;
-		return tree_changes(repo, None, Some(&new), &options.files);
+		return tree_changes(repo, None, Some(&new), &paths, options.fixed_renames);
 	}
 	if options.cached {
-		return cached_changes(repo, &options.files);
+		return cached_changes(repo, &paths, options.fixed_renames);
 	}
-	worktree_changes(repo, &options.files)
+	worktree_changes(repo, &paths)
 }
 
 fn revision_tree<'repo>(repo: &'repo gix::Repository, rev: &str) -> Result<gix::Tree<'repo>> {
@@ -424,9 +621,12 @@ fn tree_changes(
 	old: Option<&gix::Tree<'_>>,
 	new: Option<&gix::Tree<'_>>,
 	files: &[String],
+	fixed_renames: bool,
 ) -> Result<Vec<FileChange>> {
+	let options =
+		fixed_renames.then(|| gix::diff::Options::default().with_rewrites(Some(FIXED_RENAMES)));
 	let changes = repo
-		.diff_tree_to_tree(old, new, None)
+		.diff_tree_to_tree(old, new, options)
 		.map_err(|err| Error::backend("git diff-tree", err))?;
 	let mut pathspec = make_pathspec(repo, files, false)?;
 	let null = repo.object_hash().null();
@@ -517,18 +717,28 @@ fn tree_changes(
 	Ok(out)
 }
 
-fn cached_changes(repo: &gix::Repository, files: &[String]) -> Result<Vec<FileChange>> {
+fn cached_changes(
+	repo: &gix::Repository,
+	files: &[String],
+	fixed_renames: bool,
+) -> Result<Vec<FileChange>> {
 	let tree_id = repo
 		.head_tree_id_or_empty()
 		.map_err(|err| Error::backend("git diff --cached", err))?;
-	index_changes(repo, tree_id.detach(), files)
+	index_changes(repo, tree_id.detach(), files, fixed_renames)
 }
 
 fn index_changes(
 	repo: &gix::Repository,
 	tree_id: gix::ObjectId,
 	files: &[String],
+	fixed_renames: bool,
 ) -> Result<Vec<FileChange>> {
+	let renames = if fixed_renames {
+		gix::status::tree_index::TrackRenames::Given(FIXED_RENAMES)
+	} else {
+		gix::status::tree_index::TrackRenames::AsConfigured
+	};
 	let index = load_index_or_empty(repo, "git diff --cached")?;
 	let expanded = index
 		.is_sparse()
@@ -542,7 +752,7 @@ fn index_changes(
 			&tree_id,
 			index,
 			pathspec.as_mut(),
-			gix::status::tree_index::TrackRenames::AsConfigured,
+			renames,
 			|change, _, _| -> gix::Result<_> {
 				out.push(index_change(repo, change.into_owned()).or_error()?);
 				Ok(std::ops::ControlFlow::Continue(()))
@@ -629,8 +839,12 @@ fn base_worktree_changes(
 	repo: &gix::Repository,
 	base_tree: gix::ObjectId,
 	files: &[String],
+	fixed_renames: bool,
 ) -> Result<Vec<FileChange>> {
-	let staged = index_changes(repo, base_tree, files)?;
+	let base = repo
+		.find_tree(base_tree)
+		.map_err(|err| Error::backend("git diff", err))?;
+	let staged = index_changes(repo, base_tree, files, fixed_renames)?;
 	let worktree = worktree_changes(repo, files)?;
 	let mut combined = std::collections::BTreeMap::new();
 	for change in staged {
@@ -643,12 +857,34 @@ fn base_worktree_changes(
 			previous.new_path = change.new_path;
 			previous.worktree_new = true;
 		} else {
+			let mut change = change;
+			// The index diff leaves out a file that was only announced (`git add
+			// -N`), also when the base has one of that name. Once deleted, it
+			// looks like an empty one.
+			if change.old_mode.is_none()
+				|| (change.new_mode.is_none() && change.old_id.is_empty_blob())
+			{
+				let entry = base
+					.lookup_entry_by_path(&change.old_path)
+					.map_err(|err| Error::backend("git diff", err))?
+					.filter(|entry| !entry.mode().is_tree());
+				if let Some(entry) = entry {
+					change.old_id = entry.object_id();
+					change.old_mode = Some(entry.mode());
+				} else if change.new_mode.is_none() {
+					continue;
+				}
+			}
 			combined.insert(change.new_path.clone(), change);
 		}
 	}
 	let mut out = combined
 		.into_values()
-		.filter(|change| change.old_id != change.new_id || change.old_mode != change.new_mode)
+		.filter(|change| {
+			change.old_id != change.new_id
+				|| change.old_mode != change.new_mode
+				|| (fixed_renames && change.old_path != change.new_path)
+		})
 		.collect::<Vec<_>>();
 	sort_changes(&mut out);
 	Ok(out)
@@ -871,18 +1107,19 @@ fn parse_numstat_z(stdout: &str) -> Vec<NumstatEntry> {
 		let Some((removed_str, path_part)) = rest.split_once('\t') else {
 			continue;
 		};
-		let path = if path_part.is_empty() {
+		let (path, old_path) = if path_part.is_empty() {
 			// Rename/copy under `-z` emits `<added>\t<removed>\t\0<old>\0<new>\0`.
-			let _old = parts.next();
+			let old_path = parts.next().map(str::to_owned);
 			let Some(new_path) = parts.next().filter(|p| !p.is_empty()) else {
 				continue;
 			};
-			new_path.to_owned()
+			(new_path.to_owned(), old_path)
 		} else {
-			path_part.to_owned()
+			(path_part.to_owned(), None)
 		};
 		entries.push(NumstatEntry {
 			path,
+			old_path,
 			added: parse_numstat_count(added_str),
 			removed: parse_numstat_count(removed_str),
 			skipped: false,
@@ -897,9 +1134,8 @@ fn render_changes(
 	context: u32,
 	binary_patch: bool,
 	max_bytes: Option<usize>,
-	max_input_bytes: Option<usize>,
-	skip_large_files: bool,
 	keep_text: bool,
+	options: &DiffOptions,
 ) -> Result<Vec<Rendered>> {
 	let roots = if changes.iter().any(|change| change.worktree_new) {
 		gix::diff::blob::pipeline::WorktreeRoots {
@@ -909,33 +1145,38 @@ fn render_changes(
 	} else {
 		Default::default()
 	};
+	let mut spare_root = None;
 	let mut cache = repo
 		.diff_resource_cache(gix::diff::blob::pipeline::Mode::ToGit, roots)
 		.map_err(|err| Error::backend("git diff", err))?;
 	let mut out = Vec::with_capacity(changes.len());
 	let mut total = 0usize;
 	for change in changes {
-		if let Some(input_limit) = max_input_bytes {
+		// As in git, a file that was only renamed has no content to show, however
+		// large it is.
+		if options.fixed_renames
+			&& change.old_path != change.new_path
+			&& change.old_id == change.new_id
+		{
+			let mut text = String::new();
+			push_diff_header(&mut text, &change.old_path, &change.new_path);
+			append_metadata(&mut text, change, Some(100), false);
+			total += text.len();
+			if let Some(limit) = max_bytes
+				&& total > limit
+			{
+				return Err(Error::OutputTooLarge { operation: "diffText", limit });
+			}
+			let text = if keep_text { text } else { String::new() };
+			out.push(Rendered { text, added: Some(0), removed: Some(0), skipped: false });
+			continue;
+		}
+		if let Some(input_limit) = options.max_input_bytes {
 			let input_bytes = change_input_bytes(repo, change);
-			if skip_large_files {
+			if options.skip_large_files {
 				if input_bytes > input_limit {
 					let mut text = String::new();
-					push_diff_header(&mut text, &change.old_path, &change.new_path);
-					let limit_label =
-						if input_limit >= 1024 * 1024 && input_limit.is_multiple_of(1024 * 1024) {
-							format!("{} MiB", input_limit / (1024 * 1024))
-						} else {
-							format!("{input_limit} B")
-						};
-					let display_path = if change.new_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
-						format!("\"{}\"", change.new_path.escape_default())
-					} else {
-						change.new_path.clone()
-					};
-					let _ = writeln!(
-						text,
-						"File {display_path} exceeds input diff limit ({limit_label}); skipped"
-					);
+					push_skip_notice(&mut text, change, input_limit);
 					total += text.len();
 					if let Some(limit) = max_bytes
 						&& total > limit
@@ -949,6 +1190,14 @@ fn render_changes(
 			} else if total.saturating_add(input_bytes) > input_limit {
 				return Err(Error::OutputTooLarge { operation: "diffText", limit: input_limit });
 			}
+		}
+		// The new side is on disk only if the change says so: a folder, another
+		// file or a submodule may stand where a deleted file was.
+		let root = &mut cache.filter.roots.new_root;
+		if (change.worktree_new && change.new_mode.is_some_and(|mode| !mode.is_commit()))
+			!= root.is_some()
+		{
+			std::mem::swap(root, &mut spare_root);
 		}
 		let budget = max_bytes.map(|limit| RenderBudget { limit, already: total });
 		let mut rendered = render_change(repo, &mut cache, change, context, binary_patch, budget)?;
@@ -965,6 +1214,23 @@ fn render_changes(
 		out.push(rendered);
 	}
 	Ok(out)
+}
+
+/// The patch section that stands for a change left out by `max_input_bytes`.
+fn push_skip_notice(text: &mut String, change: &FileChange, limit: usize) {
+	push_diff_header(text, &change.old_path, &change.new_path);
+	push_one_sided_mode(text, change);
+	let limit_label = if limit >= 1024 * 1024 && limit.is_multiple_of(1024 * 1024) {
+		format!("{} MiB", limit / (1024 * 1024))
+	} else {
+		format!("{limit} B")
+	};
+	let display_path = if change.new_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+		format!("\"{}\"", change.new_path.escape_default())
+	} else {
+		change.new_path.clone()
+	};
+	let _ = writeln!(text, "File {display_path} exceeds input diff limit ({limit_label}); skipped");
 }
 
 /// Bytes `render_change` holds in memory for `change`: both blob sizes read
@@ -1005,9 +1271,43 @@ fn render_change(
 		.old_mode
 		.iter()
 		.chain(change.new_mode.iter())
-		.all(|mode| mode.kind() == gix::objs::tree::EntryKind::Commit)
+		.all(|mode| mode.is_commit())
 	{
 		return Ok(render_gitlink(change));
+	}
+	if let (Some(old_mode), Some(new_mode)) = (change.old_mode, change.new_mode)
+		&& (old_mode.is_commit() || new_mode.is_commit())
+	{
+		// As in git, a file or link and a submodule are not compared: the one is
+		// removed and the other added.
+		let null = repo.object_hash().null();
+		let removal = FileChange {
+			new_path: change.old_path.clone(),
+			new_id: null,
+			new_mode: None,
+			similarity: None,
+			worktree_new: false,
+			..change.clone()
+		};
+		let addition = FileChange {
+			old_path: change.new_path.clone(),
+			old_id: null,
+			old_mode: None,
+			similarity: None,
+			..change.clone()
+		};
+		let removed = render_change(repo, cache, &removal, context, binary_patch, budget)?;
+		let budget = budget
+			.map(|budget| RenderBudget { already: budget.already + removed.text.len(), ..budget });
+		let added = render_change(repo, cache, &addition, context, binary_patch, budget)?;
+		// A binary file has no counts, and then neither has the change.
+		let (added_lines, removed_lines) = added.added.zip(removed.removed).unzip();
+		return Ok(Rendered {
+			text:    removed.text + &added.text,
+			added:   added_lines,
+			removed: removed_lines,
+			skipped: false,
+		});
 	}
 	let old_kind = change
 		.old_mode
@@ -1159,6 +1459,15 @@ fn render_gitlink(change: &FileChange) -> Rendered {
 	}
 }
 
+/// The line that says that `change` adds or deletes the file.
+fn push_one_sided_mode(out: &mut String, change: &FileChange) {
+	let _ = match (change.old_mode, change.new_mode) {
+		(None, Some(mode)) => writeln!(out, "new file mode {:06o}", mode.value()),
+		(Some(mode), None) => writeln!(out, "deleted file mode {:06o}", mode.value()),
+		_ => Ok(()),
+	};
+}
+
 fn append_metadata(out: &mut String, change: &FileChange, similarity: Option<u8>, full_ids: bool) {
 	if let Some(similarity) = similarity {
 		let _ = writeln!(out, "similarity index {similarity}%");
@@ -1169,18 +1478,12 @@ fn append_metadata(out: &mut String, change: &FileChange, similarity: Option<u8>
 		push_record_path(out, "", &change.new_path);
 		out.push('\n');
 	}
-	match (change.old_mode, change.new_mode) {
-		(None, Some(mode)) => {
-			let _ = writeln!(out, "new file mode {:06o}", mode.value());
-		},
-		(Some(mode), None) => {
-			let _ = writeln!(out, "deleted file mode {:06o}", mode.value());
-		},
-		(Some(old), Some(new)) if old != new => {
-			let _ = writeln!(out, "old mode {:06o}", old.value());
-			let _ = writeln!(out, "new mode {:06o}", new.value());
-		},
-		_ => {},
+	push_one_sided_mode(out, change);
+	if let (Some(old), Some(new)) = (change.old_mode, change.new_mode)
+		&& old != new
+	{
+		let _ = writeln!(out, "old mode {:06o}", old.value());
+		let _ = writeln!(out, "new mode {:06o}", new.value());
 	}
 	// Binary patches name both blobs in full even when they are equal (a
 	// mode-only change). `git apply` rejects a binary patch without that line,
@@ -2063,6 +2366,367 @@ mod tests {
 		assert_eq!(stats[0].removed, Some(1));
 	}
 
+	// Regression: a caller that left out a path through pathspec magic in
+	// `files` got an empty diff on reftable, where every entry is a literal
+	// name.
+	#[test]
+	fn exclude_and_large_file_skip_leave_the_other_changes() {
+		let mut fixtures = vec![fixture()];
+		fixtures.extend(reftable_fixture());
+		for dir in fixtures {
+			let root = dir.path();
+			for name in ["a.txt", "k.txt", "[k].txt", "big.txt"] {
+				fs::write(root.join(name), "one\n").expect("write");
+			}
+			git(root, &["add", "."]);
+			git(root, &["commit", "-qm", "files"]);
+			fs::write(root.join("a.txt"), "two\n").expect("edit");
+			fs::write(root.join("k.txt"), "two\n").expect("edit");
+			fs::write(root.join("[k].txt"), "two\n").expect("edit");
+			fs::write(root.join("big.txt"), "x\n".repeat(1024)).expect("edit");
+			let repo = GitRepo::require(root).expect("discover");
+			let patch = repo
+				.diff_text(&DiffOptions {
+					base: Some("HEAD".into()),
+					exclude: vec!["[k].txt".into()],
+					max_input_bytes: Some(1024),
+					skip_large_files: true,
+					..DiffOptions::default()
+				})
+				.expect("diff");
+			let reftable = repo.is_reftable();
+			let only = repo
+				.diff_text(&DiffOptions {
+					files: vec!["[k].txt".into()],
+					literal_paths: true,
+					..DiffOptions::default()
+				})
+				.expect("diff");
+			assert!(only.contains("b/[k].txt"), "reftable {reftable}: {only}");
+			assert!(!only.contains("b/k.txt"), "reftable {reftable}: {only}");
+			assert!(patch.contains("+two"), "reftable {reftable}: {patch}");
+			assert!(!patch.contains("[k].txt"), "reftable {reftable}: {patch}");
+			assert!(
+				patch.contains("File big.txt exceeds input diff limit (1024 B); skipped"),
+				"reftable {reftable}: {patch}"
+			);
+			assert!(!patch.contains("+x"), "reftable {reftable}: {patch}");
+		}
+	}
+
+	// Regression: beside a deletion git hashes added files to look for renames,
+	// and the id of one edited after staging hid its size.
+	#[test]
+	fn large_file_skip_covers_an_edited_added_file_beside_a_deletion() {
+		let mut fixtures = vec![fixture()];
+		fixtures.extend(reftable_fixture());
+		for dir in fixtures {
+			let root = dir.path();
+			fs::write(root.join("gone.txt"), "gone\n").expect("write");
+			git(root, &["add", "."]);
+			git(root, &["commit", "-qm", "files"]);
+			fs::write(root.join("announced.txt"), "x\n".repeat(1024)).expect("write");
+			git(root, &["add", "-N", "announced.txt"]);
+			fs::write(root.join("staged.txt"), "one\n").expect("write");
+			git(root, &["add", "staged.txt"]);
+			fs::write(root.join("staged.txt"), "x\n".repeat(1024)).expect("edit");
+			fs::remove_file(root.join("gone.txt")).expect("delete");
+			let repo = GitRepo::require(root).expect("discover");
+			let reftable = repo.is_reftable();
+			let patch = repo
+				.diff_text(&DiffOptions {
+					base: Some("HEAD".into()),
+					max_bytes: Some(1024),
+					max_input_bytes: Some(1024),
+					skip_large_files: true,
+					..DiffOptions::default()
+				})
+				.unwrap_or_else(|err| panic!("reftable {reftable}: {err}"));
+			for name in ["announced.txt", "staged.txt"] {
+				assert!(
+					patch.contains(&format!("File {name} exceeds input diff limit (1024 B); skipped")),
+					"reftable {reftable}: {patch}"
+				);
+			}
+			assert!(patch.contains("-gone"), "reftable {reftable}: {patch}");
+		}
+	}
+
+	// Regression: the notice for a skipped file did not say that the file is new
+	// or gone, so it read as a change of a file that both sides have.
+	#[test]
+	fn large_file_skip_says_which_files_are_new_or_deleted() {
+		let mut fixtures = vec![fixture()];
+		fixtures.extend(reftable_fixture());
+		for dir in fixtures {
+			let root = dir.path();
+			for name in ["changed", "gone", "removed"] {
+				fs::write(root.join(name), format!("{name}\n").repeat(1024)).expect("write");
+			}
+			git(root, &["add", "."]);
+			git(root, &["commit", "-qm", "files"]);
+			fs::write(root.join("changed"), "x\n".repeat(1024)).expect("edit");
+			fs::write(root.join("fresh"), "y\n".repeat(1024)).expect("write");
+			fs::remove_file(root.join("gone")).expect("delete");
+			git(root, &["rm", "-q", "removed"]);
+			git(root, &["add", "fresh"]);
+			let repo = GitRepo::require(root).expect("discover");
+			let reftable = repo.is_reftable();
+			let check = |base: &str, head: Option<&str>| {
+				let patch = repo
+					.diff_text(&DiffOptions {
+						base: Some(base.into()),
+						head: head.map(Into::into),
+						max_input_bytes: Some(1024),
+						skip_large_files: true,
+						..DiffOptions::default()
+					})
+					.expect("diff");
+				for (name, line) in [
+					("changed", ""),
+					("fresh", "new file mode 100644\n"),
+					("gone", "deleted file mode 100644\n"),
+					("removed", "deleted file mode 100644\n"),
+				] {
+					let section = format!(
+						"diff --git a/{name} b/{name}\n{line}File {name} exceeds input diff limit (1024 \
+						 B); skipped\n"
+					);
+					assert!(patch.contains(&section), "reftable {reftable}, {name}: {patch}");
+				}
+			};
+			check("HEAD", None);
+			git(root, &["commit", "-qam", "change them"]);
+			check("HEAD~1", Some("HEAD"));
+		}
+	}
+
+	// Regression: leaving out a skipped file also left out the folder that took
+	// its place.
+	#[test]
+	fn large_file_skip_keeps_the_folder_that_replaced_the_file() {
+		let mut fixtures = vec![fixture()];
+		fixtures.extend(reftable_fixture());
+		for dir in fixtures {
+			let root = dir.path();
+			// The third name is a glob itself.
+			let names = ["deploy", "\u{65e5}", "[d]?*"];
+			for name in names {
+				fs::write(root.join(name), format!("{name}\n").repeat(1024)).expect("write");
+			}
+			// Names that a glob for one of the others could spell.
+			let others = ["dxy", "\\deploy", "[d]eploy"];
+			for name in others {
+				fs::write(root.join(name), "one\n").expect("write");
+			}
+			git(root, &["add", "."]);
+			git(root, &["commit", "-qm", "files"]);
+			for name in names {
+				fs::remove_file(root.join(name)).expect("delete");
+				fs::create_dir(root.join(name)).expect("create folder");
+				fs::write(root.join(name).join("main"), format!("in {name}\n")).expect("write");
+			}
+			for name in others {
+				fs::write(root.join(name), format!("two {name}\n")).expect("edit");
+			}
+			git(root, &["add", "-A"]);
+			let repo = GitRepo::require(root).expect("discover");
+			let reftable = repo.is_reftable();
+			let check = |base: &str, head: Option<&str>| {
+				let patch = repo
+					.diff_text(&DiffOptions {
+						base: Some(base.into()),
+						head: head.map(Into::into),
+						max_input_bytes: Some(1024),
+						skip_large_files: true,
+						..DiffOptions::default()
+					})
+					.expect("diff");
+				for name in names {
+					let notice = format!("File {name} exceeds input diff limit (1024 B); skipped");
+					assert!(patch.contains(&notice), "reftable {reftable}, {name}: {patch}");
+					assert!(
+						!patch.contains(&format!("\n-{name}")),
+						"reftable {reftable}, {name}: {patch}"
+					);
+					let added = format!("\n+in {name}\n");
+					assert!(patch.contains(&added), "reftable {reftable}, {name}: {patch}");
+				}
+				for name in others {
+					let edited = format!("\n+two {name}\n");
+					assert!(patch.contains(&edited), "reftable {reftable}, {name}: {patch}");
+				}
+			};
+			check("HEAD", None);
+			git(root, &["commit", "-qm", "folders"]);
+			check("HEAD~1", Some("HEAD"));
+		}
+	}
+
+	#[test]
+	fn files_are_globs_unless_the_caller_wants_them_literal() {
+		let dir = fixture();
+		let root = dir.path();
+		for name in ["k.txt", "[k].txt"] {
+			fs::write(root.join(name), "one\n").expect("write");
+		}
+		git(root, &["add", "."]);
+		git(root, &["commit", "-qm", "files"]);
+		for name in ["k.txt", "[k].txt"] {
+			fs::write(root.join(name), "two\n").expect("edit");
+		}
+		let repo = GitRepo::require(root).expect("discover");
+		let changed = |file: &str, literal_paths| {
+			repo
+				.changed_files(&DiffOptions {
+					files: vec![file.into()],
+					literal_paths,
+					..DiffOptions::default()
+				})
+				.expect("changed files")
+		};
+		assert_eq!(changed("*k*.txt", false), ["[k].txt", "k.txt"]);
+		assert!(changed("*k*.txt", true).is_empty());
+		assert_eq!(changed("[k].txt", true), ["[k].txt"]);
+	}
+
+	// Regression: with `diff.renames=copies` a copy failed the diff of the index
+	// or was left out of one between trees, and a file that was only renamed was
+	// missing from a diff with the worktree.
+	#[test]
+	fn fixed_renames_ignore_the_config() {
+		let mut fixtures = vec![fixture()];
+		fixtures.extend(reftable_fixture());
+		for dir in fixtures {
+			let root = dir.path();
+			let text = "one\ntwo\nthree\nfour\nfive\nsix\n";
+			for name in ["copied", "moved"] {
+				fs::write(root.join(name), format!("{name}\n{text}")).expect("write");
+			}
+			fs::write(root.join("empty"), "").expect("write");
+			fs::write(root.join("large"), "large\n".repeat(1024)).expect("write");
+			git(root, &["add", "."]);
+			git(root, &["commit", "-qm", "files"]);
+			fs::copy(root.join("copied"), root.join("copy")).expect("copy");
+			fs::write(root.join("copied"), format!("copied\n{text}seven\n")).expect("edit");
+			for (from, to) in [("moved", "new"), ("empty", "still-empty"), ("large", "still-large")] {
+				git(root, &["mv", from, to]);
+			}
+			git(root, &["add", "."]);
+			let repo = GitRepo::require(root).expect("discover");
+			let check = |base: Option<&str>, head: Option<&str>| {
+				for value in ["false", "true", "copies"] {
+					git(root, &["config", "diff.renames", value]);
+					git(root, &["config", "status.renames", value]);
+					let options = DiffOptions {
+						base: base.map(str::to_owned),
+						head: head.map(str::to_owned),
+						cached: base.is_none(),
+						fixed_renames: true,
+						max_input_bytes: Some(1024),
+						skip_large_files: true,
+						..DiffOptions::default()
+					};
+					let about = format!("{value}, {base:?}, reftable {}", repo.is_reftable());
+					assert_eq!(
+						repo.changed_files(&options).expect("changed files"),
+						["copied", "copy", "new", "still-empty", "still-large"],
+						"{about}"
+					);
+					let patch = repo.diff_text(&options).expect("diff");
+					for (from, to) in
+						[("moved", "new"), ("empty", "still-empty"), ("large", "still-large")]
+					{
+						assert!(
+							patch.contains(&format!("rename from {from}\nrename to {to}\n")),
+							"{about}: {patch}"
+						);
+					}
+					assert!(
+						!patch.contains("skipped") && !patch.contains("copy from"),
+						"{about}: {patch}"
+					);
+				}
+			};
+			check(None, None);
+			check(Some("HEAD"), None);
+			let options =
+				crate::StatusOptions { fixed_renames: true, ..crate::StatusOptions::default() };
+			let status = "M  copied\nA  copy\nR  moved -> new\nR  empty -> still-empty\nR  large -> \
+			              still-large\n";
+			assert_eq!(repo.status_porcelain(&options).expect("status"), status);
+			if !repo.is_reftable() {
+				assert_eq!(repo.status_porcelain_gix(&options).expect("status"), status);
+			}
+			git(root, &["commit", "-qm", "change"]);
+			check(Some("HEAD^"), Some("HEAD"));
+		}
+	}
+
+	// Regression: a folder in place of a deleted file failed the whole diff, as
+	// the file was looked for on disk.
+	#[test]
+	fn worktree_diff_covers_a_file_replaced_by_a_folder() {
+		let dir = fixture();
+		let root = dir.path();
+		for name in ["deploy", "notes"] {
+			fs::write(root.join(name), "one\n").expect("write");
+		}
+		git(root, &["add", "."]);
+		git(root, &["commit", "-qm", "files"]);
+		git(root, &["rm", "-q", "deploy"]);
+		fs::create_dir(root.join("deploy")).expect("folder");
+		fs::write(root.join("deploy/main"), "other\n").expect("write");
+		git(root, &["add", "."]);
+		fs::write(root.join("notes"), "two\n").expect("edit");
+		let repo = GitRepo::require(root).expect("discover");
+		let patch = repo
+			.diff_text(&DiffOptions { base: Some("HEAD".into()), ..DiffOptions::default() })
+			.expect("diff");
+		for line in ["-one", "+other", "+two"] {
+			assert!(patch.contains(line), "{patch}");
+		}
+	}
+
+	#[test]
+	fn reftable_patch_leaves_the_index_alone_and_out_what_was_only_touched() {
+		let Some(dir) = reftable_fixture() else {
+			return;
+		};
+		let root = dir.path();
+		for name in ["touched", "undone", "changed"] {
+			fs::write(root.join(name), "one\n".repeat(1024)).expect("write");
+		}
+		git(root, &["add", "."]);
+		git(root, &["commit", "-qm", "files"]);
+		fs::write(root.join("undone"), "two\n".repeat(1024)).expect("edit");
+		git(root, &["add", "undone"]);
+		fs::write(root.join("undone"), "one\n".repeat(1024)).expect("undo");
+		fs::write(root.join("changed"), "two\n".repeat(1024)).expect("edit");
+		let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+		fs::File::options()
+			.write(true)
+			.open(root.join("touched"))
+			.expect("open")
+			.set_modified(later)
+			.expect("touch");
+		let index = fs::read(root.join(".git/index")).expect("index");
+		let repo = GitRepo::require(root).expect("discover");
+		for max_input_bytes in [1024, 1024 * 1024] {
+			let patch = repo
+				.diff_text(&DiffOptions {
+					base: Some("HEAD".into()),
+					max_input_bytes: Some(max_input_bytes),
+					skip_large_files: true,
+					..DiffOptions::default()
+				})
+				.expect("diff");
+			assert!(patch.contains("changed"), "{patch}");
+			assert!(!patch.contains("touched") && !patch.contains("undone"), "{patch}");
+		}
+		assert!(fs::read(root.join(".git/index")).expect("index") == index, "index was rewritten");
+	}
+
 	#[test]
 	fn reftable_unborn_diff_and_limits_never_return_partial_patches() {
 		let Some(dir) = reftable_fixture() else {
@@ -2118,10 +2782,11 @@ mod tests {
 			.map(|line| {
 				let mut fields = line.split('\t');
 				NumstatEntry {
-					added:   fields.next().and_then(|value| value.parse().ok()),
-					removed: fields.next().and_then(|value| value.parse().ok()),
-					path:    fields.next().unwrap_or_default().to_owned(),
-					skipped: false,
+					added:    fields.next().and_then(|value| value.parse().ok()),
+					removed:  fields.next().and_then(|value| value.parse().ok()),
+					path:     fields.next().unwrap_or_default().to_owned(),
+					old_path: None,
+					skipped:  false,
 				}
 			})
 			.collect::<Vec<_>>();
@@ -2262,11 +2927,68 @@ mod tests {
 			git(dir.path(), &["diff", "--no-ext-diff", "--cached", "-M"])
 		);
 		assert_eq!(repo.numstat(&options).expect("numstat"), vec![NumstatEntry {
-			path:    "moved".to_owned(),
-			added:   Some(0),
-			removed: Some(0),
-			skipped: false,
+			path:     "moved".to_owned(),
+			old_path: Some("module".to_owned()),
+			added:    Some(0),
+			removed:  Some(0),
+			skipped:  false,
 		}]);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn gitlink_in_place_of_a_file_or_link_matches_git() {
+		let dir = fixture();
+		let root = dir.path();
+		std::os::unix::fs::symlink("target", root.join("link")).expect("symlink");
+		fs::write(root.join("binary"), b"a\0b").expect("write");
+		git(root, &["add", "."]);
+		git(root, &["commit", "-qm", "link"]);
+		let head = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+		let names = ["file.txt", "link", "binary"];
+		for name in names {
+			fs::remove_file(root.join(name)).expect("remove");
+			git(root, &["init", "-q", name]);
+			git(root, &["update-index", "--add", "--cacheinfo", &format!("160000,{head},{name}")]);
+		}
+		fs::write(root.join("delete.txt"), "edited\n").expect("write");
+		let repo = GitRepo::require(root).expect("discover");
+		let cached = DiffOptions { cached: true, ..DiffOptions::default() };
+		assert_eq!(
+			repo.diff_text(&cached).expect("staged"),
+			git(root, &["diff", "--no-ext-diff", "--cached"])
+		);
+		let worktree = DiffOptions { base: Some("HEAD".into()), ..DiffOptions::default() };
+		let patch = repo.diff_text(&worktree).expect("worktree");
+		for line in ["-seven", "+edited", &format!("+Subproject commit {head}")] {
+			assert!(patch.contains(line), "{patch}");
+		}
+		let counts = repo.numstat(&cached).expect("numstat");
+		let counts = counts
+			.iter()
+			.map(|entry| (entry.path.as_str(), entry.added, entry.removed))
+			.collect::<Vec<_>>();
+		assert_eq!(counts, [
+			("binary", None, None),
+			("file.txt", Some(1), Some(7)),
+			("link", Some(1), Some(1))
+		]);
+
+		// And back: the submodules are files again, on disk and then in a commit.
+		git(root, &["commit", "-qm", "submodules"]);
+		for name in names {
+			fs::remove_dir_all(root.join(name)).expect("remove");
+			fs::write(root.join(name), "file\n").expect("write");
+		}
+		assert_eq!(
+			repo.diff_text(&worktree).expect("replaced on disk"),
+			git(root, &["diff", "--no-ext-diff", "HEAD"])
+		);
+		git(root, &["commit", "-qam", "files"]);
+		assert_eq!(
+			repo.diff_tree("HEAD^", "HEAD", false).expect("committed"),
+			git(root, &["diff-tree", "-r", "-p", "HEAD^", "HEAD"])
+		);
 	}
 
 	#[test]
@@ -2492,16 +3214,18 @@ mod tests {
 		let stats_options = DiffOptions { max_bytes: Some(1), ..skip_oversized };
 		assert_eq!(repo.numstat(&stats_options).expect("numstat"), vec![
 			NumstatEntry {
-				path:    "big.txt".to_owned(),
-				added:   None,
-				removed: None,
-				skipped: true,
+				path:     "big.txt".to_owned(),
+				old_path: None,
+				added:    None,
+				removed:  None,
+				skipped:  true,
 			},
 			NumstatEntry {
-				path:    "small.txt".to_owned(),
-				added:   Some(1),
-				removed: Some(0),
-				skipped: false,
+				path:     "small.txt".to_owned(),
+				old_path: None,
+				added:    Some(1),
+				removed:  Some(0),
+				skipped:  false,
 			},
 		]);
 	}
@@ -2785,28 +3509,32 @@ mod tests {
 		);
 		assert_eq!(parse_numstat_z(input), vec![
 			NumstatEntry {
-				path:    "src/main.rs".to_owned(),
-				added:   Some(10),
-				removed: Some(2),
-				skipped: false,
+				path:     "src/main.rs".to_owned(),
+				old_path: None,
+				added:    Some(10),
+				removed:  Some(2),
+				skipped:  false,
 			},
 			NumstatEntry {
-				path:    "assets/logo.png".to_owned(),
-				added:   None,
-				removed: None,
-				skipped: false,
+				path:     "assets/logo.png".to_owned(),
+				old_path: None,
+				added:    None,
+				removed:  None,
+				skipped:  false,
 			},
 			NumstatEntry {
-				path:    "new/name.rs".to_owned(),
-				added:   Some(5),
-				removed: Some(3),
-				skipped: false,
+				path:     "new/name.rs".to_owned(),
+				old_path: Some("old/name.rs".to_owned()),
+				added:    Some(5),
+				removed:  Some(3),
+				skipped:  false,
 			},
 			NumstatEntry {
-				path:    "dir/with\ttab.txt".to_owned(),
-				added:   Some(1),
-				removed: Some(0),
-				skipped: false,
+				path:     "dir/with\ttab.txt".to_owned(),
+				old_path: None,
+				added:    Some(1),
+				removed:  Some(0),
+				skipped:  false,
 			},
 		]);
 	}

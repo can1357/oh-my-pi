@@ -2178,6 +2178,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"status.model": () => this.showModelSelector({ temporaryOnly: true }),
 				"status.context": () => void this.handleContextCommand(),
 				"status.git": () => this.showGitUi(),
+				"changes.open": () => this.showSessionChanges(),
 				"status.cost": showUsage,
 				"status.usage": showUsage,
 				"status.cache": () => void this.handleSessionCommand(),
@@ -2187,6 +2188,11 @@ export class InteractiveMode implements InteractiveModeContext {
 				"thinking.set": value => this.#inputController.setThinkingFromComposer(value),
 				"session.move": dir => void this.handleMoveCommand(dir),
 				"dictation.toggle": () => void this.#toggleComposerDictation(),
+			},
+			changes: () => {
+				// Joining or leaving a collab room updates the facts.
+				this.statusLine.facts();
+				return this.sessionChangesFile() !== undefined;
 			},
 			rate: () => (showRate() ? this.statusLine.composerRate() : undefined),
 			providerIcon: showProviderIcon,
@@ -8144,6 +8150,15 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showGitUi(revision?: string): void {
 		void this.#selectorController.showGitTui(revision);
+	}
+
+	showSessionChanges(): void {
+		void this.#selectorController.showSessionChanges();
+	}
+
+	sessionChangesFile(): string | undefined {
+		// A collab guest holds a replica: the records are on the host's machine.
+		return this.collabGuest ? undefined : this.sessionManager.getSessionFile();
 	}
 
 	showModelSelector(options?: { temporaryOnly?: boolean }): void {

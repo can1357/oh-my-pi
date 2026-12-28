@@ -519,6 +519,21 @@ describe("GitProtocolHandler", () => {
 		expect(byGrep.content).not.toContain("Update README on main");
 	});
 
+	it("takes ?path= of git://diff and git://commit as a pathspec, as git://status does", async () => {
+		for (const name of ["a.ts", "b.md"]) await Bun.write(path.join(repoDir, "globs", name), "one\n");
+		git(repoDir, "add", "globs");
+		git(repoDir, "commit", "-m", "globs");
+		const commit = await resolve("git://commit/HEAD?path=globs/*.ts");
+		expect(commit.content).toContain("globs/a.ts");
+		expect(commit.content).not.toContain("globs/b.md");
+		for (const name of ["a.ts", "b.md"]) await Bun.write(path.join(repoDir, "globs", name), "two\n");
+		for (const url of ["git://diff?path=globs/*.ts", "git://status?path=globs/*.ts"]) {
+			const { content } = await resolve(url);
+			expect(content).toContain("globs/a.ts");
+			expect(content).not.toContain("globs/b.md");
+		}
+	});
+
 	it("resolves git://diff two-dot, three-dot, ?stat=1, ?path=, and commit ?stat=1/?path=", async () => {
 		await Bun.write(path.join(repoDir, "other.txt"), "other\n");
 		git(repoDir, "add", "other.txt");

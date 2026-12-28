@@ -261,6 +261,7 @@ export const shellReservedCommandNames = (...args) => callWasmExport("shellReser
 export const sliceWithWidth = (...args) => callWasmExport("sliceWithWidth", args);
 export const spawnBreakaway = (...args) => callWasmExport("spawnBreakaway", args);
 export const spawnRaw = (...args) => callWasmExport("spawnRaw", args);
+export const sshDirectories = (...args) => callWasmExport("sshDirectories", args);
 export const startConsoleInputReader = (...args) => callWasmExport("startConsoleInputReader", args);
 export const structuredPatchHunks = (...args) => callWasmExport("structuredPatchHunks", args);
 export const summarizeCode = (...args) => callWasmExport("summarizeCode", args);

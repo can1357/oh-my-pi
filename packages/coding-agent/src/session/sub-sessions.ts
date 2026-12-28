@@ -55,6 +55,8 @@ export interface SubSessionScope {
 	includeAdvisors?: boolean;
 	/** Include gc-compressed transcripts for read-only exports. */
 	includeCompressed?: boolean;
+	/** Receives a folder that cannot be listed, which is then skipped; without it the listing fails. */
+	onUnlistable?: (dir: string, error: unknown) => void;
 	storage?: SessionStorage;
 }
 
@@ -183,7 +185,9 @@ async function listSubSessionDir(
 		dirents = await fs.promises.readdir(dir, { withFileTypes: true });
 	} catch (err) {
 		if (isEnoent(err) || (err as NodeJS.ErrnoException).code === "ENOTDIR") return;
-		throw err;
+		if (!scope.onUnlistable) throw err;
+		scope.onUnlistable(dir, err);
+		return;
 	}
 	const fileNames = new Set<string>();
 	const childDirectories = new Set<string>();

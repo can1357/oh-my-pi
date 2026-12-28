@@ -278,6 +278,9 @@ const fn require_jj_diff_options(options: &DiffOptions) -> Result<()> {
 	if options.base.is_some() || options.head.is_some() {
 		return Err(Error::Unsupported { operation: "revDiff", backend: VcsKind::Jj });
 	}
+	if !options.exclude.is_empty() {
+		return Err(Error::Unsupported { operation: "excludeDiff", backend: VcsKind::Jj });
+	}
 	Ok(())
 }
 

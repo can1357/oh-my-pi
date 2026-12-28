@@ -20,6 +20,7 @@ import { loadWatchdogConfigFile, resolveAdvisorConfigEditPath, saveWatchdogConfi
 import { reset as resetCapabilities } from "../../capability";
 import type { AdvisorConfigScope } from "../../advisor/advisor-config-types";
 import { showGitOverlay } from "../../cli/git-tui";
+import { presentSessionChanges } from "../../cli/session-changes-tui";
 import { formatLoginIdentity, loginFollowUps } from "../../cli/oauth-terminal";
 import {
 	acquireModelRoleMutation,
@@ -188,6 +189,7 @@ import { cfgAdvisorSyncBacklog } from "../../advisor/settings";
 import { cfgBranchSummaryEnabled } from "../../session/context-settings";
 import { cfgCycleOrder, cfgDisabledProviders } from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
+import { openSessionChanges } from "../../session/session-changes/types";
 import { cfgTreeFilterMode } from "../settings";
 import { cfgTaskAgentModelOverrides } from "../../task/settings";
 import { previewTheme } from "../../ui/theme/service";
@@ -844,6 +846,27 @@ export class SelectorController {
 	 * diff viewer, staging sidebar, and commit composer. Resolves focus back
 	 * to the editor when the user closes it.
 	 */
+	#changesOpen = false;
+
+	/** The `/changes` view; one at a time, also when asked again from Tern's button. */
+	async showSessionChanges(): Promise<void> {
+		if (this.#changesOpen) return;
+		const sessionFile = this.ctx.sessionChangesFile();
+		if (sessionFile === undefined) {
+			this.ctx.showStatus("This session is not saved, so its changes are not recorded");
+			return;
+		}
+		this.#changesOpen = true;
+		try {
+			await presentSessionChanges(this.ctx.shell, openSessionChanges(sessionFile));
+		} catch (error) {
+			this.ctx.showStatus(error instanceof Error ? error.message : String(error));
+		} finally {
+			this.#changesOpen = false;
+		}
+		this.focusActiveEditorArea();
+	}
+
 	async showGitTui(revision?: string): Promise<void> {
 		try {
 			await showGitOverlay(this.ctx.shell, {

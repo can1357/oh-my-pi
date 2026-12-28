@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `TspColProps.changes`: on the composer's container it says that a `changes.open` action opens a view of everything the session changed
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

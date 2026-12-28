@@ -8,15 +8,17 @@
  * `omp.app.git` look. Mount it full size (`<overlay size="full">`), with
  * {@link GitHelpOverlay} above it for the `?` sheet.
  */
-import { type JSXNode, nativeRendering, type PasteEvent, type UiNode } from "@oh-my-pi/pi-tui";
+import { type JSXNode, type KeyEvent, nativeRendering, type PasteEvent, type UiNode } from "@oh-my-pi/pi-tui";
 import type { AssetFileContents, FileAssetSide, MediaRef } from "../../../cli/git-tui/model/state";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatTooltipKey } from "../../keys/hints";
-import "../../styles/apps/git/app";
+import { gitKeyHints, type ReviewLook } from "../../styles/apps/git/app";
 import { assetTitle } from "../../styles/apps/git/diff-pane";
-import { type GitAppModel, NARROW_COLS } from "./app-model";
+import { paintSidebar } from "../../styles/apps/git/sidebar";
+import type { GitAppModel } from "./app-model";
 import { GitDiffPane } from "./diff-pane";
 import { GitHelp, gitHelpSheet } from "./help";
+import { NARROW_COLS, type ReviewAppModel } from "./review-model";
 import { GitSidebar } from "./sidebar";
 import { ActionButton, IconButton, segmentedVariant } from "../../overlays/panels/common";
 
@@ -27,21 +29,16 @@ const VIEW_TABS = [
 	{ id: "hunk", label: "Hunks" },
 ];
 
-function Bar(props: { readonly app: GitAppModel; readonly narrow: () => boolean }): JSXNode {
+function Bar(props: { readonly app: ReviewAppModel; readonly narrow: () => boolean }): JSXNode {
 	const app = props.app;
 	const where = (): JSXNode => {
 		const file = app.currentFile();
 		if (!file) {
-			return <text spans={[{ s: "muted", t: app.model.branch ?? "detached" }]} role="omp.app.git.path" />;
+			return <text spans={[{ s: "muted", t: app.placeLabel() }]} role="omp.app.git.path" />;
 		}
 		const slash = file.path.lastIndexOf("/");
 		const doc = app.pane.doc;
-		const scope =
-			file.area === "staged"
-				? { text: "Staged", tone: "success" as const }
-				: file.area === "unstaged"
-					? { text: file.kind === "untracked" ? "Untracked" : "Unstaged", tone: "warning" as const }
-					: { text: app.model.headCommit?.shortSha ?? "commit", tone: "accent" as const };
+		const scope = app.scopeChip(file);
 		return [
 			<text
 				spans={[
@@ -113,8 +110,8 @@ function Bar(props: { readonly app: GitAppModel; readonly narrow: () => boolean 
 				/>,
 			);
 		}
-		if (file?.area === "unstaged" || file?.area === "staged") {
-			const verb = file.area === "unstaged" ? "Stage" : "Unstage";
+		const verb = file && app.stageVerb(file);
+		if (file && verb) {
 			out.push(<ActionButton id="stage-file" label={`${verb} file`} title={`${verb} ${file.path}`} keys={["s"]} />);
 		}
 		out.push(
@@ -201,7 +198,7 @@ function MediaColumn(props: {
 }
 
 /** The diff for the view mode, or the loading, empty and media states. */
-function Body(props: { readonly app: GitAppModel; readonly media: () => boolean }): JSXNode {
+function Body(props: { readonly app: ReviewAppModel; readonly media: () => boolean }): JSXNode {
 	const app = props.app;
 	return () => {
 		const pane = app.pane;
@@ -242,30 +239,27 @@ function Body(props: { readonly app: GitAppModel; readonly media: () => boolean 
 		return (
 			<col key="empty" gap="xs" role="omp.app.git.empty">
 				<text spans={[{ s: "strong", t: pane.emptyMessage }]} />
-				<text
-					spans={[
-						{
-							s: "muted",
-							t: app.model.clean ? "The working tree is clean." : "Pick a file on the right to see its changes.",
-						},
-					]}
-				/>
+				<text spans={[{ s: "muted", t: app.emptyHint() }]} />
 			</col>
 		);
 	};
 }
 
-/** Props of {@link GitApp}. */
-export interface GitAppProps {
-	readonly app: GitAppModel;
+/** Props of {@link ReviewApp}. */
+export interface ReviewAppProps {
+	readonly app: ReviewAppModel;
+	/** The sidebar as Tern draws it, and as the terminal does. */
+	readonly sidebar: JSXNode;
+	readonly look: ReviewLook;
 	/** Whether the terminal shows `media` nodes natively (the media compare). */
 	readonly media?: () => boolean;
 	/** A click into a text field asked for the keys. */
 	readonly onFocus?: () => void;
+	readonly onPaste?: (text: string) => boolean;
 }
 
-/** The app (see the module docs). */
-export function GitApp(props: GitAppProps): JSXNode {
+/** A review app: the bar and the diff beside its sidebar. */
+export function ReviewApp(props: ReviewAppProps): JSXNode {
 	const app = props.app;
 	const narrow = (): boolean => app.columns() < NARROW_COLS;
 	const media = props.media ?? (() => false);
@@ -286,18 +280,12 @@ export function GitApp(props: GitAppProps): JSXNode {
 			}}
 			<Body app={app} media={media} />
 		</col>,
-		<GitSidebar
-			model={app.sidebar}
-			nodeKey="side"
-			onInteract={() => app.setFocus("sidebar")}
-			// The app's shortcuts come first: its root routes the keys.
-			onKey={() => false}
-		/>,
+		props.sidebar,
 	];
 	const handlers = {
-		term: { app },
-		onKey: (key: Parameters<GitAppModel["handleKey"]>[0]) => app.handleKey(key),
-		onPaste: (paste: PasteEvent) => app.sidebar.paste(paste.text),
+		term: { app, look: props.look },
+		onKey: (key: KeyEvent) => app.handleKey(key),
+		onPaste: (paste: PasteEvent) => props.onPaste?.(paste.text) ?? false,
 		onFocus: props.onFocus,
 		onAction: (act: string) => {
 			if (app.runAction(act)) return;
@@ -314,6 +302,37 @@ export function GitApp(props: GitAppProps): JSXNode {
 				{children}
 			</row>
 		);
+}
+
+/** Props of {@link GitApp}. */
+export interface GitAppProps extends Pick<ReviewAppProps, "media" | "onFocus"> {
+	readonly app: GitAppModel;
+}
+
+/** The git app (see the module docs). */
+export function GitApp(props: GitAppProps): JSXNode {
+	const app = props.app;
+	return (
+		<ReviewApp
+			app={app}
+			media={props.media}
+			onFocus={props.onFocus}
+			onPaste={text => app.sidebar.paste(text)}
+			look={{
+				hints: theme => gitKeyHints(theme, app.model.clean, app.focus()),
+				sidebar: (theme, width, height) => paintSidebar(theme, app.sidebar.layout(width, height), width),
+			}}
+			sidebar={
+				<GitSidebar
+					model={app.sidebar}
+					nodeKey="side"
+					onInteract={() => app.setFocus("sidebar")}
+					// The app's shortcuts come first: its root routes the keys.
+					onKey={() => false}
+				/>
+			}
+		/>
+	);
 }
 
 /**

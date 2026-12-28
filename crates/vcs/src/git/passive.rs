@@ -37,6 +37,8 @@ pub(crate) struct StatusGuard {
 	/// Whether status must stay out of submodules: their config could not all be
 	/// read, or no one set of overrides fits every checkout.
 	pub ignore_submodules: bool,
+	/// Values for `-c` that switch off every filter driver, the user's too.
+	pub filters_off:       Vec<String>,
 }
 
 /// Driver and setting of a `filter.<driver>.<setting>`.
@@ -79,10 +81,10 @@ impl GitRepo {
 	/// driver whose name cannot be overridden. Status must not run then.
 	pub(super) fn status_guard(&self, deadline: Instant) -> Result<StatusGuard> {
 		let mut walk = Walk { configs: Vec::new(), seen: HashSet::new(), deadline };
-		if walk.add_checkout(self)?
-			&& let Some(overrides) = shared_overrides(&walk.configs)
-		{
-			return Ok(StatusGuard { overrides, ignore_submodules: false });
+		let complete = walk.add_checkout(self)?;
+		let filters_off = filters_off(&walk.configs);
+		if complete && let Some(overrides) = shared_overrides(&walk.configs) {
+			return Ok(StatusGuard { overrides, ignore_submodules: false, filters_off });
 		}
 		let overrides = shared_overrides(&walk.configs[..1]).ok_or_else(|| {
 			Error::backend(
@@ -90,7 +92,7 @@ impl GitRepo {
 				"the repository's config has a filter that cannot be disabled",
 			)
 		})?;
-		Ok(StatusGuard { overrides, ignore_submodules: true })
+		Ok(StatusGuard { overrides, ignore_submodules: true, filters_off })
 	}
 
 	/// [`gix`](Self::gix) without the filter drivers [`StatusGuard`] overrides,
@@ -276,6 +278,21 @@ fn shared_overrides(configs: &[CheckoutConfig]) -> Option<Vec<String>> {
 		out.push(format!("filter.{driver}.{setting}{}", trusted.unwrap_or(off)));
 	}
 	Some(out)
+}
+
+/// `-c` values that switch off every filter driver of `configs`.
+fn filters_off(configs: &[CheckoutConfig]) -> Vec<String> {
+	let drivers: BTreeSet<&str> = configs
+		.iter()
+		.flat_map(|config| config.filters.keys())
+		.map(|(driver, _)| driver.as_str())
+		.collect();
+	drivers
+		.into_iter()
+		.flat_map(|driver| {
+			["clean=", "process=", "required=false"].map(|off| format!("filter.{driver}.{off}"))
+		})
+		.collect()
 }
 
 #[cfg(test)]

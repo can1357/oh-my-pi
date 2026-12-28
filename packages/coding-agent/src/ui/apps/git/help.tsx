@@ -95,6 +95,8 @@ export function gitHelpSheet(native: boolean, columns: Accessor<number>): SheetA
 
 /** Props of {@link GitHelp}. */
 export interface GitHelpProps {
+	/** The shortcuts listed (default: the git app's). */
+	readonly groups?: readonly GitShortcutGroup[];
 	onClose(): void;
 }
 
@@ -103,11 +105,12 @@ const keySpans = (keys: readonly string[]): TspSpan[] => keys.map(key => ({ s: "
 
 /** The shortcuts sheet (see the module docs). */
 export function GitHelp(props: GitHelpProps): JSXNode {
+	const groups = props.groups ?? GIT_SHORTCUTS;
 	return (
 		<col
 			role="omp.app.git.help"
 			gap="lg"
-			term={{ groups: GIT_SHORTCUTS }}
+			term={{ groups }}
 			onAction={act => {
 				if (act === "close") props.onClose();
 			}}
@@ -117,7 +120,7 @@ export function GitHelp(props: GitHelpProps): JSXNode {
 				return true;
 			}}
 		>
-			{GIT_SHORTCUTS.map(group => (
+			{groups.map(group => (
 				<section key={group.title} head={group.title} role="omp.hotkeys.group">
 					<table
 						role="omp.hotkeys.table"

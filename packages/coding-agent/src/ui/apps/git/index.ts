@@ -8,3 +8,5 @@ export * from "./diff-pane-model";
 export * from "./document";
 export * from "./app";
 export * from "./app-model";
+export * from "./present";
+export * from "./review-model";

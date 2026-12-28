@@ -30,6 +30,7 @@ function sessionRoutes() {
 		"status.model": vi.fn(),
 		"status.context": vi.fn(),
 		"status.git": vi.fn(),
+		"changes.open": vi.fn(),
 		"status.cost": vi.fn(),
 		"status.usage": vi.fn(),
 		"status.cache": vi.fn(),

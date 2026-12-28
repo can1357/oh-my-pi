@@ -45,6 +45,7 @@ import sshDoc from "../prompts/internal-urls/ssh.md" with { type: "text" };
 import sshReferenceDoc from "../prompts/internal-urls/ssh-reference.md" with { type: "text" };
 import { decodeUtf8Text } from "../tools/read-format";
 import { contentTypeForPath, formatDirectoryListing } from "./filesystem-resource";
+import { parseInternalUrl } from "./parse";
 import { posixCksum, RemoteEditConflictError, RemoteEditMissingError } from "./remote-edit";
 import type {
 	InternalResource,
@@ -333,6 +334,21 @@ async function resolveDestination(url: InternalUrl, cwd?: string): Promise<SSHCo
 	}
 	// Opaque OpenSSH destination (plain ~/.ssh/config alias, or any resolvable host).
 	return { name: rawAuthority, host: isIpv6Literal ? sshHost : rawAuthority };
+}
+
+/** Destination (`[user@]host[:port]`) and path (absolute, or `~/…`) `url` spells; contacts no host. */
+export function sshUrlLocation(url: InternalUrl): { host: string; path: string } {
+	const { homeRelative, decoded } = parseRemotePath(url);
+	return { host: url.rawHost, path: homeRelative ? `~${decoded.slice(2)}` : decoded };
+}
+
+/** Connection for a plain `[user@]host[:port]` destination, resolved as `ssh://` URLs are; contacts no host. */
+export function resolveSshDestination(
+	destination: string,
+	cwd: string | undefined,
+	scope: ScopeLike | undefined,
+): Promise<SSHConnectionTarget> {
+	return resolveTarget(parseInternalUrl(`ssh://${destination}/`), cwd, scope);
 }
 
 /** {@link resolveDestination} plus the caller's `ssh.multiplexing` opt-out (#17532). */

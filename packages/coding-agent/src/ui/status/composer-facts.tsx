@@ -79,12 +79,14 @@ const PINNED_PRIORITY = 1000;
 
 /**
  * Controls on the native composer bar. The effort menu also supplies a level with `thinking.set`,
- * and Tern's folder chip the directory it picked with `session.move`.
+ * and Tern's folder chip the directory it picked with `session.move`. Tern's own button for the
+ * session's changes sends `changes.open`.
  */
 const COMPOSER_BAR_ACTIONS = [
 	"status.model",
 	"status.context",
 	"status.git",
+	"changes.open",
 	"status.cost",
 	"status.usage",
 	"status.cache",

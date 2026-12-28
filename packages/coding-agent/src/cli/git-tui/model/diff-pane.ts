@@ -56,6 +56,8 @@ export interface DiffDocument {
 	readonly newEndsNewline: boolean;
 	/** Index into {@link rows} for each 1-based new-file line number. */
 	readonly rowIndexByNewLine: readonly number[];
+	/** See {@link DiffBuildOptions.recorded}. */
+	readonly recorded?: string;
 }
 
 /**
@@ -76,6 +78,11 @@ export interface DiffBuildOptions {
 	whitespace?: WhitespaceMode;
 	/** Exact runs/hunks already computed by the native streaming differ. */
 	streamResult?: DiffStreamResult;
+	/**
+	 * The texts hold only recorded pieces of the file, and this is their unified diff: rows then carry no
+	 * line numbers, as their place in the file is not known from the texts.
+	 */
+	recorded?: string;
 }
 
 function filePatchHeader(filePath: string): string {

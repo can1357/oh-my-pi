@@ -9,16 +9,24 @@
  * through its role widget.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
+import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { defineRolePainter, type PaintContext, type PaintImages } from "@oh-my-pi/pi-tui/term/paint";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, spaces, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { type ChromeHit, type GitAppModel, type GitFocus, gitLayout } from "../../../apps/git/app-model";
+import { type ChromeHit, type GitFocus, gitLayout, type ReviewAppModel } from "../../../apps/git/review-model";
 import type { ViewMode } from "../../../apps/git/diff-pane-model";
 import { keyLabel } from "../../../keys/hints";
 import { pill, softPill, tintChip } from "./colors";
 import { paintDiffPane } from "./diff-pane";
-import { paintSidebar } from "./sidebar";
+
+/** What an app adds to the shared look. */
+export interface ReviewLook {
+	/** Key hints for the pane with the keyboard, centered in the header. */
+	hints(theme: Theme): string;
+	/** The sidebar's rows at a size. */
+	sidebar(theme: Theme, width: number, height: number): string[];
+}
 
 type Glyph = "close" | "hunk" | "inline" | "split" | "file" | "ws" | "wrap" | "up" | "down";
 
@@ -61,6 +69,15 @@ export function gitKeyHints(theme: Theme, clean: boolean, focus: GitFocus): stri
 		: `${key("up", "down")} move · ${key("left", "right")} fold${edit} · ${key("enter")} open · ${key("alt+down", "alt+up")} hunk${commit} · ${key("t")} tree · ${key("?")} keys · ${key("q")} quit`;
 }
 
+/** Key hints of the `/changes` header for a pane. */
+export function changesKeyHints(theme: Theme, focus: GitFocus): string {
+	const key = (...keys: string[]): string => keys.map(name => keyLabel(theme, name)).join("/");
+	const common = `${key("f")} worker · ${key("s")} scope · ${key("?")} keys · ${key("q")} quit`;
+	return focus === "diff"
+		? `${key("alt+down", "alt+up")} hunk · ${key("]", "[")} file · ${key("v")} view · ${common}`
+		: `${key("up", "down")} move · ${key("left", "right")} fold · ${key("enter")} open · ${common}`;
+}
+
 /** One chrome row being built: text plus the clickable ranges in it. */
 class ChromeRow {
 	text = "";
@@ -86,7 +103,8 @@ class ChromeRow {
 }
 
 function header(
-	app: GitAppModel,
+	app: ReviewAppModel,
+	look: ReviewLook,
 	theme: Theme,
 	width: number,
 	glyphs: Record<Glyph, string>,
@@ -106,14 +124,15 @@ function header(
 	const kind =
 		asset && (asset.old.kind === "image" || asset.new.kind === "image") ? "Media" : asset ? "Binary" : "UTF-8";
 	right.add(theme.fg("dim", kind)).add("  ");
-	if (file?.area === "unstaged") right.button(pill(theme, " Stage File ", theme.hex("toolDiffAdded")), "stage-file");
-	else if (file?.area === "staged") right.button(pill(theme, " Unstage File ", theme.hex("warning")), "stage-file");
+	const verb = file && app.stageVerb(file);
+	if (verb) {
+		const fill = theme.hex(verb === "Stage" ? "toolDiffAdded" : "warning");
+		right.button(pill(theme, ` ${verb} File `, fill), "stage-file");
+	}
 	right.add(" ").button(softPill(theme, ` ${glyphs.close} `, false), "close");
 
 	const status = app.visibleStatus();
-	const middle = status
-		? theme.fg(status.tone, status.text)
-		: theme.fg("dim", gitKeyHints(theme, app.model.clean, app.focus()));
+	const middle = status ? theme.fg(status.tone, status.text) : theme.fg("dim", look.hints(theme));
 	const free = width - left.width - right.width - 1;
 	const shown =
 		free > visibleWidth(middle) + 4 ? middle : truncate(middle, Math.max(0, free - 4), theme.symbols.ellipsis);
@@ -131,7 +150,7 @@ function header(
 }
 
 function toolbar(
-	app: GitAppModel,
+	app: ReviewAppModel,
 	theme: Theme,
 	width: number,
 	centerWidth: number,
@@ -139,14 +158,9 @@ function toolbar(
 ): { text: string; hits: ChromeHit[] } {
 	const file = app.currentFile();
 	const row = new ChromeRow().add(" ");
+	const scope = file && app.scopeChip(file);
 	row.add(
-		file?.area === "staged"
-			? tintChip(theme, " Staged ", theme.hex("success"))
-			: file?.area === "unstaged"
-				? tintChip(theme, file.kind === "untracked" ? " Untracked " : " Unstaged ", theme.hex("warning"))
-				: file
-					? tintChip(theme, ` ${app.model.headCommit?.shortSha ?? "commit"} `, theme.hex("accent"))
-					: theme.fg("dim", ` ${app.model.branch ?? "detached"} `),
+		scope ? tintChip(theme, ` ${scope.text} `, theme.hex(scope.tone)) : theme.fg("dim", ` ${app.placeLabel()} `),
 	);
 	const segments: [string, ViewMode][] = [
 		[` ${glyphs.file} `, "file"],
@@ -177,8 +191,9 @@ function toolbar(
 }
 
 /** The app's rows at a size (records the layout and chrome buttons for the pointer). */
-export function paintGitApp(
-	app: GitAppModel,
+export function paintReviewApp(
+	app: ReviewAppModel,
+	look: ReviewLook,
 	theme: Theme,
 	width: number,
 	height: number,
@@ -186,15 +201,11 @@ export function paintGitApp(
 ): string[] {
 	const layout = gitLayout(width, height);
 	const glyphs = theme.symbols.preset === "nerd" ? NERD_GLYPHS : UNICODE_GLYPHS;
-	const top = header(app, theme, width, glyphs);
+	const top = header(app, look, theme, width, glyphs);
 	const tools = toolbar(app, theme, width, layout.centerWidth, glyphs);
 	app.recordChrome(layout, top.hits, tools.hits);
 	const left = paintDiffPane(app.pane, theme, layout.centerWidth, layout.contentHeight, images);
-	const right = paintSidebar(
-		theme,
-		app.sidebar.layout(layout.sidebarWidth, layout.contentHeight),
-		layout.sidebarWidth,
-	);
+	const right = look.sidebar(theme, layout.sidebarWidth, layout.contentHeight);
 	const divider = app.focus() === "sidebar" ? theme.fg("accent", "│") : theme.fg("borderMuted", "│");
 	const rows = [top.text, tools.text];
 	for (let i = 0; i < layout.contentHeight; i++) {
@@ -204,19 +215,20 @@ export function paintGitApp(
 	return rows;
 }
 
-const appOf = (node: UiNode): GitAppModel | undefined => (node.props() as { term?: { app?: GitAppModel } }).term?.app;
+type ReviewTerm = { app: ReviewAppModel; look: ReviewLook };
+const termOf = (node: UiNode): ReviewTerm | undefined => (node.props() as { term?: ReviewTerm }).term;
 
 function paint(node: UiNode, cx: PaintContext) {
-	const app = appOf(node);
-	if (!app) return { rows: [] };
+	const term = termOf(node);
+	if (!term) return { rows: [] };
 	const height = Math.max(10, cx.height ?? 30);
-	const rows = paintGitApp(app, cx.theme, cx.width, height, cx.images);
+	const rows = paintReviewApp(term.app, term.look, cx.theme, cx.width, height, cx.images);
 	return { rows, hits: [{ row: 0, col: 0, width: cx.width, height: rows.length, node }] };
 }
 
 const widget = {
-	mouse(node: UiNode, mouse: Parameters<GitAppModel["handleMouse"]>[0], at: { row: number; col: number }) {
-		return appOf(node)?.handleMouse({ ...mouse, row: at.row, col: at.col }) ?? false;
+	mouse(node: UiNode, mouse: MouseEvent, at: { row: number; col: number }) {
+		return termOf(node)?.app.handleMouse({ ...mouse, row: at.row, col: at.col }) ?? false;
 	},
 };
 

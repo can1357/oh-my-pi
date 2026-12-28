@@ -6115,6 +6115,25 @@ export interface SpellingRange {
 }
 
 /**
+ * Every directory a bash command worked in over `ssh`, read from its syntax
+ * without evaluating anything.
+ */
+export declare function sshDirectories(command: string): Array<SshDirectory>
+
+/** A directory a shell command worked in on an SSH host. */
+export interface SshDirectory {
+  /**
+   * SSH destination (`host`, `user@host`, `user@host:port`) as the command
+   * spells it.
+   */
+  host: string
+  /** Absolute, or `~` / `~/...` for the account's home. */
+  dir: string
+  /** A Git command that needs a repository ran here. */
+  git: boolean
+}
+
+/**
  * Start reading the stdin console's input in batches, `callback` hearing each.
  *
  * Call after `enableConsoleVtInput`: without VT input the console reports
@@ -6625,7 +6644,17 @@ export interface VcsDiffOptions {
   cached?: boolean
   base?: string
   head?: string
+  /** Paths to compare; all without one. */
   files?: Array<string>
+  /** Take `files` literally instead of as pathspecs; reftable repos always do. */
+  literalPaths?: boolean
+  /**
+   * Pair renames as git does by default and no copies, whatever the config
+   * says, and also name files that were only renamed.
+   */
+  fixedRenames?: boolean
+  /** Paths to leave out, taken literally; both paths of a rename. */
+  exclude?: Array<string>
   context?: number
   binary?: boolean
   /**
@@ -6636,17 +6665,16 @@ export interface VcsDiffOptions {
    */
   maxBytes?: number
   /**
-   * Pre-render input blob memory guard in bytes on the in-process `gix`
-   * renderer (`rendered_so_far + old_blob + new_blob` when `skipLargeFiles`
+   * Pre-render input blob memory guard in bytes
+   * (`rendered_so_far + old_blob + new_blob` when `skipLargeFiles`
    * is false; per-file `old_blob + new_blob` when `skipLargeFiles` is true).
-   * Ignored on reftable repos, where `git diff` runs in a subprocess and
-   * `maxBytes` caps captured stdout.
+   * Reftable repos, where `git diff` runs in a subprocess and `maxBytes` caps
+   * captured stdout, only skip individual files of a patch.
    */
   maxInputBytes?: number
   /**
    * When `true`, individual files whose input blobs exceed `maxInputBytes`
-   * emit a skip notice instead of failing the diff (in-process `gix`
-   * renderer only).
+   * emit a skip notice instead of failing the diff.
    */
   skipLargeFiles?: boolean
 }
@@ -6749,6 +6777,8 @@ export interface VcsLogOptions {
 /** Per-file line counts. */
 export interface VcsNumstatEntry {
   path: string
+  /** Path before a rename or copy. */
+  oldPath?: string
   /** `undefined` for binary or skipped files. */
   added?: number
   /** `undefined` for binary or skipped files. */
@@ -6794,6 +6824,13 @@ export interface VcsStatusOptions {
   untracked?: string
   pathspecs?: Array<string>
   nulTerminated?: boolean
+  /** Run no filter driver: files under one are compared as they are on disk. */
+  withoutFilters?: boolean
+  /**
+   * Pair renames as git does by default and no copies, whatever the config
+   * says.
+   */
+  fixedRenames?: boolean
 }
 
 /** Git status counts. */

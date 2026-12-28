@@ -825,6 +825,8 @@ async fn render_numstat(
 		};
 		entries.push(NumstatEntry {
 			path: change.after_path.as_internal_file_string().to_owned(),
+			old_path: (change.before_path != change.after_path)
+				.then(|| change.before_path.as_internal_file_string().to_owned()),
 			added,
 			removed,
 			skipped: false,
@@ -1142,10 +1144,11 @@ mod tests {
 		assert_eq!(parse_status_nul(&nul), vec![("A  ".to_owned(), vec!["alpha.txt".to_owned()])]);
 		assert_eq!(repo.changed_files(&crate::DiffOptions::default()).unwrap(), vec!["alpha.txt"]);
 		assert_eq!(repo.numstat(&crate::DiffOptions::default()).unwrap(), vec![NumstatEntry {
-			path:    "alpha.txt".to_owned(),
-			added:   Some(2),
-			removed: Some(0),
-			skipped: false,
+			path:     "alpha.txt".to_owned(),
+			old_path: None,
+			added:    Some(2),
+			removed:  Some(0),
+			skipped:  false,
 		}]);
 		assert_eq!(repo.ls_files(false, false).unwrap(), vec!["alpha.txt"]);
 		assert_eq!(repo.ls_files(true, true).unwrap(), Vec::<String>::new());
@@ -1178,10 +1181,11 @@ mod tests {
 		let capped = crate::DiffOptions { max_bytes: Some(1), ..crate::DiffOptions::default() };
 		assert_eq!(repo.changed_files(&capped).unwrap(), vec!["alpha.txt"]);
 		assert_eq!(repo.numstat(&capped).unwrap(), vec![NumstatEntry {
-			path:    "alpha.txt".to_owned(),
-			added:   Some(2),
-			removed: Some(0),
-			skipped: false,
+			path:     "alpha.txt".to_owned(),
+			old_path: None,
+			added:    Some(2),
+			removed:  Some(0),
+			skipped:  false,
 		}]);
 
 		let err = repo.diff_text(&capped).unwrap_err();

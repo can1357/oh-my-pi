@@ -176,14 +176,16 @@ pub struct VcsLogEntry {
 /// Per-file line counts.
 #[napi(object)]
 pub struct VcsNumstatEntry {
-	pub path:    String,
+	pub path:     String,
+	/// Path before a rename or copy.
+	pub old_path: Option<String>,
 	/// `undefined` for binary or skipped files.
-	pub added:   Option<u32>,
+	pub added:    Option<u32>,
 	/// `undefined` for binary or skipped files.
-	pub removed: Option<u32>,
+	pub removed:  Option<u32>,
 	/// Not counted because its input exceeded `maxInputBytes` with
 	/// `skipLargeFiles`.
-	pub skipped: bool,
+	pub skipped:  bool,
 }
 /// One blob or symlink of a tree listing.
 #[napi(object)]
@@ -247,7 +249,15 @@ pub struct VcsDiffOptions {
 	pub cached:           Option<bool>,
 	pub base:             Option<String>,
 	pub head:             Option<String>,
+	/// Paths to compare; all without one.
 	pub files:            Option<Vec<String>>,
+	/// Take `files` literally instead of as pathspecs; reftable repos always do.
+	pub literal_paths:    Option<bool>,
+	/// Pair renames as git does by default and no copies, whatever the config
+	/// says, and also name files that were only renamed.
+	pub fixed_renames:    Option<bool>,
+	/// Paths to leave out, taken literally; both paths of a rename.
+	pub exclude:          Option<Vec<String>>,
 	pub context:          Option<u32>,
 	pub binary:           Option<bool>,
 	/// Fail with an `OutputTooLarge` `VcsError` once the rendered patch exceeds
@@ -255,24 +265,28 @@ pub struct VcsDiffOptions {
 	/// Carried as a double so a budget past 2^32 reaches the renderer intact
 	/// (a `u32` field would wrap it); values beyond `usize` saturate.
 	pub max_bytes:        Option<f64>,
-	/// Pre-render input blob memory guard in bytes on the in-process `gix`
-	/// renderer (`rendered_so_far + old_blob + new_blob` when `skipLargeFiles`
+	/// Pre-render input blob memory guard in bytes
+	/// (`rendered_so_far + old_blob + new_blob` when `skipLargeFiles`
 	/// is false; per-file `old_blob + new_blob` when `skipLargeFiles` is true).
-	/// Ignored on reftable repos, where `git diff` runs in a subprocess and
-	/// `maxBytes` caps captured stdout.
+	/// Reftable repos, where `git diff` runs in a subprocess and `maxBytes` caps
+	/// captured stdout, only skip individual files of a patch.
 	pub max_input_bytes:  Option<f64>,
 	/// When `true`, individual files whose input blobs exceed `maxInputBytes`
-	/// emit a skip notice instead of failing the diff (in-process `gix`
-	/// renderer only).
+	/// emit a skip notice instead of failing the diff.
 	pub skip_large_files: Option<bool>,
 }
 /// Status query options.
 #[napi(object)]
 #[derive(Default)]
 pub struct VcsStatusOptions {
-	pub untracked:      Option<String>,
-	pub pathspecs:      Option<Vec<String>>,
-	pub nul_terminated: Option<bool>,
+	pub untracked:       Option<String>,
+	pub pathspecs:       Option<Vec<String>>,
+	pub nul_terminated:  Option<bool>,
+	/// Run no filter driver: files under one are compared as they are on disk.
+	pub without_filters: Option<bool>,
+	/// Pair renames as git does by default and no copies, whatever the config
+	/// says.
+	pub fixed_renames:   Option<bool>,
 }
 /// Commit creation options.
 #[napi(object)]
@@ -481,7 +495,13 @@ impl From<core::TreeDirEntry> for VcsTreeDirEntry {
 }
 impl From<core::NumstatEntry> for VcsNumstatEntry {
 	fn from(v: core::NumstatEntry) -> Self {
-		Self { path: v.path, added: v.added, removed: v.removed, skipped: v.skipped }
+		Self {
+			path:     v.path,
+			old_path: v.old_path,
+			added:    v.added,
+			removed:  v.removed,
+			skipped:  v.skipped,
+		}
 	}
 }
 impl From<core::ShowResult> for VcsShowResult {
@@ -507,6 +527,9 @@ impl From<VcsDiffOptions> for core::DiffOptions {
 			base:             v.base,
 			head:             v.head,
 			files:            v.files.unwrap_or_default(),
+			literal_paths:    v.literal_paths.unwrap_or(false),
+			fixed_renames:    v.fixed_renames.unwrap_or(false),
+			exclude:          v.exclude.unwrap_or_default(),
 			context:          v.context,
 			binary:           v.binary.unwrap_or(false),
 			max_bytes:        v.max_bytes.map(|v| v as usize),
@@ -529,6 +552,8 @@ impl TryFrom<VcsStatusOptions> for core::StatusOptions {
 			untracked,
 			pathspecs: v.pathspecs.unwrap_or_default(),
 			nul_terminated: v.nul_terminated.unwrap_or(false),
+			without_filters: v.without_filters.unwrap_or(false),
+			fixed_renames: v.fixed_renames.unwrap_or(false),
 		})
 	}
 }

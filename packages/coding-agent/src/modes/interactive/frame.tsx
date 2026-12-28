@@ -144,6 +144,8 @@ interface LiveBar {
 	readonly rate?: Accessor<number | undefined>;
 	/** `composer.providerIcon`: lead the model name with the provider's configured icon. */
 	readonly providerIcon?: Accessor<boolean>;
+	/** The session's changes can be opened (`changes.open`). */
+	readonly changes?: Accessor<boolean>;
 	/** `composer.bar`: what the bar shows, in order. */
 	readonly bar?: Accessor<readonly ComposerBarItem[]>;
 }
@@ -233,6 +235,7 @@ export class AppFrame {
 			},
 			// Folded under a dialog drawn over it until a click on the folded row gives it the keys back.
 			held: () => this.dialogInPlace() && this.shell.focused() !== this.composer.field,
+			changes: () => this.#barLive()?.changes?.() ?? false,
 			...(options.autocompleteMaxVisible !== undefined
 				? { autocompleteMaxVisible: options.autocompleteMaxVisible }
 				: {}),

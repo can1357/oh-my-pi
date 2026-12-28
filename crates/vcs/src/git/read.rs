@@ -318,6 +318,9 @@ impl GitRepo {
 		if options.nul_terminated {
 			args.push("-z".to_owned());
 		}
+		if options.fixed_renames {
+			args.push("--renames".to_owned());
+		}
 		let deadline = Instant::now() + super::cli::COMMAND_TIMEOUT;
 		let output = self.status_guard(deadline).and_then(|guard| {
 			if guard.ignore_submodules {
@@ -327,8 +330,12 @@ impl GitRepo {
 				args.push("--".to_owned());
 				args.extend(options.pathspecs.iter().cloned());
 			}
+			let mut overrides = guard.overrides;
+			if options.without_filters {
+				overrides.extend(guard.filters_off);
+			}
 			let timeout = deadline.saturating_duration_since(Instant::now());
-			Ok(super::cli::run_status(self.root(), &args, &guard.overrides, timeout, limit)?
+			Ok(super::cli::run_status(self.root(), &args, &overrides, timeout, limit)?
 				.into_checked(&args)?
 				.stdout)
 		});
@@ -351,7 +358,12 @@ impl GitRepo {
 			UntrackedMode::Normal => gix::status::UntrackedFiles::Collapsed,
 			UntrackedMode::All => gix::status::UntrackedFiles::Files,
 		};
-		let platform = passive_status(&repo, "git status")?.untracked_files(untracked);
+		let mut platform = passive_status(&repo, "git status")?.untracked_files(untracked);
+		if options.fixed_renames {
+			platform = platform.tree_index_track_renames(
+				gix::status::tree_index::TrackRenames::Given(super::diff::FIXED_RENAMES),
+			);
+		}
 		let iter = platform
 			.into_iter(options.pathspecs.iter().map(|path| path.as_bytes().into()))
 			.map_err(|err| Error::backend("git status", err))?;

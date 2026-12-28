@@ -383,14 +383,15 @@ export class ChangeJournal {
 		return key;
 	}
 
-	/** Content of a blob; `undefined` when it is missing. */
+	/** Content of a blob; `undefined` when it is missing or damaged. */
 	async #loadBlob(key: string): Promise<string | undefined> {
 		try {
 			const bytes = await fs.readFile(path.join(this.dir, CHANGE_BLOBS_DIR, key));
 			return UTF8.decode(Bun.gunzipSync(bytes));
 		} catch (error) {
-			if (isEnoent(error)) return undefined;
-			throw error;
+			if (!isEnoent(error))
+				logger.warn("Change journal blob is unreadable", { dir: this.dir, key, error: String(error) });
+			return undefined;
 		}
 	}
 }

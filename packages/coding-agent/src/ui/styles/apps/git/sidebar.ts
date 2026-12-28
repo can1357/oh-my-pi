@@ -81,7 +81,8 @@ function identicon(email: string, line: number): string {
 	return `${fgHex(hex)}${text}\x1b[0m`;
 }
 
-function counts(theme: Theme, file: ChangedFile): string {
+/** `+a −d`, or nothing while the counts are not known. */
+export function counts(theme: Theme, file: Pick<ChangedFile, "additions" | "deletions">): string {
 	if (file.additions === undefined && file.deletions === undefined) return "";
 	const parts: string[] = [];
 	if (file.additions) parts.push(theme.fg("success", `+${file.additions}`));
@@ -110,7 +111,8 @@ function fileRow(theme: Theme, file: ChangedFile, width: number, selected: boole
 	return `${bar}${spaces(indent)}${prefix}${path}${pad}${statsWidth ? ` ${stats}` : ""}`;
 }
 
-function entryRow(theme: Theme, entry: FileEntry, width: number, selected: boolean): string {
+/** A file or folder row, cut to `width`. */
+export function entryRow(theme: Theme, entry: FileEntry, width: number, selected: boolean): string {
 	if (entry.kind === "file") return fileRow(theme, entry.file, width, selected, entry.depth);
 	const bar = selected ? theme.fg("accent", "▎") : " ";
 	const text = `${bar}${spaces(entry.depth)}${theme.fg("muted", entry.collapsed ? "▸" : "▾")}${theme.fg("dim", `${entry.name}/`)}`;

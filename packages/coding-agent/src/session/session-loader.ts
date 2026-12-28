@@ -120,7 +120,7 @@ export interface VisitEntriesFromFileStreamOptions {
 	shouldContinue?: () => boolean;
 	/** Stop after this many valid or malformed JSONL records have been consumed. */
 	maxRecords?: number;
-	/** Read at most this many bytes from the file's current prefix. */
+	/** Read at most this many bytes from the file's current prefix; a stream is read to its end. */
 	maxBytes?: number;
 	/** Yield to the macrotask queue after this many bytes have been consumed. */
 	yieldEveryBytes?: number;
@@ -216,9 +216,36 @@ export async function readSessionHeaderId(filePath: string): Promise<string | un
 	}
 }
 
-/** Parse session JSONL and visit each entry without retaining prior entries. */
+/**
+ * Chunks of the file at `filePath`, up to `maxBytes` or the size it had when opened: records
+ * appended while a visitor runs are left for the next load. Each chunk is only valid until the next.
+ */
+async function* readFileChunks(filePath: string, maxBytes: number): AsyncGenerator<Uint8Array> {
+	// One reused buffer read through the file handle, not Bun.file().stream(),
+	// whose chunk size depends on the platform.
+	const handle = await fs.open(filePath, "r");
+	try {
+		let unread = Math.min(maxBytes, (await handle.stat()).size);
+		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
+		let readSize = STREAM_FIRST_READ_BYTES;
+		while (unread > 0) {
+			const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readSize, unread), null);
+			if (bytesRead === 0) break;
+			readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
+			unread -= bytesRead;
+			yield readBuffer.subarray(0, bytesRead);
+		}
+	} finally {
+		await handle.close();
+	}
+}
+
+/**
+ * Parse session JSONL, from a file or a stream such as that of a decompressed one, and visit each
+ * entry without retaining prior entries.
+ */
 export async function visitEntriesFromFileStream(
-	filePath: string,
+	source: string | ReadableStream<Uint8Array>,
 	visit: (entry: FileEntry) => void | boolean,
 	options: VisitEntriesFromFileStreamOptions = {},
 ): Promise<SessionTitleUpdate | undefined> {
@@ -368,25 +395,11 @@ export async function visitEntriesFromFileStream(
 		sink.consume(consumed);
 	};
 
-	let handle: fs.FileHandle | undefined;
 	try {
-		// One reused buffer read through the file handle, not Bun.file().stream(),
-		// whose chunk size depends on the platform. sink.append copies each chunk,
-		// so the next read may overwrite it. Reading stops at the size the file had
-		// when opened: records appended while the visitor runs are left for the next
-		// load, as are bytes past the byte budget.
-		handle = await fs.open(filePath, "r");
-		let unread = Math.min(maxBytes, (await handle.stat()).size);
-		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
-		let readSize = STREAM_FIRST_READ_BYTES;
-		while (unread > 0 && !stopped) {
-			const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readSize, unread), null);
-			if (bytesRead === 0) break;
-			readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
-			const chunk = readBuffer.subarray(0, bytesRead);
-			unread -= bytesRead;
-			bytesSinceYield += bytesRead;
-			options.onBytesConsumed?.(bytesRead);
+		// sink.append copies each chunk, so the next read may overwrite it.
+		for await (const chunk of typeof source === "string" ? readFileChunks(source, maxBytes) : source) {
+			bytesSinceYield += chunk.length;
+			options.onBytesConsumed?.(chunk.length);
 			// Parsing before the chunk closes a line re-scans the unfinished record
 			// on every chunk, which is quadratic for large records.
 			if (chunk.lastIndexOf(0x0a) === -1) {
@@ -425,6 +438,7 @@ export async function visitEntriesFromFileStream(
 			// parseChunk can leave a value unfinished even after a newline; the
 			// sink keeps that remainder for the next chunk.
 			await drain();
+			if (stopped) break;
 			await yieldToMacrotask();
 		}
 		// A trailing record without a final newline: terminate it so the parser
@@ -442,8 +456,6 @@ export async function visitEntriesFromFileStream(
 			return undefined;
 		}
 		throw err;
-	} finally {
-		await handle?.close();
 	}
 
 	return titleSlot;

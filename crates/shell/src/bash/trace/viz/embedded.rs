@@ -18,7 +18,7 @@ fn sets(word: &str, flag: char) -> bool {
 }
 
 /// `NAME=VALUE`, as `env` and `sudo` take before the command they run.
-fn assignment(word: &str) -> bool {
+pub(crate) fn assignment(word: &str) -> bool {
 	word.split_once('=').is_some_and(|(name, _)| {
 		name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
 			&& name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -43,7 +43,7 @@ fn operand(words: &[String], from: usize, takes_value: impl Fn(&str) -> bool) ->
 
 /// Words a launcher at the start of `words` takes before the command it runs
 /// (`timeout 5 cmd` → 2), and whether that command runs on an `ssh` host.
-fn launcher(words: &[String]) -> Option<(usize, bool)> {
+pub(crate) fn launcher(words: &[String]) -> Option<(usize, bool)> {
 	let skip = match basename(words.first()?) {
 		"env" => {
 			let at = operand(words, 1, |w| {
@@ -145,6 +145,35 @@ fn launch(words: &[String]) -> Launch {
 		launch.remote |= remote;
 	}
 	launch
+}
+
+/// Where a shell takes its script from, other than a file.
+pub(crate) enum ShellScript<'a> {
+	/// The `-c` operand (`bash -euo pipefail -c SCRIPT`).
+	Operand(&'a str),
+	/// Standard input (`bash`, `bash -s ARG`).
+	Stdin,
+}
+
+/// The script of a shell at the start of `words`; `None` for one in a file or
+/// another program.
+pub(crate) fn shell_source(words: &[String]) -> Option<ShellScript<'_>> {
+	if !SHELLS.contains(&basename(words.first()?)) {
+		return None;
+	}
+	let at = operand(words, 1, |w| {
+		matches!(w, "--rcfile" | "--init-file") || sets(w, 'o') || sets(w, 'O')
+	});
+	let options = words.get(1..at)?;
+	let operands = &words[at..];
+	if options.iter().any(|w| sets(w, 'c')) {
+		return operands.first().map(|script| ShellScript::Operand(script));
+	}
+	// A lone `-` ends the options, as `--` does.
+	let stdin = options.iter().any(|w| sets(w, 's'))
+		|| operands.is_empty()
+		|| matches!(operands, [end] if end == "-");
+	stdin.then_some(ShellScript::Stdin)
 }
 
 /// The word holding a shell script the command line runs, and whether it runs

@@ -1,13 +1,17 @@
-import { afterAll, beforeAll, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import type { GitTuiHost } from "../../../../src/cli/git-tui/model/git-tui";
 import type {
 	AssetFileContents,
 	ChangedFile,
 	FileContents,
+	FileStreamUpdate,
 	GitTuiModel,
 	GitViewState,
 } from "../../../../src/cli/git-tui/model/state";
 import { GitAppModel } from "../../../../src/ui/apps/git";
+import { unifiedText } from "../../../../src/ui/apps/git/diff-pane";
+import { DiffPaneModel } from "../../../../src/ui/apps/git/diff-pane-model";
+import { buildDiffDocument } from "../../../../src/ui/apps/git/document";
 import { presentGitApp } from "../../../../src/cli/git-tui";
 import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { ensureTheme } from "../../../../src/ui/theme/service";
@@ -198,6 +202,55 @@ it("keeps Git keyboard focus across the responsive breakpoint, including under h
 		await closed;
 		expect(shell.focused()).toBe(term.frame.composer.field);
 		expect(hover()).not.toBe(""); // The session's all-motion reporting is back.
+	}));
+
+describe("a file of 700,000 lines", () => {
+	const count = 700_000;
+	const text = Array.from({ length: count }, (_, line) => `${line}\n`).join("");
+
+	it.each([
+		["added", "", 0],
+		["modified", `old\n${text.slice(2)}`, 1],
+	])("is shown when it was %s", (_, before, deletions) => {
+		const doc = buildDiffDocument(before, text, "long.txt");
+		expect([doc.rows.length, doc.deletions]).toEqual([count, deletions]);
+		expect(doc.additions).toBe(before === "" ? count : 1);
+		expect(unifiedText(doc, true).split("\n").length).toBe(1 + count + deletions);
+	});
+
+	it("is shown while it loads, though all of it arrives at once", () => {
+		const pane = new DiffPaneModel();
+		pane.startStream("long.txt");
+		const lines = text.split("\n").slice(0, count);
+		const progress = { stableCommonLines: 0 } as FileStreamUpdate["progress"];
+		pane.updateStream({ oldLineOffset: 0, oldLines: ["1", "2"], newLineOffset: 0, newLines: [], progress });
+		pane.updateStream({ oldLineOffset: 1, oldLines: lines, newLineOffset: 0, newLines: lines, progress });
+		expect(pane.streaming?.oldLines.length).toBe(count + 1);
+		expect(pane.streaming?.newLines.length).toBe(count);
+	});
+});
+
+it("says in the pane why a file cannot be shown, and shows the next one", () =>
+	withGitScreen(async (term, app) => {
+		const file = app.currentFile.peek()!;
+		const contents = app.loadContents;
+		const broken = { kind: "text", newText: "", streamResult: undefined as never } as const;
+		app.loadContents = async () => ({
+			...broken,
+			get oldText(): string {
+				throw new Error("this file\ncannot be aligned");
+			},
+		});
+		app.showFile(file);
+		await term.waitFor(screen => screen.some(row => row.includes("this file cannot be aligned")));
+		expect([app.pane.state, app.pane.emptyMessage]).toEqual(["empty", "this file cannot be aligned"]);
+		// The whitespace key builds the document again.
+		app.pane.emptyMessage = "";
+		app.cycleWhitespace();
+		expect(app.pane.emptyMessage).toBe("this file cannot be aligned");
+		app.loadContents = contents;
+		app.showFile(file);
+		await term.waitFor(() => app.pane.state === "asset");
 	}));
 
 it("routes bracketed paste to the active Git field only", () =>

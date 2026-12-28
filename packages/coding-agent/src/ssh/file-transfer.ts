@@ -7,7 +7,7 @@
  * and final newlines are preserved.
  */
 import { type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
-import { ConcatSink, ptree } from "@oh-my-pi/pi-utils";
+import { ConcatSink, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import { buildRemoteCommand, ensureConnection, ensureHostInfo, type SSHConnectionTarget } from "./connection-manager";
 import { quotePosixArgument } from "../utils/shell-quote";
 import { wrapInPosixShell } from "./utils";
@@ -95,6 +95,36 @@ async function spawnSshCommand(
 		...(stdin ? { stdin } : {}),
 		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
 	});
+}
+
+/** Everything `child` prints until it exits cleanly; throws `tooLarge` past `maxBytes`. */
+async function readOutput(child: ptree.ChildProcess, maxBytes: number, tooLarge: string): Promise<Uint8Array> {
+	const buffer = new ConcatSink();
+	let size = 0;
+	for await (const chunk of child.proc.stdout) {
+		size += chunk.length;
+		if (size > maxBytes) throw new Error(tooLarge);
+		buffer.append(chunk);
+	}
+	await child.exitedCleanly;
+	return buffer.flush() ?? new Uint8Array();
+}
+
+/**
+ * Output of the POSIX shell `script` on `target`. The caller quotes every value it puts into the script.
+ * It goes over stdin, as a login shell like fish reads the nested quotes of a `-c` argument differently;
+ * the commands in it get an empty stdin.
+ * Throws `ptree.NonZeroExitError` with the script's status, and an error past `maxBytes` of output.
+ */
+export async function runRemoteCommand(
+	target: SSHConnectionTarget,
+	script: string,
+	opts: RemoteFileReadOptions,
+): Promise<Uint8Array> {
+	const shell = await untilAborted(opts.signal, () => ensurePosixRemote(target));
+	const input = new TextEncoder().encode(`{ ${script}\n} </dev/null\n`);
+	using child = await spawnSshCommand(target, `${shell} -s`, opts, input);
+	return await readOutput(child, opts.maxBytes, `ssh://: the output of ${target.name} is too large`);
 }
 
 /** Resolve the remote account's HOME without shell-expanding any caller-supplied path. */
@@ -386,17 +416,12 @@ export async function listRemoteDir(
 	// The script goes over stdin: as a `-c` argument its nested quoting passes through the login shell first, which
 	// fish and csh parse differently from POSIX shells.
 	using child = await spawnSshCommand(target, `${shell} -s`, opts, new TextEncoder().encode(script));
-	const buffer = new ConcatSink();
-	let size = 0;
-	for await (const chunk of child.proc.stdout) {
-		size += chunk.length;
-		if (size > DIRECTORY_MAX_BYTES) {
-			throw new Error("ssh://: directory listing exceeds the 1 MiB limit; use a narrower directory scope");
-		}
-		buffer.append(chunk);
-	}
-	await child.exitedCleanly;
-	const fields = new TextDecoder("utf-8", { fatal: true }).decode(buffer.flush()).split("\0");
+	const listing = await readOutput(
+		child,
+		DIRECTORY_MAX_BYTES,
+		"ssh://: directory listing exceeds the 1 MiB limit; use a narrower directory scope",
+	);
+	const fields = new TextDecoder("utf-8", { fatal: true }).decode(listing).split("\0");
 	if (fields.pop() !== "" || fields.length % 2 !== 0) {
 		throw new Error("ssh://: malformed directory listing (expected NUL-delimited type/name pairs)");
 	}

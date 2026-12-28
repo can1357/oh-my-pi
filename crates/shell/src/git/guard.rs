@@ -922,21 +922,21 @@ impl Sub {
 	}
 }
 
-/// `git [<global options>] <sub> <args>…` with a guarded subcommand.
-struct Invocation<'a> {
+/// `git [<global options>] <name> <args>…`.
+pub(crate) struct GitCall<'a> {
 	/// `-C` directories, applied in order.
-	dirs:       Vec<&'a str>,
+	pub(crate) dirs:       Vec<&'a str>,
 	/// `--git-dir`/`--work-tree` point git at another repository.
-	redirected: bool,
+	pub(crate) redirected: bool,
 	/// `-c submodule.recurse=<bool>`, the last one winning.
-	recurse:    Option<bool>,
-	sub:        Sub,
-	args:       &'a [String],
+	recurse:               Option<bool>,
+	pub(crate) name:       &'a str,
+	args:                  &'a [String],
 }
 
-impl<'a> Invocation<'a> {
-	/// `None` when the subcommand is not guarded, or there is none.
-	fn parse(args: &'a [String]) -> Option<Self> {
+impl<'a> GitCall<'a> {
+	/// `None` without a subcommand.
+	pub(crate) fn parse(args: &'a [String]) -> Option<Self> {
 		let mut dirs = Vec::new();
 		let mut redirected = false;
 		let mut recurse = None;
@@ -979,17 +979,28 @@ impl<'a> Invocation<'a> {
 				},
 				arg if arg.starts_with('-') => {},
 				name => {
-					return Some(Self {
-						dirs,
-						redirected,
-						recurse,
-						sub: Sub::parse(name)?,
-						args: &args[at..],
-					});
+					return Some(Self { dirs, redirected, recurse, name, args: &args[at..] });
 				},
 			}
 		}
 		None
+	}
+}
+
+/// A [`GitCall`] with a guarded subcommand.
+struct Invocation<'a> {
+	dirs:       Vec<&'a str>,
+	redirected: bool,
+	recurse:    Option<bool>,
+	sub:        Sub,
+	args:       &'a [String],
+}
+
+impl<'a> Invocation<'a> {
+	/// `None` when the subcommand is not guarded, or there is none.
+	fn parse(args: &'a [String]) -> Option<Self> {
+		let GitCall { dirs, redirected, recurse, name, args } = GitCall::parse(args)?;
+		Some(Self { dirs, redirected, recurse, sub: Sub::parse(name)?, args })
 	}
 }
 

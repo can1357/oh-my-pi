@@ -10,7 +10,7 @@ import { changedRegions } from "./attribution";
 import type { FileState } from "./draft";
 
 /** Context lines around each change, as `git diff` emits by default. */
-const CONTEXT = 3;
+const DEFAULT_CONTEXT = 3;
 /** Comparison key suffix marking a final line without a newline terminator. */
 const NO_EOL = "\u0000no-eol";
 const NO_EOL_MARKER = "\\ No newline at end of file";
@@ -35,19 +35,26 @@ function hunkRange(start: number, count: number): string {
 
 /**
  * Unified git patch turning `before` into `after` at repo-relative `path`; `null` = file absent.
- * Returns `""` when content and mode are equal.
+ * Returns `""` when content, mode and name are equal. `oldPath` is the name before a rename.
  */
-export function formatTextPatch(path: string, before: FileState | null, after: FileState | null): string {
-	if (before?.text === after?.text && before?.mode === after?.mode) return "";
+export function formatTextPatch(
+	path: string,
+	before: FileState | null,
+	after: FileState | null,
+	{ oldPath: renamedFrom = path, context = DEFAULT_CONTEXT }: { oldPath?: string; context?: number } = {},
+): string {
+	const renamed = renamedFrom !== path;
+	if (before?.text === after?.text && before?.mode === after?.mode && !renamed) return "";
 	const oldLines = patchLines(before?.text ?? null);
 	const newLines = patchLines(after?.text ?? null);
 	// Git C-quotes names holding quotes, backslashes, or control bytes (a newline included).
-	const oldPath = encodeGitDiffPath(`a/${path}`);
+	const oldPath = encodeGitDiffPath(`a/${renamedFrom}`);
 	const newPath = encodeGitDiffPath(`b/${path}`);
 	let out = `diff --git ${oldPath} ${newPath}\n`;
 	if (!before && after) out += `new file mode ${after.mode}\n`;
 	else if (before && !after) out += `deleted file mode ${before.mode}\n`;
 	else if (before && after && before.mode !== after.mode) out += `old mode ${before.mode}\nnew mode ${after.mode}\n`;
+	if (renamed) out += `rename from ${encodeGitDiffPath(renamedFrom)}\nrename to ${encodeGitDiffPath(path)}\n`;
 	const regions = changedRegions(oldLines, newLines);
 	if (regions.length === 0) return out;
 	out += `--- ${before === null ? "/dev/null" : oldPath}\n`;
@@ -55,9 +62,9 @@ export function formatTextPatch(path: string, before: FileState | null, after: F
 	let first = 0;
 	while (first < regions.length) {
 		let last = first;
-		while (last + 1 < regions.length && regions[last + 1].i1 - regions[last].i2 <= 2 * CONTEXT) last++;
-		const oldStart = Math.max(0, regions[first].i1 - CONTEXT);
-		const oldEnd = Math.min(oldLines.length, regions[last].i2 + CONTEXT);
+		while (last + 1 < regions.length && regions[last + 1].i1 - regions[last].i2 <= 2 * context) last++;
+		const oldStart = Math.max(0, regions[first].i1 - context);
+		const oldEnd = Math.min(oldLines.length, regions[last].i2 + context);
 		const newStart = regions[first].j1 - (regions[first].i1 - oldStart);
 		const newEnd = regions[last].j2 + (oldEnd - regions[last].i2);
 		out += `@@ -${hunkRange(oldStart, oldEnd - oldStart)} +${hunkRange(newStart, newEnd - newStart)} @@\n`;

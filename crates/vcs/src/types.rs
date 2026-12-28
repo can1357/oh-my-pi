@@ -227,14 +227,16 @@ pub struct TreeDirEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumstatEntry {
 	/// Worktree-relative path (new path for renames).
-	pub path:    String,
+	pub path:     String,
+	/// Path before a rename or copy.
+	pub old_path: Option<String>,
 	/// Added lines; `None` for binary or skipped files.
-	pub added:   Option<u32>,
+	pub added:    Option<u32>,
 	/// Removed lines; `None` for binary or skipped files.
-	pub removed: Option<u32>,
+	pub removed:  Option<u32>,
 	/// Not counted because its input blobs exceeded
 	/// [`DiffOptions::max_input_bytes`] with [`DiffOptions::skip_large_files`].
-	pub skipped: bool,
+	pub skipped:  bool,
 }
 
 /// One same-path change between blobs already stored in the object database.
@@ -264,6 +266,14 @@ pub struct DiffOptions {
 	pub head:             Option<String>,
 	/// Restrict to these worktree-relative paths.
 	pub files:            Vec<String>,
+	/// Take `files` literally instead of as pathspecs. Reftable repos always do.
+	pub literal_paths:    bool,
+	/// Pair renames as git does by default and no copies, whatever the config
+	/// says, and also name files that were only renamed.
+	pub fixed_renames:    bool,
+	/// Leave out these worktree-relative paths, taken literally. Name both paths
+	/// of a rename to leave it out.
+	pub exclude:          Vec<String>,
 	/// Unified context lines (default 3).
 	pub context:          Option<u32>,
 	/// Include binary patch blocks (`GIT binary patch`) instead of the
@@ -277,16 +287,17 @@ pub struct DiffOptions {
 	/// ignores it. For pre-render input blob memory guarding, see
 	/// [`Self::max_input_bytes`].
 	pub max_bytes:        Option<usize>,
-	/// Pre-render input blob memory guard in bytes on the in-process `gix`
-	/// renderer before reading blob content.
+	/// Pre-render input blob memory guard in bytes, applied before reading blob
+	/// content.
 	///
 	/// When [`Self::skip_large_files`] is `false` (strict memory budget, e.g.
 	/// isolation baseline capture), refuses with
 	/// [`crate::Error::OutputTooLarge`] if `rendered_so_far + old_blob +
 	/// new_blob > max_input_bytes`. When `true`, skips any individual file
 	/// whose `old_blob + new_blob > max_input_bytes` and continues rendering.
-	/// Ignored on reftable repos (where `git diff` runs in a subprocess and
-	/// [`Self::max_bytes`] caps captured stdout).
+	/// Reftable repos (where `git diff` runs in a subprocess and
+	/// [`Self::max_bytes`] caps captured stdout) only skip individual files of a
+	/// patch.
 	pub max_input_bytes:  Option<usize>,
 	/// When `false`, exceeding [`Self::max_input_bytes`] returns
 	/// [`crate::Error::OutputTooLarge`]; when `true`, individual files whose
@@ -311,11 +322,18 @@ pub enum UntrackedMode {
 #[derive(Debug, Clone, Default)]
 pub struct StatusOptions {
 	/// Untracked reporting mode.
-	pub untracked:      UntrackedMode,
+	pub untracked:       UntrackedMode,
 	/// Restrict to these pathspecs.
-	pub pathspecs:      Vec<String>,
+	pub pathspecs:       Vec<String>,
 	/// Terminate entries with NUL and disable path quoting (`-z`).
-	pub nul_terminated: bool,
+	pub nul_terminated:  bool,
+	/// Run no filter driver, as one whose program is missing fails the status:
+	/// files under one are compared as they are on disk. Only `git status` obeys
+	/// it, not the in-process walk of hosts without git.
+	pub without_filters: bool,
+	/// Pair renames as git does by default and no copies, whatever the config
+	/// says.
+	pub fixed_renames:   bool,
 }
 
 /// Options for commit creation.

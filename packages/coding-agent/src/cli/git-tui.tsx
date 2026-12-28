@@ -1,12 +1,9 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { createRoot, effect, runWithOwner, type UiNode } from "@oh-my-pi/pi-tui";
 import { generateGitCommit } from "../commit/conventional/service";
 import type { ModelUsageLedger } from "../session/model-usage-journal";
-import { type FullscreenShell, presentFullscreen, withStandaloneShell } from "../ui/apps/fullscreen";
-import { GitApp, GitAppModel, GitHelp, gitHelpSheet } from "../ui/apps/git";
-import type { OverlayHandle } from "../ui/shell/overlays";
-import { findNode } from "../ui/node-tree";
+import { type FullscreenShell, withStandaloneShell } from "../ui/apps/fullscreen";
+import { GitApp, GitAppModel, presentReviewApp } from "../ui/apps/git";
 import { aiStage } from "./git-tui/ai-stage";
 import { AvatarLoader } from "./git-tui/avatar";
 import type { GitTuiHost } from "./git-tui/model/git-tui";
@@ -39,52 +36,11 @@ async function createHost(options: GitTuiOptions): Promise<GitTuiHost> {
 	};
 }
 
-/** The git app on `shell` until the user closes it, with the `?` sheet over it while open. */
+/** The git app on `shell` until the user closes it. */
 export function presentGitApp(shell: FullscreenShell, host: GitTuiHost): Promise<void> {
-	return presentFullscreen(shell, screen => {
-		const app = new GitAppModel(host, { columns: screen.columns });
-		let help: OverlayHandle | undefined;
-		// The sidebar holds the keyboard focus: it lasts as long as the app and contains the text fields, so
-		// Tern focuses the one being edited. The fields themselves are rebuilt on every edit.
-		let keys: UiNode | null = null;
-		const openHelp = (): OverlayHandle =>
-			shell.overlays.show(
-				() => (
-					<overlay key="git-help" {...gitHelpSheet(shell.native(), screen.columns)}>
-						<GitHelp onClose={() => app.toggleHelp()} />
-					</overlay>
-				),
-				{
-					focus: root => root.children()[0] ?? root,
-					mouse: "off",
-					onClose: () => {
-						help = undefined;
-						if (app.helpOpen.peek()) app.toggleHelp();
-					},
-				},
-			);
-		// The sheet's root must outlive this effect's reruns: mount it unowned.
-		const stopHelp = createRoot(dispose => {
-			effect(() => {
-				const open = app.helpOpen();
-				runWithOwner(null, () => {
-					if (open) help ??= openHelp();
-					else help?.close();
-				});
-			});
-			return dispose;
-		});
-		return {
-			view: () => <GitApp app={app} media={() => shell.native()} onFocus={() => shell.focus(keys)} />,
-			focus: root => (keys = findNode(root, node => node.key() === "side") ?? root),
-			done: app.run(),
-			mouse: "drag",
-			dispose: () => {
-				stopHelp();
-				help?.close();
-				app.dispose();
-			},
-		};
+	return presentReviewApp(shell, {
+		create: screen => new GitAppModel(host, { columns: screen.columns }),
+		view: (app, onFocus) => <GitApp app={app} media={() => shell.native()} onFocus={onFocus} />,
 	});
 }
 

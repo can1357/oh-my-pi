@@ -1120,6 +1120,10 @@ export interface InteractiveModeContext {
 	showAgentsDashboard(): void;
 	/** Open the fullscreen git UI, optionally pinned to a revision (`/git <rev>`). */
 	showGitUi(revision?: string): void;
+	/** Open the fullscreen view of everything this session changed (`/changes`). */
+	showSessionChanges(): void;
+	/** The session whose changes `/changes` shows; undefined when there is none to read here. */
+	sessionChangesFile(): string | undefined;
 	showModelSelector(options?: { temporaryOnly?: boolean }): void;
 	/** Session-only switch to an already-resolved model (`/switch`, `/model <selector>`), then its `:<speed>`; compacts first when over context. */
 	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void>;

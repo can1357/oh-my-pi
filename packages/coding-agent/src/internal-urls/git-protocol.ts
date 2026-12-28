@@ -45,7 +45,7 @@ import type {
 } from "./types";
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
-const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+export const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const INLINE_PATCH_BYTES = 64 * 1024;
 const MAX_RENDERED_PATCH_BYTES = 64 * 1024 * 1024;
 const MAX_DIFF_INPUT_BYTES = 256 * 1024 * 1024;

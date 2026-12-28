@@ -10,7 +10,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { defineRolePainter, type PaintImages } from "@oh-my-pi/pi-tui/term/paint";
 import { renderSpans } from "@oh-my-pi/pi-tui/text/highlight";
-import { sliceCells, spaces, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { sliceCells, spaces, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import { mixHex } from "@oh-my-pi/pi-utils/color";
@@ -103,11 +103,12 @@ function visibleSpan(model: DiffPaneModel, span: WrapSpan | undefined, width: nu
 }
 
 function messageRows(theme: Theme, message: string, width: number, height: number): string[] {
-	return Array.from({ length: height }, (_, row) =>
-		row === Math.floor(height / 2)
-			? truncate(centered(theme.fg("dim", message), width).trimEnd(), width, theme.symbols.ellipsis)
-			: "",
-	);
+	const lines = wrap(message, width);
+	const top = Math.max(0, Math.floor(height / 2) - Math.floor(lines.length / 2));
+	return Array.from({ length: height }, (_, row) => {
+		const line = lines[row - top];
+		return line ? centered(theme.fg("dim", line), width).trimEnd() : "";
+	});
 }
 
 /** The text a row shows on `side` (`both` prefers the new side), highlighted when ready. */
@@ -175,11 +176,12 @@ function splitSide(
 	textWidth: number,
 	span: WrapSpan | undefined,
 	first: boolean,
+	recorded: boolean,
 ): string {
 	const num = side === "old" ? row.oldNum : row.newNum;
 	const changed = row.kind === "change" || (side === "old" ? row.kind === "del" : row.kind === "add");
 	let label = spaces(gutter);
-	if (num !== undefined && first) {
+	if (num !== undefined && first && !recorded) {
 		const text = String(num).padStart(gutter);
 		label = changed
 			? `${fgHex(side === "old" ? colors.mapDel : colors.mapAdd)}${text}${RESET}`
@@ -209,7 +211,7 @@ function stackedLine(
 	const gutter = doc.gutterWidth;
 	const textWidth = model.lineTextWidth(width);
 	const span = visibleSpan(model, visual.span, textWidth);
-	const first = span?.start === 0 || !model.wrap;
+	const first = (span?.start === 0 || !model.wrap) && doc.recorded === undefined;
 	const oldLabel =
 		first && row.oldNum !== undefined && side !== "new" ? String(row.oldNum).padStart(gutter) : spaces(gutter);
 	const newLabel =
@@ -296,6 +298,7 @@ function visualText(
 				textWidth,
 				old,
 				!model.wrap || old?.start === 0,
+				doc.recorded !== undefined,
 			);
 			const right = splitSide(
 				model,
@@ -307,6 +310,7 @@ function visualText(
 				textWidth,
 				next,
 				!model.wrap || next?.start === 0,
+				doc.recorded !== undefined,
 			);
 			return `${left}${theme.fg("borderMuted", "│")}${right}`;
 		}
@@ -318,7 +322,7 @@ function visualText(
 			const span = visibleSpan(model, visual.span, textWidth);
 			const spans = model.highlights?.new[visual.index];
 			const text = spans ? renderSpans(spans, theme) : (doc.fileLines[visual.index]?.text ?? "");
-			const first = !model.wrap || span?.start === 0;
+			const first = (!model.wrap || span?.start === 0) && doc.recorded === undefined;
 			const label = first ? theme.fg("dim", String(visual.index + 1).padStart(gutter)) : spaces(gutter);
 			return `${label} ${spanWindow(text, span, textWidth)}`;
 		}

@@ -18,6 +18,10 @@ const mirrors = new Map<string, string>();
 /** Location key → its mirror path. */
 const mirrorsByLocation = new Map<string, string>();
 
+/** Folder below the temp directory that holds the mirrors, each in a folder named by its key's hash. */
+const MIRROR_DIR = "omp-remote-edit";
+const MIRROR_PATH = new RegExp(`[\\\\/]${MIRROR_DIR}[\\\\/][0-9a-f]+[\\\\/][^\\\\/]+$`);
+
 const locationKey = (location: RemoteEditLocation) => `${location.target}\n${location.path}`;
 
 /** Characters no Windows filename may contain (`/` and NUL are invalid everywhere). */
@@ -58,7 +62,7 @@ export function isRemoteTextWritable(spec: SchemeSpec | undefined): boolean {
 export async function writeRemoteMirror(location: RemoteEditLocation, content: string): Promise<string> {
 	const root = await fs.realpath(os.tmpdir());
 	const key = locationKey(location);
-	const mirror = path.join(root, "omp-remote-edit", Bun.hash(key).toString(16), mirrorFileName(location.url));
+	const mirror = path.join(root, MIRROR_DIR, Bun.hash(key).toString(16), mirrorFileName(location.url));
 	await Bun.write(mirror, content);
 	mirrors.set(mirror, location.url);
 	mirrorsByLocation.set(key, mirror);
@@ -68,6 +72,11 @@ export async function writeRemoteMirror(location: RemoteEditLocation, content: s
 /** The mirror an earlier read or edit wrote for `location`, if any; never touches the remote host. */
 export function remoteMirrorPath(location: RemoteEditLocation): string | undefined {
 	return mirrorsByLocation.get(locationKey(location));
+}
+
+/** Whether a recorded path names a mirror, also one that another process wrote. */
+export function isRemoteMirrorPath(file: string): boolean {
+	return MIRROR_PATH.test(file);
 }
 
 /** The canonical remote URL `mirror` stands for, when it is a remote mirror. */

@@ -40,7 +40,10 @@ function FieldText(props: {
 /** Runs after the sidebar handled a native event (the app moves the keyboard to it). */
 type Interact = (() => void) | undefined;
 
-function StyleToggle(props: { readonly model: SidebarModel; readonly onInteract?: Interact }): JSXNode {
+export function StyleToggle(props: {
+	readonly model: Pick<SidebarModel, "viewStyle" | "pickItem">;
+	readonly onInteract?: Interact;
+}): JSXNode {
 	return (
 		<tabs
 			key="style"
@@ -58,13 +61,14 @@ function StyleToggle(props: { readonly model: SidebarModel; readonly onInteract?
 	);
 }
 
-function entryItem(entry: FileEntry, tree: boolean): JSXNode {
-	const key = itemKey(entryKey(entry));
+/** A file or folder as a native list item. */
+export function entryItem(entry: FileEntry, tree: boolean, key = itemKey(entryKey(entry))): JSXNode {
 	if (entry.kind === "dir") {
 		return (
 			<item
 				key={key}
-				label={[{ t: entry.name }]}
+				// The root of absolute paths has no name.
+				label={[{ t: entry.name || "/" }]}
 				icon="folder"
 				role={`omp.app.git.dir-d${Math.min(entry.depth, 8)}`}
 				tone={entry.collapsed ? "muted" : undefined}

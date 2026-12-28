@@ -180,6 +180,7 @@ export const shellReservedCommandNames = nativeBindings.shellReservedCommandName
 export const sliceWithWidth = nativeBindings.sliceWithWidth ?? missingNativeExport("sliceWithWidth");
 export const spawnBreakaway = nativeBindings.spawnBreakaway ?? missingNativeExport("spawnBreakaway");
 export const spawnRaw = nativeBindings.spawnRaw ?? missingNativeExport("spawnRaw");
+export const sshDirectories = nativeBindings.sshDirectories ?? missingNativeExport("sshDirectories");
 export const startConsoleInputReader = nativeBindings.startConsoleInputReader ?? missingNativeExport("startConsoleInputReader");
 export const structuredPatchHunks = nativeBindings.structuredPatchHunks ?? missingNativeExport("structuredPatchHunks");
 export const summarizeCode = nativeBindings.summarizeCode ?? missingNativeExport("summarizeCode");

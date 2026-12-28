@@ -280,6 +280,8 @@ export interface TspColProps {
 	 * while the keys are elsewhere in the document (a question above it).
 	 */
 	folded?: boolean;
+	/** On a dock composer's container: a `changes.open` action on it opens a view of everything the session changed. */
+	changes?: boolean;
 	/** On a transcript block (`omp.assistant`, a read group's `omp.tool.read`): when it began, in the program's own ms clock. */
 	at?: number;
 	/**

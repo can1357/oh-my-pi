@@ -34,7 +34,7 @@ use omp_shell::{
 		JobToken,
 		trace::viz::{self, model},
 	},
-	execute_shell as core_execute_shell, minimizer,
+	directories, execute_shell as core_execute_shell, minimizer,
 	taps::{self, StreamKind},
 	units::{UnitEvent, UnitExit, UnitExitKind, UnitInfo, UnitListener},
 };
@@ -333,6 +333,29 @@ pub fn analyze_bash_approval(
 		_ => ApprovalDialect::Bash,
 	};
 	analyze_approval(&command, d).into()
+}
+
+/// A directory a shell command worked in on an SSH host.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct SshDirectory {
+	/// SSH destination (`host`, `user@host`, `user@host:port`) as the command
+	/// spells it.
+	pub host: String,
+	/// Absolute, or `~` / `~/...` for the account's home.
+	pub dir:  String,
+	/// A Git command that needs a repository ran here.
+	pub git:  bool,
+}
+
+/// Every directory a bash command worked in over `ssh`, read from its syntax
+/// without evaluating anything.
+#[napi]
+pub fn ssh_directories(command: String) -> Vec<SshDirectory> {
+	directories::ssh_directories(&command)
+		.into_iter()
+		.map(|directories::SshDirectory { host, dir, git }| SshDirectory { host, dir, git })
+		.collect()
 }
 
 /// N-API opt-in handle for the minimizer.
