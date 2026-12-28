@@ -143,6 +143,21 @@ describe("changedWorktrees", () => {
 		expect(await changes()).toEqual({ worktrees: [], outside: 0 });
 	});
 
+	it("leaves out ignored files and those under .git, but not tracked files a rule ignores", async () => {
+		const repo = await repository("repo");
+		await commitFiles(repo, { ".gitignore": "out/\n" });
+		await fs.appendFile(path.join(repo, ".git/info/exclude"), "local.txt\n");
+		await write("Main", path.join(repo, "out/x"));
+		await write("Main", path.join(repo, "local.txt"));
+		await write("Main", path.join(repo, ".git/hooks/pre-commit"));
+		expect(await changes()).toEqual({ worktrees: [], outside: 0 });
+
+		await write("Alpha", path.join(repo, "out/tracked"));
+		await git(repo, ["add", "-f", "out/tracked"]);
+		await write("Beta", path.join(repo, "new ö.txt"));
+		expect((await changes()).worktrees).toEqual([{ root: repo, head: "main", agents: ["Beta", "Alpha"], files: 2 }]);
+	});
+
 	it("does not count a deleted file whose path a directory took", async () => {
 		const repo = await repository("repo");
 		const file = path.join(repo, "util");

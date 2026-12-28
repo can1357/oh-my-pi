@@ -1,9 +1,9 @@
 /**
  * The worktrees a session wrote in, found from its change journal (`/changes`).
  *
- * A file counts while `/git` can still show it: it exists, or HEAD has it and its deletion is
- * uncommitted. That leaves out deleted worktrees and the removed checkouts of isolated subagents,
- * whose merged files the journal records again where they landed.
+ * A file counts while `/git` can still show it: it exists and is not ignored, or HEAD has it and its
+ * deletion is uncommitted. That leaves out deleted worktrees and the removed checkouts of isolated
+ * subagents, whose merged files the journal records again where they landed.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -50,6 +50,24 @@ async function inHead(root: string, file: string): Promise<boolean> {
 	}
 }
 
+/** Those of `files`, which exist, that are ignored by the repository at `root` or part of its `.git`. */
+async function hiddenFiles(root: string, files: readonly string[]): Promise<string[]> {
+	const repo = vcs.git(root);
+	let hidden = [...files];
+	try {
+		// Tracked files count though a rule ignores them; the walk for untracked ones is only for the rest.
+		for (const untracked of [false, true]) {
+			if (!repo || hidden.length === 0) break;
+			const listed = new Set(await repo.lsFiles(untracked, untracked));
+			hidden = hidden.filter(file => !listed.has(path.relative(root, file).replaceAll(path.sep, "/")));
+		}
+		return repo ? hidden : [];
+	} catch (error) {
+		logger.debug("Could not list the files of a changed worktree", { root, error: String(error) });
+		return [];
+	}
+}
+
 async function headLabel(root: string): Promise<string> {
 	try {
 		const head = await vcs.git(root)?.head();
@@ -81,9 +99,28 @@ export async function changedWorktrees(records: readonly ChangeRecord[]): Promis
 				const root = roots.get(dir);
 				const stats = await fs.lstat(file).catch(() => undefined);
 				const shown = stats?.isDirectory() === false || (root !== undefined && (await inHead(root, file)));
-				return [file, { root, shown, link: stats?.isSymbolicLink() }] as const;
+				return [file, { root, shown, exists: stats !== undefined, link: stats?.isSymbolicLink() }] as const;
 			}),
 		),
+	);
+
+	const existing = Map.groupBy(
+		[...places].filter(([, { shown, exists }]) => shown && exists),
+		([, { root }]) => root,
+	);
+	const hidden = new Set(
+		(
+			await Promise.all(
+				Array.from(existing, ([root, files]) =>
+					root === undefined
+						? []
+						: hiddenFiles(
+								root,
+								files.map(([file]) => file),
+							),
+				),
+			)
+		).flat(),
 	);
 
 	const outside = new Set<string>();
@@ -91,7 +128,7 @@ export async function changedWorktrees(records: readonly ChangeRecord[]): Promis
 	for (const { file, deleted, agent } of writes) {
 		const { root, shown, link } = places.get(file)!;
 		// A written path that still is a link after resolving leads nowhere: the written file is gone.
-		if (!shown || (link && !deleted)) continue;
+		if (!shown || hidden.has(file) || (link && !deleted)) continue;
 		if (root === undefined) {
 			outside.add(file);
 			continue;
