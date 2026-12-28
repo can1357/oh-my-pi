@@ -20,6 +20,11 @@ import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "./helpers/tcodi
 import { trackedFilesPrefix } from "./helpers/tracked-files";
 import { touchFrame } from "./fixtures/touch-wire";
 
+/** Whether `node` is Node itself: Bun under that name ignores `NODE_OPTIONS=--require`. */
+const REAL_NODE =
+	Bun.which("node") !== null &&
+	Bun.spawnSync(["node", "-p", "process.versions.bun"]).stdout.toString().trim() === "undefined";
+
 /** A repository with `files` committed; real path, as the shell reports paths as the kernel resolves them. */
 async function repoWith(files: Record<string, string>): Promise<string> {
 	const root = await tempDir(trackedFilesPrefix("omp-shell-journal-repo-"));
@@ -314,7 +319,7 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 		},
 	);
 
-	it.skipIf(!Bun.which("node") || !Bun.which("python3"))(
+	it.skipIf(!REAL_NODE || !Bun.which("python3"))(
 		"leaves an exported PYTHONPATH and NODE_OPTIONS to later calls, and attributes what their programs wrote",
 		async () => {
 			const root = await repoWith({ "lib/mine.py": "NAME = 'mine'\n", "pre.cjs": "globalThis.MINE = 'mine';\n" });
