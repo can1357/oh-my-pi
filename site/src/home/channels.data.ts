@@ -1,7 +1,6 @@
-import type { TernScenario, Theme } from '@stencil-hq/ui';
-import opening from './casts/opening.ompcast?url';
+import type { TernFilm } from '@stencil-hq/ui';
 
-/** The channels' ids: each names its turn in the recorded session and its stills under `./casts`. */
+/** The channels' ids: each names its turn in the recorded session and its films under `./casts/films`. */
 export type ChannelId =
    | 'dap'
    | 'ttsr'
@@ -12,7 +11,7 @@ export type ChannelId =
    | 'conflict'
    | 'codemod';
 
-/** The shape the stills are shot in: `narrow` for a phone. */
+/** The shape the films are shot in: `narrow` for a phone. */
 export type GridSize = 'wide' | 'narrow';
 
 /** One channel: its lettering and what its turn in the session shows. */
@@ -24,36 +23,31 @@ export interface Channel {
    description: string;
 }
 
-const POSTERS = import.meta.glob<string>('./casts/posters/*.webp', {
+const FILES = import.meta.glob<string>('./casts/films/*', {
    eager: true,
    query: '?url',
    import: 'default',
 });
 
-/** Size of the stills' panes, in CSS px. */
-const SIZE: Record<GridSize, { width: number; height: number }> = {
-   wide: { width: 917, height: 788 },
-   narrow: { width: 355.4, height: 596 },
-};
+/** Width over height of the panes the films are shot in. */
+const ASPECT: Record<GridSize, number> = { wide: 1834 / 1600, narrow: 710 / 1208 };
 
 /**
- * The session's opening as `TernLive` takes it: a shell prompt with `omp`
- * typed and not yet submitted. Its still is that prompt, or the last frame of
- * channel `still`.
+ * The film of `channel`'s turn in the session, from where the channel before
+ * it left the pane; without a channel, the shell prompt before the first, with
+ * `omp` typed and not yet submitted. `scripts/films.ts` makes them.
  */
-export function openingOf(grid: GridSize, still: ChannelId | 'pending'): TernScenario {
-   const poster = (palette: Theme) => POSTERS[`./casts/posters/${still}.${grid}.${palette}.webp`] ?? '';
-   const { width, height } = SIZE[grid];
-   // Where the pane can never run the same still stands in for it, exact and legible.
-   const approximation = (palette: Theme) => async () =>
-      `<svg viewBox="0 0 ${width} ${height}"><image href="${poster(palette)}" width="${width}" height="${height}"/></svg>`;
+export function filmOf(channel: Channel | undefined, grid: GridSize): TernFilm {
+   const file = (suffix: string) =>
+      FILES[`./casts/films/${channel?.id ?? 'pending'}.${grid}.${suffix}`] ?? '';
    return {
-      cast: opening,
-      poster: { light: poster('light'), dark: poster('dark') },
-      approximation: { light: approximation('light'), dark: approximation('dark') },
-      label: 'A shell prompt in ~/stencil on main, with omp typed and not yet submitted.',
-      aspect: width / height,
-      still: 0,
+      track: file('json'),
+      atlas: { light: file('light.webp'), dark: file('dark.webp') },
+      poster: { light: file('still.light.webp'), dark: file('still.dark.webp') },
+      label:
+         channel?.description ??
+         'A shell prompt in ~/stencil on main, with omp typed and not yet submitted.',
+      aspect: ASPECT[grid],
    };
 }
 
