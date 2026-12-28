@@ -325,8 +325,8 @@ export interface ModelControlsHost {
 	clearActiveRetryFallback(): void;
 	/** The user settled the requested level, so a return from an active retry fallback keeps it. */
 	notePickedThinkingLevel(): void;
-	/** Whether a retry fallback runs the active model in another one's place. */
-	standsInForPrimary(): boolean;
+	/** Whether a retry fallback or prewalk handoff runs the active model at a request made for another one. */
+	runsForAnotherModel(): boolean;
 	/** Whether auto-prewalk moved the running task, so the next one returns to the level this one started on. */
 	taskMoved(): boolean;
 	/** `chillax` lowered the pinned effort to `effort`: one asked for before a prewalk handoff drops with it. */
@@ -530,10 +530,12 @@ export class ModelControls {
 
 	/**
 	 * Lowers the user's choice for the active model to `floor` for switches back in this session; later sessions keep
-	 * the choice. A retry fallback runs at its primary's request, so its own choice counts, and `auto` or off stays.
+	 * the choice. Where the request was not what `model` `ranAt` by itself, its own choice counts, and `auto` or off
+	 * stays: on a retry fallback, a prewalk target, or a role or scope entry that names `auto` or off.
 	 */
-	#noteLowered(model: Model, floor: Effort): void {
-		const chosen = this.#host.standsInForPrimary() ? this.rememberedLevel(model) : undefined;
+	#noteLowered(model: Model, floor: Effort, ranAt: ConfiguredThinkingLevel | undefined): void {
+		const ownCounts = ranAt === AUTO_THINKING || ranAt === ThinkingLevel.Off || this.#host.runsForAnotherModel();
+		const chosen = ownCounts ? this.rememberedLevel(model) : undefined;
 		const level = loweredThinkingLevel(chosen ?? this.#requestedLevel, floor);
 		if (toReasoningEffort(concreteThinkingLevel(level)) === undefined) return;
 		const key = formatModelStringWithRouting(model);
@@ -1473,7 +1475,8 @@ export class ModelControls {
 		if (floor === undefined) return false;
 
 		this.#chillaxCeiling = loweredThinkingLevel(this.#chillaxCeiling ?? floor, floor);
-		let level = this.selectedThinkingLevel();
+		const ranAt = this.selectedThinkingLevel();
+		let level = ranAt;
 		let requested = this.#requestedLevel;
 		let settled = false;
 		if (requested !== AUTO_THINKING && !this.#host.taskMoved()) {
@@ -1488,7 +1491,7 @@ export class ModelControls {
 			settled = toReasoningEffort(requested) !== undefined;
 		}
 		this.#setLevel(level, requested, { picked: settled });
-		if (settled) this.#noteLowered(model, floor);
+		if (settled) this.#noteLowered(model, floor, ranAt);
 		return true;
 	}
 

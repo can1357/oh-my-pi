@@ -318,6 +318,11 @@ export class PrewalkCoordinator {
 		}
 	}
 
+	/** Whether the session still sits on the model and effort the last handoff switched to. */
+	get onHandoffTarget(): boolean {
+		return this.#handoff !== undefined && this.#onHandoffTarget(this.#handoff);
+	}
+
 	/** Whether the session still sits on the model and effort `handoff` switched to. */
 	#onHandoffTarget(handoff: PrewalkHandoff): boolean {
 		return (

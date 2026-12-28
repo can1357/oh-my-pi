@@ -31,6 +31,7 @@ import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-c
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
@@ -1292,6 +1293,28 @@ describe("AgentSession auto-prewalk", () => {
 				await f.session.setModelTemporary(manual);
 				expect(f.session.requestedThinkingLevel()).toBe(Effort.Low);
 			});
+
+			it.each<ConfiguredThinkingLevel>(["off", AUTO_THINKING])(
+				"after a manual handoff keeps %s picked on the target",
+				async own => {
+					stubJudge([DIRECT, DIRECT]);
+					const manual = modelOrThrow("claude-sonnet-5-5");
+					const f = escalating([...cycle(), done("relaxed")], { primary: opus });
+					await f.session.setModelTemporary(manual);
+					f.session.pickThinkingLevel(own);
+					await f.session.setModelTemporary(opus);
+					f.session.pickThinkingLevel(Effort.High);
+					expect(f.session.armPrewalk(manual)).toBe(true);
+					await f.session.prompt("task one");
+					expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([manual.id, Effort.High]);
+					await f.session.prompt("chillax, wrap it up");
+					expect(f.session.requestedThinkingLevel()).toBe(Effort.Low);
+
+					await f.session.setModelTemporary(opus);
+					await f.session.setModelTemporary(manual);
+					expect(f.session.requestedThinkingLevel()).toBe(own);
+				},
+			);
 
 			it("after a second manual handoff leaves thinking off on the model of the first", async () => {
 				stubJudge([DIRECT, DIRECT, DIRECT]);

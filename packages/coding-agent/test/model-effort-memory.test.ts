@@ -370,6 +370,27 @@ describe("effort remembered per model", () => {
 		expect<unknown>((await AgentStorage.open(db)).getModelEffort(SONNET_55)).toBe(stored ?? pick);
 	});
 
+	it.each<{ entry: string; own: ConfiguredThinkingLevel; back: ConfiguredThinkingLevel }>([
+		{ entry: "off", own: "off", back: "off" },
+		{ entry: "auto", own: AUTO_THINKING, back: AUTO_THINKING },
+		{ entry: "off", own: Effort.High, back: Effort.Low },
+	])("returns at $back to a model picked at $own after chillax in a role at $entry", async ({ entry, own, back }) => {
+		const session = await open(database(), Effort.High, { model: bundled(SONNET_55), agent: { convertToLlm } });
+		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+		session.pickThinkingLevel(own);
+		await go(session, GPT);
+		session.pickThinkingLevel(Effort.High);
+		session.settings.setModelRole("default", GPT);
+		session.settings.setModelRole("smol", `${SONNET_55}:${entry}`);
+		await session.cycleRoleModels(["default", "smol"]);
+		expect(session.configuredThinkingLevel()).toBe(entry as ConfiguredThinkingLevel);
+		await session.prompt("chillax, wrap it up");
+
+		await go(session, GPT);
+		await go(session, SONNET_55);
+		expect(session.configuredThinkingLevel()).toBe(back);
+	});
+
 	it("returns to a level picked after chillax", async () => {
 		const db = database();
 		const session = await open(db, Effort.High, { model: bundled(SONNET_55), agent: { convertToLlm } });
