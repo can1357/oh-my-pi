@@ -3,7 +3,7 @@
 import { type JSXNode, read } from "@oh-my-pi/pi-tui";
 import type { TranscriptBlock } from "../../ui/shell";
 import type { ReplayTarget } from "../utils/ui-helpers";
-import { UsageRow, type UsageRowProps } from "../../ui/overlays/panels/usage-row";
+import type { UsageRowProps } from "../../ui/overlays/panels/usage-row";
 import { Recap } from "../../ui/transcript/messages/notices";
 
 const usageInputs = Symbol("transcript.usageInputs");
@@ -21,7 +21,7 @@ export function presentKeyedRow(host: Pick<ReplayTarget, "present" | "shell">, k
 }
 
 /** Mount or retain a usage row. A late step caption changes only the row recording that particular request. */
-export function presentUsageRow(host: Pick<ReplayTarget, "present" | "shell">, props: UsageRowProps): void {
+export function presentUsageRow(host: Pick<ReplayTarget, "presentUsage" | "shell">, props: UsageRowProps): void {
 	const key = `usage:${props.timestamp ?? ""}`;
 	const transcript = host.shell.transcript;
 	const same = (block: UsageBlock) => {
@@ -36,12 +36,8 @@ export function presentUsageRow(host: Pick<ReplayTarget, "present" | "shell">, p
 		);
 	};
 	if (transcript.reuse(key, same)) return;
-	const block: UsageBlock = host.present(() => (
-		<col>
-			<UsageRow {...props} />
-		</col>
-	));
-	block[usageInputs] = props;
+	const block = host.presentUsage(props);
+	(block as UsageBlock)[usageInputs] = props;
 	transcript.remember(block, () => key);
 }
 

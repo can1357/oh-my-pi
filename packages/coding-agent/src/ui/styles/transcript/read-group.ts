@@ -29,7 +29,7 @@ import { paintPresenterRows } from "../figures/presented";
 import { recentActivityRow } from "../pickers/agent-hub";
 import { codeCellRows, markdownCellRows } from "../tools/code-cell";
 import { fileLink, webLink } from "../tools/file-common";
-import { frameInner, hangingWrap, statusIcon } from "../tools/frame";
+import { cardStatusIcon, frameInner, hangingWrap, statusIcon } from "../tools/frame";
 import { defineToolLook, toolProps } from "../tools/look";
 import { pathText } from "../tools/search";
 
@@ -115,7 +115,8 @@ function paintReadGroup(node: UiNode, cx: PaintContext): Block {
 	if (term.presented) {
 		const compact = term.presented;
 		if (compact.activityLine) return { rows: [recentActivityRow(theme, compact.activityLine, width)] };
-		const mark = compact.status === "success" ? theme.fg("dim", "•") : glyph(cx, compact.status);
+		const own = compact.status === "success" ? theme.fg("dim", "•") : glyph(cx, compact.status);
+		const mark = compact.compactStatus ? cardStatusIcon(cx, compact.compactStatus) : own;
 		const label =
 			compact.label !== undefined
 				? styledText(theme, compact.label)

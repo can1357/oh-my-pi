@@ -107,7 +107,10 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("app.tools.expand")], action: "Toggle tool output expansion" },
 				{ keys: [act("app.btw.fold")], action: "Fold / expand the latest aside or /btw note" },
 				{ keys: [keys("tab")], action: "Fold the newest open aside (empty prompt, Steering Target: aside)" },
-				{ keys: [act("app.tools.toggleVisibility")], action: "Cycle tool activity (detailed, concise, hidden)" },
+				{
+					keys: [act("app.tools.toggleVisibility")],
+					action: "Cycle tool activity (detailed, concise, grouped, hidden)",
+				},
 				{
 					keys: [act("app.links.hint")],
 					action: "Pick an extension link on screen by its tag; press again to browse the whole transcript",

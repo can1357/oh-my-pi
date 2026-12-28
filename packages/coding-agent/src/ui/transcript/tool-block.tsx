@@ -84,6 +84,10 @@ export interface ToolThread {
 export interface CompactRow {
 	readonly label?: TspText;
 	readonly rows?: readonly TspText[];
+	/** Status the row draws in place of its call's (a run's summary). */
+	readonly status?: TspCardStatus;
+	/** The user unfolded the row: opens what it stands for in place of its own call. */
+	readonly onOpen?: () => void;
 }
 
 /**
@@ -498,6 +502,11 @@ export class ToolCall {
 
 	/** A native fold toggle. */
 	toggle(collapsed: boolean): void {
+		const presentation = this.#presentation.peek();
+		if (!collapsed && typeof presentation === "object" && presentation.compact.onOpen) {
+			presentation.compact.onOpen();
+			return;
+		}
 		this.#fold.set(collapsed);
 	}
 
@@ -956,11 +965,14 @@ function imagePlaceholderLinks(result: ToolCallResult | undefined): readonly Ima
 
 /** The `tool` node props for one call state (pure; the block and the tool tests share it). */
 export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
-	const { view, status } = input;
+	const { view } = input;
 	const head = view?.head;
 	const presentation = input.presentation ?? "full";
 	const compact = presentation !== "full" && presentation !== "hidden";
 	const compactSpec = typeof presentation === "object" ? presentation.compact : undefined;
+	// A summary row of several calls: the head call's own facts stay out of it.
+	const runRow = compactSpec?.status !== undefined;
+	const status = compactSpec?.status ?? input.status;
 	const hasBody = compactSpec ? (compactSpec.rows?.length ?? 0) > 0 : input.hasBody;
 	const preview: ToolPreviewProp | undefined = compact
 		? compactSpec
@@ -987,7 +999,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 	const concise = presentation === "concise" ? input.activityLine : undefined;
 	return {
 		name: input.name,
-		title: head?.title ?? view?.label ?? input.label,
+		title: runRow ? "" : (head?.title ?? view?.label ?? input.label),
 		status,
 		frame: inline ? "inline" : "card",
 		collapsible,
@@ -1002,7 +1014,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 						target: head?.target,
 						targetKind: head?.targetKind,
 					}),
-		...(concise
+		...(concise || runRow
 			? {}
 			: {
 					lang: head?.lang,
@@ -1011,18 +1023,18 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 					meta: head?.meta,
 					badges: head?.badges,
 				}),
-		age: status === "running" ? (input.elapsedMs ?? 0) : undefined,
-		took: settled && input.elapsedMs !== undefined ? input.elapsedMs : undefined,
-		exit: head?.exit,
-		note: input.sealedWithoutResult ? "cancelled" : head?.note,
+		age: !runRow && status === "running" ? (input.elapsedMs ?? 0) : undefined,
+		took: !runRow && settled && input.elapsedMs !== undefined ? input.elapsedMs : undefined,
+		exit: runRow ? undefined : head?.exit,
+		note: runRow ? undefined : input.sealedWithoutResult ? "cancelled" : head?.note,
 		collapsed,
 		preview,
 		tone,
 		expired: view?.expired === true ? true : undefined,
 		hidden: input.hidden || presentation === "hidden" ? true : undefined,
-		tools: view?.tools,
-		intent: callIntent(input.args),
-		access: view?.access,
+		tools: runRow ? undefined : view?.tools,
+		intent: runRow ? undefined : callIntent(input.args),
+		access: runRow ? undefined : view?.access,
 		term: {
 			args: input.args,
 			...view?.term,
@@ -1030,6 +1042,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 			expanded: input.expanded,
 			...(input.startedAt !== undefined ? { startedAt: input.startedAt } : {}),
 			...(compact ? { compact: compactSpec ? "label" : presentation === "concise" ? "concise" : "bare" } : {}),
+			...(compactSpec?.status ? { compactStatus: compactSpec.status } : {}),
 			...(input.activity ? { activity: input.activity } : {}),
 			...(input.activityLine ? { activityLine: input.activityLine } : {}),
 			...(input.running ? { running: true } : {}),
