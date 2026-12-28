@@ -282,10 +282,9 @@ fn replace_groups(section: &PatchSection) -> Result<Vec<ReplaceGroup>, EditError
 fn shifted_images(old_text: &str, new_text: &str) -> Vec<Option<u32>> {
 	let old_lines: Vec<&str> = old_text.split('\n').collect();
 	let new_lines: Vec<&str> = new_text.split('\n').collect();
-	let (old_ids, new_ids) = omp_diff::intern(&old_lines, &new_lines);
 	let mut image = vec![None; new_lines.len()];
 	let (mut old_line, mut current) = (1_u32, 1_u32);
-	for run in omp_diff::myers_diff(&old_ids, &new_ids) {
+	for run in stencil_diff::diff_line_tokens(&old_lines, &new_lines) {
 		if run.added {
 			current += run.count;
 			continue;

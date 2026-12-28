@@ -1,5 +1,8 @@
 /** Type-level input and output inference for definitions accepted by omptype. */
 
+/** A single `FormData` entry value (portable across DOM, Node, and Bun). */
+export type FormDataEntryValue = string | File;
+
 type Whitespace = " " | "\n" | "\r" | "\t";
 
 type TrimLeft<s extends string> = s extends `${Whitespace}${infer rest}` ? TrimLeft<rest> : s;
@@ -90,7 +93,7 @@ type InferParse<s extends string> = s extends
 				: s extends "object.json.stringify"
 					? string
 					: s extends "FormData.parse"
-						? Record<string, Bun.FormDataEntryValue | Bun.FormDataEntryValue[]>
+						? Record<string, FormDataEntryValue | FormDataEntryValue[]>
 						: s extends "parse.boolean"
 							? boolean
 							: s extends "parse.bigint"

@@ -2821,7 +2821,17 @@ export function kiloModelManagerOptions(config?: ProviderConfig): ModelManagerOp
 		withoutBundledReferences: true,
 		config,
 		skipPublishedEffortLadders: true,
-		mapModel: (entry, defaults) => ({ ...defaults, cost: perTokenPricingCost(entry.pricing) }),
+		mapModel: (entry, defaults) => {
+			const model = { ...defaults, cost: perTokenPricingCost(entry.pricing) };
+			// The list describes only models omp has no window for; bundled rows keep their request budgets.
+			if (getBundledModel("kilo", defaults.id)?.contextWindow) return model;
+			return {
+				...model,
+				input: toInputCapabilities(isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined),
+				contextWindow: toPositiveNumber(entry.context_length, null),
+				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), null),
+			};
+		},
 	});
 }
 
@@ -3801,29 +3811,62 @@ export function yoloAutoModelManagerOptions(config?: ProviderConfig): ModelManag
 	});
 }
 
-/** Whether a StepFun `/v1/models` id is a routable chat model (exclusions live in `runtime/behavior.kdl`). */
-export function isStepfunChatModelId(id: string): boolean {
-	const normalized = id.trim().toLowerCase();
-	return normalized !== "" && !isExcludedModel("stepfun", normalized);
+/** StepFun deployments: global/China × pay-as-you-go/Step Plan. */
+export type StepfunProviderId = "stepfun" | "stepfun-cn" | "stepfun-plan" | "stepfun-plan-cn";
+
+/** Whether a StepFun `/models` row is a routable chat model; rows without metadata pass unless excluded by id. */
+function isStepfunChatModel(entry: OpenAICompatibleModelRecord, id: string): boolean {
+	if (isExcludedModel("stepfun", id)) return false;
+	const { supported_protocols: protocols, model_type: type } = entry;
+	if (Array.isArray(protocols) && protocols.length > 0) return protocols.includes("chat");
+	// "Large language model" and "router model".
+	return !type || type === "大语言模型" || type === "路由模型";
 }
 
-/** StepFun: a `/v1/models` snapshot is authoritative over the bundled seed rows. */
-export function stepfunModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+/** Live StepFun limits and capabilities over the seeded name, pricing, and video input, which `/models` omits. */
+function mapStepfunModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
+): ModelSpec<"openai-completions"> {
+	const model = mapWithBundledReference(entry, defaults, reference);
+	const { enable_reason: liveReasoning, enable_vision_input: vision } = entry;
+	const liveThinking = toAdvertisedEffortThinking(
+		entry.reasoning_effort_support_list,
+		model.thinking?.defaultLevel,
+		false,
+	);
+	const reasoning = liveThinking ? true : typeof liveReasoning === "boolean" ? liveReasoning : model.reasoning;
+	let input = model.input;
+	if (vision === true && !input.includes("image")) input = [...input, "image"];
+	else if (vision === false) input = input.filter(modality => modality !== "image");
+	return {
+		...model,
+		contextWindow: toPositiveNumber(entry.max_input_tokens, model.contextWindow),
+		maxTokens: toPositiveNumber(entry.max_output_tokens, model.maxTokens),
+		input,
+		reasoning,
+		thinking: reasoning === false ? undefined : (liveThinking ?? model.thinking),
+	};
+}
+
+/** StepFun: a `/models` snapshot is authoritative over the bundled seed rows. */
+export function stepfunModelManagerOptions(
+	providerId: StepfunProviderId,
+	config?: ProviderConfig,
+): ModelManagerOptions<"openai-completions"> {
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
-		providerId: "stepfun",
-		defaultBaseUrl: "https://api.stepfun.ai/v1",
+		providerId,
+		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl(providerId)!,
 		config,
 		requireApiKey: true,
-		filterModel: (_entry, model) => isStepfunChatModelId(model.id),
-		mapModel: (entry, model, reference) => {
-			const mapped = mapWithBundledReference(entry, model, reference);
-			// Unreferenced ids take the advertised tiers, so no unsupported `reasoning_effort` is sent.
-			const efforts = reference ? undefined : knownEffortLadder(entry.reasoning_effort_support_list);
-			return efforts ? { ...mapped, reasoning: true, thinking: { mode: "effort", efforts } } : mapped;
-		},
+		filterModel: (entry, model) => isStepfunChatModel(entry, model.id),
+		mapModel: mapStepfunModel,
 		// `createModelManager()` prunes the bundled slice from this flag.
 		dynamicModelsAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
 	});
 }
 
@@ -4698,7 +4741,17 @@ export function nanoGptModelManagerOptions(config?: ProviderConfig): ModelManage
 							defaults,
 							resolveReference(defaults.id),
 						);
-						return { ...mapped, cost: { ...mapped.cost, ...perMillionPricingCost(entry.pricing, mapped.cost) } };
+						// `vision` adds images to a model omp does not bundle; a bundled row keeps its own modalities.
+						const addsImages =
+							isRecord(entry.capabilities) &&
+							entry.capabilities.vision === true &&
+							!mapped.input.includes("image") &&
+							!getBundledModel("nanogpt", defaults.id);
+						return {
+							...mapped,
+							input: addsImages ? [...mapped.input, "image"] : mapped.input,
+							cost: { ...mapped.cost, ...perMillionPricingCost(entry.pricing, mapped.cost) },
+						};
 					},
 					filterModel: (_entry, model) => {
 						const match = NANO_GPT_THINKING_SUFFIX_RE.exec(model.id);

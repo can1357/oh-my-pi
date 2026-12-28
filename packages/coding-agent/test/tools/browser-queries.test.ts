@@ -1,9 +1,16 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { CmuxSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/socket-client";
+import { CmuxTab } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/page-kit";
+import { TernTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/tern-tab";
+import { TernSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/wire";
+import { errorMessage } from "@oh-my-pi/pi-utils";
+import { rejectionOf } from "../helpers/rejection";
 import { browserHarness, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
+import { startFakeDaemon } from "./tern-fake-daemon";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const { tab } = browserHarness();
@@ -338,5 +345,134 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser semantic selectors and queries", (
 			await tab.waitForText("exact scoped text", { selector: "#empty", exact: true, timeout: 10_000 });
 			return true`),
 		).toBe(true);
+	}, 60_000);
+
+	it("waits for a RegExp, or for a string in any case unless exact", async () => {
+		// A cell's RegExp crosses the bridge in the prelude's encoding.
+		await call("waitForText", [{ __omp_re: { source: "^hello\\s+WORLD$", flags: "i" } }, { selector: "#copy" }]);
+		await call("waitForText", ["hello WORLD", { timeout: 10_000 }]);
+		const exact = call("waitForText", ["hello WORLD", { selector: "#copy", exact: true, timeout: 150 }]);
+		expect(await rejectionOf(exact)).toMatchObject({ message: expect.stringContaining("timed out") });
+	}, 60_000);
+
+	it("makes non-native Tern waitForText match case-insensitively unless exact is set", async () => {
+		const daemon = await startFakeDaemon(async op => {
+			if (op.op !== "eval") return { ok: {} };
+			try {
+				const source = String(op.function);
+				const args = Array.isArray(op.args) ? op.args : [];
+				const { value } = browserValue<{ value: unknown }>(
+					await main.run(
+						`return { value: await tab.evaluate((source, args) => (0, eval)("(" + source + ")")(...args), ${JSON.stringify(source)}, ${JSON.stringify(args)}) };`,
+					),
+				);
+				return { ok: { value } };
+			} catch (error) {
+				return { error: { kind: "js", message: errorMessage(error) } };
+			}
+		});
+		const client = new TernSocketClient({ socketPath: daemon.socketPath });
+		try {
+			await main.run(`await tab.evaluate(() => {
+				delete globalThis.__ompTernKit;
+				const heading = document.createElement("div");
+				heading.id = "tern-heading-upper";
+				heading.textContent = "EXAMPLE HEADING";
+				document.body.append(heading);
+				const greek = document.createElement("div");
+				greek.id = "tern-greek";
+				greek.textContent = "ΚΟΣΜΟΣ";
+				document.body.append(greek);
+				const micro = document.createElement("div");
+				micro.id = "tern-micro";
+				micro.textContent = "µ";
+				document.body.append(micro);
+				const meta = document.createElement("div");
+				meta.id = "tern-meta";
+				meta.textContent = "a+b";
+				document.body.append(meta);
+			});`);
+			await client.connect();
+			const ternTab = new TernTab({ client, block: 7, name: "main", viewport: { width: 800, height: 600 } });
+			await ternTab.waitForText("Example Heading", { timeout: 2_000 });
+			await ternTab.waitForText("Example Heading", { selector: "#tern-heading-upper", timeout: 2_000 });
+			await ternTab.waitForText("ΚΟΣ", { timeout: 2_000 });
+			await ternTab.waitForText("ΚΟΣ", { selector: "#tern-greek", timeout: 2_000 });
+			await ternTab.waitForText("Μ", { timeout: 2_000 });
+			await ternTab.waitForText("Μ", { selector: "#tern-micro", timeout: 2_000 });
+			await ternTab.waitForText("a+b", { selector: "#tern-meta", timeout: 2_000 });
+			await expect(
+				ternTab.waitForText("Example Heading", { selector: "#tern-heading-upper", exact: true, timeout: 150 }),
+			).rejects.toThrow("tab.waitForText");
+			await ternTab.waitForText("EXAMPLE HEADING", {
+				selector: "#tern-heading-upper",
+				exact: true,
+				timeout: 2_000,
+			});
+		} finally {
+			client.close();
+			await daemon.close();
+			await main.run(`await tab.evaluate(() => {
+				document.querySelector("#tern-heading-upper")?.remove();
+				document.querySelector("#tern-greek")?.remove();
+				document.querySelector("#tern-micro")?.remove();
+				document.querySelector("#tern-meta")?.remove();
+				delete globalThis.__ompTernKit;
+			});`);
+		}
+	});
+
+	it("waits for a string shown in an open shadow root, not for one hidden there or broken up by a slot or component", async () => {
+		await run(`await page.evaluate(() => {
+			const attach = (parent, html) => {
+				const host = document.createElement("div");
+				host.attachShadow({ mode: "open" }).innerHTML = html;
+				parent.append(host);
+				return host;
+			};
+			const form = document.createElement("form");
+			form.id = "order";
+			form.innerHTML = '<input name="nodeType"><input name="shadowRoot">';
+			document.body.append(form);
+			const outer = attach(form, "<p>Payment <slot></slot>successful</p><p>Refund <i></i>sent</p>");
+			outer.append("not ");
+			attach(outer.shadowRoot.querySelector("i"), "<b>never </b>");
+			attach(
+				outer.shadowRoot,
+				\`<p>Arrives Friday</p><p hidden>Return label</p>
+				<details><summary>More</summary><b>Customs fee</b></details>\`,
+			);
+			// Deep enough to run a recursive walk out of stack.
+			let deep = outer.shadowRoot;
+			for (let depth = 0; depth < 10_000; depth++) {
+				const wrapper = document.createElement("div");
+				wrapper.style.display = "contents";
+				deep.append(wrapper);
+				deep = wrapper;
+			}
+		}); return null`);
+		// cmux runs the same page script over its socket; answer it from this page.
+		const client = new CmuxSocketClient({ socketPath: "/tmp/unused-shadow-text.sock" });
+		spyOn(client, "request").mockImplementation(async (_method, params) => ({
+			value: await call("evaluate", [params?.script]),
+		}));
+		const cmux = new CmuxTab({ client, surfaceId: "shadow-text" });
+		// Two shadow roots deep.
+		expect(await run(`await tab.waitForText("arrives friday", { selector: "#order" }); return true`)).toBe(true);
+		await cmux.waitForText("arrives friday");
+		// A slot and a component each show a word in the middle of the first two; the next two are hidden. The pattern
+		// asks for a page without "Hello", which one element of a component alone would satisfy.
+		const absent = ['"Payment successful"', '"Refund sent"', '"Return label"', '"Customs fee"', "/^(?!.*Hello)/s"];
+		const outcomes = await run(`const outcomes = [];
+			for (const text of [${absent.join()}]) {
+				outcomes.push(await tab.waitForText(text, { timeout: 200 }).then(() => "found", error => error.message));
+			}
+			return outcomes`);
+		expect(outcomes).toEqual(absent.map(text => expect.stringContaining(`tab.waitForText(${text}) timed out`)));
+		// In cmux the script shares the page's globals; one that replaces a DOM class costs the shadow read, not the wait.
+		await call("evaluate", ["window.Node = {}; 0"]);
+		expect(await rejectionOf(cmux.waitForText("Payment successful", { timeout: 200 }))).toMatchObject({
+			message: 'tab.waitForText("Payment successful") timed out after 200ms',
+		});
 	}, 60_000);
 });

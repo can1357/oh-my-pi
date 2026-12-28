@@ -7,6 +7,34 @@ async fn patch_core_fixtures() {
 	common::run_fixture("patch/core.json", EditMode::Patch).await;
 }
 
+#[tokio::test]
+async fn patch_keeps_trailing_spaces_in_loosely_matched_context() {
+	for (before, diff, after) in [
+		(
+			"heading  \n        pass\n",
+			"@@\n heading\n-        pass\n+    pass",
+			"heading  \n    pass\n",
+		),
+		// The hunk matches only without its first row, which the file lacks.
+		(
+			"one\n    keep  \ntwo\n",
+			"@@\n a row of some other file\n-one\n+1\n     keep\n-two\n+2",
+			"1\n    keep  \n2\n",
+		),
+	] {
+		let workspace = common::Workspace::new(EditMode::Patch);
+		workspace.write("a.txt", before);
+		workspace
+			.apply_json(
+				&serde_json::json!({ "path": "a.txt", "edits": [{ "op": "update", "diff": diff }] }),
+				&common::DiskWriter::default(),
+			)
+			.await
+			.unwrap();
+		assert_eq!(workspace.read("a.txt").as_deref(), Some(after), "{diff}");
+	}
+}
+
 #[test]
 fn matcher_digest_uses_added_lines_and_whole_create_content() {
 	let engine =

@@ -10,6 +10,7 @@ import {
 	getPluginsDir,
 	getProjectDir,
 	isEnoent,
+	isProjectTrusted,
 	logger,
 	normalizePathForComparison,
 	parseFrontmatter,
@@ -1102,6 +1103,7 @@ export async function isForeignUserConfigRoot(root: string, configDirName: strin
  * uninstall, list, upgrade, discovery, and doctor. Deterministic for a given `cwd`.
  */
 export async function resolveActiveProjectRegistryPath(cwd: string): Promise<string | null> {
+	if (!isProjectTrusted()) return null;
 	return resolveProjectRegistryPath(cwd, getProjectDiscoveryCeilings());
 }
 
