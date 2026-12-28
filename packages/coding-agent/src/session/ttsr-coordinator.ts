@@ -141,7 +141,8 @@ async function runGateProbe(
 		writes: writes.length > 0 ? writes : undefined,
 	});
 	try {
-		// Operator layers only, like the gate's wait: a project cannot pick the shell that runs the probe.
+		// Operator layers only, like the gate's wait: a project's `shellPath` does not count. With none set, the shell
+		// comes from the environment, where a project `.env` can fill in a `SHELL` omp was started without.
 		const { shell, args, env } = (settings.grantAuthority?.() ?? settings).getShellConfig();
 		// cmd.exe does not understand argv escaping: it gets the command verbatim, in the quote pair /s strips.
 		const cmdShell = isCmdShell(shell);
@@ -161,8 +162,9 @@ async function runGateProbe(
 		const exitCode = await child.proc.exited;
 		if (signal.aborted) {
 			// Settles once the process tree is gone.
-			await finished;
+			const { stderr } = await finished;
 			logger.warn("TTSR gate probe did not finish; onJudgeError decides", { rule: rule.name });
+			logger.debug("TTSR gate probe did not finish", { rule: rule.name, stderr: stderr.slice(-2_000) });
 			return "failed";
 		}
 		child.killRemaining();

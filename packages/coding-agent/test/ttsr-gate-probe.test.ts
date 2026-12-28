@@ -174,6 +174,30 @@ describe("TTSR gate command probes", () => {
 		expect(fs.readFileSync(path.join(dir, "runs"), "utf8")).toBe("x\n");
 	});
 
+	it("[probe-27] logs the end of a timed-out command's stderr at debug level, not in its warning", async () => {
+		const timeout = new AbortController();
+		vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeout.signal);
+		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		// Far more than the pipe holds: the command only gets past it once most of it was read.
+		const flood = "head -c 1000000 /dev/zero | tr '\\0' x >&2";
+		const { coordinator } = probeSetup([probeRule("no-rm", `${flood}; touch probe-started; sleep 5`)]);
+		const watcher = fs.watch(dir, (_event, file) => {
+			if (file === "probe-started") timeout.abort();
+		});
+		try {
+			await coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-1" });
+		} finally {
+			watcher.close();
+		}
+
+		expect(debug).toHaveBeenCalledWith(
+			expect.any(String),
+			expect.objectContaining({ rule: "no-rm", stderr: "x".repeat(2_000) }),
+		);
+		expect(warn).toHaveBeenCalledWith(expect.stringContaining("did not finish"), { rule: "no-rm" });
+	});
+
 	it("[probe-06] refuses to register a command without gate: before or without a condition", () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const manager = new TtsrManager({});
