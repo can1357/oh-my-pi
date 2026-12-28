@@ -291,6 +291,11 @@ export interface ModelUsageEntry extends SessionEntryBase {
 	 * the cache lifetime then) and whether it read the cache. Absent on a failed, replaced or outdated refresh.
 	 */
 	cacheRefresh?: { sentAt: number; hit: boolean };
+	/**
+	 * When a side turn that replayed the live conversation was sent. Its prompt extends the conversation's, so a cache
+	 * read of it is a read of the conversation's entry.
+	 */
+	conversationReadAt?: number;
 	/** Wall time of the request in milliseconds. */
 	duration?: number;
 	/** Milliseconds until the first streamed token. */
