@@ -1874,12 +1874,11 @@ def _register_sync_helpers(*helpers: Callable[..., Any]) -> None:
 
 
 def _current_run_id() -> str | None:
-    """The cell or tool call a bridge call belongs to; ``None`` outside one.
+    """The executing cell or tool call a bridge call belongs to, if any.
 
-    A task keeps the context of the cell that started it, so it still sees that
-    cell's id after the cell ended and the host dropped it. Plain threads
-    (ThreadPoolExecutor) do not inherit the ContextVar: fall back to the request
-    currently executing, the same target fd-1 capture uses.
+    A task keeps the id of the cell that started it after that cell ended. Plain
+    threads (ThreadPoolExecutor) do not inherit the ContextVar: fall back to the
+    request currently executing, the same target fd-1 capture uses.
     """
     rid = _CURRENT_RID.get()
     if rid is None:

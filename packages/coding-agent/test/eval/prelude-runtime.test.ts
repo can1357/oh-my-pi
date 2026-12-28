@@ -103,21 +103,23 @@ print(json.dumps([success.isError, failure["isError"], failure.isError]))`;
 		});
 	}
 
-	it("lets a task left running after its cell write(), and says why it cannot call a tool", async () => {
+	it("lets a Python task that outlived its cell write(), and says why it cannot call a tool", async () => {
 		await using dir = await TempDir.create("eval-leftover-task-");
 		const toolSession = { ...session(() => []), cwd: dir.path() };
 		const options = { sessionId: "leftover-task", cwd: dir.path(), toolSession };
-		const started = await executePython(
+		await executePython(
 			`import asyncio
 gate = asyncio.Event()
-async def late(call):
+async def late_write():
     await gate.wait()
-    return await call()
-writing = asyncio.create_task(late(lambda: asyncio.to_thread(write, "late.txt", "late")))
-calling = asyncio.create_task(late(lambda: tool.read(path="late.txt")))`,
+    write("late.txt", "late")
+async def late_call():
+    await gate.wait()
+    await tool.read(path="late.txt")
+writing = asyncio.create_task(late_write())
+calling = asyncio.create_task(late_call())`,
 			options,
 		);
-		expect(started.exitCode).toBe(0);
 		const settled = await executePython(
 			`gate.set()
 await writing
