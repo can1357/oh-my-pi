@@ -848,7 +848,7 @@ export class ModelControls {
 	): void {
 		const userLevelChanged = level !== undefined && level !== this.#userLevel;
 		if (userLevelChanged) this.#userLevel = level;
-		const recorded = this.#setLevel(level, persist, requested, false);
+		const recorded = this.#setLevel(level, requested, { persist });
 		// The level can become the user's without changing what runs or was asked for.
 		if (userLevelChanged && !recorded) this.recordThinkingLevel();
 	}
@@ -868,9 +868,7 @@ export class ModelControls {
 		const capped = resolveThinkingLevelForModelWithinCeiling(model, level, ceiling);
 		const recorded = this.#setLevel(
 			capped,
-			false,
 			requested ?? (own === AUTO_THINKING ? own : clampThinkingLevelToCeiling(undefined, own, ceiling)),
-			false,
 		);
 		// Without an entry on this model, a resume would take the switch for the user's and run it at their own level.
 		if (!recorded && this.#withinUserCeiling(this.#requestedLevel) !== capped) this.recordThinkingLevel();
@@ -881,7 +879,7 @@ export class ModelControls {
 		level: ConfiguredThinkingLevel | undefined,
 		requested: ConfiguredThinkingLevel | undefined,
 	): void {
-		this.#setLevel(this.#withinUserCeiling(level), false, requested, false);
+		this.#setLevel(this.#withinUserCeiling(level), requested);
 	}
 
 	/** `level` on the active model, held to the effort ceiling or to the level the user set above it. */
@@ -897,14 +895,17 @@ export class ModelControls {
 	 */
 	#setLevel(
 		level: ConfiguredThinkingLevel | undefined,
-		persist: boolean,
 		requested: ConfiguredThinkingLevel | undefined,
-		picked: boolean,
+		{ persist = false, picked = false }: { persist?: boolean; picked?: boolean } = {},
 	): boolean {
 		const previousRequest = this.#requestedLevel;
 		this.#requestedLevel = requested ?? ThinkingLevel.Inherit;
 		if (picked) this.#notePick();
-		const recorded = this.#applyLevel(level, persist, this.#requestedLevel !== previousRequest, picked);
+		const recorded = this.#applyLevel(level, {
+			persist,
+			requestChanged: this.#requestedLevel !== previousRequest,
+			picked,
+		});
 		if (picked && !recorded && !this.#pickRecorded()) this.recordThinkingLevel(true);
 		return recorded;
 	}
@@ -947,7 +948,7 @@ export class ModelControls {
 	 */
 	#startPickedLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean): void {
 		this.#chillaxCeiling = undefined;
-		this.#setLevel(level, persist, automaticThinkingLevel(this.#model, level), true);
+		this.#setLevel(level, automaticThinkingLevel(this.#model, level), { persist, picked: true });
 	}
 
 	/**
@@ -959,9 +960,7 @@ export class ModelControls {
 		this.#host.sessionManager.appendThinkingLevelChange(
 			this.#thinkingLevel,
 			this.selectedThinkingLevel(),
-			this.#requestedLevel,
-			picked,
-			this.#userLevel ?? null,
+			{ requested: this.#requestedLevel, picked, userLevel: this.#userLevel ?? null },
 		);
 	}
 
@@ -972,9 +971,7 @@ export class ModelControls {
 	 */
 	#applyLevel(
 		level: ConfiguredThinkingLevel | undefined,
-		persist: boolean,
-		requestChanged: boolean,
-		picked: boolean,
+		{ persist, requestChanged, picked }: { persist: boolean; requestChanged: boolean; picked: boolean },
 	): boolean {
 		if (level === AUTO_THINKING) {
 			const provisional = chillaxedThinkingLevel(
@@ -1057,7 +1054,7 @@ export class ModelControls {
 		userSwitch: boolean = true,
 	): void {
 		const level = carriedThinkingLevel(this.#model, requested, fallback);
-		if (userSwitch) this.#setLevel(this.#withinUserCeiling(level), false, level, false);
+		if (userSwitch) this.#setLevel(this.#withinUserCeiling(level), level);
 		else this.setThinkingLevelWithinCeiling(level, level);
 	}
 
@@ -1068,7 +1065,7 @@ export class ModelControls {
 	#keepRunningLevel(userSwitch: boolean = true): boolean {
 		const running = this.selectedThinkingLevel();
 		if (running === undefined) return false;
-		if (userSwitch) this.#setLevel(running, false, this.#requestedLevel, false);
+		if (userSwitch) this.#setLevel(running, this.#requestedLevel);
 		else this.setThinkingLevelWithinCeiling(running, this.#requestedLevel);
 		return true;
 	}
@@ -1210,7 +1207,7 @@ export class ModelControls {
 			// A pinned effort is now the user's own, also where it already ran at the lowest one; off stays as it was.
 			settled = toReasoningEffort(requested) !== undefined;
 		}
-		this.#setLevel(level, false, requested, settled);
+		this.#setLevel(level, requested, { picked: settled });
 		return true;
 	}
 
@@ -1222,14 +1219,14 @@ export class ModelControls {
 	/** Keep the running task's {@link chillaxCeiling} in a transcript started in the middle of it. */
 	continueChillax(ceiling: Effort): void {
 		this.#chillaxCeiling = ceiling;
-		this.#setLevel(this.selectedThinkingLevel(), false, this.#requestedLevel, false);
+		this.#setLevel(this.selectedThinkingLevel(), this.#requestedLevel);
 	}
 
 	/** A new task starts: the selected level, or auto, runs again where `chillax` lowered it for the last one only. */
 	endChillax(): void {
 		if (this.#chillaxCeiling === undefined) return;
 		this.#chillaxCeiling = undefined;
-		this.#setLevel(this.selectedThinkingLevel(), false, this.#requestedLevel, false);
+		this.#setLevel(this.selectedThinkingLevel(), this.#requestedLevel);
 	}
 
 	/**

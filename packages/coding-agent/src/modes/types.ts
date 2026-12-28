@@ -456,6 +456,12 @@ export interface AgentHubOpenOptions {
 	transcript?: string;
 }
 
+export interface SessionModelSwitchOptions {
+	thinkingLevel?: ConfiguredThinkingLevel;
+	speed?: ModelSpeed;
+	levelChosen?: boolean;
+}
+
 export interface InteractiveModeContext {
 	// UI access
 	/**
@@ -1122,12 +1128,7 @@ export interface InteractiveModeContext {
 	showGitUi(revision?: string): void;
 	showModelSelector(options?: { temporaryOnly?: boolean }): void;
 	/** Session-only switch to an already-resolved model (`/switch`, `/model <selector>`), then its `:<speed>`; compacts first when over context. */
-	switchSessionModel(
-		model: Model,
-		thinkingLevel?: ConfiguredThinkingLevel,
-		speed?: ModelSpeed,
-		levelChosen?: boolean,
-	): Promise<void>;
+	switchSessionModel(model: Model, options?: SessionModelSwitchOptions): Promise<void>;
 	showPluginSelector(mode?: "install" | "uninstall"): Promise<void>;
 	showUserMessageSelector(options?: RewindOpen): Promise<void>;
 	showCopySelector(): Promise<void>;

@@ -196,8 +196,8 @@ function createHub(models: Model[] | (() => Model[]), options: HubOptions = {}) 
 }
 
 function assignment(onAssign: AssignMock, index = 0) {
-	const [model, role, thinking, selector, scope] = onAssign.mock.calls[index] ?? [];
-	return { model, role, thinking, selector, scope };
+	const [model, role, thinking, selector, options] = onAssign.mock.calls[index] ?? [];
+	return { model, role, thinking, selector, scope: options?.scope };
 }
 
 describe("ModelHub", () => {
@@ -738,7 +738,9 @@ describe("ModelHub", () => {
 			press(hub, ENTER, ENTER); // sidebar → model list → strip
 			expectText(footer(hub), ["default", "retry-fallback"], ["project default", "global default"]);
 			press(hub, ENTER); // assign to default (first chip)
-			expect(onAssign.mock.calls).toEqual([[GPT_55, "default", ThinkingLevel.Inherit, "openai/gpt-5.5", "global"]]);
+			expect(onAssign.mock.calls).toEqual([
+				[GPT_55, "default", ThinkingLevel.Inherit, "openai/gpt-5.5", { scope: "global" }],
+			]);
 		});
 
 		// After assigning the first chip, the thinking strip follows the model's real ladder: no invented

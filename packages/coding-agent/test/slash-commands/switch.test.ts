@@ -47,7 +47,7 @@ describe("/model and /switch slash commands", () => {
 		h.settings.setModelRole("slow", "openai/gpt-5.2:high");
 		expect(await h.run(input)).toBe(true);
 		expect(h.showError).not.toHaveBeenCalled();
-		expect(h.switchSessionModel).toHaveBeenCalledWith(model, thinking, speed, levelChosen);
+		expect(h.switchSessionModel).toHaveBeenCalledWith(model, { thinkingLevel: thinking, speed, levelChosen });
 		expect(h.showModelSelector).not.toHaveBeenCalled();
 	});
 
@@ -58,7 +58,11 @@ describe("/model and /switch slash commands", () => {
 			const literal = { ...MODELS[2], provider: "router", id: "gpt-5.2:max" };
 			h.session.modelRegistry.getAll = () => [...MODELS, literal];
 			await h.run(`${command} gpt-5.2:max`);
-			expect(h.switchSessionModel).toHaveBeenCalledWith(MODELS[2], "max", undefined, false);
+			expect(h.switchSessionModel).toHaveBeenCalledWith(MODELS[2], {
+				thinkingLevel: "max",
+				speed: undefined,
+				levelChosen: false,
+			});
 		},
 	);
 

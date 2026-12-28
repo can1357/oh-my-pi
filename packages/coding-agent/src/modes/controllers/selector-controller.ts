@@ -33,7 +33,6 @@ import {
 import { resolveAdvisorRoleSelection, resolveModelOverride, resolveModelRoleValue } from "../../config/model-resolver";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { formatModelSelectorValue } from "../../config/model-selector";
-import type { ModelSpeed } from "../../config/service-tier";
 import { configuredProviderIconValue, saveProviderIcon } from "../../config/provider-icons";
 import { settings } from "../../config/settings";
 import { createSettingsHost } from "../../config/settings-ui";
@@ -50,6 +49,7 @@ import type {
 	AgentHubOpenOptions,
 	InteractiveModeContext,
 	ResumeSessionOptions,
+	SessionModelSwitchOptions,
 	SubmittedUserInput,
 } from "../../modes/types";
 import { AgentRegistry } from "../../registry/agent-registry";
@@ -976,18 +976,14 @@ export class SelectorController {
 	 * A `speed` sets the main session's tier once the switch lands, like `/fast` does.
 	 * Failures surface as status errors.
 	 */
-	async switchSessionModel(
-		model: Model,
-		thinkingLevel?: ConfiguredThinkingLevel,
-		speed?: ModelSpeed,
-		levelChosen = false,
-	): Promise<void> {
+	async switchSessionModel(model: Model, options: SessionModelSwitchOptions = {}): Promise<void> {
+		const { speed } = options;
 		if (speed && this.ctx.focusedAgentId) {
 			this.ctx.showError(`A :${speed} suffix sets the main session's service tier; unfocus the subagent first.`);
 			return;
 		}
 		try {
-			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel, levelChosen);
+			await this.#applySessionModel(model, `${model.provider}/${model.id}`, options);
 			if (speed) {
 				this.ctx.session.setModelSpeed(speed);
 				this.ctx.statusLine.refresh();
@@ -1008,8 +1004,7 @@ export class SelectorController {
 	async #applySessionModel(
 		model: Model,
 		selector: string,
-		thinkingLevel: ConfiguredThinkingLevel | undefined,
-		levelChosen: boolean,
+		{ thinkingLevel, levelChosen }: SessionModelSwitchOptions,
 	): Promise<void> {
 		const focusedAgentId = this.ctx.focusedAgentId;
 		// Without a slider level, the session's level carries over (clamped to the model).
@@ -1118,7 +1113,7 @@ export class SelectorController {
 						const failures = errors.filter(error => error !== undefined);
 						if (failures.length > 0) throw new Error(failures.join("\n"));
 					} else {
-						await this.#applySessionModel(model, selector, thinkingLevel, true);
+						await this.#applySessionModel(model, selector, { thinkingLevel, levelChosen: true });
 					}
 					if (isLatest()) done();
 				}),
@@ -1235,14 +1230,7 @@ export class SelectorController {
 			return info.tag ?? info.name;
 		};
 		const callbacks: ModelHubProps["callbacks"] = {
-			onAssign: async (
-				model,
-				role,
-				thinkingLevel,
-				selector,
-				scope?: ModelRoleSelectionScope,
-				levelPicked = false,
-			) => {
+			onAssign: async (model, role, thinkingLevel, selector, { scope, levelPicked = false } = {}) => {
 				const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
 				const configuredStorage = source.modelRoleStorage;
 				const targetScope = configuredStorage === "project" ? (scope ?? "project") : configuredStorage;

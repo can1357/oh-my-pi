@@ -6164,13 +6164,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (!autoThinking) {
 				// Do not write the `auto` selector before the first turn resolves; auto
 				// classification persists its concrete effort once a real user turn runs.
-				sessionManager.appendThinkingLevelChange(
-					effectiveThinkingLevel,
-					undefined,
-					requestedThinkingLevel,
-					false,
-					userThinkingLevel ?? null,
-				);
+				sessionManager.appendThinkingLevelChange(effectiveThinkingLevel, undefined, {
+					requested: requestedThinkingLevel,
+					userLevel: userThinkingLevel ?? null,
+				});
 			}
 			if (persistInitialServiceTier || Object.keys(initialServiceTierByFamily).length > 0) {
 				sessionManager.appendServiceTierChange(

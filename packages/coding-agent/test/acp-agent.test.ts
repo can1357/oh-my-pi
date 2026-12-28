@@ -323,7 +323,7 @@ class FakeAgentSession {
 		this.requested = requested;
 		this.selected = undefined;
 		// Like the real session: a level without a request of its own is the user's pick.
-		if (requested === undefined) this.sessionManager.appendThinkingLevelChange(level, level, level, true);
+		if (requested === undefined) this.sessionManager.appendThinkingLevelChange(level, level, { picked: true });
 		if (this.thinkingLevel === level) return;
 		this.thinkingLevel = level;
 		this.emit({ type: "thinking_level_changed", thinkingLevel: level });

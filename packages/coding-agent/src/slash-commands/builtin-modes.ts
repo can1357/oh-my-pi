@@ -122,7 +122,7 @@ async function switchModelTui(selector: string, ctx: InteractiveModeContext): Pr
 		return;
 	}
 	if (warning) ctx.showStatus(warning);
-	await ctx.switchSessionModel(model, thinkingLevel, speed, levelChosen);
+	await ctx.switchSessionModel(model, { thinkingLevel, speed, levelChosen });
 }
 
 type ResolvedModel = {
@@ -859,7 +859,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				source.thinkingLevel,
 				target.model,
 				target.thinkingLevel,
-				args[0] !== undefined && source.levelTyped,
+				{ sourceLevelTyped: args[0] !== undefined && source.levelTyped },
 			);
 			if (result === "rejected") return;
 			const sourceLabel = `${from} (${source.model.provider}/${source.model.id})`;

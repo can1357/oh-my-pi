@@ -739,7 +739,7 @@ describe("persisted subagent revival", () => {
 				{ settings: Settings.isolated({ modelRoles: { review: identity } }) },
 			);
 			const manager = await SessionManager.open(sessionFile);
-			manager.appendThinkingLevelChange(level ?? undefined, undefined, Effort.Max);
+			manager.appendThinkingLevelChange(level ?? undefined, undefined, { requested: Effort.Max });
 			await manager.close();
 
 			const session = await revive();
@@ -761,7 +761,7 @@ describe("persisted subagent revival", () => {
 		);
 		const manager = await SessionManager.open(sessionFile);
 		// An unset request is not written to the entry.
-		manager.appendThinkingLevelChange(undefined, undefined, "inherit", false, null);
+		manager.appendThinkingLevelChange(undefined, undefined, { requested: "inherit", userLevel: null });
 		await manager.close();
 
 		const session = await revive();

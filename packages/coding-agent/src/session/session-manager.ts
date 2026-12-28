@@ -4876,9 +4876,7 @@ export class SessionManager {
 	appendThinkingLevelChange(
 		thinkingLevel?: string,
 		configured?: string,
-		requested?: string,
-		picked: boolean = false,
-		userLevel?: string | null,
+		{ requested, picked, userLevel }: { requested?: string; picked?: boolean; userLevel?: string | null } = {},
 	): string {
 		const entry: ThinkingLevelChangeEntry = {
 			type: "thinking_level_change",

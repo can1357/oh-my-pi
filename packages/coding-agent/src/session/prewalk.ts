@@ -824,7 +824,7 @@ export class PrewalkCoordinator {
 		sourceThinkingLevel: ConfiguredThinkingLevel | undefined,
 		target: Model,
 		targetThinkingLevel: ConfiguredThinkingLevel | undefined,
-		sourceLevelTyped = false,
+		{ sourceLevelTyped = false }: { sourceLevelTyped?: boolean } = {},
 	): Promise<PrewalkRestartResult> {
 		const active = this.#prewalk;
 		if (active && (!routedModelsAreEqual(active.target, target) || active.thinkingLevel !== targetThinkingLevel)) {

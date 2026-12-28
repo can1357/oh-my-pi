@@ -57,8 +57,7 @@ export interface ModelHubCallbacks {
 		role: string,
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
 		selector: string,
-		scope?: ModelRoleSelectionScope,
-		levelPicked?: boolean,
+		options?: { scope?: ModelRoleSelectionScope; levelPicked?: boolean },
 	) => void | boolean | Promise<void | boolean>;
 	/** Clear a configured role back to auto-selection. */
 	onUnassign: (role: string, scope?: ModelRoleSelectionScope) => void;

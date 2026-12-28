@@ -159,6 +159,19 @@ describe("AgentSession prompt-cache status", () => {
 		}
 	});
 
+	it("journals the request separately from the capped level without claiming a pick", () => {
+		const manager = session.sessionManager;
+		manager.appendThinkingLevelChange("low", "medium", { requested: "high", userLevel: null });
+		const entry = manager.getBranchView().at(-1);
+		expect(entry).toMatchObject({
+			thinkingLevel: "low",
+			configured: "medium",
+			requestedThinkingLevel: "high",
+			userThinkingLevel: null,
+		});
+		expect(entry).not.toHaveProperty("picked");
+	});
+
 	it("restarts the lifetime when a side turn follows a pick of the level already running", () => {
 		session.setThinkingLevel(ThinkingLevel.Low, false, ThinkingLevel.Low);
 		append(usage({ cacheWrite: 50_000 }));

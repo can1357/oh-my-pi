@@ -11,7 +11,6 @@ import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { execReplace } from "@oh-my-pi/pi-natives";
 import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocomplete";
 import type { KeyId } from "../config/keybindings/key-id";
-import type { ModelSpeed } from "../config/service-tier";
 
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { stopAgentRun } from "../async/job-control";
@@ -314,6 +313,7 @@ import type {
 	RenderInitialMessagesOptions,
 	RenderSessionContextOptions,
 	ResumeSessionOptions,
+	SessionModelSwitchOptions,
 	SubmittedUserInput,
 	YieldCompaction,
 } from "./types";
@@ -8240,13 +8240,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showModelSelector(options);
 	}
 
-	switchSessionModel(
-		model: Model,
-		thinkingLevel?: ConfiguredThinkingLevel,
-		speed?: ModelSpeed,
-		levelChosen?: boolean,
-	): Promise<void> {
-		return this.#selectorController.switchSessionModel(model, thinkingLevel, speed, levelChosen);
+	switchSessionModel(model: Model, options?: SessionModelSwitchOptions): Promise<void> {
+		return this.#selectorController.switchSessionModel(model, options);
 	}
 
 	showPluginSelector(mode?: "install" | "uninstall"): Promise<void> {

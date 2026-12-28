@@ -2887,9 +2887,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		sourceThinkingLevel: ConfiguredThinkingLevel | undefined,
 		target: Model,
 		targetThinkingLevel: ConfiguredThinkingLevel | undefined,
-		sourceLevelTyped = false,
+		options?: { sourceLevelTyped?: boolean },
 	): Promise<PrewalkRestartResult> {
-		return this.#prewalk.restart(source, sourceThinkingLevel, target, targetThinkingLevel, sourceLevelTyped);
+		return this.#prewalk.restart(source, sourceThinkingLevel, target, targetThinkingLevel, options);
 	}
 
 	/** Validate the active plan artifact and shape a `propose` result for review-mode hosts. */

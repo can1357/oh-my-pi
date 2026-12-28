@@ -1210,7 +1210,7 @@ export class ModelHubState {
 		let level = this.#writtenLevel(role, scope);
 		const supported = this.thinkingOptionsFor(item.model);
 		if (level === ThinkingLevel.Persistent && !supported.includes(level)) level = ThinkingLevel.Inherit;
-		this.#finishAssignment(this.callbacks.onAssign(item.model, role, level, item.selector, scope), () => {
+		this.#finishAssignment(this.callbacks.onAssign(item.model, role, level, item.selector, { scope }), () => {
 			this.#committed = { selector: item.selector, role, scope };
 			this.#sync();
 			if (supported.length === 0) {
@@ -1449,8 +1449,7 @@ export class ModelHubState {
 						strip.role,
 						chip.thinkingLevel,
 						strip.item.selector,
-						strip.scope,
-						true,
+						{ scope: strip.scope, levelPicked: true },
 					);
 					this.#closeStrip();
 					this.#finishAssignment(result, () => this.#sync());

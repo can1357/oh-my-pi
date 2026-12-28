@@ -205,7 +205,7 @@ describe("SelectorController model selector writes", () => {
 
 		const later = model("claude-sonnet-4-6");
 		const selector = `anthropic/${later.id}`;
-		await openModelHub(controller).onAssign(later, "default", Effort.High, selector, undefined, row.levelPicked);
+		await openModelHub(controller).onAssign(later, "default", Effort.High, selector, { levelPicked: row.levelPicked });
 
 		expect(showError).not.toHaveBeenCalled();
 		expect([session!.model?.id, session!.thinkingLevel]).toEqual([later.id, row.runs]);
@@ -796,8 +796,8 @@ describe("SelectorController model selector writes", () => {
 			const assigned: unknown[] = [];
 			const hub = new ModelHubState(createModelBrowserSource(settings), session!.modelRegistry, [], {
 				...openModelHub(controller),
-				onAssign: (_model, role, thinkingLevel, _selector, target) =>
-					void assigned.push([role, thinkingLevel, target]),
+				onAssign: (_model, role, thinkingLevel, _selector, options) =>
+					void assigned.push([role, thinkingLevel, options?.scope]),
 			});
 			hub.handleKey(keyFromRaw("\r")); // sidebar → rows
 			hub.browser.selectSelector(OPUS);
