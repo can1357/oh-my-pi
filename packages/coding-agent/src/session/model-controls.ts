@@ -963,11 +963,11 @@ export class ModelControls {
 	 * request as settled by the user.
 	 */
 	recordThinkingLevel(picked: boolean = false): void {
-		this.#host.sessionManager.appendThinkingLevelChange(
-			this.#thinkingLevel,
-			this.selectedThinkingLevel(),
-			{ requested: this.#requestedLevel, picked, userLevel: this.#userLevel ?? null },
-		);
+		this.#host.sessionManager.appendThinkingLevelChange(this.#thinkingLevel, this.selectedThinkingLevel(), {
+			requested: this.#requestedLevel,
+			picked,
+			userLevel: this.#userLevel ?? null,
+		});
 	}
 
 	/**

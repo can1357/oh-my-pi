@@ -691,7 +691,7 @@ describe("ACP builtin slash commands", () => {
 			expect(await run("/model opus:fast", runtime)).toEqual(CONSUMED);
 			expect(setModel).toHaveBeenCalledWith(opus);
 			expect(await run("/switch haiku:low:std", runtime)).toEqual(CONSUMED);
-			expect(setModelTemporary).toHaveBeenCalledWith(haiku, "low", { requestedThinkingLevel: undefined });
+			expect(setModelTemporary).toHaveBeenCalledWith(haiku, "low", { fromRole: false });
 			expect(setModelSpeed.mock.calls).toEqual([["fast"], ["std"]]);
 			expect(await run("/switch opus:ultrafast", runtime)).toEqual(FAILED);
 			expect(output.at(-1)).toContain('cannot run at the "ultrafast" speed');
@@ -718,7 +718,7 @@ describe("ACP builtin slash commands", () => {
 		it("/switch fuzzy-resolves a session-only model with the thinking suffix", async () => {
 			const { output, runtime, setModel, setModelTemporary } = withModels();
 			expect(await run("/switch opus:low", runtime)).toEqual(CONSUMED);
-			expect(setModelTemporary).toHaveBeenCalledWith(opus, "low", { requestedThinkingLevel: undefined });
+			expect(setModelTemporary).toHaveBeenCalledWith(opus, "low", { fromRole: false });
 			expect(setModel).not.toHaveBeenCalled();
 			expect(output[0]).toContain("Session-only model: anthropic/claude-opus-4-5");
 		});
@@ -727,7 +727,7 @@ describe("ACP builtin slash commands", () => {
 			const { runtime, setModelTemporary } = withModels();
 			runtime.settings.setModelRole("smol", "anthropic/claude-haiku-4-5");
 			await run("/switch @smol", runtime);
-			expect(setModelTemporary).toHaveBeenCalledWith(haiku, undefined, { requestedThinkingLevel: undefined });
+			expect(setModelTemporary).toHaveBeenCalledWith(haiku, undefined, { fromRole: true });
 		});
 
 		it("/switch <unknown> reports the selector and leaves the model alone", async () => {

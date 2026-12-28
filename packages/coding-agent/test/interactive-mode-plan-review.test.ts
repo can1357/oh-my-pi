@@ -1678,7 +1678,7 @@ describe("InteractiveMode plan review rendering", () => {
 	);
 
 	it.each(["keep", "compact"])(
-		"makes a picked tier's written level the request when its model runs the pre-plan level (%s)",
+		"keeps the pre-plan request when the chosen tier has a higher configured level (%s)",
 		async choice => {
 			await session.setModelTemporary(modelRegistry.find("anthropic", "claude-sonnet-4-6")!, ThinkingLevel.High);
 			await enterPlanMode({
@@ -1698,7 +1698,7 @@ describe("InteractiveMode plan review rendering", () => {
 				ThinkingLevel.High,
 			]);
 			await session.setModelTemporary(modelRegistry.find("anthropic", "claude-opus-5-6")!);
-			expect(session.configuredThinkingLevel()).toBe(ThinkingLevel.Max);
+			expect(session.configuredThinkingLevel()).toBe(ThinkingLevel.High);
 		},
 	);
 

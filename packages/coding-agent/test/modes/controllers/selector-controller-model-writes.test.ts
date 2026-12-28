@@ -205,7 +205,9 @@ describe("SelectorController model selector writes", () => {
 
 		const later = model("claude-sonnet-4-6");
 		const selector = `anthropic/${later.id}`;
-		await openModelHub(controller).onAssign(later, "default", Effort.High, selector, { levelPicked: row.levelPicked });
+		await openModelHub(controller).onAssign(later, "default", Effort.High, selector, {
+			levelPicked: row.levelPicked,
+		});
 
 		expect(showError).not.toHaveBeenCalled();
 		expect([session!.model?.id, session!.thinkingLevel]).toEqual([later.id, row.runs]);

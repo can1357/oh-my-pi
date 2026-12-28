@@ -261,14 +261,38 @@ it("does not take the floor of the child's model for the user's own level after 
 	expect(revived.thinkingLevel).toBe(Effort.Low);
 }, 30_000);
 
-const raisingMoves = [
-	// What `/switch @slow` calls: a role's level comes with a request of its own.
+const roleMoves = [
 	[
 		"a role switch",
-		(session: AgentSession, model: Model) =>
-			session.setModelTemporary(model, ThinkingLevel.High, { requestedThinkingLevel: ThinkingLevel.High }),
+		async (session: AgentSession, model: Model) => {
+			await session.setModelTemporary(model, ThinkingLevel.High, { fromRole: true });
+		},
 	],
 	["a role cycle", (session: AgentSession) => session.cycleRoleModels(["default", "slow"])],
+] as const;
+
+it.each(roleMoves)(
+	"does not raise the effort cap for %s or carry the role's level across a revive",
+	async (_name, apply) => {
+		const run = await spawn("RoleThenRevived", {
+			parent: ThinkingLevel.Low,
+			level: Effort.Low,
+			roles: { slow: "mock/mock-model:high" },
+		});
+		await apply(run.live, run.model);
+		expect(run.live.thinkingLevel).toBe(Effort.Low);
+		expect(run.live.userThinkingLevel).toBeUndefined();
+		await run.live.setModelTemporary(run.alt);
+		expect(run.live.thinkingLevel).toBe(Effort.Low);
+		const revived = await run.reviveFromStoredSession();
+		expect(revived.userThinkingLevel).toBeUndefined();
+		await revived.setModelTemporary(run.model);
+		expect(revived.thinkingLevel).toBe(Effort.Low);
+	},
+	30_000,
+);
+
+const raisingMoves = [
 	["a typed level", (session: AgentSession, model: Model) => session.setModelTemporary(model, ThinkingLevel.High)],
 	["an effort pick", async (session: AgentSession) => session.pickThinkingLevel(ThinkingLevel.High)],
 ] as const;
@@ -298,7 +322,7 @@ it.each(raisingMoves)(
 	30_000,
 );
 
-it("keeps a role's level as the user's across a revive when the child already ran at it", async () => {
+it("does not mistake a role at the model floor for a user pick on revive", async () => {
 	const run = await spawn("RoleAtFloor", {
 		parent: ThinkingLevel.Low,
 		selector: "mock/mock-model:high",
@@ -306,12 +330,12 @@ it("keeps a role's level as the user's across a revive when the child already ra
 	});
 	expect(run.live.thinkingLevel).toBe(Effort.High);
 	expect(run.live.userThinkingLevel).toBeUndefined();
-	await run.live.setModelTemporary(run.model, ThinkingLevel.High, { requestedThinkingLevel: ThinkingLevel.High });
-	expect(run.live.thinkingLevelOn(run.alt)).toBe(Effort.High);
+	await run.live.setModelTemporary(run.model, ThinkingLevel.High, { fromRole: true });
+	expect(run.live.thinkingLevelOn(run.alt)).toBe(Effort.Low);
 
 	const revived = await run.reviveFromStoredSession();
 
-	expect(revived.thinkingLevelOn(run.alt)).toBe(Effort.High);
+	expect(revived.thinkingLevelOn(run.alt)).toBe(Effort.Low);
 }, 30_000);
 
 it("infers the user's level from a transcript that does not carry it", async () => {
