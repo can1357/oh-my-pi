@@ -27,6 +27,7 @@ import {
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
 	cfgCompactionRemoteEndpoint,
+	cfgContextPromotionEnabled,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
 const CONTEXT_WINDOW = 100_000;
@@ -99,6 +100,8 @@ describe("async speculative compaction", () => {
 			| "obfuscatePreparationForProvider"
 			| "convertToLlmForSideRequest"
 			| "persistTurnMessagesForMidRunCompaction"
+			| "nonMessageTokenSource"
+			| "emitNotice"
 			| "generateHandoffDocument"
 			| "extensionRunner"
 		>
@@ -586,6 +589,62 @@ describe("async speculative compaction", () => {
 		sessionManager.appendMessage(last);
 		return last;
 	}
+
+	it.each([THRESHOLD + 1_000, THRESHOLD + 20_000])(
+		"skips speculation and journal waits at %i tokens when fixed context blocks recovery and promotion is unavailable",
+		async input => {
+			model = { ...model, contextPromotionTarget: "anthropic/missing" };
+			const boundary = assistantMessage("tool boundary", model);
+			boundary.usage = { ...boundary.usage, input, output: 0, totalTokens: input };
+			appendShortConversation(boundary);
+			const persist = vi.fn(async () => true);
+			const compact = stubCompact();
+			// Above the recovery band, but small enough for the first boundary to fall inside the grace band.
+			const systemPrompt = ["word ".repeat(42_000)];
+			maintenance = createMaintenance({
+				nonMessageTokenSource: () => ({ systemPrompt }),
+				persistTurnMessagesForMidRunCompaction: persist,
+			});
+			cfgContextPromotionEnabled.override(maintenanceSettings, true);
+			agent.replaceMessages(sessionManager.buildSessionContext().messages);
+			await maintenance.maintainContextMidRun(agent.state.messages, undefined, {
+				message: boundary,
+				toolResults: [],
+				willContinue: true,
+			});
+			await maintenance.speculationCompletion();
+			expect(compact).not.toHaveBeenCalled();
+			expect(persist).not.toHaveBeenCalled();
+		},
+	);
+
+	it("retries the same cut when a warning listener shrinks a prompt that grew during persistence", async () => {
+		const boundary = assistantMessage("tool boundary", model);
+		boundary.usage = { ...boundary.usage, input: THRESHOLD + 1_000, output: 0, totalTokens: THRESHOLD + 1_000 };
+		appendShortConversation(boundary);
+		let systemPrompt = ["short"];
+		let first = true;
+		maintenance = createMaintenance({
+			asyncEnabled: false,
+			nonMessageTokenSource: () => ({ systemPrompt }),
+			persistTurnMessagesForMidRunCompaction: async () => {
+				if (first) systemPrompt = ["fixed instructions ".repeat(30_000)];
+				first = false;
+				return true;
+			},
+			emitNotice: () => {
+				systemPrompt = ["short"];
+			},
+		});
+		agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		const active = agent.state.messages;
+		const context = { message: boundary, toolResults: [], willContinue: true };
+		const compact = stubCompact();
+		await maintenance.maintainContextMidRun(active, undefined, context);
+		expect(compact).not.toHaveBeenCalled();
+		await maintenance.maintainContextMidRun(active, undefined, context);
+		expect(compact).toHaveBeenCalledTimes(1);
+	});
 
 	it("suppresses speculation at a dead-end cut point and re-arms when the cut point advances", async () => {
 		const boundary = assistantMessage("tool boundary", model);
