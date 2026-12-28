@@ -12,6 +12,8 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createAssistantMessage } from "./helpers";
 
@@ -23,6 +25,12 @@ const errorReply = (errorMessage: string): AssistantMessage => ({
 	errorStatus: 400,
 	errorMessage,
 });
+
+function completedStream(message: AssistantMessage): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	stream.end(message);
+	return stream;
+}
 
 const probeSchema = type({ note: type("string").optional() });
 const probeTool: AgentTool<typeof probeSchema> = {
@@ -78,12 +86,14 @@ describe("handoff summary injection", () => {
 
 describe("handoff helpers", () => {
 	test("generates handoff with the live cache prefix and tool use disabled", async () => {
-		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(
-			createAssistantMessage([
-				{ type: "text", text: "## Goal\nContinue" },
-				{ type: "toolCall", id: "call_1", name: "read", arguments: {} },
-				{ type: "text", text: "## Next Steps\n1. Run the focused test" },
-			]),
+		const spy = vi.spyOn(ai, "streamSimple").mockReturnValue(
+			completedStream(
+				createAssistantMessage([
+					{ type: "text", text: "## Goal\nContinue" },
+					{ type: "toolCall", id: "call_1", name: "read", arguments: {} },
+					{ type: "text", text: "## Next Steps\n1. Run the focused test" },
+				]),
+			),
 		);
 		const systemPrompt = ["Live system prompt"];
 		const tools: AgentTool[] = [];
@@ -117,7 +127,7 @@ describe("handoff helpers", () => {
 	});
 
 	test("generateHandoffFromContext forwards the context and cache routing, overriding reasoning and toolChoice", async () => {
-		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("## Goal\nGo"));
+		const spy = vi.spyOn(ai, "streamSimple").mockReturnValue(completedStream(reply("## Goal\nGo")));
 		const context = handoffContext();
 
 		const document = await generateHandoffFromContext(context, model, {
@@ -135,11 +145,15 @@ describe("handoff helpers", () => {
 
 	test("generateHandoffFromContext retries auto-only tool_choice rejection with live tools", async () => {
 		const spy = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValueOnce(
-				errorReply("400 Bad Request: Only a tool_choice of 'auto' is supported for this model; param=tool_choice"),
+			.spyOn(ai, "streamSimple")
+			.mockReturnValueOnce(
+				completedStream(
+					errorReply(
+						"400 Bad Request: Only a tool_choice of 'auto' is supported for this model; param=tool_choice",
+					),
+				),
 			)
-			.mockResolvedValueOnce(reply("## Goal\nRecovered on retry"));
+			.mockReturnValueOnce(completedStream(reply("## Goal\nRecovered on retry")));
 		const context = handoffContext();
 
 		const document = await generateHandoffFromContext(context, model, {
@@ -157,9 +171,13 @@ describe("handoff helpers", () => {
 
 	test("generateHandoffFromContext never retries with callable tools on the live session", async () => {
 		const spy = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValue(
-				errorReply("400 Bad Request: Only a tool_choice of 'auto' is supported for this model; param=tool_choice"),
+			.spyOn(ai, "streamSimple")
+			.mockReturnValue(
+				completedStream(
+					errorReply(
+						"400 Bad Request: Only a tool_choice of 'auto' is supported for this model; param=tool_choice",
+					),
+				),
 			);
 		await expect(
 			generateHandoffFromContext(handoffContext(), model, { streamOptions: routing, liveSession: true }),
@@ -170,24 +188,28 @@ describe("handoff helpers", () => {
 	test("generateHandoffFromContext resends a transient failure on a fork but never on the live session", async () => {
 		const overloaded = () => ({ ...errorReply("529 overloaded_error: Overloaded"), errorStatus: 529 });
 		const spy = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValueOnce(overloaded())
-			.mockResolvedValue(reply("## Goal\nGo"));
+			.spyOn(ai, "streamSimple")
+			.mockReturnValueOnce(completedStream(overloaded()))
+			.mockReturnValue(completedStream(reply("## Goal\nGo")));
 		const run = (liveSession: boolean) =>
-			generateHandoffFromContext(handoffContext(), model, { streamOptions: routing, liveSession });
+			generateHandoffFromContext(handoffContext(), model, {
+				streamOptions: routing,
+				liveSession,
+				autoTriggered: true,
+			});
 		expect(await run(false)).toBe("## Goal\nGo");
 		expect(spy).toHaveBeenCalledTimes(2);
 
 		spy.mockClear();
-		spy.mockResolvedValueOnce(overloaded());
+		spy.mockReturnValueOnce(completedStream(overloaded()));
 		await expect(run(true)).rejects.toThrow("Overloaded");
 		expect(spy).toHaveBeenCalledTimes(1);
 	});
 
 	test("generateHandoffFromContext surfaces unrelated provider 400 without retrying", async () => {
 		const spy = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValueOnce(errorReply("400 Bad Request: unsupported max_tokens; param=max_tokens"));
+			.spyOn(ai, "streamSimple")
+			.mockReturnValueOnce(completedStream(errorReply("400 Bad Request: unsupported max_tokens; param=max_tokens")));
 
 		const promise = generateHandoffFromContext(handoffContext(), model, {
 			streamOptions: routing,
@@ -198,42 +220,117 @@ describe("handoff helpers", () => {
 		expect(spy).toHaveBeenCalledTimes(1);
 	});
 
-	test("generateHandoffFromContext caps the document at the summary output budget", async () => {
-		const completeImpl = vi.fn(async (_model: unknown, _context: unknown, _options: { maxTokens?: number }) =>
-			reply("## Goal\nContinue"),
-		);
-		await generateHandoffFromContext(handoffContext(), model, {
-			streamOptions: { apiKey: "test-key", maxTokens: 1_000_000 },
-			completeImpl,
-		});
-		expect(completeImpl.mock.calls[0]![2]).toMatchObject({ maxTokens: MAX_SUMMARY_TOKENS });
+	test("rejects a completed handoff whose reported output exceeds the budget even when its text fits", async () => {
+		const message = reply("## Goal\nContinue");
+		message.usage.output = MAX_SUMMARY_TOKENS + 1;
+		await expect(
+			generateHandoffFromContext(handoffContext(), model, {
+				streamOptions: routing,
+				streamImpl: () => completedStream(message),
+			}),
+		).rejects.toThrow("output exceeded");
 	});
 
 	test("generateHandoffFromContext keeps a conversation-shaped request's reasoning", async () => {
-		const completeImpl = vi.fn(
-			async (_model: unknown, _context: unknown, _options: { maxTokens?: number; reasoning?: Effort }) =>
-				reply("## Goal\nContinue"),
-		);
+		const streamImpl = vi.spyOn(ai, "streamSimple").mockReturnValue(completedStream(reply("## Goal\nContinue")));
 		await generateHandoffFromContext(handoffContext(), model, {
 			streamOptions: { apiKey: "test-key", reasoning: Effort.Low },
-			completeImpl,
 			thinkingLevel: ThinkingLevel.Medium,
 			conversationShaped: true,
 		});
-		const options = completeImpl.mock.calls[0]![2];
-		expect(options.reasoning).toBe(Effort.Low);
-		expect(options.maxTokens).toBe(MAX_SUMMARY_TOKENS);
+		expect(streamImpl.mock.calls[0]![2]?.reasoning).toBe(Effort.Low);
 	});
 
 	test("generateHandoffFromContext rejects output cut off at the length limit without retrying", async () => {
-		const completeImpl = vi.fn(async () => reply("## Next Steps\nContinue by", "length"));
+		const streamImpl = vi.fn(() => completedStream(reply("## Next Steps\nContinue by", "length")));
 		const promise = generateHandoffFromContext(handoffContext(), model, {
 			streamOptions: { apiKey: "test-key" },
-			completeImpl,
+			streamImpl,
 		});
 		await expect(promise).rejects.toThrow(
 			"Handoff generation failed: model output ended incomplete (stopReason: length)",
 		);
-		expect(completeImpl).toHaveBeenCalledTimes(1);
+		expect(streamImpl).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("Codex handoff over SSE", () => {
+	const codex = getBundledModel("openai-codex", "gpt-6.3-astra");
+	const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } };
+	const apiKey = `aaa.${Buffer.from(JSON.stringify(claims)).toBase64()}.bbb`;
+	const item = { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] };
+
+	function sse(...events: object[]): Uint8Array {
+		return new TextEncoder().encode(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+	}
+
+	function startText(delta: string): Uint8Array {
+		return sse(
+			{ type: "response.output_item.added", item },
+			{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+			{ type: "response.output_text.delta", delta },
+		);
+	}
+
+	test("aborts an oversized document while the wire request has no output cap and the stream is still open", async () => {
+		const header = "## Goal\nContinue the original work.\n";
+		const details = Array.from({ length: 4_000 }, (_, i) => ` step ${i} covers ${i * 961_748_941}\n`).join("");
+		const fetch = vi.fn<ai.FetchImpl>(
+			async () =>
+				new Response(
+					new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.enqueue(startText(header));
+							controller.enqueue(sse({ type: "response.output_text.delta", delta: details.slice(0, 40_000) }));
+							controller.enqueue(sse({ type: "response.output_text.delta", delta: details.slice(40_000) }));
+						},
+					}),
+					{ headers: { "content-type": "text/event-stream" } },
+				),
+		);
+		await expect(
+			generateHandoffFromContext(handoffContext(), codex, {
+				streamOptions: { apiKey, preferWebsockets: false, signal: AbortSignal.timeout(2_000), fetch },
+				autoTriggered: true,
+			}),
+		).rejects.toThrow("output exceeded");
+		expect(fetch).toHaveBeenCalledTimes(1);
+		const init = fetch.mock.calls[0]?.[1];
+		expect(init?.signal?.aborted).toBe(true);
+		const body = init?.body;
+		if (typeof body !== "string" && !(body instanceof Uint8Array)) throw new Error("Missing Codex body");
+		const wire = JSON.parse(typeof body === "string" ? body : new TextDecoder().decode(Bun.zstdDecompressSync(body)));
+		expect(wire).not.toHaveProperty("max_output_tokens");
+		expect(wire).not.toHaveProperty("max_completion_tokens");
+	});
+
+	test("does not resend an automatic handoff after a socket reset interrupts generation", async () => {
+		const reset = "ECONNRESET: The socket connection was closed unexpectedly.";
+		const fetch = vi.fn<ai.FetchImpl>(async () => {
+			let started = false;
+			return new Response(
+				new ReadableStream<Uint8Array>(
+					{
+						pull(controller) {
+							if (started) controller.error(new Error(reset));
+							else {
+								started = true;
+								controller.enqueue(startText("## Goal\nUnfinished"));
+							}
+						},
+					},
+					{ highWaterMark: 0 },
+				),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		});
+		const outcome = await generateHandoffFromContext(handoffContext(), codex, {
+			streamOptions: { apiKey, preferWebsockets: false, fetch },
+			autoTriggered: true,
+		}).catch((error: unknown) => error);
+		expect(outcome).toBeInstanceOf(Error);
+		expect(String(outcome)).toContain(reset);
+		expect(AIError.retriable(AIError.classify(outcome))).toBe(false);
+		expect(fetch).toHaveBeenCalledTimes(1);
 	});
 });

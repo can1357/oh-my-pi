@@ -56,18 +56,18 @@ Does not cover:
 - Deobfuscates the returned handoff text.
 - For auto-triggered generations with `compaction.handoffSaveToDisk`, writes a timestamped `handoff-*.md` artifact under the session's artifacts directory.
 
-`generateHandoffFromContext(...)` lives in `packages/agent/src/compaction/compaction.ts` next to summarization. It issues an OTEL-instrumented `completeSimple`-equivalent oneshot against the caller-built `Context`, overriding the supplied stream options with clamped compaction reasoning, `toolChoice: "none"`, and `maxTokens: MAX_SUMMARY_TOKENS` (the summary output cap, so a server without its own limit cannot stream forever).
+`generateHandoffFromContext(...)` lives in `packages/agent/src/compaction/compaction.ts` next to summarization. It issues an OTEL-instrumented streaming oneshot against the caller-built `Context`, overriding the supplied stream options with clamped compaction reasoning, `toolChoice: "none"`, and `maxTokens: MAX_SUMMARY_TOKENS`. The local stream guard still enforces the document budget when the provider omits the wire cap.
 
 Before the oneshot, the prepared context (handoff instruction, system prompt, and tool schemas included) is counted locally against the model's context window (`countContextOverrun` in `packages/agent/src/output-budget.ts`). A request that leaves no room for the transport's minimum fitted output fails without network I/O. The count carries no tokenizer margin, so a near-full request is still sent.
 
 If a provider rejects explicit `toolChoice: "none"` because it supports only automatic tool choice, the function retries once with `toolChoice: "auto"`. Tools remain present for cache-prefix compatibility, but returned tool-call blocks are ignored; only text blocks are joined.
 
-Each tool-choice lane also opts into the shared transient oneshot retry policy (three attempts, 500ms base backoff, honoring provider retry timing). This is separate from the session's `auto_retry_*` lifecycle.
+Forked requests use the shared transient oneshot retry policy (three attempts, 500ms base backoff, honoring provider retry timing). After a provider accepts an automatic handoff for generation, omp does not start it over on transient failure; maintenance tries the next configured method. This is separate from the session's `auto_retry_*` lifecycle.
 
 ```ts
 await generateHandoffFromContext(context, model, {
 	streamOptions,
-	completeImpl,
+	streamImpl,
 	telemetry,
 	thinkingLevel,
 });

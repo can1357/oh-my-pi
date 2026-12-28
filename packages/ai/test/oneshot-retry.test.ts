@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 
@@ -46,6 +47,17 @@ describe("retryTransientCompletion", () => {
 
 		expect(calls).toBe(2);
 		expect(final.stopReason).toBe("stop");
+	});
+
+	it("does not retry a transient HTTP error whose retry budget was already spent", async () => {
+		const failure = {
+			...overloaded(),
+			errorId: AIError.create(AIError.Flag.Transient, AIError.Flag.RetriesExhausted),
+		};
+		let calls = 0;
+		const final = await retryTransientCompletion(async () => (++calls === 1 ? failure : message()), fast);
+		expect(final.stopReason).toBe("error");
+		expect(calls).toBe(1);
 	});
 
 	it("returns the failing message unchanged once attempts are exhausted, so caller fallbacks still apply", async () => {

@@ -2,7 +2,13 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- SDK callers that override the transport for `generateHandoffFromContext` now pass `streamImpl` instead of `completeImpl`, so the handoff can stop generation before the provider finishes.
+
 ### Fixed
+
+- Handoffs discard oversized output even when a provider such as Codex doesn't enforce the requested limit ([#24719](https://github.com/can1357/oh-my-pi/issues/24719)).
 
 - Fixed an issue where cancelling conversation compaction could still trigger a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
 
