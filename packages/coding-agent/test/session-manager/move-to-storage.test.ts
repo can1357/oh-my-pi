@@ -26,13 +26,15 @@ import { RedisClient, SQL } from "bun";
 import { createFakeRedis } from "../helpers/session-dirs-2";
 import { makeAssistantMessage } from "./helpers";
 
-/** Runs before each backend key move (SQL `UPDATE … SET path`, Redis `RENAME`), numbered from 1. */
+/** Intercepts backend key moves (SQL `UPDATE … SET path`, Redis `RENAME`), numbered from 1, and transcript appends. */
 class MoveHook {
 	count = 0;
 	/** The error the `n`th move fails with, if any. */
 	failWhen: (n: number) => Error | undefined = () => undefined;
 	/** Awaited before the `n`th move. */
 	gate: ((n: number) => Promise<void> | undefined) | undefined;
+	/** Awaited before each append of transcript lines, which fails if this rejects. */
+	append: (() => Promise<void>) | undefined;
 
 	async before(): Promise<void> {
 		const n = ++this.count;
@@ -58,7 +60,10 @@ async function sqlStore(adapter: SqlSessionStorageAdapter, url: string): Promise
 	const hook = new MoveHook();
 	const client: SqlSessionStorageClient = {
 		options: raw.options,
-		unsafe: (query, values) => raw.unsafe(query, values),
+		async unsafe(query, values) {
+			if (query.startsWith(`INSERT INTO ${table} (path, content, mtime_ms) `)) await hook.append?.();
+			return raw.unsafe(query, values);
+		},
 		transaction: callback =>
 			raw.transaction(transaction =>
 				callback({
@@ -84,7 +89,10 @@ async function sqlStore(adapter: SqlSessionStorageAdapter, url: string): Promise
 async function redisStore(client: RedisSessionStorageClient, prefix: string, close: () => Promise<void>) {
 	const hook = new MoveHook();
 	const hooked: RedisSessionStorageClient = {
-		send: (command, args) => client.send(command, args),
+		async send(command, args) {
+			if (args[0]?.includes("OMP_APPEND")) await hook.append?.();
+			return client.send(command, args);
+		},
 		get: key => client.get(key),
 		getrange: (key, start, end) => client.getrange(key, start, end),
 		strlen: key => client.strlen(key),
@@ -421,6 +429,7 @@ for (const { name, open, indexed } of STORES) {
 				manager.appendMessage({ role: "user", content: "after failed move", timestamp: 9 });
 				await manager.flush();
 				const managerFile = manager.getSessionFile();
+				const managerDir = manager.getSessionDir();
 				const consumedDraft = await manager.consumeDraft();
 				await manager.close();
 
@@ -430,15 +439,47 @@ for (const { name, open, indexed } of STORES) {
 				const entries = reopened.getEntries();
 				expect({
 					managerFile,
+					managerDir,
 					consumedDraft,
 					oldTranscript: fresh.existsSync(oldFile),
 					holds: [hasUserMessage(entries, "hello"), hasUserMessage(entries, "after failed move")],
 				}).toEqual({
 					managerFile: newFile,
+					managerDir: dirB,
 					consumedDraft: "unsent reply",
 					oldTranscript: false,
 					holds: [true, true],
 				});
+			});
+
+			it("keeps an entry made while the move waits for a write that the backend then rejects", async () => {
+				const manager = await sessionWithDraft();
+				const oldFile = manager.getSessionFile()!;
+				const asked = Promise.withResolvers<void>();
+				const answer = Promise.withResolvers<void>();
+				store.hook.append = () => {
+					store.hook.append = undefined;
+					asked.resolve();
+					return answer.promise;
+				};
+				manager.appendMessage({ role: "user", content: "before move", timestamp: 2 });
+				const move = manager.moveTo(cwdB, dirB);
+				await asked.promise;
+				manager.appendMessage({ role: "user", content: "during move", timestamp: 3 });
+				answer.reject(new Error("backend rejected the append"));
+				await expect(move).rejects.toThrow("backend rejected the append");
+				await expect(store.storage.drain()).rejects.toThrow("backend rejected the append");
+
+				// Read before the manager's next write or its close, either of which would save the entry too.
+				const fresh = await store.reopen();
+				const reopened = await SessionManager.open(oldFile, dirA, fresh);
+				managers.push(reopened);
+				const entries = reopened.getEntries();
+				expect({
+					managerFile: manager.getSessionFile(),
+					moved: fresh.existsSync(path.join(dirB, path.basename(oldFile))),
+					holds: [hasUserMessage(entries, "before move"), hasUserMessage(entries, "during move")],
+				}).toEqual({ managerFile: oldFile, moved: false, holds: [true, true] });
 			});
 
 			it("keeps an entry made while the keys move in the moved transcript when moveTo's undo then fails", async () => {

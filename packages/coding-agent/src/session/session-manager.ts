@@ -3593,7 +3593,10 @@ export class SessionManager {
 		using _writer = this.#moveWriter.enter();
 		const resolvedCwd = path.resolve(newCwd);
 		const resolvedTargetDir = targetSessionDir ? path.resolve(targetSessionDir) : undefined;
-		const managedRoot = resolveManagedSessionRoot(this.#sessionDir, this.#cwd);
+		// After a failed move that could not be undone, the session is already in the new cwd's bucket.
+		const managedRoot =
+			resolveManagedSessionRoot(this.#sessionDir, this.#cwd) ??
+			resolveManagedSessionRoot(this.#sessionDir, resolvedCwd);
 		const nextSessionDir =
 			resolvedTargetDir ??
 			(managedRoot
@@ -3780,14 +3783,13 @@ export class SessionManager {
 							this.#storage.existsSync(newSessionFile)
 						) {
 							this.#sessionFile = newSessionFile;
+							this.#sessionDir = nextSessionDir;
 							this.#artifactManager = null;
 							this.#artifactManagerLocalRoot = null;
 							this.#rememberSessionStorageDir(nextSessionDir);
 							this.#rememberBreadcrumb(this.#cwd, newSessionFile);
 							this.#notifyLocationListeners();
 						}
-						// Entries that waited for the rewrite ending the move go to the transcript the session ends on.
-						if (this.#sessionFileRelocating?.waiting) this.#rewriteSynchronously();
 					}
 					throw err;
 				}
@@ -3844,6 +3846,10 @@ export class SessionManager {
 
 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
 		} catch (error) {
+			// Entries that waited for the rewrite ending the move go to the transcript the session ends on.
+			const waiting = this.#sessionFileRelocating?.waiting;
+			this.#sessionFileRelocating = null;
+			if (waiting) this.#rewriteSynchronously();
 			try {
 				this.#updateOwner(this.#sessionFile, this.#cwd, this.#additionalDirectories);
 			} catch (restoreError) {
