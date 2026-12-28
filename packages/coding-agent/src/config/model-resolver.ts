@@ -1745,7 +1745,7 @@ export function resolveImplicitDefaultRole(
 }
 
 /** Whether `pattern` is, in full, the id of a model in `catalog` that ends like a level (`router:max`). */
-export function isLiteralModelId(
+function isLiteralModelId(
 	pattern: string,
 	catalog: Model<Api>[],
 	preferences: ModelMatchPreferences | undefined,

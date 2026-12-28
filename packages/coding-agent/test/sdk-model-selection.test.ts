@@ -2837,16 +2837,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 
 		test.each([
-			{ selector: "ollama/phi3:mini", level: Effort.High, took: undefined },
-			{ selector: "ollama/phi3:medium", level: Effort.Medium, took: ":medium" },
-			{ selector: `${MISSING}:xhigh`, level: Effort.XHigh, took: ":xhigh" },
-			{ selector: `${MISSING}:auto`, level: "auto", took: ":auto" },
-			// `:inherit` names no level, so the configured default stays the request.
-			{ selector: `${MISSING}:inherit`, model: SONNET, level: "auto", took: undefined },
-			{ selector: MISSING, flags: ["--thinking", "xhigh"], level: Effort.XHigh, took: "--thinking xhigh" },
+			// The end of an unknown name can be part of it, so it is no level.
+			{ selector: "ollama/phi3:medium", level: Effort.High },
+			{ selector: `${MISSING}:xhigh`, level: Effort.High },
+			{ selector: `${MISSING}:auto`, level: Effort.High },
+			{ selector: MISSING, flags: ["--thinking", "xhigh"], level: Effort.XHigh },
 		])(
 			"an unresolved --model $selector $flags starts the first model picked at $level",
-			async ({ selector, flags = [], model = OPUS, level, took }) => {
+			async ({ selector, flags = [], level }) => {
 				const storage = await AgentStorage.open(path.join(tempDir, "efforts.db"));
 				storage.rememberModelEffort(OPUS, Effort.High);
 				const { session, settings, modelFallbackMessage } = await launch(
@@ -2858,26 +2856,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				settings.getStorage = () => storage;
 				expect(session.model).toBeUndefined();
 				expect(modelFallbackMessage).toContain(`Model "${selector}" not found`);
-				if (took) expect(modelFallbackMessage).toContain(`Took "${took}" as the effort`);
-				else expect(modelFallbackMessage).not.toContain("effort");
 
-				await session.setModelTemporary(pick(model));
-				expect<unknown[]>(levels(session)).toEqual([model, level]);
+				await session.setModelTemporary(pick(OPUS));
+				expect<unknown[]>(levels(session)).toEqual([OPUS, level]);
 			},
 		);
-	});
-
-	test.each([
-		{ run: "print", hasUI: false },
-		{ run: "rpc-ui", hasUI: true },
-	])("a $run run that cannot find --model reports only that", async ({ hasUI }) => {
-		for (const flags of [
-			["--model", `${MISSING}:high`],
-			["--model", MISSING, "--thinking", "high"],
-		]) {
-			const { modelFallbackMessage } = await launch(flags, {}, {}, { hasUI, allowSessionModelFallback: false });
-			expect(modelFallbackMessage).toBe(`Model "${flags[1]}" not found`);
-		}
 	});
 
 	test("a level named by a preset's default role reaches the next model as written", async () => {

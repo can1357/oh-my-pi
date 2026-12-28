@@ -16,7 +16,6 @@
 - Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
 - Switching to a model without naming a level starts it at the effort you last chose for that model, in this or an earlier session; a model you never chose one for keeps the current level ([#24737](https://github.com/can1357/oh-my-pi/pull/24737) by [@Xytronix](https://github.com/Xytronix))
-- A level typed in full in a `--model` that matches nothing (`--model typo:high`) now applies to the first model you use, and the "not found" message says so ([#24737](https://github.com/can1357/oh-my-pi/pull/24737) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

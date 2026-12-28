@@ -92,7 +92,6 @@ import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	getStartupModelRoleSelector,
-	isLiteralModelId,
 	modelSelectorProviderHint,
 	parseModelPattern,
 	pickDefaultAvailableModel,
@@ -109,12 +108,7 @@ import {
 	sessionModelDiscoveryProviders,
 	tryResolveStartupModelRole,
 } from "./config/model-resolver";
-import {
-	formatModelSelectorValue,
-	MAX_THINKING_SUFFIX_OPTIONS,
-	parseModelString,
-	splitThinkingSuffix,
-} from "./config/model-selector";
+import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
 import { bindEffects, combine } from "./config/registry";
 import {
@@ -2917,7 +2911,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Re-derives the thinking level whenever startup settles on a different
 	// model than the one (possibly none) the level above was resolved against,
 	// so the settings default is clamped to the model's actual effort ladder.
-	const adoptThinkingForModel = (selectedModel: Model | undefined): void => {
+	const adoptThinkingForModel = (selectedModel: Model): void => {
 		({
 			level: thinkingLevel,
 			requested: requestedThinkingLevel,
@@ -4289,29 +4283,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					adoptThinkingForModel(parentFallback.model);
 					void prewarmModelConnection(parentFallback.model);
 					modelFallbackMessage += `. Using parent model ${parentFallback.model.provider}/${parentFallback.model.id}`;
-				} else if (options.thinkingLevelChosen) {
-					let taken = launchThinkingLevel && `--thinking ${launchThinkingLevel}`;
-					if (taken === undefined) {
-						// No extension registered an id this `:level` suffix is part of, so it counts like `--thinking`; of a
-						// comma list, the first level named does. An unreachable provider may still have such an id
-						// (`phi3:mini`, `phi3:medium`): only a full level name counts, and the message says so.
-						for (const selector of deferredModelPatterns.flatMap(pattern => pattern.split(","))) {
-							const { level } = splitThinkingSuffix(selector.trim(), -1, MAX_THINKING_SUFFIX_OPTIONS);
-							// `:inherit` names no level.
-							if (level === undefined || level === ThinkingLevel.Inherit) continue;
-							if (!selector.trim().endsWith(`:${level}`)) continue;
-							if (isLiteralModelId(selector.trim(), modelRegistry.getAll("all"), matchPreferences)) continue;
-							taken = `:${level}`;
-							launchThinkingLevel = level;
-							launchNamesLevel = true;
-							adoptThinkingForModel(undefined);
-							break;
-						}
-					}
-					// Any other run without a model exits after the message.
-					if (taken !== undefined && options.hasUI === true && options.allowSessionModelFallback !== false) {
-						modelFallbackMessage += `${hint ? "" : "."} Took "${taken}" as the effort for the first model you use.`;
-					}
 				}
 			}
 		}
