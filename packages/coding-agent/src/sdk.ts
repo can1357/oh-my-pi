@@ -2606,8 +2606,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	const secretKeyDir = options.inheritedSecretKeyDir ?? options.agentDir;
 	const secrets = new SessionSecrets(settings, agentDir, () => sessionManager.getCwd(), secretKeyDir);
-	/** Masks the session's secrets in job texts that are cut or flattened once stored. */
-	const maskJobText = (text: string): string => secrets.obfuscator?.obfuscate(text) ?? text;
+	/**
+	 * Masks the session's secrets, found values included, in texts that are cut or flattened for display: a part of a
+	 * value left by the cut can no longer be recognized. Every such text goes through this or `sanitizeText(…, "shown")`.
+	 */
+	const maskJobText = (text: string): string => secrets.obfuscator?.obfuscateShown(text) ?? text;
 	startupCleanup.defer(() => secrets.dispose());
 
 	// An abnormal process exit after a non-terminal message tail is durable
@@ -2964,7 +2967,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getSessionProvider: () => (agent?.state.model ?? model)?.provider,
 			obfuscate: () => {
 				const obfuscator = secrets.obfuscator;
-				return obfuscator?.obfuscates() ? text => obfuscator.obfuscate(text) : undefined;
+				return obfuscator?.obfuscates() ? text => obfuscator.obfuscateShown(text) : undefined;
 			},
 		};
 		// Unset, only a UI renders job widgets and captions, so headless sessions
@@ -3069,7 +3072,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// sessions inherit stored affinity into the child's own provider session.
 			getApiKey: options.getApiKey,
 			getCredentialSourceSessionId: options.getApiKey ? undefined : () => agent.sessionId,
-			obfuscate: text => secrets.obfuscator?.obfuscate(text) ?? text,
+			obfuscate: maskJobText,
 			get additionalDirectories() {
 				return sessionManager.getAdditionalDirectories();
 			},

@@ -456,8 +456,8 @@ export interface ToolSession {
 	/** Get the current session model string, regardless of how it was chosen */
 	getActiveModelString?: () => string | undefined;
 	/**
-	 * Replace configured secrets in `text` with this session's placeholders before
-	 * the tool reports text outside the session.
+	 * Replace this session's secrets in `text`, values its patterns found elsewhere included, before the tool cuts it
+	 * for display or reports it outside the session. Never for text that is written back.
 	 */
 	obfuscate?: (text: string) => string;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */

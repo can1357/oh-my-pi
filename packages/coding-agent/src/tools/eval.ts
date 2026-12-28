@@ -451,9 +451,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 		// Masked before the label is cut and the job id derived: neither can be masked afterwards.
 		const sanitize = ctx?.toolSecrets?.sanitizeText;
-		const title = params.title && (sanitize?.(params.title) ?? params.title);
+		const title = params.title && (sanitize?.(params.title, "shown") ?? params.title);
 		const rawLabel =
-			title?.trim() || (sanitize?.(params.code) ?? params.code).trim().split("\n", 1)[0] || "eval cell";
+			title?.trim() || (sanitize?.(params.code, "shown") ?? params.code).trim().split("\n", 1)[0] || "eval cell";
 		const label = rawLabel.length > 120 ? `${rawLabel.slice(0, 117)}...` : rawLabel;
 
 		let latestText = notice ?? "";

@@ -18336,6 +18336,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.sessionManager.flush();
 		const previousSessionState = this.sessionManager.captureState();
 		const previousObfuscator = this.#obfuscator;
+		const previousFoundValues = this.#secrets.foundValues;
 		const bashTransition = this.#bash.beginSessionTransition();
 		// Only same-session reloads compare against the prior context to detect
 		// rollback edits (`#didSessionMessagesChange` below). Building it for a
@@ -18518,6 +18519,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#secrets.load(
 				this.sessionManager.getBranch(),
 				switchingToDifferentSession ? undefined : previousObfuscator?.getNamedSecrets(),
+				{ continues: !switchingToDifferentSession },
 			);
 			uiTeardown = this.#beginSessionUiTeardown();
 			// Emit session_switch event to hooks
@@ -18685,7 +18687,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.sessionManager.restoreState(previousSessionState);
 			uiTeardown?.rollback();
-			this.#secrets.restore(previousObfuscator);
+			this.#secrets.restore(previousObfuscator, previousFoundValues);
 			this.#restoreSamplingOverrides();
 			this.#freshProviderSessionId = previousFreshProviderSessionId;
 			this.#syncAgentSessionId(previousSessionState.sessionId, false);
@@ -19483,7 +19485,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: this.model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 		});
-		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
+		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets(), {
+			continues: true,
+		});
 		const displayContext = this.#withEvalStateContext(stateContext);
 		// Re-seed the announced mounts from the retained branch, so the next mount delta is
 		// measured against what this branch's model was told. Eval prelude calls stay: their

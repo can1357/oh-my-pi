@@ -39,6 +39,7 @@ import { $which, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import {
 	compileNotifyPattern,
+	deriveBashJobSlug,
 	FOREGROUND_WINDOW_MS,
 	formatAsyncJobLabel,
 	type NotifyPattern,
@@ -1315,7 +1316,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			sessionEnv: Record<string, string>;
 			timeoutMs: number | undefined;
 			signal: AbortSignal | undefined;
-			sanitizeOutput?: (text: string) => string;
+			sanitizeOutput?: (text: string, use?: "shown") => string;
 			/** `urlmap` commands for the session's URL paths ({@link shellMounts}). */
 			mounts: string;
 		},
@@ -1343,7 +1344,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						kind: "external",
 						scope: { kind: "session", id: run.sessionId || `process-${process.pid}` },
 						key: `pty:${pid}`,
-						label: `pty: ${ptyBoardCommand(run.sanitizeOutput?.(run.command) ?? run.command)}`,
+						label: `pty: ${ptyBoardCommand(run.sanitizeOutput?.(run.command, "shown") ?? run.command)}`,
 						pid,
 					});
 				},
@@ -1682,9 +1683,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		const toolSecrets = options.context?.toolSecrets;
 		const sanitizeOutput = toolSecrets?.sanitizeText;
+		// Can be run again from the job list, so not in the form that is only shown.
 		const observableCommand = sanitizeOutput?.(options.command) ?? options.command;
 		const observableCwd = sanitizeOutput?.(options.commandCwd) ?? options.commandCwd;
-		const label = formatAsyncJobLabel(observableCommand);
+		// The label and the job id are cut from the command: a value cut there can no longer be masked.
+		const shownCommand = sanitizeOutput?.(options.command, "shown") ?? options.command;
+		const label = formatAsyncJobLabel(shownCommand);
 		// Release the shell reference when the run finishes.
 		let pids: () => readonly number[] = NO_PIDS;
 		// Outlives the run with the job row, so a finished pipeline stays readable.
@@ -1925,6 +1929,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			{
 				ownerId: this.session.getAgentId?.() ?? undefined,
 				foreground: true,
+				slug: deriveBashJobSlug(shownCommand),
 				origin: "command",
 				// The run's own deadline, so job listings (wait, proc://) show when the command is killed.
 				deadlineAt: options.timeoutMs ? Date.now() + options.timeoutMs : undefined,

@@ -336,6 +336,26 @@ describe("TanCommandController", () => {
 		}
 	});
 
+	it("keeps a value a secret pattern found earlier out of the job's label and the id derived from it", async () => {
+		const harness = createContext();
+		const obfuscator = new SecretObfuscator([{ type: "regex", content: "(?<=PASSWORD=)\\S+" }]);
+		obfuscator.setRecordingFoundValues(true);
+		obfuscator.obfuscate("PASSWORD=hunterfront-hunterback-pw");
+		Object.assign(harness.session, { obfuscator });
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		try {
+			await new TanCommandController(harness.ctx).start("hunterfront-hunterback-pw is the staging password");
+			const [, label, , options] = harness.register.mock.calls[0]!;
+			const id = manager.register("task", label, async () => "done", options);
+
+			expect(label).toContain("is the staging password");
+			expect(label).not.toContain("hunter");
+			expect(id).not.toContain("hunter");
+		} finally {
+			await manager.dispose();
+		}
+	});
+
 	it("names the clone from the small model's title of its request and the parent's latest turns", async () => {
 		const { harness } = await dispatch("do the same for the uploader", {
 			context: {

@@ -112,6 +112,23 @@ interface FoundRegexValue {
 	replacement: string | undefined;
 }
 
+/**
+ * The values secret patterns matched while recording is on, as `obfuscateShown` masks them. They belong to a session
+ * rather than to one obfuscator: its obfuscator can be replaced while jobs that show such a value still run.
+ */
+export class FoundSecretValues {
+	recording = false;
+	/** Raised when a value or its replacement is added, and when all are dropped. */
+	version = 0;
+	/** Each value a regex entry matched, with the placeholders in it expanded. */
+	readonly values = new Map<string, FoundRegexValue>();
+
+	clear(): void {
+		this.values.clear();
+		this.version++;
+	}
+}
+
 /** A regex-entry match found by `#collectRegexMatches`, with how it relates to placeholders in the text. */
 interface CollectedRegexMatch {
 	start: number;
@@ -348,14 +365,14 @@ export class SecretObfuscator {
 	#mintedSecretValues = new SecretValueSet(undefined, this.#revision);
 
 	/**
-	 * Each value a regex entry matched, with the placeholders in it expanded. Outside the class invariant:
-	 * only {@link obfuscateShown} reads it, and no result of that is reused. Filled only while
-	 * {@link setRecordingFoundValues} is on.
+	 * The values regex entries matched, which {@link obfuscateShown} masks. Outside the class invariant: only that
+	 * method reads them, and no result of it is reused.
 	 */
-	readonly #foundRegexValues = new Map<string, FoundRegexValue>();
-	#recordingFoundValues = false;
+	#found = new FoundSecretValues();
 	/** The texts those values can appear as; stale once a value or a replace-mode literal is added. */
 	#foundNeedles: readonly { needle: string; found: FoundRegexValue }[] | undefined;
+	/** {@link FoundSecretValues.version} the needles were built at. */
+	#foundNeedlesVersion = -1;
 	/** {@link #maskedInText} of those values, for the current literals. */
 	readonly #foundValuesInText = new Map<string, string>();
 
@@ -782,16 +799,30 @@ export class SecretObfuscator {
 	 * default: they are kept until this is switched off, so only an owner that shows texts side by side turns it on.
 	 */
 	setRecordingFoundValues(enabled: boolean): void {
-		if (this.#recordingFoundValues === enabled) return;
-		this.#recordingFoundValues = enabled;
+		if (this.#found.recording === enabled) return;
+		this.#found.recording = enabled;
 		if (enabled) {
 			// A cached text is not scanned again, so its values would stay unknown.
 			this.#standaloneScans.clear();
 		} else {
-			this.#foundRegexValues.clear();
+			this.#found.clear();
 			this.#foundValuesInText.clear();
 			this.#foundNeedles = undefined;
 		}
+	}
+
+	/** The values found so far, for an obfuscator that takes this one's place. */
+	get foundValues(): FoundSecretValues {
+		return this.#found;
+	}
+
+	/** Mask and remember found values in `found`, shared with the obfuscators this one stands beside or replaces. */
+	shareFoundValues(found: FoundSecretValues): void {
+		if (this.#found === found) return;
+		this.#found = found;
+		this.#standaloneScans.clear();
+		this.#foundValuesInText.clear();
+		this.#foundNeedles = undefined;
 	}
 
 	/** Finish redacting already-dispatched output even if the outbound setting changed. Synchronous only. */
@@ -1004,12 +1035,14 @@ export class SecretObfuscator {
 	}
 
 	/**
-	 * `text` with every value in `#foundRegexValues` replaced, also where secrets inside the value are masked
+	 * `text` with every value in `#found` replaced, also where secrets inside the value are masked
 	 * already. A value that overlaps other values or a configured secret is masked with them as one, so that no
 	 * rest of either stays; one inside a longer configured secret or a placeholder is left to {@link obfuscate}.
 	 */
 	#maskFoundRegexValues(text: string): string {
-		if (this.#foundRegexValues.size === 0) return text;
+		if (this.#found.values.size === 0) return text;
+		// First, since building them can mint a placeholder this text already holds from an earlier obfuscator.
+		const needles = this.#foundValueNeedles();
 		const placeholders = text.includes("$$") ? this.#knownPlaceholderRanges(text) : [];
 		const { text: view, segments } = buildReplaceRegexScan(text, placeholders, this.#deobfuscateMap);
 		const spans: { start: number; end: number; found?: FoundRegexValue; placeholder?: boolean }[] = [];
@@ -1019,7 +1052,7 @@ export class SecretObfuscator {
 				spans.push({ start: at, end: at + needle.length, found });
 			}
 		};
-		for (const { needle, found } of this.#foundValueNeedles()) addSpans(needle, found);
+		for (const { needle, found } of needles) addSpans(needle, found);
 		if (spans.length === 0) return text;
 		for (const literal of this.#configuredLiterals) addSpans(literal);
 		for (const segment of segments) {
@@ -1066,7 +1099,7 @@ export class SecretObfuscator {
 				oneWay === undefined
 					? this.#placeholderForRegexChunk(canonical, found.entry.friendlyName, mapped.recursive)
 					: (oneWay.replacement ??
-						this.#foundRegexValues.get(canonical)?.replacement ??
+						this.#found.values.get(canonical)?.replacement ??
 						this.#generateRegexReplacement(canonical, oneWay.regex, { text: view, start, end }));
 			result += text.slice(cursor, mapped.start) + replacement;
 			cursor = mapped.end;
@@ -1080,14 +1113,15 @@ export class SecretObfuscator {
 	 */
 	#foundValueNeedles(): readonly { needle: string; found: FoundRegexValue }[] {
 		this.#syncLiteralCaches();
-		if (this.#foundNeedles !== undefined) return this.#foundNeedles;
+		if (this.#foundNeedles !== undefined && this.#foundNeedlesVersion === this.#found.version)
+			return this.#foundNeedles;
 		const replaced: [string, string][] = [];
-		for (const [value, { entry, replacement = entry.replacement }] of this.#foundRegexValues) {
+		for (const [value, { entry, replacement = entry.replacement }] of this.#found.values) {
 			if (replacement !== undefined) replaced.push([value, replacement]);
 		}
 		replaced.sort((a, b) => b[0].length - a[0].length);
 		const needles: { needle: string; found: FoundRegexValue }[] = [];
-		for (const [value, found] of this.#foundRegexValues) {
+		for (const [value, found] of this.#found.values) {
 			const literalsMasked = this.#withReplacements(value);
 			let allMasked = literalsMasked;
 			for (const [inner, replacement] of replaced) {
@@ -1100,6 +1134,7 @@ export class SecretObfuscator {
 			}
 		}
 		this.#foundNeedles = needles;
+		this.#foundNeedlesVersion = this.#found.version;
 		return needles;
 	}
 
@@ -1111,9 +1146,9 @@ export class SecretObfuscator {
 		this.#syncLiteralCaches();
 		const cached = this.#foundValuesInText.get(value);
 		if (cached !== undefined) return cached;
-		const recording = this.#recordingFoundValues;
+		const recording = this.#found.recording;
 		// What a pattern matches here is a part of a value that is known already.
-		this.#recordingFoundValues = false;
+		this.#found.recording = false;
 		let form: string;
 		try {
 			// Between spaces, as in a command: a pattern may match only at the start or end of a text.
@@ -1132,7 +1167,7 @@ export class SecretObfuscator {
 				form = value;
 			}
 		} finally {
-			this.#recordingFoundValues = recording;
+			this.#found.recording = recording;
 		}
 		this.#foundValuesInText.set(value, form);
 		return form;
@@ -1160,7 +1195,7 @@ export class SecretObfuscator {
 	/** Remember a value `entry` matched, for {@link obfuscateShown}. */
 	#noteFoundRegexValue(value: string, entry: CompiledRegexEntry, replacement?: string): void {
 		if (value.length < MIN_OBFUSCATE_SECRET_LEN) return;
-		const found = this.#foundRegexValues.get(value);
+		const found = this.#found.values.get(value);
 		if (found !== undefined) {
 			if (replacement === undefined || found.replacement !== undefined) return;
 			found.replacement = replacement;
@@ -1169,14 +1204,14 @@ export class SecretObfuscator {
 			if (value === entry.replacement || this.#generatedReplaceChunks.has(value)) return;
 			// Copied: a slice would keep the whole text it was found in.
 			const copy = Buffer.from(value, "utf16le").toString("utf16le");
-			this.#foundRegexValues.set(copy, { entry, replacement });
+			this.#found.values.set(copy, { entry, replacement });
 		}
-		this.#foundNeedles = undefined;
+		this.#found.version++;
 	}
 
 	/** {@link #noteFoundRegexValue} for a match in partly masked text. */
 	#noteFoundRegexMatch(match: CollectedRegexMatch, entry: CompiledRegexEntry, replacement?: string): void {
-		if (!this.#recordingFoundValues) return;
+		if (!this.#found.recording) return;
 		// A match clamped beside a placeholder leaves only a fragment of the value.
 		if (match.canonicalValue.length !== match.scanMatchLength) return;
 		this.#noteFoundRegexValue(match.canonicalValue, entry, replacement);
@@ -1929,7 +1964,7 @@ export class SecretObfuscator {
 				}
 				(values ??= new Set()).add(match[0]);
 				// Noted here as written: the redaction phases see the value with the secrets in it already masked.
-				if (!scan || !this.#recordingFoundValues) continue;
+				if (!scan || !this.#found.recording) continue;
 				const end = entry.regex.lastIndex;
 				if (scan.hasPlaceholderCandidate) {
 					placeholders ??= this.#knownPlaceholderRanges(text);
