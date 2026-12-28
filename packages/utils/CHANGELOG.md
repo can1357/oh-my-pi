@@ -6,6 +6,10 @@
 
 - `isUnexpectedSocketCloseMessage` also recognizes a dropped connection worded as `connection lost after …, no response received` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz)).
 
+### Fixed
+
+- Fixed file slices returning empty content when virtual filesystem metadata resolves asynchronously ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Added

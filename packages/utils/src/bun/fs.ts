@@ -438,19 +438,43 @@ function ensureArrayBufferBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 	return copy;
 }
 
+interface ResolvedFileRange {
+	start: number;
+	end: number | undefined;
+	size: number;
+}
+
+type RuntimeFileSlice =
+	| { start: number; end: number; type?: string }
+	| { parent: RuntimeBunFile; begin: number | undefined; end: number | undefined; type?: string };
+
+function resolveSliceBound(value: number | undefined, total: number): number {
+	if (value === undefined) return total;
+	return value < 0 ? Math.max(total + value, 0) : Math.min(value, total);
+}
+
 class RuntimeBunFile implements BunFile {
 	#path: string;
 	#backend: FileBackend;
 	#sliceStart: number | undefined;
 	#sliceEnd: number | undefined;
+	#sliceParent: RuntimeBunFile | undefined;
+	#sliceBegin: number | undefined;
+	#sliceRelativeEnd: number | undefined;
 	#sliceType: string | undefined;
 	#statCache: FileStat | null | undefined;
 
-	constructor(path: string, backend: FileBackend, slice?: { start?: number; end?: number; type?: string }) {
+	constructor(path: string, backend: FileBackend, slice?: RuntimeFileSlice) {
 		this.#path = path;
 		this.#backend = backend;
-		this.#sliceStart = slice?.start;
-		this.#sliceEnd = slice?.end;
+		if (slice && "parent" in slice) {
+			this.#sliceParent = slice.parent;
+			this.#sliceBegin = slice.begin;
+			this.#sliceRelativeEnd = slice.end;
+		} else {
+			this.#sliceStart = slice?.start;
+			this.#sliceEnd = slice?.end;
+		}
 		this.#sliceType = slice?.type;
 		Object.defineProperty(this, FILE_PATH_SYMBOL, {
 			value: path,
@@ -464,27 +488,51 @@ class RuntimeBunFile implements BunFile {
 		return this.#path;
 	}
 
-	#currentStat(): FileStat | null {
+	#currentStat(): FileStat | null | undefined {
 		if (this.#statCache !== undefined) return this.#statCache;
 		const result = this.#backend.statMaybeSync(this.#path);
 		if (result !== undefined) this.#statCache = result;
-		return result === undefined ? null : result;
+		return result;
 	}
 
-	#baseSize(): number {
-		return this.#currentStat()?.size ?? 0;
+	#baseSize(): number | undefined {
+		const stat = this.#currentStat();
+		if (stat === undefined) return undefined;
+		return stat?.size ?? 0;
 	}
 
 	#rangeEnd(): number | undefined {
 		const end = this.#sliceEnd;
 		if (end === undefined) return undefined;
-		return Math.min(end, this.#baseSize());
+		const baseSize = this.#baseSize();
+		return baseSize === undefined ? end : Math.min(end, baseSize);
+	}
+
+	#resolveRange(baseSize: number): ResolvedFileRange {
+		const start = this.#sliceStart ?? 0;
+		const end = this.#sliceEnd;
+		if (this.#sliceParent === undefined) {
+			const baseEnd = end === undefined ? baseSize : Math.min(end, baseSize);
+			return { start, end, size: Math.max(0, baseEnd - Math.min(start, baseEnd)) };
+		}
+
+		const parent = this.#sliceParent.#resolveRange(baseSize);
+		const resolvedStart = this.#sliceBegin === undefined ? 0 : resolveSliceBound(this.#sliceBegin, parent.size);
+		const resolvedEnd = Math.max(resolvedStart, resolveSliceBound(this.#sliceRelativeEnd, parent.size));
+		const absoluteStart = parent.start + resolvedStart;
+		let absoluteEnd = parent.start + resolvedEnd;
+		if (parent.end !== undefined) absoluteEnd = Math.min(absoluteEnd, parent.end);
+		const baseEnd = Math.min(absoluteEnd, baseSize);
+		return {
+			start: absoluteStart,
+			end: absoluteEnd,
+			size: Math.max(0, baseEnd - Math.min(absoluteStart, baseEnd)),
+		};
 	}
 
 	get size(): number {
-		const baseEnd = this.#rangeEnd() ?? this.#baseSize();
-		const start = Math.min(this.#sliceStart ?? 0, baseEnd);
-		return Math.max(0, baseEnd - start);
+		const baseSize = this.#baseSize();
+		return baseSize === undefined ? 0 : this.#resolveRange(baseSize).size;
 	}
 
 	get type(): string {
@@ -496,7 +544,21 @@ class RuntimeBunFile implements BunFile {
 	}
 
 	async #readBytes(): Promise<Uint8Array<ArrayBuffer>> {
-		const bytes = await this.#backend.readRange(this.#path, this.#sliceStart, this.#rangeEnd());
+		let bytes: Uint8Array;
+		if (this.#sliceParent !== undefined) {
+			const baseSize = this.#baseSize();
+			if (baseSize === undefined) {
+				const allBytes = await this.#backend.readRange(this.#path, undefined, undefined);
+				const range = this.#resolveRange(allBytes.length);
+				bytes = allBytes.subarray(range.start, range.end);
+			} else {
+				const range = this.#resolveRange(baseSize);
+				const end = range.end === undefined ? undefined : Math.min(range.end, baseSize);
+				bytes = await this.#backend.readRange(this.#path, range.start, end);
+			}
+		} else {
+			bytes = await this.#backend.readRange(this.#path, this.#sliceStart, this.#rangeEnd());
+		}
 		const stat = await this.#backend.stat(this.#path);
 		this.#statCache = stat;
 		return ensureArrayBufferBytes(bytes);
@@ -530,8 +592,17 @@ class RuntimeBunFile implements BunFile {
 	}
 
 	stream(): ReadableStream<Uint8Array<ArrayBuffer>> {
-		const end = this.#rangeEnd();
-		if (this.#backend.stream) return this.#backend.stream(this.#path, this.#sliceStart, end);
+		if (this.#sliceParent !== undefined) {
+			const baseSize = this.#baseSize();
+			if (baseSize !== undefined && this.#backend.stream) {
+				const range = this.#resolveRange(baseSize);
+				const end = range.end === undefined ? undefined : Math.min(range.end, baseSize);
+				return this.#backend.stream(this.#path, range.start, end);
+			}
+		} else {
+			const end = this.#rangeEnd();
+			if (this.#backend.stream) return this.#backend.stream(this.#path, this.#sliceStart, end);
+		}
 		return new ReadableStream<Uint8Array<ArrayBuffer>>({
 			start: async controller => {
 				try {
@@ -565,16 +636,16 @@ class RuntimeBunFile implements BunFile {
 				if (contentType !== undefined) type = contentType;
 			}
 		}
-		const total = this.size;
-		const resolve = (value: number | undefined): number => {
-			if (value === undefined) return total;
-			return value < 0 ? Math.max(total + value, 0) : Math.min(value, total);
-		};
-		const resolvedStart = begin === undefined ? 0 : resolve(begin);
-		const resolvedEnd = Math.max(resolvedStart, resolve(end));
-		const absoluteStart = (this.#sliceStart ?? 0) + resolvedStart;
-		let absoluteEnd = (this.#sliceStart ?? 0) + resolvedEnd;
-		if (this.#sliceEnd !== undefined) absoluteEnd = Math.min(absoluteEnd, this.#sliceEnd);
+		const baseSize = this.#baseSize();
+		if (baseSize === undefined) {
+			return new RuntimeBunFile(this.#path, this.#backend, { parent: this, begin, end, type });
+		}
+		const parent = this.#resolveRange(baseSize);
+		const resolvedStart = begin === undefined ? 0 : resolveSliceBound(begin, parent.size);
+		const resolvedEnd = Math.max(resolvedStart, resolveSliceBound(end, parent.size));
+		const absoluteStart = parent.start + resolvedStart;
+		let absoluteEnd = parent.start + resolvedEnd;
+		if (parent.end !== undefined) absoluteEnd = Math.min(absoluteEnd, parent.end);
 		return new RuntimeBunFile(this.#path, this.#backend, { start: absoluteStart, end: absoluteEnd, type });
 	}
 
