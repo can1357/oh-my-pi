@@ -296,6 +296,13 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		try {
 			await expect(fs.readFile(project)).rejects.toMatchObject({ code: "EACCES" });
 			for (const mark of ["third", "fourth", "fifth"]) {
+				// A day passes between reinstalls, so only the current and previous copies must stay.
+				const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
+				for (const name of await fs.readdir(cache)) {
+					if (name.startsWith("repair-market___p___1.0.0@")) {
+						await fs.utimes(path.join(cache, name), twoDaysAgo, twoDaysAgo);
+					}
+				}
 				await Bun.write(manifest, JSON.stringify({ name: "p", version: "1.0.0", mark }));
 				await manager.installPlugin("p", "repair-market", { force: true });
 				const copies = (await fs.readdir(cache, { withFileTypes: true })).filter(
@@ -338,8 +345,9 @@ test.skipIf(process.platform === "win32").each([
 		await manager.checkPluginCache("fix");
 		const session = phase === "before" ? originalSession : previousSession;
 		expect((await session.late()).default).toBe(expected);
-		expect((await fs.readdir(cache)).filter(name => name.startsWith("repair-market___p___1.0.0@"))).toHaveLength(2);
-		if (phase === "after") expect(await Bun.file(path.join(original, "entry.ts")).exists()).toBe(false);
+		// Every copy replaced less than a day ago stays: the initial, original, second and third copies.
+		expect((await fs.readdir(cache)).filter(name => name.startsWith("repair-market___p___1.0.0@"))).toHaveLength(4);
+		expect(await Bun.file(path.join(original, "entry.ts")).exists()).toBe(true);
 	},
 );
 
@@ -534,5 +542,48 @@ test.skipIf(process.platform === "win32")(
 		expect(await Bun.file(path.join(runtime, "package.json")).json()).toMatchObject({ version: "2.0.0" });
 		await manager.checkPluginCache("fix");
 		expect(await Bun.file(path.join(runtime, "package.json")).json()).toMatchObject({ version: "2.0.0" });
+	},
+);
+
+test.skipIf(process.platform === "win32").each(["completes", "stops after the cache swap"])(
+	"keeps the copy a running session imports from when the second reinstall %s and repair runs",
+	async outcome => {
+		const source = path.dirname(manifest);
+		await Bun.write(path.join(source, "entry.ts"), 'export const late = () => import("./late.ts");');
+		await Bun.write(path.join(source, "late.ts"), 'export default "first"');
+		await manager.installPlugin("p", "repair-market", { force: true });
+		const first = await fs.realpath(key);
+		const session = await import(path.join(first, "entry.ts"));
+		// The copy was installed days ago; its day of grace starts when a reinstall replaces it.
+		const threeDaysAgo = new Date(Date.now() - 72 * 60 * 60 * 1000);
+		await fs.utimes(first, threeDaysAgo, threeDaysAgo);
+		await Bun.write(path.join(source, "late.ts"), 'export default "second"');
+		await manager.installPlugin("p", "repair-market", { force: true });
+		await Bun.write(path.join(source, "late.ts"), 'export default "third"');
+		if (outcome === "completes") await manager.installPlugin("p", "repair-market", { force: true });
+		else await killAtRename("reinstall", key);
+		await manager.checkPluginCache("fix");
+		expect((await session.late()).default).toBe("first");
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"removes a replaced copy once a day has passed since it stopped being current",
+	async () => {
+		const copies = [await fs.realpath(key)];
+		for (const mark of ["second", "third", "fourth"]) {
+			await Bun.write(manifest, JSON.stringify({ name: "p", version: "1.0.0", mark }));
+			await manager.installPlugin("p", "repair-market", { force: true });
+			copies.push(await fs.realpath(key));
+		}
+		const exists = () => Promise.all(copies.map(copy => Bun.file(path.join(copy, "package.json")).exists()));
+		expect(await exists()).toEqual([true, true, true, true]);
+		const hoursAgo = (hours: number) => new Date(Date.now() - hours * 60 * 60 * 1000);
+		await fs.utimes(copies[0], hoursAgo(25), hoursAgo(25));
+		await fs.utimes(copies[1], hoursAgo(23), hoursAgo(23));
+		await fs.utimes(copies[2], hoursAgo(25), hoursAgo(25));
+		await manager.checkPluginCache("fix");
+		// The third copy is the previous one, which stays however long ago it was replaced.
+		expect(await exists()).toEqual([false, true, true, true]);
 	},
 );

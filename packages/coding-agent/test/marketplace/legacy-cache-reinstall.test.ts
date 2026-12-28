@@ -294,7 +294,7 @@ describe("marketplace cache and runtime state", () => {
 		expectRuntimeLink(projectLink, projectInstall.installPath);
 	});
 
-	it("keeps the active and immediately previous generation across forced reinstalls", async () => {
+	it("keeps the previous generation, and an older one for a day after it was replaced", async () => {
 		const initial = await fsp.realpath(installed.installPath);
 		await install(true);
 		const next = await fsp.realpath(installed.installPath);
@@ -303,8 +303,14 @@ describe("marketplace cache and runtime state", () => {
 		await install(true);
 		const latest = await fsp.realpath(installed.installPath);
 		expect(latest === next).toBe(false);
+		expect(await Bun.file(path.join(initial, "extension.ts")).exists()).toBe(true);
+		expect(await Bun.file(path.join(next, "extension.ts")).exists()).toBe(true);
+		const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
+		await fsp.utimes(initial, twoDaysAgo, twoDaysAgo);
+		await install(true);
 		expect(await Bun.file(path.join(initial, "extension.ts")).exists()).toBe(false);
 		expect(await Bun.file(path.join(next, "extension.ts")).exists()).toBe(true);
+		expect(await Bun.file(path.join(latest, "extension.ts")).exists()).toBe(true);
 	});
 
 	it("moves every project on the reinstalled version to the new copy", async () => {

@@ -25,6 +25,8 @@ import { isValidNameSegment } from "./types";
 const STAGING_GENERATION_RE = /^[0-9a-f]{6}$/;
 const RETIREMENT_PREFIX = ".retire-";
 const PENDING_PREVIOUS_PREFIX = ".prev-next-";
+/** How long a copy stays after it stops being current, for running sessions that still import from it. */
+const REPLACED_COPY_GRACE_MS = 24 * 60 * 60 * 1000;
 
 function generationId(): string {
 	return crypto.getRandomValues(new Uint8Array(3)).toHex();
@@ -108,7 +110,11 @@ export async function recordCacheRetirement(cachePrefix: string, keys: ReadonlyS
 	return records;
 }
 
-/** Repair from durable link records, then queue superseded directories for deletion outside the lock. */
+/**
+ * Repair from durable link records, then queue superseded directories for deletion outside the lock. A
+ * copy that stopped being current less than {@link REPLACED_COPY_GRACE_MS} ago stays while the version is
+ * registered; its directory's modification time records when it was replaced.
+ */
 export async function repairCachedPlugin(
 	key: string,
 	entries: readonly CacheEntry[],
@@ -151,6 +157,7 @@ export async function repairCachedPlugin(
 		}
 	}
 	if (mode === "reclaim" && live) await fs.unlink(key);
+	const graceCutoff = Date.now() - REPLACED_COPY_GRACE_MS;
 	for (const entry of entries) {
 		const existing = entry.path;
 		if (referenced.has(existing)) continue;
@@ -159,7 +166,11 @@ export async function repairCachedPlugin(
 		} else if (
 			(entry.kind === "key" && mode === "reclaim" && live === null) ||
 			(entry.kind === "generation" &&
-				(mode === "reclaim" || (mode === "repair" && existing !== live && existing !== previous)))
+				(mode === "reclaim" ||
+					(mode === "repair" &&
+						existing !== live &&
+						existing !== previous &&
+						(await fs.lstat(existing)).mtimeMs <= graceCutoff)))
 		) {
 			const target = path.join(dir, `.trash-${basename}${entry.generation ?? `@${generationId()}`}`);
 			await renameWithRetries(existing, target);
@@ -188,6 +199,11 @@ async function publishStagedCache(stagingPath: string, key: string, generation: 
 	const prior = legacyCopy ?? previous;
 	const pendingPrevious = path.join(dir, `${PENDING_PREVIOUS_PREFIX}${basename}@${generation}`);
 	if (prior) {
+		// The copy's modification time records when it stopped being current, which starts its grace period.
+		const now = new Date();
+		await fs.utimes(legacyCopy ? key : prior, now, now).catch(error => {
+			if (!isEnoent(error)) throw error;
+		});
 		await linkPluginDirectory(process.platform === "win32" ? prior : path.basename(prior), pendingPrevious);
 	}
 	const temporary = path.join(dir, `.link-${basename}@${generation}`);
