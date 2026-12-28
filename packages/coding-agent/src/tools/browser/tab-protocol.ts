@@ -153,8 +153,8 @@ export type WorkerInitPayload =
 			 */
 			recover?: boolean;
 			/**
-			 * The user drives this browser (connected, relay): downloads keep its one browser-wide folder and real file
-			 * names, since the user's own downloads land there too. The page, borrowed user tabs included, is also
+			 * The user drives this browser (connected, relay): downloads keep its own folder and file names, since the
+			 * user's own land there too, unless it has no window. The page, borrowed user tabs included, is also
 			 * focus-emulated so a background tab takes trusted input without being selected; the emulation ends with
 			 * the CDP session (on the relay, with the bridge's last session of the tab). Unset means an OMP-launched
 			 * browser.
@@ -279,7 +279,8 @@ export type WorkerOutbound =
 	/** Where the tab's browser window is on screen, whenever its worker locates it anew; for `browser.chromeDialogs()`. */
 	| { type: "native-window"; window?: NativeTabWindow }
 	| { type: "log"; level: "debug" | "warn" | "error"; msg: string; meta?: Record<string, unknown> }
-	| { type: "closed" };
+	/** `note`: what the caller of the close should know of the tab, such as a download still running. */
+	| { type: "closed"; note?: string };
 
 export interface Transport {
 	send(msg: WorkerOutbound | WorkerInbound, transferList?: Transferable[]): void;
