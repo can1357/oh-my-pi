@@ -619,6 +619,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 								...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
 								approvalMode,
+								...(resolved.policy === "prompt" && { source: resolved.source }),
+								input: normalizeToolEventInput(
+									toolName,
+									resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context)),
+								),
+								masked: privateApproval,
 								safetyChecks,
 							},
 							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
@@ -685,10 +691,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 			userApproved = outcome.by !== "extension";
 
-			const { answer, by } = outcome;
+			const { answer, by, reason } = outcome;
 			if (answer === "deny") {
 				cancelPreflight();
-				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
+				throw new Error(
+					`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}${reason ? `\nReason: ${reason}` : ""}`,
+				);
 			}
 			if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
 			if (typeof answer === "object" && approvalGrants) {
