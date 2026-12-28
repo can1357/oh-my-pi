@@ -216,6 +216,19 @@ export class ClickRefusedError extends ToolAbortError {
 }
 
 /**
+ * A click aborted while the page waited for the next document it asked for once the button came up; `loadStopped`
+ * says that omp has cancelled that load since.
+ */
+export class ClickNavigatingError extends ToolAbortError {
+	constructor(
+		readonly loadStopped: boolean,
+		options?: ErrorOptions,
+	) {
+		super(undefined, options);
+	}
+}
+
+/**
  * Text entry aborted after input reached the page; `progress` says what the field may already hold.
  * The per-op timeout reports this instead of an actionability hint, since the element did take input.
  */
@@ -243,7 +256,7 @@ export class ElementDetachedError extends ToolError {
  * it reports is that replacement.
  */
 function replacedRefusal(error: unknown, replaced: boolean, signal: AbortSignal): unknown {
-	return replaced && signal.aborted && !(error instanceof ClickRefusedError)
+	return replaced && signal.aborted && !(error instanceof ClickRefusedError || error instanceof ClickNavigatingError)
 		? new ClickRefusedError("detached (the page kept replacing this element)", { cause: signal.reason })
 		: error;
 }
@@ -889,11 +902,22 @@ export async function clickElement(
 						}
 					});
 				};
+	// A page that leaves in answer to the pointer moving or pressing asks before the button comes up, and so before this.
+	let navigating = false;
+	const main = frame.page().mainFrame();
+	const onNavigation = (event: Protocol.Page.FrameRequestedNavigationEvent): void => {
+		if (event.disposition === "currentTab" && event.frameId === devtoolsFrameId(main)) navigating = true;
+	};
+	using _listening = { [Symbol.dispose]: () => main.client.off("Page.frameRequestedNavigation", onNavigation) };
+	const beforeRelease = async (): Promise<void> => {
+		await checkWhileDown?.();
+		main.client.on("Page.frameRequestedNavigation", onNavigation);
+	};
 	try {
 		if (await untilAborted(signal, () => watch.evaluate(state => state.detached))) {
 			throw new ElementDetachedError(label);
 		}
-		await clickPoint(frame.page(), point.x, point.y, options, signal, checkWhileDown);
+		await clickPoint(frame.page(), point.x, point.y, options, signal, beforeRelease);
 	} catch (error) {
 		// The page may be stuck; tidy up without waiting on it.
 		void watch
@@ -910,7 +934,7 @@ export async function clickElement(
 			return state.delivered();
 		}),
 	).catch((error: unknown) => {
-		if (signal?.aborted) throw error;
+		if (signal?.aborted) throw navigating ? new ClickNavigatingError(false, { cause: error }) : error;
 		return true;
 	});
 	await watch.dispose().catch(() => undefined);

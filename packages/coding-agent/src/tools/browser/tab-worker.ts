@@ -204,6 +204,7 @@ import {
 	diffAriaSnapshot,
 } from "./snapshot-plus";
 import {
+	ClickNavigatingError,
 	ClickRefusedError,
 	clickAt,
 	clickElement,
@@ -751,6 +752,8 @@ async function runGuardedHandleAction<T>(
 			HANDLE_ACTION_INVALIDATION_TIMEOUT_MS,
 			`Timed out invalidating ${label}`,
 		).catch(() => undefined);
+		if (invalidate && actionError instanceof ClickNavigatingError)
+			throw new ClickNavigatingError(true, { cause: actionError });
 		// A click still refused, or typing cut short, when the deadline hit carries that on its own abort error.
 		throw actionError instanceof ClickRefusedError || actionError instanceof TypingInterruptedError
 			? actionError
@@ -3221,6 +3224,8 @@ export class WorkerCore {
 							: `could not count matches: ${probe.failure}`;
 				let hint = "";
 				if (interrupted) hint = `; ${interrupted.progress}`;
+				else if (err instanceof ClickNavigatingError)
+					hint = `: the click was sent, and the page it opened had not answered after ${perOpTimeoutMs / 1000} s${err.loadStopped ? ", so omp cancelled that load" : this.#leavesDocument() ? " and is still loading" : ""}. The click may already have taken effect (an order placed, a form sent): check before clicking again`;
 				else if (refusal)
 					hint = `; the element never became clickable (last check: ${refusal}${countNote ? `; ${countNote}` : ""})`;
 				else if (probe && "count" in probe) hint = formatSelectorMatchHint(probe.count);
