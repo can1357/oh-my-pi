@@ -1585,6 +1585,40 @@ fn touch_changes_rejects_malformed_batches_before_attribution() {
 	]);
 }
 
+/// Any probe of a single-instance pipe connects to it, so the program that
+/// reported the touch would then fail to open it with `ERROR_PIPE_BUSY`.
+#[cfg(windows)]
+#[tokio::test]
+async fn touches_leave_a_single_instance_pipe_for_its_client() {
+	use tokio::net::windows::named_pipe::ServerOptions;
+
+	let id = "vfs-test-touch-pipe";
+	let collector = Fs::native()
+		.with_change_sink(Arc::new(ChangeLog::default()))
+		.change_collector()
+		.unwrap();
+	let _route = TouchRoute::register(id.into(), collector).unwrap();
+	for (i, prefix) in [r"\\.\pipe\", r"\\?\pipe\", "//./PIPE/"]
+		.into_iter()
+		.enumerate()
+	{
+		let name = format!("{prefix}omp-vfs-touch-{}-{i}", std::process::id());
+		let _server = ServerOptions::new()
+			.first_pipe_instance(true)
+			.max_instances(1)
+			.create(&name)
+			.unwrap();
+		assert_eq!(report_filtered_touch(id, Path::new(&name)), TouchDisposition::Handled);
+		assert!(report_touch(id, Path::new(&name)));
+		std::fs::OpenOptions::new()
+			.write(true)
+			.open(&name)
+			.unwrap_or_else(|err| panic!("{name}: {err}"));
+	}
+	assert!(!is_windows_device(Path::new(r"\\.\C:\repo\file")));
+	assert!(!is_windows_device(Path::new(r"\\server\share\pipe\file")));
+}
+
 #[test]
 fn touch_routes_isolate_concurrent_collectors() {
 	let dir = TempDir::new("touch-routes");

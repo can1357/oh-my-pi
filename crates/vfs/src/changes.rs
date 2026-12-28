@@ -108,6 +108,37 @@ pub trait ChangeSink: Send + Sync {
 	}
 }
 
+/// Whether `path` names a Windows named pipe or device (`\\.\pipe\x`,
+/// `\\server\pipe\x`, `\\.\COM1`), judged by its spelling alone.
+///
+/// Check before inspecting a path someone else is about to open: on Windows
+/// even a metadata query opens the object, which can take a pipe's only
+/// instance. Always false on Unix, where a metadata query opens nothing.
+pub const fn is_windows_device(path: &Path) -> bool {
+	#[cfg(windows)]
+	{
+		use std::path::{Component, Prefix};
+		let Some(Component::Prefix(prefix)) = path.components().next() else {
+			return false;
+		};
+		match prefix.kind() {
+			// `\\.\C:\file` is an ordinary file.
+			Prefix::DeviceNS(name) => {
+				!matches!(name.as_encoded_bytes(), [drive, b':'] if drive.is_ascii_alphabetic())
+			},
+			Prefix::Verbatim(name) | Prefix::UNC(_, name) | Prefix::VerbatimUNC(_, name) => {
+				name.eq_ignore_ascii_case("pipe")
+			},
+			Prefix::VerbatimDisk(_) | Prefix::Disk(_) => false,
+		}
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = path;
+		false
+	}
+}
+
 /// The real path of an existing host entry, without a Windows drive's
 /// verbatim prefix, as host programs spell it.
 pub fn canonical_host_path(path: &Path) -> io::Result<PathBuf> {
@@ -466,6 +497,9 @@ impl ChangeScope {
 	}
 
 	fn touch_path(&self, requested: &Path, filtered: bool) -> TouchDisposition {
+		if is_windows_device(requested) {
+			return TouchDisposition::Handled;
+		}
 		let Some(resolved) = self.sink.resolve_path(requested) else {
 			self
 				.sink
