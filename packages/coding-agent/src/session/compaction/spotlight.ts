@@ -313,6 +313,13 @@ function fuseQuestionScores(reply: SpotlightReply, count: number, hasFollowupPro
 	return fused;
 }
 
+/** Whether asking again at once may succeed. The client itself holds back after a 429 or 503. */
+function isTemporaryFailure(error: unknown): boolean {
+	if (!(error instanceof SpotlightError)) return false;
+	const { status, code } = error;
+	return code === "timeout" || code === "transport" || status === 408 || (status >= 500 && status !== 503);
+}
+
 /**
  * Rank candidate transcript regions for contextual retention in one unsplit
  * Stencil Spotlight request (using rich turn-level briefs on multi-turn
@@ -395,20 +402,24 @@ export async function rankShakeRegionsWithSpotlight(
 	let costUsd = 0;
 	let itemScores: number[];
 
+	const request: SpotlightRequest = {
+		state,
+		source: useTurnGranularity
+			? "earlier conversation turns of this coding agent session (user prompt, assistant notes, tools, errors), oldest first"
+			: "earlier turns and tool outputs of this coding agent session, oldest first",
+		items: briefs,
+		questions,
+		...(options.thinking ? { thinking: options.thinking } : {}),
+	};
+	const rank = () => {
+		calls++;
+		return options.client.rank(request, options.signal);
+	};
 	try {
-		calls = 1;
-		const reply = await options.client.rank(
-			{
-				state,
-				source: useTurnGranularity
-					? "earlier conversation turns of this coding agent session (user prompt, assistant notes, tools, errors), oldest first"
-					: "earlier turns and tool outputs of this coding agent session, oldest first",
-				items: briefs,
-				questions,
-				...(options.thinking ? { thinking: options.thinking } : {}),
-			},
-			options.signal,
-		);
+		const reply = await rank().catch(error => {
+			if (options.signal?.aborted || !isTemporaryFailure(error)) throw error;
+			return rank();
+		});
 		ms = reply.ms;
 		inputTokens = reply.inputTokens;
 		costUsd = reply.costUsd;
