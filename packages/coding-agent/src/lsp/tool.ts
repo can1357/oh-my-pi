@@ -9,7 +9,7 @@ import type {
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
 import { isEnoent, isFsError, logger, prompt, ptree, untilAborted } from "@oh-my-pi/pi-utils";
-import { earlierCalls, OBSERVED_BY } from "../tools/earlier-calls";
+import { earlierCalls, type JudgeFiles, OBSERVED_BY } from "../tools/earlier-calls";
 import { openedPaths, payloadPaths } from "../tools/opened-paths";
 import { findRepoRoot } from "../capability/fs";
 import lspDescription from "../prompts/tools/lsp.md" with { type: "text" };
@@ -486,14 +486,17 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		// Diagnostics, hovers and renames see the files as the batch's earlier calls left them.
 		const earlier = earlierCalls(context, signal, this.waitsFor());
 		if (earlier) await earlier;
-		const result = await this.#run(params, signal);
+		const result = await this.#run(params, context?.judgeFiles, signal);
 		if (result.details?.success === false) result.isError = true;
 		return result;
 	}
 
-	async #run(params: LspParams, signal?: AbortSignal): Promise<AgentToolResult<LspToolDetails>> {
+	async #run(
+		params: LspParams,
+		judgeFiles: JudgeFiles | undefined,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<LspToolDetails>> {
 		const { action, file, line, symbol, query, new_name, apply, timeout } = params;
-		const judgeFiles = context?.judgeFiles;
 		if (this.session.lspReadOnly && !LSP_READONLY_ACTIONS.has(action)) {
 			throw new ToolError(`LSP action ${action} is disabled in this read-only session`);
 		}

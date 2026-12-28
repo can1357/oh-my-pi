@@ -2617,7 +2617,7 @@ describe("ExtensionRunner", () => {
 			]);
 			let refusal: string | undefined = "refused by the guard";
 			runner.setToolGuard({
-				check: async (_tool, args) => {
+				check: async ({ args }) => {
 					order.push(["guard", (args as { command: string }).command]);
 					return refusal;
 				},
