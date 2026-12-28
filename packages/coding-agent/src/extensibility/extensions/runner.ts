@@ -2417,7 +2417,7 @@ export class ExtensionRunner {
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
 			openPlanReview: () => this.#openPlanReviewFn(),
-			resolveToolApproval: (approvalId, answer) => this.approvalBroker.resolve(approvalId, answer),
+			resolveToolApproval: (approvalId, answer, input) => this.approvalBroker.resolve(approvalId, answer, input),
 			getPendingToolApprovals: () => this.approvalBroker.list(),
 			// Live: a context saved before or across a host rebind sees the current controls.
 			// Main-session controls: an advisor's handlers share this runner but must not drive them.
