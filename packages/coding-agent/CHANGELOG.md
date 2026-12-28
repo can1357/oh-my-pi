@@ -14,7 +14,7 @@
 ### Changed
 
 - Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
-- Fuzzy search in large lists like the model picker is faster as you type, with the same result order.
+- Fuzzy search in large lists like the model picker is faster as you type, with the same result order ([#24820](https://github.com/can1357/oh-my-pi/pull/24820) by [@wraithen0](https://github.com/wraithen0)).
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
 - Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
 - `/copy` no longer lists hidden context messages, so pressing `Enter` right after resuming a session copies the last reply
