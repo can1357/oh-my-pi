@@ -187,6 +187,16 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		return Promise.all([head, tail]);
 	}
 
+	/** Sent together, so a client that pipelines (`Bun.RedisClient` does by default) needs one round trip. */
+	readPrefixes(paths: readonly string[], prefixBytes: number): Promise<Array<[string, string]>> {
+		return Promise.all(
+			paths.map(async (path): Promise<[string, string]> => [
+				path,
+				await this.#client.getrange(this.#fileKey(path), 0, prefixBytes - 1),
+			]),
+		);
+	}
+
 	async writeFull(
 		path: string,
 		content: string,

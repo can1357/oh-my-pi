@@ -90,6 +90,8 @@ interface DialectQueries {
 	readFull: string;
 	/** Read bounded byte windows from the head and tail of the content. */
 	readSlices: string;
+	/** Read a bounded byte window from the head of the content of `count` paths. */
+	readPrefixes(count: number): string;
 }
 
 interface IndexRow {
@@ -164,19 +166,26 @@ function buildQueries(adapter: SqlSessionStorageAdapter, table: string): Dialect
 				`CASE WHEN ? <= 0 THEN cast('' AS binary) ` +
 				`ELSE substring(cast(content AS binary), greatest(1, length(content) - ? + 1)) END AS tail ` +
 				`FROM ${table} WHERE path = ?`,
+			readPrefixes: count =>
+				`SELECT path, substring(cast(content AS binary), 1, ?) AS head FROM ${table} ` +
+				`WHERE path IN (${Array(count).fill("?").join(", ")})`,
 		};
 	}
 
 	const mtimeType = adapter === "postgres" ? "BIGINT" : "INTEGER";
 	const tableQualifier = `${table}.content`;
 	const byteLengthExpr = adapter === "postgres" ? "octet_length(content)" : "length(cast(content AS blob))";
+	const headSlice =
+		adapter === "postgres"
+			? "substring(convert_to(content, 'UTF8') from 1 for $1) AS head"
+			: "substr(cast(content AS blob), 1, ?) AS head";
 	const readSlices =
 		adapter === "postgres"
-			? `SELECT substring(convert_to(content, 'UTF8') from 1 for ${placeholder(1)}) AS head, ` +
+			? `SELECT ${headSlice}, ` +
 				`CASE WHEN ${placeholder(2)} <= 0 THEN ''::bytea ` +
 				`ELSE substring(convert_to(content, 'UTF8') from greatest(1, octet_length(content) - ${placeholder(2)} + 1)) END AS tail ` +
 				`FROM ${table} WHERE path = ${placeholder(3)}`
-			: `SELECT substr(cast(content AS blob), 1, ?) AS head, ` +
+			: `SELECT ${headSlice}, ` +
 				`CASE WHEN ? <= 0 THEN x'' ELSE substr(cast(content AS blob), -?) END AS tail ` +
 				`FROM ${table} WHERE path = ?`;
 
@@ -217,6 +226,9 @@ function buildQueries(adapter: SqlSessionStorageAdapter, table: string): Dialect
 		loadIndex: `SELECT path, mtime_ms, ${byteLengthExpr} AS byte_len, title, title_source, title_updated_at FROM ${table}`,
 		readFull: `SELECT content AS content FROM ${table} WHERE path = ${placeholder(1)}`,
 		readSlices,
+		readPrefixes: count =>
+			`SELECT path, ${headSlice} FROM ${table} ` +
+			`WHERE path IN (${Array.from({ length: count }, (_, i) => placeholder(i + 2)).join(", ")})`,
 	};
 }
 
@@ -349,6 +361,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const row = rows[0];
 		if (!row) throw enoent(path);
 		return [decodeSqlBytes(row.head), decodeSqlBytes(row.tail)];
+	}
+
+	async readPrefixes(paths: readonly string[], prefixBytes: number): Promise<Array<[string, string]>> {
+		const query = this.#q.readPrefixes(paths.length);
+		const rows = (await this.#client.unsafe(query, [prefixBytes, ...paths])) as Array<{
+			path: string;
+			head: unknown;
+		}>;
+		return rows.map(row => [row.path, decodeSqlBytes(row.head)]);
 	}
 
 	async writeFull(

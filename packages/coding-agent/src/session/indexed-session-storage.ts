@@ -33,6 +33,8 @@ export interface SessionStorageBackend {
 	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>>;
 	readFull(path: string): Promise<string | null>;
 	readSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
+	/** The first `prefixBytes` of each of `paths` that exists, read in one round trip, as `[path, prefix]`. */
+	readPrefixes?(paths: readonly string[], prefixBytes: number): Promise<Iterable<readonly [string, string]>>;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
 	 * UTF-8 byte length differs from `expectedSize`.
@@ -86,6 +88,8 @@ interface IndexAppend {
 }
 
 const RESOLVED = Promise.resolve();
+/** Paths one {@link SessionStorageBackend.readPrefixes} call asks for: SQL binds a parameter for each. */
+const PREFIX_BATCH = 100;
 
 function matchesGlob(name: string, pattern: string): boolean {
 	if (pattern === "*") return true;
@@ -297,6 +301,25 @@ export class IndexedSessionStorage implements SessionStorage {
 		const [prefix, suffix] = await this.#backend.readSlices(path, prefixLimit, suffixLimit);
 		const title = titleUpdateForIndex(entry);
 		return [title ? overlayTitleSlotPrefix(prefix, prefixLimit, title) : prefix, suffix];
+	}
+
+	async scanPrefixes(
+		paths: readonly string[],
+		prefixBytes: number,
+		visit: (path: string, prefix: string) => void,
+	): Promise<void> {
+		const prefixLimit = normalizeByteLimit(prefixBytes);
+		if (!this.#backend.readPrefixes || prefixLimit === 0) return;
+		const held = uniquePaths(paths).filter(path => this.#index.has(path));
+		for (let start = 0; start < held.length; start += PREFIX_BATCH) {
+			const batch = held.slice(start, start + PREFIX_BATCH);
+			await Promise.all(batch.map(path => this.#awaitPath(path)));
+			for (const [path, prefix] of await this.#backend.readPrefixes(batch, prefixLimit)) {
+				const entry = this.#index.get(path);
+				const title = entry && titleUpdateForIndex(entry);
+				visit(path, title ? overlayTitleSlotPrefix(prefix, prefixLimit, title) : prefix);
+			}
+		}
 	}
 
 	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
