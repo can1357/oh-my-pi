@@ -1,0 +1,14 @@
+// Hopscotch (https://hopscotchlabs.ai): a hosted OpenAI-compatible gateway
+// that routes to upstream providers. Ids are `<serving-provider>/<model>`
+// (`google-aistudio/gemini-4-neon`). The roster is large and changes often, so
+// nothing is bundled: discovery runs live against `/v1/models` and is
+// authoritative.
+
+provider "hopscotch" {
+	// Placeholder: `/models` marks no default, so this only ranks the id.
+	default-model "z-ai/glm-5.3"
+	env "HOPSCOTCH_API_KEY"
+	base-url "https://api.hopscotchlabs.ai/v1"
+	dynamic-models-authoritative #true
+	discovery label="Hopscotch"
+}
