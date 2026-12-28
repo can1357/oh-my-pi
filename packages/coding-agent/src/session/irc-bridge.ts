@@ -1,4 +1,4 @@
-import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { type IrcMessage } from "../irc/irc-types";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
@@ -146,6 +146,39 @@ export class IrcBridge {
 		const records = [...this.#interrupts, ...this.#asides];
 		this.#interrupts = [];
 		this.#asides = [];
+		return records;
+	}
+
+	/**
+	 * Takes queued records for the agent loop's aside poll, as {@link drainPending} does. A record the
+	 * loop drops before inserting it (its run ended first) goes back to the head of the queue it came
+	 * from, in drain order, unless the session is disposed; an inserted record never goes back.
+	 */
+	drainForInjection(options?: { keepPeerMessages?: boolean }): AgentMessage[] {
+		const interrupts = new Set(this.#interrupts);
+		const records = this.drainPending(options);
+		let interruptsBack = 0;
+		let asidesBack = 0;
+		for (const record of records) {
+			let settled = false;
+			// Settles once: a saved hook called again must leave alone the hooks a later drain attached.
+			const settle = (): boolean => {
+				if (settled) return false;
+				settled = true;
+				Reflect.deleteProperty(record, ASIDE_MESSAGE_COMMIT);
+				Reflect.deleteProperty(record, ASIDE_MESSAGE_DISCARD);
+				return true;
+			};
+			const discard = (): void => {
+				if (!settle() || this.#host.isDisposed()) return;
+				if (interrupts.has(record)) this.#interrupts.splice(interruptsBack++, 0, record);
+				else this.#asides.splice(asidesBack++, 0, record);
+			};
+			Object.defineProperties(record, {
+				[ASIDE_MESSAGE_COMMIT]: { configurable: true, value: settle },
+				[ASIDE_MESSAGE_DISCARD]: { configurable: true, value: discard },
+			});
+		}
 		return records;
 	}
 
