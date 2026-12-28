@@ -366,32 +366,18 @@ function autoSteerParts(
 	};
 }
 
+function passedToAgent(imageCount = 0): TspSpan {
+	const note = DELIVERY_NOTE.sent;
+	if (!imageCount) return note;
+	return { ...note, t: `${note.t} · ${formatCount("image", imageCount)}` };
+}
+
 function metaStatusSpan(meta: SideTurnMeta | undefined, turn: BtwHistoryTurn): TspSpan | undefined {
 	if (!meta) return undefined;
 	if (meta.staging) return STAGING_NOTE;
 	if (meta.handBack) return { s: "dim", t: HAND_BACK_NOTE[meta.handBack] };
 	if (meta.delivery && (resolveBtwInject(turn.answer, turn.question) !== undefined || meta.delivery === "failed")) {
-		const note = DELIVERY_NOTE[meta.delivery];
-		if (meta.delivery === "sent" && turn.images?.length) {
-			return { ...note, t: `${note.t} · ${formatCount("image", turn.images.length)}` };
-		}
-		return note;
-	}
-	return undefined;
-}
-
-function turnSteeredMain(
-	record: BtwHistoryRecord,
-	turn: BtwHistoryTurn,
-	index: number,
-	meta: SideTurnMeta | undefined,
-	host: BtwNoteHost,
-): string | undefined {
-	if (meta?.delivery === "sent" && !meta.handBack) {
-		return resolveBtwInject(turn.answer, turn.question)?.text;
-	}
-	if (host.injectState(record, index) === "sent") {
-		return resolveBtwInject(turn.answer, turn.question)?.text;
+		return meta.delivery === "sent" ? passedToAgent(turn.images?.length) : DELIVERY_NOTE[meta.delivery];
 	}
 	return undefined;
 }
@@ -505,12 +491,17 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 	const latestSentSteerOf = (
 		record: BtwHistoryRecord,
 		metaMap: ReadonlyMap<number, SideTurnMeta> | undefined,
-	): string | undefined => {
+	): { text: string; imageCount: number } | undefined => {
 		const turns = getBtwTurns(record);
 		const first = props.firstTurn?.() ?? 0;
 		for (let i = turns.length - 1; i >= first; i--) {
-			const sent = turnSteeredMain(record, turns[i]!, i, metaMap?.get(i), props.host);
-			if (sent !== undefined) return sent;
+			const turn = turns[i]!;
+			const meta = metaMap?.get(i);
+			// Only an aside's automatic steer carries the question's images.
+			const passed = meta?.delivery === "sent" && !meta.handBack;
+			if (!passed && props.host.injectState(record, i) !== "sent") continue;
+			const sent = resolveBtwInject(turn.answer, turn.question);
+			if (sent) return { text: sent.text, imageCount: passed ? (turn.images?.length ?? 0) : 0 };
 		}
 		return undefined;
 	};
@@ -547,20 +538,26 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 					const latestMetaNote = metaStatusSpan(latestMeta, latest);
 					const firstMetaNote = metaStatusSpan(firstMeta, turns[first]!);
 					const sameAsHead =
-						sentSteer !== undefined && formatBtwInjectText(sentSteer) === formatBtwInjectText(headQuestion);
+						sentSteer !== undefined && formatBtwInjectText(sentSteer.text) === formatBtwInjectText(headQuestion);
 					const foldedSummary =
 						sentSteer !== undefined && !sameAsHead && !latestMeta?.handBack && !latestMeta?.staging
-							? steerSummarySpans(sentSteer, props.obfuscator)
+							? steerSummarySpans(sentSteer.text, props.obfuscator)
 							: undefined;
-					const foldedStatus: TspSpan | undefined =
-						foldedSummary !== undefined && !(latestMeta?.delivery === "sent" && latest.images?.length)
-							? undefined
-							: (latestMetaNote ??
-								(sentSteer !== undefined && sameAsHead
-									? { s: "success", t: props.name === "aside" ? "Passed to the agent" : "Sent to main" }
-									: undefined) ??
-								latestStatus ??
-								(canInject ? { s: "accent", t: "Steer ready" } : undefined));
+					let foldedStatus: TspSpan | undefined;
+					if (foldedSummary !== undefined) {
+						if (sentSteer?.imageCount) {
+							foldedStatus = { s: "success", t: formatCount("image", sentSteer.imageCount) };
+						}
+					} else {
+						foldedStatus = latestMetaNote;
+						if (!foldedStatus && sameAsHead) {
+							foldedStatus =
+								props.name === "aside"
+									? passedToAgent(sentSteer.imageCount)
+									: { s: "success", t: "Sent to main" };
+						}
+						foldedStatus ??= latestStatus ?? (canInject ? { s: "accent", t: "Steer ready" } : undefined);
+					}
 					const line: SideAnswerLineProps = {
 						name: props.name,
 						question: headQuestion,

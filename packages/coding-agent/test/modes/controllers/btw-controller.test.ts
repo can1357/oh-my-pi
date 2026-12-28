@@ -2290,6 +2290,31 @@ describe("BtwController while working", () => {
 		expect(card()).toContain("1 image");
 	});
 
+	it.each(["<inject/>", "<inject>Match the screenshot.</inject>"])(
+		"keeps the sent image count when folding after an unsent follow-up (%s)",
+		async answer => {
+			const turn = vi.fn(() => Promise.resolve(reply("Yes."))).mockResolvedValueOnce(reply(answer));
+			const session = fakeSession(turn, { prompt: mainPrompt(), isStreaming: true });
+			const ctx = makeCtx(session);
+			setNative(ctx.shell, true);
+			const controller = track(new BtwController(ctx));
+			await controller.askWhileWorking({ ...said("match this"), images: [picture] });
+			await controller.flush();
+			consumeQueued(session);
+			controller.endWorkingSpan("finished");
+			await drain();
+
+			const card = noteIn(ctx.shell);
+			card.press("btw-reply");
+			expect(await controller.submitFollowUp("Is that clear?")).toBe(true);
+			await controller.flush();
+			await drain();
+			card.press("btw-fold");
+			expect(card.folded).toBe(true);
+			expect(card.text()).toContain("1 image");
+		},
+	);
+
 	it("gives a run's messages back and drops its card when main moves to another session mid-run", async () => {
 		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
 		const prompt = mainPrompt();
