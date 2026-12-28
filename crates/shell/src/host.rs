@@ -611,14 +611,20 @@ impl Launcher {
 		Ok(())
 	}
 
-	/// Start the external `spec` names, now, with the agent's
-	/// `PYTHONUNBUFFERED` only for a Python launcher ([`python`]). Text
-	/// routing and the observer see a spawn only once it succeeded.
+	/// Start the external `spec` names, now, with the run's hook ([`touch`])
+	/// and the agent's `PYTHONUNBUFFERED` only for a Python launcher
+	/// ([`python`]). Text routing and the observer see a spawn only once it
+	/// succeeded.
 	fn launch(
 		&self,
 		spec: SpawnSpec<'_>,
 		changes: Option<SpawnChanges>,
 	) -> io::Result<Box<dyn ExtProc>> {
+		let hooked = touch::hooked_env(spec.env);
+		let spec = match &hooked {
+			Some(env) => SpawnSpec { env, ..spec },
+			None => spec,
+		};
 		let scoped = python::scoped_env(spec.path, spec.env);
 		let mut spec = match &scoped {
 			Some(env) => SpawnSpec { env, ..spec },

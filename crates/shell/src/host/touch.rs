@@ -15,7 +15,7 @@ use std::{
 	task::{Context, Poll},
 };
 
-use bstr::ByteSlice;
+use bstr::{BStr, ByteSlice};
 use omp_vfs::{ChangeCollector, TouchRoute};
 use parking_lot::Mutex;
 
@@ -23,6 +23,41 @@ use crate::bash::{EnvView, ExitStatus, ExtProc, ProcEvent, ProcUsage, Signal, Sp
 
 /// The run's daemon-assigned route id.
 const ID: &[u8] = b"PI_TOUCH_ID";
+
+/// The directory of the hook that reports what a launched Python, Node or Bun
+/// writes.
+const HOOK: &[u8] = b"PI_TOUCH_HOOK";
+
+/// The environment to launch with instead of `env` when the run names a
+/// [`HOOK`]: `env` with the hook added to its `PYTHONPATH`, `NODE_OPTIONS` and
+/// `BUN_OPTIONS`. The shell's own variables never hold the hook, so what a
+/// command sets there stays and the hook loads all the same.
+///
+/// `touchHookEnv` (`src/eval/touch-hook/env.ts`) does this for the eval
+/// kernels; keep them in step.
+pub(super) fn hooked_env(env: &EnvView) -> Option<EnvView> {
+	let hook = env.get(HOOK).filter(|hook| !hook.is_empty())?;
+	let preload = hook.to_path().ok()?.join("_omp_preload.cjs");
+	let preload = preload.to_str()?;
+	let node = format!("--require {}", serde_json::to_string(preload).ok()?);
+	let bun = format!("--preload={preload}");
+	let own = |name: &str| env.get(name.as_bytes()).filter(|value| !value.is_empty());
+	let mut pairs = env
+		.iter()
+		.map(|(name, value)| (name.to_owned(), value.to_owned()))
+		.collect::<Vec<_>>();
+	let mut set = |name: &str, separator: &str, parts: [Option<&BStr>; 2]| {
+		pairs.push((name.into(), bstr::join(separator, parts.into_iter().flatten()).into()));
+	};
+	let path_separator = if cfg!(windows) { ";" } else { ":" };
+	set("PYTHONPATH", path_separator, [Some(hook), own("PYTHONPATH")]);
+	set("NODE_OPTIONS", " ", [own("NODE_OPTIONS"), Some(node.as_str().into())]);
+	// `BUN_OPTIONS` cannot quote a path.
+	if !preload.contains(char::is_whitespace) {
+		set("BUN_OPTIONS", " ", [own("BUN_OPTIONS"), Some(bun.as_str().into())]);
+	}
+	Some(EnvView::new(pairs))
+}
 
 /// Routes and their running externals, shared by a host's spawns.
 #[derive(Default)]
