@@ -182,8 +182,6 @@ const DA1 = "\x1b[c";
 const KITTY_FILE_QUERY_ID = 1;
 /** Bound a shutdown drain even on a silent terminal. After the barrier, wait out one quiet input window. */
 const DRAIN_MAX_MS = 1000;
-/** A DA1 fence is awaited as long as a probe: a reply given up on is read by whatever owns the tty next. */
-const DRAIN_FENCE_MAX_MS = 5000;
 const DRAIN_IDLE_MS = 50;
 /**
  * Startup probes go out between these: cursor saved, autowrap off and text
@@ -256,7 +254,8 @@ const WT_CELL_REREAD_MS = 250;
 
 interface Sentinel {
 	settled: boolean;
-	settle(): void;
+	/** `expired`: the reply deadline passed with no DA1. */
+	settle(expired?: boolean): void;
 }
 
 export class ProcessTerminalInput implements TerminalInput {
@@ -292,7 +291,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #resizeListeners = new Set<(columns: number, rows: number) => void>();
 	readonly #capabilityListeners = new Set<(capabilities: TerminalCapabilities) => void>();
 	readonly #disconnectListeners = new Set<(reason: string) => void>();
-	readonly #helloSettledListeners = new Set<() => void>();
+	readonly #helloSettledListeners = new Set<(expired: boolean) => void>();
 
 	#identity: TerminalIdentity;
 	#capabilities: TerminalCapabilities;
@@ -477,7 +476,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		return this.#started && this.#helloSent && !this.#helloUnanswered && isTernPane(this.#env);
 	}
 
-	onHelloSettled(listener: () => void): () => void {
+	onHelloSettled(listener: (expired: boolean) => void): () => void {
 		this.#helloSettledListeners.add(listener);
 		return () => this.#helloSettledListeners.delete(listener);
 	}
@@ -531,7 +530,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		// A multiplexer that owns the color scheme answers CSI ?996n itself; that
 		// CSI ?997 reply then outranks the forwarded OSC 11 background.
 		if (this.#schemeOwner) this.#port.write("\x1b[?996n");
-		const modes = this.#probe(this.#modeQueries(), () => this.#modesSettled());
+		const modes = this.#probe(this.#modeQueries(), expired => this.#modesSettled(expired));
 		this.#port.write(PROBE_GUARD_END);
 
 		const { promise: timeout, resolve } = Promise.withResolvers<void>();
@@ -582,8 +581,9 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (fence) this.#port.write(DA1);
 		void flush().then(() => {
 			if (finished) return;
-			// The driver bounds the flush. Only now can the last DA1 have reached the terminal.
-			cancelDeadline = this.#clock.schedule(fence ? DRAIN_FENCE_MAX_MS : DRAIN_MAX_MS, finish);
+			// The driver bounds the flush. Only now can the last DA1 have reached the terminal. Await that fence
+			// as long as any probe: a reply given up on is read by whatever owns the tty next.
+			cancelDeadline = this.#clock.schedule(fence ? this.#replyTimeoutMs : DRAIN_MAX_MS, finish);
 			flushed = true;
 			activity();
 		}, reject);
@@ -1010,21 +1010,21 @@ export class ProcessTerminalInput implements TerminalInput {
 	// ── Probes ────────────────────────────────────────────────────────────
 
 	/** Write `queries` followed by a DA1 sentinel; `onSettle` runs once its answer (or the expiry) arrives. */
-	#probe(queries: string, onSettle: () => void): Promise<void> {
+	#probe(queries: string, onSettle: (expired: boolean) => void): Promise<void> {
 		const { promise, resolve } = Promise.withResolvers<void>();
 		const sentinel: Sentinel = {
 			settled: false,
-			settle: () => {
+			settle: (expired = false) => {
 				if (sentinel.settled) return;
 				sentinel.settled = true;
 				cancelExpiry();
 				const index = this.#sentinels.indexOf(sentinel);
 				if (index >= 0) this.#sentinels.splice(index, 1);
-				if (this.#started) onSettle();
+				if (this.#started) onSettle(expired);
 				resolve();
 			},
 		};
-		const cancelExpiry = this.#schedule(this.#replyTimeoutMs, () => sentinel.settle());
+		const cancelExpiry = this.#schedule(this.#replyTimeoutMs, () => sentinel.settle(true));
 		this.#sentinels.push(sentinel);
 		this.#unansweredDa1++;
 		this.#port.write(queries + DA1);
@@ -1118,14 +1118,14 @@ export class ProcessTerminalInput implements TerminalInput {
 		return true;
 	}
 
-	#modesSettled(): void {
+	#modesSettled(expired: boolean): void {
 		// The batch's DA1 arrived first: no OSC 99 report is coming.
 		this.#notifyProbe = null;
 		if (this.#glyphPhase === "support") this.#glyphPhase = "idle";
 		// Tern answers the `hello` ahead of DA1; tmux answers DA1 itself, so its DA1 says nothing.
 		if (this.#helloSent && this.#multiplexer !== "tmux") {
 			if (!this.#capabilities.tsp) this.#onHelloUnanswered();
-			for (const listener of this.#helloSettledListeners) listener();
+			for (const listener of this.#helloSettledListeners) listener(expired);
 		}
 		this.#decideSixel();
 		const pollable = this.#platform === "win32" && Boolean(this.#env.WT_SESSION);

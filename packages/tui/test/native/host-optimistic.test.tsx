@@ -17,10 +17,12 @@ import {
 	startHost,
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
+import { systemClock } from "@oh-my-pi/pi-tui/driver/input/clock";
 import { HELLO_CONFIRM_MS } from "@oh-my-pi/pi-tui/host";
 import { SYSTEM_CLOCK } from "@oh-my-pi/pi-tui/native/connection";
 import { encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { logger } from "@oh-my-pi/pi-utils";
 
 class Stdin extends EventEmitter {
 	readonly isTTY = true;
@@ -108,16 +110,22 @@ async function start(env: Record<string, string>, screen?: HostOptions["screen"]
 	};
 }
 
-/** Takes over the clock the confirm deadline runs on, so a test moves it instead of waiting. */
+/** Takes over the clocks both reply deadlines run on, the host's and the driver's, so a test moves them. */
 function fakeConfirmClock(): (ms: number) => void {
 	let now = 0;
 	const timers = new Set<{ due: number; run: () => void }>();
-	vi.spyOn(SYSTEM_CLOCK, "now").mockImplementation(() => now);
-	vi.spyOn(SYSTEM_CLOCK, "setTimeout").mockImplementation((run, ms) => {
+	const schedule = (run: () => void, ms: number): (() => void) => {
 		const timer = { due: now + ms, run };
 		timers.add(timer);
 		return () => void timers.delete(timer);
-	});
+	};
+	vi.spyOn(SYSTEM_CLOCK, "now").mockImplementation(() => now);
+	vi.spyOn(SYSTEM_CLOCK, "setTimeout").mockImplementation(schedule);
+	// The driver's short waits stay real: stopping the host runs on them.
+	const real = systemClock.schedule;
+	vi.spyOn(systemClock, "schedule").mockImplementation((ms, run) =>
+		ms < HELLO_CONFIRM_MS ? real(ms, run) : schedule(run, ms),
+	);
 	// In small ticks: one long jump reads as an event-loop stall, which the deadline waits out.
 	return ms => {
 		for (const end = now + ms; now < end;) {
@@ -226,11 +234,14 @@ describe("startHost optimistic native start in a Tern pane", () => {
 
 	it("falls back to rows when no reply comes within the confirm deadline", async () => {
 		const advance = fakeConfirmClock();
+		const warn = vi.spyOn(logger, "warn");
 		const h = await start(TERN);
 		advance(HELLO_CONFIRM_MS - 1);
 		expect(h.host.native).toBe(true);
 		advance(1);
 		expect(h.host.native).toBe(false);
+		// The driver's own reply deadline ends here too, and must not read as a DA1 answer.
+		expect(warn.mock.calls.at(-1)?.[1]).toEqual({ reason: `no TSP hello reply within ${HELLO_CONFIRM_MS} ms` });
 	});
 
 	it.each([

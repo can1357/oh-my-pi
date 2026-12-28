@@ -675,8 +675,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			settle();
 			if (unconfirmed.hello.hour12 !== undefined) changed();
 		});
-		const offSettled = driver.onHelloSettled(() => {
-			if (unconfirmed.confirmation === "assumed") fallBack("the DA1 sentinel came before a TSP hello reply");
+		// An expired probe is no answer: the deadline below owns a silent terminal, and waits out a stall.
+		const offSettled = driver.onHelloSettled(expired => {
+			if (!expired && unconfirmed.confirmation === "assumed") {
+				fallBack("the DA1 sentinel came before a TSP hello reply");
+			}
 		});
 		let cancelDeadline = (): void => {};
 		const arm = (delay: number): void => {
