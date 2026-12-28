@@ -3395,6 +3395,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
+			this.#maintenance.noteTurnEnd(messages, context);
 		});
 		this.yieldQueue = new YieldQueue({
 			// A transition swaps the transcript under the agent, and a scheduled
@@ -4052,7 +4053,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isSpotlightCompactionAvailable: () => this.isSpotlightCompactionAvailable(),
 			offersSpotlightCompaction: () => this.offersSpotlightCompaction(),
 			shake: (mode, options) => this.shake(mode, options),
-			dropImages: () => this.dropImages(),
+			dropImages: (tokensToFree, tokensOverWindow) => this.dropImages(tokensToFree, tokensOverWindow),
 			generateHandoffDocument: (customInstructions, options) =>
 				this.#handoff.generateDocument(customInstructions, options),
 			removeAssistantMessageFromActiveContext: message =>
@@ -4070,6 +4071,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			abort: options => this.abort(options),
 		};
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
+		// Before the archive hook below, which renders what a pass rebuilt.
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook((signal, context) =>
+				this.#maintenance.fitPausedRequest(context.messages, signal),
+			),
+		);
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook((_signal, context) =>
 				this.#maintenance.renderArchiveForModel(context.messages),
@@ -10478,8 +10485,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#maintenance.speculationState;
 	}
 	/** Omit the current branch's images from model requests without removing them from the transcript. */
-	dropImages(): Promise<{ removed: number; tokensFreed: number }> {
-		return this.#maintenance.dropImages();
+	dropImages(tokensToFree?: number, tokensOverWindow?: number): Promise<{ removed: number; tokensFreed: number }> {
+		return this.#maintenance.dropImages(tokensToFree, tokensOverWindow);
 	}
 
 	/** Reduce the model context on the current branch while keeping the original messages visible. */
@@ -12962,6 +12969,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				nonMessageTokens,
 				cutoffCount: this.messages.length + messages.length,
 				anchor: breakdown?.anchor,
+				omittedReply: breakdown?.omittedReply,
 			});
 			// Commit the plan-reference delivery flag only now that the message is
 			// actually handed to agent.prompt. Every pre-send setup step above can

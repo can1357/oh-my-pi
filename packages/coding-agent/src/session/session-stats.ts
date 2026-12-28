@@ -44,6 +44,8 @@ interface PendingContextSnapshot {
 	 * compaction (older epoch) so the latter never out-ranks this snapshot.
 	 */
 	epoch: number;
+	/** See {@link ContextUsageBreakdown.omittedReply}; a rebased snapshot counts every message. */
+	omittedReply?: AssistantMessage;
 }
 
 /** Capabilities the stats tracker borrows from its owning session. */
@@ -95,6 +97,12 @@ export function countServerOccupancyTail(
 function correctedPromptTokens(assistant: AssistantMessage): number {
 	const providerPromptTokens = assistant.contextSnapshot?.promptTokens ?? calculatePromptTokens(assistant.usage);
 	return Math.max(0, providerPromptTokens - (assistant.contextSnapshot?.historyRewriteTokensRemoved ?? 0));
+}
+
+/** `assistant` when {@link correctedPromptTokens} leaves its output out: a reported occupancy already holds it. */
+function replyOutsidePrompt(assistant: AssistantMessage): AssistantMessage | undefined {
+	const { contextTokens, input, cacheRead, cacheWrite } = assistant.usage;
+	return contextTokens === undefined && input + cacheRead + cacheWrite > 0 ? assistant : undefined;
 }
 
 function isUsageWindowBoundary(entry: SessionEntry): boolean {
@@ -338,13 +346,14 @@ export class SessionStatsTracker {
 		tokenizer: Tokenizer,
 		current: Required<NonMessageSnapshot>,
 		pendingMessages?: AgentMessage[],
-	): { usedTokens: number; anchored: boolean; anchor?: AssistantMessage } {
+	): { usedTokens: number; anchored: boolean; anchor?: AssistantMessage; omittedReply?: AssistantMessage } {
 		const branchEntries = this.#host.sessionManager.getBranchView();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
 		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
 		let usedTokens = 0;
 		let anchored = false;
 		let anchor: AssistantMessage | undefined;
+		let omittedReply: AssistantMessage | undefined;
 		const pendingTokens =
 			pendingMessages && pendingMessages.length > 0 ? tokenizer.countMessages(pendingMessages) : 0;
 		const pending = this.#pendingContextSnapshot;
@@ -382,6 +391,7 @@ export class SessionStatsTracker {
 		if (useAnchor && anchorAssistant) {
 			anchored = true;
 			anchor = anchorAssistant;
+			omittedReply = replyOutsidePrompt(anchorAssistant);
 			usedTokens = this.#anchoredUsedTokens(
 				correctedPromptTokens(anchorAssistant),
 				anchorAssistant.contextSnapshot ?? current,
@@ -394,13 +404,16 @@ export class SessionStatsTracker {
 		} else if (pending) {
 			anchored = true;
 			anchor = pending.anchor;
+			omittedReply = pending.omittedReply;
+			// The snapshot already counts a prompt on its way out, the first of the messages not stored yet.
+			const counted = pendingMessages?.slice(0, Math.max(0, pending.cutoffCount - activeMessages.length)) ?? [];
 			usedTokens = this.#anchoredUsedTokens(
 				pending.promptTokens,
 				pending,
 				current,
 				pending.cutoffCount,
 				activeMessages,
-				pendingTokens,
+				pendingTokens - tokenizer.countMessages(counted),
 				tokenizer,
 			);
 		}
@@ -419,12 +432,13 @@ export class SessionStatsTracker {
 				);
 				anchored = true;
 				anchor = liveAnchor.message;
+				omittedReply = replyOutsidePrompt(liveAnchor.message);
 			}
 		}
 		if (!anchored) {
 			usedTokens = current.nonMessageTokens + tokenizer.countMessages(activeMessages) + pendingTokens;
 		}
-		return { usedTokens, anchored, anchor };
+		return { usedTokens, anchored, anchor, omittedReply };
 	}
 
 	/**
@@ -508,12 +522,17 @@ export class SessionStatsTracker {
 			nonMessageTokens: computeNonMessageTokens(this.#host.session, tokenizer, revision),
 			toolSchemaTokens: toolsTokens,
 		};
-		const { usedTokens, anchored, anchor } = this.#computeUsedTokens(tokenizer, current, options?.pendingMessages);
+		const { usedTokens, anchored, anchor, omittedReply } = this.#computeUsedTokens(
+			tokenizer,
+			current,
+			options?.pendingMessages,
+		);
 		return {
 			contextWindow,
 			anchored,
 			anchor,
 			usedTokens,
+			omittedReply,
 			systemPromptTokens,
 			systemToolsTokens: toolsTokens,
 			systemContextTokens,

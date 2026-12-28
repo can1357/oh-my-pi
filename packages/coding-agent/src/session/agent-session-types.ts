@@ -744,6 +744,8 @@ export interface ContextUsageBreakdown {
 	/** The reply whose billed usage `usedTokens` rests on, also through an in-flight snapshot; absent for a local count. */
 	anchor?: AssistantMessage;
 	usedTokens: number;
+	/** The last reply, when `usedTokens` stands on the prompt it answered and so leaves the reply itself out. */
+	omittedReply?: AssistantMessage;
 	systemPromptTokens: number;
 	systemToolsTokens: number;
 	systemContextTokens: number;

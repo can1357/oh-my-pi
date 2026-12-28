@@ -576,8 +576,18 @@ function stripDemotedThinkingForLlm(message: AssistantMessage): AssistantMessage
  *  the error is surfaced live (pinned) instead. A turn that streamed partial text,
  *  reasoning, or tool calls is NOT empty and stays in history. */
 export function isEmptyErrorTurn(message: Pick<AssistantMessage, "stopReason" | "content">): boolean {
-	if (message.stopReason !== "error") return false;
-	return !message.content.some(block => {
+	return message.stopReason === "error" && !hasStreamedContent(message);
+}
+
+/** Whether `message` shows that the model read what precedes it: a turn stopped or failed before any output does not. */
+export function isReadingReply(message: AgentMessage): boolean {
+	if (message.role !== "assistant") return false;
+	return (message.stopReason !== "aborted" && message.stopReason !== "error") || hasStreamedContent(message);
+}
+
+/** Text, reasoning or a tool call the model streamed, however the turn ended. */
+function hasStreamedContent(message: Pick<AssistantMessage, "content">): boolean {
+	return message.content.some(block => {
 		switch (block.type) {
 			case "text":
 				return block.text.trim().length > 0;

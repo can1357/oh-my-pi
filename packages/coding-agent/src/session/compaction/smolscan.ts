@@ -90,6 +90,10 @@ export interface RunSmolscanOptions {
 	query?: string;
 	/** Target delivered token budget for the marked transcript (default 40k). */
 	targetTokens?: number;
+	/** Room for the summary and the whole kept turn. A larger turn leaves a smaller summary, down to the minimum. */
+	roomTokens?: number;
+	/** Entry the kept part must hold: its turn and everything after it stay live. Defaults to the last turn. */
+	keepEntryId?: string;
 	/** Persisted recovery artifact ID holding the compacted turns in full. */
 	artifactId?: string;
 	/** Callback invoked with the raw offload text when an artifact needs to be written. */
@@ -236,11 +240,12 @@ function touchedPaths(tool: string | undefined, args: Record<string, unknown>): 
 	return { modified };
 }
 
-/** Group branch entries (after `keepBoundaryId`) into chronological user turns. */
+/** Group branch entries (after `keepBoundaryId`) into chronological user turns; the one with `keepEntryId` is the last. */
 function groupSmolscanTurns(
 	entries: readonly SessionEntry[],
 	tokenizer: Tokenizer,
 	keepBoundaryId: string | undefined,
+	keepEntryId?: string,
 ): { turns: SmolscanTurn[]; tokensBefore: number } {
 	const start =
 		keepBoundaryId === undefined
@@ -253,11 +258,13 @@ function groupSmolscanTurns(
 	const callSources = new Map<string, string>();
 	let tokensBefore = 0;
 	let current: SmolscanTurn | undefined;
+	let lastTurn = false;
 	for (let i = start; i < entries.length; i++) {
 		const entry = entries[i];
 		const tokens = estimateShakeEntryTokens(entry, tokenizer);
 		tokensBefore += tokens;
-		const opensTurn = entry.type === "message" && entry.message.role === "user";
+		const opensTurn = !lastTurn && entry.type === "message" && entry.message.role === "user";
+		lastTurn ||= entry.id === keepEntryId;
 		if (opensTurn || !current) {
 			current = {
 				turn: opensTurn ? (turns.at(-1)?.turn ?? 0) + 1 : 0,
@@ -937,12 +944,23 @@ function renderSmolscanArtifact(turns: readonly SmolscanTurn[]): string {
  */
 export async function runSmolscanCompaction(options: RunSmolscanOptions): Promise<CompactionResult | undefined> {
 	const targetTokens = options.targetTokens ?? DEFAULT_SMOLSCAN_TARGET_TOKENS;
-	const { turns, tokensBefore } = groupSmolscanTurns(options.entries, options.tokenizer, options.keepBoundaryId);
+	const { turns, tokensBefore } = groupSmolscanTurns(
+		options.entries,
+		options.tokenizer,
+		options.keepBoundaryId,
+		options.keepEntryId,
+	);
 	if (turns.length < 2) return undefined;
 
 	const tail = turns[turns.length - 1];
 	const compacted = turns.slice(0, -1);
-	const summaryBudget = Math.max(6_000, targetTokens - Math.min(tail.tokens, Math.floor(targetTokens * 0.4)));
+	const summaryBudget = Math.max(
+		6_000,
+		Math.min(
+			targetTokens - Math.min(tail.tokens, Math.floor(targetTokens * 0.4)),
+			(options.roomTokens ?? Number.POSITIVE_INFINITY) - tail.tokens,
+		),
+	);
 	const charBudget = Math.floor(summaryBudget * CHARS_PER_TOKEN);
 	const cells = buildCells(compacted);
 	const files = collectTouchedFiles(turns);

@@ -21,6 +21,7 @@ import {
 	type CompactionResult,
 	type CompactionSummaryMessage,
 	calculateContextTokens,
+	calculatePromptTokens,
 	canReplayRemoteCompaction,
 	canReplayRemoteCompactionFrom,
 	collectAllShakeRegions,
@@ -32,6 +33,7 @@ import {
 	DEFAULT_SHAKE_CONFIG,
 	type CompactionSettings as EngineCompactionSettings,
 	effectiveReserveTokens,
+	estimateShakeEntryTokens,
 	isTranscriptUsageAnchor,
 	ManualCompactionNoOpError,
 	NativeCompactionError,
@@ -145,6 +147,7 @@ import {
 	invalidateConvertToLlmArrayCache,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isCustomMessageContent,
+	isReadingReply,
 	isUserAuthoredMessage,
 	replaceLiveMessages,
 	type CustomMessage,
@@ -217,6 +220,17 @@ const COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION: CompactionCheckResult = {
 	continuationScheduled: false,
 	automaticContinuationBlocked: true,
 };
+
+/** Methods that only shorten history in place or quote it; none can summarize what a later cut point frees. */
+const TRIM_ONLY_METHODS: ReadonlySet<CompactionMethod> = new Set(["spotlight", "shake", "smolscan"]);
+
+/** `@smol` has no model or key to run on, so trying again cannot help. */
+class SmolscanUnavailableError extends Error {}
+
+const TRIM_ONLY_DEAD_END_WARNING =
+	"Compaction freed too little context to make progress — pausing automatic maintenance until more can be trimmed. " +
+	"The configured methods only trim history; add a summarizing method such as `soft` to compaction.methodOrder, " +
+	"run /compact, or switch to a larger-context model.";
 
 const FIXED_CONTEXT_DEAD_END_WARNING =
 	"Compaction cannot create headroom — pausing automatic maintenance. " +
@@ -594,6 +608,39 @@ function handoffSummaryFromDocument(
 	};
 }
 
+/** The last pass of a trim-only method order that had to be rescued. */
+interface TrimOnlyRescue {
+	/** What it was measured for; a change makes a new pass worthwhile. */
+	key: string;
+	/** What the methods could still remove afterwards ({@link SessionMaintenance.#trimmableTokens}). */
+	trimmable: number;
+	/** False after a first image drop: one that did not lower the provider's count is followed by at most one more. */
+	paused: boolean;
+	/** When it ended; a later reply bills what it left. */
+	at: number;
+	/** The provider billed the request after an unpaused drop at or below the trigger: another drop is no repeat. */
+	helped: boolean;
+}
+
+/** Threshold pass of a trim-only method order. */
+interface TrimOnlyPass {
+	last: TrimOnlyRescue | undefined;
+	/** An earlier method's request failed: images stay, and only the second such pass in a row starts a pause. */
+	methodFailed: boolean;
+	/** The prompt not stored yet. */
+	pendingTokens: number;
+	/** What the next request may bill if this method frees nothing. */
+	nextRequestTokens: number;
+}
+
+/** What a finished pass passes on to schedule the run's next turn. */
+export interface CompactionContinuationOptions {
+	generation: number;
+	autoContinue: boolean;
+	terminalTextAnswer: boolean;
+	suppressContinuation: boolean;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
 	agent: Agent;
@@ -644,12 +691,7 @@ export interface SessionMaintenanceHost {
 		onError?: () => void;
 	}): void;
 	onSpeculationChange?: () => void;
-	scheduleCompactionContinuation(options: {
-		generation: number;
-		autoContinue: boolean;
-		terminalTextAnswer: boolean;
-		suppressContinuation: boolean;
-	}): boolean;
+	scheduleCompactionContinuation(options: CompactionContinuationOptions): boolean;
 	persistTurnMessagesForMidRunCompaction(context: AgentTurnEndContext | undefined): Promise<boolean>;
 	findLastAssistantMessage(): AssistantMessage | undefined;
 	disconnectFromAgent(): void;
@@ -712,7 +754,7 @@ export interface SessionMaintenanceHost {
 	/** Whether Spotlight is known to serve the session's Stencil account; probes it in the background while unknown. */
 	offersSpotlightCompaction(): boolean;
 	shake(mode: ShakeMode, options?: SessionShakeOptions): Promise<ShakeResult>;
-	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
+	dropImages(tokensToFree?: number, tokensOverWindow?: number): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
 		customInstructions: string | undefined,
 		options: HandoffGenerationOptions,
@@ -756,6 +798,10 @@ export interface SessionShakeOptions {
 	requireArtifact?: boolean;
 	isCurrent?: () => boolean;
 	toolResultsOnly?: boolean;
+	/** `images` mode: drop oldest first, only until this much is freed, and keep the newest step's images. */
+	imageTokensToFree?: number;
+	/** With `imageTokensToFree`: drop images no reply has followed only until this much is freed; omitted spares none. */
+	tokensOverWindow?: number;
 	/** Followup query or focus text used when ranking regions with Spotlight. */
 	query?: string;
 	/** Rank eligible regions with Spotlight before progressive trimming. */
@@ -879,6 +925,16 @@ export class SessionMaintenance {
 	 * persisted turn, but a new agent loop still gets its own live-array guard.
 	 */
 	#midTurnDeadEndPendingPrePrompt: string | null | undefined = undefined;
+	/** Set by {@link #noteTrimOnlyRescue}; {@link #trimOnlyPauseHolds} decides what it holds back. */
+	#trimOnlyRescue: TrimOnlyRescue | undefined;
+	/** {@link #trimOnlyKey} after the last trim-only pass if one of its requests failed. */
+	#trimOnlyFailure: string | undefined;
+	/** The array of the loop that last ended a turn or sent a request, for {@link fitPausedRequest}. */
+	#loop:
+		| { messages: AgentMessage[]; endedTurn?: { length: number; context: AgentTurnEndContext | undefined } }
+		| undefined;
+	/** The messages the last pre-prompt check counted, until their request goes out. */
+	#checkedPrompt: ReadonlySet<AgentMessage> | undefined;
 	/** Suppress repeated fixed-context notices only within the transcript that received one. */
 	#fixedContextDeadEndNotifiedSessionId: string | undefined;
 	/** In-flight or armed background speculative compaction, if any. */
@@ -1184,8 +1240,11 @@ export class SessionMaintenance {
 	}
 
 	/** Drop images from the active model's history without deleting them from the transcript. */
-	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
-		const result = await this.shake("images");
+	async dropImages(
+		tokensToFree?: number,
+		tokensOverWindow?: number,
+	): Promise<{ removed: number; tokensFreed: number }> {
+		const result = await this.shake("images", { imageTokensToFree: tokensToFree, tokensOverWindow });
 		return { removed: result.imagesDropped ?? 0, tokensFreed: result.tokensFreed };
 	}
 
@@ -1236,6 +1295,7 @@ export class SessionMaintenance {
 		) {
 			return result;
 		}
+		if (idle || !this.#autoCompactionAbortController) this.#forgetTrimOnlyPasses();
 		// History was just reduced explicitly or automatically; clear any queued switch/suppression state.
 		this.#modelBeforeSwitch = undefined;
 		this.#coldCompactionSuppressed = undefined;
@@ -1246,6 +1306,58 @@ export class SessionMaintenance {
 		const message = createCompactionMarker(delta.marker, manager.getEntry(id)!.timestamp);
 		await this.#host.emitSessionEvent({ type: "message_start", message }, { detachExtensions: true });
 		return result;
+	}
+
+	/**
+	 * Images to drop, as saved tokens per entry: all of them, or with a `budget` the oldest until that much is freed,
+	 * never those of the newest step. Images of earlier steps that no reply has followed go only until the
+	 * `tokensOverWindow` are freed.
+	 */
+	#planImageDrop(
+		branchEntries: readonly SessionEntry[],
+		budget: number | undefined,
+		tokensOverWindow = Number.POSITIVE_INFINITY,
+	): { removed: number; saved: [entryIndex: number, tokens: number][] } {
+		const saved: [entryIndex: number, tokens: number][] = [];
+		const countOptions = { excludeEncryptedReasoning: true } as const;
+		let removed = 0;
+		let tokensFreed = 0;
+		let start = 0;
+		let end = branchEntries.length;
+		let readEnd = end;
+		if (budget !== undefined) {
+			// Entries before the latest /clear or outside what the compaction keeps are not sent: their images free nothing.
+			const compaction = getReadableCompactionEntry(branchEntries, this.#model);
+			const replaced = getOpenAiRemoteCompactionPayload(compaction) !== undefined;
+			const kept = replaced ? -1 : branchEntries.findIndex(({ id }) => id === compaction?.firstKeptEntryId);
+			start = Math.max(
+				kept < 0 && compaction ? branchEntries.indexOf(compaction) : kept,
+				branchEntries.findLastIndex(({ type }) => type === "reset_boundary") + 1,
+			);
+			// The newest images and their siblings all follow the assistant turn that asked for them.
+			const newest = branchEntries.findLastIndex(entry => applyShakeImages(entry).removed > 0);
+			end = branchEntries.findLastIndex(
+				(entry, index) => index < newest && entry.type === "message" && entry.message.role === "assistant",
+			);
+			readEnd = branchEntries.findLastIndex(entry => entry.type === "message" && isReadingReply(entry.message));
+		}
+		for (const [index, original] of branchEntries.entries()) {
+			if (index < start) continue;
+			if (index >= end || (budget !== undefined && tokensFreed >= budget)) break;
+			if (index >= readEnd && tokensFreed > tokensOverWindow) break;
+			const { entry, removed: dropped } = applyShakeImages(original);
+			if (!dropped) continue;
+			if (!isTranscriptEntry(original) || !isTranscriptEntry(entry)) continue;
+			const message = original.type === "message" ? original.message : customMessageEntryMessage(original);
+			const reduced = entry.type === "message" ? entry.message : customMessageEntryMessage(entry);
+			if (!message || !reduced) continue;
+			const before = this.#tokenizer.countMessage(message, countOptions);
+			const tokens = Math.max(0, before - this.#tokenizer.countMessage(reduced, countOptions));
+			removed += dropped;
+			tokensFreed += tokens;
+			saved.push([index, tokens]);
+		}
+		return { removed, saved };
 	}
 
 	/**
@@ -1292,23 +1404,13 @@ export class SessionMaintenance {
 		const savings: [entryIndex: number, tokens: number][] = [];
 		if (mode === "images") {
 			const delta: ShakeDelta = { ops: [], at: Date.now() };
-			const countOptions = { excludeEncryptedReasoning: true } as const;
-			let removed = 0;
+			const { removed, saved } = this.#planImageDrop(branchEntries, opts.imageTokensToFree, opts.tokensOverWindow);
 			let tokensFreed = 0;
-			for (const [index, original] of branchEntries.entries()) {
-				const { entry, removed: dropped } = applyShakeImages(original);
-				if (!dropped) continue;
-				if (!isTranscriptEntry(original) || !isTranscriptEntry(entry)) continue;
-				const message = original.type === "message" ? original.message : customMessageEntryMessage(original);
-				const reduced = entry.type === "message" ? entry.message : customMessageEntryMessage(entry);
-				if (!message || !reduced) continue;
-				const before = this.#tokenizer.countMessage(message, countOptions);
-				const saved = Math.max(0, before - this.#tokenizer.countMessage(reduced, countOptions));
-				delta.ops.push({ kind: "images", entryId: original.id });
-				removed += dropped;
-				tokensFreed += saved;
-				savings.push([index, saved]);
+			for (const [index, tokens] of saved) {
+				delta.ops.push({ kind: "images", entryId: branchEntries[index]!.id });
+				tokensFreed += tokens;
 			}
+			savings.push(...saved);
 			const result = { mode, toolResultsDropped: 0, blocksDropped: 0, imagesDropped: removed, tokensFreed };
 			if (removed === 0) return result;
 			return this.#commitShake(delta, savings, result, opts, assertCurrent);
@@ -1374,12 +1476,7 @@ export class SessionMaintenance {
 			return this.#commitShake(delta, savings, result, opts, assertCurrent);
 		}
 
-		const wire = this.#thinkingWire();
-		const config = this.#withPlanProtection<ShakeConfig>({
-			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
-			keepBoundaryId: this.#readBoundaryId(branchEntries),
-			thinkingSavings: message => this.#thinkingSavings(message, wire),
-		});
+		const config = this.#elideConfig(branchEntries, opts.config ?? AGGRESSIVE_SHAKE_CONFIG);
 
 		// Pre-check candidate eligibility before paying for Spotlight ranking or artifact allocation.
 		const probePlan = planProgressiveShake(branchEntries, this.#tokenizer, config, {
@@ -1540,6 +1637,15 @@ export class SessionMaintenance {
 	/** The {@link probeSpotlightAccess} request in flight, if any; settles once the account's access is known. */
 	get spotlightAccessProbe(): Promise<void> | undefined {
 		return this.#spotlightProbe;
+	}
+
+	#elideConfig(branchEntries: readonly SessionEntry[], config: ShakeConfig): ShakeConfig {
+		const wire = this.#thinkingWire();
+		return this.#withPlanProtection<ShakeConfig>({
+			...config,
+			keepBoundaryId: this.#readBoundaryId(branchEntries),
+			thinkingSavings: message => this.#thinkingSavings(message, wire),
+		});
 	}
 
 	/** Provider replay state for {@link #thinkingSavings}, read once per shake pass. */
@@ -2960,6 +3066,14 @@ export class SessionMaintenance {
 	 */
 	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number): void {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return;
+		// Every check that finds context below the trigger ends up here. An image drop that got it there did its work; a
+		// pause or a failed pass is forgotten in the recovery band, or context that hovers around the trigger would
+		// start over each time.
+		if (this.#trimOnlyRescue || this.#trimOnlyFailure) {
+			const threshold = resolveThresholdTokens(contextWindow, this.#compactionSettings);
+			if (contextTokens <= COMPACTION_RECOVERY_BAND * threshold) this.#forgetTrimOnlyPasses();
+			else if (!this.#trimOnlyRescue?.paused) this.#trimOnlyRescue = undefined;
+		}
 		const settings = this.#compactionSettings;
 		if (this.#usesExperimentalContextManagement()) {
 			this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
@@ -3901,7 +4015,11 @@ export class SessionMaintenance {
 			await this.#runColdResumePass(model, contextWindow, cold.modelSwitched, options?.followupQuery);
 		}
 
-		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
+		this.#checkedPrompt = new Set(messages);
+		// A pause gives way only to a request that would not fit, so it needs the full figure even below the trigger.
+		const contextTokens = this.#trimOnlyRescue?.paused
+			? this.#billedRequestTokens(model, [...this.#host.messages(), ...messages], messages)
+			: this.#estimatePrePromptContextTokens(messages, contextWindow);
 		const pendingMidTurnDeadEnd = this.#midTurnDeadEndPendingPrePrompt;
 		this.#midTurnDeadEndPendingPrePrompt = undefined;
 		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
@@ -3958,6 +4076,7 @@ export class SessionMaintenance {
 			autoContinue: false,
 			suppressContinuation: true,
 			triggerContextTokens: contextTokens,
+			nextRequestTokens: this.#billedRequestTokens(model, [...this.#host.messages(), ...messages], messages),
 			pendingContextTokens: this.#tokenizer.countMessages(messages, { excludeEncryptedReasoning: true }),
 			preparedContextTokens: this.#estimateStoredContextTokens(),
 			phase: "pre_turn",
@@ -4041,6 +4160,92 @@ export class SessionMaintenance {
 		const compactedMessages = this.#host.agent.state.messages;
 		if (compactedMessages === activeMessages) return;
 		replaceLiveMessages(activeMessages, compactedMessages);
+	}
+
+	/**
+	 * What the provider may bill for `activeMessages`, whose last `added` messages are not stored yet: the prompt it
+	 * billed last, the reply to that as far as it is sent back, and everything after the reply at the rate the provider
+	 * bills over the local count.
+	 */
+	#billedRequestTokens(model: Model, activeMessages: AgentMessage[], added: AgentMessage[] = []): number {
+		const contextWindow = model.contextWindow ?? 0;
+		const contextTokens = this.#estimatePrePromptContextTokens(added, contextWindow);
+		if (this.#managesServerContext(model)) return contextTokens;
+		const breakdown = this.#host.getContextBreakdown({ contextWindow, pendingMessages: added });
+		if (!breakdown?.anchored) return contextTokens;
+		const tokenizer = this.#tokenizer;
+		const { usedTokens, omittedReply } = breakdown;
+		const lastBilledIndex = activeMessages.findLastIndex(isTranscriptUsageAnchor);
+		const unseenTokens = countServerOccupancyTail(tokenizer, activeMessages, lastBilledIndex);
+		// Counted with the reasoning that is sent back, or that would pass for a higher rate.
+		const seenTokens =
+			computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
+			tokenizer.countMessages(activeMessages) -
+			unseenTokens -
+			(omittedReply ? tokenizer.countMessage(omittedReply) : 0);
+		const billingRate = Math.max(1, (usedTokens - unseenTokens) / Math.max(1, seenTokens));
+		const replyTokens = omittedReply ? this.#resentReplyTokens(omittedReply, billingRate) : 0;
+		return Math.max(contextTokens, Math.ceil(usedTokens + replyTokens + unseenTokens * (billingRate - 1)));
+	}
+
+	/**
+	 * What `reply` adds to the next prompt: at most its billed output, which also holds reasoning that some providers never
+	 * get back. The tokenizer knows which reasoning is sent; output beyond the reported reasoning always is.
+	 */
+	#resentReplyTokens(reply: AssistantMessage, billingRate: number): number {
+		const { output, reasoningTokens } = reply.usage;
+		const counted = this.#tokenizer.countLatestTurn(reply) * billingRate;
+		if (output <= 0) return counted;
+		const billed = Math.max(0, output - (reply.elidedOutputTokens ?? 0));
+		return Math.min(billed, reasoningTokens === undefined ? counted : Math.max(counted, billed - reasoningTokens));
+	}
+
+	/** Remember where a turn ended in the loop's array, so {@link fitPausedRequest} knows what the loop added since. */
+	noteTurnEnd(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
+		this.#loop = { messages, endedTurn: { length: messages.length, context } };
+	}
+
+	/**
+	 * Check a trim-only pause again right before a request, once the loop has added the steering, follow-ups and asides
+	 * that go out with it, or the message that started the run. None of them is stored yet, so a pass treats them like a
+	 * prompt about to be sent.
+	 */
+	async fitPausedRequest(activeMessages: AgentMessage[], signal: AbortSignal | undefined): Promise<void> {
+		const loop = this.#loop?.messages === activeMessages ? this.#loop : undefined;
+		const checked = this.#checkedPrompt;
+		this.#loop = { messages: activeMessages };
+		this.#checkedPrompt = undefined;
+		if (!this.#trimOnlyRescue?.paused || this.isCompacting) return;
+		let storedLength = loop?.endedTurn?.length;
+		if (storedLength === undefined) {
+			// The same request sampled again: its messages may be stored by now, and it was checked the first time.
+			if (loop) return;
+			const stored = new Set(this.#host.messages());
+			storedLength = activeMessages.findLastIndex(message => stored.has(message)) + 1;
+			// The transcript was replaced after the run copied it, so what the run added cannot be told apart.
+			if (storedLength === 0) return;
+		}
+		const added = activeMessages.slice(storedLength);
+		const model = this.#model;
+		const contextWindow = model?.contextWindow ?? 0;
+		const settings = this.#compactionSettings;
+		// Nothing new since the last check. A typed prompt had the pre-prompt one; a message that woke the session did not.
+		if (added.every(message => checked?.has(message))) return;
+		if (!model || settings.midTurnEnabled === false) return;
+		if (!(await this.#host.persistTurnMessagesForMidRunCompaction(loop?.endedTurn?.context))) return;
+		if (signal?.aborted || this.#host.isDisposed()) return;
+		const nextRequestTokens = this.#billedRequestTokens(model, activeMessages, added);
+		if (!shouldCompact(nextRequestTokens, contextWindow, settings)) return;
+		await this.runAutoCompaction("threshold", false, {
+			autoContinue: false,
+			suppressContinuation: true,
+			triggerContextTokens: nextRequestTokens,
+			pendingContextTokens: this.#tokenizer.countMessages(added, { excludeEncryptedReasoning: true }),
+			phase: "mid_turn",
+			detachPostCommit: true,
+		});
+		if (signal?.aborted) return;
+		replaceLiveMessages(activeMessages, [...this.#host.agent.state.messages, ...added]);
 	}
 
 	/**
@@ -4157,12 +4362,17 @@ export class SessionMaintenance {
 			}
 		}
 		// Billing for the pre-pass history no longer measures the stored conversation.
-		const contextTokens =
+		const triggerTokens =
 			serverTokens ??
 			compactionContextTokens(
 				coldPassRan ? 0 : calculateContextTokens(lastAssistant.usage),
 				this.#estimateStoredContextTokens(),
 			);
+		// As before a typed prompt, a pause needs the full figure even below the trigger.
+		const contextTokens =
+			model && this.#trimOnlyRescue?.paused
+				? Math.max(triggerTokens, this.#billedRequestTokens(model, activeMessages))
+				: triggerTokens;
 		// A bridge compaction replaced the long tool call's prompt-cache entry: its result lands here, whatever
 		// the threshold says. One still summarizing leaves this turn on the old, still warm, context.
 		if (this.#speculation?.bridge && this.#speculation.armed) {
@@ -4243,10 +4453,14 @@ export class SessionMaintenance {
 			autoContinue: false,
 			suppressContinuation: true,
 			triggerContextTokens: contextTokens,
+			// What the loop adds after this check is measured by {@link fitPausedRequest}.
+			nextRequestTokens: model && this.#billedRequestTokens(model, activeMessages),
 			phase: "mid_turn",
 			detachPostCommit: true,
 		});
-		if (result.automaticContinuationBlocked) {
+		// A trim-only pause is checked at every step instead: a new cut point gives those methods nothing to work with.
+		// So is a trim-only pass with a failed request: the next one either gets through or starts the pause.
+		if (result.automaticContinuationBlocked && !this.#trimOnlyRescue?.paused && !this.#trimOnlyFailure) {
 			const deadEndFirstKeptId = model
 				? (prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
 						?.firstKeptEntryId ?? null)
@@ -4901,6 +5115,10 @@ export class SessionMaintenance {
 				return await this.runAutoCompaction("threshold", false, {
 					autoContinue,
 					triggerContextTokens: postMaintenanceContextTokens,
+					// The trigger figure holds the whole output, also reasoning that is never sent back.
+					nextRequestTokens:
+						model &&
+						Math.min(postMaintenanceContextTokens, this.#billedRequestTokens(model, this.#host.messages())),
 					phase: "pre_turn",
 					terminalTextAnswer: isTerminalTextAssistantAnswer(assistantMessage),
 				});
@@ -5856,8 +6074,13 @@ export class SessionMaintenance {
 	 * `pendingTokens` (see {@link #archiveTextPendingTokens}) shares the band.
 	 */
 	#compactionCreatedHeadroom(pendingTokens = 0): boolean {
+		return this.#tokensOverRecoveryBand(pendingTokens) <= 0;
+	}
+
+	/** Tokens to free before {@link #compactionCreatedHeadroom} holds; 0 or less once it does. */
+	#tokensOverRecoveryBand(pendingTokens: number): number {
 		const contextWindow = this.#model?.contextWindow ?? 0;
-		if (contextWindow <= 0) return true;
+		if (contextWindow <= 0) return 0;
 		const compactionSettings = this.#compactionSettings;
 		const usedTokens = compactionContextTokens(
 			this.#host.getContextUsage({ contextWindow })?.tokens ?? 0,
@@ -5881,7 +6104,7 @@ export class SessionMaintenance {
 		// pass, the trigger is itself sub-band, and requiring a strict reduction
 		// would suppress a valid continuation and emit a false no-progress warning
 		// even though compaction left the session safe.
-		return residualTokens + pendingTokens <= recoveryBand;
+		return residualTokens + pendingTokens - recoveryBand;
 	}
 
 	/**
@@ -6097,7 +6320,17 @@ export class SessionMaintenance {
 	 */
 	async #rescueCompactionDeadEnd(
 		signal: AbortSignal,
-		options: { skipElide: boolean; hasProgress: () => boolean; pendingTokens?: number },
+		options: {
+			skipElide: boolean;
+			/** What the elide tier may touch; omitted uses {@link RESCUE_SHAKE_CONFIG}. */
+			elideConfig?: () => ShakeConfig;
+			hasProgress: () => boolean;
+			pendingTokens?: number;
+			/** Drop only the oldest images, until what this returns is freed; omitted drops every image. */
+			imageTokensToFree?: () => number;
+			/** By how much the next request exceeds the window ({@link SessionShakeOptions.tokensOverWindow}). */
+			tokensOverWindow?: () => number;
+		},
 	): Promise<boolean> {
 		if (signal.aborted) return false;
 		// Tier 0 — a snapcompact pass whose just-written frame archive is itself
@@ -6117,7 +6350,8 @@ export class SessionMaintenance {
 		let elideSink = "placeholders";
 		if (!options.skipElide) {
 			try {
-				const result = await this.#host.shake("elide", { config: RESCUE_SHAKE_CONFIG, signal });
+				const config = options.elideConfig?.() ?? RESCUE_SHAKE_CONFIG;
+				const result = await this.#host.shake("elide", { config, signal });
 				elided = countShakenItems(result);
 				elidedTokens = result.tokensFreed;
 				if (result.artifactId) elideSink = "an artifact";
@@ -6144,7 +6378,8 @@ export class SessionMaintenance {
 		if (signal.aborted) return false;
 		let imagesDropped = 0;
 		try {
-			imagesDropped = (await this.#host.dropImages()).removed;
+			imagesDropped = (await this.#host.dropImages(options.imageTokensToFree?.(), options.tokensOverWindow?.()))
+				.removed;
 			if (imagesDropped > 0) this.#host.rebaseAfterCompaction();
 		} catch (error) {
 			logger.warn("Dead-end image-drop rescue failed", {
@@ -6161,6 +6396,228 @@ export class SessionMaintenance {
 			return true;
 		}
 		return false;
+	}
+
+	/** What a trim-only rescue was measured for; a change, a /compact included, makes a new pass worthwhile. */
+	#trimOnlyKey(): string {
+		const settings = this.#compactionSettings;
+		const model = this.#model;
+		const threshold = resolveThresholdTokens(model?.contextWindow ?? 0, settings);
+		const compaction = this.#host.sessionManager.getLatestCompaction()?.id;
+		const methods = this.#usableTrimMethods();
+		return JSON.stringify([this.#host.sessionId(), model?.provider, model?.id, threshold, methods, compaction]);
+	}
+
+	/** The configured trim-only methods that can run now, `smolscan` only with a model behind `@smol`. */
+	#usableTrimMethods(): CompactionMethod[] {
+		const available = this.#host.modelRegistry.getAvailable();
+		return resolveCompactionMethodOrder(this.#compactionSettings.methodOrder).filter(method =>
+			method === "smolscan"
+				? resolveRoleModelFull(this.#host.settings, "smol", available, this.#model).model !== undefined
+				: method === "shake" || (method === "spotlight" && this.#isSpotlightAvailable()),
+		);
+	}
+
+	/**
+	 * What a trim-only pass could remove from the history the model has read: every turn before the newest one with
+	 * `smolscan`, and elsewhere the text `spotlight` or `shake` may elide and the images a rescue may drop. Results
+	 * after the last reply do not count: removing those only makes the model ask for them again.
+	 */
+	#trimmableTokens(): number {
+		const branch = this.#host.sessionManager.getModelBranch();
+		const methods = this.#usableTrimMethods();
+		const lastReply = branch.findLastIndex(entry => entry.type === "message" && isReadingReply(entry.message));
+		let tokens = 0;
+		let turnStart = 0;
+		if (methods.includes("smolscan")) {
+			const boundaryId = this.#readBoundaryId(branch);
+			const start = Math.max(
+				branch.findIndex(({ id }) => id === boundaryId),
+				branch.findLastIndex(({ type }) => type === "reset_boundary") + 1,
+			);
+			// `smolscan` replaces whole turns, so one that holds an unread result does not count either.
+			const unread = this.#firstUnreadResult(branch);
+			turnStart = branch.findLastIndex(
+				(entry, index) =>
+					(unread < 0 || index < unread) && entry.type === "message" && entry.message.role === "user",
+			);
+			for (let index = start; index < Math.min(turnStart, lastReply + 1); index++) {
+				tokens += estimateShakeEntryTokens(branch[index]!, this.#tokenizer);
+			}
+		}
+		if (methods.includes("spotlight") || methods.includes("shake")) {
+			const base = methods.includes("spotlight")
+				? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens: 0, compactStage: false }
+				: DEFAULT_SHAKE_CONFIG;
+			const plan = planProgressiveShake(branch, this.#tokenizer, this.#elideConfig(branch, base));
+			for (const { region, replacementTokens } of plan.items) {
+				if (region.entryIndex < turnStart || region.entryIndex > lastReply) continue;
+				tokens += Math.max(0, region.tokens - replacementTokens);
+			}
+		}
+		for (const [index, saved] of this.#planImageDrop(branch, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY)
+			.saved) {
+			if (index >= turnStart) tokens += saved;
+		}
+		return tokens;
+	}
+
+	/** Index of the first tool result that no reply has followed, or -1. */
+	#firstUnreadResult(branch: readonly SessionEntry[]): number {
+		const lastReply = branch.findLastIndex(entry => entry.type === "message" && isReadingReply(entry.message));
+		return branch.findIndex(
+			(entry, index) => index > lastReply && entry.type === "message" && entry.message.role === "toolResult",
+		);
+	}
+
+	/**
+	 * Whether a trim-only pause skips a threshold pass before a request of `nextRequestTokens`. It does until the
+	 * methods can remove as much more than after the last pass as lies between the recovery band and the trigger, or
+	 * than the window has room for if that is less.
+	 */
+	#trimOnlyPauseHolds(nextRequestTokens: number): boolean {
+		const last = this.#trimOnlyRescue;
+		if (!last) return false;
+		if (last.key !== this.#trimOnlyKey()) {
+			this.#trimOnlyRescue = undefined;
+			return false;
+		}
+		const contextWindow = this.#model?.contextWindow ?? 0;
+		const threshold = resolveThresholdTokens(contextWindow, this.#compactionSettings);
+		if (!last.paused) {
+			const reply = this.#host.messages().findLast(isTranscriptUsageAnchor);
+			last.helped =
+				reply !== undefined && reply.timestamp >= last.at && calculatePromptTokens(reply.usage) <= threshold;
+			return false;
+		}
+		const trimmable = this.#trimmableTokens();
+		// Something else shortened the history: what refills it counts as new.
+		last.trimmable = Math.min(last.trimmable, trimmable);
+		if (nextRequestTokens >= contextWindow) return false;
+		// Kept free for the reply. A trigger near the end of the window leaves the pause half of what is left.
+		const margin = Math.min(SPECULATION_LEAD_MIN_TOKENS, (contextWindow - threshold) / 2);
+		const room = Math.max(margin / 2, contextWindow - margin - nextRequestTokens);
+		return trimmable - last.trimmable < Math.min((1 - COMPACTION_RECOVERY_BAND) * threshold, room);
+	}
+
+	/**
+	 * `config` that leaves the results the model has not read yet, or `config` itself when the next request would not
+	 * fit even without the `removable` tokens of what the model has read.
+	 */
+	#keepUnreadResults(
+		config: ShakeConfig,
+		nextRequestTokens: number,
+		removable: (kept: ShakeConfig) => number,
+	): ShakeConfig {
+		const messages = this.#host.messages();
+		const unread = new Set<string>();
+		for (let index = messages.length - 1; index >= 0; index--) {
+			const message = messages[index]!;
+			if (isReadingReply(message)) break;
+			if (message.role === "toolResult") unread.add(message.toolCallId);
+		}
+		if (unread.size === 0) return config;
+		const isUnread: ProtectedToolMatcher = ({ toolResult }) => unread.has(toolResult.toolCallId);
+		const kept = { ...config, protectedTools: [...config.protectedTools, isUnread] };
+		return nextRequestTokens - removable(kept) < (this.#model?.contextWindow ?? 0) ? kept : config;
+	}
+
+	/**
+	 * What `spotlight` or `shake` may trim in a trim-only pass over `contextTokens`. A pass that follows a rescue rarely
+	 * gets context below the trigger, so it leaves unread results. Spotlight's target gives way to the recovery band
+	 * where that is lower, or it would leave text and have images dropped instead.
+	 */
+	#trimOnlyShakeConfig(action: "shake" | "spotlight", pass: TrimOnlyPass, contextTokens: number): ShakeConfig {
+		const settings = this.#compactionSettings;
+		const targetTokens = settings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+		const config: ShakeConfig =
+			action === "shake" ? DEFAULT_SHAKE_CONFIG : { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens };
+		if (action === "shake" && !pass.last) return config;
+		const kept = this.#keepUnreadResults(config, pass.nextRequestTokens, () => this.#trimmableTokens());
+		if (action === "shake") return kept;
+		const branch = this.#host.sessionManager.getModelBranch();
+		const plan = planProgressiveShake(branch, this.#tokenizer, this.#elideConfig(branch, kept));
+		const band = COMPACTION_RECOVERY_BAND * resolveThresholdTokens(this.#model?.contextWindow ?? 0, settings);
+		// `contextTokens` counts the pending prompt, so the band makes room for it. Placeholders are numbered after the
+		// plan has counted them, so it aims a little below the band.
+		const bandTarget = Math.max(0, Math.floor(plan.tokensBefore - (contextTokens - band * 0.98)));
+		if (bandTarget >= targetTokens) return pass.last ? kept : config;
+		// Unread results go only where the configured target already asks for them, never for the band alone.
+		return { ...(pass.last || plan.tokensAfter <= targetTokens ? kept : config), targetTokens: bandTarget };
+	}
+
+	/** What a trim-only rescue may elide: not the results the model has not read, unless the request would not fit. */
+	#trimOnlyRescueConfig(nextRequestTokens: number): ShakeConfig {
+		return this.#keepUnreadResults(RESCUE_SHAKE_CONFIG, nextRequestTokens, kept => {
+			const branch = this.#host.sessionManager.getModelBranch();
+			let tokens = planProgressiveShake(branch, this.#tokenizer, this.#elideConfig(branch, kept)).tokensFreed;
+			for (const [, saved] of this.#planImageDrop(branch, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY).saved)
+				tokens += saved;
+			return tokens;
+		});
+	}
+
+	#forgetTrimOnlyPasses(): void {
+		this.#trimOnlyRescue = undefined;
+		this.#trimOnlyFailure = undefined;
+	}
+
+	#noteTrimOnlyRescue(paused: boolean): void {
+		const trimmable = this.#trimmableTokens();
+		this.#trimOnlyRescue = { key: this.#trimOnlyKey(), trimmable, paused, at: Date.now(), helped: false };
+		this.#trimOnlyFailure = undefined;
+	}
+
+	/**
+	 * A Spotlight or `@smol` request failed and context is still too large. The next pass may retry it, but a second
+	 * failure in a row starts a pause, and one during a pause makes it wait for new growth. Images stay either way.
+	 */
+	#noteTrimOnlyFailure(): void {
+		if (this.#trimOnlyRescue?.paused || this.#trimOnlyFailure) this.#noteTrimOnlyRescue(true);
+		this.#trimOnlyFailure = this.#trimOnlyKey();
+	}
+
+	/**
+	 * A threshold pass went through a trim-only order and context is still too large: drop the oldest images down to
+	 * the recovery band, so the next pass is a whole band away, or pause.
+	 */
+	async #rescueTrimOnlyOrder(
+		pass: TrimOnlyPass,
+		tokensToFree: number,
+		skipElide: boolean,
+		continuation: CompactionContinuationOptions,
+	): Promise<CompactionCheckResult> {
+		const { last } = pass;
+		// Measured on the stored context, so every tier counts, and only for what the next request carries.
+		const stored = () => this.#estimateStoredContextTokens() + (this.#unswappedArchiveTokens() ?? 0);
+		const storedBefore = stored();
+		const target = storedBefore - tokensToFree;
+		const tokensOver = () => stored() - target;
+		const nextRequestTokens = () => pass.nextRequestTokens - (storedBefore - stored());
+		const controller = new AbortController();
+		this.#autoCompactionAbortController = controller;
+		try {
+			const recovered = await this.#rescueCompactionDeadEnd(controller.signal, {
+				skipElide,
+				elideConfig: () => this.#trimOnlyRescueConfig(nextRequestTokens()),
+				hasProgress: () => tokensOver() <= 0,
+				imageTokensToFree: tokensOver,
+				tokensOverWindow: () => nextRequestTokens() - (this.#model?.contextWindow ?? 0),
+			});
+			if (controller.signal.aborted) return COMPACTION_CHECK_NONE;
+			const repeated = last !== undefined && !last.helped;
+			this.#noteTrimOnlyRescue(!recovered || repeated);
+			// A drop right after one that did not help will not help either; one that a pause let through did its work.
+			if (!recovered || (repeated && !last.paused)) {
+				// The user already knows of a pause that context never left.
+				if (!last?.paused) this.#host.emitNotice("warning", TRIM_ONLY_DEAD_END_WARNING, "compaction");
+				return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+			}
+			const scheduled = this.#host.scheduleCompactionContinuation(continuation);
+			return { ...(scheduled ? COMPACTION_CHECK_CONTINUATION : COMPACTION_CHECK_NONE), historyRewritten: true };
+		} finally {
+			if (this.#autoCompactionAbortController === controller) this.#autoCompactionAbortController = undefined;
+		}
 	}
 
 	/**
@@ -6987,6 +7444,10 @@ export class SessionMaintenance {
 			methodIndex?: number;
 			/** A preceding shake already rewrote history before this fallback attempt. */
 			fallbackFromShake?: boolean;
+			/** A preceding method's request failed, so what it could have freed is unknown. */
+			methodFailed?: boolean;
+			/** What the next request may bill; defaults to the trigger figure. */
+			nextRequestTokens?: number;
 			/**
 			 * This call services an explicit model-requested rollover
 			 * (`new_context`): it bypasses the Auto-Compact toggle, and never
@@ -7047,21 +7508,40 @@ export class SessionMaintenance {
 		if (methods.length === 0) return COMPACTION_CHECK_NONE;
 		// Whether a method after `index` can still run for this reason on the live model; `skip` excludes one kind.
 		const availability = this.#availability();
+		const usable = (candidate: CompactionMethod) =>
+			isCompactionMethodUsable(
+				candidate,
+				reason,
+				this.#model,
+				compactionSettings,
+				options.excludeMediaMethods === true,
+				availability,
+			);
 		const laterMethodUsable = (index: number, skip?: CompactionMethod) =>
-			methods
-				.slice(index + 1)
-				.some(
-					next =>
-						next !== skip &&
-						isCompactionMethodUsable(
-							next,
-							reason,
-							this.#model,
-							compactionSettings,
-							options.excludeMediaMethods === true,
-							availability,
-						),
-				);
+			methods.slice(index + 1).some(next => next !== skip && usable(next));
+		// Without the mid-turn check a paused session could not trim before a long turn fills the window. Subagents
+		// have it whatever the user set: their own settings turn it on.
+		const trimOnly =
+			reason === "threshold" &&
+			compactionSettings.midTurnEnabled !== false &&
+			!methods.some(candidate => !TRIM_ONLY_METHODS.has(candidate) && usable(candidate));
+		const contextTokens = options.triggerContextTokens ?? this.#estimateStoredContextTokens();
+		const nextRequestTokens = options.nextRequestTokens ?? contextTokens;
+		if (reason === "threshold" && !options.methodIndex) {
+			if (!trimOnly) this.#forgetTrimOnlyPasses();
+			else if (this.#trimOnlyPauseHolds(nextRequestTokens)) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+			else if (this.#trimOnlyFailure && this.#trimOnlyFailure !== this.#trimOnlyKey()) {
+				this.#trimOnlyFailure = undefined;
+			}
+		}
+		const trimOnlyPass: TrimOnlyPass | undefined = trimOnly
+			? {
+					last: this.#trimOnlyRescue,
+					methodFailed: options.methodFailed === true,
+					pendingTokens: options.pendingContextTokens ?? 0,
+					nextRequestTokens,
+				}
+			: undefined;
 		const generation = this.#host.promptGeneration();
 		const terminalTextAnswer =
 			options.terminalTextAnswer ?? isTerminalTextAssistantAnswer(this.#host.findLastAssistantMessage());
@@ -7078,17 +7558,7 @@ export class SessionMaintenance {
 		let method: CompactionMethod | undefined = bridgeSpec?.method;
 		for (let index = startIndex; !bridgeSpec && index < methods.length; index++) {
 			const candidate = methods[index];
-			if (
-				!isCompactionMethodUsable(
-					candidate,
-					reason,
-					this.#model,
-					compactionSettings,
-					options.excludeMediaMethods === true,
-					availability,
-				)
-			)
-				continue;
+			if (!usable(candidate)) continue;
 			const liveModel = this.#model;
 			// Re-sending a request that just failed for good only delays the
 			// fallback. Skip it while a later method can still run.
@@ -7138,6 +7608,25 @@ export class SessionMaintenance {
 		}
 
 		if (!method) {
+			if (startIndex > 0 && trimOnlyPass?.methodFailed) {
+				this.#noteTrimOnlyFailure();
+				if (this.#trimOnlyRescue?.paused && !trimOnlyPass.last?.paused) {
+					this.#host.emitNotice("warning", TRIM_ONLY_DEAD_END_WARNING, "compaction");
+				}
+				return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+			}
+			if (startIndex > 0 && trimOnlyPass) {
+				const band =
+					COMPACTION_RECOVERY_BAND * resolveThresholdTokens(this.#model?.contextWindow ?? 0, compactionSettings);
+				const tokensToFree = contextTokens - Math.floor(band);
+				const skipElide = options.fallbackFromShake === true;
+				return await this.#rescueTrimOnlyOrder(trimOnlyPass, tokensToFree, skipElide, {
+					generation,
+					autoContinue: shouldAutoContinue,
+					terminalTextAnswer,
+					suppressContinuation,
+				});
+			}
 			return startIndex > 0 && reason === "threshold"
 				? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION
 				: COMPACTION_CHECK_NONE;
@@ -7179,7 +7668,7 @@ export class SessionMaintenance {
 		const inlineShake = !armedSpec && (method === "shake" || method === "spotlight") ? method : undefined;
 		// A shake/spotlight that falls back has already trimmed history, so the rest of
 		// the chain measures against the trigger figure minus what it freed.
-		const tryNextMethod = (tokensFreed = 0) =>
+		const tryNextMethod = (tokensFreed = 0, failed = false) =>
 			this.runAutoCompaction(reason, willRetry, {
 				...options,
 				...(reason === "threshold" &&
@@ -7187,8 +7676,12 @@ export class SessionMaintenance {
 					options.triggerContextTokens !== undefined && {
 						triggerContextTokens: Math.max(0, options.triggerContextTokens - tokensFreed),
 					}),
+				...(options.nextRequestTokens !== undefined && {
+					nextRequestTokens: Math.max(0, options.nextRequestTokens - tokensFreed),
+				}),
 				methodIndex: methodIndex + 1,
 				fallbackFromShake: fallbackFromShake || inlineShake !== undefined,
+				methodFailed: options.methodFailed || failed,
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
 			});
 
@@ -7209,9 +7702,10 @@ export class SessionMaintenance {
 				options.followupQuery,
 				options.idleTrigger,
 				options.fallbackFromMethod,
+				trimOnlyPass,
 			);
 			if (!("tokensFreed" in outcome)) return outcome;
-			return await tryNextMethod(outcome.tokensFreed);
+			return await tryNextMethod(outcome.tokensFreed, outcome.failed);
 		}
 
 		// Smolscan uses the @smol model to extract and mark key turns verbatim.
@@ -7228,9 +7722,10 @@ export class SessionMaintenance {
 				options.pendingContextTokens,
 				options.idleTrigger,
 				options.fallbackFromMethod,
+				trimOnlyPass,
 			);
-			if (outcome !== "fallback") return outcome;
-			return await tryNextMethod();
+			if (outcome === "fallback" || outcome === "failed") return await tryNextMethod(0, outcome === "failed");
+			return outcome;
 		}
 
 		const emitAuto = this.#autoCompactionEmitter(armedSpec?.method ?? method, options.idleTrigger);
@@ -8282,6 +8777,7 @@ export class SessionMaintenance {
 		onCommitted: () => void;
 		/** A pre-prompt pass's prompt, not yet in the session. */
 		pendingContextTokens?: number;
+		trimOnly?: TrimOnlyPass;
 	}): Promise<CompactionCheckResult> {
 		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal } = args;
 		const emitAuto = this.#autoCompactionEmitter(args.method, args.idleTrigger);
@@ -8300,6 +8796,8 @@ export class SessionMaintenance {
 		}
 
 		args.onCommitted();
+		const { trimOnly } = args;
+		const storedBefore = trimOnly ? this.#estimateStoredContextTokens() : 0;
 		const savedCompactionEntry = await this.#commitCompactionEntry({
 			summary: args.summary,
 			shortSummary: args.shortSummary,
@@ -8382,15 +8880,30 @@ export class SessionMaintenance {
 			// when auto-continue is disabled, a no-headroom threshold pass must still
 			// block later automatic continuations (todo reminders/session_stop hooks)
 			// from re-entering the same oversized context.
-			const pendingTokens = this.#archiveTextPendingTokens(args.pendingContextTokens);
+			const pendingTokens = trimOnly?.pendingTokens ?? this.#archiveTextPendingTokens(args.pendingContextTokens);
 			hasHeadroom = this.#compactionCreatedHeadroom(pendingTokens);
-			if (!hasHeadroom) {
+			if (!hasHeadroom && trimOnly?.methodFailed) {
+				this.#noteTrimOnlyFailure();
+			} else if (!hasHeadroom) {
 				rescueRan = true;
+				// The first rescue after a commit may trim everything, as without a trim-only order.
+				const nextRequestTokens =
+					trimOnly?.last &&
+					(() => trimOnly.nextRequestTokens - (storedBefore - this.#estimateStoredContextTokens()));
 				hasHeadroom = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 					skipElide: args.fallbackFromShake,
+					elideConfig: nextRequestTokens && (() => this.#trimOnlyRescueConfig(nextRequestTokens())),
 					pendingTokens,
 					hasProgress: () => this.#compactionCreatedHeadroom(pendingTokens),
+					imageTokensToFree: trimOnly && (() => this.#tokensOverRecoveryBand(pendingTokens)),
+					tokensOverWindow: nextRequestTokens && (() => nextRequestTokens() - (this.#model?.contextWindow ?? 0)),
 				});
+				if (trimOnly && !autoCompactionSignal.aborted) {
+					const { last } = trimOnly;
+					const repeated = last !== undefined && !last.helped;
+					this.#noteTrimOnlyRescue(!hasHeadroom || repeated);
+					hasHeadroom &&= !repeated || last.paused;
+				}
 			}
 			if (!hasHeadroom) {
 				noProgressDeadEnd = true;
@@ -8410,7 +8923,12 @@ export class SessionMaintenance {
 				await this.#host.sessionManager.rewriteEntries();
 			}
 		}
-		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
+		const deadEndWarning =
+			!noProgressDeadEnd || (trimOnly?.methodFailed && !this.#trimOnlyRescue?.paused)
+				? undefined
+				: trimOnly
+					? TRIM_ONLY_DEAD_END_WARNING
+					: this.#compactionDeadEndWarning("clear large tool output");
 		if (deadEndWarning) {
 			// Stamp the divider: the compaction bar badges the dead-end and
 			// carries the full warning in its ctrl+o detail, so the pause
@@ -8443,7 +8961,7 @@ export class SessionMaintenance {
 			});
 		}
 
-		if (deadEndWarning) {
+		if (deadEndWarning && !trimOnly?.last?.paused) {
 			this.#host.emitNotice("warning", deadEndWarning, "compaction");
 		}
 		return {
@@ -8485,23 +9003,23 @@ export class SessionMaintenance {
 		activeModel: Model | undefined,
 		query: string | undefined,
 		signal: AbortSignal,
+		limits?: { roomTokens: number; keepEntryId: string | undefined },
 	): Promise<CompactionResult | undefined> {
 		const available = this.#host.modelRegistry.getAvailable();
 		const resolved = resolveRoleModelFull(this.#host.settings, "smol", available, activeModel);
 		const smolModel = resolved.model;
 		if (!smolModel) {
-			throw new Error("smolscan requires a configured @smol model");
+			throw new SmolscanUnavailableError("smolscan requires a configured @smol model");
 		}
 		const sessionId = this.#host.sessionId();
 		const apiKey = await this.#host.modelRegistry.getApiKey(smolModel, sessionId);
 		if (!apiKey) {
-			throw new Error(`smolscan: no API key available for ${smolModel.provider}/${smolModel.id}`);
+			throw new SmolscanUnavailableError(`smolscan: no API key available for ${smolModel.provider}/${smolModel.id}`);
 		}
 		const journal = journalCompletion(this.#host.sessionManager, {
 			purpose: "compaction:smolscan",
 			usageOnly: true,
 		});
-		const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
 		return await runSmolscanCompaction({
 			entries: branchEntries,
 			tokenizer: this.#tokenizer,
@@ -8510,7 +9028,8 @@ export class SessionMaintenance {
 			reasoning: toReasoningEffort(concreteThinkingLevel(resolved.thinkingLevel)),
 			keepBoundaryId: this.#readBoundaryId(branchEntries),
 			query,
-			targetTokens,
+			targetTokens: this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS,
+			...limits,
 			saveArtifact: text => this.#host.sessionManager.saveArtifact(text),
 			signal,
 			onAttempt: message => journal?.(message),
@@ -8529,7 +9048,8 @@ export class SessionMaintenance {
 		pendingContextTokens?: number,
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
-	): Promise<CompactionCheckResult | "fallback"> {
+		trimOnly?: TrimOnlyPass,
+	): Promise<CompactionCheckResult | "fallback" | "failed"> {
 		const action = "smolscan";
 		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
 		this.#autoCompactionAbortController?.abort();
@@ -8539,7 +9059,24 @@ export class SessionMaintenance {
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
 			const branchEntries = this.#host.sessionManager.getModelBranch();
-			const result = await this.#executeSmolscan(branchEntries, this.#model, followupQuery, signal);
+			let limits: { roomTokens: number; keepEntryId: string | undefined } | undefined;
+			if (trimOnly) {
+				const contextWindow = this.#model?.contextWindow ?? 0;
+				const threshold = resolveThresholdTokens(contextWindow, this.#compactionSettings);
+				const nonMessageTokens = computeNonMessageTokens(
+					this.#host.nonMessageTokenSource(),
+					this.#tokenizer,
+					this.#host.settings.revision,
+				);
+				// A pass that follows a rescue leaves unread results, unless the request would not fit with them.
+				const keepsUnread = trimOnly.last && trimOnly.nextRequestTokens - this.#trimmableTokens() < contextWindow;
+				limits = {
+					// A summary sized past the recovery band would have the rescue drop images to make up for it.
+					roomTokens: Math.floor(COMPACTION_RECOVERY_BAND * threshold) - nonMessageTokens - trimOnly.pendingTokens,
+					keepEntryId: keepsUnread ? branchEntries[this.#firstUnreadResult(branchEntries)]?.id : undefined,
+				};
+			}
+			const result = await this.#executeSmolscan(branchEntries, this.#model, followupQuery, signal, limits);
 			if (signal.aborted) {
 				await emitAuto(
 					{ type: "auto_compaction_end", action, result: undefined, aborted: true, willRetry: false },
@@ -8586,6 +9123,7 @@ export class SessionMaintenance {
 				autoCompactionSignal: signal,
 				onCommitted: () => {},
 				pendingContextTokens,
+				trimOnly,
 			});
 		} catch (error) {
 			if (signal.aborted || error instanceof CompactionCancelledError) {
@@ -8607,7 +9145,7 @@ export class SessionMaintenance {
 				},
 				detachPostCommit,
 			);
-			return "fallback";
+			return error instanceof SmolscanUnavailableError ? "fallback" : "failed";
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;
@@ -8628,7 +9166,8 @@ export class SessionMaintenance {
 		followupQuery?: string,
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
-	): Promise<CompactionCheckResult | { tokensFreed: number }> {
+		trimOnly?: TrimOnlyPass,
+	): Promise<CompactionCheckResult | { tokensFreed: number; failed?: boolean }> {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
@@ -8637,16 +9176,15 @@ export class SessionMaintenance {
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
 			const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
-			const shakeConfig =
-				action === "spotlight"
-					? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
-					: reason === "idle"
-						? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
-						: DEFAULT_SHAKE_CONFIG;
 			const tokensBefore =
 				typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)
 					? Math.max(0, Math.round(triggerContextTokens))
 					: Math.max(0, Math.round(this.#projectCurrentBranchContextTokens()));
+			const shakeConfig = trimOnly
+				? this.#trimOnlyShakeConfig(action, trimOnly, tokensBefore)
+				: action === "spotlight" || reason === "idle"
+					? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
+					: DEFAULT_SHAKE_CONFIG;
 			const result = await this.#host.shake("elide", {
 				config: shakeConfig,
 				signal,
@@ -8739,8 +9277,10 @@ export class SessionMaintenance {
 					},
 					detachPostCommit,
 				);
-				return { tokensFreed: result.tokensFreed };
+				// Without a cause the ranking had nothing to rank, which a later pass would find again.
+				return { tokensFreed: result.tokensFreed, failed: result.spotlightFallbackCause !== undefined };
 			}
+			if (trimOnly) this.#forgetTrimOnlyPasses();
 			await emitAuto(
 				{
 					type: "auto_compaction_end",
@@ -8811,6 +9351,7 @@ export class SessionMaintenance {
 				},
 				detachPostCommit,
 			);
+			if (trimOnly && !(error instanceof CompactionCancelledError)) return { tokensFreed: 0, failed: true };
 			// Overflow still needs recovery even if shake threw.
 			return reason === "overflow" ? { tokensFreed: 0 } : COMPACTION_CHECK_NONE;
 		} finally {
