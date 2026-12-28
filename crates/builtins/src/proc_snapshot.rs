@@ -720,15 +720,62 @@ pub mod sys {
 	/// only fields at the `KP_*` offsets are read. sysctl requires room for
 	/// the full record.
 	#[repr(C, align(8))]
-	struct KinfoProc([u8; 648]);
+	pub struct KinfoProc([u8; 648]);
 	/// Offset of `kp_proc.p_un.__p_starttime` (a `timeval`).
 	const KP_STARTTIME: usize = 0;
+	/// Offset of `kp_proc.p_stat` (a `char`).
+	const KP_STAT: usize = 36;
 	/// Offset of `kp_proc.p_sigignore` (a `sigset_t`).
 	const KP_SIGIGNORE: usize = 232;
+	/// Offset of `kp_proc.p_comm` (`MAXCOMLEN + 1` bytes).
+	const KP_COMM: usize = 243;
+	/// Offset of `kp_eproc.e_ppid` (a `pid_t`).
+	const KP_PPID: usize = 560;
+	/// Offset of `kp_eproc.e_pgid` (a `pid_t`).
+	const KP_PGID: usize = 564;
+
+	impl KinfoProc {
+		fn word(&self, offset: usize) -> [u8; 4] {
+			let mut word = [0; 4];
+			word.copy_from_slice(&self.0[offset..offset + 4]);
+			word
+		}
+
+		pub fn ppid(&self) -> i32 {
+			i32::from_ne_bytes(self.word(KP_PPID))
+		}
+
+		pub fn pgid(&self) -> i32 {
+			i32::from_ne_bytes(self.word(KP_PGID))
+		}
+
+		/// The scheduling state, numbered as `pbi_status` is.
+		pub fn status(&self) -> u32 {
+			u32::from(self.0[KP_STAT])
+		}
+
+		/// The command name, cut by the kernel to 16 bytes.
+		pub fn comm(&self) -> &[u8] {
+			let comm = &self.0[KP_COMM..KP_COMM + libc::MAXCOMLEN + 1];
+			comm.split(|&byte| byte == 0).next().unwrap_or(comm)
+		}
+
+		/// The start time in seconds and microseconds: the kernel's own value,
+		/// which `pbi_start_tvsec` and `pbi_start_tvusec` give too.
+		pub fn start_time(&self) -> Option<(u64, u64)> {
+			// SAFETY: the record holds a timeval at this offset; the read does not
+			// rely on the byte array's alignment.
+			let start = unsafe {
+				ptr::read_unaligned(self.0[KP_STARTTIME..].as_ptr().cast::<libc::timeval>())
+			};
+			Some((u64::try_from(start.tv_sec).ok()?, u64::try_from(start.tv_usec).ok()?))
+		}
+	}
 
 	/// `pid`'s `kinfo_proc` from `sysctl(KERN_PROC_PID)`, readable for any
-	/// user's process.
-	fn kinfo_proc(pid: i32) -> Option<KinfoProc> {
+	/// user's process. One call fills all of it, so its fields are of one
+	/// process even when the pid is being reused.
+	pub fn kinfo_proc(pid: i32) -> Option<KinfoProc> {
 		let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
 		let mut info = KinfoProc([0; 648]);
 		let mut size = size_of::<KinfoProc>();
@@ -749,21 +796,15 @@ pub mod sys {
 	/// BSD `ps` reads this record to get start times even when libproc denies
 	/// full BSD info for another user's process.
 	pub(super) fn bsd_start_time(pid: i32) -> Option<(u64, u64)> {
-		let info = kinfo_proc(pid)?;
-		// SAFETY: the record holds a timeval at this offset; the read does not
-		// rely on the byte array's alignment.
-		let start = unsafe {
-			ptr::read_unaligned(info.0[KP_STARTTIME..].as_ptr().cast::<libc::timeval>())
-		};
-		Some((u64::try_from(start.tv_sec).ok()?, u64::try_from(start.tv_usec).ok()?))
+		kinfo_proc(pid)?.start_time()
 	}
 
 	/// Whether `pid` ignores `SIGHUP` (`kp_proc.p_sigignore`), as `nohup`
 	/// leaves it; `None` when the process is gone.
 	pub fn ignores_hangup(pid: i32) -> Option<bool> {
 		let info = kinfo_proc(pid)?;
-		let mask: [u8; 4] = info.0[KP_SIGIGNORE..KP_SIGIGNORE + 4].try_into().ok()?;
-		Some(u32::from_ne_bytes(mask) & (1 << (libc::SIGHUP - 1)) != 0)
+		let mask = u32::from_ne_bytes(info.word(KP_SIGIGNORE));
+		Some(mask & (1 << (libc::SIGHUP - 1)) != 0)
 	}
 
 	/// The regular file descriptor `fd` of `pid` is open on, by path
