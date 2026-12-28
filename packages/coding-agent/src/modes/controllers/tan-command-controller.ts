@@ -12,6 +12,7 @@ import { writeArtifact } from "../../session/artifacts";
 import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE, buildTitleDriftTurns } from "../../session/messages";
 import { isHiddenUserCompanion } from "../../session/queued-messages";
 import { TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../../session/session-entries";
+import type { TypedRequest } from "../../session/typed-request";
 import { SessionManager } from "../../session/session-manager";
 import {
 	createSubagentSettings,
@@ -141,7 +142,7 @@ export class TanCommandController {
 	constructor(private readonly ctx: InteractiveModeContext) {}
 
 	/** Dispatch `work` to a background clone of this session; resolves `false` when nothing was dispatched. */
-	async start(work: string, images?: ImageContent[]): Promise<boolean> {
+	async start(work: string, images?: ImageContent[], typedRequest?: TypedRequest): Promise<boolean> {
 		const trimmedWork = work.trim();
 		if (!trimmedWork) {
 			this.ctx.showStatus("Usage: /tan <work>");
@@ -412,6 +413,7 @@ export class TanCommandController {
 						const textRequest: AgentMessage = {
 							role: "user",
 							content: [{ type: "text", text: trimmedWork }],
+							...(typedRequest !== undefined && { typedRequest }),
 							attribution: "user",
 							timestamp: 0,
 						};
@@ -467,7 +469,7 @@ export class TanCommandController {
 								subagentEventBus,
 								sessionFile: cloneFile,
 							});
-							await clone.prompt(trimmedWork, { attribution: "user", images });
+							await clone.prompt(trimmedWork, { attribution: "user", images, typedRequest });
 							await clone.waitForIdle();
 							// Descendant work (jobs, child agents) keeps the run open; the tan answers once it ends.
 							if (clone.isRunActive) await untilAborted(signal, clone.waitForRunEnd());

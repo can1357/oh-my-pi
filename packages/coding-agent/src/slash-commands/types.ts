@@ -53,10 +53,10 @@ export interface ParsedSlashCommand {
 	text: string;
 }
 
-/** The new user input a command hands on; `typedRequest` is what of it the user typed, where the command wrote the rest. */
+/** The new user input a command hands on; `typedRequest` is what of it the user typed: `true` for all of it, else only these words. */
 export interface SlashCommandPrompt {
 	prompt: string;
-	typedRequest?: string;
+	typedRequest: string | true;
 }
 
 /**
@@ -136,7 +136,7 @@ export type GoalCommandResult = { message?: string; prompt?: string };
 export interface TuiSlashCommandRuntime {
 	ctx: InteractiveModeContext;
 	/** Post-extension-hook attachments belonging to the submitted slash draft. */
-	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "typedRequest">;
 	/** An autocomplete action: no submitted draft, text or attachments to clear or restore. */
 	inline?: true;
 	/** The editor snapshot was cleared before asynchronous input hooks ran. */

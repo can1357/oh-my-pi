@@ -1780,10 +1780,11 @@ export interface UserMessage {
 	/** Text an extension sent: no proof the user asked for it. Never sent to the provider. */
 	fromExtension?: true;
 	/**
-	 * What the user typed when a slash command or prompt template built this message (`/review`, an MCP prompt); omp, a
-	 * repository or a server wrote the rest of the content. Never sent to the provider.
+	 * What of the content the user typed: `true` is all of it, a string only these words, where a command, a template,
+	 * an attachment or a hook wrote the rest. Absent, nothing is known to be typed and the tool guard never takes the
+	 * message as a request. Never sent to the provider.
 	 */
-	typedRequest?: string;
+	typedRequest?: string | true;
 	/** True when the provider delivered this steer into the response it was streaming (`response.steer`). Display-only; never sent. */
 	liveSteered?: boolean;
 	/** Timestamp of a client-side history rewrite represented by this message. */
@@ -1805,7 +1806,7 @@ export interface DeveloperMessage {
 	/** True when the synthetic prompt was a deliberate operator action (`.`, `c` continue shortcut) rather than an automatic continuation — its timestamp is the turn's prompt time. */
 	userInitiated?: boolean;
 	/** See {@link UserMessage.typedRequest}. */
-	typedRequest?: string;
+	typedRequest?: string | true;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	/**

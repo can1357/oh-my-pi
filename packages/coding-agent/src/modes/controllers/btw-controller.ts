@@ -33,6 +33,7 @@ import {
 	runBtwTurn,
 } from "../../session/btw-turn";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
+import type { TypedRequest } from "../../session/typed-request";
 import type { BtwInjectDetails } from "../../session/transcript/messages";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { capturePage } from "../../tools/browser/page-shot";
@@ -93,6 +94,8 @@ export interface BtwSpanMessage {
 	/** The text the side turn reads (rich text projected for the model). */
 	question: string;
 	images?: ImageContent[];
+	/** See `PromptOptions.typedRequest`: what of the draft the user typed, where a command or hook wrote it. */
+	typedRequest?: TypedRequest;
 	/** The submission as typed: sent to main in its place, or handed back to the composer. */
 	draft: { text: string; richText?: readonly RichTextPart[]; imageLinks?: readonly (string | undefined)[] };
 }
@@ -270,6 +273,8 @@ export class BtwController {
 	readonly #asideRecordIds = new Set<string>();
 	/** Full provider message replay (prompt + lookup tool rounds + reply) per topic id in this session. */
 	readonly #replays = new Map<string, Message[]>();
+	/** What the user typed of each question this run saw asked, by turn key; never read back from the history file. */
+	readonly #typed = new Map<string, string>();
 	/** The topic whose card the composer talks to: drafts become its follow-ups (reactive: the composer follows). */
 	readonly #focus = signal<string | undefined>(undefined);
 	readonly #writes = new Set<Promise<boolean>>();
@@ -361,9 +366,16 @@ export class BtwController {
 	}
 
 	/** Sends a composer draft to the focused card's topic; false when no follow-up started. */
-	submitFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
+	submitFollowUp(question: string, images?: ImageContent[], typedRequest?: TypedRequest): Promise<boolean> {
 		const id = this.#focus.peek();
-		return id === undefined ? Promise.resolve(false) : this.startFollowUp(id, question, undefined, images);
+		return id === undefined
+			? Promise.resolve(false)
+			: this.startFollowUp(id, question, undefined, images, typedRequest);
+	}
+
+	/** What the user typed of turn `index`; empty when this run did not see them ask it. */
+	#typedWords(record: BtwHistoryRecord, index: number): string {
+		return this.#typed.get(getBtwTurnKey(record, index)) ?? "";
 	}
 
 	canBranch(): boolean {
@@ -453,8 +465,8 @@ export class BtwController {
 		try {
 			await this.flush();
 			const { question, sessionId, images, record } = request;
-			// A titled topic's question is a command's template: the user typed only the title.
-			await this.ctx.handleBtwBranch(question, completed.assistantMessage, leafId, sessionId, images, record.title);
+			const typed = this.#typed.get(getBtwTurnKey(record));
+			await this.ctx.handleBtwBranch(question, completed.assistantMessage, leafId, sessionId, images, typed);
 			return true;
 		} catch (error) {
 			return this.#error(`Cannot branch /btw: ${toError(error).message}`);
@@ -1061,11 +1073,15 @@ export class BtwController {
 		span.starting = true;
 		let started = false;
 		try {
-			started = await this.#start(message.question, span.record?.id, undefined, message.images, undefined, {
-				span,
-				message,
-				card,
-			});
+			started = await this.#start(
+				message.question,
+				span.record?.id,
+				undefined,
+				message.images,
+				undefined,
+				message.typedRequest,
+				{ span, message, card },
+			);
 		} finally {
 			span.starting = false;
 			if (!started) span.answering = false;
@@ -1140,7 +1156,7 @@ export class BtwController {
 				if (!sent) this.#hint(`Message not sent${reason ? `: ${reason}` : ""} · back in the editor`);
 			},
 			() => finish(false),
-			{ images: message.images, richText: message.draft.richText },
+			{ images: message.images, richText: message.draft.richText, typedRequest: message.typedRequest },
 		);
 		await settled.promise;
 	}
@@ -1252,7 +1268,8 @@ export class BtwController {
 	/** Steers main with the block a span turn holds, as soon as it closes; a failed send stays ready for retry. */
 	#steerHeld(request: BtwRequest, key: string, text: string): Promise<void> {
 		// The user sent the question, not the block the side model wrote for it.
-		return this.#deliverInject(request.record, key, text, request.question, {
+		const typed = this.#typedWords(request.record, getBtwTurns(request.record).length - 1);
+		return this.#deliverInject(request.record, key, text, typed, {
 			images: request.images,
 			span: request.span,
 			turnIndex: request.spanTurnIndex,
@@ -1304,8 +1321,10 @@ export class BtwController {
 
 	/** The topic's questions and answers, from its first turn to the last one in `record`. */
 	#conversation(record: BtwHistoryRecord): BtwConversation | undefined {
-		return formatBtwConversation(record, (turn, index) =>
-			index === 0 && record.title ? record.title : btwQuestionText(turn),
+		return formatBtwConversation(
+			record,
+			(turn, index) => (index === 0 && record.title ? record.title : btwQuestionText(turn)),
+			(_turn, index) => this.#typedWords(record, index),
 		);
 	}
 
@@ -1348,7 +1367,7 @@ export class BtwController {
 		settle: (sent: boolean, reason?: string) => void,
 		cancel: () => void,
 		/** The user's own submission (a verbatim send): its images and rich text go with it. */
-		submission?: { images?: ImageContent[]; richText?: readonly RichTextPart[] },
+		submission?: { images?: ImageContent[]; richText?: readonly RichTextPart[]; typedRequest?: TypedRequest },
 		/**
 		 * A `btw → main` request's images (its question's), and the aside card already showing it: while that card
 		 * is on screen, main's transcript draws no `btw → main` block for it (one after a rebuild drops the card).
@@ -1429,6 +1448,7 @@ export class BtwController {
 					expandPromptTemplates: false,
 					images: submission.images,
 					richText: submission.richText,
+					typedRequest: submission.typedRequest,
 				});
 			} else {
 				const images = inject?.images;
@@ -1590,8 +1610,8 @@ export class BtwController {
 	 * Ask a side question; resolves `false` when no question started and no history opened.
 	 * `title` heads the topic instead of the question, e.g. `/sitrep` rather than its expanded template.
 	 */
-	start(question: string, images?: ImageContent[], title?: string): Promise<boolean> {
-		return this.#start(question, undefined, undefined, images, title);
+	start(question: string, images?: ImageContent[], title?: string, typedRequest?: TypedRequest): Promise<boolean> {
+		return this.#start(question, undefined, undefined, images, title, typedRequest);
 	}
 
 	async startFollowUp(
@@ -1599,9 +1619,10 @@ export class BtwController {
 		question: string,
 		signal?: AbortSignal,
 		images?: ImageContent[],
+		typedRequest?: TypedRequest,
 	): Promise<boolean> {
 		if (!question.trim()) return false;
-		return this.#start(question, recordId, signal, images);
+		return this.#start(question, recordId, signal, images, undefined, typedRequest);
 	}
 
 	async #start(
@@ -1610,6 +1631,7 @@ export class BtwController {
 		signal?: AbortSignal,
 		images?: ImageContent[],
 		title?: string,
+		typedRequest?: TypedRequest,
 		spanTurn?: { span: BtwSpan } & SpanEntry,
 	): Promise<boolean> {
 		if (signal?.aborted) return false;
@@ -1668,6 +1690,9 @@ export class BtwController {
 			if (!spanTurn) this.#activeBtwRequest?.panel?.close();
 			const leafId = sessionManager.getLeafId();
 			const started = beginBtwTurn(trimmedQuestion, leafId, previous, images, title);
+			if (typedRequest !== undefined) {
+				this.#typed.set(getBtwTurnKey(started.record), typedRequest === true ? trimmedQuestion : typedRequest);
+			}
 			const spanTurnIndex = spanTurn ? getBtwTurns(started.record).length - 1 : undefined;
 			const request: BtwRequest = {
 				...started,
@@ -1782,7 +1807,7 @@ export class BtwController {
 			canFollowUp: record => !this.#busy() && !isRunning(record) && !this.#answeringBtw(),
 			onFollowUp: (record, question, signal, images) =>
 				historySessionId === this.#sessionManager.getSessionId()
-					? this.startFollowUp(record.id, question, signal, images)
+					? this.startFollowUp(record.id, question, signal, images, true)
 					: Promise.resolve(false),
 			onPasteImage: () => this.ctx.handleImagePaste(),
 			onPasteImagePath: path => this.ctx.handleImagePathPaste(path),

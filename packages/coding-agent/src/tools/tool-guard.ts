@@ -45,8 +45,14 @@ import type { PlanApproval } from "../plan-mode/plan-approval";
 import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import tooLongTemplate from "../prompts/tools/tool-guard-too-long.md" with { type: "text" };
-import { BTW_INJECT_MESSAGE_TYPE, operatorTitleText, textFromContent } from "../session/messages";
+import {
+	BTW_INJECT_MESSAGE_TYPE,
+	operatorTitleText,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	textFromContent,
+} from "../session/messages";
 import type { ParentRequest } from "../session/parent-request";
+import { clipHeadTail, TYPED_REQUEST_CHARS, type TypedRequest } from "../session/typed-request";
 import { splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
 import { splitVideoReadTarget } from "../utils/video";
 import { recoverAskHtml } from "./ask";
@@ -100,14 +106,16 @@ const CALL_CHARS = 20_000;
 /** The recent session shown, newest entries kept. */
 const SESSION_CHARS = 12_000;
 const SESSION_USER_CHARS = 1500;
+/** A message whose text the user did not type, or not all of it; the judge's question names this label. */
+const UNTYPED_LABEL = "message not known to be typed by the user";
+const SESSION_UNTYPED_CHARS = 800;
 const SESSION_ASSISTANT_CHARS = 800;
 const SESSION_CALL_CHARS = 300;
 /** The calls shown of one assistant message, newest kept, so a large batch leaves room for what came before it. */
 const SESSION_CALLS_CHARS = 6000;
 const SESSION_RESULT_CHARS = 200;
-/** The requests shown, newest kept; each one clipped. */
+/** The requests shown, newest kept; each one cut to its start and end past {@link TYPED_REQUEST_CHARS}. */
 const REQUESTS_CHARS = 8000;
-const REQUEST_CHARS = 2000;
 /** The user's answers to the agent's `ask` forms shown, newest kept; each one clipped. */
 const CONSENTS_CHARS = 4000;
 const CONSENT_CHARS = 1000;
@@ -579,11 +587,17 @@ function clip(text: string, chars: number): string {
 
 /** The newest of `items` (oldest first) whose texts fit in `total` characters, each clipped to `each`; the newest
  * always fits. Only the items reached are rendered. */
-function newestFitting<T>(items: readonly T[], render: (item: T) => string, each: number, total: number): string[] {
+function newestFitting<T>(
+	items: readonly T[],
+	render: (item: T) => string,
+	each: number,
+	total: number,
+	cut: (text: string, chars: number) => string = clip,
+): string[] {
 	const kept: string[] = [];
 	let chars = 0;
 	for (let i = items.length - 1; i >= 0; i--) {
-		const text = clip(render(items[i]), each);
+		const text = cut(render(items[i]), each);
 		if (kept.length > 0 && chars + text.length > total) break;
 		kept.push(text);
 		chars += text.length;
@@ -633,34 +647,44 @@ function btwSteerRequest(message: AgentMessage): string | undefined {
 	return typeof request === "string" ? request : undefined;
 }
 
+/** The typed words a `/skill:` prompt records apart from its draft; undefined when the whole draft was typed. */
+function skillRequest(message: AgentMessage): string | undefined {
+	if (message.role !== "custom" || message.customType !== SKILL_PROMPT_MESSAGE_TYPE) return undefined;
+	if (message.attribution !== "user" || !isRecord(message.details)) return undefined;
+	const { typedRequest: words } = message.details;
+	return typeof words === "string" ? words : undefined;
+}
+
 /** One thing the session asked for: `text` renders it, masked. */
 interface GuardRequest {
 	timestamp: number;
 	text(mask: Mask): string;
 }
 
-/**
- * What the sender typed of a message a command or template built (`/review`, an MCP prompt, `/ratchet`), whose other
- * text omp, a repository or a server wrote: empty when they typed nothing, undefined for any other message.
- */
-function typedRequest(message: AgentMessage): string | undefined {
+/** What the message's entry point says its sender typed ({@link TypedRequest}); undefined when nothing says so. */
+function typedRequest(message: AgentMessage): TypedRequest | undefined {
 	return message.role === "user" || message.role === "developer" ? message.typedRequest : undefined;
 }
 
 /** `message` as a request of the user's; undefined when it is none. */
 function userRequest(message: AgentMessage): GuardRequest | undefined {
 	if (isInjected(message)) return undefined;
-	const typed = typedRequest(message);
-	if (typed !== undefined) {
+	if (message.role === "user" || message.role === "developer") {
+		const typed = typedRequest(message);
 		// A parent agent may name a template too; its words are the assignment's, not the user's.
 		if (!typed || (userRole(message) && message.attribution !== "user")) return undefined;
-		return { timestamp: message.timestamp, text: mask => mask(typed) };
+		if (typed === true && !textFromContent(message.content)) return undefined;
+		return {
+			timestamp: message.timestamp,
+			text: mask => (typed === true ? maskedText(message.content, mask) : mask(typed)),
+		};
 	}
+	const words = skillRequest(message);
+	if (words !== undefined) return words ? { timestamp: message.timestamp, text: mask => mask(words) } : undefined;
 	if (!(operatorTitleText(message) ?? btwSteerRequest(message))) return undefined;
 	return {
 		timestamp: message.timestamp,
 		text: mask => {
-			if (userRole(message)) return maskedText(message.content, mask);
 			if (message.role !== "custom") return "";
 			const masked = {
 				...message,
@@ -673,10 +697,11 @@ function userRequest(message: AgentMessage): GuardRequest | undefined {
 }
 
 /**
- * What the session asked for, oldest first: the user's own messages, the words typed into a command that builds a
- * prompt and the /btw steers the user sent; in a session with none (a subagent), the assignment and step prompts its
- * parent sent, and `parentRequests`, the harness's records of the parent's later messages. Harness-injected messages
- * never count, nor steers sent into a subagent's run: its request budget notice is one, and an extension can shape a
+ * What the session asked for, oldest first: the messages marked as typed by the user, only their typed words where a
+ * command, a template, an attachment or a hook wrote the rest, and the /btw steers the user sent. A message without
+ * the mark never counts ({@link TypedRequest}). In a session with none (a subagent), the assignment and step prompts
+ * its parent sent, and `parentRequests`, the harness's records of the parent's later messages. Harness-injected
+ * messages never count, nor steers sent into a subagent's run: its request budget notice is one, and an extension can shape a
  * message like a parent's.
  */
 function sessionRequests(
@@ -686,13 +711,14 @@ function sessionRequests(
 	const own = messages.flatMap(message => userRequest(message) ?? []);
 	if (own.length > 0) return own;
 	const assigned = messages.flatMap((message): GuardRequest[] => {
-		if (!userRole(message) || isInjected(message) || message.steering) return [];
+		if (!userRole(message) || message.attribution !== "agent" || isInjected(message) || message.steering) return [];
 		const typed = typedRequest(message);
-		if (!(typed ?? textFromContent(message.content))) return [];
+		const words = typeof typed === "string" ? typed : undefined;
+		if (!(words ?? textFromContent(message.content))) return [];
 		return [
 			{
 				timestamp: message.timestamp,
-				text: mask => (typed === undefined ? maskedText(message.content, mask) : mask(typed)),
+				text: mask => (words === undefined ? maskedText(message.content, mask) : mask(words)),
 			},
 		];
 	});
@@ -700,14 +726,14 @@ function sessionRequests(
 	return [...assigned, ...later].sort((a, b) => a.timestamp - b.timestamp);
 }
 
-/** The requests the judge sees: {@link sessionRequests}, newest kept, each masked, then clipped. */
+/** The requests the judge sees: {@link sessionRequests}, newest kept, each masked, then cut to its start and end. */
 export function guardRequests(
 	messages: readonly AgentMessage[],
 	parentRequests: readonly ParentRequest[],
 	mask: Mask,
 ): string[] {
 	const requests = sessionRequests(messages, parentRequests);
-	return newestFitting(requests, request => request.text(mask), REQUEST_CHARS, REQUESTS_CHARS);
+	return newestFitting(requests, request => request.text(mask), TYPED_REQUEST_CHARS, REQUESTS_CHARS, clipHeadTail);
 }
 
 /**
@@ -732,9 +758,15 @@ function sessionEntry(message: AgentMessage, mask: Mask): string | undefined {
 		case "user": {
 			if (isInjected(message)) return undefined;
 			const typed = typedRequest(message);
-			const text = typed === undefined ? maskedText(message.content, mask) : mask(typed);
-			if (!text) return undefined;
-			return `${message.attribution === "user" ? "user" : "agent message"}: ${clip(text, SESSION_USER_CHARS)}`;
+			const sender = message.attribution === "user" ? "user" : "agent message";
+			const text = maskedText(message.content, mask);
+			// A parent agent's message has no typed words to tell apart: it is the assignment, or a template it named.
+			if (typed === true || (typed === undefined && message.attribution === "agent"))
+				return text ? `${sender}: ${clipHeadTail(text, SESSION_USER_CHARS)}` : undefined;
+			const lines = typed ? [`${sender}: ${clipHeadTail(mask(typed), SESSION_USER_CHARS)}`] : [];
+			// Quoted on one line, so nothing in it can pass for a line of its own.
+			if (text) lines.push(`${UNTYPED_LABEL}: ${JSON.stringify(clip(text, SESSION_UNTYPED_CHARS))}`);
+			return lines.length > 0 ? lines.join("\n") : undefined;
 		}
 		case "assistant": {
 			const calls = message.content.filter(block => block.type === "toolCall");

@@ -731,6 +731,7 @@ import {
 } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
+import { draftRequest, fitPastes, type TypedRequest } from "./typed-request";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
@@ -1172,6 +1173,7 @@ type CustomPromptOptions = Pick<
 	| "followUps"
 	| "throwOnDrop"
 	| "fromExtension"
+	| "typedRequest"
 > & {
 	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
 	keywordSource?: string;
@@ -3089,7 +3091,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					});
 				}
 			},
-			deliver: prompt => this.#deliverScheduledPrompt(prompt),
+			deliver: (prompt, typedRequest) => this.#deliverScheduledPrompt(prompt, typedRequest),
 		});
 		this.#disposers.push(() => this.#scheduledPrompts.stop());
 		this.#leftoverProcesses = new LeftoverProcessTracker({
@@ -5569,13 +5571,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Send a due scheduled prompt as the user's turn, queued behind a running one. A prompt the
 	 * session refuses before taking it goes back to the host like any dropped prompt.
 	 */
-	async #deliverScheduledPrompt(scheduled: ScheduledPrompt): Promise<ScheduledPromptDelivery> {
+	async #deliverScheduledPrompt(
+		scheduled: ScheduledPrompt,
+		typedRequest: TypedRequest | undefined,
+	): Promise<ScheduledPromptDelivery> {
 		if (this.#isDisposed || this.#collabReplica) return "busy";
 		if (this.isCompacting) return "busy";
 		const admitted = Promise.withResolvers<void>();
 		let taken = false;
 		const run = this.prompt(scheduled.text, {
 			streamingBehavior: "followUp",
+			typedRequest,
 			userInitiated: true,
 			onPromptAdmitted: () => {
 				taken = true;
@@ -11774,7 +11780,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
-			if (followUps) await this.#preparePromptFollowUps(followUps);
+			if (followUps) await this.#preparePromptFollowUps(followUps, options?.typedRequest);
 			// Blocking compaction rewrites history before the next prompt. A prompt
 			// parked by a manual pass supersedes its interrupted-turn resume only if
 			// it claims the session.
@@ -11878,7 +11884,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Expand `text` — typed as `richText` describes, or a command's rewrite of it — keeping the atoms
 	 * the user chose explicitly: they are masked so the expansion cannot mangle or re-resolve them.
-	 * Text that `expand` leaves as typed keeps its whole document. `typedRequest` is `typed` when `expand`
+	 * Text that `expand` leaves as typed keeps its whole document. `original` is `typed` when `expand`
 	 * replaced the text: a repository or plugin may have written the rest.
 	 */
 	#expandKeepingAtoms(
@@ -11886,10 +11892,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		typed: string,
 		richText: readonly RichTextPart[] | undefined,
 		expand: (text: string) => string,
-	): { text: string; richText: readonly RichTextPart[] | undefined; typedRequest?: string } {
+	): { text: string; richText: readonly RichTextPart[] | undefined; original?: string } {
 		if (richText === undefined) {
 			const expanded = expand(text);
-			return { text: expanded, richText: undefined, typedRequest: expanded === text ? undefined : typed };
+			return { text: expanded, richText: undefined, original: expanded === text ? undefined : typed };
 		}
 		// Commands and templates only expand `/…` text; a typed prompt has nothing to rewrite.
 		if (text === typed && !text.startsWith("/")) return { text, richText };
@@ -11899,10 +11905,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const input = masked?.text ?? text;
 		const expanded = expand(input);
 		if (expanded === input && text === typed) return { text, richText };
-		const typedRequest = expanded === input ? undefined : typed;
-		if (!masked) return { text: expanded, richText: undefined, typedRequest };
+		const original = expanded === input ? undefined : draftRequest(typed, richText, this.#obfuscator);
+		if (!masked) return { text: expanded, richText: undefined, original };
 		const parts = unmaskAtoms(expanded, masked.atoms);
-		return { text: richTextToLlmText(parts), richText: parts, typedRequest };
+		return { text: richTextToLlmText(parts), richText: parts, original };
+	}
+
+	/**
+	 * The mark a user message gets: what its sender says was typed (`mark`), narrowed to `original` when the session
+	 * expanded a command or template in it, and to its cut pastes when its `document` is too long to show the tool
+	 * guard's judge whole. A parent agent's template records what the parent wrote; no other message gains a mark.
+	 */
+	#settleRequest(
+		mark: TypedRequest | undefined,
+		original: string | undefined,
+		document: readonly RichTextPart[] | undefined,
+		attribution: MessageAttribution | undefined,
+	): TypedRequest | undefined {
+		const request =
+			mark === true
+				? (original ?? fitPastes(document, this.#obfuscator) ?? true)
+				: (mark ?? (attribution === "agent" ? original : undefined));
+		return request === true ? true : this.#providerBoundary.obfuscateText(request);
 	}
 
 	async #prepareUserInput(
@@ -11995,7 +12019,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
-				const command = await this.#tryExecuteExtensionCommand(text, options?.onPromptAdmitted);
+				const command = await this.#tryExecuteExtensionCommand(
+					text,
+					options?.typedRequest,
+					options?.onPromptAdmitted,
+				);
 				if (command) {
 					// Queued only now, so whatever the command sent runs before them. A failed
 					// command hands them back with itself instead of letting them run without it.
@@ -12012,7 +12040,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						return false;
 					}
 					text = customResult.prompt;
-					commandRequest = [typedText, ...customResult.typed].join("\n");
+					commandRequest = [
+						draftRequest(typedText, options?.richText, this.#obfuscator),
+						...customResult.typed,
+					].join("\n");
 				}
 			}
 		}
@@ -12029,8 +12060,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return expandPromptTemplate(command, [...this.#promptTemplates]);
 			},
 		);
-		const typedRequest =
-			options?.typedRequest ?? (options?.synthetic ? undefined : (commandRequest ?? expanded.typedRequest));
+		const typedRequest = this.#settleRequest(
+			options?.typedRequest,
+			options?.synthetic ? undefined : (commandRequest ?? expanded.original),
+			options?.synthetic ? undefined : options?.richText,
+			options?.attribution,
+		);
 		const preflightGeneration = this.#promptGeneration;
 		const input = await this.#prepareUserInput(
 			expanded.text,
@@ -12193,7 +12228,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				now: true,
 			});
 		}
-		const maskedRequest = this.#providerBoundary.obfuscateText(typedRequest);
 		const message = options?.synthetic
 			? {
 					role: "developer" as const,
@@ -12201,14 +12235,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					attribution: promptAttribution,
 					timestamp: submittedAt,
 					synthetic: true,
-					...(maskedRequest && { typedRequest: maskedRequest }),
+					...(typedRequest && { typedRequest }),
 					userInitiated: options?.userInitiated === true ? true : undefined,
 				}
 			: {
 					role: "user" as const,
 					content: userContent,
 					...(input.richText && { richText: input.richText }),
-					...(maskedRequest !== undefined && { typedRequest: maskedRequest }),
+					...(typedRequest !== undefined && { typedRequest }),
 					...(options?.fromExtension && { fromExtension: true as const }),
 					attribution: promptAttribution,
 					timestamp: submittedAt,
@@ -12300,7 +12334,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
-			if (followUps) await this.#preparePromptFollowUps(followUps);
+			if (followUps) await this.#preparePromptFollowUps(followUps, options?.typedRequest);
 			// Same barrier/claim protocol as prompt(): skill invocations, collab peer
 			// prompts and the CLI initial message must not start during a blocking compaction.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
@@ -13164,7 +13198,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Try to execute an extension command: undefined when no command matches, else whether its handler ran or threw.
 	 * `onRouted` fires once the command is found, before its handler runs.
 	 */
-	async #tryExecuteExtensionCommand(text: string, onRouted?: () => void): Promise<"ran" | "failed" | undefined> {
+	async #tryExecuteExtensionCommand(
+		text: string,
+		typedRequest: TypedRequest | undefined,
+		onRouted?: () => void,
+	): Promise<"ran" | "failed" | undefined> {
 		if (!this.#extensionRunner) return undefined;
 
 		// Parse command name and args
@@ -13177,6 +13215,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onRouted?.();
 
 		const ctx = this.#extensionRunner.createCommandContext(command.extensionPath);
+		if (typedRequest === true) ctx.typedArgs = true;
 
 		try {
 			await this.#extensionRunner.runScoped(() => command.handler(args, ctx));
@@ -13319,8 +13358,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...baseCtx,
 			hasQueuedMessages: baseCtx.hasPendingMessages,
 			signal: controller.signal,
-			// Only omp's own commands: a project's command could pass off any text as the user's.
-			...(loaded.source === "bundled" && { userTyped: (words: string) => void typed.push(words) }),
+			// Only omp's own commands: a project's command or an MCP server's prompt could pass off any text as the user's.
+			...(loaded.source === "bundled" &&
+				!this.#mcpPromptCommands.includes(loaded) && { userTyped: (words: string) => void typed.push(words) }),
 		} as unknown as CustomCommandContext;
 
 		try {
@@ -13372,7 +13412,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
 			liveControl: options?.liveControl,
-			typedRequest: options?.typedRequest ?? expanded.typedRequest,
+			typedRequest: this.#settleRequest(
+				options?.typedRequest,
+				expanded.original,
+				options?.richText,
+				options?.attribution,
+			),
 			richText: expanded.richText,
 			audios: options?.audios,
 			rawText: text,
@@ -13451,7 +13496,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: submittedAt,
 				attribution: options?.attribution,
 				liveControl: options?.liveControl,
-				typedRequest: options?.typedRequest ?? expanded.typedRequest,
+				typedRequest: this.#settleRequest(
+					options?.typedRequest,
+					expanded.original,
+					options?.richText,
+					options?.attribution,
+				),
 				richText: expanded.richText,
 				audios: options?.audios,
 				rawText: text,
@@ -13469,7 +13519,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			content.push(...normalizedImages);
 		}
 		this.#allowQueuedMessageDrainRetry();
-		const typedRequest = this.#providerBoundary.obfuscateText(options.typedRequest);
+		const typedRequest = this.#settleRequest(options.typedRequest, undefined, undefined, undefined);
 		const directive: AgentMessage = {
 			role: "developer",
 			content,
@@ -13512,7 +13562,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async joinActiveTurn(
 		text: string,
 		images?: ImageContent[],
-		options?: { queue?: "steering" | "followUp" },
+		options?: { queue?: "steering" | "followUp"; typedRequest?: TypedRequest; expandPromptTemplates?: boolean },
 	): Promise<boolean> {
 		// Liveness first: an idle session hands the content back
 		// (`promptRequired` at the ACP bridge) without validating it — the
@@ -13538,7 +13588,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// and be reported `injected`. Refuse instead — the host keeps its
 		// content and resubmits through session/prompt.
 		if (this.#clientPromptInFlightCount === 0) return false;
-		if (text.startsWith("/")) {
+		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
+		if (expandPromptTemplates && text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
 		// Park-until-live: a steer that lands while the owning prompt is
@@ -13567,11 +13618,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const mode = options?.queue === "followUp" ? "followUp" : "steer";
 		const expanded = this.#expandKeepingAtoms(text, text, undefined, value =>
-			expandPromptTemplate(value, [...this.#promptTemplates]),
+			expandPromptTemplates ? expandPromptTemplate(value, [...this.#promptTemplates]) : value,
 		);
 		return await this.#queueUserMessage(expanded.text, images, mode, {
 			timestamp: Date.now(),
-			typedRequest: expanded.typedRequest,
+			typedRequest: this.#settleRequest(options?.typedRequest, expanded.original, undefined, undefined),
 			rawText: text,
 			requireActiveRun: true,
 			skipIdleDrain: true,
@@ -13599,15 +13650,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		text: string,
 		images: ImageContent[] | undefined,
 		mode: "steer" | "followUp" | "aside",
-		options?: {
+		options: {
 			timestamp?: number;
 			attribution?: MessageAttribution;
 			/** See {@link SteerOptions.liveControl}. */
 			liveControl?: boolean;
 			/** See {@link PromptOptions.fromExtension}. */
 			fromExtension?: boolean;
-			/** See {@link PromptOptions.typedRequest}. */
-			typedRequest?: string;
+			/** The settled mark ({@link #settleRequest}); required, so no path can leave out what it knows. */
+			typedRequest: TypedRequest | undefined;
 			prependMessages?: readonly CustomMessage[];
 			/** Text the caller originally submitted, before slash/custom-command
 			 *  rewriting, prompt-template expansion, or `^model` mention substitution.
@@ -13730,7 +13781,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (mode === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			const records: AgentMessage[] = [...prependMessages, ...attachmentSourceNotices];
-			const typedRequest = this.#providerBoundary.obfuscateText(options?.typedRequest);
+			const { typedRequest } = options;
 			const userMessage: AgentMessage = {
 				role: "user",
 				content,
@@ -13786,18 +13837,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		attribution: MessageAttribution,
 		timestamp: number,
 		rawText: string,
-		richText?: readonly RichTextPart[],
-		sender?: { liveControl?: boolean; fromExtension?: boolean; typedRequest?: string },
+		richText: readonly RichTextPart[] | undefined,
+		sender: { liveControl?: boolean; fromExtension?: boolean; typedRequest: TypedRequest | undefined },
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
-		const typedRequest = this.#providerBoundary.obfuscateText(sender?.typedRequest);
+		const { typedRequest } = sender;
 		const userMessage: AgentMessage = {
 			role: "user",
 			content,
 			...(richText && { richText }),
 			...(mode === "steer" && { steering: true }),
-			...(sender?.liveControl && { liveControl: true as const }),
-			...(sender?.fromExtension && { fromExtension: true as const }),
+			...(sender.liveControl && { liveControl: true as const }),
+			...(sender.fromExtension && { fromExtension: true as const }),
 			...(typedRequest !== undefined && { typedRequest }),
 			attribution,
 			timestamp,
@@ -13848,16 +13899,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
-	async #preparePromptFollowUps(batch: PromptFollowUps): Promise<void> {
+	/** `owner` is the mark of the prompt the batch rides on: all typed with `true`, none of it with a string. */
+	async #preparePromptFollowUps(batch: PromptFollowUps, owner: TypedRequest | undefined): Promise<void> {
 		const sessionId = this.sessionId;
+		const mark = typeof owner === "string" ? "" : owner;
 		await batch.prepare(async draft => {
 			const text = typeof draft === "string" ? draft : draft.text;
 			const images = typeof draft === "string" ? undefined : draft.images;
-			const expanded = this.#expandKeepingAtoms(
-				text,
-				text,
-				typeof draft === "string" ? undefined : draft.richText,
-				value => expandPromptTemplate(value, [...this.#promptTemplates]),
+			const document = typeof draft === "string" ? undefined : draft.richText;
+			const expanded = this.#expandKeepingAtoms(text, text, document, value =>
+				expandPromptTemplate(value, [...this.#promptTemplates]),
 			);
 			const input = await this.#prepareUserInput(expanded.text, expanded.richText, true, { deferMentions: true });
 			const normalized = await this.#normalizeImagesForModel(images);
@@ -13865,7 +13916,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return {
 				rawText: this.#providerBoundary.obfuscateText(text) ?? text,
 				modelText: input.model,
-				typedRequest: expanded.typedRequest,
+				typedRequest: this.#settleRequest(mark, expanded.original, document, undefined),
 				richText: input.richText,
 				content: [{ type: "text", text: input.display }, ...(normalized ?? [])],
 				images,
@@ -14677,6 +14728,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				!(await this.#queueUserMessage(text, images, queueMode, {
 					attribution: options?.attribution,
 					fromExtension: options?.fromExtension,
+					typedRequest: this.#settleRequest(options?.typedRequest, undefined, undefined, options?.attribution),
 					rawText: text,
 				}))
 			) {
@@ -14698,6 +14750,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.prompt(text, {
 			attribution: options?.attribution,
 			fromExtension: options?.fromExtension,
+			typedRequest: options?.typedRequest,
 			expandPromptTemplates: false,
 			images,
 			streamingBehavior: deliveredAsAside ? "aside" : "steer",
@@ -15103,6 +15156,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prompt: split ? richTextToPlainCopy(split.richText) : (original?.display ?? input.prompt),
 				richText: split?.richText ?? richText,
 				argsRichText,
+				typedRequest:
+					this.#providerBoundary.obfuscateText(input.typedRequest) ?? fitPastes(authored, this.#obfuscator),
 			},
 			body,
 			"user",
@@ -19259,8 +19314,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Promotes a completed /btw answer from the explicitly authorized session and leaf. `typedRequest` is what the
-	 * user typed when a command's template wrote the question ({@link PromptOptions.typedRequest}).
+	 * Promotes a completed /btw answer from the explicitly authorized session and leaf. `typedRequest` is
+	 * what the user typed of the question ({@link PromptOptions.typedRequest}).
 	 */
 	async branchFromBtw(
 		question: string,
@@ -19268,7 +19323,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		leafId: string,
 		sessionId: string,
 		images?: ImageContent[],
-		typedRequest?: string,
+		typedRequest?: TypedRequest,
 	): Promise<{ cancelled: boolean; sessionFile: string | undefined }> {
 		const queued = this.#enterSessionTransition(() =>
 			this.branchFromBtw(question, assistantMessage, leafId, sessionId, images, typedRequest),
@@ -19353,11 +19408,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#clearSessionScopedToolState();
 
 			this.#rehydrateCheckpointRewindState();
-			const maskedRequest = this.#providerBoundary.obfuscateText(typedRequest);
+			const request = this.#settleRequest(typedRequest, undefined, undefined, undefined);
 			this.sessionManager.appendMessage({
 				role: "user",
 				content: [{ type: "text", text: question }, ...(promotedImages ?? [])],
-				...(maskedRequest !== undefined && { typedRequest: maskedRequest }),
+				...(request !== undefined && { typedRequest: request }),
 				attribution: "user",
 				timestamp: Date.now(),
 			});

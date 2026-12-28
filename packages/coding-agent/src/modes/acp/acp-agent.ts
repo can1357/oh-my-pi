@@ -123,6 +123,7 @@ import {
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import { handedOnRequest, type TypedRequest } from "../../session/typed-request";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import { AcpDisplayTerminals } from "./acp-display-terminals";
@@ -269,6 +270,26 @@ type PromptTurnState = {
  */
 function isPromptTurnInFlight(turn: PromptTurnState | undefined): turn is PromptTurnState {
 	return turn !== undefined && (!turn.settled || turn.cleanup !== undefined);
+}
+
+/** One text part of a client prompt: a `text` block the user typed, or what the client attached beside it. */
+interface PromptPart {
+	typed: boolean;
+	text: string;
+}
+
+interface ConvertedPrompt {
+	text: string;
+	images: AgentImageContent[];
+	parts: readonly PromptPart[];
+	/** What of `text` the user typed. See `PromptOptions.typedRequest`. */
+	typedRequest: TypedRequest;
+	/** Whether `text` begins with a block the user typed, so it can start a command. */
+	startsTyped: boolean;
+}
+
+function joinPromptParts(parts: readonly string[]): string {
+	return parts.join("\n\n").trim();
 }
 
 /**
@@ -1395,7 +1416,7 @@ export class AcpAgent implements Agent {
 				// failure for the wire instead of letting transport.ts wrap it as a generic
 				// -32603 internal error.
 				const owningTurn = record.promptTurn;
-				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
+				this.#runPromptOrCommand(record, converted).catch((error: unknown) => {
 					if (!this.#ownsSettlement(record, owningTurn)) {
 						logger.debug("ACP prompt run rejected after cancel/supersede", { error });
 						return;
@@ -1505,14 +1526,16 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
+	async #runPromptOrCommand(record: ManagedSessionRecord, converted: ConvertedPrompt): Promise<void> {
+		const { text, images, typedRequest, startsTyped } = converted;
 		const promptTurn = record.promptTurn;
-		const skillResult = await this.#tryRunSkillCommand(record, text, images);
+		const skillResult = await this.#tryRunSkillCommand(record, converted);
 		if (skillResult || !this.#ownsSettlement(record, promptTurn)) {
 			return;
 		}
 
-		const builtinResult = await executeAcpBuiltinSlashCommand(text, {
+		// Only a typed block can start a command: an attached resource may begin with a line like one.
+		const builtinResult = await executeAcpBuiltinSlashCommand(startsTyped ? text : "", {
 			session: record.session,
 			sessionManager: record.session.sessionManager,
 			settings: record.session.settings,
@@ -1589,7 +1612,7 @@ export class AcpAgent implements Agent {
 				const residualBaseline = new Set(record.extensionUserMessageTasks);
 				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, {
 					images,
-					typedRequest: builtinResult.typedRequest,
+					typedRequest: handedOnRequest(typedRequest, builtinResult.typedRequest),
 				});
 				// A residual prompt can itself resolve locally (extension command,
 				// custom-TS command, file prompt template). No agent turn means no
@@ -1612,7 +1635,11 @@ export class AcpAgent implements Agent {
 		}
 
 		const extensionPromptBaseline = new Set(record.extensionUserMessageTasks);
-		const agentInvoked = await record.session.prompt(text, { images });
+		const agentInvoked = await record.session.prompt(text, {
+			images,
+			typedRequest,
+			expandPromptTemplates: startsTyped,
+		});
 		// Extension and custom-TS commands are handled locally inside session.prompt().
 		// An ACP extension command can still call pi.sendUserMessage(), which starts
 		// an async nested prompt through the extension runtime. Keep the ACP turn
@@ -1628,13 +1655,14 @@ export class AcpAgent implements Agent {
 
 	async #tryRunSkillCommand(
 		record: ManagedSessionRecord,
-		text: string,
-		images: AgentImageContent[],
+		{ parts, images, typedRequest }: ConvertedPrompt,
 	): Promise<boolean> {
 		if (!record.session.skillsSettings?.enableSkillCommands) {
 			return false;
 		}
-		const parsed = parseSkillInvocation(text, [text]);
+		// Attached text stands as a mark while the typed blocks are searched, so it reaches the skill but never names one.
+		const marked = joinPromptParts(parts.map((part, i) => (part.typed ? part.text : `\uFFFC${i}\uFFFC`)));
+		const parsed = parseSkillInvocation(marked, [marked]);
 		if (!parsed) {
 			return false;
 		}
@@ -1642,7 +1670,16 @@ export class AcpAgent implements Agent {
 		if (!skill) {
 			return false;
 		}
-		const built = await record.session.buildUserSkillPrompt(skill, parsed);
+		const fill = (value: string) =>
+			value.replace(/\uFFFC(\d+)\uFFFC/g, (mark, i) => parts[Number(i)]?.text ?? mark).trim();
+		const input = parts.every(part => part.typed)
+			? parsed
+			: {
+					args: fill(parsed.args),
+					prompt: fill(parsed.prompt),
+					typedRequest: typedRequest === true ? undefined : typedRequest,
+				};
+		const built = await record.session.buildUserSkillPrompt(skill, input);
 		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), { streamingBehavior: "steer" });
 		return true;
 	}
@@ -1935,7 +1972,11 @@ export class AcpAgent implements Agent {
 		const queue = steeringQueueFromMeta(params._meta);
 
 		try {
-			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, { queue });
+			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, {
+				queue,
+				typedRequest: converted.typedRequest,
+				expandPromptTemplates: converted.startsTyped,
+			});
 			if (!admitted) {
 				// Not admitted only when no client prompt owns the turn:
 				// idle (nothing to inject into — the host resubmits
@@ -2658,13 +2699,13 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	#convertPromptBlocks(blocks: PromptRequest["prompt"]): { text: string; images: AgentImageContent[] } {
-		const textParts: string[] = [];
+	#convertPromptBlocks(blocks: PromptRequest["prompt"]): ConvertedPrompt {
+		const parts: PromptPart[] = [];
 		const images: AgentImageContent[] = [];
 		for (const block of blocks) {
 			switch (block.type) {
 				case "text":
-					textParts.push(block.text);
+					parts.push({ typed: true, text: block.text });
 					break;
 				case "image":
 					images.push({ type: "image", data: block.data, mimeType: block.mimeType });
@@ -2678,7 +2719,7 @@ export class AcpAgent implements Agent {
 					// checks narrow the union; the typeof checks keep a
 					// malformed arm from winning it.
 					if ("text" in block.resource && typeof block.resource.text === "string") {
-						textParts.push(block.resource.text);
+						parts.push({ typed: false, text: block.resource.text });
 					} else if (
 						"blob" in block.resource &&
 						typeof block.resource.blob === "string" &&
@@ -2691,20 +2732,26 @@ export class AcpAgent implements Agent {
 						// else falls back to the URI placeholder below.
 						images.push({ type: "image", data: block.resource.blob, mimeType: block.resource.mimeType });
 					} else {
-						textParts.push(`[embedded resource: ${block.resource.uri}]`);
+						parts.push({ typed: false, text: `[embedded resource: ${block.resource.uri}]` });
 					}
 					break;
 				case "resource_link":
-					textParts.push(block.title ?? block.name ?? block.uri);
+					parts.push({ typed: false, text: block.title ?? block.name ?? block.uri });
 					break;
 				case "audio":
-					textParts.push("[audio omitted]");
+					parts.push({ typed: false, text: "[audio omitted]" });
 					break;
 			}
 		}
+		const words = parts.some(part => part.typed && part.text.trim())
+			? joinPromptParts(parts.map(part => (part.typed ? part.text : "[attachment]")))
+			: "";
 		return {
-			text: textParts.join("\n\n").trim(),
+			text: joinPromptParts(parts.map(part => part.text)),
 			images,
+			parts,
+			typedRequest: parts.every(part => part.typed) ? true : words,
+			startsTyped: parts.find(part => part.text.trim())?.typed ?? true,
 		};
 	}
 

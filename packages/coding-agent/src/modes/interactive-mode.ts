@@ -151,6 +151,7 @@ import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
 import { type SessionContext } from "../session/session-context";
+import { draftRequest, handedOnRequest, type TypedRequest } from "../session/typed-request";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import {
@@ -777,7 +778,7 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 	scheduledTurn: undefined,
 	presentRecap: undefined,
 };
-type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "typedRequest">;
 
 function recoveredPrompt(
 	input: Pick<SubmittedUserInput, "text" | "richText" | "followUps" | "images" | "imageLinks">,
@@ -1318,8 +1319,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		const fence = markdownFenceFor(command);
-		const text = `Re-run background job ${id} in the background, unchanged (it failed):\n${fence}sh\n${command}\n${fence}`;
-		const send = this.session.isStreaming ? this.session.followUp(text) : this.session.prompt(text);
+		// The click asks for this job again; the agent wrote its command, so that part is not the user's request.
+		const request = `Re-run background job ${id} in the background, unchanged (it failed)`;
+		const text = `${request}:\n${fence}sh\n${command}\n${fence}`;
+		const options = { typedRequest: request };
+		const send = this.session.isStreaming
+			? this.session.followUp(text, undefined, options)
+			: this.session.prompt(text, options);
 		Promise.resolve(send).catch((error: unknown) =>
 			this.showError(error instanceof Error ? error.message : String(error)),
 		);
@@ -1677,6 +1683,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		live
 			.prompt(text, {
 				streamingBehavior: "steer",
+				typedRequest: true,
 				...(images?.length ? { images: [...images] } : {}),
 				...(richText ? { richText } : {}),
 			})
@@ -3341,7 +3348,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#syncLoopModeStatus();
 	}
 
-	async handleLoopCommand(args = ""): Promise<string | undefined> {
+	async handleLoopCommand(args = "", typedRequest?: TypedRequest): Promise<string | undefined> {
 		const parsed = parseLoopArgs(args);
 		if (typeof parsed === "string") {
 			this.showError(parsed);
@@ -3354,7 +3361,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.disableLoopMode();
 				return undefined;
 			}
-			this.setLoopPrompt(parsed.prompt);
+			this.setLoopPrompt(parsed.prompt, { typedRequest });
 			return parsed.prompt;
 		}
 		this.#enableLoopMode(parsed.limit, parsed.condition);
@@ -3703,7 +3710,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
 			fromExtension?: boolean;
-			typedRequest?: string;
+			typedRequest?: string | true;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput {
@@ -5241,7 +5248,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			onSave?: (content: string) => void;
 			onExternalEditor?: () => void;
 			onPlanEdited?: (content: string) => void;
-			onFeedbackChange?: (feedback: string) => void;
+			onFeedbackChange?: (feedback: string, notes: string) => void;
 			annotationState?: PlanReviewAnnotationState;
 			onAnnotationStateChange?: (state: PlanReviewAnnotationState) => void;
 			initialIndex?: number;
@@ -5824,6 +5831,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			await invokeSkillCommandFromText(this, text, "steer", {
 				images: input?.images,
 				richText: input?.richText,
+				typedRequest: input?.typedRequest,
 				propagateErrors: true,
 			});
 			return true;
@@ -5852,6 +5860,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.session.prompt(text, {
 					streamingBehavior: "steer",
 					images: input?.images?.length ? input.images : undefined,
+					typedRequest: input?.typedRequest,
 					...(input?.richText ? { richText: input.richText } : {}),
 				}),
 			{ imageCount: input?.images?.length ?? 0, richText: input?.richText },
@@ -5893,6 +5902,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					await invokeSkillCommandFromText(this, text, "steer", {
 						images: input?.images,
 						richText: input?.richText,
+						typedRequest: input?.typedRequest,
 						propagateErrors: true,
 					});
 				} finally {
@@ -6027,6 +6037,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			await invokeSkillCommandFromText(this, text, "steer", {
 				images: input?.images,
 				richText: input?.richText,
+				typedRequest: input?.typedRequest,
 				propagateErrors: true,
 			});
 			return true;
@@ -6117,7 +6128,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!objective) return false;
 		return await this.#startGoalFromObjective(
 			objective,
-			subRest || !input ? input : { ...input, richText: undefined },
+			subRest ? input : { ...input, richText: undefined, typedRequest: true },
 		);
 	}
 
@@ -6154,7 +6165,11 @@ export class InteractiveMode implements InteractiveModeContext {
 					? flattenRichText([template.slice(0, at), initialRich, template.slice(at + 1)])
 					: undefined;
 			const images = input?.images?.length ? input.images : undefined;
-			const options = { synthetic: true, typedRequest: initial, ...(richText ? { richText } : {}) };
+			const typedRequest = handedOnRequest(
+				input?.typedRequest,
+				draftRequest(initial ?? "", initialRich, this.session.obfuscator),
+			);
+			const options = { synthetic: true, typedRequest, ...(richText ? { richText } : {}) };
 			if (this.session.isStreaming) {
 				await this.session.followUp(kickoff, images, options);
 			} else {
@@ -6275,7 +6290,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#enterGoalMode({ objective, silent: true });
 		if (!this.goalModeEnabled) return;
 		this.#resetGoalContinuationSuppression();
-		await this.session.prompt(objective, { streamingBehavior: "steer" });
+		await this.session.prompt(objective, { streamingBehavior: "steer", typedRequest: true });
 	}
 
 	/** End the `working` hold of `init({ startupRun })` once the command-line prompts are dispatched. */
@@ -6310,7 +6325,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const inline = rest.trim();
 		const objective = inline || (await this.#promptGoalObjective());
 		if (!objective) return false;
-		const draft = inline || !input ? input : { ...input, richText: undefined };
+		const draft = inline ? input : { ...input, richText: undefined, typedRequest: true as const };
 		if (this.goalModeEnabled) return await this.#replaceGoalFromObjective(objective, draft);
 		return await this.#startGoalFromObjective(objective, draft);
 	}
@@ -6464,6 +6479,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		let editedContent: string | undefined;
 		let editWrite: Promise<number> | undefined;
 		let feedback = "";
+		let feedbackNotes = "";
 		const annotationStateKey = this.#resolvePlanFilePath(planFilePath);
 
 		const reviewSessionId = this.sessionManager.getSessionId();
@@ -6599,8 +6615,9 @@ export class InteractiveMode implements InteractiveModeContext {
 					editedContent = content;
 					editWrite = Bun.write(this.#resolvePlanFilePath(planFilePath), content);
 				},
-				onFeedbackChange: value => {
+				onFeedbackChange: (value, notes) => {
 					feedback = value;
+					feedbackNotes = notes;
 					refreshGuestReview();
 				},
 				annotationState: this.#planReviewAnnotationState.get(annotationStateKey),
@@ -6688,13 +6705,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (choice === "refine") {
 			// Offered locally only with feedback; a remote refine brings its own (non-blank).
 			const refinement = remote?.choice === "refine" ? (remote.feedback ?? "") : feedback;
+			// The feedback quotes the plan, which the agent wrote: only the notes are the user's words.
+			const source = { fromExtension: remote !== undefined, typedRequest: remote ? undefined : feedbackNotes };
 			try {
 				if (this.onInputCallback) {
-					const input = this.startPendingSubmission({ text: refinement, fromExtension: remote !== undefined });
+					const input = this.startPendingSubmission({ text: refinement, ...source });
 					this.#planReviewAnnotationStateBySubmission.set(input, annotationStateKey);
 					this.onInputCallback(input);
 				} else {
-					await this.session.prompt(refinement, { fromExtension: remote !== undefined });
+					await this.session.prompt(refinement, source);
 					this.#planReviewAnnotationState.delete(annotationStateKey);
 				}
 			} catch (error) {
@@ -8281,16 +8300,22 @@ export class InteractiveMode implements InteractiveModeContext {
 	handleQueueCommand(
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		typedRequest?: TypedRequest,
 	): Promise<void> {
-		return this.#inputController.handleQueueCommand(message, detached);
+		return this.#inputController.handleQueueCommand(message, detached, typedRequest);
 	}
 
-	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {
-		return this.#btwController.start(question, images, title);
+	handleBtwCommand(
+		question: string,
+		images?: ImageContent[],
+		title?: string,
+		typedRequest?: TypedRequest,
+	): Promise<boolean> {
+		return this.#btwController.start(question, images, title, typedRequest);
 	}
 
-	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean> {
-		return this.#tanCommandController.start(work, images);
+	handleTanCommand(work: string, images?: ImageContent[], typedRequest?: TypedRequest): Promise<boolean> {
+		return this.#tanCommandController.start(work, images, typedRequest);
 	}
 
 	hasActiveBtw(): boolean {
@@ -8333,8 +8358,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#tangents.dispatch(work, start);
 	}
 
-	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
-		return this.#btwController.submitFollowUp(question, images);
+	submitBtwFollowUp(question: string, images?: ImageContent[], typedRequest?: TypedRequest): Promise<boolean> {
+		return this.#btwController.submitFollowUp(question, images, typedRequest);
 	}
 
 	stageBtwAside(message: BtwSpanMessage): BtwAsideStage | undefined {
@@ -8400,7 +8425,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		leafId: string,
 		sessionId: string,
 		images?: ImageContent[],
-		typedRequest?: string,
+		typedRequest?: TypedRequest,
 	): Promise<void> {
 		try {
 			const result = await this.session.branchFromBtw(

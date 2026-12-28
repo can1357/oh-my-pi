@@ -143,6 +143,7 @@ import {
 	type SessionInfo,
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
+import type { TypedRequest } from "./session/typed-request";
 import { sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
@@ -492,6 +493,7 @@ export async function submitInteractiveInput(
 				...(input.richText && { richText: input.richText }),
 				images: input.images,
 				imageLinks: input.imageLinks,
+				typedRequest: input.typedRequest,
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
@@ -739,6 +741,7 @@ async function runInteractiveMode(
 	startupRestore?: () => Promise<RestoreOutcome>,
 	modelFallbackMessage?: string,
 	initialAudios?: AudioContent[],
+	initialTypedRequest?: TypedRequest,
 ): Promise<void> {
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
@@ -944,11 +947,14 @@ async function runInteractiveMode(
 				audios: initialAudios,
 				streamingBehavior: "steer",
 				commandStart: initialCommandStart,
+				typedRequest: initialTypedRequest,
 			}),
 		);
 	}
 	for (const message of initialMessages) {
-		await reportErrors(() => submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer" }));
+		await reportErrors(() =>
+			submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer", typedRequest: true }),
+		);
 	}
 	mode.settleStartupRun();
 
@@ -2425,6 +2431,7 @@ export async function runRootCommand(
 			initialImages,
 			initialAudios,
 			commandStart: initialCommandStart,
+			typedRequest: initialTypedRequest,
 		} = buildInitialMessage({
 			parsed: initialArgs,
 			fileText: processedFiles?.text,
@@ -2756,6 +2763,7 @@ export async function runRootCommand(
 						: undefined,
 					modelFallbackMessage,
 					initialAudios,
+					initialTypedRequest,
 				);
 			} finally {
 				startupLease?.dispose();
@@ -2772,6 +2780,7 @@ export async function runRootCommand(
 				initialImages,
 				initialAudios,
 				initialCommandStart,
+				initialTypedRequest,
 				printThoughts: initialArgs.printThoughts,
 				planYolo: parsedArgs.planYolo,
 				mcpManager,

@@ -1551,7 +1551,7 @@ export class CollabHost {
 					lifecycle: AgentLifecycleManager.global(),
 					prompt: async (session, body) => {
 						if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
-						await session.prompt(body, { streamingBehavior: "steer" });
+						await session.prompt(body, { streamingBehavior: "steer", typedRequest: true });
 					},
 				}).catch(fail);
 				break;

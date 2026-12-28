@@ -127,7 +127,7 @@ async function handleScheduleTui(command: ParsedSlashCommand, runtime: TuiSlashC
 		return;
 	}
 	clearSubmittedText(runtime);
-	const prompt = scheduler.add(parsed.text, when.dueAt);
+	const prompt = scheduler.add(parsed.text, when.dueAt, runtime.input?.typedRequest);
 	ctx.showStatus(formatScheduledConfirmation(prompt, Date.now()));
 }
 

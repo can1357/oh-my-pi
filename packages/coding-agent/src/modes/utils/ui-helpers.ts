@@ -19,6 +19,7 @@ import type { SessionContext, StrippedToolCallsMarker } from "../../session/sess
 import type { SessionEntry } from "../../session/session-entries";
 import { listSessionRecaps } from "../../session/session-index";
 import { extractSessionInit } from "../../session/session-manager";
+import { handedOnRequest } from "../../session/typed-request";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import {
 	assistantMessageLinkTargets,
@@ -1613,7 +1614,7 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; typedRequest?: string },
+		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[]; typedRequest?: string | true },
 	): void {
 		const queuedImages = images?.length ? images : undefined;
 		const richText = options?.richText;
@@ -1649,7 +1650,7 @@ export class UiHelpers {
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 		const builtin = await executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
-			input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
+			input: { images: message.images, richText: message.richText, typedRequest: message.typedRequest },
 			draftDetached: true,
 		});
 		if (builtin === true) {
@@ -1657,7 +1658,8 @@ export class UiHelpers {
 			return;
 		}
 		if (builtin) {
-			const { prompt, typedRequest } = builtin;
+			const { prompt } = builtin;
+			const typedRequest = handedOnRequest(message.typedRequest, builtin.typedRequest);
 			const forwarded = await this.ctx.session.prompt(prompt, {
 				streamingBehavior: message.mode,
 				images: message.images,
@@ -1676,6 +1678,7 @@ export class UiHelpers {
 				queueOnly: true,
 				images: message.images,
 				richText: message.richText,
+				typedRequest: message.typedRequest,
 				onPromptQueued: onQueued,
 			})
 		) {
@@ -1683,7 +1686,11 @@ export class UiHelpers {
 		}
 		if (this.ctx.isKnownSlashCommand(text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
-			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
+			const forwarded = await this.ctx.session.prompt(text, {
+				richText: message.richText,
+				images: message.images,
+				typedRequest: message.typedRequest,
+			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
@@ -1870,6 +1877,7 @@ export class UiHelpers {
 					first.images,
 					undefined,
 					first.richText,
+					first.typedRequest,
 				);
 				if (built) {
 					this.ctx.session

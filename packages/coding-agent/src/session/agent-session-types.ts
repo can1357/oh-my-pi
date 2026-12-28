@@ -607,10 +607,12 @@ export interface PromptOptions {
 	/** Send as a developer/system message instead of user. */
 	synthetic?: boolean;
 	/**
-	 * The words of the text the user typed, where a command wrote the rest: the tool guard takes only these as a
-	 * request. A slash command or template the session itself expands needs none; it counts as typed.
+	 * What of the text the user typed: `true` for all of it, a string for only these words (empty: none). Without it the
+	 * text is not known to be typed, and the tool guard never takes it as a request. The mark describes the text as
+	 * passed: where the session expands a command or template in it, only the text as passed counts.
+	 * {@link followUps} share it: all typed with `true`, none with a string.
 	 */
-	typedRequest?: string;
+	typedRequest?: string | true;
 	/** Whether this prompt is a deliberate user action. */
 	userInitiated?: boolean;
 	/** Explicit billing/initiator attribution. */
@@ -692,7 +694,7 @@ export interface FollowUpOptions {
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
 	/** See {@link PromptOptions.typedRequest}. */
-	typedRequest?: string;
+	typedRequest?: string | true;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/** Explicit billing/initiator attribution. */
@@ -714,7 +716,7 @@ export interface SteerOptions {
 	/** The `/live` voice server sent this text, not the user: the tool guard never takes it as a request. */
 	liveControl?: boolean;
 	/** See {@link PromptOptions.typedRequest}. */
-	typedRequest?: string;
+	typedRequest?: string | true;
 	/** The session's own parent agent sent this text: recorded for the tool guard as its request ({@link ParentRequest}). */
 	parentRequest?: boolean;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
@@ -729,6 +731,8 @@ export interface SendUserMessageOptions {
 	attribution?: MessageAttribution;
 	/** See {@link PromptOptions.fromExtension}. Set for every `pi.sendUserMessage`, whatever the extension passes. */
 	fromExtension?: boolean;
+	/** See {@link PromptOptions.typedRequest}. Ignored in a message an extension sent. */
+	typedRequest?: string | true;
 }
 
 /** Result from cycleModel(). */

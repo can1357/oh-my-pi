@@ -23,6 +23,7 @@ import { compactionLabel } from "../session/compaction/labels";
 import { completedCompactionMethod } from "../session/compaction/presentation";
 import { saveLocalHandoff } from "../session/compaction/local-handoff";
 import type { SessionEntry } from "../session/session-entries";
+import { fitPastes, type TypedRequest } from "../session/typed-request";
 import type { SessionManager } from "../session/session-manager";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
 import { announceSessionMove, isEmptySession } from "../session/session-move-notice";
@@ -162,7 +163,9 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		ctx.yieldCompaction = {
 			...origin,
 			text: command.text,
-			...runtime.input,
+			richText: runtime.input?.richText,
+			images: runtime.input?.images,
+			imageLinks: runtime.input?.imageLinks,
 			instructions: parsed.instructions,
 			mode: parsed.mode,
 		};
@@ -193,12 +196,23 @@ function commandText(command: ParsedSlashCommand): string {
 
 /** TUI handler for a command that takes its whole draft, images included; an unsent draft returns to the editor. */
 function wholeDraftHandler(
-	run: (ctx: InteractiveModeContext, text: string, images: ImageContent[] | undefined) => Promise<boolean>,
+	run: (
+		ctx: InteractiveModeContext,
+		text: string,
+		images: ImageContent[] | undefined,
+		typedRequest: TypedRequest | undefined,
+	) => Promise<boolean>,
 ): SlashCommandSpec["handleTui"] {
-	return (command, runtime) =>
-		runWithDetachedDraft(command, runtime, () => run(runtime.ctx, commandText(command), runtime.input?.images), {
+	return (command, runtime) => {
+		const { ctx, input } = runtime;
+		const typed =
+			input?.typedRequest === true
+				? (fitPastes(input.richText, ctx.session.obfuscator) ?? true)
+				: input?.typedRequest;
+		return runWithDetachedDraft(command, runtime, () => run(ctx, commandText(command), input?.images, typed), {
 			restoreText: true,
 		});
+	};
 }
 
 /** TUI handler for a text-only command: a draft with images is refused and returned to the editor. */
@@ -770,7 +784,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Ask a side question, or browse this session's BTW history",
 		inlineHint: "[question]",
 		allowArgs: true,
-		handleTui: wholeDraftHandler((ctx, question, images) => ctx.handleBtwCommand(question, images)),
+		handleTui: wholeDraftHandler((ctx, question, images, typed) =>
+			ctx.handleBtwCommand(question, images, undefined, typed),
+		),
 	},
 	{
 		name: "tan",
@@ -778,7 +794,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Run a full background agent on tangential work",
 		inlineHint: "<work>",
 		allowArgs: true,
-		handleTui: wholeDraftHandler((ctx, work, images) => ctx.handleTanCommand(work, images)),
+		handleTui: wholeDraftHandler((ctx, work, images, typed) => ctx.handleTanCommand(work, images, typed)),
 	},
 	{
 		name: "omfg",

@@ -6,6 +6,7 @@ import { type BuiltSkillPromptMessage, getSkillSlashCommandName, parseSkillInvoc
 import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
 import type { AgentSession } from "../session/agent-session";
 import type { DroppedPrompt } from "../session/agent-session-types";
+import type { TypedRequest } from "../session/typed-request";
 import type { InteractiveModeContext } from "./types";
 
 type SkillCommandHost = Pick<
@@ -57,6 +58,8 @@ interface InvokeSkillCommandOptions {
 	followUps?: DroppedPrompt["followUps"];
 	/** An extension wrote the invocation. See `PromptOptions.fromExtension`. */
 	fromExtension?: boolean;
+	/** What the user typed, where a hook wrote the invocation. See `PromptOptions.typedRequest`. */
+	typedRequest?: TypedRequest;
 }
 
 /** Built custom-message payload and delivery options for a `/skill:` command. */
@@ -114,6 +117,7 @@ export async function buildSkillCommandPrompt(
 	images?: ImageContent[],
 	context?: string,
 	richText?: readonly RichTextPart[],
+	typedRequest?: TypedRequest,
 ): Promise<BuiltSkillCommandPrompt | undefined> {
 	const parsed = parseSkillInvocation(text, richText ?? [text]);
 	if (!parsed) return undefined;
@@ -130,7 +134,10 @@ export async function buildSkillCommandPrompt(
 				}),
 			}
 		: parsed;
-	const built = await ctx.session.buildUserSkillPrompt(skill, input);
+	const built = await ctx.session.buildUserSkillPrompt(
+		skill,
+		typeof typedRequest === "string" ? { ...input, typedRequest } : input,
+	);
 	const message = createSkillPromptMessage(built, images);
 	return {
 		message,
@@ -156,6 +163,8 @@ export async function submitCliPrompt(
 		audios?: AudioContent[];
 		streamingBehavior?: "steer" | "followUp";
 		commandStart?: number;
+		/** What of `text` the user typed; a skill counts by its positional text alone. */
+		typedRequest?: TypedRequest;
 	} = {},
 ): Promise<void> {
 	const { commandStart = 0, ...promptOptions } = options;
@@ -187,6 +196,7 @@ export async function invokeSkillCommandFromText(
 			options?.images,
 			undefined,
 			options?.richText,
+			options?.typedRequest,
 		);
 		if (!built) {
 			restoreUndeliveredList(ctx, text, options);
@@ -197,6 +207,7 @@ export async function invokeSkillCommandFromText(
 			: {
 					...built.options,
 					followUps: options?.followUps,
+					typedRequest: options?.typedRequest,
 					...(options?.fromExtension && { fromExtension: true }),
 				};
 		optimistic = options?.optimistic === true && !options?.queueOnly && !ctx.session.isStreaming;

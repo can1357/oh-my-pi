@@ -8,7 +8,7 @@ export interface PreparedFollowUp {
 	modelText: string;
 	rawText: string;
 	/** See `PromptOptions.typedRequest`. */
-	typedRequest?: string;
+	typedRequest: string | true | undefined;
 	richText?: readonly RichTextPart[];
 	content: (TextContent | ImageContent)[];
 	images?: readonly ImageContent[];
