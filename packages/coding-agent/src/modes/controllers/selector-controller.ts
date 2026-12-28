@@ -1010,7 +1010,7 @@ export class SelectorController {
 		const focusedAgentId = this.ctx.focusedAgentId;
 		// Without a slider level, the session's level carries over (clamped to the model).
 		await this.ctx.viewSession.setModelTemporary(model, thinkingLevel, {
-			requestedThinkingLevel: levelChosen ? undefined : thinkingLevel,
+			fromRole: !levelChosen,
 		});
 		this.ctx.statusLine.refresh();
 		this.ctx.updateEditorBorderColor();

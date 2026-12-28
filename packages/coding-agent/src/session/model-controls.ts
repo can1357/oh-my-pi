@@ -555,6 +555,7 @@ export class ModelControls {
 				// Another agent or an automatic move is no pick, and neither is a level with a request of its own: that
 				// one comes from a captured selection or a role.
 				if (selection !== "explicit") this.setThinkingLevelWithinCeiling(thinkingLevel, requested);
+				else if (options?.fromRole) this.applyEntryThinkingLevel(thinkingLevel);
 				else if (requested === undefined) this.#startPickedLevel(thinkingLevel, false);
 				else this.setThinkingLevel(thinkingLevel, false, requested);
 			} else if (requested !== undefined || !reselected || !this.#keepRunningLevel(selection === "explicit")) {
@@ -645,7 +646,7 @@ export class ModelControls {
 	async applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
 		await this.setModel(entry.model, entry.role);
 		if (entry.explicitThinkingLevel && entry.thinkingLevel !== undefined) {
-			this.setThinkingLevel(entry.requestedThinkingLevel ?? entry.thinkingLevel);
+			this.applyEntryThinkingLevel(entry.requestedThinkingLevel ?? entry.thinkingLevel);
 		}
 	}
 
@@ -714,7 +715,7 @@ export class ModelControls {
 		if (next.thinkingLevel === undefined || this.#requestedLevel === AUTO_THINKING) {
 			this.#reapplyThinkingLevel(next.model.thinking?.defaultLevel);
 		} else {
-			this.setThinkingLevel(next.thinkingLevel);
+			this.applyEntryThinkingLevel(next.thinkingLevel);
 		}
 		await this.#host.reconcileHead();
 
@@ -872,6 +873,11 @@ export class ModelControls {
 		);
 		// Without an entry on this model, a resume would take the switch for the user's and run it at their own level.
 		if (!recorded && this.#withinUserCeiling(this.#requestedLevel) !== capped) this.recordThinkingLevel();
+	}
+
+	/** A role or scope entry sets only what runs here, not the request made for later switches. */
+	applyEntryThinkingLevel(level: ConfiguredThinkingLevel): void {
+		this.#setLevel(this.#withinUserCeiling(level), this.#requestedLevel);
 	}
 
 	/** What a retry fallback or the return from one runs at: up to the ceiling, or to the level the user set above it. */

@@ -16625,6 +16625,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#models.setThinkingLevelWithinCeiling(level);
 	}
 
+	/** Apply a role's own level for this model only. */
+	applyRoleThinkingLevel(level: ConfiguredThinkingLevel): void {
+		this.#prewalk.releaseHandoff();
+		this.#models.applyEntryThinkingLevel(level);
+	}
+
 	/** Apply a captured selection or a configured default without ending `chillax`. */
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined, requested?: ConfiguredThinkingLevel): void {
 		this.#prewalk.releaseHandoff();

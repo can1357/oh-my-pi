@@ -2047,7 +2047,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	test.each([
 		{ entry: "anthropic/claude-sonnet-4-6", there: Effort.High, back: Effort.Max },
-		{ entry: "anthropic/claude-sonnet-4-6:low", there: Effort.Low, back: Effort.Low },
+		{ entry: "anthropic/claude-sonnet-4-6:low", there: Effort.Low, back: Effort.Max },
 	])("cycling scoped models through $entry runs it at $there and the next one at $back", async row => {
 		const env = authed(["anthropic"]);
 		const settings = Settings.isolated({ enabledModels: [OPUS, row.entry], defaultThinkingLevel: Effort.High });
@@ -2102,22 +2102,28 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(session.configuredThinkingLevel()).toBe(Effort.Max);
 	});
 
-	test("a level named by a role reaches the next role as written", async () => {
-		const { session } = await launch([], {}, { default: `${OPUS}:low`, smol: `${HIGH_ONLY}:max`, slow: OPUS });
-		await session.cycleRoleModels(["default", "smol", "slow"]);
-		expect(levels(session)).toEqual([HIGH_ONLY, Effort.High]);
-
-		await session.cycleRoleModels(["default", "smol", "slow"]);
-		expect(levels(session)).toEqual([OPUS, Effort.Max]);
+	test("a role's own level does not replace the request for a bare role", async () => {
+		const { session } = await launch([], {}, { default: OPUS, smol: `${HIGH_ONLY}:low` });
+		session.pickThinkingLevel(Effort.XHigh);
+		await session.cycleRoleModels(["default", "smol"]);
+		expect(levels(session)).toEqual([HIGH_ONLY, Effort.Low]);
+		await session.cycleRoleModels(["default", "smol"]);
+		expect(levels(session)).toEqual([OPUS, Effort.XHigh]);
 	});
 
-	test("a level named by a scope entry reaches the next entry as written", async () => {
-		const { session } = await launch(["--models", `${OPUS},${HIGH_ONLY}:max`]);
+	test("Ctrl+P through --models opus,sonnet:low,gpt-5.5 keeps xhigh for both bare entries", async () => {
+		const { session } = await launch(["--models", "opus,sonnet:low,gpt-5.5"]);
+		session.pickThinkingLevel(Effort.XHigh);
+		const opus = modelKey(session.model);
+		expect(opus).toContain("opus");
+		expect(session.configuredThinkingLevel()).toBe(Effort.XHigh);
 		await session.cycleModel();
-		expect(levels(session)).toEqual([HIGH_ONLY, Effort.High]);
-
+		expect(modelKey(session.model)).toContain("sonnet");
+		expect(session.configuredThinkingLevel()).toBe(Effort.Low);
 		await session.cycleModel();
-		expect(levels(session)).toEqual([OPUS, Effort.Max]);
+		expect(levels(session)).toEqual(["openai/gpt-5.5", Effort.XHigh]);
+		await session.cycleModel();
+		expect(levels(session)).toEqual([opus, Effort.XHigh]);
 	});
 
 	test("the RPC picker lists a quick role at its level as written", async () => {

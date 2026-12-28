@@ -38,6 +38,15 @@ async function finalLevel(commands: RpcCommand[], task?: string): Promise<unknow
 	}
 }
 
+it("returns to the effort picked over RPC after a quick role with its own level", async () => {
+	const level = await finalLevel([
+		{ type: "set_thinking_level", level: Effort.XHigh },
+		{ type: "set_model", provider: "openai", modelId: "gpt-5.6", role: "smol", thinkingLevel: Effort.Low },
+		{ type: "set_model", provider: "anthropic", modelId: "claude-opus-5-6" },
+	]);
+	expect(level).toBe(Effort.XHigh);
+}, 30_000);
+
 it.each([
 	{ level: "a quick role's own", role: "slow", thinkingLevel: Effort.Max, runs: "low" },
 	{ level: "a chosen", role: undefined, thinkingLevel: Effort.High, runs: "high" },

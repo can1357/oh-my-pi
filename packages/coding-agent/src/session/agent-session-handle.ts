@@ -331,6 +331,8 @@ export function hasOpenRun(session: Pick<AgentSessionHandle, "isStreaming" | "ru
 export interface TemporaryModelOptions {
 	ephemeral?: boolean;
 	speed?: ModelSpeed;
+	/** The level comes from the chosen role, not a user pick or a captured selection. */
+	fromRole?: boolean;
 	/**
 	 * For a level the user did not pick (a captured selection, the plan role's): what later switches without a level
 	 * start from. `chillax` keeps capping such a level.

@@ -607,7 +607,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				await runtime.session.setModel(match);
 				if (thinkingLevel !== undefined) {
 					if (levelChosen) runtime.session.pickThinkingLevel(thinkingLevel);
-					else runtime.session.restoreThinkingLevel(thinkingLevel);
+					else runtime.session.applyRoleThinkingLevel(thinkingLevel);
 				}
 				if (speed) runtime.session.setModelSpeed(speed);
 				return `Model set to ${match.provider}/${match.id}.`;
@@ -649,7 +649,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (speedError) return usage(speedError, runtime);
 			return changeModel(runtime, "Failed to switch model", async () => {
 				await runtime.session.setModelTemporary(model, thinkingLevel, {
-					requestedThinkingLevel: levelChosen ? undefined : thinkingLevel,
+					fromRole: !levelChosen,
 				});
 				if (speed) runtime.session.setModelSpeed(speed);
 				return `Session-only model: ${formatModelString(model)}.`;

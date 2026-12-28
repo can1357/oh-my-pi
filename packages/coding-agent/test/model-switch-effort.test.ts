@@ -163,6 +163,15 @@ describe("effort carried across model switches", () => {
 	const kind = (change: { patterns: string[]; thinkingLevel?: Effort; defaultThinkingLevel?: Effort }) => {
 		return (session: AgentSession) => session.applyAgentModelChange({ kind: "task", ...change });
 	};
+	it.each(["/model @smol", "/switch @smol"])("keeps the user request after ACP %s", async command => {
+		const { session, settings } = h.fallback({ model: OPUS, roles: { default: OPUS, smol: `${HIGH_ONLY}:low` } });
+		session.pickThinkingLevel(Effort.XHigh);
+		await slash(command, false).run(session, settings);
+		expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+		await session.setModel(bundled(OPUS));
+		expect(session.configuredThinkingLevel()).toBe(Effort.XHigh);
+	});
+
 	const levelMoves: LevelMove[] = [
 		{ name: "cycling to a role", pick: false, run: session => session.cycleRoleModels(["default", "smol"]) },
 		{ name: "cycling to a scope entry", pick: false, run: session => session.cycleModel() },
