@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Closing the side panel while a chat works no longer leaves its tabs saying “omp is working” after the chat finished, which also kept the extension from updating itself
+- Closing the side panel while a chat works no longer leaves its tabs saying “omp is working” after the chat finished, which also kept the extension from updating itself ([#24712](https://github.com/can1357/oh-my-pi/pull/24712) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.13] - 2026-12-24
 
