@@ -840,6 +840,31 @@ function compareNewestFirst(a: SessionInfo, b: SessionInfo): number {
 }
 
 /**
+ * The sessions in `stated` (newest first) in the order a full listing gives them, read as the caller iterates, so a
+ * caller that stops early leaves the older files unread. Files last written in the same millisecond are read
+ * together, because their headers decide their order. Each read takes as many files as were already read, up to one
+ * worker pool: a caller that wants one session reads few, and one that skips many still reads in parallel. Status is
+ * on: answered-ness comes from the tail lifecycle, not the 4 KB prefix.
+ */
+async function* sessionsNewestFirst(
+	stated: readonly StatedSessionFile[],
+	storage: SessionStorage,
+): AsyncGenerator<SessionInfo> {
+	for (let start = 0; start < stated.length;) {
+		let end = Math.min(stated.length, start + Math.min(SESSION_LIST_MAX_WORKERS, Math.max(1, start)));
+		while (end < stated.length && stated[end].stat.mtime.getTime() === stated[end - 1].stat.mtime.getTime()) end++;
+		const sessions = await mapSessionFiles(
+			stated,
+			({ file, stat }) => scanSessionFile(file, storage, true, stat),
+			start,
+			end,
+		);
+		yield* sessions.filter(session => session !== undefined).sort(compareNewestFirst);
+		start = end;
+	}
+}
+
+/**
  * Promote orphaned `<basename>.jsonl.<snowflake>.bak` backups created by the
  * EPERM-rewrite path back to their primary path when the primary is missing.
  * This runs once per session-dir scan, before the main `*.jsonl` glob, so a
@@ -1951,6 +1976,71 @@ export function listStatedSessionFiles(where: {
 	const storage = new FileSessionStorage();
 	if (where.sessionDir) return newestSessionFiles(where.sessionDir, "*.jsonl", storage);
 	return newestSessionFiles(where.sessionsRoot ?? getSessionsDir(), "*/*.jsonl", storage);
+}
+
+/**
+ * The newest `limit` of the sessions {@link listAllSessions} lists, reading only as many files as that takes. `total`
+ * is the whole listing's length when it is shorter than `limit`, and otherwise the number of session files, which are not all
+ * read and so may include foreign or unreadable ones.
+ */
+export async function listNewestSessions(limit: number): Promise<{ sessions: SessionInfo[]; total: number }> {
+	const files = await listStatedSessionFiles({});
+	const sessions: SessionInfo[] = [];
+	for await (const session of sessionsNewestFirst(files, new FileSessionStorage())) {
+		if (isForeignSession(session)) continue;
+		sessions.push(session);
+		if (sessions.length >= limit) return { sessions, total: files.length };
+	}
+	return { sessions, total: sessions.length };
+}
+
+/** A working directory and its sessions, as {@link listProjectActivity} reports them. */
+export interface ProjectActivity {
+	cwd: string;
+	/** Session files in the project's directories. */
+	sessionCount: number;
+	/** Last write to the newest session, epoch milliseconds. */
+	lastActivityAt: number;
+	/** The newest session's title, `""` without one. */
+	lastTitle: string;
+}
+
+/**
+ * Every project the terminal has a session in, latest activity first. Unlike {@link listRecentProjects} it keeps
+ * projects with only empty sessions and adds up directories of one cwd. It reads one session for each project
+ * directory, the newest that names a cwd, and counts the other files unread, so `sessionCount` and `totalSessions`
+ * may include foreign or unreadable ones.
+ */
+export async function listProjectActivity(): Promise<{ projects: ProjectActivity[]; totalSessions: number }> {
+	const storage = new FileSessionStorage();
+	const files = await listStatedSessionFiles({});
+	const directories = [...Map.groupBy(files, ({ file }) => path.dirname(file)).values()];
+	const newest = await mapSessionFiles(directories, async stated => {
+		for await (const session of sessionsNewestFirst(stated, storage)) {
+			if (session.cwd && !isForeignSession(session)) return session;
+		}
+		return undefined;
+	});
+	const projects = new Map<string, ProjectActivity>();
+	for (const [index, session] of newest.entries()) {
+		if (!session) continue;
+		const project = projects.get(session.cwd) ?? {
+			cwd: session.cwd,
+			sessionCount: 0,
+			lastActivityAt: Number.NEGATIVE_INFINITY,
+			lastTitle: "",
+		};
+		project.sessionCount += directories[index].length;
+		if (session.modified.getTime() > project.lastActivityAt) {
+			project.lastActivityAt = session.modified.getTime();
+			project.lastTitle = session.title ?? "";
+		}
+		projects.set(session.cwd, project);
+	}
+	return {
+		projects: [...projects.values()].sort((a, b) => b.lastActivityAt - a.lastActivityAt),
+		totalSessions: files.length,
+	};
 }
 
 /** Whether `info`'s activity, from creation (else last write) to last write, overlaps `window`. */

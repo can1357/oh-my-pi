@@ -743,6 +743,7 @@ Discovery helpers live in `session-listing.ts`; `SessionManager` exposes project
 - `listSessions(sessionDir, storage)` / `SessionManager.list(...)` -> project scope with lifecycle status
 - `listSessionsReadOnly(...)` -> same metadata without backup recovery
 - `listAllSessions(storage)` / `SessionManager.listAll()` -> project buckets under the managed sessions root, not arbitrary custom directories
+- `listNewestSessions(limit)` / `listProjectActivity()` -> ACP `_omp/sessions/listAll` and `_omp/projects/list`: every session file is statted, but only the listed sessions, or one session of each project directory, are read, so counts past those are counts of files
 - `SessionManager.listForPicker(...)` / `listAllForPicker()` -> pinned-first lists with untitled, prompt-less zero-turn stubs removed; pinned stubs remain selectable
 - `resolveResumableSession(...)` -> local lookup then optional global fallback
 

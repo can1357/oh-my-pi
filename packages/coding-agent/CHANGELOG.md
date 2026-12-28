@@ -18,6 +18,7 @@
 - Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
 - `/copy` no longer lists hidden context messages, so pressing `Enter` right after resuming a session copies the last reply
 - `/copy` and `/annotate session` now navigate like `/rewind`: `←`/`→` jump between user turns and `f` filters turns by words. Browse a turn's blocks with `Tab` instead of `→`
+- ACP `_omp/sessions/listAll` and `_omp/projects/list` no longer read every saved session to list the newest ones or the projects. The project counts, and the total once the limit is reached, now count session files ([#24776](https://github.com/can1357/oh-my-pi/pull/24776) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 

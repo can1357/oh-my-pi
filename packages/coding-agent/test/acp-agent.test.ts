@@ -49,10 +49,11 @@ import {
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
-import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, getSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type {
 	AgentSideConnection,
 	ClientCapabilities,
@@ -4214,4 +4215,76 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			database.close();
 		}
 	}, 20_000);
+});
+
+describe("ACP lists of every project's sessions", () => {
+	const START = Date.UTC(2026, 0, 1);
+
+	/** A saved session of `cwd` in the project directory `bucket`, last written `minute` minutes after {@link START}. */
+	async function save(bucket: string, cwd: string, minute: number, origin?: "chrome"): Promise<string> {
+		const id = Bun.randomUUIDv7();
+		const writtenAt = new Date(START + minute * 60_000);
+		const timestamp = writtenAt.toISOString();
+		const file = path.join(getSessionsDir(), bucket, `${timestamp.replace(/[:.]/g, "-")}_${id}.jsonl`);
+		const lines = [
+			{ type: "session", version: 3, id, timestamp, cwd, title: `minute ${minute}`, origin },
+			{ type: "message", id: "00000001", parentId: null, timestamp, message: userMessage("hi") },
+		];
+		await Bun.write(file, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
+		await fs.promises.utimes(file, writtenAt, writtenAt);
+		return id;
+	}
+
+	/** 121 sessions of two projects, and one a browser side panel started; `ids` oldest first, `read` the files read. */
+	async function openStore(): Promise<{ agent: AcpAgent; ids: string[]; read: Set<string> }> {
+		const { agent } = await createHarness();
+		const ids = [await save("-work-a-", "/work/a", -1)];
+		for (let minute = 0; minute < 120; minute += 2) {
+			ids.push(await save("--work-a--", "/work/a", minute));
+			ids.push(await save("--work-b--", "/work/b", minute + 1));
+		}
+		await save("--work-b--", "/work/b", 200, "chrome");
+		const read = new Set<string>();
+		const readTextSlices = FileSessionStorage.prototype.readTextSlices;
+		spyOn(FileSessionStorage.prototype, "readTextSlices").mockImplementation(function (
+			this: FileSessionStorage,
+			file,
+			prefixBytes,
+			suffixBytes,
+		) {
+			read.add(file);
+			return readTextSlices.call(this, file, prefixBytes, suffixBytes);
+		});
+		return { agent, ids, read };
+	}
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("_omp/projects/list reads one session of each project directory", async () => {
+		const { agent, read } = await openStore();
+		const answer = await agent.extMethod("_omp/projects/list", {});
+		// The side panel's session is read too: it is the newest file of its directory, and not the terminal's.
+		expect(read.size).toBe(4);
+		expect(answer).toEqual({
+			projects: [
+				{ cwd: "/work/b", sessionCount: 61, lastActivityAt: START + 119 * 60_000, lastTitle: "minute 119" },
+				{ cwd: "/work/a", sessionCount: 61, lastActivityAt: START + 118 * 60_000, lastTitle: "minute 118" },
+			],
+			totalSessions: 122,
+		});
+	});
+
+	it("_omp/sessions/listAll reads as far as its limit", async () => {
+		const { agent, ids, read } = await openStore();
+		const newest = ids.slice(-5).reverse();
+		const page = await agent.extMethod("_omp/sessions/listAll", { limit: 5 });
+		expect(read.size).toBeLessThanOrEqual(16);
+		expect(page.sessions).toMatchObject(newest.map(sessionId => ({ sessionId })));
+		expect(page.total).toBe(122);
+
+		// A page that holds every session counts them exactly, without the side panel's.
+		expect(await agent.extMethod("_omp/sessions/listAll", {})).toMatchObject({ total: ids.length });
+	});
 });
