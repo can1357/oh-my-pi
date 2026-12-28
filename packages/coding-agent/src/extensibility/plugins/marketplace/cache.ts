@@ -151,20 +151,22 @@ function stagingPrefix(logicalPath: string): string {
 	return path.join(path.dirname(logicalPath), `.stage-${path.basename(logicalPath)}-`);
 }
 
+/** The suffix of a staging lease's lock file on Unix; Windows names a mutex instead and leaves no file. */
+const LEASE_FILE_SUFFIX = ".lock";
+
 /**
  * Release a staging directory's lease and remove its lock file. Nothing names the directory any more:
  * it was published, removed, or never created.
  */
 async function releaseStagingLease(stagingPath: string, lease: FileLockHandle): Promise<void> {
 	lease.release();
-	// The lease's lock file on Unix (`<path>.lock`); Windows names a mutex instead and leaves no file.
-	await fs.rm(`${stagingPath}.lock`, { force: true });
+	await fs.rm(`${stagingPath}${LEASE_FILE_SUFFIX}`, { force: true });
 }
 
 /**
- * Remove each staging directory of `logicalPath`'s key that no install still prepares. An install takes
- * its directory's lease before it creates the directory and keeps it until it publishes or removes it,
- * so a directory whose lease is free belongs to an install that stopped.
+ * Remove each staging directory and lease file of `logicalPath`'s key that no install still holds. An
+ * install takes its directory's lease before it creates the directory and keeps it until it publishes or
+ * removes it, so a directory or lease file whose lease is free belongs to an install that stopped.
  */
 export async function removeAbandonedStagingCopies(logicalPath: string): Promise<void> {
 	const prefix = stagingPrefix(logicalPath);
@@ -176,10 +178,19 @@ export async function removeAbandonedStagingCopies(logicalPath: string): Promise
 		if (isEnoent(error)) return;
 		throw error;
 	}
+	// An install that stopped after it published, or before it created its directory, leaves only the lease file.
+	const stagingPaths = new Set<string>();
 	for (const entry of entries) {
-		const stagingPath = path.join(cacheDir, entry.name);
-		if (!entry.isDirectory() || !stagingPath.startsWith(prefix)) continue;
-		if (!STAGING_GENERATION_RE.test(stagingPath.slice(prefix.length))) continue;
+		const entryPath = path.join(cacheDir, entry.name);
+		let stagingPath: string | undefined;
+		if (entry.isDirectory()) stagingPath = entryPath;
+		else if (entry.isFile() && entryPath.endsWith(LEASE_FILE_SUFFIX)) {
+			stagingPath = entryPath.slice(0, -LEASE_FILE_SUFFIX.length);
+		}
+		if (!stagingPath?.startsWith(prefix)) continue;
+		if (STAGING_GENERATION_RE.test(stagingPath.slice(prefix.length))) stagingPaths.add(stagingPath);
+	}
+	for (const stagingPath of stagingPaths) {
 		const lease = tryAcquireFileLock(stagingPath);
 		if (!lease) continue;
 		try {

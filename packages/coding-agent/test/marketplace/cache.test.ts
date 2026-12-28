@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -6,6 +6,7 @@ import * as path from "node:path";
 import {
 	getCachedPluginPath,
 	isValidVersionForCache,
+	removeAbandonedStagingCopies,
 	stagePluginCache,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
@@ -69,4 +70,46 @@ describe("stagePluginCache", () => {
 		expect(await Bun.file(path.join(third, "plugin.json")).text()).toBe("third");
 		expect(await Bun.file(path.join(third, "stale.txt")).exists()).toBe(false);
 	});
+
+	// Only Unix leases leave a file in the cache; a Windows lease is a named mutex.
+	it.skipIf(process.platform === "win32")(
+		"removes the lease file a stopped install left and keeps the one a live install holds",
+		async () => {
+			const source = path.join(tmpDir, "sources", "p");
+			await fsp.mkdir(source, { recursive: true });
+			await fsp.writeFile(path.join(source, "plugin.json"), "{}");
+			// This install stops after it publishes: it removes nothing more from the cache.
+			const rm = fsp.rm;
+			const stop = spyOn(fsp, "rm").mockImplementation(async (target, options) => {
+				if (typeof target === "string" && path.dirname(target) === cacheDir) return;
+				await rm(target, options);
+			});
+			let stopped: string;
+			try {
+				stopped = await publish(source);
+			} finally {
+				stop.mockRestore();
+			}
+
+			const live = await stagePluginCache(source, cacheDir, "HexRaysSA", "p", "1.0.0");
+			let published: string[] = [];
+			const unpublished = async () => (await fsp.readdir(cacheDir)).filter(entry => !published.includes(entry));
+			let beforeCleanup: string[];
+			let afterCleanup: string[];
+			try {
+				published = [stopped, await live.publish()].map(copy => path.basename(copy));
+				beforeCleanup = await unpublished();
+				await removeAbandonedStagingCopies(live.logicalPath);
+				afterCleanup = await unpublished();
+			} finally {
+				await live[Symbol.asyncDispose]();
+			}
+			// The entry the cleanup keeps is the live install's: it goes when that install ends.
+			expect({
+				beforeCleanup: beforeCleanup.length,
+				afterCleanup: afterCleanup.length,
+				afterLiveInstall: await unpublished(),
+			}).toEqual({ beforeCleanup: 2, afterCleanup: 1, afterLiveInstall: [] });
+		},
+	);
 });
