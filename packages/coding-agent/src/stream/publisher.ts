@@ -27,6 +27,8 @@ export interface StreamPublisherOptions {
 
 export interface LazyStreamPublisherOptions extends Omit<StreamPublisherOptions, "redactor"> {
 	loadRedactor: () => Promise<StreamRedactor>;
+	/** Once aborted, the connection closes and nothing is observed or reported. */
+	signal?: AbortSignal;
 }
 
 interface OpenedStreamSocket {
@@ -184,6 +186,10 @@ export class StreamPublisher {
 			redactor = await options.loadRedactor();
 		} catch (error) {
 			logger.debug("stream: could not initialize row redaction", { error: String(error) });
+			opened.conn.destroy();
+			return null;
+		}
+		if (options.signal?.aborted) {
 			opened.conn.destroy();
 			return null;
 		}

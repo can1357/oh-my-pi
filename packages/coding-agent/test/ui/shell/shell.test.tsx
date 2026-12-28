@@ -7,6 +7,9 @@ import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { findNode } from "@oh-my-pi/pi-coding-agent/ui/node-tree";
 import { Overlays, Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+// A Shell's first terminal start loads the terminal styles (about 175 modules) before its first frame. Loaded here,
+// with the file, that cold load stays out of the 5 s timeout of the first test that starts a real terminal.
+import "@oh-my-pi/pi-coding-agent/ui/styles/index";
 
 /** The node Tern receives for a single-node block. */
 const content = (block: TranscriptBlock): UiNode => block.native()[0]!;
@@ -313,6 +316,36 @@ describe("Shell", () => {
 		};
 		return { driver, flush };
 	}
+
+	it.each(["hands its host back", "fails"] as const)(
+		"starts the next host only once a start that stop() cancelled %s",
+		async outcome => {
+			const cancelled = Promise.withResolvers<Host>();
+			const handedBack = Promise.withResolvers<void>();
+			const startHost = vi.spyOn(tui, "startHost").mockReturnValueOnce(cancelled.promise);
+			const shell = new Shell();
+			const first = shell.start({ theme: currentTheme, native: false });
+			const stopping = shell.stop();
+			const second = shell.start({ theme: currentTheme, native: false, driver: heldTerminal().driver });
+			await flushMicrotasks();
+			expect(startHost).toHaveBeenCalledTimes(1);
+
+			if (outcome === "fails") {
+				cancelled.reject(new Error("no terminal"));
+				await expect(first).rejects.toThrow("no terminal");
+			} else {
+				cancelled.resolve({ stop: () => handedBack.promise } as unknown as Host);
+				await flushMicrotasks();
+				expect(startHost).toHaveBeenCalledTimes(1);
+				handedBack.resolve();
+				await first;
+			}
+			await Promise.all([stopping, second]);
+			expect(startHost).toHaveBeenCalledTimes(2);
+			expect(shell.host).toBeDefined();
+			await shell.stop();
+		},
+	);
 
 	it("a stop issued while a start waits on the previous hand-back stops the new host", async () => {
 		const { driver, flush } = heldTerminal();

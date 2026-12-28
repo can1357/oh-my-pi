@@ -159,6 +159,8 @@ export interface AppFrameStartOptions {
 	readonly driver?: TerminalDriverOptions;
 	/** Render natively when the terminal speaks TSP (default true; headless renders pass false). */
 	readonly native?: boolean;
+	/** Cancels the start ({@link ShellStartOptions}). */
+	readonly signal?: AbortSignal;
 }
 
 /** See the module docs. */
@@ -323,6 +325,7 @@ export class AppFrame {
 			...(options.clearHistory && this.screen.peek() === "inline" ? { clear: true } : {}),
 			// Tern shows a woken pane's frozen transcript until the resumed one is drawn (main.ts releases it).
 			...(takeHibernationWake() ? { holdFirstFrame: true } : {}),
+			...(options.signal ? { signal: options.signal } : {}),
 		});
 		// Tern draws omp's icons with its own Nerd Font: a native surface uses those symbols whatever the
 		// setting (startup re-applying it must not undo that), and a fallback to rows hands the setting back.

@@ -569,6 +569,8 @@ export class EventController {
 	/** Whether a chained run is currently in flight (awaiting its own awaits). */
 	#dispatchInFlight = false;
 	#dispatchGeneration = 0;
+	/** From {@link dispose} until the mode starts again. */
+	#stopped = false;
 	/** The reply view a sent request holds until its assistant `message_start` adopts it (see #presentPendingReply). */
 	#pendingReply: AssistantView | undefined;
 	#unwatchRequests: (() => void) | undefined;
@@ -724,6 +726,7 @@ export class EventController {
 	}
 
 	dispose(): void {
+		this.#stopped = true;
 		this.#unwatchRequests?.();
 		this.#unwatchRequests = undefined;
 		this.#detachToolApprovalPreviewWaiter?.();
@@ -1266,6 +1269,7 @@ export class EventController {
 	}
 
 	subscribeToAgent(): void {
+		this.#stopped = false;
 		// Serialize non-update dispatch behind any in-flight handler run:
 		// AgentSession.#emit fires listeners fire-and-forget (it does not await
 		// listener promises), so without this a rapid stream tail
@@ -1882,7 +1886,10 @@ export class EventController {
 
 	async handleEvent(event: AgentSessionEvent): Promise<void> {
 		if (!this.ctx.isInitialized) {
+			// An event still queued when the mode stops must not start it again, nor run on the start that the stop ended.
+			if (this.#stopped) return;
 			await this.ctx.init();
+			if (this.#stopped) return;
 		}
 
 		const run = this.#handlers[event.type] as (e: AgentSessionEvent) => Promise<void>;

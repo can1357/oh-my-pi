@@ -736,6 +736,7 @@ async function runInteractiveMode(
 	startupRestore?: () => Promise<RestoreOutcome>,
 	modelFallbackMessage?: string,
 	initialAudios?: AudioContent[],
+	onInteractiveModeCreated?: (mode: InteractiveMode) => void,
 ): Promise<void> {
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
@@ -755,6 +756,7 @@ async function runInteractiveMode(
 			startupLease?.frame,
 			subagentEventBus,
 		);
+		onInteractiveModeCreated?.(mode);
 		startupLease?.adopt();
 	} catch (error) {
 		startupLease?.dispose();
@@ -828,6 +830,11 @@ async function runInteractiveMode(
 					(startupGoal !== undefined || initialMessage !== undefined || initialMessages.length > 0),
 			}),
 		);
+		if (!mode.isInitialized) {
+			// `stop()` ended the startup, so there is no failure to report. Init may have opened the room already.
+			await mode.collabController.shutdown("startup stopped");
+			return;
+		}
 
 		if (setupWizard && playStartupSplash) await setupWizard.runStartupSplash(mode);
 		if (setupWizard && setupScenes.length > 0) {
@@ -1796,6 +1803,8 @@ export interface RunRootCommandDependencies {
 	createForeignSessionStore?: (source: ForeignSessionSource) => ForeignSessionStore;
 	settings?: Settings;
 	forceSetupWizard?: boolean;
+	/** Test seam: receives the mode once constructed, so that a test can stop it before setup or init suspends. */
+	onInteractiveModeCreated?: (mode: InteractiveMode) => void;
 }
 
 /**
@@ -2753,6 +2762,7 @@ export async function runRootCommand(
 						: undefined,
 					modelFallbackMessage,
 					initialAudios,
+					deps.onInteractiveModeCreated,
 				);
 			} finally {
 				startupLease?.dispose();

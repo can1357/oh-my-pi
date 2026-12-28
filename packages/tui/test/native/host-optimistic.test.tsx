@@ -12,6 +12,7 @@ import {
 	type Host,
 	type HostOptions,
 	nativeRendering,
+	nativeTspConnection,
 	type Surface,
 	signal,
 	startHost,
@@ -55,14 +56,15 @@ async function launch(
 	stdin: Stdin,
 	options: { env?: Record<string, string>; probeTimeoutMs?: number; write?: (data: string) => void } & Pick<
 		HostOptions,
-		"screen"
+		"screen" | "signal"
 	> = {},
 	beforeReady?: () => void,
 ): Promise<Host> {
-	const { env = {}, probeTimeoutMs = 1, write = () => {}, screen } = options;
+	const { env = {}, probeTimeoutMs = 1, write = () => {}, screen, signal } = options;
 	const starting = startHost({
 		surface,
 		...(screen ? { screen } : {}),
+		...(signal ? { signal } : {}),
 		theme: () => loadThemeSync("dark"),
 		driver: {
 			env,
@@ -206,6 +208,41 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		const h = await start(env);
 		expect(h.host.native).toBe(false);
 		expect(h.sent("o")).toBe(0);
+	});
+
+	it("publishes nothing for a start cancelled while its handshake was pending", async () => {
+		const stdin = new Stdin();
+		const surface = createSurface(() => ({ main: <text>stale</text> }));
+		const cancelled = new AbortController();
+		const written: string[] = [];
+		let answering = false;
+		const starting = launch(
+			surface,
+			stdin,
+			{
+				env: TERN,
+				probeTimeoutMs: 5_000,
+				signal: cancelled.signal,
+				// Once released, the terminal answers each later probe: handing the terminal back waits on one.
+				write: data => {
+					written.push(data);
+					if (answering && data.includes("\x1b[c")) queueMicrotask(() => stdin.emit("data", Buffer.from(DA1)));
+				},
+			},
+			() => cancelled.abort(),
+		);
+		const h = await start(TERN);
+		h.feed(HELLO_REPLY + DA1.repeat(3));
+		const connection = nativeTspConnection();
+		expect([h.host.native, connection === undefined]).toEqual([true, false]);
+		answering = true;
+		stdin.emit("data", Buffer.from(HELLO_REPLY + DA1.repeat(3)));
+		await expect(starting).rejects.toThrow("terminal stopped during startup");
+		surface.dispose();
+		expect(written.join("")).not.toContain("\x1b_tsp;o;");
+		expect(written.join("")).not.toContain("stale");
+		expect(stdin.isRaw).toBe(false);
+		expect([nativeRendering(), nativeTspConnection() === connection]).toEqual([true, true]);
 	});
 });
 
