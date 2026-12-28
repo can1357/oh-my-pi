@@ -18,12 +18,6 @@ export interface FuzzyFilterResult<T> {
 	score: number;
 }
 
-interface CharacterMatch {
-	matches: boolean;
-	score: number;
-	span: number;
-}
-
 interface SearchWord {
 	text: string;
 	index: number;
@@ -36,6 +30,7 @@ interface SearchIndex {
 	/** Start offsets of each word within `compact` (cumulative word lengths). */
 	compactWordStarts: Set<number>;
 	words: SearchWord[];
+	maxWordLength: number;
 }
 
 const ALPHANUMERIC_SWAP_PENALTY = 5;
@@ -60,8 +55,7 @@ function normalizeForSearch(value: string): string {
 		.replace(/([a-z0-9])([A-Z])/g, "$1 $2")
 		.toLowerCase()
 		.replace(/[^\p{Letter}\p{Mark}\p{Number}]+/gu, " ")
-		.trim()
-		.replace(/\s+/g, " ");
+		.trim();
 }
 
 // Module-level memo of the per-text search index. `buildSearchIndex` is a pure
@@ -113,7 +107,7 @@ function buildSearchIndex(text: string, admit = true): SearchIndex {
 function buildUncachedSearchIndex(text: string): SearchIndex {
 	const normalized = normalizeForSearch(text);
 	if (normalized.length === 0) {
-		return { normalized, compact: "", compactWordStarts: new Set(), words: [] };
+		return { normalized, compact: "", compactWordStarts: new Set(), words: [], maxWordLength: 0 };
 	}
 
 	const words: SearchWord[] = [];
@@ -121,26 +115,22 @@ function buildUncachedSearchIndex(text: string): SearchIndex {
 	let index = 0;
 	let compactIndex = 0;
 	let ordinal = 0;
+	let maxWordLength = 0;
 	for (const word of normalized.split(" ")) {
 		words.push({ text: word, index, ordinal });
+		maxWordLength = Math.max(maxWordLength, word.length);
 		compactWordStarts.add(compactIndex);
 		index += word.length + 1;
 		compactIndex += word.length;
 		ordinal++;
 	}
 
-	return { normalized, compact: normalized.replaceAll(" ", ""), compactWordStarts, words };
+	return { normalized, compact: normalized.replaceAll(" ", ""), compactWordStarts, words, maxWordLength };
 }
 
-function scoreCharacters(queryLower: string, textLower: string): CharacterMatch {
-	if (queryLower.length === 0) {
-		return { matches: true, score: 0, span: 0 };
-	}
-
-	if (queryLower.length > textLower.length) {
-		return { matches: false, score: 0, span: 0 };
-	}
-
+// Inside the scoring loop Infinity means no match. Keep scores numeric until
+// the public boundary instead of allocating a result object for each word.
+function scoreCharacters(queryLower: string, textLower: string): number {
 	let queryIndex = 0;
 	let score = 0;
 	let firstMatchIndex = -1;
@@ -148,7 +138,7 @@ function scoreCharacters(queryLower: string, textLower: string): CharacterMatch 
 	let consecutiveMatches = 0;
 
 	for (let i = 0; i < textLower.length && queryIndex < queryLower.length; i++) {
-		if (textLower[i] === queryLower[queryIndex]) {
+		if (textLower.charCodeAt(i) === queryLower.charCodeAt(queryIndex)) {
 			if (firstMatchIndex < 0) firstMatchIndex = i;
 
 			if (lastMatchIndex === i - 1) {
@@ -167,26 +157,25 @@ function scoreCharacters(queryLower: string, textLower: string): CharacterMatch 
 		}
 	}
 
-	if (queryIndex < queryLower.length) {
-		return { matches: false, score: 0, span: 0 };
-	}
-
-	return { matches: true, score, span: lastMatchIndex - firstMatchIndex + 1 };
+	if (queryIndex < queryLower.length) return Infinity;
+	const maxSpan = Math.max(queryLower.length + 2, Math.ceil(queryLower.length * 1.8));
+	return lastMatchIndex - firstMatchIndex + 1 > maxSpan ? Infinity : score;
 }
 
 function buildAlphanumericSwapQueries(queryLower: string): string[] {
-	const variants = new Set<string>();
+	// Each swap changes a distinct pair of positions, so variants are unique.
+	const variants: string[] = [];
 	for (let i = 0; i < queryLower.length - 1; i++) {
 		const current = queryLower[i];
 		const next = queryLower[i + 1];
 		const isAlphaNumSwap =
-			(current && /[a-z]/.test(current) && next && /\d/.test(next)) ||
-			(current && /\d/.test(current) && next && /[a-z]/.test(next));
+			(current && /\d/.test(current) && next && /[a-z]/.test(next)) ||
+			(next && /\d/.test(next) && current && /[a-z]/.test(current));
 		if (!isAlphaNumSwap) continue;
 		const swapped = queryLower.slice(0, i) + next + current + queryLower.slice(i + 2);
-		variants.add(swapped);
+		variants.push(swapped);
 	}
-	return [...variants];
+	return variants;
 }
 
 function withPosition(score: number, index: number): number {
@@ -247,35 +236,24 @@ function findCompactWordStart(index: SearchIndex, needle: string): number {
 	return -1;
 }
 
-function scoreTokenAgainstWord(token: string, word: SearchWord): FuzzyMatch | null {
-	if (word.text === token) {
-		return { matches: true, score: withPosition(-200, word.index) };
+function scoreTokenAgainstWord(token: string, word: SearchWord): number {
+	const text = word.text;
+	if (token.length > text.length) {
+		return token.length - text.length <= 2 && token.startsWith(text)
+			? withPosition(-150 + token.length - text.length, word.index)
+			: Infinity;
 	}
+	if (text.length === token.length) return text === token ? withPosition(-200, word.index) : Infinity;
 
-	if (word.text.startsWith(token)) {
-		return { matches: true, score: withPosition(-170 + (word.text.length - token.length) * 0.5, word.index) };
-	}
-
-	if (token.startsWith(word.text) && token.length - word.text.length <= 2) {
-		return { matches: true, score: withPosition(-150 + token.length - word.text.length, word.index) };
-	}
-
-	const substringIndex = word.text.indexOf(token);
-	if (substringIndex >= 0) {
-		return { matches: true, score: withPosition(-20 + substringIndex, word.index) };
-	}
-
-	const characterMatch = scoreCharacters(token, word.text);
-	if (!characterMatch.matches) return null;
-
-	const maxSpan = Math.max(token.length + 2, Math.ceil(token.length * 1.8));
-	if (characterMatch.span > maxSpan) return null;
-
-	return { matches: true, score: withPosition(-40 + characterMatch.score, word.index) };
+	const substringIndex = text.indexOf(token);
+	if (substringIndex === 0) return withPosition(-170 + (text.length - token.length) * 0.5, word.index);
+	if (substringIndex > 0) return withPosition(-20 + substringIndex, word.index);
+	if (token.length === 1) return Infinity;
+	return withPosition(-40 + scoreCharacters(token, text), word.index);
 }
 
-function scoreAcronym(token: string, index: SearchIndex): FuzzyMatch | null {
-	if (token.length < 2 || token.length > 4 || index.words.length === 0) return null;
+function scoreAcronym(token: string, index: SearchIndex): number {
+	if (token.length < 2 || token.length > 4 || index.words.length < token.length) return Infinity;
 
 	let queryIndex = 0;
 	let firstOrdinal = -1;
@@ -293,51 +271,33 @@ function scoreAcronym(token: string, index: SearchIndex): FuzzyMatch | null {
 		if (queryIndex === token.length) break;
 	}
 
-	if (queryIndex < token.length || firstOrdinal < 0 || lastOrdinal < 0) return null;
+	if (queryIndex < token.length) return Infinity;
 
 	const wordSpan = lastOrdinal - firstOrdinal + 1;
-	if (wordSpan > token.length + 2) return null;
+	if (wordSpan > token.length + 2) return Infinity;
 
-	return { matches: true, score: withPosition(-30 + wordSpan * 4 - token.length * 2, firstTextIndex) };
+	return withPosition(-30 + wordSpan * 4 - token.length * 2, firstTextIndex);
 }
 
-function scoreTokenDirect(token: string, index: SearchIndex): FuzzyMatch {
-	if (token.length === 0) return { matches: true, score: 0 };
-
-	let best: FuzzyMatch | null = null;
-	const compactIndex = findCompactWordStart(index, token);
-	if (compactIndex >= 0) {
-		best = { matches: true, score: withPosition(-140, compactIndex) };
-	}
-
+function scoreTokenDirect(token: string, index: SearchIndex, compactIndex: number): number {
+	let best = compactIndex >= 0 ? withPosition(-140, compactIndex) : Infinity;
+	// Longer tokens can only match across compacted words. A word accepts
+	// at most two trailing characters, and acronyms at most four initials.
+	if (token.length > index.maxWordLength + 2 && token.length > 4) return best;
 	for (const word of index.words) {
-		const match = scoreTokenAgainstWord(token, word);
-		if (match && (!best || match.score < best.score)) {
-			best = match;
-		}
+		best = Math.min(best, scoreTokenAgainstWord(token, word));
 	}
-
-	const acronym = scoreAcronym(token, index);
-	if (acronym && (!best || acronym.score < best.score)) {
-		best = acronym;
-	}
-
-	return best ?? { matches: false, score: 0 };
+	return Math.min(best, scoreAcronym(token, index));
 }
 
-function scoreToken(token: string, swapVariants: readonly string[], index: SearchIndex): FuzzyMatch {
-	let best = scoreTokenDirect(token, index);
-	if (best.matches) return best;
+function scoreToken(token: string, swapVariants: readonly string[], index: SearchIndex, compactIndex: number): number {
+	let best = scoreTokenDirect(token, index, compactIndex);
+	if (best !== Infinity) return best;
 
 	for (const variant of swapVariants) {
-		const match = scoreTokenDirect(variant, index);
-		if (!match.matches) continue;
-		const score = match.score + ALPHANUMERIC_SWAP_PENALTY;
-		if (!best.matches || score < best.score) {
-			best = { matches: true, score };
-		}
+		const score = scoreTokenDirect(variant, index, findCompactWordStart(index, variant));
+		best = Math.min(best, score + ALPHANUMERIC_SWAP_PENALTY);
 	}
-
 	return best;
 }
 
@@ -372,6 +332,13 @@ function fuzzyMatchCore(pq: PreparedQuery | null, index: SearchIndex): FuzzyMatc
 		return { matches: false, score: 0 };
 	}
 
+	// Single-token searches use the same compact hit for both bonuses.
+	// Reject misses before searching for the whole phrase.
+	const first = pq.tokens[0]!;
+	const compactIndex = findCompactWordStart(index, first);
+	const firstScore = scoreToken(first, pq.tokenSwaps[0]!, index, compactIndex);
+	if (firstScore === Infinity) return { matches: false, score: 0 };
+
 	let totalScore = 0;
 	const phraseIndex = findWordBoundaryPhrase(index.normalized, pq.normalized);
 	if (phraseIndex >= 0) {
@@ -379,18 +346,18 @@ function fuzzyMatchCore(pq: PreparedQuery | null, index: SearchIndex): FuzzyMatc
 		totalScore += phraseIndex * 0.01;
 	}
 
-	const compactPhraseIndex = findCompactWordStart(index, pq.compact);
+	const compactPhraseIndex = pq.tokens.length === 1 ? compactIndex : findCompactWordStart(index, pq.compact);
 	if (compactPhraseIndex >= 0) {
 		totalScore -= COMPACT_PHRASE_BONUS;
 		totalScore += compactPhraseIndex * 0.01;
 	}
 
-	for (let i = 0; i < pq.tokens.length; i++) {
-		const match = scoreToken(pq.tokens[i]!, pq.tokenSwaps[i]!, index);
-		if (!match.matches) {
-			return { matches: false, score: 0 };
-		}
-		totalScore += match.score;
+	totalScore += firstScore;
+	for (let i = 1; i < pq.tokens.length; i++) {
+		const token = pq.tokens[i]!;
+		const score = scoreToken(token, pq.tokenSwaps[i]!, index, findCompactWordStart(index, token));
+		if (score === Infinity) return { matches: false, score: 0 };
+		totalScore += score;
 	}
 
 	return { matches: true, score: totalScore };
