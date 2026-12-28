@@ -9,6 +9,7 @@
 - Terminals that support OSC 7501 program status, such as Rex, now show what the agent is working on, what a paused run is waiting for, and each running background job or agent separately. When the terminal confirms support, the window title drops its redundant run-state separator and spinner ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
 - In Spotlight experiment sessions, `web_search` now surfaces the most relevant passages from long snippets without making results longer ([#23424](https://github.com/can1357/oh-my-pi/pull/23424) by [@will-bogusz](https://github.com/will-bogusz)).
 - `omp usage`, `/usage`, and the status line now show purchased Codex credits separately from saved resets and indicate when credits are paying for requests or a cap blocks credit use ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
+- After SnapCompact, `grep` and `read` can recover earlier tool arguments and output from `history://current/archive` on the current branch since the last `/clear`. Turn on `compaction.snapcompactReminder` to remind the model of it after each SnapCompact ([#23419](https://github.com/can1357/oh-my-pi/pull/23419) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Changed
 
@@ -18,10 +19,15 @@
 - Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - Streaming assistant replies stay fast in long terminal sessions after earlier turns include links or file references ([#24337](https://github.com/can1357/oh-my-pi/pull/24337) by [@eggpeat](https://github.com/eggpeat)).
 - In terminals that confirm OSC 7501 program status, the terminal title no longer carries the run-state separator or spinner, since the terminal shows that state itself ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
+- Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
+- `/copy` no longer lists hidden context messages, so pressing `Enter` right after resuming a session copies the last reply
+- `/copy` and `/annotate session` now navigate like `/rewind`: `←`/`→` jump between user turns and `f` filters turns by words. Browse a turn's blocks with `Tab` instead of `→`
 
 ### Fixed
 
+- `/review pr://<N>` now reviews that PR in the checkout's repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
@@ -38,6 +44,9 @@
 - Fixed a Linux startup hang caused by an `ldd` wrapper taking over terminal input during the update check ([#24605](https://github.com/can1357/oh-my-pi/issues/24605)).
 - An extension aside can once again start a turn in an idle session after you press Enter to interrupt the agent and send a queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597)).
 - Manual subagent effort changes can exceed `task.capEffortAtParent` and `task.maxEffort` and persist when a subagent is revived. Automatic and agent-initiated changes remain capped, using the child model’s effort aliases. Model selectors, `/effort`, and model mentions now apply and display the actual tier each alias maps to.
+- On Linux and macOS, the browser profiles omp keeps for each project and each `app` browser now hold at most about 100 MB of downloaded pages and 100 MB of compiled scripts; logins and site data are not touched. Windows keeps Chromium's own limits ([#24581](https://github.com/can1357/oh-my-pi/pull/24581) by [@will-bogusz](https://github.com/will-bogusz))
+- Spotlight now keeps the `== a.ts` or `==> a.log <==` line a command printed above each section when shortening `bash` output other than test logs, instead of leaving lines under the previous section's label ([#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz))
+- Returning to a long session within minutes of a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.15] - 2026-12-27
 

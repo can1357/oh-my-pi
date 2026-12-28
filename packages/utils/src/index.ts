@@ -1,5 +1,7 @@
 export { once, untilAborted } from "./abortable";
 export * from "./async";
+export type * from "./bun/types";
+export type { WhichOptions } from "./which";
 export * from "./binary";
 export * from "./bounded-json";
 export * from "./bytes";
