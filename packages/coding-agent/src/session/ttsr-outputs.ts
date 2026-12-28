@@ -486,10 +486,12 @@ export class TtsrToolInspector {
 	 * opens; `followed` and `resolved` as for {@link #openedNames}.
 	 */
 	#normalizePathCandidates(rawPath: string, followed = false, resolved = false): string[] {
-		const spelled = rawPath.trim().replaceAll("\\", "/");
-		if (spelled.length === 0) return [];
-		const candidates = new Set<string>([spelled]);
-		if (spelled.startsWith("./")) candidates.add(spelled.slice(2));
+		const candidates = new Set<string>();
+		for (const reading of this.#readings(rawPath, resolved)) {
+			const spelled = reading.replaceAll("\\", "/");
+			candidates.add(spelled);
+			if (spelled.startsWith("./")) candidates.add(spelled.slice(2));
+		}
 		for (const name of this.#openedNames(rawPath, followed, resolved)) candidates.add(name);
 		return Array.from(candidates);
 	}
@@ -568,11 +570,27 @@ export class TtsrToolInspector {
 				process.platform === "win32" ? path.normalize(stripWindowsExtendedLengthPathPrefix(rawPath)) : rawPath,
 			];
 		}
-		const expanded = this.#absolutePath(rawPath);
-		if (expanded === undefined) return [];
-		if (!this.#gate || !followed) return [expanded];
-		const typed = path.isAbsolute(rawPath) ? rawPath : `${this.#cwd()}/${rawPath}`;
-		return Array.from(new Set([expanded, process.platform === "win32" ? path.normalize(typed) : typed]));
+		const files = new Set<string>();
+		for (const reading of this.#readings(rawPath, resolved)) {
+			const expanded = this.#absolutePath(reading);
+			if (expanded === undefined) continue;
+			files.add(expanded);
+			if (!this.#gate || !followed) continue;
+			const typed = path.isAbsolute(reading) ? reading : `${this.#cwd()}/${reading}`;
+			files.add(process.platform === "win32" ? path.normalize(typed) : typed);
+		}
+		return Array.from(files);
+	}
+
+	/**
+	 * What a tool can take `rawPath` for: some trim it and some open a name with white space around it, or of nothing
+	 * else, as it is, so for a gate both count. `resolved` as for {@link #openedNames}.
+	 */
+	#readings(rawPath: string, resolved: boolean): string[] {
+		if (this.#gate && resolved) return rawPath.length > 0 ? [rawPath] : [];
+		const trimmed = rawPath.trim();
+		const readings = this.#gate && trimmed !== rawPath ? [trimmed, rawPath] : [trimmed];
+		return readings.filter(reading => reading.length > 0);
 	}
 
 	/**
@@ -580,15 +598,13 @@ export class TtsrToolInspector {
 	 * tool may open the path as it is, see {@link spellingsOf}.
 	 */
 	#absolutePath(rawPath: string): string | undefined {
-		const trimmed = rawPath.trim();
-		if (trimmed.length === 0) return undefined;
 		const cwd = this.#cwd();
 		try {
-			if (!this.#gate) return path.normalize(path.isAbsolute(trimmed) ? trimmed : path.resolve(cwd, trimmed));
+			if (!this.#gate) return path.normalize(path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath));
 			// `file://` and `~` expanded, so globs see the path that is written.
-			const resolved = resolveToCwd(trimmed, cwd);
+			const resolved = resolveToCwd(rawPath, cwd);
 			if (process.platform === "win32") return path.normalize(resolved);
-			const expanded = expandPath(trimmed);
+			const expanded = expandPath(rawPath);
 			return path.isAbsolute(expanded) ? resolved : `${cwd}/${expanded}`;
 		} catch {
 			// A path that only holds an internal URL (`file:///a/local://b`) names no file.

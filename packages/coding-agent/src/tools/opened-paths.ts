@@ -119,13 +119,22 @@ function entryNames(entries: readonly string[], session: NamingSession): EntryNa
 	const missing = new Set<string>();
 	const resolved = new Set<string>();
 	const seen = new Set<string>();
-	const pending = [...entries];
+	const pending = new Set<string>();
+	// Some tools open a name with white space or quotes around it without them, or take a `\` for a `/`; others open it
+	// as it is.
+	const queue = (texts: readonly string[]) => {
+		for (const text of texts) {
+			const bare = normalizePathLikeInput(text);
+			pending.add(bare).add(text).add(bare.replaceAll("\\", "/"));
+		}
+	};
+	queue(entries);
 	const addLocal = (name: string) => {
 		names.add(name);
 		local.add(name);
 	};
 	for (const entry of pending) {
-		const spelled = recoverConflictUriPrefix(normalizePathLikeInput(entry)).path;
+		const spelled = recoverConflictUriPrefix(entry).path;
 		const internal = router.canHandle(spelled);
 		// `local:/x` is `local://x`.
 		const target = internal ? router.normalize(spelled) : spelled;
@@ -135,7 +144,7 @@ function entryNames(entries: readonly string[], session: NamingSession): EntryNa
 		const spelledUrl = URL_RE.test(target);
 		const isUrl = internal || (spelledUrl && !FILE_URL_RE.test(target));
 		// `read` decodes the URL before it looks for a list or a selector, so an encoded `;` or `:` separates too.
-		if (!isUrl && spelledUrl) pending.push(expandPath(target));
+		if (!isUrl && spelledUrl) queue([expandPath(target)]);
 		if (!isUrl && existsLiterally(target, cwd)) {
 			addLocal(target);
 			continue;
@@ -160,15 +169,16 @@ function entryNames(entries: readonly string[], session: NamingSession): EntryNa
 		if (!isUrl && file !== target && existsLiterally(file, cwd)) continue;
 		const query = target.indexOf("?");
 		const queried = query > 0 ? target.slice(0, query) : undefined;
-		if (queried !== undefined) pending.push(queried);
+		if (queried !== undefined) queue([queried]);
 		// A `file://` URL has its turn as the path it holds.
 		if (!isUrl && !spelledUrl && ![...readings, queried ?? target].some(name => existsLiterally(name, cwd))) {
 			for (const name of readings) missing.add(name);
 		}
-		pending.push(...splitTopLevelDelimitedPath(target, "semicolon"), ...splitTopLevelSemicolons(target));
+		queue(splitTopLevelDelimitedPath(target, "semicolon"));
+		queue(splitTopLevelSemicolons(target));
 		// The rest of an internal URL or of an existing file's query is its own text, except after a `;`.
 		if (internal || (queried !== undefined && existsLiterally(splitPathAndSel(queried).path, cwd))) continue;
-		for (const separator of LOCAL_LIST_SEPARATORS) pending.push(...splitTopLevelDelimitedPath(target, separator));
+		for (const separator of LOCAL_LIST_SEPARATORS) queue(splitTopLevelDelimitedPath(target, separator));
 	}
 	return { names, local, missing, resolved };
 }
