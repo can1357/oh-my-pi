@@ -986,37 +986,16 @@ describe("spilledArgs", () => {
 	])("reports pairs that JSON repair cuts off after %s", (_name, args, value) => {
 		const result = validated(args);
 		expect(result.value).toEqual(value);
-		expect(result.spilledArgs).toContainEqual(["dryRun", "true"]);
+		expect(result.spilledArgs).toContainEqual(expect.stringContaining("dryRun</arg_key>"));
 	});
 
-	const key = "<arg_key>dryRun</arg_key>";
-	it.each<[string, string, string | undefined]>([
-		["next to a bracketed name", `${spill}\n<arg_key>page[size]</arg_key>\n<arg_value>10`, "true"],
-		["before other text", `${spill}\n</tool_call></tool_call> }`, "true"],
-		["after other text", ` and <b>more</b>, ${key}<arg_value>true</arg_value>`, "true"],
-		["without a closing tag for its name", "\n<arg_key>dryRun\n<arg_value>true</arg_value>", "true"],
-		["without a closing tag for its value", `${key}<arg_value>true`, "true"],
-		["without a value", `${key}\n<arg_key>x</arg_key>`, undefined],
-		["cut short in its closing tag", "\n<arg_key>dryRun</arg_k", undefined],
-		["cut short before its value", `${key}<arg_value>`, undefined],
-		["sent as whitespace", `${key}<arg_value>\n</arg_value>`, ""],
-		["cut short after whitespace", `${key}<arg_value>\n`, undefined],
-		["sent empty", `${key}<arg_value></arg_value>`, ""],
-		["with a value that holds tags", `${key}<arg_value>{"a":"</arg_value>"}</arg_value>`, '{"a":"</arg_value>"}'],
-		["with an array before other text", `${key}<arg_value>[] x</arg_value>`, "[] x"],
-		["in the JSON text of another one", `<arg_key>o</arg_key><arg_value>${JSON.stringify({ a: spill })}`, "true"],
-	])("reports a pair in discarded text %s", (_name, text, value) => {
-		const names = (args: Props) => validated(args).spilledArgs.filter(([name]) => name === "dryRun");
-		expect(names({ list: `["a"]${text}` })).toEqual([["dryRun", value]]);
+	it("reports discarded text as it is, however malformed", () => {
+		const text = "</arg_value>\\n<arg_key>dryRun\n</arg_k";
+		expect(validated({ list: `["a"]${text}` }).spilledArgs).toEqual([text]);
 		// The value of a field that a closed schema drops is discarded as well.
-		expect(names({ list: ["a"], other: text })).toEqual([["dryRun", value]]);
-		expect(names({ list: ["a"], other: [{ deep: text }] })).toEqual([["dryRun", value]]);
-	});
-
-	it("reports every copy and any name in discarded text", () => {
-		const names = ["a b", "filter:status", "edits[0].old", "a b"];
-		const text = names.map((name, at) => `<arg_key>${name}</arg_key><arg_value>${at}</arg_value>`).join("?");
-		expect(validated({ list: `["a"]${text}` }).spilledArgs).toEqual(names.map((name, at) => [name, `${at}`]));
+		expect(validated({ list: ["a"], other: text }).spilledArgs).toEqual([text]);
+		const other = [{ deep: text }];
+		expect(validated({ list: ["a"], other }).spilledArgs).toEqual([JSON.stringify(other)]);
 	});
 
 	it("reports a recovered pair that an argument sent on its own replaces", () => {
@@ -1032,7 +1011,7 @@ describe("spilledArgs", () => {
 		],
 		["in an argument that stays text", { either: `["a"]${spill}` }],
 		["in text kept as the only item", { list: `[a]${spill}` }],
-		["in discarded text that names none", { list: '["a"] dryRun: true</arg_value></arg_key>' }],
+		["in discarded text without a tag", { list: '["a"] dryRun: true' }],
 		["cut only in a union branch that was not taken", { kept: { opts: `{"x":1}${spill}`, n: null } }],
 	])("reports nothing for pairs %s", (_name, args) => {
 		expect(validated(args).spilledArgs).toEqual([]);

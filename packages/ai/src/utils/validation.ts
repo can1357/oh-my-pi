@@ -1675,7 +1675,10 @@ function coerceArgsFromIssues(
 				const dropped = segments.length === 1 ? getValueAtPointer(nextArgs, issue.instancePath) : undefined;
 				if (dropped !== undefined) droppedRootKeys.set(segments[0]!, dropped);
 			}
-			if (cut) noteDiscardedArgs(getValueAtPointer(nextArgs, issue.instancePath), cut);
+			if (cut) {
+				noteDiscardedArgs(getValueAtPointer(nextArgs, issue.instancePath), cut);
+				noteDiscardedArgs(decodeJsonPointer(issue.instancePath).at(-1), cut);
+			}
 			const previous = nextArgs;
 			nextArgs = deleteValueAtPointer(nextArgs, issue.instancePath);
 			if (nextArgs !== previous) changed = true;
@@ -1986,50 +1989,17 @@ function splitSpilledValue(text: string): SpillSplit | null {
 }
 
 /**
- * An argument name in discarded text: any after `<arg_key>`, up to the next tag or line end, or one alone on its line
- * whose opener is missing. Line ends count as `\n` too, as inside JSON text. Group 3 is there if a value follows.
- */
-const DISCARDED_NAME =
-	/(?:<arg_key>(?:\s|\\+[nrt])*([^\n]*?)(?=\\n|\n|<\/|<arg_|<\w*$|$)|(?<=^|\n|\\n|<\/arg_value>)((?:(?!\\n)[^\n<])+)(?=<\/arg_key>(?:\s|\\+[nrt])*<arg_value>))(?:<\/\w*>)?(?:(?:\s|\\+[nrt])*(<arg_value>))?/g;
-const SPILL_TAG = /<\/?(?:arg_key|arg_value|tool_call)>/g;
-
-/**
- * Notes in `cut` every argument named in `discarded`, a value that repair does not keep. Unlike
- * {@link splitSpilledValue}, which decides whether text that may be content is a spill, this skips what it cannot read:
- * the text is lost either way, so nothing in it may hide an argument.
+ * Adds `discarded`, which repair does not keep, to `cut` as text if arguments can have run into it. It is not read
+ * here: it can be malformed or encoded in any way, and what is not understood would hide an argument.
  */
 function noteDiscardedArgs(discarded: unknown, cut: CutPairs): void {
-	if (!cut) return;
-	if (typeof discarded === "object" && discarded !== null) {
-		for (const item of Object.values(discarded)) noteDiscardedArgs(item, cut);
-	}
-	if (typeof discarded !== "string" || !discarded.includes("arg_key>")) return;
-	// Arrays and objects can overlap when some are not closed: a limit on what is read of them keeps this linear.
-	let budget = 4 * discarded.length;
-	for (const match of discarded.matchAll(DISCARDED_NAME)) {
-		let name = match[1] ?? match[2]!;
-		// A line end in text that was encoded more than once has more than one backslash.
-		while (name.endsWith("\\")) name = name.slice(0, -1);
-		name = name.trim();
-		if (name === "") continue;
-		let value: string | undefined;
-		if (match[3]) {
-			const from = match.index + match[0].length;
-			const start = skipSpillWhitespace(discarded, from);
-			const isContainer = discarded[start] === "{" || discarded[start] === "[";
-			// Tags inside an array or object do not end it.
-			const length = isContainer ? leadingJsonContainerEnd(discarded.slice(start, start + budget)) : -1;
-			if (isContainer) budget -= length === -1 ? Math.min(budget, discarded.length - start) : length;
-			SPILL_TAG.lastIndex = length === -1 ? from : start + length;
-			const tag = SPILL_TAG.exec(discarded);
-			value = discarded.slice(from, tag?.index);
-			// Whitespace alone is the layout of the tags.
-			if (value.trim() === "") value = "";
-			// Nothing before the end or the next opener is a value cut short, not an empty one.
-			if (value === "" && !tag?.[0].startsWith("</arg_")) value = undefined;
-		}
-		cut.push([name, value]);
-	}
+	if (!cut || discarded === undefined) return;
+	const text =
+		typeof discarded === "string"
+			? discarded
+			: // A call from `eval` can send a bigint, which JSON has no form for.
+				JSON.stringify(discarded, (_key, value) => (typeof value === "bigint" ? String(value) : value));
+	if (text.includes("arg_key")) cut.push(text);
 }
 
 /**
@@ -2105,8 +2075,8 @@ function truncateArgsForError(value: unknown): unknown {
 	return value;
 }
 
-/** An argument found in the text of another one; no `value` when it was named but its value cannot be read. */
-export type SpilledArg = [name: string, value: string | undefined];
+/** An argument found in the text of another one, or the text itself where repair discards it. */
+export type SpilledArg = [name: string, value: string] | string;
 
 /** Options for {@link validateToolArguments}. */
 export interface ValidateToolArgumentsOptions {
@@ -2119,9 +2089,9 @@ export interface ValidateToolArgumentsOptions {
 	keepUnknownRootKeys?: boolean;
 	/**
 	 * Receives the name and text of each argument that repair found in another one as in-band `<arg_key>` text, in the
-	 * order found, also when validation then fails. A name can occur more than once. The validated arguments may lack
-	 * them: repair drops what follows an array or object sent as JSON text, a repeated name and undeclared fields. In
-	 * text that it drops, every `<arg_key>` counts, however malformed the rest is.
+	 * order found, also when validation then fails. A name can occur more than once, and the validated arguments may
+	 * lack it. Text with such a tag that repair discards (what follows an array or object sent as JSON text, undeclared
+	 * fields, overwritten values) is added as it is, as JSON if it was no string.
 	 */
 	spilledArgs?: SpilledArg[];
 }

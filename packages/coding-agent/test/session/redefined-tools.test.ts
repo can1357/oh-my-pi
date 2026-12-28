@@ -256,7 +256,7 @@ describe("fields an MCP tool no longer has", () => {
 			"text cut off after a list that names no removed field",
 			object({ at: list(text), b: text }),
 			object({ at: list(text) }),
-			{ at: `["1"] b: 1 ${pair("x y", "b")}${pair("b", "")}<arg_key>bb</arg_key>` },
+			{ at: `["1"] bb: 1 ${pair("my_b", "b2")}${pair("xb", "")}<arg_key>bb</arg_key>` },
 		],
 		[
 			"tags that are the list's own text",
@@ -290,23 +290,19 @@ describe("fields an MCP tool no longer has", () => {
 		expect(await refusal(at(list(point)), at(list(pointX)), { at: [{ y: empty }] })).toBeUndefined();
 	});
 
-	it.each(["\t", "\n", " "])(
-		"counts %j as sent, except as the text of an argument that ran into another one",
-		async blank => {
-			expect(await refusal(ab, a, { a: "1", b: blank })).toEqual(naming("b"));
-			expect(await refusal(at(point), at(pointX), { at: { x: "1", y: blank } })).toEqual(naming("at.y"));
-			expect(await refusal(at(list(point)), at(list(pointX)), { at: [{ y: blank }] })).toEqual(naming("at.y"));
-			expect(await refusal(at(point), at(pointX), { at: JSON.stringify({ y: blank }) })).toEqual(naming("at.y"));
+	it.each(["\t", "\n", " "])("counts %j as sent", async blank => {
+		expect(await refusal(ab, a, { a: "1", b: blank })).toEqual(naming("b"));
+		expect(await refusal(at(point), at(pointX), { at: { x: "1", y: blank } })).toEqual(naming("at.y"));
+		expect(await refusal(at(list(point)), at(list(pointX)), { at: [{ y: blank }] })).toEqual(naming("at.y"));
+		expect(await refusal(at(point), at(pointX), { at: JSON.stringify({ y: blank }) })).toEqual(naming("at.y"));
 
-			const before = object({ l: list(text), at: point, b: text });
-			const now = object({ l: list(text), at: pointX });
-			expect(await refusal(before, now, { l: `["1"]${pair("b", blank)}` })).toBeUndefined();
-			const recovered = { a: `1${pair("b", blank)}${pair("n", "3")}` };
-			expect(await refusal(spillable({ b: text }), spillable({}), recovered)).toEqual(naming("b"));
-			const inside = pair("at", JSON.stringify({ y: blank }));
-			expect(await refusal(before, now, { l: `["1"]${inside}` })).toEqual(naming("at.y"));
-		},
-	);
+		const before = object({ l: list(text), at: point, b: text });
+		const now = object({ l: list(text), at: pointX });
+		const recovered = { a: `1${pair("b", blank)}${pair("n", "3")}` };
+		expect(await refusal(spillable({ b: text }), spillable({}), recovered)).toEqual(naming("b"));
+		const inside = pair("at", JSON.stringify({ y: blank }));
+		expect(await refusal(before, now, { l: `["1"]${inside}` })).toEqual(naming("at.y"));
+	});
 
 	it.each(["\n", "\r\n"])("counts %j as sent in a field whose line ends argument repair trims", async blank => {
 		const before = object({ l: list(text), at: object({ x: text, title: text }), label: text });
@@ -425,45 +421,113 @@ describe("fields an MCP tool no longer has", () => {
 		["a removed field, over the index limit of repair", "b[99999999]", "1", "b"],
 		["a removed field, quoted", '"b"', "1", "b"],
 		["a removed field, quoted twice", JSON.stringify('"b"'), "1", "b"],
-		["a removed field of an item", "at[99999].y", "1", "at.y"],
-		["an item", "at[99999]", '{"y":"1"}', "at.y"],
+		["a removed field of an item", "at[99999].z", "1", "at.z"],
+		["an item", "at[99999]", '{"z":"1"}', "at.z"],
 		["an item deeper down", "deep.in[3].at[0]", '{"y":"1"}', "deep.in.at.y"],
-		["a lone item", "at.y[0]", "1", "at.y"],
+		["a lone item", "at.z[0]", "1", "at.z"],
 	])("finds %s in discarded text by the path in its name", async (_name, name, value, field) => {
-		const fields = (item: Json) => ({ l: list(text), at: list(item), deep: object({ in: list(at(list(item))) }) });
+		const fields = (item: Json, deeper: Json) =>
+			object({
+				l: list(text),
+				at: list(item),
+				deep: object({ in: list(at(list(deeper))) }),
+				...(item === pointX ? {} : { b: text }),
+			});
 		const args = { l: `["1"]${pair(name, value)}` };
-		expect(await refusal(object({ ...fields(point), b: text }), object(fields(pointX)), args)).toEqual(naming(field));
+		expect(await refusal(fields(object({ x: text, z: text }), point), fields(pointX, pointX), args)).toEqual(
+			naming(field),
+		);
 	});
 
 	it.each([
-		["a[99999].b", "1"],
+		["a[99999].x", "1"],
 		["at[99999].x", "1"],
 		["at[99999]", '{"x":"1"}'],
-		["at.y", "1"],
 	])("runs a call with %j and %j in discarded text", async (name, value) => {
 		const fields = (item: Json) => ({ l: list(text), at: list(item) });
 		const args = { l: `["1"]${pair(name, value)}` };
 		expect(await refusal(object({ ...fields(point), b: text }), object(fields(pointX)), args)).toBeUndefined();
 	});
 
-	it("refuses a call with more discarded text than it reads", async () => {
-		const values = Array.from({ length: 5000 }, (_, i) => pair("at", `{"x":"${i}"}`));
-		const args = { l: `["1"]${values.join("")}` };
-		const fields = (item: Json) => object({ l: list(text), at: list(item) });
-		expect(await refusal(fields(point), fields(pointX), args)).toEqual(naming("at.y"));
-		const long = (length: number) => ({ l: `["1"]${pair("at", JSON.stringify({ x: "1".repeat(length) }))}` });
-		expect(await refusal(fields(point), fields(pointX), long(300_000))).toEqual(naming("at.y"));
-		expect(await refusal(fields(point), fields(pointX), long(100_000))).toBeUndefined();
-		// The same text again is not read again, and a field that lost nothing is not read.
-		expect(await refusal(fields(point), fields(pointX), { l: `["1"]${values[0]!.repeat(5000)}` })).toBeUndefined();
-		expect(await refusal(ab, object({ a: list(text) }), { a: `["1"]${values.join("")}` })).toBeUndefined();
+	it("finds a removed field however discarded text names it", async () => {
+		const fields = (rest: Json, inside: Json) =>
+			object({ l: list(text), options: object({ region: text, ...inside }, [], closed), ...rest }, ["l"], closed);
+		const before = fields({ "page[size]": text, größe: text, "$a.b": text, 'c:\\d"': text }, { dryRun: text });
+		const now = fields({}, {});
+		/** Sends `discarded` after a list and in an undeclared field, as it is, in an object and as JSON text. */
+		const refusals = async (discarded: string) => {
+			let encoded = discarded;
+			const found = new Set<string | undefined>();
+			for (let level = 0; level < 4; level++) {
+				for (const sent of [{ l: `["1"]${encoded}` }, { l: ["1"], x: encoded }, { l: ["1"], x: [{ encoded }] }]) {
+					found.add(await refusal(before, now, sent));
+				}
+				encoded = JSON.stringify({ note: encoded });
+			}
+			return [...found];
+		};
+		for (const discarded of [
+			pair("options", '{"dryRun":true}'),
+			pair("options\n", '{"dryRun":true}'),
+			pair("\r\noptions\r\n", '{"dryRun":true}'),
+			pair("options", '{"dryRun":true,"region":"e').slice(0, -12),
+			pair("options", "{\n\tdryRun: null}"),
+			pair("\ndryRun\n", "\\t"),
+			"<arg_key>options[0].dryRun",
+			"dryRun</arg_key>",
+		]) {
+			expect(await refusals(discarded)).toEqual([naming("options.dryRun")]);
+		}
+		for (const name of ["page[size]", "größe", "$a.b", 'c:\\d"'])
+			expect(await refusals(pair(name, ""))).toEqual([naming(name)]);
+		expect(await refusals(pair("gr\\u00f6\\u00DFe", "1"))).toEqual([naming("größe")]);
+		for (const name of ["dryRunner", "my_dryRun", "ädryRun", "dryRun2", "page", "groesse"]) {
+			expect(await refusals(pair(name, "true"))).toEqual([undefined]);
+		}
+		expect(await refusals(" dryRun: true")).toEqual([undefined]);
+	});
+
+	const inOptions = '{"dryRun":true}';
+	it.each<[string, Json, string]>([
+		[
+			"in JSON text in an undeclared field",
+			{ x: JSON.stringify({ note: pair("options", inOptions) }) },
+			"options.dryRun",
+		],
+		[
+			"in JSON text of a pair after a list",
+			{ targets: `["prod"]${pair("x", JSON.stringify({ note: pair("options", inOptions) }))}` },
+			"options.dryRun",
+		],
+		["after a line end behind the name", { targets: `["prod"]${pair("options\n", inOptions)}` }, "options.dryRun"],
+		["beside a bigint", { x: { n: 1n, note: pair("options", inOptions) } }, "options.dryRun"],
+		["in the name of an undeclared field", { "x</arg_key><arg_key>delimiter": "1" }, "delimiter"],
+		["with a tab escape as its value", { targets: `["prod"]${pair("delimiter", "\\t")}` }, "delimiter"],
+		["with a line end escape as its value", { x: pair("delimiter", "\\n") }, "delimiter"],
+		["with a space escape as its value", { x: { note: pair("delimiter", "\\u0020") } }, "delimiter"],
+		["without a value", { x: pair("delimiter", "") }, "delimiter"],
+	])("refuses a field that discarded text names %s", async (_name, args, field) => {
+		const fields = (rest: Json, inside: Json) =>
+			object(
+				{ targets: list(text), options: object({ region: text, ...inside }, [], closed), ...rest },
+				["targets"],
+				closed,
+			);
+		const before = fields({ delimiter: text }, { dryRun: text });
+		expect(await refusal(before, fields({}, {}), { targets: ["prod"], ...args })).toEqual(naming(field));
+	});
+
+	it("refuses a call with more text in recovered arguments than it reads", async () => {
+		const long = (length: number) => spill("at", JSON.stringify({ x: "1".repeat(length) }));
+		expect(await refusal(spillable({ at: point }), spillable({ at: pointX }), long(300_000))).toEqual(naming("at.y"));
+		expect(await refusal(spillable({ at: point }), spillable({ at: pointX }), long(100_000))).toBeUndefined();
 	});
 
 	it.each(["", "null", "[]", " [ ]\n", "{}"])("counts the text %j as not sent", async empty => {
 		const before = object({ at: list(text), b: text });
 		const now = object({ at: list(text) });
-		expect(await refusal(before, now, { at: `["1"]${pair("b", empty)}` })).toBeUndefined();
-		expect(await refusal(before, now, { at: `["1"]${pair("b", "[0]")}` })).toEqual(naming("b"));
+		// Discarded text is not read, so there the name alone counts.
+		expect(await refusal(before, now, { at: `["1"]${pair("b", empty)}` })).toEqual(naming("b"));
 		expect(await refusal(before, now, { at: ["1"], b: empty })).toBeUndefined();
 		const recovered = (value: string) => ({ a: `1${pair("b", value)}${pair("n", "3")}` });
 		expect(await refusal(spillable({ b: text }), spillable({}), recovered(empty))).toBeUndefined();

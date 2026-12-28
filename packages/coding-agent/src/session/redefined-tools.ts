@@ -73,6 +73,8 @@ const callOf = (tool: Tool, args: unknown) => ({
 interface Sent {
 	args: unknown;
 	spilled: [name: string, value: string][];
+	/** The text with `<arg_key>` tags that repair discards. */
+	discarded?: string;
 	/** What the validating tool runs with; undefined when the call is not valid. */
 	validated?: unknown;
 }
@@ -86,16 +88,21 @@ function sentBy(tool: AgentTool, args: unknown): Sent {
 	} catch {
 		// The call's own validation reports this.
 	}
-	// An argument whose value cannot be read was still sent: any value that is not a placeholder says so.
 	const spilled: Sent["spilled"] = [];
+	const discarded: string[] = [];
 	const seen = new Set<string>();
-	for (const [name, value = "?"] of spilledArgs) {
-		const key = JSON.stringify([name, value]);
+	for (const entry of spilledArgs) {
+		if (typeof entry === "string") {
+			discarded.push(entry);
+			continue;
+		}
+		const [name, value] = entry;
+		const key = JSON.stringify(entry);
 		if (seen.has(key) || isPlaceholder(value)) continue;
 		seen.add(key);
 		spilled.push([name, value]);
 	}
-	return { args, spilled, validated };
+	return { args, spilled, discarded: discarded.join("\n"), validated };
 }
 
 /**
@@ -153,13 +160,30 @@ function fieldsNamedBy(name: string, lost: Removed, schema: Schema): string[][] 
 const MAX_SPILLED_TEXT = 200_000;
 const SPILLED_READ_COST = 400;
 
+/** `text` with its JSON escapes written alike, however many times it was encoded. */
+const unescaped = (text: string): string =>
+	text.replace(/\\+(?:u([\da-f]{4})|(["/]))?/gi, (_, code?: string, char?: string) =>
+		code ? String.fromCharCode(Number.parseInt(code, 16)) : (char ?? "\\"),
+	);
+
+/** Whether `text`, which is {@link unescaped}, has `name` as a whole word. The letter of an escape such as `\n` is not part of it. */
+function isNamedIn(text: string, name: string): boolean {
+	const word = RegExp.escape(unescaped(name));
+	return new RegExp(`(?:(?<![\\p{L}\\p{N}_])|(?<=\\\\[nrtbf]))${word}(?![\\p{L}\\p{N}_])`, "u").test(text);
+}
+
 /**
  * The copies of each field in `removed`, which `now` lost, that a call sends: by path, whether each has a value.
  *
  * The arguments are read as they were sent, each key and text in every way that argument repair can read it. They are
- * not repaired first: repair drops, renames, trims, merges and rejects, and any of these can hide a field.
+ * not repaired first: repair drops, renames, trims, merges and rejects, and any of these can hide a field. Text that
+ * repair discards is not read at all: a field counts as sent if its own name is in there, whatever is around it.
  */
-function removedIn({ args, spilled, validated }: Sent, now: Schema, removed: Removed): Map<string, boolean[]> {
+function removedIn(
+	{ args, spilled, discarded, validated }: Sent,
+	now: Schema,
+	removed: Removed,
+): Map<string, boolean[]> {
 	const found = new Map<string, boolean[]>();
 	// A call that is not valid does not run, so its own text needs no full reading either.
 	let budget = validated === undefined ? MAX_SPILLED_TEXT : Number.POSITIVE_INFINITY;
@@ -208,14 +232,22 @@ function removedIn({ args, spilled, validated }: Sent, now: Schema, removed: Rem
 		}
 		read(value, lost, field, path);
 	};
-	const addAll = (lost: Removed | undefined, path: string): void => {
-		if (!lost) add(path, true);
-		else if (Array.isArray(lost)) addAll(lost[0], path);
-		else for (const [name, inside] of lost) addAll(inside, path ? `${path}.${name}` : name);
+	/** Adds the fields in `lost` whose own name passes `isSent`. */
+	const addAll = (lost: Removed, path: string, isSent = (_name: string) => true): void => {
+		if (Array.isArray(lost)) return addAll(lost[0], path, isSent);
+		for (const [name, inside] of lost) {
+			const field = path ? `${path}.${name}` : name;
+			if (inside) addAll(inside, field, isSent);
+			else if (isSent(name)) add(field, true);
+		}
 	};
 	read(args, removed, now, "");
 	budget = MAX_SPILLED_TEXT;
 	for (const [name, value] of spilled) readField(name, value, removed, now, "");
+	if (discarded) {
+		const text = unescaped(discarded);
+		addAll(removed, "", name => isNamedIn(text, name));
+	}
 	return found;
 }
 
