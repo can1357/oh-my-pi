@@ -140,6 +140,8 @@ export interface ToolCallOptions {
 	readonly shellVisualization?: boolean;
 	/** Opens the focused inspector of a bash call's presentation (its `shell` node's `inspect`); the handle closes it. */
 	readonly inspectShell?: (source: ShellInspectorSource) => { close(): void };
+	/** Reveal the containing step when a thread opens this card from outside the transcript. */
+	readonly revealStep?: () => void;
 	/** Draw MCP text results as Markdown (`mcp.renderMarkdownResults`; default off). */
 	readonly mcpMarkdown?: boolean;
 	/** Wall-clock ms the model made the call (a replayed call's message time); defaults to now. */
@@ -226,6 +228,7 @@ export class ToolCall {
 	readonly #expanded = signal(false);
 	/** A native fold/unfold since the last expand change. */
 	readonly #fold = signal<boolean | undefined>(undefined);
+	readonly #revealStep: ToolCallOptions["revealStep"];
 	readonly #sealed = signal(false);
 	readonly #backgroundParked = signal(false);
 	readonly #activityVisible = signal(true);
@@ -292,6 +295,7 @@ export class ToolCall {
 		);
 		this.#resolveToolCommand = options.resolveToolCommand;
 		this.#inspectShell = options.inspectShell;
+		this.#revealStep = options.revealStep;
 		this.#shell =
 			options.name === "bash" && (options.shellVisualization ?? true)
 				? new ShellVizState(this.#shellTrace.peek)
@@ -499,6 +503,7 @@ export class ToolCall {
 	/** A native fold toggle. */
 	toggle(collapsed: boolean): void {
 		this.#fold.set(collapsed);
+		if (!collapsed) this.#revealStep?.();
 	}
 
 	/** Marks this tool call as parked in the background (live viewport-only card). */
