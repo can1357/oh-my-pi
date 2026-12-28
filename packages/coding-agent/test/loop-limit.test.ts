@@ -14,7 +14,9 @@ test.each([
 ] as const)("forwards the full /loop residual %s", async (residual, prompt, result) => {
 	const handleLoopCommand = vi.fn(async (_args?: string) => prompt);
 	const clearDraft = vi.fn();
-	const runtime = { ctx: { handleLoopCommand, composer: { clearDraft } } } as unknown as BuiltinSlashCommandRuntime;
+	const runtime = {
+		ctx: { handleLoopCommand, composer: { clearDraft }, session: {} },
+	} as unknown as BuiltinSlashCommandRuntime;
 	expect(await executeBuiltinSlashCommand(`/loop ${residual}`, runtime)).toEqual(result);
 	expect(handleLoopCommand).toHaveBeenCalledWith(residual, undefined);
 	if (prompt) expect(clearDraft).toHaveBeenCalledWith({ recall: false });

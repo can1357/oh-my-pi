@@ -204,7 +204,7 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 						has_resume_context: resumeContext.length > 0,
 						resume_context: resumeContext,
 					}),
-					{ typedRequest: ctx.typedArgs ? resumeContext : undefined },
+					{ typedRequest: ctx.typedRequest === true ? resumeContext : ctx.typedRequest },
 				);
 				return;
 			}
@@ -213,7 +213,7 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 			dashboard.updateWidget(ctx, runtime);
 			await api.setActiveTools([...new Set([...api.getActiveTools(), ...EXPERIMENT_TOOL_NAMES])]);
 			if (goalArg !== null) {
-				api.sendUserMessage(goalArg, { typedRequest: ctx.typedArgs });
+				api.sendUserMessage(goalArg, { typedRequest: ctx.typedRequest });
 			} else {
 				ctx.ui.notify("Autoresearch enabled—describe what to optimize in your next message.", "info");
 			}

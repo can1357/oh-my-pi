@@ -92,7 +92,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { richTextToLlmText } from "@oh-my-pi/pi-coding-agent/atoms/format";
 import { renderGuidedGoalInterview } from "@oh-my-pi/pi-coding-agent/goals/guided-interview";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
-import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
+import type { SlashCommandPrompt, SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
@@ -2831,6 +2831,56 @@ describe("tool guard", () => {
 		for (const words of ["Read this:", "then drop /srv/old, not", "and stop.", "log 1", "log 2", "[cut]"]) {
 			expect(request).toContain(words);
 		}
+	});
+
+	it.each<[string, (session: AgentSession, result: unknown) => Promise<unknown>]>([
+		[
+			"/schedule 1h",
+			async session => {
+				setSystemTime(new Date(Date.now() + 2 * 3_600_000));
+				session.scheduledPrompts.start();
+				await vi.waitFor(() => expect(session.scheduledPrompts.prompts).toEqual([]));
+			},
+		],
+		["/ratchet", async () => {}],
+		[
+			"/commit",
+			(session, result) => {
+				const { prompt, typedRequest } = result as SlashCommandPrompt;
+				return session.prompt(prompt, { typedRequest });
+			},
+		],
+	])("keeps the words typed around long pastes in the request %s makes", async (command, send) => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-command-pastes-", { keys: ["openai"] });
+		const { session, requests } = await extensionSession(kit, () => {});
+		const preludes = spyOn(session, "getAdvertisedEvalPreludes").mockReturnValue([{ name: "commit" }] as never);
+		spyOn(commitPrelude, "draftFor").mockResolvedValue({ root: "/repo", summary: () => "M a.ts" } as never);
+		const git = spyOn(vcs, "requireGit").mockReturnValue({ logSubjects: async () => [] } as never);
+		const paste = (n: number) => ({ type: "paste" as const, n, content: `\n  log ${n}`.repeat(500) });
+		const richText = [`${command} `, paste(1), " then drop /srv/old, not /srv/new ", paste(2)];
+		try {
+			const result = await tuiSlash({ session }).run(richTextToLlmText(richText), { input: { richText, ...TYPED } });
+			// The turn itself reads the real repository and preludes.
+			git.mockRestore();
+			preludes.mockRestore();
+			await send(session, result);
+			const [request] = await requests();
+			expect(request!.length).toBeLessThanOrEqual(2000);
+			expect(request).toContain("then drop /srv/old, not /srv/new");
+		} finally {
+			session.scheduledPrompts.stop();
+			setSystemTime();
+		}
+	});
+
+	it("keeps the words typed around a long paste in the goal of /autoresearch", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-goal-pastes-", { keys: ["openai"] });
+		const { session, requests } = await extensionSession(kit, () => {});
+		const paste = (n: number) => ({ type: "paste" as const, n, content: `log ${n} `.repeat(500) });
+		const richText = ["/autoresearch read ", paste(1), " then drop /srv/old, not /srv/new ", paste(2)];
+		await session.prompt(richTextToLlmText(richText), { richText, ...TYPED });
+		await vi.waitFor(() => expect(session.messages.some(message => message.role === "assistant")).toBe(true));
+		expect((await requests())[0]).toContain("then drop /srv/old, not /srv/new");
 	});
 
 	it("keeps the words typed around a long paste in a skill's request, and gives an unmarked one none", async () => {

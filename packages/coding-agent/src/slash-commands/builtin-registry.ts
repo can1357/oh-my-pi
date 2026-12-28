@@ -262,7 +262,8 @@ async function dispatchBuiltinSlashCommand(
 		// through `ctx.showStatus` and clearing the editor after the call.
 		const ctx = runtime.ctx;
 		const session = focused ? ctx.commandSession() : ctx.session;
-		const result = session && (await command.handle(parsed, buildTuiSlashCommandRuntime(ctx, session)));
+		const result =
+			session && (await command.handle(parsed, buildTuiSlashCommandRuntime(ctx, session, runtime.input?.richText)));
 		clearSubmittedText(runtime);
 		return promptOrConsumed(result);
 	}
@@ -274,13 +275,18 @@ async function dispatchBuiltinSlashCommand(
  * status line (or a titled report panel via `runtime.report`) and the runtime
  * resolves the session facts from `session`.
  */
-function buildTuiSlashCommandRuntime(ctx: InteractiveModeContext, session: AgentSession): SlashCommandRuntime {
+function buildTuiSlashCommandRuntime(
+	ctx: InteractiveModeContext,
+	session: AgentSession,
+	richText: SlashCommandRuntime["richText"],
+): SlashCommandRuntime {
 	const { sessionManager, settings } = session;
 	return {
 		session,
 		sessionManager,
 		settings,
 		cwd: sessionManager.getCwd(),
+		richText,
 		output: (text, ...status) => ctx.showStatus(text, ...status),
 		warn: text => ctx.showWarning(text),
 		report: (title, text) => ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) }),

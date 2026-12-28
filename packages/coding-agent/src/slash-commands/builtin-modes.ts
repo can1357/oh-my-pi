@@ -58,7 +58,7 @@ import type {
 import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
 import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
 import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
-import { handedOnRequest } from "../session/typed-request";
+import { draftRequest, flatRequest, handedOnRequest } from "../session/typed-request";
 import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
 import { cfgGoalEnabled } from "../goals/settings";
@@ -533,7 +533,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (result.prompt) return { prompt: result.prompt, typedRequest: true };
 		},
 		handleTui: async (command, runtime) => {
-			const prompt = await runtime.ctx.handleLoopCommand(command.args, runtime.input?.typedRequest);
+			const { ctx, input } = runtime;
+			const typedRequest = flatRequest(input?.typedRequest, input?.richText, ctx.session.obfuscator);
+			const prompt = await ctx.handleLoopCommand(command.args, typedRequest);
 			clearSubmittedText(runtime);
 			// Surface any inline prompt so the dispatcher returns it and the normal
 			// submit flow runs the first loop iteration (recording it as the loop prompt).
@@ -762,7 +764,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			// Same delivery as /guided-goal: the kickoff is a hidden developer message queued behind
 			// any in-flight run; the agent's batched `ask` is the first thing the user sees.
 			const images = runtime.input?.images?.length ? runtime.input.images : undefined;
-			const typedRequest = handedOnRequest(runtime.input?.typedRequest, command.args.trim());
+			const richText = stripDraftPrefix(runtime.input?.richText, command.text.length - command.args.length);
+			const typedRequest = handedOnRequest(
+				runtime.input?.typedRequest,
+				draftRequest(command.args.trim(), richText, session.obfuscator),
+			);
 			const options = { synthetic: true, typedRequest };
 			if (session.isStreaming) {
 				await session.followUp(armed.kickoff, images, options);

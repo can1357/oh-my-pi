@@ -61,6 +61,18 @@ export function fitPastes(document: RichText | undefined, obfuscator?: SecretObf
 		.join("");
 }
 
+/**
+ * The mark of a draft whose text goes on without its `document`: taken while the document still tells the pastes
+ * from the words typed around them.
+ */
+export function flatRequest<Mark extends TypedRequest | undefined>(
+	mark: Mark,
+	document: RichText | undefined,
+	obfuscator?: SecretObfuscator,
+): Mark | string {
+	return mark === true ? (fitPastes(document, obfuscator) ?? mark) : mark;
+}
+
 /** The mark of a prompt a command hands on: `handed` says what of it was typed, unless less of the command was. */
 export function handedOnRequest(command: TypedRequest, handed: TypedRequest): TypedRequest;
 export function handedOnRequest(command: TypedRequest | undefined, handed: TypedRequest): TypedRequest | undefined;

@@ -3,6 +3,7 @@ import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import { draftFor } from "../commit/selective/prelude-definition";
 import commitRequestTemplate from "../prompts/commit-request.md" with { type: "text" };
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
+import { draftRequest } from "../session/typed-request";
 import { usage } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
 
@@ -36,7 +37,7 @@ export const BUILTIN_COMMIT_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return {
 					prompt: prompt.render(commitRequestTemplate, { summary: draft.summary(), recent, instructions }),
 					// The draft's paths and the recent subjects may be anyone's words.
-					typedRequest: command.text,
+					typedRequest: draftRequest(command.text, runtime.richText, runtime.session.obfuscator),
 				};
 			} catch (error) {
 				return usage(errorMessage(error), runtime);

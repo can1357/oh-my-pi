@@ -74,6 +74,8 @@ export interface SlashCommandRuntime {
 	sessionManager: SessionManager;
 	settings: Settings;
 	cwd: string;
+	/** The command as drafted, where the host knows its pastes apart from the typed words (the TUI). */
+	richText?: SubmittedUserInput["richText"];
 	/** Cancellation of the host prompt/request, when supported. */
 	signal?: AbortSignal;
 	/** Emit text to the operator. Only the TUI uses the status presentation options. */

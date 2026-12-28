@@ -45,7 +45,7 @@ import type { AgentViewSession } from "../../session/agent-session-handle";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
-import { draftRequest, fitPastes, handedOnRequest, type TypedRequest } from "../../session/typed-request";
+import { draftRequest, flatRequest, handedOnRequest, type TypedRequest } from "../../session/typed-request";
 import {
 	executeBuiltinSlashCommand,
 	executeInlineBuiltinSlashCommand,
@@ -462,6 +462,12 @@ export class InputController {
 	 */
 	#capturesLoopPrompt(): boolean {
 		return this.ctx.loopModeEnabled && !this.ctx.loopPrompt;
+	}
+
+	/** Repeat `text` in the loop, which keeps no rich text. */
+	#captureLoopPrompt(text: string, typedRequest: TypedRequest, richText: readonly RichTextPart[] | undefined): void {
+		const mark = flatRequest(typedRequest, richText, this.ctx.session.obfuscator);
+		this.ctx.setLoopPrompt(text, { typedRequest: mark });
 	}
 
 	#abortStreamingTurn(): void {
@@ -1997,7 +2003,7 @@ export class InputController {
 			// transcript and runnable mid-turn, so they never steer the running work.
 			// The side question carries text only, so the submitted attachments drop.
 			if (
-				await this.#runSideFileCommand(text, typedRequest, {
+				await this.#runSideFileCommand(text, richText, typedRequest, {
 					detach: () => this.#detachSideSubmission(draftText, submittedImages),
 					restore: () =>
 						restoreDetachedDraft(this.ctx.composer, richText ?? submittedText, inputImages, inputImageLinks),
@@ -2014,7 +2020,7 @@ export class InputController {
 				// Capture here too: this branch's own early returns below would
 				// otherwise skip the non-skill capture further down.
 				if (this.#capturesLoopPrompt()) {
-					this.ctx.setLoopPrompt(text, { typedRequest });
+					this.#captureLoopPrompt(text, typedRequest, richText);
 				}
 				if (this.ctx.session.isCompacting) {
 					const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
@@ -2089,7 +2095,7 @@ export class InputController {
 				// as loopPrompt while the drain executes it locally — and idle
 				// submissions never arm commands.
 				if (submittedMode === "loop" && !this.#isLocalExtensionCommand(text))
-					this.ctx.setLoopPrompt(text, { typedRequest });
+					this.#captureLoopPrompt(text, typedRequest, richText);
 				return;
 			}
 
@@ -2126,7 +2132,7 @@ export class InputController {
 					const spanMessage: BtwSpanMessage = {
 						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
 						images,
-						typedRequest,
+						typedRequest: flatRequest(typedRequest, richText, this.ctx.session.obfuscator),
 						draft: { text, richText, imageLinks: inputImageLinks },
 					};
 					// Optimistically show the aside card immediately (no dead air) while allowing a quick
@@ -2174,7 +2180,7 @@ export class InputController {
 					inputImageLinks,
 					typedRequest,
 					forwarded => {
-						if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text, { typedRequest });
+						if (submittedMode === "loop" && forwarded) this.#captureLoopPrompt(text, typedRequest, richText);
 					},
 					undefined,
 					inputAudios,
@@ -2190,7 +2196,7 @@ export class InputController {
 			// consume, rejection) park the loop at their own dispatch sites, so a
 			// failed body degrades to idle instead of looping errors.
 			if (this.#capturesLoopPrompt()) {
-				this.ctx.setLoopPrompt(text, { typedRequest });
+				this.#captureLoopPrompt(text, typedRequest, richText);
 			}
 			// First, move any pending bash components to chat
 			this.ctx.flushPendingExecRuns();
@@ -2321,6 +2327,7 @@ export class InputController {
 	 */
 	async #runSideFileCommand(
 		text: string,
+		richText: readonly RichTextPart[] | undefined,
 		typedRequest: TypedRequest,
 		draft: { detach?: () => void; restore: () => void },
 	): Promise<boolean> {
@@ -2345,7 +2352,8 @@ export class InputController {
 		const args = invocation.args.trim();
 		// The template is the command file's; the user typed only the invocation.
 		const title = args ? `/${command.name} ${args}` : `/${command.name}`;
-		await this.ctx.handleBtwCommand(question, undefined, title, handedOnRequest(typedRequest, title));
+		const typed = draftRequest(title, richText, session.obfuscator);
+		await this.ctx.handleBtwCommand(question, undefined, title, handedOnRequest(typedRequest, typed));
 		return true;
 	}
 
@@ -2357,7 +2365,7 @@ export class InputController {
 		imageLinks?: (string | undefined)[],
 	): Promise<void> {
 		this.#clearDraft();
-		const typed = fitPastes(richText, this.ctx.session.obfuscator) ?? true;
+		const typed = flatRequest(true, richText, this.ctx.session.obfuscator);
 		if (await this.ctx.submitBtwFollowUp(text, images, typed)) return;
 		restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
 	}
@@ -2464,7 +2472,7 @@ export class InputController {
 		if (
 			text &&
 			!this.#matchesBuiltinSlashCommand(text) &&
-			(await this.#runSideFileCommand(text, typedRequest, {
+			(await this.#runSideFileCommand(text, richText, typedRequest, {
 				detach: () => this.#detachSideSubmission(draftText, images),
 				restore: () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks),
 			}))
@@ -3138,7 +3146,7 @@ export class InputController {
 			if (
 				text &&
 				!this.#matchesBuiltinSlashCommand(text) &&
-				(await this.#runSideFileCommand(text, typedRequest, restoreSideDraft))
+				(await this.#runSideFileCommand(text, richText, typedRequest, restoreSideDraft))
 			) {
 				return;
 			}
@@ -3171,7 +3179,7 @@ export class InputController {
 			}
 		}
 
-		if (text && (await this.#runSideFileCommand(text, typedRequest, restoreSideDraft))) return;
+		if (text && (await this.#runSideFileCommand(text, richText, typedRequest, restoreSideDraft))) return;
 
 		// Skill commands invoke through the custom-message path regardless of
 		// which keybinding submitted them. Enter routes them as `steer`;

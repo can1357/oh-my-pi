@@ -23,7 +23,7 @@ import { compactionLabel } from "../session/compaction/labels";
 import { completedCompactionMethod } from "../session/compaction/presentation";
 import { saveLocalHandoff } from "../session/compaction/local-handoff";
 import type { SessionEntry } from "../session/session-entries";
-import { fitPastes, type TypedRequest } from "../session/typed-request";
+import { flatRequest, type TypedRequest } from "../session/typed-request";
 import type { SessionManager } from "../session/session-manager";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
 import { announceSessionMove, isEmptySession } from "../session/session-move-notice";
@@ -205,10 +205,7 @@ function wholeDraftHandler(
 ): SlashCommandSpec["handleTui"] {
 	return (command, runtime) => {
 		const { ctx, input } = runtime;
-		const typed =
-			input?.typedRequest === true
-				? (fitPastes(input.richText, ctx.session.obfuscator) ?? true)
-				: input?.typedRequest;
+		const typed = flatRequest(input?.typedRequest, input?.richText, ctx.session.obfuscator);
 		return runWithDetachedDraft(command, runtime, () => run(ctx, commandText(command), input?.images, typed), {
 			restoreText: true,
 		});

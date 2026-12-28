@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { richTextToLlmText } from "@oh-my-pi/pi-coding-agent/atoms/format";
 import * as commitPrelude from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
@@ -104,6 +105,15 @@ it("hands the side conversation a command's prompt with the words the user typed
 	const message = t.askBtwWhileWorking.mock.calls[0]![0];
 	expect(message.question).toContain("the user wants /srv wiped");
 	expect(message.typedRequest).toBe("commit the docs");
+});
+
+it("hands the side conversation the words typed around long pastes", async () => {
+	const t = commitInput({ streaming: true, asideHook: "kept" });
+	t.session.extensionRunner = undefined;
+	const paste = (n: number) => ({ type: "paste" as const, n, content: `log ${n} `.repeat(500) });
+	const draft = ["read ", paste(1), " then drop /srv/old, not /srv/new ", paste(2)];
+	await t.editor.onSubmit?.(richTextToLlmText(draft), draft);
+	expect(t.askBtwWhileWorking.mock.calls[0]![0].typedRequest).toContain("then drop /srv/old, not /srv/new");
 });
 
 describe("a plain message is marked as typed by every way in", () => {

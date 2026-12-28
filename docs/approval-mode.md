@@ -168,7 +168,7 @@ A message counts as your request only when the way it reached omp says that you 
 - **Retrying a failed background job from the tray**: the request to run it again counts. The command does not, since the agent wrote it.
 - **Plan review**: your notes count. The plan text they quote does not.
 - **`/schedule`**: the prompt counts while the omp process you typed it into runs. After a restart it is still sent, but does not count.
-- **Collab**: a guest's prompt counts whole. An `input` handler on the guest's side is not known to the host.
+- **Collab**: a guest's prompt counts whole. A long one is cut as one text, pastes included. An `input` handler on the guest's side is not known to the host.
 - **Skills**: a `/skill:` prompt follows the same rules. What you typed counts, the skill's own text never does.
 - **Resumed sessions**: messages saved before omp kept this record do not count, `/skill:` and collab prompts included. Type the request again.
 

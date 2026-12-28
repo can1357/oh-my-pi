@@ -11,6 +11,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
+import { richTextToLlmText } from "@oh-my-pi/pi-coding-agent/atoms/format";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -549,6 +550,27 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		await iterate();
 		expect(requests()).toEqual(["polish the docs", "/commit"]);
 	});
+
+	it.each(["", "/loop "])(
+		"keeps the words typed around long pastes when the loop repeats a draft: %p",
+		async command => {
+			const { session, mode, modes } = await tui();
+			if (!command) expect(changed(await modes.set({ mode: "loop", action: "enter" }))).toBe(true);
+			// A paste often opens with a line break or an indent.
+			const paste = (n: number) => ({ type: "paste" as const, n, content: `\n  log ${n}`.repeat(500) });
+			const draft = [command, paste(1), " then delete /srv/old but never /srv/new ", paste(2)];
+			let input = mode.getUserInput();
+			await mode.composer.onSubmit?.(richTextToLlmText(draft), draft);
+			for (let iteration = 1; iteration <= 2; iteration++) {
+				await submitInteractiveInput(mode, session, await input);
+				await session.waitForIdle();
+				const requests = guardRequests(session.messages, [], text => text);
+				expect(requests).toHaveLength(iteration);
+				for (const request of requests) expect(request).toContain("then delete /srv/old but never /srv/new");
+				if (iteration === 1) input = mode.getUserInput();
+			}
+		},
+	);
 
 	it("is absent outside the TUI so headless extensions can detect it", async () => {
 		let ctx: ExtensionContext | undefined;

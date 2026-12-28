@@ -1251,8 +1251,8 @@ export interface ExtensionContext {
 // `switchSession` and `reload`, which hooks must not call to avoid
 // deadlocking the agent loop.
 export interface ExtensionCommandContext extends ExtensionContext, SessionControlContext {
-	/** The user typed the whole command line; absent when a hook, a client or an extension wrote any of it. */
-	typedArgs?: true;
+	/** What of the command line the user typed: `true` for all of it, else only these words; absent when nothing says so. */
+	typedRequest?: string | true;
 
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;

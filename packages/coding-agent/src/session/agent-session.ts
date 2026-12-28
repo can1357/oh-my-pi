@@ -733,7 +733,7 @@ import {
 } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
-import { draftRequest, fitPastes, type TypedRequest } from "./typed-request";
+import { draftRequest, fitPastes, flatRequest, type TypedRequest } from "./typed-request";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
@@ -12089,7 +12089,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (options?.runCommands !== false) {
 				const command = await this.#tryExecuteExtensionCommand(
 					text,
-					options?.typedRequest,
+					flatRequest(options?.typedRequest, options?.richText, this.#obfuscator),
 					options?.onPromptAdmitted,
 				);
 				if (command) {
@@ -13286,7 +13286,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onRouted?.();
 
 		const ctx = this.#extensionRunner.createCommandContext(command.extensionPath);
-		if (typedRequest === true) ctx.typedArgs = true;
+		if (typedRequest !== undefined) ctx.typedRequest = typedRequest;
 
 		try {
 			await this.#extensionRunner.runScoped(() => command.handler(args, ctx));
