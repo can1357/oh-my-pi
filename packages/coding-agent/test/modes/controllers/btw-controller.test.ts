@@ -2618,7 +2618,8 @@ describe("BtwController inject", () => {
 	});
 
 	it("in Tern offers a clickable steer action on the note card and sends with Alt+I or menu, once per answer", async () => {
-		const { ctx, session } = await steer({ native: true });
+		const session = injectSession(steeringTurn());
+		const { ctx } = await ask({ session, native: true, question, images: [picture] });
 		const note = noteIn(ctx.shell);
 		expect(note.text()).toContain(BTW_INJECT_LABEL);
 		expect(note.menu).toContain("btw-inject");
@@ -2632,6 +2633,8 @@ describe("BtwController inject", () => {
 		note.press("btw-fold");
 		expect(note.folded).toBe(true);
 		expect(note.text()).toContain(steeringPrompt);
+		// A manual /btw steer sends only the rewritten text, not the question's image.
+		expect(note.text()).not.toContain("1 image");
 		expect(note.text().split("\n")).toHaveLength(1);
 
 		// Alt+I also sends directly for an active Tern note without opening history.

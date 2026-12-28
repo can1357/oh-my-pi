@@ -8,8 +8,24 @@ import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
 import { nodeText } from "../../helpers/btw-ui";
 import { showInAsideCard } from "../../../src/ui/transcript/btw-aside";
 
+const env: MessageFaceEnv = {
+	expanded: () => true,
+	activityVisible: () => true,
+	advisorCollapsedLines: () => 0,
+	renderer: () => undefined,
+	onRenderError: () => {},
+	imageLinks: () => undefined,
+	audioFile: () => undefined,
+	skillPath: () => undefined,
+	actions: () => false,
+	hour12: () => undefined,
+	promptZones: () => false,
+	magicKeywords: () => [],
+	onUserAction: () => {},
+};
+
 function requestText(message: AgentMessage): string {
-	const node = messageFace(message, {} as MessageFaceEnv)?.face();
+	const node = messageFace(message, env)?.face();
 	if (!isUiNode(node)) throw new Error("Expected a request card");
 	return nodeText(node, 80);
 }
@@ -24,7 +40,6 @@ describe("a /btw request in main's transcript", () => {
 			attribution: "user",
 			timestamp: 1,
 		};
-		// The btw face reads nothing from the environment.
 		const text = requestText(message);
 		const rows = text.split("\n").filter(row => row.trim());
 		expect(text).toContain("Also add the new arrivals.");
@@ -46,7 +61,7 @@ describe("a /btw request in main's transcript", () => {
 		};
 		let onScreen = true;
 		showInAsideCard(message, () => onScreen);
-		expect(messageFace(message, {} as MessageFaceEnv)).toBeUndefined();
+		expect(messageFace(message, env)).toBeUndefined();
 		// A rebuild dropped the card: the request must still show in main's transcript.
 		onScreen = false;
 		const text = requestText(message);
