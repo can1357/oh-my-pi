@@ -1002,22 +1002,20 @@ describe("spotlight shaping", () => {
 
 	it("keeps shortened bash lines under the label printed above their section", async () => {
 		const lines = ["cache", "queue", "worker"].flatMap(name => [
-			`--- config/${name}.yaml`,
-			"", // `npm run` starts its output with one.
-			"== limits",
+			`==> config/${name}.yaml <==`,
 			...Array.from({ length: 90 }, (_, i) => `${name}: ${"x".repeat(i + 1)}`),
 		]);
 		const hot = lines[140];
 		const out = await shape(bash("./print-config", lines.join("\n")), {
-			rank: item => (item === hot ? 1 : item.startsWith("---") ? 0 : 0.1),
+			rank: item => (item === hot ? 1 : item.startsWith("==") ? 0 : 0.1),
 		});
 		expect(out.text.length).toBeLessThan(3_200);
 		expect(out.text).toContain(hot);
 		let section = "";
 		for (const line of out.text.split("\n")) {
-			if (line.startsWith("--- ")) section = line;
+			if (line.startsWith("==> ")) section = line;
 			const row = /^(\w+): /.exec(line);
-			if (row) expect(section).toBe(`--- config/${row[1]}.yaml`);
+			if (row) expect(section).toBe(`==> config/${row[1]}.yaml <==`);
 		}
 	});
 
@@ -1041,23 +1039,6 @@ describe("spotlight shaping", () => {
 		expect(out.lines?.rank?.used).toBeLessThanOrEqual(out.lines?.rank?.budget ?? 0);
 		expect(out.text.split(wide("== config "))[1]).toContain("\nretryBackoff: 30\n");
 		expect(out.text.split(wide("== tests "))[1]).toContain(last);
-	});
-
-	it("does not take the file names or deleted comments of a plain unified diff for labels", async () => {
-		const lines = ["a", "b", "c"].flatMap(name => [
-			`diff -ru old/${name}.md new/${name}.md`,
-			`--- old/${name}.md`,
-			`+++ new/${name}.md`,
-			"@@ -1,30 +1,60 @@",
-			...Array.from({ length: 30 }, (_, i) => `--- ${name} ${"x".repeat(i + 20)}`),
-			...Array.from({ length: 60 }, (_, i) => `+${name} ${"x".repeat(i + 40)}`),
-		]);
-		const hot = `+b ${"x".repeat(80)}`;
-		const out = await shape(bash("diff -ru old new", lines.join("\n")), {
-			rank: item => (item === hot ? 1 : item.startsWith("+b") ? 0.1 : 0),
-		});
-		expect(out.text).toContain(hot);
-		expect(out.text).not.toMatch(/^--- (?:old\/)?b/m);
 	});
 
 	it("does not show a git log's last commit under the label of the section before the log", async () => {
@@ -1111,30 +1092,11 @@ describe("spotlight shaping", () => {
 	it("shows an already-seen section label again over a new line in that section", async () => {
 		const state = newShapeState();
 		const print = (last: string) =>
-			["cache", "queue"].flatMap(name => [`## ${name}`, ...rows(12).map(row => `${name} ${row}`)]).join("\n") + last;
+			["cache", "queue"].flatMap(name => [`== ${name}`, ...rows(12).map(row => `${name} ${row}`)]).join("\n") + last;
 		await shape(bash("./status", print("")), { state });
 		const out = await shape(bash("./status", print("\nqueue is now draining")), { state });
 		expect(out.text).toContain("↺");
-		expect(out.text.split("## queue\n")[1]).toContain("queue is now draining");
-	});
-
-	it.each([
-		{ next: "a log", under: [""], title: [] },
-		{ next: "another document", under: [], title: ["# Log"] },
-		{ next: "a shallower section", under: [], title: ["## Log"] },
-	])("does not head $next with the last section of the document printed before it", async ({ under, title }) => {
-		const guide = ["Setup", "Usage", "Limits"].flatMap(name => [
-			`### ${name} ${"of the service ".repeat(8)}`,
-			...under,
-			...Array.from({ length: 60 }, (_, i) => "x".repeat(i + 100)),
-		]);
-		const log = Array.from({ length: 80 }, (_, i) => `log ${"x".repeat(i + 1)}`);
-		const hot = log[30];
-		const out = await shape(bash("cat guide.md log.md", [...guide, ...title, ...log].join("\n")), {
-			rank: item => (item === hot ? 1 : item.startsWith("log") ? 0.1 : 0),
-		});
-		expect(out.text).toContain(hot);
-		expect(out.text).not.toContain("## Limits");
+		expect(out.text.split("== queue\n")[1]).toContain("queue is now draining");
 	});
 
 	it("keeps ordinary index rows after a mode change out of the Git header", async () => {
@@ -1301,28 +1263,6 @@ describe("spotlight shaping", () => {
 		expect(shown).toContain(commits[7][18]);
 		// A gap hiding whole commits says how many and which.
 		expect(out.text).toMatch(/^… \[\d+-\d+\] \(\d+ commits: \d\da{5}(?:, \d\da{5})*(?:, …)?\)$/m);
-	});
-
-	it("shows a merge's commit header above its combined diff when another commit has an ordinary one", async () => {
-		const files = (kind: string, at: string, sign: string, names: string[]) =>
-			names.flatMap(name => [
-				`diff ${kind} ${name}.ts`,
-				`--- a/${name}.ts`,
-				`+++ b/${name}.ts`,
-				`${at} -1,0 +1,100 ${at}`,
-				...Array.from({ length: 100 }, (_, i) => `${sign}${name} ${"x".repeat(i + 20)}`),
-			]);
-		const merge = [`commit ${"a".repeat(40)}`, "Merge: 1111111 2222222", "", "    merge side"];
-		const fix = [`commit ${"b".repeat(40)}`, "", "    fix: three", ""];
-		const lines = [...fix, ...files("--git a/three.ts", "@@", "+", ["b/three"]), "", ...merge, ""];
-		lines.push(...files("--cc", "@@@", "++", ["one", "two"]));
-		const hot = `++two ${"x".repeat(50)}`;
-		const out = await shape(bash("git log -p --cc", lines.join("\n")), {
-			rank: item => (item === hot ? 1 : item.startsWith("+b/three") ? 0.1 : 0),
-		});
-		const [above, below] = out.text.split(hot);
-		expect(below).toBeDefined();
-		expect(above).toContain(merge.join("\n"));
 	});
 
 	it("collapses seen lines even when the intent names them, pointing at the run's own artifact when it numbers the same lines", async () => {

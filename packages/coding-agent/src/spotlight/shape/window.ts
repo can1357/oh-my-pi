@@ -264,54 +264,22 @@ export function diffHeaders(lines: readonly string[], witnessed: boolean[]): (Di
 	return headers;
 }
 
-/**
- * A line opened by a run of `=`, `-` or `#`: `== a.ts`, `--- tests ---`, `==> a.log <==`; not an option (`--json`),
- * a SQL or Lua comment (`-- users`) or a table's rule (`----+----`).
- */
-const LABEL = /^(={2,}>?|-{3,}|#{2,}) ?[^\s=#>+|-]/;
+/** The line a script prints above a section (`== a.ts`), or `head` and `tail` above each file (`==> a.log <==`). */
+const LABEL = /^={2,}>? ?[^\s=>]/;
 
 /**
- * Per line, the label of the section it sits under (a label's own is itself); -1 for blank lines and lines under none.
- * Scripts print a label between their parts, and `head` and `tail` over each file. One run opens all of an output's
- * labels: the first used at least twice, a run of `#` only when no other is. `#` also needs text right under most of its
- * lines (a Markdown heading has a blank line there), and its sections end at any heading with fewer `#`, unless the run
- * is longer than Markdown's six: only a script prints those. A label an earlier result showed is far from the new lines
- * it names here, so it no longer counts as seen.
+ * Per line, the label of the section it sits under (a label's own is itself); -1 for blank lines and lines above the
+ * first label. A label an earlier result showed is far from the new lines it names here, so it no longer counts as seen.
  */
-export function labelsOf(
-	lines: readonly string[],
-	diff: readonly (DiffHeader | undefined)[] | undefined,
-	witnessed: boolean[],
-): number[] | undefined {
-	// A patch without a `diff --git` line (`diff -u`, a merge's `diff --cc`) has no headers here, even beside one that
-	// has them: its `-` lines are old paths and deletions.
-	const patch = lines.some((line, i) => !diff?.[i] && line.startsWith("--- ") && lines[i + 1]?.startsWith("+++ "));
-	const runs = lines.map((line, i) => (diff?.[i] || (patch && line[0] === "-") ? undefined : LABEL.exec(line)?.[1]));
-	const uses = new Map<string, { text: number; blank: number }>();
-	for (const [i, run] of runs.entries()) {
-		if (run === undefined) continue;
-		let use = uses.get(run);
-		if (!use) uses.set(run, (use = { text: 0, blank: 0 }));
-		if (lines[i + 1]?.trim()) use.text++;
-		else use.blank++;
-	}
-	let opener: string | undefined;
-	for (const [run, { text, blank }] of uses) {
-		if (run[0] === "#" ? text < 2 || text <= blank : text + blank < 2) continue;
-		if (opener === undefined || (opener[0] === "#" && run[0] !== "#")) opener = run;
-	}
-	if (opener === undefined) return undefined;
+export function labelsOf(lines: readonly string[], witnessed: boolean[]): number[] | undefined {
 	let label = -1;
-	return lines.map((line, i) => {
-		if (runs[i] === opener) label = i;
-		else if (opener[0] === "#" && opener.length <= 6) {
-			const heading = HEADING.exec(line);
-			if (heading && heading[1].length < opener.length) label = -1;
-		}
+	const labels = lines.map((line, i) => {
+		if (LABEL.test(line)) label = i;
 		if (label < 0 || !line.trim()) return -1;
 		if (!witnessed[i]) witnessed[label] = false;
 		return label;
 	});
+	return label < 0 ? undefined : labels;
 }
 
 /**
@@ -332,8 +300,6 @@ function passage({ table, diff, labels }: WindowKnobs, lo: number, hi: number): 
 		if (names < 0 || j <= names + 1) continue;
 		let top = names;
 		while (top > 0 && table[top - 1] === names) top--;
-		// The label can be the table's title.
-		if (label === top) top++;
 		for (let s = top; s < lo && s <= names + 1; s++) unit.push(s);
 		break;
 	}
@@ -784,8 +750,10 @@ export function keepCommitHeaders(
 		let h = header;
 		for (; h === header || COMMIT_HEADER.test(lines[h] ?? ""); h++) open(h);
 		while (h < lines.length && !lines[h].trim()) h++;
-		if (h < lines.length && !ends(h)) open(h);
-		for (let end = h; end < lines.length && !ends(end); end++) {
+		// The section can end before the commit's subject.
+		if (labels?.[h] === h) continue;
+		if (h < lines.length && !COMMIT.test(lines[h])) open(h);
+		for (let end = h + 1; end < lines.length && !ends(end); end++) {
 			if (!STAT_TOTAL.test(lines[end])) continue;
 			open(end);
 			break;
