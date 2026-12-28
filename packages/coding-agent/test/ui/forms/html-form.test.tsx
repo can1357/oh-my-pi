@@ -367,6 +367,42 @@ test("native Other, saved option notes and their folded previews retain the comp
 	expectNativeImageSpans(ui.node("item", "other").p.label);
 });
 
+test("native password input keeps its masked cursor at the caret across keystrokes and native edits", async () => {
+	await using ui = await nativeShell();
+	let card: UiNode;
+	const model = new HtmlFormModel(
+		parseHtmlForm(`<form><label>Secret <input type="password" name="pw"></label></form>`),
+		{ onSubmit: noop, onCancel: noop },
+	);
+	ui.shell.dock.slot("ask").set(() => (card = resolveChildren(HtmlFormDialog({ model }))()[0]!));
+	ui.shell.focus(card!);
+
+	const field = () => ui.node("input");
+	expect(ui.surface().focus).toBe(field().id);
+	expect(field().p).toMatchObject({ text: "", cursor: 0 });
+
+	ui.type("a");
+	expect(field().p).toMatchObject({ text: "•", cursor: 1 });
+	ui.type("b");
+	expect(field().p).toMatchObject({ text: "••", cursor: 2 });
+
+	// A native edit (e.g. IME commit) inserts at the reported masked cursor, including astral characters.
+	const at = field().p.cursor as number;
+	ui.send({ ev: "edit", sf: ui.sf, id: field().id, from: at, to: at, len: 2, text: "🔑", cursor: at + "🔑".length });
+	expect(field().p).toMatchObject({ text: "•••", cursor: 3 });
+
+	ui.type("!");
+	expect(field().p).toMatchObject({ text: "••••", cursor: 4 });
+	expect(model.data()).toEqual({ pw: "ab🔑!" });
+
+	// Moving the caret left and typing inserts in the middle rather than resetting to 0.
+	ui.send({ ev: "edit", sf: ui.sf, id: field().id, from: 2, to: 2, len: 4, text: "", cursor: 2 });
+	expect(field().p).toMatchObject({ text: "••••", cursor: 2 });
+	ui.type("X");
+	expect(field().p).toMatchObject({ text: "•••••", cursor: 3 });
+	expect(model.data()).toEqual({ pw: "abX🔑!" });
+});
+
 test.each<[string, string, number, string[]]>([
 	["form text", `<p>Review <mark>stale</mark> token</p>`, 60, ["stale"]],
 	[
