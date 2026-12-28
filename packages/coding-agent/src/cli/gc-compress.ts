@@ -2,7 +2,7 @@
  * In-place transparent filesystem compression for cold session files. Compressed
  * files keep their path, bytes, and mtime; the filesystem inflates them on read.
  *
- * - APFS (macOS): `ditto --hfsCompression` writes compressed copies that are
+ * - APFS (macOS): `ditto --noclone --hfsCompression` writes compressed copies that are
  *   verified and renamed over the originals; a later write stores the file uncompressed.
  * - NTFS (Windows): `compact /c` sets LZNT1 compression on each file in place.
  */
@@ -205,9 +205,9 @@ export async function compressFilesInPlace(
 
 /**
  * Whether `method` actually stores a compressible file compressed under `dir`. The
- * volume type alone does not prove it: on macOS 27 `ditto --hfsCompression` exits 0
- * but writes plain copies (#16244), and policy can disable NTFS compression. Throws
- * when the tool itself fails, so a broken run is not mistaken for an uncompressing volume.
+ * volume type alone does not prove it: `ditto` exits 0 even when it stores a copy
+ * uncompressed (#16244), and policy can disable NTFS compression. Throws when the
+ * tool itself fails, so a broken run is not mistaken for an uncompressing volume.
  */
 export async function compressionWorks(dir: string, method: CompressMethod): Promise<boolean> {
 	const scratch = await fs.mkdtemp(path.join(dir, COMPRESS_SCRATCH_PREFIX));
@@ -280,7 +280,8 @@ async function compressBatch(
 		const paths = batch.map(candidate => candidate.path);
 		const digests: string[] = [];
 		for (const group of chunks(paths, HASH_CONCURRENCY)) digests.push(...(await Promise.all(group.map(sha256File))));
-		const copy = await $`ditto --hfsCompression ${paths} ${scratch}`.quiet().nothrow();
+		// macOS 27 `ditto` clones by default, and a clone stays uncompressed like its source.
+		const copy = await $`ditto --noclone --hfsCompression ${paths} ${scratch}`.quiet().nothrow();
 		if (copy.exitCode !== 0) {
 			result.errors.push(`${dir}: ditto exited ${copy.exitCode}: ${copy.stderr.toString().trim()}`);
 			return;
