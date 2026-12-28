@@ -3391,6 +3391,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					immutable: pdfByMagic ? true : immutable,
 				});
 			} else {
+				// A text file that merely starts with the PDF marker also lands here
+				// once conversion rejects it. When its bytes decode as text (no NULs,
+				// valid UTF-8), read it as text instead of surfacing a PDF error; a
+				// binary PDF that fails conversion keeps the error below.
+				const misfireText =
+					pdfBytes !== undefined && !isProbablyBinaryHeader(pdfBytes.subarray(0, BINARY_SNIFF_BYTES))
+						? deriveBufferedFileText(pdfBytes).strippedText
+						: undefined;
+				if (misfireText !== undefined) {
+					return buildInMemorySelectorResult(this.session, misfireText, parsed, {
+						details: { resolvedPath: absolutePath },
+						sourcePath: absolutePath,
+						entityLabel: "file",
+						programmatic,
+						immutable,
+					});
+				}
 				const label = pdfByMagic ? ".pdf" : ext;
 				content = [{ type: "text", text: `[Cannot read ${label} file: ${result.error || "conversion failed"}]` }];
 			}

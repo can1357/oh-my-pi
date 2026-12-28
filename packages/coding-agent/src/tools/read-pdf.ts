@@ -99,6 +99,10 @@ export function splitExtensionlessPdfPageReadPath(readPath: string): PdfImageRea
 	const match = PDF_BARE_PAGE_READ_RE.exec(readPath);
 	if (!match) return null;
 	const pdfPath = match[1]!;
+	// URLs and internal schemes never name a local PDF file. Without this guard
+	// a path like `https://host/wiki/File:page2.png` would route as a page read
+	// and raise the approval tier for an ordinary public page.
+	if (pdfPath.includes("://") || /^www\./i.test(pdfPath)) return null;
 	const member = readPath.slice(pdfPath.length + 1);
 	return { pdfPath, member, page: pageFromMember(member) };
 }

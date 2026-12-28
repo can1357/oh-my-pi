@@ -496,6 +496,11 @@ describe("extensionless PDF routing", () => {
 			member: "page2.png",
 			page: 2,
 		});
+		// URLs and internal schemes never route as local page reads: a wiki
+		// `File:pageN.png` URL stays an ordinary read-tier page fetch.
+		expect(splitPdfPageReadPath("https://commons.wikimedia.org/wiki/File:page2.png")).toBeNull();
+		expect(splitPdfPageReadPath("local://x:page2.png")).toBeNull();
+		expect(splitPdfPageReadPath("www.host.com/File:page2.png")).toBeNull();
 		expect(splitPdfPageReadPath("blob-96ec29e7:p3-img0.png")).toEqual({
 			pdfPath: "blob-96ec29e7",
 			member: "p3-img0.png",
@@ -531,5 +536,16 @@ describe("extensionless PDF routing", () => {
 		const text = await readText("pdf-ish");
 		expect(text).toContain("%PDF- not really a pdf");
 		expect(text).toContain("just some text");
+	});
+
+	it("reads a text file whose first line carries a PDF version as text when conversion rejects it", async () => {
+		// A text file can start with `%PDF-1.4`, defeating the version-digit check;
+		// conversion then fails and the file must fall back to its text, not a PDF error.
+		const lines = "%PDF-1.4 this line only looks like a PDF header\nplain text body\n";
+		write("pdf-header-ish", lines);
+		const text = await readText("pdf-header-ish");
+		expect(text).toContain("%PDF-1.4 this line only looks like a PDF header");
+		expect(text).toContain("plain text body");
+		expect(text).not.toContain("Cannot read .pdf file");
 	});
 });
