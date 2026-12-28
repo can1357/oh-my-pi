@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { LocalGit } from "@oh-my-pi/pi-coding-agent/session/session-changes/git-source";
 import type { ChangedFile, ChangeGroup } from "@oh-my-pi/pi-coding-agent/session/session-changes/types";
+import { persistedShellTrace } from "@oh-my-pi/pi-coding-agent/tools/shell-viz";
 import { diffSides } from "../../src/ui/apps/session-changes/app-model";
 import { aroundNow, collectGroups, repoWith, SessionFixture } from "../helpers/session-changes-fixture";
 import { cleanupTempDirs, git, tempDir } from "../helpers/tcodingagen38";
@@ -537,6 +539,20 @@ describe("Git scopes of a local worktree", () => {
 			]);
 			session.call("Ben", "bash", { command: `cd ${repo} && ls` }, aroundNow());
 			expect(await named()).toEqual([["by Ann", "Ann"]]);
+		});
+
+		it("is the one whose command, as omp runs and saves it, made the commit", async () => {
+			for (const [agent, command] of [
+				["Ann", `cd ${repo} && echo é && git -c x.y=z commit --allow-empty -m "by Ann"`],
+				["Ben", "bash -c 'git commit --allow-empty -m ben' && git log -1 --format='[main %h] by Ann'"],
+			] as const) {
+				const { trace } = await executeBash(command, { cwd: repo, onTrace: () => {} });
+				session.call(agent, "bash", { command }, { details: { trace: trace && persistedShellTrace(trace) } });
+			}
+			expect(await named()).toEqual([
+				["ben", "Ben"],
+				["by Ann", "Ann"],
+			]);
 		});
 
 		it("stays known after the session moved to another folder", async () => {

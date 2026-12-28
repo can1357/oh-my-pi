@@ -6,7 +6,7 @@
 import * as path from "node:path";
 import type { SshDirectory } from "@oh-my-pi/pi-natives";
 import { isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
-import type { ShellTraceBytes, ShellTraceHistoryEvent } from "@oh-my-pi/pi-wire";
+import type { ShellTrace, ShellTraceBytes, ShellTraceHistoryEvent } from "@oh-my-pi/pi-wire";
 import { isRemoteMirrorPath } from "../../edit/remote-mirror";
 import { parseInternalUrl } from "../../internal-urls/parse";
 import { sshUrlLocation } from "../../internal-urls/ssh-protocol";
@@ -75,14 +75,37 @@ function isGitCommit(argv: readonly ShellTraceBytes[]): boolean {
 	return argv[at] === "commit";
 }
 
+/**
+ * The words of the command `event` started: as run, or as the script spells them where the session kept
+ * no values, which omp leaves out since 19.4.3.
+ */
+function commandWords(
+	{ script, units }: ShellTrace,
+	{ argv, u, n }: ShellTraceHistoryEvent,
+): readonly ShellTraceBytes[] {
+	if (argv?.length) return argv;
+	const unit = u === undefined ? undefined : units[u];
+	if (!unit || n === undefined) return [];
+	const source = unit.at === undefined ? unit.source : script;
+	if (typeof source !== "string") return [];
+	const bytes = Buffer.from(source);
+	const start = unit.at ?? 0;
+	return unit.nodes
+		.filter(node => node.k === "word" && node.p === n)
+		.map(({ lo, hi }) => bytes.toString("utf8", start + lo, start + hi));
+}
+
 /** Commits reported by the `git commit` processes of a traced shell run; what others print does not count. */
-function* shellCommits(history: readonly ShellTraceHistoryEvent[]): Generator<Omit<ReportedCommit, "agent">> {
+function* shellCommits(trace: ShellTrace): Generator<Omit<ReportedCommit, "agent">> {
+	// Nearly every run commits nothing.
+	if (!trace.script.includes("commit")) return;
 	const printed = new Map<string, string>();
-	for (const { kind, command, argv, text } of history) {
+	for (const event of trace.history ?? []) {
+		const { kind, command, text } = event;
 		if (!command) continue;
 		const key = `${command.run}:${command.vpid}:${command.seq}`;
 		const before = printed.get(key);
-		if (kind === "CmdExpanded" && argv && isGitCommit(argv)) printed.set(key, "");
+		if (kind === "CmdExpanded" && isGitCommit(commandWords(trace, event))) printed.set(key, "");
 		else if (kind === "Output" && before !== undefined && typeof text === "string") printed.set(key, before + text);
 	}
 	for (const text of printed.values()) {
@@ -232,7 +255,7 @@ export async function readTranscripts(sessionFile: string, signal: AbortSignal):
 			pending.delete(message.toolCallId);
 			if (call.kind === "bash") {
 				const { trace } = (message.details ?? {}) as BashToolDetails;
-				for (const commit of shellCommits(trace?.history ?? [])) facts.commits.push({ agent, ...commit });
+				for (const commit of trace ? shellCommits(trace) : []) facts.commits.push({ agent, ...commit });
 				return;
 			}
 			if (call.kind === "eval") {
