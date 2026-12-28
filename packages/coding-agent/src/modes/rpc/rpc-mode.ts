@@ -77,6 +77,7 @@ import {
 	resolveResumeTarget,
 } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
+import { handedOnRequest, type TypedRequest } from "../../session/typed-request";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
@@ -304,13 +305,18 @@ export interface RpcSkillInvocation extends SkillPromptInput {
  * and skill lookup. Returns null when the message is not a runnable skill
  * command. Performs no I/O — safe to run on the RPC serial queue.
  */
-export function resolveRpcSkillInvocation(session: RpcSkillCommandSession, text: string): RpcSkillInvocation | null {
+export function resolveRpcSkillInvocation(
+	session: RpcSkillCommandSession,
+	text: string,
+	typedRequest?: TypedRequest,
+): RpcSkillInvocation | null {
 	if (!session.skillsSettings?.enableSkillCommands) return null;
 	const parsed = parseSkillInvocation(text, [text]);
 	if (!parsed) return null;
 	const { name, ...input } = parsed;
 	const skill = session.skills.find(candidate => candidate.name === name);
-	return skill ? { skill, ...input } : null;
+	if (!skill) return null;
+	return { skill, ...input, ...(typeof typedRequest === "string" && { typedRequest }) };
 }
 
 /**
@@ -376,6 +382,8 @@ export async function dispatchRpcSkillPrompt(input: {
 	ticket: RpcPromptTicket;
 	session: RpcSkillCommandSession;
 	message: string;
+	/** What of `message` the user typed. See `PromptOptions.typedRequest`. */
+	typedRequest?: TypedRequest;
 	streamingBehavior: "steer" | "followUp" | undefined;
 	results: RpcPromptResults;
 	onError: (error: Error) => void;
@@ -388,7 +396,7 @@ export async function dispatchRpcSkillPrompt(input: {
 		start: (onReachedAgent: () => void, giveBack: () => void) => Promise<boolean>,
 	) => Promise<boolean>;
 }): Promise<RpcSkillCommandResult | "cancelled" | null> {
-	const invocation = resolveRpcSkillInvocation(input.session, input.message);
+	const invocation = resolveRpcSkillInvocation(input.session, input.message, input.typedRequest);
 	if (!invocation) return null;
 	// Read the skill before acknowledging the command so a missing SKILL.md
 	// still fails immediately (a stale one is read from its rediscovered
@@ -947,7 +955,7 @@ export async function handleRpcSteerSubagent(
 	const unsubscribe = session.subscribe(event => {
 		if (event.type === "agent_start") accepted.resolve();
 	});
-	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true }).then(
+	session.prompt(message, { streamingBehavior: "steer", typedRequest: true, throwOnDrop: true }).then(
 		() => accepted.resolve(),
 		err => {
 			accepted.reject(err);
@@ -1840,7 +1848,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		onIterationDropped: () => void settleWatcher.check(),
 		prepare: async (prompt, stale, typedRequest) => {
 			// A skill loop prompt is built (its file read) before the send, so the send itself admits at once.
-			const invocation = resolveRpcSkillInvocation(session, prompt);
+			const invocation = resolveRpcSkillInvocation(session, prompt, typedRequest);
 			// A drop rejects, so the loop sees that no turn will follow.
 			if (!invocation) return () => session.prompt(prompt, { throwOnDrop: true, typedRequest });
 			// A build the loop left behind stops before rendering, which can write to the transcript.
@@ -2339,7 +2347,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			let images = command.images;
 			// The slash invocation a builtin rewrote into its prompt; queued-message matching keeps using it.
 			let typedText: string | undefined;
-			let typedRequest: string | undefined;
+			// A client that names no typed words sent only what its user typed.
+			let typedRequest: TypedRequest = command.typedRequest ?? true;
 			// Set when `/goal` holds goal continuation back for the first turn this prompt carries; released once
 			// that prompt is admitted or fails, or when no prompt follows.
 			let releaseGoalFirstTurn: (() => void) | undefined;
@@ -2351,17 +2360,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const result = await runner.emitInput(text, images, "rpc");
 					if (!(await isCurrent())) return "cancelled";
 					if (result.handled) return "local";
-					if (result.text !== undefined) text = result.text;
+					if (result.text !== undefined) {
+						// A hook's rewrite is not the user's: what they typed before it still is.
+						typedRequest = handedOnRequest(typedRequest, text);
+						text = result.text;
+					}
 					if (result.images !== undefined) images = result.images;
 				}
 				if (!(await isCurrent())) return "cancelled";
 				if (!text.trim() && !images?.length) return "local";
 				if (command.type === "steer") {
-					await session.steer(text, images);
+					await session.steer(text, images, { typedRequest });
 					return "admitted";
 				}
 				if (command.type === "follow_up") {
-					await session.followUp(text, images);
+					await session.followUp(text, images, { typedRequest });
 					return "admitted";
 				}
 				if (command.type === "prompt") {
@@ -2374,13 +2387,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							ticket: promptTicket,
 							session,
 							message: text,
+							typedRequest,
 							streamingBehavior,
 							results: promptResults,
 							onError: onPromptError(command.id, "prompt"),
 							extensionUserMessageTracker,
 							images,
 							isCurrent,
-							loopCapture: (skillText, start) => loopController.capture(skillText, start),
+							loopCapture: (skillText, start) => loopController.capture(skillText, start, typedRequest),
 						});
 						if (skillResult === "cancelled") return "cancelled";
 						if (skillResult) return "admitted";
@@ -2466,7 +2480,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							}
 							typedText = text;
 							text = builtinResult.prompt;
-							typedRequest = builtinResult.typedRequest;
+							typedRequest = handedOnRequest(typedRequest, builtinResult.typedRequest);
 						}
 					} finally {
 						releaseSettle();

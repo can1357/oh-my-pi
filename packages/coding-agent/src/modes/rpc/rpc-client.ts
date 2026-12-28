@@ -762,10 +762,15 @@ export class RpcClient {
 	 * Returns the request id once the message is admitted (dispatched, queued via
 	 * `streamingBehavior` while the agent is busy, or routed to an extension command);
 	 * use onEvent() to receive streaming events and onPromptResult() to observe its
-	 * completion under that id.
+	 * completion under that id. `typedRequest` names the words of `message` the user typed, when it holds other text.
 	 */
-	async prompt(message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp"): Promise<string> {
-		const response = await this.#send({ type: "prompt", message, images, streamingBehavior });
+	async prompt(
+		message: string,
+		images?: ImageContent[],
+		streamingBehavior?: "steer" | "followUp",
+		typedRequest?: string,
+	): Promise<string> {
+		const response = await this.#send({ type: "prompt", message, images, streamingBehavior, typedRequest });
 		this.#getData(response);
 		return response.id ?? "";
 	}
@@ -773,15 +778,15 @@ export class RpcClient {
 	/**
 	 * Queue a steering message to interrupt the agent mid-run.
 	 */
-	async steer(message: string, images?: ImageContent[]): Promise<void> {
-		await this.#send({ type: "steer", message, images });
+	async steer(message: string, images?: ImageContent[], typedRequest?: string): Promise<void> {
+		await this.#send({ type: "steer", message, images, typedRequest });
 	}
 
 	/**
 	 * Queue a follow-up message to be processed after the agent finishes.
 	 */
-	async followUp(message: string, images?: ImageContent[]): Promise<void> {
-		await this.#send({ type: "follow_up", message, images });
+	async followUp(message: string, images?: ImageContent[], typedRequest?: string): Promise<void> {
+		await this.#send({ type: "follow_up", message, images, typedRequest });
 	}
 
 	/**
@@ -812,8 +817,8 @@ export class RpcClient {
 	/**
 	 * Abort current operation and immediately start a new turn with the given message.
 	 */
-	async abortAndPrompt(message: string, images?: ImageContent[]): Promise<void> {
-		await this.#send({ type: "abort_and_prompt", message, images });
+	async abortAndPrompt(message: string, images?: ImageContent[], typedRequest?: string): Promise<void> {
+		await this.#send({ type: "abort_and_prompt", message, images, typedRequest });
 	}
 
 	/**

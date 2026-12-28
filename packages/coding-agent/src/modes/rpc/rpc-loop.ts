@@ -11,6 +11,7 @@
 import { ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
+import type { TypedRequest } from "../../session/typed-request";
 import { isSessionSettled } from "../../session/session-settle";
 import type { LoopCommandResult } from "../../slash-commands/types";
 import { evaluateLoopCondition } from "../loop-condition";
@@ -64,10 +65,10 @@ export interface RpcLoopHooks {
 	 *
 	 * @param prompt the loop prompt
 	 * @param stale tells whether the loop left this iteration behind (off, abort, new prompt, session change)
-	 * @param typedRequest what of the prompt the user typed, when the rest is a command's template
+	 * @param typedRequest what of the prompt the user typed
 	 * @returns the send, or `null` when the build stopped because the iteration went stale
 	 */
-	prepare(prompt: string, stale: () => boolean, typedRequest?: string): Promise<RpcLoopSend | null>;
+	prepare(prompt: string, stale: () => boolean, typedRequest?: TypedRequest): Promise<RpcLoopSend | null>;
 }
 
 const LIMIT_REACHED = "Loop limit reached. Loop mode disabled.";
@@ -82,7 +83,7 @@ export class RpcLoopController {
 	#paused = false;
 	#prompt: string | undefined;
 	/** See `PromptOptions.typedRequest`; belongs to {@link #prompt}. */
-	#typedRequest: string | undefined;
+	#typedRequest: TypedRequest | undefined;
 	#limit: LoopLimitRuntime | undefined;
 	#condition: LoopConditionConfig | undefined;
 	/** Transcript the loop belongs to; another transcript ends the loop. */
@@ -176,13 +177,13 @@ export class RpcLoopController {
 	 * @param text the prompt text, as the loop will re-send it
 	 * @param start starts the prompt; it calls `onReachedAgent` when the prompt reaches the agent, and `giveBack`
 	 *   when the host takes the prompt back from a queue after that
-	 * @param typedRequest what of `text` the user typed, when the rest is a command's template
+	 * @param typedRequest what of `text` the user typed
 	 * @returns the prompt's own result
 	 */
 	capture(
 		text: string,
 		start: (onReachedAgent: () => void, giveBack: () => void) => Promise<boolean>,
-		typedRequest?: string,
+		typedRequest?: TypedRequest,
 	): Promise<boolean> {
 		let undo: (() => void) | undefined;
 		const giveBack = (): void => {
@@ -258,7 +259,7 @@ export class RpcLoopController {
 	 * @param text the prompt that reached the agent
 	 * @returns how to give it back, or nothing when the loop did not take it
 	 */
-	#capture(text: string, typedRequest: string | undefined): (() => void) | undefined {
+	#capture(text: string, typedRequest: TypedRequest | undefined): (() => void) | undefined {
 		if (!this.#enabled || this.#prompt !== undefined) return undefined;
 		const paused = this.#paused;
 		this.#setPrompt(text, typedRequest);
@@ -273,7 +274,7 @@ export class RpcLoopController {
 		};
 	}
 
-	#setPrompt(prompt: string, typedRequest?: string): void {
+	#setPrompt(prompt: string, typedRequest?: TypedRequest): void {
 		this.#prompt = prompt;
 		this.#typedRequest = typedRequest;
 		this.#paused = false;
