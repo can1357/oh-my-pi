@@ -9,11 +9,13 @@ import type {
 	TerminalLaunchMultiplexer,
 	TerminalLaunchPlacement,
 	TerminalLaunchPlacementInfo,
+	TerminalLaunchProviderId,
 	TerminalLaunchRequest,
 } from "./types";
 import { validateRequest } from "./validate";
+import { isWincTerminal } from "./winc";
 
-function isSupportedMultiplexer(multiplexer: MultiplexerId): multiplexer is TerminalLaunchMultiplexer {
+function isSupportedMultiplexer(multiplexer: TerminalLaunchProviderId): multiplexer is TerminalLaunchMultiplexer {
 	return terminalLaunchCapabilities[multiplexer].supported;
 }
 
@@ -27,20 +29,23 @@ function supportedProvidersMessage(placement: TerminalLaunchPlacement): string {
 }
 
 /**
- * The multiplexer that places terminal launches from `env`: the classified one (pass it when
- * already known), else Herdr in a Herdr desktop (herdr-core) terminal, which renders as a direct
- * terminal but launches through `hc`.
+ * The provider that places terminal launches from `env`: the classified multiplexer (pass it
+ * when already known), else an outer terminal that renders as a direct terminal — Herdr in a
+ * Herdr desktop (herdr-core) terminal, which launches through `hc`, then Winc when both
+ * `WINC_TERMINAL` and `WINC_CLI` are set. Tern is handled by the caller before this.
  */
 export function detectTerminalLaunchMultiplexer(
 	env: Env,
 	classified: MultiplexerId | null = classifyMultiplexer(env),
-): MultiplexerId | null {
-	return classified ?? (isHerdrDesktopTerminal(env) ? "herdr" : null);
+): TerminalLaunchProviderId | null {
+	if (classified !== null) return classified;
+	if (isHerdrDesktopTerminal(env)) return "herdr";
+	return isWincTerminal(env) ? "winc" : null;
 }
 
 /** Resolve the provider's support and user-facing placement metadata. */
 export function getTerminalLaunchPlacement(
-	multiplexer: MultiplexerId | null,
+	multiplexer: TerminalLaunchProviderId | null,
 	placement: TerminalLaunchPlacement,
 ): { error: string } | TerminalLaunchPlacementInfo {
 	if (multiplexer === null) {
@@ -68,13 +73,12 @@ export function getTerminalLaunchPlacement(
 		displayName: provider.displayName,
 		placementLabel: placementCapabilities.displayName,
 		...(shellGrammar === "posix" ? { shellGrammar } : {}),
-		...(placementCapabilities.name === true ? { name: true } : {}),
 	};
 }
 
 /** Build a provider-default request after checking the canonical provider and placement capabilities. */
 export function createDefaultTerminalLaunchRequest(
-	multiplexer: MultiplexerId | null,
+	multiplexer: TerminalLaunchProviderId | null,
 	placement: TerminalLaunchPlacement,
 	command: readonly string[],
 	cwd: string,

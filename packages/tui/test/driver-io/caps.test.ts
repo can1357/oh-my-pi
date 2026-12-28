@@ -149,12 +149,8 @@ describe("emoji support", () => {
 		expect(emojiSupportFor("kitty", { TMUX: "/tmp/t,1,0" })).toEqual({ vs16Wide: false, bareFits: true });
 		expect(emojiSupportFor("ghostty", { ZELLIJ: "0" })).toEqual({ vs16Wide: false, bareFits: true });
 		expect(emojiSupportFor("rio", { STY: "x" })).toEqual({ vs16Wide: false, bareFits: false });
-		// Orca and Winc keep the direct render path.
+		// Orca keeps the direct render path.
 		expect(emojiSupportFor("kitty", { ORCA_PANE_KEY: "k", ORCA_WORKTREE_ID: "w" })).toEqual({
-			vs16Wide: true,
-			bareFits: true,
-		});
-		expect(emojiSupportFor("kitty", { WINC_TERMINAL: "winc-terminal" })).toEqual({
 			vs16Wide: true,
 			bareFits: true,
 		});
@@ -219,7 +215,6 @@ describe("synchronized output", () => {
 		[{ HERDR_ENV: "1" }, "base", true],
 		[{ HERDR_PANE_ID: "p", TMUX: "1" }, "kitty", true],
 		[{ HERDR_ENV: "1", PI_NO_SYNC_OUTPUT: "1" }, "kitty", false],
-		[{ WINC_TERMINAL: "winc-terminal" }, "kitty", true],
 		[{ PI_FORCE_SYNC_OUTPUT: "1", TMUX: "1" }, "base", true],
 	] as const)("%j on %s → %s", (env, id, expected) => {
 		expect(synchronizedOutputDefault(env, id as TerminalId)).toBe(expected);

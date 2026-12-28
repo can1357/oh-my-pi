@@ -300,7 +300,8 @@ Typing `/fork ` shows `[pane|window|tab]` as dim inline text, and Enter still
 runs the bare in-place fork. Typing a prefix (`/fork w`) opens the suggestions
 with the rest of the selected argument as dim inline text; Tab accepts it.
 
-Placement commands autodetect tmux, Zellij, Herdr, CMUX, Orca, or Winc from the terminal;
+Placement commands autodetect tmux, Zellij, Herdr, CMUX, Orca, or Winc (when both
+`WINC_TERMINAL` and `WINC_CLI` are present) from the terminal;
 `/fork auto` is not a subcommand (valid arguments are `pane`, `window`, and
 `tab`). `window` maps to a tmux window, a Zellij/Herdr/Orca/Winc tab, or a CMUX workspace.
 Plain terminals, `screen`, and `wmux` cannot host this fork placement and receive
@@ -354,7 +355,9 @@ POSIX shell quoting. When Orca cannot show the new tab and starts the child in a
 background terminal instead, `/fork` reports that as a warning rather than a
 visible tab.
 
-The Winc CLI is resolved through `WINC_CLI` when set, otherwise `winc` from `PATH`.
+Winc launches are detected only when both `WINC_TERMINAL` and `WINC_CLI` are present
+(older Winc terminals keep the direct-terminal path). The CLI is resolved through
+`WINC_CLI` when set, otherwise `winc` from `PATH`.
 Winc launches pass the fork command as direct argv after `--` (no shell-grammar
 confirmation) with `--cwd`, `--name omp fork`, `--no-focus` for a background fork, and
 structured `--set`/`--unset` options parsed from the `env` prefix; `pane` splits the

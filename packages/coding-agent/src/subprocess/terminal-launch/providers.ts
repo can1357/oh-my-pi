@@ -1,17 +1,20 @@
-import type { MultiplexerId } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { cmuxLaunchProvider } from "./cmux";
 import { herdrLaunchProvider } from "./herdr";
 import { orcaLaunchProvider } from "./orca";
 import { tmuxLaunchProvider } from "./tmux";
-import type { SupportedMultiplexerCapabilities, UnsupportedMultiplexerCapabilities } from "./types";
+import type {
+	SupportedMultiplexerCapabilities,
+	TerminalLaunchProviderId,
+	UnsupportedMultiplexerCapabilities,
+} from "./types";
 import { wincLaunchProvider } from "./winc";
 import { zellijLaunchProvider } from "./zellij";
 
 /**
- * Launch provider for every recognized multiplexer. Supported entries carry the
- * capability metadata that drives request construction and user-facing names
- * plus their backend; unsupported entries stay explicit so adding a multiplexer
- * requires an intentional launch decision.
+ * Launch provider for every recognized multiplexer or outer terminal. Supported
+ * entries carry the capability metadata that drives request construction and
+ * user-facing names plus their backend; unsupported entries stay explicit so
+ * adding a multiplexer requires an intentional launch decision.
  */
 export const terminalLaunchProviders = {
 	herdr: herdrLaunchProvider,
@@ -35,11 +38,11 @@ export const terminalLaunchProviders = {
 	orca: orcaLaunchProvider,
 	winc: wincLaunchProvider,
 } as const satisfies Record<
-	MultiplexerId,
+	TerminalLaunchProviderId,
 	{ capabilities: SupportedMultiplexerCapabilities | UnsupportedMultiplexerCapabilities }
 >;
 
-/** Canonical multiplexer launch capabilities and presentation metadata, keyed by multiplexer. */
+/** Canonical launch capabilities and presentation metadata, keyed by provider. */
 export const terminalLaunchCapabilities = Object.fromEntries(
 	Object.entries(terminalLaunchProviders).map(([multiplexer, provider]) => [multiplexer, provider.capabilities]),
-) as { [M in MultiplexerId]: (typeof terminalLaunchProviders)[M]["capabilities"] };
+) as { [M in TerminalLaunchProviderId]: (typeof terminalLaunchProviders)[M]["capabilities"] };

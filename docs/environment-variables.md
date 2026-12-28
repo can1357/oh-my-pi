@@ -708,7 +708,7 @@ These are read as runtime signals; they are usually set by the terminal/OS rathe
 | `COLORFGBG`                                                                        | Terminal background light/dark auto-detection |
 | `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `TERMINAL_EMULATOR`                        | Terminal identity in system prompt/context    |
 | `TMUX_PANE`, `CMUX_SURFACE_ID`, `KITTY_WINDOW_ID`, `TERM_SESSION_ID`, `WT_SESSION` | Stable per-terminal session breadcrumb IDs    |
-| `WINC_TERMINAL`, `WINC_CLI`                                                         | Winc terminal launch detection (`WINC_TERMINAL` non-empty) and the CLI path used for `/fork` panes and tabs (`WINC_CLI`, else `winc` on `PATH`) |
+| `WINC_TERMINAL`, `WINC_CLI`                                                         | Winc terminal launch detection (requires both non-empty `WINC_TERMINAL` and `WINC_CLI`) and the CLI path used for `/fork` panes and tabs (`WINC_CLI`, else `winc` on `PATH`) |
 | `SHELL`, `ComSpec`, `TERM_PROGRAM`, `TERM`                                         | System info diagnostics                       |
 | `APPDATA`, `XDG_CONFIG_HOME`                                                       | lspmux config path resolution                 |
 | `HOME`                                                                             | Path shortening in MCP command UI             |

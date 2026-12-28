@@ -2,9 +2,11 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { classifyMultiplexer, insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import {
 	createDefaultTerminalLaunchRequest,
 	createTerminalLauncher,
+	detectTerminalLaunchMultiplexer,
 	getTerminalLaunchPlacement,
 	type TerminalLaunchCliResult,
 	TerminalLaunchError,
@@ -58,7 +60,8 @@ const herdrLabels = (labels: Record<string, string>) => JSON.stringify({ address
 const ZELLIJ = { ZELLIJ: "0" };
 const LEAF = "12345678-1234-1234-1234-123456789abc";
 const ORCA = { ORCA_PANE_KEY: `tab-11:${LEAF}`, ORCA_WORKTREE_ID: "worktree-1" };
-const WINC = { WINC_TERMINAL: "\\\\.\\pipe\\winc-terminal-1" };
+const WINC_TERMINAL = { WINC_TERMINAL: "\\\\.\\pipe\\winc-terminal-1" };
+const WINC = { ...WINC_TERMINAL, WINC_CLI: "/opt/winc/winc.exe" };
 
 const tmux = { multiplexer: "tmux", placement: "pane", command: ["omp"], cwd: "/repo" } as const;
 const zellij = { ...tmux, multiplexer: "zellij" } as const;
@@ -143,6 +146,15 @@ describe("generic terminal launch construction", () => {
 			expect(unsupported.error).toContain(multiplexer);
 			expect(unsupported.error).toContain("does not support terminal launches");
 		}
+	});
+
+	it("detects Winc as an outer terminal only when its launch-capable CLI is present", () => {
+		expect(classifyMultiplexer(WINC)).toBeNull();
+		expect(insideMultiplexer(WINC)).toBe(false);
+		expect(detectTerminalLaunchMultiplexer(WINC)).toBe("winc");
+		expect(detectTerminalLaunchMultiplexer(WINC_TERMINAL)).toBeNull();
+		expect(detectTerminalLaunchMultiplexer({ ...WINC_TERMINAL, TMUX: "s" })).toBe("tmux");
+		expect(detectTerminalLaunchMultiplexer({ ...WINC, ...HERDR_DESKTOP })).toBe("herdr");
 	});
 
 	it("rejects unconfirmed shell grammar and leaves optional provider defaults unset", () => {
@@ -682,7 +694,7 @@ describe("terminal launch dispatcher", () => {
 			"--fork",
 			"/tmp/session file.jsonl",
 		];
-		const { calls, launch } = harness({ ...WINC, WINC_CLI: " /opt/winc/winc.exe " }, [""], "win32");
+		const { calls, launch } = harness({ ...WINC_TERMINAL, WINC_CLI: " /opt/winc/winc.exe " }, [""], "win32");
 		const result = await launch({
 			...winc,
 			placement: "window",
@@ -719,8 +731,8 @@ describe("terminal launch dispatcher", () => {
 		expect(result).toEqual({ multiplexer: "winc", placement: "window" });
 	});
 
-	it("splits Winc panes directly and falls back to the winc CLI on PATH", async () => {
-		const { calls, launch } = harness(WINC, ["", ""], "linux");
+	it("splits Winc panes directly and falls back to the winc CLI on PATH for explicit requests", async () => {
+		const { calls, launch } = harness(WINC_TERMINAL, ["", ""], "linux");
 		const pane = await launch({
 			...winc,
 			command: ["omp", "--fork", "session.jsonl"],

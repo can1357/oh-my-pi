@@ -1,4 +1,4 @@
-import { hasMultiplexerSession } from "@oh-my-pi/pi-tui/driver/mux/detect";
+import type { Env } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { launchError, runStep } from "./shared";
 import type {
 	SupportedMultiplexerCapabilities,
@@ -25,6 +25,15 @@ const capabilities = {
 		name: true,
 	},
 } as const satisfies SupportedMultiplexerCapabilities;
+
+/**
+ * Winc terminals that support external launches export both the Winc IPC address and
+ * the path of a CLI accepting `--terminal-new`/`--terminal-split`. Older Winc terminals
+ * set only `WINC_TERMINAL`, so `WINC_CLI` is the capability signal for auto-detection.
+ */
+export function isWincTerminal(env: Env): boolean {
+	return Boolean(env.WINC_TERMINAL?.trim() && env.WINC_CLI?.trim());
+}
 
 /** Winc exports its executable path; otherwise the CLI is resolved from PATH. */
 function resolveWincCli(environment: NodeJS.ProcessEnv): string {
@@ -86,29 +95,18 @@ const launchWinc: TerminalLaunchBackend<"winc", typeof capabilities> = async (
 	request,
 	{ environment: env, runCli },
 ) => {
-	if (!hasMultiplexerSession("winc", env)) {
+	if (!env.WINC_TERMINAL?.trim()) {
 		throw launchError(request, "capability", "Winc launch requires an active Winc terminal.");
 	}
 	const cli = resolveWincCli(env);
 	const { unset, set, program, args } = parseCommand(request);
-	const argv = [
-		cli,
-		request.placement === "pane" ? "--terminal-split" : "--terminal-new",
-		"--cwd",
-		request.cwd,
-	];
+	const argv = [cli, request.placement === "pane" ? "--terminal-split" : "--terminal-new", "--cwd", request.cwd];
 	if (request.name !== undefined) argv.push("--name", request.name);
 	if (request.focus === false) argv.push("--no-focus");
 	for (const name of unset) argv.push("--unset", name);
 	for (const [name, value] of set) argv.push("--set", `${name}=${value}`);
 	argv.push("--", program, ...args);
-	await runStep(
-		request,
-		request.placement === "pane" ? "terminal split" : "terminal new",
-		argv,
-		request.cwd,
-		runCli,
-	);
+	await runStep(request, request.placement === "pane" ? "terminal split" : "terminal new", argv, request.cwd, runCli);
 	return { multiplexer: "winc", placement: request.placement };
 };
 

@@ -1215,9 +1215,10 @@ Provider-specific session detection is centralized in the pi-tui terminal driver
 multiplexer). `hasMultiplexerSession(provider, env)` checks explicit session markers,
 while `classifyMultiplexer(env)` names the multiplexer hosting the process: session
 markers first, then a `tmux`/`screen` `TERM` fallback, then outer applications: Orca,
-then Winc, so a multiplexer running inside either wins. `insideMultiplexer(env)` is true
-only when the classified multiplexer owns the screen grid; Orca and Winc keep the
-direct-terminal render path. A classified multiplexer does not prove that a nested provider session or
+so a multiplexer running inside it wins. `insideMultiplexer(env)` is true only when the
+classified multiplexer owns the screen grid; Orca keeps the direct-terminal render path.
+Winc is not a TUI multiplexer: it is detected only as an outer terminal launch provider
+when no multiplexer is classified. A classified multiplexer does not prove that a nested provider session or
 a native pane ID exists. Every function takes the environment explicitly (pass
 `Bun.env` for the current process).
 
@@ -1225,16 +1226,15 @@ The TUI host injects this capability; extensions do not need to import dispatche
 code to use it.
 
 Built-in OMP callers can pass `detectTerminalLaunchMultiplexer(env)` (the classified
-multiplexer, else Herdr in a Herdr desktop terminal) to
-`getTerminalLaunchPlacement(...)` for support and presentation metadata or as the
-first argument to `createDefaultTerminalLaunchRequest(...)` for a validated
-provider-default request. The factory also takes a placement, command argv, cwd, optional
-shell confirmation, and an optional launch name. These helpers are exported by
-`src/subprocess/terminal-launch.ts`.
+multiplexer, else Herdr in a Herdr desktop terminal, else Winc when both `WINC_TERMINAL`
+and `WINC_CLI` are set) to `getTerminalLaunchPlacement(...)` for support and
+presentation metadata or as the first argument to `createDefaultTerminalLaunchRequest(...)`
+for a validated provider-default request. The factory also takes a placement, command
+argv, cwd, optional shell confirmation, and an optional launch name. These helpers are
+exported by `src/subprocess/terminal-launch.ts`.
 Placement lookup returns the provider display name, user-facing group label (such as
-`pane`, `tab`, or `workspace`), any required shell grammar, and whether the placement
-accepts a name, or an error when no multiplexer is detected or the provider does not
-support that placement. The request
+`pane`, `tab`, or `workspace`), and any required shell grammar, or an error when no
+multiplexer is detected or the provider does not support that placement. The request
 factory returns `{ request }` or `{ error }`, validates the constructed request, and
 leaves provider-specific target, focus, direction, and execution options unset so the
 backend applies its own defaults. For shell-input launches, pass `shellGrammar: "posix"`
@@ -1278,10 +1278,13 @@ Targets are provider-native IDs/refs, with different meanings by placement:
   defaults to worktree `id:<ORCA_WORKTREE_ID>`; an application label alone is
   insufficient to detect an Orca session. Targets, titles, and commands are passed
   as `--flag=value`, so a value starting with `--` stays data.
-- Winc detection requires a non-empty `WINC_TERMINAL`. Pane placement splits the
-  current terminal tab and window placement creates a tab in the requesting
-  terminal's container; neither accepts an explicit target. The CLI is resolved
-  through `WINC_CLI` when set, otherwise `winc` from `PATH`.
+- Winc is an outer terminal launch provider, not a TUI multiplexer: detection requires
+  both non-empty `WINC_TERMINAL` and `WINC_CLI` (older Winc terminals without `WINC_CLI`
+  keep the direct-terminal path and are not detected), and is consulted only when
+  `classifyMultiplexer(env)` is null. Pane placement splits the current terminal tab and
+  window placement creates a tab in the requesting terminal's container; neither accepts
+  an explicit target. The CLI is resolved through `WINC_CLI` when set, otherwise `winc`
+  from `PATH` for explicit requests.
 - CMUX pane placement targets a surface ID; workspace placement targets a window
   ID. Both targets may be omitted when the corresponding CMUX context is active.
   An explicit surface target is authoritative and is not combined with the ambient
@@ -1360,7 +1363,7 @@ Orca returns a pane handle at `result.split.handle` or a tab handle at
 terminal handle. Winc does not report a terminal handle, so `result.id` is unavailable.
 
 `cwd` must be an absolute path. A request that is not an object or names an unknown
-multiplexer or placement rejects with a `TypeError`. Every other failure, including a
+provider or placement rejects with a `TypeError`. Every other failure, including a
 recognized provider or placement without launch support, rejects with a sanitized
 `TerminalLaunchError` naming the provider, operation, and exit status when available;
 command argv and CLI output are not included. CMUX and Orca reject malformed JSON

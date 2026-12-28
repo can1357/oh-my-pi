@@ -11,7 +11,6 @@ import { classifyMultiplexer, type MultiplexerId } from "@oh-my-pi/pi-tui/driver
 import { Settings } from "../../../src/config/settings";
 import {
 	createTerminalLauncher,
-	type TerminalLaunchMultiplexer,
 	type TerminalLaunchPlacement,
 	type TerminalLaunchRequest,
 	type TerminalLaunchResult,
@@ -138,14 +137,15 @@ function flagValue(args: readonly string[], flag: string): string | undefined {
 	return args[args.indexOf(flag) + 1];
 }
 
-function findPosixShellPlacement(): { multiplexer: TerminalLaunchMultiplexer; placement: TerminalLaunchPlacement } {
+function findPosixShellPlacement(): { multiplexer: MultiplexerId; placement: TerminalLaunchPlacement } {
 	for (const multiplexer in terminalLaunchCapabilities) {
+		if (multiplexer === "winc") continue;
 		const capabilities = terminalLaunchCapabilities[multiplexer as MultiplexerId];
 		if (!capabilities.supported) continue;
 		for (const placement of ["pane", "window"] as const) {
 			const capability = (capabilities as Partial<Record<TerminalLaunchPlacement, object>>)[placement];
 			if (capability && "shellGrammar" in capability && capability.shellGrammar === "posix") {
-				return { multiplexer: multiplexer as TerminalLaunchMultiplexer, placement };
+				return { multiplexer: multiplexer as MultiplexerId, placement };
 			}
 		}
 	}
@@ -234,7 +234,10 @@ describe("/fork terminal placement", () => {
 	});
 
 	it("places a fork in Winc with the omp fork tab name", async () => {
-		const environment = () => ({ WINC_TERMINAL: "\\\\.\\pipe\\winc-terminal-1" });
+		const environment = () => ({
+			WINC_TERMINAL: "\\\\.\\pipe\\winc-terminal-1",
+			WINC_CLI: "/opt/winc/winc.exe",
+		});
 		const window = createContext({ environment });
 		await window.controller.handleForkCommand("window");
 		expect(window.ctx.showError).not.toHaveBeenCalled();
@@ -254,6 +257,22 @@ describe("/fork terminal placement", () => {
 			placement: "pane",
 			name: "omp fork",
 		});
+	});
+
+	it("does not detect an older Winc terminal without WINC_CLI as a launch provider", async () => {
+		const { controller, ctx, expectNothingLaunched } = createContext({
+			environment: () => ({ WINC_TERMINAL: "\\\\.\\pipe\\winc-terminal-1" }),
+		});
+		await controller.handleForkCommand("window");
+		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("No terminal multiplexer was detected"));
+		expectNothingLaunched();
+	});
+
+	it("does not pass the fork tab name to non-Winc providers", async () => {
+		const { controller, launchTerminal } = createContext({ environment: () => ({ ZELLIJ: "0" }) });
+		await controller.handleForkCommand("window");
+		expect(launchTerminal.mock.calls[0]?.[0]).toMatchObject({ multiplexer: "zellij", placement: "window" });
+		expect(launchTerminal.mock.calls[0]?.[0]).not.toHaveProperty("name");
 	});
 
 	it("reports a launcher warning instead of claiming a visible placement", async () => {

@@ -326,7 +326,7 @@ export function createTerminalDriver(
 		// column and looping resize -> ?1049h/l -> SIGWINCH. Repaint in place like Warp outside muxes.
 		// Herdr desktop (herdr-core) keeps each terminal's history server-side; ED3 plus a replay
 		// would erase it, leaving only the screen (#21099). Excluded: a grid-owning mux inside it
-		// (Orca and Winc, outer apps, are none, as in TerminalInput's pty-size check) and native Windows
+		// (Orca, an outer app, is none, as in TerminalInput's pty-size check) and native Windows
 		// ConPTY, whose conhost re-emits the viewport as for Warp. In WSL the core's own Linux pty,
 		// not conhost, sits in between.
 		inPlaceResize: () =>
@@ -334,9 +334,7 @@ export function createTerminalDriver(
 			((warp() && !multiplexed() && !terminal.identity.conpty) ||
 				terminal.identity.multiplexer === "herdr" ||
 				(isHerdrDesktopTerminal(env) &&
-					(terminal.identity.multiplexer === null ||
-						terminal.identity.multiplexer === "orca" ||
-						terminal.identity.multiplexer === "winc") &&
+					(terminal.identity.multiplexer === null || terminal.identity.multiplexer === "orca") &&
 					!(terminal.identity.conpty && !isWsl(env, process.platform)))),
 		resizeAvoidsAlternate: () =>
 			forcedInPlace !== false &&
