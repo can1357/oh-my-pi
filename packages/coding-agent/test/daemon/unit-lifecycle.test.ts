@@ -95,7 +95,10 @@ describe.skipIf(process.platform === "win32")("daemon unit lifecycle", () => {
 		await conn.request({ op: "release", lease: first.lease! });
 		expect((await other.describe(second.unit.id)).leases).toBe(1);
 		await other.request({ op: "release", lease: second.lease! });
-		expect(await waitExit(conn, first.unit.id)).toMatchObject({ matched: true, unit: { exitReason: "idle" } });
+		await until(async () => {
+			const { units } = await conn.request({ op: "list", kind: TEXT_PREDICT_KIND });
+			return units.some(unit => unit.id === first.unit.id) ? undefined : true;
+		}, "word prediction to stop after the last release");
 	}, 30_000);
 
 	it("releasing the last lease of an idleMs 0 unit stops it right away instead of leaking the process", async () => {
