@@ -784,11 +784,13 @@ export interface StreamOptions {
 	 *
 	 * Honored by: `anthropic-messages`, `openai-completions` (Kimi Code and
 	 * Synthetic included), `openai-responses`, `azure-openai-responses`,
-	 * OpenRouter and GitLab Duo's routes to them, and `google-interactions` for
-	 * a 429 inside its stream. Anthropic Messages still sends a request
-	 * again after a 429 that fast mode or the subscription's opt-in slow lane
-	 * answers: without fast mode, on the slow lane, or after a slow-lane
-	 * capacity wait.
+	 * OpenRouter and GitLab Duo's routes to them. `google-generative-ai`,
+	 * `google-vertex` and `google-interactions` honor it for a 429 inside
+	 * their stream, the one their stream retry would send again; their HTTP
+	 * transport answers as it does without the option. Anthropic Messages
+	 * still sends a request again after a 429 that fast mode or the
+	 * subscription's opt-in slow lane answers: without fast mode, on the slow
+	 * lane, or after a slow-lane capacity wait. Other providers ignore it.
 	 */
 	retryRateLimits?: boolean;
 	/**

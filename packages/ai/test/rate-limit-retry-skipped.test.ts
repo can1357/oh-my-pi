@@ -11,12 +11,14 @@ import { scheduler } from "node:timers/promises";
 import type { ApiKeyResolveContext } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, FetchImpl, Model, ProviderRetry, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { anthropicSonnet } from "./helpers/tai10-anthropic";
+import { geminiModel } from "./helpers/uai7";
 
 /** The key every fixture request sends; the fake fetch does not check it. */
 const FIXTURE_KEY = "fixture-key";
@@ -228,6 +230,48 @@ describe.each<{ api: Api; provider: string; baseUrl: string }>([
 
 		expect(hinted.calls()).toBeGreaterThan(1);
 		expect(marked.calls()).toBe(1);
+	});
+});
+
+// Google GenAI's stream retry sends a request again once after a 429 inside
+// its stream. An HTTP 429 ends the call after one request with or without the
+// option, so nothing is skipped there.
+describe("google-generative-ai", () => {
+	const model = geminiModel("google-generative-ai");
+	const tooManyRequests = { code: 429, message: "Too many requests, please slow down." };
+
+	it.each<[string, () => Response, boolean]>([
+		[
+			"a 429 inside the stream",
+			() =>
+				new Response(`data: ${JSON.stringify({ error: tooManyRequests })}\n\n`, {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				}),
+			true,
+		],
+		[
+			"an HTTP 429",
+			() =>
+				new Response(JSON.stringify({ error: tooManyRequests }), {
+					status: 429,
+					headers: { "content-type": "application/json" },
+				}),
+			false,
+		],
+	])("reports a skipped resend of %s only when it would resend it", async (_case, refusal, resends) => {
+		const { resent, firstWaitMs, requests, skippedDelays } = await pair(refusal, (fetch, options) =>
+			streamGoogle(model, context, {
+				apiKey: FIXTURE_KEY,
+				fetch,
+				providerRetryWait: async () => {},
+				...options,
+			}).result(),
+		);
+
+		expect(resent).toBe(resends);
+		expect(requests).toBe(1);
+		expect(skippedDelays).toEqual(resends ? [firstWaitMs] : []);
 	});
 });
 
