@@ -2,14 +2,15 @@
 
 ## [Unreleased]
 
-- Fixed GitHub Copilot `mai-code-2` failing with HTTP 400 on MCP routing hints and title requests that set a temperature ([#24166](https://github.com/can1357/oh-my-pi/issues/24166), [#24176](https://github.com/can1357/oh-my-pi/pull/24176) by [@koeria](https://github.com/koeria)).
-
 ### Added
 
 - Added the `supportsArgumentGrammars` compat flag for chat-completions hosts that hold a tool's string argument to a grammar sent as `x-grammar` in its schema.
 - Added StepFun China (`stepfun-cn`) and Step Plan (`stepfun-plan`, `stepfun-plan-cn`) providers, plus the `step-5` and `deepseek-v4.1-flash` models on `stepfun`. Step 5 Preview reports its documented 64K output limit and 0.1 cache-read price ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
 
 ### Fixed
+
+- Fixed GitHub Copilot `mai-code-2` failing with HTTP 400 on MCP routing hints and title requests that set a temperature ([#24166](https://github.com/can1357/oh-my-pi/issues/24166), [#24176](https://github.com/can1357/oh-my-pi/pull/24176) by [@koeria](https://github.com/koeria)).
+
 
 - Codex consumers can use `Usage.cacheReadMissing` to distinguish a missing cache-read count from a cache miss ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
 - Custom chat endpoints named `local`, `web`, `cloudflare-workers-ai`, `liquid`, `nace`, or `typesafe` in `models.yml` now appear in chat model listings ([#23825](https://github.com/can1357/oh-my-pi/issues/23825), [#24484](https://github.com/can1357/oh-my-pi/pull/24484) by [@baisiqi6](https://github.com/baisiqi6)).
