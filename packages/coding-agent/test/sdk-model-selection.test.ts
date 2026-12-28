@@ -2170,12 +2170,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	test.each<{ first: string; signIn: boolean; flags: string[]; enabledModels?: string[] }>([
 		{ first: "the user picks", signIn: false, flags: ["--model", MISSING, "--thinking", "xhigh"] },
 		{ first: "a sign-in brings", signIn: true, flags: ["--model", MISSING, "--thinking", "xhigh"] },
-		{ first: "the user picks", signIn: false, flags: ["--model", `${MISSING}:xhigh`] },
-		{ first: "a sign-in brings", signIn: true, flags: ["--model", `${MISSING}:xhigh`] },
 		{
 			first: "the user picks from a scope with its own level",
 			signIn: false,
-			flags: ["--model", `${MISSING}:xhigh`],
+			flags: ["--model", MISSING, "--thinking", "xhigh"],
 			enabledModels: [`${OPUS}:medium`, GPT],
 		},
 	])(

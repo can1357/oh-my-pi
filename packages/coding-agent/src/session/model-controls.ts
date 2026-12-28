@@ -532,10 +532,7 @@ export class ModelControls {
 		const primary = this.#host.retryFallbackPrimary();
 		if (primary) {
 			const { model, selector } = primary;
-			this.#setSessionEffort(
-				model ? formatModelStringWithRouting(model) : `${MISSING_PRIMARY}${selector}`,
-				level,
-			);
+			this.#setSessionEffort(model ? formatModelStringWithRouting(model) : `${MISSING_PRIMARY}${selector}`, level);
 		}
 		if (handoffSource && toReasoningEffort(concreteThinkingLevel(handoffSource.level)) !== undefined) {
 			this.#setSessionEffort(formatModelStringWithRouting(handoffSource.model), handoffSource.level);

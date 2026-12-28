@@ -336,7 +336,7 @@ describe("effort remembered per model", () => {
 		{ name: "a level never picked", back: Effort.Low },
 		{ name: "a level picked in an earlier session", stored: Effort.High, back: Effort.Low },
 		{ name: "a picked level", pick: Effort.High, back: Effort.Low },
-		{ name: "a picked level, before the next task", pick: Effort.High, midTask: true, back: Effort.Low },
+		{ name: "a picked level, while its task still runs", pick: Effort.High, midTask: true, back: Effort.Low },
 		{ name: "auto", pick: AUTO_THINKING, back: AUTO_THINKING },
 		{ name: "off", pick: "off", back: "off" },
 	])("switches back after chillax on $name at $back", async ({ stored, pick, midTask, back }) => {
@@ -345,13 +345,22 @@ describe("effort remembered per model", () => {
 		const session = await open(db, Effort.High, { model: bundled(SONNET_55), agent: { convertToLlm } });
 		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
 		if (pick) session.pickThinkingLevel(pick);
+		let switched = false;
+		const thereAndBack = async () => {
+			if (switched) return;
+			switched = true;
+			await go(session, GPT);
+			// Another model's level must not follow the session back.
+			session.pickThinkingLevel(Effort.XHigh);
+			await go(session, SONNET_55);
+		};
+		if (midTask) session.agent.setOnBeforeYield(thereAndBack);
 		await session.prompt("chillax, wrap it up");
-		if (!midTask) await session.prompt("the next task");
-
-		await go(session, GPT);
-		// Another model's level must not follow the session back.
-		session.pickThinkingLevel(Effort.XHigh);
-		await go(session, SONNET_55);
+		if (!midTask) {
+			await session.prompt("the next task");
+			await thereAndBack();
+		}
+		expect(switched).toBe(true);
 		expect(session.configuredThinkingLevel()).toBe(back);
 		expect<unknown>((await AgentStorage.open(db)).getModelEffort(SONNET_55)).toBe(stored ?? pick);
 	});
