@@ -5,7 +5,7 @@ use std::{
 	fmt, io,
 	sync::{
 		Arc,
-		atomic::{AtomicU8, Ordering},
+		atomic::{AtomicU8, AtomicUsize, Ordering},
 	},
 	task::{Context, Poll},
 };
@@ -35,10 +35,12 @@ const _: () = assert!(size_of::<FdRef>() == size_of::<usize>(), "FdRef must rema
 const OUTPUT_TAGGED: u8 = 1 << 7;
 
 pub struct FdObj {
-	state:  Mutex<FdState>,
-	origin: FdOrigin,
+	state:   Mutex<FdState>,
+	origin:  FdOrigin,
 	/// [`FdFlags`] bits.
-	flags:  AtomicU8,
+	flags:   AtomicU8,
+	/// Buffered readers that may still seek back over unread input.
+	rewinds: AtomicUsize,
 }
 
 /// Per-descriptor flags of an fd object ([`FdRef::flags`]).
@@ -81,6 +83,9 @@ pub trait ReadAhead: Send + Sync {
 	/// its next read would start. The externals read on from the new offset.
 	fn seek(&self, pos: crate::bash::fs::SeekFrom) -> io::Result<u64>;
 
+	/// Recheck end of file after the last buffered rewind guard drops.
+	fn resume_eof(&self);
+
 	/// Stop, giving back what no external has read
 	/// ([`FdRef::end_read_ahead`]).
 	fn end(&self);
@@ -104,6 +109,23 @@ enum FdState {
 struct Ahead {
 	object: FdState,
 	host:   Arc<dyn ReadAhead>,
+}
+
+/// A buffered reader's right to return bytes before an external sees EOF.
+struct Rewind(FdRef);
+
+impl Drop for Rewind {
+	fn drop(&mut self) {
+		let fd = &self.0.0;
+		if fd.rewinds.fetch_sub(1, Ordering::Relaxed) != 1 {
+			return;
+		}
+		let host = match &*fd.state.lock() {
+			FdState::Ahead(a) => Arc::clone(&a.host),
+			_ => return,
+		};
+		host.resume_eof();
+	}
 }
 
 /// Where an fd object came from; decides how it is rebuilt by `restore`.
@@ -176,21 +198,22 @@ impl FdState {
 }
 
 impl FdRef {
-	pub(crate) fn open(file: Box<dyn File>, origin: FdOrigin) -> Self {
+	fn new(state: FdState, origin: FdOrigin, flags: u8) -> Self {
 		Self(Arc::new(FdObj {
-			state: Mutex::new(FdState::Open(file)),
+			state: Mutex::new(state),
 			origin,
-			flags: AtomicU8::new(0),
+			flags: AtomicU8::new(flags),
+			rewinds: AtomicUsize::new(0),
 		}))
+	}
+
+	pub(crate) fn open(file: Box<dyn File>, origin: FdOrigin) -> Self {
+		Self::new(FdState::Open(file), origin, 0)
 	}
 
 	/// An fd for an engine memory object.
 	pub(crate) fn mem(file: impl Into<MemFile>) -> Self {
-		Self(Arc::new(FdObj {
-			state:  Mutex::new(FdState::Mem(file.into())),
-			origin: FdOrigin::Mem,
-			flags:  AtomicU8::new(0),
-		}))
+		Self::new(FdState::Mem(file.into()), FdOrigin::Mem, 0)
 	}
 
 	/// Identity of the fd object (shared by every slot holding this handle).
@@ -216,15 +239,11 @@ impl FdRef {
 	}
 
 	pub(crate) fn closed() -> Self {
-		Self(Arc::new(FdObj {
-			state:  Mutex::new(FdState::Closed),
-			origin: FdOrigin::Closed,
-			flags:  AtomicU8::new(0),
-		}))
+		Self::new(FdState::Closed, FdOrigin::Closed, 0)
 	}
 
 	pub(crate) fn lost(origin: FdOrigin) -> Self {
-		Self(Arc::new(FdObj { state: Mutex::new(FdState::Lost), origin, flags: AtomicU8::new(0) }))
+		Self::new(FdState::Lost, origin, 0)
 	}
 
 	/// A handle that does not keep the object alive: whether some fd still
@@ -273,6 +292,19 @@ impl FdRef {
 	/// read ahead ([`Self::read_ahead`]).
 	pub fn seek_held(&self, pos: crate::bash::fs::SeekFrom) -> io::Result<u64> {
 		self.0.state.lock().seek(pos)
+	}
+
+	/// Keep the external feed's writer open while the caller may rewind.
+	/// The guard belongs to the fd: a feed can start after buffering begins.
+	pub(crate) fn hold_rewind(&self) -> Option<omp_vfs::RewindGuard> {
+		self.seek_held(io::SeekFrom::Current(0)).ok()?;
+		self.0.rewinds.fetch_add(1, Ordering::Relaxed);
+		Some(Box::new(Rewind(self.clone())))
+	}
+
+	/// Whether a buffered reader may still return bytes to the feed.
+	pub(crate) fn may_rewind(&self) -> bool {
+		self.0.rewinds.load(Ordering::Relaxed) != 0
 	}
 
 	/// Whether a host reads this object ahead of the shell
@@ -398,11 +430,7 @@ impl FdRef {
 			return self;
 		}
 		let origin = self.0.origin;
-		Self(Arc::new(FdObj {
-			state: Mutex::new(FdState::Tagged(Box::new(TaggedOutput { base: self, tag }))),
-			origin,
-			flags: AtomicU8::new(OUTPUT_TAGGED),
-		}))
+		Self::new(FdState::Tagged(Box::new(TaggedOutput { base: self, tag })), origin, OUTPUT_TAGGED)
 	}
 
 	fn is_tagged(&self) -> bool {

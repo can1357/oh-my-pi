@@ -376,6 +376,10 @@ impl omp_vfs::FileHandle for FdHandle {
 		self.fd()?.seek(pos)
 	}
 
+	fn hold_rewind(&self) -> Option<omp_vfs::RewindGuard> {
+		self.fd().ok()?.hold_rewind()
+	}
+
 	async fn metadata(&self) -> io::Result<omp_vfs::Metadata> {
 		use omp_vfs::FileKind as Vfs;
 		let (kind, mode) = match self.fd()?.kind().ok_or_else(bad_fd)? {

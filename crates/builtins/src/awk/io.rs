@@ -50,6 +50,8 @@ pub(super) struct RecordReader {
 	eof:     bool,
 	/// Seekable shared stdin to rewind over unconsumed read-ahead on drop (POSIX).
 	rewind:  Option<OpenFile>,
+	/// Held through `Drop`, which restores the shared offset.
+	_hold:   Option<omp_vfs::RewindGuard>,
 }
 
 impl Drop for RecordReader {
@@ -65,14 +67,16 @@ impl Drop for RecordReader {
 
 impl RecordReader {
 	pub fn new(src: Box<dyn Read>) -> Self {
-		Self { src, buf: Vec::new(), start: 0, scanned: 0, eof: false, rewind: None }
+		Self { src, buf: Vec::new(), start: 0, scanned: 0, eof: false, rewind: None, _hold: None }
 	}
 
 	/// A reader over shared stdin that leaves its offset after the last consumed record.
 	pub fn rewinding(src: Box<dyn Read>, file: OpenFile) -> Self {
+		let hold = file.hold_rewind();
 		let seekable = file.seek(io::SeekFrom::Current(0)).is_ok();
 		let mut reader = Self::new(src);
 		reader.rewind = seekable.then_some(file);
+		reader._hold = hold;
 		reader
 	}
 

@@ -9233,6 +9233,11 @@ pub fn process_all_files(
 
 		context.input_name.clone_from(path);
 		context.looked_past_input = false;
+		let rewind = if path.as_os_str() == "-" && !context.unbuffered {
+			host.stdin.file().hold_rewind()
+		} else {
+			None
+		};
 		process_file(commands.clone(), &mut reader, output, context, host)?;
 		// A pending `N` at the end of a file read ahead into the next one.
 		context.looked_past_input |= context.input_action.is_some();
@@ -9245,6 +9250,7 @@ pub fn process_all_files(
 				let _ = host.stdin.file().seek(SeekFrom::Current(-(unread as i64)));
 			}
 		}
+		drop(rewind);
 		if context.last_file || context.separate {
 			finish_pending_input(output, context)?;
 		}
