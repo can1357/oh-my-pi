@@ -159,10 +159,10 @@ Everything else (every `bash` call, `eval`, `browser`, remote reads, writes outs
 
 A message counts as your request only when the way it reached omp says that you typed it. omp records this on the message, also while the guard is off. A message without that record never counts.
 
-- **Terminal**: what you type or paste counts, a long paste too, whoever wrote the pasted text. A request over 2,000 characters is shown to the judge with its middle cut out. Each long paste is cut on its own, so the words you typed around it stay.
+- **Terminal**: what you type or paste counts, a long paste too, whoever wrote the pasted text. A request over 2,000 characters is shown to the judge with its middle cut out. Each long paste is cut on its own, so the words you typed around it stay. A follow-up typed in the `/btw` history is cut as one text, pastes included.
 - **Command line**: the prompt you pass counts. Text from `@file` does not, and neither does piped text beside a prompt or an `@file`. Piped text alone (`echo "fix it" | omp -p`) is the prompt and counts.
 - **ACP**: the text blocks of a prompt count. An attached resource or link does not, and it cannot start a slash command or skill either.
-- **RPC**: a message counts whole unless the client names the typed words in `typedRequest`. See [RPC](./rpc.md#prompting).
+- **RPC**: a message counts whole unless the client names the typed words in `typedRequest`. The objective of a goal created with the `goal` command does not count; send it as a `/goal` prompt instead. See [RPC](./rpc.md#prompting).
 - **SDK**: a prompt counts only with `typedRequest`. See [SDK](./sdk.md#prompt-lifecycle).
 - **An extension's `input` handler**: when it rewrites your message, what you typed counts, not the rewrite.
 - **Retrying a failed background job from the tray**: the request to run it again counts. The command does not, since the agent wrote it.

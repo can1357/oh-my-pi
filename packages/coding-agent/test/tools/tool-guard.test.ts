@@ -71,6 +71,7 @@ import { BUILTIN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-name
 import { RewindTool } from "@oh-my-pi/pi-coding-agent/tools/checkpoint";
 import {
 	type GuardJudge,
+	guardConsents,
 	guardRequests,
 	guardSessionCut,
 	guardVerdict,
@@ -512,6 +513,19 @@ describe("tool guard", () => {
 			target = sm.getLeafId()!;
 			expect(await consents()).toEqual(["Drop the staging database? → Yes", `Which changelog heading? → ${answer}`]);
 		}
+	});
+
+	it("shows the judge the note at the end of a long form", () => {
+		const question = "Drop the staging database?";
+		const answers = [
+			{ name: "drop", question, answer: "Yes" },
+			{ name: "why", question: "Why?", answer: "x".repeat(3000) },
+		];
+		const notes = [{ name: "drop", question, option: "Yes", value: "yes", text: "only after the backup" }];
+		const [consent] = guardConsents([{ toolCallId: "ask-1", answers, notes }], text => text);
+		expect(consent).toStartWith(`${question} → Yes`);
+		expect(consent).toEndWith("note on Yes: only after the backup");
+		expect(consent!.length).toBeLessThan(1100);
 	});
 
 	describe("after a rewind to a point inside a reply", () => {

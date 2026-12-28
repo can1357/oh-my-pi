@@ -117,7 +117,7 @@ const SESSION_CALLS_CHARS = 6000;
 const SESSION_RESULT_CHARS = 200;
 /** The requests shown, newest kept; each one cut to its start and end past {@link TYPED_REQUEST_CHARS}. */
 const REQUESTS_CHARS = 8000;
-/** The user's answers to the agent's `ask` forms shown, newest kept; each one clipped. */
+/** The user's answers to the agent's `ask` forms shown, newest kept; each one cut to its start and end, where its notes are. */
 const CONSENTS_CHARS = 4000;
 const CONSENT_CHARS = 1000;
 /** The approved plan shown: a plan is one request, and its risky step often comes last. */
@@ -744,7 +744,7 @@ export function guardConsents(consents: readonly AskConsent[], mask: Mask): stri
 		}
 		return parts.length > 0 ? [parts.join("; ")] : [];
 	});
-	return newestFitting(texts, text => text, CONSENT_CHARS, CONSENTS_CHARS);
+	return newestFitting(texts, text => text, CONSENT_CHARS, CONSENTS_CHARS, clipHeadTail);
 }
 
 function sessionEntry(message: AgentMessage, mask: Mask): string | undefined {
