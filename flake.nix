@@ -96,6 +96,10 @@
           source = self.outPath;
           inherit (localPkgs) bun bun2nix;
           craneLib = (crane.mkLib pkgs).overrideToolchain localPkgs.rustToolchain;
+          wasiCompiler = pkgs.pkgsCross.wasi32.stdenv.cc;
+          wasmCraneLib = (crane.mkLib pkgs).overrideToolchain (
+            localPkgs.rustToolchain.override { targets = [ "wasm32-wasip1" ]; }
+          );
         };
     in
     {

@@ -8,13 +8,17 @@
   callPackage,
   config,
   craneLib,
+  wasmCraneLib,
+  wasiCompiler,
   cudaPackages_13 ? null,
   darwin,
+  fetchurl,
   lib,
   libpulseaudio,
   makeBinaryWrapper,
   pipewire,
   removeReferencesTo,
+  runCommand,
   source,
   stdenv,
   # onnxruntime-node (downloaded into the agent cache on first use) ships CUDA
@@ -49,6 +53,29 @@ let
       ;
   };
   inherit (nativeBuild) platform;
+  emnapi = runCommand "emnapi-wasi-archive" { } ''
+    mkdir -p "$out"
+    tar -xzf ${fetchurl {
+      url = "https://registry.npmjs.org/emnapi/-/emnapi-2.0.0-beta.3.tgz";
+      hash = "sha512-Qf19h1+9LJgSYHMnQ2Us11AlAH9OaRlg9d3LBrP+4VirfbTcy3W9+muJUPFmmKx8K5kqfS58XuYY9wAJJXIAzQ==";
+    }} --strip-components=3 -C "$out" package/lib/wasm32-wasip1
+  '';
+  wasmBuild = wasmCraneLib.buildPackage {
+    pname = "omp-native-wasm";
+    inherit (packageJson) version;
+    src = source;
+    cargoVendorDir = wasmCraneLib.vendorCargoDeps { cargoLockContents = builtins.readFile (source + "/Cargo.lock"); };
+    cargoArtifacts = null;
+    cargoExtraArgs = ''--locked -p omp-natives --target wasm32-wasip1 --config 'resolver.feature-unification="package"' '';
+    EMNAPI_LINK_DIR = emnapi;
+    CC_wasm32_wasip1 = "${wasiCompiler}/bin/${wasiCompiler.targetPrefix}cc";
+    AR_wasm32_wasip1 = "${wasiCompiler.bintools}/bin/${wasiCompiler.targetPrefix}ar";
+    doCheck = false;
+    installPhase = ''
+      mkdir -p "$out"
+      cp target/wasm32-wasip1/release/pi_natives.wasm "$out/"
+    '';
+  };
   bunRuntimeTemplate = callPackage ./bun-runtime.nix { inherit bun; };
   patchedDependencies = lib.mapAttrs (
     _: patch: source + "/${patch}"
@@ -134,6 +161,10 @@ stdenv.mkDerivation {
     runHook preBuild
 
     echo "Preparing omp-natives"
+    install -Dm644 "${wasmBuild}/pi_natives.wasm" \
+      packages/natives/native/pi_natives.wasm32-wasip1.wasm
+    bun scripts/stamp-native-version.ts --no-sign \
+      packages/natives/native/pi_natives.wasm32-wasip1.wasm
     install -Dm755 "${nativeBuild}/lib/${platform.nativeLibrary}" \
       "packages/natives/native/${platform.addon}"
     # The loader and embed-native.ts require the release version, which is
