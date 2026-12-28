@@ -40,6 +40,8 @@ import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { BtwSpanMessage } from "./btw-controller";
+import { PromptDroppedError } from "../../session/agent-session";
+import type { AgentViewSession } from "../../session/agent-session-handle";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -59,7 +61,7 @@ import { type AttachmentLoad, collapsesPaste } from "../../ui/composer/attachmen
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
 import { addressPrefix, draftAddress, stripAddress } from "../../ui/composer/address";
-import { CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
+import { BACK_ACTION, CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -932,7 +934,10 @@ export class InputController {
 	/** Editor actions outside the status bar. */
 	#onComposerAction(act: string): boolean {
 		if (act === "interrupt") {
-			// The stop control is an explicit stop: it skips `input.confirmInterrupt`.
+			this.handleStop();
+			return true;
+		}
+		if (act === BACK_ACTION) {
 			this.handleInterrupt({ confirmed: true });
 			return true;
 		}
@@ -1190,7 +1195,49 @@ export class InputController {
 		}
 	}
 
-	/** The interrupt (Esc in the composer, the working row's stop control): cancels side panels, maintenance, the loop, the turn; twice on an empty draft, the rewind. */
+	/**
+	 * The Stop control (the composer's, the working row's). Viewing a subagent, it stops that agent's
+	 * turn and nothing else. On the main session it is the interrupt; an explicit stop skips
+	 * `input.confirmInterrupt`.
+	 */
+	handleStop(): void {
+		const id = this.ctx.focusedAgentId;
+		if (id) void this.stopAgent(id, this.ctx.viewSession);
+		else this.handleInterrupt({ confirmed: true });
+	}
+
+	/** Stop subagent `id`'s turn. Messages still queued for it come back unsent, ahead of the draft. */
+	async stopAgent(id: string, session: AgentViewSession): Promise<void> {
+		try {
+			await Promise.all([
+				session.withdrawQueuedInput().then(unsent => this.#returnUnsent(id, session, unsent)),
+				session.abort({ reason: USER_INTERRUPT_LABEL }),
+			]);
+			if (this.ctx.viewSession === session) this.ctx.clearIdleAgentRow();
+		} catch (error) {
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	#returnUnsent(id: string, session: AgentViewSession, unsent: RestoredQueuedMessage[]): void {
+		for (const { text, images } of unsent) {
+			this.ctx.locallySubmittedUserSignatures.delete(`${text}\u0000${images?.length ?? 0}`);
+		}
+		if (this.ctx.viewSession === session) {
+			this.#restoreEntriesToEditor(unsent);
+		} else if (unsent.length > 0) {
+			// Not every one was typed in this composer: a collab guest's was not.
+			for (const { text, richText } of unsent) this.ctx.composer.addToHistory(text, richText);
+			this.#warnUnsent(id);
+		}
+	}
+
+	/** For a message to agent `id` that comes back while another view is open: that view's editor would send it elsewhere. */
+	#warnUnsent(id: string): void {
+		this.ctx.showWarning(`A message to ${id} was not sent. Press Up in an empty editor to recall it.`);
+	}
+
+	/** The interrupt (Esc in the composer, Stop on the main session): cancels side panels, maintenance, the loop, the turn; twice on an empty draft, the rewind. */
 	handleInterrupt(options?: { readonly confirmed?: boolean }): void {
 		const confirmed = options?.confirmed === true;
 		// `/mcp test` advertises Esc until each owner's post-settlement grace expires.
@@ -1285,8 +1332,8 @@ export class InputController {
 		}
 		if (this.ctx.focusedAgentId) {
 			// Esc never interrupts the focused agent's turn: clear typed text,
-			// else return the view to the main session. Interrupt via empty
-			// steer-flush submit if needed.
+			// else return the view to the main session. The Stop control
+			// (handleStop) or an empty steer-flush submit interrupts it.
 			if (this.ctx.composer.text().trim()) {
 				this.ctx.composer.setText("");
 			} else {
@@ -1755,7 +1802,7 @@ export class InputController {
 			// compaction queueing) is main-session-only. A tool-approval dialog
 			// owning the composer is the main session's, so its draft steers main.
 			if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-				await this.#submitToFocusedSession(text, "steer", richText, inputImages, inputImageLinks);
+				await this.#submitToAgent(this.ctx.focusedAgentId, text, "steer", richText, inputImages, inputImageLinks);
 				return;
 			}
 
@@ -2315,8 +2362,9 @@ export class InputController {
 		}
 	}
 
-	/** Submit editor text to the focused subagent session (chat and continue shortcuts only). */
-	async #submitToFocusedSession(
+	/** Submit editor text to the focused subagent `id` (chat and continue shortcuts only). */
+	async #submitToAgent(
+		id: string,
 		text: string,
 		streamingBehavior: "steer" | "followUp",
 		richText?: readonly RichTextPart[],
@@ -2379,7 +2427,7 @@ export class InputController {
 			} else {
 				await this.ctx.withLocalSubmission(
 					text,
-					() => target.prompt(text, { streamingBehavior, images, richText }),
+					() => target.prompt(text, { streamingBehavior, images, richText, throwOnDrop: true }),
 					{
 						imageCount: images?.length ?? 0,
 						richText,
@@ -2387,7 +2435,15 @@ export class InputController {
 				);
 			}
 		} catch (error) {
-			this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
+			const inView = this.ctx.viewSession === target;
+			if (inView) restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+			else this.#warnUnsent(id);
+			// Stopped before its run started is no failure to report, and a cost-cap refusal has shown its own notice.
+			if (!(error instanceof PromptDroppedError)) {
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+			} else if (inView) {
+				this.ctx.clearIdleAgentRow();
+			}
 		}
 		this.ctx.updatePendingMessagesDisplay();
 	}
@@ -2924,7 +2980,7 @@ export class InputController {
 
 		// Focused subagent session: follow-ups go to it; non-chat input is gated.
 		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-			await this.#submitToFocusedSession(text, "followUp", richText, images, imageLinks);
+			await this.#submitToAgent(this.ctx.focusedAgentId, text, "followUp", richText, images, imageLinks);
 			return;
 		}
 
@@ -3435,6 +3491,7 @@ export class InputController {
 	 * propagates to the caller's clipboard-fallback handling.
 	 */
 	async #attachPastedVideo(pastedPath: string, hold?: PasteHold): Promise<void> {
+		const sessionId = this.ctx.sessionManager.getSessionId();
 		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
 		const load = this.#beginComposerAttachment("video");
 		hold?.release();
@@ -3445,7 +3502,7 @@ export class InputController {
 			if (!meta.videoCodec && meta.audioCodec) {
 				// Audio-only WebM container: drop the video chip and attach through the audio pipeline.
 				load.fail();
-				await this.#attachPastedAudio(pastedPath, hold, audioMimeForPath(absolutePath));
+				await this.#attachPastedAudio(pastedPath, hold, audioMimeForPath(absolutePath), sessionId);
 				return;
 			}
 			load.progress(0.2);
@@ -3476,25 +3533,46 @@ export class InputController {
 		}
 	}
 
-	async #attachPastedAudio(pastedPath: string, hold?: PasteHold, mimeOverride?: string): Promise<void> {
+	async #attachPastedAudio(
+		pastedPath: string,
+		hold?: PasteHold,
+		mimeOverride?: string,
+		sessionId = this.ctx.sessionManager.getSessionId(),
+	): Promise<void> {
+		if (this.ctx.sessionManager.getSessionId() !== sessionId) return;
 		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
+		if (this.ctx.sessionManager.getSessionId() !== sessionId) return;
 		const load = this.ctx.composer.beginAudioAttachment();
 		hold?.release();
 		const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
 		const signal = hold ? AbortSignal.any([hold.signal, timeout]) : timeout;
 		try {
 			load.progress(0.2);
-			const kept = await persistSessionMediaFile(absolutePath, "audio", this.ctx.sessionManager);
-			load.progress(0.5);
 			const prepared = await prepareAudioContent(absolutePath, {
 				signal,
-				sourcePath: kept?.url ?? absolutePath,
 				mimeType: mimeOverride,
+				waveform: true,
 			});
+			// Skip persistence and landing if /new or a session switch happened while preparing.
+			if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+				load.fail();
+				return;
+			}
+			load.progress(0.5);
+			const kept = await persistSessionMediaFile(absolutePath, "audio", this.ctx.sessionManager);
+			if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+				load.fail();
+				return;
+			}
+			const audio = { ...prepared.audio, sourcePath: kept?.url ?? absolutePath };
 			load.progress(0.95);
-			load.land(prepared.audio, prepared.meta.durationSec, absolutePath, prepared.waveform);
+			load.land(audio, prepared.meta.durationSec, absolutePath, prepared.waveform);
 		} catch (error) {
 			if (error instanceof AudioError) {
+				if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+					load.fail();
+					return;
+				}
 				this.ctx.composer.insertText(pastedPath);
 				load.fail();
 				this.ctx.showStatus(error.message);
@@ -3863,26 +3941,8 @@ export class InputController {
 			const promptTarget = modalFocus ? this.#focusedPromptPasteTarget() : undefined;
 			if (promptTarget) promptPaste = this.#beginPromptImagePaste(promptTarget);
 			const textOnlyFocus = modalFocus !== null && promptPaste === undefined;
-			// #8769: On macOS, Finder `Cmd+C` on an image file puts BOTH a
-			// `public.file-url` representation and a generated 1024x1024
-			// file-icon bitmap on the pasteboard. `arboard::get_image()`
-			// succeeds with the icon, so probing the image representation first
-			// would attach the generic Finder icon instead of the copied
-			// screenshot — a vision model then sees a white `PNG` document
-			// icon. Probe the file URLs before the bitmap and let any that
-			// resolve to a supported image file win over the icon: the
-			// authoritative file bytes are what the user copied.
-			//
-			// #3506: this branch also recovers file-url-only pasteboards
-			// (Finder selections, certain screenshot tools) where
-			// `arboard::get_image()` returns `ContentNotAvailable` and
-			// `pbpaste` is empty. Every image-shaped path routes through
-			// {@link #pasteImagePath}, matching the bracketed-paste
-			// paste interceptor (`#onComposerPaste`); multi-image Finder
-			// selections must not silently drop after the first attach.
-			// `readMacFileUrls` returns an empty list off Darwin, so on every
-			// other platform this is a no-op and the bitmap read below still
-			// runs first.
+			// Finder selections can carry only file URLs or include an icon bitmap.
+			// Attach the actual files in selection order, never their icons (#8769, #3506).
 			const paths: string[] = [];
 			if (!textOnlyFocus) {
 				for (const url of (await clipboard.readMacFileUrls?.()) ?? []) {
@@ -4418,7 +4478,7 @@ export class InputController {
 			// The first registration of a chord wins.
 			if (this.#extensionShortcuts.has(id)) continue;
 			this.#extensionShortcuts.set(id, () => {
-				// Bound once at startup; a live `disabledExtensions` edit may have suspended the owner since.
+				// A live `disabledExtensions` edit may have suspended the owner since.
 				if (!runner.isExtensionActive(shortcut.extensionPath)) return;
 				const ctx = runner.createCommandContext(shortcut.extensionPath);
 				void Promise.try(() => runner.runScoped(() => shortcut.handler(ctx))).catch(err => {
