@@ -1,6 +1,6 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { MockHandler, MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
@@ -8,6 +8,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
+import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { ProcProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/proc-protocol";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -22,12 +24,13 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BUILTIN_TOOLS, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { AskTool } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { MAX_STATUS_EVENTS } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
 import { EvalTool, type EvalToolParams } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
-import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage, type SessionOptions, sonnet, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
 const model = sonnet();
 const user = (content: string): Message => ({ role: "user", content, timestamp: Date.now() });
@@ -137,8 +140,10 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		tools: AgentTool[] = [],
 		responses: MockHandler[] = [],
 		toolSession?: ToolSession,
+		config: Pick<SessionOptions, "agent" | "builtInToolNames" | "interactivePrompts" | "toolRegistry"> = {},
 	) {
 		const created = harness.create({
+			...config,
 			sessionManager,
 			tools,
 			messages: sessionManager.buildSessionContext().messages,
@@ -251,6 +256,191 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(executed).toEqual([]);
 		expect(mock.calls.length).toBe(1);
 		expect(session.agent.state.messages.at(-1)).toMatchObject({ content: [{ text: "checked the outcome" }] });
+	});
+
+	const askHtml = '<form><label>Release name <input name="release" required></label></form>';
+	const cancelledAsk = toolResult("call_ask", "ask", "Ask input was cancelled", { isError: true });
+	const askSteps = [
+		user("ask for a release name"),
+		call("call_ask", "ask", { html: askHtml }),
+		startMarker("call_ask", "ask"),
+	];
+	const askTranscript = (...tail: Step[]) => transcript(...askSteps, ...tail);
+
+	function openAsk(
+		sessionManager: SessionManager,
+		formDialog: NonNullable<ExtensionUIContext["formDialog"]>,
+		response: MockHandler = reply("continued"),
+		{ customAsk, sibling }: { customAsk?: AgentTool; sibling?: AgentTool } = {},
+	) {
+		const toolSession = toolSessionWith({
+			hasUI: true,
+			settings: Settings.isolated({ "ask.notify": "off" }),
+			getEvalSessionId: () => "restore-eval-state",
+		});
+		const ask = customAsk ?? (new AskTool(toolSession) as AgentTool);
+		const ui = createNoOpUIContext(() => false);
+		ui.formDialog = formDialog;
+		const tools = sibling ? [ask, sibling] : [ask];
+		const { session, mock } = open(sessionManager, tools, [response], toolSession, {
+			builtInToolNames: customAsk ? [] : ["ask"],
+			interactivePrompts: true,
+			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+			agent: {
+				getToolContext: (toolCall): AgentToolContext => ({ ...session.buildAskReanswerContext(ui), toolCall }),
+			},
+		});
+		return { session, mock };
+	}
+
+	const evalHistory = [
+		user("eval something"),
+		call("call_eval", "eval", { code: "1" }),
+		toolResult("call_eval", "eval", "1"),
+		assistantMessage(model, [{ type: "text", text: "evaluated" }]),
+	];
+
+	it.each([
+		{ reason: "crash with no tool result", tail: [] },
+		{ reason: "shutdown that cancelled the form", tail: [exit, cancelledAsk, abort({ completedAt: 1 })] },
+		{ reason: "crash after eval", tail: [], afterEval: true },
+		{ reason: "recorded exit after eval", tail: [exit, recover], afterEval: true },
+	])("reopens a started Ask before contacting the model after a $reason", async ({ tail, afterEval }) => {
+		const manager = transcript(...(afterEval ? evalHistory : []), ...askSteps, ...tail);
+		const assistantId = manager
+			.getBranch()
+			.findLast(
+				e => e.type === "message" && e.message.role === "assistant" && e.message.stopReason === "toolUse",
+			)?.id;
+		const events: string[] = [];
+		const { session, mock } = openAsk(
+			manager,
+			async html => {
+				events.push(html);
+				return { data: { release: "bluebird" } };
+			},
+			() => {
+				events.push("model");
+				return reply("continued with the answer");
+			},
+		);
+		if (afterEval) {
+			expect(manager.getBranch().at(-1)).toMatchObject({
+				type: "custom_message",
+				customType: EVAL_STATE_CONTEXT_TYPE,
+			});
+		}
+		await restoreAndSettle(session);
+		expect(events).toEqual([askHtml, "model"]);
+		const results = mock.calls[0]!.context.messages.filter(
+			m => m.role === "toolResult" && m.toolCallId === "call_ask",
+		);
+		expect(results).toEqual([
+			expect.objectContaining({
+				isError: false,
+				content: [{ type: "text", text: expect.stringMatching(/"release"\s*:\s*"bluebird"/) }],
+			}),
+		]);
+		const branch = session.sessionManager.getBranch();
+		const index = branch.findIndex(e => e.id === assistantId);
+		expect(index).toBeGreaterThan(-1);
+		const answers = branch.filter(
+			e => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === "call_ask",
+		);
+		expect(answers).toHaveLength(1);
+		expect(answers[0]).toMatchObject({ message: { isError: false, content: results[0]!.content } });
+		const end = branch.indexOf(answers[0]!);
+		expect(end).toBeGreaterThan(index);
+		expect(branch.slice(index + 1, end)).not.toContainEqual(
+			expect.objectContaining({ type: "custom_message", customType: EVAL_STATE_CONTEXT_TYPE }),
+		);
+	});
+
+	it("does not replay an incomplete mixed Ask batch when history drops its unfinished sibling", async () => {
+		const form = vi.fn(async () => ({ data: { release: "bluebird" } }));
+		const run = vi.fn();
+		const manager = transcript(
+			user("ask and run"),
+			assistantMessage(model, [
+				{ type: "toolCall", id: "call_ask", name: "ask", arguments: { html: askHtml } },
+				{ type: "toolCall", id: "shell", name: "bash", arguments: { command: "echo hello" } },
+			]),
+			startMarker("call_ask", "ask"),
+			cancelledAsk,
+			abort(),
+		);
+		const failure = manager.getBranch().at(-2)!;
+		const sibling = { ...probeTool(run), name: "bash", parameters: type({ command: "string" }) };
+		const { session } = openAsk(manager, form, undefined, { sibling });
+		await restoreAndSettle(session);
+		expect(form).not.toHaveBeenCalled();
+		expect(run).not.toHaveBeenCalled();
+		expect(manager.getBranch()).toContainEqual(failure);
+	});
+
+	it.each([
+		{ reason: "saved answer before a crash", result: toolResult("call_ask", "ask", '{"release":"saved"}'), tail: [] },
+		{
+			reason: "user cancellation",
+			result: toolResult("call_ask", "ask", "Ask tool was cancelled by the user", { isError: true }),
+			tail: [abort()],
+		},
+		{ reason: "pending extension delivery", result: cancelledAsk, tail: [abort()], delivery: true },
+	])("preserves the Ask result without reopening after a $reason", async ({ result, tail, delivery }) => {
+		const form = vi.fn(async () => undefined);
+		const manager = askTranscript(...(delivery ? [extensionPrompt] : []), result, ...tail);
+		const { session, mock } = openAsk(manager, form);
+		await restoreAndSettle(session);
+		expect(form).not.toHaveBeenCalled();
+		expect(mock.calls[0]!.context.messages).toContainEqual(expect.objectContaining(result));
+		if (delivery) {
+			expect(manager.getBranch()).toContainEqual(
+				expect.objectContaining({ type: "custom_message", customType: "extension-prompt" }),
+			);
+		}
+	});
+
+	it("reports the interrupted outcome without rerunning a started custom tool named ask", async () => {
+		const execute = vi.fn(async () => ({ content: [{ type: "text" as const, text: "custom output" }] }));
+		const customAsk = { ...stubTool("ask", execute), parameters: type({ html: "string" }) };
+		const { session, mock } = openAsk(askTranscript(), async () => undefined, undefined, { customAsk });
+
+		await restoreAndSettle(session);
+		expect(execute).not.toHaveBeenCalled();
+		expect(mock.calls[0]?.context.messages).toContainEqual(
+			expect.objectContaining({ role: "toolResult", toolCallId: "call_ask", isError: true }),
+		);
+	});
+
+	it("does not replay a failed batch containing another call alongside Ask", async () => {
+		const formDialog = vi.fn(async () => undefined);
+		const { session, mock } = openAsk(
+			transcript(
+				user("run and ask"),
+				assistantMessage(model, [
+					{ type: "toolCall", id: "shell", name: "bash", arguments: { command: "echo hello" } },
+					{ type: "toolCall", id: "call_ask", name: "ask", arguments: { html: askHtml } },
+				]),
+				startMarker("shell", "bash"),
+				toolResult("shell", "bash", "interrupted", { isError: true }),
+				startMarker("call_ask", "ask"),
+			),
+			formDialog,
+		);
+		await restoreAndSettle(session);
+		expect(formDialog).not.toHaveBeenCalled();
+		expect(mock.calls[0]?.context.messages).toContainEqual(
+			expect.objectContaining({ role: "toolResult", toolCallId: "shell", isError: true }),
+		);
+	});
+
+	it("does not reopen an Ask the user deliberately interrupted", async () => {
+		const formDialog = vi.fn(async () => undefined);
+		const { session, mock } = openAsk(askTranscript(cancelledAsk, userAbort()), formDialog);
+
+		await expect(session.restoreInterruptedTurn()).resolves.toBe(false);
+		expect(formDialog).not.toHaveBeenCalled();
+		expect(mock.calls).toHaveLength(0);
 	});
 
 	it("names subagents going on as background jobs instead of running their cut-off spawning call again", async () => {
@@ -446,15 +636,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		// Eval history makes the reopened session persist an eval state snapshot right
 		// after the turn the previous process's exit cut off and resume recovery closed.
 		const { session, mock } = open(
-			transcript(
-				user("eval something"),
-				call("call_eval", "eval", { code: "1" }),
-				toolResult("call_eval", "eval", "1"),
-				assistantMessage(model, [{ type: "text", text: "evaluated" }]),
-				user("run the probe"),
-				call("call_1", "probe", { value: "again" }),
-				recover,
-			),
+			transcript(...evalHistory, user("run the probe"), call("call_1", "probe", { value: "again" }), recover),
 			[probeTool(v => executed.push(v))],
 			[reply("done")],
 			toolSessionWith({ getEvalSessionId: () => "restore-eval-state" }),
