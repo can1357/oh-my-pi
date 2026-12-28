@@ -104,19 +104,13 @@ async function readCacheDirectory(cacheDir: string): Promise<nodeFs.Dirent[]> {
 }
 
 /** The key and the entries that can be left by an interrupted operation on it. */
-export async function collectCacheKeys(
-	cacheDir: string,
-	protection?: { referenced: ReadonlySet<string>; unreadable: boolean },
-): Promise<Map<string, CacheEntry[]>> {
+export async function collectCacheKeys(cacheDir: string): Promise<Map<string, CacheEntry[]>> {
 	const keys = new Map<string, CacheEntry[]>();
-	const directory = await readCacheDirectory(cacheDir);
-	const retirementRecords = new Set(directory.filter(entry => entry.isFile()).map(entry => entry.name));
-	for (const entry of directory) {
+	for (const entry of await readCacheDirectory(cacheDir)) {
 		const name = entry.name;
 		const file = path.resolve(cacheDir, name);
 		const generation = GENERATION_SUFFIX_RE.exec(name)?.[0];
 		const published = name.slice(0, generation ? -generation.length : undefined);
-		const legacy = /^(.*)\.previous-\d+$/.exec(name)?.[1];
 		const staging = /^\.stage-(.*)-[0-9a-f]{6}(?:\.lock)?$/.exec(name)?.[1];
 		let kind: CacheEntry["kind"];
 		let key: string;
@@ -138,15 +132,6 @@ export async function collectCacheKeys(
 		} else if (staging && (entry.isDirectory() || entry.isFile())) {
 			key = staging;
 			kind = "staging";
-		} else if (
-			legacy &&
-			entry.isDirectory() &&
-			!protection?.unreadable &&
-			!protection?.referenced.has(file) &&
-			!retirementRecords.has(`${RETIREMENT_PREFIX}${name}`)
-		) {
-			key = legacy;
-			kind = "legacy";
 		} else if (entry.isDirectory() || entry.isSymbolicLink()) {
 			key = published;
 			kind = generation ? "generation" : "key";
@@ -166,16 +151,7 @@ export async function collectCacheKeys(
 }
 
 interface CacheEntry {
-	kind:
-		| "key"
-		| "generation"
-		| "pending"
-		| "previous"
-		| "pending-previous"
-		| "trash"
-		| "legacy"
-		| "staging"
-		| "retirement";
+	kind: "key" | "generation" | "pending" | "previous" | "pending-previous" | "trash" | "staging" | "retirement";
 	path: string;
 	generation?: string;
 }
@@ -254,7 +230,6 @@ export async function repairCachedPlugin(
 		if (entry.kind === "pending" || (entry.kind === "previous" && mode === "reclaim")) {
 			await fs.rm(existing, { force: true });
 		} else if (
-			(entry.kind === "legacy" && (registered || mode === "reclaim")) ||
 			(entry.kind === "key" && mode === "reclaim" && live === null) ||
 			(entry.kind === "generation" &&
 				(mode === "reclaim" || (mode === "repair" && existing !== live && existing !== previous)))

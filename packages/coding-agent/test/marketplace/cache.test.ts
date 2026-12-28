@@ -6,9 +6,11 @@ import * as path from "node:path";
 import {
 	getCachedPluginPath,
 	isValidVersionForCache,
+} from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
+import {
 	removeAbandonedStagingCopies,
 	stagePluginCache,
-} from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
+} from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace/cache";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
 describe("isValidVersionForCache", () => {
@@ -17,6 +19,34 @@ describe("isValidVersionForCache", () => {
 			expect(isValidVersionForCache(ok)).toBe(true);
 		}
 		for (const bad of ["a".repeat(129), "", "..", "1.0/0", "1.0\\0"]) expect(isValidVersionForCache(bad)).toBe(false);
+	});
+});
+
+describe("marketplace public exports", () => {
+	it("exposes only the cache helpers that do not need the cache lock", async () => {
+		const marketplace = await import("@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace");
+		const cacheNames = [
+			"DEPENDENCY_INSTALL_ARGS",
+			"cacheKeyIsPublished",
+			"collectCacheKeys",
+			"getCachedPluginPath",
+			"getCachedPluginPrefix",
+			"getPublishedCacheVersion",
+			"isValidVersionForCache",
+			"logicalCachePath",
+			"pluginPathIdentity",
+			"readDeclaredDependencies",
+			"recordCacheRetirement",
+			"removeAbandonedStagingCopies",
+			"repairCachedPlugin",
+			"stagePluginCache",
+		];
+		expect(cacheNames.filter(name => name in marketplace)).toEqual([
+			"DEPENDENCY_INSTALL_ARGS",
+			"getCachedPluginPath",
+			"isValidVersionForCache",
+			"readDeclaredDependencies",
+		]);
 	});
 });
 

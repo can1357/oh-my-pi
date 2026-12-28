@@ -523,9 +523,12 @@ export class MarketplaceManager {
 		const peerEntries = (peerReg ? (getInstalledPlugin(peerReg, pluginId) ?? []) : []).filter(
 			entry => logicalCachePath(entry.installPath) === staged.logicalPath,
 		);
-		const publicationRecords = referenced.has(staged.logicalPath)
-			? []
-			: await recordCacheRetirement(cachePrefix, new Set([staged.logicalPath]));
+		// Only a version this install adds to the cache may be reclaimed if it stops before registering;
+		// an existing one can belong to a project missing from the index.
+		const publicationRecords =
+			referenced.has(staged.logicalPath) || (await readPluginDirectoryLink(staged.logicalPath)) !== undefined
+				? []
+				: await recordCacheRetirement(cachePrefix, new Set([staged.logicalPath]));
 		const cachePath = await staged.publish();
 
 		const now = new Date().toISOString();
@@ -1437,7 +1440,7 @@ export class MarketplaceManager {
 		const referenced = new Set(
 			Array.from(collectReferencedPaths(...registries.values()), file => path.resolve(file)),
 		);
-		const contents = await collectCacheKeys(this.#opts.pluginsCacheDir, { referenced, unreadable });
+		const contents = await collectCacheKeys(this.#opts.pluginsCacheDir);
 		cacheKeys: for (const [key, entries] of contents) {
 			for (const entry of entries) {
 				if (entry.kind === "trash") trash.add(entry.path);

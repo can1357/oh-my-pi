@@ -440,3 +440,40 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(["1.0
 		expect(await Bun.file(manifestAt).exists()).toBe(false);
 	},
 );
+
+test.skipIf(process.platform === "win32")(
+	"keeps a version a moved project uses when the user's first install stops before registering",
+	async () => {
+		const projectManager = new MarketplaceManager(
+			marketplaceOptions(fixture.join("project", "installed_plugins.json")),
+		);
+		await projectManager.installPlugin("p", "repair-market", { scope: "project" });
+		await manager.uninstallPlugin(pluginId);
+		await fs.rename(fixture.join("project"), fixture.join("moved"));
+		expect((await Bun.file(registry).json()).plugins).toEqual({});
+		await killAtRename("reinstall", registry, { phase: "before" });
+		expect((await Bun.file(registry).json()).plugins).toEqual({});
+		await manager.checkPluginCache("fix");
+		expect(await Bun.file(path.join(key, "package.json")).json()).toMatchObject({ name: "p", version: "1.0.0" });
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"keeps a moved project's version 1.0.0.previous-42 when the user scope changes",
+	async () => {
+		const projectManager = new MarketplaceManager(
+			marketplaceOptions(fixture.join("project", "installed_plugins.json")),
+		);
+		await Bun.write(path.join(path.dirname(manifest), "plugin.json"), '{"name":"p","version":"1.0.0.previous-42"}');
+		await Bun.write(manifest, '{"name":"p","version":"1.0.0.previous-42"}');
+		const entry = await projectManager.installPlugin("p", "repair-market", { scope: "project" });
+		const generation = await fs.realpath(entry.installPath);
+		await fs.unlink(entry.installPath);
+		await fs.rename(generation, entry.installPath);
+		await fs.rename(fixture.join("project"), fixture.join("moved"));
+		await manager.setPluginEnabled(pluginId, false, "user");
+		expect(
+			await Bun.file(path.join(cache, "repair-market___p___1.0.0.previous-42", "package.json")).json(),
+		).toMatchObject({ version: "1.0.0.previous-42" });
+	},
+);
