@@ -611,8 +611,8 @@ function handoffSummaryFromDocument(
 	};
 }
 
-/** The last pass of a trim-only method order that had to be rescued, or the failed pass that started a pause. */
-interface TrimOnlyRescue {
+/** The last pass of a trim-only method order that had to be rescued, or the failed pass of any order that started a pause. */
+interface MaintenancePause {
 	/** What it was measured for; a change makes a new pass worthwhile. */
 	key: string;
 	/** What the methods could still remove afterwards ({@link SessionMaintenance.#trimmableTokens}). */
@@ -627,7 +627,7 @@ interface TrimOnlyRescue {
 
 /** Threshold pass of a trim-only method order. */
 interface TrimOnlyPass {
-	last: TrimOnlyRescue | undefined;
+	last: MaintenancePause | undefined;
 	/** An earlier method's request failed: images stay, and only the second such pass in a row starts a pause. */
 	methodFailed: boolean;
 	/** {@link SessionMaintenance.#overtakenCheck} from the start of the pass. */
@@ -926,10 +926,10 @@ export class SessionMaintenance {
 	 * persisted turn, but a new agent loop still gets its own live-array guard.
 	 */
 	#midTurnDeadEndPendingPrePrompt: string | null | undefined = undefined;
-	/** Set by {@link #noteTrimOnlyRescue}; {@link #trimOnlyPauseHolds} decides what it holds back. */
-	#trimOnlyRescue: TrimOnlyRescue | undefined;
-	/** Failed passes and background runs in a row, with {@link #trimOnlyKey} after the last one. */
-	#trimOnlyFailure: { key: string; count: number } | undefined;
+	/** Set by {@link #noteMaintenancePause}; {@link #maintenancePauseHolds} decides what it holds back. */
+	#maintenancePause: MaintenancePause | undefined;
+	/** Failed passes and background runs in a row, with {@link #maintenanceKey} after the last one. */
+	#failedPasses: { key: string; count: number } | undefined;
 	/** The array of the loop that last ended a turn or sent a request, for {@link fitPausedRequest}. */
 	#loop:
 		| { messages: AgentMessage[]; endedTurn?: { length: number; context: AgentTurnEndContext | undefined } }
@@ -1300,7 +1300,7 @@ export class SessionMaintenance {
 		) {
 			return result;
 		}
-		if (idle || !this.#autoCompactionAbortController) this.forgetTrimOnlyPasses();
+		if (idle || !this.#autoCompactionAbortController) this.resetMaintenancePause();
 		// History was just reduced explicitly or automatically; clear any queued switch/suppression state.
 		this.#modelBeforeSwitch = undefined;
 		this.#coldCompactionSuppressed = undefined;
@@ -3032,10 +3032,10 @@ export class SessionMaintenance {
 		// Every check that finds context below the trigger ends up here. An image drop that got it there did its work; a
 		// pause or a failed pass is forgotten in the recovery band, or context that hovers around the trigger would
 		// start over each time.
-		if (this.#trimOnlyRescue || this.#trimOnlyFailure) {
+		if (this.#maintenancePause || this.#failedPasses) {
 			const threshold = resolveThresholdTokens(contextWindow, this.#compactionSettings);
-			if (contextTokens <= COMPACTION_RECOVERY_BAND * threshold) this.forgetTrimOnlyPasses();
-			else if (!this.#trimOnlyRescue?.paused) this.#trimOnlyRescue = undefined;
+			if (contextTokens <= COMPACTION_RECOVERY_BAND * threshold) this.resetMaintenancePause();
+			else if (!this.#maintenancePause?.paused) this.#maintenancePause = undefined;
 		}
 		const settings = this.#compactionSettings;
 		if (this.#usesExperimentalContextManagement()) {
@@ -3141,8 +3141,8 @@ export class SessionMaintenance {
 				)
 					return;
 			}
-			if (this.#trimOnlyFailure?.key !== this.#trimOnlyKey()) this.#trimOnlyFailure = undefined;
-			this.#noteTrimOnlyFailure(true);
+			if (this.#failedPasses?.key !== this.#maintenanceKey()) this.#failedPasses = undefined;
+			this.#countFailedPass(true);
 		});
 		return run;
 	}
@@ -3219,8 +3219,8 @@ export class SessionMaintenance {
 
 	/** The method to run in the background now: none after two failures in a row, so that only a pass tries again. */
 	#speculationMethod(model: Model, settings: CompactionSettings): "remote" | "handoff" | "soft" | undefined {
-		const failure = this.#trimOnlyFailure;
-		if (failure && failure.count > 1 && failure.key === this.#trimOnlyKey()) return undefined;
+		const failure = this.#failedPasses;
+		if (failure && failure.count > 1 && failure.key === this.#maintenanceKey()) return undefined;
 		return resolveSpeculationMethod(model, settings, {
 			failed: this.#failedSpeculationMethods(model),
 			spotlightAvailable: this.#isSpotlightAvailable(),
@@ -3387,7 +3387,7 @@ export class SessionMaintenance {
 		}
 		if (signal.aborted || this.#speculation !== run) return;
 		run.armed = armed;
-		this.forgetTrimOnlyPasses();
+		this.resetMaintenancePause();
 		this.#host.onSpeculationChange?.();
 		logger.debug("Speculative compaction armed", {
 			method,
@@ -4000,7 +4000,7 @@ export class SessionMaintenance {
 
 		this.#checkedPrompt = new Set(messages);
 		// A pause gives way only to a request that would not fit, so it needs the full figure even below the trigger.
-		const contextTokens = this.#trimOnlyRescue?.paused
+		const contextTokens = this.#maintenancePause?.paused
 			? this.#billedRequestTokens(model, [...this.#host.messages(), ...messages], messages)
 			: this.#estimatePrePromptContextTokens(messages, contextWindow);
 		const pendingMidTurnDeadEnd = this.#midTurnDeadEndPendingPrePrompt;
@@ -4189,7 +4189,7 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Check a trim-only pause again right before a request, once the loop has added the steering, follow-ups and asides
+	 * Check a pause again right before a request, once the loop has added the steering, follow-ups and asides
 	 * that go out with it, or the message that started the run. None of them is stored yet, so a pass treats them like a
 	 * prompt about to be sent.
 	 */
@@ -4198,7 +4198,7 @@ export class SessionMaintenance {
 		const checked = this.#checkedPrompt;
 		this.#loop = { messages: activeMessages };
 		this.#checkedPrompt = undefined;
-		if (!this.#trimOnlyRescue?.paused || this.isCompacting) return;
+		if (!this.#maintenancePause?.paused || this.isCompacting) return;
 		let storedLength = loop?.endedTurn?.length;
 		if (storedLength === undefined) {
 			// The same request sampled again: its messages may be stored by now, and it was checked the first time.
@@ -4353,7 +4353,7 @@ export class SessionMaintenance {
 			);
 		// As before a typed prompt, a pause needs the full figure even below the trigger.
 		const contextTokens =
-			model && this.#trimOnlyRescue?.paused
+			model && this.#maintenancePause?.paused
 				? Math.max(triggerTokens, this.#billedRequestTokens(model, activeMessages))
 				: triggerTokens;
 		// A bridge compaction replaced the long tool call's prompt-cache entry: its result lands here, whatever
@@ -4432,7 +4432,7 @@ export class SessionMaintenance {
 		}
 
 		const messagesBefore = activeMessages.length;
-		const failureBefore = this.#trimOnlyFailure;
+		const failureBefore = this.#failedPasses;
 		const result = await this.runAutoCompaction("threshold", false, {
 			autoContinue: false,
 			suppressContinuation: true,
@@ -4442,10 +4442,10 @@ export class SessionMaintenance {
 			phase: "mid_turn",
 			detachPostCommit: true,
 		});
-		// A trim-only pause is checked at every step instead: a new cut point gives those methods nothing to work with.
+		// A pause is checked at every step instead: a new cut point gives trim-only methods nothing to work with.
 		// So is a pass with a failed request: the next one either gets through or starts the pause.
-		const failed = this.#trimOnlyFailure !== undefined && this.#trimOnlyFailure !== failureBefore;
-		if (result.automaticContinuationBlocked && !this.#trimOnlyRescue?.paused && !failed) {
+		const failed = this.#failedPasses !== undefined && this.#failedPasses !== failureBefore;
+		if (result.automaticContinuationBlocked && !this.#maintenancePause?.paused && !failed) {
 			const deadEndFirstKeptId = model
 				? (prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
 						?.firstKeptEntryId ?? null)
@@ -6378,8 +6378,8 @@ export class SessionMaintenance {
 		return false;
 	}
 
-	/** What a trim-only rescue was measured for; a change, a /compact included, makes a new pass worthwhile. */
-	#trimOnlyKey(): string {
+	/** What the last pass was measured for; a change, a /compact included, makes a new pass worthwhile. */
+	#maintenanceKey(): string {
 		const settings = this.#compactionSettings;
 		const model = this.#model;
 		const threshold = resolveThresholdTokens(model?.contextWindow ?? 0, settings);
@@ -6451,15 +6451,15 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Whether a trim-only pause skips a threshold pass before a request of `nextRequestTokens`. It does until the
+	 * Whether a pause skips a threshold pass before a request of `nextRequestTokens`. It does until the
 	 * methods can remove as much more than after the last pass as lies between the recovery band and the trigger, or
 	 * than the window has room for if that is less.
 	 */
-	#trimOnlyPauseHolds(nextRequestTokens: number): boolean {
-		const last = this.#trimOnlyRescue;
+	#maintenancePauseHolds(nextRequestTokens: number): boolean {
+		const last = this.#maintenancePause;
 		if (!last) return false;
-		if (last.key !== this.#trimOnlyKey()) {
-			this.#trimOnlyRescue = undefined;
+		if (last.key !== this.#maintenanceKey()) {
+			this.#maintenancePause = undefined;
 			return false;
 		}
 		const contextWindow = this.#model?.contextWindow ?? 0;
@@ -6535,18 +6535,18 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * End a trim-only pause. Tree navigation and rewind call this: the session manager's navigation revision also moves
+	 * End a pause and forget failed passes. Tree navigation and rewind call this: the session manager's navigation revision also moves
 	 * when turn recovery drops a failed turn, which leaves the context as it was.
 	 */
-	forgetTrimOnlyPasses(): void {
-		this.#trimOnlyRescue = undefined;
-		this.#trimOnlyFailure = undefined;
+	resetMaintenancePause(): void {
+		this.#maintenancePause = undefined;
+		this.#failedPasses = undefined;
 	}
 
-	#noteTrimOnlyRescue(paused: boolean): void {
+	#noteMaintenancePause(paused: boolean): void {
 		const trimmable = this.#trimmableTokens();
-		this.#trimOnlyRescue = { key: this.#trimOnlyKey(), trimmable, paused, at: Date.now(), helped: false };
-		this.#trimOnlyFailure = undefined;
+		this.#maintenancePause = { key: this.#maintenanceKey(), trimmable, paused, at: Date.now(), helped: false };
+		this.#failedPasses = undefined;
 	}
 
 	/**
@@ -6554,10 +6554,10 @@ export class SessionMaintenance {
 	 * failure in a row starts a pause, and one during a pause makes it wait for new growth. Images stay either way. A
 	 * failed `background` run counts too, but only a pass starts the pause.
 	 */
-	#noteTrimOnlyFailure(background = false): void {
-		const count = (this.#trimOnlyFailure?.count ?? 0) + 1;
-		if (!background && (this.#trimOnlyRescue?.paused || count > 1)) this.#noteTrimOnlyRescue(true);
-		this.#trimOnlyFailure = { key: this.#trimOnlyKey(), count };
+	#countFailedPass(background = false): void {
+		const count = (this.#failedPasses?.count ?? 0) + 1;
+		if (!background && (this.#maintenancePause?.paused || count > 1)) this.#noteMaintenancePause(true);
+		this.#failedPasses = { key: this.#maintenanceKey(), count };
 	}
 
 	/**
@@ -6585,9 +6585,9 @@ export class SessionMaintenance {
 
 	/** Count a threshold pass that failed, and show `warning` if that starts a pause. */
 	#noteFailedPass(warning: string): void {
-		const wasPaused = this.#trimOnlyRescue?.paused;
-		this.#noteTrimOnlyFailure();
-		if (this.#trimOnlyRescue?.paused && !wasPaused) this.#host.emitNotice("warning", warning, "compaction");
+		const wasPaused = this.#maintenancePause?.paused;
+		this.#countFailedPass();
+		if (this.#maintenancePause?.paused && !wasPaused) this.#host.emitNotice("warning", warning, "compaction");
 	}
 
 	/**
@@ -6642,7 +6642,7 @@ export class SessionMaintenance {
 			// A cancelled rescue says nothing about what the methods can still do.
 			const cancelled = controller.signal.aborted || pass.overtaken();
 			const repeated = last !== undefined && !last.helped;
-			if (!cancelled) this.#noteTrimOnlyRescue(!recovered || repeated);
+			if (!cancelled) this.#noteMaintenancePause(!recovered || repeated);
 			if (announced) {
 				// The tier that did the work: only a rebuilt archive replaces the transcript.
 				const action = rebuilt || skipElide ? "snapcompact" : "shake";
@@ -7591,18 +7591,18 @@ export class SessionMaintenance {
 		const contextTokens = options.triggerContextTokens ?? this.#estimateStoredContextTokens();
 		const nextRequestTokens = options.nextRequestTokens ?? contextTokens;
 		if (reason === "threshold" && !options.methodIndex && !options.bridgeSpeculation) {
-			if (!canPause) this.forgetTrimOnlyPasses();
-			else if (this.#trimOnlyPauseHolds(nextRequestTokens)) {
+			if (!canPause) this.resetMaintenancePause();
+			else if (this.#maintenancePauseHolds(nextRequestTokens)) {
 				// The same result as for the failed passes that led here.
 				return trimOnly ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
-			} else if (this.#trimOnlyFailure && this.#trimOnlyFailure.key !== this.#trimOnlyKey()) {
-				this.#trimOnlyFailure = undefined;
+			} else if (this.#failedPasses && this.#failedPasses.key !== this.#maintenanceKey()) {
+				this.#failedPasses = undefined;
 			}
 		}
 		const overtaken = options.overtaken ?? this.#overtakenCheck();
 		const trimOnlyPass: TrimOnlyPass | undefined = trimOnly
 			? {
-					last: this.#trimOnlyRescue,
+					last: this.#maintenancePause,
 					methodFailed: options.methodFailed === true,
 					overtaken,
 					pendingTokens: options.pendingContextTokens ?? 0,
@@ -8732,7 +8732,7 @@ export class SessionMaintenance {
 					return await tryNextMethod();
 				}
 				// The request worked: the dead-end guard takes over from here.
-				this.forgetTrimOnlyPasses();
+				this.resetMaintenancePause();
 				return reason === "threshold" ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
 			}
 			if (projectedAfter < candidateTokensBefore) {
@@ -8884,7 +8884,7 @@ export class SessionMaintenance {
 
 		args.onCommitted();
 		const { trimOnly } = args;
-		if (!trimOnly) this.forgetTrimOnlyPasses();
+		if (!trimOnly) this.resetMaintenancePause();
 		const storedBefore = trimOnly ? this.#estimateStoredContextTokens() : 0;
 		const savedCompactionEntry = await this.#commitCompactionEntry({
 			summary: args.summary,
@@ -8972,7 +8972,7 @@ export class SessionMaintenance {
 			const pendingTokens = this.#archiveTextPendingTokens(args.pendingContextTokens);
 			hasHeadroom = this.#compactionCreatedHeadroom(pendingTokens);
 			if (!hasHeadroom && trimOnly?.methodFailed) {
-				if (!trimOnly.overtaken()) this.#noteTrimOnlyFailure();
+				if (!trimOnly.overtaken()) this.#countFailedPass();
 			} else if (!hasHeadroom) {
 				rescueRan = true;
 				// The first rescue after a commit may trim everything, as without a trim-only order.
@@ -8988,7 +8988,7 @@ export class SessionMaintenance {
 				if (trimOnly && !autoCompactionSignal.aborted && !trimOnly.overtaken()) {
 					const { last } = trimOnly;
 					const repeated = last !== undefined && !last.helped;
-					this.#noteTrimOnlyRescue(!hasHeadroom || repeated);
+					this.#noteMaintenancePause(!hasHeadroom || repeated);
 					hasHeadroom &&= !repeated || last.paused;
 				}
 			}
@@ -9012,7 +9012,7 @@ export class SessionMaintenance {
 		}
 		// A trim-only pass that was cancelled, or whose first request failed, starts no pause to warn about.
 		const deadEndWarning =
-			!noProgressDeadEnd || (trimOnly && this.#trimOnlyRescue === trimOnly.last)
+			!noProgressDeadEnd || (trimOnly && this.#maintenancePause === trimOnly.last)
 				? undefined
 				: trimOnly
 					? TRIM_ONLY_DEAD_END_WARNING
@@ -9369,7 +9369,7 @@ export class SessionMaintenance {
 				return { tokensFreed: result.tokensFreed, failed: result.spotlightFallbackCause !== undefined };
 			}
 			// Context is back in the band, or an overflow was trimmed: a pause measured before that no longer applies.
-			this.forgetTrimOnlyPasses();
+			this.resetMaintenancePause();
 			await emitAuto(
 				{
 					type: "auto_compaction_end",
