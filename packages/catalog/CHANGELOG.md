@@ -4,14 +4,19 @@
 
 ### Added
 
-- The Stencil provider policy carries the Codex-only live-voice ids its public GPT-Live API rejects, so the transport validates against catalog data instead of a hardcoded roster ([#24063](https://github.com/can1357/oh-my-pi/pull/24063) by [@koeria](https://github.com/koeria)).
+- Added the `supportsArgumentGrammars` compat flag for chat-completions hosts that hold a tool's string argument to a grammar sent as `x-grammar` in its schema.
+- Added StepFun China (`stepfun-cn`) and Step Plan (`stepfun-plan`, `stepfun-plan-cn`) providers, plus the `step-5` and `deepseek-v4.1-flash` models on `stepfun`. Step 5 Preview reports its documented 64K output limit and 0.1 cache-read price ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
 
 ### Fixed
 
-- Codex consumers can distinguish a missing cache-read count from a cache miss with `Usage.cacheReadMissing` ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz))
-- Custom chat endpoints named `local`, `web`, `cloudflare-workers-ai`, `liquid`, `nace`, or `typesafe` in `models.yml` now appear in chat model listings instead of being classified as non-chat runners ([#23825](https://github.com/can1357/oh-my-pi/issues/23825), [#24484](https://github.com/can1357/oh-my-pi/pull/24484) by [@baisiqi6](https://github.com/baisiqi6)).
-- Fixed Claude turns on Stencil being rejected and resent when the tools, system prompt, or earlier messages had changed since Claude's last thinking.
-- Claude on Stencil now keeps its prompt cache when you change the thinking level or enable and disable tools mid-conversation, and can show thinking titles, or progress updates between tool calls.
+### Added
+
+- The Stencil provider policy carries the Codex-only live-voice ids its public GPT-Live API rejects, so the transport validates against catalog data instead of a hardcoded roster ([#24063](https://github.com/can1357/oh-my-pi/pull/24063) by [@koeria](https://github.com/koeria)).
+
+
+- Codex consumers can use `Usage.cacheReadMissing` to distinguish a missing cache-read count from a cache miss ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
+- Custom chat endpoints named `local`, `web`, `cloudflare-workers-ai`, `liquid`, `nace`, or `typesafe` in `models.yml` now appear in chat model listings ([#23825](https://github.com/can1357/oh-my-pi/issues/23825), [#24484](https://github.com/can1357/oh-my-pi/pull/24484) by [@baisiqi6](https://github.com/baisiqi6)).
+- Claude on Stencil no longer rejects and resends turns after changes to tools, the system prompt, or earlier messages. It preserves the prompt cache when you change the thinking level or toggle tools mid-conversation, and can display thinking titles or progress updates between tool calls.
 
 ## [19.8.15] - 2026-12-27
 
@@ -3048,14 +3053,4 @@
 - Fixed catalog generation to apply effort-tier variant collapsing before provider grouping to ensure collapsed model families are consistently materialized without being impacted by in-loop mutation
 - Fixed Kimi K2.6 OpenAI-compatible compat metadata to use a 300s stream watchdog floor, covering Fire Pass router ids as well as public `kimi-k2.6` ids so long reasoning starts do not hit the generic first-event timeout ([#2366](https://github.com/can1357/oh-my-pi/issues/2366)).
 
-## [15.11.4] - 2026-06-12
-
-### Fixed
-
-- Fixed MiniMax M2-family and OpenAI gpt-oss model metadata so OpenAI-compatible catalog entries declare only `low|medium|high` thinking efforts. Their upstreams reject `minimal`, `xhigh`, and Fireworks' `minimal → none` wire mapping, so `fireworks/minimax-m2.7` as the smol auto-thinking classifier model 400ed on every turn. OpenAI-compatible provider effort maps (`Groq qwen/qwen3-32b`, DeepSeek-family, OpenRouter Anthropic adaptive, Fireworks `minimal → none`) now bake into `thinking.effortMap` in catalog metadata instead of `buildOpenAICompat`, and request builders read that field directly. Regenerated `models.json` now makes `disableReasoning` choose `low` for those families while leaving GLM-5.x and other Fireworks models on the existing `minimal → none` path ([#2315](https://github.com/can1357/oh-my-pi/issues/2315)).
-
-### Added
-
-- Added `requiresJuiceZeroHack` Responses-API compat flag, resolved by `buildOpenAIResponsesCompat` from GPT-5-family model names and overridable via sparse model `compat` config. Replaces the request-time `model.name.startsWith("gpt-5")` sniff that gated the trailing `# Juice: 0 !important` no-reasoning developer item.
-
-Older entries are archived in [packages/catalog/CHANGELOG.md@5033763fbfd8](https://github.com/can1357/oh-my-pi/blob/5033763fbfd87efd4d396b397ddb1a70d3b67759/packages/catalog/CHANGELOG.md).
+Older entries are archived in [packages/catalog/CHANGELOG.md@89bf34768419](https://github.com/can1357/oh-my-pi/blob/89bf34768419e5bdb339b89de3f784db9630d48a/packages/catalog/CHANGELOG.md).
