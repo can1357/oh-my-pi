@@ -129,7 +129,8 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		return rows;
 	}
 
-	refreshSnapshot(): Promise<unknown> {
+	refreshSnapshot(credentialId?: number): Promise<unknown> {
+		if (credentialId !== undefined && isLocalId(credentialId)) return Promise.resolve();
 		return this.#broker.refreshSnapshot();
 	}
 
@@ -168,6 +169,21 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		return isLocalId(id)
 			? this.#local.tryDisableAuthCredentialIfMatches(-id, expectedData, disabledCause, lease)
 			: this.#broker.tryDisableAuthCredentialIfMatches(id, expectedData, disabledCause);
+	}
+
+	async tryDisableAuthCredentialIfMatchesAwaited(
+		id: number,
+		expectedData: string,
+		disabledCause: string,
+		lease?: CredentialRefreshLeaseFence,
+	): Promise<boolean> {
+		if (!isLocalId(id)) {
+			return this.#broker.tryDisableAuthCredentialIfMatchesAwaited(id, expectedData, disabledCause);
+		}
+		const provider = this.#local.listAuthCredentials().find(row => row.id === -id)?.provider;
+		const disabled = this.#local.tryDisableAuthCredentialIfMatches(-id, expectedData, disabledCause, lease);
+		if (disabled && provider !== undefined) this.#returnToBrokerIfEmpty(provider);
+		return disabled;
 	}
 
 	tryUpdateAuthCredentialIfMatches(
@@ -383,7 +399,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		return !this.#localProviders.has(provider) && this.#broker.ingestUsageReport(provider, credential, report);
 	}
 
-	async markCredentialSuspect(credentialId: number, opts?: { signal?: AbortSignal }): Promise<void> {
+	async markCredentialSuspect(
+		credentialId: number,
+		opts?: { signal?: AbortSignal; rejectedAccess?: string },
+	): Promise<void> {
 		// A local row has no broker copy to re-issue; the caller re-reads the store next.
 		if (!isLocalId(credentialId)) await this.#broker.markCredentialSuspect(credentialId, opts);
 	}

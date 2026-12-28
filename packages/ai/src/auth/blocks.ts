@@ -525,6 +525,7 @@ export class CredentialBlocks implements BlocksApi {
 		blockedUntilMs: number,
 		blockScope: string | undefined = undefined,
 		providerTimed = false,
+		persist = true,
 	): void {
 		const credentialId = this.#deps.pool.entries(provider)[credentialIndex]?.id;
 		if (credentialId === undefined) return;
@@ -550,6 +551,7 @@ export class CredentialBlocks implements BlocksApi {
 		this.#credentialBackoff.set(backoffKey, backoffMap);
 		this.#deps.usageCache.invalidate(provider);
 
+		if (!persist) return;
 		const upsertCredentialBlock = this.#deps.store.upsertCredentialBlock?.bind(this.#deps.store);
 		if (!upsertCredentialBlock || this.#deps.health.damaged) return;
 		try {

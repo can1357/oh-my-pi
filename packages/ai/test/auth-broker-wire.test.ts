@@ -291,9 +291,22 @@ describe("auth-broker wire surface", () => {
 	});
 
 	test("POST /v1/credential/:id/refresh persists the rotated token; /disable soft-deletes the credential", async () => {
-		vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue(rotatedToken());
+		const refreshToken = vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue(rotatedToken());
 		const client = fx.client();
 		const id = (await fetchSnapshotOk(client)).snapshot.credentials[0].id;
+		const malformed = await fetch(`${fx.handle.url}/v1/credential/${id}/refresh?reason=auth-recovery`, {
+			method: "POST",
+			headers: { ...AUTH, "Content-Type": "application/json" },
+			body: JSON.stringify({ heldAccessDigest: "a".repeat(64), extra: true }),
+		});
+		expect(malformed.status).toBe(400);
+		const badDigest = await fetch(`${fx.handle.url}/v1/credential/${id}/refresh?reason=auth-recovery`, {
+			method: "POST",
+			headers: { ...AUTH, "Content-Type": "application/json" },
+			body: JSON.stringify({ heldAccessDigest: "not-a-digest" }),
+		});
+		expect(badDigest.status).toBe(400);
+		expect(refreshToken).not.toHaveBeenCalled();
 		const { entry } = await client.refreshCredential(id);
 		expect(entry).toMatchObject({ id, credential: { access: "access-rotated", refresh: REMOTE_REFRESH_SENTINEL } });
 		// The SQLite row holds the real refresh token, not the sentinel.

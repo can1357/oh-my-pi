@@ -109,10 +109,16 @@ login for the account, or an API key for the provider), `same-store`, `rejected`
 or `failed` the sender keeps its login. An error status or a lost answer leaves the outcome unknown: send the same request
 again, and a login that was already adopted answers `adopted` without another refresh.
 
-Direct `POST /v1/credential/:id/refresh` forces a refresh. The
+Direct `POST /v1/credential/:id/refresh` without a body forces a refresh. The
 `?reason=auth-recovery` form may reuse a still-usable token that the broker
 minted within the preceding five minutes, preventing repeated remints during
 an upstream outage.
+
+The optional JSON body `{ "heldAccessDigest": "<digest>" }` names the access
+token the client wants replaced, as the lowercase hex SHA-256 of that token.
+When the broker already stores a different token that is not about to expire, it
+returns that token without a refresh, whatever the `reason`. Unknown keys are
+rejected with `400`.
 
 #### Conditional snapshot long polling
 

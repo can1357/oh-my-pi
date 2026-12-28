@@ -1,7 +1,9 @@
 import { scheduler } from "node:timers/promises";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getEnvApiKey } from "../env-api-key";
+import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
+import { isRevokedOAuthBearerError } from "../error/auth-classify";
 import { isUsageLimitOutcome } from "../error/rate-limit";
 import type { ServiceTier } from "../types";
 import { extractProviderRetryHint } from "../utils/retry-after";
@@ -137,10 +139,16 @@ export class RateLimits implements LimitsApi {
 	}
 
 	/** Marks a credential suspect through the broker hook (reloading the pool when none is wired), then resyncs the pool. */
-	async #markSuspectAndResync(provider: string, credentialId: number, signal: AbortSignal | undefined): Promise<void> {
+	async #markSuspectAndResync(
+		provider: string,
+		credentialId: number,
+		apiKey: string | undefined,
+		signal: AbortSignal | undefined,
+	): Promise<void> {
 		const markSuspect = this.#deps.store.markCredentialSuspect?.bind(this.#deps.store);
 		if (markSuspect) {
-			await markSuspect(credentialId, { signal });
+			const rejectedAccess = apiKey && (this.#extractStructuredApiKeyToken(apiKey) ?? apiKey);
+			await markSuspect(credentialId, { signal, rejectedAccess });
 		} else {
 			await this.#deps.pool.reload();
 		}
@@ -158,6 +166,51 @@ export class RateLimits implements LimitsApi {
 		if (!failed.explicit || (sticky?.type === failed.type && sticky.index === failed.index)) {
 			this.#deps.affinity.clear(provider, sessionId, reason);
 		}
+	}
+
+	#hasUsableSibling(
+		provider: string,
+		providerKey: string,
+		sessionId: string | undefined,
+		credentialType: AuthCredential["type"],
+		excludeId: number,
+	): boolean {
+		return this.#deps.pool
+			.entries(provider)
+			.some(
+				(entry, index) =>
+					entry.id !== excludeId &&
+					entry.credential.type === credentialType &&
+					!this.#deps.blocks.isBlocked(provider, providerKey, index) &&
+					this.#deps.affinity.allows(provider, sessionId, entry.credential),
+			);
+	}
+
+	#markAuthFailure(
+		provider: string,
+		providerKey: string,
+		sessionId: string | undefined,
+		explicit: boolean,
+		targetId: number,
+		persist = true,
+	): void {
+		const entries = this.#deps.pool.entries(provider);
+		const index = entries.findIndex(entry => entry.id === targetId);
+		const entry = index === -1 ? undefined : entries[index];
+		if (!entry) {
+			if (!explicit) this.#deps.affinity.clear(provider, sessionId, "auth-error");
+			return;
+		}
+		this.#releaseAffinity(provider, sessionId, { type: entry.credential.type, index, explicit }, "auth-error");
+		this.#deps.blocks.mark(
+			provider,
+			providerKey,
+			index,
+			Date.now() + DEFAULT_BLOCK_MS,
+			AUTH_BLOCK_SCOPE,
+			false,
+			persist,
+		);
 	}
 
 	async #resolveCredentialTarget(
@@ -546,17 +599,24 @@ export class RateLimits implements LimitsApi {
 			await this.#deps.pool.reload();
 			return false;
 		}
+		const providerKey = providerTypeKey(provider, matched.type);
+		if (matched.type === "oauth") {
+			if (this.#deps.store.refreshSnapshot) {
+				try {
+					await this.#deps.store.refreshSnapshot(matched.id);
+				} catch (error) {
+					this.#markAuthFailure(provider, providerKey, sessionId, false, matched.id, false);
+					throw error;
+				}
+			}
+			this.#resyncPool(provider);
+			const current = this.#deps.pool.entries(provider).find(entry => entry.id === matched.id)?.credential;
+			if (current?.type === "oauth" && !(await this.#credentialMatchesApiKey(current, apiKey))) return false;
+		}
 
-		this.#deps.affinity.clear(provider, sessionId, "auth-error");
-		this.#deps.blocks.mark(
-			provider,
-			providerTypeKey(provider, matched.type),
-			matched.index,
-			Date.now() + DEFAULT_BLOCK_MS,
-			AUTH_BLOCK_SCOPE,
-		);
+		this.#markAuthFailure(provider, providerKey, sessionId, false, matched.id);
 
-		await this.#markSuspectAndResync(provider, matched.id, signal);
+		await this.#markSuspectAndResync(provider, matched.id, apiKey, signal);
 		return true;
 	}
 	/**
@@ -680,6 +740,100 @@ export class RateLimits implements LimitsApi {
 					this.#deps.affinity.allows(provider, sessionId, credential),
 			);
 		const target = this.#deps.pool.entries(provider)[sessionCredential.index];
+		const matchesRejectedBearer =
+			target === undefined ||
+			options?.apiKey === undefined ||
+			(await this.#credentialMatchesApiKey(target.credential, options.apiKey));
+		if (!matchesRejectedBearer) {
+			const adoptedSuccessor = target?.credential.type === "oauth";
+			this.#resyncPool(provider);
+			return { switched: hasSibling || adoptedSuccessor, adoptedSuccessor };
+		}
+
+		if (target && AIError.isInvalidatedOAuthTokenError(error)) {
+			const disabledCause = message ?? "upstream reported invalidated OAuth token";
+			let disabled = false;
+			try {
+				disabled = await this.#deps.pool.disableIfMatchesAwaited(
+					provider,
+					target.id,
+					target.credential,
+					disabledCause,
+				);
+			} catch (error) {
+				this.#markAuthFailure(provider, providerKey, sessionId, sessionCredential.explicit, target.id, false);
+				throw error;
+			}
+			if (disabled) {
+				this.#releaseAffinity(provider, sessionId, sessionCredential, "auth-error");
+				return { switched: hasSibling };
+			}
+			this.#resyncPool(provider);
+			const current = this.#deps.pool.entries(provider).find(entry => entry.id === target.id)?.credential;
+			if (!current) {
+				return {
+					switched: this.#hasUsableSibling(provider, providerKey, sessionId, sessionCredential.type, target.id),
+					adoptedSuccessor: false,
+				};
+			}
+			const adoptedSuccessor =
+				current.type === "oauth" &&
+				options?.apiKey !== undefined &&
+				!(await this.#credentialMatchesApiKey(current, options.apiKey));
+			if (!adoptedSuccessor) {
+				this.#markAuthFailure(provider, providerKey, sessionId, sessionCredential.explicit, target.id);
+			}
+			return { switched: hasSibling || adoptedSuccessor, adoptedSuccessor };
+		}
+
+		if (target?.credential.type === "oauth" && options?.apiKey !== undefined) {
+			if (this.#deps.store.refreshSnapshot) {
+				try {
+					await this.#deps.store.refreshSnapshot(target.id);
+				} catch (error) {
+					this.#markAuthFailure(provider, providerKey, sessionId, sessionCredential.explicit, target.id, false);
+					throw error;
+				}
+			}
+			this.#resyncPool(provider);
+			const current = this.#deps.pool.entries(provider).find(entry => entry.id === target.id)?.credential;
+			if (!current) {
+				return {
+					switched: this.#hasUsableSibling(provider, providerKey, sessionId, sessionCredential.type, target.id),
+					adoptedSuccessor: false,
+				};
+			}
+			const adoptedSuccessor =
+				current.type === "oauth" && !(await this.#credentialMatchesApiKey(current, options.apiKey));
+			if (adoptedSuccessor) return { switched: hasSibling || adoptedSuccessor, adoptedSuccessor: true };
+			const forbidden =
+				status === 403 ||
+				(status === undefined && message !== undefined && extractHttpStatusFromError({ message }) === 403);
+			if (forbidden && !isRevokedOAuthBearerError(error)) {
+				this.#markAuthFailure(provider, providerKey, sessionId, sessionCredential.explicit, target.id);
+				await this.#markSuspectAndResync(provider, target.id, options.apiKey, options?.signal);
+				return { switched: hasSibling };
+			}
+			try {
+				await this.#markSuspectAndResync(provider, target.id, options.apiKey, options?.signal);
+			} catch (error) {
+				this.#markAuthFailure(provider, providerKey, sessionId, sessionCredential.explicit, target.id, false);
+				throw error;
+			}
+			const refreshed = this.#deps.pool.entries(provider).find(entry => entry.id === target.id)?.credential;
+			if (refreshed?.type === "oauth" && !(await this.#credentialMatchesApiKey(refreshed, options.apiKey))) {
+				return { switched: true, adoptedSuccessor: true };
+			}
+			if (!refreshed) {
+				return {
+					switched: this.#hasUsableSibling(provider, providerKey, sessionId, sessionCredential.type, target.id),
+					adoptedSuccessor: false,
+				};
+			}
+			this.#markAuthFailure(provider, providerKey, sessionId, sessionCredential.explicit, target.id);
+			return { switched: hasSibling };
+		}
+
 		this.#releaseAffinity(provider, sessionId, sessionCredential, "auth-error");
 		this.#deps.blocks.mark(
 			provider,
@@ -688,15 +842,7 @@ export class RateLimits implements LimitsApi {
 			Date.now() + DEFAULT_BLOCK_MS,
 			AUTH_BLOCK_SCOPE,
 		);
-
-		if (target && AIError.isInvalidatedOAuthTokenError(error)) {
-			const disabledCause = message ?? "upstream reported invalidated OAuth token";
-			const deleted = await this.#deps.pool.disable(target.id, disabledCause);
-			if (deleted) this.#resyncPool(provider);
-			return { switched: deleted && hasSibling };
-		}
-
-		if (target) await this.#markSuspectAndResync(provider, target.id, options?.signal);
+		if (target) await this.#markSuspectAndResync(provider, target.id, options?.apiKey, options?.signal);
 
 		return { switched: hasSibling };
 	}

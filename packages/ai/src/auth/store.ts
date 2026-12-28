@@ -50,7 +50,7 @@ export interface CredentialRowStore {
 	 * per-credential data; local SQLite stores omit it — their reads are
 	 * always current.
 	 */
-	refreshSnapshot?(): Promise<unknown>;
+	refreshSnapshot?(credentialId?: number): Promise<unknown>;
 	/**
 	 * Disabled credential tombstones (see {@link DisabledCredentialSummary}).
 	 * Optional: remote stores forward to the broker's
@@ -70,6 +70,12 @@ export interface CredentialRowStore {
 		disabledCause: string,
 		lease?: CredentialRefreshLeaseFence,
 	): boolean;
+	tryDisableAuthCredentialIfMatchesAwaited?(
+		id: number,
+		expectedData: string,
+		disabledCause: string,
+		lease?: CredentialRefreshLeaseFence,
+	): Promise<boolean>;
 	tryUpdateAuthCredentialIfMatches?(
 		id: number,
 		expectedData: string,
@@ -273,8 +279,10 @@ export interface CredentialUpstream {
 	 * provider returned 401 on a supposedly-fresh key. Remote stores force the
 	 * broker to re-issue the row; local stores can leave it undefined and let
 	 * {@link AuthStorage.limits.invalidateMatching} fall back to `reload()`.
+	 * `rejectedAccess` is the token the provider refused, which the stored row
+	 * may have replaced since.
 	 */
-	markCredentialSuspect(credentialId: number, opts?: { signal?: AbortSignal }): Promise<void>;
+	markCredentialSuspect(credentialId: number, opts?: { signal?: AbortSignal; rejectedAccess?: string }): Promise<void>;
 }
 
 /**

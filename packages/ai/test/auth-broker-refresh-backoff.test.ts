@@ -199,6 +199,158 @@ describe("auth broker OAuth refresh backoff", () => {
 		expect(refreshCalls).toBe(2);
 	});
 
+	test("a client that missed a rotation gets the broker's current token instead of revoking it for everyone", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const storage = await connectClient();
+		const id = await brokerMint();
+		expect(refreshCalls).toBe(1);
+
+		// Past the recent-mint window, so only the token the client names can tell the broker it is behind.
+		clock.mockReturnValue(start + 10 * 60_000);
+		const resolve = storage.keys.resolver(PROVIDER, { sessionId: "behind" });
+		expect(await resolve({ lastChance: false, error: undefined })).toMatchObject({ apiKey: "access-0" });
+		expect(await resolveAfter(resolve, 401)).toMatchObject({ apiKey: "access-1" });
+		expect(refreshCalls).toBe(1);
+
+		// The broker's own token was refused: now a new one is due.
+		expect((await storage.oauth.refresh(id)).credential).toMatchObject({ access: "access-2" });
+		expect(refreshCalls).toBe(2);
+	});
+
+	test("an invalidated-token error for a missed rotation keeps the broker's newer credential", async () => {
+		const client = new AuthBrokerClient({ url: handle.url, token: TOKEN });
+		const initial = await client.fetchSnapshot();
+		if (initial.status !== 200) throw new Error("expected broker snapshot");
+		const disabledEvents: unknown[] = [];
+		const disableIfMatches = vi.spyOn(client, "disableCredentialIfMatchesStrict");
+		const disable = vi.spyOn(client, "disableCredential");
+		remote = new RemoteAuthCredentialStore({ client, initialSnapshot: initial.snapshot, streamSnapshots: false });
+		clientStorage = new AuthStorage(remote, { onCredentialDisabled: event => void disabledEvents.push(event) });
+		await clientStorage.credentials.reload();
+		const storage = clientStorage;
+
+		const id = await brokerMint();
+		expect(refreshCalls).toBe(1);
+		await storage.limits.rotate(PROVIDER, "invalidated-missed", {
+			credentialId: id,
+			apiKey: "access-0",
+			error: new Error("Encountered invalidated oauth token for user, failing request"),
+		});
+		expect(disable).not.toHaveBeenCalled();
+		expect(disableIfMatches).toHaveBeenCalledTimes(1);
+		expect(await disableIfMatches.mock.results[0]!.value).toBe("mismatch");
+		expect(disabledEvents).toEqual([]);
+		expect(store.listAuthCredentials(PROVIDER)[0]?.credential).toMatchObject({ access: "access-1" });
+		expect(await storage.keys.get(PROVIDER, "immediate")).toBe("access-1");
+		expect(refreshCalls).toBe(1);
+
+		await storage.limits.rotate(PROVIDER, "invalidated-old-bearer", {
+			credentialId: id,
+			apiKey: "access-0",
+			error: new Error("Encountered invalidated oauth token for user, failing request"),
+		});
+		expect(disable).not.toHaveBeenCalled();
+		expect(disableIfMatches).toHaveBeenCalledTimes(1);
+		expect(store.listAuthCredentials(PROVIDER)[0]?.credential).toMatchObject({ access: "access-1" });
+		expect(refreshCalls).toBe(1);
+	});
+
+	test("a stale client gets the broker's current token after missing two rotations", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const storage = await connectClient();
+		const id = await brokerMint();
+		if (!remote) throw new Error("expected remote store");
+		await remote.refreshSnapshot();
+		await storage.credentials.reload();
+		await brokerMint();
+		expect(refreshCalls).toBe(2);
+		clock.mockReturnValue(start + 10 * 60_000);
+
+		const recovered = await storage.oauth.accessById(PROVIDER, id, {
+			forceRefresh: true,
+			refreshReason: "auth-recovery",
+			rejectedAccessToken: "access-0",
+		});
+		expect(recovered).toMatchObject({ accessToken: "access-2" });
+		expect(refreshCalls).toBe(2);
+	});
+
+	test("an expiring broker successor is refreshed instead of returned", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const storage = await connectClient();
+		await brokerMint();
+		const resolve = storage.keys.resolver(PROVIDER, { sessionId: "skew" });
+		expect(await resolve({ lastChance: false, error: undefined })).toMatchObject({ apiKey: "access-0" });
+		clock.mockReturnValue(start + HOUR_MS - 30_000);
+		expect(await resolveAfter(resolve, 401)).toMatchObject({ apiKey: "access-2" });
+		expect(refreshCalls).toBe(2);
+	});
+
+	test("a request refused with an old token does not replace the one its process got meanwhile", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const storage = await connectClient();
+		const id = await brokerMint();
+		clock.mockReturnValue(start + 10 * 60_000);
+		const refused = async (sessionId: string) => {
+			const resolve = storage.keys.resolver(PROVIDER, { sessionId });
+			const first = await resolve({ lastChance: false, error: undefined });
+			expect(first).toMatchObject({ apiKey: "access-0" });
+			return () => resolve({ lastChance: false, error: httpError("HTTP 401", 401), previousKey: "access-0" });
+		};
+		const [recoverOne, recoverTwo] = [await refused("one"), await refused("two")];
+		expect(await recoverOne()).toMatchObject({ apiKey: "access-1" });
+		expect(await recoverTwo()).toMatchObject({ apiKey: "access-1" });
+		const byId = await storage.oauth.accessById(PROVIDER, id, {
+			forceRefresh: true,
+			refreshReason: "auth-recovery",
+			rejectedAccessToken: "access-0",
+		});
+		expect(byId).toMatchObject({ accessToken: "access-1" });
+		expect(refreshCalls).toBe(1);
+	});
+
+	test("rotating away from an old refused token keeps the newer one the client already holds", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const id = await brokerMint();
+		const storage = await connectClient();
+		clock.mockReturnValue(start + 10 * 60_000);
+		const blockUpserts = vi.spyOn(AuthBrokerClient.prototype, "upsertCredentialBlock");
+		for (const apiKey of ["access-0", JSON.stringify({ token: "access-0" })]) {
+			await storage.limits.rotate(PROVIDER, "late", {
+				credentialId: id,
+				apiKey,
+				error: httpError("HTTP 401", 401),
+			});
+		}
+		expect(refreshCalls).toBe(1);
+		const observed = await new AuthBrokerClient({ url: handle.url, token: TOKEN }).fetchSnapshot();
+		if (observed.status !== 200) throw new Error("expected broker snapshot");
+		expect(observed.snapshot.credentials.find(entry => entry.id === id)?.blocks ?? []).toEqual([]);
+		expect(blockUpserts).not.toHaveBeenCalled();
+
+		await storage.limits.rotate(PROVIDER, "late", {
+			credentialId: id,
+			apiKey: "access-1",
+			error: httpError("HTTP 401", 401),
+		});
+		expect(refreshCalls).toBe(2);
+	});
+
+	test("clients that see the old token expire share the one refresh that replaced it", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		const storage = await connectClient();
+		clock.mockReturnValue(start + HOUR_MS - 30_000);
+		await brokerMint();
+		expect(await storage.keys.get(PROVIDER, "expiring")).toBe("access-1");
+		expect(refreshCalls).toBe(1);
+	});
+
 	test("scheduled expiry refresh bypasses recent-mint reuse", async () => {
 		await brokerMint();
 		expect(refreshCalls).toBe(1);

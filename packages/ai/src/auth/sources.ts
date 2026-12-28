@@ -630,8 +630,16 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 	}
 
 	/** Re-read the base snapshot and every source together (`credentials.revalidate()`). */
-	async refreshSnapshot(): Promise<void> {
-		await Promise.all([this.#base.refreshSnapshot?.(), this.#sources.sync()]);
+	async refreshSnapshot(credentialId?: number): Promise<void> {
+		if (credentialId === undefined) {
+			await Promise.all([this.#base.refreshSnapshot?.(), this.#sources.sync()]);
+			return;
+		}
+		if (isLentId(credentialId)) {
+			await this.#sources.sync();
+			return;
+		}
+		await this.#base.refreshSnapshot?.(credentialId);
 	}
 
 	updateAuthCredential(id: number, credential: AuthCredential): void {
@@ -651,6 +659,19 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 	): boolean {
 		return isLentId(id)
 			? this.#sources.retireIfMatches(id, expectedData)
+			: this.#base.tryDisableAuthCredentialIfMatches(id, expectedData, disabledCause, lease);
+	}
+
+	async tryDisableAuthCredentialIfMatchesAwaited(
+		id: number,
+		expectedData: string,
+		disabledCause: string,
+		lease?: CredentialRefreshLeaseFence,
+	): Promise<boolean> {
+		if (isLentId(id)) return this.#sources.retireIfMatches(id, expectedData);
+		const awaited = this.#base.tryDisableAuthCredentialIfMatchesAwaited;
+		return awaited
+			? awaited.call(this.#base, id, expectedData, disabledCause, lease)
 			: this.#base.tryDisableAuthCredentialIfMatches(id, expectedData, disabledCause, lease);
 	}
 

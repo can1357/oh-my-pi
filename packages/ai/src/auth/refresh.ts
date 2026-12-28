@@ -118,6 +118,11 @@ function tokenFingerprint(token: unknown): string {
 	return new Bun.CryptoHasher("sha256").update(token).digest("hex").slice(0, 8);
 }
 
+/** How a broker client names the access token it holds without sending it. */
+export function accessTokenDigest(token: string): string {
+	return new Bun.CryptoHasher("sha256").update(token).digest("hex");
+}
+
 type LeasedExchangeOutcome<T extends OAuthCredential> = { result: StoredOAuthRefreshResult<T> } | { failure: unknown };
 /** The credential a stored refresh targets, or the result it settles on without refreshing. */
 type RefreshTarget<T extends OAuthCredential> =
@@ -222,6 +227,40 @@ export class OAuthRefresher {
 			return undefined;
 		}
 		return { provider: mint.provider, credential };
+	}
+
+	#reloadStoredCredential(id: number): OAuthCredential | undefined {
+		for (const provider of this.#deps.pool.providers()) {
+			if (!this.#deps.pool.entries(provider).some(entry => entry.id === id)) continue;
+			const rows = this.#deps.store.listAuthCredentials(provider);
+			this.#deps.pool.replace(
+				provider,
+				rows.map(row => ({ id: row.id, credential: row.credential })),
+			);
+			const credential = rows.find(row => row.id === id)?.credential;
+			return credential?.type === "oauth" ? credential : undefined;
+		}
+		return undefined;
+	}
+
+	/** The stored row when it holds a fresh token other than the one the caller has. */
+	#successorOf(
+		id: number,
+		isHeld: (access: string) => boolean,
+	): { provider: string; credential: OAuthCredential } | undefined {
+		for (const provider of this.#deps.pool.providers()) {
+			const credential = this.#deps.pool.entries(provider).find(entry => entry.id === id)?.credential;
+			if (!credential) continue;
+			if (
+				credential.type !== "oauth" ||
+				isHeld(credential.access) ||
+				credential.expires <= Date.now() + oauthRefreshSkewMs(provider)
+			) {
+				return undefined;
+			}
+			return { provider, credential };
+		}
+		return undefined;
 	}
 
 	#rememberMint(provider: string, id: number, credential: OAuthCredentials): void {
@@ -997,6 +1036,7 @@ export class OAuthRefresher {
 		}
 		const authRecovery = reason === "auth-recovery";
 		if (authRecovery && credentialId !== undefined && !this.#oauthCredentialRefreshInFlight.has(credentialId)) {
+			this.#reloadStoredCredential(credentialId);
 			const recent = this.#recentMint(credentialId);
 			// A token the provider has just rejected is not a usable recent mint.
 			if (recent && recent.credential.access !== rejectedAccess) return Promise.resolve(recent.credential);
@@ -1082,18 +1122,9 @@ export class OAuthRefresher {
 			signal,
 			reason,
 			rejectedAccess,
-		)
-			.then(refreshed => {
-				// A delegated refresh may have returned a broker-cached token rather
-				// than minting one. Only direct local requests can establish mint time.
-				if (this.#mintsLocally(credentialId) && !hasRefreshLeases(this.#deps.store, credentialId)) {
-					this.#rememberMint(provider, credentialId, refreshed);
-				}
-				return refreshed;
-			})
-			.finally(() => {
-				this.#oauthCredentialRefreshInFlight.delete(credentialId);
-			});
+		).finally(() => {
+			this.#oauthCredentialRefreshInFlight.delete(credentialId);
+		});
 		// Tracked apart from the caller: a refresh its caller abandoned still has to finish before the store closes.
 		this.#oauthCredentialRefreshInFlight.set(credentialId, this.#track(promise));
 		return raceSignal(promise, signal, "credential refresh aborted");
@@ -1153,15 +1184,46 @@ export class OAuthRefresher {
 				provider,
 			});
 		}
+		const delegated = credentialId !== undefined && !this.#mintsLocally(credentialId);
+		// The row can move on between a request and its 401, and asking for a
+		// refresh now would replace a token that nobody has seen rejected. A delegated
+		// refresh hands the rejected token to the authoritative store instead.
+		let refreshCredential = credential;
+		if (!delegated && credentialId !== undefined && reason === "auth-recovery" && rejectedAccess !== undefined) {
+			const reloaded = this.#reloadStoredCredential(credentialId);
+			if (!reloaded) {
+				throw new AIError.OAuthError(`OAuth credential no longer exists for provider: ${provider}`, {
+					kind: "token-refresh",
+					provider,
+				});
+			}
+			const successor = this.#successorOf(credentialId, access => access === rejectedAccess);
+			if (successor) return successor.credential;
+			refreshCredential = reloaded;
+		} else if (
+			delegated &&
+			credentialId !== undefined &&
+			reason === "auth-recovery" &&
+			rejectedAccess !== undefined
+		) {
+			refreshCredential = { ...credential, access: rejectedAccess };
+		}
 		const refreshed = await this.#requestOAuthCredentialRefresh(
 			provider,
-			credential,
+			refreshCredential,
 			credentialId,
 			signal,
 			reason,
 			DEFAULT_OAUTH_REFRESH_TIMEOUT_MS,
 		);
 		if (credentialId !== undefined) this.#deps.blocks.clearOAuthRefreshFailure(provider, credentialId);
+		if (
+			credentialId !== undefined &&
+			this.#mintsLocally(credentialId) &&
+			!hasRefreshLeases(this.#deps.store, credentialId)
+		) {
+			this.#rememberMint(provider, credentialId, refreshed);
+		}
 		return refreshed;
 	}
 
@@ -1371,6 +1433,13 @@ export class OAuthRefresher {
 			// Whatever refresh runs now is checked against the rejected token the same way.
 			return this.refreshById(id, signal, options);
 		}
+		const heldDigest = options?.heldAccessDigest;
+		if (heldDigest !== undefined) {
+			this.#reloadStoredCredential(id);
+			const successor = this.#successorOf(id, access => accessTokenDigest(access) === heldDigest);
+			if (successor) return snapshotEntry(id, successor.provider, successor.credential);
+		}
+		if (options?.reuseRecentMint) this.#reloadStoredCredential(id);
 		const recent = options?.reuseRecentMint ? this.#recentMint(id) : undefined;
 		// A token the provider has just rejected is not a usable recent mint.
 		if (recent && recent.credential.access !== options?.rejectedAccess) {
@@ -1414,7 +1483,24 @@ export class OAuthRefresher {
 			// The exact credential we are about to refresh — captured before the
 			// await so a definitive failure can CAS-disable the row against the
 			// value we actually attempted (NOT the expires:0 clone below).
-			const attempted = target.credential;
+			let attempted = target.credential;
+			if (
+				reason === "auth-recovery" &&
+				rejectedAccess !== undefined &&
+				!hasRefreshLeases(this.#deps.store, id) &&
+				this.#mintsLocally(id)
+			) {
+				const reloaded = this.#reloadStoredCredential(id);
+				if (!reloaded) {
+					throw new AIError.OAuthError(`OAuth credential no longer exists for provider: ${provider}`, {
+						kind: "token-refresh",
+						provider,
+					});
+				}
+				const successor = this.#successorOf(id, access => access === rejectedAccess);
+				if (successor) return snapshotEntry(id, successor.provider, successor.credential);
+				attempted = reloaded;
+			}
 			// Pass a clone with expires=0 and bypass recent-mint reuse so scheduled
 			// refreshes and direct force-refresh callers mint, unless the stored row
 			// already holds a token the provider has not rejected.

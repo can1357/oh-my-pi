@@ -596,6 +596,41 @@ export class CredentialPool implements CredentialsApi {
 		return this.#tryDisableCredentialAtIfMatches(provider, index, expected, disabledCause);
 	}
 
+	/**
+	 * Compare-and-set disable that waits for an authoritative store confirmation.
+	 * A store with {@link AuthCredentialStore.tryDisableAuthCredentialIfMatchesAwaited}
+	 * reports the confirmed outcome after refreshing its mirror on a mismatch; the
+	 * pool removes the row and emits the disabled event only after confirmation.
+	 */
+	async disableIfMatchesAwaited(
+		provider: string,
+		id: number,
+		expected: AuthCredential,
+		disabledCause: string,
+	): Promise<boolean> {
+		const entries = this.entries(provider);
+		const index = entries.findIndex(entry => entry.id === id);
+		if (index === -1) return false;
+		const awaited = this.#store.tryDisableAuthCredentialIfMatchesAwaited;
+		if (!awaited) return this.#tryDisableCredentialAtIfMatches(provider, index, expected, disabledCause);
+		const target = entries[index]!;
+		const serialized = serializeCredential(provider, expected);
+		if (!serialized) return false;
+		const disabled = await awaited.call(this.#store, target.id, serialized.data, disabledCause);
+		const latest = this.#store.listAuthCredentials(provider);
+		const confirmedGone = !latest.some(row => row.id === target.id);
+		this.replace(
+			provider,
+			latest.map(row => ({ id: row.id, credential: row.credential })),
+		);
+		if (disabled && confirmedGone) {
+			this.reset(provider);
+			this.emitDisabled(credentialDisabledEvent(provider, target, disabledCause));
+			return true;
+		}
+		return false;
+	}
+
 	emitDisabled(event: CredentialDisabledEvent): void {
 		// Every automatic disable leaves a log line, with or without subscribers: the event
 		// alone left nothing on disk once a session had moved on to a sibling account.
