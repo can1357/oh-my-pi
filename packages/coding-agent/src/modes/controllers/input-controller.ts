@@ -38,7 +38,7 @@ import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensib
 import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
-import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
+import type { CompactionQueuedMessage, InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { BtwSpanMessage } from "./btw-controller";
 import { PromptDroppedError } from "../../session/agent-session";
 import type { AgentViewSession } from "../../session/agent-session-handle";
@@ -2441,8 +2441,11 @@ export class InputController {
 		}
 		let typedRequest: TypedRequest = true;
 		if (text?.startsWith("/")) {
-			const input = { richText, images, imageLinks, typedRequest };
-			const result = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input }, "focused");
+			const result = await executeBuiltinSlashCommand(
+				text,
+				{ ctx: this.ctx, input: { richText, images, imageLinks, typedRequest } },
+				"focused",
+			);
 			if (result !== false) {
 				this.#recordSlashCommandUsage(text);
 				if (result === true) {
