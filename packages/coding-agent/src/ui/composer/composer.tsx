@@ -1332,11 +1332,10 @@ export class Composer {
 	#collapseTyped(
 		before: AtomDocument,
 		cursor: number,
-		options: ParseTypedRichTextOptions,
+		options: ParseTypedRichTextOptions & { spellings?: WeakMap<RichTextAtom, string> },
 		start: number,
 		end: number,
 		complete: boolean,
-		spellings?: WeakMap<RichTextAtom, string>,
 	): { document: AtomDocument; cursor: number } {
 		if (start === end) return { document: before, cursor };
 		const text = before.text;
@@ -1360,7 +1359,7 @@ export class Composer {
 			const position = before.atoms[existing];
 			if (position && position.from < to) continue;
 			const insert = document.insertRichText(from + move, to + move, atom, this.#symbols);
-			spellings?.set(atom, text.slice(from, to));
+			options.spellings?.set(atom, text.slice(from, to));
 			const delta = insert.document.text.length - document.text.length;
 			if (cursor >= to + move) cursor += delta;
 			else if (cursor > from + move) cursor = insert.cursor;
@@ -1628,11 +1627,10 @@ export class Composer {
 				? this.#collapseTyped(
 						edited.document,
 						edited.cursor,
-						{ resolveModel, resolveMention: () => undefined },
+						{ resolveModel, resolveMention: () => undefined, spellings: this.#predictionSpellings },
 						0,
 						value.length,
 						true,
-						this.#predictionSpellings,
 					)
 				: edited;
 		this.#insertedPrediction = value;
