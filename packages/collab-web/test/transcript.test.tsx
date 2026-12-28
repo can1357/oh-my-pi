@@ -13,6 +13,19 @@ function render(props: Partial<React.ComponentProps<typeof Transcript>> = {}): s
 	);
 }
 
+it("shows a running level only once across a same-level pick", () => {
+	const level = (id: string, thinkingLevel: string) => ({
+		type: "thinking_level_change" as const,
+		id,
+		parentId: null,
+		timestamp: TIMESTAMP,
+		thinkingLevel,
+	});
+	const html = render({ entries: [level("a", "high"), userEntry("u"), level("b", "high"), level("c", "low")] });
+	expect(html.match(/thinking → high/g)).toEqual(["thinking → high"]);
+	expect(html).toContain("thinking → low");
+});
+
 function countElements(html: string, selector: string): number {
 	let count = 0;
 	new HTMLRewriter()
