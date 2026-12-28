@@ -743,6 +743,11 @@ pub(super) fn is_xaml_host(root: HWND) -> bool {
 		|| executable_is_any(root, &XAML_HOST_EXECUTABLES)
 }
 
+/// Whether `root` belongs to Notepad.
+pub(super) fn is_notepad(root: HWND) -> bool {
+	executable_is_any(root, &["notepad.exe"])
+}
+
 /// Whether the executable owning `hwnd` has one of the ASCII `names`,
 /// compared case-insensitively against the image path's file name.
 fn executable_is_any(hwnd: HWND, names: &[&str]) -> bool {

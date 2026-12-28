@@ -865,6 +865,47 @@ mod tests {
 		assert_eq!(Windows::text(windows.user), USER);
 	}
 
+	#[test]
+	#[ignore = "opens Windows 11 Notepad and types into it; run with --ignored in a signed-in \
+	            desktop session"]
+	fn takeover_typing_into_notepad_arrives_whole() {
+		let mut backend = Win32Backend::new(DisplaySelector::Active).unwrap();
+		let name = format!("omp-takeover-typing-{}.txt", std::process::id());
+		let path = std::env::temp_dir().join(&name);
+		std::fs::write(&path, "").unwrap();
+		// The launcher may hand the file to a running Notepad and exit.
+		let mut launcher = Command::new("notepad.exe").arg(&path).spawn().unwrap();
+		let (id, editor) = (0..100)
+			.find_map(|_| {
+				std::thread::sleep(Duration::from_millis(200));
+				let listed = backend.windows().unwrap();
+				let window = listed.iter().find(|window| window.title.contains(&name))?;
+				let root = window.id.parse::<usize>().unwrap() as HWND;
+				window::focused_descendant(root).map(|editor| (window.id.clone(), editor))
+			})
+			.expect("Notepad opened the file");
+		let text = format!("{}\nlast line", long_text());
+		control::take_text_unconfirmed();
+		backend
+			.type_text(
+				&Target::Window(id),
+				&text,
+				DeliveryMode::ForegroundReturnFocus,
+				&CancellationSource::default().token(),
+			)
+			.unwrap();
+		assert_eq!(control::take_text_unconfirmed(), None);
+		assert_eq!(
+			Windows::text(editor)
+				.replace("\r\n", "\n")
+				.replace('\r', "\n"),
+			text
+		);
+		let _ = launcher.kill();
+		let _ = launcher.wait();
+		let _ = std::fs::remove_file(&path);
+	}
+
 	fn type_with_return_moving_foreground(text: &str) -> Option<String> {
 		let windows = Windows::open();
 		let mut backend = Win32Backend::new(DisplaySelector::Active).unwrap();

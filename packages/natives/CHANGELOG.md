@@ -10,6 +10,10 @@
 
 - `structuredPatchHunks()` and `DiffStream` are much faster past 5,120 added plus removed lines; files with moved or repeated blocks can show more changed lines there ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
 
+### Fixed
+
+- Fixed `type()` losing most of the text in Windows 11 Notepad while reporting it delivered.
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

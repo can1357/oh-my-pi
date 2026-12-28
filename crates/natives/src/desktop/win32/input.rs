@@ -1118,6 +1118,7 @@ mod foreground {
 		Foundation::{HWND, POINT},
 		System::Threading::{AttachThreadInput, GetCurrentThreadId},
 		UI::{
+			Controls::EM_REPLACESEL,
 			Input::KeyboardAndMouse::{
 				GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
 				KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
@@ -1127,10 +1128,10 @@ mod foreground {
 				MapVirtualKeyExW, SendInput, VK_RETURN,
 			},
 			WindowsAndMessaging::{
-				GA_ROOTOWNER, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-				GetWindowThreadProcessId, IsHungAppWindow, IsWindow, SM_CXVIRTUALSCREEN,
-				SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos,
-				WindowFromPoint,
+				ES_READONLY, GA_ROOTOWNER, GWL_STYLE, GetAncestor, GetCursorPos, GetForegroundWindow,
+				GetSystemMetrics, GetWindowLongW, GetWindowThreadProcessId, IsHungAppWindow, IsWindow,
+				SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+				SetCursorPos, WindowFromPoint,
 			},
 		},
 	};
@@ -1145,7 +1146,7 @@ mod foreground {
 		win32::{
 			activity,
 			delivery::{TextUnit, text_units},
-			window,
+			value_write, window,
 		},
 	};
 
@@ -1910,7 +1911,75 @@ mod foreground {
 	/// Bounded packets preserve short-send accounting without constructing an
 	/// uninterruptible `SendInput` batch proportional to the entire text.
 	pub(super) fn type_desktop(text: &str) -> CoreResult<()> {
-		send_text(None, text)
+		// SAFETY: GetForegroundWindow has no preconditions.
+		let front = window::root(unsafe { GetForegroundWindow() });
+		match notepad_editor(front, text) {
+			Some(editor) => insert_text(None, editor, text, "the window in front"),
+			None => send_text(None, text),
+		}
+	}
+
+	/// Windows 11 Notepad's text control, when foreground window `root` has the
+	/// keyboard in one that can take `text` by [`insert_text`]: its spell check
+	/// discards the keys queued behind a change of its text, after its thread
+	/// has read them. The edit would overtake input still queued, which can
+	/// also move the keyboard, so that is read first; unless it is seen to be,
+	/// the text goes as keys, which stay in order.
+	fn notepad_editor(root: HWND, text: &str) -> Option<HWND> {
+		if text.is_empty() || text.contains('\0') || !window::is_notepad(root) {
+			return None;
+		}
+		if drain(root, "Notepad", false).is_some() {
+			return None;
+		}
+		window::focused_descendant(root).filter(|&control| {
+			// SAFETY: GetWindowLongW validates the handle.
+			let style = unsafe { GetWindowLongW(control, GWL_STYLE) };
+			window::class_name(control) == "RichEditD2DPT" && style & ES_READONLY == 0
+		})
+	}
+
+	/// Puts `text` into the rich edit `editor` of window `name` as one edit, at
+	/// its caret or over its selection, where typed keys would go. Without an
+	/// answer the text may still go in, so the call succeeds with the reason
+	/// recorded by [`control::report_text_unconfirmed`] and no keys follow.
+	fn insert_text(target: Option<HWND>, editor: HWND, text: &str, name: &str) -> CoreResult<()> {
+		let mut units = Vec::with_capacity(text.len() + 1);
+		for unit in text_units(text) {
+			match unit {
+				TextUnit::Enter => units.push(u16::from(b'\r')),
+				TextUnit::Char(character) => {
+					units.extend_from_slice(character.encode_utf16(&mut [0; char::MAX_LEN_UTF16]));
+				},
+			}
+		}
+		units.push(0);
+		control::check()?;
+		uninterrupted(USER_BASELINE.get(), activity::last_input)?;
+		if let Some(target) = target {
+			ensure_foreground(target)?;
+		}
+		let undoable = 1;
+		match value_write::send_message_within(
+			editor,
+			EM_REPLACESEL,
+			undoable,
+			units.as_ptr().expose_provenance().cast_signed(),
+			true,
+			value_write::operation_wait_ms(),
+		) {
+			Ok(_) => {},
+			Err(value_write::Unanswered::NoAnswer) => control::report_text_unconfirmed(format!(
+				"{name} has not answered since; the text may still arrive later, so check the window \
+				 before typing it again"
+			)),
+			Err(value_write::Unanswered::Undelivered | value_write::Unanswered::OtherThread) => {
+				return Err(DesktopError::input_failed(format!(
+					"the text could not be sent to {name}; nothing was typed"
+				)));
+			},
+		}
+		Ok(())
 	}
 
 	fn send_text(target: Option<HWND>, text: &str) -> CoreResult<()> {
@@ -2043,9 +2112,13 @@ mod foreground {
 		}
 		ForegroundGuard::activate(id, KEY_SETTLE)?.run(|target| {
 			focus()?;
+			let name = format!("window {id}");
+			if let Some(editor) = notepad_editor(target, text) {
+				return insert_text(Some(target), editor, text, &name);
+			}
 			send_text(Some(target), text)?;
 			let closing_return = text.ends_with(['\r', '\n']);
-			if let Some(reason) = drain(target, &format!("window {id}"), closing_return) {
+			if let Some(reason) = drain(target, &name, closing_return) {
 				control::report_text_unconfirmed(reason);
 			}
 			Ok(())
