@@ -389,9 +389,12 @@ describe("subagent runs routed into pooled workers", () => {
 		]);
 		// The requests' cost landed on main's gate.
 		expect(costGate.spent).toBeGreaterThan(0);
-		// The async bash job the child started ran as a row of main's manager.
+		// The async bash job the child started ran as a row of main's manager and settled there.
+		// Promoting it at once takes the 1s floor timeout, which is also its whole deadline, so a
+		// slow host may end it by deadline: either terminal status proves the routing.
 		const bash = jobs.getAllJobs().filter(job => job.type === "bash");
-		expect(bash.map(job => job.status)).toEqual(["completed"]);
+		expect(bash).toHaveLength(1);
+		expect(["completed", "failed"]).toContain(bash[0]!.status);
 	});
 
 	it("holds a worker-homed child's pending wake while its run streams and aborts the run with main's signal", async () => {
@@ -406,6 +409,25 @@ describe("subagent runs routed into pooled workers", () => {
 		expect(result.exitCode).not.toBe(0);
 		expect(lifecycleStatuses.filter(frame => frame.id === "Hang").at(-1)?.status).toBe("aborted");
 		await waitFor(() => session?.hasPendingWake === false);
+	});
+
+	it("reads a worker-homed child's new main-owned wake source before the worker publishes again", async () => {
+		const result = await runSubprocess(runOptions("WakeFromMain", "ping"));
+		expect(result.output).toBe("pong");
+		const mirror = mirrorOf(AgentRegistry.global().get("WakeFromMain")?.session);
+		await waitFor(() => !mirror.hasPendingWake);
+
+		const work = Promise.withResolvers<string>();
+		const id = jobs.register("bash", "main starts a job for the child", () => work.promise, {
+			ownerId: "WakeFromMain",
+		});
+		try {
+			expect(mirror.hasPendingWake).toBe(true);
+		} finally {
+			jobs.cancel(id);
+			work.resolve("done");
+		}
+		await waitFor(() => !mirror.hasPendingWake);
 	});
 
 	it("parks a finished worker-homed child and revives it in a worker for a follow-up turn and for an IRC message", async () => {

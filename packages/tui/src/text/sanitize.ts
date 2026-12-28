@@ -45,11 +45,6 @@ export function singleLine(text: string): string {
 	return replaceTabs(text).replace(/[\r\n]+/g, " ");
 }
 
-/** Every whitespace run (line breaks and tabs included) collapsed to one space, trimmed. */
-export function flattenLine(text: string): string {
-	return text.replace(/\s+/g, " ").trim();
-}
-
 // ─── Home-directory paths ───────────────────────────────────────────────────
 
 function isWindowsHome(home: string): boolean {

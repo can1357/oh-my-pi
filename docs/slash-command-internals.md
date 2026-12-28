@@ -155,6 +155,8 @@ Then `init()` calls `refreshSlashCommandState(...)`, reusing the session's start
 `refreshSlashCommandState(...)` also updates `session.setSlashCommands(...)` so prompt expansion uses the same discovered file command set.
 Extension-registered autocomplete factories wrap this base provider in registration order; malformed or throwing factories are skipped.
 
+While writing a prompt, type a space and a slash prefix such as `/ultrafas`. Enter runs the highlighted bare command. Tab completes its name without running it and opens any inline subcommand choices. You can also type `/advisor sta` directly: press Enter or Tab, or click `status`, to run `/advisor status`. Only the invocation disappears; the rest of the draft stays untouched. Free-form arguments and destructive subcommands are not offered. Skills still insert a `/skill:<name>` token for the eventual prompt.
+
 ### Refresh lifecycle
 
 Slash command state is refreshed:
@@ -162,7 +164,7 @@ Slash command state is refreshed:
 - during interactive init
 - after cwd changes, including `/move` (`applyCwdChange` reloads project settings, clears plugin-root caches, and refreshes session skills/commands)
 - when the editor component is swapped
-- by explicit plugin reload flows such as `/reload-plugins`
+- by explicit plugin reload flows such as `/reload keep`
 - when session command-metadata notifications arrive, including live settings changes, skill management, and MCP prompt updates (autocomplete rebuilds from current session state)
 - after `/wt` ran a new worktree's `post-checkout` hook (linked git worktree or ovnfs checkout): once the move and `worktree.cleanSource` are done and reported, `/wt` runs the hook with the arguments `git worktree add` gives it (`vcs.runPostCheckoutHook`, the helper behind `omp worktree add`) and then refreshes session skills/commands, so they include what the hook added. A failing hook keeps the worktree and shows a warning; the hook cannot be cancelled. An ovnfs checkout has its own git dir without `hooks/`: only a hook found through `core.hooksPath` runs there, not one in the source repo's `.git/hooks`
 
@@ -334,6 +336,13 @@ than a byte-for-byte native provider transcript.
 - Completed, cancelled, and failed panels close with `Esc`; their history stays
   saved. There is no hide-and-continue action or separate `x` cancellation key.
 - `c` copies the completed inline answer, or the selected topic's latest nonempty answer.
+- `/btw` and mid-turn asides may look things up with `read`, `grep`, `glob`, `find`, `ast_grep`,
+  `web_search` and read-only `lsp` where the session has them, and inside Tern with `tern ls`,
+  `capture` and `docs`. Calls above the `read` approval tier are refused.
+- With `btw.ternActions` on (`/settings` → Interaction → "/btw and Aside Tern Actions", on by
+  default), they may also open blocks, tabs, sessions and files with `tern split`, `new` and
+  `open`. New blocks only start the default shell: a side turn never launches a program in one,
+  and never types into, moves or closes a block.
 - With `btw.inject` on (`/settings` → Interaction → "/btw Steering Inject"), a side
   question that asks for a steering, correction, or instruction prompt for the main session
   gets one in a single `<inject>…</inject>` block (the prompt shows the exact form). The
@@ -378,13 +387,18 @@ than a byte-for-byte native provider transcript.
   Narrow terminals show one pane at a time.
 - In Tern, the answer is a note in the transcript, after what was on screen when it was
   asked, instead of the inline panel; it is display-only, never a session message. Clicking
-  the note points the composer at it (role `omp.editor.btw`, a `btw` chip, the note ringed):
+  the note's head or its Follow up tool points the composer at it (role `omp.editor.btw`, a
+  `btw` chip, the note ringed):
   plain drafts go to its topic as follow-ups, which answer in the same note, while `/`
   commands and `!`/`$` shell drafts run as usual. `Esc`, the chip, or another click on the
   note points the composer back at the chat without cancelling a running answer. Its `×`
-  folds it to one line, which a click opens again with the composer on it. Right-click (a
-  long press on a phone) offers copy, inject, branch, stop, opening it in history, and
-  fold. After a transcript rebuild or resume, the notes asked on the shown branch come back
+  folds it to one line, which a click opens again with the composer on it. Its Steer with
+  this tool sends every question and answer of the topic to the main session as one message
+  (a steer while a turn runs, else a new turn), once per answer; a follow-up may steer
+  again. It needs no `btw.inject` and is unavailable in focused subagent views and to collab
+  guests. Right-click (a long press on a phone) offers follow up, steer with this, inject,
+  copy answer, copy conversation (every question and answer), branch, stop, opening it in
+  history, and fold. After a transcript rebuild or resume, the notes asked on the shown branch come back
   folded, each before the first message newer than it.
 - New questions and follow-ups are refused while any BTW request is running.
   There is no implicit cancellation or queue.
@@ -508,7 +522,7 @@ Under Tern the plan is one editable document: double-click edits it in place (ed
 
 `/context` opens a read-only Context Viewer over a snapshot of the active system prompt, loaded instruction files and skill listings, tool definitions, and messages, with estimated tokens per entry and per category. The snapshot is taken on open and does not refresh; close and reopen to update. It does not run extension hooks (`context`, `before_provider_request`), so inspecting context cannot trigger their side effects. Messages go through the same per-message conversion as `convertToLlm`, with steering wrapped by `wrapSteeringForModel` and provider refusals dropped as live replay drops them, but not image blocking, obfuscation, request normalization, provider encoding, or provider transforms, so content and token counts can differ from the provider request.
 
-Instruction files and skill listings stay in the provider-facing system prompt but are shown in their own categories, also under a literal custom prompt or a custom template. `buildSystemPrompt` renders its blocks with `prompt.renderTracked`, passing the context file and skill objects as tracked items: the template engine records the output range of every `{{#each}}` iteration over one of them, and each iteration that covers whole lines is formatted on its own and joined into the formatted template as one block, so its block index and range are known by construction. The session commits these sources together with the base prompt (rebuilds, prepared commits, and session-switch rollback). When the viewer opens, it attributes the sources of every block that is unchanged at the same index in the effective prompt. System Prompt entries show an attributed source as a `[Shown in <category>: <source>]` marker at its original position, colored with that category's theme color; markers carry no tokens. Sources in a block that changed or moved after the build stay in System Prompt, and the Overview says how many instruction files and skills stayed there because the prompt changed after it was built; an extension `before_agent_start` hook or SDK `systemPrompt` callback that appends to block 0 leaves every skill there. An iteration inside a helper block such as `{{#list}}`, sharing a line with other text, or inside a code fence the template opened is formatted in place and not attributed, so that source stays in System Prompt without a note. The status line's context breakdown counts Instruction files and Skills through the same attribution (`claimPromptSources` in `packages/coding-agent/src/session/context-usage.ts`), so its figures match `/context`. A file that leaves a code fence open has it closed at its end, so the rest of the prompt is formatted as usual.
+Instruction files and skill listings stay in the provider-facing system prompt but are shown in their own categories, also under a literal custom prompt or a custom template. `buildSystemPrompt` renders its blocks with `prompt.renderTracked`, passing the context file and skill objects as tracked items: the template engine records the output range of every `{% for %}` iteration over one of them, and each iteration that covers whole lines is formatted on its own and joined into the formatted template as one block, so its block index and range are known by construction. The session commits these sources together with the base prompt (rebuilds, prepared commits, and session-switch rollback). When the viewer opens, it attributes the sources of every block that is unchanged at the same index in the effective prompt. System Prompt entries show an attributed source as a `[Shown in <category>: <source>]` marker at its original position, colored with that category's theme color; markers carry no tokens. Sources in a block that changed or moved after the build stay in System Prompt, and the Overview says how many instruction files and skills stayed there because the prompt changed after it was built; an extension `before_agent_start` hook or SDK `systemPrompt` callback that appends to block 0 leaves every skill there. An iteration inside a `{% filter %}` or `{% set %}` block, sharing a line with other text, or inside a code fence the template opened is formatted in place and not attributed, so that source stays in System Prompt without a note. The status line's context breakdown counts Instruction files and Skills through the same attribution (`claimPromptSources` in `packages/coding-agent/src/session/context-usage.ts`), so its figures match `/context`. A file that leaves a code fence open has it closed at its end, so the rest of the prompt is formatted as usual.
 
 Estimate rules: Overview category and per-tool rows split the reported Used total by each row's estimated share, while entry headers show their own unscaled estimates, so the entries in a category need not add up to its Overview row; the Overview notes this under its legend. Multiple thinking blocks in one message share a total shown on a group heading, and grouped entries show `—`; empty interrupted thinking without usage shows `N/A · Interrupted`, not zero. Retained Anthropic web-search and tool-search calls and results appear in Tool Calls and Tool Output as JSON; opaque provider data (thinking signatures, `encrypted_content`, `encrypted_index`) is shown only as its size, such as `signature · 1,024 chars`, while still counted.
 
@@ -520,7 +534,7 @@ Navigation uses the `tui.select.*` bindings: up/down select and scroll, confirm 
 
 **Target.** `/review [<dir>] [<ref> | #N | !N] [instructions]`. A ref is a GitHub PR URL, `pr://owner/repo/N`, `owner/repo#N`, a GitLab MR URL, or a fully qualified `mr://host/group/project/iid`; it needs no checkout, and the remaining words become extra instructions. URL and scheme refs count anywhere in the arguments; `owner/repo#N` only in the leading position, so prose citing a related PR stays an instruction. A first argument shaped like a path (`.`, `..`, `~`, absolute, or starting with one of those plus a separator) that is an existing directory names the review checkout instead of the session cwd; any other path stays instruction text. Directly after it (or first, without one), `#N` is a GitHub PR and `!N` a GitLab MR in that checkout's repository; later `#N` text stays an instruction.
 
-**Menu.** Without a ref, an interactive session opens a Review Mode menu: up to three PRs or MRs mentioned in the conversation, a base branch, uncommitted changes, a specific commit, a specific open PR or MR, and custom instructions (the last only when no extra instructions were given). When the checkout is outside any repository, the local and open-PR choices first ask for one of its direct child repositories. A local review whose checkout differs from the session cwd names the repository root in the prompt, because diff paths are relative to it and reviewer tasks start in the session cwd. Without a UI and without a ref, the prompt asks for one reviewer task over recent code changes.
+**Menu.** Without a ref, an interactive session opens a Review Mode menu: up to three PRs or MRs mentioned in the conversation, a base branch, uncommitted changes, a specific commit, a specific open PR or MR, and custom instructions (the last only when no extra instructions were given). The open PR/MR picker searches the forge as you type (from two characters, after a pause), loads further pages through **Load more…**, and offers `#N`/`!N` or a pasted PR/MR reference directly. When the checkout is outside any repository, the local and open-PR choices first ask for one of its direct child repositories. A local review whose checkout differs from the session cwd names the repository root in the prompt, because diff paths are relative to it and reviewer tasks start in the session cwd. Without a UI and without a ref, the prompt asks for one reviewer task over recent code changes.
 
 **Fan-out.** The prompt asks for one reviewer task when the diff has fewer than 100 changed lines or at most two files. Larger diffs ask for more reviewers, up to 16 once a diff reaches 5000 changed lines, grouped by locality. A diff over 50,000 characters or 20 files is not inlined. The prompt then carries a short preview per file and tells each reviewer to read its own diff.
 

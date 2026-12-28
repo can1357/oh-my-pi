@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { daemonClient, probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import {
 	DAEMON_RESUME_LEASE_GRACE_ENV,
+	DAEMON_RESUME_LEASE_GRACE_MS,
 	type DaemonClient,
 	type UnitSnapshot,
 } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
@@ -30,15 +31,12 @@ const LEGACY = "legacy";
 const REEXEC_TEST_TIMEOUT_MS = 90_000;
 const WAIT_MS = 20_000;
 /**
- * Linger of the unleased modern unit: long enough to observe it running across the re-exec (the restored
- * endpoint re-arms it; the next call follows ~0.1s later locally), short enough to wait out.
+ * Linger of the unleased modern unit and the daemon's reconnect grace when a test waits them out. A link
+ * that comes back after either ran out finds a stopped server, so no test that waits them out also asserts
+ * that the links got the same processes back: a loaded machine can take over a second to re-attach.
  */
-const IDLE_MS = 1_000;
-/**
- * The daemon's reconnect grace, shortened from its 15s default so the resumed daemon's idle hold can be
- * waited out: still ample for the links to retake their leases (~0.1s after the resume locally).
- */
-const RESUME_GRACE_MS = 1_000;
+const SHORT_IDLE_MS = 1_000;
+const SHORT_RESUME_GRACE_MS = 1_000;
 
 const noop = () => {};
 const noCtx = {} as Parameters<MCPTool["execute"]>[3];
@@ -57,17 +55,14 @@ interface ModernServerState {
 describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () => {
 	let harness: IsolatedDaemon;
 	let shared: { release(): void };
-	let manager: MCPManager;
+	let manager: MCPManager | undefined;
 	let callSeq = 0;
 	let previousGrace: string | undefined;
 
 	beforeEach(async () => {
-		// Read by the daemon this test spawns and carried across its re-exec.
 		previousGrace = process.env[DAEMON_RESUME_LEASE_GRACE_ENV];
-		process.env[DAEMON_RESUME_LEASE_GRACE_ENV] = String(RESUME_GRACE_MS);
 		harness = await IsolatedDaemon.create();
 		shared = holdSharedMcp(true);
-		manager = new MCPManager(harness.dir, undefined, IDLE_MS);
 	});
 
 	// Past the harness's 10s lock wait: a daemon stuck mid-exec is killed before the next test swaps
@@ -75,14 +70,23 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 	afterEach(async () => {
 		if (previousGrace === undefined) delete process.env[DAEMON_RESUME_LEASE_GRACE_ENV];
 		else process.env[DAEMON_RESUME_LEASE_GRACE_ENV] = previousGrace;
-		await manager.disconnectAll();
+		await manager?.disconnectAll();
+		manager = undefined;
 		shared.release();
 		await disposeLocalMcpHost();
 		await harness.dispose();
 	}, 30_000);
 
+	/** A manager whose daemon, spawned by its first connect, resumes with `graceMs` of reconnect grace. */
+	function openManager(graceMs: number, idleMs?: number): MCPManager {
+		// Read by the daemon this test spawns and carried across its re-exec.
+		process.env[DAEMON_RESUME_LEASE_GRACE_ENV] = String(graceMs);
+		manager = new MCPManager(harness.dir, undefined, idleMs);
+		return manager;
+	}
+
 	async function call<T>(server: string, toolName: string): Promise<T> {
-		const tool = manager.getTools().find(tool => tool.mcpServerName === server && tool.mcpToolName === toolName);
+		const tool = manager?.getTools().find(tool => tool.mcpServerName === server && tool.mcpToolName === toolName);
 		if (!tool) throw new Error(`${server} has no tool ${toolName}`);
 		const result = await tool.execute(`call-${++callSeq}`, {}, noop, noCtx);
 		const first = result.content[0];
@@ -100,6 +104,9 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 	it(
 		"keeps both server processes and their sessions, and the manager's links re-attach by themselves",
 		async () => {
+			// The default grace and idle window: nothing here waits them out (teardown stops the daemon), and
+			// the links must re-attach inside both to find the same processes.
+			const manager = openManager(DAEMON_RESUME_LEASE_GRACE_MS);
 			const daemon = await daemonClient();
 			const daemonPid = daemon.welcome.daemon.pid;
 			const firstStartedAt = daemon.welcome.daemon.startedAt;
@@ -119,14 +126,11 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 
 			expect(await forceDaemonReexec()).toBe(true);
 
-			let resumedAt = 0;
-
 			const after = await waitFor(() => probeDaemon(), "the re-exec'd daemon to answer", WAIT_MS);
 			try {
 				expect(after.welcome.daemon.pid).toBe(daemonPid);
 				// A new image answered, not the old one.
 				expect(after.welcome.daemon.startedAt).not.toBe(firstStartedAt);
-				resumedAt = after.welcome.daemon.startedAt;
 				expect(isAlive(modernBefore.pid)).toBe(true);
 				expect(isAlive(legacyBefore.pid)).toBe(true);
 
@@ -150,7 +154,6 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 			}
 
 			// Same processes, counters continued; the handshake-era session was not initialized again.
-			const lastModernCallAt = Date.now();
 			expect(await call<ModernServerState>(MODERN, "whoami")).toMatchObject({
 				pid: modernBefore.pid,
 				calls: modernBefore.calls + 1,
@@ -167,20 +170,49 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 				"both runtimes reported again after the re-attach",
 				WAIT_MS,
 			);
+		},
+		REEXEC_TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"stops the servers after the re-exec only once the idle window and the reconnect grace ran out",
+		async () => {
+			const manager = openManager(SHORT_RESUME_GRACE_MS, SHORT_IDLE_MS);
+			const daemon = await daemonClient();
+			const firstStartedAt = daemon.welcome.daemon.startedAt;
+			harness.track(daemon.welcome.daemon.pid);
+			await manager.connectServers(CONFIGS, {});
+			expect((await manager.waitForStartup(0)).connected.sort()).toEqual([LEGACY, MODERN]);
+			harness.track((await call<ModernServerState>(MODERN, "whoami")).pid);
+			// A call that is not cacheable: from here the handshake-era process holds a session.
+			const legacyBefore = await call<LegacyServerState>(LEGACY, STATE_TOOL);
+			harness.track(legacyBefore.pid);
+
+			expect(await forceDaemonReexec()).toBe(true);
+
+			const after = await waitFor(() => probeDaemon(), "the re-exec'd daemon to answer", WAIT_MS);
+			const resumedAt = after.welcome.daemon.startedAt;
+			after.close();
+			expect(resumedAt).not.toBe(firstStartedAt);
+
+			// Whichever process serves this call, the restored one or a restart, it stops once it went
+			// unused for the idle window, counted from its last request.
+			const lastModernCallAt = Date.now();
+			const modernAfter = await call<ModernServerState>(MODERN, "whoami");
+			harness.track(modernAfter.pid);
 
 			await manager.disconnectAll();
 
-			// The modern server stops once it went unused for the idle window, counted from its last request.
-			await waitFor(() => !isAlive(modernBefore.pid), "modern server exit after the idle window", WAIT_MS);
-			expect(Date.now() - lastModernCallAt).toBeGreaterThanOrEqual(IDLE_MS - 100);
+			await waitFor(() => !isAlive(modernAfter.pid), "modern server exit after the idle window", WAIT_MS);
+			expect(Date.now() - lastModernCallAt).toBeGreaterThanOrEqual(SHORT_IDLE_MS - 100);
 			// The handshake-era server stops with its last lease, but a resumed daemon stops no unit
 			// for idleness before its clients had the reconnect grace to come back.
 			await waitFor(
 				() => !isAlive(legacyBefore.pid),
 				"handshake-era server exit",
-				Math.max(0, resumedAt + RESUME_GRACE_MS - Date.now()) + 5_000,
+				Math.max(0, resumedAt + SHORT_RESUME_GRACE_MS - Date.now()) + WAIT_MS,
 			);
-			expect(Date.now() - resumedAt).toBeGreaterThanOrEqual(RESUME_GRACE_MS);
+			expect(Date.now() - resumedAt).toBeGreaterThanOrEqual(SHORT_RESUME_GRACE_MS);
 		},
 		REEXEC_TEST_TIMEOUT_MS,
 	);

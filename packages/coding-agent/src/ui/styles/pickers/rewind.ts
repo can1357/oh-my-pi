@@ -13,6 +13,7 @@ import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-t
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { expandKeyLabel, keyLabel } from "../../keys/hints";
 import { bindingGlyph, selectNavGlyphs, termOf } from "../panels/common";
+import { laneWindow } from "../../../modes/view-model/overlays/session-families";
 import { caretField } from "./common";
 import { type Lane, type LaneItem, laneRows, transcriptScreen } from "./transcript-view";
 
@@ -48,23 +49,44 @@ const COLUMN_GAP = 2;
 /** Narrowest branch column. */
 const MIN_COLUMN = 24;
 
-/** Branch columns in `width` cells: a head row per column, a blank row, then the columns side by side. */
+/** Cells of the `…` column standing for branches left off one side. */
+const ELIDED_COLUMN = 2;
+
+/**
+ * Branch columns in `width` cells: a head row per column, a blank row, then the columns side by side. More branches
+ * than fit at {@link MIN_COLUMN} show those around the active one, the rest behind a `…` column on either side.
+ */
 function forkRows(cx: PaintContext, columns: readonly RewindLookColumn[], width: number): Lane {
 	const theme = cx.theme;
 	const count = columns.length;
-	const column = Math.max(MIN_COLUMN, Math.floor((width - 1 - COLUMN_GAP * (count - 1)) / count));
-	const gap = " ".repeat(COLUMN_GAP);
-	const join = (cells: readonly string[]): string => cells.map(cell => truncate(cell, column, "", true)).join(gap);
-	const heads = columns.map(
-		(branch, index) =>
-			` ${theme.style(branch.active ? "accent" : "dim", `${theme.symbols.icon("branch")} ${index + 1}/${count}${theme.symbols.symbol("sep.dot")}${branch.label}`)}`,
+	const fits = (room: number): number => Math.max(1, Math.floor((room + COLUMN_GAP) / (MIN_COLUMN + COLUMN_GAP)));
+	const active = Math.max(
+		0,
+		columns.findIndex(branch => branch.active),
 	);
-	const rows = [join(heads), join(columns.map(() => ""))];
-	const lanes = columns.map(branch => laneRows(cx, branch.turns, column, "accent"));
+	const window =
+		fits(width - 1) >= count
+			? { start: 0, end: count }
+			: laneWindow(count, active, fits(width - 1 - 2 * ELIDED_COLUMN));
+	const shown = columns.slice(window.start, window.end);
+	const before = window.start > 0;
+	const after = window.end < count;
+	const room = width - 1 - (before ? ELIDED_COLUMN : 0) - (after ? ELIDED_COLUMN : 0);
+	const column = Math.max(MIN_COLUMN, Math.floor((room - COLUMN_GAP * (shown.length - 1)) / shown.length));
+	const gap = " ".repeat(COLUMN_GAP);
+	const elided = theme.style("dim", theme.symbols.ellipsis);
+	const join = (cells: readonly string[], head = false): string =>
+		`${before ? (head ? `${elided} ` : "  ") : ""}${cells.map(cell => truncate(cell, column, "", true)).join(gap)}${after && head ? ` ${elided}` : ""}`;
+	const heads = shown.map(
+		(branch, index) =>
+			` ${theme.style(branch.active ? "accent" : "dim", `${theme.symbols.icon("branch")} ${window.start + index + 1}/${count}${theme.symbols.symbol("sep.dot")}${branch.label}`)}`,
+	);
+	const rows = [join(heads, true), join(shown.map(() => ""))];
+	const lanes = shown.map(branch => laneRows(cx, branch.turns, column, "accent"));
 	const height = Math.max(0, ...lanes.map(lane => lane.rows.length));
 	for (let row = 0; row < height; row++) rows.push(join(lanes.map(lane => lane.rows[row] ?? "")));
-	const active = lanes[columns.findIndex(branch => branch.active)]?.outline;
-	return { rows, outline: active && [active[0] + 2, active[1] + 2] };
+	const outline = lanes[shown.findIndex(branch => branch.active)]?.outline;
+	return { rows, outline: outline && [outline[0] + 2, outline[1] + 2] };
 }
 
 function paintRewind(node: UiNode, cx: PaintContext): Block {

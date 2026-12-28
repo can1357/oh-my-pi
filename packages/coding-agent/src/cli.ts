@@ -51,7 +51,9 @@ import {
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	MNEMOPI_STORE_WORKER_ARG,
+	JUDGMENT_CACHE_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
+	SESSION_LEASE_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
 	TRANSCRIPT_INDEX_WORKER_ARG,
 } from "./cli/worker-selectors";
@@ -63,12 +65,15 @@ import { listenForPerfWindows } from "./perf/thread-listener";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
 import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
+import type * as SessionLeaseClient from "./session/lease-client";
 import type * as WorkerClient from "./subprocess/worker-client";
+import { captureHibernationWake } from "./utils/hibernation-wake";
 import { captureProgramResumeToken, getProgramResumeToken } from "./utils/program-resume-token";
 
-// Capture OSC7577_TOKEN into memory and remove it from process.env before any
-// subprocess, worker, or tool can inherit it.
+// Capture OSC7577_TOKEN and Tern's hibernation wake into memory and remove them
+// from process.env before any subprocess, worker, or tool can inherit them.
 captureProgramResumeToken();
+captureHibernationWake();
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 	process.stderr.write(
@@ -172,10 +177,12 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestMnemopiEmbedWorker } = await import("./mnemopi/embed-client");
 	const { smokeTestMnemopiStoreWorker } = await import("./mnemopi/bank");
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
+	const { smokeTestJudgmentCacheWorker } = await import("./judgment/cache-worker-client");
 	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
-	const { isolateDaemonForSmokeTest, smokeTestDaemon } = await import("./daemon/client");
+	const { isolateDaemonForSmokeTest, probeDaemon, smokeTestDaemon } = await import("./daemon/client");
+	const { smokeTestSessionLeaseWorker }: typeof SessionLeaseClient = require("./session/lease-client");
 	const { smokeTestSubagentWorker } = await import("./thread/subagent-worker");
 	// Every smoke that reaches the daemon must start this build's own, never the user's live one.
 	const cleanupDaemon = await isolateDaemonForSmokeTest();
@@ -183,6 +190,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestSyncWorker();
 		await smokeTestSpotlightWorker();
 		await smokeTestStatsActivityWorker();
+		await smokeTestJudgmentCacheWorker();
 		await smokeTestTranscriptIndexWorker();
 
 		const statsServer = await startServer(0);
@@ -206,6 +214,13 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestMnemopiEmbedWorker();
 		await smokeTestMnemopiStoreWorker();
 		await smokeTestDaemon();
+		const leasePeer = await probeDaemon({ strict: true });
+		if (!leasePeer) throw new Error("Session lease worker smoke: isolated daemon did not answer");
+		try {
+			await smokeTestSessionLeaseWorker(leasePeer);
+		} finally {
+			leasePeer.close();
+		}
 		await smokeTestSubagentWorker();
 	} finally {
 		await cleanupDaemon();
@@ -317,10 +332,23 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		await import("./mnemopi/store-worker");
 		return true;
 	}
+	if (arg === JUDGMENT_CACHE_WORKER_ARG) {
+		// Only the selected worker host may load this module: it binds the worker's parent port.
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./judgment/cache-worker");
+		return true;
+	}
 	if (arg === STATS_ACTIVITY_WORKER_ARG) {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./stats/activity-worker");
+		return true;
+	}
+	if (arg === SESSION_LEASE_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		require("./session/lease-worker");
 		return true;
 	}
 	if (arg === TRANSCRIPT_INDEX_WORKER_ARG) {

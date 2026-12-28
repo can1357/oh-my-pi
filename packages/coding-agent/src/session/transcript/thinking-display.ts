@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { isDotPlaceholder, isReasoningPlaceholder } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { closesFence, openingFence } from "../../utils/render-utils";
 
 // Small per-mode MRU memo for formatThinkingForDisplay. During a streaming
@@ -148,16 +149,9 @@ function acquireDisplayCache(
 	return { cache, match };
 }
 
+/** Visible message text, excluding blank and punctuation-only template fillers. */
 export function canonicalizeMessage(text: string | null | undefined): string {
-	if (!text) return "";
-	const trimmed = text.trim();
-	for (let i = 0; i < trimmed.length; i++) {
-		const code = trimmed.charCodeAt(i);
-		if (code !== 0x2e && code !== 0x2026 && code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) {
-			return trimmed;
-		}
-	}
-	return "";
+	return text && !isDotPlaceholder(text) ? text.trim() : "";
 }
 
 /**
@@ -342,8 +336,8 @@ export function hasDisplayableThinking(
 	if (!text || !formattedText) return false;
 	// Visibility keys off the formatted text: a block whose raw text is only
 	// comment noise (`<!-- -->\n`) formats to whitespace and stays hidden. The
-	// raw canonicalize check still hides dot/ellipsis-only placeholder blocks.
-	return formattedText.trim().length > 0 && canonicalizeMessage(text).length > 0;
+	// raw check distinguishes a placeholder from code folded to an ellipsis.
+	return formattedText.trim().length > 0 && !isReasoningPlaceholder(text);
 }
 
 /** Whether an assistant message contains thinking content the TUI can reveal. */

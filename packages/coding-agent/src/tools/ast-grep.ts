@@ -1,10 +1,11 @@
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ToolExample } from "@oh-my-pi/pi-ai";
 import { type AstFindMatch, type AstFindOptions, type AstFindResult, astGrep } from "@oh-my-pi/pi-natives";
 import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
-import { getEditStore } from "../edit/store";
+import { getEditStore, recordUnseenSnapshot } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
@@ -18,18 +19,20 @@ import { singleLine } from "../utils/text-width";
 import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
 import type { AstGrepToolDetails } from "./details/ast-grep";
-import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
+import { materializeSearchUrl } from "./fetch";
 import { formatResultPath, resultSnapshotPath } from "./file-recorder";
-import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
+import { type FileMatchSection, formatFileMatches, groupedOutputRows } from "./grouped-file-output";
+import { creditOutputRows } from "./output-meta";
 import { formatMatchLine } from "./match-line-format";
 import {
+	expandDelimitedPathEntries,
 	parseSearchPath,
 	relativeSearchResultPath,
 	resolveTargetResultPath,
 	resolveToolSearchScope,
 	searchPathTier,
+	searchResultName,
 } from "./path-utils";
-import { isRawSelector } from "./read-selector";
 import { searchApprovalCacheTargets, searchApprovalDetails } from "./search-approval-targets";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
@@ -195,22 +198,17 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 				tier: resolveToolTier(this, params),
 			});
 			const filesystem = urlFilesystem.shellFilesystem();
-			const { searchPath, scopePath, isDirectory, multiTargets, globFilter } = await resolveToolSearchScope({
-				rawPaths: scopedPaths.length > 0 ? scopedPaths : ["."],
-				cwd: this.session.cwd,
-				internalUrlAction: "search",
-				filesystem: urlFilesystem,
-				resolveExternalUrl: async rawPath => {
-					const target = parseReadUrlTarget(rawPath);
-					if (!target) return undefined;
-					const materialized = await materializeReadUrlToFile(
-						this.session,
-						{ path: target.path, raw: isRawSelector(target.sel) },
-						signal,
-					);
-					return { sourcePath: materialized.path, immutable: true };
-				},
-			});
+			const { searchPath, scopePath, isDirectory, multiTargets, globFilter, pageNames } =
+				await resolveToolSearchScope({
+					rawPaths: await expandDelimitedPathEntries(
+						scopedPaths.length > 0 ? scopedPaths : ["."],
+						this.session.cwd,
+					),
+					cwd: this.session.cwd,
+					internalUrlAction: "search",
+					filesystem: urlFilesystem,
+					resolveExternalUrl: rawPath => materializeSearchUrl(this.session, rawPath, signal),
+				});
 
 			if (params.lang) await ensureGrammar({ lang: params.lang });
 			const base: AstFindOptions = { patterns: [pattern], lang: params.lang, includeMeta: true, signal, filesystem };
@@ -220,12 +218,22 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					: astGrep({ ...base, path: searchPath, glob: globFilter, offset: skip }),
 			);
 
-			const normalizedParseErrors = (result.parseErrors ?? []).map(
-				error => error.match(/^.+: (.+: parse error \(syntax tree contains error nodes\))$/)?.[1] ?? error,
-			);
+			const normalizedParseErrors = (result.parseErrors ?? []).map(error => {
+				let issue = error.match(/^.+: (.+: parse error \(syntax tree contains error nodes\))$/)?.[1] ?? error;
+				// Native names a file target by its basename, first or after `pattern: `.
+				for (const [file, name] of pageNames) {
+					const base = `${path.basename(file)}: `;
+					if (issue.startsWith(base)) issue = `${name}: ${issue.slice(base.length)}`;
+					else issue = issue.replace(`: ${base}`, () => `: ${name}: `);
+				}
+				return issue;
+			});
 			const { errors: cappedParseErrors, total: parseErrorsTotal } = capParseErrors(normalizedParseErrors);
-			const matchesByFile = Map.groupBy(result.matches, match =>
-				formatResultPath(match.path, isDirectory, searchPath, this.session.cwd),
+			const matchesByFile = Map.groupBy(
+				result.matches,
+				match =>
+					searchResultName(pageNames, searchPath, isDirectory ? match.path : "") ??
+					formatResultPath(match.path, isDirectory, searchPath, this.session.cwd),
 			);
 			const fileList = [...matchesByFile.keys()];
 
@@ -259,9 +267,14 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 
 			const hashContexts = new Map<string, { tag: string; path: string }>();
 			if (resolveFileDisplayMode(this.session).hashLines) {
-				// Immutable schemes get no host file; mutable URLs (`local://`) bind to their backing file.
+				// Immutable schemes and web pages get no host file; mutable URLs (`local://`) bind to their backing file.
+				const webPages = new Set(pageNames.values());
 				const snapshotPaths = await Promise.all(
-					fileList.map(relativePath => resultSnapshotPath(relativePath, this.session.cwd, resolveContext)),
+					fileList.map(relativePath =>
+						webPages.has(relativePath)
+							? undefined
+							: resultSnapshotPath(relativePath, this.session.cwd, resolveContext),
+					),
 				);
 				const store = getEditStore(this.session);
 				for (let index = 0; index < fileList.length; index++) {
@@ -269,7 +282,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					if (snapshotPath === undefined) continue;
 					// Whole-file content tag: any anchor validates while the file is
 					// unchanged; over-cap / unreadable files get no tag (plain output).
-					const tag = store.recordSnapshotFile(snapshotPath);
+					const tag = recordUnseenSnapshot(store, snapshotPath);
 					if (tag) hashContexts.set(fileList[index], { tag, path: snapshotPath });
 				}
 			}
@@ -294,19 +307,18 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 							.sort(([left], [right]) => left.localeCompare(right))
 							.map(([key, value]) => `${key}=${value}`)
 							.join(", ");
-						model.push(`  meta: ${serializedMeta}`);
+						// Indented, so a captured line such as `404: "x"` never reads as the file's numbered row 404.
+						model.push(...`  meta: ${serializedMeta.replaceAll("\n", "\n    ")}`.split("\n"));
 						// A capture can span lines; its display row stays one row, so the
 						// renderer can tell it from the match's code frames and file headers.
 						display.push(`  meta: ${singleLine(serializedMeta)}`);
 					}
 				}
-				if (hashContext) {
-					getEditStore(this.session).recordSeenLinesFromBody(hashContext.path, hashContext.tag, model.join("\n"));
-				}
 				return { model, display, tag: hashContext?.tag };
 			};
 
 			const matchOutput = formatFileMatches(fileList, isDirectory, renderMatchesForFile);
+			const rows = groupedOutputRows(matchOutput, hashContexts);
 			const outputLines = matchOutput.model;
 			const nextSkip = result.limitReached ? skip + result.matches.length : undefined;
 			if (nextSkip !== undefined) {
@@ -315,9 +327,12 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			}
 			details.fileMatches = fileList.map(path => ({ path, count: matchesByFile.get(path)!.length }));
 			details.displayContent = matchOutput.display.join("\n");
+			for (const [file, name] of pageNames) (details.displayTargets ??= {})[name] = file;
 			for (const note of notes) outputLines.push("", note);
 
-			return toolResult(details).text(outputLines.join("\n")).done();
+			const output = toolResult(details).text(outputLines.join("\n")).done();
+			creditOutputRows(this, output, getEditStore(this.session), rows);
+			return output;
 		});
 	}
 }

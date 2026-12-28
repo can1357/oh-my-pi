@@ -22,6 +22,11 @@ export async function readBoundedBody(
 	maxBytes: number,
 	options: { signal?: AbortSignal } = {},
 ): Promise<{ bytes: Uint8Array; truncated: boolean } | null> {
+	const { signal } = options;
+	if (signal?.aborted) {
+		void response.body?.cancel().catch(() => {});
+		throw signal.reason;
+	}
 	const reader = response.body?.getReader();
 	if (!reader) return null;
 
@@ -30,7 +35,6 @@ export async function readBoundedBody(
 	let buffer = new Uint8Array(Math.min(maxBytes, 64 * 1024));
 	let size = 0;
 	let truncated = false;
-	const { signal } = options;
 	const aborted = signal ? Promise.withResolvers<never>() : undefined;
 	const onAbort = (): void => {
 		void reader.cancel().catch(() => {});

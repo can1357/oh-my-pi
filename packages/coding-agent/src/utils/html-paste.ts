@@ -16,6 +16,7 @@ import TurndownService, { gfm, parseHtmlFragment, type TurndownNode } from "@oh-
 import { flattenRichText, type RichText } from "@oh-my-pi/pi-wire";
 import { decodeClipboardImage, decodeRichTextClipboardHtml } from "../atoms/clipboard";
 import { richTextToPlainCopy } from "../atoms/format";
+import { isBlankImage } from "./image-resize";
 
 /** One piece of a paste into a destination that only handles text and media. */
 export type HtmlPastePart = string | ImageContent;
@@ -90,6 +91,38 @@ export function htmlToPaste(html: string): HtmlPasteParts | undefined {
 		if (text) parts.push(text);
 	});
 	return parts.some(part => typeof part !== "string" || part.trim()) ? parts : undefined;
+}
+
+/** Pixels one paste may decode looking for blank images; past them, the rest are kept unchecked. */
+const BLANK_CHECK_PIXELS = 4_000_000;
+
+/**
+ * `parts` without their blank images (see {@link isBlankImage}): the stand-in a page shows while a
+ * picture loads, copied in its place, carries nothing to attach. The text around each joins up.
+ */
+export async function withoutBlankImages(
+	parts: readonly HtmlPastePart[],
+): Promise<{ parts: HtmlPastePart[]; blank: number }> {
+	const budget = { pixels: BLANK_CHECK_PIXELS };
+	const kept: HtmlPastePart[] = [];
+	let blank = 0;
+	for (const part of parts) {
+		// One decode at a time: a page full of images never holds all their pixels at once.
+		if (typeof part !== "string" && (await isBlankImage(part, budget))) {
+			blank++;
+			continue;
+		}
+		const last = kept[kept.length - 1];
+		if (typeof part === "string" && typeof last === "string") kept[kept.length - 1] = last + part;
+		else kept.push(part);
+	}
+	// A blank image dropped at either end leaves the line breaks that set it apart.
+	const head = kept[0];
+	if (typeof head === "string" && typeof parts[0] !== "string") kept[0] = head.replace(/^\n+/, "");
+	const end = kept.length - 1;
+	const tail = kept[end];
+	if (typeof tail === "string" && typeof parts[parts.length - 1] !== "string") kept[end] = tail.replace(/\n+$/, "");
+	return { parts: kept, blank };
 }
 
 /**

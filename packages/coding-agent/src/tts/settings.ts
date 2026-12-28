@@ -59,7 +59,7 @@ export const cfgSpeechCloud = register({
 		group: "Services",
 		label: "Cloud Speech Vocalization",
 		description:
-			"Vocalize through the configured cloud speech models (openai-speech/xai-tts) in modelRoles.speech and its fallbacks, sending each spoken segment to that endpoint. Off keeps vocalization on local Phonon",
+			"Vocalize through the configured cloud speech models (openai-speech/xai-tts/xiaomi-tts) in modelRoles.speech and its fallbacks, sending each spoken segment to that endpoint. Off keeps vocalization on local Phonon",
 	},
 });
 

@@ -1,8 +1,9 @@
 /**
  * Protocol handler for history:// URLs.
  *
- * Exposes agent transcripts as concise markdown. Live refs render from the
- * in-memory message array; parked refs (session disposed, sessionFile
+ * Exposes agent transcripts as concise markdown, every turn on the branch
+ * included however often the context was compacted. Live refs render from the
+ * session's in-memory entries; parked refs (session disposed, sessionFile
  * retained) load read-only from the JSONL session file — no writer, no lock.
  *
  * Agents that are no longer in the `AgentRegistry` — one-shot helpers
@@ -17,13 +18,20 @@
  * - history://<agentId> - Transcript of that agent (`session/transcript-view.ts`):
  *   complete by default; `?detail=`, `?budget=`, `?turns=` compact or narrow it
  * - history://current/full - Full, caller-bound current branch history (experimental);
- *   bare history://current reads the same unless an agent is named `current`
+ *   bare history://current reads the same unless an agent is named `current`. With
+ *   `?detail=`, `?budget=` or `?turns=` either reads as a `history://<id>` transcript.
+ * - history://current/archive - Text of the tool calls and results the caller's
+ *   SnapCompact archive covers: after the latest reset, before the archiving
+ *   compaction's first kept entry. Not gated on experimental context management.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "../session/provider-refusal";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
 import type { AgentRef } from "../registry/agent-registry";
+import { type AgentSessionHandle, isAgentViewSession } from "../session/agent-session-handle";
 import { AgentRegistry } from "../registry/agent-registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import {
@@ -37,6 +45,9 @@ import {
 } from "../session/transcript-view";
 import {
 	bashExecutionToText,
+	createBranchSummaryMessage,
+	createCompactionSummaryMessage,
+	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	pythonExecutionToText,
 	type BashExecutionMessage,
 	type BranchSummaryMessage,
@@ -46,8 +57,11 @@ import {
 	type HookMessage,
 	type PythonExecutionMessage,
 } from "../session/messages";
-import { loadSessionMessagesReadOnly } from "../session/session-loader";
+import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
+import { loadSessionTranscriptReadOnly } from "../session/session-loader";
 import type { SessionEntry } from "../session/session-entries";
+import { readColdTransiently } from "../session/cold-store";
+import { escapeHarnessTags } from "../session/harness-tags";
 import type { SessionStorage } from "../session/session-storage";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
 import {
@@ -57,6 +71,7 @@ import {
 	sessionFilesFromDisk,
 	transcriptFiles,
 } from "./registry-helpers";
+import { type SnapcompactArchiveSpan, snapcompactArchiveItems, snapcompactArchiveSpan } from "./snapcompact-archive";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -102,16 +117,22 @@ const COMPACT_DETAIL: HistoryDetail = { thinking: "omit", result: "omit" };
 /** Smallest `?budget=`, as for `archive.transcript`. */
 const MIN_BUDGET = 500;
 
+/** The query options of `history://<id>`, which `history://current` takes too. */
+const HISTORY_QUERY_OPTIONS = ["detail", "budget", "turns"];
+
 /**
  * Transcript view options of a `history://<id>` URL. Bare, the view is
  * {@link COMPLETE_DETAIL} without a budget, so `grep` and line selectors see
- * every turn. `?detail=` (`brief`, or `user:full,call:brief`), `?budget=`
+ * every turn. `?detail=` (`brief`, `user:full,call:brief`, or `brief,user:full`), `?budget=`
  * (characters; kinds left to `auto` compact until it fits), and `?turns=`
  * (`-1`, `3,5`) work as in `archive.transcript`.
- *
  * @throws {Error} when a parameter is malformed.
  */
-function historyViewOptions(url: InternalUrl, title: string, reader?: Model): TranscriptViewOptions {
+function historyViewOptions(
+	url: InternalUrl,
+	title: string,
+	reader?: Model | null,
+): TranscriptViewOptions & { detail: HistoryDetail } {
 	const detail = url.searchParams.get("detail");
 	const budget = url.searchParams.get("budget");
 	const turns = url.searchParams.get("turns");
@@ -120,7 +141,7 @@ function historyViewOptions(url: InternalUrl, title: string, reader?: Model): Tr
 	return {
 		budget: budget === null ? Number.POSITIVE_INFINITY : parseBudget(budget),
 		detail:
-			requested.thinking !== "omit" && reader && !readerIncludesThinking(reader)
+			requested.thinking !== "omit" && reader !== undefined && (!reader || !readerIncludesThinking(reader))
 				? { ...requested, thinking: "omit" }
 				: requested,
 		turns: turns === null ? undefined : parseTurns(turns),
@@ -129,24 +150,38 @@ function historyViewOptions(url: InternalUrl, title: string, reader?: Model): Tr
 	};
 }
 
-/** A global level controls visible records; thinking requires a per-kind request. */
+/**
+ * A global level controls visible records; thinking requires a per-kind request.
+ * `kind:level` pairs override the global level, else `defaults`.
+ */
 function parseDetail(text: string, defaults: HistoryDetail): HistoryDetail {
-	const all = TRANSCRIPT_LEVELS.find(level => level === text);
-	if (all === "auto") return COMPACT_DETAIL;
-	if (all) return { user: all, assistant: all, thinking: "omit", call: all, result: all };
-	const request = { ...defaults };
-	for (const pair of text.split(",")) {
+	let global: HistoryDetail | undefined;
+	const pairs: string[] = [];
+	for (const part of text.split(",")) {
+		if (part.includes(":")) {
+			pairs.push(part);
+			continue;
+		}
+		const all = TRANSCRIPT_LEVELS.find(level => level === part);
+		if (!all || global) throw detailError(text);
+		global =
+			all === "auto" ? COMPACT_DETAIL : { user: all, assistant: all, thinking: "omit", call: all, result: all };
+	}
+	const request = { ...(global ?? defaults) };
+	for (const pair of pairs) {
 		const [name, value] = pair.split(":");
 		const kind = TRANSCRIPT_KINDS.find(candidate => candidate === name);
 		const level = TRANSCRIPT_LEVELS.find(candidate => candidate === value);
-		if (!kind || !level) {
-			throw new Error(
-				`history:// detail takes ${TRANSCRIPT_LEVELS.join(", ")}, or kind:level pairs like user:full,call:brief; got "${text}"`,
-			);
-		}
+		if (!kind || !level) throw detailError(text);
 		request[kind] = level;
 	}
 	return request;
+}
+
+function detailError(text: string): Error {
+	return new Error(
+		`history:// detail takes one level (${TRANSCRIPT_LEVELS.join(", ")}), kind:level pairs with kinds ${TRANSCRIPT_KINDS.join(", ")}, or both, like brief,user:full; got "${text}"`,
+	);
 }
 
 function parseBudget(text: string): number {
@@ -174,16 +209,20 @@ interface RefLookup {
 }
 
 /**
- * `full` for `history://current/full`, `bare` for `history://current` (which
- * means the same unless an agent is named `current`), undefined for any other
- * id; throws for any other `current/<path>`.
+ * `full` for `history://current/full`, `archive` for `history://current/archive`,
+ * `bare` for `history://current` (which means the same as `full` unless an agent
+ * is named `current`), undefined for any other id; throws for any other
+ * `current/<path>`.
  */
-function currentRoute(url: InternalUrl): "full" | "bare" | undefined {
+function currentRoute(url: InternalUrl): "full" | "archive" | "bare" | undefined {
 	const agentId = url.rawHost || url.hostname;
 	if (agentId.toLowerCase() !== "current") return undefined;
 	if (!url.pathname || url.pathname === "/") return "bare";
-	if (url.pathname !== "/full" || url.search || url.hash) {
-		throw new Error("Invalid history://current route; use exactly history://current/full (selectors may follow it)");
+	if (url.pathname === "/archive" && !url.search && !url.hash) return "archive";
+	if (url.pathname !== "/full" || url.hash) {
+		throw new Error(
+			"Invalid history://current route; use history://current/full, optionally with ?detail=, ?budget= or ?turns=, or history://current/archive (selectors may follow either)",
+		);
 	}
 	return "full";
 }
@@ -209,13 +248,18 @@ interface IndexEntry {
 	lastActivity: string;
 }
 
-function jsonFence(text: string): string {
+/** `text` in a fence longer than any backtick run inside it. */
+function codeFence(text: string, language: "json" | "text"): string {
 	let longestBacktickRun = 0;
 	for (const match of text.matchAll(/`+/g)) {
 		longestBacktickRun = Math.max(longestBacktickRun, match[0].length);
 	}
 	const fence = "`".repeat(Math.max(3, longestBacktickRun + 1));
-	return `${fence}json\n${text}\n${fence}`;
+	return `${fence}${language}\n${text}\n${fence}`;
+}
+
+function jsonFence(text: string): string {
+	return codeFence(text, "json");
 }
 
 function appendTextContent(lines: string[], content: string | readonly { type: string; text?: string }[]): void {
@@ -321,7 +365,8 @@ function appendRawMessage(lines: string[], message: AgentMessage, includeThinkin
 		case "hookMessage": {
 			const customMessage = message as CustomMessage | HookMessage;
 			lines.push(`### ${customMessage.role} (${customMessage.customType})`);
-			appendTextContent(lines, customMessage.content);
+			if (includeThinking || customMessage.customType !== INTERRUPTED_THINKING_MESSAGE_TYPE)
+				appendTextContent(lines, customMessage.content);
 			return;
 		}
 		case "branchSummary": {
@@ -388,7 +433,104 @@ function renderRawEntry(lines: string[], entry: SessionEntry, includeThinking: b
 		lines.push(`From entry: ${entry.fromId}`, "", summaryText(entry.summary, includeThinking));
 		return;
 	}
+	if (!includeThinking && entry.type === "custom_message" && entry.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) {
+		lines.push("[archived reasoning omitted]");
+		return;
+	}
+	if (!includeThinking && entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE) {
+		// This diagnostic record stores even the private partial response that never became a message.
+		const data = isRecord(entry.data) ? entry.data : {};
+		lines.push(
+			jsonFence(
+				JSON.stringify(
+					{
+						customType: entry.customType,
+						provider: data.provider,
+						model: data.model,
+						stopType: data.stopType,
+						category: data.category,
+						requestId: data.requestId,
+						usage: data.usage,
+					},
+					null,
+					2,
+				),
+			),
+		);
+		return;
+	}
 	lines.push(jsonFence(JSON.stringify(entry, null, 2) ?? "null"));
+}
+
+/**
+ * The branch's entries as transcript messages, every one kept: the branch is
+ * already the selected path, so no leaf is resolved again, and a call whose
+ * result has not landed stays. Summaries keep archived reasoning only when
+ * `includeThinking`.
+ */
+function branchTranscriptMessages(entries: readonly SessionEntry[], includeThinking: boolean): AgentMessage[] {
+	const messages: AgentMessage[] = [];
+	for (const entry of entries) {
+		if (entry.type === "message") {
+			messages.push(entry.message);
+		} else if (entry.type === "custom_message") {
+			const message = customMessageEntryMessage(entry);
+			if (message) messages.push(message);
+		} else if (entry.type === "compaction") {
+			messages.push(
+				createCompactionSummaryMessage(
+					summaryText(entry.summary, includeThinking),
+					entry.tokensBefore,
+					entry.timestamp,
+				),
+			);
+		} else if (entry.type === "branch_summary" && entry.summary) {
+			messages.push(
+				createBranchSummaryMessage(summaryText(entry.summary, includeThinking), entry.fromId, entry.timestamp),
+			);
+		}
+	}
+	return messages;
+}
+
+interface LiveTranscript {
+	content: string;
+	note: string;
+}
+
+/**
+ * Render a live session's whole transcript, compacted turns and running tool
+ * calls included, on its home thread. When the handle cannot build a live
+ * transcript (a closed unwatched mirror, or a minimal handle without a home
+ * RPC), fall back to the persisted session file with file provenance, and
+ * back to `session.messages` when the file is not on disk yet.
+ */
+async function renderLiveTranscript(
+	session: AgentSessionHandle,
+	sessionFile: string | null | undefined,
+	status: AgentRef["status"],
+	storage: SessionStorage | undefined,
+	options: TranscriptViewOptions,
+): Promise<LiveTranscript> {
+	if (typeof Reflect.get(session, "renderTranscript") === "function") {
+		const content = await session.renderTranscript(options);
+		if (content !== null) return { content, note: "Source: live session" };
+	} else if (isAgentViewSession(session)) {
+		const transcript = session.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
+		if (transcript.length > 0) {
+			return { content: renderTranscriptMessages(transcript, options).text, note: "Source: live session" };
+		}
+	}
+	if (sessionFile) {
+		const persisted = await loadSessionTranscriptReadOnly(sessionFile, storage);
+		if (persisted.length > 0) {
+			return {
+				content: renderTranscriptMessages(persisted, options).text,
+				note: `Source: session file (read-only, ${status})`,
+			};
+		}
+	}
+	return { content: renderTranscriptMessages(session.messages, options).text, note: "Source: live session" };
 }
 
 /**
@@ -417,6 +559,76 @@ export function formatCurrentBranchFullHistory(
 }
 
 /**
+ * A call's arguments one per line: a one-line value reads `key: value`, a
+ * multi-line one keeps its own lines in a fence, so line search finds them.
+ */
+function appendArchivedArguments(lines: string[], args: ToolCall["arguments"]): void {
+	const start = lines.length;
+	for (const key in args) {
+		const label = escapeHarnessTags(key);
+		const value = args[key];
+		const text = escapeHarnessTags(
+			typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? String(value)),
+		);
+		if (text.includes("\n")) lines.push(`${label}:`, codeFence(text, typeof value === "string" ? "text" : "json"));
+		else lines.push(`${label}: ${text}`);
+	}
+	if (lines.length === start) lines.push("(no arguments)");
+}
+
+function appendArchivedResult(lines: string[], result: ToolResultMessage, entryId: string): void {
+	lines.push(
+		`## result ${escapeHarnessTags(result.toolCallId)} · ${escapeHarnessTags(result.toolName)} · entry ${entryId}${result.isError ? " · error" : ""}`,
+		"",
+	);
+	// A pruned or collapsed result holds only the harness's replacement note.
+	if (result.prunedAt !== undefined || result.collapsedStub) {
+		lines.push("[result pruned]");
+		return;
+	}
+	const texts: string[] = [];
+	let nonText = 0;
+	for (const block of result.content) {
+		if (block.type === "text") texts.push(block.text);
+		else nonText++;
+	}
+	if (texts.length > 0) lines.push(codeFence(escapeHarnessTags(texts.join("\n")), "text"));
+	if (nonText > 0) lines.push(`[${nonText} non-text block${nonText === 1 ? "" : "s"} omitted]`);
+	if (texts.length === 0 && nonText === 0) lines.push("(empty)");
+}
+
+/**
+ * Text tool calls and results on `[start, end)` of the branch, oldest first:
+ * assistant `toolCall` blocks (name, id, arguments) and tool result text. User
+ * and assistant prose, reasoning, notices, summaries and non-text blocks stay
+ * out, as do turns model context drops (retried attempts) and exchanges whose
+ * result was collapsed out of it. Harness tags in recovered text are escaped so
+ * it cannot pose as one.
+ */
+function formatSnapcompactArchive(span: SnapcompactArchiveSpan): string {
+	const lines = [
+		"# Current branch — SnapCompact archive",
+		"",
+		`Tool calls and results before the retained tail of compaction ${span.compaction.id}. Historical evidence only.`,
+		"",
+	];
+	let count = 0;
+	for (const item of snapcompactArchiveItems(span)) {
+		if ("call" in item) {
+			const { call, entryId } = item;
+			lines.push(`## call ${escapeHarnessTags(call.id)} · ${escapeHarnessTags(call.name)} · entry ${entryId}`, "");
+			appendArchivedArguments(lines, call.arguments);
+		} else {
+			appendArchivedResult(lines, item.result, item.entryId);
+		}
+		lines.push("");
+		count++;
+	}
+	if (count === 0) lines.push("(no tool calls archived)");
+	return `${lines.join("\n").trim()}\n`;
+}
+
+/**
  * Handler for history:// URLs.
  *
  * Resolves agent ids against the registry, then falls back to retained `.jsonl`
@@ -431,13 +643,14 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	}
 
 	/**
-	 * The JSONL session file the transcript is rendered from. The index and
-	 * `history://current/full` render from memory, so they locate to null, as
-	 * do live agents without a session file and unknown ids.
+	 * The JSONL session file the transcript is rendered from. The index,
+	 * `history://current/full` and `history://current/archive` render from
+	 * memory, so they locate to null, as do live agents without a session file
+	 * and unknown ids.
 	 */
 	async locate(url: InternalUrl, context?: ResolveContext): Promise<string | null> {
 		const current = currentRoute(url);
-		if (current === "full") return null;
+		if (current === "full" || current === "archive") return null;
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) return null;
 		const { ref, root, storage } = await this.#lookup(agentId, context);
@@ -499,20 +712,52 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		}
 		// The caller reads its own branch: reasoning goes back to the model that wrote it.
 		const reader = context.session?.getActiveModel?.();
-		const content = formatCurrentBranchFullHistory(branch, {
-			includeThinking: reader !== undefined && readerIncludesThinking(reader),
-		});
+		let content: string;
+		let note: string;
+		if (HISTORY_QUERY_OPTIONS.some(option => url.searchParams.has(option))) {
+			// A view option reads the branch as `history://<id>` does, compacted turns included.
+			const options = historyViewOptions(url, "# Current branch", reader);
+			const summaryThinking = (options.detail.thinking ?? "omit") !== "omit";
+			let view = renderTranscriptMessages(branchTranscriptMessages(branch, summaryThinking), options);
+			// A budget can settle `thinking:auto` on omit; archived reasoning in summaries goes with it.
+			if (summaryThinking && view.detail.thinking === "omit") {
+				view = renderTranscriptMessages(branchTranscriptMessages(branch, false), options);
+			}
+			content = view.text;
+			note = "Source: caller-bound live session branch (transcript view)";
+		} else {
+			content = formatCurrentBranchFullHistory(branch, {
+				includeThinking: reader !== undefined && readerIncludesThinking(reader),
+			});
+			note = "Source: caller-bound live session branch (full, uncompacted)";
+		}
 		return {
 			url: url.href,
 			content,
 			contentType: "text/markdown",
 			size: Buffer.byteLength(content, "utf-8"),
-			notes: ["Source: caller-bound live session branch (full, uncompacted)"],
+			notes: [note],
 		};
 	}
+
+	#resolveCurrentArchive(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
+		const span = context?.session && snapcompactArchiveSpan(context.session);
+		if (!span) throw new Error("history://current/archive: no SnapCompact archive on the caller's own live session");
+		// A search must not bring the entire archived journal back into resident memory.
+		const content = readColdTransiently(() => formatSnapcompactArchive(span));
+		return {
+			url: url.href,
+			content,
+			contentType: "text/markdown",
+			size: Buffer.byteLength(content, "utf-8"),
+			notes: ["Source: caller-bound live session branch (SnapCompact archive, tool calls and results)"],
+		};
+	}
+
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const current = currentRoute(url);
 		if (current === "full") return this.#resolveCurrentFull(url, context);
+		if (current === "archive") return this.#resolveCurrentArchive(url, context);
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) {
 			const { visible, root, storage } = await this.#roster(context);
@@ -526,7 +771,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		}
 
 		const { ref, visible, root, storage } = await this.#lookup(agentId, context);
-		const reader = context?.session?.getActiveModel?.();
+		const reader = context?.session ? (context.session.getActiveModel?.() ?? null) : undefined;
 		// No agent is named `current`: the caller means its own session's history.
 		if (!ref && current === "bare") return this.#resolveCurrentFull(url, context);
 		if (!ref) {
@@ -539,15 +784,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Unknown agent: ${agentId}\nKnown agents: ${knownStr}\nList all with history://`);
 		}
 
-		const notes: string[] = [];
-		let messages: readonly AgentMessage[];
-		if (ref.session) {
-			messages = ref.session.messages;
-			notes.push("Source: live session");
-		} else if (ref.sessionFile) {
-			messages = await loadSessionMessagesReadOnly(ref.sessionFile, storage);
-			notes.push(`Source: session file (read-only, ${ref.status})`);
-		} else {
+		if (!ref.session && !ref.sessionFile) {
 			// No live session and no retained sessionFile: the transcript may still
 			// be present in the caller's artifacts tree.
 			const retained = await this.#resolveRetained(url, ref.id, root, storage, reader);
@@ -573,10 +810,19 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Agent ${ref.id} has no transcript: session is gone and no session file was retained`);
 		}
 
-		const content = renderTranscriptMessages(
-			messages,
-			historyViewOptions(url, `# ${ref.id} (${ref.status})`, reader),
-		).text;
+		const options = historyViewOptions(url, `# ${ref.id} (${ref.status})`, reader);
+		const notes: string[] = [];
+		let content: string;
+		if (ref.session) {
+			const live = await renderLiveTranscript(ref.session, ref.sessionFile, ref.status, storage, options);
+			content = live.content;
+			notes.push(live.note);
+		} else {
+			const messages = await loadSessionTranscriptReadOnly(ref.sessionFile!, storage);
+			content = renderTranscriptMessages(messages, options).text;
+			notes.push(`Source: session file (read-only, ${ref.status})`);
+		}
+
 		return {
 			url: url.href,
 			content,
@@ -596,11 +842,11 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		agentId: string,
 		root: string | undefined,
 		storage: SessionStorage | undefined,
-		reader: Model | undefined,
+		reader: Model | null | undefined,
 	): Promise<InternalResource | undefined> {
 		const match = await this.#findTranscript(agentId, root, storage);
 		if (!match) return undefined;
-		const messages = await loadSessionMessagesReadOnly(match.file, storage);
+		const messages = await loadSessionTranscriptReadOnly(match.file, storage);
 		const content = renderTranscriptMessages(
 			messages,
 			historyViewOptions(url, `# ${match.id} (${storage ? "stored" : "on disk"})`, reader),

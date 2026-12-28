@@ -8,10 +8,8 @@ import { toError } from "@oh-my-pi/pi-utils";
 import { LiveSessionController, type LiveSessionControllerOptions } from "../../live/controller";
 import { resolveLiveVoice } from "../../live/settings";
 import type { AgentSession } from "../../session/agent-session";
+import { RPC_LEVELS_INTERVAL_MS, RpcLevelsThrottle } from "./rpc-levels-throttle";
 import type { RpcLiveFrame } from "./rpc-types";
-
-/** Minimum spacing between `live_levels` frames. */
-export const RPC_LIVE_LEVELS_INTERVAL_MS = 100;
 
 /** The controller surface the RPC bridge drives. */
 export type RpcLiveSession = Pick<LiveSessionController, "start" | "stop" | "toggleMute" | "muted" | "sdpAnswer">;
@@ -27,9 +25,9 @@ export interface RpcLiveStartOptions {
 	sdpOffer?: string;
 }
 
-/** A started live session: the voice in use, plus the SDP answer for an `sdpOffer` session. */
+/** A started live session: the voice requested (absent: the account's), plus the SDP answer for an `sdpOffer` session. */
 export interface RpcLiveStartResult {
-	voice: string;
+	voice?: string;
 	sdpAnswer?: string;
 }
 
@@ -47,25 +45,24 @@ export class RpcLiveBridge {
 	readonly #session: AgentSession;
 	readonly #output: (frame: RpcLiveFrame) => void;
 	readonly #createSession: RpcLiveSessionFactory;
-	readonly #levelsIntervalMs: number;
+	readonly #levels: RpcLevelsThrottle<{ input: number; output: number }>;
 
 	/** Set from construction until the controller has fully stopped (connecting, active, closing). */
 	#controller: RpcLiveSession | undefined;
 	#closing: Promise<void> | undefined;
-	#pendingLevels: { input: number; output: number } | undefined;
-	#levelsTimer: NodeJS.Timeout | undefined;
-	#lastLevelsAt = Number.NEGATIVE_INFINITY;
 
 	constructor(
 		session: AgentSession,
 		output: (frame: RpcLiveFrame) => void,
 		createSession: RpcLiveSessionFactory = options => new LiveSessionController(options),
-		levelsIntervalMs = RPC_LIVE_LEVELS_INTERVAL_MS,
+		levelsIntervalMs = RPC_LEVELS_INTERVAL_MS,
 	) {
 		this.#session = session;
 		this.#output = output;
 		this.#createSession = createSession;
-		this.#levelsIntervalMs = levelsIntervalMs;
+		this.#levels = new RpcLevelsThrottle(levelsIntervalMs, ({ input, output }) =>
+			this.#output({ type: "live_levels", input, output }),
+		);
 	}
 
 	/** Whether a session is connecting, active, or closing. */
@@ -87,7 +84,7 @@ export class RpcLiveBridge {
 			callbacks: {
 				onPhase: phase => this.#output({ type: "live_phase", phase }),
 				onLevels: (input, output) => {
-					if (!terminated) this.#queueLevels(input, output);
+					if (!terminated) this.#levels.queue({ input, output });
 				},
 				onTranscript: transcript => {
 					if (!transcript) return;
@@ -102,7 +99,7 @@ export class RpcLiveBridge {
 				onTerminal: error => {
 					if (terminated) return;
 					terminated = true;
-					this.#flushLevels();
+					this.#levels.flush();
 					this.#output(error ? { type: "live_end", error: error.message } : { type: "live_end" });
 					this.#retire(controller);
 				},
@@ -147,36 +144,8 @@ export class RpcLiveBridge {
 			this.#controller = undefined;
 			this.#closing = undefined;
 			// Levels never follow `live_end`.
-			clearTimeout(this.#levelsTimer);
-			this.#levelsTimer = undefined;
-			this.#pendingLevels = undefined;
+			this.#levels.cancel();
 		});
 		return this.#closing;
-	}
-
-	#queueLevels(input: number, output: number): void {
-		this.#pendingLevels = { input, output };
-		if (this.#levelsTimer) return;
-		const wait = this.#lastLevelsAt + this.#levelsIntervalMs - Date.now();
-		if (wait <= 0) {
-			this.#flushLevels();
-			return;
-		}
-		this.#levelsTimer = setTimeout(() => {
-			this.#levelsTimer = undefined;
-			this.#flushLevels();
-		}, wait);
-	}
-
-	#flushLevels(): void {
-		if (this.#levelsTimer) {
-			clearTimeout(this.#levelsTimer);
-			this.#levelsTimer = undefined;
-		}
-		const levels = this.#pendingLevels;
-		if (!levels) return;
-		this.#pendingLevels = undefined;
-		this.#lastLevelsAt = Date.now();
-		this.#output({ type: "live_levels", input: levels.input, output: levels.output });
 	}
 }

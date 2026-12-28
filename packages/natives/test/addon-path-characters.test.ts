@@ -86,10 +86,16 @@ beforeAll(async () => {
 		"native/loader-state.js",
 		"native/embedded-addon.js",
 		"native/version-sentinel.js",
+		"native/wasm.js",
 		"package.json",
 	]) {
 		await fs.copyFile(path.join(packageDir, file), path.join(loaderDir, file));
 	}
+	await fs.symlink(
+		path.resolve(import.meta.dir, "../../..", "node_modules"),
+		path.join(loaderDir, "node_modules"),
+		process.platform === "win32" ? "junction" : "dir",
+	);
 	await Bun.write(path.join(loaderDir, "probe.ts"), PROBE);
 	addon = path.join(root, hostAddonFilename);
 	await fs.copyFile(hostAddon, addon);

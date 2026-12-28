@@ -2,6 +2,7 @@ import {
 	type ClipboardImage,
 	copyToClipboard as nativeCopyToClipboard,
 	readImageFromClipboard as nativeReadImageFromClipboard,
+	readMacFileUrlsFromClipboard as nativeReadMacFileUrlsFromClipboard,
 	readTextFromClipboard as nativeReadTextFromClipboard,
 } from "@oh-my-pi/pi-natives/clipboard";
 import { OMP_RICHTEXT_MIME } from "../atoms/clipboard";
@@ -10,20 +11,14 @@ import { activeTerminalDriver, writeTerminalSequence } from "@oh-my-pi/pi-tui/dr
 import { isWsl } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { SUPPORTED_IMAGE_MIME_TYPES } from "@oh-my-pi/pi-utils/mime";
-import MAC_FILE_URL_SCRIPT from "./mac-file-urls.applescript" with { type: "text" };
 
-type SpawnCaptureOptions = { input?: string; timeoutMs?: number; env?: Record<string, string | undefined> };
+type SpawnCaptureOptions = { input?: string; timeoutMs?: number };
 
 /**
  * Run a subprocess and capture its stdout without blocking the event loop.
  *
- * `readTextFromClipboard`, `readMacFileUrlsFromClipboard`, and the Termux copy
- * path all shell out to CLI clipboard tools. The synchronous `execSync` API
- * parks the render loop until the child exits or the timeout fires, so a hung
- * clipboard daemon freezes the TUI for the full 2000ms budget (#4235). This
- * helper mirrors the previous semantics — capture stdout, throw on non-zero
- * exit or timeout, forward optional stdin — but yields to the event loop while
- * the child runs.
+ * Termux and Linux fallback tools can block waiting on a selection owner.
+ * Keep their timeouts off the render loop (#4235).
  *
  * @throws Error when the child fails to spawn, is killed by the timeout, or
  *   exits with a non-zero status. Callers rely on this to use platform
@@ -40,7 +35,6 @@ async function spawnCapture(
 		stdout: "pipe",
 		stderr: "pipe",
 		stdin: options.input !== undefined ? Buffer.from(options.input) : "ignore",
-		...(options.env ? { env: options.env } : {}),
 	});
 	let timedOut = false;
 	const timer = setTimeout(() => {
@@ -72,7 +66,7 @@ function hasDisplay(): boolean {
 
 /**
  * True when the clipboard this process reads is the one the user's terminal copies into.
- * Over SSH every backend reads a clipboard of the remote host (macOS `pbpaste`, the Windows host
+ * Over SSH every backend reads a clipboard of the remote host (the Mac pasteboard, the Windows host
  * behind WSL, Termux, a host-side X11/Wayland desktop). Even an X11-forwarded `DISPLAY` cannot be
  * trusted: a tmux session on the host keeps a stale `localhost:10.0` whose port a later SSH
  * session (possibly another user's) can own, so SSH never reads the system clipboard.
@@ -81,41 +75,16 @@ export function isClipboardTerminalLocal(env: NodeJS.ProcessEnv = process.env): 
 	return !isSsh(env);
 }
 
-/**
- * True when `pbcopy(1)` would type this text as a document instead of as text:
- * it sniffs the leading bytes and puts input opening with a PDF (`%PDF-`),
- * EPS (`%!PS`), or RTF (`{\rtf`) header on the pasteboard as that data type.
- * A code block or diff whose first line is such a header must not go through it,
- * or a plain-text paste target receives document data — or nothing.
- */
-function isPasteboardTypedByHeader(text: string): boolean {
-	return text.startsWith("%PDF-") || text.startsWith("%!PS") || text.startsWith("{\\rtf");
-}
-
-/**
- * Read file paths from the macOS pasteboard's `public.file-url` representation.
- *
- * Used to reach the Finder `Cmd+C` pasteboard (which exposes only file URLs,
- * no plain text or raw image bytes) so an image-file clipboard can be attached
- * via {@link handleImagePathPaste} instead of falling through to "Clipboard is
- * empty". Returns an empty array on non-darwin platforms, when AppleScript is
- * unavailable, or when the pasteboard holds no file URLs.
- */
+/** Return Finder's selected paths, never a path inferred from a plain-text URL. */
 export async function readMacFileUrlsFromClipboard(): Promise<string[]> {
 	if (process.platform !== "darwin") return [];
 	try {
-		const stdout = await spawnCapture(["osascript", "-"], { input: MAC_FILE_URL_SCRIPT });
-		return stdout
-			.split(/\r?\n/)
-			.map(line => line.trim())
-			.filter(line => line.length > 0);
+		return await nativeReadMacFileUrlsFromClipboard();
 	} catch (error) {
 		logger.warn("clipboard: failed to read macOS file URLs", { error: String(error) });
 		return [];
 	}
 }
-
-let macClipboardWrite = Promise.resolve();
 
 /**
  * Copy text to the system clipboard.
@@ -188,67 +157,24 @@ function copyThroughTerminal(
 
 /** The native half of {@link copyToClipboard}: best effort, for local sessions. */
 async function copyNatively(text: string): Promise<void> {
-	// Keep pbcopy, document-header writes, and native fallbacks in invocation order.
-	let releaseWrite: (() => void) | undefined;
-	if (process.platform === "darwin") {
-		const previousWrite = macClipboardWrite;
-		const { promise, resolve } = Promise.withResolvers<void>();
-		macClipboardWrite = promise;
-		releaseWrite = resolve;
-		await previousWrite;
+	if (process.env.TERMUX_VERSION) {
+		try {
+			await spawnCapture(["termux-clipboard-set"], { input: text, timeoutMs: 5000 });
+			return;
+		} catch {
+			// A desktop session may still have a native clipboard.
+		}
 	}
-
-	// Also try native tools (best effort for local sessions)
 	try {
-		if (process.env.TERMUX_VERSION) {
-			try {
-				await spawnCapture(["termux-clipboard-set"], { input: text, timeoutMs: 5000 });
-				return;
-			} catch {
-				// Fall through to native
-			}
-		}
-		// macOS: prefer `pbcopy` over the in-process AppKit write, mirroring the
-		// read path which already shells out to `pbpaste`. An in-process
-		// NSPasteboard write logs
-		// `-[NSPasteboard _setData:forType:index:usesPboardTypes:] returns false`
-		// straight to stderr whenever it loses pasteboard ownership — during
-		// process teardown, or to another app that writes at the same moment. The
-		// copy itself is best-effort and the failure is swallowed here, but the
-		// AppKit line still lands in the user's terminal. The child's stderr is
-		// kept off the terminal by spawnCapture, and `pbcopy` ships with every macOS.
-		//
-		// Two `pbcopy(1)` behaviours are worked around. It types input by sniffing
-		// the leading bytes: text opening with a PDF, EPS, or RTF header lands on the
-		// pasteboard as that document type instead of as text, so such text keeps
-		// the in-process write. And it decodes stdin per `LANG`, defaulting to
-		// ASCII when unset, which mangles non-ASCII input under `LANG=C` or a bare
-		// launchd/SSH environment — so the child gets an explicit UTF-8 locale.
-		if (process.platform === "darwin" && !isPasteboardTypedByHeader(text)) {
-			try {
-				await spawnCapture(["pbcopy"], {
-					input: text,
-					timeoutMs: 5000,
-					env: { ...process.env, LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8" },
-				});
-				return;
-			} catch {
-				// Fall through to native.
-			}
-		}
-
 		await nativeCopyToClipboard(text);
 	} catch {
-		// Ignore — clipboard copy is best-effort
-	} finally {
-		releaseWrite?.();
+		// Copy is best effort; the terminal also gets OSC 52.
 	}
 }
 
 // PowerShell one-liner that emits the Windows clipboard image as base64-encoded
 // PNG on stdout, or nothing when the clipboard does not hold image data. Used
-// for native Windows fallback and WSL interop because arboard can miss host
-// clipboard image payloads in those terminal paths.
+// for WSL interop and Windows clipboard formats the native reader cannot decode.
 const POWERSHELL_IMAGE_SCRIPT = `
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -266,11 +192,8 @@ const POWERSHELL_TIMEOUT_MS = 8000;
 /**
  * Read an image through the Windows host's PowerShell.
  *
- * Native Windows uses this as a fallback when arboard reports no image or
- * cannot access the clipboard. WSLg exposes a Wayland socket but no native
- * clipboard image transport, so arboard returns `ContentNotAvailable` there;
- * PowerShell, reached via WSL interop, can read the Windows clipboard directly
- * and round-trip the bitmap as PNG.
+ * Native Windows calls this only after a failed read. WSL uses it first:
+ * a Wayland socket does not guarantee access to the Windows host's selection.
  *
  * Returns null when no image is on the clipboard, the host PowerShell is
  * missing, or the bridge times out.
@@ -329,15 +252,13 @@ $ErrorActionPreference = 'Stop'
  * Read clipboard text through Windows PowerShell — native win32 or the WSL
  * host over interop.
  *
- * Same rationale as `readImageViaPowerShell`: under WSL, the WSLg Wayland
- * clipboard only works when `wl-clipboard` happens to be installed in the
- * distro, while `powershell.exe` is always reachable. Forcing UTF-8 output
+ * As with `readImageViaPowerShell`, WSL requests the Windows host's
+ * selection before trying a local display. Forcing UTF-8 output
  * encoding keeps non-ASCII text intact regardless of the console codepage
  * (the legacy win32 `Get-Clipboard` shell-out mangled it), and `Bun.spawn`
  * keeps a cold PowerShell start off the TUI event loop.
  *
- * Returns null when the bridge fails (WSL callers fall through to
- * wl-paste/xclip); an empty string is a successful "no text" read.
+ * Returns null when the bridge fails; an empty string is a successful "no text" read.
  */
 async function readTextViaPowerShell(): Promise<string | null> {
 	const stdout = await runPowerShell(
@@ -380,45 +301,30 @@ export async function readImageFromClipboard(): Promise<ClipboardImage | null> {
 	if (isWsl()) {
 		const image = await readImageViaPowerShell();
 		if (image) return image;
-		// Fall through: arboard may still succeed on a future WSLg release —
-		// but only when we actually have a display server. Headless WSL has
-		// no display, so arboard would reject anyway.
 	}
+	if (!hasDisplay()) return null;
 
-	if (process.platform === "win32") {
-		try {
-			return (await nativeReadImageFromClipboard()) ?? null;
-		} catch (err) {
-			logger.warn("clipboard: native Windows image read failed", { error: String(err) });
+	const wayland = process.platform === "linux" && Boolean(process.env.WAYLAND_DISPLAY);
+	try {
+		return (await nativeReadImageFromClipboard({ preserveEncoding: wayland })) ?? null;
+	} catch (error) {
+		if (process.platform === "win32") {
+			logger.warn("clipboard: native Windows image read failed", { error: String(error) });
 			return await readImageViaPowerShell();
 		}
-	}
-
-	if (process.platform === "linux" && process.env.WAYLAND_DISPLAY) {
-		try {
-			const offeredMimeTypes = new Set((await spawnCapture(["wl-paste", "--list-types"])).split(/\r?\n/));
-			for (const mimeType of SUPPORTED_IMAGE_MIME_TYPES) {
-				if (!offeredMimeTypes.has(mimeType)) continue;
-				const data = await spawnCapture(["wl-paste", "--type", mimeType], { encoding: "bytes" });
-				if (data.byteLength > 0) return { data, mimeType };
+		if (wayland) {
+			// A compositor without data-control can still serve a focused wl-paste surface.
+			try {
+				const offered = new Set((await spawnCapture(["wl-paste", "--list-types"])).split(/\r?\n/));
+				for (const mimeType of SUPPORTED_IMAGE_MIME_TYPES) {
+					if (!offered.has(mimeType)) continue;
+					const data = await spawnCapture(["wl-paste", "--type", mimeType], { encoding: "bytes" });
+					if (data.byteLength > 0) return { data, mimeType };
+				}
+			} catch {
+				// Smart paste can still use the text selection.
 			}
-		} catch {
-			// Fall through when wl-clipboard is absent or no advertised image payload can be read.
 		}
-	}
-
-	if (!hasDisplay()) {
-		return null;
-	}
-
-	try {
-		return (await nativeReadImageFromClipboard()) ?? null;
-	} catch (error) {
-		// Some selection owners make the native image read throw instead of
-		// reporting "no image" — e.g. an xclip-written text-only selection
-		// (arboard: "Unknown error ... incorrect type received from clipboard").
-		// Treat a failed image read as "no image" so the caller's smart-paste
-		// text fallback still delivers the clipboard content.
 		logger.warn("clipboard: failed to read clipboard image", { error: String(error) });
 		return null;
 	}
@@ -433,9 +339,7 @@ export async function readImageFromClipboard(): Promise<ClipboardImage | null> {
 export async function readTextFromClipboard(): Promise<string> {
 	try {
 		const p = process.platform;
-		if (p === "darwin") {
-			return await spawnCapture(["pbpaste"]);
-		}
+		if (p === "darwin") return (await nativeReadTextFromClipboard()) ?? "";
 		if (p === "win32") {
 			try {
 				return ((await nativeReadTextFromClipboard()) ?? "").replaceAll("\r\n", "\n");
@@ -450,7 +354,12 @@ export async function readTextFromClipboard(): Promise<string> {
 		if (isWsl()) {
 			const text = await readTextViaPowerShell();
 			if (text !== null) return text;
-			// Bridge failed — fall through to the wl-paste/xclip paths below.
+		}
+		if (!hasDisplay()) return "";
+		try {
+			return (await nativeReadTextFromClipboard()) ?? "";
+		} catch {
+			// Some compositors expose a selection only to focused client tools.
 		}
 		const hasWaylandDisplay = Boolean(process.env.WAYLAND_DISPLAY);
 		const hasX11Display = Boolean(process.env.DISPLAY);

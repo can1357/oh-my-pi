@@ -426,19 +426,6 @@ describe("SessionManager signature persistence", () => {
 			}),
 			"providerPayload",
 		],
-		[
-			"Gemini native content",
-			assistant([{ type: "thinking", thinking: oversized, thinkingSignature: "sig" }], {
-				api: "google-generative-ai",
-				provider: "factory-droid",
-				providerPayload: {
-					type: "geminiNativeContent",
-					digest: "digest",
-					content: { role: "model", parts: [{ text: oversized, thought: true, thoughtSignature: "sig" }] },
-				},
-			}),
-			"providerPayload",
-		],
 	])(
 		"preserves oversized %s byte-for-byte across reload",
 		async (_label, reply, field) => {

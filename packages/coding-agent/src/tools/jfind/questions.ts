@@ -78,11 +78,10 @@ function sorted<T extends JsonValue>(record: Record<string, T>): Record<string, 
 /** One noul per file over a shared tree-rendered listing of the batch. */
 export function nameBatch(project: string, query: string, entries: readonly FileEntry[]): Request {
 	const questions: Record<string, NoulQuestion> = {};
-	entries.forEach((entry, i) => {
+	for (let i = 0; i < entries.length; i++) {
 		const key = entryKey(i);
-		const name = entry.rel.slice(entry.rel.lastIndexOf("/") + 1);
-		questions[key] = renderQuestion(QUESTIONS.name, { key, name, query });
-	});
+		questions[key] = renderQuestion(QUESTIONS.name, { key });
+	}
 	return {
 		state: {
 			criteria: { file: FILE_CRITERIA, folder: FOLDER_CRITERIA },
@@ -199,7 +198,7 @@ export function passageBatch(query: string, rel: string, passages: readonly Pass
 	passages.forEach((passage, k) => {
 		const key = passageKey(k);
 		entries[key] = plainContent(passage);
-		questions[key] = renderQuestion(QUESTIONS.passage, { key, query });
+		questions[key] = renderQuestion(QUESTIONS.passage, { key });
 	});
 	return {
 		state: { criteria: PASSAGE_CRITERIA, file: rel, passages: entries, search: query },

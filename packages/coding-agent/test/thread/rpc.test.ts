@@ -272,6 +272,23 @@ describe("RpcLink", () => {
 		expect(Reflect.get(graphSecond ?? {}, "ref")).toBe(graphFirst);
 	});
 
+	it("settles a promise passed several times while pending, and again after it settled", async () => {
+		const pair = new MessageChannel();
+		channel = pair;
+		type OwnerApi = { written: RpcMethod<[], { settled: Promise<string> }> };
+		const owner = new RpcLink<OwnerApi, RpcApi>(portEndpoint(pair.port1), { name: "owner" });
+		const importer = new RpcLink<RpcApi, OwnerApi>(portEndpoint(pair.port2), { name: "importer" });
+		const { promise, resolve } = Promise.withResolvers<string>();
+		owner.handle("written", () => ({ settled: promise }));
+
+		const first = await importer.call("written");
+		const second = await importer.call("written");
+		resolve("head");
+
+		expect(await Promise.all([first.settled, second.settled])).toEqual(["head", "head"]);
+		expect(await (await importer.call("written")).settled).toBe("head");
+	});
+
 	it("rejects pending calls when the link closes", async () => {
 		const { link } = await startFixture();
 		const pending = link.call("hang");

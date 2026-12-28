@@ -57,8 +57,20 @@ export function tryExtractEmbeddedUrlSelector(readPath: string): { path: string;
 			break;
 		}
 
-		sels.unshift(candidate);
-		basePath = remainder;
+		// A comma list repeated its colon (`:5-10,:20-30`): fold the earlier chunks into one list.
+		let list = candidate;
+		let base = remainder;
+		while (list.toLowerCase() !== "raw") {
+			const colon = base.lastIndexOf(":");
+			const head = base.slice(colon + 1);
+			if (colon <= 0 || !head.endsWith(",") || !isUrlSelectorToken(`${head}${list}`)) break;
+			if (!isReadableUrlPath(base.slice(0, colon))) break;
+			list = `${head}${list}`;
+			base = base.slice(0, colon);
+		}
+
+		sels.unshift(list);
+		basePath = base;
 	}
 	if (sels.length === 0) return null;
 	return { path: basePath, sels };
