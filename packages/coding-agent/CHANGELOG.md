@@ -25,6 +25,7 @@
 - Eval cells of one Cursor run now start one after another instead of side by side in the same kernel ([#20216](https://github.com/can1357/oh-my-pi/pull/20216) by [@Xytronix](https://github.com/Xytronix)).
 - TTSR rules now match the full text of files the edit tool creates, including `*** Add File:` in `apply_patch` mode ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 - TTSR rules now match the text a `write` puts in the file, without the `[path#TAG]` headers and `N:` prefixes hashline mode strips from it ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- Stopping a reply from a Cursor model now also cancels the tool call it is running or waiting to run, such as a shell command or an edit ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 - `security_scan` now resolves a relative `output_root` in the session's working directory and expands `~` in it ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 - Fixed a resource attached to an ACP prompt being able to start a slash command, skill or prompt template when its text came first ([#19903](https://github.com/can1357/oh-my-pi/pull/19903) by [@Xytronix](https://github.com/Xytronix)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).

@@ -7,9 +7,16 @@ import {
 	processInteractionUpdate,
 	type ToolCallState,
 } from "@oh-my-pi/pi-ai/providers/cursor";
-import type { AssistantMessage, CursorExecHandlers, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import type {
+	AssistantMessage,
+	CursorExecFrameContext,
+	CursorExecHandlers,
+	TextContent,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai/types";
 import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { applyGlyphCodec } from "@oh-my-pi/pi-ai/utils/glyph-codec";
 import {
 	type AgentClientMessage,
 	AgentClientMessageSchema,
@@ -33,6 +40,7 @@ import {
 	ConversationTokenDetailsSchema,
 	type CursorRule,
 	DeleteArgsSchema,
+	DiagnosticsArgsSchema,
 	type ExecServerMessage,
 	ExecServerMessageSchema,
 	ExecuteHookArgsSchema,
@@ -44,6 +52,7 @@ import {
 	GetDiffRequestSchema,
 	GrepArgsSchema,
 	ListMcpResourcesExecArgsSchema,
+	LsArgsSchema,
 	McpAllowlistPrecheckArgsSchema,
 	McpArgsSchema,
 	McpStateExecArgsSchema,
@@ -69,6 +78,7 @@ import {
 	type ToolCall,
 	ToolCallSchema,
 	WebFetchAllowlistPrecheckArgsSchema,
+	WriteArgsSchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { cursorAssistant, cursorBlockState } from "./helpers/tai9";
@@ -82,6 +92,7 @@ interface DispatchOptions {
 	requestContextRules?: CursorRule[];
 	externalToolExecutor?: boolean;
 	execId?: string;
+	signal?: AbortSignal;
 	/** Continue an assistant message / stream / block state an earlier frame already wrote to. */
 	output?: AssistantMessage;
 	stream?: AssistantMessageEventStream;
@@ -115,6 +126,7 @@ async function serve(message: AgentServerMessage["message"], options: DispatchOp
 		options.requestContextRules,
 		undefined,
 		options.externalToolExecutor,
+		options.signal,
 	);
 	return { frames: written.map(decodeClientFrame), output, results };
 }
@@ -632,6 +644,53 @@ describe("Cursor modern exec frames: status, precheck and hook answers", () => {
 		const result = answer(frames, "redactedReadResult");
 		expect(pick(result.result, "error").error).toContain("redaction");
 		expect(JSON.stringify(result)).not.toContain("hunter2");
+	});
+});
+
+describe("Cursor exec frames: cancellation", () => {
+	const toolCallId = "c1";
+	const shellArgs = create(ShellArgsSchema, { command: "sleep 9", toolCallId });
+	it.each<[keyof CursorExecHandlers, ExecMessage]>([
+		["read", execFrame.read({ path: "/a.ts", toolCallId })],
+		["ls", { case: "lsArgs", value: create(LsArgsSchema, { path: "/", toolCallId }) }],
+		["grep", execFrame.grep({ pattern: "x", path: "/", toolCallId })],
+		["write", { case: "writeArgs", value: create(WriteArgsSchema, { path: "/a.ts", fileText: "x", toolCallId }) }],
+		["delete", { case: "deleteArgs", value: create(DeleteArgsSchema, { path: "/a.ts", toolCallId }) }],
+		["shell", { case: "shellArgs", value: shellArgs }],
+		["shell", { case: "miniSweAgentBashArgs", value: shellArgs }],
+		["shell", { case: "shellStreamArgs", value: shellArgs }],
+		["shellStream", { case: "shellStreamArgs", value: shellArgs }],
+		["diagnostics", { case: "diagnosticsArgs", value: create(DiagnosticsArgsSchema, { path: "/a.ts", toolCallId }) }],
+		["mcp", execFrame.mcp({ name: "task", toolCallId, providerIdentifier: "pi-agent" })],
+		["readMcpResource", execFrame.readMcp({ uri: "files://x" })],
+		["piRead", { case: "piReadArgs", value: create(PiReadExecArgsSchema, { path: "/a.ts" }) }],
+		["piBash", execFrame.piBash("sleep 9")],
+		["piEdit", execFrame.piEdit("/a.ts", "a", "b")],
+		["piWrite", execFrame.piWrite()],
+		["piGrep", execFrame.piGrep({ pattern: "x" })],
+		["piFind", { case: "piFindArgs", value: create(PiFindExecArgsSchema, { pattern: "*.ts" }) }],
+		["piLs", { case: "piLsArgs", value: create(PiLsExecArgsSchema, { path: "/" }) }],
+	])("cancels a running %s handler when the turn is aborted (%o)", async (name, message) => {
+		const controller = new AbortController();
+		const started = Promise.withResolvers<void>();
+		const resumed = Promise.withResolvers<void>();
+		const handler = async (...args: unknown[]) => {
+			started.resolve();
+			await resumed.promise;
+			const frame = args.at(-1) as CursorExecFrameContext | undefined;
+			throw new Error(frame?.signal?.aborted ? "cancelled" : "ran on");
+		};
+		// The handlers a request runs with: `streamSimple` puts them behind the glyph codec.
+		const execHandlers = applyGlyphCodec({ messages: [] }).wrapCursorExecHandlers({
+			[name]: handler,
+		} as CursorExecHandlers);
+
+		const served = dispatch(message, { execHandlers, signal: controller.signal });
+		await started.promise;
+		controller.abort();
+		resumed.resolve();
+
+		expect(JSON.stringify((await served).results)).toContain("cancelled");
 	});
 });
 

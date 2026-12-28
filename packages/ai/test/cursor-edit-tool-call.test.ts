@@ -130,7 +130,7 @@ function harness(overrides: CursorExecHandlers = {}) {
 		settled,
 		written,
 		update,
-		dispatch: (msg: AgentServerMessage) =>
+		dispatch: (msg: AgentServerMessage, signal?: AbortSignal) =>
 			handleServerMessage(
 				msg,
 				output,
@@ -142,6 +142,10 @@ function harness(overrides: CursorExecHandlers = {}) {
 				record,
 				{ sawTokenDelta: false },
 				[],
+				undefined,
+				undefined,
+				undefined,
+				signal,
 			),
 		start: () => update({ case: "toolCallStarted", value: { callId: ENVELOPE_ID, toolCall: editToolCall() } }),
 		complete: (toolCall: unknown = editToolCall()) =>
@@ -186,6 +190,26 @@ describe("cursor native editToolCall (StrReplace)", () => {
 		expect(errorSummary(run.results)).toEqual([[EDIT_ID, "edit", false]]);
 		// The write landed, so the completion leaves the live card to the write's result.
 		expect(run.settled).toEqual([]);
+	});
+
+	it("hands a StrReplace's read and write the turn's abort signal", async () => {
+		const signals: unknown[] = [];
+		const run = harness({
+			async read(args, frame) {
+				signals.push(frame?.signal);
+				return toolResult(args.toolCallId, "read", "apple\n");
+			},
+			async write(args, frame) {
+				signals.push(frame?.signal);
+				return toolResult(args.toolCallId, "write", "wrote");
+			},
+		});
+		const { signal } = new AbortController();
+		run.start();
+		await run.dispatch(execRead({ path: TARGET, toolCallId: EDIT_ID }), signal);
+		await run.dispatch(execWrite(), signal);
+
+		expect(signals).toEqual([signal, signal]);
 	});
 
 	it("does not invent a closed-connection error after writeArgs already paired", async () => {

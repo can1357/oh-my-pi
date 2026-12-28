@@ -47,7 +47,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker, type ApprovalMode, resolveToolTier } from "../../tools/approval";
-import { cursorCalledName, guardSignal, messageEarlierSettled, nestedCallOrigin } from "../../tools/context";
+import { cursorCalledName, messageEarlierSettled, nestedCallOrigin } from "../../tools/context";
 import { earlierCalls, earlierCallsOfMessage, findsTargets } from "../../tools/earlier-calls";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
@@ -1054,7 +1054,7 @@ export class ExtensionRunner {
 		const findsFiles = judgesFoundFiles(resolved.tool);
 		if (findsFiles || findsTargets(resolved.tool)) {
 			const { origin, toolCall, toolSecrets: secrets, toolGuard } = context;
-			const signal = guardSignal(context, options?.callerId, options?.signal);
+			const signal = options?.signal;
 			const { sessionId, cwd } = this;
 			const check = async (guarded: ToolGuardCall) => {
 				const refused = toolGuard
