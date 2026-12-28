@@ -22,6 +22,7 @@ import { stencilUsageProvider } from "./stencil";
 import { syntheticUsageProvider } from "./synthetic";
 import { umansUsageProvider } from "./umans";
 import { veniceUsageProvider } from "./venice";
+import { vercelAiGatewayUsageProvider } from "./vercel-ai-gateway";
 import { xaiOauthRankingStrategy, xaiOauthUsageProvider } from "./xai-oauth";
 import { zaiRankingStrategy, zaiUsageProvider } from "./zai";
 
@@ -49,6 +50,7 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	googleAiUltraUsageProvider,
 	syntheticUsageProvider,
 	veniceUsageProvider,
+	vercelAiGatewayUsageProvider,
 	xaiOauthUsageProvider,
 	devinUsageProvider,
 	fireworksNexusUsageProvider,
