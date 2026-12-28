@@ -9,7 +9,10 @@ interface BridgeRequest {
 	args: { path?: string } & Record<string, unknown>;
 }
 
-/** Runs `code` against a loopback tool bridge whose calls `respond` answers; returns output and bridge requests. */
+/**
+ * Runs `code` against a loopback tool bridge whose calls `respond` answers; returns output and bridge requests.
+ * An error `respond` throws fails that bridge call.
+ */
 async function withBridge(
 	code: string,
 	respond: (request: BridgeRequest) => unknown,
@@ -22,7 +25,11 @@ async function withBridge(
 		fetch: async request => {
 			const body = (await request.json()) as BridgeRequest;
 			requests.push(body);
-			return Response.json({ ok: true, value: respond(body) });
+			try {
+				return Response.json({ ok: true, value: respond(body) });
+			} catch (error) {
+				return Response.json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+			}
 		},
 	});
 	try {
@@ -101,6 +108,36 @@ describe("python prelude", () => {
 			properties: { name: { type: "string" }, limit: optionalInt },
 			required: ["name"],
 			additionalProperties: false,
+		});
+	});
+
+	describe("write() on Pythons whose Path.write_text has no newline parameter", () => {
+		// Python 3.9's signature, so any interpreter runs these cases.
+		const python39WriteText = [
+			"def write_text(self, data, encoding=None, errors=None):",
+			"    with self.open('w', encoding=encoding, errors=errors) as file:",
+			"        return file.write(data)",
+			"Path.write_text = write_text",
+		];
+		const content = "a\r\nb\né";
+		const writeCell = (target: string) =>
+			[...python39WriteText, `write(${JSON.stringify(target)}, ${JSON.stringify(content)})`].join("\n");
+
+		it("writes the text unchanged without a tool bridge", async () => {
+			using dir = TempDir.createSync("@prelude-write-");
+			const target = dir.join("nested", "out.txt");
+			await runPrelude(writeCell(target), {});
+			expect(await Bun.file(target).text()).toBe(content);
+		});
+
+		it("writes the text unchanged after the cell was interrupted", async () => {
+			using dir = TempDir.createSync("@prelude-write-");
+			const target = dir.join("nested", "out.txt");
+			const { requests } = await withBridge(writeCell(target), () => {
+				throw new Error('bridge call "__write__" aborted: eval cell was interrupted');
+			});
+			expect(requests.map(request => request.name)).toEqual(["__write__"]);
+			expect(await Bun.file(target).text()).toBe(content);
 		});
 	});
 
