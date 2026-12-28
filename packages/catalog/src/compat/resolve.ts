@@ -560,22 +560,26 @@ function detectOpenAICompat(
 		thinkingKeep: usesMoonshotKimiPreservedThinking ? "all" : undefined,
 		reasoningContentField: "reasoning_content",
 		mistralReasoningContentParts: undefined,
+		// Only Moonshot's own API 400s on Kimi tool turns without reasoning or content.
+		// Other hosts render the "." filler into the prompt, and K3 echoes it instead of
+		// thinking, so they only get real reasoning (`replayReasoningContent`).
 		requiresReasoningContentForToolCalls:
-			(facts.is("kimi") && !d.isOpenCodeProvider) ||
+			isMoonshotKimi ||
 			(isDeepseekFamily && reasoningCapable) ||
 			d.isXiaomiMimo ||
-			(d.isOpenRouter && reasoningCapable),
+			(d.isOpenRouter && reasoningCapable && !facts.is("kimi")),
 		requiresReasoningContentForAllAssistantTurns:
 			((isDeepseekFamily && reasoningCapable) || d.isXiaomiMimo) && !d.isOpenRouter,
 		allowsSyntheticReasoningContentForToolCalls: (!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo,
 		// Present as a key so models.yml `compat` can set it; unset unless configured.
 		syntheticReasoningContentFallback: undefined,
-		replayReasoningContent: d.isLocalOpenAICompatBackend,
+		// OpenCode rejects the field outside its own `when-thinking` rule.
+		replayReasoningContent: d.isLocalOpenAICompatBackend || (facts.is("kimi") && !d.isOpenCodeProvider),
 		qwenPreserveThinking:
 			(thinkingFormat === "qwen" || thinkingFormat === "qwen-chat-template") && d.isLocalOpenAICompatBackend,
 		// Template effort support is a reviewed backend × model contract in KDL.
 		qwenTemplateReasoningEffort: false,
-		requiresAssistantContentForToolCalls: facts.is("kimi") || d.isDirectDeepseekReasoning,
+		requiresAssistantContentForToolCalls: isMoonshotKimi || d.isDirectDeepseekReasoning,
 		cacheControlFormat: d.isOpenRouter && isAnthropicModel ? "anthropic" : undefined,
 		supportsPromptCacheBreakpoints,
 		promptCacheBreakpointTtl: supportsPromptCacheBreakpoints ? "30m" : undefined,
@@ -604,8 +608,9 @@ function detectOpenAICompat(
 		streamFirstEventTimeoutMs: undefined,
 		streamIdleTimeoutMs,
 		neutralizeDeepseekSpecialTokens: false,
-		// Present as a key so models.yml `compat` can set it; unset unless a rule assigns it.
+		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
 		stripThinkingHistory: undefined,
+		supportsArgumentGrammars: undefined,
 		// URL-derived like the Responses field; unset off the official OpenAI API.
 		officialEndpoint: endpoint.official || undefined,
 		streamMarkupHealingPattern: detectStreamMarkupHealing(endpoint),
@@ -789,12 +794,12 @@ function resolveOpenAIResponsesPolicy(
 		supportsNamedToolChoice: true,
 		reasoningContentField: "reasoning_content",
 		requiresReasoningContentForToolCalls:
-			(facts.is("kimi") || (isDeepseekFamily && reasoningCapable) || (isOpenRouter && reasoningCapable)) &&
-			reasoningCapable,
+			reasoningCapable &&
+			(facts.is("kimi") ? endpoint.hosts.model.moonshotNative : isDeepseekFamily || isOpenRouter),
 		requiresReasoningContentForAllAssistantTurns: isDeepseekFamily && reasoningCapable && !isOpenRouter,
 		allowsSyntheticReasoningContentForToolCalls: !isDeepseekFamily || !reasoningCapable,
 		syntheticReasoningContentFallback: undefined,
-		replayReasoningContent: false,
+		replayReasoningContent: facts.is("kimi"),
 		qwenPreserveThinking: false,
 		qwenTemplateReasoningEffort: false,
 		requiresThinkingAsText: false,
@@ -804,7 +809,7 @@ function resolveOpenAIResponsesPolicy(
 		foldUserAfterToolResult: false,
 		wrapToolResultJson: false,
 		splitToolCalls: false,
-		requiresAssistantContentForToolCalls: facts.is("kimi"),
+		requiresAssistantContentForToolCalls: facts.is("kimi") && endpoint.hosts.model.moonshotNative,
 		openRouterRouting: undefined,
 		vercelGatewayRouting: undefined,
 		isOpenRouterHost: isOpenRouter,
