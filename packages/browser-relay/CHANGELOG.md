@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `tab.waitForDownload({ dir, filename })` no longer replaces, then removes, your own file called `filename` in Chrome's download folder ([#24785](https://github.com/can1357/oh-my-pi/pull/24785) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed
