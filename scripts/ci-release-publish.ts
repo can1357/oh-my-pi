@@ -490,7 +490,7 @@ interface PublishTarget {
 	dependsOn?: readonly string[];
 	/** Versions the registry must serve before this publishes (the native core's leaves). */
 	awaitServed?: readonly PackageSpec[];
-	/** Files the packed tarball must contain, or the pack fails before anything publishes. */
+	/** Files the packed tarball must contain, or this job fails and blocks its dependents from publishing. */
 	requiredPackedFiles?: readonly string[];
 }
 
@@ -613,6 +613,7 @@ function publishTargetJob(target: PublishTarget, packLocks: KeyedMutex): Publish
 			if (target.requiredPackedFiles?.length) {
 				const listing = await $`tar -tzf ${path.join(destination, tarball)}`.quiet().nothrow();
 				if (listing.exitCode !== 0) {
+					await discard();
 					throw new Error(`Could not list packed tarball for ${name}: ${listing.stderr.toString().trim()}`);
 				}
 				const entries = new Set(
@@ -624,6 +625,7 @@ function publishTargetJob(target: PublishTarget, packLocks: KeyedMutex): Publish
 				);
 				for (const file of target.requiredPackedFiles) {
 					if (!entries.has(`package/${file}`)) {
+						await discard();
 						throw new Error(
 							`Packed tarball for ${name} is missing ${file}, advertised by its exports; refusing to publish`,
 						);

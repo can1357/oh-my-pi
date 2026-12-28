@@ -124,12 +124,12 @@ bun --cwd=packages/natives run gen:npm --tag "$host_tag" >/dev/null
 #    drops `.node` from `files` and adds the leaf `optionalDependencies`. Always
 #    restore the working-tree manifest so local runs aren't left mutated.
 #
-# Non-PR runs sit on the release_gate critical path: pack the real release
+# Non-PR CI runs sit on the release_gate critical path: pack the real release
 # core including the WASM artifact so a broken wasm build fails before
-# release_gate and before any release channel goes live. PR runs keep the
-# fast topology-only smoke.
+# release_gate and before any release channel goes live. PR runs and local runs
+# (where GITHUB_EVENT_NAME is unset) keep the fast topology-only smoke.
 core_build_wasm=false
-if [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]; then
+if [ -n "${GITHUB_EVENT_NAME:-}" ] && [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
    core_build_wasm=true
 fi
 natives_pkg_backup="$WORK_DIR/natives-package.json.orig"

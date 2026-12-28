@@ -478,6 +478,10 @@ pub fn gunzip(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
 
 /// Decode a zstd body; `None` when it is malformed or decodes to more than
 /// `max_bytes`.
+///
+/// On wasm targets, `ruzstd::decoding::StreamingDecoder` decodes only the
+/// first frame; trailing frames are ignored rather than concatenated or
+/// rejected.
 pub fn unzstd(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
 	#[cfg(not(target_family = "wasm"))]
 	{
