@@ -18,7 +18,6 @@ const B = "plugin-b";
 const A_ID = `${A}@${MARKETPLACE}`;
 const B_ID = `${B}@${MARKETPLACE}`;
 const V1 = "1.0.0";
-const V2 = "2.0.0";
 
 interface Checkpoint {
 	entered: Promise<void>;
@@ -128,19 +127,18 @@ describe("concurrent marketplace mutations of different plugins", () => {
 		piUtils.removeSyncWithRetries(root);
 	});
 
-	it("preserves the first project install after an unrelated uninstall and then a user uninstall", async () => {
+	it("keeps an unrelated uninstall that overlaps a same-version project install, and the project's copy", async () => {
 		const projectRegistry = path.join(root, "project", ".omp", "plugins", "installed_plugins.json");
 		const project = new MarketplaceManager({ ...opts, projectInstalledRegistryPath: projectRegistry });
 		const outside = new MarketplaceManager(opts);
-		setVersion(source, A, V2);
 
 		const indexPath = getProjectRegistriesIndexPath(userRegistry);
 		const barrier = checkpoint();
 		const rename = fsp.rename;
 		const publication = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
 			await rename(from, to);
-			// On the bad schedule this is the first index publication, before any
-			// project registration or link exists. Do not pause the index rewrite by B.
+			// The project install has read the user registry, which follows it to the new copy, and
+			// indexes the project before it registers anything. Do not pause the index rewrite by B.
 			if (to === indexPath) await barrier.pause();
 		});
 		const projectInstall = await overlapMutations(
@@ -151,13 +149,15 @@ describe("concurrent marketplace mutations of different plugins", () => {
 		).finally(() => publication.mockRestore());
 
 		const projectAlias = aliasPath(projectRegistry, A);
-		expect(projectInstall.version).toBe(V2);
 		const published = await fsp.realpath(projectInstall.installPath);
-		expect(await fsp.realpath(projectAlias)).toBe(published);
+		expect({
+			version: projectInstall.version,
+			projectAlias: await fsp.realpath(projectAlias),
+			registered: Object.keys((await readInstalledPluginsRegistry(userRegistry)).plugins),
+		}).toEqual({ version: V1, projectAlias: published, registered: [A_ID] });
 		await outside.uninstallPlugin(A_ID, "user");
 		expect(Object.keys((await readInstalledPluginsRegistry(userRegistry)).plugins)).toEqual([]);
 		await expect(fsp.realpath(projectAlias)).resolves.toBe(published);
-		expect((await Bun.file(path.join(projectAlias, "package.json")).json()).version).toBe(V2);
 	});
 
 	it("does not resurrect either registration after concurrent uninstalls", async () => {

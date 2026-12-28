@@ -688,24 +688,32 @@ describe("marketplace cache and legacy runtime state", () => {
 		expect((await Bun.file(path.join(unrelated, "package.json")).json()).name).toBe(PLUGIN);
 	});
 
-	it("does not reclaim the cache copy another scope is in the middle of publishing", async () => {
+	it("does not reclaim the same-version copy another scope is in the middle of publishing", async () => {
 		const projectRoot = path.join(root, "other-project");
 		const project = new MarketplaceManager({
 			...options,
 			projectInstalledRegistryPath: path.join(projectRoot, "installed_plugins.json"),
 		});
-		setSourceVersion(NEXT_VERSION);
-		const nextPath = path.join(cacheDir, `${MARKETPLACE}___${PLUGIN}___${NEXT_VERSION}`);
-		const published = Promise.withResolvers<void>();
+		// The project installs the user's version: both scopes use one cache key.
+		const before = cacheEntries();
+		const published = Promise.withResolvers<string>();
 		const releasePublish = Promise.withResolvers<void>();
 		const cleanupAttempt = Promise.withResolvers<boolean>();
 		let trackCleanup = false;
+		let observed = false;
 		const rename = fsp.rename;
 		const withFileLock = piUtils.withFileLock;
 		const publication = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
 			await rename(from, to);
-			if (to === nextPath) {
-				published.resolve();
+			// The project's copy is the first new directory a rename puts in the cache.
+			if (
+				!observed &&
+				typeof to === "string" &&
+				path.dirname(to) === cacheDir &&
+				!before.includes(path.basename(to))
+			) {
+				observed = true;
+				published.resolve(to);
 				await releasePublish.promise;
 			}
 		});
@@ -716,13 +724,12 @@ describe("marketplace cache and legacy runtime state", () => {
 		const installing = project.installPlugin(PLUGIN, MARKETPLACE, { scope: "project" });
 		let uninstalling: Promise<void> | undefined;
 		try {
-			await Promise.race([
+			const projectCopy = await Promise.race([
 				published.promise,
-				installing.then(() => {
+				installing.then((): string => {
 					throw new Error("Install finished without the cache publication barrier");
 				}),
 			]);
-			expect(fs.statSync(nextPath).isDirectory()).toBe(true);
 			trackCleanup = true;
 			uninstalling = manager.uninstallPlugin(PLUGIN_ID, "user");
 			const contended = await Promise.race([cleanupAttempt.promise, uninstalling.then(() => false)]);
@@ -731,9 +738,12 @@ describe("marketplace cache and legacy runtime state", () => {
 			releasePublish.resolve();
 			const [replacement] = await Promise.all([installing, uninstalling]);
 
-			expect(replacement.version).toBe(NEXT_VERSION);
-			expectRuntimeLink(path.join(projectRoot, "node_modules", PLUGIN), replacement.installPath);
-			expect(await registered()).toBeUndefined();
+			expect({
+				installPath: replacement.installPath,
+				copyKept: exists(projectCopy),
+				userRegistered: (await registered()) !== undefined,
+			}).toEqual({ installPath: projectCopy, copyKept: true, userRegistered: false });
+			expectRuntimeLink(path.join(projectRoot, "node_modules", PLUGIN), projectCopy);
 		} finally {
 			releasePublish.resolve();
 			await Promise.allSettled(uninstalling ? [installing, uninstalling] : [installing]);
