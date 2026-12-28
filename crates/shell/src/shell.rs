@@ -657,7 +657,8 @@ enum SessionOutput {
 /// One-shot execution that delivers stdout/stderr as raw byte chunks.
 ///
 /// Bytes are delivered on separate channels with no UTF-8 decoding and no
-/// merging. The minimizer is intentionally disabled — its
+/// merging. Dropping a receiver closes its pipe on the next failed send.
+/// The minimizer is intentionally disabled — its
 /// `MinimizerResult.text` contract presumes a single merged transcript.
 pub async fn execute_shell_streams(
 	options: ShellExecuteOptions,
@@ -821,7 +822,14 @@ async fn run_shell_session(
 						run_shell_command(core, &run_config, on_chunk, tokio_cancel).await
 					},
 					SessionOutput::Separate(streams) => {
-						run_shell_command_streams(core, &run_config, streams, tokio_cancel).await
+						run_shell_command_streams(
+							core,
+							&run_config,
+							streams,
+							tokio_cancel,
+							OnDisconnect::Drain,
+						)
+						.await
 					},
 				}
 			}
@@ -925,7 +933,14 @@ async fn run_shell_oneshot_streams(
 		let tokio_cancel = tokio_cancel.clone();
 		async move {
 			let mut session = create_session_for_run(&config, Some(&tokio_cancel)).await?;
-			run_shell_command_streams(&mut session, &run_config, streams, tokio_cancel).await
+			run_shell_command_streams(
+				&mut session,
+				&run_config,
+				streams,
+				tokio_cancel,
+				OnDisconnect::ClosePipe,
+			)
+			.await
 		}
 	});
 
@@ -2058,11 +2073,20 @@ async fn run_shell_command_once(
 	Ok(CommandRunOutput { outcome, buffered, reported_error })
 }
 
+#[derive(Clone, Copy)]
+enum OnDisconnect {
+	/// One-shot callers rely on a broken pipe to stop continuous producers.
+	ClosePipe,
+	/// A persistent session still needs the command's own exit status.
+	Drain,
+}
+
 async fn run_shell_command_streams(
 	session: &mut ShellSessionCore,
 	options: &ShellRunConfig,
 	streams: StreamSinks,
 	cancel_token: CancellationToken,
+	on_disconnect: OnDisconnect,
 ) -> Result<CommandResult> {
 	let filesystem = run_filesystem(session, options, &cancel_token);
 	let cwd = requested_cwd(session, &filesystem, options.cwd.as_deref()).await?;
@@ -2091,12 +2115,14 @@ async fn run_shell_command_streams(
 		stdout_sink,
 		reader_cancel.clone(),
 		activity_tx.clone(),
+		on_disconnect,
 	))));
 	let mut stderr_handle = AbortOnDropHandle::new(tokio::spawn(Box::pin(read_output_bytes(
 		stderr_reader,
 		stderr_sink,
 		reader_cancel.clone(),
 		activity_tx,
+		on_disconnect,
 	))));
 
 	let cancel_bridge = AbortOnDropHandle::new(tokio::spawn({
@@ -2208,6 +2234,7 @@ async fn read_output_bytes(
 	mut sink: Option<Sender<Bytes>>,
 	cancel_token: CancellationToken,
 	activity: Sender<()>,
+	on_disconnect: OnDisconnect,
 ) -> bool {
 	const BUF: usize = 65536;
 
@@ -2259,6 +2286,9 @@ async fn read_output_bytes(
 		// Awaited, as in `emit_chunk`: a full bounded sink parks this task, which
 		// the post-exit wait can abort, not the runtime thread under it.
 		if tx.send_async(chunk).await.is_err() {
+			if matches!(on_disconnect, OnDisconnect::ClosePipe) {
+				return false;
+			}
 			// Keep draining so a disconnected consumer cannot change the writer's
 			// exit status.
 			sink = None;

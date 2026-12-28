@@ -2978,6 +2978,26 @@ async fn cancel_releases_stalled_stream_and_preserves_session() {
 	assert_eq!(next.exit_code, Some(0), "session state lost");
 }
 
+/// A continuous one-shot writer must see a broken pipe when its receiver goes
+/// away.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_disconnect_stops_continuous_writer() {
+	let (stdout, out) = flume::bounded(1);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: None };
+	let options = ShellExecuteOptions { command: "/usr/bin/yes".into(), ..Default::default() };
+	let consume = async move {
+		out.recv_async().await.expect("writer started");
+		drop(out);
+	};
+	let (result, ()) =
+		tokio::join!(execute_shell_streams(options, streams, CancelToken::new(Some(5000))), consume);
+	let result = result.expect("one-shot execution");
+	assert!(!result.timed_out && !result.cancelled);
+	assert!(result.incomplete);
+	assert_eq!(result.exit_code, Some(128 + libc::SIGPIPE));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn disconnected_session_sink_reports_loss_without_breaking_the_writer() {
 	let shell = Shell::new(None);

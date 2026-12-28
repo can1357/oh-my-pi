@@ -69,7 +69,7 @@ async fn a_cancelled_byte_reader_keeps_what_the_pipe_holds() {
 	let (activity, _seen) = flume::bounded::<()>(1);
 	// The still-open writer makes this a cutoff, even after draining all queued
 	// bytes.
-	assert!(!read_output_bytes(reader, Some(tx), cancel, activity).await);
+	assert!(!read_output_bytes(reader, Some(tx), cancel, activity, OnDisconnect::ClosePipe).await);
 	let read: Vec<u8> = rx.drain().flat_map(|chunk| chunk.to_vec()).collect();
 	assert_eq!(read, WRITTEN.as_bytes());
 }
@@ -94,7 +94,7 @@ async fn assert_incomplete_on_eio(reader: fs::File, cancel: CancellationToken) {
 	let (tx, _rx) = flume::unbounded();
 	let (activity, _seen) = flume::bounded(1);
 	let complete = INJECT_PIPE_EIO
-		.scope((), read_output_bytes(reader, Some(tx), cancel, activity))
+		.scope((), read_output_bytes(reader, Some(tx), cancel, activity, OnDisconnect::ClosePipe))
 		.await;
 	assert!(!complete, "EIO was reported as a clean end of output");
 }
@@ -120,7 +120,7 @@ async fn a_cancelled_reader_stops_at_what_the_pipe_held() {
 	});
 	let (tx, rx) = flume::unbounded::<Bytes>();
 	let (activity, _seen) = flume::bounded::<()>(1);
-	read_output_bytes(reader, Some(tx), cancel, activity).await;
+	read_output_bytes(reader, Some(tx), cancel, activity, OnDisconnect::ClosePipe).await;
 	stop.store(true, Ordering::Relaxed);
 	// The reader returned while the writer still writes; the writer's next
 	// write then fails on the closed pipe and it ends.
