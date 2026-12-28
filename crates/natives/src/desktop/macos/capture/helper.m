@@ -54,11 +54,14 @@ static NSArray<SCWindow *> *Listed(SCShareableContent *content, NSArray *ids) {
 	return windows;
 }
 
-static void CaptureNext(SCShareableContent *content, NSArray *requests, NSArray *related, NSArray *exclude,
+static void FetchAndCapture(BOOL onScreenOnly, NSArray *requests, NSArray *related, NSArray *exclude,
 	NSUInteger index, uint64_t maxPixels, dispatch_block_t done) API_AVAILABLE(macos(14.0));
 
-static void CaptureNext(SCShareableContent *content, NSArray *requests, NSArray *related, NSArray *exclude,
-	NSUInteger index, uint64_t maxPixels, dispatch_block_t done) {
+static void CaptureNext(SCShareableContent *content, BOOL onScreenOnly, NSArray *requests, NSArray *related,
+	NSArray *exclude, NSUInteger index, uint64_t maxPixels, dispatch_block_t done) API_AVAILABLE(macos(14.0));
+
+static void CaptureNext(SCShareableContent *content, BOOL onScreenOnly, NSArray *requests, NSArray *related,
+	NSArray *exclude, NSUInteger index, uint64_t maxPixels, dispatch_block_t done) {
 	if (index == requests.count) { done(); return; }
 	NSDictionary *request = requests[index];
 	NSString *kind = request[@"kind"];
@@ -105,6 +108,18 @@ static void CaptureNext(SCShareableContent *content, NSArray *requests, NSArray 
 		done(); return;
 	}
 	CGSize captureSize = CGRectIsEmpty(sourceRect) ? filter.contentRect.size : sourceRect.size;
+	// Clicks map the image onto the window's whole frame. On macOS 26.7.3 an
+	// independent filter made from the on-screen list was seen to cover only the
+	// part of the window on a display; one from the full list covered all of it
+	// there. If neither matches the frame, clicks would miss, so the capture fails.
+	if (windowCapture && (fabs(captureSize.width - bounds.size.width) >= 1 ||
+		fabs(captureSize.height - bounds.size.height) >= 1)) {
+		if (onScreenOnly) {
+			FetchAndCapture(NO, requests, related, exclude, index, maxPixels, done); return;
+		}
+		Failure(@"CaptureFailed", @"ScreenCaptureKit's capture area is not the size of the window");
+		done(); return;
+	}
 	double width = ceil(captureSize.width * filter.pointPixelScale);
 	double height = ceil(captureSize.height * filter.pointPixelScale);
 	if (!isfinite(width) || !isfinite(height) || width < 1 || height < 1 ||
@@ -158,7 +173,7 @@ static void CaptureNext(SCShareableContent *content, NSArray *requests, NSArray 
 				@"byteLength": @(length), @"bounds": @{ @"x": @(bounds.origin.x), @"y": @(bounds.origin.y),
 					@"width": @(bounds.size.width), @"height": @(bounds.size.height) } });
 			if (!WriteAll(pixels.bytes, pixels.length)) _exit(74);
-			CaptureNext(content, requests, related, exclude, index + 1, maxPixels, done);
+			CaptureNext(content, onScreenOnly, requests, related, exclude, index + 1, maxPixels, done);
 		}
 	}];
 }
@@ -179,24 +194,22 @@ static BOOL HasTargets(SCShareableContent *content, NSArray *requests) {
 	return YES;
 }
 
+// Captures `requests` from `index` on. The on-screen list is a fraction of the
+// full one, which also holds every minimized, other-Space and hidden-app
+// window; the full list is fetched only when the on-screen fetch fails, omits
+// a target, or gives a filter that does not cover its window.
 static void FetchAndCapture(BOOL onScreenOnly, NSArray *requests, NSArray *related, NSArray *exclude,
-	uint64_t maxPixels, dispatch_block_t done) API_AVAILABLE(macos(14.0));
-
-// The on-screen list is a fraction of the full one, which also holds every
-// minimized, other-Space and hidden-app window; the full list is fetched only
-// when the on-screen fetch fails or omits a target.
-static void FetchAndCapture(BOOL onScreenOnly, NSArray *requests, NSArray *related, NSArray *exclude,
-	uint64_t maxPixels, dispatch_block_t done) {
+	NSUInteger index, uint64_t maxPixels, dispatch_block_t done) {
 	[SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:onScreenOnly completionHandler:^(SCShareableContent *content, NSError *error) {
 		if (onScreenOnly && (error || !content || !HasTargets(content, requests))) {
-			FetchAndCapture(NO, requests, related, exclude, maxPixels, done); return;
+			FetchAndCapture(NO, requests, related, exclude, index, maxPixels, done); return;
 		}
 		if (error || !content) {
 			Failure(error.code == -3801 || error.code == -3803 ? @"PermissionDenied" : @"CaptureFailed",
 				error.localizedDescription ?: @"ScreenCaptureKit returned no shareable content");
 			done(); return;
 		}
-		CaptureNext(content, requests, related, exclude, 0, maxPixels, done);
+		CaptureNext(content, onScreenOnly, requests, related, exclude, index, maxPixels, done);
 	}];
 }
 
@@ -427,7 +440,7 @@ static void Request(NSDictionary *request, dispatch_block_t done) {
 			}
 			ExactCapture(targets.firstObject, request[@"exactSample"], exclude, limit.unsignedLongLongValue, done);
 		} else {
-			FetchAndCapture(YES, targets, related, exclude, limit.unsignedLongLongValue, done);
+			FetchAndCapture(YES, targets, related, exclude, 0, limit.unsignedLongLongValue, done);
 		}
 	} else {
 		Failure(@"Unsupported", @"ScreenCaptureKit capture worker requires macOS 14 or later"); done();
