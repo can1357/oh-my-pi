@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
+import { parseInternalUrl } from "../../src/internal-urls/parse";
+import { ProcProtocolHandler } from "../../src/internal-urls/proc-protocol";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import type { AgentSession } from "../../src/session/agent-session";
@@ -184,6 +186,29 @@ afterEach(async () => {
 });
 
 describe("WorkPool dispatch", () => {
+	it("lists each running workpool batch with its worker's messaging address", async () => {
+		const session = makeSession([], 2, true);
+		const { gates } = gatedFirstTurns();
+		const workpool = pool(session, "Probe");
+		const proc = new ProcProtocolHandler();
+		const list = async () => (await proc.resolve(parseInternalUrl("proc://"), { session })).content.split("\n");
+		try {
+			workpool.push(["one", "two"]);
+			await until(() => gates.size === 2);
+			const rows = await list();
+			expect(rows.find(row => row.startsWith("Probe "))).not.toContain("agent://");
+			expect(rows.find(row => row.startsWith("Probe-1-b1 "))).toEndWith("agent://Probe-1");
+			expect(rows.find(row => row.startsWith("Probe-2-b1 "))).toEndWith("agent://Probe-2");
+			gates.get("Probe-1")?.resolve();
+			await session.asyncJobManager?.getJob("Probe-1-b1")?.promise;
+			const settled = (await list()).find(row => row.startsWith("Probe-1-b1 "));
+			expect(settled).toContain("completed");
+			expect(settled).not.toContain("agent://");
+		} finally {
+			for (const gate of gates.values()) gate.resolve();
+		}
+	});
+
 	it("spawns while there is room, then queues round-robin, and dispatches to an idle agent", async () => {
 		const cards: CustomMessage[] = [];
 		const session = makeSession(cards);

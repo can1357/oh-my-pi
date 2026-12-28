@@ -388,9 +388,14 @@ export class ProcProtocolHandler implements ProtocolHandler {
 						job.endTime === undefined
 							? `up ${formatDuration(now - job.startTime)}`
 							: `in ${formatDuration(job.endTime - job.startTime)}`;
-					const progress = runningTaskProgressSuffix(snapshots[index], { duration: false });
+					const snapshot = snapshots[index];
+					const progress = runningTaskProgressSuffix(snapshot, { duration: false });
+					const state = jobState(job);
+					const { agentUrlId } = snapshot;
+					const agent =
+						state === "running" && agentUrlId && agentUrlId !== job.id ? ` — agent://${agentUrlId}` : "";
 					const intent = job.intent ? `${job.intent} — ` : "";
-					return `${job.id} [${job.type}] ${jobState(job)} ${duration} — ${intent}${job.label.replace(/\s+/g, " ")}${progress}`;
+					return `${job.id} [${job.type}] ${state} ${duration} — ${intent}${job.label.replace(/\s+/g, " ")}${progress}${agent}`;
 				}),
 				...runningAgentsOutsideJobs(session).map(
 					agent =>
