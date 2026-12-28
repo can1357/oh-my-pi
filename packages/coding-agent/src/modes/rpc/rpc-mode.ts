@@ -18,7 +18,7 @@ import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import {
@@ -3121,8 +3121,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
 				}
+				// A quick-role pick carries the role's configured level, not a level the user chose.
+				const role = command.role === undefined ? undefined : session.resolveRoleModelWithThinking(command.role);
+				const roleLevel =
+					role?.explicitThinkingLevel && modelsAreEqual(role.model, model)
+						? (role.requestedThinkingLevel ?? role.thinkingLevel)
+						: undefined;
 				await session.setModel(model, command.role);
-				if (command.thinkingLevel !== undefined) session.setThinkingLevel(command.thinkingLevel);
+				if (command.thinkingLevel !== undefined) {
+					const level = command.thinkingLevel;
+					session.setThinkingLevel(level, false, level === roleLevel ? level : undefined);
+				}
 				return success(id, "set_model", model);
 			}
 

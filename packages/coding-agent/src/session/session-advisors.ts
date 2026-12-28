@@ -129,6 +129,7 @@ import {
 	parseRetryFallbackSelector,
 	type RetryFallbackSelector,
 	retryFallbackAdmits,
+	retryFallbackCandidateLevel,
 } from "./retry-fallback-chains";
 import { getOpenAiRemoteCompactionPayload } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
@@ -334,6 +335,8 @@ interface AdvisorRetryFallbackState {
 	role: string;
 	originalSelector: string;
 	originalThinkingLevel: ThinkingLevel;
+	/** The effort asked of the fallback: its entry's own, else the advisor's; its model may run less of it. */
+	requestedThinkingLevel: ThinkingLevel | undefined;
 	lastAppliedThinkingLevel: ThinkingLevel;
 	/** Whether the active fallback selector explicitly follows the primary's effort. */
 	autoThinking: boolean;
@@ -356,6 +359,8 @@ interface ActiveAdvisor {
 	releaseToolState: (() => void) | undefined;
 	model: Model;
 	thinkingLevel: ThinkingLevel;
+	/** The configured effort as written, for a model it moves to; `thinkingLevel` is what `model` runs of it. */
+	requestedThinkingLevel: ThinkingLevel | undefined;
 	/**
 	 * The user selected `auto` for this advisor's effort. The classifier only
 	 * runs for the primary turn, so the advisor tracks the level `auto` resolved
@@ -439,6 +444,7 @@ interface AdvisorRuntimeDescriptor {
 	slug: string;
 	model: Model;
 	thinkingLevel: ThinkingLevel;
+	requestedThinkingLevel: ThinkingLevel | undefined;
 	reviewMode: AdvisorReviewMode | undefined;
 	reviewInterval: number | undefined;
 	syncBacklog: AdvisorSyncBacklog | undefined;
@@ -1275,10 +1281,12 @@ export class SessionAdvisors {
 			// then tracks whatever the primary turn's classifier resolved to.
 			let autoThinking = false;
 			if (config.model) {
-				const resolved = resolveModelOverride([config.model], this.#host.modelRegistry, this.#host.settings);
+				const resolved = resolveModelOverride([config.model], this.#host.modelRegistry, this.#host.settings, {
+					catalog: () => this.#host.modelRegistry.getAll("all"),
+				});
 				model = resolved.model;
 				autoThinking = resolved.thinkingLevel === AUTO_THINKING;
-				thinkingLevel = concreteThinkingLevel(resolved.thinkingLevel);
+				thinkingLevel = concreteThinkingLevel(resolved.requestedThinkingLevel ?? resolved.thinkingLevel);
 				if (!model) {
 					this.#advisorStatuses.set(slug, {
 						name: config.name,
@@ -1295,7 +1303,9 @@ export class SessionAdvisors {
 					continue;
 				}
 			} else {
-				const sel = resolveAdvisorRoleSelection(this.#host.settings, this.#host.modelRegistry.getAvailable());
+				const sel = resolveAdvisorRoleSelection(this.#host.settings, this.#host.modelRegistry.getAvailable(), () =>
+					this.#host.modelRegistry.getAll("all"),
+				);
 				if (!sel) {
 					this.#advisorStatuses.set(slug, { name: config.name, status: "no_model" });
 					if (emitWarnings) {
@@ -1307,7 +1317,7 @@ export class SessionAdvisors {
 				}
 				model = sel.model;
 				autoThinking = sel.thinkingLevel === AUTO_THINKING;
-				thinkingLevel = concreteThinkingLevel(sel.thinkingLevel);
+				thinkingLevel = concreteThinkingLevel(sel.requestedThinkingLevel ?? sel.thinkingLevel);
 			}
 			// Clamp the effort against the resolved model. Historically we defaulted
 			// to `ThinkingLevel.Medium` unconditionally, which threw at first stream
@@ -1335,6 +1345,7 @@ export class SessionAdvisors {
 				slug,
 				model,
 				thinkingLevel: advisorThinkingLevel,
+				requestedThinkingLevel: requestedLevel,
 				reviewMode,
 				reviewInterval,
 				syncBacklog,
@@ -1348,7 +1359,7 @@ export class SessionAdvisors {
 					config,
 					slug,
 					model,
-					autoThinking ? AUTO_THINKING : advisorThinkingLevel,
+					autoThinking ? AUTO_THINKING : (requestedLevel ?? ThinkingLevel.Inherit),
 				),
 			});
 		}
@@ -1894,6 +1905,7 @@ export class SessionAdvisors {
 				recorderClosed: Promise.resolve(),
 				model: advisorModel,
 				thinkingLevel: advisorThinkingLevel,
+				requestedThinkingLevel: descriptor.requestedThinkingLevel,
 				autoThinking: advisorAutoThinking,
 				providerSessionId: advisorProviderSessionId,
 				reviewMode: descriptor.reviewMode,
@@ -2463,7 +2475,9 @@ export class SessionAdvisors {
 		for (const role of chainKeys) {
 			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
 				if (this.#host.isRetryFallbackSelectorSuppressed(selector)) continue;
-				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
+				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings, {
+					catalog: () => this.#host.modelRegistry.getAll("all"),
+				});
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.agent.state.model?.provider)
@@ -2471,15 +2485,17 @@ export class SessionAdvisors {
 				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
 
 				const originalThinkingLevel = advisor.thinkingLevel;
-				// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor.
+				// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor. An entry without a
+				// level starts from the configured effort, not from what the failing model ran of it.
+				const entryLevel = retryFallbackCandidateLevel(selector, resolved, this.#host.settings);
 				const requestedThinkingLevel =
-					selector.thinkingLevel === AUTO_THINKING
+					entryLevel === AUTO_THINKING || (entryLevel === undefined && advisor.autoThinking)
 						? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
-						: (selector.thinkingLevel ?? originalThinkingLevel);
+						: (entryLevel ?? advisor.requestedThinkingLevel);
 				if (
 					advisor.retryFallbackWalkTried.size > 0 &&
 					(advisor.retryFallbackWalkTried.has(this.#advisorFallbackWalkKey(candidate, requestedThinkingLevel)) ||
-						(selector.thinkingLevel === undefined &&
+						(entryLevel === undefined &&
 							fallbackPrimarySelector !== undefined &&
 							selector.provider === fallbackPrimarySelector.provider &&
 							selector.id === fallbackPrimarySelector.id &&
@@ -2495,16 +2511,18 @@ export class SessionAdvisors {
 				const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
 				advisor.retryFallbackWalkTried.add(leftKey);
 				if (advisor.retryFallback) {
+					advisor.retryFallback.requestedThinkingLevel = requestedThinkingLevel;
 					advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
-					advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
+					advisor.retryFallback.autoThinking = entryLevel === AUTO_THINKING;
 					advisor.retryFallback.pinned ||= primaryRefused;
 				} else {
 					advisor.retryFallback = {
 						role,
 						originalSelector: currentSelector,
 						originalThinkingLevel,
+						requestedThinkingLevel,
 						lastAppliedThinkingLevel: nextThinkingLevel,
-						autoThinking: selector.thinkingLevel === AUTO_THINKING,
+						autoThinking: entryLevel === AUTO_THINKING,
 						pinned: primaryRefused,
 					};
 				}
@@ -2682,11 +2700,16 @@ export class SessionAdvisors {
 		if (!targetModel || !this.#canReplayAdvisorHistory(advisor, targetModel)) return false;
 		signal.throwIfAborted();
 
-		// Preserve this advisor's own thinking level (a configured `model:...:high`
-		// keeps its suffix across a promotion); only the model changes.
-		const advisorThinkingLevel = advisor.thinkingLevel;
+		// Preserve the effort asked for (a configured `model:...:high` keeps its
+		// suffix across a promotion), not what the smaller model ran of it.
+		const { retryFallback } = advisor;
+		const requestedThinkingLevel =
+			(retryFallback?.autoThinking ?? advisor.autoThinking)
+				? automaticThinkingLevel(targetModel, this.#autoAdvisorThinkingLevel())
+				: (retryFallback ?? advisor).requestedThinkingLevel;
 		try {
-			this.#setAdvisorModel(advisor, targetModel, advisorThinkingLevel);
+			const nextThinkingLevel = this.#setAdvisorModel(advisor, targetModel, requestedThinkingLevel);
+			if (retryFallback) retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
 			logger.debug("Advisor context promotion switched model on overflow", {
 				advisor: advisor.name,
 				from: `${currentModel.provider}/${currentModel.id}`,

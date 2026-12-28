@@ -192,6 +192,8 @@ export type { ShakeMode, ShakeResult } from "./compaction";
 export interface Prewalk {
 	target: Model;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** Set on a return to a captured selection: what later model switches start from, when not `thinkingLevel`. */
+	requestedThinkingLevel?: ConfiguredThinkingLevel;
 }
 
 /**
@@ -226,6 +228,11 @@ export interface InitialRetryFallbackState {
 	originalSelector: string;
 	/** Thinking selector configured for the unavailable primary. */
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
+	/**
+	 * No launch or saved level outranks the one `originalSelector` names: when it lists models, the entry that
+	 * becomes available gives the level and the request, not {@link originalThinkingLevel}.
+	 */
+	selectorNamesLevel?: boolean;
 	/** Prevent automatic restoration of an explicitly pinned fallback. */
 	pinned?: boolean;
 	/** Only for usage fallbacks: earliest reported reset in epoch ms, shown to the user, or null when none was reported. */
@@ -269,12 +276,17 @@ export interface AgentSessionConfig {
 	autoApprove?: boolean;
 	/** User-authorized model agents inherited from the parent session for nested delegation. */
 	inheritedSessionAgents?: readonly AgentDefinition[];
-	/** Models to cycle through with Ctrl+P (from --models flag). */
+	/** Models to cycle through with Ctrl+P (from --models flag); one without a level keeps the level asked for. */
 	scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	/** Whether the cycle scope is derived from enabledModels rather than supplied explicitly. */
 	scopedModelsFromSettings?: boolean;
 	/** Initial session thinking selector. */
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/**
+	 * Selector the user asked for (`inherit`: none), when the starting model's ladder or a startup retry
+	 * fallback runs the session at another `thinkingLevel`. Default: `thinkingLevel`.
+	 */
+	requestedThinkingLevel?: ConfiguredThinkingLevel;
 	/** `--model` (or an SDK `model`/`modelPattern`): the model a fresh transcript starts on with `modelRoleStorage: session`. */
 	launchModel?: Model;
 	/** `--preset`: the preset a fresh transcript starts on with `modelRoleStorage: session`, over `modelPreset`. */
@@ -283,6 +295,8 @@ export interface AgentSessionConfig {
 	launchThinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); every later change, including retry-fallback recovery, is re-clamped to it. */
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
+	/** Level the user set themselves in the resumed transcript, which their model switches may run at above the ceiling. */
+	userThinkingLevel?: ConfiguredThinkingLevel;
 	/** Validate a candidate for a model change against the session's dispatch restrictions. */
 	assertDispatchModel?: (model: Model) => void;
 	/**

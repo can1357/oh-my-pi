@@ -42,7 +42,9 @@ export function resolvePlanModelTransition(
 	isStreaming: boolean,
 ): PlanModelTransition {
 	if (!resolved.model) return { kind: "none" };
-	const planThinkingLevel = resolved.explicitThinkingLevel ? resolved.thinkingLevel : undefined;
+	const planThinkingLevel = resolved.explicitThinkingLevel
+		? (resolved.requestedThinkingLevel ?? resolved.thinkingLevel)
+		: undefined;
 	if (routedModelsAreEqual(currentModel, resolved.model)) {
 		return planThinkingLevel ? { kind: "thinking", thinkingLevel: planThinkingLevel } : { kind: "none" };
 	}

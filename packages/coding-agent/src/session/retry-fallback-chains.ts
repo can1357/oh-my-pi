@@ -8,6 +8,7 @@ import type { Settings } from "../config/settings";
 import { AUTO_THINKING, concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import {
+	type ResolvedModelRoleValue,
 	resolveConfiguredModelPatterns,
 	resolveModelRoleValue,
 	resolveRoutedModelSelector,
@@ -55,7 +56,12 @@ export interface RetryFallbackResolutionContext {
 
 /** Active retry fallback state retained until the primary can be restored. */
 export interface ActiveRetryFallbackState extends InitialRetryFallbackState {
+	/** What the fallback ran at right after the hop, its effort ladder and ceiling applied. */
 	lastAppliedFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
+	/** The session's requested level at the hop; another one on return replaces the primary's. */
+	requestedThinkingLevel: ConfiguredThinkingLevel;
+	/** The user picked a level since the hop: it holds on return, also when it equals the levels above. */
+	levelPicked?: boolean;
 	pinned: boolean;
 	/**
 	 * Set once a turn on the fallback target settles successfully. Until then the
@@ -397,6 +403,23 @@ export function retryFallbackAdmits(fallbackOn: RetrySettings["fallbackOn"], usa
 		case "except-usage-limit":
 			return !usageLimit;
 	}
+}
+
+/**
+ * Level a candidate names, given what its selector resolved to. A role heading its chain may list models or name
+ * another role: the entry in use gives the level, not the last one written.
+ */
+export function retryFallbackCandidateLevel(
+	selector: RetryFallbackSelector,
+	resolved: Pick<ResolvedModelRoleValue, "thinkingLevel" | "requestedThinkingLevel" | "explicitThinkingLevel"> & {
+		model?: Model;
+	},
+	settings: Settings | undefined,
+): ConfiguredThinkingLevel | undefined {
+	if (!resolved.model) return selector.thinkingLevel;
+	const patterns = resolveConfiguredModelPatterns(selector.raw, settings);
+	if (patterns.length === 1 && patterns[0] === selector.raw) return selector.thinkingLevel;
+	return resolved.explicitThinkingLevel ? (resolved.requestedThinkingLevel ?? resolved.thinkingLevel) : undefined;
 }
 
 /** Resolves the primary selector represented by a fallback-chain key. */

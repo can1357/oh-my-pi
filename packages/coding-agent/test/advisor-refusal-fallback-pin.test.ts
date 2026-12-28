@@ -55,7 +55,12 @@ describe("advisor classifier-refusal fallback", () => {
 		modelRegistry.clearSuppressedSelectors();
 	});
 
-	async function startSession(primaryFailure: "refusal" | "overloaded", scenario: { fallbackRefuses?: boolean } = {}) {
+	async function startSession(
+		primaryFailure: "refusal" | "overloaded",
+		scenario: { fallbackRefuses?: boolean; primary?: Model; fallback?: Model; level?: string } = {},
+	) {
+		const primaryModel = scenario.primary ?? advisorPrimary;
+		const fallbackModel = scenario.fallback ?? advisorFallback;
 		const runtime = new ExtensionRuntime();
 		const extension = await loadExtensionFromFactory(
 			pi => {
@@ -82,7 +87,7 @@ describe("advisor classifier-refusal fallback", () => {
 		let providerFailed = false;
 		const controls = { primaryRefuses: true };
 		const agent = new Agent({
-			initialState: { model: advisorPrimary, systemPrompt: ["Test"], tools: [], messages: [] },
+			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [], messages: [] },
 			streamFn: primary.stream,
 		});
 		const settings = Settings.isolated({
@@ -94,12 +99,12 @@ describe("advisor classifier-refusal fallback", () => {
 			"retry.baseDelayMs": 5,
 			"retry.fallbackChains": {
 				advisor: [
-					`${advisorFallback.provider}/${advisorFallback.id}`,
+					`${fallbackModel.provider}/${fallbackModel.id}`,
 					`${secondFallback.provider}/${secondFallback.id}`,
 				],
 			},
 		});
-		settings.setModelRole("advisor", `${advisorPrimary.provider}/${advisorPrimary.id}`);
+		settings.setModelRole("advisor", `${primaryModel.provider}/${primaryModel.id}${scenario.level ?? ""}`);
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -109,9 +114,9 @@ describe("advisor classifier-refusal fallback", () => {
 			advisorStreamFn: (model, context, options) => {
 				advisorRequests.push(model.id);
 				const refuses =
-					(model.id === advisorPrimary.id && primaryFailure === "refusal" && controls.primaryRefuses) ||
-					(model.id === advisorFallback.id && scenario.fallbackRefuses === true);
-				const overloads = model.id === advisorPrimary.id && primaryFailure === "overloaded" && !providerFailed;
+					(model.id === primaryModel.id && primaryFailure === "refusal" && controls.primaryRefuses) ||
+					(model.id === fallbackModel.id && scenario.fallbackRefuses === true);
+				const overloads = model.id === primaryModel.id && primaryFailure === "overloaded" && !providerFailed;
 				if (refuses) {
 					advisorMock.push({
 						content: [],
@@ -179,5 +184,15 @@ describe("advisor classifier-refusal fallback", () => {
 
 		expect(advisorRequests.filter(id => id === advisorPrimary.id)).toHaveLength(refusals + 1);
 		expect(s.getAdvisorAgent()?.requireModel().id).toBe(advisorPrimary.id);
+	});
+
+	it("runs a fallback without a level at the advisor's effort as written, not the one its model ran", async () => {
+		const { s } = await startSession("overloaded", {
+			primary: getBundledModel("anthropic", "claude-sonnet-4-6"),
+			fallback: getBundledModel("anthropic", "claude-opus-5-6"),
+			level: ":max",
+		});
+		const advisor = s.getAdvisorAgent();
+		expect([advisor?.requireModel().id, advisor?.state.thinkingLevel]).toEqual(["claude-opus-5-6", "max"]);
 	});
 });

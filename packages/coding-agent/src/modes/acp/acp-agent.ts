@@ -78,7 +78,7 @@ import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
 import { loadAllExtensions } from "../../modes/components/extensions/state-manager";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
-import { prePlanJournalData, readPrePlanJournalData } from "../../plan-mode/journal";
+import { planModelRequest, prePlanJournalData, readPrePlanJournalData } from "../../plan-mode/journal";
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
@@ -430,7 +430,15 @@ type ManagedSessionRecord = {
 	// clients (Zed) cannot drop them as notifications for an unknown session.
 	// `oauthCapable` marks http/sse servers, the only ones `/mcp reauth` can repair.
 	pendingMcpStartupChunks: Array<{ name: string; message: string; oauthCapable: boolean }>;
-	prePlanModel: { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined } | undefined;
+	prePlanModel:
+		| {
+				model: Model;
+				thinkingLevel: ConfiguredThinkingLevel | undefined;
+				requestedThinkingLevel: ConfiguredThinkingLevel;
+				/** The level the plan role in use named, if any. */
+				planRoleThinkingLevel?: ConfiguredThinkingLevel;
+		  }
+		| undefined;
 	planModelSync: Promise<void> | undefined;
 	promptTurn: PromptTurnState | undefined;
 	promptQueue: PromptQueueState;
@@ -2867,7 +2875,11 @@ export class AcpAgent implements Agent {
 	#prePlanJournalData(record: ManagedSessionRecord): Record<string, unknown> {
 		const prePlan = record.prePlanModel;
 		return prePlanJournalData(
-			prePlan && { identity: formatModelStringWithRouting(prePlan.model), thinkingLevel: prePlan.thinkingLevel },
+			prePlan && {
+				identity: formatModelStringWithRouting(prePlan.model),
+				thinkingLevel: prePlan.thinkingLevel,
+				requestedThinkingLevel: prePlan.requestedThinkingLevel,
+			},
 		);
 	}
 
@@ -2882,20 +2894,46 @@ export class AcpAgent implements Agent {
 		const prePlan = readPrePlanJournalData(entry.data);
 		if (entry.mode !== "plan" && !(entry.mode === "none" && prePlan)) return;
 		if (prePlan) {
-			const { identity, thinkingLevel } = prePlan;
+			const { identity, thinkingLevel, requestedThinkingLevel } = prePlan;
 			// Background discovery may not have listed the pre-plan model yet.
 			await session.modelRegistry.awaitBackgroundRefresh();
 			const model = resolveExactModelIdentity(identity, session.modelRegistry);
 			try {
-				if (!model) logger.warn("ACP could not find the pre-plan model of a reopened session", { identity });
-				else if (routedModelsAreEqual(session.model, model)) session.setThinkingLevel(thinkingLevel);
-				else await session.setModelTemporary(model, thinkingLevel);
+				if (model) {
+					await this.#restorePrePlanSelection(session, { model, thinkingLevel, requestedThinkingLevel });
+				} else {
+					logger.warn("ACP could not find the pre-plan model of a reopened session", { identity });
+					// The session stays as it runs, but later switches start from the effort asked for.
+					session.setThinkingLevel(session.selectedThinkingLevel(), false, requestedThinkingLevel);
+				}
 			} catch (error) {
 				// Keep the session loadable when the pre-plan model lost its credentials.
 				logger.warn("ACP could not restore the pre-plan model of a reopened session", { identity, error });
 			}
 		}
 		session.sessionManager.appendModeChange("none");
+	}
+
+	/** Returns to the pre-plan selection; a model that cannot be selected any more still gives back its request. */
+	async #restorePrePlanSelection(
+		session: AgentSession,
+		selection: {
+			model: Model;
+			thinkingLevel?: ConfiguredThinkingLevel;
+			requestedThinkingLevel?: ConfiguredThinkingLevel;
+		},
+	): Promise<void> {
+		const { model, thinkingLevel, requestedThinkingLevel } = selection;
+		if (routedModelsAreEqual(session.model, model)) {
+			session.setThinkingLevel(thinkingLevel, false, requestedThinkingLevel);
+			return;
+		}
+		try {
+			await session.setModelTemporary(model, thinkingLevel, { requestedThinkingLevel });
+		} catch (error) {
+			session.setThinkingLevel(session.selectedThinkingLevel(), false, requestedThinkingLevel);
+			throw error;
+		}
 	}
 
 	#syncPlanModel(record: ManagedSessionRecord): Promise<void> | undefined {
@@ -2933,26 +2971,41 @@ export class AcpAgent implements Agent {
 			const resolved = session.resolveRoleModelWithThinking("plan");
 			if (!resolved.model) return;
 			if (current && !record.prePlanModel) {
-				record.prePlanModel = { model: current, thinkingLevel: session.configuredThinkingLevel() };
+				record.prePlanModel = {
+					model: current,
+					thinkingLevel: session.selectedThinkingLevel(),
+					requestedThinkingLevel: session.requestedThinkingLevel(),
+				};
 				// Journal the selection only once captured: a switch that never ran has nothing to restore.
 				session.sessionManager.appendModeChange("plan", this.#planJournalData(record, state.planFilePath));
 			}
 			const transition = resolvePlanModelTransition(current, resolved, false);
 			if (transition.kind === "thinking") {
-				session.setThinkingLevel(transition.thinkingLevel);
+				// The role's level, not a pick: `chillax` keeps capping the running task.
+				session.setThinkingLevel(transition.thinkingLevel, false, transition.thinkingLevel);
 			} else if (transition.kind === "apply") {
-				await session.setModelTemporary(transition.model, transition.thinkingLevel);
+				// Re-entered before the restore ran, the session may still ask for the old plan role's level.
+				const requestedThinkingLevel =
+					transition.thinkingLevel ??
+					planModelRequest(
+						session,
+						record.prePlanModel?.planRoleThinkingLevel,
+						record.prePlanModel?.requestedThinkingLevel,
+					);
+				await session.setModelTemporary(transition.model, transition.thinkingLevel, { requestedThinkingLevel });
+			}
+			if (record.prePlanModel && transition.kind !== "none") {
+				record.prePlanModel.planRoleThinkingLevel = transition.thinkingLevel;
 			}
 		} else if (record.prePlanModel) {
-			const { model, thinkingLevel } = record.prePlanModel;
-			if (routedModelsAreEqual(session.model, model)) {
-				session.setThinkingLevel(thinkingLevel);
-			} else {
-				await session.setModelTemporary(model, thinkingLevel);
+			try {
+				await this.#restorePrePlanSelection(session, record.prePlanModel);
+			} finally {
+				// Restored, or its model is gone: neither a later load nor the next plan exit may restore this
+				// selection over the user's next choice.
+				record.prePlanModel = undefined;
+				session.sessionManager.appendModeChange("none");
 			}
-			record.prePlanModel = undefined;
-			// Restored: a later load must not restore this selection over the user's next choice.
-			session.sessionManager.appendModeChange("none");
 		}
 	}
 

@@ -395,13 +395,17 @@ export class SelectorController {
 	 */
 	/**
 	 * Apply a model pick's thinking selection (`auto`, or a concrete level other than inherit) and refresh the
-	 * chrome. With `persistAuto`, an `auto` pick also becomes the configured `defaultThinkingLevel`.
+	 * chrome. With `persistAuto`, an `auto` pick also becomes the configured `defaultThinkingLevel`. `chosen` is
+	 * false for a level that comes from a role or configuration instead of the user's pick.
 	 */
-	#applyPickedThinking(isAuto: boolean, concreteThinking: ThinkingLevel | undefined, persistAuto = true): void {
-		if (isAuto) {
-			this.ctx.session.setThinkingLevel(AUTO_THINKING, persistAuto);
-		} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {
-			this.ctx.session.setThinkingLevel(concreteThinking);
+	#applyPickedThinking(
+		isAuto: boolean,
+		concreteThinking: ThinkingLevel | undefined,
+		{ persistAuto = true, chosen }: { persistAuto?: boolean; chosen: boolean },
+	): void {
+		const level = isAuto ? AUTO_THINKING : concreteThinking;
+		if (level && level !== ThinkingLevel.Inherit) {
+			this.ctx.session.setThinkingLevel(level, isAuto && persistAuto, chosen ? undefined : level);
 		}
 		this.ctx.statusLine.refresh();
 		this.ctx.updateEditorBorderColor();
@@ -923,7 +927,7 @@ export class SelectorController {
 	handleSettingChange(id: string, value: unknown): void {
 		if (id !== cfgDefaultThinkingLevel.id || typeof value !== "string") return;
 		const level = parseConfiguredThinkingLevel(value);
-		if (level === undefined || level === this.ctx.session.configuredThinkingLevel()) return;
+		if (level === undefined) return;
 		this.ctx.session.setThinkingLevel(level);
 	}
 
@@ -968,16 +972,22 @@ export class SelectorController {
 	/**
 	 * Session-only model switch (`/switch <selector>`, `/model <selector>`) for the viewed session:
 	 * applies the resolved model without persisting it, like a pick in the alt+p picker.
+	 * `levelChosen` marks a level the user typed, as opposed to one a role brings.
 	 * A `speed` sets the main session's tier once the switch lands, like `/fast` does.
 	 * Failures surface as status errors.
 	 */
-	async switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
+	async switchSessionModel(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		speed?: ModelSpeed,
+		levelChosen = false,
+	): Promise<void> {
 		if (speed && this.ctx.focusedAgentId) {
 			this.ctx.showError(`A :${speed} suffix sets the main session's service tier; unfocus the subagent first.`);
 			return;
 		}
 		try {
-			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel);
+			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel, levelChosen);
 			if (speed) {
 				this.ctx.session.setModelSpeed(speed);
 				this.ctx.statusLine.refresh();
@@ -999,10 +1009,13 @@ export class SelectorController {
 		model: Model,
 		selector: string,
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
+		levelChosen: boolean,
 	): Promise<void> {
 		const focusedAgentId = this.ctx.focusedAgentId;
 		// Without a slider level, the session's level carries over (clamped to the model).
-		await this.ctx.viewSession.setModelTemporary(model, thinkingLevel);
+		await this.ctx.viewSession.setModelTemporary(model, thinkingLevel, {
+			requestedThinkingLevel: levelChosen ? undefined : thinkingLevel,
+		});
 		this.ctx.statusLine.refresh();
 		this.ctx.updateEditorBorderColor();
 		if (focusedAgentId) {
@@ -1105,7 +1118,7 @@ export class SelectorController {
 						const failures = errors.filter(error => error !== undefined);
 						if (failures.length > 0) throw new Error(failures.join("\n"));
 					} else {
-						await this.#applySessionModel(model, selector, thinkingLevel);
+						await this.#applySessionModel(model, selector, thinkingLevel, true);
 					}
 					if (isLatest()) done();
 				}),
@@ -1141,7 +1154,7 @@ export class SelectorController {
 			onKeepThinking: targets
 				? undefined
 				: level => {
-						if (!isCurrent() || level === viewed.configuredThinkingLevel()) return;
+						if (!isCurrent()) return;
 						viewed.setThinkingLevel(level);
 						this.ctx.statusLine.refresh();
 						this.ctx.updateEditorBorderColor();
@@ -1164,16 +1177,12 @@ export class SelectorController {
 			quickRoles: quickRoleCycle?.models,
 			quickRoleOrder,
 			currentQuickRole: quickRoleCycle?.models[quickRoleCycle.currentIndex]?.role,
-			// The level the session runs at, auto's resolved effort once a turn settles it (as the
-			// status line shows); an untouched slider still carries the selection, auto included.
-			thinkingLevelFor: () => {
-				const level = viewed.autoResolvedThinkingLevel() ?? viewed.configuredThinkingLevel();
+			// The level an untouched pick runs the model at: on the active model, auto's resolved effort once a
+			// turn settles it (as the status line shows), though the pick still carries the selection, auto included.
+			thinkingLevelFor: model => {
+				const level = viewed.thinkingLevelOn(model);
 				return !targets ||
-					targets.every(
-						({ session }) =>
-							session === viewed ||
-							(session.autoResolvedThinkingLevel() ?? session.configuredThinkingLevel()) === level,
-					)
+					targets.every(({ session }) => session === viewed || session.thinkingLevelOn(model) === level)
 					? level
 					: undefined;
 			},
@@ -1226,7 +1235,14 @@ export class SelectorController {
 			return info.tag ?? info.name;
 		};
 		const callbacks: ModelHubProps["callbacks"] = {
-			onAssign: async (model, role, thinkingLevel, selector, scope?: ModelRoleSelectionScope) => {
+			onAssign: async (
+				model,
+				role,
+				thinkingLevel,
+				selector,
+				scope?: ModelRoleSelectionScope,
+				levelPicked = false,
+			) => {
 				const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
 				const configuredStorage = source.modelRoleStorage;
 				const targetScope = configuredStorage === "project" ? (scope ?? "project") : configuredStorage;
@@ -1236,6 +1252,9 @@ export class SelectorController {
 				const defaultStatusLabel = configuredStorage === "project" ? `${scopeLabel}default` : "Default";
 				const isAuto = thinkingLevel === AUTO_THINKING;
 				const concreteThinking = isAuto || thinkingLevel === undefined ? undefined : thinkingLevel;
+				// `auto` picked for the default role becomes `defaultThinkingLevel`; one the role already names stays on it.
+				const autoPicked = isAuto && levelPicked;
+				const defaultRoleLevel = autoPicked ? ThinkingLevel.Inherit : thinkingLevel;
 				try {
 					if (targetScope === "session") {
 						// Keep `:auto` on the session selector, never in shared `defaultThinkingLevel`.
@@ -1246,7 +1265,7 @@ export class SelectorController {
 								persist: false,
 							});
 							if (!switched) return false;
-							this.#applyPickedThinking(isAuto, concreteThinking, false);
+							this.#applyPickedThinking(isAuto, concreteThinking, { persistAuto: false, chosen: levelPicked });
 						}
 						editSessionModelRole(
 							this.ctx.settings,
@@ -1261,8 +1280,8 @@ export class SelectorController {
 						return true;
 					}
 					if (role === "default") {
-						// `auto` on the default role configures the active session. Other roles
-						// persist an explicit `:auto` suffix and must not mutate the current model.
+						// The default role configures the active session. Other roles only persist
+						// their value and must not mutate the current model.
 						const effectiveProvenance = this.ctx.settings.getModelRoleProvenance("default");
 						const shadowedGlobal =
 							configuredStorage === "project" &&
@@ -1276,33 +1295,36 @@ export class SelectorController {
 						if (shadowedGlobal) {
 							this.ctx.settings.setModelRole(
 								"default",
-								formatModelSelectorValue(selectorValue, concreteThinking),
+								formatModelSelectorValue(selectorValue, defaultRoleLevel),
 							);
-							if (isAuto) {
+							if (autoPicked) {
 								cfgDefaultThinkingLevel.set(this.ctx.settings, AUTO_THINKING);
 							}
 						} else if (shadowedProject) {
 							this.ctx.settings.setProjectModelRole(
 								"default",
-								formatModelSelectorValue(selectorValue, concreteThinking),
+								formatModelSelectorValue(selectorValue, defaultRoleLevel),
 							);
-							if (isAuto) {
+							if (autoPicked) {
 								cfgDefaultThinkingLevel.set(this.ctx.settings, AUTO_THINKING);
 							}
 						} else {
 							const { switched } = await this.ctx.session.setModel(model, role, {
 								selector,
-								thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
+								thinkingLevel: defaultRoleLevel,
 								persist: targetScope === "global",
 							});
 							if (!switched) return false;
 							if (targetScope === "project") {
 								this.ctx.settings.setProjectModelRole(
 									"default",
-									formatModelSelectorValue(selectorValue, concreteThinking),
+									formatModelSelectorValue(selectorValue, defaultRoleLevel),
 								);
 							}
-							this.#applyPickedThinking(isAuto, concreteThinking);
+							this.#applyPickedThinking(isAuto, concreteThinking, {
+								persistAuto: autoPicked,
+								chosen: levelPicked,
+							});
 						}
 						this.ctx.showStatus(`${defaultStatusLabel} model: ${selector ?? model.id}`, feedback.state);
 					} else {
@@ -1366,28 +1388,17 @@ export class SelectorController {
 							const liveDiffers = !routedModelsAreEqual(session.model, resolved.model);
 							if (resolved.model && (fallbackRoleValue !== previousEffectiveRoleValue || liveDiffers)) {
 								const fallbackModel = resolved.model;
-								const isAuto = resolved.thinkingLevel === AUTO_THINKING;
-								let concreteThinking = concreteThinkingLevel(resolved.thinkingLevel);
-								let isAutoFromDefault = false;
-								if (!resolved.explicitThinkingLevel && !concreteThinking) {
-									const defaultLevel = parseConfiguredThinkingLevel(
-										cfgDefaultThinkingLevel.get(this.ctx.settings),
-									);
-									if (defaultLevel === AUTO_THINKING) {
-										isAutoFromDefault = true;
-									} else if (defaultLevel) {
-										concreteThinking = defaultLevel;
-									}
-								}
-								const effectiveIsAuto = isAuto || isAutoFromDefault;
+								// A role without a level names none: the switch starts from the effort asked for.
+								const level = resolved.explicitThinkingLevel
+									? (resolved.requestedThinkingLevel ?? resolved.thinkingLevel)
+									: undefined;
 								const { switched } = await this.ctx.session.setModel(fallbackModel, "default", {
 									persist: false,
-									thinkingLevel: effectiveIsAuto
-										? ThinkingLevel.Inherit
-										: (concreteThinking ?? ThinkingLevel.Inherit),
 								});
 								if (!switched) return;
-								this.#applyPickedThinking(effectiveIsAuto, concreteThinking);
+								this.#applyPickedThinking(level === AUTO_THINKING, concreteThinkingLevel(level), {
+									chosen: false,
+								});
 								this.ctx.showStatus(
 									`Default model: ${fallbackModel.provider}/${fallbackModel.id}`,
 									feedback.state,

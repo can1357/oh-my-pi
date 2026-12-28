@@ -1,11 +1,16 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { logger } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { assertModelFitsTaskEffortCeiling, capEffortCeilingAtParent } from "../thinking/levels";
+import {
+	assertModelFitsTaskEffortCeiling,
+	capEffortCeilingAtParent,
+	parseConfiguredThinkingLevel,
+} from "../thinking/levels";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelStringWithRouting,
@@ -487,6 +492,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			? capEffortCeilingAtParent(taskCeiling, init.parentEffortCeiling)
 			: taskCeiling;
 
+	// A per-call worker restarts at its spawn's running level, so what was asked for comes from the transcript.
+	const savedThinking = perCallModel
+		? reopened.getBranchView().findLast(entry => entry.type === "thinking_level_change")
+		: undefined;
+	const requestedThinkingLevel = parseConfiguredThinkingLevel(
+		savedThinking?.requestedThinkingLevel ?? savedThinking?.configured ?? savedThinking?.thinkingLevel,
+	);
+
 	let session: AgentSession;
 	try {
 		const cwd = spec.root.sessionManager.getCwd();
@@ -506,7 +519,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			// frames ride the same bus the RPC/collab surfaces subscribed to.
 			subagentEventBus: spec.subagentEventBus,
 			modelRegistry: spec.modelRegistry,
-			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
+			...(perCallModel
+				? {
+						model: perCallModel,
+						thinkingLevel: init.perCallThinkingLevel ?? undefined,
+						requestedThinkingLevel,
+					}
+				: {}),
 			...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
 			modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,
 			settings: subagentSettings,
@@ -593,8 +612,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 					`Cannot revive subagent "${ref.id}": its per-call model ${saved} is no longer available${identity ? ` (resolution found ${identity})` : ""}. A per-call worker revives only on its exact saved model.`,
 				);
 			}
-			// An explicit unset selector must not inherit a new default while reviving.
-			if (init.perCallThinkingLevel === null) session.setThinkingLevel(undefined);
+			// An explicit unset selector must not inherit a new default while reviving. Nobody picked it now, so a
+			// missing request is passed as `inherit`: leaving it out would record a pick by the user.
+			if (init.perCallThinkingLevel === null) {
+				session.setThinkingLevel(undefined, false, requestedThinkingLevel ?? ThinkingLevel.Inherit);
+			}
 		} catch (error) {
 			mcpFollower?.dispose();
 			await session.dispose();

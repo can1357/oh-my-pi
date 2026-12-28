@@ -9,7 +9,6 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { parseModelString } from "@oh-my-pi/pi-coding-agent/config/model-selector";
 import {
 	expandRoleAlias,
-	extractExplicitThinkingSelector,
 	filterAvailableModelsByEnabledPatterns,
 	type ModelLookupRegistry,
 	parseModelPattern,
@@ -29,7 +28,9 @@ import {
 	resolveModelOverrideWithAuthFallback,
 	resolveModelRoleValue,
 	resolveModelScope,
+	resolveAdvisorRoleSelection,
 	resolveRoleChain,
+	resolveRoleSelection,
 	resolveSessionModelSelector,
 	scopeAllowList,
 	rolePriorityDefaults,
@@ -39,6 +40,7 @@ import {
 import { DEFAULT_MODEL_ROLE_ALIAS, LEGACY_MODEL_ROLE_ALIAS_PREFIX } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resolveRoleModelFull } from "@oh-my-pi/pi-coding-agent/session/role-models";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 
@@ -1029,8 +1031,8 @@ describe("resolveCliModel", () => {
 			["@fable", fableRoles, SONNET, { thinkingLevel: Effort.High }],
 			[DEFAULT_MODEL_ROLE_ALIAS, fableRoles, "openai/gpt-4o", {}],
 			[`${DEFAULT_MODEL_ROLE_ALIAS}:high`, { default: SONNET }, SONNET, { thinkingLevel: Effort.High }],
-			// `xhi` → xhigh by unique prefix, then clamped to the model ladder.
-			[`${DEFAULT_MODEL_ROLE_ALIAS}:xhi`, { default: SONNET }, SONNET, { thinkingLevel: Effort.High }],
+			// `xhi` → xhigh by unique prefix, kept as written like any selector's level: the session clamps it.
+			[`${DEFAULT_MODEL_ROLE_ALIAS}:xhi`, { default: SONNET }, SONNET, { thinkingLevel: Effort.XHigh }],
 		])("%s with roles %j", (cliModel, modelRoles, expected, partial) => {
 			const result = cli(cliModel, { settings: roles(modelRoles) });
 			expect(route(result.model)).toBe(expected);
@@ -1210,34 +1212,62 @@ describe("role alias helpers", () => {
 		expect(expandRoleAlias("@vision", roles({ default: SONNET }))).toBe("@vision");
 	});
 
-	test.each<[string, Roles | undefined, string[] | undefined, Level]>([
-		// Literal :max / :auto model ids carry no selector; otherwise the suffix is explicit.
+	const REASONING = think("effort", LOW_XHIGH);
+	test.each<[string, Roles | undefined, string[], Level]>([
+		// Literal :max / :auto model ids carry no selector; otherwise the suffix is explicit, also when the model is gone.
 		["nanogpt/coding-router:max", undefined, ["nanogpt/coding-router:max"], undefined],
 		["nanogpt/coding-router:max", undefined, [], Effort.Max],
 		["nanogpt/coding-router:auto", undefined, ["nanogpt/coding-router:auto"], undefined],
 		["openai/gpt-5:auto", undefined, [], "auto"],
-		["p/a:max", undefined, [], Effort.Max],
-		["a:max", undefined, [], Effort.Max],
-		["p/a:max", undefined, ["other/a:max"], Effort.Max],
+		["p/a:max", undefined, ["other/a"], Effort.Max],
 		["p/a:max", undefined, ["p/a:max"], undefined],
-		["p/a:auto", undefined, ["p/a:auto"], undefined],
-		["a:max", undefined, ["a:max"], undefined],
-		["a:auto", undefined, ["a:auto"], undefined],
-		["a:auto", undefined, ["a"], "auto"],
-		["p/a:off", undefined, undefined, "off"],
-		["a:off", undefined, undefined, "off"],
-		// A strict outer suffix wins over literal :max detection.
-		["a:max:off", undefined, ["a:max"], "off"],
-		// Role aliases carry their own suffix before expansion.
+		["a:max", undefined, ["p/a:max"], undefined],
+		["a:auto", undefined, ["p/a"], "auto"],
+		["p/a:off", undefined, ["p/a"], "off"],
+		["p/a:max:off", undefined, ["p/a:max"], "off"],
 		["@smol:max", { smol: "nanogpt/coding-router:max" }, ["nanogpt/coding-router:max"], Effort.Max],
-		["@smol:max", { smol: "p/a" }, [], Effort.Max],
-	])(
-		"extractExplicitThinkingSelector(%s, roles %j, literal ids %j) → %p",
-		(selector, modelRoles, literals, expected) => {
-			const options = literals && { isLiteralModelId: literalIds(...literals) };
-			expect(extractExplicitThinkingSelector(selector, modelRoles && roles(modelRoles), options)).toBe(expected);
-		},
-	);
+		["@smol:max", { smol: "p/a" }, ["p/a"], Effort.Max],
+		["pi/smol", { smol: "p/a:max,p/b:low" }, ["p/a", "p/b"], Effort.Max],
+		// The entry that matches names the level; without a match, the first one named.
+		["p/a:max,p/b:low", undefined, ["p/a", "p/b"], Effort.Max],
+		["p/a:max,p/b:low", undefined, ["p/b"], Effort.Low],
+		["p/a,p/b:low", undefined, ["p/a", "p/b"], undefined],
+		["p/a,p/b:low", undefined, [], Effort.Low],
+	])("resolveModelRoleValue(%s, roles %j) among %j names the level %p", (value, modelRoles, ids, expected) => {
+		const models = ids.map(id => mk(id.slice(0, id.indexOf("/")), id.slice(id.indexOf("/") + 1), REASONING));
+		const settings = modelRoles && roles(modelRoles);
+		expect(resolveModelRoleValue(value, models, { settings }).writtenThinkingLevel).toBe(expected);
+	});
+	test.each<[string, string[], string[], Level]>([
+		// The entry in use, and what the full catalog says about its suffix.
+		["p/a:max", ["p/a"], ["p/a"], Effort.Max],
+		["p/a:max", ["p/a"], ["p/a", "p/a:max"], undefined],
+		["A:auto", ["p/a"], ["p/a", "p/a:auto"], undefined],
+		["p/a:max:low", ["p/a"], ["p/a", "p/a:max"], Effort.Low],
+		["p/a:max", ["p/a"], ["p/a", "other/a:max"], Effort.Max],
+		["p/a:max", ["p/a"], ["p/a", "p/big-a:max"], Effort.Max],
+		["p/b:low,p/a:max", ["p/a"], ["p/a", "p/b", "p/b:low"], Effort.Max],
+		["p/b:low,p/a:max", ["p/a"], ["p/a", "p/a:max", "p/b"], undefined],
+		["p/gone:max", ["p/a"], ["p/a", "p/gone:max"], undefined],
+	])("resolveModelRoleValue(%s) among %j of catalog %j names the level %p", (value, available, known, expected) => {
+		const all = known.map(id => mk(id.slice(0, id.indexOf("/")), id.slice(id.indexOf("/") + 1), REASONING));
+		const models = all.filter(model => available.includes(`${model.provider}/${model.id}`));
+		expect(resolveModelRoleValue(value, models, { catalog: () => all }).writtenThinkingLevel).toBe(expected);
+	});
+	test("role lookups for helper calls read no level from the id of an absent model", () => {
+		const available = [mk("p", "a", REASONING)];
+		const catalog = () => [...available, mk("p", "a:max", REASONING)];
+		const settings = Settings.isolated({ modelRoles: { smol: "p/a:max", advisor: "p/a:max", memory: "p/a:max" } });
+		const levels = (all?: typeof catalog) => [
+			resolveRoleSelection(["smol"], settings, available, all)?.thinkingLevel,
+			resolveRoleChain("memory", settings, available, all)[0]?.thinkingLevel,
+			resolveRoleModelFull(settings, "smol", available, undefined, all).thinkingLevel,
+			resolveAdvisorRoleSelection(settings, available, all)?.thinkingLevel,
+			resolveModelOverride(["p/a:max"], { getAvailable: () => available }, settings, { catalog: all }).thinkingLevel,
+		];
+		expect(levels().every(level => level !== undefined)).toBe(true);
+		expect(levels(catalog)).toEqual([undefined, undefined, undefined, undefined, undefined]);
+	});
 });
 
 describe("provider routing selector (@upstream)", () => {

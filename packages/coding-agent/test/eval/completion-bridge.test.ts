@@ -86,10 +86,12 @@ const ELSEWHERE = makeModel("q", "q-mini");
 
 interface SessionOptions {
 	available?: Model<Api>[];
+	/** Models in the catalog without credentials. */
+	absent?: Model<Api>[];
 	cwd?: string;
 	apiKey?: string | null;
 	activeModel?: string;
-	roles?: Partial<Record<"smol" | "default" | "slow", string>>;
+	roles?: Partial<Record<"smol" | "default" | "slow" | "review", string>>;
 	chains?: Record<string, string[]>;
 	maxRetries?: number;
 	/** Offline mode with DEFAULT as the active model. */
@@ -113,6 +115,7 @@ function makeSession(opts: SessionOptions = {}): ToolSession {
 			if (cfgOffline.get(settings)) throw new Error("Offline mode read every provider's catalog");
 			return available;
 		},
+		getAll: () => [...available, ...(opts.absent ?? [])],
 		getAvailableForProviders: (providers: ReadonlySet<string>) =>
 			available.filter(model => providers.has(model.provider)),
 		find: (provider: string, id: string) => available.find(model => model.provider === provider && model.id === id),
@@ -283,6 +286,18 @@ describe("runEvalCompletion", () => {
 			"p/x",
 			Effort.Low,
 		),
+		slow("the id of an unavailable :max model", [makeReasoningModel("x", MAX_EFFORTS)], "p/x:max", Effort.High, {
+			absent: [makeReasoningModel("x:max")],
+		}),
+		{
+			name: "a role that is the id of an unavailable :max model",
+			tier: "@review",
+			available: [makeReasoningModel("x")],
+			absent: [makeReasoningModel("x:max")],
+			roles: { review: "p/x:max" },
+			id: "x",
+			reasoning: undefined,
+		},
 		slow("literal :max model id", [makeReasoningModel("slow:max")], "p/slow:max", Effort.High),
 		...["p/slow:max", "P/Slow:max", "P/slow:max"].map(selector =>
 			slow(`case-insensitive literal ${selector}`, [makeReasoningModel("Slow:max")], selector, Effort.High),
@@ -519,6 +534,31 @@ describe("runEvalCompletion", () => {
 			{ ...slowTier, efforts: [Effort.High, Effort.Low, Effort.Low] },
 		),
 		chain(
+			"runs the first available model a role lists at that entry's effort",
+			[REASONING_SLOW, rc, rd, re],
+			{ slow: ["p/c"], default: ["p/e"] },
+			2,
+			["slow", "c", "d"],
+			{
+				...slowTier,
+				roles: { slow: "p/slow", default: "p/d:low,p/e:high" },
+				efforts: [Effort.High, Effort.High, Effort.Low],
+			},
+		),
+		chain(
+			"reads no level from the id of an unavailable :max model a role lists",
+			[REASONING_SLOW, rc, makeReasoningModel("x"), re],
+			{ slow: ["p/c"], default: ["p/e"] },
+			2,
+			["slow", "c", "x"],
+			{
+				...slowTier,
+				absent: [makeModel("q", "x:max")],
+				roles: { slow: "p/slow", default: "x:max,p/e:high" },
+				efforts: [Effort.High, Effort.High, Effort.High],
+			},
+		),
+		chain(
 			"walks shared descendants once per inherited effort",
 			[REASONING_SLOW, rb, rd, rc, re],
 			{ slow: ["p/b:low", "p/d:high"], "p/b": ["p/c"], "p/d": ["p/c"], "p/c": ["p/e"] },
@@ -584,6 +624,18 @@ describe("runEvalCompletion", () => {
 			}
 		},
 	);
+
+	it("reads no level from a tagged :max model that lost its credentials", async () => {
+		const spy = mockCompletions(0);
+		const session = makeSession({
+			available: [makeReasoningModel("x")],
+			absent: [makeReasoningModel("x:max")],
+		});
+		session.getSessionAgents = () => [taggedAgent("m1", "p/x:max")];
+
+		await complete(session, { model: "m1" });
+		expect([calledIds(spy), calledEfforts(spy)]).toEqual([["x"], [undefined]]);
+	});
 
 	it("keeps reasoning disabled for bare nested entries after an :off fallback", async () => {
 		const session = makeSession({

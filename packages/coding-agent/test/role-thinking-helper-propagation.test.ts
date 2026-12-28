@@ -8,12 +8,13 @@ import { getTestModel } from "./helpers/model-fixtures";
 
 afterEach(() => vi.restoreAllMocks());
 
-function setup(reply: string, { reasoning = true, smol = "@default:minimal" } = {}) {
+function setup(reply: string, { reasoning = true, smol = "@default:minimal", absent = "" } = {}) {
 	const bundled = getTestModel("anthropic", test => test.id === "claude-sonnet-4-5");
 	const model = { ...bundled, reasoning };
 	const settings = Settings.isolated({ modelRoles: { default: `${model.provider}/${model.id}:high`, smol } });
 	const registry = {
 		getAvailable: () => [model],
+		getAll: () => (absent ? [model, { ...model, id: absent }] : [model]),
 		getApiKey: async () => "test-key",
 		resolver: () => async () => "test-key",
 	};
@@ -31,6 +32,16 @@ it.each([[true], [false]])(
 		if (reasoning) expect(fixture.request()?.reasoning).toBe(ai.Effort.Minimal);
 	},
 );
+
+it("sends no thinking level for a commit role that is the id of an unavailable model", async () => {
+	const fixture = setup("fix scope handling", {
+		smol: "anthropic/claude-sonnet-4-5:low",
+		absent: "claude-sonnet-4-5:low",
+	});
+	await generateCommitMessage("diff --git a/x b/x\n+change\n", fixture.registry, fixture.settings);
+	expect(fixture.request()).toMatchObject({ maxTokens: 1024 });
+	expect(fixture.request()?.reasoning).toBeUndefined();
+});
 
 it("disables reasoning for titles even with an explicit smol effort", async () => {
 	const fixture = setup("<title>Investigate resolver</title>");

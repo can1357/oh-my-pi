@@ -346,6 +346,7 @@ async function executeSearch(
 	const modelRegistry =
 		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
 	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
+	const catalog = () => modelRegistry.getAll("all");
 	const selector = options.model || undefined;
 	// A CLI `model` selector wins over `provider`. The argument is honored only while the user opted
 	// in; otherwise (or for `auto`) the whole configured chain runs.
@@ -361,12 +362,12 @@ async function executeSearch(
 	const offline = cfgOffline.get(activeSettings);
 	let candidates: RoleChainCandidate[];
 	if (selector) {
-		const resolved = resolveModelRoleValue(selector, pool, { settings: activeSettings });
+		const resolved = resolveModelRoleValue(selector, pool, { settings: activeSettings, catalog });
 		candidates = resolved.model
 			? [{ model: resolved.model, explicit: true, thinkingLevel: resolved.thinkingLevel }]
 			: [];
 	} else {
-		candidates = resolveRoleChain("web", activeSettings, pool);
+		candidates = resolveRoleChain("web", activeSettings, pool, catalog);
 		if (family !== undefined) {
 			// The chain is the allowlist: a family pin narrows it, falling back only within the family.
 			candidates = candidates.filter(candidate => searchFamilyOf(candidate.model) === family);

@@ -180,6 +180,10 @@ export interface SessionContext {
 	thinkingLevel?: string;
 	/** Configured thinking selector (`"auto"` or a concrete level) from the latest change. */
 	configuredThinkingLevel?: string;
+	/** Selector asked for, when the latest change recorded one that differs from what ran. */
+	requestedThinkingLevel?: string;
+	/** Model selector the latest thinking change was recorded on. */
+	thinkingLevelModel?: string;
 	/** Whether the path records a thinking choice other than a retry-fallback hop's. */
 	hasSavedThinkingEntry?: boolean;
 	serviceTier?: ServiceTierByFamily;
@@ -506,6 +510,9 @@ export function buildBranchContext(
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";
 	let configuredThinkingLevel: string | undefined;
+	let requestedThinkingLevel: string | undefined;
+	let thinkingLevelModel: string | undefined;
+	let currentModel: string | undefined;
 	let serviceTier: ServiceTierByFamily | undefined;
 	const models: Record<string, string> = {};
 	let compaction: CompactionEntry | null = null;
@@ -526,7 +533,14 @@ export function buildBranchContext(
 	// before the first hop; it wins unless a later change (user pick, restore,
 	// non-fallback model switch) superseded the hop's own entry. Hop entries are
 	// not saved choices: with none other recorded, the configured default applies.
-	let preFallbackThinking: { thinkingLevel: string | undefined; configured: string | undefined } | undefined;
+	let preFallbackThinking:
+		| {
+				thinkingLevel: string | undefined;
+				configured: string | undefined;
+				requested: string | undefined;
+				model: string | undefined;
+		  }
+		| undefined;
 	let thinkingFromFallbackHop = false;
 	let hasSavedThinkingEntry = false;
 	let previous: SessionEntry | undefined;
@@ -535,18 +549,26 @@ export function buildBranchContext(
 		if (entry.type === "thinking_level_change") {
 			thinkingLevel = entry.thinkingLevel ?? "off";
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
+			requestedThinkingLevel = entry.requestedThinkingLevel;
+			thinkingLevelModel = currentModel;
 			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
 			if (!thinkingFromFallbackHop) hasSavedThinkingEntry = true;
 		} else if (entry.type === "model_change") {
 			if (entry.resolvedModelIsFallback !== true) {
 				preFallbackThinking = undefined;
 			} else if (!preFallbackThinking && hasSavedThinkingEntry) {
-				preFallbackThinking = { thinkingLevel, configured: configuredThinkingLevel };
+				preFallbackThinking = {
+					thinkingLevel,
+					configured: configuredThinkingLevel,
+					requested: requestedThinkingLevel,
+					model: thinkingLevelModel,
+				};
 			}
 			// New format: { model: "provider/id", role?: string }
 			if (entry.model) {
 				const role = entry.role ?? "default";
 				models[role] = entry.model;
+				currentModel = entry.model;
 				if (role === "default") {
 					hasExplicitDefaultModel = true;
 				}
@@ -580,9 +602,12 @@ export function buildBranchContext(
 	if (preFallbackThinking && thinkingFromFallbackHop) {
 		thinkingLevel = preFallbackThinking.thinkingLevel;
 		configuredThinkingLevel = preFallbackThinking.configured;
+		requestedThinkingLevel = preFallbackThinking.requested;
+		thinkingLevelModel = preFallbackThinking.model;
 	} else if (!hasSavedThinkingEntry) {
 		thinkingLevel = "off";
 		configuredThinkingLevel = undefined;
+		requestedThinkingLevel = undefined;
 	}
 
 	if (options?.model && !options.transcript) {
@@ -1105,6 +1130,8 @@ export function buildBranchContext(
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
 		thinkingLevel,
 		configuredThinkingLevel,
+		requestedThinkingLevel,
+		thinkingLevelModel,
 		hasSavedThinkingEntry,
 		serviceTier,
 		models,

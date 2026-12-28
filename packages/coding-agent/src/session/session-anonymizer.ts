@@ -87,6 +87,7 @@ const FIELD_RULES: Record<string, Rule> = {
 	...fields("num", [
 		"version",
 		"resolvedModelIsFallback",
+		"picked",
 		"perCallModel",
 		"taskEffortCeiling",
 		"display",
@@ -228,6 +229,8 @@ const FIELD_RULES: Record<string, Rule> = {
 		"perCallThinkingLevel",
 		"parentEffortCeiling",
 		"configured",
+		"requestedThinkingLevel",
+		"userThinkingLevel",
 		"serviceTier",
 		"cacheRetention",
 		"purpose",

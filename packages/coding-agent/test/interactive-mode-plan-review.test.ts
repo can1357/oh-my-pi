@@ -1,10 +1,13 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, AgentBusyError, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
 import { MAX_REPLICATED_PAYLOAD_BYTES } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
@@ -1508,6 +1511,196 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(session.model?.id).toBe(model);
 		if (auto) expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
 	});
+
+	interface EffortCase {
+		planLevel: ThinkingLevel;
+		asked: ConfiguredThinkingLevel;
+		slow: string;
+		choice: "keep" | "compact";
+	}
+	const effortCases = (["keep", "compact"] as const).flatMap((choice): EffortCase[] => [
+		{ planLevel: ThinkingLevel.Low, asked: AUTO_THINKING, slow: "claude-opus-5-6", choice },
+		{ planLevel: ThinkingLevel.Max, asked: AUTO_THINKING, slow: "claude-opus-5-6", choice },
+		{ planLevel: ThinkingLevel.Low, asked: ThinkingLevel.XHigh, slow: "claude-opus-5-6", choice },
+		{ planLevel: ThinkingLevel.Max, asked: ThinkingLevel.XHigh, slow: "claude-opus-5-6", choice },
+		// The tier is the plan model itself, without the plan role's level.
+		{ planLevel: ThinkingLevel.Low, asked: AUTO_THINKING, slow: OPUS_ID, choice },
+	]);
+	it.each<EffortCase>(effortCases)(
+		"runs $slow at the $asked asked for before planning at $planLevel ($choice)",
+		async row => {
+			const { planLevel, asked, slow, choice } = row;
+			session.setThinkingLevel(asked);
+			await enterPlanMode({ default: SONNET, slow: `anthropic/${slow}`, plan: `${OPUS}:${planLevel}` });
+			expect(session.requestedThinkingLevel()).toBe(planLevel);
+			contextUsage(undefined);
+			stubPrompt();
+			vi.spyOn(mode, "handleCompactCommand").mockResolvedValue("ok");
+			pickOnTier(choice, "slow");
+
+			await approve();
+
+			expect(session.model?.id).toBe(slow);
+			expect([session.configuredThinkingLevel(), session.requestedThinkingLevel()]).toEqual([asked, asked]);
+		},
+	);
+
+	it.each(
+		([ThinkingLevel.High, AUTO_THINKING] as const).flatMap(asked =>
+			(["keep", "compact"] as const).flatMap(choice => [undefined, "slow"].map(tier => ({ asked, choice, tier }))),
+		),
+	)("runs the approved plan under the planning turn's chillax ($asked, $choice, tier $tier)", async row => {
+		const { asked, choice, tier } = row;
+		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(ThinkingLevel.Medium);
+		const mock = createMockModel({
+			responses: [{ content: ["planned"] }, { content: ["built"] }, { content: ["next"] }],
+		});
+		const ran: [string, string | undefined][] = [];
+		session.agent.streamFn = (model, context, options) => {
+			ran.push([model.id, session.agent.state.thinkingLevel]);
+			return mock.stream(model, context, options);
+		};
+		await session.setModelTemporary(modelRegistry.find("anthropic", "claude-sonnet-5-5")!, asked);
+		await enterPlanMode({
+			plan: "anthropic/claude-opus-5-6:high",
+			...(tier ? { default: "anthropic/claude-sonnet-5-5", slow: "anthropic/claude-opus-4-6" } : {}),
+		});
+		contextUsage(undefined);
+		vi.spyOn(mode, "handleCompactCommand").mockResolvedValue("ok");
+		pickOnTier(choice, tier);
+
+		await session.prompt("chillax, plan the change");
+		await approve();
+		await session.waitForIdle();
+		const execution = tier ? "claude-opus-4-6" : "claude-sonnet-5-5";
+		expect(ran).toEqual([
+			["claude-opus-5-6", ThinkingLevel.Low],
+			[execution, ThinkingLevel.Low],
+		]);
+
+		await session.prompt("the next task");
+		expect(ran.at(-1)).toEqual([execution, asked === AUTO_THINKING ? ThinkingLevel.Medium : asked]);
+	});
+
+	it.each(
+		(["keep", "compact", "execute"] as const).flatMap(choice =>
+			[undefined, "slow"].flatMap(tier =>
+				[undefined, "anthropic/claude-opus-5-6:max"].map(plan => ({ choice, tier, plan })),
+			),
+		),
+	)(
+		"caps an approved tier's own level by the planning turn's chillax ($choice, tier $tier, plan $plan)",
+		async row => {
+			const { choice, tier, plan } = row;
+			const mock = createMockModel({
+				responses: [{ content: ["planned"] }, { content: ["built"] }, { content: ["next"] }],
+			});
+			const ran: [string, string | undefined][] = [];
+			session.agent.streamFn = (model, context, options) => {
+				ran.push([model.id, session.agent.state.thinkingLevel]);
+				return mock.stream(model, context, options);
+			};
+			// Max differs from the default role's level, so even the untouched slider applies that role.
+			const asked = plan ? ThinkingLevel.Max : ThinkingLevel.High;
+			await session.setModelTemporary(modelRegistry.find("anthropic", "claude-sonnet-5-5")!, asked);
+			await enterPlanMode({
+				default: "anthropic/claude-sonnet-5-5:high",
+				slow: "anthropic/claude-opus-4-6:high",
+				...(plan ? { plan } : {}),
+			});
+			contextUsage(undefined);
+			vi.spyOn(mode, "handleCompactCommand").mockResolvedValue("ok");
+			vi.spyOn(mode, "handleClearCommand").mockImplementation(async () => {
+				await session.newSession();
+			});
+			const seen = pickOnTier(choice, tier);
+
+			await session.prompt("chillax, plan the change");
+			await approve();
+			await session.waitForIdle();
+			expect(seen.slider).toBeDefined();
+			const execution = tier ? "claude-opus-4-6" : "claude-sonnet-5-5";
+			expect(ran).toEqual([
+				[plan ? "claude-opus-5-6" : "claude-sonnet-5-5", ThinkingLevel.Low],
+				[execution, ThinkingLevel.Low],
+			]);
+
+			await session.prompt("the next task");
+			expect(ran.at(-1)).toEqual([execution, ThinkingLevel.High]);
+		},
+	);
+
+	it.each(["reports a failure", "throws"] as const)(
+		"keeps the plan model's level but not its request when the approval's compaction %s",
+		async (how: string) => {
+			session.setThinkingLevel(AUTO_THINKING);
+			await enterPlanMode({ default: SONNET, plan: `${OPUS}:low` });
+			contextUsage(undefined);
+			stubPrompt();
+			const compact = vi.spyOn(mode, "handleCompactCommand");
+			if (how === "throws") compact.mockRejectedValue(new Error("compaction broke"));
+			else compact.mockResolvedValue("failed");
+			pickOnTier("compact");
+
+			await approve();
+
+			expect(compact).toHaveBeenCalled();
+			expect([session.model?.id, session.configuredThinkingLevel()]).toEqual([OPUS_ID, ThinkingLevel.Low]);
+			await session.setModelTemporary(modelRegistry.find("anthropic", SONNET_ID)!);
+			expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
+		},
+	);
+
+	it.each(["before the queue flushes", "after the command returns"] as const)(
+		"keeps the effort asked for before planning when the pre-plan model lost its credentials (restored %s)",
+		async (when: string) => {
+			session.setThinkingLevel(ThinkingLevel.XHigh);
+			await enterPlanMode({ default: SONNET, plan: `${OPUS}:low` });
+			contextUsage(undefined);
+			stubPrompt();
+			const hasAuth = modelRegistry.hasConfiguredAuth.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "hasConfiguredAuth").mockImplementation(
+				model => model.id !== SONNET_ID && hasAuth(model),
+			);
+			vi.spyOn(mode, "handleCompactCommand").mockImplementation(async (_i, _m, beforeFlush) => {
+				if (when === "before the queue flushes") await beforeFlush?.("ok");
+				return "ok";
+			});
+			pickOnTier("compact");
+
+			await approve();
+
+			expect(mode.planModeEnabled).toBe(false);
+			expect([session.model?.id, session.configuredThinkingLevel()]).toEqual([OPUS_ID, ThinkingLevel.Low]);
+			await session.setModelTemporary(modelRegistry.find("anthropic", "claude-opus-5-6")!);
+			expect(session.configuredThinkingLevel()).toBe(ThinkingLevel.XHigh);
+		},
+	);
+
+	it.each(["keep", "compact"])(
+		"makes a picked tier's written level the request when its model runs the pre-plan level (%s)",
+		async choice => {
+			await session.setModelTemporary(modelRegistry.find("anthropic", "claude-sonnet-4-6")!, ThinkingLevel.High);
+			await enterPlanMode({
+				default: "anthropic/claude-opus-5-6",
+				slow: "anthropic/claude-sonnet-4-6:max",
+				plan: OPUS,
+			});
+			contextUsage(undefined);
+			stubPrompt();
+			vi.spyOn(mode, "handleCompactCommand").mockResolvedValue("ok");
+			pickOnTier(choice, "slow");
+
+			await approve();
+
+			expect([session.model?.id, session.configuredThinkingLevel()]).toEqual([
+				"claude-sonnet-4-6",
+				ThinkingLevel.High,
+			]);
+			await session.setModelTemporary(modelRegistry.find("anthropic", "claude-opus-5-6")!);
+			expect(session.configuredThinkingLevel()).toBe(ThinkingLevel.Max);
+		},
+	);
 
 	it("treats matching-model slider tier as explicit when its thinking differs from the pre-plan thinking", async () => {
 		// The default tier turns thinking off; the session entered plan mode at high. A model-only match would

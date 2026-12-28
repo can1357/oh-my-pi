@@ -23,6 +23,7 @@
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import type { TaskEffortCeiling } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { TodoPhase } from "../tools/details/todo";
@@ -376,6 +377,10 @@ export interface SessionViewState {
 	hasInterruptibleInput: boolean;
 	autoResolvedThinkingLevel: Effort | undefined;
 	configuredThinkingLevel: ConfiguredThinkingLevel | undefined;
+	requestedThinkingLevel: ConfiguredThinkingLevel;
+	thinkingLevelCeiling: TaskEffortCeiling | undefined;
+	userThinkingLevel: ConfiguredThinkingLevel | undefined;
+	chillaxCeiling: Effort | undefined;
 	availableEffortSelectors: ConfiguredThinkingLevel[];
 	serviceTierByFamily: ServiceTierByFamily;
 	fastModeActive: boolean;

@@ -462,6 +462,21 @@ describe("ModelHub", () => {
 			expect(assignment(onAssign)).toMatchObject({ model: GPT_55, role: "default", scope: "global" });
 		});
 
+		test.each([
+			{ name: "auto on unverified thinking", thinking: { ...GPT_55.thinking!, unverified: true }, level: "auto" },
+			{ name: "persistent on a model without it", thinking: GPT_55.thinking!, level: "persistent" },
+		])("a role's $level stays the current level and inherit clears it: $name", ({ thinking, level }) => {
+			const model: Model = { ...GPT_55, thinking };
+			const settings = { modelRoles: { default: `openai/gpt-5.5:${level}` } };
+			const { hub, onAssign } = createHub([model], { scoped: true, settings });
+			press(hub, UP, ENTER, "t", ENTER); // Confirming the level in use writes nothing.
+			expect(onAssign).not.toHaveBeenCalled();
+			press(hub, "t");
+			expect(footer(hub)).toContain(level);
+			press(hub, LEFT, ENTER);
+			expect(assignment(onAssign)).toMatchObject({ role: "default", thinking: ThinkingLevel.Inherit });
+		});
+
 		test("on a model preset, thinking-only edits keep the session's model and pick no scope", () => {
 			const settings = Settings.isolated({ modelRoleStorage: "project" });
 			settings.setModelRole("default", "openai/gpt-5.5");

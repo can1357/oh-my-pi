@@ -13,6 +13,7 @@ import type { Settings } from "../config/settings";
 import { CURRENT_SETUP_VERSION } from "../config/setup-version";
 import { presentFullscreen } from "../ui/apps/fullscreen";
 import { changedDefaultScene } from "../ui/setup/scenes/changed-default";
+import { formatRoleModelValue } from "../session/role-models";
 import { StartupSplash } from "../ui/setup/splash";
 import type { GlyphPreset, SetupHost, SetupScene, ThemeLook } from "../ui/setup/types";
 import { ALL_SCENES, SetupWizard, wizardFocus } from "../ui/setup/wizard";
@@ -154,7 +155,12 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 		selectModel: async (model, selector) => {
 			const projectScope = cfgModelRoleStorage.get(ctx.settings) === "project";
 			await ctx.session.setModel(model, "default", { selector, persist: !projectScope });
-			if (projectScope) ctx.settings.setProjectModelRole("default", selector);
+			if (projectScope) {
+				ctx.settings.setProjectModelRole(
+					"default",
+					formatRoleModelValue(ctx.settings, ctx.session.modelRegistry, "default", model, selector),
+				);
+			}
 			await ctx.settings.flush();
 		},
 		refreshProvider: async provider => {

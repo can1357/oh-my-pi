@@ -8,6 +8,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
@@ -28,6 +29,9 @@ import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { authService } from "../../src/thread/services/auth";
 import { identityThreadService } from "../../src/thread/services/identity";
+import { Effort } from "@oh-my-pi/pi-ai";
+import { taskEffortCeiling } from "../../src/task/settings";
+import { AUTO_THINKING } from "../../src/thinking/levels";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { cfgTasksTodoClearDelay } from "../../src/tools/settings";
 import { TODO_HUD_STATE_CUSTOM_TYPE } from "../../src/tools/todo";
@@ -333,6 +337,110 @@ describe("focused view of a worker-homed agent session", () => {
 		await waitFor(() => remote.state.thinkingLevel === next);
 		expect(view.events.some(event => event.type === "thinking_level_changed")).toBe(true);
 		expect(render()).not.toBe(before);
+	});
+
+	it.each([
+		["the requested effort", undefined, ThinkingLevel.Max],
+		[
+			"the effort the user named above a per-model cap",
+			{ "task.maxEffortByModel": { "opus-5-6": "xhigh" } },
+			ThinkingLevel.Max,
+		],
+	] as const)("previews %s for a model picked from the mirror", async (_label, limits, expected) => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {}, limits && taskEffortCeiling(Settings.isolated(limits)));
+		const remote = mirrorOf("W1");
+		await focusHarness().controller.focusAgent("W1");
+		const [opus, shorter] = ["claude-opus-5-6", "claude-sonnet-4-6"].map(id => getBundledModel("anthropic", id)!);
+
+		await remote.setModelTemporary(shorter!, ThinkingLevel.Max);
+		await waitFor(() => remote.configuredThinkingLevel() === ThinkingLevel.High);
+		expect(remote.thinkingLevelOn(shorter!)).toBe(ThinkingLevel.High);
+		expect(remote.thinkingLevelOn(opus!)).toBe(expected);
+
+		await remote.setModelTemporary(opus!);
+		await waitFor(() => remote.configuredThinkingLevel() === expected);
+	});
+
+	it("previews the effort chillax caps the running task at for a model picked from the mirror", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		await focusHarness().controller.focusAgent("W1");
+		const [opus, later] = ["claude-opus-5-6", "claude-sonnet-4-6"].map(id => getBundledModel("anthropic", id)!);
+		await remote.setModelTemporary(opus!, ThinkingLevel.Max);
+		await probe.prompt("W1", "chillax, wrap it up");
+		await waitFor(() => remote.configuredThinkingLevel() === ThinkingLevel.Low);
+
+		// A role's level: asked for from the next task on, capped in this one.
+		await remote.setModelTemporary(later!, ThinkingLevel.High, { requestedThinkingLevel: ThinkingLevel.High });
+		await waitFor(() => remote.requestedThinkingLevel() === ThinkingLevel.High);
+		expect(remote.thinkingLevelOn(opus!)).toBe(ThinkingLevel.Low);
+
+		await remote.setModelTemporary(opus!);
+		await waitFor(() => remote.model?.id === opus!.id);
+		expect(remote.configuredThinkingLevel()).toBe(ThinkingLevel.Low);
+	});
+
+	it("keeps the effort auto resolved to when auto is picked again from the mirror", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		await focusHarness().controller.focusAgent("W1");
+		await remote.setModelTemporary(getBundledModel("anthropic", "claude-opus-5-6")!, AUTO_THINKING);
+		// The keyword resolves auto to the model's top effort without a judge.
+		await probe.prompt("W1", "ultrathink about this");
+		await waitFor(() => remote.autoResolvedThinkingLevel() === ThinkingLevel.Max);
+
+		// The worker keeps the running turn's effort, so no patch would bring it back to the mirror.
+		remote.setThinkingLevel(AUTO_THINKING);
+		expect((await probe.report("W1")).configuredThinkingLevel).toBe(AUTO_THINKING);
+		expect(remote.isAutoThinking).toBe(true);
+		expect(remote.autoResolvedThinkingLevel()).toBe(ThinkingLevel.Max);
+		expect(remote.thinkingLevelOn(remote.model!)).toBe(ThinkingLevel.Max);
+
+		// A pick that ends chillax drops the lowered effort on both sides.
+		await probe.prompt("W1", "chillax, wrap it up");
+		await waitFor(() => remote.autoResolvedThinkingLevel() === ThinkingLevel.Low);
+		remote.setThinkingLevel(AUTO_THINKING);
+		expect(remote.autoResolvedThinkingLevel()).toBeUndefined();
+
+		// A switch that names auto starts the new model over, in the worker and in the mirror.
+		await probe.prompt("W1", "ultrathink about this");
+		await waitFor(() => remote.autoResolvedThinkingLevel() === ThinkingLevel.Max);
+		const next = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		await remote.setModelTemporary(next, AUTO_THINKING);
+		await waitFor(() => remote.model?.id === next.id);
+		expect(remote.isAutoThinking).toBe(true);
+		expect(remote.autoResolvedThinkingLevel()).toBeUndefined();
+		expect(remote.thinkingLevelOn(next)).toBe(AUTO_THINKING);
+	});
+
+	it("shows from the mirror what a capped subagent runs after the user picks a level above its cap", async () => {
+		const probe = await startWorker();
+		const cap = taskEffortCeiling(Settings.isolated({ "task.maxEffort": "low" }));
+		await probe.open("W1", await mainRegistry(), {}, cap);
+		const remote = mirrorOf("W1");
+		await focusHarness().controller.focusAgent("W1");
+		const other = getBundledModel("anthropic", "claude-opus-5-6")!;
+
+		expect(remote.thinkingLevelOn(other)).toBe(ThinkingLevel.Low);
+		remote.setThinkingLevel(ThinkingLevel.High);
+		expect(remote.thinkingLevelOn(other)).toBe(ThinkingLevel.High);
+		expect((await probe.report("W1")).configuredThinkingLevel).toBe(ThinkingLevel.High);
+		await remote.setModelTemporary(other);
+		await waitFor(() => remote.model?.id === other.id);
+		expect(remote.configuredThinkingLevel()).toBe(ThinkingLevel.High);
+
+		// The worker stays at the level it runs, so its patch would not take back one the model lacks.
+		remote.setThinkingLevel(ThinkingLevel.Medium);
+		await probe.report("W1");
+		await waitFor(() => remote.requestedThinkingLevel() === ThinkingLevel.Medium);
+		await Bun.sleep(50);
+		remote.setThinkingLevel(Effort.Persistent);
+		const { configuredThinkingLevel } = await probe.report("W1");
+		expect<string | undefined>(remote.configuredThinkingLevel()).toBe(configuredThinkingLevel);
+		expect(remote.requestedThinkingLevel()).toBe(ThinkingLevel.Medium);
 	});
 
 	it("mirrors the worker's live request trace without a focused view, and routes its restart home", async () => {

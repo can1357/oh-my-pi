@@ -124,6 +124,7 @@ import { truncateTail } from "../tools/streaming-output";
 import {
 	AUTO_THINKING,
 	assertModelFitsTaskEffortCeiling,
+	automaticThinkingLevel,
 	capEffortCeilingAtParent,
 	effortCeilingFor,
 	prewalkWouldBeNoop,
@@ -5861,6 +5862,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const {
 				model,
 				thinkingLevel: resolvedThinkingLevel,
+				requestedThinkingLevel: writtenThinkingLevel,
 				explicitThinkingLevel,
 				authFallbackUsed,
 				warning: modelResolutionWarning,
@@ -6018,6 +6020,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					: (effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel)));
 			const effectiveThinkingLevel =
 				selectedThinkingLevel === AUTO_THINKING ? selectedThinkingLevel : resolveSpawnLevel(selectedThinkingLevel);
+			// The pattern's or the agent definition's level as written, when it wins above: the clamps to the model and
+			// the ceiling only decide what this model runs, and a later model gets its own.
+			const writtenLevel = explicitThinkingLevel
+				? (writtenThinkingLevel ?? resolvedThinkingLevel)
+				: automaticThinkingLevel(model, thinkingLevel);
+			const requestedThinkingLevel =
+				effortLevel === undefined && parentThinking !== ThinkingLevel.Off ? writtenLevel : undefined;
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
 			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening
@@ -6140,7 +6149,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								telemetry: subagentTelemetry,
 							}),
 						));
-					if (armed) prewalk = { target, thinkingLevel: resolvedPrewalk.thinkingLevel };
+					if (armed) {
+						prewalk = {
+							target,
+							thinkingLevel: resolvedPrewalk.requestedThinkingLevel ?? resolvedPrewalk.thinkingLevel,
+						};
+					}
 				}
 			}
 
@@ -6201,6 +6215,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					modelPatternDefaultFallbackChain:
 						model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
 					thinkingLevel: effectiveThinkingLevel,
+					requestedThinkingLevel,
 					...(perCallModelGrants || allowedProvider !== undefined
 						? {
 								assertDispatchModel: createDispatchModelGuard({

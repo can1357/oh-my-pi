@@ -51,7 +51,12 @@ import type {
 	ModelRoleSelectionScope,
 	ScopedModelItem,
 } from "../../../modes/view-model/overlays/model-hub";
-import { AUTO_THINKING, canTurnThinkingOff, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
+import {
+	AUTO_THINKING,
+	canTurnThinkingOff,
+	getConfiguredThinkingLevelMetadata,
+	resolveThinkingLevelForModel,
+} from "../../../thinking/levels";
 import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { hubGeometry } from "../../styles/pickers/hub-frame";
@@ -108,7 +113,7 @@ export type StripState =
 			scope?: ModelRoleSelectionScope;
 			/** Land back on the Roles view when a scope or thinking strip closes. */
 			returnToRoles: boolean;
-			/** The thinking level already committed. */
+			/** The chip that stands for the level already committed; confirming it writes nothing. */
 			initialThinkingLevel?: ConfiguredThinkingLevel;
 	  }
 	| {
@@ -1111,26 +1116,53 @@ export class ModelHubState {
 		});
 	}
 
-	#roleForScope(role: string, scope: ModelRoleSelectionScope): ResolvedModelRoleValue {
-		const value = scope === "project" ? this.source.getProjectModelRole(role) : this.source.getGlobalModelRole(role);
-		const allModels = this.scoped
-			? scopedRolePool(
-					this.#scopedModels.map(entry => entry.model),
-					this.registry,
-				)
-			: this.registry.getAll("all");
-		const lookup: ModelRoleLookup = {
-			getModelRole: other =>
-				scope === "project"
-					? (this.source.getProjectModelRole(other) ?? this.source.getGlobalModelRole(other))
-					: this.source.getGlobalModelRole(other),
-		};
-		return this.source.resolveRoleValue(value, allModels, lookup);
+	/** The value of `role` stored in `scope`, or the one in effect without a scope. */
+	#storedRole(role: string, scope: ModelRoleSelectionScope | undefined): string | undefined {
+		if (scope === undefined) return this.source.getModelRole(role);
+		return scope === "project" ? this.source.getProjectModelRole(role) : this.source.getGlobalModelRole(role);
 	}
 
-	#thinkingLevelForScope(role: string, scope: ModelRoleSelectionScope): ConfiguredThinkingLevel {
-		const resolved = this.#roleForScope(role, scope);
-		return resolved.explicitThinkingLevel ? (resolved.thinkingLevel ?? ThinkingLevel.Inherit) : ThinkingLevel.Inherit;
+	/** `value`, by default that of `role` in `scope`, resolved among `models` as `scope` reads the roles it names. */
+	#roleForScope(
+		role: string,
+		scope: ModelRoleSelectionScope | undefined,
+		value = this.#storedRole(role, scope),
+		models = this.#scopedPool() ?? this.registry.getAll("all"),
+		catalog?: () => Model[],
+	): ResolvedModelRoleValue {
+		const { source } = this;
+		const lookup: ModelRoleLookup | undefined =
+			scope === undefined
+				? undefined
+				: {
+						getModelRole: other =>
+							scope === "project"
+								? (source.getProjectModelRole(other) ?? source.getGlobalModelRole(other))
+								: source.getGlobalModelRole(other),
+					};
+		return source.resolveRoleValue(value, models, lookup, catalog);
+	}
+
+	/** The models roles resolve among under a `--models` scope. */
+	#scopedPool(): Model[] | undefined {
+		if (!this.scoped) return undefined;
+		return scopedRolePool(
+			this.#scopedModels.map(entry => entry.model),
+			this.registry,
+		);
+	}
+
+	/**
+	 * The level `role` names, as written, also when its model is outside a `--models` scope or gone from the catalog.
+	 * A project without the role runs the global one, so its first assignment keeps that level.
+	 */
+	#writtenLevel(role: string, scope: ModelRoleSelectionScope | undefined): ConfiguredThinkingLevel {
+		const stored = this.source.modelRoleStorage === "project" ? scope : undefined;
+		const value =
+			this.#storedRole(role, stored) ?? (stored === "project" ? this.#storedRole(role, "global") : undefined);
+		const models = this.#scopedPool() ?? this.registry.getAvailable("all");
+		const resolved = this.#roleForScope(role, stored, value, models, () => this.registry.getAll("all"));
+		return resolved.writtenThinkingLevel ?? ThinkingLevel.Inherit;
 	}
 
 	/** Run `onSuccess` once a host write lands (a promise shows "Applying model…" meanwhile); `false` means refused. */
@@ -1156,7 +1188,10 @@ export class ModelHubState {
 		);
 	}
 
-	/** Assign `role → item` (keeping a still-supported thinking level), then offer its thinking levels. */
+	/**
+	 * Assign `role → item`, keeping the level the role names as written: `item` runs what it supports of it. Then offer
+	 * its thinking levels. Persistent effort ends on a model without it.
+	 */
 	#assignRole(item: ModelBrowserItem, role: string, returnToRoles: boolean, scope?: ModelRoleSelectionScope): void {
 		if (this.source.modelRoleStorage === "project" && scope === undefined) {
 			this.#strip = {
@@ -1172,13 +1207,9 @@ export class ModelHubState {
 			};
 			return;
 		}
-		const current = this.#roles[role];
-		let level: ConfiguredThinkingLevel = ThinkingLevel.Inherit;
-		if (this.source.modelRoleStorage === "project" && scope !== undefined)
-			level = this.#thinkingLevelForScope(role, scope);
-		else if (current && !current.autoSelected) level = current.thinkingLevel;
+		let level = this.#writtenLevel(role, scope);
 		const supported = this.thinkingOptionsFor(item.model);
-		if (!supported.includes(level)) level = ThinkingLevel.Inherit;
+		if (level === ThinkingLevel.Persistent && !supported.includes(level)) level = ThinkingLevel.Inherit;
 		this.#finishAssignment(this.callbacks.onAssign(item.model, role, level, item.selector, scope), () => {
 			this.#committed = { selector: item.selector, role, scope };
 			this.#sync();
@@ -1254,21 +1285,27 @@ export class ModelHubState {
 		committed?: ConfiguredThinkingLevel,
 	): void {
 		const options = this.thinkingOptionsFor(item.model);
-		const current =
-			committed ??
-			(this.source.modelRoleStorage === "project" && scope !== undefined
-				? this.#thinkingLevelForScope(role, scope)
-				: (this.#roles[role]?.thinkingLevel ?? ThinkingLevel.Inherit));
-		const at = options.indexOf(current);
+		const current = committed ?? this.#writtenLevel(role, scope);
+		// A written level the model cannot run has no chip: preselect the one it runs, so confirming keeps what is written.
+		const shown =
+			options.includes(current) || current === AUTO_THINKING
+				? current
+				: resolveThinkingLevelForModel(item.model, current);
+		let index = shown === undefined ? -1 : options.indexOf(shown);
+		if (index < 0) {
+			// It runs none of the chips either: offer the written level itself, so `inherit` stays a change that clears it.
+			index = 1;
+			options.splice(index, 0, current);
+		}
 		this.#strip = {
 			kind: "thinking",
 			item,
 			role,
 			scope,
 			chips: thinkingChips(options),
-			index: at >= 0 ? at : 0,
+			index,
 			returnToRoles,
-			initialThinkingLevel: current,
+			initialThinkingLevel: options[index],
 		};
 	}
 
@@ -1413,6 +1450,7 @@ export class ModelHubState {
 						chip.thinkingLevel,
 						strip.item.selector,
 						strip.scope,
+						true,
 					);
 					this.#closeStrip();
 					this.#finishAssignment(result, () => this.#sync());

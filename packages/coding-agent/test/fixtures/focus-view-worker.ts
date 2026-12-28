@@ -23,6 +23,7 @@ import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import { isThreadId, setCurrentThreadId } from "../../src/thread/identity";
 import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "../../src/thread/protocol";
+import type { ThinkingLevelCeiling } from "../../src/thinking/levels";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
@@ -42,7 +43,12 @@ export interface FocusSessionReport {
 /** Operations the test drives on the worker. */
 export interface FocusProbe {
 	/** Build, register, and return the key of a session homed here, over main's `registry`. */
-	open(id: string, registry: ModelRegistry, settings: Record<string, unknown>): Promise<string>;
+	open(
+		id: string,
+		registry: ModelRegistry,
+		settings: Record<string, unknown>,
+		thinkingLevelCeiling?: ThinkingLevelCeiling,
+	): Promise<string>;
 	/** Prompt the session on its home thread; resolves when the run settles. */
 	prompt(id: string, text: string): Promise<void>;
 	/** Release the reply's remaining deltas. */
@@ -142,7 +148,7 @@ function textOf(content: unknown): string {
 }
 
 const probe: FocusProbe = {
-	open: async (id, registry, overrides) => {
+	open: async (id, registry, overrides, thinkingLevelCeiling) => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("bundled model missing");
 		const agent = new Agent({
@@ -157,6 +163,7 @@ const probe: FocusProbe = {
 			sessionManager,
 			settings: Settings.isolated(overrides),
 			modelRegistry: registry,
+			thinkingLevelCeiling,
 			extensionRunner: new ExtensionRunner([], new ExtensionRuntime(), process.cwd(), sessionManager, registry),
 			agentId: id,
 		});

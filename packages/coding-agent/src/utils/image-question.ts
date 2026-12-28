@@ -15,10 +15,10 @@ import { extractTextContent } from "../commit/utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import {
 	expandRoleAlias,
-	extractExplicitThinkingSelector,
 	getModelMatchPreferences,
 	resolveModelFromString,
 	resolveRoleChain,
+	resolveModelRoleValue,
 } from "../config/model-resolver";
 import imageQuestionSystemPromptTemplate from "../prompts/tools/image-question-system.md" with { type: "text" };
 import { journalCompletion } from "../session/model-usage-journal";
@@ -118,9 +118,9 @@ export function resolveMediaModel(session: ToolSession, kind: MediaRequestKind):
 		const active = session.getActiveModel?.();
 		if (active && accepts(active)) return { model: active, selectedPattern: activeModelPattern };
 		for (const role of ["vision", "default"]) {
-			const declared = resolveRoleChain(role, session.settings, availableModels).find(
-				candidate => candidate.explicit && accepts(candidate.model),
-			);
+			const declared = resolveRoleChain(role, session.settings, availableModels, () =>
+				modelRegistry.getAll("all"),
+			).find(candidate => candidate.explicit && accepts(candidate.model));
 			if (!declared) continue;
 			const { model, thinkingLevel } = declared;
 			return {
@@ -258,13 +258,12 @@ export async function completeMediaRequest(
 		return `${label} timed out after ${seconds}s. Increase images.questionTimeoutMs (currently ${timeoutMs}ms; 0 disables) or check the ${model.provider} provider.`;
 	};
 
+	const { modelRegistry } = session;
 	const configuredThinking = concreteThinkingLevel(
-		extractExplicitThinkingSelector(selectedPattern, session.settings, {
-			isLiteralModelId: (provider, id) =>
-				provider !== undefined
-					? model.provider === provider && model.id === id
-					: model.id.toLowerCase() === id.toLowerCase(),
-		}),
+		resolveModelRoleValue(selectedPattern, [model], {
+			settings: session.settings,
+			catalog: modelRegistry && (() => modelRegistry.getAll("all")),
+		}).writtenThinkingLevel,
 	);
 	const reasoning = toReasoningEffort(resolveThinkingLevelForModel(model, configuredThinking));
 

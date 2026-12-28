@@ -352,7 +352,14 @@ function resolvePresetDefault(
 	candidates: Model[],
 	settings: Settings,
 	preview: Settings,
-): { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined } | string {
+):
+	| {
+			model: Model;
+			thinkingLevel: ConfiguredThinkingLevel | undefined;
+			/** The selector's level as written, when `model` cannot run it. */
+			requestedThinkingLevel?: ConfiguredThinkingLevel;
+	  }
+	| string {
 	const options = { settings, roleLookup: preview };
 	const fallbackLevel = parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(preview));
 	const roleValue = preview.getModelRole("default");
@@ -369,6 +376,7 @@ function resolvePresetDefault(
 	}
 	return {
 		model: resolved.model,
+		requestedThinkingLevel: resolved.requestedThinkingLevel,
 		thinkingLevel: resolved.explicitThinkingLevel
 			? resolved.thinkingLevel
 			: automaticThinkingLevel(resolved.model, fallbackLevel),
@@ -428,7 +436,9 @@ async function applyModelPresetLocked(
 	// setModel re-applies the model's default or keeps the current level; the preset decides instead.
 	// `:inherit` means "no explicit level": leave what setModel applied rather than clearing the session level.
 	if (live.thinkingLevel !== undefined && live.thinkingLevel !== ThinkingLevel.Inherit) {
-		session.setThinkingLevel(live.thinkingLevel);
+		const level = live.requestedThinkingLevel ?? live.thinkingLevel;
+		// The preset's level, not a pick: `chillax` keeps capping the running task.
+		session.setThinkingLevel(level, false, level);
 	}
 	return { kind: "switched", model: live.model, thinkingLevel: live.thinkingLevel };
 }

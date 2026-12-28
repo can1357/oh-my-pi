@@ -7,6 +7,8 @@
  */
 import { afterEach, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -22,6 +24,7 @@ import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10"
 
 const workspace = useMockWorkspace("omp-parent-effort-cap-", "test/parent-effort-cap", { headless: true });
 const lowToHigh = { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] } as const;
+const lowToMedium = { mode: "effort", efforts: [Effort.Low, Effort.Medium] } as const;
 const highAndMax = { mode: "effort", efforts: [Effort.High, Effort.Max] } as const;
 const aliasedLowHighMax = {
 	mode: "effort",
@@ -38,11 +41,33 @@ interface Spawn {
 	parent: ThinkingLevel;
 	/** The child's selector from its agent definition (`auto` for the bundled `task` agent). */
 	level?: typeof AUTO_THINKING | Effort;
+	/** The configured `defaultThinkingLevel`. */
+	defaultLevel?: Effort;
 	thinking?: typeof lowToHigh | typeof highAndMax | typeof aliasedLowHighMax;
+	/** What `mock/mock-alt` supports. */
+	altThinking?: typeof lowToHigh | typeof lowToMedium;
+	/** Model roles besides `default`. */
+	roles?: Record<string, string>;
+	/** The model selector the spawn names. */
+	selector?: string;
 }
 
-/** Spawns a kept-alive `task` subagent on `mock/mock-model` under a parent at `parent`. */
-async function spawn(id: string, { parent, level, thinking = lowToHigh }: Spawn) {
+/**
+ * Spawns a kept-alive `task` subagent on `mock/mock-model` under a parent at `parent`. `mock/mock-alt`, which
+ * thinks from low to high by default, is there to switch to.
+ */
+async function spawn(
+	id: string,
+	{
+		parent,
+		level,
+		defaultLevel,
+		thinking = lowToHigh,
+		altThinking = lowToHigh,
+		roles,
+		selector = "mock/mock-model",
+	}: Spawn,
+) {
 	const cwd = workspace.join("home", "work");
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
@@ -51,16 +76,23 @@ async function spawn(id: string, { parent, level, thinking = lowToHigh }: Spawn)
 	const model = Object.assign(createMockModel({ id: "mock-model", reasoning: true, handler: { content: ["done"] } }), {
 		thinking,
 	});
+	const alt = Object.assign(createMockModel({ id: "mock-alt", reasoning: true, handler: { content: ["done"] } }), {
+		thinking: altThinking,
+	});
 	const find = modelRegistry.find.bind(modelRegistry);
-	vi.spyOn(modelRegistry, "find").mockImplementation((provider, modelId) =>
-		provider === model.provider && modelId === model.id ? model : find(provider, modelId),
+	vi.spyOn(modelRegistry, "find").mockImplementation(
+		(provider, modelId) =>
+			[model, alt].find(mock => mock.provider === provider && mock.id === modelId) ?? find(provider, modelId),
 	);
 	const hasProvider = modelRegistry.hasProvider.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "hasProvider").mockImplementation(p => p === model.provider || hasProvider(p));
 	const available = modelRegistry.getAvailable.bind(modelRegistry);
-	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [model, ...available(kind)]);
+	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [model, alt, ...available(kind)]);
 	vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockResolvedValue(undefined);
-	const settings = quietWorkerSettings({ modelRoles: { default: "mock/mock-model" } });
+	const settings = quietWorkerSettings({
+		modelRoles: { default: "mock/mock-model", ...roles },
+		...(defaultLevel && { defaultThinkingLevel: defaultLevel }),
+	});
 	const result = await runSubprocess({
 		cwd,
 		artifactsDir: workspace.join("artifacts"),
@@ -68,7 +100,7 @@ async function spawn(id: string, { parent, level, thinking = lowToHigh }: Spawn)
 		task: "report done",
 		index: 0,
 		id,
-		modelOverride: "mock/mock-model",
+		modelOverride: selector,
 		...(level !== undefined ? { thinkingLevel: level } : {}),
 		parentThinkingLevel: parent,
 		authStorage,
@@ -83,12 +115,24 @@ async function spawn(id: string, { parent, level, thinking = lowToHigh }: Spawn)
 	if (!ref?.session) throw new Error("Expected a kept-alive subagent");
 	return {
 		model,
+		alt,
 		live: localSession(ref.session),
-		/** Parks `id` and revives it as a restarted process does: from its stored session. */
-		async reviveFromStoredSession(): Promise<AgentSession> {
+		/** Parks `id` and revives it in the same process. */
+		async reviveInMemory(): Promise<AgentSession> {
+			await AgentLifecycleManager.global().park(id);
+			return localSession(await AgentLifecycleManager.global().ensureLive(id));
+		},
+		/** Parks `id` and revives it as a restarted process does: from its stored session, `rewrite` applied to it. */
+		async reviveFromStoredSession(rewrite?: (entry: Record<string, unknown>) => void): Promise<AgentSession> {
 			await AgentLifecycleManager.global().park(id);
 			const parked = AgentRegistry.global().get(id);
 			if (parked?.status !== "parked") throw new Error(`Expected ${id} parked, got ${parked?.status}`);
+			if (rewrite) {
+				if (!parked.sessionFile) throw new Error(`Expected ${id} to have a session file`);
+				const entries = Bun.JSONL.parse(await Bun.file(parked.sessionFile).text()) as Record<string, unknown>[];
+				for (const entry of entries) rewrite(entry);
+				await Bun.write(parked.sessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+			}
 			const owner = {
 				sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "live" },
 				effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
@@ -130,6 +174,18 @@ it("keeps the parent's cap after a revive from the stored session", async () => 
 	expect(applied.effort).toBe(Effort.Low);
 }, 30_000);
 
+it("does not take the default level a revive falls back to for the user's own above the cap", async () => {
+	const run = await spawn("Unpicked", { parent: ThinkingLevel.Low, level: AUTO_THINKING, defaultLevel: Effort.High });
+	const revived = await run.reviveFromStoredSession();
+	const saved = revived.sessionManager.getBranch().filter(entry => entry.type === "thinking_level_change");
+	expect(saved).toEqual([]);
+	expect(revived.requestedThinkingLevel()).toBe(Effort.High);
+
+	expect(revived.thinkingLevelOn(getBundledModel("anthropic", "claude-opus-5-6")!)).toBe(Effort.Low);
+	revived.setThinkingLevel(ThinkingLevel.High);
+	expect(revived.thinkingLevelOn(getBundledModel("anthropic", "claude-opus-5-6")!)).toBe(Effort.High);
+}, 30_000);
+
 it("keeps a user's effort override above the cap across a revive while still capping agent changes", async () => {
 	const run = await spawn("UserRaised", { parent: ThinkingLevel.Low, level: AUTO_THINKING });
 	expect(run.live.thinkingLevel).toBe(Effort.Low);
@@ -139,9 +195,138 @@ it("keeps a user's effort override above the cap across a revive while still cap
 	const revived = await run.reviveFromStoredSession();
 	expect(revived.configuredThinkingLevel()).toBe(Effort.High);
 	expect(revived.thinkingLevel).toBe(Effort.High);
+	// The pick also still holds for the model they switch to next.
+	expect(revived.thinkingLevelOn(getBundledModel("anthropic", "claude-opus-5-6")!)).toBe(Effort.High);
 	// The parent cap still bounds later agent-originated changes after the revive.
 	const applied = await revived.applyAgentModelChange({ effort: ThinkingLevel.High });
 	expect(applied.effort).toBe(Effort.Low);
+}, 30_000);
+
+it.each(["reviveInMemory", "reviveFromStoredSession"] as const)(
+	"keeps the cap on a level written above it after the child moved to another model (%s)",
+	async revive => {
+		const run = await spawn("Moved", { parent: ThinkingLevel.Low, selector: "mock/mock-model:high" });
+		// What an `agent://Moved/model` write calls on the child; the level stays, so only the model is recorded.
+		await run.live.applyAgentModelChange({ kind: "task", patterns: ["mock/mock-alt"] });
+		expect(run.live.thinkingLevel).toBe(Effort.Low);
+
+		const revived = await run[revive]();
+
+		expect(revived.model?.id).toBe("mock-alt");
+		expect(revived.thinkingLevel).toBe(Effort.Low);
+		// The written level stays the request, but the user never picked it: their next switch is capped too.
+		expect(revived.requestedThinkingLevel()).toBe(Effort.High);
+		expect(revived.thinkingLevelOn(run.model)).toBe(Effort.Low);
+	},
+	30_000,
+);
+
+it("keeps the user's pick above the cap across a revive on the model they switched to", async () => {
+	const run = await spawn("PickedThenMoved", { parent: ThinkingLevel.Low, selector: "mock/mock-model:medium" });
+	run.live.setThinkingLevel(ThinkingLevel.High);
+	await run.live.setModelTemporary(run.alt);
+
+	const revived = await run.reviveFromStoredSession();
+
+	expect(revived.model?.id).toBe("mock-alt");
+	expect(revived.thinkingLevel).toBe(Effort.High);
+}, 30_000);
+
+it("keeps the cap on an agent's model change after a user's pick across a revive", async () => {
+	const run = await spawn("PickedThenRerouted", { parent: ThinkingLevel.Low, selector: "mock/mock-model:medium" });
+	run.live.setThinkingLevel(ThinkingLevel.High);
+	await run.live.applyAgentModelChange({ kind: "task", patterns: ["mock/mock-alt"] });
+	await run.live.applyAgentModelChange({ kind: "task", patterns: ["mock/mock-model"] });
+	expect(run.live.thinkingLevel).toBe(Effort.Low);
+
+	const revived = await run.reviveFromStoredSession();
+
+	expect(revived.model?.id).toBe("mock-model");
+	expect(revived.thinkingLevel).toBe(Effort.Low);
+	// The pick still holds for the user's own next switch.
+	expect(revived.thinkingLevelOn(run.alt)).toBe(Effort.High);
+}, 30_000);
+
+it("does not take the floor of the child's model for the user's own level after a revive", async () => {
+	const run = await spawn("FlooredThenRevived", {
+		parent: ThinkingLevel.Low,
+		selector: "mock/mock-model:high",
+		thinking: highAndMax,
+	});
+	const revived = await run.reviveFromStoredSession();
+	expect(revived.thinkingLevel).toBe(Effort.High);
+
+	await revived.setModelTemporary(run.alt);
+
+	expect(revived.thinkingLevel).toBe(Effort.Low);
+}, 30_000);
+
+const raisingMoves = [
+	// What `/switch @slow` calls: a role's level comes with a request of its own.
+	[
+		"a role switch",
+		(session: AgentSession, model: Model) =>
+			session.setModelTemporary(model, ThinkingLevel.High, { requestedThinkingLevel: ThinkingLevel.High }),
+	],
+	["a role cycle", (session: AgentSession) => session.cycleRoleModels(["default", "slow"])],
+	["a typed level", (session: AgentSession, model: Model) => session.setModelTemporary(model, ThinkingLevel.High)],
+	["an effort pick", async (session: AgentSession) => session.setThinkingLevel(ThinkingLevel.High)],
+] as const;
+
+it.each(raisingMoves)(
+	"keeps the level the user set by %s across a revive on a model with fewer levels",
+	async (_name, raise) => {
+		const run = await spawn("RaisedThenShortened", {
+			parent: ThinkingLevel.Low,
+			altThinking: lowToMedium,
+			roles: { slow: "mock/mock-model:high" },
+		});
+		await raise(run.live, run.model);
+		expect(run.live.thinkingLevel).toBe(Effort.High);
+		await run.live.setModelTemporary(run.alt);
+		expect(run.live.thinkingLevel).toBe(Effort.Medium);
+		expect(run.live.userThinkingLevel).toBe(Effort.High);
+		expect(run.live.thinkingLevelOn(run.model)).toBe(Effort.High);
+
+		const revived = await run.reviveFromStoredSession();
+
+		expect(revived.thinkingLevel).toBe(Effort.Medium);
+		expect(revived.userThinkingLevel).toBe(Effort.High);
+		await revived.setModelTemporary(run.model);
+		expect(revived.thinkingLevel).toBe(Effort.High);
+	},
+	30_000,
+);
+
+it("keeps a role's level as the user's across a revive when the child already ran at it", async () => {
+	const run = await spawn("RoleAtFloor", {
+		parent: ThinkingLevel.Low,
+		selector: "mock/mock-model:high",
+		thinking: highAndMax,
+	});
+	expect(run.live.thinkingLevel).toBe(Effort.High);
+	expect(run.live.userThinkingLevel).toBeUndefined();
+	await run.live.setModelTemporary(run.model, ThinkingLevel.High, { requestedThinkingLevel: ThinkingLevel.High });
+	expect(run.live.thinkingLevelOn(run.alt)).toBe(Effort.High);
+
+	const revived = await run.reviveFromStoredSession();
+
+	expect(revived.thinkingLevelOn(run.alt)).toBe(Effort.High);
+}, 30_000);
+
+it("infers the user's level from a transcript that does not carry it", async () => {
+	const run = await spawn("OlderTranscript", {
+		parent: ThinkingLevel.Low,
+		altThinking: lowToMedium,
+	});
+	await run.live.setModelTemporary(run.model, ThinkingLevel.High, { requestedThinkingLevel: ThinkingLevel.High });
+	await run.live.setModelTemporary(run.alt);
+
+	const revived = await run.reviveFromStoredSession(entry => delete entry.userThinkingLevel);
+
+	expect(revived.thinkingLevel).toBe(Effort.Medium);
+	expect(revived.requestedThinkingLevel()).toBe(Effort.High);
+	expect(revived.userThinkingLevel).toBe(Effort.Medium);
 }, 30_000);
 
 it("spawns the child with thinking off under a parent thinking off", async () => {

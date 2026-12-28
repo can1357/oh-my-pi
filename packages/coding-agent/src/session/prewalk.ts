@@ -6,7 +6,7 @@ import {
 	ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
 import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { Effort, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getUpstreamPin, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AutoPrewalkDecision } from "../auto-prewalk/classifier";
@@ -23,7 +23,7 @@ import prewalkChecklistPrompt from "../prompts/system/prewalk-checklist.md" with
 import prewalkContinuePrompt from "../prompts/system/prewalk-continue.md" with { type: "text" };
 import prewalkPlanPrompt from "../prompts/system/prewalk-plan.md" with { type: "text" };
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
-import { prewalkWouldBeNoop } from "../thinking/levels";
+import { AUTO_THINKING, carriedThinkingLevel, loweredThinkingLevel, prewalkWouldBeNoop } from "../thinking/levels";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { shortenEmbeddedPaths, shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import type { PlanProposalHandler } from "../tools/resolve";
@@ -94,8 +94,16 @@ export interface PrewalkCoordinatorHost extends PlanToolHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	model(): Model | undefined;
-	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
-	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
+	/** The selected level, `auto` included, without what `chillax` lowers for the running task only. */
+	selectedThinkingLevel(): ConfiguredThinkingLevel | undefined;
+	/** What a later model switch without a level starts from. */
+	requestedThinkingLevel(): ConfiguredThinkingLevel;
+	restoreThinkingLevel(
+		level: ConfiguredThinkingLevel | undefined,
+		requested: ConfiguredThinkingLevel | undefined,
+	): void;
+	/** A new task starts, or the user named a level: `chillax` no longer caps what runs. */
+	endChillax(): void;
 	resolveDefaultPrewalk(): Prewalk | undefined;
 	/** Resolves `selector` (default `prewalk.autoTarget`); warns and returns undefined when it cannot be used. */
 	resolveAutoPrewalkTarget(selector?: string): Prewalk | undefined;
@@ -110,14 +118,9 @@ export interface PrewalkCoordinatorHost extends PlanToolHost {
 		timeoutMs?: number,
 	): Promise<AutoPrewalkDecision | undefined>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
-	setModelTemporary(
-		model: Model,
-		thinkingLevel?: ConfiguredThinkingLevel,
-		isCurrent?: () => boolean,
-		metadataResolved?: boolean,
-	): Promise<boolean>;
+	setModelTemporary(selection: Prewalk, isCurrent?: () => boolean, metadataResolved?: boolean): Promise<boolean>;
 	/** An automatic effort change: recorded and published, without taking ownership like a user selection. */
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
+	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, requested?: ConfiguredThinkingLevel): void;
 	/** Re-resolves settings-gated built-ins, so `todo` follows {@link PrewalkCoordinator.ownsTodo}. */
 	reconcileBuiltinTools(): Promise<void>;
 	getActiveToolNames(): string[];
@@ -142,7 +145,7 @@ interface PrewalkHandoff {
 	/** Armed by `prewalk.auto`: the handoff belongs to one task, so the next task returns to `restoreTo`. */
 	auto: boolean;
 	/** Where the return goes: the handoff's source, or where the task started before `escalate` moved it. */
-	restoreTo: { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined };
+	restoreTo: Prewalk;
 	/** Set once `escalate` moved this task to its planner: the task and decision, kept for a retried preparation. */
 	escalation?: { task: AgentMessage; decision: AutoPrewalkDecision };
 }
@@ -162,6 +165,11 @@ export class PrewalkCoordinator {
 	#planYoloPreviousNonMCPPresentation: PlanToolSnapshot | undefined;
 	#planYoloArmed = false;
 	#handoff: PrewalkHandoff | undefined;
+	/**
+	 * The effort asked for before a handoff, kept across further ones until the session returns or the user chooses:
+	 * where `/prewalk restart` or `escalate` onto a planning model without a level starts.
+	 */
+	#requestBeforeHandoff: ConfiguredThinkingLevel | undefined;
 	#selectionEpoch = 0;
 	/** The arm whose switch is in flight; `disarm()` clears it to cancel that switch and report it itself. */
 	#switching: Prewalk | undefined;
@@ -224,7 +232,7 @@ export class PrewalkCoordinator {
 	#isNoop(prewalk: Prewalk): boolean {
 		return prewalkWouldBeNoop(
 			this.#host.model(),
-			this.#host.configuredThinkingLevel(),
+			this.#host.selectedThinkingLevel(),
 			prewalk.target,
 			prewalk.thinkingLevel,
 		);
@@ -245,11 +253,46 @@ export class PrewalkCoordinator {
 	 */
 	releaseHandoff(): void {
 		this.#selectionEpoch++;
-		if (this.#autoArm && this.#autoArm === this.#prewalk) {
-			this.#scrubPlanNudge(undefined, true);
-			this.#clearPrewalkState();
-		}
+		this.#dropAutoArm();
 		this.#handoff = undefined;
+		this.#requestBeforeHandoff = undefined;
+	}
+
+	/** Whether an automatic move owns the running task: the next one returns to where this one started. */
+	get taskMoved(): boolean {
+		return this.#handoff?.auto === true || (this.#switching !== undefined && this.#switching === this.#autoArm);
+	}
+
+	/**
+	 * `chillax` is about to lower the session's pinned effort to `effort` for good: the one asked for before a manual
+	 * handoff drops with it, and the handoff's target still counts as such at the lowered level.
+	 */
+	lowerRequestBeforeHandoff(effort: Effort): void {
+		const request = this.#requestBeforeHandoff;
+		if (request !== undefined) {
+			this.#requestBeforeHandoff =
+				request === ThinkingLevel.Inherit ? effort : loweredThinkingLevel(request, effort);
+		}
+		const handoff = this.#handoff;
+		if (!handoff) return;
+		// The target's model at another effort (a resumed transcript's) is not the handoff's. Another model may be a
+		// retry fallback, whose return to the target carries the lowered effort over.
+		if (routedModelsAreEqual(this.#host.model(), handoff.target) && !this.#onHandoffTarget(handoff)) return;
+		const level = handoff.targetThinkingLevel;
+		handoff.targetThinkingLevel = level === AUTO_THINKING ? effort : loweredThinkingLevel(level, effort);
+	}
+
+	/** The session resumed another transcript: its own requested effort holds, and the task left behind arms nothing. */
+	leaveTranscript(): void {
+		this.#dropAutoArm();
+		this.#requestBeforeHandoff = undefined;
+	}
+
+	/** Drops an arm `prewalk.auto` made for a task that is over or no longer owns the model. */
+	#dropAutoArm(): void {
+		if (!this.#autoArm || this.#autoArm !== this.#prewalk) return;
+		this.#scrubPlanNudge(undefined, true);
+		this.#clearPrewalkState();
 	}
 
 	/** Retire the outgoing cycle and prepare a configured prewalk for a fresh main session. */
@@ -257,6 +300,7 @@ export class PrewalkCoordinator {
 		const handoff = this.#handoff;
 		this.#autoSuppressed = false;
 		this.#warned.clear();
+		this.#host.endChillax();
 		const restoreSource = handoff !== undefined && (enabled || handoff.auto) && this.#onHandoffTarget(handoff);
 		this.#scrubPlanNudge(undefined, true);
 		this.#clearPrewalkState();
@@ -278,25 +322,28 @@ export class PrewalkCoordinator {
 	#onHandoffTarget(handoff: PrewalkHandoff): boolean {
 		return (
 			routedModelsAreEqual(this.#host.model(), handoff.target) &&
-			this.#host.configuredThinkingLevel() === handoff.targetThinkingLevel
+			this.#host.selectedThinkingLevel() === handoff.targetThinkingLevel
 		);
 	}
 
 	async #restoreSource(handoff: PrewalkHandoff): Promise<void> {
-		const { model, thinkingLevel } = handoff.restoreTo;
+		const { target: model, thinkingLevel, requestedThinkingLevel } = handoff.restoreTo;
 		if (cfgOffline.get(this.#host.settings) && model.provider !== this.#host.model()?.provider) return;
 		const epoch = this.#selectionEpoch;
 		try {
 			// A selection made while the planning model loads owns the session; do not override it.
 			const restored = await this.#switch(
-				model,
-				thinkingLevel,
+				handoff.restoreTo,
 				() => this.#selectionEpoch === epoch,
 				handoff.escalation !== undefined,
 			);
 			// Temporary selection treats undefined as "keep/default"; restoration must preserve
 			// the original selector, including auto or an explicitly inherited effort.
-			if (restored) this.#host.restoreThinkingLevel(thinkingLevel);
+			if (restored) {
+				this.#host.restoreThinkingLevel(thinkingLevel, requestedThinkingLevel);
+				// A return to an earlier handoff's target leaves the effort asked for before that handoff to a restart.
+				if (requestedThinkingLevel === this.#requestBeforeHandoff) this.#requestBeforeHandoff = undefined;
+			}
 		} catch (error) {
 			this.#host.emitNotice(
 				"warning",
@@ -326,14 +373,15 @@ export class PrewalkCoordinator {
 	async beginAutoTask(task: AgentMessage): Promise<void> {
 		const handoff = this.#handoff;
 		if (handoff?.escalation?.task === task) return;
+		this.#host.endChillax();
 		this.#continuePending = false;
 		this.#continueNudgesSent = 0;
-		if (this.#autoArm && this.#autoArm === this.#prewalk) {
-			this.#scrubPlanNudge(undefined, true);
-			this.#clearPrewalkState();
-		}
+		this.#dropAutoArm();
 		if (!handoff?.auto) return;
+		// Until the return lands, the effort asked for before the handoff is still what a restart starts from.
+		const request = this.#requestBeforeHandoff;
 		this.releaseHandoff();
+		this.#requestBeforeHandoff = request;
 		if (this.#onHandoffTarget(handoff)) await this.#restoreSource(handoff);
 	}
 
@@ -358,13 +406,27 @@ export class PrewalkCoordinator {
 			const resolved = this.#host.resolveAutoPrewalkPlanner();
 			if (typeof resolved === "string") {
 				this.#warnOnce(`Auto-prewalk: ${resolved}; staying on the active model.`);
-			} else if (!this.#isNoop(resolved)) {
+			} else if (!this.#isNoop(this.#withRequestBeforeHandoff(resolved))) {
 				planner = resolved;
 			}
 		}
 		// Without a planner to move to, the judge runs alongside setup on its usual budget, as under `on`.
 		if (!planner) return { decision: this.#judge(request, signal) };
 		return { decision: Promise.resolve(await this.#escalate(request, signal, task, isCurrent, planner)) };
+	}
+
+	/**
+	 * After an earlier handoff, a planner without a level starts from the effort asked for before it, even when the
+	 * handoff stayed on the planner's model.
+	 */
+	#withRequestBeforeHandoff(planner: Prewalk): Prewalk {
+		const request = this.#requestBeforeHandoff;
+		if (planner.thinkingLevel !== undefined || request === undefined) return planner;
+		const { target } = planner;
+		// `inherit` spells an unset effort: `undefined` would keep the handoff's.
+		const thinkingLevel =
+			carriedThinkingLevel(target, request, target.thinking?.defaultLevel) ?? ThinkingLevel.Inherit;
+		return { target, thinkingLevel };
 	}
 
 	/**
@@ -382,11 +444,15 @@ export class PrewalkCoordinator {
 		const baseline = this.#host.model();
 		// An unset effort (the provider default) is spelled `inherit` in the return target: as a prewalk target,
 		// `undefined` means "keep the current effort", which would leave `@initial` on the planner's effort.
-		const baselineThinkingLevel = this.#host.configuredThinkingLevel() ?? ThinkingLevel.Inherit;
+		const restoreTo: Prewalk | undefined = baseline && {
+			target: baseline,
+			thinkingLevel: this.#host.selectedThinkingLevel() ?? ThinkingLevel.Inherit,
+			requestedThinkingLevel: this.#host.requestedThinkingLevel(),
+		};
 		const epoch = this.#selectionEpoch;
 		const prepared = this.#host.prepareAutoPrewalkPlanner(planner.target);
 		const decision = await this.#judge(request, signal, cfgPrewalkEscalateTimeoutMs.get(this.#host.settings));
-		if (!baseline || !decision?.arm) return decision;
+		if (!restoreTo || !decision?.arm) return decision;
 		const model = await prepared;
 		if (typeof model === "string") {
 			this.#warnOnce(`Auto-prewalk: ${model}; staying on the active model.`);
@@ -397,8 +463,9 @@ export class PrewalkCoordinator {
 		// an abort or a retried preparation still returns to the baseline.
 		if (!isCurrent() || this.#selectionEpoch !== epoch) return decision;
 		let moved = false;
+		const selection = this.#withRequestBeforeHandoff({ ...planner, target: model });
 		try {
-			moved = await this.#switch(model, planner.thinkingLevel, () => this.#selectionEpoch === epoch, true, true);
+			moved = await this.#switch(selection, () => this.#selectionEpoch === epoch, true, true);
 		} catch (error) {
 			const reason = error instanceof Error ? error.message : String(error);
 			this.#warnOnce(
@@ -406,11 +473,12 @@ export class PrewalkCoordinator {
 			);
 		}
 		if (moved) {
+			this.#requestBeforeHandoff ??= restoreTo.requestedThinkingLevel;
 			this.#handoff = {
 				target: model,
-				targetThinkingLevel: this.#host.configuredThinkingLevel(),
+				targetThinkingLevel: this.#host.selectedThinkingLevel(),
 				auto: true,
-				restoreTo: { model: baseline, thinkingLevel: baselineThinkingLevel },
+				restoreTo,
 				escalation: { task, decision },
 			};
 		}
@@ -455,7 +523,7 @@ export class PrewalkCoordinator {
 		const target = this.#autoTarget(mode);
 		// Already on the target: nothing to hand off, and nothing worth reporting on every task.
 		if (!target || this.#isNoop(target)) return false;
-		const armed = this.#armPending(target.target, target.thinkingLevel);
+		const armed = this.#armPending(target);
 		if (armed) this.#autoArm = this.#prewalk;
 		return armed;
 	}
@@ -463,7 +531,7 @@ export class PrewalkCoordinator {
 	/** Under `suggest`, the planner `escalate` would move this task to; empty when it would plan on the active model. */
 	#escalatePreview(): string {
 		const planner = this.#host.resolveAutoPrewalkPlanner();
-		return typeof planner === "string" || this.#isNoop(planner)
+		return typeof planner === "string" || this.#isNoop(this.#withRequestBeforeHandoff(planner))
 			? ""
 			: `; escalate would plan on ${planner.target.provider}/${planner.target.id}`;
 	}
@@ -477,8 +545,9 @@ export class PrewalkCoordinator {
 			return this.#host.resolveAutoPrewalkTarget();
 		}
 		const handoff = this.#handoff;
-		if (handoff?.escalation)
-			return { target: handoff.restoreTo.model, thinkingLevel: handoff.restoreTo.thinkingLevel };
+		if (handoff?.escalation) {
+			return handoff.restoreTo;
+		}
 		if (mode === "escalate") return undefined;
 		const fallback = cfgPrewalkAutoTarget.default;
 		this.#warnOnce(
@@ -594,25 +663,33 @@ export class PrewalkCoordinator {
 			return;
 		}
 		const source = this.#host.model();
-		const sourceThinkingLevel = this.#host.configuredThinkingLevel();
+		const sourceThinkingLevel = this.#host.selectedThinkingLevel();
+		const requestedThinkingLevel = this.#host.requestedThinkingLevel();
 		const auto = this.#autoArm === prewalk;
 		// The handoff of a task `escalate` moved to its planner keeps that move's receipt, so the next task returns to
 		// where the task started.
 		const escalated = auto && this.#handoff?.escalation ? this.#handoff : undefined;
 		const epoch = this.#selectionEpoch;
 		this.#switching = prewalk;
-		const switched = await this.#switch(
-			target,
-			prewalk.thinkingLevel,
-			() => this.#selectionEpoch === epoch,
-			escalated !== undefined,
-		);
+		// The planner's own level ends with its move: a target without one starts from what the task asked for.
+		const selection =
+			escalated && prewalk.thinkingLevel === undefined
+				? {
+						...prewalk,
+						requestedThinkingLevel: this.#requestBeforeHandoff ?? escalated.restoreTo.requestedThinkingLevel,
+					}
+				: prewalk;
+		// Noted before the switch, so chillax during it lowers this too.
+		const requestNoted = this.#requestBeforeHandoff !== undefined;
+		this.#requestBeforeHandoff ??= requestedThinkingLevel;
+		const switched = await this.#switch(selection, () => this.#selectionEpoch === epoch, escalated !== undefined);
 		const disarmed = this.#switching !== prewalk;
 		this.#switching = undefined;
 		// A newer arm (a re-run `/prewalk`) survives; otherwise this switch consumes its arm.
 		const replaced = this.#prewalk !== undefined && this.#prewalk !== prewalk;
 		if (!replaced) this.#clearPrewalkState();
 		if (!switched) {
+			if (!requestNoted) this.#requestBeforeHandoff = undefined;
 			// `disarm()` already reported its cancellation, and a newer arm owns what comes next.
 			if (disarmed || replaced) return;
 			const current = this.#host.model();
@@ -636,9 +713,13 @@ export class PrewalkCoordinator {
 		if (source) {
 			this.#handoff = {
 				target,
-				targetThinkingLevel: this.#host.configuredThinkingLevel(),
+				targetThinkingLevel: this.#host.selectedThinkingLevel(),
 				auto,
-				restoreTo: escalated?.restoreTo ?? { model: source, thinkingLevel: sourceThinkingLevel },
+				restoreTo: escalated?.restoreTo ?? {
+					target: source,
+					thinkingLevel: sourceThinkingLevel,
+					requestedThinkingLevel,
+				},
 				escalation: escalated?.escalation,
 			};
 		}
@@ -667,17 +748,16 @@ export class PrewalkCoordinator {
 	 * temporary model change.
 	 */
 	async #switch(
-		model: Model,
-		thinkingLevel: ConfiguredThinkingLevel | undefined,
+		selection: Prewalk,
 		isCurrent: () => boolean,
 		escalated: boolean,
 		metadataResolved?: boolean,
 	): Promise<boolean> {
-		if (!escalated || !routedModelsAreEqual(this.#host.model(), model)) {
-			return this.#host.setModelTemporary(model, thinkingLevel, isCurrent, metadataResolved);
+		if (!escalated || !routedModelsAreEqual(this.#host.model(), selection.target)) {
+			return this.#host.setModelTemporary(selection, isCurrent, metadataResolved);
 		}
 		if (!isCurrent()) return false;
-		this.#host.setThinkingLevel(thinkingLevel);
+		this.#host.setThinkingLevel(selection.thinkingLevel, selection.requestedThinkingLevel);
 		return true;
 	}
 
@@ -712,15 +792,15 @@ export class PrewalkCoordinator {
 			if (matches) this.#autoArm = undefined;
 			return matches;
 		}
-		return this.#armPending(target, thinkingLevel);
+		return this.#armPending({ target, thinkingLevel });
 	}
 
 	/**
 	 * Arms an inactive prewalk; false for a no-op target. Its plan nudge follows the first completed turn, as at
 	 * startup, so the planner investigates before it is told to stop and plan.
 	 */
-	#armPending(target: Model, thinkingLevel: ConfiguredThinkingLevel | undefined): boolean {
-		const candidate = { target, thinkingLevel };
+	#armPending(candidate: Prewalk): boolean {
+		const { target } = candidate;
 		if (this.#isNoop(candidate)) {
 			this.#disarmNoop(candidate);
 			return false;
@@ -737,12 +817,14 @@ export class PrewalkCoordinator {
 	/**
 	 * Restores the planning model and reuses or creates the requested one-shot handoff.
 	 * A different active arm rejects the restart before the current model changes.
+	 * `sourceLevelTyped` marks a planning level the user typed, not one a setting or role brings.
 	 */
 	async restart(
 		source: Model,
 		sourceThinkingLevel: ConfiguredThinkingLevel | undefined,
 		target: Model,
 		targetThinkingLevel: ConfiguredThinkingLevel | undefined,
+		sourceLevelTyped = false,
 	): Promise<PrewalkRestartResult> {
 		const active = this.#prewalk;
 		if (active && (!routedModelsAreEqual(active.target, target) || active.thinkingLevel !== targetThinkingLevel)) {
@@ -750,7 +832,23 @@ export class PrewalkCoordinator {
 			return "rejected";
 		}
 
-		await this.#host.setModelTemporary(source, sourceThinkingLevel);
+		const planning: Prewalk = { target: source, thinkingLevel: sourceThinkingLevel };
+		const requestedThinkingLevel = sourceThinkingLevel === undefined ? this.#requestBeforeHandoff : undefined;
+		const epoch = this.#selectionEpoch;
+		let started = false;
+		if (requestedThinkingLevel !== undefined) {
+			await this.#host.setModelTemporary({ ...planning, requestedThinkingLevel }, () => {
+				const current = this.#selectionEpoch === epoch && this.#requestBeforeHandoff === requestedThinkingLevel;
+				started ||= current;
+				return current;
+			});
+		}
+		// An effort chosen while the planning model loaded replaces the one asked for before the handoff.
+		if (!started) await this.#host.setModelTemporary(planning);
+		// A typed level is the user's choice, so it runs even in a task that said chillax.
+		if (sourceLevelTyped) this.#host.endChillax();
+		// The planning model runs at its own level or the one asked for; either is the session's request now.
+		this.#requestBeforeHandoff = undefined;
 		if (!active) return this.arm(target, targetThinkingLevel) ? "armed" : "reset";
 		if (this.#isNoop(active)) {
 			this.#scrubPlanNudge();
@@ -857,7 +955,7 @@ export class PrewalkCoordinator {
 		this.#host.setPlanProposalHandler(null);
 		this.#planYolo = undefined;
 		this.#planYoloPreviousNonMCPPresentation = undefined;
-		await this.#host.setModelTemporary(planYolo.target, planYolo.thinkingLevel);
+		await this.#host.setModelTemporary(planYolo);
 		this.#host.emitNotice(
 			"info",
 			`Plan-yolo: plan approved, switched to ${planYolo.target.provider}/${planYolo.target.id} to implement "${resolvedTitle}".`,

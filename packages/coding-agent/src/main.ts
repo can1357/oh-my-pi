@@ -152,7 +152,6 @@ import type { RestoreOutcome } from "./task/restore";
 import { createTelemetryExportConfig, initTelemetryExport, isTelemetryExportEnabled } from "./telemetry-export";
 import { cfgTelemetryOtlpExportEnabled } from "./telemetry-settings";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
-import { automaticThinkingLevel, concreteThinkingLevel, parseConfiguredThinkingLevel } from "./thinking/levels";
 import type { LspStartupServerInfo } from "./tools";
 import { getChangelogPath, readLastChangelogVersion, resolveStartupChangelogForDisplay } from "./utils/changelog";
 import { EventBus } from "./utils/event-bus";
@@ -201,7 +200,6 @@ import {
 	cfgUpdateChannel,
 } from "./modes/settings";
 import {
-	cfgDefaultThinkingLevel,
 	cfgExternalThinking,
 	cfgHideThinkingBlock,
 	cfgOmitThinking,
@@ -1215,22 +1213,15 @@ function resolveScope(
 	return resolveModelScope(patterns, modelRegistry, getModelMatchPreferences(activeSettings), activeSettings);
 }
 
-/**
- * Map resolver scope entries to the session's Ctrl+P cycle shape, filling in the configured default
- * thinking level (coerced to concrete: `auto` is session-level only) for entries without `:level`.
- */
+/** Map resolver scope entries to the session's Ctrl+P cycle shape; only an entry with its own `:level` carries one. */
 export function toSessionScopedModels(
 	scopedModels: readonly ScopedModel[],
-	activeSettings: Settings,
 ): Array<{ model: Model; thinkingLevel?: ThinkingLevel }> {
-	if (scopedModels.length === 0) return [];
-	const defaultThinkingLevel = concreteThinkingLevel(
-		parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(activeSettings)),
-	);
-	return scopedModels.map(({ model, thinkingLevel, explicitThinkingLevel }) => {
-		const fallback = automaticThinkingLevel(model, defaultThinkingLevel);
-		return { model, thinkingLevel: explicitThinkingLevel ? (thinkingLevel ?? fallback) : fallback };
-	});
+	return scopedModels.map(entry => ({
+		model: entry.model,
+		// As written: cycling to the entry runs what the model supports of it.
+		thinkingLevel: entry.explicitThinkingLevel ? (entry.requestedThinkingLevel ?? entry.thinkingLevel) : undefined,
+	}));
 }
 
 /** Minimal session surface the post-discovery scope rebuild mutates. */
@@ -1283,7 +1274,7 @@ export async function rebuildScopedModels(
 	if (!patterns || patterns.length === 0 || session.isDisposed) return undefined;
 	const rebuilt = await resolveScope(patterns, modelRegistry, activeSettings);
 	if (session.isDisposed) return undefined;
-	const mapped = toSessionScopedModels(rebuilt, activeSettings);
+	const mapped = toSessionScopedModels(rebuilt);
 	return mapped.length > 0 && updateScopedModels(session, mapped) ? rebuilt : undefined;
 }
 
@@ -1313,7 +1304,7 @@ export function watchScopedModelSettings(
 		if (session.isDisposed) return;
 		const patterns = parsed.models ?? cfgEnabledModels.get(activeSettings);
 		const rebuilt = patterns.length === 0 ? [] : await resolveScope(patterns, modelRegistry, activeSettings);
-		updateScopedModels(session, toSessionScopedModels(rebuilt, activeSettings));
+		updateScopedModels(session, toSessionScopedModels(rebuilt));
 	});
 	session.addDisposer(stop);
 }
@@ -1477,7 +1468,7 @@ function applyStartupScopedModels(
 					options.model = rememberedModel;
 					options.rebindModelAfterDiscovery = true;
 					if (!parsed.thinking && rememberedSpec.explicitThinkingLevel && rememberedSpec.thinkingLevel) {
-						options.thinkingLevel = rememberedSpec.thinkingLevel;
+						options.thinkingLevel = rememberedSpec.requestedThinkingLevel ?? rememberedSpec.thinkingLevel;
 						options.thinkingLevelFromSettings = true;
 					}
 				}
@@ -1512,11 +1503,11 @@ function applyStartupScopedModels(
 		!deferredDefaultRole &&
 		!restoringSession
 	) {
-		options.thinkingLevel = startScoped.thinkingLevel;
+		options.thinkingLevel = startScoped.requestedThinkingLevel ?? startScoped.thinkingLevel;
 		options.thinkingLevelFromSettings = true;
 	}
 
-	if (first) options.scopedModels = toSessionScopedModels(scopedModels, activeSettings);
+	if (first) options.scopedModels = toSessionScopedModels(scopedModels);
 }
 
 /**

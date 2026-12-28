@@ -1,11 +1,12 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type Api, type Context, Effort, type Model, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AUTO_PREWALK_TIMEOUT_MS, type PrewalkRoute } from "@oh-my-pi/pi-coding-agent/auto-prewalk/classifier";
+import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -20,12 +21,16 @@ import {
 	cfgPrewalkAutoTarget,
 	cfgPrewalkEscalateTimeoutMs,
 	cfgPrewalkFrom,
+	cfgPrewalkInto,
 	cfgRetryBaseDelayMs,
 	cfgRetryFallbackChains,
 	cfgRetryFallbackRevertPolicy,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
@@ -183,6 +188,8 @@ describe("AgentSession auto-prewalk", () => {
 	}
 
 	interface FixtureOptions {
+		/** The session's effort ceiling, as a subagent has one. */
+		ceiling?: Effort;
 		auto?: "off" | "suggest" | "on" | "escalate";
 		primary?: Model;
 		target?: Model;
@@ -257,6 +264,7 @@ describe("AgentSession auto-prewalk", () => {
 			settings,
 			modelRegistry,
 			toolRegistry,
+			thinkingLevelCeiling: options.ceiling,
 			thinkingLevel: Effort.High,
 			prewalk: options.startupArm && { target: options.startupArm, thinkingLevel: Effort.Low },
 			agentKind: options.agentKind,
@@ -720,6 +728,56 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.requested.at(-1)).toBe(f.target.id);
 		});
 
+		it("an escalated task hands off to a target without a level at the effort asked for, not the planner's", async () => {
+			stubJudge([PREWALK]);
+			const target = modelOrThrow("claude-opus-4-5");
+			const f = createFixture(cycle(), { auto: "escalate", target });
+			cfgPrewalkFrom.set(f.settings, "anthropic/claude-opus-5-6:low");
+			f.settings.setModelRole("smol", `anthropic/${target.id}`);
+			await f.session.setModelTemporary(modelOrThrow("claude-sonnet-4-6"), Effort.Medium);
+
+			await f.session.prompt(TASK);
+			expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([target.id, Effort.Medium]);
+		});
+
+		it.each(["on", "escalate"] as const)("a returned %s handoff keeps the effort asked for", async auto => {
+			stubJudge([PREWALK, DIRECT]);
+			const f = createFixture([...cycle(), done("two")], { auto, target: modelOrThrow("claude-haiku-4-5") });
+			cfgPrewalkFrom.set(f.settings, "anthropic/claude-opus-4-5:low");
+			const [asked, shorter] = [modelOrThrow("claude-opus-5-6"), modelOrThrow("claude-sonnet-4-6")];
+			await f.session.setModelTemporary(asked, Effort.Max);
+			await f.session.setModelTemporary(shorter);
+
+			await f.session.prompt(TASK);
+			expect(f.session.model?.id).toBe(f.target.id);
+			await f.session.prompt("task two");
+			expect(f.session.model?.id).toBe(shorter.id);
+			expect(f.session.configuredThinkingLevel()).toBe(Effort.High);
+
+			await f.session.setModelTemporary(asked);
+			expect(f.session.configuredThinkingLevel()).toBe(Effort.Max);
+		});
+
+		it("an automatic handoff's return keeps the effort asked for before a manual one for /prewalk restart", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			const primary = modelOrThrow("claude-opus-5-6");
+			const manual = modelOrThrow("claude-haiku-4-5");
+			const f = createFixture([...cycle(), ...cycle(), done("three")], { auto: "on", primary });
+			cfgPrewalkAutoTarget.set(f.settings, `anthropic/${f.target.id}:medium`);
+			f.session.setThinkingLevel(Effort.Max);
+			expect(f.session.armPrewalk(manual, Effort.Low)).toBe(true);
+			await f.session.prompt("task one");
+			await f.session.prompt(TASK);
+			expect(f.session.model?.id).toBe(f.target.id);
+			await f.session.prompt("task three");
+			expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([manual.id, Effort.Low]);
+
+			await f.session.restartPrewalk(primary, undefined, manual, Effort.Low);
+
+			expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([primary.id, Effort.Max]);
+			expect(f.session.requestedThinkingLevel()).toBe(Effort.Max);
+		});
+
 		it("/new returns an auto handoff to its planning model", async () => {
 			stubJudge([PREWALK]);
 			const f = createFixture(cycle(), { auto: "on" });
@@ -811,6 +869,20 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.session.configuredThinkingLevel()).toBe(Effort.High);
 		});
 
+		it("holds an effort-only planner to the effort ceiling and starts the next task at the level the user picked", async () => {
+			stubJudge([PREWALK, DIRECT]);
+			const f = escalating([...cycle(), done("two")], { ceiling: Effort.Medium });
+			cfgPrewalkFrom.set(f.settings, `${f.primary.provider}/${f.primary.id}:high`);
+			f.session.setThinkingLevel(Effort.XHigh);
+
+			await f.session.prompt(TASK);
+			await f.session.prompt("task two");
+
+			expect(f.requested).toEqual([f.primary.id, f.primary.id, f.target.id, f.primary.id]);
+			expect(f.efforts.slice(0, 2)).toEqual([Effort.Medium, Effort.Medium]);
+			expect(f.efforts.at(-1)).toBe(Effort.XHigh);
+		});
+
 		it.each([
 			["the starting effort", Effort.High],
 			["an unset starting effort", undefined],
@@ -833,6 +905,431 @@ describe("AgentSession auto-prewalk", () => {
 				expect(f.session.sessionManager.getSessionLocalModelChange()).toBeUndefined();
 			},
 		);
+
+		it.each([
+			["another model, then hands off to a target with a level", "claude-haiku-4-5", ":low", Effort.Low],
+			["another model, then hands off to a target without one", "claude-haiku-4-5", "", Effort.High],
+			["the planner's own model at a lower effort", "claude-opus-5-6", "", Effort.High],
+		])("plans at the effort asked for before a manual handoff to %s", async (_case, manualId, level, runs) => {
+			stubJudge([PREWALK, DIRECT]);
+			const primary = modelOrThrow("claude-opus-5-6");
+			const manual = modelOrThrow(manualId);
+			const f = escalating([...cycle(), ...cycle(), done("three")], { primary });
+			cfgPrewalkFrom.set(f.settings, `anthropic/${primary.id}`);
+			cfgPrewalkAutoTarget.set(f.settings, `anthropic/${f.target.id}${level}`);
+			f.session.setThinkingLevel(Effort.Max);
+			expect(f.session.armPrewalk(manual, Effort.Low)).toBe(true);
+			await f.session.prompt("task one");
+			expect(f.session.model?.id).toBe(manual.id);
+
+			await f.session.prompt(TASK);
+			await f.session.prompt("task three");
+
+			expect(f.requested.slice(3)).toEqual([primary.id, primary.id, f.target.id, manual.id]);
+			expect(f.efforts.slice(3)).toEqual([Effort.Max, Effort.Max, runs, Effort.Low]);
+		});
+
+		describe("chillax", () => {
+			const opus = modelOrThrow("claude-opus-5-6");
+			const CHILLAX_TASK = `chillax, ${TASK}`;
+
+			it.each([
+				["lowers the planner", "", Effort.Low],
+				["finds the planner at its floor", ":low", Effort.Low],
+			])(
+				"that %s holds for a target without a level, and the next task starts where this one did",
+				async (...row) => {
+					const [, level, runs] = row;
+					stubJudge([PREWALK, PREWALK]);
+					const target = modelOrThrow("claude-sonnet-5-5");
+					const f = escalating([...cycle(), ...cycle()], { target });
+					cfgPrewalkFrom.set(f.settings, `anthropic/${opus.id}${level}`);
+					cfgPrewalkAutoTarget.set(f.settings, `anthropic/${target.id}`);
+
+					await f.session.prompt(CHILLAX_TASK);
+					expect(f.requested).toEqual([opus.id, opus.id, target.id]);
+					expect(f.efforts).toEqual([Effort.Low, Effort.Low, runs]);
+
+					// The return brings back the effort of the first task's start, which the next plan starts from.
+					cfgPrewalkFrom.set(f.settings, `anthropic/${opus.id}`);
+					await f.session.prompt(SECOND_TASK);
+					expect(f.requested.slice(3)).toEqual([opus.id, opus.id, target.id]);
+					expect(f.efforts.slice(3)).toEqual([Effort.High, Effort.High, Effort.High]);
+				},
+			);
+
+			it.each(["the next task", "/new"])(
+				"on a planner the task ends on leaves %s starting where the task did",
+				async next => {
+					stubJudge([PREWALK, DIRECT]);
+					const f = escalating([done("one"), done("planned"), done("planned"), done("two")]);
+					cfgPrewalkFrom.set(f.settings, `anthropic/${opus.id}`);
+					await f.session.prompt(CHILLAX_TASK);
+					expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([opus.id, Effort.Low]);
+
+					if (next === "/new") await f.session.newSession();
+					else await f.session.prompt("task two");
+
+					expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([f.primary.id, Effort.High]);
+				},
+			);
+
+			it("steered in after an automatic handoff leaves the next task starting where this one did", async () => {
+				stubJudge([PREWALK, DIRECT]);
+				const target = modelOrThrow("claude-sonnet-5-5");
+				let steered = false;
+				const f = createFixture([...cycle(), done("relaxed"), done("two")], {
+					auto: "on",
+					target,
+					beforeStream: async () => {
+						if (steered || f.session.model?.id !== target.id) return;
+						steered = true;
+						await f.session.steer("chillax, wrap it up");
+					},
+				});
+				cfgPrewalkAutoTarget.set(f.settings, `anthropic/${target.id}:high`);
+
+				await f.session.prompt(TASK);
+				await f.session.waitForIdle();
+				expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([target.id, Effort.Low]);
+
+				await f.session.prompt("task two");
+				expect([f.requested.at(-1), f.efforts.at(-1)]).toEqual([f.primary.id, Effort.High]);
+			});
+
+			it.each([
+				[":low", Effort.Low],
+				[":auto", AUTO_THINKING],
+			])("on a retry fallback written %s holds through a manual handoff without a level", async (entry, runs) => {
+				vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+				const target = modelOrThrow("claude-sonnet-5-5");
+				const f = createFixture([{ throw: "500 upstream is unwell" }, done("fallback"), ...cycle()], { target });
+				f.session.setThinkingLevel(Effort.Max);
+				cfgRetryBaseDelayMs.override(f.settings, 5);
+				cfgRetryFallbackChains.override(f.settings, {
+					[`anthropic/${f.primary.id}`]: [`anthropic/${opus.id}${entry}`],
+				});
+				mockSchedulerWaitWithClock();
+				await f.session.prompt("task one");
+				await f.session.waitForIdle();
+				expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([opus.id, runs]);
+
+				expect(f.session.armPrewalk(target)).toBe(true);
+				await f.session.prompt(CHILLAX_TASK);
+
+				expect(f.requested.slice(-3)).toEqual([opus.id, opus.id, target.id]);
+				expect(f.efforts.slice(-3)).toEqual([Effort.Low, Effort.Low, Effort.Low]);
+			});
+
+			it.each([Effort.High, Effort.Low])(
+				"on a retry fallback of the handoff target at %s still leaves the next task starting where this one did",
+				async level => {
+					stubJudge([PREWALK, DIRECT]);
+					const target = modelOrThrow("claude-sonnet-5-5");
+					const realNow = Date.now.bind(Date);
+					let advanced = 0;
+					vi.spyOn(Date, "now").mockImplementation(() => realNow() + advanced);
+					let steered = false;
+					const f = createFixture(
+						[...cycle(), { throw: "500 upstream is unwell" }, done("fallback"), done("relaxed"), done("two")],
+						{
+							auto: "on",
+							target,
+							beforeStream: async () => {
+								if (steered || f.session.model?.id !== opus.id) return;
+								steered = true;
+								await f.session.steer("chillax, wrap it up");
+							},
+						},
+					);
+					const targetSelector = `anthropic/${target.id}:high`;
+					cfgPrewalkAutoTarget.set(f.settings, targetSelector);
+					cfgRetryBaseDelayMs.override(f.settings, 5);
+					cfgRetryFallbackChains.override(f.settings, { [targetSelector]: [`anthropic/${opus.id}:${level}`] });
+					cfgRetryFallbackRevertPolicy.override(f.settings, "cooldown-expiry");
+					mockSchedulerWaitWithClock();
+
+					await f.session.prompt(TASK);
+					await f.session.prompt("continue this task through a retry", { synthetic: true });
+					await f.session.waitForIdle();
+					expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([opus.id, Effort.Low]);
+
+					// Past the cooldown, the session goes back to the target first, and from there to the task's start.
+					advanced = 24 * 60 * 60_000;
+					await f.session.prompt("task two");
+					expect([f.requested.at(-1), f.efforts.at(-1)]).toEqual([f.primary.id, Effort.High]);
+				},
+			);
+
+			const own = ["", ":high", ":low", ":auto"] as const;
+			const LATER = modelOrThrow("claude-sonnet-4-6");
+
+			/** Every level chillax can meet without auto-prewalk: asked for, or from the retry fallback entry in use. */
+			const met = ([Effort.Max, AUTO_THINKING] as const).flatMap(asked =>
+				[undefined, ...own].map(entry => ({ asked, entry })),
+			);
+			const moves = ["nothing", "a handoff", "a handoff :high", "a fallback :high", "a switch", "/new", "a return"];
+			const rows = met.flatMap(state => moves.map(move => ({ ...state, move })));
+			it.each(rows.filter(({ entry, move }) => entry !== undefined || move !== "a return"))(
+				"asked for $asked, on fallback entry $entry, caps the task through $move",
+				async ({ asked, entry, move }) => {
+					vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+					const realNow = Date.now.bind(Date);
+					let advanced = 0;
+					vi.spyOn(Date, "now").mockImplementation(() => realNow() + advanced);
+					const failure = { throw: "500 upstream is unwell" };
+					const handoff = move.startsWith("a handoff");
+					const hop = move === "a fallback :high";
+					const f = createFixture(
+						[
+							...(entry === undefined ? [] : [failure, done("fallback")]),
+							...(handoff ? cycle() : hop ? [failure, done("hopped")] : [done("relaxed")]),
+							done("next"),
+						],
+						entry === undefined ? { primary: opus } : {},
+					);
+					f.session.setThinkingLevel(asked);
+					cfgRetryBaseDelayMs.override(f.settings, 5);
+					cfgRetryFallbackRevertPolicy.override(f.settings, "cooldown-expiry");
+					cfgRetryFallbackChains.override(f.settings, {
+						...(entry === undefined ? {} : { [`anthropic/${f.primary.id}`]: [`anthropic/${opus.id}${entry}`] }),
+						...(hop ? { [`anthropic/${opus.id}`]: [`anthropic/${LATER.id}:high`] } : {}),
+					});
+					mockSchedulerWaitWithClock();
+					if (entry !== undefined) {
+						await f.session.prompt("task one");
+						await f.session.waitForIdle();
+					}
+					expect(f.session.model?.id).toBe(opus.id);
+					if (handoff) f.session.armPrewalk(LATER, move.endsWith(":high") ? Effort.High : undefined);
+
+					const boundary = f.requested.length;
+					await f.session.prompt(CHILLAX_TASK);
+					await f.session.waitForIdle();
+					if (move === "a switch") await f.session.setModelTemporary(LATER);
+					const moved = handoff || hop || move === "a switch";
+					expect(f.session.model?.id).toBe(moved ? LATER.id : opus.id);
+					expect([...new Set(f.efforts.slice(boundary)), f.session.thinkingLevel]).toEqual([
+						Effort.Low,
+						Effort.Low,
+					]);
+					expect(f.session.requestedThinkingLevel()).toBe(
+						move === "a handoff :high" ? Effort.High : asked === AUTO_THINKING ? asked : Effort.Low,
+					);
+
+					if (move === "/new") await f.session.newSession();
+					if (move === "a return") advanced = 24 * 60 * 60_000;
+					await f.session.prompt("the next task");
+					await f.session.waitForIdle();
+					// A level written on the model in use holds again; else a pinned effort stays lowered and auto classifies.
+					const written = move.endsWith(":high")
+						? Effort.High
+						: ["nothing", "/new"].includes(move) && asked === AUTO_THINKING
+							? { ":high": Effort.High, ":low": Effort.Low }[entry as string]
+							: undefined;
+					const next = written ?? (asked === AUTO_THINKING ? Effort.Medium : Effort.Low);
+					expect(f.efforts.at(-1)).toBe(next);
+					if (move === "a return") expect(f.requested.at(-1)).toBe(f.primary.id);
+				},
+			);
+
+			it.each(
+				([Effort.High, AUTO_THINKING] as const).flatMap(started =>
+					own.flatMap(level =>
+						["", ":high", "@initial"].flatMap(target =>
+							["the next task", "/new", "a fallback :high"].map(next => ({ started, level, target, next })),
+						),
+					),
+				),
+			)(
+				"in a task started at $started caps planner '$level' and target '$target', then $next",
+				async ({ started, level, target, next }) => {
+					stubJudge([PREWALK, DIRECT]);
+					vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+					const primary = modelOrThrow("claude-sonnet-5-5");
+					const last = target === "@initial" ? primary : LATER;
+					const hop = next === "a fallback :high";
+					const f = escalating(
+						[
+							...cycle().slice(0, 2),
+							...(hop ? [{ throw: "500 upstream is unwell" }] : []),
+							done("one"),
+							done("two"),
+						],
+						{ primary },
+					);
+					f.session.setThinkingLevel(started);
+					cfgPrewalkFrom.set(f.settings, `anthropic/${opus.id}${level}`);
+					cfgPrewalkAutoTarget.set(f.settings, target === "@initial" ? target : `anthropic/${LATER.id}${target}`);
+					cfgRetryBaseDelayMs.override(f.settings, 5);
+					cfgRetryFallbackChains.override(f.settings, {
+						[`anthropic/${last.id}`]: ["anthropic/claude-haiku-4-5:high"],
+					});
+					mockSchedulerWaitWithClock();
+
+					await f.session.prompt(CHILLAX_TASK);
+					await f.session.waitForIdle();
+					const ran = [opus.id, opus.id, last.id, ...(hop ? ["claude-haiku-4-5"] : [])];
+					expect(f.requested).toEqual(ran);
+					expect(f.efforts).toEqual(ran.map(() => Effort.Low));
+					if (hop) return;
+
+					if (next === "/new") await f.session.newSession();
+					else await f.session.prompt("task two");
+					expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([primary.id, started]);
+					if (next !== "/new") expect(f.efforts.at(-1)).toBe(started === AUTO_THINKING ? Effort.Medium : started);
+				},
+			);
+
+			it("leaves thinking off, and an effort picked afterwards in the task runs as picked", async () => {
+				const f = createFixture([done("one"), done("two")], { primary: modelOrThrow("claude-sonnet-5-5") });
+				f.session.setThinkingLevel(ThinkingLevel.Off);
+				await f.session.prompt(CHILLAX_TASK);
+				expect(f.session.configuredThinkingLevel()).toBe(ThinkingLevel.Off);
+
+				f.session.setThinkingLevel(Effort.Max);
+				await f.session.prompt(CHILLAX_TASK);
+				f.session.setThinkingLevel(Effort.High);
+				expect(f.session.thinkingLevel).toBe(Effort.High);
+			});
+
+			it.each(["typed", "queued"])(
+				"in a %s task holds through an @initial handoff until the next task",
+				async how => {
+					const typed = how === "typed";
+					stubJudge(typed ? [PREWALK, DIRECT] : [DIRECT, PREWALK, DIRECT]);
+					const primary = modelOrThrow("claude-sonnet-5-5");
+					const f = escalating([...(typed ? [] : [done("first")]), ...cycle(), done("two")], { primary });
+					cfgPrewalkFrom.set(f.settings, `anthropic/${opus.id}`);
+					cfgPrewalkAutoTarget.set(f.settings, "@initial");
+
+					if (typed) await f.session.prompt(CHILLAX_TASK);
+					else {
+						// A queued task applies chillax after its handoff is armed.
+						followUpOnce(f.session, CHILLAX_TASK);
+						await f.session.prompt("explain the sync engine");
+						await f.session.waitForIdle();
+					}
+					expect(f.requested.slice(-3)).toEqual([opus.id, opus.id, primary.id]);
+					expect(f.efforts.slice(-3)).toEqual([Effort.Low, Effort.Low, Effort.Low]);
+
+					await f.session.prompt("task two");
+					expect([f.requested.at(-1), f.efforts.at(-1)]).toEqual([primary.id, Effort.High]);
+				},
+			);
+
+			it.each([
+				["typed", AUTO_THINKING, "", "@initial"],
+				["queued", AUTO_THINKING, "", "@initial"],
+				["typed", AUTO_THINKING, "", "anthropic/claude-sonnet-4-6"],
+				["typed", Effort.High, ":auto", "@initial"],
+				["queued", Effort.High, ":auto", "@initial"],
+				["typed", Effort.High, ":auto", "anthropic/claude-sonnet-4-6"],
+			] as const)(
+				"in a %s task started at %s holds for auto on the planner%s through a handoff to %s until the next task",
+				async (how, started, level, autoTarget) => {
+					const typed = how === "typed";
+					stubJudge(typed ? [PREWALK, DIRECT] : [DIRECT, PREWALK, DIRECT]);
+					vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+					const primary = modelOrThrow("claude-sonnet-5-5");
+					const f = escalating([...(typed ? [] : [done("first")]), ...cycle(), done("two")], { primary });
+					f.session.setThinkingLevel(started);
+					cfgPrewalkFrom.set(f.settings, `anthropic/${opus.id}${level}`);
+					cfgPrewalkAutoTarget.set(f.settings, autoTarget);
+
+					if (typed) await f.session.prompt(CHILLAX_TASK);
+					else {
+						followUpOnce(f.session, CHILLAX_TASK);
+						await f.session.prompt("explain the sync engine");
+						await f.session.waitForIdle();
+					}
+					const target = autoTarget === "@initial" ? primary.id : f.target.id;
+					expect(f.requested.slice(-3)).toEqual([opus.id, opus.id, target]);
+					expect(f.efforts.slice(-3)).toEqual([Effort.Low, Effort.Low, Effort.Low]);
+					expect(f.session.requestedThinkingLevel()).toBe(started);
+
+					await f.session.prompt("task two");
+					expect([f.requested.at(-1), f.efforts.at(-1)]).toEqual([
+						primary.id,
+						started === AUTO_THINKING ? Effort.Medium : started,
+					]);
+					expect(f.session.configuredThinkingLevel()).toBe(started);
+				},
+			);
+
+			/** Asks for max on opus, then hands off by hand to a model at `level` and says chillax there. */
+			async function relaxedAfterManualHandoff(level: Effort, responses: MockResponse[] = []) {
+				const manual = modelOrThrow("claude-sonnet-5-5");
+				const f = escalating([...cycle(), done("relaxed"), ...responses], { primary: opus });
+				cfgPrewalkFrom.set(f.settings, `anthropic/${opus.id}`);
+				cfgPrewalkAutoTarget.set(f.settings, `anthropic/${f.target.id}`);
+				f.session.setThinkingLevel(Effort.Max);
+				expect(f.session.armPrewalk(manual, level)).toBe(true);
+				await f.session.prompt("task one");
+				expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([manual.id, level]);
+				return { f, manual };
+			}
+
+			it.each([Effort.High, Effort.Low])("after a handoff at %s holds for /prewalk restart", async level => {
+				stubJudge([DIRECT, DIRECT]);
+				const { f, manual } = await relaxedAfterManualHandoff(level);
+				await f.session.prompt("chillax, wrap it up");
+
+				await f.session.restartPrewalk(opus, undefined, manual, Effort.High);
+
+				expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([opus.id, Effort.Low]);
+				expect(f.session.requestedThinkingLevel()).toBe(Effort.Low);
+			});
+
+			it.each([
+				["the level in prewalk.from", "/prewalk restart", Effort.Low],
+				["the level of a typed role", "/prewalk restart @slow", Effort.Low],
+				["a typed level", "/prewalk restart anthropic/claude-opus-5-6:high", Effort.High],
+			])("after a handoff meets %s in /prewalk restart", async (_label, command, runs) => {
+				stubJudge([DIRECT, DIRECT]);
+				const { f, manual } = await relaxedAfterManualHandoff(Effort.High);
+				cfgPrewalkFrom.set(f.settings, `anthropic/${opus.id}:high`);
+				cfgPrewalkInto.set(f.settings, `anthropic/${manual.id}:high`);
+				f.settings.setModelRole("slow", `anthropic/${opus.id}:high`);
+				await f.session.prompt("chillax, wrap it up");
+				const { session, settings } = f;
+				const runtime = { session, sessionManager: session.sessionManager, settings, output: () => {} };
+
+				await executeAcpBuiltinSlashCommand(command, runtime as unknown as SlashCommandRuntime);
+
+				expect([session.model?.id, session.configuredThinkingLevel()]).toEqual([opus.id, runs]);
+			});
+
+			it("holds for a /prewalk restart whose planning model is still loading", async () => {
+				stubJudge([DIRECT, DIRECT]);
+				const { f, manual } = await relaxedAfterManualHandoff(Effort.High);
+				const loading = Promise.withResolvers<void>();
+				const refresh = f.session.modelRegistry.refreshSelectedModelMetadata.bind(f.session.modelRegistry);
+				vi.spyOn(f.session.modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+					await loading.promise;
+					return refresh(model);
+				});
+
+				const restarted = f.session.restartPrewalk(opus, undefined, manual, Effort.High);
+				await f.session.prompt("chillax, wrap it up");
+				loading.resolve();
+				await restarted;
+
+				expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([opus.id, Effort.Low]);
+			});
+
+			it("after a handoff holds for the next escalate", async () => {
+				stubJudge([DIRECT, PREWALK]);
+				const { f } = await relaxedAfterManualHandoff(Effort.High, cycle());
+				await f.session.prompt("chillax, wrap it up");
+				const boundary = f.requested.length;
+
+				await f.session.prompt(SECOND_TASK);
+
+				expect(f.requested.slice(boundary)).toEqual([opus.id, opus.id, f.target.id]);
+				expect(f.efforts.slice(boundary, boundary + 2)).toEqual([Effort.Low, Effort.Low]);
+			});
+		});
 
 		it("does not arm @initial for a task escalate left where it started", async () => {
 			stubJudge([PREWALK]);
@@ -987,6 +1484,21 @@ describe("AgentSession auto-prewalk", () => {
 
 			expect(f.notices).toEqual([`Auto-prewalk: prewalk 0.90; escalate would plan on ${plannerSelector}`]);
 			expect(f.requested).toEqual([f.primary.id]);
+		});
+
+		it("suggest names the active model when escalate would only raise it to the effort asked for before a handoff", async () => {
+			stubJudge([PREWALK]);
+			const primary = modelOrThrow("claude-opus-5-6");
+			const f = createFixture([...cycle(), done("two")], { auto: "suggest", primary });
+			cfgPrewalkFrom.set(f.settings, `anthropic/${primary.id}`);
+			f.session.setThinkingLevel(Effort.Max);
+			expect(f.session.armPrewalk(primary, Effort.Low)).toBe(true);
+			await f.session.prompt("task one");
+
+			await f.session.prompt(TASK);
+
+			expect(f.notices.at(-1)).toContain(`anthropic/${primary.id}`);
+			expect(f.efforts.at(-1)).toBe(Effort.Low);
 		});
 
 		it("keeps the planner and its decision when a queued follow-up's preparation is retried", async () => {

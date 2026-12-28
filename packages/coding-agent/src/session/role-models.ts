@@ -1,35 +1,31 @@
-import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
-import {
-	extractExplicitThinkingSelector,
-	getModelMatchPreferences,
-	type ResolvedModelRoleValue,
-	resolveModelRoleValue,
-} from "../config/model-resolver";
+import { getModelMatchPreferences, type ResolvedModelRoleValue, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 
-/** Formats a role assignment while preserving its explicit thinking selector. */
+/** Formats a role assignment, keeping its explicit thinking selector; persistent effort ends on a model without it. */
 export function formatRoleModelValue(
 	settings: Settings,
 	modelRegistry: ModelRegistry,
 	role: string,
 	model: Model,
 	selectorOverride?: string,
-	thinkingLevelOverride?: ThinkingLevel,
+	thinkingLevelOverride?: ConfiguredThinkingLevel,
 ): string {
 	const modelKey = selectorOverride ?? `${model.provider}/${model.id}`;
 	if (thinkingLevelOverride !== undefined) return formatModelSelectorValue(modelKey, thinkingLevelOverride);
 	const existingRoleValue = settings.getModelRole(role);
 	if (!existingRoleValue) return modelKey;
-	const thinkingLevel = extractExplicitThinkingSelector(existingRoleValue, settings, {
-		isLiteralModelId: (provider, id) => {
-			if (provider !== undefined) return modelRegistry.find(provider, id) !== undefined;
-			const lowerId = id.toLowerCase();
-			return modelRegistry.getAll("all").some(candidate => candidate.id.toLowerCase() === lowerId);
-		},
-	});
+	const { writtenThinkingLevel: thinkingLevel } = resolveModelRoleValue(
+		existingRoleValue,
+		modelRegistry.getAvailable("all"),
+		{ settings, catalog: () => modelRegistry.getAll("all") },
+	);
+	if (thinkingLevel === Effort.Persistent && !getSupportedEfforts(model).includes(thinkingLevel)) return modelKey;
 	return formatModelSelectorValue(modelKey, thinkingLevel);
 }
 
@@ -72,6 +68,7 @@ export function resolveRoleModelFull(
 	role: string,
 	availableModels: Model[],
 	currentModel: Model | undefined,
+	catalog?: () => Model[],
 ): ResolvedModelRoleValue {
 	const roleModelStr =
 		role === "default"
@@ -83,6 +80,7 @@ export function resolveRoleModelFull(
 	}
 	return resolveModelRoleValue(roleModelStr, availableModels, {
 		settings,
+		catalog,
 		matchPreferences: getModelMatchPreferences(settings),
 	});
 }

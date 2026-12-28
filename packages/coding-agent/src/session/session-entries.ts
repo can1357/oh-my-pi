@@ -314,10 +314,27 @@ export interface ThinkingLevelChangeEntry extends SessionEntryBase {
 	thinkingLevel?: string | null;
 	/**
 	 * The user-configured selector at the time of this change: `"auto"` when auto
-	 * mode was active, otherwise the concrete level. Absent on entries written
+	 * mode was active, otherwise the concrete level, above `thinkingLevel` while
+	 * `chillax` caps the running task. Absent on entries written
 	 * before auto-mode persistence existed; readers fall back to `thinkingLevel`.
 	 */
 	configured?: string | null;
+	/**
+	 * The selector asked for, only when it differs from `configured`: a model's shorter effort ladder or a
+	 * retry fallback decided what runs. A model switch without a level starts from it.
+	 */
+	requestedThinkingLevel?: string;
+	/**
+	 * The user settled the requested selector here, by picking a level or by `chillax` on a pinned one. Also written
+	 * when the level stays the same, which tells the user's level from an equal one a role brought.
+	 */
+	picked?: true;
+	/**
+	 * The level the user last set themselves, by a pick or through a role: their own model switches may run at it above
+	 * a subagent's effort ceiling. `null` when they set none; absent on entries written before it was recorded, whose
+	 * readers infer it.
+	 */
+	userThinkingLevel?: string | null;
 }
 
 /** Why a retry fallback moved the session off a model. */

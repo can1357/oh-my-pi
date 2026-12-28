@@ -328,8 +328,10 @@ import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
 import {
 	AUTO_THINKING,
+	automaticThinkingLevel,
 	newSessionThinkingLevel,
 	parseConfiguredThinkingLevel,
+	type TaskEffortCeiling,
 	shouldDisableReasoning,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -584,7 +586,13 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import { snapcompactRecoveryHint } from "./snapcompact-recovery";
-import { ModelControls, type ModelControlsHost } from "./model-controls";
+import {
+	ModelControls,
+	type ModelControlsHost,
+	type SavedThinkingSelection,
+	savedThinkingSelection,
+	savedUserLevel,
+} from "./model-controls";
 import {
 	isPrewalkPlanNudge,
 	PrewalkCoordinator,
@@ -1081,6 +1089,8 @@ interface BranchPromptCacheScan {
 	byModel: Map<string, BranchPromptCacheObservation>;
 	/** The branch's newest reply since the last `/clear`, whether or not it used the cache. */
 	lastReply: AssistantMessage | undefined;
+	/** Running level of the latest thinking entry; undefined before the first one. */
+	thinkingLevel: string | null | undefined;
 }
 
 /** Share of the last prompt a side turn must read: a reply that reports no cache writes understates what it cached. */
@@ -1127,12 +1137,21 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 			observation.refreshMissed = !cached;
 			continue;
 		}
-		// The provider keeps a separate entry per model, thinking level and speed.
-		if (
-			entry.type === "model_change" ||
-			entry.type === "thinking_level_change" ||
-			entry.type === "service_tier_change"
-		) {
+		// The provider keeps a separate entry per model, thinking level and speed. A thinking entry can also
+		// record only a new request or pick, which leaves the running level as it was.
+		if (entry.type === "thinking_level_change") {
+			const level = entry.thinkingLevel ?? null;
+			// A session that starts on auto records no level until one changes. The user setting auto again is then the
+			// first entry, at the level already running.
+			const unchanged =
+				scan.thinkingLevel === undefined
+					? entry.configured === AUTO_THINKING && entry.userThinkingLevel === AUTO_THINKING
+					: level === scan.thinkingLevel;
+			if (observation && !unchanged) observation.switched = true;
+			scan.thinkingLevel = level;
+			continue;
+		}
+		if (entry.type === "model_change" || entry.type === "service_tier_change") {
 			if (observation) observation.switched = true;
 			continue;
 		}
@@ -2868,8 +2887,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		sourceThinkingLevel: ConfiguredThinkingLevel | undefined,
 		target: Model,
 		targetThinkingLevel: ConfiguredThinkingLevel | undefined,
+		sourceLevelTyped = false,
 	): Promise<PrewalkRestartResult> {
-		return this.#prewalk.restart(source, sourceThinkingLevel, target, targetThinkingLevel);
+		return this.#prewalk.restart(source, sourceThinkingLevel, target, targetThinkingLevel, sourceLevelTyped);
 	}
 
 	/** Validate the active plan artifact and shape a `propose` result for review-mode hosts. */
@@ -3007,8 +3027,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			model: () => this.model,
-			configuredThinkingLevel: () => this.configuredThinkingLevel(),
-			restoreThinkingLevel: level => this.#models.restoreThinkingLevel(level),
+			selectedThinkingLevel: () => this.#models.selectedThinkingLevel(),
+			requestedThinkingLevel: () => this.requestedThinkingLevel(),
+			restoreThinkingLevel: (level, requested) =>
+				this.#models.restoreThinkingLevel(level, requested, this.#models.userThinkingLevel),
+			endChillax: () => this.#models.endChillax(),
 			resolveDefaultPrewalk: () => this.#resolveDefaultPrewalk(),
 			resolveAutoPrewalkTarget: selector => this.#resolveAutoPrewalkTarget(selector),
 			resolveAutoPrewalkPlanner: () => {
@@ -3041,15 +3064,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					timeoutMs,
 				),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
-			setModelTemporary: (model, thinkingLevel, isCurrent, metadataResolved) =>
+			setModelTemporary: ({ target, thinkingLevel, requestedThinkingLevel }, isCurrent, metadataResolved) =>
 				this.#models.setModelTemporary(
-					model,
+					target,
 					thinkingLevel,
-					{ prewalk: true, metadataResolved },
+					{ prewalk: true, metadataResolved, requestedThinkingLevel },
 					"automatic",
 					isCurrent,
 				),
-			setThinkingLevel: level => this.#models.setThinkingLevel(level),
+			setThinkingLevel: (level, requested) => this.#models.setThinkingLevelWithinCeiling(level, requested),
 			setActiveToolsByName: names => this.setActiveToolsByName(names),
 			// Like a gating setting change, best-effort; an exact host-provided tool list stays as built.
 			reconcileBuiltinTools: async () => {
@@ -3168,6 +3191,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (selection === "explicit") this.#recovery.notePickedModel();
 			},
 			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
+			notePickedThinkingLevel: () => this.#recovery.notePickedThinkingLevel(),
+			taskMoved: () => this.#prewalk.taskMoved,
+			lowerRequestBeforeHandoff: effort => this.#prewalk.lowerRequestBeforeHandoff(effort),
 			notePromptShapeChanging: () => this.#notePromptShapeChanging(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
@@ -3184,6 +3210,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#models = new ModelControls(modelControlsHost, {
 			scopedModels: config.scopedModels,
 			thinkingLevel: config.thinkingLevel,
+			requestedThinkingLevel: config.requestedThinkingLevel,
+			userThinkingLevel: config.userThinkingLevel,
 			thinkingLevelCeiling: config.thinkingLevelCeiling,
 			serviceTierByFamily: config.serviceTierByFamily,
 		});
@@ -3218,8 +3246,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			contextFitsModel: (model, excludedMessage) => this.#maintenance.contextFitsModel(model, excludedMessage),
 			textOutput: () => this.#textOutput,
 			thinkingLevel: () => this.thinkingLevel,
-			configuredThinkingLevel: () => this.configuredThinkingLevel(),
-			setThinkingLevel: level => this.#models.setThinkingLevelWithinCeiling(level),
+			selectedThinkingLevel: () => this.#models.selectedThinkingLevel(),
+			requestedThinkingLevel: () => this.requestedThinkingLevel(),
+			setThinkingLevel: (level, requested) => this.#models.setRecoveryThinkingLevel(level, requested),
+			newSessionThinkingLevel: (model, entryLevel) => this.#newSessionThinkingLevel(model, entryLevel),
 			thinkingLevelCeiling: model => this.#models.thinkingLevelCeilingFor(model),
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			isDisposed: () => this.#isDisposed,
@@ -8154,7 +8184,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const branch = this.sessionManager.getBranchView();
 		let scan = this.#branchPromptCacheScan;
 		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, observation: undefined, byModel: new Map(), lastReply: undefined };
+			scan = {
+				branch,
+				scanned: 0,
+				observation: undefined,
+				byModel: new Map(),
+				lastReply: undefined,
+				thinkingLevel: undefined,
+			};
 			this.#branchPromptCacheScan = scan;
 		}
 		if (scan.scanned < branch.length) scanBranchPromptCache(scan);
@@ -9850,6 +9887,42 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The selector the user configured: `auto` when auto mode is active, else the effective level. */
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined {
 		return this.#models.configuredThinkingLevel();
+	}
+
+	/** {@link configuredThinkingLevel} without what `chillax` lowers for the running task only; capture this to return to it. */
+	selectedThinkingLevel(): ConfiguredThinkingLevel | undefined {
+		return this.#models.selectedThinkingLevel();
+	}
+
+	/** Selector asked for before a model's ladder or a retry fallback changed what runs; `inherit` when none was. */
+	requestedThinkingLevel(): ConfiguredThinkingLevel {
+		return this.#models.requestedThinkingLevel;
+	}
+
+	/** Level selecting `model` without one runs it at (the running level when it is active). */
+	thinkingLevelOn(model: Model): ConfiguredThinkingLevel | undefined {
+		return this.#models.thinkingLevelOn(model);
+	}
+
+	/** Ceiling on the session's thinking effort as plain data; a host's own resolver counts at its model-independent level. */
+	get thinkingLevelCeiling(): TaskEffortCeiling | undefined {
+		const ceiling = this.#models.thinkingLevelCeiling;
+		return typeof ceiling === "function" ? ceiling(undefined) : ceiling;
+	}
+
+	/** Level the user last set themselves, which their own model switches may run at above {@link thinkingLevelCeiling}. */
+	get userThinkingLevel(): ConfiguredThinkingLevel | undefined {
+		return this.#models.userThinkingLevel;
+	}
+
+	/** What `chillax` caps the running task's effort at. */
+	get chillaxCeiling(): Effort | undefined {
+		return this.#models.chillaxCeiling;
+	}
+
+	/** Keep the running task's {@link chillaxCeiling} after a new transcript that goes on with it. */
+	continueChillax(ceiling: Effort): void {
+		this.#models.continueChillax(ceiling);
 	}
 
 	/** True when `auto` thinking mode is active. */
@@ -12828,6 +12901,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
 			// A rewrite of what the user typed is not classified, but the original's keywords still set its effort.
 			const effortText = isUserTurn ? expandedText : options?.keywordSource;
+			// Every prompt of a subagent is a task of its own; the main session's start above, before any switch.
+			if (isUserTurn && this.#agentKind !== "main") this.#models.endChillax();
 			// `chillax` settles the turn's effort itself, so classification is skipped.
 			const relaxed = effortText !== undefined && this.#models.applyChillax(effortText);
 			if (
@@ -15903,13 +15978,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const model = launchModel ?? role?.model;
 		const thinkingLevel =
 			this.#launch.thinkingLevel ??
-			newSessionThinkingLevel(
+			this.#newSessionThinkingLevel(
 				model,
-				(role?.explicitThinkingLevel ? role.thinkingLevel : undefined) ??
-					sessionModelPresetThinkingLevel(this.settings),
-				parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings)),
+				role?.explicitThinkingLevel ? (role.requestedThinkingLevel ?? role.thinkingLevel) : undefined,
 			);
-		return { model, thinkingLevel };
+		return { model, thinkingLevel: automaticThinkingLevel(model, thinkingLevel) };
+	}
+
+	/** What a session starting now on `model` runs at without a launch level, when its role entry names `entryLevel`. */
+	#newSessionThinkingLevel(
+		model: Model | undefined,
+		entryLevel: ConfiguredThinkingLevel | undefined,
+	): ConfiguredThinkingLevel | undefined {
+		return newSessionThinkingLevel(
+			model,
+			entryLevel ?? sessionModelPresetThinkingLevel(this.settings),
+			parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings)),
+		);
 	}
 
 	/**
@@ -16008,14 +16093,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#restoreLaunchModelState(undefined);
 				const selection = this.#freshModelSelection();
 				await this.#setModelWithProviderSessionReset(selection.model, { restoringSession: true, commit: true });
-				this.#models.restoreThinkingLevel(selection.thinkingLevel);
+				this.#models.restoreThinkingLevel(selection.thinkingLevel, selection.thinkingLevel, undefined);
 			} else if (this.#agentKind === "main") {
 				this.#releaseTranscriptRoleEdits();
 			}
 			await this.#prewalk.resetForNewSession(this.#agentKind === "main" && cfgPrewalkEnabled.get(this.settings));
 			if (!fresh) {
 				// Restart auto at the provisional level rather than inheriting the last classification.
-				this.#models.restoreThinkingLevel(this.configuredThinkingLevel());
+				this.#models.restoreThinkingLevel(
+					this.#models.selectedThinkingLevel(),
+					this.#models.requestedThinkingLevel,
+					this.#models.userThinkingLevel,
+				);
 			}
 			// The new transcript has no head of its own yet: its first request folds one.
 			this.#restartHeads();
@@ -16041,7 +16130,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageDrainBlocked = false;
 			this.#usagePreflightReadyForNextModelCall = false;
 
-			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
+			this.#models.recordThinkingLevel();
 			this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
 			this.#recordModelPreset();
 
@@ -16462,7 +16551,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		role: string = "default",
 		options?: {
 			selector?: string;
-			thinkingLevel?: ThinkingLevel;
+			thinkingLevel?: ConfiguredThinkingLevel;
 			persist?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
@@ -16478,7 +16567,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#models.setModelTemporary(model, thinkingLevel, options);
 	}
 
-	/** Apply an agent URL change using the same session-only controls as the model and effort pickers. */
+	/** Apply an agent URL change with session-only controls; the writer is an agent, so the effort ceiling and `chillax` hold. */
 	async applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState> {
 		if (this.#isDisposed) throw new Error("Agent session is closed.");
 		if ("effort" in change) {
@@ -16531,10 +16620,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recordModelPreset(preset === undefined);
 	}
 
-	/** Selects the user's session thinking level and optionally persists it as the default. The task effort ceiling does not apply. */
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
+	/**
+	 * Selects the session thinking level and optionally persists it as the default. `requested` is for a level the
+	 * user did not pick (a captured selection, the plan role's): what later model switches start from. Without it the
+	 * level is a pick, which also ends what `chillax` lowered. The task effort ceiling limits neither.
+	 */
+	setThinkingLevel(
+		level: ConfiguredThinkingLevel | undefined,
+		persist: boolean = false,
+		requested?: ConfiguredThinkingLevel,
+	): void {
 		this.#prewalk.releaseHandoff();
-		this.#models.setThinkingLevel(level, persist);
+		if (requested === undefined) this.#models.pickThinkingLevel(level, persist);
+		else this.#models.setThinkingLevel(level, persist, requested);
 	}
 
 	/** Advances through the thinking selectors supported by the active model. */
@@ -18430,9 +18528,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousUsagePreflightReadyForNextModelCall = this.#usagePreflightReadyForNextModelCall;
 		const previousUsagePreflightReadyModel = this.#usagePreflightReadyModel;
 		const previousModel = this.model;
-		const previousThinkingLevel = this.thinkingLevel;
-		const previousAutoThinking = this.isAutoThinking;
-		const previousAutoResolvedLevel = this.autoResolvedThinkingLevel();
+		const previousThinking = this.#models.thinkingSnapshot();
 		const previousServiceTierByFamily = this.serviceTierByFamily;
 		const previousModelPreset = this.settings.sessionModelPreset;
 		const previousTools = [...this.agent.state.tools];
@@ -18654,7 +18750,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 
-			const hasThinkingEntry = sessionContext.hasSavedThinkingEntry;
 			const hasServiceTierEntry = this.sessionManager
 				.getBranch()
 				.some(entry => entry.type === "service_tier_change");
@@ -18667,16 +18762,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// resumes in auto mode (reclassifying the next turn) instead of freezing at
 			// the last resolved level. Entries written before the `configured` field
 			// existed fall back to the concrete level (legacy pin-on-resume behavior).
+			// The selector asked for comes back too, so later switches start from it.
 			// With no saved thinking entry (retry-fallback hops don't count), fall back
 			// to the global default so fresh sessions still classify their first turn.
-			const restoredConfigured = sessionContext.configuredThinkingLevel;
-			const restoredThinkingLevel: ConfiguredThinkingLevel | undefined =
-				hasThinkingEntry || (defaultThinkingLevel === AUTO_THINKING && sessionContext.thinkingLevel !== "off")
-					? restoredConfigured === AUTO_THINKING
-						? AUTO_THINKING
-						: (sessionContext.thinkingLevel as ThinkingLevel | undefined)
-					: defaultThinkingLevel;
-			this.#models.restoreThinkingLevel(restoredThinkingLevel);
+			const restoredThinking: SavedThinkingSelection = sessionContext.hasSavedThinkingEntry
+				? savedThinkingSelection(sessionContext, {
+						model,
+						ceiling: this.#models.thinkingLevelCeiling,
+						onRetryFallback: false,
+						modelRegistry: this.#modelRegistry,
+						sessionManager: this.sessionManager,
+					})
+				: {
+						level: defaultThinkingLevel,
+						requested: defaultThinkingLevel,
+						userLevel: savedUserLevel(this.sessionManager),
+					};
+			this.#models.restoreThinkingLevel(
+				restoredThinking.level,
+				// A reload can keep a retry fallback, whose primary may have the persistent effort it lacks.
+				switchingToDifferentSession
+					? automaticThinkingLevel(model, restoredThinking.requested)
+					: restoredThinking.requested,
+				restoredThinking.userLevel,
+			);
 			this.#models.restoreServiceTiers(
 				hasServiceTierEntry ? (sessionContext.serviceTier ?? {}) : configuredServiceTierByFamily,
 			);
@@ -18746,6 +18855,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
 			if (freshDefaults && !options?.keepModel) this.#prewalk.releaseHandoff();
+			else if (switchingToDifferentSession) this.#prewalk.leaveTranscript();
 			uiTeardown?.commit();
 			await this.#finishBashTransition(bashTransition, true);
 			return true;
@@ -18809,7 +18919,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const modelRolledBack =
 				rolledBackModel !== previousModel && !routedModelsAreEqual(rolledBackModel, previousModel);
 			this.agent.setModel(previousModel);
-			this.#models.restoreThinkingSnapshot(previousThinkingLevel, previousAutoThinking, previousAutoResolvedLevel);
+			this.#models.restoreThinkingSnapshot(previousThinking);
 			this.#models.restoreServiceTiers(previousServiceTierByFamily);
 			await undoModelSettings?.();
 			if (this.settings.sessionModelPreset !== previousModelPreset) {

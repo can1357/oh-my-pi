@@ -331,6 +331,11 @@ export function hasOpenRun(session: Pick<AgentSessionHandle, "isStreaming" | "ru
 export interface TemporaryModelOptions {
 	ephemeral?: boolean;
 	speed?: ModelSpeed;
+	/**
+	 * For a level the user did not pick (a captured selection, the plan role's): what later switches without a level
+	 * start from. `chillax` keeps capping such a level.
+	 */
+	requestedThinkingLevel?: ConfiguredThinkingLevel;
 }
 
 /** Extra surface the TUI reads on a focused subagent (`ctx.viewSession`). */
@@ -399,6 +404,12 @@ export interface AgentViewSession extends AgentSessionHandle {
 	autoResolvedThinkingLevel(): Effort | undefined;
 	/** Configured (possibly `auto`) thinking level. */
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
+	/** Selector asked for before a model's ladder or a retry fallback changed what runs; `inherit` when none was. */
+	requestedThinkingLevel(): ConfiguredThinkingLevel;
+	/** What `chillax` caps the running task's effort at, until the next task or a level the user picks. */
+	readonly chillaxCeiling: Effort | undefined;
+	/** Level selecting `model` without one runs it at (the running level when it is active). */
+	thinkingLevelOn(model: Model): ConfiguredThinkingLevel | undefined;
 	/** Thinking levels selectable for the current model. */
 	getAvailableEffortSelectors(): ConfiguredThinkingLevel[];
 	/** Set the thinking level, optionally persisting it. */
