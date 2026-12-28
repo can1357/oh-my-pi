@@ -9,6 +9,7 @@ import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
+	formatCount,
 	getAgentDir,
 	getProjectDir,
 	logger,
@@ -20,6 +21,9 @@ import { loadWatchdogConfigFile, resolveAdvisorConfigEditPath, saveWatchdogConfi
 import { reset as resetCapabilities } from "../../capability";
 import type { AdvisorConfigScope } from "../../advisor/advisor-config-types";
 import { showGitOverlay } from "../../cli/git-tui";
+import { literalInlineMarkdown } from "../../ui/styles/pickers/common";
+import { changedWorktrees } from "../../commit/selective/changed-worktrees";
+import { ChangeJournal } from "../../commit/selective/journal";
 import { formatLoginIdentity, loginFollowUps } from "../../cli/oauth-terminal";
 import {
 	acquireModelRoleMutation,
@@ -844,10 +848,10 @@ export class SelectorController {
 	 * diff viewer, staging sidebar, and commit composer. Resolves focus back
 	 * to the editor when the user closes it.
 	 */
-	async showGitTui(revision?: string): Promise<void> {
+	async showGitTui(revision?: string, cwd = getProjectDir()): Promise<void> {
 		try {
 			await showGitOverlay(this.ctx.shell, {
-				cwd: getProjectDir(),
+				cwd,
 				revision,
 				usageLedger: this.ctx.sessionManager,
 			});
@@ -855,6 +859,38 @@ export class SelectorController {
 			this.ctx.showStatus(error instanceof Error ? error.message : String(error));
 		}
 		this.focusActiveEditorArea();
+	}
+
+	/** Pick a worktree this session or its subagents wrote in, and open the git UI there. */
+	async showChanges(): Promise<void> {
+		try {
+			const dir = this.ctx.sessionManager.getArtifactsDir();
+			const { worktrees, outside } = await changedWorktrees(dir ? await ChangeJournal.at(dir).read() : []);
+			if (worktrees.length === 0) {
+				this.ctx.showStatus(
+					outside > 0
+						? `This session changed ${formatCount("file", outside)}, none in a Git repository`
+						: "No recorded file changes in this session",
+				);
+				return;
+			}
+			// The selector reads labels and descriptions as inline markdown.
+			const options = worktrees.map(({ root, head, files, agents }) => ({
+				label: literalInlineMarkdown(shortenPath(root)),
+				description: literalInlineMarkdown(`${head} · ${formatCount("file", files)} · ${agents.join(", ")}`),
+			}));
+			const title = "Changes in this session";
+			const picked = await this.ctx.showHookSelector(
+				outside > 0 ? `${title}\n${formatCount("file", outside)} outside any repository` : title,
+				options,
+				undefined,
+				{ kind: "user" },
+			);
+			const worktree = worktrees[options.findIndex(option => option.label === picked)];
+			if (worktree) await this.showGitTui(undefined, worktree.root);
+		} catch (error) {
+			this.ctx.showStatus(errorMessage(error));
+		}
 	}
 
 	/**

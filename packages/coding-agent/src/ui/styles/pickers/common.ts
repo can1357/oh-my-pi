@@ -115,3 +115,9 @@ export function inlineMarkdown(theme: Theme, source: string, base?: string): str
 export function plainInlineMarkdown(source: string): string {
 	return stripEscapes(inlineMarkdown(PLAIN_THEME, source));
 }
+
+/** Inline markdown that shows `text` as it is. */
+export function literalInlineMarkdown(text: string): string {
+	// A backslash before a bracket or dollar sign would open or close math.
+	return text.replace(/[!-/:-@[-`{-~]/g, char => ("()[]$".includes(char) ? `&#${char.charCodeAt(0)};` : `\\${char}`));
+}
