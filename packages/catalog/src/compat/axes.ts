@@ -201,6 +201,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	]),
 	"supports-store": wire("supportsStore", ["openai"]),
 	"supports-strict-mode": wire("supportsStrictMode", OAI),
+	"supports-argument-grammars": wire("supportsArgumentGrammars", ["openai"]),
 	"supports-tool-choice": wire("supportsToolChoice", OAI),
 	"supports-usage-in-streaming": wire("supportsUsageInStreaming", ["openai"]),
 	"template-reasoning-effort": wire("qwenTemplateReasoningEffort", ["openai"]),
