@@ -8,6 +8,8 @@ import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
 import { type MemoryTerminalInit, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { TspMarkdownProps } from "@oh-my-pi/pi-wire";
 import { UserMessage, type UserMessageModel } from "../../../../src/ui/transcript/messages/user-message";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -205,6 +207,32 @@ test("UserMessage plays an attached video in its contact sheet's place where the
 		expect(pictures()).toEqual([{ kind: "media", path: "/tmp/clip.mp4" }]);
 	} finally {
 		setNativeRenderingForTest(false);
+	}
+});
+
+test("sent model chips keep their fallback text and distinguish identically named models by lineage", () => {
+	const model: UserMessageModel = {
+		richText: [
+			{ type: "model", selector: "openai-codex/gpt-6.3-astra:high", name: "Astra", agent: "m1" },
+			" ",
+			{ type: "model", selector: "stencil/anthropic/claude-opus-5-6", name: "Opus", agent: "m2" },
+			" ",
+			{ type: "model", selector: "stencil/custom", name: "Opus", agent: "m3" },
+		],
+	};
+	const surface = createSurface(() => ({ main: <UserMessage model={model} /> }));
+	try {
+		const md = surface
+			.main()[0]!
+			.children()
+			.find(node => node.kind === "md")!;
+		const { text, marks } = md.props() as TspMarkdownProps;
+		const glyph = currentTheme().symbols.symbol("mention.model");
+		expect(text).toBe(`${glyph} Astra ${glyph} Opus ${glyph} Opus`);
+		expect(marks?.map(mark => mark.leadingIcon)).toEqual(["provider:openai", "provider:anthropic", undefined]);
+		for (const mark of marks!) expect(text!.slice(mark.from, mark.to)).toBe(mark.t);
+	} finally {
+		surface.dispose();
 	}
 });
 

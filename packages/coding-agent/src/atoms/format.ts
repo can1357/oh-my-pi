@@ -10,6 +10,7 @@ import {
 	type TspTrayStatus,
 } from "@oh-my-pi/pi-wire";
 import { mentionStyle } from "../autocomplete/mentions/style";
+import { modelMentionLogo } from "../config/provider-icons";
 import { mentionedPrelude } from "../eval/mentionable-preludes";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { isMintedPlaceholderShape, PLACEHOLDER_RE } from "../secrets/placeholder";
@@ -237,6 +238,7 @@ export function richTextToMarkdownView(
 		text += span.t;
 		const to = text.length;
 		const mark: TspSpan = { ...span, from, to };
+		if (part.type === "model") mark.leadingIcon = modelMentionLogo(part.selector);
 		// A paste's first label carries its text (secrets masked); Tern shows it whole on a click.
 		if (part.type === "paste" && !expanded.has(span.t)) {
 			expanded.add(span.t);

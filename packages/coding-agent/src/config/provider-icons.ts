@@ -6,6 +6,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
+import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
 import { signal } from "@oh-my-pi/pi-tui/reactive";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { expandTilde, isEnoent, logger } from "@oh-my-pi/pi-utils";
@@ -13,6 +14,7 @@ import { isMap, isScalar, parseDocument } from "yaml";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { icoLargestImage } from "../utils/ico";
 import { squareImagePng } from "../utils/image-resize";
+import { MAX_THINKING_SUFFIX_OPTIONS, parseModelString, splitSpeedSuffix } from "./model-selector";
 
 /** Edge (px) of the square picture a configured image becomes. */
 export const PROVIDER_ICON_SIDE = 64;
@@ -159,6 +161,13 @@ export function logoIcon(provider: string): string {
 export function ternLogo(provider: string): string | undefined {
 	const id = logoId(provider);
 	return TERN_LOGOS.includes(id) ? `provider:${id}` : undefined;
+}
+
+/** A mention identifies the model's lineage, not its host (e.g. Gemini via Stencil). */
+export function modelMentionLogo(selector: string): string | undefined {
+	const model = parseModelString(splitSpeedSuffix(selector).base, MAX_THINKING_SUFFIX_OPTIONS);
+	if (!model) return undefined;
+	return ternLogo(classifyModel(model.provider, model.id, { lenient: true }).class);
 }
 
 /** The parts of a picker mark a configured icon supplies. */
