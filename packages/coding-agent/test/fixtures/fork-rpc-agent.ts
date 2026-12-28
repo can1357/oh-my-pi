@@ -75,9 +75,14 @@ const side = createMockModel({
 		return { content: ["Branch summary"] };
 	},
 });
+const sessionModel = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const agent = new Agent({
 	getApiKey: () => "test-key",
-	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+	initialState: {
+		model: defaultOn.has("text-only") ? { ...sessionModel, input: ["text"] } : sessionModel,
+		systemPrompt: ["Test"],
+		tools: [],
+	},
 	streamFn: mock.stream,
 });
 // Config values, not overrides, so the slash commands can turn them off again.
@@ -93,6 +98,8 @@ if (defaultOn.has("compaction")) {
 }
 if (defaultOn.has("compaction-sync")) cfgCompactionAsyncEnabled.set(settings, false);
 if (defaultOn.has("compaction-no-method")) cfgCompactionMethodOrder.set(settings, []);
+// The session model of `text-only` cannot read the images this method archives history into.
+if (defaultOn.has("compaction-images")) cfgCompactionMethodOrder.set(settings, ["snapcompact"]);
 if (defaultOn.has("computer")) cfgComputerEnabled.set(settings, true);
 if (defaultOn.has("stt")) cfgSttEnabled.set(settings, true);
 if (defaultOn.has("offline")) cfgOffline.set(settings, true);

@@ -283,7 +283,7 @@ import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionStat
 import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
 import { containsMagicKeyword } from "./magic-keywords";
 import { parseTurnBudget } from "../modes/turn-budget";
-import { computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
+import { type CompactionBoundaries, computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
 import { type PlanApprovalDetails, resolveApprovedPlan } from "../plan-mode/approved-plan";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
@@ -10576,6 +10576,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether automatic compaction is enabled. */
 	get autoCompactionEnabled(): boolean {
 		return this.#maintenance.autoCompactionEnabled;
+	}
+
+	/** See {@link SessionMaintenance.compactionBoundaries}. */
+	get compactionBoundaries(): CompactionBoundaries | null {
+		return this.#maintenance.compactionBoundaries;
 	}
 
 	/**

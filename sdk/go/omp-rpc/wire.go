@@ -2908,7 +2908,7 @@ type SessionState struct {
 	SystemPrompt []string         `json:"systemPrompt"`
 	DumpTools    []ToolDescriptor `json:"dumpTools"`
 	ContextUsage *ContextUsage    `json:"contextUsage,omitempty"`
-	// Where automatic compaction runs; null when omp will not compact on its own or the window is unknown.
+	// Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.
 	CompactionBoundaries *CompactionBoundaries `json:"compactionBoundaries"`
 	// Current goal mode; null when the session has no goal.
 	Goal *GoalModeState `json:"goal"`
@@ -3807,8 +3807,10 @@ type SubagentSnapshot struct {
 	Assignment  *string        `json:"assignment,omitempty"`
 	SessionFile *string        `json:"sessionFile,omitempty"`
 	// Raw `AgentProgress` record.
-	Progress         map[string]json.RawMessage `json:"progress,omitempty"`
-	ParentToolCallID *string                    `json:"parentToolCallId,omitempty"`
+	Progress map[string]json.RawMessage `json:"progress,omitempty"`
+	// Latest positions from the subagent's progress frames; absent until its session reports.
+	CompactionBoundaries *CompactionBoundaries `json:"compactionBoundaries,omitempty"`
+	ParentToolCallID     *string               `json:"parentToolCallId,omitempty"`
 }
 
 func (v *SubagentSnapshot) UnmarshalJSON(data []byte) error {
@@ -3829,6 +3831,7 @@ func (v *SubagentSnapshot) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("assignment", &out.Assignment)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("progress", &out.Progress)
+	d.optional("compactionBoundaries", &out.CompactionBoundaries)
 	d.optional("parentToolCallId", &out.ParentToolCallID)
 	if d.err != nil {
 		return d.err
@@ -5725,8 +5728,10 @@ type SubagentProgressPayload struct {
 	Progress         map[string]json.RawMessage `json:"progress"`
 	ParentToolCallID *string                    `json:"parentToolCallId,omitempty"`
 	Assignment       *string                    `json:"assignment,omitempty"`
-	SessionFile      *string                    `json:"sessionFile,omitempty"`
-	Detached         *bool                      `json:"detached,omitempty"`
+	// Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports.
+	CompactionBoundaries *CompactionBoundaries `json:"compactionBoundaries,omitempty"`
+	SessionFile          *string               `json:"sessionFile,omitempty"`
+	Detached             *bool                 `json:"detached,omitempty"`
 }
 
 func (v *SubagentProgressPayload) UnmarshalJSON(data []byte) error {
@@ -5743,6 +5748,7 @@ func (v *SubagentProgressPayload) decodeFrom(raw map[string]json.RawMessage) err
 	d.required("progress", &out.Progress)
 	d.optional("parentToolCallId", &out.ParentToolCallID)
 	d.optional("assignment", &out.Assignment)
+	d.optional("compactionBoundaries", &out.CompactionBoundaries)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("detached", &out.Detached)
 	if d.err != nil {

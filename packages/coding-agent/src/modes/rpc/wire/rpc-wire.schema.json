@@ -3087,7 +3087,7 @@
 							"type": "null"
 						}
 					],
-					"description": "Where automatic compaction runs; null when omp will not compact on its own or the window is unknown.",
+					"description": "Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.",
 					"default": null
 				},
 				"goal": {
@@ -3964,6 +3964,17 @@
 					"properties": {},
 					"additionalProperties": {},
 					"description": "Raw `AgentProgress` record."
+				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Latest positions from the subagent's progress frames; absent until its session reports."
 				},
 				"parentToolCallId": {
 					"type": "string"
@@ -5418,6 +5429,17 @@
 				},
 				"assignment": {
 					"type": "string"
+				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports."
 				},
 				"sessionFile": {
 					"type": "string"

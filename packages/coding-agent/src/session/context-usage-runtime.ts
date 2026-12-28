@@ -11,17 +11,14 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { ScopeLike } from "../config/registry";
 import { cfgImagesEvictionStep } from "../modes/settings";
 import type { AgentSession } from "./agent-session";
-import { resolveCompactionMethodOrder, resolveSpeculationMethod } from "./compaction";
+import { resolveSpeculationMethod } from "./compaction";
 import { estimateInlineSavings } from "./snapcompact-inline";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { resolveSpeculationLeadTokens } from "./speculation-lead";
 
 import { cfgSnapcompactShape, cfgSnapcompactSystemPrompt, cfgSnapcompactToolResults } from "./context-settings";
 
-/**
- * Resolve session policy before handing pure boundary arithmetic to the UI.
- * `null` when omp will not compact on its own or the window is unknown.
- */
+/** Resolve session policy before handing pure boundary arithmetic to the UI. */
 export function getSessionCompactionBoundaries(
 	settings: ScopeLike,
 	contextWindow: number,
@@ -31,8 +28,6 @@ export function getSessionCompactionBoundaries(
 	const configured = resolveModelCompactionSettings(settings, model);
 	const compaction: CompactionSettings = configured;
 	if (!compaction.enabled || compaction.strategy === "off") return null;
-	// An empty method order turns automatic compaction off just as `compaction.enabled: false` does.
-	if (resolveCompactionMethodOrder(configured.methodOrder).length === 0) return null;
 	const threshold = resolveThresholdTokens(contextWindow, compaction);
 	if (!(threshold > 0) || threshold > contextWindow) return null;
 	const speculates = configured.asyncEnabled !== false && resolveSpeculationMethod(model, configured) !== undefined;

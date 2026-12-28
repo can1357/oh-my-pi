@@ -1692,7 +1692,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						progress.requests = nextProgress.requests;
 						progress.contextTokens = nextProgress.contextTokens;
 						progress.contextWindow = nextProgress.contextWindow;
-						progress.compactionBoundaries = nextProgress.compactionBoundaries;
 						progress.cost = nextProgress.cost;
 						progress.toolCount = nextProgress.toolCount;
 						progress.currentTool = nextProgress.currentTool;
@@ -1779,7 +1778,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					progress.requests = singleResult?.requests ?? 0;
 					progress.contextTokens = singleResult?.contextTokens;
 					progress.contextWindow = singleResult?.contextWindow;
-					progress.compactionBoundaries = singleResult?.compactionBoundaries;
 					progress.cost = singleResult?.usage?.cost.total ?? 0;
 					progress.extractedToolData = singleResult?.extractedToolData;
 					progress.retryFailure = singleResult?.retryFailure;

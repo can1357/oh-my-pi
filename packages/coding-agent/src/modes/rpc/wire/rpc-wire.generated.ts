@@ -619,7 +619,7 @@ export interface SessionState {
 	systemPrompt?: string[];
 	dumpTools?: ToolDescriptor[];
 	contextUsage?: ContextUsage;
-	/** Where automatic compaction runs; null when omp will not compact on its own or the window is unknown. */
+	/** Where automatic compaction runs; null when no automatic compaction would run or the window is unknown. */
 	compactionBoundaries?: CompactionBoundaries | null;
 	/** Current goal mode; null when the session has no goal. */
 	goal?: GoalModeState | null;
@@ -909,6 +909,8 @@ export interface SubagentSnapshot {
 	sessionFile?: string;
 	/** Raw `AgentProgress` record. */
 	progress?: Record<string, unknown>;
+	/** Latest positions from the subagent's progress frames; absent until its session reports. */
+	compactionBoundaries?: CompactionBoundaries | null;
 	parentToolCallId?: string;
 }
 
@@ -1352,6 +1354,8 @@ export interface SubagentProgressPayload {
 	progress: Record<string, unknown>;
 	parentToolCallId?: string;
 	assignment?: string;
+	/** Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports. */
+	compactionBoundaries?: CompactionBoundaries | null;
 	sessionFile?: string;
 	detached?: boolean;
 }

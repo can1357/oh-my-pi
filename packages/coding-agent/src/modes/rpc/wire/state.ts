@@ -233,7 +233,7 @@ export const stateDefs = {
 		compactionBoundaries: absentAs(
 			doc(
 				"CompactionBoundaries | null",
-				"Where automatic compaction runs; null when omp will not compact on its own or the window is unknown.",
+				"Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.",
 			),
 			null,
 		),
@@ -478,6 +478,10 @@ export const stateDefs = {
 		"sessionFile?": "string",
 		lastUpdate: "number.integer",
 		"progress?": doc(JSON_OBJECT, "Raw `AgentProgress` record."),
+		"compactionBoundaries?": doc(
+			"CompactionBoundaries | null",
+			"Latest positions from the subagent's progress frames; absent until its session reports.",
+		),
 		"parentToolCallId?": "string",
 	},
 	SubagentMessages: doc(

@@ -1,3 +1,4 @@
+import type { CompactionBoundaries } from "../session/context-usage";
 import type { AgentProgress, AgentSource } from "./task-details";
 
 /** EventBus channel for aggregated subagent progress */
@@ -15,6 +16,11 @@ export interface SubagentProgressPayload {
 	parentToolCallId?: string;
 	assignment?: string;
 	progress: AgentProgress;
+	/**
+	 * Where the subagent's own session compacts: `null` when it will not, absent until its session reports.
+	 * Kept off {@link progress}, which the `task` tool also returns in its result details.
+	 */
+	compactionBoundaries?: CompactionBoundaries | null;
 	sessionFile?: string;
 	/** See {@link SubagentLifecyclePayload.detached}. */
 	detached?: boolean;

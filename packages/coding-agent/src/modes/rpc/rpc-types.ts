@@ -266,7 +266,7 @@ export interface RpcSessionState {
 	dumpTools?: Array<{ name: string; description: string; parameters: unknown; examples?: readonly ToolExample[] }>;
 	/** Current context window usage. */
 	contextUsage?: ContextUsage;
-	/** Where automatic compaction runs, in percent of the context window; `null` when omp will not compact on its own or the window is unknown. */
+	/** Where automatic compaction runs, in percent of the context window; `null` when no automatic compaction would run or the window is unknown. */
 	compactionBoundaries: CompactionBoundaries | null;
 	/** Current goal-mode state; `null` when the session has no goal. */
 	goal: GoalModeState | null;
@@ -477,6 +477,8 @@ export interface RpcSubagentSnapshot {
 	sessionFile?: string;
 	lastUpdate: number;
 	progress?: AgentProgress;
+	/** See {@link SubagentProgressPayload.compactionBoundaries}. */
+	compactionBoundaries?: CompactionBoundaries | null;
 	parentToolCallId?: string;
 }
 

@@ -785,7 +785,7 @@ class SessionState:
     dump_tools: tuple[ToolDescriptor, ...] = ()
     context_usage: ContextUsage | None = None
     compaction_boundaries: CompactionBoundaries | None = None
-    """Where automatic compaction runs; null when omp will not compact on its own or the window is unknown."""
+    """Where automatic compaction runs; null when no automatic compaction would run or the window is unknown."""
     goal: GoalModeState | None = None
     """Current goal mode; null when the session has no goal."""
     loop: LoopState | None = None
@@ -1105,6 +1105,8 @@ class SubagentSnapshot:
     session_file: str | None = None
     progress: JsonObject | None = None
     """Raw `AgentProgress` record."""
+    compaction_boundaries: CompactionBoundaries | None = None
+    """Latest positions from the subagent's progress frames; absent until its session reports."""
     parent_tool_call_id: str | None = None
 
 
@@ -1579,6 +1581,8 @@ class SubagentProgressPayload:
     """Raw `AgentProgress` record."""
     parent_tool_call_id: str | None = None
     assignment: str | None = None
+    compaction_boundaries: CompactionBoundaries | None = None
+    """Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports."""
     session_file: str | None = None
     detached: bool | None = None
 
@@ -2775,6 +2779,7 @@ def parse_subagent_snapshot(value: object, path: str = "SubagentSnapshot") -> Su
         assignment=optional(payload, "assignment", decode_str, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
         progress=optional(payload, "progress", decode_json_object, path),
+        compaction_boundaries=optional(payload, "compactionBoundaries", nullable(parse_compaction_boundaries), path),
         parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
     )
 
@@ -3300,6 +3305,7 @@ def parse_subagent_progress_payload(value: object, path: str = "SubagentProgress
         progress=required(payload, "progress", decode_json_object, path),
         parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
         assignment=optional(payload, "assignment", decode_str, path),
+        compaction_boundaries=optional(payload, "compactionBoundaries", nullable(parse_compaction_boundaries), path),
         session_file=optional(payload, "sessionFile", decode_str, path),
         detached=optional(payload, "detached", decode_bool, path),
     )

@@ -101,6 +101,17 @@ it("get_state reports no compaction positions when no compaction method is confi
 	}
 }, 30_000);
 
+it("get_state reports no compaction positions when the configured method cannot run on the model", async () => {
+	using dir = TempDir.createSync("omp-rpc-mode-state-compaction-unusable-");
+	const client = clientFor(dir.path(), ["compaction", "compaction-images", "text-only"]);
+	try {
+		await client.start();
+		expect(await client.getState()).toMatchObject({ autoCompactionEnabled: true, compactionBoundaries: null });
+	} finally {
+		await client.stop();
+	}
+}, 30_000);
+
 it("get_state reports every mode off when settings leave them off", async () => {
 	using dir = TempDir.createSync("omp-rpc-mode-state-off-");
 	const client = clientFor(dir.path());

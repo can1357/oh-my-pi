@@ -3437,7 +3437,7 @@ pub struct SessionState {
 	pub dump_tools: Vec<ToolDescriptor>,
 	#[serde(rename = "contextUsage", default, skip_serializing_if = "Option::is_none")]
 	pub context_usage: Option<ContextUsage>,
-	/// Where automatic compaction runs; null when omp will not compact on its own or the window is unknown.
+	/// Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.
 	#[serde(rename = "compactionBoundaries", default = "default_session_state_compaction_boundaries")]
 	pub compaction_boundaries: Option<CompactionBoundaries>,
 	/// Current goal mode; null when the session has no goal.
@@ -3855,6 +3855,9 @@ pub struct SubagentSnapshot {
 	/// Raw `AgentProgress` record.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub progress: Option<Map<String, Value>>,
+	/// Latest positions from the subagent's progress frames; absent until its session reports.
+	#[serde(rename = "compactionBoundaries", default, skip_serializing_if = "Option::is_none")]
+	pub compaction_boundaries: Option<CompactionBoundaries>,
 	#[serde(rename = "parentToolCallId", default, skip_serializing_if = "Option::is_none")]
 	pub parent_tool_call_id: Option<String>,
 }
@@ -4735,6 +4738,9 @@ pub struct SubagentProgressPayload {
 	pub parent_tool_call_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub assignment: Option<String>,
+	/// Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports.
+	#[serde(rename = "compactionBoundaries", default, skip_serializing_if = "Option::is_none")]
+	pub compaction_boundaries: Option<CompactionBoundaries>,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]

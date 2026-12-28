@@ -621,7 +621,7 @@ field is absent outside both stages. No event carries it, so re-read
 }
 ```
 
-`compactionBoundaries` reports where automatic compaction runs for the active model, in percent (0-100) of its context window: `thresholdPercent` is where omp compacts, `speculationPercent` where it starts preparing the summary in the background, or `null` when it prepares none (`compaction.asyncEnabled` off, or the first available method needs no preparation). The whole field is `null` when omp will not compact on its own or the window is unknown. Both follow the compaction settings, including per-model thresholds, so re-read `get_state` after a model or settings change.
+`compactionBoundaries` reports where automatic compaction runs for the active model, in percent (0-100) of its context window: `thresholdPercent` is where omp compacts, `speculationPercent` where it starts preparing the summary in the background, or `null` when it prepares none (`compaction.asyncEnabled` off, a first available method that needs no preparation, or an extension that handles `session_before_compact`). The whole field is `null` when no automatic compaction would run: it is off, no configured method works with the active model, the system prompt and tools alone fill the space up to the threshold, or the window is unknown. Unlike `autoCompactionEnabled`, which reads the settings, it says what the session would do. Re-read `get_state` after a model or settings change.
 
 Fields whose values are `undefined` are omitted from JSON, including an unset
 model/thinking level, session name/file, or unavailable `contextUsage`.
@@ -1174,9 +1174,11 @@ Subagent forwarding defaults to `"off"`. `set_subagent_subscription` selects:
 - `"progress"`: lifecycle and progress frames
 - `"events"`: lifecycle, progress, and full subagent event frames
 
-Subagents compact on their own model and window: `progress.compactionBoundaries`
-has the shape of the `get_state` field, relative to `progress.contextWindow`. It
-is absent until the subagent's session reports.
+Subagents compact on their own model and window: `compactionBoundaries`, next to
+`progress` in the `subagent_progress` payload and in `get_subagents`, has the
+shape of the `get_state` field. It is absent until the subagent's session
+reports, and `null` when the subagent runs on a model whose window is unknown,
+even though `progress.contextWindow` keeps the last known one.
 
 `get_subagents` returns the registry snapshot sorted by subagent index and id.
 `get_subagent_messages` selects a transcript by `subagentId` or a registered

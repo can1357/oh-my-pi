@@ -113,7 +113,7 @@ import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
-import { getSessionCompactionBoundaries } from "../session/context-usage-runtime";
+import type { CompactionBoundaries } from "../session/context-usage";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
@@ -2089,6 +2089,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// Shallow copy of the last emitted progress: a snapshot that differs from it only in `durationMs` is dropped.
 	// Sound because every progress field is replaced, never mutated in place, and only when its value changes.
 	let lastEmittedProgress: AgentProgress | undefined;
+	let compactionBoundaries: CompactionBoundaries | null | undefined;
 
 	// Recompute progress.recentOutput from the capped tail. Deferred: text_delta
 	// appends only extend the tail and mark it dirty; the (up to 8KB) split/filter
@@ -2131,16 +2132,21 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		// Keep the current preview when it is unchanged, so its identity marks a change.
 		if (!progress.streaming || !sameFields(progress.streaming, next)) progress.streaming = next;
 	};
-	/** Where the session compacts, read at the emit boundary so it follows model switches and settings changes. */
-	const refreshCompactionBoundaries = () => {
+	/**
+	 * Reads where the session compacts at the emit boundary, so it follows model switches and settings changes.
+	 * Returns whether the positions changed.
+	 */
+	const refreshCompactionBoundaries = (): boolean => {
 		const model = activeSession?.model;
-		// A switched-to model that has not answered yet does not own `contextWindow`: keep the last positions.
-		if (!activeSession || !model || !progress.contextWindow) return;
-		if (formatModelStringWithRouting(model) !== progress.resolvedModelIdentity) return;
-		const current = progress.compactionBoundaries;
-		const next = getSessionCompactionBoundaries(activeSession.settings, progress.contextWindow, model);
-		// Keep the current object when the positions are unchanged, so its identity marks a change.
-		if (!current || !next || !sameFields(current, next)) progress.compactionBoundaries = next;
+		// A switched-to model that has not answered yet is not the one `progress` describes: keep the last positions.
+		if (!activeSession || !model || formatModelStringWithRouting(model) !== progress.resolvedModelIdentity) {
+			return false;
+		}
+		const current = compactionBoundaries;
+		const next = activeSession.compactionBoundaries;
+		if (current === next || (current && next && sameFields(current, next))) return false;
+		compactionBoundaries = next;
+		return true;
 	};
 	/** What the model now produces, other than a call it is writing; undefined once nothing streams. */
 	const setStreaming = (state: AgentStreaming | undefined) => {
@@ -2179,7 +2185,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const emitProgressNow = (force = false) => {
 		refreshRecentOutput();
 		refreshStreamingCall();
-		refreshCompactionBoundaries();
+		const boundariesChanged = refreshCompactionBoundaries();
 		const now = Date.now();
 		lastProgressCheckMs = now;
 		// The registry's liveness follows the agent's work, not the published cadence: a reasoning
@@ -2187,7 +2193,14 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		const activityGist =
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
 		if (activityGist && activeSession) reportActivity(activityGist, activeSession, now);
-		if (!force && now - lastProgressEmitMs < PROGRESS_HEARTBEAT_MS && !progressChangedSinceEmit()) return;
+		if (
+			!force &&
+			!boundariesChanged &&
+			now - lastProgressEmitMs < PROGRESS_HEARTBEAT_MS &&
+			!progressChangedSinceEmit()
+		) {
+			return;
+		}
 		progress.durationMs = now - startTime;
 		lastEmittedProgress = { ...progress };
 		onProgress?.({ ...progress });
@@ -2200,6 +2213,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			detached: args.detached,
 			assignment,
 			progress: { ...progress },
+			compactionBoundaries,
 			sessionFile: args.sessionFile,
 		};
 		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_PROGRESS_CHANNEL, progressPayload);
@@ -3878,7 +3892,6 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		requests: progress.requests,
 		contextTokens: progress.contextTokens,
 		contextWindow: progress.contextWindow,
-		compactionBoundaries: progress.compactionBoundaries,
 		modelOverride,
 		modelRole,
 		resolvedModel: progress.resolvedModel,

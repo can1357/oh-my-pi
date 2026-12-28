@@ -101,7 +101,12 @@ import type { GoalModeState } from "../goals/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendOperationContext } from "../memory-backend/types";
 import { customMessageEntryMessage } from "./transcript/transcript-entry";
-import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
+import {
+	type CompactionBoundaries,
+	computeCompactionBoundaries,
+	computeNonMessageTokens,
+	type NonMessageTokenSource,
+} from "./context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
 import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
@@ -2947,6 +2952,19 @@ export class SessionMaintenance {
 		}
 	}
 
+	/** Whether a summary may be prepared in the background before a threshold pass. */
+	#allowsSpeculation(settings: CompactionSettings): boolean {
+		return (
+			settings.enabled &&
+			settings.asyncEnabled !== false &&
+			hasConfiguredCompactionMethod(settings) &&
+			!this.#usesExperimentalContextManagement() &&
+			// Extensions that intercept compaction (cancel/replace) keep exact
+			// blocking semantics; a speculated result would bypass their veto.
+			!this.#host.extensionRunner?.hasHandlers("session_before_compact")
+		);
+	}
+
 	/**
 	 * Start a background speculative compaction when context has entered the
 	 * pre-threshold band `[threshold − lead, threshold)`. The produced summary
@@ -2965,11 +2983,8 @@ export class SessionMaintenance {
 			this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
 			return;
 		}
-		if (!settings.enabled || settings.asyncEnabled === false || !hasConfiguredCompactionMethod(settings)) return;
+		if (!this.#allowsSpeculation(settings)) return;
 		if (this.isCompacting || this.isBackgroundCompacting) return;
-		// Extensions that intercept compaction (cancel/replace) keep exact
-		// blocking semantics; a speculated result would bypass their veto.
-		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
 		if (contextTokens >= thresholdTokens) return; // real maintenance owns it now
 		const lead = resolveSpeculationLeadTokens(thresholdTokens);
@@ -8841,6 +8856,32 @@ export class SessionMaintenance {
 				cfgCompactionMethodOrder.override(this.#host.settings, [...DEFAULT_COMPACTION_METHOD_ORDER]);
 			}
 		}
+	}
+
+	/**
+	 * Where a threshold pass runs on the live model and where its summary is prepared, by the checks those passes
+	 * apply themselves. `null` when no threshold pass would compact or the window is unknown.
+	 */
+	get compactionBoundaries(): CompactionBoundaries | null {
+		const model = this.#model;
+		const contextWindow = model?.contextWindow ?? 0;
+		if (!model || contextWindow <= 0) return null;
+		const settings = this.#compactionSettings;
+		const compacts =
+			this.#usesExperimentalContextManagement() ||
+			hasUsableCompactionMethod("threshold", model, settings, false, this.#availability());
+		if (!compacts || this.#fixedContextExceedsRecoveryBand()) return null;
+		const speculates =
+			this.#allowsSpeculation(settings) &&
+			resolveSpeculationMethod(model, settings, {
+				failed: this.#failedSpeculationMethods(model),
+				spotlightAvailable: this.#isSpotlightAvailable(),
+			}) !== undefined;
+		return computeCompactionBoundaries(
+			settings,
+			contextWindow,
+			speculates ? resolveSpeculationLeadTokens(resolveThresholdTokens(contextWindow, settings)) : undefined,
+		);
 	}
 
 	/** Whether automatic maintenance has an enabled method to run. */
