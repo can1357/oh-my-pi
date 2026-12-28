@@ -643,6 +643,12 @@ pub struct StreamSinks {
 	pub stderr: Option<Sender<Bytes>>,
 }
 
+impl StreamSinks {
+	const fn captures_output(&self) -> bool {
+		self.stdout.is_some() || self.stderr.is_some()
+	}
+}
+
 enum SessionOutput {
 	Merged(Option<Sender<String>>),
 	Separate(StreamSinks),
@@ -788,7 +794,7 @@ async fn run_shell_session(
 ) -> Result<ShellRunResult> {
 	let tokio_cancel = CancellationToken::new();
 	let run = abort_state.next_run();
-	let separate = matches!(output, SessionOutput::Separate(_));
+	let captured = matches!(&output, SessionOutput::Separate(sinks) if sinks.captures_output());
 	let mut run_task = tokio::spawn({
 		let session = session.clone();
 		let abort_state = abort_state.clone();
@@ -854,7 +860,7 @@ async fn run_shell_session(
 			// Only a completed reader can vouch for delivery after cancellation.
 			let incomplete = match graceful {
 				Ok(Ok(Ok(result))) => result.incomplete,
-				_ => separate,
+				_ => captured,
 			};
 			return Ok(cancelled_result(reason, incomplete));
 		}
@@ -913,6 +919,7 @@ async fn run_shell_oneshot_streams(
 	streams: StreamSinks,
 	ct: CancelToken,
 ) -> Result<ShellExecuteResult> {
+	let captured = streams.captures_output();
 	let tokio_cancel = CancellationToken::new();
 	let mut task = tokio::spawn({
 		let tokio_cancel = tokio_cancel.clone();
@@ -933,7 +940,7 @@ async fn run_shell_oneshot_streams(
 			}
 			let incomplete = match graceful {
 				Ok(Ok(Ok(result))) => result.incomplete,
-				_ => true,
+				_ => captured,
 			};
 			return Ok(cancelled_result(reason, incomplete));
 		},
@@ -2077,6 +2084,8 @@ async fn run_shell_command_streams(
 	let (activity_tx, activity_rx) = flume::bounded::<()>(1);
 
 	let StreamSinks { stdout: stdout_sink, stderr: stderr_sink } = streams;
+	let capture_stdout = stdout_sink.is_some();
+	let capture_stderr = stderr_sink.is_some();
 	let mut stdout_handle = tokio::spawn(Box::pin(read_output_bytes(
 		stdout_reader,
 		stdout_sink,
@@ -2139,11 +2148,11 @@ async fn run_shell_command_streams(
 		}
 		tokio::select! {
 			res = &mut stdout_handle, if !stdout_finished => {
-				incomplete |= !matches!(res, Ok(true));
+				incomplete |= capture_stdout && !matches!(res, Ok(true));
 				stdout_finished = true;
 			}
 			res = &mut stderr_handle, if !stderr_finished => {
-				incomplete |= !matches!(res, Ok(true));
+				incomplete |= capture_stderr && !matches!(res, Ok(true));
 				stderr_finished = true;
 			}
 			msg = activity_rx.recv_async() => {
@@ -2153,11 +2162,9 @@ async fn run_shell_command_streams(
 				idle_timer.as_mut().reset(time::Instant::now() + POST_EXIT_IDLE);
 			}
 			() = &mut idle_timer, if !cancelled => {
-				incomplete = true;
 				break;
 			}
 			() = &mut max_timer, if !cancelled => {
-				incomplete = true;
 				break;
 			}
 		}
@@ -2169,16 +2176,17 @@ async fn run_shell_command_streams(
 	// One deadline for both readers, so the two waits together stay under
 	// `CANCEL_RUN_GRACE`.
 	let deadline = time::Instant::now() + READER_SHUTDOWN_TIMEOUT;
-	for (finished, mut handle) in
-		[(stdout_finished, stdout_handle), (stderr_finished, stderr_handle)]
-	{
+	for (finished, captured, mut handle) in [
+		(stdout_finished, capture_stdout, stdout_handle),
+		(stderr_finished, capture_stderr, stderr_handle),
+	] {
 		if finished {
 			continue;
 		}
 		if let Ok(joined) = time::timeout_at(deadline, &mut handle).await {
-			incomplete |= !matches!(joined, Ok(true));
+			incomplete |= captured && !matches!(joined, Ok(true));
 		} else {
-			incomplete = true;
+			incomplete |= captured;
 			handle.abort();
 			let _ = handle.await;
 		}
@@ -2217,6 +2225,9 @@ async fn read_output_bytes(
 		#[cfg(unix)]
 		let n = match next_read(&reader, &mut buf, &cancel_token, &mut drain).await {
 			Ok(Some(n)) => n,
+			// Exhausting the cancellation snapshot preserves queued bytes but
+			// does not establish EOF: a writer may still hold the pipe.
+			Ok(None) if drain.is_some() => return false,
 			Ok(None) => break,
 			Err(_) => return false,
 		};
@@ -2226,7 +2237,7 @@ async fn read_output_bytes(
 			tokio::pin!(read_future);
 			match tokio::select! {
 				res = &mut read_future => res,
-				() = cancel_token.cancelled() => break,
+				() = cancel_token.cancelled() => return false,
 			} {
 				Ok(0) => break,
 				Ok(n) => n,

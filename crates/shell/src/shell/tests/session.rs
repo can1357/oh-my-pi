@@ -2925,6 +2925,24 @@ async fn read_output_stops_when_cancelled_before_pipe_eof() {
 		.expect("reader task should not panic");
 }
 
+/// A background job holds only stderr. Its cutoff cannot invalidate stdout.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn ignored_stderr_cutoff_preserves_complete_stdout() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::unbounded();
+	let streams = StreamSinks { stdout: Some(stdout), stderr: None };
+	let options =
+		ShellRunOptions { command: "sleep 3 >/dev/null & printf done".into(), ..Default::default() };
+	let result = shell
+		.run_streams(options, streams, CancelToken::default())
+		.await
+		.unwrap();
+	assert_eq!(result.exit_code, Some(0));
+	assert_eq!(&out.try_recv().unwrap()[..], b"done");
+	assert!(!result.incomplete);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn disconnected_session_sink_reports_loss_without_breaking_the_writer() {
 	let shell = Shell::new(None);

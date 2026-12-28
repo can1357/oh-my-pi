@@ -1098,6 +1098,7 @@ export declare class Shell {
   run(options: ShellRunOptions, onChunk?: ((error: Error | null, chunk: string) => void) | undefined | null): Promise<ShellRunResult>
   /**
    * Run in this session with separate raw stdout and stderr buffers.
+   * Rejects before execution when the shell was created with `process: true`.
    * Callbacks consume bytes synchronously, in order within each stream.
    * Shell redirections apply before capture. Bypasses text minimization.
    */

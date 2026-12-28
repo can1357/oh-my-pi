@@ -67,7 +67,9 @@ async fn a_cancelled_byte_reader_keeps_what_the_pipe_holds() {
 	let (reader, _writer, cancel) = written_and_cancelled();
 	let (tx, rx) = flume::unbounded::<Bytes>();
 	let (activity, _seen) = flume::bounded::<()>(1);
-	assert!(read_output_bytes(reader, Some(tx), cancel, activity).await);
+	// The still-open writer makes this a cutoff, even after draining all queued
+	// bytes.
+	assert!(!read_output_bytes(reader, Some(tx), cancel, activity).await);
 	let read: Vec<u8> = rx.drain().flat_map(|chunk| chunk.to_vec()).collect();
 	assert_eq!(read, WRITTEN.as_bytes());
 }
