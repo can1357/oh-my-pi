@@ -213,19 +213,45 @@ export class AnthropicApiError extends ProviderHttpError {
 
 /** How far a request got before its connection was lost. */
 export interface RequestUploadProgress {
-	/** Request body size on the wire. */
-	bodyBytes: number;
-	/** Whether the socket had taken the whole body; the OS may still hold some of it unsent. */
-	bodySent: boolean;
+	/** Request body size on the wire; `undefined` when only reading the body would tell. */
+	bodyBytes: number | undefined;
+	/**
+	 * Whether the socket had taken the whole body; the OS may still hold some of it unsent.
+	 * `undefined` on Bun's `fetch`, which does not report it.
+	 */
+	bodySent: boolean | undefined;
 	/** Time since the request started. */
 	elapsedMs: number;
+}
+
+/**
+ * Wording for a transport that does not report upload progress. Retry
+ * classification reads this text (`isUnexpectedSocketCloseMessage`) and takes
+ * any 4xx or 5xx figure in it for an HTTP status, so "503ms" is written "0.5s"
+ * and "401.0KB" "0.4MB".
+ */
+function unansweredRequestText(bodyBytes: number | undefined, elapsedMs: number): string {
+	const elapsed = elapsedMs < 1000 ? `${(elapsedMs / 1000).toFixed(1)}s` : formatDuration(elapsedMs);
+	let size = "";
+	if (bodyBytes) {
+		let value = bodyBytes / 1024;
+		let unit = "KB";
+		for (const larger of ["MB", "GB"]) {
+			if (value < 100) break;
+			value /= 1024;
+			unit = larger;
+		}
+		size = `, ${value.toFixed(1)}${unit} request body`;
+	}
+	return `connection lost after ${elapsed}${size}, no response received`;
 }
 
 /**
  * An established connection that failed before any response headers arrived,
  * naming how far the request body got. While part of the body is still queued
  * in the process, it is "uploading"; once the socket has taken all of it, it was
- * "written to the socket", which does not say the server received it.
+ * "written to the socket", which does not say the server received it. A
+ * transport that reports neither names only the body's size.
  */
 export class ConnectionLostBeforeResponseError extends Error {
 	constructor(cause: unknown, { bodyBytes, bodySent, elapsedMs }: RequestUploadProgress) {
@@ -235,11 +261,13 @@ export class ConnectionLostBeforeResponseError extends Error {
 				? ` (${cause.code})`
 				: "";
 		const progress =
-			bodyBytes === 0
-				? `${after}, before any response${code}`
-				: bodySent
-					? `${after}, after the ${formatBytes(bodyBytes)} request body was written to the socket, before any response${code}`
-					: `${after} while uploading the ${formatBytes(bodyBytes)} request body; no response received${code}`;
+			bodySent === undefined
+				? `${unansweredRequestText(bodyBytes, elapsedMs)}${code}`
+				: !bodyBytes
+					? `${after}, before any response${code}`
+					: bodySent
+						? `${after}, after the ${formatBytes(bodyBytes)} request body was written to the socket, before any response${code}`
+						: `${after} while uploading the ${formatBytes(bodyBytes)} request body; no response received${code}`;
 		super(progress, { cause });
 		this.name = "ConnectionLostBeforeResponseError";
 	}
