@@ -1157,6 +1157,8 @@ const streamOpenAICompletionsOnce = (
 						body: params,
 						signal: requestSignal,
 						maxAttempts: options?.maxHttpAttempts,
+						retryRateLimits: options?.retryRateLimits,
+						onRateLimitRetrySkipped: options?.onRateLimitRetrySkipped,
 						maxRetryDelayMs: options?.maxRetryDelayMs,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(

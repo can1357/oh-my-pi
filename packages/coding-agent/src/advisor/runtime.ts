@@ -51,6 +51,9 @@ export interface AdvisorAgent {
 	readonly state: { messages: AgentMessage[]; error?: string };
 }
 
+/** What {@link AdvisorRuntimeHost.onTurnError} did with a failed batch; see there. */
+export type AdvisorTurnRecovery = boolean | "switched" | "replay";
+
 export interface AdvisorRuntimeHost {
 	/** Live primary transcript (use `agent.state.messages`). */
 	snapshotMessages(): AgentMessage[];
@@ -87,16 +90,21 @@ export interface AdvisorRuntimeHost {
 	 * Called with the error of every failed advisor turn, before the retry sleep
 	 * or the dropped-after-3 path. Lets the host apply credential-level remedies
 	 * and configured model fallback that the advisor loop cannot perform itself.
-	 * Return `true` after switching models so the same clean batch is retried
-	 * immediately with a fresh failure budget. `failedMessages` contains the
-	 * failed prompt's appended turns before rollback. Errors thrown here are
-	 * logged and swallowed.
+	 * The same clean batch is retried at once when the host returns `true` after
+	 * a remedy that gives the batch a fresh failure budget (a credential switch,
+	 * a wait the provider timed); `"switched"` after it moved the batch to
+	 * another model, which still counts as one of the batch's three failed
+	 * requests, so a batch whose models all keep failing ends; or `"replay"` to
+	 * resend on the same model with the provider's own rate-limit retries,
+	 * which leaves the count as it was. `failedMessages` contains the failed
+	 * prompt's appended turns before rollback. Errors thrown here are logged and
+	 * swallowed.
 	 */
 	onTurnError?(
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean | undefined> | boolean | undefined;
+	): Promise<AdvisorTurnRecovery | undefined> | AdvisorTurnRecovery | undefined;
 	/** Called after a successful advisor turn so the host can finish fallback lifecycle reporting. */
 	onTurnSuccess?(): Promise<void> | void;
 	/** Called when a failed batch is permanently dropped so replay-only state can be discarded. */
@@ -404,6 +412,14 @@ export class AdvisorRuntime {
 	get backlog(): number {
 		return this.#backlog;
 	}
+	/**
+	 * Whether a failure of the batch's next request could still move the batch
+	 * to another model: once two of its requests have failed, the next failure
+	 * ends it, a move included (see {@link AdvisorRuntimeHost.onTurnError}).
+	 */
+	get canMoveFailingBatch(): boolean {
+		return this.#consecutiveFailures < 2;
+	}
 	get quotaExhausted(): boolean {
 		return this.#quotaExhausted;
 	}
@@ -705,6 +721,18 @@ export class AdvisorRuntime {
 		if (wakeWaiters) {
 			this.#wakeAllWaiters();
 		}
+	}
+
+	/** Drop a batch whose requests failed three times in a row, so a failure that persists cannot stall the advisor. */
+	#dropFailingBatch(error: unknown): void {
+		logger.warn("advisor failed consecutively 3 times; dropping backlog to prevent stall");
+		this.#notifyFailureOnce(error);
+		this.#notifyTurnAbandoned();
+		this.#consecutiveFailures = 0;
+		// The dropped batch may carry primary-context we never delivered; drop
+		// the seen-state too so queued raw deltas re-expand before delivery.
+		this.#clearSeenContext();
+		this.#noteDroppedBacklog(error);
 	}
 
 	/**
@@ -1628,11 +1656,12 @@ export class AdvisorRuntime {
 						try {
 							if (!this.#refusalModelsTried.has(refusalModel)) {
 								this.#refusalModelsTried.add(refusalModel);
-								refusalRecovered =
-									(await raceWithSignal(
-										Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-										iterationAbort.signal,
-									)) === true;
+								// The refusal cascade is bounded by the tried-set, not the failure count.
+								const answer = await raceWithSignal(
+									Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+									iterationAbort.signal,
+								);
+								refusalRecovered = answer === true || answer === "switched";
 							} else {
 								logger.debug("advisor refusal chain exhausted", { model: refusalModel });
 							}
@@ -1669,12 +1698,16 @@ export class AdvisorRuntime {
 						continue;
 					}
 					let recovered = false;
+					let switched = false;
+					let replay = false;
 					try {
-						recovered =
-							(await raceWithSignal(
-								Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-								iterationAbort.signal,
-							)) === true;
+						const answer = await raceWithSignal(
+							Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+							iterationAbort.signal,
+						);
+						switched = answer === "switched";
+						replay = answer === "replay";
+						recovered = answer === true || switched || replay;
 					} catch (hookErr) {
 						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
 					}
@@ -1706,8 +1739,12 @@ export class AdvisorRuntime {
 					}
 					// Epoch guard after the async error hook.
 					if (this.#epoch !== epoch) continue;
-					if (recovered) {
-						this.#consecutiveFailures = 0;
+					if (recovered && !switched) {
+						// A remedy that clears the failure (a credential switch, a wait the
+						// provider timed) gives the batch a fresh failure budget. A replay on
+						// the same model with the provider's own retries leaves the budget as
+						// it was, so the replay's own outcome is the one that counts.
+						if (!replay) this.#consecutiveFailures = 0;
 						this.#failureNotified = false;
 						this.#pending.unshift({
 							text: batch(),
@@ -1719,7 +1756,26 @@ export class AdvisorRuntime {
 						});
 						continue;
 					}
-					if (AIError.isUsageLimit(err)) {
+					if (switched) {
+						// The host moved the batch to another model, but this request still
+						// failed: it counts toward the batch's three failed requests, so a
+						// batch whose models all keep failing ends. The next model goes at once.
+						this.#consecutiveFailures++;
+						if (this.#consecutiveFailures < 3) {
+							this.#failureNotified = false;
+							this.#pending.unshift({
+								text: batch(),
+								rawMessages,
+								renderRevision: this.#renderRevision,
+								turns: finalTurns,
+								wip,
+								overflowRecovery: recoveringOverflow || undefined,
+							});
+							continue;
+						}
+						this.#dropFailingBatch(err);
+						success = true;
+					} else if (AIError.isUsageLimit(err)) {
 						// Host recovery declined. Keep the failed review queued without
 						// spending more retries until a credential can serve it.
 						logger.warn("advisor quota exhausted", { err: String(err) });
@@ -1748,8 +1804,7 @@ export class AdvisorRuntime {
 							logger.warn("advisor quota notification failed", { err: String(notifyErr) });
 						}
 						break;
-					}
-					if (!terminalFailureRetriable) {
+					} else if (!terminalFailureRetriable) {
 						logger.warn("advisor terminal failure is non-retriable; dropping bounded batch");
 						this.#notifyFailureOnce(err);
 						this.#notifyTurnAbandoned();
@@ -1790,14 +1845,7 @@ export class AdvisorRuntime {
 					} else {
 						this.#consecutiveFailures++;
 						if (this.#consecutiveFailures >= 3) {
-							logger.warn("advisor failed consecutively 3 times; dropping backlog to prevent stall");
-							this.#notifyFailureOnce(err);
-							this.#notifyTurnAbandoned();
-							this.#consecutiveFailures = 0;
-							// The dropped batch may carry primary-context we never delivered; drop
-							// the seen-state too so queued raw deltas re-expand before delivery.
-							this.#clearSeenContext();
-							this.#noteDroppedBacklog(err);
+							this.#dropFailingBatch(err);
 							success = true;
 						} else {
 							this.#pending.unshift({

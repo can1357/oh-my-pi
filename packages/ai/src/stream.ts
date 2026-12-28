@@ -773,6 +773,8 @@ type AuthRetryFailure = {
 	error: unknown;
 	bufferedEvents: AssistantMessageEvent[];
 	terminalEvent?: Extract<AssistantMessageEvent, { type: "error" }>;
+	/** The delay of a 429 resend this attempt's provider skipped under `retryRateLimits: false`. */
+	skippedResendMs?: number;
 };
 
 function extractStatusFromAssistantError(message: AssistantMessage): number | undefined {
@@ -964,12 +966,18 @@ function streamSimpleRequest<TApi extends Api>(
 	if (apiKeyResolver) {
 		const outer = new AssistantMessageEventStream();
 		const signal = requestOptions?.signal;
+		// A credential attempt's skipped 429 resend is the call's only if that
+		// attempt's failure is the one the call ends with.
+		const publishSkippedResend = (delayMs: number | undefined): void => {
+			if (delayMs !== undefined && !signal?.aborted) requestOptions.onRateLimitRetrySkipped?.(delayMs);
+		};
 		// One inner attempt against a resolved key, or against the Bedrock AWS
 		// credential chain when its optional resolver has no stored bearer key.
 		// Retryable auth failures are buffered until replay is safe.
 		const runAttempt = async (resolved?: ApiKeyResolution): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
+			let skippedResendMs: number | undefined;
 			const flushBuffered = (): void => {
 				emitBufferedEvents(outer, bufferedEvents);
 				bufferedEvents.length = 0;
@@ -992,6 +1000,13 @@ function streamSimpleRequest<TApi extends Api>(
 					onResponse: withResponseCredential(requestOptions.onResponse, credentialId),
 					oauthIdentity: credential?.oauthIdentity,
 					...(withheldTier ? { serviceTier: undefined } : {}),
+					...(requestOptions.onRateLimitRetrySkipped
+						? {
+								onRateLimitRetrySkipped: (delayMs: number) => {
+									skippedResendMs = delayMs;
+								},
+							}
+						: {}),
 				};
 				const inner = streamSimpleRequest(model, context, attemptOptions);
 				for await (const event of inner) {
@@ -1020,10 +1035,12 @@ function streamSimpleRequest<TApi extends Api>(
 							error: contextualizeAuthRetryError(model, createAssistantAuthError(event.error)),
 							bufferedEvents,
 							terminalEvent: event,
+							skippedResendMs,
 						};
 					}
 					flushBuffered();
 					emittedReplayUnsafeEvent = true;
+					if (event.type === "error") publishSkippedResend(skippedResendMs);
 					outer.push(event);
 					if (outer.done) return undefined;
 				}
@@ -1044,14 +1061,16 @@ function streamSimpleRequest<TApi extends Api>(
 						error instanceof Error ? error.message : undefined,
 					)
 				) {
-					return { error: contextualizeAuthRetryError(model, error), bufferedEvents };
+					return { error: contextualizeAuthRetryError(model, error), bufferedEvents, skippedResendMs };
 				}
 				flushBuffered();
+				publishSkippedResend(skippedResendMs);
 				outer.fail(error);
 			}
 			return undefined;
 		};
 		const emitFailure = (failure: AuthRetryFailure): void => {
+			publishSkippedResend(failure.skippedResendMs);
 			emitBufferedEvents(outer, failure.bufferedEvents);
 			if (failure.terminalEvent) {
 				outer.push(failure.terminalEvent);
@@ -1673,6 +1692,8 @@ function mapOptionsForApi<TApi extends Api>(
 		headers: options?.headers,
 		initiatorOverride: options?.initiatorOverride,
 		maxRetryDelayMs: options?.maxRetryDelayMs,
+		retryRateLimits: options?.retryRateLimits,
+		onRateLimitRetrySkipped: options?.onRateLimitRetrySkipped,
 		metadata: options?.metadata,
 		taskBudget: options?.taskBudget,
 		sessionId: options?.sessionId,

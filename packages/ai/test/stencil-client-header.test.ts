@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { complete, completeSimple, generateImage } from "@oh-my-pi/pi-ai";
+import { type AuthGatewayClientScope, gatewayChatAdmission, hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
 import { fastModeBeta } from "@oh-my-pi/pi-ai/providers/anthropic-headers";
 import type { Api, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -136,6 +137,42 @@ describe("Stencil Cloud per-turn speed", () => {
 			expect(gateway.calls.at(-1)?.headers.get("x-stencil-speed")).toBe(speed ?? null);
 			expect(gateway.calls.at(-1)?.json).not.toHaveProperty("service_tier");
 		}
+	});
+
+	// `omp auth-gateway stdio` asks `gatewayChatAdmission` how the gateway will
+	// answer a request on a fallback before it counts that fallback, so the
+	// admission refuses a speed as the route does and keeps the tier it selects.
+	it.each([
+		{ caller: "an unscoped caller", speed: "turbo", scoped: false, status: 400 },
+		{ caller: "a scoped client", speed: "fast", scoped: true, status: 403 },
+		{ caller: "an unscoped caller", speed: "fast", scoped: false, status: 200 },
+	])("admission answers $caller's $speed speed as the route does ($status)", async ({ speed, scoped, status }) => {
+		const target = {
+			...model("openai-responses", "stencil", "https://cloud.example.test/v1", "openai/gpt-6.2-sol"),
+			serviceTiers: ["priority"],
+		};
+		const clientToken = "client-token";
+		await using gateway = await startGateway({
+			models: [target],
+			keys: { stencil: "key" },
+			clients: [{ name: "ci", tokenSha256: hashAuthGatewayToken(clientToken) }],
+			upstream: () => responsesSse("hi", "standard"),
+		});
+		const body = { model: target.id, input: "hi", stream: false };
+		const speedHeader = { "x-stencil-speed": speed };
+		const response = await gateway.post(
+			"/v1/responses",
+			body,
+			scoped ? { ...speedHeader, Authorization: `Bearer ${clientToken}` } : speedHeader,
+		);
+		const admission = gatewayChatAdmission(
+			{ resolveModel: () => target, client: scoped ? ({ name: "ci" } as AuthGatewayClientScope) : undefined },
+			new Request("http://stdio/v1/responses", { method: "POST", headers: speedHeader }),
+			body,
+		);
+
+		expect(response.status).toBe(status);
+		expect(admission).toMatchObject(status === 200 ? { serviceTier: "priority" } : { status });
 	});
 });
 

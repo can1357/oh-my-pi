@@ -5828,11 +5828,16 @@ export class ModelRegistry {
 		);
 	}
 
-	/** Resolve a model's request credential or the no-auth sentinel. */
+	/**
+	 * Resolve a model's request credential or the no-auth sentinel.
+	 * `recordAffinity: false` selects as `sessionId` would without making the
+	 * choice that session's credential: a lookup that only asks whether a key
+	 * exists leaves the session on the account its requests use.
+	 */
 	async getApiKey(
 		model: Model<Api>,
 		sessionId?: string,
-		options?: { signal?: AbortSignal },
+		options?: { signal?: AbortSignal; recordAffinity?: boolean },
 	): Promise<string | undefined> {
 		// A disabled provider gets no credential, so no request reaches it however
 		// its model was obtained.
@@ -5845,6 +5850,7 @@ export class ModelRegistry {
 			modelId: model.id,
 			accountIds: model.accountAccess && Object.keys(model.accountAccess),
 			signal: options?.signal,
+			recordAffinity: options?.recordAffinity,
 		});
 	}
 

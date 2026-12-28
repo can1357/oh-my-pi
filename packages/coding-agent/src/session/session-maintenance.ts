@@ -72,6 +72,7 @@ import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reco
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { resolveCacheAffinitySessionId } from "@oh-my-pi/pi-ai/utils";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
@@ -7875,16 +7876,82 @@ export class SessionMaintenance {
 						(reason === "threshold" ? "pre_turn" : reason === "idle" ? "standalone_turn" : "mid_turn"),
 				});
 
-				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+				// A candidate's key, or `undefined` when its lookup fails: the walk and its
+				// look-ahead both pass over such a candidate, so a look-ahead never counts a
+				// candidate the walk would stop on. A cancelled lookup ends the walk.
+				// `onError` sees a failed lookup's error. A look-ahead (`probe`) only asks
+				// whether a key exists, so it leaves the session on the account its
+				// requests use: only the candidate's own attempt records its account.
+				const resolveKey = async (
+					candidate: Model,
+					probe: boolean,
+					onError?: (error: unknown) => void,
+				): Promise<string | undefined> => {
+					const options = probe
+						? { signal: autoCompactionSignal, recordAffinity: false }
+						: { signal: autoCompactionSignal };
+					try {
+						return await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), options);
+					} catch (error) {
+						if (autoCompactionSignal.aborted) throw error;
+						logger.warn("Auto-compaction candidate credential lookup failed", {
+							error: error instanceof Error ? error.message : String(error),
+							model: `${candidate.provider}/${candidate.id}`,
+						});
+						onError?.(error);
+						return undefined;
+					}
+				};
+				// Whether a candidate after `from` has a key. A summary request whose rate
+				// limit a later candidate can take fails after one request; the last such
+				// candidate keeps the provider's retries. Each attempt asks again, and a
+				// candidate's own attempt reads its key again: a key can come or go while
+				// an earlier attempt runs or waits.
+				const laterCandidateUsable = async (from: number): Promise<boolean> => {
+					for (let next = from; next < candidates.length; next++) {
+						if (await resolveKey(candidates[next], true)) return true;
+					}
+					return false;
+				};
+
+				// The candidate that handed its rate limit on after one request, until a
+				// later candidate is sent. When the walk ends without sending one (each
+				// later key went missing after the look-ahead counted it), it returns to
+				// that candidate once, as its last, with the provider's retries.
+				let handedOn: number | undefined;
+				let returned = false;
+				for (let candidateIndex = 0; ; candidateIndex++) {
+					if (returned || candidateIndex === candidates.length) {
+						if (returned || handedOn === undefined) break;
+						returned = true;
+						candidateIndex = handedOn;
+						logger.warn("Auto-compaction sent no later model, retrying the rate-limited one", {
+							model: `${candidates[handedOn].provider}/${candidates[handedOn].id}`,
+						});
+					}
 					const candidate = candidates[candidateIndex];
-					const hasMoreCandidates = candidateIndex < candidates.length - 1;
+					const hasMoreCandidates = !returned && candidateIndex < candidates.length - 1;
 					const hasMoreMethods = methodIndex + 1 < methods.length;
-					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+					// With no candidate sent, a failed lookup is the error compaction reports.
+					const apiKey = await resolveKey(candidate, false, error => {
+						lastError ??= error;
+					});
 					if (!apiKey) continue;
+					handedOn = undefined;
 					throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
 
 					let attempt = 0;
 					while (true) {
+						// Only a plain summary request takes a rate limit after one request.
+						// `compact()` sends to `preparation.settings.remoteEndpoint` on its own
+						// transport when one is set, and a provider-native request can continue
+						// only on a native route of the same provider.
+						const nextCandidateUsable =
+							!returned &&
+							supportsRateLimitRetryControl(candidate) &&
+							!(preparation.settings.remoteEnabled !== false && preparation.settings.remoteEndpoint) &&
+							!shouldUseProviderNativeCompaction(candidate, preparation.settings) &&
+							(await laterCandidateUsable(candidateIndex + 1));
 						let summaryProviderRetried = false;
 						// Only the last candidate of the last method owns summary retries. Other
 						// candidates keep the outer loop's existing fallback behavior. The policy
@@ -7922,6 +7989,7 @@ export class SessionMaintenance {
 									// prefix does not repeat a successful history request. Other fallbacks and
 									// errors deferred by the inner policy remain owned by this outer loop.
 									oneshotRetry: summaryRetry,
+									retryRateLimits: nextCandidateUsable ? false : undefined,
 									// The session's side transport, as manual compaction uses: the live turns'
 									// per-request settings (thinking budgets, Kimi format, offline mode, credential
 									// redaction), so a native request re-issuing the turn matches its cached prefix.
@@ -7991,6 +8059,18 @@ export class SessionMaintenance {
 								});
 								nativeCompactionFailure ??= { error, provider: candidate.provider };
 								lastError = nativeCompactionFailure.error;
+								break;
+							}
+
+							// The provider did not send this rate-limited request again, because a
+							// later candidate can take it: move on rather than wait out the limit.
+							if (nextCandidateUsable && AIError.status(error) === 429) {
+								logger.warn("Auto-compaction rate limited, trying next model", {
+									error: message,
+									model: `${candidate.provider}/${candidate.id}`,
+								});
+								lastError = error;
+								handedOn = candidateIndex;
 								break;
 							}
 

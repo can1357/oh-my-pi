@@ -3,6 +3,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicMessagesClient } from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import type { FetchImpl, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	sayHiContext as context,
@@ -410,5 +411,107 @@ describe("anthropic retry-after cap (maxRetryDelayMs)", () => {
 		expect(calls).toBe(1);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorStatus).toBe(429);
+	});
+});
+
+describe("anthropic rate limit when the caller can send the request elsewhere", () => {
+	// An organization's per-minute cap, as Anthropic reports it.
+	const rateLimitBody = JSON.stringify({
+		type: "error",
+		error: {
+			type: "rate_limit_error",
+			message:
+				"This request would exceed your organization's rate limit of 10,000,000 input tokens per minute. Try again later.",
+		},
+	});
+
+	/** A fetch that answers request `n` with `respond(n)`, counting requests. */
+	function countingFetch(respond: (request: number) => Response): { calls: () => number; fetch: FetchImpl } {
+		let count = 0;
+		const fetch: FetchImpl = async () => respond(++count);
+		return { calls: () => count, fetch };
+	}
+
+	const rateLimited = () => new Response(rateLimitBody, { status: 429, headers: { "retry-after": "2" } });
+
+	it("returns a 429 after one request, with its retry-after, when retryRateLimits is false", async () => {
+		const { calls, fetch } = countingFetch(rateLimited);
+		const providerRetryWait = retryWait();
+
+		const result = await streamAnthropic(model, context, {
+			fetch,
+			providerRetryWait,
+			retryRateLimits: false,
+		}).result();
+
+		expect(calls()).toBe(1);
+		expect(providerRetryWait).not.toHaveBeenCalled();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+		expect(extractProviderRetryHint("anthropic", result.errorMessage)).toBe(2_000);
+	});
+
+	it("resends a 429 ten times when retryRateLimits is unset", async () => {
+		vi.spyOn(Math, "random").mockReturnValue(0);
+		const { calls, fetch } = countingFetch(rateLimited);
+		const providerRetryWait = retryWait();
+
+		const result = await streamAnthropic(model, context, { fetch, providerRetryWait }).result();
+
+		expect(calls()).toBe(11);
+		expect(providerRetryWait.mock.calls.map(call => call[0])).toEqual([
+			2000, 2000, 2000, 4000, 8000, 8000, 8000, 8000, 8000, 8000,
+		]);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+	});
+
+	// The cap reported as an `error` frame inside a 200 stream, before `message_start`.
+	const rateLimitFrame = () =>
+		new Response(`event: error\ndata: ${rateLimitBody}\n\n`, {
+			status: 200,
+			headers: { "content-type": "text/event-stream" },
+		});
+
+	it("returns a rate_limit_error frame after one request when retryRateLimits is false", async () => {
+		const { calls, fetch } = countingFetch(rateLimitFrame);
+		const providerRetryWait = retryWait();
+
+		const result = await streamAnthropic(model, context, {
+			fetch,
+			providerRetryWait,
+			retryRateLimits: false,
+		}).result();
+
+		expect(calls()).toBe(1);
+		expect(providerRetryWait).not.toHaveBeenCalled();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+	});
+
+	it("resends a rate_limit_error frame when retryRateLimits is unset", async () => {
+		const { calls, fetch } = countingFetch(rateLimitFrame);
+
+		const result = await streamAnthropic(model, context, { fetch, providerRetryWait: retryWait() }).result();
+
+		expect(calls()).toBe(11);
+		expect(result.errorStatus).toBe(429);
+	});
+
+	it("still resends a 529 overload when retryRateLimits is false", async () => {
+		const { calls, fetch } = countingFetch(request =>
+			request === 1 ? errorResponse(529, "overloaded_error", { "retry-after": "1" }) : sseResponse("after overload"),
+		);
+		const providerRetryWait = retryWait();
+
+		const result = await streamAnthropic(model, context, {
+			fetch,
+			providerRetryWait,
+			retryRateLimits: false,
+		}).result();
+
+		expect(calls()).toBe(2);
+		expect(providerRetryWait).toHaveBeenCalledWith(1_000, undefined);
+		expect(result.stopReason).toBe("stop");
 	});
 });

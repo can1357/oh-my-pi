@@ -72,6 +72,13 @@ export interface AuthGatewayRouteOptions {
 	 * lookup below resolves under its {@link AuthGatewayClientScope.credentialSessionId}.
 	 */
 	client?: AuthGatewayClientScope;
+	/**
+	 * `false`: a provider rate limit (HTTP 429) ends the request after one
+	 * attempt, with its retry hint kept in the error (see
+	 * `StreamOptions.retryRateLimits`). A transport sets it per request when it
+	 * answers an error by sending the request to another model.
+	 */
+	retryRateLimits?: boolean;
 }
 
 /** The route options a request's credential lookups read. */
@@ -130,7 +137,8 @@ export function gatewayRequestLogFields(
  * unless its catalog policy allows keyless requests. `serviceTier` is the tier
  * the request asks for, so the credential is one that offers it when any does.
  * A scoped client's tier is ignored: it is dropped upstream, so it must not pick
- * who pays either.
+ * who pays either. `affinity.recordAffinity: false` selects without making the
+ * credential the session's (see {@link gatewayCanServe}).
  */
 export async function resolveGatewayApiKey(
 	opts: AuthGatewayCredentialOptions,
@@ -139,9 +147,35 @@ export async function resolveGatewayApiKey(
 	signal: AbortSignal,
 	peer: string,
 	serviceTier?: ServiceTier,
+	affinity?: Pick<AuthApiKeyOptions, "recordAffinity">,
 ): Promise<ResolvedApiKey | GatewayErrorClassification> {
 	const tier = opts.client === undefined ? serviceTier : undefined;
-	return resolveGatewayProviderKey(opts, model.provider, sessionId, peer, modelKeyOptions(model, signal, tier));
+	return resolveGatewayProviderKey(opts, model.provider, sessionId, peer, {
+		...modelKeyOptions(model, signal, tier),
+		...affinity,
+	});
+}
+
+/**
+ * Whether {@link resolveGatewayApiKey} resolves a credential for this request
+ * on `model`, without sending anything: `sessionId` and `serviceTier` are the
+ * ones dispatch itself takes from the request. It only asks, so it leaves the
+ * session on the credential it has: dispatch records the one it sends with.
+ */
+export async function gatewayCanServe(
+	opts: AuthGatewayCredentialOptions,
+	model: Model<Api>,
+	sessionId: string,
+	signal: AbortSignal,
+	peer: string,
+	serviceTier?: ServiceTier,
+): Promise<boolean> {
+	signal.throwIfAborted();
+	const resolved = await resolveGatewayApiKey(opts, model, sessionId, signal, peer, serviceTier, {
+		recordAffinity: false,
+	});
+	signal.throwIfAborted();
+	return !("status" in resolved);
 }
 
 /**

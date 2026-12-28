@@ -33,6 +33,27 @@ describe("retryTransientCompletion", () => {
 		expect(final.stopReason).toBe("stop");
 	});
 
+	it("returns a 429 after one attempt to a caller that sets retryRateLimits: false", async () => {
+		let calls = 0;
+		const failure = rateLimited();
+		const final = await retryTransientCompletion(async () => (++calls === 1 ? failure : message()), {
+			...fast,
+			retryRateLimits: false,
+		});
+		expect(calls).toBe(1);
+		expect(final).toBe(failure);
+	});
+
+	it("still retries a 529 for a caller that sets retryRateLimits: false", async () => {
+		let calls = 0;
+		const final = await retryTransientCompletion(async () => (++calls === 1 ? overloaded() : message()), {
+			...fast,
+			retryRateLimits: false,
+		});
+		expect(calls).toBe(2);
+		expect(final.stopReason).toBe("stop");
+	});
+
 	it("retries a relayed socket timeout after the response started", async () => {
 		const failure = message({
 			stopReason: "error",

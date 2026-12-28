@@ -51,6 +51,8 @@ const OPTION_TIERS = {
 	// A session that learned to leave other models' reasoning out of Claude
 	// requests must keep doing so through the gateway.
 	omitDemotedReasoning: "client",
+	// Only removes the provider's own resends of a 429, so it costs the gateway nothing.
+	retryRateLimits: "client",
 	textVerbosity: "client",
 
 	// Attribution.
@@ -106,6 +108,7 @@ const OPTION_TIERS = {
 	waitForTerminalDrain: "server",
 	onPayload: "server",
 	onResponse: "server",
+	onRateLimitRetrySkipped: "server",
 	onSseEvent: "server",
 	onProviderRetry: "server",
 	onProviderLatch: "server",

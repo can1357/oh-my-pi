@@ -40,6 +40,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -71,6 +72,7 @@ import {
 	type AdvisorHeldUpdates,
 	AdvisorOutputQuarantinedError,
 	AdvisorRuntime,
+	type AdvisorTurnRecovery,
 	buildAdvisorQuarantineSourceText,
 	isClassifierRefusal,
 	quarantineAdvisorUnsafeOutput,
@@ -382,6 +384,19 @@ interface ActiveAdvisor {
 	pendingCoveredTurn: number;
 	retryFallback?: AdvisorRetryFallbackState;
 	retryFallbackPendingSuccess: boolean;
+	/**
+	 * The model whose latest request asked the provider to hand a rate limit
+	 * back after one request, because a later chain model could take it.
+	 * Recovery reads it to judge that 429 by its class; set per request.
+	 */
+	rateLimitFastFailed?: Model;
+	/**
+	 * The model whose requests keep the provider's rate-limit retries for the
+	 * rest of the batch: recovery sets it when `retry.fallbackOn` does not walk
+	 * a 429 the model handed back after one request. Cleared with
+	 * {@link providerWaitRetries}.
+	 */
+	keepRateLimitRetries?: Model;
 	/**
 	 * Routed model and effective thinking level a fallback hop has already left
 	 * in the current failing batch. A failed model's suppression cooldown can
@@ -1573,7 +1588,7 @@ export class SessionAdvisors {
 				});
 			};
 			const baseAdvisorStreamFn = this.#advisorStreamFn ?? streamSimple;
-			const advisorStreamFn: StreamFn = (requestModel, context, streamOptions) => {
+			const advisorStreamFn: StreamFn = async (requestModel, context, streamOptions) => {
 				if (
 					cfgOffline.get(this.#host.settings) &&
 					requestModel.provider !== this.#host.agent.state.model?.provider
@@ -1587,6 +1602,21 @@ export class SessionAdvisors {
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
 					cursorRole: streamOptions?.cursorRole ?? ("main" as const),
 				};
+				// While a later chain model can take the batch, a rate limit comes back
+				// after one request; recovery then moves the batch to that model, or
+				// sends it again on this one with the provider's retries when
+				// `retry.fallbackOn` does not walk the refusal's class. A move that would
+				// end the batch takes no rate limit early.
+				const takeRateLimit =
+					advisorRef.runtime.canMoveFailingBatch &&
+					!(
+						advisorRef.keepRateLimitRetries !== undefined &&
+						modelsAreEqual(advisorRef.keepRateLimitRetries, requestModel)
+					) &&
+					supportsRateLimitRetryControl(requestModel) &&
+					(await this.#advisorFallbackUsable(advisorRef, requestModel, streamOptions?.signal));
+				advisorRef.rateLimitFastFailed = takeRateLimit ? requestModel : undefined;
+				if (takeRateLimit) options.retryRateLimits = false;
 				// The advisor bills its own lane, whose ledger counts delivered replies only: an attempt
 				// a retry discards stays out of it rather than landing in the primary session's journal.
 				options.onDiscardedAttempt ??= () => {};
@@ -2314,14 +2344,16 @@ export class SessionAdvisors {
 
 	/**
 	 * Apply the advisor's configured provider-failure fallback chain after
-	 * same-provider credential rotation has no usable sibling.
+	 * same-provider credential rotation has no usable sibling. `"switched"`: the
+	 * batch moved to another chain model; `"replay"`: it goes again on the same
+	 * model with the provider's rate-limit retries back on.
 	 */
 	async #recoverAdvisorTurn(
 		advisor: ActiveAdvisor,
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean> {
+	): Promise<AdvisorTurnRecovery> {
 		if (error instanceof AdvisorOutputQuarantinedError) return false;
 
 		const failedMessage = failedMessages.findLast(
@@ -2371,6 +2403,23 @@ export class SessionAdvisors {
 		const usageLimit =
 			AIError.is(errorId, AIError.Flag.UsageLimit) ||
 			isUsageLimitOutcome(extractHttpStatusFromError(error), message);
+		// The request asked the provider to hand this 429 back after one request,
+		// because a later chain model could take it. When `retry.fallbackOn` does
+		// not walk the 429's class, the chain will not: send the batch again on this
+		// model with the provider's retries, which it keeps for the rest of the
+		// batch, before the usage-limit mark and any wait below, which those
+		// retries would have come first.
+		const fastFailed = advisor.rateLimitFastFailed;
+		advisor.rateLimitFastFailed = undefined;
+		if (
+			fastFailed !== undefined &&
+			modelsAreEqual(fastFailed, currentModel) &&
+			(assistantFailure?.errorStatus ?? extractHttpStatusFromError(error)) === 429 &&
+			!retryFallbackAdmits(cfgRetry.get(this.#host.settings).fallbackOn, usageLimit)
+		) {
+			advisor.keepRateLimitRetries = currentModel;
+			return "replay";
+		}
 		let usageRetryAtMs: number | undefined;
 		let usageBlockedUntilMs: number | undefined;
 		let usageRequestedBlockedUntilMs: number | undefined;
@@ -2456,6 +2505,63 @@ export class SessionAdvisors {
 		// The request shape this hop leaves. Captured before any swap so the
 		// applied candidate's thinking level cannot leak into the key.
 		const leftKey = this.#advisorFallbackWalkKey(currentModel, advisor.thinkingLevel);
+		for (const { role, selector, candidate, requestedThinkingLevel } of this.#advisorFallbackCandidates(
+			advisor,
+			currentModel,
+			currentSelector,
+			chainKeys,
+		)) {
+			if (!(await this.#advisorFallbackKey(advisor, candidate, selector, signal))) continue;
+			signal.throwIfAborted();
+
+			const originalThinkingLevel = advisor.thinkingLevel;
+			const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
+			advisor.retryFallbackWalkTried.add(leftKey);
+			if (advisor.retryFallback) {
+				advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
+				advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
+				advisor.retryFallback.pinned ||= primaryRefused;
+			} else {
+				advisor.retryFallback = {
+					role,
+					originalSelector: currentSelector,
+					originalThinkingLevel,
+					lastAppliedThinkingLevel: nextThinkingLevel,
+					autoThinking: selector.thinkingLevel === AUTO_THINKING,
+					pinned: primaryRefused,
+				};
+			}
+			advisor.retryFallbackPendingSuccess = true;
+			this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(candidate));
+			await this.#host.emitSessionEvent({
+				type: "retry_fallback_applied",
+				from: currentSelector,
+				to: selector.raw,
+				role,
+				reason: `Advisor request failed: ${message}`,
+			});
+			return "switched";
+		}
+		return waitOrDecline();
+	}
+
+	/**
+	 * The chain models after `currentModel` that could take over this advisor's
+	 * history, in walk order, each with the thinking level a move to it
+	 * requests. A request shape this batch's walk has already left is not one:
+	 * its cooldown can expire while the batch still recovers.
+	 */
+	*#advisorFallbackCandidates(
+		advisor: ActiveAdvisor,
+		currentModel: Model,
+		currentSelector: string,
+		chainKeys: readonly string[],
+	): Generator<{
+		role: string;
+		selector: RetryFallbackSelector;
+		candidate: Model;
+		requestedThinkingLevel: ThinkingLevel | undefined;
+	}> {
 		const fallbackPrimarySelector =
 			advisor.retryFallback !== undefined
 				? parseRetryFallbackSelector(advisor.retryFallback.originalSelector, this.#host.modelRegistry)
@@ -2469,13 +2575,11 @@ export class SessionAdvisors {
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.agent.state.model?.provider)
 					continue;
 				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
-
-				const originalThinkingLevel = advisor.thinkingLevel;
 				// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor.
 				const requestedThinkingLevel =
 					selector.thinkingLevel === AUTO_THINKING
 						? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
-						: (selector.thinkingLevel ?? originalThinkingLevel);
+						: (selector.thinkingLevel ?? advisor.thinkingLevel);
 				if (
 					advisor.retryFallbackWalkTried.size > 0 &&
 					(advisor.retryFallbackWalkTried.has(this.#advisorFallbackWalkKey(candidate, requestedThinkingLevel)) ||
@@ -2489,38 +2593,68 @@ export class SessionAdvisors {
 				) {
 					continue;
 				}
-				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
-				if (!apiKey) continue;
-				signal.throwIfAborted();
-				const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
-				advisor.retryFallbackWalkTried.add(leftKey);
-				if (advisor.retryFallback) {
-					advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
-					advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
-					advisor.retryFallback.pinned ||= primaryRefused;
-				} else {
-					advisor.retryFallback = {
-						role,
-						originalSelector: currentSelector,
-						originalThinkingLevel,
-						lastAppliedThinkingLevel: nextThinkingLevel,
-						autoThinking: selector.thinkingLevel === AUTO_THINKING,
-						pinned: primaryRefused,
-					};
-				}
-				advisor.retryFallbackPendingSuccess = true;
-				this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(candidate));
-				await this.#host.emitSessionEvent({
-					type: "retry_fallback_applied",
-					from: currentSelector,
-					to: selector.raw,
-					role,
-					reason: `Advisor request failed: ${message}`,
-				});
-				return true;
+				yield { role, selector, candidate, requestedThinkingLevel };
 			}
 		}
-		return waitOrDecline();
+	}
+
+	/**
+	 * `candidate`'s key for this advisor, or `undefined` when none resolves: a
+	 * lookup that fails is no key. A look-ahead (`probe`) only asks whether a key
+	 * exists, so it does not record the account it finds as the advisor's.
+	 */
+	async #advisorFallbackKey(
+		advisor: ActiveAdvisor,
+		candidate: Model,
+		selector: RetryFallbackSelector,
+		signal: AbortSignal | undefined,
+		probe = false,
+	): Promise<string | undefined> {
+		try {
+			return await this.#host.modelRegistry.getApiKey(
+				candidate,
+				advisor.providerSessionId,
+				probe ? { signal, recordAffinity: false } : { signal },
+			);
+		} catch (error) {
+			signal?.throwIfAborted();
+			logger.debug("advisor fallback credential lookup failed", {
+				advisor: advisor.name,
+				selector: selector.raw,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return undefined;
+		}
+	}
+
+	/**
+	 * Whether a rate limit on `model` has a chain model that can take the batch
+	 * now: retries and model fallback are on and a later chain model's key
+	 * resolves, as {@link #recoverAdvisorTurn} checks before it moves. Whether
+	 * `retry.fallbackOn` walks the 429 depends on its class, which only the
+	 * received 429 tells; recovery judges it there.
+	 */
+	async #advisorFallbackUsable(
+		advisor: ActiveAdvisor,
+		model: Model,
+		signal: AbortSignal | undefined,
+	): Promise<boolean> {
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
+		const currentSelector = formatRetryFallbackSelector(model, advisor.thinkingLevel);
+		const chainKeys = this.#host.retryFallbackChainKeys(currentSelector, model, {
+			pinnedRole: advisor.retryFallback?.role,
+			roleHint: "advisor",
+		});
+		for (const { selector, candidate } of this.#advisorFallbackCandidates(
+			advisor,
+			model,
+			currentSelector,
+			chainKeys,
+		)) {
+			if (await this.#advisorFallbackKey(advisor, candidate, selector, signal, true)) return true;
+		}
+		return false;
 	}
 
 	/**
@@ -2541,6 +2675,7 @@ export class SessionAdvisors {
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+		advisor.keepRateLimitRetries = undefined;
 	}
 
 	/** Start the next batch with a fresh fallback walk; only a true batch end calls this. */
