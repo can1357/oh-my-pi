@@ -117,7 +117,7 @@ if "__omp_prelude_loaded__" not in globals():
         lines = data.splitlines(keepends=True)
         if offset > 1 or limit is not None:
             start = max(0, offset - 1)
-            end = start + limit if limit else len(lines)
+            end = start + limit if limit is not None else len(lines)
             lines = lines[start:end]
             data = "".join(lines)
         preview = data[:500]
