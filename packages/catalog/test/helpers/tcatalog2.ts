@@ -1,8 +1,8 @@
 import { vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import type { Api, FetchImpl, ModelSpec, Provider } from "@oh-my-pi/pi-catalog/types";
+import { fixtureModel, withTempDir } from "./ucatalog1";
+
+export { withTempDir };
 
 /** A zero-cost spec with neutral limits; `overrides` supply what the test is about. */
 export function modelSpec<TApi extends Api>(
@@ -11,19 +11,7 @@ export function modelSpec<TApi extends Api>(
 	provider: Provider,
 	overrides: Partial<ModelSpec<TApi>> = {},
 ): ModelSpec<TApi> {
-	return {
-		id,
-		name: id,
-		api,
-		provider,
-		baseUrl: "https://example.com",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128_000,
-		maxTokens: 16_384,
-		...overrides,
-	} as ModelSpec<TApi>;
+	return fixtureModel(id, api, provider, { baseUrl: "https://example.com", ...overrides });
 }
 
 /** A per-1M-token rate card. */
@@ -33,16 +21,6 @@ export const card = (input: number, output: number, cacheRead: number, cacheWrit
 	cacheRead,
 	cacheWrite,
 });
-
-/** Runs `body` with a fresh temp directory removed afterwards. */
-export async function withTempDir<T>(body: (dir: string) => Promise<T>): Promise<T> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-test-"));
-	try {
-		return await body(dir);
-	} finally {
-		await fs.rm(dir, { recursive: true, force: true });
-	}
-}
 
 export type ShowReply = Record<string, unknown> | Response;
 

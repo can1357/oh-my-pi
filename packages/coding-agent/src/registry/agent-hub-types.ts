@@ -24,7 +24,7 @@ export interface AgentMetricsSummary {
 export interface AgentHubSession {
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	readonly model: Model | undefined;
-	readonly servingModel?: { selector: string; isFallback: boolean };
+	readonly servingModel?: { selector: string; isFallback: boolean; picked?: { selector: string } };
 	readonly agent?: { state: { messages: AgentMessage[] } };
 	/** Existing session ledger includes off-transcript model usage and nested-task attribution. */
 	readonly sessionManager?: {

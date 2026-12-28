@@ -12,7 +12,9 @@ import type {
 	Model,
 	ModelSpec,
 	ThinkingContent,
+	ToolCall,
 } from "@oh-my-pi/pi-ai/types";
+import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
 import {
@@ -532,6 +534,18 @@ describe("thinking-loop guard (stream wrapper)", () => {
 		["continues past a Gemini loop", gemini, looping, "loop"],
 		["continues past a Grok 4.6 loop", { provider: "xai", id: "grok-4-6" }, looping, "loop"],
 		[
+			"continues past a Muse Ember 1.1 visible-text loop",
+			{ provider: "opencode-go", id: "muse-ember-1.1-free" },
+			[nearDuplicateLoop(12)],
+			"loop",
+		],
+		[
+			"lets a healthy Muse Ember 1.1 turn answer",
+			{ provider: "opencode-go", id: "muse-ember-1.1-free" },
+			[DISTINCT_REASONING],
+			"text",
+		],
+		[
 			"continues past the observed long-cycle Kiro text runaway",
 			{ provider: "kiro", id: "gpt-5-6-sol" },
 			[KIRO_RUNAWAY],
@@ -754,6 +768,152 @@ describe("withThinkingLoopGuard event sequences", () => {
 	});
 });
 
+describe("repeated tool calls in one reply", () => {
+	const model = identityModel("openai-completions", "deepseek", "deepseek-reasoner");
+	/** When a provider sends each call's arguments and end. */
+	type Shape =
+		/** Chat completions sends arguments at once and every end after the last call. */
+		| "streamed"
+		/** Chat completions may finish a call's arguments after the next call starts. */
+		| "interleaved"
+		/** Chat completions with object arguments sends arguments and ends after the last call, and no empty arguments. */
+		| "held"
+		/** Anthropic ends each call before the next one starts and sends no empty arguments. */
+		| "closed";
+	const shapes: Shape[] = ["streamed", "interleaved", "held", "closed"];
+	interface Call {
+		name: string;
+		args: string;
+		/** Cursor already executed this call server-side. */
+		ran?: boolean;
+	}
+	const wait: Call = { name: "wait", args: "{}" };
+	const read = (file: string): Call => ({ name: "read", args: JSON.stringify({ path: file }) });
+	const times = (count: number, call: Call): Call[] => Array.from({ length: count }, () => call);
+
+	/** A reply that writes `lead`, then streams `calls` in the given shape. */
+	const reply = (calls: Call[], shape: Shape, lead?: { type: "text" | "thinking"; words: string }) => {
+		const partial = {
+			role: "assistant",
+			content: [],
+			stopReason: "length",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		} as unknown as AssistantMessage;
+		const inner = new AssistantMessageEventStream();
+		inner.push({ type: "start", partial });
+		if (lead?.type === "text") {
+			partial.content.push({ type: "text", text: lead.words });
+			inner.push({ type: "text_delta", contentIndex: 0, delta: lead.words, partial });
+		} else if (lead) {
+			partial.content.push({ type: "thinking", thinking: lead.words });
+			inner.push({ type: "thinking_delta", contentIndex: 0, delta: lead.words, partial });
+		}
+		let sendRest = () => {};
+		const ends = calls.map(({ name, args, ran }) => {
+			const contentIndex = partial.content.length;
+			const toolCall: ToolCall = { type: "toolCall", id: `call-${contentIndex}`, name, arguments: {} };
+			if (ran) Object.assign(toolCall, { [kCursorExecResolved]: true });
+			partial.content.push(toolCall);
+			inner.push({ type: "toolcall_start", contentIndex, partial });
+			const send = (delta: string) => inner.push({ type: "toolcall_delta", contentIndex, delta, partial });
+			const end = () => {
+				if (shape === "held" && args !== "{}") send(args);
+				toolCall.arguments = JSON.parse(args);
+				inner.push({ type: "toolcall_end", contentIndex, toolCall, partial });
+			};
+			if (shape === "streamed" || (shape === "closed" && args !== "{}")) send(args);
+			if (shape === "interleaved") {
+				send(args[0]);
+				sendRest();
+				sendRest = () => send(args.slice(1));
+			}
+			if (shape === "closed") end();
+			return end;
+		});
+		sendRest();
+		if (shape !== "closed") for (const end of ends) end();
+		inner.push({ type: "done", reason: "length", message: partial });
+		inner.end(partial);
+		return inner;
+	};
+	/** Guards that reply. A follow-up request gets one `wait` call back. */
+	const run = async (
+		calls: Call[],
+		shape: Shape,
+		lead?: { type: "text" | "thinking"; words: string },
+		loopGuard?: { checkAssistantContent?: boolean },
+	) => {
+		const requests: Context[] = [];
+		const guarded = withThinkingLoopGuard(model, context(), loopGuard ? { loopGuard } : undefined, request => {
+			requests.push(request);
+			return requests.length === 1 ? reply(calls, shape, lead) : reply([wait], shape);
+		});
+		const events = await collect(guarded);
+		const starts = events.filter(event => event.type === "toolcall_start").length;
+		return { content: (await guarded.result()).content, requests, starts };
+	};
+
+	test.each(shapes)("%s: cuts a flood of one call and continues with one request", async shape => {
+		for (const call of [wait, read("a.ts")]) {
+			const { content, requests } = await run(times(40, call), shape);
+			expect(requests).toHaveLength(2);
+			expect(content).toHaveLength(1);
+		}
+	});
+
+	test.each<Shape>(["streamed", "closed"])("%s: cuts a flood after its 16th call, not at its end", async shape => {
+		const { requests, starts } = await run(times(40, wait), shape);
+		expect(requests).toHaveLength(2);
+		// The follow-up reply makes one more call.
+		expect(starts).toBe(16 + 1);
+	});
+
+	test.each(shapes)("%s: keeps differing calls and runs of 15 identical ones", async shape => {
+		const reads = Array.from({ length: 40 }, (_, i) => read(`${i}.ts`));
+		const calls = [...reads, ...times(15, wait), read("a.ts"), ...times(15, wait)];
+		const { content, requests } = await run(calls, shape);
+		expect(requests).toHaveLength(1);
+		expect(content).toHaveLength(calls.length);
+	});
+
+	test.each(shapes)("%s: never cuts a reply that holds a call Cursor already ran", async shape => {
+		for (const calls of [times(40, { ...wait, ran: true }), [{ ...read("a.ts"), ran: true }, ...times(40, wait)]]) {
+			const { content, requests } = await run(calls, shape);
+			expect(requests).toHaveLength(1);
+			expect(content).toHaveLength(calls.length);
+		}
+	});
+
+	test("carries text written before the flood into the follow-up request, even when text is not checked", async () => {
+		const words = "Found the bug in foo.ts, waiting on the build.";
+		const lead = { type: "text", words } as const;
+		const { requests } = await run(times(40, wait), "streamed", lead, { checkAssistantContent: false });
+		expect(requests).toHaveLength(2);
+		expect(requests[1].messages.at(-2)).toMatchObject({
+			role: "assistant",
+			content: [{ type: "text", text: words }],
+		});
+	});
+
+	test("keeps reasoning written before the flood in the follow-up request and the reply", async () => {
+		const words = "The build is still running.";
+		const { content, requests } = await run(times(40, wait), "streamed", { type: "thinking", words });
+		expect(requests).toHaveLength(2);
+		expect(requests[1].messages.at(-2)).toMatchObject({
+			role: "assistant",
+			content: [{ type: "text", text: words }],
+		});
+		expect(content[0]).toMatchObject({ type: "thinking", thinking: words });
+	});
+});
+
 describe("thinking-loop error accounting", () => {
 	const model = createMockModel({ provider: "google-vertex", id: "gemini-2.5-pro" }).model;
 	// The guard times attempts with `Date.now()`; a virtual clock keeps assertions independent of host load.
@@ -966,6 +1126,10 @@ describe("loopGuardLevel", () => {
 		// Third-party MiniMax gateways keep exact-cycle detection until verified there.
 		["commandcode", "minimax/minimax-m4", "exact"],
 		["openrouter", "minimax/minimax-m4", "exact"],
+		// Ember 1.1's reworded-plan loops are a lineage trait: semantic on every host, earlier revisions exact.
+		["opencode-go", "muse-ember-1.1-free", "semantic"],
+		["openrouter", "meta/muse-ember-1.1:free", "semantic"],
+		["meta", "muse-ember-1.0", "exact"],
 		["deepseek", "opaque-model", "exact"],
 		["openai", "gpt-4o", "exact"],
 		// Claude's summarized thinking repeats one status line verbatim, so the guard is off on every host.

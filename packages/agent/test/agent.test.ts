@@ -26,6 +26,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
+import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -319,6 +320,52 @@ describe("Agent", () => {
 			{ role: "assistant" },
 			{ role: "toolResult", toolCallId: "call_1", isError: false, content: [{ type: "text", text: "probe:again" }] },
 			{ role: "assistant" },
+		]);
+	});
+
+	it("continue() re-executes unpaired tool calls behind trailing excludeFromContext rows before queued input", async () => {
+		const executed: string[] = [];
+		const { agent, mock } = mockAgent([{ content: ["done after replay"] }], {
+			tools: [valueTool("probe", value => executed.push(value))],
+			messages: [
+				createUserMessage("run the probe"),
+				createAssistantMessage([toolCall("call_1", "probe", { value: "again" })], "toolUse"),
+				{
+					role: "custom",
+					customType: "plugin-stats",
+					content: "[stats]",
+					display: true,
+					excludeFromContext: true,
+					timestamp: 1,
+				},
+			],
+		});
+		agent.steer(createUserMessage("after tool"));
+		const events = record(agent);
+
+		await agent.continue();
+
+		const agentStart = events.find(
+			(event): event is Extract<AgentEvent, { type: "agent_start" }> => event.type === "agent_start",
+		);
+		expect(agentStart?.resumedToolCallIds).toEqual(["call_1"]);
+		expect(executed).toEqual(["again"]);
+		expect(mock.calls.length).toBe(1);
+		expect(mock.calls[0]?.context.messages.map(message => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"user",
+		]);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain("[stats]");
+		expect(agent.hasQueuedMessages()).toBe(false);
+		expect(agent.state.messages.map(message => message.role)).toEqual([
+			"user",
+			"assistant",
+			"custom",
+			"toolResult",
+			"user",
+			"assistant",
 		]);
 	});
 
@@ -1349,5 +1396,38 @@ describe("Agent — F3 in-place state mutation", () => {
 		agent.replaceMessages(messages);
 		messages.push({ role: "user", content: "leaked", timestamp: 3 });
 		expect(agent.state.messages.length).toBe(1);
+	});
+});
+
+describe("Agent late tool results", () => {
+	it("keeps a request sent without a call's result a prefix when the result arrives later", async () => {
+		const contexts: Context[] = [];
+		const agent = scriptedAgent((stream, _options, context) => {
+			contexts.push(structuredClone(context));
+			finish(stream, createAssistantMessage([{ type: "text", text: "ok" }]));
+		});
+		agent.replaceMessages([
+			createUserMessage("run it"),
+			createAssistantMessage([toolCall("call-late", "bash", {})], "toolUse"),
+		]);
+		await agent.prompt("steer while it runs");
+
+		const real: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "call-late",
+			toolName: "bash",
+			content: [{ type: "text", text: "real output" }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		agent.emitExternalEvent({ type: "message_start", message: real });
+		agent.emitExternalEvent({ type: "message_end", message: real });
+		await agent.prompt("next");
+
+		const encode = (context: Context) =>
+			transformMessages(context.messages, baseModel).map(message => JSON.stringify(message));
+		const [first, second] = contexts.map(encode);
+		expect(second.slice(0, first.length)).toEqual(first);
+		expect(second.slice(first.length).join("\n")).toContain("real output");
 	});
 });

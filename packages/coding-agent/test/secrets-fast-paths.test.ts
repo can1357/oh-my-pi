@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { Message } from "@oh-my-pi/pi-ai";
+import type { Message, TextContent } from "@oh-my-pi/pi-ai";
 import { obfuscateMessages } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { type SecretEntry, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import {
@@ -25,6 +25,38 @@ describe("SecretObfuscator batch scans", () => {
 
 		expect(output).not.toContain("tok_abc123");
 		expect(output).not.toContain(key);
+	});
+});
+
+describe("Tool result history redaction", () => {
+	function history(block: TextContent): Message[] {
+		return [
+			{ role: "toolResult", toolCallId: "call", toolName: "read", isError: false, timestamp: 1, content: [block] },
+		];
+	}
+
+	it("masks a newly registered secret in a previously clean tool result", () => {
+		const obfuscator = new SecretObfuscator([{ type: "regex", content: "tok_[a-z0-9]+" }]);
+		const value = "newly-sensitive-value";
+		const messages = history({ type: "text", text: value });
+		obfuscateMessages(obfuscator, messages);
+
+		const token = obfuscator.registerNamedSecret("credential", value);
+
+		expect(obfuscateMessages(obfuscator, messages)[0].content).toEqual([{ type: "text", text: token }]);
+	});
+
+	it("masks a secret edited in place into a previously clean tool result", () => {
+		const obfuscator = new SecretObfuscator([]);
+		const value = "sensitive-edit";
+		const token = obfuscator.registerNamedSecret("credential", value);
+		const block: TextContent = { type: "text", text: "initial output" };
+		const messages = history(block);
+		obfuscateMessages(obfuscator, messages);
+
+		block.text = value;
+
+		expect(obfuscateMessages(obfuscator, messages)[0].content).toEqual([{ type: "text", text: token }]);
 	});
 });
 

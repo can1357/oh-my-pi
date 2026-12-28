@@ -51,9 +51,9 @@ use crate::{
 /// A live engine session and the filesystem it runs on.
 struct ShellSessionCore {
 	session:    Session,
-	/// The engine's filesystem slot (shared with the session's host). Each run
-	/// installs a cancellation-scoped view of the session filesystem, or of
-	/// the run's own override, and restores the session filesystem after it.
+	/// The engine's filesystem slot (shared with the session's host), which
+	/// the host points at each run's filesystem ([`run_filesystem`]) while
+	/// that run's code or a job it left runs, and at the session's otherwise.
 	slot:       VfsFs,
 	/// Session filesystem.
 	filesystem: Fs,
@@ -145,7 +145,11 @@ fn working_dir_matches(current: &[u8], requested: &str) -> bool {
 /// there already. Like `cd`, the target must be a directory the run's
 /// filesystem knows; a short-spelled Windows path is stored long-form, a URL
 /// path verbatim.
-async fn requested_cwd(core: &ShellSessionCore, cwd: Option<&str>) -> Result<Option<BString>> {
+async fn requested_cwd(
+	core: &ShellSessionCore,
+	filesystem: &omp_vfs::Fs,
+	cwd: Option<&str>,
+) -> Result<Option<BString>> {
 	let Some(cwd) = cwd else {
 		return Ok(None);
 	};
@@ -167,7 +171,7 @@ async fn requested_cwd(core: &ShellSessionCore, cwd: Option<&str>) -> Result<Opt
 	} else {
 		return Err(Error::msg(format!("Failed to set cwd: {cwd} is not an absolute path")));
 	};
-	match core.slot.filesystem().metadata(&target).await {
+	match core.slot.over(filesystem).metadata(&target).await {
 		Ok(metadata) if metadata.file_type().is_dir() => Ok(Some(path_bytes(&target))),
 		Ok(_) => Err(Error::msg(format!("Failed to set cwd: {cwd}: Not a directory"))),
 		Err(err) => Err(Error::msg(format!("Failed to set cwd: {cwd}: {err}"))),
@@ -229,7 +233,8 @@ pub struct ShellRunOptions {
 	pub cwd:          Option<String>,
 	pub env:          Option<HashMap<String, String>>,
 	pub timeout_ms:   Option<u32>,
-	/// Filesystem for this run only; the session filesystem when `None`.
+	/// Filesystem for this run and the background jobs it leaves; the
+	/// session filesystem when `None`.
 	pub filesystem:   Option<Fs>,
 	/// Receives a copy of every byte crossing the run's pipeline pipes; with
 	/// a `trace` too, each stream names its writer's node in it
@@ -243,8 +248,9 @@ pub struct ShellRunOptions {
 	pub speech:       Option<Arc<dyn SpeechHost>>,
 	/// Commands the host provides for this run ([`crate::commands`]):
 	/// resolved after the shell's builtins, pi's tools and extras, and before
-	/// shell functions, aliases and `PATH`; ended with the run, so a
-	/// background job that outlives it cannot reach the handler.
+	/// shell functions, aliases and `PATH`; kept by the background jobs the run
+	/// leaves, and ended once the run and the last of them ended. Other runs
+	/// and their jobs never see them.
 	pub commands:     Option<SessionCommands>,
 }
 
@@ -1179,7 +1185,9 @@ async fn create_session_as(
 				.map_err(|err| Error::msg(format!("Failed to source snapshot: {err}")))?;
 		}
 	}
-	restore_session_filesystem(&core);
+	// Setup ran on the creation's cancellable view; later runs without a
+	// filesystem of their own (and their jobs) see the session's.
+	core.slot.set_base(core.filesystem.clone());
 	if cancel.is_cancelled() {
 		return Err(Error::msg("Shell setup was cancelled"));
 	}
@@ -1231,11 +1239,11 @@ async fn run_process_command(
 	options: &ShellRunConfig,
 	cancel_token: CancellationToken,
 ) -> Result<CommandResult> {
-	install_run_filesystem(session, options, &cancel_token);
-	let result: Result<CommandResult> = async {
-		let cwd = requested_cwd(session, options.cwd.as_deref()).await?;
+	let filesystem = run_filesystem(session, options, &cancel_token);
+	async {
+		let cwd = requested_cwd(session, &filesystem, options.cwd.as_deref()).await?;
 		let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
-		let scope = CommandScope::new(options, cancel_token.clone());
+		let scope = CommandScope::new(options, cancel_token.clone(), filesystem.clone());
 		let mut command = options.command.clone();
 		ensure_trailing_newline_for_heredoc(&mut command);
 		let run = scope.run_options(command, cwd, None);
@@ -1246,7 +1254,7 @@ async fn run_process_command(
 		if let Ok(outcome) = &mut result {
 			session.track(outcome);
 		}
-		if let Err(err) = drain_dropped_files(&session.slot, &cancel_token).await
+		if let Err(err) = drain_dropped_files(&filesystem, &cancel_token).await
 			&& let Some(mut stderr) = process_stdio().stderr
 		{
 			report_close_failure(&mut stderr, &err, &mut result);
@@ -1254,9 +1262,7 @@ async fn run_process_command(
 		let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
 		Ok(CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None))
 	}
-	.await;
-	restore_session_filesystem(session);
-	result
+	.await
 }
 
 /// Run a setup command of a new session with null stdio.
@@ -1377,14 +1383,17 @@ struct CommandRunOutput {
 
 /// What every session run of one command shares.
 struct CommandScope<'a> {
-	options:   &'a ShellRunConfig,
-	env:       Vec<(BString, BString)>,
-	cancel:    CancellationToken,
+	options:    &'a ShellRunConfig,
+	env:        Vec<(BString, BString)>,
+	cancel:     CancellationToken,
+	/// The command's filesystem ([`run_filesystem`]); its session runs and
+	/// the jobs they leave run on it.
+	filesystem: omp_vfs::Fs,
 	/// One publication/admission group across a minimizer's internal scripts.
-	group:     Option<SegmentGroup>,
+	group:      Option<SegmentGroup>,
 	/// No run of the command has started yet: the first turns `errexit`
 	/// off, so an earlier command's `set -e` never stops this one.
-	first_run: AtomicBool,
+	first_run:  AtomicBool,
 }
 
 struct SegmentGroup {
@@ -1404,11 +1413,12 @@ impl Drop for SegmentGroup {
 }
 
 impl<'a> CommandScope<'a> {
-	fn new(options: &'a ShellRunConfig, cancel: CancellationToken) -> Self {
+	fn new(options: &'a ShellRunConfig, cancel: CancellationToken, filesystem: omp_vfs::Fs) -> Self {
 		Self {
 			options,
 			env: command_env(options.env.as_ref()),
 			cancel,
+			filesystem,
 			first_run: AtomicBool::new(true),
 			group: None,
 		}
@@ -1439,6 +1449,7 @@ impl<'a> CommandScope<'a> {
 			reported_error,
 			speech: self.options.speech.clone(),
 			commands: self.options.commands.as_ref().map(RunLease::commands),
+			filesystem: Some(self.filesystem.clone()),
 			text_capture: false,
 			events: self
 				.options
@@ -1504,33 +1515,29 @@ impl ChainCapture {
 	}
 }
 
-/// Install the run's filesystem — its override, else the session's — scoped
-/// to the run's cancellation, so an aborted run stops waiting on provider
-/// calls.
-fn install_run_filesystem(
+/// The run's filesystem — its override, else the session's — scoped to the
+/// run's cancellation, so an aborted run stops waiting on provider calls. The
+/// session binds it to the run and the background jobs the run leaves
+/// ([`crate::host::PiHost::bind_run`]); other runs never see it.
+fn run_filesystem(
 	session: &ShellSessionCore,
 	options: &ShellRunConfig,
 	cancel_token: &CancellationToken,
-) {
-	let filesystem = options
+) -> omp_vfs::Fs {
+	options
 		.filesystem
 		.as_ref()
 		.unwrap_or(&session.filesystem)
-		.with_cancellation(cancel_token.clone());
-	session.slot.set_filesystem(filesystem);
-}
-
-/// Put the session filesystem back so a run's override never leaks into
-/// later runs (or into the background jobs it left running).
-fn restore_session_filesystem(session: &ShellSessionCore) {
-	session.slot.set_filesystem(session.filesystem.clone());
+		.with_cancellation(cancel_token.clone())
 }
 
 /// Wait for the closes of virtual files the command dropped, so its writes
 /// have settled before the run reports. Cancellation ends the wait, never the
 /// closes themselves.
-async fn drain_dropped_files(slot: &VfsFs, cancel_token: &CancellationToken) -> io::Result<()> {
-	let filesystem = slot.filesystem();
+async fn drain_dropped_files(
+	filesystem: &omp_vfs::Fs,
+	cancel_token: &CancellationToken,
+) -> io::Result<()> {
 	tokio::select! {
 		drained = filesystem.drain_closes() => drained,
 		() = cancel_token.cancelled() => Ok(()),
@@ -1559,21 +1566,10 @@ async fn run_shell_command(
 	on_chunk: Option<Sender<String>>,
 	cancel_token: CancellationToken,
 ) -> Result<CommandResult> {
-	install_run_filesystem(session, options, &cancel_token);
-	let result = run_shell_command_in_filesystem(session, options, on_chunk, cancel_token).await;
-	restore_session_filesystem(session);
-	result
-}
-
-async fn run_shell_command_in_filesystem(
-	session: &mut ShellSessionCore,
-	options: &ShellRunConfig,
-	on_chunk: Option<Sender<String>>,
-	cancel_token: CancellationToken,
-) -> Result<CommandResult> {
-	let cwd = requested_cwd(session, options.cwd.as_deref()).await?;
+	let filesystem = run_filesystem(session, options, &cancel_token);
+	let cwd = requested_cwd(session, &filesystem, options.cwd.as_deref()).await?;
 	let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
-	let mut scope = CommandScope::new(options, cancel_token);
+	let mut scope = CommandScope::new(options, cancel_token, filesystem);
 
 	let minimizer_mode = if let Some(config) = options.minimizer.as_ref() {
 		minimizer::engine::mode_for(&options.command, config)
@@ -1920,7 +1916,7 @@ async fn run_shell_command_once(
 		session.track(outcome);
 	}
 
-	if let Err(err) = drain_dropped_files(&session.slot, &cancel_token).await {
+	if let Err(err) = drain_dropped_files(&scope.filesystem, &cancel_token).await {
 		report_close_failure(&mut diagnostics, &err, &mut result);
 	}
 	// Release the extra writer so the reader can reach EOF.
@@ -1999,22 +1995,10 @@ async fn run_shell_command_streams(
 	streams: StreamSinks,
 	cancel_token: CancellationToken,
 ) -> Result<CommandResult> {
-	install_run_filesystem(session, options, &cancel_token);
-	let result =
-		run_shell_command_streams_in_filesystem(session, options, streams, cancel_token).await;
-	restore_session_filesystem(session);
-	result
-}
-
-async fn run_shell_command_streams_in_filesystem(
-	session: &mut ShellSessionCore,
-	options: &ShellRunConfig,
-	streams: StreamSinks,
-	cancel_token: CancellationToken,
-) -> Result<CommandResult> {
-	let cwd = requested_cwd(session, options.cwd.as_deref()).await?;
+	let filesystem = run_filesystem(session, options, &cancel_token);
+	let cwd = requested_cwd(session, &filesystem, options.cwd.as_deref()).await?;
 	let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
-	let scope = CommandScope::new(options, cancel_token.clone());
+	let scope = CommandScope::new(options, cancel_token.clone(), filesystem);
 
 	let (stdout_reader, stdout_writer) = pipe_to_files("stdout")?;
 	let (stderr_reader, stderr_writer) = pipe_to_files("stderr")?;
@@ -2064,7 +2048,7 @@ async fn run_shell_command_streams_in_filesystem(
 		session.track(outcome);
 	}
 
-	if let Err(err) = drain_dropped_files(&session.slot, &cancel_token).await {
+	if let Err(err) = drain_dropped_files(&scope.filesystem, &cancel_token).await {
 		report_close_failure(&mut diagnostics, &err, &mut result);
 	}
 	// Release the extra writer so the stderr reader can reach EOF.

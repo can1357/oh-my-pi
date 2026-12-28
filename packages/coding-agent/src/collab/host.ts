@@ -30,6 +30,7 @@ import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
+import { describeFallbackApplied } from "../session/retry-fallback-reason";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
@@ -114,7 +115,7 @@ const WIRE_AGENT_EVENT_TYPES: Record<WireAgentEvent["type"], true> = {
 	thinking_level_changed: true,
 };
 
-const WIRE_SESSION_ENTRY_TYPES: Record<WireSessionEntry["type"], true> = {
+const WIRE_SESSION_ENTRY_TYPES: Record<Exclude<WireSessionEntry["type"], "custom">, true> = {
 	message: true,
 	custom_message: true,
 	compaction: true,
@@ -631,6 +632,12 @@ export class CollabHost {
 			const wireEvent = toWireEvent(event);
 			if (isWireAgentEvent(wireEvent)) this.#broadcastEvent(wireEvent);
 			this.#onEventForState(event);
+			// `retry_fallback_applied` is not a wire event, so a guest never sees the warning the host terminal draws for
+			// it. Guests get the same text as a source-less notice, which they draw as the host does. It goes to guests
+			// only: `session.emitNotice` would make the host terminal draw the warning a second time.
+			if (event.type === "retry_fallback_applied" && this.#broadcastAllowed()) {
+				this.#broadcastEvent({ type: "notice", level: "warning", message: describeFallbackApplied(event) });
+			}
 		});
 		// Subagent frames publish on the session tree's observability bus at
 		// any spawn depth; mirroring from it is what lets nested agents reach

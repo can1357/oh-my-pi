@@ -3,6 +3,7 @@
 provider "cline-pass" {
 	default-model "kimi-k3"
 	env "CLINE_API_KEY"
+	reported-cost "credits"
 	dynamic-models-authoritative #true
 	discovery label="ClinePass" allow-unauthenticated=#true
 

@@ -1268,7 +1268,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			recent = entry.recent;
 			rows.push({
 				id: entry.selector,
-				provider: entry.provider,
+				providerLabel: entry.providerLabel,
 				name: entry.id,
 				ctx: formatCompactCount(entry.model.contextWindow ?? 0),
 				price: modelPrice(entry.model, "/"),
@@ -1463,14 +1463,21 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				{ count: rest.length, group: "rest", label: query.trim() ? "Matches" : "All" },
 				...rest.map(e => e.selector),
 			);
-		let hits: Record<string, [number, number][]> | undefined;
-		if (query.trim()) {
-			hits = {};
-			for (const entry of visible) {
-				const range = hitRange(entry.selector, query);
+		const hits: Record<string, [number, number][]> | undefined = query.trim() ? {} : undefined;
+		const items = catalogue.map(entry => {
+			const label = `${entry.providerLabel}/${entry.id}`;
+			if (hits) {
+				const range = hitRange(label, query);
 				if (range) hits[entry.selector] = range;
 			}
-		}
+			return {
+				id: entry.selector,
+				label,
+				mono: true,
+				mark: providerMark(entry.provider),
+				facts: { ctx: entry.model.contextWindow ?? 0, price: modelPrice(entry.model, "·") },
+			};
+		});
 		const advisor = advisors()[current.index];
 		const { selected: modelCurrent, warning } = modelChoice(advisor) ?? {};
 		const selected = catalogue.find(entry => entry.selector === current.selected);
@@ -1489,13 +1496,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				layout="rows"
 				preview="below"
 				placeholder="Search models…"
-				items={catalogue.map(entry => ({
-					id: entry.selector,
-					label: entry.selector,
-					mono: true,
-					mark: providerMark(entry.provider),
-					facts: { ctx: entry.model.contextWindow ?? 0, price: modelPrice(entry.model, "·") },
-				}))}
+				items={items}
 				order={order}
 				columns={MODEL_COLUMNS}
 				current={modelCurrent ? [modelCurrent] : undefined}

@@ -6,11 +6,12 @@ import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	type ChromiumBrowser,
-	defaultChromiumBrowser,
 	lastUsedProfile,
+	relayChromiumBrowser,
 	startBrowser,
 	stopBrowser,
 } from "../chromium-profiles";
+import type { RelayBrowserPreference } from "../../settings";
 import { unpackedExtensionId } from "../extension-files";
 import type { JsonValue } from "./canonical-json";
 import { registerUnpackedExtension } from "./secure-store";
@@ -87,9 +88,12 @@ async function buildRecord(dir: string): Promise<{ id: string; record: Record<st
 	};
 }
 
-/** Select Google Chrome (or the first installed browser) and resolve its requested or last-used profile. */
-export async function resolveChromeInstallTarget(profile?: string): Promise<ChromeInstallTarget | undefined> {
-	const browser = await defaultChromiumBrowser();
+/** Select the browser `preference` names and resolve its requested or last-used profile. */
+export async function resolveChromeInstallTarget(
+	preference: RelayBrowserPreference,
+	profile?: string,
+): Promise<ChromeInstallTarget | undefined> {
+	const browser = await relayChromiumBrowser(preference);
 	if (!browser) return undefined;
 	return { browser, profileDir: path.join(browser.dir, profile ?? (await lastUsedProfile(browser.dir))) };
 }

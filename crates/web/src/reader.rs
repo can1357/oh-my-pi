@@ -270,6 +270,9 @@ pub enum Output {
 		url:       String,
 		/// Extension from `Content-Disposition` or the URL path, or empty.
 		extension: String,
+		/// How the read arrived at the payload (followed refreshes, a linked
+		/// document standing in for its page).
+		notes:     Vec<String>,
 	},
 	/// No content.
 	Failed {
@@ -686,9 +689,8 @@ impl Reader {
 			decode::decode(&response.body, content_type_opt, is_html)
 		};
 		let mut blocked = wall::http(status, &response.headers, &text);
-		let rendered = (ok && is_html && !self.options.raw && blocked.is_none()).then(|| {
-			render::render_for_read(&text, Some(&page_url), &self.options.render, !self.probed)
-		});
+		let rendered = (ok && is_html && !self.options.raw && blocked.is_none())
+			.then(|| render::render(&text, Some(&page_url), &self.options.render));
 		if let Some(Rendered { verdict: Verdict::Wall(name), .. }) = &rendered {
 			blocked = Some(name.clone());
 		}
@@ -781,23 +783,28 @@ impl Reader {
 			self.hops += 1;
 			self
 				.notes
-				.push(format!("Followed refresh to {}", refresh.url));
+				.push(format!("Followed refresh from {page_url} to {}", refresh.url));
 			self.target = refresh.url.into();
 			return self.fetch_page(Purpose::Refresh);
 		}
 		// A refresh may land on a different page, such as a guide's index
 		// standing in for a removed topic. HTTP redirects need no note: the
-		// caller reports the final URL.
+		// caller reports the final URL. A lone refresh from the requested URL
+		// straight to this one is already named by its own note.
 		if self.hops > 0
 			&& Url::parse(&self.requested).is_ok_and(|requested| moved(&requested, &page_url))
 		{
-			self
-				.notes
-				.push(format!("Redirected from {} to {url}", self.requested));
+			let note = format!("Redirected from {} to {url}", self.requested);
+			let named = self.notes.last().is_some_and(|last| {
+				last.strip_prefix("Followed refresh from ") == note.strip_prefix("Redirected from ")
+			});
+			if !named {
+				self.notes.push(note);
+			}
 		}
 
 		if kind == Kind::Blob {
-			return blob(&page_url, &mime, &response.headers);
+			return blob(&page_url, &mime, &response.headers, self.notes.clone());
 		}
 		if self.options.raw {
 			return done(Page {
@@ -815,9 +822,8 @@ impl Reader {
 			});
 		}
 		if kind == Kind::Html {
-			let rendered = rendered.unwrap_or_else(|| {
-				render::render_for_read(&text, Some(&page_url), &self.options.render, !self.probed)
-			});
+			let rendered = rendered
+				.unwrap_or_else(|| render::render(&text, Some(&page_url), &self.options.render));
 			return self.html(Html {
 				url: page_url,
 				status,
@@ -863,16 +869,25 @@ impl Reader {
 		done(page)
 	}
 
+	/// Whether to follow `refresh` from `page_url`. Another host's target is
+	/// followed only when immediate: a delayed one is a page shown before it
+	/// moves on, such as a download page that starts its file after a few
+	/// seconds, and that page is what was asked for.
 	fn follows(&self, refresh: &facts::Refresh, page_url: &Url) -> bool {
 		let same = |a: &Url, b: &Url| a.as_str().split('#').next() == b.as_str().split('#').next();
+		let max_delay = if refresh.url.host_str() == page_url.host_str() {
+			MAX_REFRESH_DELAY_SECS
+		} else {
+			0
+		};
 		self.hops < MAX_REFRESH_HOPS
-			&& refresh.delay_secs <= MAX_REFRESH_DELAY_SECS
+			&& refresh.delay_secs <= max_delay
 			&& matches!(refresh.url.scheme(), "http" | "https")
 			&& !same(&refresh.url, page_url)
 	}
 
 	/// Queue the probes for a rendered page and start the first.
-	fn html(&mut self, mut html: Html) -> Step {
+	fn html(&mut self, html: Html) -> Step {
 		let mut queue = VecDeque::new();
 		if !self.probed {
 			self.probed = true;
@@ -889,8 +904,7 @@ impl Reader {
 				queue.push_back(Probe::Remote(html.url.clone()));
 			}
 			if html.rendered.renders_to_nothing() {
-				// A page-scoped feed stands in only for a page that renders to
-				// nothing.
+				// These stand in only for a page that renders to nothing.
 				queue.extend(
 					facts
 						.alternates
@@ -904,9 +918,7 @@ impl Reader {
 						.into_iter()
 						.map(Probe::Llms),
 				);
-			}
-			if let Some(link) = html.rendered.linked_document.take() {
-				queue.push_back(Probe::LinkedDoc(link));
+				queue.extend(facts.first_document.clone().map(Probe::LinkedDoc));
 			}
 		}
 		self.next_probe(html, queue)
@@ -970,7 +982,12 @@ impl Reader {
 			};
 			let prefix = &response.body[..response.body.len().min(SNIFF_BYTES)];
 			if sniff::classify(content_type_opt, &doc_url, prefix) == Kind::Blob {
-				return blob(&doc_url, &mime, &response.headers);
+				let mut notes = self.notes.clone();
+				notes.push(format!(
+					"{} rendered no readable content; read the document it links instead: {doc_url}",
+					html.url
+				));
+				return blob(&doc_url, &mime, &response.headers, notes);
 			}
 			return self.next_probe(html, queue);
 		}
@@ -1156,8 +1173,7 @@ impl Reader {
 			let note = format!("The headless browser got HTTP {}", response.status);
 			return self.after_browse(fallback, note, remote);
 		}
-		let rendered =
-			render::render_for_read(&text, Some(&page_url), &self.options.render, !self.probed);
+		let rendered = render::render(&text, Some(&page_url), &self.options.render);
 		if let Verdict::Wall(name) = &rendered.verdict {
 			let note = format!("The headless browser was also stopped by {name}");
 			return self.after_browse(fallback, note, remote);
@@ -1393,15 +1409,16 @@ fn output_url(output: &Output) -> &str {
 }
 
 /// Hand a payload to the caller's converters.
-fn blob(url: &Url, mime: &str, headers: &[(String, String)]) -> Step {
+fn blob(url: &Url, mime: &str, headers: &[(String, String)], notes: Vec<String>) -> Step {
 	Step::Done(Output::Blob {
-		mime:      if mime.is_empty() {
+		mime: if mime.is_empty() {
 			"application/octet-stream".to_owned()
 		} else {
 			mime.to_owned()
 		},
-		url:       url.to_string(),
+		url: url.to_string(),
 		extension: strategy::extension_hint(url, header(headers, "content-disposition")),
+		notes,
 	})
 }
 
@@ -1440,7 +1457,10 @@ fn with_note(output: Output, note: String) -> Output {
 			notes.push(note);
 			Output::Failed { status, url, verdict, wall, notes }
 		},
-		blob @ Output::Blob { .. } => blob,
+		Output::Blob { mime, url, extension, mut notes } => {
+			notes.push(note);
+			Output::Blob { mime, url, extension, notes }
+		},
 	}
 }
 
@@ -1970,6 +1990,99 @@ mod tests {
 	}
 
 	#[test]
+	fn a_delayed_refresh_to_another_host_keeps_the_page() {
+		let page = |delay: u32| {
+			format!(
+				r#"<meta http-equiv="refresh" content="{delay};url=https://cdn.other.test/file.pdf">{ARTICLE}"#
+			)
+		};
+		let serve = |delay: u32| {
+			move |request: &Request| match request.purpose {
+				Purpose::Page => html(&page(delay)),
+				Purpose::Refresh => response(200, "application/pdf", "%PDF-1.7"),
+				_ => not_found(),
+			}
+		};
+		let delayed = pump(Options::default(), "https://x.test/dl", serve(5), no_browser);
+		assert!(!delayed.purposes().contains(&Purpose::Refresh));
+		assert!(delayed.page().content.contains("Revenue grew"));
+
+		let immediate = pump(Options::default(), "https://x.test/dl", serve(0), no_browser);
+		let Output::Blob { url, notes, .. } = &immediate.output else {
+			panic!("expected a blob, got {:?}", immediate.output);
+		};
+		assert_eq!(url, "https://cdn.other.test/file.pdf");
+		assert_eq!(notes, &[
+			"Followed refresh from https://x.test/dl to https://cdn.other.test/file.pdf".to_owned()
+		]);
+	}
+
+	#[test]
+	fn a_linked_document_standing_in_for_its_page_is_named() {
+		for mode in [render::Mode::Reader, render::Mode::Full] {
+			let render = render::Options { mode, ..render::Options::default() };
+			let run = pump(
+				Options { render, ..Options::default() },
+				"https://x.test/manual",
+				|request| match request.purpose {
+					Purpose::Page => html("<main><a href='/manual.pdf'>Download the manual</a></main>"),
+					Purpose::LinkedDoc => response(200, "application/pdf", "%PDF-1.7"),
+					_ => not_found(),
+				},
+				no_browser,
+			);
+			let Output::Blob { url, notes, .. } = &run.output else {
+				panic!("expected a blob, got {:?}", run.output);
+			};
+			assert_eq!(url, "https://x.test/manual.pdf");
+			assert!(notes.contains(
+				&"https://x.test/manual rendered no readable content; read the document it links \
+				  instead: https://x.test/manual.pdf"
+					.to_owned()
+			));
+		}
+	}
+
+	#[test]
+	fn a_short_product_page_keeps_its_pdf_link_without_fetching_it() {
+		let url = "https://x.test/shirt";
+		let product = r#"<main><h1>Aster Hiking Shirt</h1>
+<p>Price: $38</p><p>Sizes: XS to XL</p><p>Material: recycled nylon</p>
+<p>Color: forest green</p><p>Fit: regular</p><p>Weight: 120 g</p>
+<p>Sleeve: short</p><p>Neck: crew</p><p>Hem: straight</p>
+<p>Care: machine wash</p><p>Drying: line dry</p>
+<p><a href="/sizes.pdf">Size chart</a></p></main>"#;
+		let runs = [render::Mode::Reader, render::Mode::Full].map(|mode| {
+			let render = render::Options { mode, ..render::Options::default() };
+			pump(
+				Options { render, ..Options::default() },
+				url,
+				|request| match request.purpose {
+					Purpose::Page => html(product),
+					Purpose::LinkedDoc => response(200, "application/pdf", "%PDF-1.7"),
+					_ => not_found(),
+				},
+				no_browser,
+			)
+		});
+		let pdf_requests = runs.each_ref().map(|run| {
+			run.requests
+				.iter()
+				.any(|(purpose, ..)| *purpose == Purpose::LinkedDoc)
+		});
+		assert_eq!(pdf_requests, [false, false], "reader and full modes must not fetch the PDF");
+		for run in &runs {
+			let page = run.page();
+			assert_eq!(page.url, url);
+			let content = &page.content;
+			assert!(content.contains("Price: $38"));
+			assert!(content.contains("Sizes: XS to XL"));
+			assert!(content.contains("Material: recycled nylon"));
+			assert!(content.contains("[Size chart](https://x.test/sizes.pdf)"));
+		}
+	}
+
+	#[test]
 	fn a_page_specific_markdown_alternate_is_preferred() {
 		let page = format!(
 			r#"<html><head><link rel="alternate" type="text/markdown" href="/guide/index.txt"></head><body>{ARTICLE}</body></html>"#
@@ -2084,7 +2197,7 @@ mod tests {
 			},
 			no_browser,
 		);
-		let Output::Blob { mime, url, extension } = &run.output else {
+		let Output::Blob { mime, url, extension, .. } = &run.output else {
 			panic!("expected a blob, got {:?}", run.output);
 		};
 		assert_eq!(

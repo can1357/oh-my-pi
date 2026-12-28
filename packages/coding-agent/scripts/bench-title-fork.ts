@@ -60,8 +60,8 @@ const DEFAULT_PROMPT = path.join(import.meta.dir, "bench-title-fork.md");
 
 /** One emoji: ZWJ sequences and variation selectors included. */
 const EMOJI = String.raw`\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}\uFE0F?)*`;
-/** A card code: 1-6 capitals or digits. */
-const CODE = "[A-Z0-9]{1,6}";
+/** A card code: 1-8 capitals or digits. */
+const CODE = "[A-Z0-9]{1,8}";
 /** The line card form, `<emoji> <CODE>: <title>`. */
 const CARD_LINE = new RegExp(String.raw`^(${EMOJI})\s+(${CODE}):\s+(\S.*)$`, "u");
 /** The tag card form, `<title emoji="…" nf="…" code="…">title</title>`. */

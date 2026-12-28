@@ -425,8 +425,9 @@ pub fn relative_path(path: &Path, base: &Path) -> Option<PathBuf> {
 			Some(parts.iter().collect())
 		},
 		(Some(path_root), Some(base_root)) => {
-			let bytes = |p: &Path, root: usize| p.as_os_str().as_encoded_bytes()[..root].to_vec();
-			if bytes(path, path_root) != bytes(base, base_root) {
+			if path.as_os_str().as_encoded_bytes()[..path_root]
+				!= base.as_os_str().as_encoded_bytes()[..base_root]
+			{
 				return None;
 			}
 			let path_segments: Vec<&OsStr> = url_segments(path, path_root).collect();

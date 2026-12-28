@@ -12,7 +12,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { readRgba } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import { renderPdfPageScreenshot } from "@oh-my-pi/pi-coding-agent/tools/read-pdf";
+import { renderPdfPageInChromium } from "@oh-my-pi/pi-coding-agent/tools/read-pdf";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { chromiumAvailable } from "./chromium-probe";
 import { toolSession } from "../helpers/ucodingagen7";
@@ -140,7 +140,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("PDF page screenshots in Chromium", () => {
 				const results = await Promise.allSettled(
 					Array.from({ length: Math.min(2, PAGE_COUNT - firstPage + 1) }, async (_, index) => {
 						const page = firstPage + index;
-						const screenshot = await renderPdfPageScreenshot(session, pdfPath, page);
+						const screenshot = await renderPdfPageInChromium(session, pdfPath, page);
 						const { light, dark } = await countPagePixels(screenshot.dest).finally(() =>
 							fs.rm(screenshot.dest, { force: true }),
 						);

@@ -3,8 +3,9 @@
  * What a turn's `read` calls showed the agent, on a native host: the images as a grid of
  * thumbnails (`omp.reads.images`), each named at its foot, shown larger in its hover card
  * (`omp.reads.peek`) and in the lightbox on a click, stepping through the grid; other files (a
- * PDF, a model) as attachment chips that open them, else previews by path. An image file whose
- * result kept no pixels (a resumed session) shows from the file. A file read twice shows once.
+ * PDF, a model) as attachment chips that open them, else previews by path. An image file shows
+ * from the file, sharp at any zoom, whatever the model got: a downscaled copy, an SVG's
+ * rasterization, or nothing at all (a resumed session). A file read twice shows once.
  * The read's own row peeks the same way ({@link readPeek}), so a picture whose gallery folded away
  * with the work around it still previews where it was read.
  * The images a reply itself shows stay whole (`ImageNode`, the reply's `<img>` embeds).
@@ -13,6 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type JSXNode, nativeSupports, untrack } from "@oh-my-pi/pi-tui";
+import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TspPropNode } from "@oh-my-pi/pi-wire";
 import { readMediaPath } from "../../../session/transcript/tool-execution";
@@ -25,7 +27,7 @@ import { imageBlob, InlineMedia, openableImage } from "./image";
 interface Picture {
 	readonly key: string;
 	readonly path?: string;
-	readonly image: ImageContent;
+	readonly look: Look;
 }
 
 /** See the module docs. `media`: what each read call (by id) showed. */
@@ -33,6 +35,13 @@ export function ReadGallery(props: {
 	readonly nodeKey: string;
 	readonly media: () => ReadonlyMap<string, ToolResultMedia>;
 }): JSXNode {
+	// Each call's file is read once, as it was when its result landed: a later rewrite of the
+	// file stays out of this turn, and regrouping the gallery reads nothing again.
+	const fileLooks = new Map<string, Look | undefined>();
+	const fromFile = (id: string, file: string): Look | undefined => {
+		if (!fileLooks.has(id)) fileLooks.set(id, fileLook(file));
+		return fileLooks.get(id);
+	};
 	return (
 		<col key={props.nodeKey} role="omp.reads" gap="sm">
 			{() => {
@@ -45,11 +54,17 @@ export function ReadGallery(props: {
 						if (seen.has(mediaPath)) continue;
 						seen.add(mediaPath);
 					}
-					const kept = images.filter(image => image.data && image.mimeType);
-					const fromFile = kept.length === 0 && mediaPath ? fileImage(mediaPath) : undefined;
-					const drawn = fromFile ? [fromFile] : kept;
-					drawn.forEach((image, n) => pictures.push({ key: `${id}:${n}`, path: mediaPath, image }));
-					if (drawn.length === 0 && mediaPath && showsFiles) files.push({ key: id, path: mediaPath });
+					const look = mediaPath ? fromFile(id, mediaPath) : undefined;
+					if (look) {
+						pictures.push({ key: `${id}:0`, path: mediaPath, look });
+						continue;
+					}
+					let n = 0;
+					for (const image of images) {
+						if (!image.data || !image.mimeType) continue;
+						pictures.push({ key: `${id}:${n++}`, path: mediaPath, look: lookOf(image, mediaPath) });
+					}
+					if (n === 0 && mediaPath && showsFiles) files.push({ key: id, path: mediaPath });
 				}
 				return untrack(() => [
 					pictures.length > 0 ? (
@@ -75,18 +90,27 @@ const IMAGE_TYPES: Readonly<Record<string, string>> = {
 	".jpeg": "image/jpeg",
 	".gif": "image/gif",
 	".webp": "image/webp",
+	".svg": "image/svg+xml",
 };
 
 /** Files past this many bytes keep their chip rather than load whole into a thumbnail. */
 const FILE_IMAGE_LIMIT = 16 * 1024 * 1024;
+/** Tern's SVG mount accepts up to 256 KiB; leave larger drawings openable as files. */
+const FILE_SVG_LIMIT = 256 * 1024;
 
 /** Image file `file` as a picture; `undefined` for other files, missing or oversized ones. */
-function fileImage(file: string): ImageContent | undefined {
+function fileLook(file: string): Look | undefined {
 	const mimeType = IMAGE_TYPES[path.extname(file).toLowerCase()];
 	if (!mimeType) return undefined;
 	try {
-		if (fs.statSync(file).size > FILE_IMAGE_LIMIT) return undefined;
-		return { type: "image", data: fs.readFileSync(file).toString("base64"), mimeType };
+		const svg = mimeType === "image/svg+xml";
+		if (fs.statSync(file).size > (svg ? FILE_SVG_LIMIT : FILE_IMAGE_LIMIT)) return undefined;
+		const bytes = fs.readFileSync(file);
+		return {
+			blob: registerBlob(bytes, mimeType),
+			size: svg ? undefined : readImageHeaderDimensions(bytes),
+			name: path.basename(file),
+		};
 	} catch {
 		return undefined;
 	}
@@ -94,7 +118,7 @@ function fileImage(file: string): ImageContent | undefined {
 
 /** An image of the grid: its name on the picture, the whole of it in its hover card. */
 function Thumbnail(picture: Picture): JSXNode {
-	const look = lookOf(picture.image, picture.path);
+	const { look } = picture;
 	const open = openableImage(picture.path);
 	return (
 		<image
@@ -122,9 +146,10 @@ interface Look {
 
 /** The {@link Look} of `image`, read from `file` when one stands behind it. */
 function lookOf(image: ImageContent, file: string | undefined): Look {
+	const blob = imageBlob(image);
 	return {
-		blob: imageBlob(image),
-		size: readImageHeaderDimensions(Buffer.from(image.data, "base64")),
+		blob,
+		size: readImageHeaderDimensions(getBlob(blob)!.bytes),
 		name: file ? path.basename(file) : "Image",
 	};
 }
@@ -158,8 +183,10 @@ interface ReadOutcome {
 export function readPeek(result: ReadOutcome): TspPropNode | undefined {
 	if (result[PEEK] === undefined) {
 		const file = readMediaPath(result.details);
-		const image = result.content.find(isPicture) ?? (file ? fileImage(file) : undefined);
-		result[PEEK] = image ? peek(lookOf(image, file), file) : null;
+		const fromFile = file ? fileLook(file) : undefined;
+		const image = fromFile ? undefined : result.content.find(isPicture);
+		const look = fromFile ?? (image ? lookOf(image, file) : undefined);
+		result[PEEK] = look ? peek(look, file) : null;
 	}
 	return result[PEEK] ?? undefined;
 }

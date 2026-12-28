@@ -1,5 +1,5 @@
 import type { Shell, ShellDeadline, ShellJobEvent, ShellJobExit, ShellJobInfo } from "@oh-my-pi/pi-natives";
-import { formatDuration, logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger, prompt, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
 import {
 	AsyncJobError,
 	formatAsyncJobLabel,
@@ -12,6 +12,7 @@ import { type NotifyAllowance, type NotifyPattern, OutputNotifier } from "../asy
 import bashPromoted from "../prompts/tools/bash-promoted.md" with { type: "text" };
 import type { ToolSession } from "../tools/registry";
 import { formatTimeoutNotice } from "../tools/details/bash";
+import { saveOutputArtifact } from "../tools/streaming-output";
 import { ToolError } from "../tools/tool-errors";
 import { TOOL_TIMEOUTS } from "../tools/tool-timeouts";
 
@@ -31,11 +32,15 @@ export interface ShellJobLaunch {
 	/** In strict scope even the default (or a capped zero) shares the effective, pausable root deadline. */
 	commandDeadline?: ShellDeadline;
 	lifecycle: "interactive" | "externalHost";
+	/** An external host that opted in to waiting for finite-deadline jobs. */
+	waitShellJobs?: boolean;
 	notify?: NotifyPattern;
 	notifyAllowance?: NotifyAllowance;
 	openAsyncNotify?: ToolSession["openAsyncNotify"];
 	sanitize?: (text: string) => string;
 	parentJobId?: string;
+	/** Saves a settled child's full output as a session artifact (`local://<id>.log`), returning its id. */
+	saveArtifact?: (text: string) => Promise<string | undefined>;
 }
 
 export function validateShellJobTimeout(session: ToolSession, seconds: number | undefined, maxTimeout: number): void {
@@ -76,7 +81,9 @@ export function shellJobLaunch(
 		strictScope: !!session.strictJobScope,
 		commandDeadline: session.strictJobScope ? deadline : undefined,
 		lifecycle: session.backgroundLifecycle ?? "externalHost",
+		waitShellJobs: session.waitShellJobs,
 		openAsyncNotify: session.openAsyncNotify?.bind(session),
+		saveArtifact: session.allocateOutputArtifact ? text => saveOutputArtifact(session, text) : undefined,
 	};
 }
 
@@ -253,7 +260,11 @@ export class ShellJobController {
 		const label = formatAsyncJobLabel(command);
 		const streams = shell.jobStreams(token) ?? undefined;
 		const outputs = shellJobOutputs(shell, token, launch.sanitize);
-		const holdsRun = launch.lifecycle === "interactive" && (launch.strictScope || launch.timeout.kind === "finite");
+		// Only an interactive host, or an external one that asked to wait (`-p --wait-async`, #22422),
+		// holds a run for a strict-scope or finite-deadline job. Otherwise the job is observe-only.
+		const holdsRun =
+			(launch.lifecycle === "interactive" || launch.waitShellJobs === true) &&
+			(launch.strictScope || launch.timeout.kind === "finite");
 		const parent = launch.parentJobId ? manager.getJob(launch.parentJobId) : undefined;
 		if (launch.parentJobId && !parent) throw new Error(RETIRED_SHELL_PARENT);
 		const ownerId = parent ? parent.ownerId : launch.ownerId;
@@ -310,12 +321,52 @@ export class ShellJobController {
 					try {
 						// Read on the originating thread, not through the manager's worker proxy.
 						const sources = await jobOutputSources({ id: jobId, generation: row.generation, outputs });
-						const primary =
-							primaryOutputSource(sources, () => 0) ?? sources.find(source => source.id === 0) ?? sources[0];
+						const primary = primaryOutputSource(sources, () => 0) ?? sources.find(source => source.id === 0);
 						if (primary) {
 							const tail = await primary.readLines(1, RESULT_TAIL_LINES, { newest: true });
-							if (tail)
-								row.resultTail = { streamId: primary.id, uri: primary.uri, from: tail.from, lines: tail.lines };
+							if (tail && tail.total > 0) {
+								let uri = primary.uri;
+								let spilled = false;
+								// Spill every non-empty text stream so the advertised Output:
+								// handle outlives the job row and consumed short-output children
+								// still take the short eviction grace.
+								if (!tail.binary && launch.saveArtifact) {
+									let text: string | undefined;
+									if (tail.from === 1 && tail.lines.length === tail.total) {
+										text = `${tail.lines.join("\n")}\n`;
+									} else {
+										try {
+											const lines: string[] = [];
+											for (let from = 1; from <= tail.total;) {
+												const page = await primary.readLines(from, 1024);
+												if (!page || page.lines.length === 0) break;
+												lines.push(...page.lines);
+												from = page.from + page.lines.length;
+											}
+											if (lines.length) text = `${lines.join("\n")}\n`;
+										} catch (spillError) {
+											logger.warn("Failed reading terminal shell job output for spill", {
+												jobId,
+												error: String(spillError),
+											});
+										}
+									}
+									if (text !== undefined) {
+										const id = await launch.saveArtifact(text);
+										if (id) {
+											uri = spillUrl(id);
+											spilled = true;
+										}
+									}
+								}
+								row.resultTail = {
+									streamId: primary.id,
+									uri,
+									from: tail.from,
+									lines: tail.lines,
+									...(spilled ? { spilled: true } : {}),
+								};
+							}
 						}
 					} catch (error) {
 						logger.warn("Failed reading terminal shell job output", { jobId, error: String(error) });
@@ -354,6 +405,7 @@ export class ShellJobController {
 							.heldProcesses()
 							.filter(p => p.job === token)
 							.map(p => p.pid),
+					exited: () => shell.jobExit(token) !== null,
 					streams: launch.sanitize ? undefined : streams,
 				},
 			},

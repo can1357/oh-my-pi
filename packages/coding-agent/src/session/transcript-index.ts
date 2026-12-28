@@ -26,7 +26,7 @@ import {
 	sqliteFileIdentity,
 	tryAcquireFileLock,
 } from "@oh-my-pi/pi-utils";
-import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
+import { isTestOnRealAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { matchingExcerpt, type WordQuery } from "./search-query";
 import { listSessionFiles } from "./session-listing";
 import type { TimeWindow } from "./time-window";
@@ -162,7 +162,7 @@ const failedPaths = new Set<string>();
  */
 function openTranscriptIndex(dbPath?: string): Database | undefined {
 	// Tests never touch the user's index: the default store needs an agent dir the test chose.
-	if (dbPath === undefined && isBunTestRuntime() && !process.env.PI_CODING_AGENT_DIR) return undefined;
+	if (dbPath === undefined && isTestOnRealAgentDir()) return undefined;
 	const store = dbPath ?? getTranscriptIndexDbPath();
 	const open = handles.get(store);
 	if (open) {

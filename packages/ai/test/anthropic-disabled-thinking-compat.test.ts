@@ -79,13 +79,11 @@ const assistantBlockTypes = ({ body }: Captured) =>
 		.flatMap(message => (Array.isArray(message.content) ? message.content.map(block => block.type) : []));
 
 describe("Anthropic disabled-thinking compat", () => {
-	it.each([
-		[{ disabledThinking: "between-tools", betweenToolsEffort: "high" }, "high"],
-		[{ betweenToolsEffort: "medium" }, "medium"],
-	] as const)("sends between_tools with the pinned effort for %p", async (compat, effort) => {
-		const { body } = await request(model("claude-sonnet-5-5", compat), thinkingLedHistory("claude-sonnet-5-5"));
+	it("sends between_tools without pinning effort for a configured between-tools Off", async () => {
+		const target = model("claude-opus-4-8", { disabledThinking: "between-tools" });
+		const { body } = await request(target, thinkingLedHistory("claude-opus-4-8"));
 		expect(body.thinking).toEqual({ type: "between_tools" });
-		expect(body.output_config?.effort).toBe(effort);
+		expect(body.output_config?.effort).toBeUndefined();
 	});
 
 	it.each([

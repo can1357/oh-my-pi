@@ -4,6 +4,7 @@
  * through `tab.click(…)`-style helpers rather than one tool per action.
  */
 import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
+import { patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { hostOf } from "./tab-context";
 
@@ -379,8 +380,7 @@ export function describeStep(name: string, rawArgs: unknown, intent: string | un
 		}
 		case "edit":
 		case "ast_edit": {
-			const path =
-				field(args, "path", "file_path") ?? /\*\*\* Edit File: (\S+)/.exec(field(args, "input") ?? "")?.[1];
+			const path = field(args, "path", "file_path") ?? patchInputPaths(field(args, "input") ?? "").next().value;
 			const file = path == null ? "files" : `\`${clip(basename(path))}\``;
 			return { icon: "file", done: `Edited ${file}`, live: `Editing ${file}` };
 		}
