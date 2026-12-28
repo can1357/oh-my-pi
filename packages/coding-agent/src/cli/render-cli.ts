@@ -72,7 +72,11 @@ function formatMs(ms: number): string {
 /** Render the resolved session and report timings. Returns the exit code. */
 export async function runRenderCommand(args: RenderCommandArgs): Promise<number> {
 	const cwd = getProjectDir();
-	const settings = await Settings.init({ cwd });
+	// Offline render prints the whole branch, independently of live transcript preferences.
+	const settings = await Settings.init({
+		cwd,
+		overrides: { "display.collapseCompacted": false, "display.compactionHistoryLimit": 0 },
+	});
 	initTheme();
 
 	const sourcePath = await resolveSessionFileArg(args.session, cwd);

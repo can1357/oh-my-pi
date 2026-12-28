@@ -1,6 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { createBranchSummaryMessage, createCustomMessage } from "../../src/session/messages";
+import {
+	createBranchSummaryMessage,
+	createCompactionSummaryMessage,
+	createCustomMessage,
+} from "../../src/session/messages";
 import type { SessionContext } from "../../src/session/session-context";
 import { TranscriptReplayPrefix } from "../../src/session/transcript/replay-prefix";
 import { makeAssistantMessage } from "../session-manager/helpers";
@@ -33,10 +37,25 @@ describe("TranscriptReplayPrefix", () => {
 		expect(firstTwo.matches(live)).toBe(false);
 	});
 
+	it("rejects a parked prompt that became permanent while a different session was focused", () => {
+		const live = context([user("task"), createCompactionSummaryMessage("summary", 9000, timestamp)]);
+		const parked = new TranscriptReplayPrefix({ ...live, terminalPinCount: 1 });
+		live.messages.push({ role: "user", content: "clarify", steering: true, timestamp: 2 });
+		expect(parked.matches(live)).toBe(false);
+	});
+
 	it("accepts independently rebuilt synthetic, custom and rewritten assistant projections", () => {
 		const prefix = new TranscriptReplayPrefix(context([summary(), custom(), rewritten()]));
 		expect(prefix.matches(context([summary(), custom(), rewritten(), user("later")]))).toBe(true);
 		expect(prefix.matches(context([summary(), custom()]))).toBe(false);
+	});
+
+	it("replaces a parked history notice when the hidden count changes but the visible rows do not", () => {
+		const visible = context([summary(), user("tail")]);
+		const parked = new TranscriptReplayPrefix({ ...visible, hiddenTranscriptMessages: 2 });
+		expect(parked.matches({ ...visible, hiddenTranscriptMessages: 2 })).toBe(true);
+		expect(parked.matches({ ...visible, hiddenTranscriptMessages: 3 })).toBe(false);
+		expect(parked.matches(visible)).toBe(false);
 	});
 
 	it("rejects revised display metadata even when the content and message identity fields match", () => {

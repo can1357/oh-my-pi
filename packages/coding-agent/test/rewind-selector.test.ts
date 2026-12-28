@@ -11,6 +11,7 @@ import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/co
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BranchVariantPath } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/rewind-selector";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { JobResultData } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
 import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
@@ -136,6 +137,7 @@ describe("RewindSelector", () => {
 	function mount(
 		options: {
 			entries?: SessionMessageEntry[];
+			jobResults?: ReadonlyMap<string, JobResultData>;
 			siblingPaths?: (entryId: string) => BranchVariantPath[];
 			onCancel?: () => void;
 		} = {},
@@ -145,6 +147,7 @@ describe("RewindSelector", () => {
 			() =>
 				RewindSelector({
 					entries: options.entries ?? makeEntries(),
+					jobResults: options.jobResults,
 					siblingPaths: options.siblingPaths,
 					onSelect: id => selected.push(id),
 					onCancel: options.onCancel ?? (() => {}),
@@ -207,6 +210,36 @@ describe("RewindSelector", () => {
 		rewind.press(...keys);
 		expect(rewind.selected).toEqual([...selected]);
 	});
+
+	it.each(["matching", "foreground", "another job"])(
+		"shows only the applicable bash outcome for a reused ID (%s)",
+		mode => {
+			const entries = makeEntries();
+			if (mode !== "foreground") {
+				entries[2]!.message = {
+					...bashResult("call-1"),
+					details: {
+						async: { state: "running", jobId: mode === "matching" ? "background" : "another" },
+					},
+				} as AgentMessage;
+			}
+			const frame: JobResultData = {
+				toolCallId: "call-1",
+				toolName: "bash",
+				result: {
+					content: [{ type: "text", text: "BACKGROUND_OUTPUT" }],
+					details: {
+						async: { state: "completed", jobId: "background" },
+					},
+				},
+			};
+			const rewind = mount({ entries, jobResults: new Map([["call-1", frame]]) });
+			rewind.press(UP, "\x0f");
+			const view = rewind.screen();
+			expect(view).toContain(mode === "matching" ? "BACKGROUND_OUTPUT" : "file.txt");
+			expect(view).not.toContain(mode === "matching" ? "file.txt" : "BACKGROUND_OUTPUT");
+		},
+	);
 
 	it("opens on the cancelled prompt, not the empty reply its interrupt left", () => {
 		const interrupted = {

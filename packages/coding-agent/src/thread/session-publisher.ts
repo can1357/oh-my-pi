@@ -69,6 +69,7 @@ import {
 import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
 import type { RequestTrace, RequestTraceState } from "../session/request-trace";
 import type { SessionEntry } from "../session/session-entries";
+import { isSettledJobFrame } from "../session/transcript/tool-execution";
 import type { TokenRateSnapshot } from "../utils/token-rate";
 import { isRpcProxy, notifyWire, type RpcServe } from "./rpc";
 import {
@@ -421,6 +422,12 @@ export class SessionPublisher {
 			return;
 		}
 		if (!tick || this.#scheduled) this.flush();
+		if (event.type === "tool_execution_update") {
+			// A completion appends a journal entry even if there is no further tick.
+			if (isSettledJobFrame(event.partialResult.details)) this.schedule();
+			// An older job must never become the patch base for the current one.
+			if (!this.session.isCurrentToolUpdate(event)) return;
+		}
 		if (tick) {
 			try {
 				const frame: SessionEventFrame = [this.#wireEvent(event), this.#tokenRateUpdate(event)];

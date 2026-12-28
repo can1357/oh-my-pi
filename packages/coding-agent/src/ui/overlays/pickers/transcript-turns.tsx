@@ -23,7 +23,14 @@ import { AssistantMessageBlock } from "../../transcript/messages/assistant-messa
 import { UserMessage } from "../../transcript/messages/user-message";
 import { ReadGroup, ReadGroupBlock } from "../../transcript/read-group";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
-import { jobFrameResult, type JobResultData } from "../../../session/transcript/tool-execution";
+import {
+	asyncJobState,
+	backgroundJobIds,
+	canFollowTaskWake,
+	jobFrameResult,
+	type JobResultData,
+	matchingJobResult,
+} from "../../../session/transcript/tool-execution";
 import { fileChangeToolCall, ToolBlock, ToolCall } from "../../transcript/tool-block";
 
 /** What ^O expands. */
@@ -74,7 +81,14 @@ function TurnBlocks(props: {
 		const call = new ToolCall({ id: part.id, name: part.name, args: part.arguments });
 		call.setArgsComplete();
 		call.setExpanded(expanded);
-		const frame = props.jobResults?.get(part.id)?.result;
+		const job = props.jobResults?.get(part.id);
+		const ids = job && result ? backgroundJobIds(result.details) : [];
+		const frame =
+			job &&
+			result?.toolName === part.name &&
+			(asyncJobState(result.details) === "running" || canFollowTaskWake(part.name, ids, result.details))
+				? matchingJobResult(job, ids, part.name)?.result
+				: undefined;
 		if (frame) {
 			const settled = jobFrameResult(frame);
 			call.updateResult(settled.result, settled.partial);
@@ -111,11 +125,11 @@ export class TurnViews {
 	}
 
 	/** The blocks of the turn keyed `key` drawing `messages`. */
-	blocks(key: string, messages: readonly AgentMessage[]): readonly UiNode[] {
+	blocks(key: string, messages: readonly AgentMessage[], jobResults = this.#jobResults): readonly UiNode[] {
 		return this.nodes(key, () => (
 			<TurnBlocks
 				messages={messages}
-				jobResults={this.#jobResults}
+				jobResults={jobResults}
 				expanded={this.#expanded}
 				onExpandable={item => this.#expandables.push(item)}
 			/>

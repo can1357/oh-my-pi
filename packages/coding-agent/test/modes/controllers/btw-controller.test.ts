@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { shownInAsideCard } from "../../../src/ui/transcript/btw-aside";
 import { BTW_INJECT_MESSAGE_TYPE, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	ASIDE_STALE_MS,
@@ -634,6 +635,83 @@ describe("BtwController", () => {
 		if (result?.type !== "return") throw new Error("expected the branch operation to return a promise");
 		expect(await result.value).toBe(true);
 		expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(["compaction", "reset"])(
+		"pins a running /btw follow-up across compaction but not reset (%s)",
+		async kind => {
+			await withManager(async manager => {
+				const { pending, turn } = held();
+				const ctx = makeCtx(fakeSession(turn), {
+					"display.collapseCompacted": false,
+					"display.compactionHistoryLimit": 1,
+				});
+				setNative(ctx.shell, true);
+				ctx.sessionManager = manager;
+				const controller = track(new BtwController(ctx));
+				const old = manager.appendMessage({ role: "user", content: "old", timestamp: 1000 });
+				await manager.ensureOnDisk();
+				const store = await BtwHistoryStore.open(manager.getArtifactsDir()!);
+				await store.upsert({
+					id: "topic",
+					leafId: old,
+					question: "First?",
+					answer: "Yes",
+					status: "complete",
+					createdAt: 2000,
+					updatedAt: 2000,
+				});
+				await controller.placeNotes();
+				noteIn(ctx.shell).press("btw-focus");
+				expect(await controller.submitFollowUp("More?")).toBe(true);
+				if (kind === "reset") manager.appendResetBoundary();
+				else manager.appendCompaction("cut", undefined, old, 9000);
+				ctx.shell.transcript.clear();
+				await controller.placeNotes();
+				if (kind === "reset") expect(notesIn(ctx.shell)).toHaveLength(0);
+				else expect(noteIn(ctx.shell).text()).toContain("More?");
+				pending.resolve(reply("Done"));
+				await drain();
+				await controller.flush();
+				ctx.shell.transcript.clear();
+				await controller.placeNotes();
+				expect(notesIn(ctx.shell)).toHaveLength(0);
+			});
+		},
+	);
+
+	it.each(["compaction", "reset"])("keeps older /btw notes behind the %s boundary", async kind => {
+		await withManager(async manager => {
+			const ctx = makeCtx(fakeSession(answering()), {
+				"display.collapseCompacted": false,
+				"display.compactionHistoryLimit": 1,
+			});
+			setNative(ctx.shell, true);
+			ctx.sessionManager = manager;
+			const controller = track(new BtwController(ctx));
+			const old = manager.appendMessage({ role: "user", content: "old", timestamp: 1000 });
+			const cut =
+				kind === "reset" ? manager.appendResetBoundary() : manager.appendCompaction("cut", undefined, old, 9000);
+			await manager.ensureOnDisk();
+			const store = await BtwHistoryStore.open(manager.getArtifactsDir()!);
+			for (const [id, leafId] of [
+				["early", null],
+				["older", old],
+				["current", cut],
+			] as const) {
+				await store.upsert({
+					id,
+					leafId,
+					question: id,
+					answer: id,
+					status: "complete",
+					createdAt: 2000,
+					updatedAt: 2000,
+				});
+			}
+			await controller.placeNotes();
+			expect(notesIn(ctx.shell).map(note => note.text())).toEqual([expect.stringContaining("current")]);
+		});
 	});
 
 	it("in Tern puts notes back after a rebuild: folded, before the first newer message, only on the shown branch", async () => {
@@ -1758,6 +1836,63 @@ describe("BtwController while working", () => {
 		served.resolve();
 		await figureWorkSettled();
 		expect(isSettled(card.node)).toBe(true);
+	});
+
+	it("shows a delivered steer in main when its aside is outside the replay window", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("<inject>Use the patch.</inject> Sent.")));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session, { "display.collapseCompacted": false, "display.compactionHistoryLimit": 1 });
+		setNative(ctx.shell, true);
+		const manager = SessionManager.inMemory();
+		ctx.sessionManager = manager;
+		const controller = track(new BtwController(ctx));
+		const old = manager.appendMessage({ role: "user", content: "start", timestamp: 1 });
+		await controller.askWhileWorking(said("apply it"));
+		await controller.flush();
+		await drain();
+		const message = session.queuedMessages[0];
+		if (!message || typeof message !== "object") throw new Error("Missing queued steer");
+		expect(shownInAsideCard(message)).toBe(true);
+		manager.appendCompaction("cut", undefined, old, 9000);
+		consumeQueued(session);
+		await drain();
+		ctx.shell.transcript.clear();
+		expect(shownInAsideCard(message)).toBe(false);
+		await controller.placeNotes();
+		expect(notesIn(ctx.shell)).toHaveLength(0);
+	});
+
+	it.each([false, true])("restores only the visible aside of a shared topic (native: %s)", async native => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("On it.")));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session, { "display.collapseCompacted": false, "display.compactionHistoryLimit": 1 });
+		setNative(ctx.shell, native);
+		const manager = SessionManager.inMemory();
+		ctx.sessionManager = manager;
+		const controller = track(new BtwController(ctx));
+		const old = manager.appendMessage({ role: "user", content: "start", timestamp: 1 });
+		expect(await controller.askWhileWorking(said("earlier aside"))).toBe(true);
+		await controller.flush();
+		await drain();
+		manager.appendCompaction("cut", undefined, old, 9000);
+		expect(await controller.askWhileWorking(said("later aside"))).toBe(true);
+		await controller.flush();
+		await drain();
+		expect(turn.mock.calls[1]?.[0].history).toHaveLength(2);
+		expect(notesIn(ctx.shell)).toHaveLength(2);
+
+		ctx.shell.transcript.clear();
+		await controller.placeNotes();
+		expect(notesIn(ctx.shell).map(note => note.text())).toEqual([expect.stringContaining("later aside")]);
+		if (native) {
+			noteIn(ctx.shell).press("btw-reply");
+			expect(controller.isFocused()).toBe(true);
+		}
+		manager.appendResetBoundary();
+		ctx.shell.transcript.clear();
+		await controller.placeNotes();
+		expect(notesIn(ctx.shell)).toHaveLength(0);
+		expect(controller.isFocused()).toBe(false);
 	});
 
 	it("puts the run's placed cards back where they were sent when a rebuild redraws the transcript mid-run, still streaming", async () => {

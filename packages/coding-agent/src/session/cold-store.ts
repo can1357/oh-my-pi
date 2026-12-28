@@ -19,6 +19,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
+import { indexStowedJob } from "./transcript/tool-execution";
 
 /** Fields shorter than this, as JSON, stay in memory: their accessor would cost about as much. */
 const MIN_STOW_CHARS = 2048;
@@ -157,12 +158,14 @@ export class ColdStore {
 			else record.slots.push(slot);
 		}
 		const kept = slot;
+		function get(this: object) {
+			const loaded = kept.store.#read(kept);
+			if (transientReads === 0) keep(this, key, loaded);
+			return loaded;
+		}
+		if (key === "details") indexStowedJob(get, json);
 		Object.defineProperty(holder, key, {
-			get(this: object) {
-				const loaded = kept.store.#read(kept);
-				if (transientReads === 0) keep(this, key, loaded);
-				return loaded;
-			},
+			get,
 			set(this: object, next: unknown) {
 				keep(this, key, next);
 			},

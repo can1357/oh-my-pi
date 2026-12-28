@@ -53,7 +53,8 @@ import { copyToClipboard } from "../../utils/clipboard";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { replaceTabs } from "../../utils/text-width";
 import { sideTernExe } from "../../tools/side-tern";
-import { cfgBtwInject, cfgBtwTernActions, cfgSteeringTarget } from "../settings";
+import { transcriptWindowStart } from "../../session/session-context";
+import { cfgBtwInject, cfgBtwTernActions, cfgInlineHistoryLimit, cfgSteeringTarget } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -145,6 +146,8 @@ interface SideCardView {
 	session: AgentViewSession;
 	/** When the card opened: without its anchor, it places before the first newer message. */
 	readonly sentAt: number;
+	/** Individual asides keep their own position even after joining a shared topic. */
+	readonly sentLeafId: string | null;
 	/** The transcript's last block when the card opened: places right after it. */
 	readonly anchor: TranscriptBlock | undefined;
 	/** Focused subagent id if the card belongs to a subagent view rather than main. */
@@ -854,6 +857,7 @@ export class BtwController {
 			sessionId,
 			session,
 			sentAt,
+			sentLeafId: record.leafId,
 			anchor: untrack(this.ctx.shell.transcript.blocks).at(-1),
 			focusedAgentId,
 		};
@@ -1002,10 +1006,12 @@ export class BtwController {
 	}
 
 	/** Puts cards the current transcript lacks where they were sent. */
-	#restoreCards(): void {
+	#restoreCards(visible?: (card: SideCardView) => boolean): void {
 		const blocks = untrack(this.ctx.shell.transcript.blocks);
 		const shown = new Set(blocks);
-		const missing = this.#cardOrder.peek().filter(card => !this.#cardShown(card, shown) && this.#returns(card));
+		const missing = this.#cardOrder
+			.peek()
+			.filter(card => !this.#cardShown(card, shown) && this.#returns(card) && (!visible || visible(card)));
 		if (missing.length === 0) return;
 		const viewSession = this.#viewSession;
 		let anchors: { at: number; block: TranscriptBlock }[] | undefined;
@@ -1396,7 +1402,15 @@ export class BtwController {
 				span.metaByTurn.set(turnIndex, { ...prev, injected: message });
 				this.#watchAsideDelivery(span, turnIndex, message);
 				const card = span.turnCards.get(turnIndex);
-				if (card) showInAsideCard(message, () => this.#cardShown(card) || this.#returns(card));
+				if (card) {
+					showInAsideCard(message, () => {
+						if (this.#cardShown(card)) return true;
+						if (!this.#returns(card)) return false;
+						// A steer can reach main after its source card has fallen behind the cut.
+						const limit = cfgInlineHistoryLimit.get(this.ctx.settings);
+						return !limit || this.#noteWindow(limit)(card.sentLeafId, card);
+					});
+				}
 			},
 			onPromptAdmitted: () => {
 				admitted = true;
@@ -2135,11 +2149,13 @@ export class BtwController {
 	 * in Tern also restores persisted branch topics folded before the first newer message. Never rejects.
 	 */
 	async placeNotes(): Promise<void> {
-		this.#restoreCards();
+		const bounded = cfgInlineHistoryLimit.get(this.ctx.settings);
+		const window = bounded ? this.#noteWindow(bounded) : undefined;
+		this.#restoreCards(window && (card => window(card.sentLeafId, card)));
 		if (!this.ctx.shell.native()) return;
 		if (this.#store && this.#storeKey === this.#viewStoreKey()) {
 			this.#storeSession = this.#viewSession;
-			this.#placeNotes(this.#store);
+			this.#placeNotes(this.#store, window);
 			return;
 		}
 		if (this.#answeringBtw() || this.#startingBtw || this.#transitionCount > 0) return;
@@ -2155,7 +2171,7 @@ export class BtwController {
 	/** The `shown` blocks of the view's messages, the one streaming last, in transcript order with when each was created. */
 	#messageAnchors(shown: ReadonlySet<TranscriptBlock>): { at: number; block: TranscriptBlock }[] {
 		const anchors: { at: number; block: TranscriptBlock }[] = [];
-		for (const entry of this.#sessionManager.getBranch()) {
+		for (const entry of this.#sessionManager.getBranchView?.() ?? this.#sessionManager.getBranch()) {
 			if (entry.type !== "message") continue;
 			const block = this.ctx.transcriptBlocks.get(entry.message);
 			if (block && shown.has(block)) anchors.push({ at: entry.message.timestamp, block });
@@ -2166,16 +2182,41 @@ export class BtwController {
 		return anchors;
 	}
 
-	#placeNotes(store: BtwHistoryStore): void {
+	#noteWindow(limit: number) {
+		const branch = this.#sessionManager.getBranchView?.() ?? this.#sessionManager.getBranch();
+		const start = transcriptWindowStart(branch, limit);
+		const first = branch[start - 1]?.type === "reset_boundary" ? start - 1 : start;
+		const visible = new Set<string>();
+		for (let i = first; i < branch.length; i++) visible.add(branch[i].id);
+		return (leaf: string | null, card?: SideCardView): boolean => {
+			if (leaf === null ? start === 0 : visible.has(leaf)) return true;
+			if (!card || !start) return false;
+			const request = this.#requestFor(card.id);
+			if (!request || !this.#isActiveRequest(request) || !isRunning(request.record)) return false;
+			const owner =
+				request.spanTurnIndex === undefined
+					? this.#cards.get(card.id)
+					: request.span?.turnCards.get(request.spanTurnIndex);
+			if (owner !== card) return false;
+			const reset = branch.findLastIndex(entry => entry.type === "reset_boundary");
+			const here = (id: string | null) =>
+				id === null ? reset < 0 : branch.some((entry, i) => i >= reset && entry.id === id);
+			return here(leaf) && here(request.leafId);
+		};
+	}
+
+	#placeNotes(
+		store: BtwHistoryStore,
+		visible = this.#noteWindow(cfgInlineHistoryLimit.get(this.ctx.settings) ?? 0),
+	): void {
 		const shown = new Set(untrack(this.ctx.shell.transcript.blocks));
-		const onBranch = new Set(this.#sessionManager.getBranch().map(entry => entry.id));
 		const anchors = this.#messageAnchors(shown);
 		const viewSession = this.#viewSession;
 		const focusedAgentId = this.ctx.focusedAgentId;
 		const inserts: { before: TranscriptBlock | undefined; at: number; card: SideCardView }[] = [];
 		for (const record of this.#historyRecords(store)) {
-			if (record.leafId !== null && !onBranch.has(record.leafId)) continue;
 			const existing = this.#cards.get(record.id);
+			if (!visible(existing ? existing.sentLeafId : record.leafId, existing)) continue;
 			if (existing) {
 				existing.session = viewSession;
 				existing.record.set(record);
@@ -2202,7 +2243,10 @@ export class BtwController {
 		inserts.sort((a, b) => a.at - b.at);
 		for (const { before, card } of inserts) this.#mountCard(card, before);
 		const focus = this.#focus.peek();
-		if (focus !== undefined && !this.#cards.has(focus)) this.#focus.set(undefined);
+		if (focus !== undefined) {
+			const card = this.#cards.get(focus);
+			if (!card || !this.#cardShown(card)) this.#focus.set(undefined);
+		}
 	}
 
 	/** The request is current and its own session is still loaded, whichever view is on screen. */
