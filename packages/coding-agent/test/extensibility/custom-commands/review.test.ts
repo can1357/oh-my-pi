@@ -233,31 +233,29 @@ describe("ReviewCommand", () => {
 		expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 123 });
 	});
 
-	it.each([
-		"pr://123",
-		"pr://0123/diff/2",
-		"pr://123/diff",
-		"pr://123/diff/all",
-		"pr://123/diff/1",
-		"pr://123/diff/2?at=1710000000000",
-	])("resolves short PR URI %s against the checkout repository", async url => {
-		const ghRepoSpy = spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("owner/repo");
+	it("reviews a pr:// reference on an enterprise host", async () => {
 		const diffSpy = mockPrDiff();
-		expect(await command(tmpDir).execute([url], HEADLESS)).toContain("PR owner/repo#123");
-		expect(ghRepoSpy).toHaveBeenCalledWith(tmpDir);
-		expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 123 });
+		await command(tmpDir).execute(["pr://ghe.example.com/owner/repo/123"], HEADLESS);
+		expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "ghe.example.com/owner/repo", number: 123 });
 	});
 
-	it("resolves short pr://N against a leading directory argument and preserves extra instructions", async () => {
+	it.each(["pr://123", "pr://0123/diff/2"])("resolves %s against the leading directory's repository", async url => {
 		const repoDir = path.join(tmpDir, "repo");
 		await fs.mkdir(repoDir, { recursive: true });
 		const ghRepoSpy = spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("owner/repo");
 		const diffSpy = mockPrDiff();
-		const result = await command(tmpDir).execute([repoDir, "focus", "pr://123", "auth"], HEADLESS);
+		const result = await command(tmpDir).execute([repoDir, url, "focus", "auth"], HEADLESS);
 		expect(result).toContain("PR owner/repo#123");
 		expect(result).toContain("### Additional Instructions\n\nfocus auth");
 		expect(ghRepoSpy).toHaveBeenCalledWith(repoDir);
 		expect(diffSpy).toHaveBeenCalledWith({ cwd: repoDir, repo: "owner/repo", number: 123 });
+	});
+
+	it("keeps a later short pr://N as instruction text", async () => {
+		const diffSpy = mockPrDiff();
+		const result = await command(tmpDir).execute(["check", "regressions", "from", "pr://123"], HEADLESS);
+		expect(result).toContain("check regressions from pr://123");
+		expect(diffSpy).not.toHaveBeenCalled();
 	});
 
 	it("reports an error when short pr://N cannot resolve a default repository", async () => {
@@ -275,12 +273,7 @@ describe("ReviewCommand", () => {
 			"https://github.com/owner/repo/commit/abc123",
 			"https://example.com/owner/repo/pull/123",
 			"pr://0",
-			"pr://-1",
-			"pr://not-a-number",
 			"pr://<owner>/<repo>/123",
-			"pr://owner/repo%2Fsub/123",
-			"pr://ghe%2Fowner/repo/123",
-			"pr://123/diff/2/3",
 			"https://github.com/owner/repo/pull/0",
 			"https://github.com/owner/repo/pull/-1",
 			"https://github.com/owner/repo/pull/not-a-number",
@@ -517,12 +510,12 @@ describe("ReviewCommand", () => {
 			expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 42 });
 		});
 
-		it("resolves a numeric search query directly without a search request", async () => {
+		it.each(["#123", "pr://123"])("resolves the search query %s directly without a search request", async query => {
 			const listSpy = spyOn(github, "json").mockResolvedValue([
 				{ number: 42, title: "Fix login", user: { login: "octocat" } },
 			]);
 			const diffSpy = mockPrDiff();
-			const { result } = await review([], { selectResults: [PICK_PR, SEARCH_PRS], inputResults: ["#123"] });
+			const { result } = await review([], { selectResults: [PICK_PR, SEARCH_PRS], inputResults: [query] });
 			expect(result).toContain("PR owner/repo#123");
 			expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 123 });
 			expect(listSpy).toHaveBeenCalledTimes(1);

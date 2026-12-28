@@ -25,6 +25,7 @@ import issueDoc from "../prompts/internal-urls/issue.md" with { type: "text" };
 import issueReferenceDoc from "../prompts/internal-urls/issue-reference.md" with { type: "text" };
 import {
 	formatRepoRef,
+	GITHUB_REPO_SEGMENT_PATTERN,
 	getOrFetchIssue,
 	getOrFetchPr,
 	getOrFetchPrDiff,
@@ -40,14 +41,14 @@ import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, Sc
 
 type Scheme = "issue" | "pr";
 
-export interface ParsedSingle {
+interface ParsedSingle {
 	kind: "single";
 	repo?: string;
 	number: number;
 	comments: boolean;
 }
 
-export interface ParsedPrDiff {
+interface ParsedPrDiff {
 	kind: "pr-diff";
 	repo?: string;
 	number: number;
@@ -62,7 +63,7 @@ export interface ParsedPrDiff {
 	fetchedAt?: number;
 }
 
-export interface ParsedList {
+interface ParsedList {
 	kind: "list";
 	repo?: string;
 	state: "open" | "closed" | "merged" | "all";
@@ -72,7 +73,6 @@ export interface ParsedList {
 }
 
 export type ParsedPrUrl = ParsedSingle | ParsedList | ParsedPrDiff;
-type Parsed = ParsedPrUrl;
 
 const LIST_LIMIT_DEFAULT = 30;
 const LIST_LIMIT_MAX = 100;
@@ -127,7 +127,21 @@ function parseListOptions(url: InternalUrl, scheme: Scheme, repo: string | undef
 	};
 }
 
-function parseUrl(url: InternalUrl, scheme: Scheme): Parsed {
+const REPO_HOST_PATTERN = /^[A-Za-z0-9.-]+(?::\d+)?$/;
+
+/** `[HOST/]OWNER/REPO`; an encoded slash in any part would make the joined ref name another repository. */
+function repoFromSegments(scheme: Scheme, host: string | undefined, owner: string, name: string): string {
+	if (
+		(host !== undefined && !REPO_HOST_PATTERN.test(host)) ||
+		!GITHUB_REPO_SEGMENT_PATTERN.test(owner) ||
+		!GITHUB_REPO_SEGMENT_PATTERN.test(name)
+	) {
+		throw new Error(`Invalid ${scheme}:// URL: malformed repository`);
+	}
+	return formatRepoRef(host, `${owner}/${name}`);
+}
+
+function parseUrl(url: InternalUrl, scheme: Scheme): ParsedPrUrl {
 	let host = url.rawHost || url.hostname;
 	let parts = splitInternalUrlSegments(url, scheme);
 
@@ -183,11 +197,11 @@ function parseUrl(url: InternalUrl, scheme: Scheme): Parsed {
 		diffParts = parts;
 	} else if (host && parts.length === 1) {
 		// scheme://owner/repo  → list
-		repo = formatRepoRef(repoHost, `${host}/${parts[0]}`);
+		repo = repoFromSegments(scheme, repoHost, host, parts[0]!);
 		return parseListOptions(url, scheme, repo);
 	} else if (host && parts.length >= 2) {
 		// scheme://owner/repo/N[/diff[/<sub>]]
-		repo = formatRepoRef(repoHost, `${host}/${parts[0]}`);
+		repo = repoFromSegments(scheme, repoHost, host, parts[0]!);
 		numberPart = parts[1];
 		diffParts = parts.slice(2);
 	} else {
