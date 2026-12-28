@@ -2492,6 +2492,14 @@ export class TurnRecovery {
 		return selector && this.#host.modelRegistry.find(selector.provider, selector.id);
 	}
 
+	/** Whether the active model serves in another one's place; a chain can also name its own primary at another level. */
+	standsInForPrimary(): boolean {
+		return (
+			this.#activeRetryFallback !== undefined &&
+			!routedModelsAreEqual(this.retryFallbackPrimary(), this.#host.model())
+		);
+	}
+
 	/** Checks whether a fallback selector remains in cooldown. */
 	isRetryFallbackSelectorSuppressed(selector: RetryFallbackSelector): boolean {
 		return this.#host.modelRegistry.isSelectorSuppressed(selector.raw);

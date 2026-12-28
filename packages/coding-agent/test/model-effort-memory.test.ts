@@ -337,6 +337,9 @@ describe("effort remembered per model", () => {
 	}>([
 		{ name: "a level never picked", back: Effort.Low },
 		{ name: "a level picked in an earlier session", stored: Effort.High, back: Effort.Low },
+		// The session starts at a pinned level no pick set, as a role's.
+		{ name: "a pinned level over auto picked in an earlier session", stored: AUTO_THINKING, back: Effort.Low },
+		{ name: "a pinned level over off picked in an earlier session", stored: "off", back: Effort.Low },
 		{ name: "a picked level", pick: Effort.High, back: Effort.Low },
 		{ name: "a picked level, while its task still runs", pick: Effort.High, midTask: true, back: Effort.Low },
 		{ name: "auto", pick: AUTO_THINKING, back: AUTO_THINKING },
@@ -824,6 +827,32 @@ describe("effort memory and retry fallbacks", () => {
 			expect(session.requestedThinkingLevel()).toBe(own);
 		},
 	);
+
+	it("keeps a level chillax lowered on a model whose fallback chain came back to it at another level", async () => {
+		const limited = { throw: "rate limit exceeded retry-after-ms=200" };
+		const { session, requested } = h.fallback({
+			model: SONNET_55,
+			chains: [OPUS, `${SONNET_55}:medium`],
+			settings: { "retry.fallbackRevertPolicy": "never" },
+			session: { thinkingLevel: Effort.High },
+			respond: { [SONNET_55]: [limited], [OPUS]: [{ content: ["ok"] }, limited] },
+		});
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		session.pickThinkingLevel(AUTO_THINKING);
+		// An extension pins the level: auto stays the user's pick for the model.
+		session.setThinkingLevel(Effort.High);
+		await turn(session, "Fall back");
+		expect(requested.at(-1)).toBe(OPUS);
+		now += 60_000;
+		await turn(session, "Fall back again");
+		expect([requested.at(-1), session.thinkingLevel]).toEqual([SONNET_55, Effort.Medium]);
+		await turn(session, "chillax, wrap it up");
+
+		await session.setModelTemporary(bundled(GPT));
+		await session.setModelTemporary(bundled(SONNET_55));
+		expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+	});
 
 	it("keeps a level chillax lowered on the primary itself through a pick on its fallback", async () => {
 		const { session, requested } = h.fallback({

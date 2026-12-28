@@ -325,6 +325,8 @@ export interface ModelControlsHost {
 	clearActiveRetryFallback(): void;
 	/** The user settled the requested level, so a return from an active retry fallback keeps it. */
 	notePickedThinkingLevel(): void;
+	/** Whether a retry fallback runs the active model in another one's place. */
+	standsInForPrimary(): boolean;
 	/** Whether auto-prewalk moved the running task, so the next one returns to the level this one started on. */
 	taskMoved(): boolean;
 	/** `chillax` lowered the pinned effort to `effort`: one asked for before a prewalk handoff drops with it. */
@@ -528,11 +530,11 @@ export class ModelControls {
 
 	/**
 	 * Lowers the user's choice for the active model to `floor` for switches back in this session; later sessions keep
-	 * the choice. A retry fallback or prewalk target can run at another model's request, so its own choice counts, and
-	 * `auto` or off stays.
+	 * the choice. A retry fallback runs at its primary's request, so its own choice counts, and `auto` or off stays.
 	 */
 	#noteLowered(model: Model, floor: Effort): void {
-		const level = loweredThinkingLevel(this.rememberedLevel(model) ?? this.#requestedLevel, floor);
+		const chosen = this.#host.standsInForPrimary() ? this.rememberedLevel(model) : undefined;
+		const level = loweredThinkingLevel(chosen ?? this.#requestedLevel, floor);
 		if (toReasoningEffort(concreteThinkingLevel(level)) === undefined) return;
 		const key = formatModelStringWithRouting(model);
 		const own = this.#sessionEfforts[key];

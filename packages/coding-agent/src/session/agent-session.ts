@@ -3197,6 +3197,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
 			notePickedThinkingLevel: () => this.#recovery.notePickedThinkingLevel(),
+			standsInForPrimary: () => this.#recovery.standsInForPrimary(),
 			taskMoved: () => this.#prewalk.taskMoved,
 			lowerRequestBeforeHandoff: effort => this.#prewalk.lowerRequestBeforeHandoff(effort),
 			notePromptShapeChanging: () => this.#notePromptShapeChanging(),
