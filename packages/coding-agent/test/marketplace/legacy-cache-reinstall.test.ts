@@ -4,7 +4,7 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { clearClaudePluginRootsCache } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
-import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { discoverExtensionPaths, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import {
 	getProjectRegistriesIndexPath,
@@ -147,7 +147,11 @@ describe("marketplace cache and legacy runtime state", () => {
 	async function loadCommands(at = cwd): Promise<{ commands: string[]; errors: unknown[] }> {
 		clearClaudePluginRootsCache();
 		const enabled = await getEnabledPlugins(at, { home });
-		const { extensions, errors } = await loadExtensions(enabled.flatMap(resolvePluginExtensionPaths), at);
+		// Session discovery, without the ambient lanes that read the real home: it loads each real file once.
+		const paths = await discoverExtensionPaths(enabled.flatMap(resolvePluginExtensionPaths), at, undefined, {
+			ambient: false,
+		});
+		const { extensions, errors } = await loadExtensions(paths, at);
 		return { commands: extensions.flatMap(extension => [...extension.commands.keys()]), errors };
 	}
 
@@ -1022,6 +1026,88 @@ describe("marketplace cache and legacy runtime state", () => {
 				});
 				expectRuntimeLink(path.join(projectPlugins, "node_modules", RENAMED), replacement.installPath);
 			});
+
+			/**
+			 * The writes that publish the rename in the runtime root `plugins`, in their order. A scope
+			 * that follows another scope's install first points its old name at the new copy.
+			 */
+			function scopeSteps(scope: string, plugins: () => string, role: "target" | "follower"): Step[] {
+				const oldName = (file: string) => file === path.join(plugins(), "node_modules", PLUGIN);
+				const steps: Step[] = [
+					{
+						name: `linking the ${scope}'s new name`,
+						write: "symlink",
+						at: file => file === path.join(plugins(), "node_modules", RENAMED),
+					},
+					{
+						name: `writing the ${scope}'s runtime lock`,
+						write: "rename",
+						at: file => file === path.join(plugins(), "omp-plugins.lock.json"),
+					},
+					{ name: `removing the ${scope}'s old name`, write: "remove", at: oldName },
+					{
+						name: `writing the ${scope}'s registry`,
+						write: "rename",
+						at: file => file === path.join(plugins(), "installed_plugins.json"),
+					},
+				];
+				if (role === "target") return steps;
+				return [
+					{ name: `pointing the ${scope}'s old name at the new copy`, write: "rename", at: oldName },
+					...steps,
+				];
+			}
+
+			const sharingProject = () => path.join(root, "sharing-project");
+			const sharingPlugins = () => path.join(sharingProject(), ".omp", "plugins");
+			const userPlugins = () => path.dirname(lockPath);
+			const sharedSteps: Array<["user" | "project", Step]> = [
+				...[...scopeSteps("project", sharingPlugins, "follower"), ...scopeSteps("user", userPlugins, "target")].map(
+					step => ["user", step] as ["user", Step],
+				),
+				...[...scopeSteps("user", userPlugins, "follower"), ...scopeSteps("project", sharingPlugins, "target")].map(
+					step => ["project", step] as ["project", Step],
+				),
+			];
+			for (const [target, step] of sharedSteps) {
+				it(`loads one copy in and outside a project on the same copy when a ${target} rename stops after ${step.name}`, async () => {
+					const project = projectManager(sharingProject());
+					const reinstall = () =>
+						(target === "user" ? manager : project).installPlugin(PLUGIN, MARKETPLACE, {
+							force: true,
+							scope: target,
+						});
+					// The user install follows the project's copy of the same version.
+					const shared = await project.installPlugin(PLUGIN, MARKETPLACE, { scope: "project" });
+					expectRuntimeLink(link, shared.installPath);
+					expectRuntimeLink(path.join(sharingPlugins(), "node_modules", PLUGIN), shared.installPath);
+					renameSource();
+
+					await stopAfter(step, reinstall);
+					for (const at of [cwd, sharingProject()]) {
+						const loaded = await loadCommands(at);
+						expect(loaded.errors).toEqual([]);
+						// Either the old copy or the new copy, never neither and never both.
+						expect([[COMMAND], [RENAMED_COMMAND]]).toContainEqual(loaded.commands);
+					}
+
+					const retried = await reinstall();
+
+					expect({
+						userLinks: runtimeLinks(userPlugins()),
+						projectLinks: runtimeLinks(sharingPlugins()),
+						outside: await loadCommands(),
+						inside: await loadCommands(sharingProject()),
+					}).toEqual({
+						userLinks: [RENAMED],
+						projectLinks: [RENAMED],
+						outside: { commands: [RENAMED_COMMAND], errors: [] },
+						inside: { commands: [RENAMED_COMMAND], errors: [] },
+					});
+					expectRuntimeLink(renamedLink(), retried.installPath);
+					expectRuntimeLink(path.join(sharingPlugins(), "node_modules", RENAMED), retried.installPath);
+				});
+			}
 		});
 	}
 });

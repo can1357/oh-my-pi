@@ -543,6 +543,15 @@ export class MarketplaceManager {
 		for (const [runtimeName, candidates] of runtimePaths) {
 			const target = await readPluginDirectoryLink(this.#runtimePackagePath(scope, runtimeName));
 			if (target === undefined) continue;
+			// A stopped install pointed this name at its own copy of this version before moving the scope.
+			if (
+				target !== null &&
+				!candidates.some(candidate => samePluginDirectoryTarget(candidate, target)) &&
+				logicalCachePath(target) === logicalPath &&
+				(await this.#publishedCopyPackageName(target, cachePrefix, name)) !== undefined
+			) {
+				candidates.push(target);
+			}
 			if (target === null || !candidates.some(candidate => samePluginDirectoryTarget(candidate, target))) {
 				return undefined;
 			}
@@ -599,6 +608,19 @@ export class MarketplaceManager {
 		);
 		const cachePath = await staged.publish();
 
+		// Every other scope's links move to the new copy before any lock key changes, so the runtime
+		// names a session loads together during a rename resolve to one copy, which loads once.
+		for (const { scope: followerScope, runtimePaths, move } of followers) {
+			if (move === "registry") continue;
+			for (const runtimeName of runtimePaths.keys()) {
+				const linkPath = this.#runtimePackagePath(followerScope, runtimeName);
+				if ((await readPluginDirectoryLink(linkPath)) === undefined) continue;
+				// That entry is the renamed link itself, which the rename replaces.
+				if (await this.#sharesRuntimeEntry(followerScope, packageName, runtimeName)) continue;
+				await publishPluginDirectoryLink(cachePath, linkPath);
+			}
+		}
+
 		// 6. Build and register the entry, preserving enabled state from previous install
 		const now = new Date().toISOString();
 		// Carry over enabled flag from existing entry — a disabled plugin must stay disabled after upgrade
@@ -629,7 +651,7 @@ export class MarketplaceManager {
 			await writeRegistration();
 		}
 
-		// Each other scope publishes in the target scope's order: link and lock first, registry last.
+		// Each other scope then publishes in the target scope's order: lock first, registry last.
 		for (const { scope: followerScope, registry, entries, runtimePaths, move } of followers) {
 			if (followerScope === "project") await this.#trackProjectRegistry();
 			registry.plugins[pluginId] = (getInstalledPlugin(registry, pluginId) ?? []).map(entry =>
@@ -644,9 +666,6 @@ export class MarketplaceManager {
 					entries.some(entry => entry.enabled === false) ? false : undefined,
 					runtimePaths,
 				);
-			} else if (move === "link") {
-				// This scope already has the right runtime name and lock configuration.
-				await publishPluginDirectoryLink(cachePath, this.#runtimePackagePath(followerScope, packageName));
 			}
 			await writeInstalledPluginsRegistry(this.#registryPath(followerScope), registry);
 		}
@@ -1357,20 +1376,23 @@ export class MarketplaceManager {
 		enabled: boolean | undefined,
 		previousRuntimePaths: ReadonlyMap<string, readonly string[]>,
 	): Promise<void> {
-		const linkPath = this.#runtimePackagePath(scope, packageName);
 		let sharesEntry = false;
 		for (const previousName of previousRuntimePaths.keys()) {
-			if (previousName === packageName || previousName.toLowerCase() !== packageName.toLowerCase()) continue;
-			if (
-				(await readPluginDirectoryLink(linkPath)) !== undefined &&
-				(await isCaseAliasOfPluginDirectoryLink(linkPath, this.#runtimePackagePath(scope, previousName)))
-			) {
-				sharesEntry = true;
-			}
+			if (await this.#sharesRuntimeEntry(scope, packageName, previousName)) sharesEntry = true;
 		}
 		if (sharesEntry) await this.#detachPreviousRuntimeLinks(scope, packageName, cachePath, previousRuntimePaths);
 		await this.#registerRuntimePlugin(scope, packageName, cachePath, version, enabled, previousRuntimePaths);
 		if (!sharesEntry) await this.#detachPreviousRuntimeLinks(scope, packageName, cachePath, previousRuntimePaths);
+	}
+
+	/** Whether `previousName` is the directory entry of `packageName`: a case-only rename on a case-insensitive filesystem. */
+	async #sharesRuntimeEntry(scope: RuntimeScope, packageName: string, previousName: string): Promise<boolean> {
+		if (previousName === packageName || previousName.toLowerCase() !== packageName.toLowerCase()) return false;
+		const linkPath = this.#runtimePackagePath(scope, packageName);
+		return (
+			(await readPluginDirectoryLink(linkPath)) !== undefined &&
+			(await isCaseAliasOfPluginDirectoryLink(linkPath, this.#runtimePackagePath(scope, previousName)))
+		);
 	}
 
 	/** Remove the old names; the lock keys move in {@link #registerRuntimePlugin}. */
@@ -1382,10 +1404,16 @@ export class MarketplaceManager {
 	): Promise<void> {
 		for (const previousName of previousRuntimePaths.keys()) {
 			if (previousName === packageName) continue;
-			// Only the new link resolves to the copy being published: on a
-			// case-insensitive filesystem, an old name that is gone resolves to it.
+			// An old name that resolves to the copy being published is either a link this install
+			// pointed there, which goes, or, on a case-insensitive filesystem, the new link itself.
 			const linked = await readPluginDirectoryLink(this.#runtimePackagePath(scope, previousName));
-			if (linked && samePluginDirectoryTarget(linked, cachePath)) continue;
+			if (
+				linked &&
+				samePluginDirectoryTarget(linked, cachePath) &&
+				(await this.#sharesRuntimeEntry(scope, packageName, previousName))
+			) {
+				continue;
+			}
 			await this.#unlinkRuntimePlugin(scope, previousName);
 		}
 	}
