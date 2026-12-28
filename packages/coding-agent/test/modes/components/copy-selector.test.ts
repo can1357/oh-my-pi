@@ -6,6 +6,7 @@
  * their blocks.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
@@ -16,13 +17,16 @@ import {
 import "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CopyPickSource } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/copy-selector";
+import { ColdStore } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { CopySelector } from "../../../src/ui/overlays/pickers/copy-selector";
+import { TurnViews } from "../../../src/ui/overlays/pickers/transcript-turns";
 import { mountOverlay } from "../../helpers/overlay-terminal";
+import { nodeText } from "../../helpers/transcript-text";
 import { assistantMessage } from "../../helpers/ucodingagen12";
 
 const restoreTheme = currentTheme();
@@ -153,6 +157,116 @@ describe("copy selector", () => {
 	afterEach(() => {
 		resetSettingsForTest();
 		setKeybindings(previousKeybindings);
+	});
+
+	it("paints and copies stowed prompts, commands and output without loading them into the journal", () => {
+		const prompt = "run this check ".repeat(180);
+		const prose = "Checking the output. ".repeat(120);
+		const output = "one line of output\n".repeat(180).trim();
+		const entries = turn(
+			prompt,
+			[text(prose), call("call", "bash", { command: "bun test" })],
+			[["call", "bash", output]],
+		);
+		const store = ColdStore.open(os.tmpdir())!;
+		const result = entries[2]!.message;
+		Object.assign(result, { details: { exitCode: 0, output } });
+		store.stow(result, "details");
+		for (const { message } of entries) store.stow(message, "content");
+
+		expect(paintPicker(entries)).toContain("→ blocks");
+		const { picks, sources } = pickWith(entries, ["enter", "right", "enter", "down", "enter", "left", "up", "enter"]);
+		expect(picks).toEqual([
+			{ content: prose.trim(), label: "assistant message" },
+			{ content: "bun test", label: "bash command" },
+			{ content: output, label: "bash result" },
+			{ content: prompt, label: "user message" },
+		]);
+		expect(sources[2]!.entry).toBe(entries[2]!);
+		for (const { message } of entries) expect(Object.getOwnPropertyDescriptor(message, "content")?.get).toBeDefined();
+		expect(Object.getOwnPropertyDescriptor(result, "details")?.get).toBeDefined();
+	});
+
+	it("shares the selected stowed reply across block extraction and repeated copies", () => {
+		const prose = ASSISTANT_TEXT.repeat(30);
+		const assistant = reply([text(prose)]);
+		const source = entry("a", null, assistant);
+		const store = ColdStore.open(os.tmpdir())!;
+		store.stow(assistant, "content");
+		const load = Object.getOwnPropertyDescriptor(assistant, "content")!.get!;
+		const read = vi.fn(() => load.call(assistant));
+		Object.defineProperty(assistant, "content", { get: read });
+		const picks: string[] = [];
+		const term = mountOverlay(() =>
+			CopySelector({
+				entries: [source, entry("b", "a", reply([text("Next turn")]))],
+				onPick(content, _label, pick) {
+					expect(pick.entry).toBe(source);
+					picks.push(content);
+				},
+				onCancel() {},
+			}),
+		);
+		try {
+			// Exclude the initial timeline scan and transcript paint. Measure selecting this turn.
+			read.mockClear();
+			for (const key of ["up", "enter", "enter", "right", "enter"]) term.press(key);
+			expect(picks).toEqual([prose, prose, CODE]);
+			expect(read).toHaveBeenCalledTimes(1);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("loads a stowed eval call once for the tool card and the reply painted after its result", () => {
+		const code = "print(42)\n".repeat(250);
+		const assistant = reply([text("Checking totals."), call("eval", "eval", { language: "py", code })], "toolUse");
+		const output = result("eval", "eval", `${"42\n".repeat(750)}all done`);
+		const store = ColdStore.open(os.tmpdir())!;
+		store.stow(assistant, "content");
+		store.stow(output, "content");
+		const load = Object.getOwnPropertyDescriptor(assistant, "content")!.get!;
+		const read = vi.fn(() => load.call(assistant));
+		Object.defineProperty(assistant, "content", { get: read });
+
+		const painted = createRoot(dispose => {
+			try {
+				const blocks = new TurnViews().blocks("a", [assistant, output]);
+				return blocks.map(block => nodeText(block)).join("\n");
+			} finally {
+				dispose();
+			}
+		});
+		expect(painted).toContain("Checking totals.");
+		expect(painted).toContain("all done");
+		expect(read).toHaveBeenCalledTimes(1);
+		expect(Object.getOwnPropertyDescriptor(assistant, "content")?.get).toBe(read);
+		expect(Object.getOwnPropertyDescriptor(output, "content")?.get).toBeDefined();
+	});
+
+	it("keeps a result stowed when compaction stows it after the picker painted it", () => {
+		const assistant = reply([text("Running."), call("bash", "bash", { command: "bun test" })], "toolUse");
+		const output = result("bash", "bash", `${"one line of output\n".repeat(180)}all done`);
+		Object.assign(output, { details: { exitCode: 0, output: "one line of output\n".repeat(180) } });
+		const views = new TurnViews();
+		createRoot(dispose => {
+			try {
+				views.blocks("a", [assistant, output]);
+				const store = ColdStore.open(os.tmpdir())!;
+				store.stow(output, "content");
+				store.stow(output, "details");
+				views.toggleExpanded();
+				const painted = views
+					.blocks("a", [assistant, output])
+					.map(block => nodeText(block))
+					.join("\n");
+				expect(painted).toContain("all done");
+			} finally {
+				dispose();
+			}
+		});
+		expect(Object.getOwnPropertyDescriptor(output, "content")?.get).toBeDefined();
+		expect(Object.getOwnPropertyDescriptor(output, "details")?.get).toBeDefined();
 	});
 
 	it("paints the bound expand key in the painter's symbol preset", () => {
