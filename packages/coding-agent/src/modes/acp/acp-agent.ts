@@ -2997,6 +2997,7 @@ export class AcpAgent implements Agent {
 							)
 						: undefined;
 				await session.setModelTemporary(transition.model, transition.thinkingLevel, {
+					fromRole: true,
 					requestedThinkingLevel: transition.thinkingLevel,
 					startFromThinkingLevel,
 				});

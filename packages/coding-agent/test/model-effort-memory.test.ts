@@ -495,6 +495,39 @@ describe("effort remembered per model", () => {
 		}
 	});
 
+	it("returns at the lowest level to an ACP plan model whose role names it, also after an earlier chillax", async () => {
+		const { session } = h.create({
+			model: bundled(SONNET_55),
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"plan.enabled": true,
+				modelRoles: { default: GPT, smol: `${SONNET_55}:auto`, plan: `${SONNET_55}:low` },
+			}),
+			thinkingLevel: Effort.High,
+			agent: { convertToLlm },
+			sessionManager: SessionManager.inMemory(h.dir.path()),
+		});
+		session.pickThinkingLevel(AUTO_THINKING);
+		await go(session, GPT);
+		session.pickThinkingLevel(Effort.High);
+		await session.cycleRoleModels(["default", "smol"]);
+		const { acp, sessionId } = await acpClient(session);
+		try {
+			await session.prompt("chillax, wrap it up");
+			await go(session, GPT);
+			await acp.setSessionMode({ sessionId, modeId: "plan" });
+			expect([session.model?.id, session.selectedThinkingLevel()]).toEqual([bundled(SONNET_55).id, Effort.Low]);
+			await session.prompt("chillax, plan the change");
+			await acp.setSessionMode({ sessionId, modeId: "default" });
+			expect(session.model?.id).toBe(bundled(GPT).id);
+
+			await go(session, SONNET_55);
+			expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+		} finally {
+			await acp.dispose();
+		}
+	});
+
 	it("cycles a model scope to the chosen level, unless the scope entry names one", async () => {
 		const registry = h.registry;
 		const settings = Settings.isolated({
@@ -943,6 +976,37 @@ describe("effort memory and retry fallbacks", () => {
 		await session.setModelTemporary(bundled(GPT));
 		await session.setModelTemporary(bundled(SONNET_55));
 		expect(session.thinkingLevel).toBe(Effort.Low);
+	});
+
+	it("lowers a model again when its fallback chain came back to it at an entry naming the lowest level", async () => {
+		const limited = { throw: "rate limit exceeded retry-after-ms=200" };
+		const { session, requested } = h.fallback({
+			model: SONNET_55,
+			// Runs at `low`, the lowest level the model has.
+			chains: [OPUS, `${SONNET_55}:minimal`],
+			settings: { "retry.fallbackRevertPolicy": "never" },
+			session: { thinkingLevel: Effort.Medium },
+			respond: { [SONNET_55]: [{ content: ["ok"] }, limited], [OPUS]: [{ content: ["ok"] }, limited] },
+		});
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		session.pickThinkingLevel(AUTO_THINKING);
+		await session.setModelTemporary(bundled(GPT));
+		session.pickThinkingLevel(Effort.High);
+		session.settings.setModelRole("default", GPT);
+		session.settings.setModelRole("smol", `${SONNET_55}:auto`);
+		await session.cycleRoleModels(["default", "smol"]);
+		await turn(session, "chillax, wrap it up");
+		await turn(session, "Fall back");
+		expect(requested.at(-1)).toBe(OPUS);
+		now += 60_000;
+		await turn(session, "Fall back again");
+		expect([requested.at(-1), session.selectedThinkingLevel()]).toEqual([SONNET_55, Effort.Low]);
+		await turn(session, "chillax, and stop there");
+
+		await session.setModelTemporary(bundled(GPT));
+		await session.setModelTemporary(bundled(SONNET_55));
+		expect(session.configuredThinkingLevel()).toBe(Effort.Low);
 	});
 
 	it("returns at auto to a model chillax was said on before and after a retry fallback", async () => {

@@ -4844,6 +4844,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#planSwitches++;
 		try {
 			await this.session.setModelTemporary(model, thinkingLevel, {
+				fromRole: true,
 				requestedThinkingLevel: thinkingLevel,
 				startFromThinkingLevel,
 			});

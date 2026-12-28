@@ -18,6 +18,7 @@ import { resolveLocalUrlToPath } from "../src/internal-urls";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
 import { InteractiveMode, shouldEnterPlanModeOnStartup } from "../src/modes/interactive-mode";
 import { resolveToolCommand, type ToolCommandState } from "../src/tools/tool-commands";
+import { AUTO_THINKING } from "../src/thinking/levels";
 import { createModeTerminal } from "./helpers/mode-terminal";
 import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
 
@@ -512,6 +513,38 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		expect(session.configuredThinkingLevel()).toBe(row.back);
 	});
 
+	it("lowers a separate plan model whose role names the lowest level, also after an earlier chillax on it", async () => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				modelRoles: {
+					default: "anthropic/claude-sonnet-4-6",
+					smol: "anthropic/claude-opus-5-6:auto",
+					plan: "anthropic/claude-opus-5-6:low",
+				},
+			},
+		});
+		await init();
+		session.agent.streamFn = createMockModel({ handler: () => ({ content: ["ok"] }) }).stream;
+		const [opus, other] = [findModel("claude-opus-5-6"), findModel("claude-sonnet-4-6")];
+		await session.setModelTemporary(opus, AUTO_THINKING);
+		await session.setModelTemporary(other, Effort.High);
+		await session.cycleRoleModels(["default", "smol"]);
+		await session.prompt("chillax, wrap it up");
+		await session.waitForIdle();
+		await session.setModelTemporary(other);
+
+		await mode.handlePlanModeCommand();
+		expect([session.model?.id, session.selectedThinkingLevel()]).toEqual([opus.id, Effort.Low]);
+		await session.prompt("chillax, plan the change");
+		await session.waitForIdle();
+		await mode.handlePlanModeCommand();
+		expect(session.model?.id).toBe(other.id);
+
+		await session.setModelTemporary(opus);
+		expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+	});
+
 	it("runs a reassigned plan model at its remembered effort and leaves planning at the one asked for", async () => {
 		await createHarness({
 			settings: { "compaction.enabled": false, modelRoles: { plan: "anthropic/claude-opus-4-5:low" } },
@@ -662,7 +695,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		const setModel = vi.spyOn(session, "setModelTemporary").mockResolvedValue(undefined);
 		session.settings.setModelRole("plan", `anthropic/${replacement.id}`);
 		await Promise.resolve();
-		expect(setModel).toHaveBeenCalledWith(replacement, undefined, { requestedThinkingLevel: undefined });
+		expect(setModel).toHaveBeenCalledWith(replacement, undefined, { fromRole: true });
 
 		setModel.mockClear();
 		let streaming = true;

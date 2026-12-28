@@ -3266,7 +3266,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevel: () => this.thinkingLevel,
 			selectedThinkingLevel: () => this.#models.selectedThinkingLevel(),
 			requestedThinkingLevel: () => this.requestedThinkingLevel(),
-			setThinkingLevel: (level, requested) => this.#models.setRecoveryThinkingLevel(level, requested),
+			setThinkingLevel: (level, requested, options) =>
+				this.#models.setRecoveryThinkingLevel(level, requested, options),
 			refreshScopedModels: () => this.refreshScopedModels(),
 			startupReturnThinkingLevel: (model, entryLevel) =>
 				this.#namedStartLevel(model, entryLevel) ??

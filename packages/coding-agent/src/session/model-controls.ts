@@ -847,9 +847,11 @@ export class ModelControls {
 				// Another agent or an automatic move is no pick, and neither is a level with a request of its own: that
 				// one comes from a captured selection or a role.
 				if (selection !== "explicit") this.setThinkingLevelWithinCeiling(thinkingLevel, requested);
-				else if (options?.fromRole) this.applyEntryThinkingLevel(thinkingLevel);
-				else if (requested === undefined) this.#startPickedLevel(thinkingLevel, false);
-				else this.setThinkingLevel(thinkingLevel, false, requested);
+				else if (requested !== undefined) {
+					if (options?.fromRole) this.#releaseLowered();
+					this.setThinkingLevel(thinkingLevel, false, requested);
+				} else if (options?.fromRole) this.applyEntryThinkingLevel(thinkingLevel);
+				else this.#startPickedLevel(thinkingLevel, false);
 			} else if (
 				requested !== undefined ||
 				options?.startFromThinkingLevel !== undefined ||
@@ -1177,11 +1179,17 @@ export class ModelControls {
 		this.#setLevel(this.#withinUserCeiling(level), this.#requestedLevel);
 	}
 
-	/** What a retry fallback or the return from one runs at: up to the ceiling, or to the level the user set above it. */
+	/**
+	 * What a retry fallback or the return from one runs at: up to the ceiling, or to the level the user set above it.
+	 * `entryNamed`: the chain entry names the level.
+	 */
 	setRecoveryThinkingLevel(
 		level: ConfiguredThinkingLevel | undefined,
 		requested: ConfiguredThinkingLevel | undefined,
+		{ entryNamed = false }: { entryNamed?: boolean } = {},
 	): void {
+		// At any other level the next `chillax` decides anew by itself, and a return to the lowered one still holds.
+		if (entryNamed && this.#model && level === minimumSupportedEffort(this.#model)) this.#releaseLowered();
 		this.#setLevel(this.#withinUserCeiling(level), requested);
 	}
 

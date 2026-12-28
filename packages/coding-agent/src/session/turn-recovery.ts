@@ -362,8 +362,12 @@ export interface TurnRecoveryHost {
 	selectedThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	/** Selector the user asked for, which later model switches start from. */
 	requestedThinkingLevel(): ConfiguredThinkingLevel;
-	/** Runs at `level` and makes `requested` what later model switches start from. */
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, requested: ConfiguredThinkingLevel | undefined): void;
+	/** Runs at `level`, which the chain entry names if `entryNamed`; later model switches start from `requested`. */
+	setThinkingLevel(
+		level: ConfiguredThinkingLevel | undefined,
+		requested: ConfiguredThinkingLevel | undefined,
+		options?: { entryNamed?: boolean },
+	): void;
 	/**
 	 * What a session that started on a fallback runs its primary `model` at on the first return, when the role entry
 	 * names `entryLevel`: a level configuration names, else the one remembered for the model, else a new session's.
@@ -2890,9 +2894,11 @@ export class TurnRecovery {
 			fallback: { from: currentSelector, ...options.cause },
 		});
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
+		const entryLevel = retryFallbackCandidateLevel(selector, resolved, this.#host.settings);
 		this.#host.setThinkingLevel(
-			this.#fallbackThinkingLevel(candidate, retryFallbackCandidateLevel(selector, resolved, this.#host.settings)),
+			this.#fallbackThinkingLevel(candidate, entryLevel),
 			this.#host.requestedThinkingLevel(),
+			{ entryNamed: entryLevel !== undefined },
 		);
 		const lastAppliedFallbackThinkingLevel = this.#host.selectedThinkingLevel();
 		if (!this.#activeRetryFallback) {
