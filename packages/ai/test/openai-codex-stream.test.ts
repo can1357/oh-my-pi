@@ -2824,6 +2824,37 @@ describe("openai-codex streaming", () => {
 		},
 	);
 
+	it("reports a websocket expiry after a delivered tool call as transient and reconnects on the next request", async () => {
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			if (index > 0) return replyWithAnswer(socket, request, index);
+			socket.sendJson(itemAdded(stalledCall("expired")));
+			socket.sendJson(itemDone(stalledCall("expired", "{}")));
+			socket.sendJson({
+				type: "error",
+				status: 400,
+				error: {
+					type: "invalid_request_error",
+					code: "websocket_connection_limit_reached",
+					message:
+						"Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.",
+				},
+			});
+		});
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-expired-toolcall-session");
+		const expired = await runCodex(model, createCodexTestContext(), options);
+
+		expect(expired.stopReason).toBe("error");
+		expect(AIError.is(expired.errorId, AIError.Flag.UsageLimit)).toBe(false);
+		expect(AIError.is(expired.errorId, AIError.Flag.Transient)).toBe(true);
+
+		const resumed = await runCodex(model, createCodexTestContext(), options);
+		expect(resumed.stopReason).toBe("stop");
+		expect(ws.sockets).toHaveLength(2);
+		expect(ws.sockets[0]?.readyState).toBe(MockWebSocket.CLOSED);
+		expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+	});
+
 	it("joins an in-flight websocket handshake instead of tearing it down", async () => {
 		vi.spyOn(codexAttestation, "getCodexAttestationHeader").mockResolvedValue(undefined);
 		const handshakeStarted = Promise.withResolvers<void>();

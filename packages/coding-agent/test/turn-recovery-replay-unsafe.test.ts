@@ -587,6 +587,8 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			errorMessage,
 		});
 		const INTERNAL = "Stream closed with error code NGHTTP2_INTERNAL_ERROR";
+		const EXPIRED =
+			"Codex error event: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue. (code=websocket_connection_limit_reached)";
 		type Row = [
 			string,
 			Partial<AssistantMessage>,
@@ -642,6 +644,15 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				[real("m", MCP)],
 				"stream-stall",
 			],
+			["expired websocket after an executed tool", python(EXPIRED), [call()], [real()], "stream-stall"],
+			[
+				"expired websocket after text and an unrun tool",
+				python(EXPIRED),
+				[TEXT, call()],
+				[synthetic()],
+				"stream-stall",
+			],
+			["expired websocket with an unresolved tool", python(EXPIRED), [call()], [], undefined],
 			["HTTP/2 reset without a result", cursor(INTERNAL), [call("call-1", "bash", true)], [], undefined],
 			[
 				"HTTP/2 CANCEL reset",
@@ -809,6 +820,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		"Stream closed with error code NGHTTP2_INTERNAL_ERROR",
 		"OpenAI responses stream closed before a terminal response event was received",
 		"The socket connection was closed unexpectedly before the response completed",
+		"Responses websocket connection limit reached (60 minutes). (code=websocket_connection_limit_reached)",
 		// A proxy that cuts the upstream stream substitutes an in-band error frame for the missing terminal event.
 		"Anthropic stream envelope error: error frame received before message_stop (type=server_error code=upstream_stream_truncated): [upstream stream truncated (no completion event; 0 text chars)]",
 	])("resumes committed text after %s", errorMessage => {

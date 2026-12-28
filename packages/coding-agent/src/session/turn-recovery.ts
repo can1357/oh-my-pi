@@ -2253,10 +2253,11 @@ export class TurnRecovery {
 
 	/**
 	 * Mid-generation transport death: the local idle watchdog's stream stall, an
-	 * HTTP/2 stream reset, a gateway close without the terminal event, or a
-	 * truncated stream envelope. A premature close (no finish_reason/terminal
-	 * event) and an envelope that never reached its terminal frame — including a
-	 * gateway's in-band `error` frame, which the provider reports as the same
+	 * HTTP/2 stream reset, a gateway close without the terminal event, a
+	 * Responses WebSocket that reached its maximum age, or a truncated stream
+	 * envelope. A premature close (no finish_reason/terminal event) and an
+	 * envelope that never reached its terminal frame — including a gateway's
+	 * in-band `error` frame, which the provider reports as the same
 	 * envelope truncation — are the same failure class as a stall or reset.
 	 * Resets and closes are ignored while a deliberate abort, disposal, or
 	 * streaming-edit abort owns the stream.
@@ -2270,6 +2271,7 @@ export class TurnRecovery {
 		}
 		return (
 			AIError.isStreamEnvelopeTruncationText(errorMessage) ||
+			AIError.isResponsesWebSocketExpiry(errorMessage) ||
 			HTTP2_STREAM_RESET_ERROR_RE.test(errorMessage) ||
 			AIError.PYTHON_HTTP2_STREAM_RESET_PATTERN.test(errorMessage) ||
 			AIError.PYTHON_HTTP_INCOMPLETE_CHUNK_PATTERN.test(errorMessage) ||
@@ -2323,8 +2325,8 @@ export class TurnRecovery {
 	}
 	/**
 	 * First-attempt mid-stream transport drop with streamed progress: the socket
-	 * died, or a gateway reported the upstream stream truncated, after the model
-	 * had already emitted reasoning or tool calls, so the failure says nothing
+	 * died or expired, or a gateway reported the upstream stream truncated, after the
+	 * model had already emitted reasoning or tool calls, so the failure says nothing
 	 * about model health — retry the same model once before consulting the
 	 * fallback chain. A drop with no streamed content keeps the immediate
 	 * fallback (a different route may genuinely help), as do later attempts.
@@ -2342,7 +2344,11 @@ export class TurnRecovery {
 		if (message.stopReason !== "error" || !AIError.retriable(id)) return false;
 		if (this.#host.streamingEditAbortTriggered()) return false;
 		const errorMessage = message.errorMessage ?? "";
-		if (!isUnexpectedSocketCloseMessage(errorMessage) && !GATEWAY_STREAM_TRUNCATION_ERROR_RE.test(errorMessage)) {
+		if (
+			!isUnexpectedSocketCloseMessage(errorMessage) &&
+			!GATEWAY_STREAM_TRUNCATION_ERROR_RE.test(errorMessage) &&
+			!AIError.isResponsesWebSocketExpiry(errorMessage)
+		) {
 			return false;
 		}
 		return message.content.some(

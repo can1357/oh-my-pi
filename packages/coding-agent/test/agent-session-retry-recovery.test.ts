@@ -24,6 +24,8 @@ const CODEX_STEER_REJECTION =
 	"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)";
 const CODEX_UPSTREAM_TRUNCATION =
 	"Codex error event: upstream stream ended before a completion event; this turn may be incomplete (code=upstream_stream_truncated)";
+const CODEX_WEBSOCKET_EXPIRED =
+	"Codex error event: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue. (code=websocket_connection_limit_reached)";
 const CREDENTIAL_NOTE = "rate-limited; switched account; retried";
 
 function resolveInitialApiKey(apiKey: ApiKey | undefined): string {
@@ -468,6 +470,7 @@ describe("AgentSession retry recovery", () => {
 	const drop: MockResponse = { content: thinking, stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };
 	const bareDrop: MockResponse = { stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };
 	const steer: MockResponse = { content: thinking, stopReason: "error", errorMessage: CODEX_STEER_REJECTION };
+	const expired: MockResponse = { content: thinking, stopReason: "error", errorMessage: CODEX_WEBSOCKET_EXPIRED };
 	// The Codex provider classifies the in-band truncation frame as transient.
 	const truncation = (content?: MockResponse["content"]): MockResponse => ({
 		content,
@@ -488,6 +491,7 @@ describe("AgentSession retry recovery", () => {
 		["socket drop with no streamed content falls back immediately", sonnetToGpt, [bareDrop], 2, ["fallback"]],
 		["Codex steering rejection retries the same model", codex, [steer], 2, ["primary"]],
 		["Codex steering rejection with no same-model budget uses the chain", codex, [steer], 0, ["fallback"]],
+		["expired Codex websocket retries the same model", codex, [expired], 2, ["primary"]],
 		[
 			"Codex gateway truncation after reasoning retries the same model",
 			codex,

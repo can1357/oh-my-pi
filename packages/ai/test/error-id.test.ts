@@ -26,6 +26,15 @@ describe("error-id classification", () => {
 		expect(AIError.is(id, AIError.Flag.Class)).toBe(true);
 	});
 
+	it.each([undefined, 400])("retries an expired Responses WebSocket with status %p", errorStatus => {
+		const id = classifyMessage(
+			"Codex error event: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue. (code=websocket_connection_limit_reached)",
+			{ ...codex, errorStatus },
+		);
+		expectTransient(id, true);
+		expect(AIError.is(id, AIError.Flag.UsageLimit)).toBe(false);
+	});
+
 	it("classifies OpenAI stream_read_error as transient", () => {
 		const assistant = message({
 			api: "openai-responses",

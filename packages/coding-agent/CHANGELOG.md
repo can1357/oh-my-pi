@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- When a Codex WebSocket reaches its 60-minute limit during a tool call, the turn now resumes on a new connection instead of stopping with "Retry requires 1800000ms wait" ([#24707](https://github.com/can1357/oh-my-pi/issues/24707)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
