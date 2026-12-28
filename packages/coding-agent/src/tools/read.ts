@@ -78,7 +78,7 @@ import {
 	webpExclusionForModel,
 } from "../utils/image-input";
 import { askImageQuestion, resolveImageQuestionModel } from "../utils/image-question";
-import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "../utils/markit";
+import { CONVERTIBLE_EXTENSIONS, convertBufferWithMarkit, convertFileWithMarkit, isPdfHeader } from "../utils/markit";
 import { isSampleProfilePath, renderSampleProfile } from "../utils/sample-profile";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
 import {
@@ -162,6 +162,7 @@ import {
 	type PdfImageReadTarget,
 	type PdfPageReadOptions,
 	renderPdfPageScreenshot,
+	splitLocalPdfPageReadPath,
 	splitPdfImageReadPath,
 } from "./read-pdf";
 import { ternShowsMedia } from "./tern-media";
@@ -1598,6 +1599,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (urlTier !== "read") return urlTier;
 		readPath = splitImageQuestionTarget(readPath).path;
 		const target = splitPathAndSel(readPath);
+		// Only the `.pdf`-named form raises the tier synchronously; the extensionless
+		// form is verified against the file at dispatch time instead, so a
+		// non-PDF `name:pageN.png` never escalates approval or caches a grant.
 		return target.sel === undefined && splitPdfImageReadPath(readPath) ? "exec" : "read";
 	};
 	/**
@@ -3020,7 +3024,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				}
 			}
 
-			const pdfCandidate = literalSplit.sel === undefined ? splitPdfImageReadPath(readPath) : null;
+			const pdfCandidate =
+				literalSplit.sel === undefined
+					? (splitPdfImageReadPath(readPath) ?? (await splitLocalPdfPageReadPath(readPath, this.session.cwd)))
+					: null;
 			pdfImageRead =
 				pdfCandidate && (await probeLiteralPathExists(readPath, this.session.cwd)) === "missing"
 					? pdfCandidate
@@ -3234,6 +3241,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			imageHeader && !mimeType && !heifMimeType ? parseTranscodedImageMimeType(imageHeader) : null;
 		const resolvedDisplayPath = located?.url ?? formatPathRelativeToCwd(absolutePath, this.session.cwd);
 		const shouldConvertWithMarkit = CONVERTIBLE_EXTENSIONS.has(ext);
+		// `%PDF-`: a PDF stored without its extension (content-addressed blobs,
+		// pruned downloads, git objects) is still a document the converter
+		// handles. The fetch path reaches the same fallback for octet-stream
+		// bodies without a usable name. Raw reads stay byte-verbatim.
+		const pdfByMagic =
+			!shouldConvertWithMarkit && !isRawSelector(parsed) && imageHeader !== undefined && isPdfHeader(imageHeader);
+		// Only a buffered magic PDF can convert: above the snapshot cap the bytes
+		// are not in memory, and loading them would be an uncapped read, so such
+		// files keep the binary notice instead.
+		const shouldConvertPdfOrMarkit = shouldConvertWithMarkit || (pdfByMagic && wholeFileBytes !== undefined);
 		// Profiler reports (macOS `sample` call trees, V8 `.cpuprofile` JSON):
 		// a whole-file read gets a bottleneck summary (hot paths, top self
 		// time/samples) instead of the raw dump. Line selectors and `:raw` read the
@@ -3350,9 +3367,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				entityLabel: "notebook",
 				immutable,
 			});
-		} else if (shouldConvertWithMarkit) {
-			// Convert document via markit.
-			const result = await convertFileWithMarkit(absolutePath, signal);
+		} else if (shouldConvertPdfOrMarkit) {
+			// Convert document via markit. A magic-detected PDF has no extension the
+			// converter accepts, so its bytes go in as `.pdf` explicitly — like a PDF
+			// archive member — and the result stays immutable: its rows are the
+			// converted document view, not bytes of the file, so they must not seed
+			// edit anchors.
+			const pdfBytes = pdfByMagic ? wholeFileBytes : undefined;
+			const result =
+				pdfBytes === undefined
+					? await convertFileWithMarkit(absolutePath, signal)
+					: await convertBufferWithMarkit(pdfBytes, ".pdf", signal);
 			if (result.ok) {
 				const renderedContent = result.content;
 				// Route the converted markdown through the in-memory text builder
@@ -3368,12 +3393,30 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					sourcePath: absolutePath,
 					entityLabel: "document",
 					programmatic,
-					immutable,
+					// A magic-detected PDF's rows are the converted document view, not
+					// bytes of the file, so they must not seed edit anchors.
+					immutable: pdfByMagic ? true : immutable,
 				});
-			} else if (result.error) {
-				content = [{ type: "text", text: `[Cannot read ${ext} file: ${result.error || "conversion failed"}]` }];
 			} else {
-				content = [{ type: "text", text: `[Cannot read ${ext} file: conversion failed]` }];
+				// A text file that merely starts with the PDF marker also lands here
+				// once conversion rejects it. When its bytes decode as text (no NULs,
+				// valid UTF-8), read it as text instead of surfacing a PDF error; a
+				// binary PDF that fails conversion keeps the error below.
+				const misfireText =
+					pdfBytes !== undefined && !isProbablyBinaryHeader(pdfBytes.subarray(0, BINARY_SNIFF_BYTES))
+						? deriveBufferedFileText(pdfBytes).strippedText
+						: undefined;
+				if (misfireText !== undefined) {
+					return buildInMemorySelectorResult(this.session, misfireText, parsed, {
+						details: { resolvedPath: absolutePath },
+						sourcePath: absolutePath,
+						entityLabel: "file",
+						programmatic,
+						immutable,
+					});
+				}
+				const label = pdfByMagic ? ".pdf" : ext;
+				content = [{ type: "text", text: `[Cannot read ${label} file: ${result.error || "conversion failed"}]` }];
 			}
 		} else {
 			// `wholeFileBytes` was materialized once above for the image sniff;
@@ -3386,10 +3429,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// explicit escape hatch for reading bytes verbatim. This single guard
 			// covers both the multi-range and single-range disk paths below.
 			const looksBinary =
-				!isRawSelector(parsed) &&
-				(wholeFileBytes
-					? isProbablyBinaryHeader(wholeFileBytes.subarray(0, BINARY_SNIFF_BYTES))
-					: await isProbablyBinary(absolutePath));
+				pdfByMagic ||
+				(!isRawSelector(parsed) &&
+					(wholeFileBytes
+						? isProbablyBinaryHeader(wholeFileBytes.subarray(0, BINARY_SNIFF_BYTES))
+						: await isProbablyBinary(absolutePath)));
 			if (looksBinary) {
 				// A database without a `.db`/`.sqlite` name (`state.vscdb`, Chrome's `History`) lists its tables.
 				if (parsed.kind === "none" && (await isSqliteFile(absolutePath))) {
