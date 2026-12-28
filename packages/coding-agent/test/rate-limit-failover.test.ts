@@ -17,6 +17,8 @@ import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { invalidateCommandConfig } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -595,5 +597,50 @@ describe("a rate limit in a session that cannot go elsewhere", () => {
 		expect(fixture.requests[A]).toBe(6);
 		expect(fixture.requests[B] ?? 0).toBe(0);
 		expect(fixture.requests[C] ?? 0).toBe(0);
+	});
+});
+
+// The check that lets a request take a rate limit after one request runs on
+// every main-loop request, so it stays cheap: no context count for a model
+// with no fallback chain, and one count (the first usable candidate's) per
+// request with one.
+describe("the per-request fallback check", () => {
+	it.each<{ name: string; settings: Record<string, unknown>; fitChecks: number }>([
+		{ name: "no fallback chain", settings: {}, fitChecks: 0 },
+		{ name: "a fallback chain", settings: { "retry.fallbackChains": chainTo(PROVIDER) }, fitChecks: 1 },
+	])("counts the context $fitChecks times per request with $name", async ({ settings, fitChecks }) => {
+		mockSchedulerWaitWithClock();
+		const fixture = await createFixture({ settings });
+		fixture.refusing.delete(A);
+		// Context counts made inside each request's check, one entry per request.
+		const counted: number[] = [];
+		let checking = false;
+		const take = TurnRecovery.prototype.takeRateLimitAfterOneRequest;
+		vi.spyOn(TurnRecovery.prototype, "takeRateLimitAfterOneRequest").mockImplementation(function (
+			this: TurnRecovery,
+			model,
+		) {
+			counted.push(0);
+			checking = true;
+			try {
+				return take.call(this, model);
+			} finally {
+				checking = false;
+			}
+		});
+		const fits = SessionMaintenance.prototype.contextFitsModel;
+		vi.spyOn(SessionMaintenance.prototype, "contextFitsModel").mockImplementation(function (
+			this: SessionMaintenance,
+			...args
+		) {
+			if (checking) counted[counted.length - 1]++;
+			return fits.apply(this, args);
+		});
+
+		for (const text of ["first task", "second task", "third task"]) await promptThenIdle(fixture.session, text);
+
+		expect(fixture.served[A]).toBe(3);
+		expect(counted.length).toBeGreaterThanOrEqual(3);
+		expect(counted.every(count => count === fitChecks)).toBe(true);
 	});
 });
