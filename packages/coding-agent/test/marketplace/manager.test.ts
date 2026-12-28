@@ -160,6 +160,32 @@ describe("MarketplaceManager", () => {
 		const file = scope === "user" ? "installed_plugins.json" : path.join("project", "installed_plugins.json");
 		return (await readInstalledPluginsRegistry(path.join(root, file))).plugins[HELLO];
 	};
+	/** Both scopes' registries, runtime locks and links, and the plugin cache: what a refusal must leave alone. */
+	function marketplaceState() {
+		const readIfPresent = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined);
+		const scopeState = (dir: string) => {
+			const modules = path.join(dir, "node_modules");
+			return {
+				registry: readIfPresent(path.join(dir, "installed_plugins.json")),
+				lock: readIfPresent(path.join(dir, "omp-plugins.lock.json")),
+				links: fs.existsSync(modules)
+					? fs.readdirSync(modules).map(name => [name, fs.readlinkSync(path.join(modules, name))])
+					: [],
+			};
+		};
+		const cacheDir = path.join(root, "cache", "plugins");
+		return {
+			user: scopeState(root),
+			project: scopeState(path.join(root, "project")),
+			cache: fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).sort() : [],
+		};
+	}
+	/** The message `run` rejects with, or "ok". */
+	const outcome = (run: () => Promise<unknown>): Promise<string> =>
+		run().then(
+			() => "ok",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
 	const catalogPath = async () => (await manager.listMarketplaces())[0].catalogPath;
 	const setCatalogEntry = async (key: string, value: unknown) =>
 		editJson(await catalogPath(), catalog => setField((catalog.plugins as Json[])[0], key, value));
@@ -656,7 +682,11 @@ describe("MarketplaceManager", () => {
 		const link = path.join(root, "node_modules", "hello-plugin");
 		fs.rmSync(fs.realpathSync(link), { recursive: true });
 		expect(await pluginManagerAt(root).doctor({ fix: true })).toContainEqual(
-			expect.objectContaining({ name: "marketplace:hello-plugin:link", status: "error", fixed: false }),
+			expect.objectContaining({
+				name: "marketplace:cache:test-marketplace___hello-plugin___1.0.0",
+				status: "error",
+				fixed: false,
+			}),
 		);
 		expect(await lock()).toEqual(before);
 	});
@@ -721,6 +751,35 @@ describe("MarketplaceManager", () => {
 		expect((await Bun.file(path.join(link, "package.json")).json()).version).toBe("9.9.9");
 	});
 
+	it.skipIf(process.platform === "win32")("doctor reports an occupied link created during its repair", async () => {
+		await installHelloIn("user");
+		const modules = path.join(root, "node_modules");
+		const alias = path.join(modules, "hello-plugin");
+		const concurrent = path.join(root, "concurrent");
+		put(path.join(concurrent, "package.json"), { name: "hello-plugin", version: "9.9.9" });
+		fs.unlinkSync(alias);
+		const mkdir = fs.promises.mkdir;
+		const mkdirWithConcurrentLink: typeof mkdir = async (dir, options) => {
+			await mkdir(dir, options);
+			if (dir === modules && !fs.existsSync(alias)) await fsp.symlink(concurrent, alias, "dir");
+			return undefined;
+		};
+		const race = spyOn(fs.promises, "mkdir").mockImplementation(mkdirWithConcurrentLink);
+		try {
+			const checks = await pluginManagerAt(root).doctor({ fix: true });
+			expect((await Bun.file(path.join(alias, "package.json")).json()).version).toBe("9.9.9");
+			expect(checks).toContainEqual(
+				expect.objectContaining({
+					name: "marketplace:hello-plugin:link",
+					message: expect.stringContaining("EEXIST"),
+					fixed: false,
+				}),
+			);
+		} finally {
+			race.mockRestore();
+		}
+	});
+
 	it("keeps same-name local runtime links visible to PluginManager", async () => {
 		await installHelloIn("user");
 		const localPlugin = path.join(root, "local-dev-plugin");
@@ -778,14 +837,20 @@ describe("MarketplaceManager", () => {
 		expect((await pluginManager.doctor()).filter(check => /csharp|ruby/.test(check.name))).toEqual([]);
 	});
 
-	it("reinstall requires force, and force keeps the install path and enabled state", async () => {
+	it("reinstall requires force, and force replaces the copy and keeps the enabled state", async () => {
 		const [first] = await installHelloIn("user");
-		await expect(installHello()).rejects.toThrow(/already installed/);
+		const firstGeneration = fs.realpathSync(first.installPath);
+		const beforeRefusal = marketplaceState();
+		await expect(installHello()).rejects.toThrow();
+		expect(marketplaceState()).toEqual(beforeRefusal);
 		await manager.setPluginEnabled(HELLO, false);
 
 		const second = await installHello({ force: true });
 		expect(second.installPath).toBe(first.installPath);
-		expect(fs.existsSync(second.installPath)).toBe(true);
+		expect(fs.realpathSync(second.installPath)).not.toBe(firstGeneration);
+		expect(fs.existsSync(firstGeneration)).toBe(true);
+		expect((await registered("user"))?.[0]?.installPath).toBe(second.installPath);
+		expect(realLink("hello-plugin")).toBe(fs.realpathSync(second.installPath));
 		expect((await lock()).plugins["hello-plugin"].enabled).toBe(false);
 		expect(await installedIds()).toEqual([HELLO]);
 	});
@@ -804,18 +869,76 @@ describe("MarketplaceManager", () => {
 		await expect(validate({ force: true })).rejects.toThrow(/lspServers path escapes the plugin directory/);
 	});
 
+	/** Install a second plugin that holds the runtime name hello-plugin's source now declares. */
+	async function takeRuntimeName(): Promise<void> {
+		await manager.addMarketplace(
+			namedMarketplace(path.join(root, "other"), "other-market", "other", "taken-runtime"),
+		);
+		await manager.installPlugin("other", "other-market");
+		await editJson(helloFile("package.json"), json => setField(json, "name", "taken-runtime"));
+	}
+	function linkCheckout(): void {
+		const checkout = path.join(root, "checkout");
+		put(path.join(checkout, "package.json"), { name: "hello-plugin", version: "9.9.9" });
+		const link = path.join(root, "node_modules", "hello-plugin");
+		fs.unlinkSync(link);
+		fs.symlinkSync(checkout, link, "dir");
+	}
+
+	// Each row is the state after hello-plugin 1.0.0 is installed in user scope and its source moves to
+	// `version`; the last field is whether the real command succeeds there.
+	describe.each<[string, string, (() => Promise<void> | void) | undefined, boolean]>([
+		["nothing in the way", "2.0.0", undefined, true],
+		["a manifest version unsafe as a cache path", "2.0.0/1", undefined, false],
+		["a runtime name another installed plugin holds", "2.0.0", takeRuntimeName, false],
+		["an unsafe manifest version and a runtime name another plugin holds", "2.0.0/1", takeRuntimeName, false],
+		["a local checkout linked at the runtime path", "2.0.0", linkCheckout, true],
+	])("with %s, a dry run reports what the command does", (_state, version, arrange, succeeds) => {
+		async function arrangeState(): Promise<void> {
+			await installHelloIn("user");
+			await setPluginJsonVersion(version);
+			await arrange?.();
+		}
+
+		it("for a forced reinstall", async () => {
+			await arrangeState();
+			const preview = await outcome(() =>
+				manager.validateInstallPlugin("hello-plugin", "test-marketplace", { force: true }),
+			);
+			const real = await outcome(() => installHello({ force: true }));
+			expect({ preview, succeeds: real === "ok" }).toEqual({ preview: real, succeeds });
+		});
+
+		it("for an upgrade", async () => {
+			await arrangeState();
+			const preview = await outcome(() => manager.previewUpgradePlugin(HELLO, "user"));
+			const real = await outcome(() => manager.upgradePlugin(HELLO, "user"));
+			expect({ preview, succeeds: real === "ok" }).toEqual({ preview: real, succeeds });
+		});
+
+		it("for an upgrade of every plugin", async () => {
+			await arrangeState();
+			const preview = await manager.previewUpgradeAllPlugins();
+			const real = await manager.upgradeAllPlugins();
+			const upgraded = real.some(row => row.pluginId === HELLO);
+			expect({ preview, upgraded }).toEqual({ preview: real, upgraded: succeeds });
+		});
+	});
+
 	// ── Scopes ────────────────────────────────────────────────────────────
 
 	it("a plugin in both scopes needs an explicit scope; user-scope uninstall keeps the shared cache", async () => {
-		const [userEntry] = await installHelloIn("user", "project");
+		await installHelloIn("user", "project");
 		// Each mutating op refuses the ambiguous target before touching any state.
+		const beforeRefusals = marketplaceState();
 		for (const run of [
 			() => manager.uninstallPlugin(HELLO),
 			() => manager.uninstallPlugin(HELLO, undefined, { dryRun: true }),
 			() => manager.setPluginEnabled(HELLO, false),
 			() => manager.upgradePlugin(HELLO),
 		]) {
-			await expect(run()).rejects.toThrow(/both user and project scope/);
+			await expect(run()).rejects.toThrow();
+			expect(marketplaceState()).toEqual(beforeRefusals);
 		}
 		await manager.uninstallPlugin(HELLO, "user", { dryRun: true });
 
@@ -827,11 +950,22 @@ describe("MarketplaceManager", () => {
 
 		await manager.uninstallPlugin(HELLO, "user");
 		expect(await registered("user")).toBeUndefined();
-		expect((await registered("project"))?.[0].scope).toBe("project");
-		expect(fs.existsSync(userEntry.installPath)).toBe(true);
-		await expect(manager.uninstallPlugin(HELLO, "user", { dryRun: true })).rejects.toThrow(
-			/not installed in user scope/,
+		const project = (await registered("project"))?.[0];
+		if (!project) throw new Error("Project install disappeared after user uninstall");
+		expect(project.scope).toBe("project");
+		expect(fs.existsSync(project.installPath)).toBe(true);
+		expect(fs.realpathSync(path.join(root, "project", "node_modules", "hello-plugin"))).toBe(
+			fs.realpathSync(project.installPath),
 		);
+		// Uninstalling the user scope again refuses, as its dry run reports, and changes nothing.
+		const beforeRepeat = marketplaceState();
+		const dryRun = await outcome(() => manager.uninstallPlugin(HELLO, "user", { dryRun: true }));
+		const repeat = await outcome(() => manager.uninstallPlugin(HELLO, "user"));
+		expect({ dryRun, refused: repeat !== "ok", state: marketplaceState() }).toEqual({
+			dryRun: repeat,
+			refused: true,
+			state: beforeRepeat,
+		});
 	});
 
 	it("outside the project, project installs are refused and user-scope uninstall keeps the project's cache", async () => {
@@ -893,12 +1027,12 @@ describe("MarketplaceManager", () => {
 		await setPluginJsonVersion("2.0.0");
 		// A running session that reads the registry while the old directory goes must still find the plugin.
 		const registeredAtRemoval: string[][] = [];
-		const rm = fsp.rm;
-		spyOn(fsp, "rm").mockImplementation(async (target, options) => {
+		const unlink = fsp.unlink;
+		spyOn(fsp, "unlink").mockImplementation(async target => {
 			if (target === first.installPath) {
 				registeredAtRemoval.push(((await registered("project")) ?? []).map(entry => entry.version));
 			}
-			return rm(target, options);
+			return unlink(target);
 		});
 
 		const entry = await manager.upgradePlugin(HELLO);

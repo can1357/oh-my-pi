@@ -650,6 +650,7 @@ async function handleUninstall(
 		// unknown name would otherwise print a success line having removed nothing.
 		const npmPlugins = await manager.list();
 		if (!npmPlugins.some(p => p.name === name)) {
+			await mktMgr.finishPendingUninstall(rawName);
 			console.error(chalk.red(`${currentTheme().symbols.symbol("status.error")} ${rawName} is not installed`));
 			process.exit(1);
 		}

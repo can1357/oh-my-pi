@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed the unused marketplace cache helpers `cachePlugin`, `isCached`, `removeCachedPlugin`, and `cleanOrphanedCache` from `@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace`; install plugins through `MarketplaceManager` ([#23862](https://github.com/can1357/oh-my-pi/pull/23862) by [@sjawhar](https://github.com/sjawhar)).
+
 ### Added
 
 - Connect StepFun China and Step Plan accounts through `/login` or their respective API-key environment variables. The `stepfun` provider now supports Step 5, DeepSeek V4.1 Flash, and video input ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
@@ -35,6 +39,7 @@
 - Fixed a Linux startup hang caused by an `ldd` wrapper taking over terminal input during the update check ([#24605](https://github.com/can1357/oh-my-pi/issues/24605)).
 - An extension aside can once again start a turn in an idle session after you press Enter to interrupt the agent and send a queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597)).
 - Manual subagent effort changes can exceed `task.capEffortAtParent` and `task.maxEffort` and persist when a subagent is revived. Automatic and agent-initiated changes remain capped, using the child model’s effort aliases. Model selectors, `/effort`, and model mentions now apply and display the actual tier each alias maps to.
+- Marketplace plugins stay available on POSIX when a same-version reinstall is interrupted after the version path has been converted to a link. Repair keeps each replaced copy for 24 hours for running sessions that still import from it, and removes versions that an interrupted install or upgrade added to the cache before any registry or runtime link used them. The first conversion can briefly leave the path missing, and `omp plugin doctor --fix` can repair it. Windows junction replacement can also briefly leave the path missing ([#23862](https://github.com/can1357/oh-my-pi/pull/23862) by [@sjawhar](https://github.com/sjawhar)).
 - On Linux and macOS, the browser profiles omp keeps for each project and each `app` browser now hold at most about 100 MB of downloaded pages and 100 MB of compiled scripts; logins and site data are not touched. Windows keeps Chromium's own limits ([#24581](https://github.com/can1357/oh-my-pi/pull/24581) by [@will-bogusz](https://github.com/will-bogusz))
 - Spotlight now keeps the `== a.ts` or `==> a.log <==` line a command printed above each section when shortening `bash` output other than test logs, instead of leaving lines under the previous section's label ([#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz))
 - Returning to a long session within minutes of a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz))

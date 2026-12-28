@@ -31,6 +31,7 @@ import { YAML } from "bun";
 import { readDirEntries, readFile } from "../capability/fs";
 import type { ExtensionRootMode, LoadContext } from "../capability/types";
 import { getEnabledPlugins } from "../extensibility/plugins/loader";
+import { pluginPathIdentity } from "../extensibility/plugins/marketplace/cache";
 import { expandTilde } from "../tools/path-utils";
 import { listClaudePluginRoots } from "./helpers";
 
@@ -355,33 +356,24 @@ export async function listOmpExtensionRoots(ctx: LoadContext): Promise<OmpExtens
  * Filtering them here prevents `/status` from showing the same plugin under both
  * "Claude Code Marketplace" and "OMP Extension Packages".
  */
-async function realpathOrResolved(p: string): Promise<string> {
-	try {
-		return await fs.realpath(p);
-	} catch (err) {
-		if (isEnoent(err)) return path.resolve(p);
-		throw err;
-	}
-}
-
 async function listInstalledPluginRoots(ctx: LoadContext): Promise<InjectedRoot[]> {
 	try {
 		const [plugins, marketplaceRoots] = await Promise.all([
 			getEnabledPlugins(ctx.cwd, { home: ctx.home }),
 			listClaudePluginRoots(ctx.home, ctx.cwd),
 		]);
-		const marketplaceRealpaths = new Set(
-			await Promise.all(marketplaceRoots.roots.map(root => realpathOrResolved(root.path))),
+		const marketplacePaths = new Set(
+			await Promise.all(marketplaceRoots.roots.map(root => pluginPathIdentity(root.path, { home: ctx.home }))),
 		);
 		const installedRoots = await Promise.all(
 			plugins.map(async plugin => ({
 				path: plugin.path,
 				scope: plugin.scope,
-				realpath: await realpathOrResolved(plugin.path),
+				key: await pluginPathIdentity(plugin.path, { home: ctx.home }),
 			})),
 		);
 		return installedRoots
-			.filter(root => !marketplaceRealpaths.has(root.realpath))
+			.filter(root => !marketplacePaths.has(root.key))
 			.map(({ path: p, scope }) => ({ path: p, level: scope }));
 	} catch (err) {
 		logger.debug("listInstalledPluginRoots: enumeration failed", { error: String(err) });

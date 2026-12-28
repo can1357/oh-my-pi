@@ -6,7 +6,6 @@
  * Dependencies are also injected through CustomToolAPI so tools loaded from
  * user directories need no workspace module resolution.
  */
-import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import * as zod from "@oh-my-pi/omptype/zod";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
@@ -18,6 +17,7 @@ import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
 import type { HookUIContext } from "../../extensibility/hooks/types";
 import { getAllPluginToolPaths } from "../../extensibility/plugins/loader";
+import { pluginPathIdentity } from "../plugins/marketplace/cache";
 import { loadLegacyPiModule, shareLegacyPiModule } from "../plugins/legacy-pi-compat";
 import { getCodingAgentApi } from "../host-api";
 import * as typebox from "../legacy-typebox";
@@ -314,10 +314,13 @@ export async function discoverCustomToolPaths(
 	const seen = new Set<string>();
 
 	// Helper to add paths without duplicates
-	const addPath = (p: string, source?: { provider: string; providerName: string; level: "user" | "project" }) => {
-		const resolved = path.resolve(p);
-		if (!seen.has(resolved)) {
-			seen.add(resolved);
+	const addPath = async (
+		p: string,
+		source?: { provider: string; providerName: string; level: "user" | "project" },
+	) => {
+		const key = await pluginPathIdentity(p, { fallback: "lexical" });
+		if (!seen.has(key)) {
+			seen.add(key);
 			allPathsWithSources.push({ path: p, source });
 		}
 	};
@@ -334,7 +337,7 @@ export async function discoverCustomToolPaths(
 		...(options.extensionRoots ? { extensionRoots: options.extensionRoots } : {}),
 	});
 	for (const tool of discoveredTools.items) {
-		addPath(tool.path, {
+		await addPath(tool.path, {
 			provider: tool._source.provider,
 			providerName: tool._source.providerName,
 			level: tool.level,
@@ -344,13 +347,13 @@ export async function discoverCustomToolPaths(
 	// 2. Plugin tools: ~/.omp/plugins/node_modules/*/
 	if (ambient) {
 		for (const pluginPath of await getAllPluginToolPaths(cwd)) {
-			addPath(pluginPath, { provider: "plugin", providerName: "Plugin", level: "user" });
+			await addPath(pluginPath, { provider: "plugin", providerName: "Plugin", level: "user" });
 		}
 	}
 
 	// 3. Explicitly configured paths (can override/add)
 	for (const configPath of configuredPaths) {
-		addPath(resolvePath(configPath, cwd), { provider: "config", providerName: "Config", level: "project" });
+		await addPath(resolvePath(configPath, cwd), { provider: "config", providerName: "Config", level: "project" });
 	}
 
 	return allPathsWithSources;
