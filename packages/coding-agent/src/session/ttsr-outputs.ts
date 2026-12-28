@@ -308,8 +308,11 @@ export class TtsrToolInspector {
 			const inner = `${file}:${member}`;
 			if (member !== undefined && inner !== named) names.add(inner);
 			const opened = path.normalize(location).replaceAll("\\", "/");
-			if (!this.#normalizePathCandidates(named).includes(opened) && !this.#foundNames(file).includes(opened)) {
-				// The tool reads the name as another path than `#openedNames` (`%2F` in a `file://` URL).
+			// `file` only adds names to match by when the call names it otherwise.
+			const added = file !== named && this.#foundNames(file).includes(opened);
+			if (!added && !this.#normalizePathCandidates(named).includes(opened)) {
+				// The tool reads the name as another path than `#openedNames`: `%2F` in a `file://` URL, or a download's
+				// path, which is never expanded.
 				const below = path.relative(this.#cwd(), location);
 				names.add(below.startsWith("..") ? location : below);
 			}
