@@ -8,6 +8,10 @@
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
 - Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
 
+### Fixed
+
+- Nix builds now include the dependencies and WebAssembly module needed to build OMP in a sandbox ([#24848](https://github.com/can1357/oh-my-pi/pull/24848) by [@alexbunt](https://github.com/alexbunt)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
