@@ -2612,6 +2612,7 @@ describe("openai-codex streaming", () => {
 		functionCall({ id: `fc_${id}`, call_id: `call_${id}`, name: "todo", arguments: args });
 
 	it("surfaces a websocket idle-timeout error when status events never make semantic progress", async () => {
+		vi.useFakeTimers();
 		let interval: NodeJS.Timeout | undefined;
 		const ws = installScriptedWebSocket(socket => {
 			socket.sendJson(itemAdded(stalledCall("ws_stalled")));
@@ -2627,7 +2628,27 @@ describe("openai-codex streaming", () => {
 		});
 		using options = wsSession("ws-no-progress-session", { streamIdleTimeoutMs: 5 });
 		try {
-			const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
+			const stream = streamOpenAICodexResponses(
+				createCodexTestModel(CHATGPT_BACKEND),
+				createCodexTestContext(),
+				options,
+			);
+			let toolCallTaken = false;
+			let ended = false;
+			void (async () => {
+				for await (const event of stream) toolCallTaken ||= event.type === "toolcall_end";
+				ended = true;
+			})();
+			// The clock stands still until the tool call is in, so the idle limit bounds the status events alone.
+			while (!toolCallTaken && !ended) {
+				vi.advanceTimersByTime(0);
+				await scheduler.yield();
+			}
+			for (let ms = 0; ms < 20 && !ended; ms++) {
+				vi.advanceTimersByTime(1);
+				await scheduler.yield();
+			}
+			const result = await stream.result();
 			expect(ws.requests).toHaveLength(1);
 			expect(result.stopReason).toBe("error");
 			expect(result.errorMessage).toContain("idle timeout waiting for websocket");
