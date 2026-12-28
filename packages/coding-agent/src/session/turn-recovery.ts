@@ -55,6 +55,7 @@ import {
 	modelSupportsEffortCeiling,
 	resolveThinkingLevelForModel,
 } from "../thinking/levels";
+import { ASK_INPUT_CANCELLED, recoverAskHtml } from "../tools/ask";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
@@ -72,6 +73,7 @@ import {
 	parseComposerPrediction,
 	renderComposerPredictionPrompt,
 } from "./composer-prediction";
+import { INTERRUPTED_TOOL_ERROR, isInterruptedTurnAbort } from "./exit-diagnostics";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "./model-usage-journal";
 import {
 	classifyPreciseStop,
@@ -265,14 +267,25 @@ function abortedToolCallTail(messages: readonly AgentMessage[]): boolean {
 	const beforeTurn = messages[turnEnd - 2];
 	return beforeTurn?.role === "toolResult" && beforeTurn.isError === true && !isSkippedToolResult(beforeTurn);
 }
+
+type ToolReplay = true | { interruptedAskId: string };
+
 /**
- * Index of the first trailing failed tool result to strip for a tool replay,
+ * Omit `replayTools` or set it to `true` to replay any eligible fully failed batch.
+ * `{ interruptedAskId }` restricts replay to that lone Ask call interrupted by process exit.
+ * `false` skips replay and lets the model continue from the recorded results.
+ */
+export type RetryToolOptions = { replayTools?: false | ToolReplay };
+
+/**
+ * Index of the first entry to strip for a tool replay (including any intervening eval snapshot),
  * or undefined when the tail does not qualify.
  *
  * Qualifies when the transcript ends in a fully failed/aborted tool batch
  * whose anchor assistant turn completed with runnable arguments
  * (`toolUse`/`stop`) — optionally followed by an aborted boundary with no tool
- * calls of its own (a live Esc; a restored session has already dropped it).
+ * calls of its own. Ordinary retry accepts a live Esc. In interrupted Ask mode,
+ * a remaining abort boundary must indicate process exit (see {@link RetryToolOptions}).
  * Stripping from the returned index leaves that assistant as the transcript
  * tail, which `Agent.continue()` resumes by re-executing the calls. A
  * partially successful batch never qualifies: re-running a completed call
@@ -284,7 +297,7 @@ function abortedToolCallTail(messages: readonly AgentMessage[]): boolean {
  * does a tail carrying a delivery other than an eval snapshot: the strip
  * would erase it from history, while a fresh model call keeps it in context.
  */
-function toolReplayStart(messages: readonly AgentMessage[]): number | undefined {
+function toolReplayStart(messages: readonly AgentMessage[], mode: ToolReplay): number | undefined {
 	let end = conversationEnd(messages);
 	for (let i = end; i < messages.length; i++) {
 		if (!isEvalStateContext(messages[i])) return undefined;
@@ -298,12 +311,30 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 	let start = end;
 	while (start > 0 && messages[start - 1].role === "toolResult") start--;
 	if (start === end) return undefined;
-	const anchor = messages[start - 1];
+	let cut = start;
+	if (mode !== true) {
+		// A restored session may already have dropped the abort boundary.
+		if (tail?.role === "assistant" && !isInterruptedTurnAbort(tail)) return undefined;
+		const result = messages[start];
+		if (end - start !== 1 || result.role !== "toolResult" || result.toolName !== "ask") return undefined;
+		const [error] = result.content;
+		if (error?.type !== "text" || (error.text !== ASK_INPUT_CANCELLED && error.text !== INTERRUPTED_TOOL_ERROR)) {
+			return undefined;
+		}
+		// Startup can persist eval state before crash recovery supplies the missing Ask result.
+		while (cut > 0 && isEvalStateContext(messages[cut - 1])) cut--;
+	}
+	const anchor = messages[cut - 1];
 	if (anchor?.role !== "assistant") return undefined;
 	if (anchor.stopReason !== "toolUse" && anchor.stopReason !== "stop") return undefined;
 	const callIds = new Set<string>();
 	for (const block of anchor.content) {
-		if (block.type === "toolCall") callIds.add(block.id);
+		if (block.type !== "toolCall") continue;
+		if (mode !== true) {
+			if (callIds.size || block.name !== "ask" || block.id !== mode.interruptedAskId) return undefined;
+			if (!recoverAskHtml(block.arguments)) return undefined;
+		}
+		callIds.add(block.id);
 	}
 	if (end - start !== callIds.size) return undefined;
 	for (let i = start; i < end; i++) {
@@ -313,7 +344,7 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 		}
 		if (isSkippedToolResult(result)) return undefined;
 	}
-	return start;
+	return cut;
 }
 
 /** Result shape shared with automatic maintenance recovery. */
@@ -4362,21 +4393,26 @@ export class TurnRecovery {
 	 * the same tool calls directly rather than paying a model call to re-issue
 	 * them.
 	 *
-	 * `replayTools: false` never replays: the model answers from the failed results.
+	 * Restore can restrict the default replay to one interrupted Ask or disable
+	 * replay entirely (see {@link RetryToolOptions}).
 	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
-	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
+	async retry(prunedTerminalFailure?: AssistantMessage, options?: RetryToolOptions): Promise<boolean> {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
-		const replayTools = options?.replayTools !== false;
-		const messages = this.#host.agent.state.messages;
-		const activeTurnEnd = prunedTerminalFailure ? undefined : retryableAssistantTurnEnd(messages);
-		if (activeTurnEnd !== undefined) {
-			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
+		if (!prunedTerminalFailure) {
+			const messages = this.#host.agent.state.messages;
+			const activeTurnEnd = retryableAssistantTurnEnd(messages);
+			// When restore dropped the failed turn from active context, check the persisted transcript.
+			if (activeTurnEnd === undefined && retryableAssistantTurnEnd(this.#retryTranscript()) === undefined) {
+				return false;
+			}
+			const replayTools = options?.replayTools ?? true;
+			const replayStart = replayTools ? toolReplayStart(messages, replayTools) : undefined;
 			if (replayStart !== undefined) {
 				await this.#stripForToolReplay(messages, replayStart);
-			} else {
+			} else if (activeTurnEnd !== undefined) {
 				// Remove the failed/aborted assistant message plus its synthetic tool
 				// results (same as auto-retry does before re-attempting), keeping the
 				// trailing context deliveries the continuation is sent with.
@@ -4385,15 +4421,6 @@ export class TurnRecovery {
 					...messages.slice(conversationEnd(messages)),
 				]);
 			}
-		} else if (!prunedTerminalFailure) {
-			// A restored session already dropped the failed assistant turn (and its
-			// paired synthetic tool results) from provider context, so the persisted
-			// display transcript is the source of truth for a retryable failed tail.
-			if (retryableAssistantTurnEnd(this.#retryTranscript()) === undefined) return false;
-			// The boundary is already gone from active context; when the intact
-			// failed batch is still the tail, replay the tools directly.
-			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
-			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
 		}
 
 		// Reset retry budget for a fresh attempt

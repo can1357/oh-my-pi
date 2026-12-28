@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- `omp --restore` reopens a standalone Ask form interrupted by shutdown or a crash before asking the model to continue ([#24085](https://github.com/can1357/oh-my-pi/pull/24085) by [@brianzilla](https://github.com/brianzilla)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
