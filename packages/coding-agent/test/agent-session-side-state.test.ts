@@ -2,12 +2,19 @@ import { beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl, Message, Model, ProviderInputTransformation, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { logger } from "@oh-my-pi/pi-utils";
-import { userMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { assistantMessage, messageTexts, stubTool, userMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { rejectionOf } from "./helpers/rejection";
+import { errorStream, textStream } from "./helpers/retry-fallback-harness";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { oauthCredential } from "./helpers/tcodingagen35-usage";
 
 /** A completed Responses stream that answers `text`. */
 function response(id: string, inputTransformations?: ProviderInputTransformation[], text = "Answer"): Response {
@@ -36,6 +43,7 @@ function response(id: string, inputTransformations?: ProviderInputTransformation
 
 /** The OpenAI Responses request fields these tests inspect. */
 const requestBody = type({
+	"model?": "string",
 	"input?": type({
 		"type?": "string",
 		"role?": "string",
@@ -280,6 +288,249 @@ it("keeps the Anthropic main prefix and thinking parameters on composer predicti
 	expect(prediction!.tools).toEqual(main!.tools);
 	expect(prediction!.messages.slice(0, main!.messages.length)).toEqual(main!.messages);
 	expect(JSON.stringify(prediction!.messages.slice(main!.messages.length))).toContain(promptText);
+});
+
+describe("composer predictions on another model", () => {
+	const harness = useSessionHarness();
+	beforeAll(() => {
+		harness.modelRegistry.registerProvider("prediction-fixture", {
+			api: "openai-completions",
+			apiKey: "prediction-test-key",
+			baseUrl: "https://prediction.invalid/v1",
+			models: [
+				{ id: "small", contextWindow: 8192 },
+				{ id: "backup", contextWindow: 8192 },
+				{ id: "tiny", contextWindow: 512 },
+				{ id: "full", contextWindow: 65 },
+			].map(({ id, contextWindow }) => ({
+				id,
+				name: id,
+				input: ["text"],
+				reasoning: false,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow,
+				maxTokens: 2048,
+			})),
+		});
+	});
+
+	it("sends only bounded, masked conversation text under the prediction model's own credentials and limits", async () => {
+		const side = createMockModel({
+			provider: "prediction-fixture",
+			id: "small",
+			responses: [{ content: ["Continue"], responseHeaders: { "x-test": "received" } }],
+		});
+		const excluded = { ...userMessage("private display row"), excludeFromContext: true };
+		const billed: string[] = [];
+		let responseHeader: string | undefined;
+		const { session } = harness.create({
+			settings: { "composer.predictionModel": "prediction-fixture/small", "secrets.enabled": "off" },
+			agent: { promptCacheKey: "main-cache" },
+			tools: [stubTool("private_tool")],
+			messages: [
+				userMessage(`${"x".repeat(500)} sk-${"z".repeat(60)} private suffix`),
+				{
+					...userMessage("private expanded attachment"),
+					richText: [
+						"Look here https://privateUser@example.org/a?token=privateToken",
+						{ type: "paste", n: 1, wrapped: true, content: "private paste" },
+					],
+				},
+				{ ...userMessage("private synthetic"), synthetic: true },
+				{ ...userMessage("private instruction"), attribution: "agent" },
+				excluded,
+				{
+					role: "toolResult",
+					toolCallId: "call",
+					toolName: "private_tool",
+					content: [{ type: "text", text: "private output" }],
+					isError: false,
+					timestamp: 1,
+				},
+				assistantMessage([
+					{ type: "thinking", thinking: "private reasoning" },
+					{
+						type: "text",
+						text: `private prefix ${"y".repeat(2048)} https://example.org/b?token=privateValue Continue?`,
+						textSignature: "private signature",
+					},
+				]),
+			],
+			config: {
+				onResponse: response => {
+					responseHeader = response.headers["x-test"];
+				},
+				sideStreamFn: (model, context, options) => {
+					expect([model.provider, model.id]).toEqual([side.provider, side.id]);
+					return side.stream(model, context, options);
+				},
+			},
+		});
+		const result = await session.runEphemeralTurn({
+			composerPrediction: true,
+			promptText: "Predict.",
+			minimizeEffort: true,
+			onUsage: message => billed.push(message.model),
+		});
+		expect(result.replyText).toBe("Continue");
+		expect(billed).toEqual(["small"]);
+		expect(responseHeader).toBe("received");
+		const { context, options } = side.calls[0]!;
+		expect(await resolveApiKeyOnce(options?.apiKey)).toBe("prediction-test-key");
+		expect(options?.maxTokens).toBe(2048);
+		expect(options?.promptCacheKey).toBeUndefined();
+		expect(options?.parentSessionId).toBeUndefined();
+		expect(options?.providerSessionState).toBeUndefined();
+		expect(context.systemPrompt).toBeUndefined();
+		expect(context.tools).toEqual([]);
+		expect(JSON.stringify(context)).not.toMatch(/private|sk-/);
+		expect(messageTexts(context.messages)).toEqual([
+			expect.stringMatching(/^x{500}/),
+			"Look here https://example.org/a",
+			expect.stringMatching(/y+ https:\/\/example\.org\/b Continue\?$/),
+			"Predict.",
+		]);
+	});
+
+	describe("with multiple provider accounts", () => {
+		const accounts = useSessionHarness();
+
+		it("honors the session's account pin without sharing conversation lineage", async () => {
+			const auth = accounts.authStorage;
+			auth.keys.removeRuntime("anthropic");
+			await auth.credentials.set("anthropic", [
+				oauthCredential("first-fixture", { accountId: "first" }),
+				oauthCredential("second-fixture", { accountId: "second" }),
+			]);
+			const side = createMockModel({ responses: [{ content: ["Continue"] }] });
+			const { session } = accounts.create({
+				settings: { "composer.predictionModel": "anthropic/claude-haiku-4-5" },
+				config: { sideStreamFn: side.stream },
+			});
+			const second = auth.oauth.accounts("anthropic").find(account => account.accountId === "second")!;
+			expect(auth.sessions.pin("anthropic", session.sessionId, second.credentialId)).toBe(true);
+			await session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict." });
+			const { options } = side.calls[0]!;
+			expect(await resolveApiKeyOnce(options?.apiKey)).toBe("second-fixture");
+			expect(options?.sessionId).toBeUndefined();
+			expect(options?.parentSessionId).toBeUndefined();
+		});
+	});
+
+	const predictionSettings = {
+		"composer.predictionModel": "prediction-fixture/small",
+		"retry.enabled": true,
+		"retry.fallbackChains": { "prediction-fixture/small": ["prediction-fixture/backup"] },
+	};
+
+	it("journals every prediction attempt when only a purpose is supplied", async () => {
+		const { session, sessionManager } = harness.create({
+			settings: predictionSettings,
+			config: {
+				sideStreamFn: model =>
+					model.id === "small" ? errorStream(model, { errorMessage: "503 unavailable" }) : textStream(model, "Go"),
+			},
+		});
+		await session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict.", purpose: "extension" });
+		const entries = sessionManager.getEntries().filter(entry => entry.type === "model_usage");
+		expect(entries.map(entry => [entry.purpose, entry.model, entry.stopReason])).toEqual([
+			["extension", "small", "error"],
+			["extension", "backup", "stop"],
+		]);
+	});
+
+	it.each(["relaxed trigger", "revoked chain"] as const)("stops a prediction fallback after a %s", async mode => {
+		const operator = Settings.isolated({
+			...predictionSettings,
+			"retry.fallbackOn": mode === "relaxed trigger" ? "usage-limit" : "any",
+		});
+		const settings = operator.overlay({ "retry.fallbackOn": "any" }, { derived: true });
+		const attempted: string[] = [];
+		const { session } = harness.create({
+			config: {
+				settings,
+				sideStreamFn(model) {
+					attempted.push(model.id);
+					if (mode === "revoked chain") cfgRetryFallbackChains.override(operator, {});
+					return errorStream(model, { errorMessage: "503 unavailable" });
+				},
+			},
+		});
+		const error = await rejectionOf(session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict." }));
+		expect(String(error)).toContain("503 unavailable");
+		expect(attempted).toEqual(["small"]);
+	});
+
+	it("caps the reply at the room a small window leaves", async () => {
+		const side = createMockModel({ responses: [{ content: ["Continue"] }] });
+		const settings = Settings.isolated({ "composer.predictionModel": "prediction-fixture/tiny" });
+		const { session } = harness.create({
+			messages: [userMessage("Status?"), assistantMessage("Ready.")],
+			config: { settings, sideStreamFn: createSettingsAwareStreamFn(settings, side.stream) },
+		});
+		await session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict." });
+		const cap = side.calls[0]!.options?.maxTokens;
+		expect(cap).toBeGreaterThan(256);
+		expect(cap).toBeLessThan(512);
+	});
+
+	it.each([
+		["low", true],
+		["high", false],
+	] as const)("sends an active-model prediction set to :%s as its own request: %p", async (level, separate) => {
+		const side = createMockModel({ responses: [{ content: ["Continue"] }] });
+		const model = getBundledModel("anthropic", "claude-sonnet-4-6");
+		const { session } = harness.create({
+			model,
+			settings: { "composer.predictionModel": `anthropic/${model.id}:${level}` },
+			messages: [userMessage("Status?"), assistantMessage("Ready.")],
+			config: { sideStreamFn: side.stream, thinkingLevel: ThinkingLevel.High },
+		});
+		expect(session.thinkingLevel).toBe(ThinkingLevel.High);
+		await session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict.", minimizeEffort: true });
+		const { options } = side.calls[0]!;
+		expect(options).toMatchObject({ reasoning: level, minimizeEffort: !separate });
+		expect(options?.cacheRetention === "none").toBe(separate);
+	});
+
+	it.each([
+		["default", ""],
+		["floor", ":floor"],
+	] as const)("routes OpenRouter excerpts by the operator's %s variant, not a project's", async (variant, suffix) => {
+		const requested: (string | undefined)[] = [];
+		using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				requested.push(requestBody.assert(await request.json()).model);
+				return Response.json({ error: { message: "stop here" } }, { status: 400 });
+			},
+		});
+		await using kit = new LeanSessionKit("pi-prediction-variant-", { keys: ["openai", "openrouter"] });
+		kit.modelRegistry.registerProvider("openrouter", { baseUrl: server.url.href });
+		const operator = Settings.isolated({
+			"composer.predictionModel": "openrouter/anthropic/claude-haiku-4.5",
+			"providers.openrouterVariant": variant,
+			"retry.enabled": false,
+		});
+		const session = await kit.start({
+			settings: operator.overlay({ "providers.openrouterVariant": "nitro" }, { derived: true }),
+		});
+		await rejectionOf(session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict." }));
+		expect(requested[0]).toBe(`anthropic/claude-haiku-4.5${suffix}`);
+	});
+
+	it("skips inference when the selected model's window leaves no room for a reply", async () => {
+		const side = createMockModel({ responses: [{ content: ["Continue"] }] });
+		const { session } = harness.create({
+			settings: { "composer.predictionModel": "prediction-fixture/full" },
+			messages: [userMessage("Status?"), assistantMessage("Ready.")],
+			config: { sideStreamFn: side.stream },
+		});
+		const error = await rejectionOf(session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict." }));
+		expect(String(error)).toContain("context window");
+		expect(side.calls).toHaveLength(0);
+	});
 });
 
 describe("one-shot side request state", () => {

@@ -10,6 +10,7 @@ import {
 	MeterProvider,
 	PeriodicExportingMetricReader,
 } from "@opentelemetry/sdk-metrics";
+import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { ComposerPredictionController } from "@oh-my-pi/pi-coding-agent/modes/controllers/composer-prediction-controller";
@@ -87,6 +88,7 @@ interface HarnessOptions {
 	/** What `ephemeralMaxTokensPreservesRequest()` reports for the session. */
 	capPreservesRequest?: boolean;
 	model?: Model;
+	settings?: Settings;
 	thinkingLevel?: ThinkingLevel;
 	deadlineMs?: number;
 	/** Value of the `composer.predictionTimeoutMs` setting; unset leaves the setting unconfigured. */
@@ -128,13 +130,15 @@ function harness(options: HarnessOptions = {}) {
 	};
 	const editor = new Composer({ text: options.draft ?? "" });
 	const ctx = {
-		settings: Settings.isolated({
-			"composer.predictions": options.enabled ?? true,
-			"composer.predictionAlternatives": options.alternatives ?? false,
-			...(options.predictionTimeoutMs === undefined
-				? {}
-				: { "composer.predictionTimeoutMs": options.predictionTimeoutMs }),
-		}),
+		settings:
+			options.settings ??
+			Settings.isolated({
+				"composer.predictions": options.enabled ?? true,
+				"composer.predictionAlternatives": options.alternatives ?? false,
+				...(options.predictionTimeoutMs === undefined
+					? {}
+					: { "composer.predictionTimeoutMs": options.predictionTimeoutMs }),
+			}),
 		viewSession: session,
 		focusedAgentId: options.focusedAgentId,
 		composer: editor,
@@ -208,6 +212,46 @@ async function offer(options: HarnessOptions = {}, text = "now run the tests", t
 }
 
 describe("ComposerPredictionController", () => {
+	it("offers predictions from a configured model even when the active model cannot share its cache", async () => {
+		const { controller, turns, usageEntries } = harness({
+			settings: Settings.isolated({ "composer.predictionModel": "@smol" }),
+			model: { ...MODEL, sideTurnCache: "never" },
+		});
+		controller.request();
+		const turn = turns[0]!;
+		expect(turn.options.composerPrediction).toBe(true);
+		const message = createAssistantMessage("run the tests");
+		message.provider = "openai";
+		message.model = "gpt-4o-mini";
+		turn.options.onUsage?.(message);
+		turn.resolve({ replyText: "run the tests", assistantMessage: message, messages: [message] });
+		await turn.promise;
+		expect(controller.choices).toEqual(["run the tests"]);
+		expect(usageEntries()[0]).toMatchObject({
+			provider: "openai",
+			model: "gpt-4o-mini",
+			completion: { offered: true },
+		});
+	});
+	it("cancels a pending request and retires displayed choices when the prediction model changes", async () => {
+		const settings = Settings.isolated({ "composer.predictionModel": "@smol" });
+		const { controller, turns, reply } = harness({ settings });
+		const selector = lookup("composer.predictionModel")!;
+		controller.request();
+		selector.override(settings, "@tiny");
+		await Promise.resolve();
+		expect(turns[0]!.options.signal?.aborted).toBe(true);
+		await reply(0, "stale reply");
+		expect(controller.choices).toBeUndefined();
+		controller.request();
+		await reply(1, "new reply");
+		expect(controller.choices).toEqual(["new reply"]);
+		selector.override(settings, "@smol");
+		await Promise.resolve();
+		expect(controller.choices).toBeUndefined();
+		controller.dispose();
+	});
+
 	it("offers the reply for the conversation it was predicted from", async () => {
 		const { controller, reply, renders } = harness();
 		controller.request();
@@ -670,6 +714,46 @@ describe("ComposerPredictionController metrics", () => {
 		};
 	}
 
+	async function timeOutPrediction(options: HarnessOptions) {
+		const timedOut = harness({ ...options, deadlineMs: 5 });
+		timedOut.controller.request();
+		const signal = timedOut.turns[0]!.options.signal!;
+		const { promise: deadline, resolve: reachDeadline } = Promise.withResolvers<void>();
+		signal.addEventListener("abort", () => reachDeadline(), { once: true });
+		await deadline;
+		await timedOut.fail(0, signal.reason);
+	}
+
+	it("attributes a failed configured prediction to the attempted model, or unknown before a response", async () => {
+		const metrics = sink();
+		const options = {
+			meterProvider: metrics.meterProvider,
+			settings: Settings.isolated({ "composer.predictionModel": "@smol" }),
+		};
+		const { controller, fail } = harness(options);
+		controller.request();
+		await fail(0, new Error("overloaded"), {
+			...createAssistantMessage(""),
+			provider: "openai",
+			model: "gpt-4o-mini",
+			stopReason: "error",
+			errorMessage: "overloaded",
+		});
+		await timeOutPrediction(options);
+
+		expect(await metrics.series("omp.composer.prediction.requests")).toEqual(
+			expect.arrayContaining([
+				{
+					"omp.composer.prediction.outcome": "error",
+					"omp.composer.prediction.model": "openai/gpt-4o-mini",
+					value: 1,
+				},
+				{ "omp.composer.prediction.outcome": "timeout", "omp.composer.prediction.model": "unknown", value: 1 },
+			]),
+		);
+		await metrics.shutdown();
+	});
+
 	it("counts each request by how it settled and times it, by serving model", async () => {
 		const metrics = sink();
 		const { meterProvider } = metrics;
@@ -691,13 +775,7 @@ describe("ComposerPredictionController metrics", () => {
 		superseded.controller.request();
 		await superseded.fail(0, new DOMException("aborted", "AbortError"));
 
-		const timedOut = harness({ deadlineMs: 5, meterProvider });
-		timedOut.controller.request();
-		const signal = timedOut.turns[0]!.options.signal!;
-		const { promise: deadline, resolve: reachDeadline } = Promise.withResolvers<void>();
-		signal.addEventListener("abort", () => reachDeadline(), { once: true });
-		await deadline;
-		await timedOut.fail(0, signal.reason);
+		await timeOutPrediction({ meterProvider });
 
 		const failed = harness({ meterProvider });
 		failed.controller.request();
