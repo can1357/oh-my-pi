@@ -49,7 +49,11 @@ impl GitRepo {
 		if self.is_reftable() {
 			// Pin the `a/`/`b/` headers callers parse against `diff.noprefix` and
 			// friends.
+			// `--no-optional-locks` does not keep `git diff` from rewriting the
+			// index.
 			let mut args = vec![
+				"-c".to_owned(),
+				"diff.autoRefreshIndex=false".to_owned(),
 				"diff".to_owned(),
 				"--no-ext-diff".to_owned(),
 				"--no-textconv".to_owned(),
@@ -57,6 +61,13 @@ impl GitRepo {
 				"--src-prefix=a/".to_owned(),
 				"--dst-prefix=b/".to_owned(),
 			];
+			// Without the refresh, a file that was only touched can be the source
+			// of a copy, which `apply_patch` would treat as a rename.
+			if self.config_get("diff.renames")?.is_some_and(|value| {
+				value.eq_ignore_ascii_case("copies") || value.eq_ignore_ascii_case("copy")
+			}) {
+				args.push("--find-renames".to_owned());
+			}
 			if options.binary {
 				args.push("--binary".to_owned());
 			}
