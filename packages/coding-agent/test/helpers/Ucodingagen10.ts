@@ -80,7 +80,6 @@ export function childSessionDefaults(tools = ["read", "yield"]) {
 		...createSessionDefaults(),
 		state: { messages: [] },
 		agent: { state: { systemPrompt: ["test"] } },
-		sessionManager: { appendSessionInit: () => {} },
 		getActiveToolNames: () => tools,
 		getEnabledToolNames: () => tools,
 	};

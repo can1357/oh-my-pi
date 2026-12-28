@@ -9,6 +9,12 @@
 - Terminals that support OSC 7501 program status, such as Rex, now show what the agent is working on, what a paused run is waiting for, and each running background job or agent separately. When the terminal confirms support, the window title drops its redundant run-state separator and spinner ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
 - In Spotlight experiment sessions, `web_search` now surfaces the most relevant passages from long snippets without making results longer ([#23424](https://github.com/can1357/oh-my-pi/pull/23424) by [@will-bogusz](https://github.com/will-bogusz)).
 - `omp usage`, `/usage`, and the status line now show purchased Codex credits separately from saved resets and indicate when credits are paying for requests or a cap blocks credit use ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
+- `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
+- Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
+- The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Added opt-in periodic stall assessments for the main agent, with todo changes, transcript-backed agent histories and active time that remain available after parked sessions are released, preserved transcript ownership when killed agents are revived, background job completions, non-owning service completion observations, and configurable idle waking (`stallReminders`, default interval: 60 minutes) ([#15078](https://github.com/can1357/oh-my-pi/pull/15078) by [@pedropaulovc](https://github.com/pedropaulovc)).
 
 ### Changed
 

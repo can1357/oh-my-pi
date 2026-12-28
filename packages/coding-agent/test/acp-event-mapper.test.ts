@@ -138,6 +138,7 @@ class ReplayTestSession {
 	setMcpServerInstructionsSource = () => {};
 	setHostMcpManager = () => {};
 	registerSessionChangeCallback = () => () => {};
+	holdStallReminderDelivery = (): Disposable => ({ [Symbol.dispose]() {} });
 	subscribe = () => () => {};
 	refreshMCPTools = async () => {};
 }
