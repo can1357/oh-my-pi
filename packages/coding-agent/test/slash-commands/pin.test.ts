@@ -26,6 +26,7 @@ const harness = (activeSessionId: string, sessionDir = tempDir) => {
 		getCwd: () => tempDir,
 		getSessionDir: () => sessionDir,
 		getSessionId: () => activeSessionId,
+		getLookupStorage: () => new FileSessionStorage(),
 	};
 	return tuiSlash({ session: { sessionManager }, sessionManager, applySessionPin: vi.fn() });
 };

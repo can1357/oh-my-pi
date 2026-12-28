@@ -622,7 +622,7 @@ describe("RPC session settlement over RpcClient", () => {
 	test("waitForSettled waits out a switch_session that rolls back a rejected cwd and settles once the restored follow-up is removed", async () => {
 		const otherProject = path.join(directory, "other-project");
 		await fs.mkdir(otherProject, { recursive: true });
-		const target = SessionManager.create(otherProject, path.join(directory, "other-sessions"));
+		const target = SessionManager.create(await fs.realpath(directory), path.join(directory, "other-sessions"));
 		target.appendMessage({ role: "user", content: "target", timestamp: 1 });
 		await target.ensureOnDisk();
 		await target.flush();
@@ -638,6 +638,7 @@ describe("RPC session settlement over RpcClient", () => {
 				PI_NO_TITLE: "1",
 				SETTLE_HOLD_PERSIST: "1",
 				SETTLE_HOLD_SLOW_LOAD_MS: "300",
+				SETTLE_HOLD_LOAD_CWD: otherProject,
 			},
 		});
 		await client.start();
