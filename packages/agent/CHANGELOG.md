@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Cancelling a compaction no longer starts a split-turn or short summary request after the cancellation ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat))
+- Fixed an issue where cancelling conversation compaction could still trigger a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.15] - 2026-12-27
 

@@ -125,6 +125,7 @@ import { servedModelFromOpenRouterReasoning } from "./anthropic-signature";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
 import { applyCopilotUsageFrame, markMissingCopilotUsageFrame } from "./github-copilot-billing";
 import { getNativeFinishReasonError } from "./native-finish-reason";
+import { withArgumentGrammar } from "./grammar";
 import { recordStencilServedTier, stripStencilBodySpeed } from "./stencil-speed";
 import {
 	applyChatCompletionsReasoningParams,
@@ -3539,8 +3540,11 @@ function convertTools(
 					: "none"
 				: "mixed";
 
+	// The retry after a refused tool schema overrides strict mode with "none"; grammars go with it.
+	const sendsGrammars = compat.supportsArgumentGrammars && toolStrictModeOverride !== "none";
 	const wireTools: ChatCompletionTool[] = [];
 	let anyStrictEmitted = false;
+	let anyGrammarEmitted = false;
 	for (const { tool, baseParameters, parameters, strict } of adaptedTools) {
 		const includeStrict = toolStrictMode === "all_strict" || (toolStrictMode === "mixed" && strict);
 		// `strict: false` is semantically distinct from omitted `strict` on some
@@ -3561,12 +3565,17 @@ function convertTools(
 			continue;
 		}
 		if (includeStrict) anyStrictEmitted = true;
+		const constrainedParameters =
+			sendsGrammars && tool.customFormat
+				? withArgumentGrammar(emittedParameters, tool.customFormat)
+				: emittedParameters;
+		if (constrainedParameters !== emittedParameters) anyGrammarEmitted = true;
 		wireTools.push({
 			type: "function",
 			function: {
 				name: tool.name,
 				description: tool.description || "",
-				parameters: emittedParameters,
+				parameters: constrainedParameters,
 				// Only include strict if provider supports it. Some reject unknown fields.
 				...(includeStrict ? { strict: true } : includeExplicitFalse ? { strict: false } : {}),
 			},
@@ -3576,7 +3585,7 @@ function convertTools(
 	return {
 		tools: wireTools,
 		toolStrictMode,
-		strictToolsApplied: wireTools.length > 0 && anyStrictEmitted,
+		strictToolsApplied: anyStrictEmitted || anyGrammarEmitted,
 	};
 }
 

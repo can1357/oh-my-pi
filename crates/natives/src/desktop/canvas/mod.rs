@@ -19,8 +19,8 @@ use image::RgbaImage;
 pub(in crate::desktop) use live::{Frame, Snapshot, Stage, frame_interval};
 use napi::{JsString, Result, bindgen_prelude::Uint8Array};
 use napi_derive::napi;
-use resvg::tiny_skia::{Pixmap, Transform};
 use serde::Deserialize;
+use tiny_skia::{Pixmap, Transform};
 
 use super::{
 	CoreResult, DesktopError, DesktopSession, Request, Response, Target, Worker, encode_png,
@@ -249,7 +249,7 @@ impl Scene {
 			let (dx, dy) = (m.dx - x.floor(), m.dy - y.floor());
 			if m.ink.area(dx, dy, (1, 1)) != 0 {
 				m.ink
-					.paint(&mut pixel, Transform::from_translate(dx, dy), Look::FULL);
+					.paint(&mut pixel, Transform::from_translate(dx, dy), Look::FULL)?;
 				if pixel.data()[3] != 0 {
 					return Ok(Some(m.id));
 				}
@@ -335,7 +335,7 @@ impl Scene {
 			Pixmap::new(w, h).ok_or_else(|| invalid("cannot allocate transparent overlay"))?;
 		for (ink, x, y) in inks {
 			if ink.area(x, y, self.size) > 0 {
-				ink.paint(&mut pixmap, Transform::from_translate(x, y), Look::FULL);
+				ink.paint(&mut pixmap, Transform::from_translate(x, y), Look::FULL)?;
 			}
 		}
 		// tiny-skia blends in premultiplied RGBA. The display adapter and PNG
