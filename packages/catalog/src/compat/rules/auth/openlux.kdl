@@ -1,0 +1,12 @@
+auth "openlux" {
+	name "OpenLux"
+	login "api-key" {
+		auth-url "https://www.openlux.ai/?channel=c_kqagbctz&utm_source=omp"
+		instructions "Sign in to OpenLux and create an API key in the console"
+		prompt "Paste your OpenLux API key" placeholder="sk-..."
+		normalize "strip-bearer"
+		// `/v1/models` is keyed: a missing or unknown key gets 401 (verified
+		// 2026-12-28), so validation spends no tokens.
+		validate "models-endpoint" label="OpenLux" url="https://api.openlux.ai/v1/models"
+	}
+}

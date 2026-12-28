@@ -1,0 +1,25 @@
+// Provider-wire compat for "openlux": OpenLux (openlux.ai) is an
+// OpenAI-compatible gateway at https://api.openlux.ai/v1 that resells
+// Anthropic, OpenAI, Google, xAI, DeepSeek, Kimi, GLM, MiniMax, Qwen and other
+// chat models behind one key.
+// `/v1/models` is keyed and lists the models the key's account group may call,
+// together with image, audio and video rows that need other endpoints; each
+// row carries `supported_endpoint_types` and `model_type` but no prices or
+// limits. Discovery keeps the chat rows served on Chat Completions (see
+// `openluxModelManagerOptions`).
+
+provider "openlux" {
+	// Placeholder: `/v1/models` marks no default, so this only ranks the id
+	// when the key's group can call it.
+	default-model "claude-sonnet-5"
+	env "OPENLUX_API_KEY"
+	base-url "https://api.openlux.ai/v1"
+	// The keyed roster is the whole callable catalog, so nothing is bundled
+	// and a successful fetch is authoritative.
+	dynamic-models-authoritative #true
+	// Same-id rows on other gateways carry their own limits and prices.
+	// Discovery resolves first-party vendor ids against the vendor's own
+	// bundled row instead.
+	skip-cross-provider-reference-fills #true
+	discovery label="OpenLux"
+}
