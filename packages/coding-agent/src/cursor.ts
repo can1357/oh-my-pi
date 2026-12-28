@@ -135,7 +135,7 @@ interface CursorExecBridgeOptions {
 	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
 	/** The session's tool guard (`tools.guard`): its refusal of a call approval allowed, or undefined to run it. */
 	runToolGuard?: (
-		call: Pick<ToolGuardCall, "toolCallId" | "tool" | "args" | "tier" | "earlier">,
+		call: Pick<ToolGuardCall, "toolCallId" | "tool" | "args" | "tier" | "earlierInMessage">,
 		signal?: AbortSignal,
 	) => Promise<string | undefined>;
 	emitEvent?: (event: AgentEvent) => void;
