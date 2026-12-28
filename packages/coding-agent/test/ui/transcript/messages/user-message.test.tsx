@@ -218,6 +218,8 @@ test("sent model chips keep their fallback text and distinguish identically name
 			{ type: "model", selector: "stencil/anthropic/claude-opus-5-6", name: "Opus", agent: "m2" },
 			" ",
 			{ type: "model", selector: "stencil/custom", name: "Opus", agent: "m3" },
+			" ",
+			{ type: "model", selector: "openrouter/moonshotai/kimi-k3", name: "Kimi", agent: "m4" },
 		],
 	};
 	const surface = createSurface(() => ({ main: <UserMessage model={model} /> }));
@@ -228,8 +230,13 @@ test("sent model chips keep their fallback text and distinguish identically name
 			.find(node => node.kind === "md")!;
 		const { text, marks } = md.props() as TspMarkdownProps;
 		const glyph = currentTheme().symbols.symbol("mention.model");
-		expect(text).toBe(`${glyph} Astra ${glyph} Opus ${glyph} Opus`);
-		expect(marks?.map(mark => mark.leadingIcon)).toEqual(["provider:openai", "provider:anthropic", undefined]);
+		expect(text).toBe(`${glyph} Astra ${glyph} Opus ${glyph} Opus ${glyph} Kimi`);
+		expect(marks?.map(mark => mark.leadingIcon)).toEqual([
+			"provider:openai",
+			"provider:anthropic",
+			undefined,
+			"provider:moonshot",
+		]);
 		for (const mark of marks!) expect(text!.slice(mark.from, mark.to)).toBe(mark.t);
 	} finally {
 		surface.dispose();

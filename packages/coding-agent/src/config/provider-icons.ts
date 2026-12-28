@@ -163,11 +163,24 @@ export function ternLogo(provider: string): string | undefined {
 	return TERN_LOGOS.includes(id) ? `provider:${id}` : undefined;
 }
 
+/** Catalog classes whose Tern artwork uses a different provider id. */
+const MODEL_LOGOS: Readonly<Record<string, string>> = {
+	amazon: "amazon-bedrock",
+	baidu: "qianfan",
+	gemma: "google",
+	glm: "zai",
+	"gpt-oss": "openai",
+	kimi: "moonshot",
+	mimo: "xiaomi",
+	qwen: "qwen-portal",
+};
+
 /** A mention identifies the model's lineage, not its host (e.g. Gemini via Stencil). */
 export function modelMentionLogo(selector: string): string | undefined {
 	const model = parseModelString(splitSpeedSuffix(selector).base, MAX_THINKING_SUFFIX_OPTIONS);
 	if (!model) return undefined;
-	return ternLogo(classifyModel(model.provider, model.id, { lenient: true }).class);
+	const lineage = classifyModel(model.provider, model.id, { lenient: true }).class;
+	return ternLogo(MODEL_LOGOS[lineage] ?? lineage);
 }
 
 /** The parts of a picker mark a configured icon supplies. */
