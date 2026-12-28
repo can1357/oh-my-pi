@@ -1,9 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
-import { isUnresolvedBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { isFsError, isRecord, logger } from "@oh-my-pi/pi-utils";
-import { flattenRichText, type RichText } from "@oh-my-pi/pi-wire";
+import type { RichText } from "@oh-my-pi/pi-wire";
 import { type LocalProtocolOptions, resolveLocalUrlToPath } from "../internal-urls/local-protocol";
 import { imageAttachmentSource, tagImageAttachmentSource } from "../utils/image-source";
 import {
@@ -12,6 +11,7 @@ import {
 	readMessageRichText,
 	VIDEO_ATTACHMENT_TYPE,
 } from "./queued-messages";
+import { checkRewindAudio } from "./rewind-audio";
 import type { SessionManager } from "./session-manager";
 import {
 	imageContent,
@@ -26,38 +26,6 @@ export interface RewoundUserTurn {
 	text: string;
 	richText: RichText | undefined;
 	images: ImageContent[];
-}
-
-// Older rewinds could keep the chips but drop their bytes, then assign slot 1 to a new
-// recording. Detect that before moving the branch. A chip link is not a file to reopen.
-function checkRewindAudio(message: UserMessage): void {
-	if (!message.richText) return;
-	const recordings =
-		typeof message.content === "string" ? [] : message.content.filter(block => block.type === "audio");
-	const links = new Map<number, string>();
-	function visit(rich: RichText): void {
-		for (const part of flattenRichText(rich)) {
-			if (typeof part === "string") continue;
-			if (part.type === "paste") visit(part.content);
-			if (part.type !== "audio") continue;
-			const { n, link } = part;
-			const recording = recordings[n - 1];
-			if (!recording?.data || isUnresolvedBlobRef(recording.data)) {
-				throw new Error(
-					`Cannot rewind: the recording for audio #${n} is missing. Reattach the original in a new prompt.`,
-				);
-			}
-			// Several references to one recording are valid; different sources for one slot aren't.
-			if (!link) continue;
-			if (links.has(n) && links.get(n) !== link) {
-				throw new Error(
-					`Cannot rewind: audio #${n} refers to different recordings. Reattach the originals in a new prompt.`,
-				);
-			}
-			links.set(n, link);
-		}
-	}
-	visit(message.richText);
 }
 
 /**

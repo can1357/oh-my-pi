@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { createRoot, type JSXNode, type KeyEvent, type UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleKey, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { initTheme } from "../src/ui/theme/service";
@@ -47,17 +48,23 @@ interface TreeSummaryHarness {
 	/** Press `key` on the shown tree picker (from its `picker` node up, as the terminal routes it). */
 	press(key: KeyEvent): void;
 	showHookSelector: Mock<ShowHookSelector>;
+	/** The first error shown. */
+	error: Promise<string>;
 }
 
-function createHarness(summaryChoice: string): TreeSummaryHarness {
+function createHarness(
+	summaryChoice: string,
+	message: UserMessage = { role: "user", content: "Root prompt", timestamp: 1 },
+): TreeSummaryHarness {
 	const navigation = Promise.withResolvers<void>();
+	const error = Promise.withResolvers<string>();
 	const root: SessionTreeNode = {
 		entry: {
 			type: "message",
 			id: "root",
 			parentId: null,
 			timestamp: "2026-01-01T00:00:00Z",
-			message: { role: "user", content: "Root prompt", timestamp: 1 },
+			message,
 		},
 		children: [],
 	};
@@ -91,7 +98,7 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 		},
 		statusLine: { refresh: vi.fn() },
 		showStatus: vi.fn(),
-		showError: vi.fn(),
+		showError: error.resolve,
 		showHookSelector,
 		keybindings: { keysFor: () => ["escape"], matches: () => false },
 		showHookEditor: vi.fn(),
@@ -117,6 +124,7 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 			bubbleKey(pathTo([view], picker), key);
 		},
 		showHookSelector,
+		error: error.promise,
 	};
 }
 
@@ -157,5 +165,21 @@ describe("SelectorController tree branch summaries", () => {
 			allowAskReopen: true,
 			requireIdle: true,
 		});
+	});
+
+	it("refuses a prompt with a missing recording before asking about a summary", async () => {
+		cfgBranchSummaryEnabled.set(Settings.instance, true);
+		const harness = createHarness("Summarize", {
+			role: "user",
+			richText: ["Root prompt ", { type: "audio", n: 1 }],
+			content: "Root prompt ",
+			timestamp: 1,
+		});
+		await harness.controller.showTreeSelector();
+		harness.press(ENTER);
+		const shown = await Promise.race([harness.error, harness.navigation]);
+		expect(harness.showHookSelector).not.toHaveBeenCalled();
+		expect(shown).toEqual(expect.stringContaining("audio #1"));
+		expect(harness.navigateTree).not.toHaveBeenCalled();
 	});
 });
