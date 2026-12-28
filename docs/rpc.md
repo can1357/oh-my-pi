@@ -131,19 +131,21 @@ Important edge behavior from runtime:
 
 ### Prompting
 
-- `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp" }`
-- `{ id?, type: "steer", message: string, images?: ImageContent[] }`
-- `{ id?, type: "follow_up", message: string, images?: ImageContent[] }`
+- `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp", typedRequest?: string }`
+- `{ id?, type: "steer", message: string, images?: ImageContent[], typedRequest?: string }`
+- `{ id?, type: "follow_up", message: string, images?: ImageContent[], typedRequest?: string }`
 - `{ id?, type: "remove_queued_message", message: string, queue: "steering" | "followUp" }`
 - `{ id?, type: "promote_queued_message", message: string }`
 - `{ id?, type: "abort" }`
-- `{ id?, type: "abort_and_prompt", message: string, images?: ImageContent[] }`
+- `{ id?, type: "abort_and_prompt", message: string, images?: ImageContent[], typedRequest?: string }`
 - `{ id?, type: "abort_and_restore_queue" }`
 - `{ id?, type: "abort_and_deliver_queue" }`
 - `{ id?, type: "resume" }`
 - `{ id?, type: "new_session", parentSession?: string, sessionId?: string }` — `sessionId` names the new session in place of a minted ID: a lowercase UUID that no saved or running session carries, else the request fails and the current session stays. Launch with `--session-id <uuid>` to name the first session.
 - `{ id?, type: "clear_context" }` — clears the conversation in place like the TUI's `/clear`: session ID, title, model, settings and transcript file are kept, a reset boundary is appended, and extensions receive `session_clear`. On success, earlier queued input does not run in the cleared conversation and outstanding prompts settle. Returns `{ droppedCount }`; fails with `session_busy` while a response streams or a foreground bash/eval runs.
 - `{ id?, type: "open_session", sessionDir?: string, sessionId?: string, provider?: string, modelId?: string }`
+
+`typedRequest` names the words of `message` your user typed. Send it when the message also holds text your client added, such as a file or a selection; send `""` when the user typed none of it. Without it the whole message counts as typed. The [tool guard](./approval-mode.md#what-counts-as-asking) takes only these words as the user's request.
 
 ### Protocol
 

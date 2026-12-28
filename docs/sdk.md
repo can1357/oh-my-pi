@@ -272,11 +272,18 @@ Behavior:
 
 Related APIs:
 
-- `sendUserMessage(content, { deliverAs?, attribution? })`
-- `steer(text, images?, { attribution? })`
-- `followUp(text, images?, { synthetic?, attribution? })`
+- `sendUserMessage(content, { deliverAs?, attribution?, typedRequest? })`
+- `steer(text, images?, { attribution?, typedRequest? })`
+- `followUp(text, images?, { synthetic?, attribution?, typedRequest? })`
 - `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn? })`
 - `abort()`
+
+`typedRequest` says what of the text your user typed: `true` for all of it, a string for only those words, `""` for none. The [tool guard](./approval-mode.md#what-counts-as-asking) takes nothing else as the user's request, so without it a risky call the user asked for can be refused. Do not set it for text from a file, a web page or another program.
+
+```ts
+await session.prompt(input, { typedRequest: true });
+await session.prompt(`${fileText}\n\n${input}`, { typedRequest: input });
+```
 
 `deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead (in plan mode the custom message is folded into context without a turn).
 
