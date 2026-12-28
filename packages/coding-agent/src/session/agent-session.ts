@@ -1811,6 +1811,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
 	#sentImages: SentImages | undefined;
+	/** Advances each time the queued saves are landed right before a transition or compaction rebuilds or replaces the
+	 *  live transcript. Distinct from #promptGeneration, which abort() also advances: an aborted turn keeps its
+	 *  transcript, so its queued saves land. */
+	#messageEndPersistenceGeneration = 0;
 	/** {@link #branchMessagesByKey}'s index of `branch` up to `scanned`, valid for one body revision. */
 	#branchMessageIndex:
 		| {
@@ -3970,6 +3974,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
 			buildDisplaySessionContext: model => this.buildDisplaySessionContext(model),
 			replaceMessagesFromSessionContext: messages => this.replaceMessagesFromSessionContext(messages),
+			landQueuedMessageSaves: () => this.#landQueuedMessageSaves(),
 			// The rewritten history carries no snapshot yet, so always build one.
 			evalStateContextMessage: () => this.#buildEvalStateContextMessage([]),
 			convertToLlmForSideRequest: (messages, reader, options) =>
@@ -5707,7 +5712,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * can still be awaiting extension/subscriber/maintenance work — and thus its
 	 * `sessionManager`/`agent.state` append — after `agent.waitForIdle()`
 	 * resolves. Dispose drains this set so the late append lands *before* the
-	 * memory release, never after it.
+	 * memory release, never after it. It also holds the refusal report writes
+	 * that message saves start.
 	 */
 	#inFlightEventHandlers = new Set<Promise<void>>();
 
@@ -5727,13 +5733,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
 		const processing = this.#dispatchAgentEvent(event);
-		this.#inFlightEventHandlers.add(processing);
-		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => {});
+		this.#trackEventWork(processing);
 		return processing;
 	};
 
+	/** Make `waitForIdle()` and dispose's bounded drain wait for `work`. */
+	#trackEventWork(work: Promise<void>): void {
+		this.#inFlightEventHandlers.add(work);
+		void work.finally(() => this.#inFlightEventHandlers.delete(work)).catch(() => {});
+	}
+
 	/**
-	 * Await only message persistence already in flight at call time.
+	 * Await every message save queued at call time. Custom and hook records have
+	 * no persistence key, so only the queue's tail covers them, not the keyed map.
 	 *
 	 * Focus attach uses this after subscribing to the target so a tool result
 	 * emitted during the focus blackout is present in the transcript rebuild.
@@ -5741,7 +5753,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * provider-backed compaction and must not block switching sessions.
 	 */
 	async settleInFlightMessagePersistence(): Promise<void> {
-		await Promise.allSettled(this.#pendingMessageEndPersistence.values());
+		await this.#messageEndPersistenceTail;
 	}
 
 	/**
@@ -5832,7 +5844,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	};
 
 	/** Commit messages in emission order without waiting for notification listeners. */
-	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
+	#queueMessageEndPersistence(message: AgentMessage, persistenceGeneration: number): Promise<void> {
 		const key = sessionMessagePersistenceKey(message);
 		// Before the reply, so a move onto it keeps what its request left out. A reply without content records nothing:
 		// its request may never have gone out, and a retry evicts the same images again.
@@ -5842,8 +5854,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const archiveFrames = this.#sentImages?.archiveFrames;
 		const pending = this.#messageEndPersistenceTail
 			.then(() => {
-				if (this.#promptGeneration === promptGeneration) recordEvictions?.();
-				return this.#persistMessageEnd(message, promptGeneration, archiveFrames);
+				if (this.#messageEndPersistenceGeneration === persistenceGeneration) recordEvictions?.();
+				return this.#persistMessageEnd(message, persistenceGeneration, archiveFrames);
 			})
 			.finally(() => {
 				if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
@@ -5859,6 +5871,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const key = sessionMessagePersistenceKey(message);
 		if (!key) return;
 		await this.#pendingMessageEndPersistence.get(key);
+	}
+
+	/**
+	 * Land every queued message save in the transcript it was shown in, then advance the save generation. A transition
+	 * or compaction awaits this right before it rebuilds or replaces the live transcript. No save is queued when the
+	 * generation advances, so the generation check in {@link #persistMessageEnd} is a guard, not the path that drops saves.
+	 */
+	async #landQueuedMessageSaves(): Promise<void> {
+		let tail: Promise<void>;
+		// A save queued while the previous tail settled is awaited too, so none is pending when the generation advances.
+		do {
+			tail = this.#messageEndPersistenceTail;
+			await tail;
+		} while (tail !== this.#messageEndPersistenceTail);
+		this.#messageEndPersistenceGeneration++;
 	}
 
 	/**
@@ -6027,10 +6054,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	async #persistMessageEnd(message: AgentMessage, promptGeneration: number, archiveFrames?: number): Promise<void> {
-		// Session transitions may replace the transcript before a queued commit
-		// runs. Never append the previous conversation to the replacement session.
-		if (this.#promptGeneration !== promptGeneration) {
+	#persistMessageEnd(message: AgentMessage, persistenceGeneration: number, archiveFrames?: number): void {
+		// Transitions land queued saves before they replace the transcript, so this only guards a save that carries an
+		// older generation: never append the previous conversation to the replacement session.
+		if (this.#messageEndPersistenceGeneration !== persistenceGeneration) {
 			// The message has already left the agent queue. If it was a deferred TTSR
 			// delivery, queue cleanup cannot clear its reservation.
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -6072,7 +6099,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// compaction re-offers unpersisted turn messages.
 		if (message.role === "assistant" && this.#recovery.isClassifierRefusal(message)) {
 			this.sessionManager.appendCustomEntry(PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData(message));
-			await this.#saveRefusalReport(message);
+			// Saves queued behind this one must not wait on a diagnostic disk write: one that outlives
+			// dispose's drain deadline would keep them from the session file for good.
+			this.#trackEventWork(this.#saveRefusalReport(message));
 			return;
 		}
 		this.#persistSessionMessageIfMissing(message, archiveFrames);
@@ -6447,6 +6476,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#processAgentEvent = async (event: AgentEvent): Promise<void> => {
 		const eventPromptGeneration = this.#promptGeneration;
+		const eventPersistenceGeneration = this.#messageEndPersistenceGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
 		let interruptedThinkingMessage: CustomMessage<InterruptedThinkingDetails> | undefined;
@@ -6461,7 +6491,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// extension notifications must not own or delay the persistence work.
 		const messageEndPersistence =
 			event.type === "message_end"
-				? this.#queueMessageEndPersistence(event.message, eventPromptGeneration)
+				? this.#queueMessageEndPersistence(event.message, eventPersistenceGeneration)
 				: undefined;
 
 		if (event.type !== "agent_end") {
@@ -9579,6 +9609,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		//     (mirrors newSession()).
 		this.#promptGeneration++;
 		await this.#cancelPostPromptTasks();
+		await this.#landQueuedMessageSaves();
 		this.#cancelOwnAsyncJobs();
 		this.#maintenance.cancelSpeculation();
 
@@ -15957,6 +15988,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
+			await this.#landQueuedMessageSaves();
 			try {
 				this.#releaseQueuedTtsrReservations();
 				this.agent.reset();
@@ -16175,7 +16207,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				// No file means fork() is a no-op. Otherwise invalidate admitted
 				// prompt setup before the asynchronous identity rewrite begins.
-				if (previousSessionFile) this.#promptGeneration++;
+				if (previousSessionFile) {
+					await this.#landQueuedMessageSaves();
+					this.#promptGeneration++;
+				}
 				forkResult = await this.sessionManager.fork(this.getSubagentTreeSpend());
 			} catch (error) {
 				this.#bash.finishSessionTransition(bashTransition, false);
@@ -18404,6 +18439,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
+		await this.#landQueuedMessageSaves();
 		// Flush pending writes before switching so restore snapshots reflect committed state.
 		await this.sessionManager.flush();
 		const previousSessionState = this.sessionManager.captureState();
@@ -18995,6 +19031,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				// A prompt admitted during the drain awaits above belongs to the history
 				// being replaced; the generation bump drops its pending setup.
+				await this.#landQueuedMessageSaves();
 				this.#promptGeneration++;
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
@@ -19151,6 +19188,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
+				await this.#landQueuedMessageSaves();
 				if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 					throw new Error("Cannot branch /btw: session changed since /btw started");
 				}
@@ -19458,6 +19496,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			summaryDetails = hookSummary.details;
 		}
 
+		await this.#landQueuedMessageSaves();
 		// A run admitted during the hook or summary awaits would keep writing into the branch the leaf leaves.
 		if (options.requireIdle) this.#assertIdleForSnapshot("navigate the session tree");
 

@@ -1056,6 +1056,15 @@ method fails and the next one is tried, the fallback stays inside the same pair.
 A `compact` call refused before it starts (another compaction is running, or
 `/compact <mode>` was given focus text it does not take) sends no pair.
 
+An `auto_compaction_end` whose `errorMessage` ends with "preparing the
+compaction again." is not the last event of that compaction: another
+`auto_compaction_end` always follows. It comes after a new
+`auto_compaction_start` when the compaction prepares again; at once, with
+`aborted: true`, when it is cancelled first; and at once, with an
+`errorMessage`, when it cannot start again (compaction was turned off,
+experimental context management was turned on, or no configured method from
+the one that just ran onward can run).
+
 ```json
 { "type": "manual_compaction_start" }
 { "type": "manual_compaction_end", "aborted": false, "result": { "summary": "…", "firstKeptEntryId": "…", "tokensBefore": 48210, "details": {} } }

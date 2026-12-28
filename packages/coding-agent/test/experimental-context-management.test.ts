@@ -553,26 +553,38 @@ describe("experimental context management", () => {
 	it.each([
 		{
 			kind: "non-message (#20063)",
-			rollsOver: true,
+			survivor: undefined,
 			append: (manager: SessionManager) => manager.appendModeChange("goal", { goal: "racemode" }),
 		},
 		{
 			kind: "transcript message",
-			rollsOver: false,
+			survivor: "a message that must survive the boundary",
 			append: (manager: SessionManager) => manager.appendMessage(user("a message that must survive the boundary")),
 		},
-	])("handles $kind writes during the compaction hook", async ({ rollsOver, append }) => {
+	])("handles $kind writes during the compaction hook", async ({ survivor, append }) => {
 		using hookDir = TempDir.createSync("pi-experimental-rollover-hook-");
 		const { session, manager } = await createRolloverSession(hookDir, append);
 		const events = observe(session);
 		await session.prompt("Implement the task.");
 		await session.waitForIdle();
-		expect(boundaries(manager)).toHaveLength(rollsOver ? 1 : 0);
-		if (rollsOver) {
-			expect(events.some(event => event.type === "auto_compaction_end" && event.skipped)).toBe(false);
-			expect(events.some(event => event.type === "notice")).toBe(false);
-		} else {
-			expect(events.some(event => event.type === "notice" && event.source === "compaction")).toBe(true);
+		expect(boundaries(manager)).toHaveLength(1);
+		expect(events.some(event => event.type === "auto_compaction_end" && event.skipped)).toBe(false);
+		expect(events.some(event => event.type === "notice")).toBe(false);
+		if (survivor) {
+			for (const messages of [session.agent.state.messages, manager.buildSessionContext().messages]) {
+				const copies = messages.filter(message =>
+					JSON.stringify("content" in message ? message.content : "").includes(survivor),
+				);
+				expect(copies).toHaveLength(1);
+			}
+			// The landed message is the latest request, so the rollover keeps it. The hook returns `{}`, so the summary
+			// is the fixed rollover prompt: "Implement the task." is in neither the context nor a summary, only in the
+			// raw history the prompt points to.
+			const requests = manager
+				.buildSessionContext()
+				.messages.filter(message => message.role === "user")
+				.map(message => JSON.stringify(message.content));
+			expect(requests).toEqual([expect.stringContaining(survivor)]);
 		}
 	});
 });

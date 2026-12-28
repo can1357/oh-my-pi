@@ -185,6 +185,45 @@ it("writes no refusal report for a turn that fails without a refusal", async () 
 	expect(reports).toEqual([]);
 });
 
+// Failure mode: a view rebuilt from the saved session right after a settle (focus attach) lacks rows the refused run
+// drew just before the settle started. Their saves have no persistence key and were still queued.
+it("settles the saves of rows a refused run kept out of context that are still queued when the settle starts", async () => {
+	const KEPT_TYPE = "job-report";
+	const kept = ["First job report", "Second job report", "Third job report"];
+	const refused = createMockModel({ responses: [refusal()] });
+	const { session } = h.create({
+		sessionManager: SessionManager.create(h.dir.path(), h.dir.join("sessions")),
+		settings: { "compaction.enabled": false, "retry.enabled": false },
+		defaultRole: true,
+		streamFn: async (model, context, options) => {
+			for (const content of kept) {
+				await session.sendCustomMessage({
+					customType: KEPT_TYPE,
+					content,
+					display: true,
+					excludeFromContext: true,
+				});
+			}
+			return refused.stream(model, context, options);
+		},
+	});
+	const savedRows = () =>
+		session.sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "custom_message" && entry.customType === KEPT_TYPE ? [entry.content] : []));
+	let savedAtSettle: Promise<unknown> | undefined;
+	// The run's end draws the rows in one synchronous burst, so the last row's event arrives while every row's save is
+	// still queued.
+	session.subscribe(event => {
+		if (event.type === "message_end" && event.message.role === "custom" && event.message.content === kept.at(-1)) {
+			savedAtSettle = session.settleInFlightMessagePersistence().then(savedRows);
+		}
+	});
+	await session.prompt("Implement entr");
+
+	expect(await savedAtSettle).toEqual(kept);
+});
+
 it("marks a missing capture without fabricating events or attaching a private path or error body", () => {
 	const report = formatRefusalReport(
 		assistantMessage(sonnet(), [], {

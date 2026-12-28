@@ -101,6 +101,8 @@ describe("async speculative compaction", () => {
 			| "persistTurnMessagesForMidRunCompaction"
 			| "generateHandoffDocument"
 			| "extensionRunner"
+			| "landQueuedMessageSaves"
+			| "shake"
 		>
 	>;
 
@@ -375,6 +377,288 @@ describe("async speculative compaction", () => {
 			expect(messages[0]).toMatchObject({ providerPayload: { signature: "snapshot-signature" } });
 			expect(messages.slice(-2)).toEqual(added);
 		}
+	});
+
+	it("keeps the messages still being saved when an Anthropic snapshot with no kept tail applies", async () => {
+		useModel("anthropic", "claude-sonnet-4-6");
+		// Every message since the snapshot is still queued when the apply starts; the commit lands them.
+		const queued = [userMessage("request still being saved"), assistantMessage("reply still being saved", model)];
+		const saved = [...queued];
+		maintenance = createMaintenance({
+			methodOrder: ["remote"],
+			landQueuedMessageSaves: async () => {
+				for (const message of queued.splice(0)) sessionManager.appendMessage(message);
+			},
+		});
+		stubCompact(() => ({
+			firstKeptEntryId: "",
+			preserveData: {
+				anthropicCompaction: { provider: "anthropic", content: "summary 1", signature: "snapshot-signature" },
+			},
+		}));
+		await arm();
+
+		await runThreshold();
+		for (const messages of [agent.state.messages, sessionManager.buildSessionContext().messages]) {
+			expect(messages.map(message => message.role)).toEqual(["compactionSummary", "user", "assistant"]);
+			expect(messages.slice(1)).toEqual(saved);
+		}
+	});
+
+	it("cancels an armed speculation apply when abortCompaction() follows runIdleCompaction() at once", async () => {
+		stubCompact();
+		await arm();
+
+		const pass = maintenance.runIdleCompaction({ methods: ["soft"] });
+		maintenance.abortCompaction();
+		await pass;
+		expect(compactions()).toEqual([]);
+		expect(agent.state.messages.filter(message => message.role === "compactionSummary")).toEqual([]);
+	});
+
+	const wholeHistoryResults: [string, string, string, () => Partial<compactionModule.CompactionResult>][] = [
+		[
+			"an OpenAI replacement history",
+			"openai",
+			"gpt-5",
+			() => ({
+				preserveData: {
+					openaiRemoteCompaction: {
+						version: "v2",
+						provider: model.provider,
+						replacementHistory: [{ type: "compaction_summary", summary: "whole history" }],
+						usedTokens: 1_000,
+					},
+				},
+			}),
+		],
+		[
+			"an Anthropic summary with no kept tail",
+			"anthropic",
+			"claude-sonnet-4-6",
+			() => ({
+				firstKeptEntryId: "",
+				preserveData: {
+					anthropicCompaction: { provider: "anthropic", content: "whole history", signature: "sig" },
+				},
+			}),
+		],
+	];
+
+	/** The messages the next compaction would send: what the session has not yet compacted. */
+	const nextPreparationMessages = (): AgentMessage[] | undefined => {
+		const preparation = compactionModule.prepareCompaction(
+			sessionManager.getBranch(),
+			{ ...compactionModule.DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 },
+			model,
+			agent.tokenizer,
+		);
+		return (
+			preparation && [
+				...preparation.messagesToSummarize,
+				...preparation.turnPrefixMessages,
+				...preparation.recentMessages,
+			]
+		);
+	};
+
+	// Failure mode: a provider-native result that replaces the whole history it was sent is committed with no replay
+	// boundary, so the messages saved after its preparation are in the session file but in neither the live nor the
+	// resumed context, and the next compaction does not send them.
+	describe.each(wholeHistoryResults)("with %s", (_label, provider, id, result) => {
+		const paths: [string, () => Promise<unknown>][] = [
+			["an automatic", () => runThreshold()],
+			["a manual", () => maintenance.compact()],
+		];
+		/** A host whose landing runs `land` the first time compaction lands the queued saves. */
+		const landOnce = (land: () => void, overrides: Parameters<typeof createMaintenance>[0] = {}) => {
+			let landed = false;
+			maintenance = createMaintenance({
+				asyncEnabled: false,
+				methodOrder: ["remote"],
+				landQueuedMessageSaves: async () => {
+					if (landed) return;
+					landed = true;
+					land();
+				},
+				...overrides,
+			});
+		};
+		/** The whole-history result, after one provider attempt reported to the session's journal, as remote compaction does. */
+		const stubJournalingCompact = () =>
+			vi
+				.spyOn(compactionModule, "compact")
+				.mockImplementation(async (preparation, _model, _apiKey, _instructions, _signal, options) => {
+					options?.onRemoteUsage?.(assistantMessage("compaction usage", model));
+					return {
+						summary: "summary 1",
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+						...result(),
+					};
+				});
+
+		it.each([
+			["an automatic", () => runThreshold()],
+			["a manual", () => maintenance.compact()],
+		])("keeps the messages saved while %s compaction commits it", async (_kind, run) => {
+			using dir = TempDir.createSync("pi-whole-history-");
+			sessionManager = SessionManager.create(dir.path(), dir.join("sessions"));
+			try {
+				appendSummarizableConversation();
+				const preparedLeafId = sessionManager.getBranch().at(-1)?.id;
+				useModel(provider, id);
+				const queued = [
+					userMessage("request still being saved"),
+					assistantMessage("reply still being saved", model),
+				];
+				const saved = [...queued];
+				maintenance = createMaintenance({
+					asyncEnabled: false,
+					methodOrder: ["remote"],
+					landQueuedMessageSaves: async () => {
+						for (const message of queued.splice(0)) sessionManager.appendMessage(message);
+					},
+				});
+				stubCompact(result);
+
+				await run();
+				expect(compactions()).toHaveLength(1);
+				const inFile = sessionManager
+					.getEntries()
+					.filter(
+						entry => entry.type === "message" && JSON.stringify(entry.message).includes("still being saved"),
+					);
+				expect(inFile).toHaveLength(2);
+				expect(agent.state.messages.slice(1)).toEqual(saved);
+				await sessionManager.flush();
+				const resumed = await SessionManager.open(sessionManager.getSessionFile()!, dir.join("sessions"));
+				try {
+					const context = resumed.buildSessionContext().messages;
+					expect(context.map(message => message.role)).toEqual(["compactionSummary", "user", "assistant"]);
+					expect(context.slice(1).map(message => ("content" in message ? message.content : undefined))).toEqual(
+						saved.map(message => message.content),
+					);
+				} finally {
+					await resumed.close();
+				}
+				expect(nextPreparationMessages()).toEqual(saved);
+				expect(lastCompaction()?.providerReplayThroughEntryId).toBe(preparedLeafId);
+			} finally {
+				await sessionManager.close();
+			}
+		});
+
+		it.each(paths)("keeps the messages saved after %s compaction journals its provider usage", async (_kind, run) => {
+			appendSummarizableConversation();
+			const preparedLeafId = sessionManager.getBranch().at(-1)?.id;
+			useModel(provider, id);
+			const saved = [userMessage("request still being saved"), assistantMessage("reply still being saved", model)];
+			landOnce(() => {
+				for (const message of saved) sessionManager.appendMessage(message);
+			});
+			stubJournalingCompact();
+
+			await run();
+			expect(compactions()).toHaveLength(1);
+			expect(sessionManager.getBranch().filter(entry => entry.type === "model_usage")).toHaveLength(1);
+			expect(agent.state.messages.slice(1)).toEqual(saved);
+			expect(sessionManager.buildSessionContext().messages.slice(1)).toEqual(saved);
+			expect(lastCompaction()?.providerReplayThroughEntryId).toBe(preparedLeafId);
+		});
+
+		it.each(paths)("keeps a custom message saved while %s compaction commits it", async (_kind, run) => {
+			appendSummarizableConversation();
+			const preparedLeafId = sessionManager.getBranch().at(-1)?.id;
+			useModel(provider, id);
+			const request = userMessage("request still being saved");
+			landOnce(() => {
+				sessionManager.appendMessage(request);
+				sessionManager.appendCustomMessageEntry("note", "aside still being saved", true);
+			});
+			stubCompact(result);
+
+			await run();
+			expect(compactions()).toHaveLength(1);
+			for (const messages of [agent.state.messages, sessionManager.buildSessionContext().messages]) {
+				expect(messages.slice(1)).toEqual([
+					request,
+					expect.objectContaining({ role: "custom", customType: "note", content: "aside still being saved" }),
+				]);
+			}
+			expect(lastCompaction()?.providerReplayThroughEntryId).toBe(preparedLeafId);
+		});
+
+		it("keeps the messages saved while automatic compaction commits it after a rescue prepares it again", async () => {
+			appendSummarizableConversation();
+			useModel(provider, id);
+			const request = userMessage("request still being saved");
+			// The first preparation finds nothing to summarize. The rescue's elide shake appends its delta on top of the
+			// branch, and the preparation made after it succeeds.
+			const prepare = compactionModule.prepareCompaction;
+			let shaken = false;
+			let rescuedLeafId: string | null = null;
+			vi.spyOn(compactionModule, "prepareCompaction").mockImplementation((...args) =>
+				shaken ? prepare(...args) : undefined,
+			);
+			landOnce(() => sessionManager.appendMessage(request), {
+				shake: async () => {
+					shaken = true;
+					await sessionManager.appendShakeDelta({ at: Date.now(), ops: [] });
+					rescuedLeafId = sessionManager.getLeafId();
+					return { mode: "elide", toolResultsDropped: 1, blocksDropped: 0, tokensFreed: 1_000 };
+				},
+			});
+			stubCompact(result);
+
+			await runThreshold();
+			expect(compactions()).toHaveLength(1);
+			expect(rescuedLeafId).not.toBeNull();
+			expect(agent.state.messages.slice(1)).toEqual([request]);
+			expect(lastCompaction()?.providerReplayThroughEntryId).toBe(rescuedLeafId!);
+		});
+
+		const branchChanges: [string, () => void][] = [
+			["a tree navigation", () => sessionManager.branch(sessionManager.getBranch().at(-2)!.id)],
+			["/clear", () => sessionManager.appendResetBoundary()],
+		];
+		describe.each(branchChanges)("when %s happens while the saves land", (_change, change) => {
+			it.each(paths)("writes no replay boundary on %s compaction", async (_kind, run) => {
+				appendSummarizableConversation();
+				useModel(provider, id);
+				landOnce(() => {
+					change();
+					sessionManager.appendMessage(userMessage("request still being saved"));
+				});
+				stubCompact(result);
+
+				await run();
+				expect(compactions()).toHaveLength(1);
+				expect(JSON.stringify(lastCompaction())).not.toContain("providerReplayThroughEntryId");
+			});
+		});
+
+		it("writes no replay boundary when only the compaction's usage record follows the preparation", async () => {
+			useModel(provider, id);
+			maintenance = createMaintenance({ asyncEnabled: false, methodOrder: ["remote"] });
+			stubJournalingCompact();
+
+			await runThreshold();
+			expect(compactions()).toHaveLength(1);
+			expect(sessionManager.getBranch().filter(entry => entry.type === "model_usage")).toHaveLength(1);
+			expect(JSON.stringify(lastCompaction())).not.toContain("providerReplayThroughEntryId");
+		});
+
+		it("writes no replay boundary when no save lands after the preparation", async () => {
+			useModel(provider, id);
+			maintenance = createMaintenance({ asyncEnabled: false, methodOrder: ["remote"] });
+			stubCompact(result);
+
+			await runThreshold();
+			expect(compactions()).toHaveLength(1);
+			expect(JSON.stringify(lastCompaction())).not.toContain("providerReplayThroughEntryId");
+		});
 	});
 
 	it("invalidates an Anthropic snapshot when its prefix is rewound", async () => {
