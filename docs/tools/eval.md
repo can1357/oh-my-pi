@@ -121,7 +121,7 @@ Each rule accepts `tools` (target tool name or `*` wildcard, or all tools when o
 
 ## Execution flow
 
-1. `EvalTool` builds a session-specific schema from enabled languages. It is essential, strict, `approval="exec"`, and waits for the batch's earlier writes and `eval` calls before running, but not for its earlier reads or shell commands.
+1. `EvalTool` builds a session-specific schema from enabled languages. It is essential, strict, `approval="exec"`, and waits for the batch's earlier writes and `eval` calls before running, but not for its earlier reads or shell commands. While a TTSR gate could hold a call the cell makes until the earlier calls finish (a `command:` rule, or a gate that covers `edit` or `write`), the cell waits for all of them, in a Cursor run too.
 2. `execute()` maps `py/js` to `python/js`, resolves availability, reads file-backed source once, and wraps the input in the renderer-compatible cell list. Runtime probing is bounded by the requested timeout and abort signal. The JS backend installs requested packages inside the cancellation/background lifecycle.
 3. It obtains the retained executor id from `session.getEvalSessionId?.()` or `defaultEvalSessionId(session)`, allocates the output sink/artifact, and registers the run through `trackEvalExecution?.(...)`.
 4. The timeout defaults to 30 seconds. `0` creates no watchdog. Otherwise `IdleTimeout` is combined with tool and session abort signals.

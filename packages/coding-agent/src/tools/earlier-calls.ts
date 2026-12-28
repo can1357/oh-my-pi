@@ -196,7 +196,8 @@ export function earlierCalls(
 
 /**
  * {@link earlierCalls} for a guard that judges the call: a call bridged from an eval cell or a Cursor run also waits,
- * for the calls before the model's own call. The tools themselves do not: the cell or run ordered that call already.
+ * for the calls before the model's own call. The tools themselves do not, as the cell or run ordered that call already,
+ * except one that runs kernel code: a guard may hold the calls that code makes, so it waits before it takes the kernel.
  */
 export function earlierCallsOfMessage(
 	context: MessagePlace | undefined,

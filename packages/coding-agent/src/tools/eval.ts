@@ -10,7 +10,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { nestedCallOrigin, type ToolCallOrigin } from "./context";
-import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
+import { earlierCalls, earlierCallsOfMessage, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -350,7 +350,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		this.#proxyExecutor = options?.proxyExecutor;
 	}
 
-	readonly waitsFor = () => (call: EarlierToolCall) => call.name === "eval" || OBSERVED_BY.exec(call);
+	readonly waitsFor = () =>
+		this.session?.ruleGatesWait?.()
+			? everyCall
+			: (call: EarlierToolCall) => call.name === "eval" || OBSERVED_BY.exec(call);
 
 	async execute(
 		toolCallId: string,
@@ -360,8 +363,11 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
 		// Like a shell command, a cell follows the batch's earlier writes; it also follows earlier cells, since one
-		// kernel runs one foreground cell at a time in the order the model wrote them.
-		const earlier = earlierCalls(ctx, signal, this.waitsFor());
+		// kernel runs one foreground cell at a time in the order the model wrote them. A rule gate on a call the cell
+		// makes may wait for every earlier call, in a Cursor run too, while the cell holds the kernel one of them may
+		// need to finish (a subagent calling a kernel-defined tool). So the cell then starts after all of them.
+		const settled = this.session?.ruleGatesWait?.() ? earlierCallsOfMessage : earlierCalls;
+		const earlier = settled(ctx, signal, this.waitsFor());
 		if (earlier) await earlier;
 		const result = await this.#execute(toolCallId, params, signal, onUpdate, ctx);
 		// A program parses the result: Spotlight's markers and cut lines would corrupt it.

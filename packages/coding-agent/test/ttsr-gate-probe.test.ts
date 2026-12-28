@@ -646,7 +646,8 @@ describe("TTSR gate command probes", () => {
 				ruleGatesWait: () => manager.gatesWait(),
 			});
 			const code = 'tool(async function push() { return (await tool.bash({ command: "git push" })).text; });';
-			await new EvalTool(session).execute("define", { language: "js", code });
+			const evalTool = new EvalTool(session);
+			await evalTool.execute("define", { language: "js", code });
 			const [tool] = createEvalCustomTools(session, await describeEvalTools(session, ["push"]));
 			const registered = { definition: customToolToDefinition(tool!), extensionPath: "<sdk>" } as RegisteredTool;
 			const handlers = new CursorExecHandlers({
@@ -664,6 +665,8 @@ describe("TTSR gate command probes", () => {
 			};
 			return {
 				push,
+				session,
+				evalTool,
 				run: (earlierSettled: () => Promise<void> | undefined) => handlers.mcp(call, { earlierSettled }),
 			};
 		}
@@ -692,6 +695,48 @@ describe("TTSR gate command probes", () => {
 			expect(await waits([asked("tool:write")])).toBe(1);
 			expect(await waits([asked("tool:read")])).toBe(0);
 		});
+
+		it.each([
+			["a message", "toolCall"],
+			["a Cursor run", "cursorToolCall"],
+		])(
+			"[probe-28] keeps the kernel free for an earlier call of %s that a gate on a cell's call waits for",
+			async (_name, key) => {
+				/** What `lookup` finds when the earlier call, a subagent's `task`, uses it; undefined if nothing waited for that call. */
+				const lookupBeside = async (rules: Rule[]) => {
+					const { push, session, evalTool } = await kernelTool(rules);
+					// A real lock would hang here: `lookup` waits for the cell, whose gate waits for the call using `lookup`.
+					const define = 'globalThis.held = false; tool(function lookup() { return held ? "held" : "free"; });';
+					await evalTool.execute("define-lookup", { language: "js", code: define });
+					const [lookup] = createEvalCustomTools(session, await describeEvalTools(session, ["lookup"]));
+					const task: EarlierToolCall = { id: "task-1", name: "task", tool: undefined, args: {}, effect: "exec" };
+					let found: string | undefined;
+					let running: Promise<void> | undefined;
+					const runTask = async () => {
+						const result = await lookup!.execute("lookup-1", {}, undefined, {} as AgentToolContext);
+						found = result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+					};
+					const context = {
+						[key]: {
+							batchId: "batch-1",
+							id: "cell-1",
+							name: "eval",
+							earlierSettled: (matches?: (call: EarlierToolCall) => boolean) =>
+								!matches || matches(task) ? (running ??= runTask()) : undefined,
+						},
+					} as unknown as AgentToolContext;
+					const code = 'held = true; try { await tool.bash({ command: "git push" }); } finally { held = false; }';
+					await evalTool.execute("cell-1", { language: "js", code }, undefined, undefined, context);
+					expect(push).toHaveBeenCalledTimes(1);
+					return found;
+				};
+
+				expect(await lookupBeside([probeRule("pushes", "exit 0", { condition: ["git push"] })])).toBe("free");
+				// No gate can wait for the task: the cell runs beside it.
+				const reads = judgedRule("reads", { gate: "before", question: DELETES, scope: ["tool:read"] });
+				expect(await lookupBeside([reads])).toBeUndefined();
+			},
+		);
 	});
 
 	it("[probe-14] starts a probe's timeout only once the earlier calls have finished", async () => {
