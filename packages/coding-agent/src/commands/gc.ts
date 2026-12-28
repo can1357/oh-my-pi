@@ -19,7 +19,8 @@ export default class Gc extends Command {
 			description: "Prune dangling session markers/breadcrumbs and old debug reports and collab replicas",
 		}),
 		compress: Flags.boolean({
-			description: "Store idle sessions with filesystem compression in place (APFS, NTFS)",
+			description:
+				"Compress idle sessions: change journals with zstd, other files through the filesystem (APFS, NTFS)",
 		}),
 		strip: Flags.boolean({
 			description:

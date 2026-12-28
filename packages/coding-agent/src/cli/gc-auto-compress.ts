@@ -9,7 +9,8 @@
  * checks the volume type; the child probes whether compression actually works,
  * so the foreground process does no copy or verify work. A launch on a volume
  * without compression writes the reason to the log instead, so that check also
- * runs once per interval. Launches claim the run under an OS lock keyed on the
+ * runs once per interval; change journals there are compressed only by a gc run
+ * the user starts. Launches claim the run under an OS lock keyed on the
  * log, so concurrent launches start one child per interval. `gc.lock`
  * serializes that child with any other gc run; one that finds the lock held
  * exits with an error in the log and is retried after the next interval.

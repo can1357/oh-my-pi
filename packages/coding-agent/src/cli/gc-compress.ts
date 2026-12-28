@@ -52,6 +52,7 @@ export interface CompressCandidate {
 	/** Identity at selection; a file that no longer matches is left alone. */
 	mtimeNs: bigint;
 	ino: bigint;
+	mode: number;
 }
 
 export interface CompressBatchResult {
@@ -142,6 +143,7 @@ export async function compressCandidate(file: string): Promise<CompressCandidate
 		mtimeMs: Number(stat.mtimeMs),
 		mtimeNs: stat.mtimeNs,
 		ino: stat.ino,
+		mode: Number(stat.mode) & 0o777,
 	};
 }
 
@@ -253,7 +255,7 @@ async function compactBatch(batch: CompressCandidate[], result: CompressBatchRes
 }
 
 /** Same inode, size, and mtime as at selection, and still its only link (the rename would split a new one). */
-function unchangedSinceSelection(candidate: CompressCandidate): boolean {
+export function unchangedSinceSelection(candidate: CompressCandidate): boolean {
 	const current = fsSync.lstatSync(candidate.path, { bigint: true });
 	return (
 		current.ino === candidate.ino &&

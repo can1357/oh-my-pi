@@ -15,6 +15,8 @@ export const CHANGE_BLOBS_DIR = "blobs";
 export const CHANGE_JOURNAL_STEM = "changes";
 /** The change journal file; owned by `commit/selective/journal.ts`. */
 export const CHANGE_JOURNAL_FILE = `${CHANGE_JOURNAL_STEM}.jsonl`;
+/** Older records of the change journal, compressed by `omp gc`; owned by `commit/selective/journal-file.ts`. */
+export const CHANGE_JOURNAL_ARCHIVE_FILE = `${CHANGE_JOURNAL_FILE}.zst`;
 /** The folder of media that MCP tools return; owned by `mcp/tool-bridge.ts`. */
 export const MCP_MEDIA_DIR = "mcp";
 /** The folder of URL bodies saved for tools that need a file; owned by `tools/fetch.ts`. */

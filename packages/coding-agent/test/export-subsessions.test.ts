@@ -337,6 +337,7 @@ describe("collectSubSessions", () => {
 			"Current.jsonl": sessionJsonl("current", ["c1"]),
 			"Current.jsonl.gz": sessionJsonl("old", ["old1"]),
 			"changes.jsonl": '{"type":"change","agent":"Main","tool":"write"}\n',
+			"changes.jsonl.zst": "zstd bytes",
 		});
 		const unreadable: string[] = [];
 

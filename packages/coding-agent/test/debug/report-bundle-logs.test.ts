@@ -202,8 +202,13 @@ describe("report bundle contents", () => {
 			[path.join(sessionsDir, "2026-08-12T00-00-00_OTHERB.jsonl")]: '{"type":"session","secret":"private-b"}\n',
 		};
 		for (const file in files) await Bun.write(file, files[file]);
+		const journal = Bun.zstdCompressSync('{"type":"change"}\n');
+		await Bun.write(path.join(artifactsDir, "changes.jsonl.zst"), journal);
 
-		const names = [...(await bundle({ sessionFile })).members.keys()];
+		const { members } = await bundle({ sessionFile });
+		const names = [...members.keys()];
+		const bundled = await members.get("artifacts/changes.jsonl.zst")?.bytes();
+		expect(bundled && journal.equals(bundled)).toBe(true);
 
 		expect(names).toContain("artifacts/SubTask.jsonl");
 		expect(names).toContain("artifacts/SubTask/NestedTask.jsonl");

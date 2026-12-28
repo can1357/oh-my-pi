@@ -114,6 +114,10 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 		path.join(journal.slice(0, -6), "changes.jsonl"),
 		`${JSON.stringify({ type: "change", path: path.join(cwd, "keep.txt") })}\n`,
 	);
+	await Bun.write(
+		path.join(journal.slice(0, -6), "changes.jsonl.zst"),
+		Bun.zstdCompressSync(`${JSON.stringify({ type: "change", path: path.join(cwd, "older.txt") })}\n`),
+	);
 	const fork = sessionFile(root, crypto.randomUUID());
 	await Bun.write(
 		fork,
@@ -163,6 +167,12 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 		parentSession: relocatedJournal,
 		additionalDirectories: [newCwd],
 	});
+	const archivedChanges = await Bun.zstdDecompress(
+		await Bun.file(path.join(artifactRoot, "changes.jsonl.zst")).bytes(),
+	);
+	expect(archivedChanges.toString()).toBe(
+		`${JSON.stringify({ type: "change", path: path.join(newCwd, "older.txt") })}\n`,
+	);
 	expect(await Bun.file(path.join(artifactRoot, "changes.jsonl")).text()).toBe(
 		`${JSON.stringify({ type: "change", path: path.join(newCwd, "keep.txt") })}\n`,
 	);

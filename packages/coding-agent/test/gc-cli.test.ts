@@ -1476,7 +1476,7 @@ describe("runGcCommand session compression", () => {
 
 		const result = await compressGc({ apply: true });
 
-		expect(result.compress).toMatchObject({ supported: false, scanned: 0, compressed: 0, errors: [] });
+		expect(result.compress).toMatchObject({ supported: false, wouldCompress: 0, compressed: 0, errors: [] });
 		expect(await snapshot(file)).toEqual(before);
 	});
 
@@ -1684,6 +1684,75 @@ describe("runGcCommand session compression", () => {
 		60_000,
 	);
 
+	/** An idle session with a change journal; returns the journal's plain and archive paths. */
+	async function writeJournaledSession(ageDays = 30, id = Bun.randomUUIDv7()) {
+		const { file } = await writeIdleSession("complete", ageDays, id);
+		const plain = path.join(file.slice(0, -".jsonl".length), "changes.jsonl");
+		const text = Array.from(
+			{ length: 400 },
+			(_, at) => `${JSON.stringify({ type: "change", at, agent: "Main", tool: "edit", path: `/repo/${at}.ts` })}\n`,
+		).join("");
+		await Bun.write(plain, text);
+		await agePathSubMs(plain, ageDays);
+		return { id, file, plain, archive: `${plain}.zst`, text };
+	}
+
+	const unzstd = async (file: string) => (await Bun.zstdDecompress(await Bun.file(file).bytes())).toString();
+
+	test("compresses the change journal of an idle session once, without filesystem support", async () => {
+		spyOn(gcCompress, "compressMethod").mockResolvedValue(undefined);
+		const { file, plain, archive, text } = await writeJournaledSession();
+		const transcript = await snapshot(file);
+
+		const dryRun = await compressGc();
+		expect(dryRun.compress).toMatchObject({ wouldCompressJournals: 1, compressedJournals: 0 });
+		expect(await fs.exists(archive)).toBe(false);
+
+		const applied = await compressGc({ apply: true });
+		expect(applied.compress).toMatchObject({
+			compressedJournals: 1,
+			journalBytes: text.length,
+			journalBytesAfter: (await fs.stat(archive)).size,
+			wouldCompress: 0,
+			errors: [],
+		});
+		expect(await fs.exists(plain)).toBe(false);
+		expect(await unzstd(archive)).toBe(text);
+		expect(await snapshot(file)).toEqual(transcript);
+
+		const rerun = await compressGc({ apply: true });
+		expect(rerun.compress).toMatchObject({ wouldCompressJournals: 0, compressedJournals: 0, errors: [] });
+	});
+
+	test("never hands the change journal or its archive to filesystem compression", async () => {
+		const batches = fakeCompressionBackend();
+		const { plain, archive } = await writeJournaledSession();
+
+		await compressGc({ apply: true });
+		await agePathSubMs(archive, 30);
+		await compressGc({ apply: true });
+
+		expect(batches.length).toBeGreaterThan(0);
+		expect(batches.flat()).not.toContain(plain);
+		expect(batches.flat()).not.toContain(archive);
+	});
+
+	test("leaves the change journals of live, recent and recently edited sessions plain", async () => {
+		spyOn(gcCompress, "compressMethod").mockResolvedValue(undefined);
+		const live = await writeJournaledSession();
+		const recent = await writeJournaledSession(1);
+		const edited = await writeJournaledSession();
+		await agePathSubMs(edited.plain, 1);
+
+		const result = await withLease(live.id, live.file, () => compressGc({ apply: true }));
+
+		expect(result.compress).toMatchObject({ skippedLive: 1, wouldCompressJournals: 0, compressedJournals: 0 });
+		for (const session of [live, recent, edited]) {
+			expect(await Bun.file(session.plain).text()).toBe(session.text);
+			expect(await fs.exists(session.archive)).toBe(false);
+		}
+	});
+
 	test("--apply on a volume whose compression shrinks nothing leaves sessions alone", async () => {
 		const batches = fakeCompressionBackend();
 		spyOn(gcCompress, "compressionWorks").mockResolvedValue(false);
@@ -1692,7 +1761,7 @@ describe("runGcCommand session compression", () => {
 
 		const result = await compressGc({ apply: true });
 
-		expect(result.compress).toMatchObject({ supported: true, scanned: 0, wouldCompress: 0, compressed: 0 });
+		expect(result.compress).toMatchObject({ supported: true, wouldCompress: 0, compressed: 0 });
 		expect(batches).toEqual([]);
 		expect(result.compress?.probeFailure).toContain("stored a compressible probe file uncompressed");
 		expect(await snapshot(file)).toEqual(before);

@@ -21,13 +21,21 @@ import {
 import { getDbBusyTimeoutMs } from "@oh-my-pi/pi-utils/env";
 import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 import { mapWithConcurrencyLimit } from "../task/parallel";
-import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE, LOCAL_ROOT_DIR } from "./artifacts-dir-entries";
+import { packJournal, readJournalArchive } from "../commit/selective/journal-file";
+import {
+	CHANGE_BLOBS_DIR,
+	CHANGE_JOURNAL_ARCHIVE_FILE,
+	CHANGE_JOURNAL_FILE,
+	LOCAL_ROOT_DIR,
+} from "./artifacts-dir-entries";
 import { readSessionHeaderPrefix, type SessionHeaderPrefix } from "./session-header-id";
 import { parseTerminalBreadcrumb, sessionDirForCwd, sessionDirNamesForCwd } from "./session-paths";
 import { ProjectMoveBroker } from "./project-move-broker";
 import type { ProjectPathMove, SessionOwnerInfo } from "./move-control";
 
 type Rename = ProjectPathMove;
+
+const CHANGE_FILES: readonly string[] = [CHANGE_JOURNAL_FILE, CHANGE_JOURNAL_ARCHIVE_FILE];
 
 type MapPath = (value: string) => string;
 
@@ -162,7 +170,7 @@ async function collectNested(dir: string, journals: Map<string, Journal>, change
 		if (item.name.startsWith(".") || item.name === LOCAL_ROOT_DIR || item.name === CHANGE_BLOBS_DIR) continue;
 		const file = path.join(dir, item.name);
 		if (item.isDirectory()) await collectNested(file, journals, changeFiles);
-		else if (item.isFile() && item.name === CHANGE_JOURNAL_FILE) changeFiles.add(file);
+		else if (item.isFile() && CHANGE_FILES.includes(item.name)) changeFiles.add(file);
 		else if (item.isFile() && item.name.endsWith(".jsonl")) {
 			const journal = await journalAt(file);
 			if (journal) journals.set(file, journal);
@@ -493,8 +501,10 @@ async function planSessions(
 			continue;
 		}
 		ids.add(id);
-		const changes = path.join(file.slice(0, -6), CHANGE_JOURNAL_FILE);
-		if ((await lstat(changes))?.isFile()) changeFiles.add(changes);
+		for (const name of CHANGE_FILES) {
+			const changes = path.join(file.slice(0, -6), name);
+			if ((await lstat(changes))?.isFile()) changeFiles.add(changes);
+		}
 	}
 	return { ids, buckets, journals, changeFiles, onDisk, renames, merges, moveFile, pointers };
 }
@@ -670,7 +680,10 @@ export async function moveProject(
 		}
 
 		for (const file of changeFiles) {
-			const { text, stat } = await readPointer(file);
+			const archived = path.basename(file) === CHANGE_JOURNAL_ARCHIVE_FILE;
+			const { text, stat } = archived
+				? { stat: await fs.promises.stat(file), text: (await readJournalArchive(file)).toString("utf8") }
+				: await readPointer(file);
 			let changed = false;
 			const lines = text.split("\n").map(line => {
 				if (!line.trim()) return line;
@@ -686,10 +699,10 @@ export async function moveProject(
 				changed = true;
 				return JSON.stringify({ ...record, path: mapped });
 			});
-			if (changed)
-				edits.push(
-					await stage(file, file, scratch, (next, mode) => Bun.write(next, lines.join("\n"), { mode }), stat),
-				);
+			if (changed) {
+				const content = archived ? await packJournal(lines.join("\n")) : lines.join("\n");
+				edits.push(await stage(file, file, scratch, (next, mode) => Bun.write(next, content, { mode }), stat));
+			}
 		}
 
 		const transcriptDb = getTranscriptIndexDbPath();

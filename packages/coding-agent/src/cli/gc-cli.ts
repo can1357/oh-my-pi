@@ -28,6 +28,8 @@ import {
 import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
 
+import { compressJournal } from "../commit/selective/journal-file";
+import { CHANGE_JOURNAL_FILE } from "../session/artifacts-dir-entries";
 import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath } from "../session/blob-store";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
@@ -49,6 +51,7 @@ import {
 	compressionWorks,
 	compressMethod,
 	sweepCompressScratch,
+	unchangedSinceSelection,
 } from "./gc-compress";
 import {
 	cfgGcArchive,
@@ -183,13 +186,13 @@ export interface StaleGcResult {
 }
 
 export interface CompressGcResult {
-	/** False when the sessions' filesystem has no supported transparent compression; nothing was scanned. */
+	/** False when the sessions' filesystem has no supported transparent compression; only change journals are compressed. */
 	supported: boolean;
 	/** The filesystem's compression method when supported. */
 	method?: CompressMethod;
 	/**
 	 * With `--apply`, why a probe file showed the filesystem does not actually
-	 * compress (e.g. macOS 27 `ditto`); set means no session was scanned.
+	 * compress (e.g. macOS 27 `ditto`); set means only change journals were compressed.
 	 */
 	probeFailure?: string;
 	scanned: number;
@@ -205,6 +208,13 @@ export interface CompressGcResult {
 	allocatedBefore: number;
 	/** Bytes the selected files allocate on disk afterwards (`--apply` only). */
 	allocatedAfter: number;
+	/** Change journals to store zstd-compressed; not counted in the filesystem figures above. */
+	wouldCompressJournals: number;
+	compressedJournals: number;
+	/** Bytes of those journals before compression. */
+	journalBytes: number;
+	/** Bytes the compressed journals added to their archives (`--apply` only). */
+	journalBytesAfter: number;
 	/** Scratch directories a killed run left behind; removed with `--apply`. */
 	leftoverScratchDirs: number;
 	errors: string[];
@@ -1996,13 +2006,29 @@ async function tryAcquireArchiveLeases(transcript: string, profile: string): Pro
 	return tree?.leases ?? null;
 }
 
+/** Move one selected journal into its archive; the caller holds its session's leases. */
+async function compressSessionJournal(journal: CompressCandidate, result: CompressGcResult): Promise<void> {
+	try {
+		const added = await compressJournal(path.dirname(journal.path), journal.mode, () =>
+			unchangedSinceSelection(journal),
+		);
+		if (added === undefined) return;
+		result.compressedJournals += 1;
+		result.journalBytesAfter += added;
+	} catch (error) {
+		result.errors.push(`${journal.path}: ${errorMessage(error)}`);
+	}
+}
+
 /**
  * Store idle sessions compressed in place. A session qualifies once its
  * transcript is `compressAfterDays` old and no running process holds its
  * ownership lease; files written more recently than that are left alone.
  * Unlike archiving, an interrupted last turn does not exclude a session:
  * paths, bytes, and mtimes are unchanged and no history or stats rows are
- * deleted, so it stays resumable. Leftover scratch directories from a killed
+ * deleted, so it stays resumable. The change journal is the exception: it is
+ * zstd-compressed on every filesystem, unless the filesystem already stores it
+ * compressed ({@link compressJournal}). Leftover scratch directories from a killed
  * run are removed first. A session that fails is reported and skipped.
  */
 async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): Promise<CompressGcResult> {
@@ -2019,10 +2045,15 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 		bytes: 0,
 		allocatedBefore: 0,
 		allocatedAfter: 0,
+		wouldCompressJournals: 0,
+		compressedJournals: 0,
+		journalBytes: 0,
+		journalBytesAfter: 0,
 		leftoverScratchDirs: 0,
 		errors: [],
 	};
-	if (method === undefined) return result;
+	/** Undefined when the filesystem compresses nothing, which leaves only the change journals. */
+	let fileMethod = method;
 
 	if (method === "apfs") {
 		// Only the APFS copy-and-swap uses scratch directories. Archiving can carry a
@@ -2033,24 +2064,26 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 			result.errors,
 		);
 	}
-	if (options.apply) {
+	if (method !== undefined && options.apply) {
 		// Without it, a volume that ignores the request would still copy and verify every candidate.
 		try {
 			if (!(await compressionWorks(sessionsRoot, method))) {
 				result.probeFailure = `${method} compression stored a compressible probe file uncompressed`;
-				return result;
+				fileMethod = undefined;
 			}
 		} catch (error) {
 			result.errors.push(`compression probe: ${errorMessage(error)}`);
-			return result;
+			fileMethod = undefined;
 		}
 	}
 	const transcripts = await collectTranscriptFiles(sessionsRoot);
 	result.scanned = transcripts.length;
 	const cutoffMs = Date.now() - Math.max(options.compressAfterDays * DAY_MS, GC_WRITE_GRACE_MS);
 	for (const transcript of options.track.each("Scanning sessions to compress", transcripts)) {
+		const journalFile = path.join(sessionArtifactsPath(transcript), CHANGE_JOURNAL_FILE);
 		let files: string[];
 		try {
+			if (fileMethod === undefined && !(await pathExists(journalFile))) continue;
 			if (!(await isIdleTranscript(transcript, cutoffMs))) continue;
 			files = await collectSessionFiles(transcript);
 		} catch (error) {
@@ -2058,15 +2091,20 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 			continue;
 		}
 		const candidates: CompressCandidate[] = [];
+		let journal: CompressCandidate | undefined;
 		for (const file of files) {
+			const isJournal = file === journalFile;
+			if (!isJournal && fileMethod === undefined) continue;
 			try {
 				const candidate = await compressCandidate(file);
-				if (candidate && candidate.mtimeMs <= cutoffMs) candidates.push(candidate);
+				if (!candidate || candidate.mtimeMs > cutoffMs) continue;
+				if (isJournal) journal = candidate;
+				else candidates.push(candidate);
 			} catch (error) {
 				if (codeOf(error) !== "ENOENT") result.errors.push(`${file}: ${errorMessage(error)}`);
 			}
 		}
-		if (candidates.length === 0) continue;
+		if (candidates.length === 0 && !journal) continue;
 		let tree: { leases: LeaseHandle[]; transcripts: Set<string> } | null = null;
 		try {
 			tree = await tryAcquireSessionTreeLeases(transcript, files, sessionsRoot);
@@ -2074,14 +2112,20 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 				result.skippedLive += 1;
 				continue;
 			}
-			result.sessions += 1;
+			if (candidates.length > 0) result.sessions += 1;
 			result.wouldCompress += candidates.length;
 			for (const candidate of candidates) {
 				result.bytes += candidate.bytes;
 				result.allocatedBefore += candidate.allocated;
 			}
+			if (journal) {
+				result.wouldCompressJournals += 1;
+				result.journalBytes += journal.bytes;
+				if (options.apply) await compressSessionJournal(journal, result);
+			}
 			if (!options.apply) continue;
-			const batch = await compressFilesInPlace(candidates, method, tree.transcripts, sessionsRoot);
+			if (fileMethod === undefined || candidates.length === 0) continue;
+			const batch = await compressFilesInPlace(candidates, fileMethod, tree.transcripts, sessionsRoot);
 			result.compressed += batch.compressed;
 			result.allocatedAfter += batch.allocatedAfter;
 			result.errors.push(...batch.errors);
@@ -2482,22 +2526,26 @@ function renderText(result: GcResult): string {
 		const compress = result.compress;
 		if (!compress.supported) {
 			lines.push("compress: unsupported on this filesystem (APFS or NTFS only)");
+		} else if (compress.probeFailure !== undefined) {
+			lines.push(`compress skipped: ${compress.probeFailure}`);
 		} else {
-			if (compress.probeFailure !== undefined) {
-				lines.push(`compress skipped: ${compress.probeFailure}`);
-			} else {
-				const after = result.apply ? `, ${formatBytes(compress.allocatedAfter)} after` : "";
-				lines.push(
-					`compress: ${compress.compressed}/${compress.wouldCompress} files in ${compress.sessions} sessions, ${formatBytes(compress.allocatedBefore)} on disk before${after}`,
-				);
-				if (compress.skippedLive > 0) lines.push(`compress skipped live: ${compress.skippedLive}`);
-			}
-			if (compress.leftoverScratchDirs > 0) {
-				const verb = result.apply ? "removed" : "found";
-				lines.push(`compress leftover scratch dirs ${verb}: ${compress.leftoverScratchDirs}`);
-			}
-			if (compress.errors.length > 0) lines.push(`compress errors: ${compress.errors.length}`);
+			const after = result.apply ? `, ${formatBytes(compress.allocatedAfter)} after` : "";
+			lines.push(
+				`compress: ${compress.compressed}/${compress.wouldCompress} files in ${compress.sessions} sessions, ${formatBytes(compress.allocatedBefore)} on disk before${after}`,
+			);
 		}
+		if (compress.wouldCompressJournals > 0) {
+			const after = result.apply ? `, ${formatBytes(compress.journalBytesAfter)} after` : "";
+			lines.push(
+				`compress change journals: ${compress.compressedJournals}/${compress.wouldCompressJournals}, ${formatBytes(compress.journalBytes)} before${after}`,
+			);
+		}
+		if (compress.skippedLive > 0) lines.push(`compress skipped live: ${compress.skippedLive}`);
+		if (compress.leftoverScratchDirs > 0) {
+			const verb = result.apply ? "removed" : "found";
+			lines.push(`compress leftover scratch dirs ${verb}: ${compress.leftoverScratchDirs}`);
+		}
+		if (compress.errors.length > 0) lines.push(`compress errors: ${compress.errors.length}`);
 	}
 	if (result.wal) {
 		const state = result.wal.checkpointed ? "checkpointed" : "checkpoint dry-run";
