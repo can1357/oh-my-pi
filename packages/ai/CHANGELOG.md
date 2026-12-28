@@ -2,24 +2,26 @@
 
 ## [Unreleased]
 
+### Added
+
+- DeepSeek V4.1 Flash and Muse Glimmer 1.5 on Stencil now hold edits to the edit tool's format as they write them, so an edit can no longer start with a markdown fence or a missing file header.
+- Added `ContextSnapshot.archiveFrames` to report how many snapcompact archive frames were included in the request that produced a reply ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz)).
+- Codex usage reports now show the purchased credit balance, whether credits are still usable, and whether the plan reports any included usage remaining. These details are available in `UsageReport.credits`, the auth broker and gateway `/v1/usage` endpoint, and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
 ### Changed
 
 - An auth rule's plan cap can now grant a smaller default through `max-in-flight-default`, so a plan's extra concurrent lanes stay opt-in via `providers.maxInFlightRequests` ([#24442](https://github.com/can1357/oh-my-pi/pull/24442) by [@koeria](https://github.com/koeria))
 
-### Fixed
 
-- Codex usage now distinguishes a missing cache-read count from a reported zero ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz))
-- Codex now retries gateway `upstream_stream_break` failures before output is delivered instead of stopping the turn ([#24654](https://github.com/can1357/oh-my-pi/pull/24654) by [@nakayama-shizuno](https://github.com/nakayama-shizuno)).
-- Streaming large tool calls with the Google Interactions provider no longer re-parses the growing arguments on every chunk, so long `write` and `edit` calls stay responsive ([#24639](https://github.com/can1357/oh-my-pi/pull/24639) by [@eggpeat](https://github.com/eggpeat))
-- A first Antigravity CLI request no longer fails with a setup timeout while a slow managed download is still progressing; the download now runs outside the ACP setup deadline and the deadline still applies to spawning and initializing the CLI ([#24637](https://github.com/can1357/oh-my-pi/pull/24637) by [@eggpeat](https://github.com/eggpeat)).
-- HTTP error messages keep the correct `type=`, `param=`, and `code=` labels when some fields are missing ([#24521](https://github.com/can1357/oh-my-pi/pull/24521) by [@eggpeat](https://github.com/eggpeat))
-- Fixed Antigravity CLI follow-up side requests failing on the 150,000-byte replay limit when an earlier side chat was deleted ([#24455](https://github.com/can1357/oh-my-pi/pull/24455) by [@eggpeat](https://github.com/eggpeat))
-
-### Added
-
-- The omp log now records when a session moves to another OAuth account, with both accounts' credential ids and the rule that moved it ([#24498](https://github.com/can1357/oh-my-pi/pull/24498) by [@will-bogusz](https://github.com/will-bogusz))
-- Added `ContextSnapshot.archiveFrames`, how many snapcompact archive frames a reply's request carried ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz))
-- Codex usage reports carry the purchased credit balance, whether credits can still pay, and the plan's own included-usage verdict (`UsageReport.credits`), through the usage cache, auth broker/gateway `/v1/usage` and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz))
+- Codex usage reports now distinguish an unavailable cache-read count from a reported count of zero ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
+- Codex now retries gateway stream interruptions that occur before any output is delivered, rather than ending the turn immediately ([#24654](https://github.com/can1357/oh-my-pi/pull/24654) by [@nakayama-shizuno](https://github.com/nakayama-shizuno)).
+- Large streamed tool calls, such as `write` and `edit`, stay responsive with the Google Interactions provider ([#24639](https://github.com/can1357/oh-my-pi/pull/24639) by [@eggpeat](https://github.com/eggpeat)).
+- Antigravity CLI requests no longer hit the setup timeout while the managed download is still progressing. The timeout still applies to starting and initializing the CLI ([#24637](https://github.com/can1357/oh-my-pi/pull/24637) by [@eggpeat](https://github.com/eggpeat)).
+- HTTP errors now keep the correct `type`, `param`, and `code` labels even when some fields are missing ([#24521](https://github.com/can1357/oh-my-pi/pull/24521) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed Antigravity CLI follow-up side requests incorrectly hitting the 150,000-byte replay limit after an earlier side chat was deleted ([#24455](https://github.com/can1357/oh-my-pi/pull/24455) by [@eggpeat](https://github.com/eggpeat)).
+- Requests on Bun's `fetch` (OpenAI, Codex, xAI, Gemini, Anthropic-compatible and others) that lose the connection before any response now say how long the request ran and how large its body was, instead of a bare `ECONNRESET` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.15] - 2026-12-27
 
@@ -2243,28 +2245,4 @@
 - Fixed Amazon Bedrock requests to OpenAI-schema models (the `gpt-5.x` SKUs) failing with HTTP 400 `unknown_parameter: 'thinking'` when reasoning was enabled, by sending `reasoning.effort` instead of Anthropic's `thinking` budget block for models the catalog marks as effort-controlled.
 - Fixed Cursor replay rejecting sessions with orphaned tool results while preserving their output as assistant context.
 
-## [18.0.7] - 2026-08-26
-
-### Added
-
-- Added application-level usage attribution for billing and usage reporting, with per-application aggregation and automatic client identification. Applications can set their label with `OMP_APP_NAME` (default: `omp`); update the broker before clients to support the new usage reports.
-
-### Fixed
-
-- Fixed Anthropic Claude subscription OAuth requests being rejected by the upstream service ([#9801](https://github.com/can1357/oh-my-pi/pull/9801)).
-- Fixed OpenAI-compatible streaming errors being reported as empty successful completions, enabling retries and model fallback when queue admission fails.
-- Fixed multimodal tool results in OpenAI Responses requests so inline, remote, and OpenAI file-backed images are preserved correctly.
-- Fixed resumed and forked Cursor sessions failing when their history came from a Responses-based provider such as Codex ([#9754](https://github.com/can1357/oh-my-pi/issues/9754)).
-- Fixed Cursor `composer-2.5` selections using the Fast variant instead of the Standard tier ([#9012](https://github.com/can1357/oh-my-pi/issues/9012)).
-
-## [18.0.6] - 2026-08-26
-
-### Added
-
-- Added the `backgroundIdleMs` option to customize how long background auth-broker activity remains active before automatically parking.
-
-### Fixed
-
-- Fixed auth-broker background activity keeping processes alive unnecessarily, so unused broker-backed auth storage now parks automatically and no longer prevents CLI exit.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@07e803d02b1e](https://github.com/can1357/oh-my-pi/blob/07e803d02b1e022f69794096f379b1c23bd60826/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@40b3b53e305a](https://github.com/can1357/oh-my-pi/blob/40b3b53e305a102e6cd11916cbabb7744c56c124/packages/ai/CHANGELOG.md).
