@@ -2,6 +2,7 @@
  * Host-only Bun APIs (processes, sockets, SQLite, FFI, JSC, and build tools) with lazy loading.
  * No static `bun*` or `node:*` imports are used so browsers and Node can bundle this module.
  */
+import { getRegisteredSqliteAdapter, setRegisteredSqliteAdapter } from "./builtin";
 import { getRawBun, isBun, isNode, loadBuiltinSync, UnsupportedRuntimeError } from "./detect";
 import type {
 	BrowserSqliteAdapter,
@@ -498,13 +499,9 @@ interface BunSqliteModule {
 	Database: SqliteDatabaseConstructor;
 }
 
-let sqliteAdapter: BrowserSqliteAdapter | null = null;
-
 /** Register an injectable SQLite adapter (or `null` to clear); returns the previous adapter. */
 export function registerSqlite(adapter: BrowserSqliteAdapter | null): BrowserSqliteAdapter | null {
-	const previous = sqliteAdapter;
-	sqliteAdapter = adapter;
-	return previous;
+	return setRegisteredSqliteAdapter(adapter);
 }
 
 function loadBunSqlite(): BunSqliteModule {
@@ -532,14 +529,16 @@ function createAdapterDatabaseConstructor(adapter: BrowserSqliteAdapter): Sqlite
 /** SQLite namespace matching `bun:sqlite` with lazy loading and adapter injection. */
 export const sqlite = {
 	get isAvailable(): boolean {
-		return isBun || sqliteAdapter !== null;
+		return isBun || getRegisteredSqliteAdapter() !== null;
 	},
 	get Database(): SqliteDatabaseConstructor {
-		if (sqliteAdapter) return createAdapterDatabaseConstructor(sqliteAdapter);
+		const adapter = getRegisteredSqliteAdapter();
+		if (adapter) return createAdapterDatabaseConstructor(adapter);
 		return loadBunSqlite().Database;
 	},
 	openDatabase(filename = ":memory:", options?: Record<string, unknown>): SqliteDatabase {
-		if (sqliteAdapter) return sqliteAdapter.openDatabase(filename, options);
+		const adapter = getRegisteredSqliteAdapter();
+		if (adapter) return adapter.openDatabase(filename, options);
 		const DatabaseCtor = loadBunSqlite().Database;
 		return new DatabaseCtor(filename, options);
 	},

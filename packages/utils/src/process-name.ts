@@ -17,7 +17,7 @@
  * would overwrite that pane's tab title, so Windows skips it entirely.
  */
 import * as os from "node:os";
-import { ffi } from "./bun";
+import { ffi } from "./bun/builtin";
 
 /** `prctl(2)` option that sets the calling thread's `comm` name. */
 const PR_SET_NAME = 15;

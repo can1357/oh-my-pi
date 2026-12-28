@@ -33,7 +33,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as tty from "node:tty";
-import { ffi } from "./bun";
+import { ffi } from "./bun/builtin";
 import { getLogPath } from "./dirs";
 
 const STDOUT_FILENO = 1;

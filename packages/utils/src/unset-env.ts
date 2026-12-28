@@ -7,7 +7,7 @@
  * from there. `Bun.spawn` without an explicit `env` uses Bun's launch-time
  * snapshot, which neither edit reaches; pass `env: Bun.env` there.
  */
-import { ffi } from "./bun";
+import { ffi } from "./bun/builtin";
 
 /**
  * Delete `names` from `process.env` and from the OS environment.

@@ -13,7 +13,7 @@
  * {@link materializeDatalessFiles} turns it on for omp and every process it
  * spawns afterwards.
  */
-import { ffi } from "./bun";
+import { ffi } from "./bun/builtin";
 
 interface LibSystem {
 	close(): void;

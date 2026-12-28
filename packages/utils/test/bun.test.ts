@@ -69,13 +69,8 @@ import {
 	stringWidth,
 	wrapAnsi,
 	write,
-} from "@oh-my-pi/pi-utils/bun";
-import type {
-	BrowserFileSystemAdapter,
-	SqliteDatabase,
-	SqliteStatement,
-	SqliteTransaction,
-} from "@oh-my-pi/pi-utils/bun";
+} from "../src/bun/index";
+import type { BrowserFileSystemAdapter, SqliteDatabase, SqliteStatement, SqliteTransaction } from "../src/bun/index";
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -1048,6 +1043,66 @@ name = "Nail"
 		expect(bundleText).not.toContain('from "bun:');
 		expect(bundleText).not.toContain('from "node:');
 		expect(bundleText).toContain("installBunPolyfill");
+	});
+
+	test("packages zero fallback bytes for Bun client targets via conditional exports", async () => {
+		const workspaceDir = path.resolve(import.meta.dir, "..");
+		const dir = fs.mkdtempSync(path.join(workspaceDir, ".tmp-bun-cond-"));
+		try {
+			const polyfillEntry = path.join(dir, "polyfill.ts");
+			const bunEntry = path.join(dir, "bun.ts");
+			const rootEntry = path.join(dir, "root.ts");
+			fs.writeFileSync(polyfillEntry, 'import "@oh-my-pi/pi-utils/bun/polyfill";\nexport const ok = true;\n');
+			fs.writeFileSync(
+				bunEntry,
+				'import { bun } from "@oh-my-pi/pi-utils/bun";\nexport const ok = bun.isAvailable;\n',
+			);
+			fs.writeFileSync(
+				rootEntry,
+				'import * as utils from "@oh-my-pi/pi-utils";\nexport const ok = Boolean(utils);\n',
+			);
+
+			const bunPolyfillBuild = await Bun.build({
+				entrypoints: [polyfillEntry],
+				target: "bun",
+				minify: { whitespace: true, syntax: true, identifiers: false },
+			});
+			expect(bunPolyfillBuild.success).toBe(true);
+			const bunPolyfillCode = await bunPolyfillBuild.outputs[0]!.text();
+			expect(bunPolyfillCode.length).toBeLessThan(200);
+			expect(bunPolyfillCode).not.toMatch(/fallbackCryptoHasher|fallbackDeepEquals|fallbackYAML|PureCookieMap/);
+
+			const bunApiBuild = await Bun.build({
+				entrypoints: [bunEntry],
+				target: "bun",
+				minify: { whitespace: true, syntax: true, identifiers: false },
+			});
+			expect(bunApiBuild.success).toBe(true);
+			const bunApiCode = await bunApiBuild.outputs[0]!.text();
+			expect(bunApiCode).not.toMatch(/fallbackCryptoHasher|fallbackDeepEquals|fallbackYAML|PureCookieMap/);
+
+			const bunRootBuild = await Bun.build({
+				entrypoints: [rootEntry],
+				target: "bun",
+				minify: { whitespace: true, syntax: true, identifiers: false },
+			});
+			expect(bunRootBuild.success).toBe(true);
+			const bunRootCode = await bunRootBuild.outputs[0]!.text();
+			expect(bunRootCode).not.toMatch(
+				/fallbackCryptoHasher|fallbackDeepEquals|fallbackYAML|PureCookieMap|wasi_snapshot_preview1|instantiateNapiModuleSync|getDefaultContext/,
+			);
+
+			const browserPolyfillBuild = await Bun.build({
+				entrypoints: [polyfillEntry],
+				target: "browser",
+				minify: { whitespace: true, syntax: true, identifiers: false },
+			});
+			expect(browserPolyfillBuild.success).toBe(true);
+			const browserPolyfillCode = await browserPolyfillBuild.outputs[0]!.text();
+			expect(browserPolyfillCode).toMatch(/fallbackCryptoHasher/);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	test("browser build succeeds with no unresolved Bun or Node imports", async () => {

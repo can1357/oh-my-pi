@@ -13,7 +13,7 @@
  * Neither reaches child processes: a build omp runs starts role-less and
  * capped as before.
  */
-import { ffi } from "./bun";
+import { ffi } from "./bun/builtin";
 
 interface LibSystem {
 	close(): void;

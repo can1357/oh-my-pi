@@ -35,10 +35,18 @@
 		},
 		"./ar": "./src/ar/index.ts",
 		"./bun": {
+			"bun": {
+				"types": "./src/bun/index.ts",
+				"import": "./src/bun/index.bun.ts"
+			},
 			"types": "./src/bun/index.ts",
 			"import": "./src/bun/index.ts"
 		},
 		"./bun/polyfill": {
+			"bun": {
+				"types": "./src/bun/polyfill.ts",
+				"import": "./src/bun/polyfill.bun.ts"
+			},
 			"types": "./src/bun/polyfill.ts",
 			"import": "./src/bun/polyfill.ts"
 		},

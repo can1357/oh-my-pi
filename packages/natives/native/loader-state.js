@@ -7,7 +7,6 @@ import * as workerThreads from "node:worker_threads";
 import * as zlib from "node:zlib";
 import packageJson from "../package.json" with { type: "json" };
 import { embeddedAddon } from "./embedded-addon.js";
-import { initWasmSync } from "./wasm.js";
 import { bindingsHaveReleaseIdentity, bindingsReleaseVersion, containsVersionStamp } from "./version-sentinel.js";
 
 /**
@@ -949,6 +948,10 @@ function maybeLoadWasm(ctx, errors) {
 	if (!fs.existsSync(wasmPath)) return null;
 	try {
 		startupMarker(`native:wasm:${WASM_FILENAME}`);
+		// Resolve lazily with a non-literal filename so Bun client bundles and
+		// compiled `omp` binaries package zero bytes of wasm.js / @emnapi/*.
+		const wasmLoaderPath = path.join(import.meta.dir, ["wasm", "js"].join("."));
+		const { initWasmSync } = createRequire(import.meta.url)(wasmLoaderPath);
 		const bindings = initWasmSync(fs.readFileSync(wasmPath));
 		loadedAddon = {
 			path: "wasm32-wasip1",

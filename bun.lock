@@ -187,11 +187,9 @@
     "packages/natives": {
       "name": "@oh-my-pi/pi-natives",
       "version": "19.8.15",
-      "dependencies": {
+      "devDependencies": {
         "@emnapi/core": "2.0.0-beta.3",
         "@emnapi/runtime": "2.0.0-beta.3",
-      },
-      "devDependencies": {
         "@napi-rs/cli": "catalog:",
         "@types/bun": "catalog:",
         "cli-truncate": "6.2.0",
@@ -202,6 +200,14 @@
         "string-width": "9.0.0",
         "wrap-ansi": "10.0.2",
       },
+      "peerDependencies": {
+        "@emnapi/core": "2.0.0-beta.3",
+        "@emnapi/runtime": "2.0.0-beta.3",
+      },
+      "optionalPeers": [
+        "@emnapi/core",
+        "@emnapi/runtime",
+      ],
     },
     "packages/omptype": {
       "name": "@oh-my-pi/omptype",

@@ -43,11 +43,21 @@
     "bench:text": "bun bench/text.ts",
     "bench:ipc": "bun bench/ipc.ts"
   },
-  "dependencies": {
+  "peerDependencies": {
     "@emnapi/core": "2.0.0-beta.3",
     "@emnapi/runtime": "2.0.0-beta.3"
   },
+  "peerDependenciesMeta": {
+    "@emnapi/core": {
+      "optional": true
+    },
+    "@emnapi/runtime": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@emnapi/core": "2.0.0-beta.3",
+    "@emnapi/runtime": "2.0.0-beta.3",
     "@napi-rs/cli": "catalog:",
     "@types/bun": "catalog:",
     "cli-truncate": "6.2.0",
