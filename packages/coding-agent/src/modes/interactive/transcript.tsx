@@ -205,6 +205,7 @@ interface PendingRun {
 	readonly provisional?: BashExecutionMessage | PythonExecutionMessage;
 	/** Immutable record that materialized the run's rows, if history restored it. */
 	readonly restoredFrom?: BashExecutionMessage | PythonExecutionMessage;
+	isCurrentConversation?: () => boolean;
 }
 
 /** See the module docs. */
@@ -222,6 +223,7 @@ export class TranscriptPresenter {
 	/** The host whose frames clear {@link #replayOwed}, and how to stop watching them. */
 	#frameWatch: { readonly host: Host; readonly unwatch: () => void } | undefined;
 	#pendingRuns: PendingRun[] = [];
+	#resetReplayRuns?: Set<TranscriptBlock>;
 	/** The last prompt drawn with no reply after it yet: the next reply's opening emoji reacts on it. */
 	#pendingReaction: { block: TranscriptBlock; index: number; target: PromptReaction } | undefined;
 	#wireRefsCache:
@@ -1120,6 +1122,27 @@ export class TranscriptPresenter {
 		const recorded = options?.recorded;
 		const materialize = recorded !== undefined && run.status() === "running";
 		if (recorded) {
+			if (this.#resetReplayRuns) {
+				const source = recorded.role === "bashExecution" ? recorded.command : recorded.code;
+				for (const block of this.#resetReplayRuns) {
+					const prior = (block as EntryTagged)[kExecRun]!;
+					if (
+						prior.run.source === source &&
+						prior.message.peek() !== prior.provisional &&
+						messageKey(prior.message.peek()) === messageKey(recorded)
+					) {
+						this.#resetReplayRuns.delete(block);
+						transcript.setInsertionPoint(this.#resetReplayRuns.values().next().value);
+						return {
+							block,
+							record: message => prior.message.set(message),
+							admitted: current => {
+								prior.isCurrentConversation = current;
+							},
+						};
+					}
+				}
+			}
 			const showImages = this.#host.display.showImages.peek();
 			if (transcript.repairing && !options?.deferred) {
 				const block = transcript.reuse(messageKey(recorded), candidate => {
@@ -1148,7 +1171,13 @@ export class TranscriptPresenter {
 				});
 				if (block) {
 					const prior = (block as EntryTagged)[kExecRun]!;
-					return { block, record: message => prior.message.set(message) };
+					return {
+						block,
+						record: message => prior.message.set(message),
+						admitted: current => {
+							prior.isCurrentConversation = current;
+						},
+					};
 				}
 			}
 			if (run.status() === "running") restoreExecRun(run, recorded, showImages);
@@ -1173,7 +1202,33 @@ export class TranscriptPresenter {
 		} else {
 			block = this.#mountRun(pending);
 		}
-		return { block, record: recorded => message.set(recorded) };
+		return {
+			block,
+			record: recorded => message.set(recorded),
+			admitted: current => {
+				pending.isCurrentConversation = current;
+			},
+		};
+	}
+
+	withResetExecRuns(replay: (live: Set<TranscriptBlock>) => void): void {
+		const pending = this.#pendingRuns;
+		this.#pendingRuns = [];
+		this.#host.pendingShellRuns.clear();
+		for (const run of pending) {
+			if (run.run.status() === "running" && run.isCurrentConversation?.() !== false) this.#mountRun(run);
+		}
+		const retained = new Set<TranscriptBlock>();
+		for (const block of this.#host.shell.transcript.blocks()) {
+			const run = (block as EntryTagged)[kExecRun];
+			if (run?.run.status() === "running" && run.isCurrentConversation?.() !== false) retained.add(block);
+		}
+		this.#resetReplayRuns = new Set(retained);
+		try {
+			replay(retained);
+		} finally {
+			this.#resetReplayRuns = undefined;
+		}
 	}
 
 	/** Move the runs deferred while the agent streamed into the transcript. */

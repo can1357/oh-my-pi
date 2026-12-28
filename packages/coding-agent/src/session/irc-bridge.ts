@@ -5,6 +5,7 @@ import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { ty
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "./agent-session-events";
+import type { IdleRecord } from "./agent-session-types";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
@@ -18,6 +19,11 @@ export interface IrcBridgeHost {
 	planModeEnabled(): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
+	/**
+	 * Makes a record that starts no turn at once, or holds it while a reset window that passed its reset point is open,
+	 * so it lands in the conversation that window started.
+	 */
+	recordIdle(record: IdleRecord): void;
 }
 
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
@@ -321,14 +327,17 @@ export class IrcBridge {
 			return "injected";
 		}
 		if (this.#host.planModeEnabled()) {
-			this.#host.agent.appendMessage(record);
-			this.#host.sessionManager.appendCustomMessageEntry(
-				record.customType,
-				record.content,
-				record.display,
-				record.details,
-				record.attribution ?? "agent",
-			);
+			this.#host.recordIdle({
+				make: () => this.#host.agent.appendMessage(record),
+				save: () =>
+					this.#host.sessionManager.appendCustomMessageEntry(
+						record.customType,
+						record.content,
+						record.display,
+						record.details,
+						record.attribution ?? "agent",
+					),
+			});
 			return "injected";
 		}
 		this.#host.wakeForIrc([record]);
@@ -342,9 +351,15 @@ export class IrcBridge {
 
 	/** Persists queued IRC records that missed their step-boundary injection, idle wakes included. */
 	flushPending(): void {
-		for (const record of [...this.drainPending(), ...this.drainIdleWakes()]) {
-			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
-			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
-		}
+		const records = [...this.drainPending(), ...this.drainIdleWakes()];
+		if (records.length === 0) return;
+		this.#host.recordIdle({
+			make: () => {
+				for (const record of records) {
+					this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
+					this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
+				}
+			},
+		});
 	}
 }

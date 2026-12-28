@@ -18,7 +18,7 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession, IdleRecord } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
 	attachIrcWakeTurnMonitor,
@@ -733,6 +733,10 @@ describe("runSubprocess result acceptance", () => {
 			emitSessionEvent: async () => {},
 			wakeForIrc: (records: AgentMessage[]) => {
 				finish = observer(records);
+			},
+			recordIdle: ({ make, save }: IdleRecord) => {
+				make?.();
+				save?.();
 			},
 		} as unknown as IrcBridgeHost);
 		Object.assign(harness.session, { deliverIrcMessage: (msg: IrcMessage) => bridge.deliver(msg) });

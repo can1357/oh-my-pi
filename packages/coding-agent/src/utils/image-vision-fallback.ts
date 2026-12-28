@@ -314,6 +314,33 @@ interface SentImageForm {
 	main: boolean;
 }
 
+/** One sent form a late-description take marked announced: its mark before the take, and the text the take set. */
+interface AnnouncedMark {
+	readonly form: SentImageForm;
+	readonly before: string | null;
+	readonly set: string;
+}
+
+/**
+ * What one take of late descriptions moved: each sent form it marked announced, with that form's mark before.
+ * `restore()` puts back the marks that still hold what this take set.
+ */
+export class LateDescriptionTake {
+	readonly descriptions: string[];
+	readonly #marks: readonly AnnouncedMark[];
+
+	constructor(descriptions: string[], marks: readonly AnnouncedMark[]) {
+		this.descriptions = descriptions;
+		this.#marks = marks;
+	}
+
+	restore(): void {
+		for (const { form, before, set } of this.#marks) {
+			if (form.announced === set) form.announced = before;
+		}
+	}
+}
+
 /** What {@link ImageDescriptions} reads per use; the model the images go to is given each time. */
 export type ImageDescriptionDeps = Omit<DescribeAttachedImagesDeps, "activeModel" | "activeModelString"> & {
 	/** Test seam: overrides {@link IMAGE_DESCRIPTION_TIMEOUT_MS}. */
@@ -541,6 +568,20 @@ export class ImageDescriptions {
 	 * so the model gets them without rewriting the message the image was sent in.
 	 */
 	takeLateDescriptions(model: Model<Api>): string[] {
+		return this.#takeLate(model);
+	}
+
+	/**
+	 * {@link takeLateDescriptions}, keeping what the take marked so a prompt that never sent them can undo it;
+	 * `undefined` when nothing was late.
+	 */
+	takeLateDescriptionsWithUndo(model: Model<Api>): LateDescriptionTake | undefined {
+		const marks: AnnouncedMark[] = [];
+		const late = this.#takeLate(model, marks);
+		return late.length > 0 ? new LateDescriptionTake(late, marks) : undefined;
+	}
+
+	#takeLate(model: Model<Api>, marks?: AnnouncedMark[]): string[] {
 		const epoch = this.#getDeps().sentFormEpoch?.(model) ?? 0;
 		const prefix = sentFormPrefix(model);
 		const late: string[] = [];
@@ -552,6 +593,7 @@ export class ImageDescriptions {
 			const text = entry?.text;
 			// Only a real description is news; another failure note is not.
 			if (entry?.outcome !== "described" || text === undefined || text === sent.announced) continue;
+			marks?.push({ form: sent, before: sent.announced, set: text });
 			sent.announced = text;
 			late.push(text);
 		}
