@@ -205,14 +205,14 @@ export interface ModelRowView {
 	readonly intelligence?: number;
 	/** Context window (`200k`); undefined when unknown. */
 	readonly ctx?: string;
-	readonly cost: string;
+	readonly cost: TspText;
 	/** Perf column text per mode. */
 	readonly perf: { readonly tps: string; readonly full: string };
 }
 
 /** The selection's detail: its facts, then the over-context warning or its role chips. */
 export interface DetailView {
-	readonly facts: readonly string[];
+	readonly facts: readonly TspText[];
 	/** Over the context window: `[session tokens, model window]`. */
 	readonly overContext?: readonly [string, string];
 	readonly current: boolean;
@@ -648,9 +648,9 @@ export class ModelBrowserState {
 	detailFacts(
 		item: ModelBrowserItem,
 		options: { badges: boolean; description: boolean; symbol?: (key: string) => string },
-	): string[] {
+	): TspText[] {
 		const model = item.model;
-		const facts: string[] = [];
+		const facts: TspText[] = [];
 		if (options.badges) {
 			if (model.isNew) facts.push("new");
 			if (model.isBeta) facts.push("beta");

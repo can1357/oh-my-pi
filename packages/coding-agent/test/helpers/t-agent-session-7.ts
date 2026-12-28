@@ -1,7 +1,6 @@
 import { Agent, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -14,7 +13,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createAssistantMessage, createInMemoryAuthStorage } from "./agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage, sonnet } from "./agent-session-setup";
+
+export { sonnet };
 
 let temp: TempDir | undefined;
 const cleanups: Array<() => unknown> = [];
@@ -35,11 +36,6 @@ export async function disposeTestSessions(): Promise<void> {
 	for (const fn of cleanups.splice(0).reverse()) await fn();
 	await temp?.remove();
 	temp = undefined;
-}
-
-/** Bundled Anthropic Sonnet 4.5, the default model for harness sessions. */
-export function sonnet(): Model {
-	return getBundledModel("anthropic", "claude-sonnet-4-5")!;
 }
 
 /** In-memory auth with a runtime key for `provider`, plus a registry reading a temp `models.yml`. */

@@ -132,6 +132,7 @@ export function streamOpenAIAnthropicShim(
 				const innerStream = streamOpenAICompletions(openaiModel, context, {
 					apiKey,
 					textToolCalls: options?.textToolCalls,
+					textCallLacksIntent: options?.textCallLacksIntent,
 					temperature: options?.temperature,
 					topP: options?.topP,
 					topK: options?.topK,

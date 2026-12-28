@@ -82,7 +82,7 @@ export class PptxConverter implements Converter {
 		const relationships = await readRelationships(zip, "ppt/_rels/presentation.xml.rels");
 		const slidePaths: string[] = [];
 		for (const id of childElements(firstChild(presentation, "p:sldIdLst"), "p:sldId")) {
-			const target = relationships.get(id.attributes["r:id"]);
+			const target = relationships.get(id.attributes["r:id"])?.target;
 			if (target) slidePaths.push(partTarget("ppt", target));
 		}
 		if (!slidePaths.length) {
@@ -108,7 +108,7 @@ export class PptxConverter implements Converter {
 			for (const picture of childElements(tree, "p:pic")) {
 				const blip = firstChild(firstChild(picture, "p:blipFill"), "a:blip");
 				const embed = blip?.attributes["r:embed"];
-				const target = embed && slideRels.get(embed);
+				const target = embed && slideRels.get(embed)?.target;
 				if (!target) continue;
 				const imagePath = partTarget(directory, target);
 				if (!zip.members.has(imagePath)) continue;
@@ -136,8 +136,11 @@ export class PptxConverter implements Converter {
 				const table = tableText(frame);
 				if (table) slideLines.push(table);
 			}
-			const notesPath = slidePath.replace("slides/slide", "notesSlides/notesSlide");
-			const notesTree = shapeTree(await readXmlPart(zip, notesPath, "p:notes", NAMESPACES));
+			// Notes parts are numbered on their own: slide 5's notes can be notesSlide1.xml.
+			const notesTarget = [...slideRels.values()].find(({ kind }) => kind === "notesSlide")?.target;
+			const notesTree = notesTarget
+				? shapeTree(await readXmlPart(zip, partTarget(directory, notesTarget), "p:notes", NAMESPACES))
+				: undefined;
 			const notes: string[] = [];
 			for (const shape of childElements(notesTree, "p:sp")) {
 				const props = firstChild(firstChild(shape, "p:nvSpPr"), "p:nvPr");

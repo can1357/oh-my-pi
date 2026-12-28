@@ -149,6 +149,9 @@ import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
  */
 export const FOCUS_ACTION = "focus:";
 
+/** Action of the mode chips that lead back to the chat (a `/btw` note's, a tangent's): what the interrupt key does there. */
+export const BACK_ACTION = "composer.back";
+
 /** Action that cancels the pending compaction: Backspace at offset 0, or a click on Tern's context-meter mark. */
 export const CANCEL_COMPACTION_ACTION = "compaction.cancel";
 
@@ -899,6 +902,18 @@ export class Composer {
 		return { document: updated.document, cursor: updated.offset(cursor) };
 	}
 
+	/**
+	 * How many of {@link pendingImages} stay when the next insertion replaces the selection. A deleted
+	 * chip keeps its slot for undo until an attached image compacts the slots.
+	 */
+	keptImageCount(): number {
+		if (this.pendingImages.length === 0) return 0;
+		const selection = this.field.fieldSelection!.range(this.#cursor());
+		const document = this.#document.peek();
+		const kept = selection ? document.applyEdit(selection.from, selection.to, "", selection.from).document : document;
+		return compactImageAtoms(kept.toRichText(), this.pendingImages)?.keep.length ?? this.pendingImages.length;
+	}
+
 	/** Insert structured text at the caret, replacing the selection. */
 	insertRichText(
 		rich: RichText,
@@ -1566,6 +1581,11 @@ export class Composer {
 		const index = choices.findIndex(choice => typed.length < choice.length && choice.startsWith(typed));
 		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
 	});
+
+	/** Whether Tab has nothing to accept here: an empty draft, no completion open and no prediction shown (reactive). */
+	tabIdle(): boolean {
+		return this.#text() === "" && this.#completion() === null && this.#shownPrediction() === undefined;
+	}
 
 	/** Insert the rest of the shown prediction (never submits). */
 	#acceptPrediction(): boolean {
@@ -3164,7 +3184,7 @@ export class Composer {
 						align="center"
 						gap="xs"
 						title={`Asking the side question · back to the chat  ${key}`}
-						actions={{ click: "interrupt" }}
+						actions={{ click: BACK_ACTION }}
 					>
 						<icon key="icon" name="question" />
 					</row>
@@ -3181,7 +3201,7 @@ export class Composer {
 						align="center"
 						gap="xs"
 						title={`Messaging tangent ${tangent} · back to Main  ${key}`}
-						actions={{ click: "interrupt" }}
+						actions={{ click: BACK_ACTION }}
 					>
 						<icon key="icon" name="branch" />
 						<text key="label" spans={[{ s: "accent strong", t: tangent }]} wrap="none" />
@@ -3291,7 +3311,8 @@ export class Composer {
 					actions={{ click: "interrupt" }}
 					role="omp.composer.stop"
 					text="Stop"
-					title="Stop  esc"
+					// Esc leaves a viewed subagent instead of stopping it: there the title names the agent, not the key.
+					title={this.#state().viewing ? `Stop ${this.#state().viewing?.at(-1)}` : "Stop  esc"}
 					tone="error"
 				/>
 			) : (

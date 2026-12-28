@@ -31,6 +31,22 @@ export class ProviderDisabledError extends MissingApiKeyError {
 }
 
 /**
+ * The provider's stored login is encrypted and this process cannot open it: the
+ * OS credential vault withholds the master key (a locked keychain) or holds
+ * another one. The login itself is intact.
+ */
+export class SealedCredentialError extends MissingApiKeyError {
+	constructor(provider: string) {
+		super(
+			provider,
+			`The stored login for ${provider} cannot be decrypted: the OS credential vault is locked or does not hold its master key. ` +
+				"Unlock the vault (macOS: `security unlock-keychain`) and retry, or log in again.",
+		);
+		this.name = "SealedCredentialError";
+	}
+}
+
+/**
  * Every usable OAuth credential for a provider failed to refresh with a
  * retryable error (network blip, timeout, 5xx). The stored credentials are
  * intact, so this is classified transient: retrying the request can succeed,

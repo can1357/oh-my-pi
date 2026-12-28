@@ -277,6 +277,16 @@ function normalizeSite(value: string): string {
 	return site;
 }
 
+/** Dotted hostname with an optional port; labels start and end alphanumeric, unicode allowed for IDNs. */
+const HOSTNAME_PATTERN =
+	/^[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?(?:\.[\p{L}\p{N}](?:[\p{L}\p{N}-]*[\p{L}\p{N}])?)+(?::\d+)?$/u;
+
+/** A site value whose host part is a dotted hostname (`example.com`, `docs.k8s.io/path`), unlike prose or paths. */
+function looksLikeSite(value: string): boolean {
+	const site = normalizeSite(value);
+	return !/\s/.test(site) && HOSTNAME_PATTERN.test(site.split(/[/?#]/)[0]);
+}
+
 /** Directive names mapped to their canonical field. */
 const DIRECTIVE_FIELDS: Record<
 	string,
@@ -475,6 +485,16 @@ export function parseSearchQuery(raw: string): StructuredQuery {
 			if (!value) {
 				const next = tokens[idx + 1];
 				if (next && (next.quoted || !isReservedToken(next.text))) {
+					// In prose such as "Agent host: tgrep" or "Retry after: 5 seconds" the next word is
+					// not a value for the directive, so both words stay search terms.
+					const fits =
+						field === "site"
+							? looksLikeSite(next.text)
+							: (field !== "before" && field !== "after") || parseDateValue(next.text) !== undefined;
+					if (!fits) {
+						pushTerm(tok.text, false);
+						continue;
+					}
 					value = next.text.trim();
 					idx++;
 				}

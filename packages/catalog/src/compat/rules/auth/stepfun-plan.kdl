@@ -1,0 +1,10 @@
+auth "stepfun-plan" {
+	name "StepFun Step Plan"
+	logo "stepfun"
+	login "api-key" {
+		auth-url "https://platform.stepfun.ai/interface-key"
+		instructions "Subscribe to Step Plan on platform.stepfun.ai, then copy your global API key from the Open Platform"
+		prompt "Paste your StepFun Step Plan API key" placeholder="..."
+		validate "models-endpoint" label="StepFun Step Plan" url="https://api.stepfun.ai/step_plan/v1/models" optional=#true
+	}
+}

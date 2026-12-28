@@ -134,7 +134,7 @@ Core methods:
 - `getSessionName`, `setSessionName`
 - `setModel`, `getThinkingLevel`, `setThinkingLevel` (`getThinkingLevel()` returns `undefined` when no concrete effort applies, e.g. a model limited to off/auto with `auto` selected — not only before the session is initialized)
 - `getServiceTiers`, `setServiceTier`
-- `registerProvider`, `unregisterProvider`
+- `registerProvider`, `unregisterProvider`, `supportsCatalogRule`
 - `registerFileWriteFallback`, `registerFileDeleteFallback`
 - `registerTodoBackend`
 - `events` (shared event bus)
@@ -242,9 +242,18 @@ Four fields let an extension replace parts of an existing provider without redef
 
 - `stream(model, context, options)`: handles every request to the provider's models instead of the built-in adapter for their api. `options` are already mapped for that api (for example `GoogleOptions`) and carry the provider's key.
 - `generateImage(model, request, options)`: handles image generation for the provider's image models.
-- `webSearch(params)`: runs the grounded search request for the provider's models. Availability checks and labels still come from the model's grounding backend.
+- `webSearch(params)`: runs the grounded search request for the provider's models. For a grounded model it runs wherever the provider has a credential, whatever api the model's grounding backend serves; a standalone engine (`web/*`) keeps the engine's own availability check. Labels still come from the backend.
 - `discoverModels({ accounts, baseUrl, fetch })`: fetches the provider's model list in place of its built-in discovery request. It runs once with all signed-in accounts (a configured key counts as one account). Return `null` to keep the cached catalog. The built-in discovery still caches the rows, merges them, and applies policy.
 - `rules`: KDL rule directives for every model of the provider, keyed by directive name, as a `provider "<id>" { … }` block would set them (`{ "requires-native-tools": true }`). Unknown directives and invalid values fail `registerProvider`. A runtime rule wins ties with a bundled rule but still loses to a more specific one, such as a model-scoped rule.
+- `optionalRules`: like `rules`, but directives this omp version does not know are skipped, so an extension can use a new directive and still load on older versions. Versions without `optionalRules` ignore the whole field. Invalid values of known directives still fail, and `rules` wins where both name a directive.
+
+`pi.supportsCatalogRule?.(name)` reports whether this omp version knows a directive, for extensions that need to act on the answer.
+
+Entries in `models` can set `sideTurnCache` and `omitMaxOutputTokens` to override the matching rules for one model.
+
+Requests with `options.oneOff` set (compaction and branch summaries, titles, commit messages) are standalone, even when `sessionId` names the live conversation. A provider backed by a stateful agent must answer them on a throwaway session, or they land in the user's conversation.
+
+A provider backed by a stateful agent can set `"handoff-session": "live"` so threshold handoffs between turns run on the conversation's own `sessionId` with `toolChoice: "none"`, reading its warm cache. The backend must enforce `toolChoice: "none"`. Set it only if the backend treats each request's `context` as the truth. omp never includes the handoff turn in later requests, and may cancel it mid-reply, so the backend must compare `context` with the conversation it holds and rebuild when they differ.
 
 ```ts
 pi.registerProvider("google-generative-ai", {
@@ -272,7 +281,7 @@ pi.registerProvider("openai-codex", {
 
 - omp never persists a lent login, never sends it to an auth broker, and never refreshes it: the row holds no refresh token. When its access token is within the provider's refresh window, or the provider rejects it, omp calls `fetch(key)` and uses the token returned. If the source fails, returns the same token, or returns an expired one, omp keeps an unexpired token in service and otherwise skips the login for a while. A source failure never disables a login.
 - `list()` runs at registration, every `pollMs` (default 60 s), and on credential revalidation. Logins it stops listing leave the pool. A failed listing keeps the logins it listed before. Startup does not wait for the first listing, so a provider whose only logins are lent has none for the first moments, and a credential-scoped catalog such as `openai-codex` is only discovered once a login exists.
-- `key` names the login within the source. Row ids derive from it, so session pins and rate-limit blocks survive re-lists.
+- `key` names the login within the source. Row ids derive from it, so session pins and rate-limit blocks survive re-lists. If the account behind a key can change, fill `accountId`, or `email` when the provider has no account ids: otherwise a new account looks like a new token, and `omp auth-gateway` can keep serving the old account's models until their cache expires.
 - A lent login for an account omp already holds is hidden behind the stored one. Fill `email` and the provider's org or account fields the way its `/login` would, so the accounts match (`openai-codex`: `accountId` and `orgId` set to the ChatGPT account id; `anthropic`: `accountId`, `orgId` set to the organization UUID, `orgName`).
 - Disabling a lent login, or logging out of its provider, hides it until its source lends a different access token. Its rate-limit blocks stay in memory.
 - Usage for lent logins is probed from this machine, never through the broker; `omp usage` and the status line show them beside the broker's accounts.
@@ -454,6 +463,7 @@ Handlers and tool `execute` receive `ctx` with:
 
 - `ui`
 - `mode`: `"tui" | "rpc" | "json" | "print"`; ACP uses `"rpc"`. Check `"tui"` before using terminal-only components
+- `getApprovalMode()` returns the effective session mode without waiting for an approval prompt. For example, `--yolo --approval-mode write` returns `yolo` because `autoApprove` takes precedence. ACP sessions report `always-ask` in place of the default `yolo`, because the client is asked before `bash` commands and file deletes or moves; other tools still run as in `yolo`. Choosing `yolo` explicitly turns that off. Without a session it returns `undefined`. Use it for status displays, not to predict whether OMP will allow a particular call.
 - `hasUI`: whether this runner has a non-no-op UI context, not whether every UI method is supported
 - `cwd`
 - `sessionManager` (read-only)
@@ -569,7 +579,7 @@ const { id } = await ctx.startAgent!(
 );
 ```
 
-- It is listed in the roster, the Agent Hub, the tray, the subagent HUD and RPC subagent channels; a `task` job tracks each turn, so `wait` blocks on it and `cancel`, `proc://<id>/kill`, the Agent Hub or tray kill and RPC `cancel_subagent` abort `signal`. It has no local session: opening it (Agent Hub Enter, the tray, the HUD) shows its transcript, and the tray's stop kills it.
+- It is listed in the roster, the Agent Hub, the tray, the subagent HUD and RPC subagent channels; a `task` job tracks each turn, so `wait` blocks on it and `cancel`, `proc://<id>/kill`, the Agent Hub or tray kill and RPC `cancel_subagent` abort `signal`. It has no local session: opening it (Agent Hub Enter, the tray, the HUD) shows its transcript. The tray offers Kill for it but no Stop turn, since its turn cannot be stopped without ending the agent; a stop request from a host that still draws Stop turn shows a warning and leaves it running.
 - omp keeps its transcript from the messages `run` appends, beside the session's other subagent transcripts. `agent://<id>`, `history://<id>`, the Agent Hub transcript view and RPC `get_subagent_messages` read it during and after the run, and after a restart. Tokens, requests, cost, tool counts and active time in its progress come from the appended assistant messages and its turns.
 - `run`'s string is its result, written to `agent://<id>` and delivered to the agent; a rejection fails it. Both are capped like `startAsyncJob`'s. `run` should honour `signal`; a turn ends at its abort either way, and a late result is dropped.
 - Messages sent while a turn runs reach `spec.onMessage`: from agents (`write agent://<id>`, peer messaging, with `broadcast: true` for a main-agent broadcast) and from the operator (Agent Hub chat, the tray composer, collab chat, RPC `steer_subagent`, with `from: "user"` and `operator: true`). Throwing there fails that send with the error; without `onMessage` the agent refuses direct messages mid-turn. A broadcast it cannot take (no `onMessage`, or between turns) is dropped rather than reported as failed. The agent cannot message back: its results reach its owner as job results, and a peer `wait`ing on a reply from it is told so.
@@ -800,6 +810,8 @@ and `/new`. Commands retain their explicit prefill and session-transition action
 
 - `tool_call` (pre-exec, may block, revise the tool's execution `input`, or return passive `additionalContext`; for model-issued calls it fires at arg-prep time in the agent loop, so a revision is revalidated and seen by the batch's effect ordering, execution events, the persisted assistant message, and the approval gate alike; passive context from non-blocking handlers is delivered after the batch's tool results in assistant call order, before the next provider request)
 - `tool_result` (post-exec, may patch content/details/isError or return passive `additionalContext`; result context is delivered outside the tool output even when `event.isError` is true, so a failure-specific handler can guide the next model step)
+- `tool_call_final` (veto only, after input rewrites and host approval, before dispatch). A handler may return `{ block: true, reason }` but cannot revise the call or grant permission. Each handler receives its own copy of the effective `input` with named secrets masked, the call IDs, `toolName` and `masked` (whether `input` shows placeholders for named secrets the tool receives). For the approval mode, call `ctx.getApprovalMode()`. Calls denied earlier never reach this event. Registering it disables speculative task launch. Check `pi.supportsFinalToolCall` before relying on this event on older hosts.
+  - Like `tool_call`, the check covers calls OMP dispatches through a registered tool. Actions OMP performs itself, such as Cursor's native file delete, do not reach it. If an extension replaces a built-in tool and delegates to the original through `ctx.invokeTool`, OMP does not run `tool_call_final` again on the arguments the replacement passes to the built-in.
 - `tool_execution_start` / `tool_execution_update` / `tool_execution_end` (observability)
 - `tool_approval_requested` / `tool_approval_resolved` (emitted only when an approval handler is registered and a tool call waits for approval: by `wrapper.ts` for the interactive gate, and by the ACP permission gate while `session/request_permission` is pending, without awaiting handlers before the client dialog opens or before an approved call runs; see [Answering tool approvals](#answering-tool-approvals))
 
@@ -1723,7 +1735,7 @@ Nodes are drawn by the terminal and by Tern. Rows objects are drawn by the termi
 ## Constraints and pitfalls
 
 - Session actions are unavailable during extension load; registration methods, `getFlag`, and `exec` are available.
-- `tool_call` errors and timeouts block execution (fail-closed). Its budget is `extensionHandlers.toolCallTimeoutMs` (default 30,000 ms), paused during extension UI waits.
+- If a `tool_call` or `tool_call_final` handler throws or times out, OMP blocks execution. Each handler gets `extensionHandlers.toolCallTimeoutMs` (default 30,000 ms), paused during extension UI waits.
 - Most dispatched handlers have a 30-second budget; `session_shutdown` handlers run concurrently with a 2-second budget. Timing out stops waiting and cancels handler UI, but cannot undo arbitrary extension side effects.
 - Command name conflicts with built-ins are skipped with diagnostics.
 - Reserved shortcuts are ignored (`ctrl+c`, `ctrl+d`, `ctrl+z`, `ctrl+k`, `ctrl+p`, `ctrl+l`, `ctrl+o`, `ctrl+t`, `ctrl+g`, `ctrl+q`, `alt+m`, `shift+tab`, `shift+ctrl+p`, `alt+enter`, `escape`, `enter`); `getShortcutConflict` reports them as `reserved`.

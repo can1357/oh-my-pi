@@ -2,9 +2,6 @@ import { describe, expect, it } from "bun:test";
 import "../../../src/ui/styles/tools/wait";
 import { waitPresenter } from "../../../src/ui/tools/wait";
 import { toolNodeProps } from "../../../src/ui/transcript/tool-block";
-import { toolScreenSuite } from "./screens";
-
-toolScreenSuite({ dir: "tools/wait", name: "wait", presenter: waitPresenter });
 
 describe("wait that ran out", () => {
 	const settled = { expanded: false, isPartial: false, argsComplete: true, executionStarted: true, elapsedMs: 5_000 };

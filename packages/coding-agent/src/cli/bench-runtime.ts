@@ -86,6 +86,17 @@ export function createBenchBoardOutputs(
 	return { stdout, stderr, writeStdout, writeStderr, setExitCode };
 }
 
+export const BENCH_LABEL_WIDTH = 34;
+export const BENCH_DETAIL_WIDTH = 120;
+/** Width of benchmark scoreboards and verdicts when the output is not a terminal. */
+export const BENCH_PLAIN_WIDTH = 160;
+
+/** Resolved render width for a benchmark board output stream. */
+export function benchOutputWidth(output: LiveBoardOutput): number {
+	const columns = output.columns ?? 0;
+	return output.isTTY && Number.isFinite(columns) && columns > 0 ? Math.trunc(columns) : BENCH_PLAIN_WIDTH;
+}
+
 /** Compact USD cost formatter shared by benchmark boards and scoreboards. */
 export function formatBenchCost(cost: number): string {
 	return `$${cost >= 0.095 ? cost.toFixed(2) : cost.toFixed(3)}`;

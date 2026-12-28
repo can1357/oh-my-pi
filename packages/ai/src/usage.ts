@@ -150,6 +150,43 @@ export interface UsageResetCredits {
 	credits?: UsageResetCreditDetail[];
 }
 
+/**
+ * Purchased usage credits an account can spend once its included allowance is
+ * gone. Provider credit units, not USD, and separate from saved resets
+ * ({@link UsageResetCredits}). Optional flags are absent when the provider did
+ * not decide them; `false` is a decided value.
+ */
+export interface UsageCredits {
+	/** Provider's exact decimal balance; `null` when the provider sent none or a non-decimal value (unknown, not zero). */
+	balance: string | null;
+	unit: "credits";
+	/** The account holds credits it can spend. */
+	hasCredits?: boolean;
+	/** Credits never run out for this account. */
+	unlimited?: boolean;
+	/** The account's credit overage cap is reached; credits cannot fund more requests. */
+	overageLimitReached?: boolean;
+	/**
+	 * The workspace spend control is reached; credits cannot fund more requests. The provider's
+	 * flag wins in both directions; when it omits one, counters with no headroom still set `true`.
+	 */
+	spendCapReached?: boolean;
+	/** Provider verdict on included plan usage alone, before credits fund any overage. */
+	includedUsageAllowed?: boolean;
+	/** Where the account's next ordinary request is paid from, as the provider's own quota decision has it. */
+	funding: UsageCreditFunding;
+}
+
+/**
+ * Where an account's next ordinary request is paid from:
+ * - `included`: the plan allowance covers it
+ * - `credits`: the plan allowance is spent and purchased credits pay
+ * - `blocked`: the request is refused and credits cannot pay for it (none to spend, a cap,
+ *   or a refusal that is not allowance exhaustion)
+ * - `unknown`: the provider gave no verdict
+ */
+export type UsageCreditFunding = "included" | "credits" | "blocked" | "unknown";
+
 /** Aggregated usage report for a provider. */
 export interface UsageReport {
 	provider: Provider;
@@ -157,6 +194,8 @@ export interface UsageReport {
 	limits: UsageLimit[];
 	/** Saved rate-limit resets the account can redeem, when the provider reports them. */
 	resetCredits?: UsageResetCredits;
+	/** Purchased credit balance and spend state, when the provider reports them. */
+	credits?: UsageCredits;
 	/**
 	 * Provider-wide disclaimers shown once above per-account sections.
 	 * Use this for caveats that apply to every limit (e.g. "OMP-observed
@@ -200,6 +239,33 @@ const RESERVE_BOUNDARY_EPSILON = 1e-9;
 /** Whether remaining quota is at or below the reserve (both 0..1 fractions). */
 export function isWithinUsageReserve(remainingFraction: number, reserveFraction: number): boolean {
 	return remainingFraction <= reserveFraction + RESERVE_BOUNDARY_EPSILON;
+}
+
+/** Whether a banked reset credit is still unspent and unexpired at `nowMs`. */
+export function isSpendableResetCredit(credit: UsageResetCreditDetail, nowMs = Date.now()): boolean {
+	if (credit.status === "expired" || credit.status === "redeemed" || credit.remainingCount === 0) return false;
+	const expiresAtMs = credit.expiresAt === undefined ? undefined : Date.parse(credit.expiresAt);
+	return expiresAtMs === undefined || !Number.isFinite(expiresAtMs) || expiresAtMs > nowMs;
+}
+
+/**
+ * Banked credits that can still be spent, grouped by the exact limits each clears, in
+ * listing order. Expired, redeemed and empty credits are left out. More than one group
+ * means the account holds different kinds of reset, so which one to spend is a choice.
+ */
+export function groupResetCreditsByClears<T extends UsageResetCreditDetail>(
+	credits: readonly T[],
+	nowMs = Date.now(),
+): T[][] {
+	const groups = new Map<string, T[]>();
+	for (const credit of credits) {
+		if (!isSpendableResetCredit(credit, nowMs)) continue;
+		const key = [...new Set(credit.clears ?? [])].sort().join(",");
+		const group = groups.get(key);
+		if (group) group.push(credit);
+		else groups.set(key, [credit]);
+	}
+	return [...groups.values()];
 }
 
 /**
@@ -317,6 +383,7 @@ export const usageUnitSchema = type(
 	"'percent' | 'tokens' | 'requests' | 'credits' | 'usd' | 'kwh' | 'minutes' | 'bytes' | 'unknown'",
 );
 export const usageStatusSchema = type("'ok' | 'warning' | 'exhausted' | 'unknown'");
+export const usageCreditFundingSchema = type("'included' | 'credits' | 'blocked' | 'unknown'");
 
 export const usageWindowSchema = type({
 	id: "string",
@@ -386,11 +453,23 @@ export const usageResetCreditsSchema = type({
 	"credits?": usageResetCreditDetailSchema.array(),
 });
 
+export const usageCreditsSchema = type({
+	balance: "string | null",
+	unit: "'credits'",
+	"hasCredits?": "boolean",
+	"unlimited?": "boolean",
+	"overageLimitReached?": "boolean",
+	"spendCapReached?": "boolean",
+	"includedUsageAllowed?": "boolean",
+	funding: usageCreditFundingSchema,
+});
+
 export const usageReportSchema = type({
 	provider: "string",
 	fetchedAt: "number",
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
+	"credits?": usageCreditsSchema,
 	"notes?": "string[]",
 	// A provider can include `pollAfterMs` in metadata to extend its minimum refresh interval.
 	"metadata?": { "[string]": "unknown" },
@@ -555,6 +634,14 @@ export interface CredentialRankingStrategy {
 	 */
 	blockScopes?(context?: CredentialRankingContext): string[];
 	/**
+	 * Backoff scope for a usage-limit refusal whose fresh report shows the
+	 * requested model's own limits ({@link scopeLimits}) spent, overriding
+	 * {@link blockScope}; `undefined` keeps it. Lets a provider confine a spent
+	 * quota to the models that draw on it once the report confirms the cause;
+	 * the returned scope must be among {@link blockScopes} for those models.
+	 */
+	usageLimitBlockScope?(report: UsageReport, context: CredentialRankingContext): string | undefined;
+	/**
 	 * Backoff scopes a fresh usage report can vouch for, each with the limits
 	 * gating it. {@link AuthStorage} clears a stale block under a returned scope
 	 * once every listed limit is below exhaustion, so a 429 whose retry-after
@@ -581,12 +668,14 @@ export interface CredentialRankingStrategy {
 	};
 	/**
 	 * Optional: priority boost for specific credential states (e.g., fresh 5h
-	 * ticker start). `primaryUncapped` is true only when the fetched report has
-	 * an applicable secondary window but no applicable primary window.
+	 * ticker start, or a plan that serves the model outside its quota).
+	 * `primaryUncapped` is true only when the fetched report has an applicable
+	 * secondary window but no applicable primary window.
 	 */
 	hasPriorityBoost?(
 		primary: UsageLimit | undefined,
 		primaryUncapped?: boolean,
 		context?: CredentialRankingContext,
+		report?: UsageReport | null,
 	): boolean;
 }
