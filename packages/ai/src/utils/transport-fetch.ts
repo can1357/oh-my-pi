@@ -1,6 +1,7 @@
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
-import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
+import { isUnexpectedSocketCloseMessage, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
+import { ConnectionLostBeforeResponseError } from "../error";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { piNativeTunnelUrl } from "../providers/pi-native-client";
@@ -17,7 +18,6 @@ import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
 import type * as TunnelFetchModule from "./tunnel-fetch";
-import { fetchWithUploadProgress } from "./upload-progress-fetch";
 
 // Lazy loader: the delta tunnel brings node:zlib and the WebSocket channel, which only an
 // opted-in request needs.
@@ -44,6 +44,36 @@ function deltaTunnelUrl(model: Model<Api>): string | undefined {
 	return resolveCatalogPolicy(model).supportsDeltaTunnel === true ? stencilCloudTunnelUrl(model.baseUrl) : undefined;
 }
 
+/** Bytes `fetch` sends for `body`, or `undefined` when only reading it would tell. */
+function requestBodyBytes(body: RequestInit["body"]): number | undefined {
+	if (typeof body === "string") return Buffer.byteLength(body);
+	return body instanceof ArrayBuffer || ArrayBuffer.isView(body) ? body.byteLength : undefined;
+}
+
+/**
+ * Calls `fetch` with the request untouched. A socket closed before the response
+ * headers rejects with how long the request ran and how large its body was,
+ * keeping Bun's error as `cause`. Once headers arrive `fetch` has resolved, so a
+ * later drop fails the body read with its own error.
+ */
+async function fetchNamingLostConnection(
+	fetch: FetchImpl,
+	input: string | URL | Request,
+	init: RequestInit | undefined,
+): Promise<Response> {
+	const startedAt = performance.now();
+	try {
+		return await fetch(input, init);
+	} catch (error) {
+		if (!(error instanceof Error) || !isUnexpectedSocketCloseMessage(error.message)) throw error;
+		throw new ConnectionLostBeforeResponseError(error, {
+			bodyBytes: requestBodyBytes(init?.body),
+			bodySent: undefined,
+			elapsedMs: performance.now() - startedAt,
+		});
+	}
+}
+
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
 
@@ -53,10 +83,9 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
  * The one fetch every inference request goes through. Per call it applies, in
  * order: the inference User-Agent default, `NODE_EXTRA_CA_CERTS`, the
  * proxy, and `PI_REQ_DEBUG` request/response recording — then
- * calls `fetchImpl` (or the model's default fetch) once per redirect hop. On
- * the Bun `fetch` default, a large request body is streamed so a connection
- * lost before the response names how far the upload got
- * ({@link fetchWithUploadProgress}), and its redirects are followed there.
+ * calls `fetchImpl` (or the model's default fetch) exactly once. A connection
+ * the default fetch loses before the response is reported with the request's
+ * elapsed time and body size.
  *
  * A request whose signal already aborted is refused with the signal's reason,
  * as `fetch` refuses it, before `beforeDispatch` and without calling
@@ -83,16 +112,13 @@ export function transportFetch(
 	const direct =
 		given ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
-	// coworkFetch needs the body whole and reports upload progress itself; a caller's fetch is left as given.
-	const http: FetchImpl =
-		given || direct === lazyCoworkFetch ? direct : (input, init) => fetchWithUploadProgress(direct, input, init);
+	const http: FetchImpl = given ?? ((input, init) => fetchNamingLostConnection(direct, input, init));
 	const proxyUrl = getProxyForProvider(model.provider);
 	// Cowork uses node:https, which does not read the standard proxy variables.
 	const proxyFallback = direct === lazyCoworkFetch ? "standard" : undefined;
 	// The tunnel sits below the debug recorder: PI_REQ_DEBUG still sees whole requests and responses.
 	const tunnelUrl = deltaTunnel ? deltaTunnelUrl(model) : undefined;
-	// Keep the original bytes available to the tunnel. Only its HTTP fallback streams the upload.
-	const send =
+	const base =
 		deltaTunnel && tunnelUrl
 			? lazyTunnelFetch(http, {
 					url: tunnelUrl,
@@ -114,9 +140,9 @@ export function transportFetch(
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
 		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
-		if (!isRequestDebugEnabled()) return send(input, init);
+		if (!isRequestDebugEnabled()) return base(input, init);
 		const session = await createFetchRequestDebugSession(input, init);
-		return session.wrapResponse(await send(input, init));
+		return session.wrapResponse(await base(input, init));
 	};
 	if (direct.preconnect) fetch.preconnect = direct.preconnect;
 	fetch[TRANSPORT_FETCH] = true;
