@@ -3169,6 +3169,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (selection === "explicit") this.#recovery.notePickedModel();
 			},
 			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
+			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
 			notePromptShapeChanging: () => this.#notePromptShapeChanging(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),

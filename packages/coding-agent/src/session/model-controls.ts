@@ -213,7 +213,7 @@ function resolveRoleModelChain(
 }
 
 /** Whether `model` is a usable member of `role`'s configured chain (primary candidates or role fallback chain). */
-export function isModelInRoleChain(
+function isModelInRoleChain(
 	settings: Settings,
 	availableModels: Model[],
 	role: string,
@@ -322,6 +322,7 @@ export interface ModelControlsHost {
 	reconcileHead(): Promise<void>;
 	setModelWithProviderSessionReset(model: Model, selection?: "explicit" | "automatic"): Promise<void>;
 	clearActiveRetryFallback(): void;
+	retryFallbackPrimary?(): Model | undefined;
 	/** Called before a thinking change lands; the next model call decides whether the inherited prompt-cache key still fits. */
 	notePromptShapeChanging(): void;
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
@@ -343,7 +344,6 @@ export class ModelControls {
 	#withheldTierFamilies = new Set<ServiceTierFamily>();
 	/** Starting model pinned while cycling an unconfigured `default` role so wrapping returns to it. */
 	#implicitDefaultPrimary: Model | undefined;
-	#cyclingRoleChain = false;
 
 	constructor(
 		host: ModelControlsHost,
@@ -459,6 +459,7 @@ export class ModelControls {
 			selector?: string;
 			thinkingLevel?: ThinkingLevel;
 			persist?: boolean;
+			preserveImplicitDefaultPrimary?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
@@ -467,7 +468,7 @@ export class ModelControls {
 
 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
 
-		if (!this.#cyclingRoleChain) this.#implicitDefaultPrimary = undefined;
+		if (!options?.preserveImplicitDefaultPrimary) this.#implicitDefaultPrimary = undefined;
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(targetModel);
@@ -633,8 +634,11 @@ export class ModelControls {
 	 * Apply a resolved role model as the active model without changing global
 	 * settings. Shared with role cycling and the plan-approval model slider.
 	 */
-	async applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
-		await this.setModel(entry.model, entry.role);
+	async applyRoleModel(
+		entry: ResolvedRoleModel,
+		options?: { preserveImplicitDefaultPrimary?: boolean },
+	): Promise<void> {
+		await this.setModel(entry.model, entry.role, options);
 		if (entry.explicitThinkingLevel && entry.thinkingLevel !== undefined) {
 			this.setThinkingLevel(entry.thinkingLevel);
 		}
@@ -705,6 +709,7 @@ export class ModelControls {
 	): Promise<RoleModelChainCycleResult | undefined> {
 		const availableModels = this.#host.modelRegistry.getAvailable();
 		if (availableModels.length === 0 || !this.#model) return undefined;
+		const implicitDefaultPrimary = this.#implicitDefaultPrimary ?? this.#host.retryFallbackPrimary?.();
 		const cycle = resolveRoleModelChainCycle(
 			this.#host.settings,
 			availableModels,
@@ -712,7 +717,7 @@ export class ModelControls {
 			this.#host.sessionManager.getLastModelChangeRole({ skipEphemeral: true }),
 			roleOrder,
 			this.configuredThinkingLevel(),
-			this.#implicitDefaultPrimary,
+			implicitDefaultPrimary,
 		);
 		if (!cycle) return undefined;
 		if (cycle.models.length <= 1) {
@@ -726,20 +731,16 @@ export class ModelControls {
 			};
 		}
 
-		if (cycle.role === "default" && !this.#host.settings.getModelRole("default")) {
-			this.#implicitDefaultPrimary ??= this.#model;
+		const isUnconfiguredDefault = cycle.role === "default" && !this.#host.settings.getModelRole("default");
+		if (isUnconfiguredDefault) {
+			this.#implicitDefaultPrimary = implicitDefaultPrimary ?? this.#model;
 		}
 
 		const step = direction === "backward" ? -1 : 1;
 		const nextIndex = (cycle.currentIndex + step + cycle.models.length) % cycle.models.length;
 		const next = cycle.models[nextIndex]!;
 
-		this.#cyclingRoleChain = true;
-		try {
-			await this.applyRoleModel(next);
-		} finally {
-			this.#cyclingRoleChain = false;
-		}
+		await this.applyRoleModel(next, { preserveImplicitDefaultPrimary: isUnconfiguredDefault });
 
 		return {
 			model: next.model,

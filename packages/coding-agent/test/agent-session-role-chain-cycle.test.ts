@@ -161,17 +161,17 @@ describe("AgentSession.cycleRoleChainModels", () => {
 		);
 	});
 
-	it("does not let cooldown expiry undo a manual step, and still falls back sensibly on a later failure", async () => {
+	it("clears active retry fallback on a manual step so cooldown expiry cannot undo the choice", async () => {
 		const { session, requested } = h.fallback({
 			model: SONNET,
 			roles: { default: `${SONNET}:high` },
-			chains: { default: [`${MINI}`, `${GPT4O}`] },
+			chains: { default: [MINI, GPT4O] },
 			settings: COOLDOWN_REVERT,
 			session: { thinkingLevel: Effort.High },
 			respond: {
 				[SONNET]: [RATE_LIMITED, { content: ["ok:sonnet"] }],
 				[MINI]: [{ content: ["ok:mini"] }],
-				[GPT4O]: [{ content: ["ok:gpt4o"] }, OVERLOADED],
+				[GPT4O]: [{ content: ["ok:gpt4o"] }],
 			},
 		});
 		const advance = frozenClock();
@@ -191,12 +191,6 @@ describe("AgentSession.cycleRoleChainModels", () => {
 		await turn(session, "Second prompt after cooldown expiry keeps manual model");
 		expect(requested).toEqual([SONNET, MINI, GPT4O]);
 		expect(sel(session.model!)).toBe(GPT4O);
-
-		// Later failure on GPT4O (last entry in default's chain) still falls back sensibly
-		// by wrapping around to healthy SONNET.
-		await turn(session, "Third prompt fails on GPT4O and falls back");
-		expect(requested).toEqual([SONNET, MINI, GPT4O, GPT4O, SONNET]);
-		expect(sel(session.model!)).toBe(SONNET);
 	});
 
 	it("returns undefined when the active model was picked temporarily (Alt+P) or belongs to no role", async () => {
@@ -244,83 +238,51 @@ describe("AgentSession.cycleRoleChainModels", () => {
 		expect(smolRes?.models.map(entry => sel(entry.model))).toEqual([HAIKU]);
 	});
 
-	it("walks ordered candidate lists in modelRoles.<role> followed by retry.fallbackChains.<role> and recovers cleanly after failure", async () => {
+	it("walks ordered candidate lists in modelRoles.<role> followed by retry.fallbackChains.<role> without turning them into an automatic retry chain", async () => {
 		const { session, requested } = h.fallback({
 			model: SONNET,
 			roles: { default: `${SONNET}:high, ${OPUS}:low` },
 			chains: { default: [GPT4O, `${OPUS}:low`] },
-			respond: {
-				[OPUS]: [OVERLOADED],
-				[GPT4O]: [OVERLOADED],
-			},
+			respond: { [SONNET]: [OVERLOADED] },
 		});
 
-		// Candidate list entries come first, then fallback chain entries, deduplicated.
+		// Automatic failover must NOT walk comma-separated modelRoles candidates (OPUS).
+		await turn(session, "Automatic failover ignores comma-separated primary list");
+		expect(requested).not.toContain(OPUS);
+
+		// Manual cycling walks the candidate list first, then the fallback chain, deduplicated.
 		const first = await session.cycleRoleChainModels(["default"], "forward");
 		expect(first?.models.map(entry => sel(entry.model))).toEqual([SONNET, OPUS, GPT4O]);
+		expect(sel(first!.model)).toBe(OPUS);
 		expect(first?.thinkingLevel).toBe(Effort.Low);
-		expect(sel(session.model!)).toBe(OPUS);
 
-		// Failing on manually chosen OPUS walks to GPT4O, then wraps to healthy SONNET with :high.
-		await turn(session, "Recover across comma-separated primary list and fallback chain");
-		expect(requested).toEqual([OPUS, GPT4O, SONNET]);
-		expect(sel(session.model!)).toBe(SONNET);
+		const second = await session.cycleRoleChainModels(["default"], "forward");
+		expect(sel(second!.model)).toBe(GPT4O);
+
+		const wrapped = await session.cycleRoleChainModels(["default"], "forward");
+		expect(sel(wrapped!.model)).toBe(SONNET);
 		expect(session.thinkingLevel).toBe(Effort.High);
 	});
 
-	it("keeps the starting model when cycling an unset default role with a fallback chain", async () => {
-		const { session } = h.fallback({
+	it("keeps the starting model when cycling an unset default role, including after an automatic fallback", async () => {
+		const { session, requested } = h.fallback({
 			model: SONNET,
 			roles: {},
 			chains: { default: [MINI, GPT4O] },
+			respond: { [SONNET]: [OVERLOADED] },
 		});
 
-		expect(sel((await session.cycleRoleChainModels(["default"], "forward"))!.model)).toBe(MINI);
-		expect(sel((await session.cycleRoleChainModels(["default"], "forward"))!.model)).toBe(GPT4O);
-		// Wrapping must return to the original starting model (SONNET), not drop it.
-		expect(sel((await session.cycleRoleChainModels(["default"], "forward"))!.model)).toBe(SONNET);
-	});
-
-	it("wraps to the healthy primary across multiple hops after manually stepping to a middle entry", async () => {
-		const { session, requested } = h.fallback({
-			model: SONNET,
-			roles: { default: SONNET },
-			chains: { default: [MINI, GPT4O] },
-			respond: { [MINI]: [OVERLOADED], [GPT4O]: [OVERLOADED] },
-		});
-		await session.cycleRoleChainModels(["default"], "forward");
+		// Auto-fallback moves SONNET -> MINI before any manual step.
+		await turn(session, "Unset default falls back before first manual step");
+		expect(requested).toEqual([SONNET, MINI]);
 		expect(sel(session.model!)).toBe(MINI);
-		await turn(session, "Middle entry fails, then last entry fails");
-		expect(requested).toEqual([MINI, GPT4O, SONNET]);
-		expect(sel(session.model!)).toBe(SONNET);
-	});
 
-	it("does not wrap Alt+P temporary picks of the last fallback entry back to the role primary", async () => {
-		const { session, requested } = h.fallback({
-			model: SONNET,
-			roles: { default: SONNET },
-			chains: { default: [MINI, GPT4O] },
-			settings: { "retry.maxRetries": 0 },
-			respond: { [GPT4O]: [OVERLOADED] },
-		});
-		await session.setModelTemporary(bundled(GPT4O));
-		await turn(session, "Alt+P last entry fails without wrapping");
-		expect(requested).toEqual([GPT4O]);
-		expect(sel(session.model!)).toBe(GPT4O);
-	});
-
-	it("preserves cross-role automatic fallback handoff when a fallback target is another role's primary", async () => {
-		const { session, requested } = h.fallback({
-			model: SONNET,
-			roles: { default: SONNET, slow: MINI },
-			chains: { default: [MINI], slow: [GPT4O] },
-			respond: { [SONNET]: [OVERLOADED], [MINI]: [OVERLOADED] },
-		});
-		// Record an explicit default role change so #liveRetryRoleHint sees lastRole === "default".
-		await session.setModel(bundled(SONNET), "default");
-		await turn(session, "Automatic fallback hops from default chain to slow chain");
-		expect(requested).toEqual([SONNET, MINI, GPT4O]);
-		expect(sel(session.model!)).toBe(GPT4O);
+		// First manual step must seed the implicit primary from the fallback's original model (SONNET).
+		const next = await session.cycleRoleChainModels(["default"], "forward");
+		expect(next?.models.map(entry => sel(entry.model))).toEqual([SONNET, MINI, GPT4O]);
+		expect(sel(next!.model)).toBe(GPT4O);
+		// Wrapping returns to the original starting model (SONNET), not dropping it.
+		expect(sel((await session.cycleRoleChainModels(["default"], "forward"))!.model)).toBe(SONNET);
 	});
 
 	it("deduplicates bare and explicit-effort entries symmetrically so forward and backward never trap", async () => {

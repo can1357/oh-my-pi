@@ -3,7 +3,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
 import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
-import { formatModelString, formatModelStringWithRouting, normalizeModelPatternList } from "../config/model-resolver";
+import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { AUTO_THINKING, concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -63,8 +63,6 @@ export interface ActiveRetryFallbackState extends InitialRetryFallbackState {
 	 * model, so no observer may report the run as having used it.
 	 */
 	served?: boolean;
-	/** Preserve wrap-around across hops when the walk started from a manual in-role step. */
-	wrapAround?: boolean;
 }
 
 /** The model a usage fallback stands in for, as the session's status shows it. */
@@ -401,24 +399,15 @@ export function retryFallbackAdmits(fallbackOn: RetrySettings["fallbackOn"], usa
 	}
 }
 
-/** Resolves the ordered primary selector(s) represented by a fallback-chain key. */
-function getRetryFallbackPrimarySelectors(
+/** Resolves the primary selector represented by a fallback-chain key. */
+function getRetryFallbackPrimarySelector(
 	context: RetryFallbackResolutionContext,
 	chainKey: string,
-): RetryFallbackSelector[] {
-	if (isRetryFallbackWildcardKey(chainKey)) return [];
-	if (isRetryFallbackModelKey(chainKey)) {
-		const parsed = parseRetryFallbackSelector(chainKey, context.modelLookup);
-		return parsed ? [parsed] : [];
-	}
+): RetryFallbackSelector | undefined {
+	if (isRetryFallbackWildcardKey(chainKey)) return undefined;
+	if (isRetryFallbackModelKey(chainKey)) return parseRetryFallbackSelector(chainKey, context.modelLookup);
 	const configuredSelector = context.getModelRole(chainKey);
-	if (!configuredSelector) return [];
-	const selectors: RetryFallbackSelector[] = [];
-	for (const candidate of normalizeModelPatternList(configuredSelector)) {
-		const parsed = parseRetryFallbackSelector(candidate, context.modelLookup);
-		if (parsed) selectors.push(parsed);
-	}
-	return selectors;
+	return configuredSelector ? parseRetryFallbackSelector(configuredSelector, context.modelLookup) : undefined;
 }
 
 /** How a chain key's primary selector matches the current selector. */
@@ -507,7 +496,7 @@ export function resolveRetryFallbackChainKey(
 	for (const key in context.chains) {
 		if (!isRetryFallbackModelKey(key) || isRetryFallbackWildcardKey(key)) continue;
 		const kind = selectorMatchKind(
-			getRetryFallbackPrimarySelectors(context, key)[0],
+			getRetryFallbackPrimarySelector(context, key),
 			parsedCurrent,
 			parsedPlainCurrent,
 			currentModel,
@@ -553,18 +542,14 @@ export function resolveRetryFallbackChainKey(
 	let effortRole: string | undefined;
 	for (const key in context.chains) {
 		if (isRetryFallbackModelKey(key) || isKindRole(key)) continue;
-		let bestKind: SelectorMatchKind = "none";
-		for (const primary of getRetryFallbackPrimarySelectors(context, key)) {
-			const kind = selectorMatchKind(primary, parsedCurrent, parsedPlainCurrent, currentModel);
-			if (kind === "none") continue;
-			if (kind !== "effort") {
-				bestKind = kind;
-				break;
-			}
-			bestKind = "effort";
-		}
-		if (bestKind === "none") continue;
-		if (bestKind === "effort") {
+		const kind = selectorMatchKind(
+			getRetryFallbackPrimarySelector(context, key),
+			parsedCurrent,
+			parsedPlainCurrent,
+			currentModel,
+		);
+		if (kind === "none") continue;
+		if (kind === "effort") {
 			if (key === "default" || effortRole === undefined) effortRole = key;
 			continue;
 		}
@@ -663,14 +648,10 @@ function getRetryFallbackEffectiveChain(
 			seen.add(identity(parsedCurrent));
 		}
 	} else {
-		const primarySelectors = getRetryFallbackPrimarySelectors(context, chainKey);
-		if (primarySelectors.length > 0) {
-			for (const primarySelector of primarySelectors) {
-				const key = identity(primarySelector);
-				if (seen.has(key)) continue;
-				seen.add(key);
-				chain.push(primarySelector);
-			}
+		const primarySelector = getRetryFallbackPrimarySelector(context, chainKey);
+		if (primarySelector) {
+			chain.push(primarySelector);
+			seen.add(identity(primarySelector));
 		} else if ((chainKey === "default" || allowMissingPrimary) && parsedCurrent) {
 			chain.push(parsedCurrent);
 			seen.add(identity(parsedCurrent));
