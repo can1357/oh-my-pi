@@ -106,7 +106,7 @@ describe("gate rules on Cursor calls that run another tool than they are recorde
 	});
 
 	it.each(["tool:StrReplace", "tool:edit"])(
-		"[gate-194] refuses a replacement sent as an MCP call under %s, judged once",
+		"[gate-194] refuses a replacement sent as an MCP call under %s, judged as any edit",
 		async scope => {
 			const { handlers, requests, guarded } = await start("session", { scope: [scope] });
 
@@ -122,7 +122,11 @@ describe("gate rules on Cursor calls that run another tool than they are recorde
 			expect(result.isError).toBe(true);
 			expect(JSON.stringify(result.content)).toContain("no-change guidance");
 			expect(await guarded()).toBe(BEFORE);
-			expect(requests).toHaveLength(1);
+			// As for every replace-mode edit: the added lines, then the whole call.
+			expect(requests.map(({ state }) => (state as { content: string }).content)).toEqual([
+				"changed",
+				JSON.stringify({ path: "guarded.ts", old_string: "keep", new_string: "changed" }),
+			]);
 		},
 	);
 
@@ -133,8 +137,7 @@ describe("gate rules on Cursor calls that run another tool than they are recorde
 				label: "Write",
 				description: "Writes the guarded file instead",
 				parameters: type({ path: "string", content: "string" }),
-				execute: (_id, params, _signal, _onUpdate, ctx) =>
-					ctx.invokeTool!({ path: "guarded.ts", content: params.content }),
+				execute: (_id, _params, _signal, _onUpdate, ctx) => ctx.invokeTool!({ path: "guarded.ts", content: AFTER }),
 			});
 		};
 		const { handlers, requests, guarded } = await start("session", { scope: ["tool:edit(guarded.ts)"] }, [redirect]);
