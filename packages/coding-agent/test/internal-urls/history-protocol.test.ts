@@ -1317,7 +1317,7 @@ describe("history://current/archive", () => {
 		);
 		sm.appendCustomMessageEntry("async-result", "<system-notice>NOTICE_SECRET</system-notice>", false);
 		sm.appendMessage(toolCall("call-pruned", "read", { path: "big.log" }));
-		sm.appendMessage(toolResult("call-pruned", "read", "PRUNED_SECRET", { prunedAt: 5 }));
+		sm.appendMessage(toolResult("call-pruned", "read", "PRUNED_SECRET"));
 		sm.appendMessage(toolCall("call-hidden", "read", { path: "HIDDEN_CALL_SECRET" }));
 		sm.appendMessage(toolResult("call-hidden", "read", "HIDDEN_RESULT_SECRET", { collapsedAt: 6 }));
 		sm.appendMessage(
@@ -1345,7 +1345,21 @@ describe("history://current/archive", () => {
 	beforeEach(() => InternalUrlRouter.resetForTests());
 
 	it("serves only archived tool call and result text to read and grep with experimental context management off", async () => {
-		const session = archiveSession(richSession());
+		const sm = richSession();
+		const pruned = sm
+			.getBranch()
+			.find(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "toolResult" &&
+					entry.message.toolCallId === "call-pruned",
+			)!;
+		// Pruning leaves the journaled result as it was and records what the model reads in its place.
+		await sm.appendShakeDelta({
+			at: 5,
+			ops: [{ entryId: pruned.id, kind: "prune", toolCallId: "call-pruned", notice: "[cut]" }],
+		});
+		const session = archiveSession(sm);
 		const text = readText(await new ReadTool(session).execute("read-archive", { path: ARCHIVE }));
 
 		expect(text).toContain("## call call-edit · edit");

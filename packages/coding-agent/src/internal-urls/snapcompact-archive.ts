@@ -11,7 +11,7 @@ import type { ToolSession } from "../tools";
 import { ownedSessionJournal } from "../tools/context-notes";
 
 export interface SnapcompactArchiveSpan {
-	/** The caller's live branch, owned by its session manager: never mutate it. */
+	/** The caller's live branch as its model reads it, pruning applied; owned by its session manager: never mutate it. */
 	branch: readonly SessionEntry[];
 	/** First archived index: just after the latest reset boundary, else 0. */
 	start: number;
@@ -31,7 +31,7 @@ export interface SnapcompactArchiveSpan {
 export function snapcompactArchiveSpan(session: ToolSession): SnapcompactArchiveSpan | undefined {
 	const manager = ownedSessionJournal(session);
 	if (typeof manager === "string") return undefined;
-	const branch = manager.getBranchView?.() ?? manager.getBranch();
+	const branch = manager.getModelBranchView?.() ?? manager.getBranch();
 	const compaction = getReadableCompactionEntry(branch, session.getActiveModel?.());
 	if (!compaction || !snapcompact.getPreservedArchive(compaction.preserveData)) return undefined;
 	const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
