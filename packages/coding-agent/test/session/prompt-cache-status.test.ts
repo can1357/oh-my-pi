@@ -213,6 +213,97 @@ describe("AgentSession prompt-cache status", () => {
 		expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
 	});
 
+	it("counts a side turn that settles after the live branch advances past its initiating leaf", () => {
+		session.setCacheWarmingMode("off");
+		const replyId = append(usage({ cacheWrite: 50_000 }));
+		vi.advanceTimersByTime(200_000);
+		// The side turn started from the cached reply; a tool result then advanced the leaf.
+		const sm = session.sessionManager;
+		const owner = { sessionId: sm.getSessionId(), parentId: replyId };
+		const toolResultId = sm.appendMessage({
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		// It settles as a sibling of the tool result, not on the active branch.
+		const readAt = Date.now();
+		sm.appendModelUsage(
+			{
+				purpose: "recap",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: usage({ cacheRead: 50_000 }),
+				stopReason: "stop",
+				conversationReadAt: readAt,
+			},
+			owner,
+		);
+		expect(sm.getLeafId()).toBe(toolResultId);
+		expectStatus(readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: readAt });
+		expectStatus(readAt + SHORT_TTL_MS, expired(readAt + SHORT_TTL_MS));
+
+		// Another off-branch record rebuilds the branch view: the side turn still counts.
+		sm.appendModelUsage(
+			{
+				purpose: "title",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: usage({}),
+				stopReason: "stop",
+			},
+			{ sessionId: sm.getSessionId(), parentId: replyId },
+		);
+		expectStatus(readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: readAt });
+	});
+
+	it("counts off-branch side turns after switching to a new session", async () => {
+		session.setCacheWarmingMode("off");
+		const recordOffBranchSideTurn = () => {
+			const sm = session.sessionManager;
+			const sentAt = Date.now();
+			const replyId = append(usage({ cacheWrite: 50_000 }));
+			vi.advanceTimersByTime(200_000);
+			sm.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			const readAt = Date.now();
+			sm.appendModelUsage(
+				{
+					purpose: "recap",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: usage({ cacheRead: 50_000 }),
+					stopReason: "stop",
+					conversationReadAt: readAt,
+				},
+				{ sessionId: sm.getSessionId(), parentId: replyId },
+			);
+			return { readAt, sentAt };
+		};
+
+		// The first session's scan reaches past the entries of the next session.
+		for (let i = 0; i < 5; i++) user();
+		const first = recordOffBranchSideTurn();
+		expectStatus(first.readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: first.readAt });
+
+		await session.sessionManager.newSession();
+		const second = recordOffBranchSideTurn();
+		expectStatus(second.sentAt + SHORT_TTL_MS, { state: "warm", touchedAt: second.readAt });
+		expectStatus(second.readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: second.readAt });
+		expectStatus(second.readAt + SHORT_TTL_MS, expired(second.readAt + SHORT_TTL_MS));
+	});
+
 	describe("for a request this process sent", () => {
 		const opus = () => getBundledModel("anthropic", "claude-opus-4-5") as Model;
 		// Tool specs reach the wire only when a head is committed.
