@@ -308,8 +308,7 @@ impl SpeakerQueue {
 
 	fn clear(&mut self) -> f64 {
 		let dropped = self.playback.clear();
-		// Resetting a live decoder cannot fail.
-		let _ = self.decoder.reset_state();
+		self.decoder.reset_state();
 		samples_to_ms(dropped)
 	}
 
