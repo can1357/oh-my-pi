@@ -6409,7 +6409,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#notifyModeChanged();
 		}
 
-		const orchestrateAvailable = this.session.getEnabledToolNames().includes("task");
+		// Approval restores the pre-plan roster before dispatch, so the checkbox must follow that roster.
+		const approvalToolNames =
+			this.#planModePreviousToolPresentation?.enabled ?? snapshotPlanTools(this.session).enabled;
+		const orchestrateAvailable = approvalToolNames.includes("task");
 		let orchestrate = false;
 		// Model-tier slider picking the role model that executes the plan: starts on `default`, hidden for one tier.
 		const cycle = this.session.getRoleModelCycle(cfgCycleOrder.get(this.session.settings));
@@ -6536,6 +6539,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			const entries = model
 				.entries()
 				.filter(entry => entry.kind !== "approve" || entry.choice.disabled === undefined);
+			const initialIndex = entries.findIndex(entry => entry.kind !== "toggle");
 			const choices = entries.map(entry => {
 				const { label, meta } = model.entryLabel(entry);
 				const choiceLabel = entry.kind === "toggle" ? `${label}: ${model.toggleChecked ? "on" : "off"}` : label;
@@ -6552,6 +6556,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					kind: "select",
 					title: `Review plan: ${heading}\n\n${body}${feedback ? `\n\n${feedback}` : ""}`,
 					options: choices,
+					...(initialIndex >= 0 ? { initialIndex } : {}),
 					approval: true,
 				},
 				signal,

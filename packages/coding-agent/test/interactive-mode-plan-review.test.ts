@@ -552,10 +552,12 @@ describe("InteractiveMode plan review rendering", () => {
 			const labels = (options: Array<string | { label: string }>) =>
 				options.map(option => (typeof option === "string" ? option : option.label));
 			expect(labels(request.options)).toContain("Orchestrate execution: off");
+			expect(request.initialIndex).toBe(1);
 			writer.send({ t: "ui-response", reqId: request.reqId, value: "Orchestrate execution: off" });
 			const changed = (await writer.until("ui-request")).request;
 			if (changed.kind !== "select") throw new Error("expected refreshed plan choices");
 			expect(labels(changed.options)).toContain("Orchestrate execution: on");
+			expect(changed.initialIndex).toBe(1);
 			expect(labels(changed.options)).not.toContain("Orchestrate execution: off");
 			writer.send({ t: "ui-response", reqId: changed.reqId, value: "Approve and execute" });
 			await settled;
@@ -1757,6 +1759,53 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(seen[0]).toBeUndefined();
 			expect(refused).toBe(false);
 			expect(accepted).toBe(true);
+		});
+
+		it("bases the checkbox on the pre-plan roster approval restores", async () => {
+			let planningTools = ["read"];
+			vi.spyOn(session, "getEnabledToolNames").mockImplementation(() => planningTools);
+			vi.spyOn(session, "restoreNonMCPToolPresentation").mockImplementation(async names => {
+				planningTools = [...names];
+			});
+			await enterPlanMode();
+			planningTools = ["read", "task"];
+			contextUsage(undefined);
+			const prompt = stubPrompt();
+			const seen: Array<PlanReviewToggle | undefined> = [];
+			vi.spyOn(mode, "showPlanReview").mockImplementation(async (_plan, _title, _options, _dialog, extra) => {
+				seen.push(extra?.toggle);
+				return "keep";
+			});
+			const events = observeExtensionEvents(session);
+			await approve();
+			const requested = events.find(
+				(event): event is PlanReviewRequestedEvent => event.type === "plan_review_requested",
+			);
+			expect(requested).toBeDefined();
+			expect("orchestrate" in requested!).toBe(false);
+			expect(seen[0]).toBeUndefined();
+			expect(prompt.mock.calls.find(isPlanApprovedCall)?.[0]).not.toContain(notice);
+		});
+
+		it("offers the checkbox when approval restores task that planning dropped", async () => {
+			let planningTools = ["read", "task"];
+			vi.spyOn(session, "getEnabledToolNames").mockImplementation(() => planningTools);
+			vi.spyOn(session, "restoreNonMCPToolPresentation").mockImplementation(async names => {
+				planningTools = [...names];
+			});
+			await enterPlanMode();
+			planningTools = ["read"];
+			contextUsage(undefined);
+			const prompt = stubPrompt();
+			let toggle: PlanReviewToggle | undefined;
+			vi.spyOn(mode, "showPlanReview").mockImplementation(async (_plan, _title, _options, _dialog, extra) => {
+				toggle = extra?.toggle;
+				extra?.toggle?.onChange?.(true);
+				return "keep";
+			});
+			await approve();
+			expect(toggle).toMatchObject({ label: "Orchestrate execution", checked: false });
+			expect(prompt.mock.calls.find(isPlanApprovedCall)?.[0]).toContain(notice);
 		});
 
 		it("refuses orchestrate with a role before moving the tier", async () => {
