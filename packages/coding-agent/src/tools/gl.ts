@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import type {
 	AgentTool,
 	AgentToolContext,
@@ -128,10 +129,14 @@ export class GitlabTool implements AgentTool<typeof gitlabSchema, GlToolDetails>
 	 * `glab` reads.
 	 */
 	openedPaths(args: unknown): readonly string[] | undefined {
-		const { op, path } = args as Partial<GitlabInput>;
-		if (op === "ci_lint") return openedPaths([normalizeOptionalString(path) ?? ".gitlab-ci.yml"], this.session);
-		const file = normalizeOptionalString(path)?.replace(/\/+$/, "");
-		return path && file ? [path, file] : undefined;
+		const { op, path: named } = args as Partial<GitlabInput>;
+		if (op === "ci_lint") {
+			const config = normalizeOptionalString(named) ?? ".gitlab-ci.yml";
+			// `glab` opens it as it is, without expanding `~` or `file://`.
+			return openedPaths([config], this.session, { resolved: [path.resolve(this.session.cwd, config)] });
+		}
+		const file = normalizeOptionalString(named)?.replace(/\/+$/, "");
+		return named && file ? [named, file] : undefined;
 	}
 
 	readonly waitsFor = () => undefined;

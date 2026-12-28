@@ -1494,6 +1494,21 @@ describe("TTSR gate rules", () => {
 			},
 		);
 
+		it.each(["my\u00A0docs/x.txt", "@/x.txt", " x.txt"])(
+			"[gate-220] refuses a download to %j under the absolute path of the file it writes, judged once",
+			async file => {
+				const { judge, requests } = fakeJudge({ [DELETES]: 1 });
+				const target = path.join(cwd, file);
+				const error = await send("download", file, judge, undefined, { scope: ["tool:write"], globs: [target] });
+
+				expect({ error, asked: requests.length, written: await Bun.file(target).exists() }).toEqual({
+					error: expect.stringContaining("no-write guidance"),
+					asked: 1,
+					written: false,
+				});
+			},
+		);
+
 		it("[gate-71] does not ask about the file a deleted link leads to", async () => {
 			const { judge, requests } = fakeJudge({ [DELETES]: 1 });
 
