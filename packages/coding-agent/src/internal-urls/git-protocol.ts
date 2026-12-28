@@ -1083,6 +1083,7 @@ async function resolveShow(
 		size: typeof content === "string" ? Buffer.byteLength(content, "utf-8") : content.length,
 		// No edit path reaches a revision's tree, so reads never mint hashline anchors.
 		immutable: true,
+		...(context?.snapshot === true ? { cacheable: true } : {}),
 	});
 	switch (entry.kind) {
 		case VcsTreeNodeKind.Tree: {

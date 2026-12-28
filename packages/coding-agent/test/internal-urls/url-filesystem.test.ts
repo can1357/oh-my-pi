@@ -58,12 +58,13 @@ async function ompDocumentUrl(filesystem: InternalUrlFilesystem) {
 	return `omp://${entry.name}`;
 }
 
-describe("InternalUrlFilesystem immutable virtual cache", () => {
-	it("reuses rendered git blobs between metadata and reads, with exact byte lengths and per-filesystem isolation", async () => {
+describe("InternalUrlFilesystem snapshot virtual cache", () => {
+	it("reuses rendered git nodes between metadata and reads, with exact byte lengths and per-filesystem isolation", async () => {
 		await $`git init -q -b main`.cwd(tempDir).quiet();
 		await Bun.write(path.join(tempDir, "plain.txt"), "éclair\n");
 		await Bun.write(path.join(tempDir, "bom.txt"), "\uFEFF你好\n");
-		await $`git add plain.txt bom.txt`.cwd(tempDir).quiet();
+		await Bun.write(path.join(tempDir, "empty.txt"), "");
+		await $`git add plain.txt bom.txt empty.txt`.cwd(tempDir).quiet();
 		// Stage a symlink blob directly, including on platforms that cannot create host symlinks.
 		const target = (await $`printf 'plain.txt' | git hash-object -w --stdin`.cwd(tempDir).quiet()).text().trim();
 		await $`git update-index --add --cacheinfo ${`120000,${target},link`}`.cwd(tempDir).quiet();
@@ -74,6 +75,7 @@ describe("InternalUrlFilesystem immutable virtual cache", () => {
 		const files = {
 			"plain.txt": "éclair\n",
 			"bom.txt": "你好\n",
+			"empty.txt": "",
 			link: "Symlink at link (HEAD) -> plain.txt",
 		};
 		for (const [name, content] of Object.entries(files)) {
@@ -92,17 +94,21 @@ describe("InternalUrlFilesystem immutable virtual cache", () => {
 			expect(Buffer.from(read.data ?? [])).toEqual(bytes);
 			await filesystem.handle({ op: ShellFsOp.Close, handle: opened.handle });
 		}
-		expect(resolve).toHaveBeenCalledTimes(3);
+		for (let i = 0; i < 2; i++) {
+			const directory = await filesystem.handle({ op: ShellFsOp.Metadata, path: "git://show/HEAD:" });
+			expect(directory.metadata).toEqual({ fileType: ShellFsFileType.Dir, size: 0, mode: 0o555 });
+		}
+		expect(resolve).toHaveBeenCalledTimes(5);
 		const other = new InternalUrlFilesystem({ context, tier: "read" });
 		await other.handle({ op: ShellFsOp.Metadata, path: "git://show/HEAD:plain.txt" });
-		expect(resolve).toHaveBeenCalledTimes(4);
+		expect(resolve).toHaveBeenCalledTimes(6);
 
 		const status = "git://status";
 		const clean = await filesystem.handle({ op: ShellFsOp.Metadata, path: status });
 		await Bun.write(path.join(tempDir, "untracked.txt"), "change");
 		const dirty = await filesystem.handle({ op: ShellFsOp.Metadata, path: status });
 		expect(dirty.metadata?.size).toBeGreaterThan(clean.metadata!.size);
-		expect(resolve).toHaveBeenCalledTimes(6);
+		expect(resolve).toHaveBeenCalledTimes(8);
 	});
 
 	it("reads updated HEAD metadata and bytes in the same live filesystem after a commit", async () => {
@@ -127,11 +133,73 @@ describe("InternalUrlFilesystem immutable virtual cache", () => {
 		}
 	});
 
+	it("resolves changing read-only resources on every snapshot read unless explicitly cacheable", async () => {
+		const handler = InternalUrlRouter.instance().getHandler("security");
+		if (!handler) throw new Error("security:// handler is missing");
+		const url = "security://scans";
+		const resolve = vi
+			.spyOn(handler, "resolve")
+			.mockResolvedValueOnce({ url, content: "initial scan", contentType: "text/plain", immutable: true })
+			.mockResolvedValueOnce({ url, content: "updated scan", contentType: "text/plain", immutable: true });
+		const filesystem = new InternalUrlFilesystem({ context: { snapshot: true }, tier: "read" });
+		expect(Buffer.from(await filesystem.readPrefix(url, 64)).toString()).toBe("initial scan");
+		expect(Buffer.from(await filesystem.readPrefix(url, 64)).toString()).toBe("updated scan");
+		expect(resolve).toHaveBeenCalledTimes(2);
+	});
+
+	it("isolates cached snapshot bytes from mutations to prefix and handle reads", async () => {
+		const bytes = Buffer.from([0x41, 0xff, 0x42]);
+		const resolve = vi.spyOn(InternalUrlRouter.instance(), "resolve").mockImplementation(async url => ({
+			url,
+			content: Buffer.from(bytes),
+			contentType: "application/octet-stream",
+			immutable: true,
+			cacheable: true,
+		}));
+		const filesystem = new InternalUrlFilesystem({ context: { snapshot: true }, tier: "read" });
+		const url = "git://show/HEAD:binary";
+		const prefix = await filesystem.readPrefix(url, bytes.length);
+		expect(Buffer.from(prefix)).toEqual(bytes);
+		prefix.fill(0);
+		expect(Buffer.from(await filesystem.readPrefix(url, bytes.length))).toEqual(bytes);
+
+		const opened = await filesystem.handle({ op: ShellFsOp.Open, path: url, open: READ });
+		if (opened.handle === undefined) throw new Error(`open ${url} failed: ${opened.error?.message}`);
+		const read = await filesystem.handle({
+			op: ShellFsOp.Read,
+			handle: opened.handle,
+			offset: 0n,
+			length: bytes.length,
+		});
+		expect(Buffer.from(read.data ?? [])).toEqual(bytes);
+		read.data!.fill(0);
+		await filesystem.handle({ op: ShellFsOp.Close, handle: opened.handle });
+		expect(Buffer.from(await filesystem.readPrefix(url, bytes.length))).toEqual(bytes);
+
+		const reopened = await filesystem.handle({ op: ShellFsOp.Open, path: url, open: READ });
+		if (reopened.handle === undefined) throw new Error(`open ${url} failed: ${reopened.error?.message}`);
+		const reread = await filesystem.handle({
+			op: ShellFsOp.Read,
+			handle: reopened.handle,
+			offset: 0n,
+			length: bytes.length,
+		});
+		expect(Buffer.from(reread.data ?? [])).toEqual(bytes);
+		await filesystem.handle({ op: ShellFsOp.Close, handle: reopened.handle });
+		expect(resolve).toHaveBeenCalledTimes(1);
+	});
+
 	it("evicts least recently used nodes at the entry and byte limits and bypasses oversized nodes", async () => {
 		const router = InternalUrlRouter.instance();
 		const resolve = vi.spyOn(router, "resolve").mockImplementation(async url => {
 			const size = url.includes("oversized") ? 16 * 1024 * 1024 + 1 : url.includes("large") ? 8 * 1024 * 1024 : 1;
-			return { url, content: Buffer.alloc(size, 65), contentType: "application/octet-stream", immutable: true };
+			return {
+				url,
+				content: Buffer.alloc(size, 65),
+				contentType: "application/octet-stream",
+				immutable: true,
+				cacheable: true,
+			};
 		});
 		const filesystem = new InternalUrlFilesystem({ context: { snapshot: true }, tier: "read" });
 		const metadata = async (name: string) => {

@@ -37,6 +37,7 @@ import {
 	type ShellFsResponse,
 } from "@oh-my-pi/pi-natives";
 import { isFsError } from "@oh-my-pi/pi-utils";
+import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { getFileChangePrivacy } from "../exec/file-change-privacy";
 import { TIER_RANK } from "../tools/approval";
 import { type ParsedSelector, parseSel, resolveTailSelector } from "../tools/read-selector";
@@ -351,8 +352,11 @@ export class InternalUrlFilesystem {
 	readonly #onAccess: ((access: ShellAccess) => void) | undefined;
 	readonly #toolCallId: string | undefined;
 	readonly #handles = new Map<number, VirtualNode | WriteSink>();
-	readonly #virtualCache = new Map<string, VirtualNode>();
-	#virtualCacheBytes = 0;
+	readonly #virtualCache = new LRUCache<string, VirtualNode>({
+		max: MAX_VIRTUAL_CACHE_ENTRIES,
+		maxSize: MAX_VIRTUAL_CACHE_BYTES,
+		sizeCalculation: node => Math.max(1, node.bytes.byteLength),
+	});
 	#nextHandle = 1;
 	/** Sandbox schemes whose session root this run has already created. */
 	readonly #sandboxRoots = new Set<string>();
@@ -442,7 +446,7 @@ export class InternalUrlFilesystem {
 			const node = await this.#node(input, true, false);
 			if (node.kind !== "virtual") return await Bun.file(node.path).slice(0, maxBytes).bytes();
 			if (node.directory) throw new UrlFsError("EISDIR", `Is a directory: ${node.url}`);
-			return node.bytes.subarray(0, maxBytes);
+			return new Uint8Array(node.bytes.subarray(0, maxBytes));
 		} catch (error) {
 			const { code, message } = this.#errno(error);
 			throw new UrlFsError(code, message);
@@ -495,7 +499,7 @@ export class InternalUrlFilesystem {
 				if (file.kind === "sink") throw new UrlFsError("EBADF", `File is not open for reading: ${file.url}`);
 				const start = Number(requireField(request.offset, "offset", op));
 				const end = Math.min(file.bytes.length, start + requireField(request.length, "length", op));
-				return { data: start >= end ? new Uint8Array() : file.bytes.subarray(start, end) };
+				return { data: start >= end ? new Uint8Array() : new Uint8Array(file.bytes.subarray(start, end)) };
 			}
 			case ShellFsOp.Write: {
 				const file = this.#handle(request.handle);
@@ -919,11 +923,7 @@ export class InternalUrlFilesystem {
 			}
 		}
 		const cached = this.#context.snapshot === true ? this.#virtualCache.get(url) : undefined;
-		if (cached) {
-			this.#virtualCache.delete(url);
-			this.#virtualCache.set(url, cached);
-			return cached;
-		}
+		if (cached) return cached;
 		let resource: InternalResource<string | Buffer>;
 		try {
 			resource = await this.#router.resolve(url, this.#context);
@@ -954,32 +954,11 @@ export class InternalUrlFilesystem {
 			this.#context.snapshot === true &&
 			spec.backing === "virtual" &&
 			spec.write === undefined &&
-			resource.immutable === true &&
-			node.bytes.byteLength <= MAX_VIRTUAL_CACHE_BYTES
+			resource.cacheable === true
 		) {
-			this.#cacheVirtualNode(node);
+			this.#virtualCache.set(url, node);
 		}
 		return node;
-	}
-
-	#cacheVirtualNode(node: VirtualNode): void {
-		const previous = this.#virtualCache.get(node.url);
-		if (previous) {
-			this.#virtualCacheBytes -= previous.bytes.byteLength;
-			this.#virtualCache.delete(node.url);
-		}
-		this.#virtualCache.set(node.url, node);
-		this.#virtualCacheBytes += node.bytes.byteLength;
-		for (const [url, oldest] of this.#virtualCache) {
-			if (
-				this.#virtualCache.size <= MAX_VIRTUAL_CACHE_ENTRIES &&
-				this.#virtualCacheBytes <= MAX_VIRTUAL_CACHE_BYTES
-			) {
-				break;
-			}
-			this.#virtualCache.delete(url);
-			this.#virtualCacheBytes -= oldest.bytes.byteLength;
-		}
 	}
 
 	#enumerated(scheme: string): Promise<Map<string, string>> {

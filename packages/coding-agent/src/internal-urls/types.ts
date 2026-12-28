@@ -243,6 +243,11 @@ export interface InternalResource<Content extends string | Buffer = string> {
 	 * resources. Mutable resources (e.g. local://) behave like editable files.
 	 */
 	immutable?: boolean;
+	/**
+	 * True when this render is a fixed snapshot (e.g. git://show in a snapshot context).
+	 * Independent of the immutable edit policy; never inherited from SchemeSpec.
+	 */
+	cacheable?: boolean;
 	/** Overrides {@link SchemeSpec.unbounded} for this resource (an MCP resource read through `skill://`). */
 	unbounded?: boolean;
 	/**

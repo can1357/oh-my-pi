@@ -10,7 +10,7 @@ import { startService } from "@oh-my-pi/pi-coding-agent/launch/services";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { cfgLaunchEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { executeShell, ShellFsOp } from "@oh-my-pi/pi-natives";
+import { ShellFsOp } from "@oh-my-pi/pi-natives";
 import { $ } from "bun";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
@@ -69,21 +69,11 @@ describe("bash internal URLs through the shell filesystem", () => {
 		await $`git -c user.name=Test -c user.email=test@example.com commit -qm other`.cwd(tempDir).quiet();
 		await $`git checkout -q main`.cwd(tempDir).quiet();
 
-		const filesystem = new InternalUrlFilesystem({ context: { cwd: tempDir }, tier: "exec" });
-		let output = "";
-		const result = await executeShell(
-			{
-				command:
-					"cat git://show/HEAD:README.md && git checkout -q other && cat git://show/HEAD:README.md && cat git://show/HEAD:only-on-other.txt",
-				cwd: tempDir,
-				filesystem: filesystem.shellFilesystem(),
-			},
-			(error, chunk) => {
-				if (!error) output += chunk;
-			},
+		const { text, isError } = await run(
+			"cat git://show/HEAD:README.md && git checkout -q other && cat git://show/HEAD:README.md && cat git://show/HEAD:only-on-other.txt",
 		);
-		expect(result.exitCode).toBe(0);
-		expect(output).toBe("main branch\nother branch\nother branch file\n");
+		expect(isError).toBeUndefined();
+		expect(text).toContain("main branch\nother branch\nother branch file");
 	});
 
 	it("resolves variable-composed URLs and redirections at access time, leaving literal text alone", async () => {
