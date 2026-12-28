@@ -134,6 +134,7 @@ import {
 	parseSessionFileName,
 	type PickerListing,
 	resolveExplicitSessionId,
+	resumableSessions,
 	type SessionContinuation,
 	type SessionInfo,
 } from "./session-listing";
@@ -6174,8 +6175,8 @@ export class SessionManager {
 		// session nobody else writes. `null` means the directory holds none.
 		if (resumed === undefined && chosenSession !== null) {
 			const skipped = chosenSession ? path.resolve(chosenSession) : undefined;
-			for (const session of await listSessions(dir, storage)) {
-				if (isEmptySession(session) || path.resolve(session.path) === skipped) continue;
+			for await (const session of resumableSessions(dir, storage)) {
+				if (path.resolve(session.path) === skipped) continue;
 				resumed = await resumableCopy(session.path);
 				if (resumed !== undefined) break;
 			}
