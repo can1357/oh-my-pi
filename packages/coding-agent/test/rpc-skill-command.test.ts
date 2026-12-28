@@ -141,7 +141,7 @@ describe("dispatchRpcSkillPrompt", () => {
 			isCurrent: options.isCurrent,
 		});
 	}
-	test.each([[true], ["go"], [""], [undefined]])(
+	test.each<[string | true | undefined]>([[true], ["go"], [""], [undefined]])(
 		"records what of the skill prompt the user typed: %p",
 		async typedRequest => {
 			const { session, calls } = recordingSession();

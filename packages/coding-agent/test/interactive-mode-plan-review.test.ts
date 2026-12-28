@@ -169,7 +169,7 @@ function planReviewRecorder(
 interface ReviewDialog {
 	annotationState?: PlanReviewAnnotationState;
 	onAnnotationStateChange?: (state: PlanReviewAnnotationState) => void;
-	onFeedbackChange?: (feedback: string) => void;
+	onFeedbackChange?: (feedback: string, notes: string) => void;
 	onPlanEdited?: (content: string) => void;
 	onSave?: (content: string) => void;
 }
@@ -1005,7 +1005,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await planReady("# Plan\n\nbody");
 		const state = annotation("Plan", "body", "Clarify the rollback path.");
 		const refine: ReviewRound = dialog => {
-			dialog.onFeedbackChange?.(REFINE_FEEDBACK);
+			dialog.onFeedbackChange?.(REFINE_FEEDBACK, "");
 			return "refine";
 		};
 		const restored = scriptReviews(
@@ -1038,7 +1038,7 @@ describe("InteractiveMode plan review rendering", () => {
 		// State still points at the previously reviewed (older) plan.
 		session.setPlanModeState({ enabled: true, planFilePath: oldPlan, workflow: "parallel", reentry: true });
 		scriptReviews(dialog => {
-			dialog.onFeedbackChange?.("Refinement feedback:\n- add more detail\n");
+			dialog.onFeedbackChange?.("Refinement feedback:\n- add more detail\n", "");
 			return "refine";
 		});
 		stubPrompt();

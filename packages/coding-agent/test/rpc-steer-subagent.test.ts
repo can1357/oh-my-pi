@@ -9,7 +9,7 @@ import { type SubagentLifecyclePayload, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-type SentMessage = { id: string; text: unknown; streamingBehavior: unknown };
+type SentMessage = { id: string; text: unknown; streamingBehavior: unknown; typedRequest?: unknown };
 
 /** How the fake session answers `prompt`; `dropped` resolves `true` unless `throwOnDrop` asks for a {@link PromptDroppedError}, as AgentSession does. */
 type Delivery = "queued" | "turn-started" | "dropped";

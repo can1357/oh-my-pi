@@ -12,7 +12,7 @@ import { waitFor } from "./helpers/throttled-host";
 afterEach(cleanupCollab);
 
 interface CapturedPrompt {
-	details?: { from?: string };
+	details?: { from?: string; typedRequest?: string | true };
 	options?: { streamingBehavior?: string; queueChipText?: string };
 }
 
