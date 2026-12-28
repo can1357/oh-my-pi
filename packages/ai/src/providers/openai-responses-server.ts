@@ -30,11 +30,13 @@ import type {
 	Context,
 	ImageContent,
 	Message,
+	Model,
 	TextContent,
 	ThinkingContent,
 	Tool,
 	ToolCall,
 } from "../types";
+import { createOpenAIResponsesHistoryPayload } from "../utils";
 import { decodeDataUri } from "./openai-data-uri";
 import {
 	type OpenAIResponsesComputerCallItem,
@@ -57,6 +59,7 @@ import {
 	parseAssistantMessagePhase,
 	parseTextSignature,
 } from "./openai-shared";
+import { isResponsesFamilyApi } from "./transform-messages";
 
 export type { ParsedRequest };
 
@@ -263,15 +266,13 @@ function buildTools(tools: Array<OpenAIResponsesTool | { type: string }> | undef
 	return out.length > 0 ? out : undefined;
 }
 
-function ensureAssistantPlaceholder(messages: Message[], modelId: string, now: number): AssistantMessage {
-	const last = messages[messages.length - 1];
-	if (last && last.role === "assistant") return last;
-	const placeholder: AssistantMessage = {
+function assistantPlaceholder(modelId: string, now: number, model?: Model): AssistantMessage {
+	return {
 		role: "assistant",
 		content: [],
-		api: "openai-responses",
-		provider: "openai",
-		model: modelId,
+		api: model?.api ?? "openai-responses",
+		provider: model?.provider ?? "openai",
+		model: model?.id ?? modelId,
 		usage: {
 			input: 0,
 			output: 0,
@@ -283,8 +284,43 @@ function ensureAssistantPlaceholder(messages: Message[], modelId: string, now: n
 		stopReason: "stop",
 		timestamp: now,
 	};
+}
+
+function ensureAssistantPlaceholder(messages: Message[], modelId: string, now: number): AssistantMessage {
+	const last = messages.at(-1);
+	if (last?.role === "assistant" && !last.providerPayload) return last;
+	const placeholder = assistantPlaceholder(modelId, now);
 	messages.push(placeholder);
 	return placeholder;
+}
+
+function assistantOutputType(item: Record<string, unknown>) {
+	switch (item.type) {
+		case "reasoning":
+		case "function_call":
+		case "custom_tool_call":
+		case "computer_call":
+			return item.type;
+		case "message":
+		case undefined:
+			return item.role === "assistant" ? "message" : undefined;
+	}
+}
+
+function replayAssistantItem(item: Record<string, unknown>): Record<string, unknown> {
+	const type = item.type ?? "message";
+	// Codex treats replayed messages and calls without status as prefix edits.
+	switch (type) {
+		case "message":
+			return item.type !== undefined && item.content !== undefined && item.status != null
+				? item
+				: { ...item, type, content: item.content ?? [], status: item.status ?? "completed" };
+		case "function_call":
+		case "custom_tool_call":
+			return item.status == null ? { ...item, status: "completed" } : item;
+		default:
+			return item;
+	}
 }
 
 function functionOutputContent(output: string | readonly unknown[] | undefined): (TextContent | ImageContent)[] {
@@ -349,7 +385,8 @@ function functionOutputContent(output: string | readonly unknown[] | undefined):
 
 // ─── parseRequest ───────────────────────────────────────────────────────────
 
-export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
+/** Parse a gateway request, retaining encrypted assistant history for a resolved Responses upstream. */
+export function parseRequest(body: unknown, headers?: Headers, model?: Model): ParsedRequest {
 	// The gateway forwards allow-listed request headers itself, for the gateway
 	// token only (`applyCallerTrust` in `auth-gateway/caller-options.ts`). We
 	// consult `headers` here to populate `options.promptCacheKey` when the
@@ -374,7 +411,38 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	if (typeof data.input === "string") {
 		messages.push({ role: "user", content: data.input, timestamp: now });
 	} else if (data.input) {
-		for (const item of data.input) {
+		const input = data.input;
+		const replayModel = model && isResponsesFamilyApi(model.api) ? model : undefined;
+		let replayEnd = 0;
+		let replayTurn: AssistantMessage | undefined;
+		for (let index = 0; index < input.length; index++) {
+			const item = input[index]!;
+			if (replayModel && index >= replayEnd) {
+				replayTurn = undefined;
+				let encrypted = false;
+				let toolUse = false;
+				for (replayEnd = index; replayEnd < input.length; replayEnd++) {
+					const candidate = input[replayEnd]!;
+					const outputType = assistantOutputType(candidate);
+					if (outputType === undefined) break;
+					if (outputType === "reasoning") {
+						encrypted ||= "encrypted_content" in candidate && Boolean(asString(candidate.encrypted_content));
+					} else if (outputType !== "message") {
+						toolUse = true;
+					}
+				}
+				if (encrypted) {
+					// Native arguments and statuses matter to the encrypted prefix. Keep the
+					// client-supplied items together in wire order and let the upstream verify it.
+					replayTurn = assistantPlaceholder(data.model, now, replayModel);
+					if (toolUse) replayTurn.stopReason = "toolUse";
+					replayTurn.providerPayload = createOpenAIResponsesHistoryPayload(replayModel.provider, []);
+					messages.push(replayTurn);
+				}
+			}
+			if (replayTurn?.providerPayload?.type === "openaiResponsesHistory") {
+				replayTurn.providerPayload.items.push(replayAssistantItem(item));
+			}
 			// Items may omit `type` and rely on `role` (the convenience shape).
 			const effectiveType = item.type ?? ("role" in item ? "message" : undefined);
 			if (effectiveType === "message") {
@@ -424,23 +492,13 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 							id: msg.id,
 							phase: msg.phase,
 						});
-						messages.push({
-							role: "assistant",
-							content: parts,
-							api: "openai-responses",
-							provider: "openai",
-							model: data.model,
-							usage: {
-								input: 0,
-								output: 0,
-								cacheRead: 0,
-								cacheWrite: 0,
-								totalTokens: 0,
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-							},
-							stopReason: "stop",
-							timestamp: now,
-						});
+						if (replayTurn) {
+							for (const part of parts) replayTurn.content.push(part);
+						} else {
+							const message = assistantPlaceholder(data.model, now);
+							message.content = parts;
+							messages.push(message);
+						}
 						break;
 					}
 				}
@@ -455,7 +513,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 					thinkingSignature: JSON.stringify(reasoning),
 					...(reasoning.id ? { itemId: reasoning.id } : {}),
 				};
-				ensureAssistantPlaceholder(messages, data.model, now).content.push(thinking);
+				(replayTurn ?? ensureAssistantPlaceholder(messages, data.model, now)).content.push(thinking);
 				continue;
 			}
 			if (effectiveType === "function_call") {
@@ -478,7 +536,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 					...(call.namespace ? { namespace: call.namespace } : {}),
 					...(call.id ? { thoughtSignature: call.id } : {}),
 				};
-				ensureAssistantPlaceholder(messages, data.model, now).content.push(toolCall);
+				(replayTurn ?? ensureAssistantPlaceholder(messages, data.model, now)).content.push(toolCall);
 				continue;
 			}
 			if (effectiveType === "custom_tool_call") {
@@ -495,7 +553,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 					...(call.namespace ? { namespace: call.namespace } : {}),
 					...(call.id ? { thoughtSignature: call.id } : {}),
 				};
-				ensureAssistantPlaceholder(messages, data.model, now).content.push(toolCall);
+				(replayTurn ?? ensureAssistantPlaceholder(messages, data.model, now)).content.push(toolCall);
 				continue;
 			}
 			if (effectiveType === "computer_call") {
@@ -515,7 +573,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 						pendingSafetyChecks: call.pending_safety_checks as ComputerSafetyCheck[],
 					},
 				};
-				ensureAssistantPlaceholder(messages, data.model, now).content.push(toolCall);
+				(replayTurn ?? ensureAssistantPlaceholder(messages, data.model, now)).content.push(toolCall);
 				continue;
 			}
 			if (effectiveType === "function_call_output") {
@@ -1169,8 +1227,7 @@ export function encodeStream(
 				if (state.open === call) state.open = null;
 			};
 
-			const closeOpen = (target: OpenItem | null = state.open): void => {
-				if (!target) return;
+			const closeOpen = (target: OpenItem, thinking?: ThinkingContent): void => {
 				if (target.kind === "message") {
 					const item = {
 						type: "message" as const,
@@ -1185,8 +1242,10 @@ export function encodeStream(
 					removeOpenItem(target);
 					if (state.open === target) state.open = null;
 				} else if (target.kind === "reasoning") {
-					const summary = [{ type: "summary_text" as const, text: target.reasoningText ?? "" }];
-					const item = { type: "reasoning" as const, id: target.itemId, summary };
+					const item = buildReasoningItem(
+						{ ...thinking, type: "thinking", thinking: target.reasoningText },
+						target.itemId,
+					);
 					emit("response.output_item.done", { output_index: target.outputIndex, item });
 					finishedItems[target.outputIndex] = item;
 					removeOpenItem(target);
@@ -1349,7 +1408,8 @@ export function encodeStream(
 								summary_index: 0,
 								part: { type: "summary_text", text },
 							});
-							closeOpen(cur);
+							const part = ev.partial.content[ev.contentIndex];
+							closeOpen(cur, part?.type === "thinking" ? part : undefined);
 							break;
 						}
 						case "toolcall_start": {

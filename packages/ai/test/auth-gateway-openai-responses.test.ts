@@ -11,9 +11,21 @@ import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-w
 import type { AssistantMessage, AssistantMessageEvent, Context, ModelSpec, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import capturedCodex0154Tools from "./fixtures/codex-0154-additional-tools.json" with { type: "json" };
 import { createCodexModel } from "./helpers";
-import { assistant, eventsFor, readSse, type SseFrame, startMockGateway, streamOf, usage } from "./helpers/tai7";
+import { type CapturedRequest, captureFetch } from "./helpers/sse-capture";
+import { createCodexTestToken } from "./helpers/tai5";
+import {
+	assistant,
+	eventsFor,
+	readSse,
+	type SseFrame,
+	startGateway,
+	startMockGateway,
+	streamOf,
+	usage,
+} from "./helpers/tai7";
 
 const responsesModel = (id: string, spec: Partial<ModelSpec<"openai-responses">> = {}) =>
 	buildModel({
@@ -56,6 +68,119 @@ function itemsOf(frames: SseFrame[], type: string): ResponsesItem[] {
 		.map(frame => frame.data.item as ResponsesItem);
 	return items.filter(item => item.type === type);
 }
+
+describe("auth-gateway Codex reasoning replay", () => {
+	it("round-trips encrypted reasoning across a tool result on /v1/responses", async () => {
+		const model = createCodexModel("gpt-6-astra", { preferWebsockets: false });
+		const reasoning = {
+			type: "reasoning",
+			id: "rs_replay",
+			summary: [],
+			encrypted_content: "opaque-tool-reasoning",
+		};
+		const call = {
+			type: "function_call",
+			id: "fc_replay",
+			call_id: "call_replay",
+			name: "math",
+			arguments: '{ "a": 1 }',
+			status: "completed",
+		};
+		const chunks = [
+			{ type: "response.output_item.added", output_index: 0, item: { ...reasoning, encrypted_content: undefined } },
+			{ type: "response.output_item.done", output_index: 0, item: reasoning },
+			{
+				type: "response.output_item.added",
+				output_index: 1,
+				item: { ...call, arguments: "", status: "in_progress" },
+			},
+			{ type: "response.function_call_arguments.delta", item_id: call.id, output_index: 1, delta: call.arguments },
+			{ type: "response.output_item.done", output_index: 1, item: call },
+			{
+				type: "response.completed",
+				response: { id: "resp_replay", status: "completed", output: [reasoning, call] },
+			},
+		].map(frame => JSON.stringify(frame));
+		const upstream: CapturedRequest[] = [];
+		const complete = captureFetch(upstream, chunks);
+		const refuse = captureFetch(upstream, [
+			JSON.stringify({
+				type: "error",
+				error: { code: "invalid_encrypted_content", message: "Encrypted content could not be verified" },
+			}),
+		]);
+		await using gateway = await startGateway({
+			keys: { [model.provider]: createCodexTestToken() },
+			models: [model],
+			fetch: (url, init) => (upstream.length < 3 ? complete(url, init) : refuse(url, init)),
+		});
+		const user = { role: "user", content: "Call math" };
+		const request = {
+			model: `${model.provider}/${model.id}`,
+			stream: true,
+			store: false,
+			include: ["reasoning.encrypted_content"],
+			tools: [{ type: "function", name: call.name, parameters: { type: "object" } }],
+		};
+		const first = await gateway.post("/v1/responses", { ...request, input: [user] });
+		const frames = await readSse(first.body!);
+		const done = framesOf(frames, "response.output_item.done").map(frame => frame.item);
+		const [doneReasoning, doneCall] = done;
+		if (!isRecord(doneReasoning) || !isRecord(doneCall)) throw new Error("Missing streamed reasoning or call");
+		const result = { type: "function_call_output", call_id: call.call_id, output: "1" };
+		const second = await gateway.post("/v1/responses", { ...request, input: [user, ...done, result] });
+		await second.text();
+
+		// The omp Responses client replays without item IDs or status.
+		const { id: _reasoningId, ...idlessReasoning } = doneReasoning;
+		const { id: _callId, status: _status, ...idlessCall } = doneCall;
+		const said = { role: "assistant", content: [{ type: "output_text", text: "Done." }] };
+		const secondReasoning = { ...idlessReasoning, encrypted_content: "opaque-final-reasoning" };
+		const third = await gateway.post("/v1/responses", {
+			...request,
+			input: [user, idlessReasoning, idlessCall, result, secondReasoning, said, { role: "user", content: "Again" }],
+		});
+		await third.text();
+
+		expect({
+			done,
+			second: upstream[1]?.body.input,
+			third: upstream[2]?.body.input,
+		}).toMatchObject({
+			done: [
+				{ type: "reasoning", id: reasoning.id, encrypted_content: reasoning.encrypted_content },
+				{ ...idlessCall, arguments: call.arguments, status: "completed" },
+			],
+			second: [{ role: "user" }, idlessReasoning, { ...idlessCall, status: "completed" }, result],
+			third: [
+				{ role: "user" },
+				idlessReasoning,
+				{ ...idlessCall, status: "completed" },
+				result,
+				secondReasoning,
+				{ ...said, type: "message", status: "completed" },
+				{ role: "user" },
+			],
+		});
+		expect(framesOf(frames, "response.completed")).toMatchObject([{ response: { output: done } }]);
+
+		const unreadable = { ...idlessReasoning, encrypted_content: "unreadable-fixture" };
+		const refused = await gateway.post("/v1/responses", {
+			...request,
+			input: [user, unreadable, idlessCall, result],
+		});
+		const failures = framesOf(await readSse(refused.body!), "response.failed");
+		expect(upstream[3]?.body.input).toMatchObject([
+			{ role: "user" },
+			unreadable,
+			{ ...idlessCall, status: "completed" },
+			result,
+		]);
+		expect(failures).toMatchObject([
+			{ response: { status: "failed", error: { message: expect.stringContaining("invalid_encrypted_content") } } },
+		]);
+	});
+});
 
 describe("openai-responses parseRequest", () => {
 	it("parses an input array with mixed message + reasoning + function_call + function_call_output", () => {
