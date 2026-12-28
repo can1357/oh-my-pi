@@ -424,10 +424,12 @@ export class ReadGroup {
 	readonly activityVisible: Accessor<boolean> = () => this.#activityVisible();
 	readonly sealed: Accessor<boolean> = () => this.#sealed();
 	/** Every read draws compact or hidden: the group's block packs against compact neighbours. */
-	readonly compact: Accessor<boolean> = computed(() => {
+	// Not a `computed`: a group has no owning scope to dispose one, and the display signals its presenter
+	// reads outlive it, so they would keep every group ever drawn. The transcript memoizes it per block.
+	readonly compact: Accessor<boolean> = () => {
 		const entries = this.#entries();
 		return entries.length > 0 && entries.every(entry => this.presentation(entry) !== "full");
-	});
+	};
 
 	#update(id: string, change: (entry: GroupEntry) => GroupEntry): boolean {
 		const entries = this.#entries.peek();

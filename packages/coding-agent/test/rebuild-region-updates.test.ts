@@ -15,6 +15,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AssistantView, PendingTool } from "../src/modes/types";
 import type { TranscriptBlock } from "../src/ui/shell";
 import { initTheme } from "../src/ui/theme/service";
+import { liveAfterGc } from "./helpers/gc";
 import { createModeTerminal, renderRows, transcriptText } from "./helpers/mode-terminal";
 
 function assistant(content: AssistantMessage["content"]): AssistantMessage {
@@ -117,6 +118,37 @@ describe("in-place transcript rebuild", () => {
 		const rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("prompt 0");
 		expect(rendered).toContain("prompt 19");
+	});
+
+	it("releases the read groups of the transcript it replaces", async () => {
+		for (let i = 0; i < 6; i++) {
+			const id = `read-${i}`;
+			const read = assistant([{ type: "toolCall", id, name: "read", arguments: { path: `${id}.ts` } }]);
+			session.sessionManager.appendMessage({ role: "user", content: `prompt ${i}`, timestamp: i + 1 });
+			session.sessionManager.appendMessage(read);
+			session.sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "read",
+				content: [{ type: "text", text: "contents" }],
+				isError: false,
+				timestamp: i + 1,
+			});
+		}
+		mode.rebuildChatFromMessages();
+		expect(transcriptText(mode.shell)).toContain("read-5.ts");
+		const replaced = blocks().flatMap(block => {
+			// Drawing a transcript asks each block how it packs, which follows the display settings.
+			block.compact();
+			const entry = mode.transcriptEntry(block);
+			return entry?.kind === "tool" && entry.tool.group ? [new WeakRef<object>(entry.tool.group)] : [];
+		});
+		expect(replaced).toHaveLength(6);
+
+		mode.rebuildChatFromMessages();
+		// The conservative stack scan may pin the last one dropped.
+		expect(await liveAfterGc(replaced)).toBeLessThanOrEqual(1);
+		expect(transcriptText(mode.shell)).toContain("read-5.ts");
 	});
 
 	it("keeps the optimistic user message in chat after rebuildChatFromMessages before streaming starts", () => {

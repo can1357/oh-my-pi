@@ -7,6 +7,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { For, type Signal, type SurfaceTemplate, settle, signal } from "@oh-my-pi/pi-tui";
 import type { ScreenMode } from "@oh-my-pi/pi-tui/term/backend";
+import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { createTestTerminal, type TestTerminal, type TestTerminalOptions } from "@oh-my-pi/pi-tui/testing/terminal";
 
 interface Item {
@@ -228,6 +229,86 @@ describe("fullscreen screen mode", () => {
 		page.set(false);
 		term.render();
 		expect(term.screen()).toEqual(scrolled);
+	});
+
+	describe("when a long transcript is replaced", () => {
+		const BLOCKS = 150;
+		let paints = 0;
+		defineRolePainter("rows", "test.slow-block", node => {
+			paints++;
+			const end = performance.now() + 2;
+			while (performance.now() < end);
+			// The painter registry erases the node's kind; this role is only used on `rows` below.
+			const { lines } = node.props() as Item;
+			return { rows: lines };
+		});
+
+		/** Follows the tail of a short transcript, then shows `BLOCKS` new two-row blocks that take 2 ms each to paint. */
+		function replaceTranscript(): { t: TestTerminal; items: Signal<readonly Item[]>; painted: () => number } {
+			const items = signal<readonly Item[]>([block("old", 8)]);
+			const t = open({ main: <For each={items}>{item => <rows role="test.slow-block" lines={item.lines} />}</For> });
+			paints = 0;
+			items.set(Array.from({ length: BLOCKS }, (_, i) => block(`n${i}.`, 2)));
+			t.render();
+			return { t, items, painted: () => paints };
+		}
+
+		it("draws the tail without painting every block, then paints the rest between later frames", async () => {
+			const { t, painted } = replaceTranscript();
+			expect(t.screen()).toEqual(["n147.1", "n148.0", "n148.1", "n149.0", "n149.1", "> prompt"]);
+			expect(painted()).toBeLessThan(BLOCKS / 4);
+
+			const deadline = performance.now() + 10_000;
+			while (painted() < BLOCKS && performance.now() < deadline) await Bun.sleep(5);
+			expect(painted()).toBe(BLOCKS);
+			expect(t.backend.following).toBe(true);
+			expect(t.screen()[4]).toBe("n149.1");
+		});
+
+		it("scrolls to rows not painted yet", () => {
+			const { t } = replaceTranscript();
+			t.backend.scroll(-200);
+			t.render();
+			// 300 rows, 5 shown: 295 at the tail, 95 after scrolling up 200.
+			expect(t.screen().slice(0, 4)).toEqual(["n47.1", "n48.0", "n48.1", "n49.0"]);
+			t.backend.scroll("start");
+			t.render();
+			expect(t.screen()).toEqual(["n0.0", "n0.1", "n1.0", "n1.1", "↓ 296 lines below", "> prompt"]);
+		});
+
+		it("finds text in blocks not painted yet", () => {
+			const { t } = replaceTranscript();
+			t.backend.openSearch();
+			t.type("n3.1");
+			t.render();
+			expect(t.screen().some(row => row.startsWith("n3.1"))).toBe(true);
+		});
+
+		it("keeps the reading position while blocks above it are still being painted", async () => {
+			const { t, items, painted } = replaceTranscript();
+			t.backend.scroll(-10);
+			t.render();
+			const reading = t.screen().slice(0, 4);
+			append(items, block("late", 1));
+			const deadline = performance.now() + 10_000;
+			while (painted() < BLOCKS + 1 && performance.now() < deadline) await Bun.sleep(5);
+			t.render();
+			expect(t.screen().slice(0, 4)).toEqual(reading);
+		});
+
+		it("lays the transcript out at a new width without painting every block", () => {
+			const { t, painted } = replaceTranscript();
+			t.backend.scroll("start");
+			t.backend.scroll("end");
+			t.render();
+			expect(painted()).toBe(BLOCKS);
+			t.resize(30, 6);
+			expect(t.screen()[4]).toBe("n149.1");
+			expect(painted()).toBeLessThan(BLOCKS * 1.5);
+			t.backend.scroll("start");
+			t.render();
+			expect(t.screen()[0]).toBe("n0.0");
+		});
 	});
 
 	it("writes the whole transcript into history once at the shutdown flush", () => {

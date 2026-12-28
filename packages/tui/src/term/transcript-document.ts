@@ -51,9 +51,30 @@ export class TranscriptDocument {
 	}
 }
 
+/** How much of the transcript a layout must cover, counted up from its tail. */
+export interface TranscriptCoverage {
+	/** At least this many rows (`Infinity`: the whole transcript). */
+	readonly rows: number;
+	/** Up to and including this node. */
+	readonly through?: UiNode;
+	/** Paint blocks above ahead of the layout until this `performance.now()` time. */
+	readonly until?: number;
+}
+
 export interface TranscriptIndex {
 	readonly width: number;
+	/** Whether the layout covers the whole transcript. */
+	readonly complete: boolean;
+	/** The covered tail of the transcript, which {@link TranscriptEntry.index} points into. */
+	readonly nodes: readonly UiNode[];
+	/** The layout of the covered tail; all of the transcript unless {@link cover} bounded it. */
 	read(): TranscriptDocument;
+	/**
+	 * Bound the layout to `coverage` and read it. Blocks measured before stay covered, so repeated calls
+	 * extend it upwards. When the transcript is replaced, its new blocks above `coverage` wait for the
+	 * next call instead of being painted at once.
+	 */
+	cover(coverage: TranscriptCoverage): TranscriptDocument;
 	dispose(): void;
 }
 
@@ -102,6 +123,14 @@ export function transcriptIndex(
 
 		let prevNodes: readonly UiNode[] = [];
 		let dirtyFrom = 0;
+		/** The last {@link TranscriptIndex.cover}: it also bounds what a replaced transcript measures before the next. */
+		let coverage: TranscriptCoverage = { rows: Number.POSITIVE_INFINITY };
+		const extension = signal(0);
+		let whole: readonly UiNode[] = [];
+		/** Index in `whole` of the first covered node. */
+		let start = 0;
+		/** Index in `whole` of the first node painted ahead of the layout, which joins it in one step. */
+		let painted = 0;
 
 		const createSlot = (node: UiNode, index: number): NodeSlot =>
 			createRoot(disposeSlot => {
@@ -170,9 +199,34 @@ export function transcriptIndex(
 				return chunk;
 			});
 
+		/** The first node of `whole` the layout covers: from the tail up, those measured, painted or asked for. */
+		const reach = (): number => {
+			const anchor = coverage.through ? whole.indexOf(coverage.through) : -1;
+			const through = anchor < 0 ? whole.length : anchor;
+			let at = whole.length;
+			for (let covered = 0; at > 0; at--) {
+				const node = whole[at - 1]!;
+				let slot = slots.get(node);
+				if (!slot) {
+					if (covered >= coverage.rows && at <= painted && at <= through) break;
+					slot = createSlot(node, at - 1);
+					slots.set(node, slot);
+				}
+				covered += slot.height();
+			}
+			return at;
+		};
+
 		const syncMain = computed(
 			() => {
-				const next = main();
+				const nodes = main();
+				extension();
+				if (nodes !== whole) {
+					whole = nodes;
+					painted = nodes.length;
+				}
+				start = untrack(reach);
+				const next = start === 0 ? whole : whole.slice(start);
 				const len = Math.min(prevNodes.length, next.length);
 				let diffAt = 0;
 				while (diffAt < len && prevNodes[diffAt] === next[diffAt]) diffAt++;
@@ -274,6 +328,35 @@ export function transcriptIndex(
 			{ equals: false },
 		);
 
-		return { width, read, dispose };
+		return {
+			width,
+			get complete() {
+				syncMain();
+				return start === 0;
+			},
+			get nodes() {
+				syncMain();
+				return prevNodes;
+			},
+			read,
+			cover(wanted) {
+				coverage = wanted;
+				const doc = read();
+				if (start === 0) return doc;
+				if (doc.rows < wanted.rows || (wanted.through && !slots.has(wanted.through))) {
+					extension.update(count => count + 1);
+					syncMain();
+				}
+				const until = wanted.until ?? 0;
+				painted = Math.min(painted, start);
+				untrack(() => {
+					while (painted > 0 && performance.now() < until) lines(whole[--painted]!);
+				});
+				// Each extension lays the whole tail out again: doubling it keeps their total cost linear.
+				if (painted === 0 || start - painted >= whole.length - start) extension.update(count => count + 1);
+				return read();
+			},
+			dispose,
+		};
 	});
 }
