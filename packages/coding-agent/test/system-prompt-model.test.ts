@@ -10,7 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
+import { buildSystemPrompt, describeResourceLimits } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { cleanupTempHome } from "./helpers/temp-home-cleanup";
 
@@ -171,5 +171,26 @@ describe("AgentSession model-change prompt refresh", () => {
 		const changed = await switchModel(gated, restrained, false, () => ["policy changed"]);
 		expect(changed.rebuilds()).toBe(1);
 		expect(changed.session.agent.state.systemPrompt).toEqual(["policy changed"]);
+	});
+});
+
+describe("system prompt resource limits", () => {
+	const GiB = 1024 ** 3;
+	const lines = (entries: Array<{ label: string; value: string }>) =>
+		entries.map(entry => `- ${entry.label}: ${entry.value}`);
+
+	it("states cgroup limits below the host's memory and CPU count", () => {
+		expect(lines(describeResourceLimits({ memoryBytes: 2 * GiB, cpuCores: 1.5 }, 62 * GiB, 16))).toEqual([
+			"- Memory limit: 2.0GB (cgroup; free/meminfo show the host's 62.0GB)",
+			"- CPU limit: 1.5 cores (cgroup quota; nproc shows 16)",
+		]);
+		expect(lines(describeResourceLimits({ cpuCores: 1 }, 62 * GiB, 16))).toEqual([
+			"- CPU limit: 1 core (cgroup quota; nproc shows 16)",
+		]);
+	});
+
+	it("stays out of the prompt when the limits do not constrain the host", () => {
+		expect(describeResourceLimits({}, 62 * GiB, 16)).toEqual([]);
+		expect(describeResourceLimits({ memoryBytes: 128 * GiB, cpuCores: 16 }, 62 * GiB, 16)).toEqual([]);
 	});
 });

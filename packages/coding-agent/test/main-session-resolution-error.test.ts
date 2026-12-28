@@ -50,10 +50,12 @@ const resolvesTo = (session: sessionListingModule.SessionInfo | undefined) =>
 	vi.spyOn(sessionListingModule, "resolveResumableSession").mockResolvedValue(session && { session, scope: "local" });
 
 it.each([
-	{ mode: undefined, stream: "stdout" },
+	{ mode: undefined, outputSchema: undefined, stream: "stdout" },
 	// JSON mode keeps stdout clean.
-	{ mode: "json" as const, stream: "stderr" },
-])("writeStartupNotice writes to $stream in mode $mode", ({ mode, stream }) => {
+	{ mode: "json" as const, outputSchema: undefined, stream: "stderr" },
+	// A schema run's stdout is the result alone.
+	{ mode: undefined, outputSchema: "{}", stream: "stderr" },
+])("writeStartupNotice writes to $stream for mode=$mode schema=$outputSchema", ({ mode, outputSchema, stream }) => {
 	const written = { stdout: "", stderr: "" };
 	for (const name of ["stdout", "stderr"] as const) {
 		vi.spyOn(process[name], "write").mockImplementation(chunk => {
@@ -62,7 +64,7 @@ it.each([
 		});
 	}
 	try {
-		writeStartupNotice({ mode }, "hello\n");
+		writeStartupNotice({ mode, outputSchema }, "hello\n");
 	} finally {
 		vi.restoreAllMocks();
 	}

@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -25,13 +25,14 @@ import { initTheme } from "../src/ui/theme/service";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
-function answer(text: string) {
-	return { replyText: text, assistantMessage: { ...createAssistantMessage(text), model: "claude-sonnet-4-5" } };
+function answer(text: string): EphemeralTurnResult {
+	const assistantMessage = { ...createAssistantMessage(text), model: "claude-sonnet-4-5" };
+	return { replyText: text, assistantMessage, messages: [assistantMessage] };
 }
 
 interface SideTurn {
 	signal?: AbortSignal;
-	resolve: (result: { replyText: string; assistantMessage: AssistantMessage }) => void;
+	resolve: (result: EphemeralTurnResult) => void;
 }
 
 describe("BTW session boundaries", () => {
@@ -85,7 +86,7 @@ describe("BTW session boundaries", () => {
 		vi.spyOn(mode, "showError").mockImplementation(() => {});
 		turns = [];
 		vi.spyOn(session, "runEphemeralTurn").mockImplementation(args => {
-			const pending = Promise.withResolvers<{ replyText: string; assistantMessage: AssistantMessage }>();
+			const pending = Promise.withResolvers<EphemeralTurnResult>();
 			turns.push({ signal: args.signal, resolve: pending.resolve });
 			return pending.promise;
 		});

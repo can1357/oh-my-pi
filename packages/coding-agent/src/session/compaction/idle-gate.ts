@@ -25,6 +25,14 @@ export type IdleCompactionGateInput = {
 	| {
 			mode: "cold-resume";
 			isUserTurn: boolean;
+			/** One-shot identity change since the last user submission; independent of observed cache entries. */
+			modelSwitched?: boolean;
+			/**
+			 * The model's own compaction trigger, set when its threshold pass would compact this context.
+			 * A switched submission runs from it even below the idle threshold: the threshold pass compacts
+			 * anyway, and the prefix-free methods suit a cold target better than its warm-prefix ones.
+			 */
+			compactionTriggerTokens?: number;
 			promptCacheStatus?: PromptCacheStatus;
 			lastAssistantTimestamp?: number;
 	  }
@@ -41,7 +49,7 @@ export type IdleCompactionGateSkipReason =
 	| "cache-warm"
 	| "below-timeout";
 
-type ColdReason = "expired" | "refresh-missed" | "idle-timeout";
+type ColdReason = "expired" | "refresh-missed" | "idle-timeout" | "model-switch";
 
 /** The ordered methods to try at this trigger point, or why it was skipped. */
 export type IdleCompactionGateDecision =
@@ -76,8 +84,13 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 	const thresholdTokens = settings.idleThresholdTokens;
 	if (!settings.idleEnabled) return { shouldRun: false, reason: "disabled" };
 	if (thresholdTokens <= 0) return { shouldRun: false, reason: "invalid-threshold" };
-	if (model !== undefined && isPromptCachePersistent(model)) return { shouldRun: false, reason: "persistent-cache" };
-	if (contextTokens < thresholdTokens) return { shouldRun: false, reason: "below-threshold" };
+	const switched = input.mode === "cold-resume" && input.isUserTurn && input.modelSwitched === true;
+	// Persistent entries do not expire, but an entry for the old model does not warm the new one.
+	if (!switched && model !== undefined && isPromptCachePersistent(model))
+		return { shouldRun: false, reason: "persistent-cache" };
+	const trigger = switched && input.mode === "cold-resume" ? input.compactionTriggerTokens : undefined;
+	const runAtTokens = trigger === undefined ? thresholdTokens : Math.min(thresholdTokens, trigger);
+	if (contextTokens < runAtTokens) return { shouldRun: false, reason: "below-threshold" };
 
 	const plan = resolveIdleCompactionPlan(model, settings, { spotlightAvailable });
 	if (input.mode === "idle-timer") {
@@ -89,16 +102,21 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 			methods: plan.warmPrefixMethods,
 			delayMs: computeIdleCompactionDelayMs(input.promptCacheEntry, settings.idleTimeoutSeconds, input.nowMs),
 			contextTokens,
-			thresholdTokens,
+			thresholdTokens: runAtTokens,
 		};
 	}
 
 	if (!input.isUserTurn) return { shouldRun: false, reason: "not-user-turn" };
 	if (plan.coldResumeMethods.length === 0) return { shouldRun: false, reason: "no-eligible-methods" };
-	if (input.promptCacheStatus?.state === "warm") return { shouldRun: false, reason: "cache-warm" };
+	// Transcript inference knows the reply's provider/model, not its routed upstream. Only a
+	// confirmed destination entry can veto a one-shot switch; ordinary resumes trust either.
+	if (input.promptCacheStatus?.state === "warm" && (!switched || !input.promptCacheStatus.inferred))
+		return { shouldRun: false, reason: "cache-warm" };
 	const kind = input.promptCacheStatus?.reason?.kind;
 	let coldReason: ColdReason;
-	if (kind === "expired" || kind === "refresh-missed") {
+	if (switched) {
+		coldReason = "model-switch";
+	} else if (kind === "expired" || kind === "refresh-missed") {
 		coldReason = kind;
 	} else if (
 		input.lastAssistantTimestamp !== undefined &&
@@ -114,6 +132,6 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 		methods: plan.coldResumeMethods,
 		coldReason,
 		contextTokens,
-		thresholdTokens,
+		thresholdTokens: runAtTokens,
 	};
 }

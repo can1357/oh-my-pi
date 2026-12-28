@@ -3,7 +3,12 @@
  * families, `/tree` branches): a row's lanes two cells apiece, its node in its lane, rails down the lanes running on.
  */
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import type { SessionFamilyShape, SessionGraphCell } from "../../../modes/view-model/overlays/session-families";
+import {
+	type LaneWindow,
+	laneWindow,
+	type SessionFamilyShape,
+	type SessionGraphCell,
+} from "../../../modes/view-model/overlays/session-families";
 
 /** Lane colors of an unfolded family's graph, cycled left to right as a git graph colors its branches. */
 const LANE_TONES = ["accent", "success", "warning"] as const;
@@ -20,16 +25,40 @@ const GRAPH_GLYPHS: Readonly<Record<Exclude<SessionGraphCell, "node" | "rail" | 
 };
 
 /**
+ * The lanes of a terminal graph that fit `room` cells: all of them when they fit, else as many as fit beside the
+ * `…` columns standing for the lanes left off either side, centered on the `focus` lane (the selected row's).
+ */
+export function termLaneWindow(lanes: number, focus: number, room: number): LaneWindow {
+	return laneWindow(lanes, focus, lanes * 2 <= room ? lanes : Math.floor((room - 4) / 2));
+}
+
+/** The `…` column of lanes a window leaves off: lit where the row draws anything there. */
+function elided(theme: Theme, cells: readonly (SessionGraphCell | boolean)[], from: number, to: number): string {
+	for (let lane = from; lane < Math.min(to, cells.length); lane++)
+		if (cells[lane] && cells[lane] !== "blank") return `${theme.style("dim", theme.symbols.ellipsis)} `;
+	return "  ";
+}
+
+/**
  * A row of a family's commit-style graph, two cells a lane: the session's node in its lane, rails down the
  * lanes still running, and a branch-out (`─┬─╮`) from the node to the lanes its forks open, each in the color
- * of the lane it opens. The current session's node is drawn strong.
+ * of the lane it opens. The current session's node is drawn strong. A `window` draws only its lanes, the lanes
+ * off either side as one `…` column each.
  */
-export function graphRow(theme: Theme, cells: readonly SessionGraphCell[], current: boolean, split = false): string {
+export function graphRow(
+	theme: Theme,
+	cells: readonly SessionGraphCell[],
+	current: boolean,
+	split = false,
+	window?: LaneWindow,
+): string {
 	const symbols = theme.symbols;
 	const horizontal = symbols.symbol("boxRound.horizontal");
 	const node = cells.indexOf("node");
-	let out = "";
-	for (let lane = 0; lane < cells.length; lane++) {
+	const first = window?.start ?? 0;
+	const last = Math.min(cells.length, window?.end ?? cells.length);
+	let out = first > 0 ? elided(theme, cells, 0, first) : "";
+	for (let lane = first; lane < last; lane++) {
 		const cell = cells[lane]!;
 		// The branch-out right of the node takes the color of the next lane it opens.
 		let opens = lane + 1;
@@ -50,14 +79,19 @@ export function graphRow(theme: Theme, cells: readonly SessionGraphCell[], curre
 		const joined = lane >= node && opens < cells.length;
 		out += `${glyph}${joined ? theme.style(spanTone, horizontal) : " "}`;
 	}
+	if (window && cells.length > window.end) out += elided(theme, cells, window.end, cells.length);
 	return out;
 }
 
-/** The lanes running on under a graph row, as wide as its graph: the guide of the line beneath it. */
-export function laneGuide(theme: Theme, shape: SessionFamilyShape): string {
-	let out = "";
-	for (let lane = 0; lane < Math.max(shape.cells.length, shape.below.length); lane++) {
+/** The lanes running on under a graph row, as wide as its graph: the guide of the line beneath it, in `window`. */
+export function laneGuide(theme: Theme, shape: SessionFamilyShape, window?: LaneWindow): string {
+	const width = Math.max(shape.cells.length, shape.below.length);
+	const first = window?.start ?? 0;
+	const last = Math.min(width, window?.end ?? width);
+	let out = first > 0 ? elided(theme, shape.below, 0, first) : "";
+	for (let lane = first; lane < last; lane++) {
 		out += shape.below[lane] ? `${theme.style(laneTone(lane), theme.symbols.symbol("boxRound.vertical"))} ` : "  ";
 	}
+	if (window && width > window.end) out += elided(theme, shape.below, window.end, width);
 	return out;
 }

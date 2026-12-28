@@ -1,7 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { Api, AssistantMessage, Message, Model, Tool, ToolCall } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	AssistantMessage,
+	Message,
+	Model,
+	ProviderSessionState,
+	SimpleStreamOptions,
+	Tool,
+	ToolCall,
+} from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -95,7 +104,7 @@ afterEach(() => {
 });
 
 /** Drive the change through the real `replace` engine against a file on disk, with scripted assistant turns. */
-async function run(turns: AssistantMessage[], content = SOURCE, change = "described change") {
+async function run(turns: AssistantMessage[], content = SOURCE, change = "described change", textToolCalls = true) {
 	const tempDir = TempDir.createSync("omp-magic-edit-");
 	tempDirs.push(tempDir);
 	const file = path.join(tempDir.path(), "sample.ts");
@@ -106,6 +115,7 @@ async function run(turns: AssistantMessage[], content = SOURCE, change = "descri
 		path: "sample.ts",
 		change,
 		content,
+		textToolCalls,
 		complete: async messages => {
 			transcripts.push([...messages]);
 			const next = turns.shift();
@@ -446,7 +456,7 @@ describe("edit tool in magic mode", () => {
 	/** A session in `magic` mode whose apply model answers each completion turn through `respond`. */
 	function magicTool(
 		cwd: string,
-		respond: (messages: Message[], model: Model<Api>) => AssistantMessage,
+		respond: (messages: Message[], model: Model<Api>, options?: SimpleStreamOptions) => AssistantMessage,
 		options: {
 			settings?: Record<string, string>;
 			roles?: Record<string, string>;
@@ -465,10 +475,11 @@ describe("edit tool in magic mode", () => {
 				resolver: () => async () => "test-key",
 			} as unknown as ModelRegistry,
 		});
-		const calls: Array<{ messages: Message[]; tools: Tool[] | undefined }> = [];
-		vi.spyOn(ai, "completeSimple").mockImplementation((model, context) => {
-			calls.push({ messages: [...context.messages], tools: context.tools });
-			return Promise.resolve(respond(context.messages, model));
+		const calls: Array<{ messages: Message[]; tools: Tool[] | undefined; options: SimpleStreamOptions | undefined }> =
+			[];
+		vi.spyOn(ai, "completeSimple").mockImplementation((model, context, options) => {
+			calls.push({ messages: [...context.messages], tools: context.tools, options });
+			return Promise.resolve(respond(context.messages, model, options));
 		});
 		return { tool: new EditTool(session), calls };
 	}
@@ -580,6 +591,55 @@ describe("edit tool in magic mode", () => {
 		expect(await Bun.file(path.join(cwd, "first.ts")).text()).toBe(SOURCE);
 		expect(await Bun.file(path.join(cwd, "second.ts")).text()).toBe("export const limit = 2;\n");
 		expect(textOf(result.content)).toContain("[first.ts] not applied");
+	});
+
+	it("keeps each file in its own provider session and releases both sessions when finished", async () => {
+		const cwd = await dirWith({ "first.ts": SOURCE, "second.ts": "export const limit = 1;\n" });
+		const codexApplyModel = {
+			...APPLY_MODEL,
+			id: "codex-apply-model",
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+		} as Model<Api>;
+		const applySecond = once(replace("limit = 1", "limit = 2"));
+		const states = new Map<string, ProviderSessionState>();
+		const { tool, calls } = magicTool(
+			cwd,
+			(messages, _model, options) => {
+				if (options?.sessionId && options.providerSessionState && !states.has(options.sessionId)) {
+					const state = { close: vi.fn(), releaseSession: vi.fn() } satisfies ProviderSessionState;
+					states.set(options.sessionId, state);
+					options.providerSessionState.set("test-provider", state);
+				}
+				return textOf(messages[0]!.content).includes("first.ts")
+					? textMsg("CANNOT: `missing` is not in first.ts")
+					: applySecond(messages);
+			},
+			{
+				settings: { "providers.openaiWebsockets": "off" },
+				roles: { smol: "openai-codex/codex-apply-model" },
+				models: [codexApplyModel],
+			},
+		);
+		const result = await tool.execute("call", {
+			input: "# first.ts\n- Rename `missing`.\n# second.ts\n- Set limit to 2.",
+		});
+		expect(result.isError).toBeUndefined();
+
+		const [first, second, retry] = ["first.ts", "second.ts"].flatMap(file =>
+			calls.filter(call => textOf(call.messages[0]!.content).includes(file)).map(call => call.options!),
+		);
+		expect(calls).toHaveLength(3);
+		expect(first!.sessionId).not.toBe(second!.sessionId);
+		expect(first!.providerSessionState).not.toBe(second!.providerSessionState);
+		expect(retry!.sessionId).toBe(second!.sessionId);
+		expect(retry!.providerSessionState).toBe(second!.providerSessionState);
+		for (const call of calls) expect(call.options!.preferWebsockets).toBe(false);
+		expect(states.size).toBe(2);
+		for (const [sessionId, state] of states) {
+			expect(state.releaseSession).toHaveBeenCalledWith(sessionId);
+			expect(state.close).toHaveBeenCalledTimes(1);
+		}
 	});
 
 	it("journals magic-edit usage without persisting file excerpts", async () => {
@@ -755,6 +815,19 @@ search(query='${changedReturn}')]`,
 			text: expect.stringContaining("already applied"),
 		});
 		expect(await read()).toBe(SOURCE.replace("return sum;", "// once\n\treturn sum;"));
+	});
+
+	it("does not run a call written as text while text tool calls are off", async () => {
+		const written = fenced("tool_code", '[replace(old_string="return sum;", new_string="return 0;")]');
+		const { transcripts, read, outcome } = await run(
+			[textMsg(written), toolMsg([updateReturn]), DONE],
+			SOURCE,
+			"described change",
+			false,
+		);
+		await outcome;
+		expect(lastText(transcripts[1])).not.toContain("fenced block");
+		expect(await read()).toBe(revised);
 	});
 
 	it.each([

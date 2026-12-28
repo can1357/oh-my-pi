@@ -46,13 +46,13 @@ interface Sender {
 	/** The response is still streaming: the record cannot lapse yet. */
 	streamOpen: boolean;
 	renewedAt: number;
+	lastActivityAt: number;
 	touching: boolean;
 	skipUntil: number;
 	notFound: number;
 }
 
 const senders = new Map<string, Sender>();
-const lastActivity = new Map<string, number>();
 let consecutiveFailures = 0;
 let refusedUntil = 0;
 
@@ -61,22 +61,33 @@ export function isClaudeCacheKeepaliveAvailable(): boolean {
 	return Date.now() >= refusedUntil;
 }
 
+/**
+ * When the session's live record for `requestId` lapses unless renewed again: five minutes after its last
+ * renewal. Undefined once a later request replaced the record or its touches stopped. The coding agent's cache
+ * warmer reads it to hold off its own refreshes and to report the entry warm while touches keep it alive.
+ */
+export function claudeCacheKeepaliveHeldUntil(sessionId: string, requestId: string): number | undefined {
+	const sender = senders.get(sessionId);
+	return sender?.requestId === requestId ? sender.renewedAt + RECORD_LIFETIME_MS : undefined;
+}
+
 /** Record user or agent activity for a session; touches continue while it is recent. */
 export function noteClaudeCacheActivity(sessionId: string): void {
-	lastActivity.set(sessionId, Date.now());
+	const sender = senders.get(sessionId);
+	if (sender) sender.lastActivityAt = Date.now();
 }
 
 /** Start renewing `requestId`'s record for its session, replacing the session's previous record. */
 export function armClaudeCacheKeepalive(sessionId: string, requestId: string, touch: CacheTouch): void {
 	stopClaudeCacheKeepalive(sessionId);
 	const now = Date.now();
-	noteClaudeCacheActivity(sessionId);
 	const sender: Sender = {
 		requestId,
 		touch,
 		timer: setInterval(() => void tick(sessionId, sender), TOUCH_INTERVAL_MS),
 		streamOpen: true,
 		renewedAt: now,
+		lastActivityAt: now,
 		touching: false,
 		skipUntil: 0,
 		notFound: 0,
@@ -90,15 +101,16 @@ export function armClaudeCacheKeepalive(sessionId: string, requestId: string, to
 export function settleClaudeCacheKeepalive(sessionId: string, requestId: string): void {
 	const sender = senders.get(sessionId);
 	if (sender?.requestId !== requestId) return;
+	const now = Date.now();
 	sender.streamOpen = false;
-	sender.renewedAt = Date.now();
-	noteClaudeCacheActivity(sessionId);
+	sender.renewedAt = now;
+	sender.lastActivityAt = now;
 }
 
-/** Stop a session's touches (its record lapses on its own). */
-export function stopClaudeCacheKeepalive(sessionId: string): void {
+/** Stop a session's touches (its record lapses on its own); with `requestId`, only while that record is the session's. */
+export function stopClaudeCacheKeepalive(sessionId: string, requestId?: string): void {
 	const sender = senders.get(sessionId);
-	if (!sender) return;
+	if (!sender || (requestId !== undefined && sender.requestId !== requestId)) return;
 	clearInterval(sender.timer);
 	senders.delete(sessionId);
 }
@@ -107,7 +119,6 @@ export function stopClaudeCacheKeepalive(sessionId: string): void {
 export function resetClaudeCacheKeepaliveForTesting(): void {
 	for (const sender of senders.values()) clearInterval(sender.timer);
 	senders.clear();
-	lastActivity.clear();
 	consecutiveFailures = 0;
 	refusedUntil = 0;
 }
@@ -121,7 +132,13 @@ async function tick(sessionId: string, sender: Sender): Promise<void> {
 		return stopClaudeCacheKeepalive(sessionId);
 	}
 	if (sender.touching || now < sender.skipUntil) return;
-	if (now - (lastActivity.get(sessionId) ?? 0) > ACTIVITY_WINDOW_MS) return;
+	if (now - sender.lastActivityAt > ACTIVITY_WINDOW_MS) {
+		if (sender.streamOpen) {
+			logger.debug("anthropic cache keepalive: unsettled session idle", { requestId: sender.requestId });
+			stopClaudeCacheKeepalive(sessionId);
+		}
+		return;
+	}
 	sender.touching = true;
 	try {
 		await sender.touch(AbortSignal.timeout(TOUCH_TIMEOUT_MS));

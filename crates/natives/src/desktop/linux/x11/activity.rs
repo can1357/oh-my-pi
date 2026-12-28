@@ -158,7 +158,6 @@ impl UserActivity {
 		Ok(())
 	}
 
-	#[cfg(test)]
 	pub(super) fn presses(&self) -> u64 {
 		self.presses.count.load(Ordering::Acquire)
 	}

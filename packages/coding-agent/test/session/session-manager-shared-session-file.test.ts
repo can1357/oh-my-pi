@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 const SESSION_MANAGER_MODULE = path.join(import.meta.dir, "../../src/session/session-manager.ts");
 
@@ -107,6 +108,11 @@ async function whileOtherWrites(file: string, body: () => Promise<void>): Promis
 }
 
 setDefaultTimeout(30_000);
+let daemon: IsolatedDaemon;
+beforeAll(async () => {
+	daemon = await IsolatedDaemon.running();
+});
+afterAll(() => daemon.dispose());
 let tempDir: TempDir;
 let original: string;
 beforeEach(async () => {

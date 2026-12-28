@@ -64,6 +64,7 @@ const LEVEL_LABELS: Readonly<Record<string, string>> = {
 	high: "High",
 	xhigh: "XHigh",
 	max: "Max",
+	persistent: "Persistent",
 };
 /** What each selector does, for the thinking menu. */
 const LEVEL_DESCRIPTIONS: Readonly<Record<string, string>> = {
@@ -75,9 +76,10 @@ const LEVEL_DESCRIPTIONS: Readonly<Record<string, string>> = {
 	high: "Deep reasoning",
 	xhigh: "Extended reasoning",
 	max: "Maximum reasoning the model supports",
+	persistent: "Sustained reasoning for long-running tasks",
 };
-/** Efforts low to high, for showing a pending level on a model whose ladder lacks it. */
-const EFFORTS: readonly string[] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+/** Only ordinary depths can be carried to another model by rank. */
+const STANDARD_EFFORTS: readonly string[] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 /** A selector's short label. */
 export function levelLabel(level: string): string {
@@ -86,14 +88,17 @@ export function levelLabel(level: string): string {
 
 /**
  * `level` as one of `steps`: kept when the model offers it, an effort lowered to the nearest one it has (else its
- * lowest), anything else as off. The session clamps again on the switch; this keeps the slider honest meanwhile.
+ * lowest). An unavailable opt-in mode leaves the row's own selection alone.
  */
-function onLadder(level: ConfiguredThinkingLevel, steps: readonly ConfiguredThinkingLevel[]): ConfiguredThinkingLevel {
+function onLadder(
+	level: ConfiguredThinkingLevel,
+	steps: readonly ConfiguredThinkingLevel[],
+): ConfiguredThinkingLevel | undefined {
 	if (steps.includes(level)) return level;
-	const wanted = EFFORTS.indexOf(level);
-	const efforts = steps.filter(step => EFFORTS.includes(step));
-	if (wanted === -1 || efforts.length === 0) return "off";
-	return efforts.findLast(step => EFFORTS.indexOf(step) <= wanted) ?? efforts[0]!;
+	const wanted = STANDARD_EFFORTS.indexOf(level);
+	if (wanted === -1) return undefined;
+	const efforts = steps.filter(step => STANDARD_EFFORTS.includes(step));
+	return efforts.findLast(step => STANDARD_EFFORTS.indexOf(step) <= wanted) ?? efforts[0];
 }
 
 function rowId(row: ModelPickerRow): string {
@@ -185,9 +190,7 @@ export function ModelPicker(props: {
 	const shown =
 		highlighted === undefined || steps === undefined
 			? undefined
-			: pending !== null
-				? onLadder(pending, steps)
-				: (highlighted.thinkingLevel ?? "off");
+			: ((pending !== null ? onLadder(pending, steps) : undefined) ?? highlighted.thinkingLevel ?? "off");
 	const step = (delta: -1 | 1): boolean => {
 		if (steps === undefined || shown === undefined) return false;
 		const next = steps[Math.max(0, Math.min(steps.length - 1, steps.indexOf(shown) + delta))];

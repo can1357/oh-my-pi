@@ -13,6 +13,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { MCPToolGrant } from "../mcp/manager";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AiuTotals } from "../session/aiu-billing";
+import { type ProjectPathMove, remapMovePath } from "../session/move-control";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "../task/task-details";
@@ -207,6 +208,7 @@ export interface AgentRegistryApi {
 	releaseLaunch(id: string, token: string): void;
 	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
 	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean;
+	adoptProjectPaths(token: string, paths: readonly ProjectPathMove[]): void;
 	/** Transition `id` to `status` when it still matches `expected`. */
 	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean;
 	/** Record that the current run handed over its final result. */
@@ -242,6 +244,7 @@ export interface AgentRegistryApi {
 
 export class AgentRegistry implements AgentRegistryApi {
 	static #global: AgentRegistryApi | undefined;
+	#lastProjectMove?: string;
 
 	/** The installed registry; lazily a local {@link AgentRegistry} unless a worker installed a proxy. */
 	static global(): AgentRegistryApi {
@@ -360,6 +363,31 @@ export class AgentRegistry implements AgentRegistryApi {
 			createdAt: current.createdAt,
 			history: current.history,
 		});
+	}
+
+	/** File identity and history survive relocation; don't detach/re-register the agent or reset its spend. */
+	adoptProjectPaths(token: string, paths: readonly ProjectPathMove[]): void {
+		if (token === this.#lastProjectMove) return;
+		const map = (value: string): string => remapMovePath(value, paths);
+		for (const ref of this.#refs.values()) {
+			const file = ref.sessionFile && map(ref.sessionFile);
+			const history = ref.history;
+			const output = history?.outputPath && map(history.outputPath);
+			const patch = history?.patchPath && map(history.patchPath);
+			const nested = history?.nestedPatchPaths;
+			if (
+				file === ref.sessionFile &&
+				output === history?.outputPath &&
+				patch === history?.patchPath &&
+				!nested?.some(p => map(p) !== p)
+			)
+				continue;
+			ref.sessionFile = file;
+			if (history)
+				ref.history = { ...history, outputPath: output, patchPath: patch, nestedPatchPaths: nested?.map(map) };
+			this.#emit({ type: "metadata_changed", ref });
+		}
+		this.#lastProjectMove = token;
 	}
 
 	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */

@@ -117,7 +117,7 @@ See [MCP servers](/docs/mcp).
 |---|---|
 | A plugin does not load | Run `omp plugin doctor`. Add `--fix` to let it repair what it can. |
 | You do not know what is loaded | Run `/extensions` in a session, or `omp plugin list` from the shell. |
-| A plugin's new skills or commands do not appear | Run `/reload-plugins`. Extension hooks and tools need a restart. |
+| A plugin's new skills or commands do not appear | Run `/reload keep`. Extension hooks and tools need a restart. |
 | A plugin is installed but inactive | Run `omp plugin enable <name>`. |
 | You suspect an extension causes a problem | Start with `omp --no-extensions`. If the problem goes away, turn extensions back on one at a time in `/extensions`. |
 | A skill does not show up | Run `omp skill list` to see which skills a session in this folder loads, with warnings. |

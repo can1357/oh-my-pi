@@ -58,7 +58,12 @@ interface SentRequest {
 
 type Reply = Response | ((body: MessageCreateParams) => Response);
 
-function sseResponse(id: string, blocks: Array<Record<string, unknown>>, stopReason: string): Response {
+function sseResponse(
+	id: string,
+	blocks: Array<Record<string, unknown>>,
+	stopReason: string,
+	stopDetails?: Record<string, unknown>,
+): Response {
 	const events: Array<Record<string, unknown>> = [
 		{ type: "message_start", message: { id, usage: { input_tokens: 10, output_tokens: 0 } } },
 	];
@@ -73,7 +78,11 @@ function sseResponse(id: string, blocks: Array<Record<string, unknown>>, stopRea
 		events.push({ type: "content_block_stop", index });
 	});
 	events.push(
-		{ type: "message_delta", delta: { stop_reason: stopReason }, usage: { input_tokens: 10, output_tokens: 1 } },
+		{
+			type: "message_delta",
+			delta: { stop_reason: stopReason, stop_details: stopDetails },
+			usage: { input_tokens: 10, output_tokens: 1 },
+		},
 		{ type: "message_stop" },
 	);
 	const body = `${events.map(event => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}`).join("\n\n")}\n\n`;
@@ -155,6 +164,33 @@ afterEach(() => {
 });
 
 describe("anthropic message threads", () => {
+	it.each(["pause_turn", "max_tokens", "server_timeout"])(
+		"returns a %s reply without sending a continuation",
+		async reason => {
+			const paused = sseResponse("msg_paused", [{ type: "text", text: "partial reply" }], reason, {
+				type: reason,
+				resumption: { type: "available", token: "unused-test-token" },
+			});
+			const { fetch, sent } = endpoint([paused]);
+			const chat = session(fetch, { apiKey: "sk-ant-oat01-test", isOAuth: true });
+
+			const reply = await chat.turn("first");
+			expect(sent).toHaveLength(1);
+			expect(sent[0].body).not.toHaveProperty("resumption");
+			expect(sent[0].betas).not.toContain("resumption-2026-10-08");
+			expect(reply).toMatchObject({
+				responseId: "msg_paused",
+				stopReason: reason === "pause_turn" ? "stop" : "length",
+				content: [{ type: "text", text: "partial reply" }],
+			});
+
+			await chat.turn("new prompt");
+			expect(sent).toHaveLength(2);
+			expect(userTexts(sent[1].body).at(-1)).toBe("new prompt");
+			expect(sent[1].body).not.toHaveProperty("resumption");
+		},
+	);
+
 	it.each(["sk-ant-api-test", "sk-ant-oat01-test"])("continues with only new messages for %s", async apiKey => {
 		const { fetch, sent } = endpoint();
 		const chat = session(fetch, { apiKey });

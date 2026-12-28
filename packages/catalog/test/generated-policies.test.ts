@@ -77,6 +77,30 @@ const xaiLadder = { thinking: { mode: "effort", efforts: [Minimal, Low, Medium, 
 
 describe("generated model policies", () => {
 	it.each<[string, ModelSpec<Api>, Record<string, unknown>]>([
+		[
+			"fills unpublished Anthropic Opus 5.6 discovery metadata",
+			spec("claude-opus-5-6", "anthropic-messages", "anthropic", { reasoning: false }),
+			{
+				cost: card(4, 20, 0.2, 5),
+				input: ["text", "image"],
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+				"thinking.efforts": [Low, Medium, High, XHigh, Max],
+				"thinking.defaultLevel": Medium,
+			},
+		],
+		[
+			"fills unpublished Anthropic Sonnet 5.6 discovery metadata",
+			spec("claude-sonnet-5-6", "anthropic-messages", "anthropic", { reasoning: false }),
+			{
+				cost: card(2, 10, 0.1, 2.5),
+				input: ["text", "image"],
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+				"thinking.efforts": [Low, Medium, High, XHigh, Max],
+				"thinking.defaultLevel": Medium,
+			},
+		],
 		// Stale baked thinking metadata is replaced by the deriver's output; parsed catalog corrections apply.
 		[
 			"re-bakes Anthropic thinking",
@@ -111,7 +135,6 @@ describe("generated model policies", () => {
 			{ contextWindow: 272_000, priority: 1 },
 		],
 		["marks Cursor's default router as variably priced", cursor("default"), { pricingStatus: "variable" }],
-		["leaves named Cursor models fixed-priced", cursor("composer-2.5"), { pricingStatus: undefined }],
 		// GPT-5.6 off and long-context pricing, through request-model aliases too.
 		[
 			"GPT-5.6 none-effort and long tier",

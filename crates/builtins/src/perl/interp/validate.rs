@@ -248,9 +248,9 @@ impl<'p> Validator<'_, '_, 'p> {
 			ExprKind::Binary(Binary::Assign, left, right) if matches!(&ungroup(left).kind,
 				ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Chomp | Builtin::Chop, _), .. })) => {
 				if let ExprKind::Call(call) = &ungroup(left).kind && let CallTarget::Builtin(b, _) = call.target {
-					let op = match call.args.as_deref().map(ungroup).map(|e| &e.kind) {
-						Some(ExprKind::List(items)) if items.len() > 1 => b.name().to_owned(),
-						_ => format!("scalar {}", b.name()),
+					let op: std::borrow::Cow<str> = match call.args.as_deref().map(ungroup).map(|e| &e.kind) {
+						Some(ExprKind::List(items)) if items.len() > 1 => b.name().into(),
+						_ => format!("scalar {}", b.name()).into(),
 					};
 					self.complain(&e.location, &format!("Can't modify {op} in scalar assignment"));
 				}

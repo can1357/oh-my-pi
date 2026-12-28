@@ -342,6 +342,30 @@ describe("ModelRegistry lazy bundled composition", () => {
 		expect(registry.find("refresh-fixture", "fixture")).toBe(after);
 	});
 
+	test("a scoped listing follows replaced overlays, new providers and newly available credentials", async () => {
+		const { dir, authStorage } = await fixtureDir("scoped-registration");
+		const registry = new ModelRegistry(authStorage, path.join(dir, "models.yml"));
+		const providers = new Set(["scoped-a", "scoped-b", "scoped-c"]);
+		const register = (provider: string, id: string) =>
+			registry.registerProvider(provider, {
+				api: "openai-completions",
+				apiKey: "test-key",
+				baseUrl: "https://example.invalid/v1",
+				models: [{ ...textModel, id, name: id }],
+			});
+		const ids = () => registry.getAvailableForProviders(providers).map(model => model.id);
+		register("scoped-a", "old");
+		register("scoped-b", "unchanged");
+		expect(ids()).toEqual(["old", "unchanged"]);
+		register("scoped-a", "replacement");
+		expect(ids().sort()).toEqual(["replacement", "unchanged"]);
+		register("scoped-c", "newly-available");
+		authStorage.keys.removeConfig("scoped-c");
+		expect(ids().sort()).toEqual(["replacement", "unchanged"]);
+		authStorage.keys.setRuntime("scoped-c", "test-key");
+		expect(ids().sort()).toEqual(["newly-available", "replacement", "unchanged"]);
+	});
+
 	test("query order preserves ordering, snapshots, and model identity", async () => {
 		const createRegistry = async (name: string, maskTypeSafeEnvAuth = false) => {
 			const { dir, authStorage } = await fixtureDir(`lazy-${name}`);

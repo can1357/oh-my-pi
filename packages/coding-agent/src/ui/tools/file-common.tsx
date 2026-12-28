@@ -8,6 +8,7 @@ import * as path from "node:path";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { shortenHome } from "@oh-my-pi/pi-tui/text/sanitize";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { parseArchivePathCandidates } from "@oh-my-pi/pi-utils/ar";
 import { tryFileUri } from "../../utils/file-links";
 import { cleanText } from "./agent-common";
@@ -138,6 +139,40 @@ export function pendingLinkPath(inputPath: string): string {
 	const archive = parseArchivePathCandidates(expanded).find(candidate => candidate.archivePath !== expanded);
 	const sqlite = expanded.match(/^(.+\.(?:sqlite3?|db3?))(?=[:?])/i);
 	return path.resolve(archive?.archivePath ?? sqlite?.[1] ?? expanded);
+}
+
+/**
+ * A file's section in a multi-file view (a multi-file edit, an unfolded `changes` card): path and its
+ * `+a −r` head. `term` carries the facts the terminal look paints the file's card from.
+ */
+export function FileSection(props: {
+	readonly path: string;
+	readonly added?: number;
+	readonly removed?: number;
+	readonly error?: boolean;
+	readonly term?: Readonly<Record<string, unknown>>;
+	readonly children?: JSXNode;
+}): JSXNode {
+	const head: TspSpan[] = [{ s: "path", t: displayPath(sanitizeText(props.path)) }];
+	if (props.added) head.push({ s: "ins", t: ` +${props.added}` });
+	if (props.removed) head.push({ s: "del", t: ` −${props.removed}` });
+	return (
+		<section
+			key={props.path}
+			head={head}
+			role="omp.tool.edit.file"
+			tone={props.error ? "error" : undefined}
+			term={props.term}
+		>
+			{props.children}
+		</section>
+	);
+}
+
+/** The `+8 −1` meta of lines added and removed; none when nothing changed. */
+export function statsMeta(added: number, removed: number): string | undefined {
+	const parts = [added > 0 ? `+${added}` : undefined, removed > 0 ? `−${removed}` : undefined].filter(Boolean);
+	return parts.length > 0 ? parts.join(" ") : undefined;
 }
 
 /** `1 line`, `4 lines` of a text (0 for empty). */

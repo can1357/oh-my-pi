@@ -13,5 +13,7 @@ class "glm" {
     override id="abliteration-glm-5-3-family" provider="abliteration" model="abliterated-model-large-v2" class="glm" revision="5.3" rationale="Abliteration's Large V2 is an abliterated GLM 5.3 deployment" provenance="docs.abliteration.ai/models (2026-09)"
     override id="abliteration-glm-5-2-family" provider="abliteration" model="abliterated-model-large" class="glm" revision="5.2" rationale="Abliteration's Large is an abliterated GLM 5.2 deployment" provenance="docs.abliteration.ai/models (2026-09)"
     override id="abliteration-glm-base-family" provider="abliteration" model="abliterated-model" class="glm" rationale="Abliteration's base deployment is GLM-derived; the docs do not pin the revision" provenance="docs.abliteration.ai/models (2026-09)"
+    override id="sarvam-glm-5-3-family" provider="sarvam" model="glm5.3" logical="glm-5.3" class="glm" revision="5.3" rationale="Sarvam drops the dash from the GLM 5.3 version" provenance="https://api.sarvam.ai/v2/models (2026-12-15)"
+    override id="sarvam-glm-5-3-flash-family" provider="sarvam" model="glm5.3-flash" logical="glm-5.3-flash" class="glm" family="flash" revision="5.3" rationale="Sarvam drops the dash from the GLM 5.3 Flash version" provenance="https://api.sarvam.ai/v2/models (2026-12-15)"
     revision prefix="glm-" anywhere=#true
 }

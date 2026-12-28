@@ -13,9 +13,11 @@ import { type Context, type ImageContent, type Model, messageImageBlocks } from 
 import { errorMessage, getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
+import type { SentImages } from "../session/sent-images";
 import { daemonClient } from "../daemon/client";
 import { canonicalProjectDir } from "../daemon/paths";
 import { type DaemonClient, type DaemonTunnel, projectScope } from "../daemon/protocol";
+import { clampProviderContextImageBytes } from "../session/provider-image-budget";
 import { lineReader } from "../utils/line-reader";
 import type * as LocalBroker from "./broker";
 import type { BlobBackend } from "./broker";
@@ -26,6 +28,7 @@ import {
 	contextHasProviderFiles,
 	decorateContextImages,
 	inlineContextImages,
+	mapContextImages,
 	supportsRemoteImageUrls,
 } from "./context-images";
 import {
@@ -584,8 +587,9 @@ export class ImageUrlService {
 	 * Decorate images in configured backend order. The first source that can
 	 * represent an image wins; provider-native upload failures continue into
 	 * the following URL destinations without changing the session context.
+	 * With `sent`, the conversation the request belongs to, images keep the reference they were first sent with.
 	 */
-	async decorateContext(context: Context, model: Model): Promise<Context> {
+	async decorateContext(context: Context, model: Model, sent?: SentImages): Promise<Context> {
 		if (!contextHasImages(context)) return context;
 		const position = Math.min(this.#providerFilePosition, this.#configs.length);
 		let decorated = context;
@@ -606,8 +610,82 @@ export class ImageUrlService {
 				`range:${position}:${this.#configs.length}`,
 			);
 		}
+		if (sent) {
+			const kept = this.#keepSentForms(decorated, model, sent, sent.epoch(model));
+			// Images kept inline that now have a reference would push the request over the provider's
+			// byte budget, and the clamp would drop images and move the prefix anyway: send the
+			// references instead, and keep those from here on: recorded in the epoch the move opens, which
+			// the next request reads.
+			if (kept !== decorated && clampProviderContextImageBytes(kept, model) !== kept) {
+				sent.rewritePrefix(model);
+				this.#recordSentForms(decorated, model, sent);
+			} else {
+				decorated = kept;
+			}
+		}
 		await this.#recordSavings(context, decorated, model);
 		return decorated;
+	}
+
+	#sentFormKey(model: Model, block: ImageContent): string {
+		// Per model, like its head and epoch: a switch back to a warm model resends what it cached.
+		return `${model.provider}\0${model.id}\0${block.mimeType}\0${Bun.hash(block.data)}`;
+	}
+
+	/** Records every image's form in `context` as the one it was sent with in the current epoch. */
+	#recordSentForms(context: Context, model: Model, sent: SentImages): void {
+		const epoch = sent.epoch(model);
+		mapContextImages(context, block => {
+			if (block.data) {
+				sent.references.set(this.#sentFormKey(model, block), {
+					epoch,
+					url: block.url,
+					providerFile: block.providerFile,
+				});
+			}
+			return block;
+		});
+	}
+
+	/**
+	 * An image keeps the reference it was first
+	 * sent with until the epoch moves: one sent inline stays inline after its upload lands, and one sent
+	 * by URL keeps that URL while it is still published. Only an unusable reference (quarantined
+	 * provider, expired URL) switches, since sending it would fail.
+	 */
+	#keepSentForms(context: Context, model: Model, { references }: SentImages, epoch: number): Context {
+		return mapContextImages(context, block => {
+			if (!block.data) return block;
+			const { url, providerFile, ...inline } = block;
+			const key = this.#sentFormKey(model, block);
+			const sent = references.get(key);
+			if (sent?.epoch !== epoch) {
+				references.set(key, { epoch, url, providerFile });
+				return block;
+			}
+			if (!sent.url && !sent.providerFile) return url || providerFile ? inline : block;
+			// A sent reference stays while it still works: a URL while its publication is live, a provider
+			// file while it is still the handle this request carries (not quarantined, expired, or re-issued).
+			const publication = sent.url ? this.#publicationByUrl.get(sent.url) : undefined;
+			const urlUsable =
+				!sent.url ||
+				(publication !== undefined && (publication.expiresAt === undefined || publication.expiresAt > Date.now()));
+			const fileUsable =
+				!sent.providerFile ||
+				(providerFile?.provider === sent.providerFile.provider &&
+					providerFile.id === sent.providerFile.id &&
+					providerFile.uri === sent.providerFile.uri);
+			if (!urlUsable || !fileUsable) {
+				references.set(key, { epoch, url, providerFile });
+				return block;
+			}
+			if (url === sent.url && providerFile === sent.providerFile) return block;
+			return {
+				...inline,
+				...(sent.url ? { url: sent.url } : {}),
+				...(sent.providerFile ? { providerFile: sent.providerFile } : {}),
+			};
+		});
 	}
 
 	async #recordSavings(source: Context, decorated: Context, model: Model): Promise<void> {

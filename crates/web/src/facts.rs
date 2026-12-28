@@ -12,8 +12,6 @@ use crate::dom::{Element, Node};
 
 /// Extensions of documents a wrapper page links to that the converters read.
 const DOCUMENT_EXTENSIONS: [&str; 5] = [".pdf", ".docx", ".pptx", ".xlsx", ".epub"];
-/// Most linked documents kept, in document order.
-const MAX_DOCUMENT_LINKS: usize = 20;
 
 /// Kind of alternate representation a page advertises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,8 +67,8 @@ pub struct Facts {
 	/// Parsed application state: JSON data scripts (`__NEXT_DATA__`) and
 	/// `window.__STATE__ = {…}` style assignments.
 	pub state_blobs:    Vec<serde_json::Value>,
-	/// Linked PDF and office documents (deduplicated, at most 20).
-	pub document_links: Vec<Url>,
+	/// The first linked PDF or office document.
+	pub first_document: Option<Url>,
 	/// Non-whitespace characters of visible text (outside script, style,
 	/// template, noscript, svg and the title).
 	pub text_chars:     usize,
@@ -293,17 +291,18 @@ static STATE_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn script(facts: &mut Facts, tag: &Element, body: &str) {
-	let kind = tag
-		.attr("type")
-		.unwrap_or_default()
-		.trim()
-		.to_ascii_lowercase();
+	let kind = tag.attr("type").unwrap_or_default().trim();
 	let id = tag.attr("id").unwrap_or_default();
-	if kind == "application/ld+json" {
+	if kind.eq_ignore_ascii_case("application/ld+json") {
 		facts.json_ld.extend(parse_json(body));
-	} else if kind == "application/json" || id == "__NEXT_DATA__" || id == "__NUXT_DATA__" {
+	} else if kind.eq_ignore_ascii_case("application/json")
+		|| id == "__NEXT_DATA__"
+		|| id == "__NUXT_DATA__"
+	{
 		facts.state_blobs.extend(parse_json(body));
-	} else if (kind.is_empty() || kind.contains("javascript") || kind == "module")
+	} else if (kind.is_empty()
+		|| crate::contains_ignore_ascii_case(kind, "javascript")
+		|| kind.eq_ignore_ascii_case("module"))
 		&& let Some(captures) = STATE_ASSIGNMENT.captures(body)
 		&& is_state_name(&captures[1])
 	{
@@ -391,16 +390,10 @@ fn resolve(facts: &mut Facts, pending: Pending<'_>, page_url: &Url) {
 		facts.alternates.push(Alternate { kind, href: target });
 	}
 
-	for href in pending.documents {
-		if facts.document_links.len() >= MAX_DOCUMENT_LINKS {
-			break;
-		}
-		if let Ok(target) = base.join(href)
-			&& !facts.document_links.contains(&target)
-		{
-			facts.document_links.push(target);
-		}
-	}
+	facts.first_document = pending
+		.documents
+		.into_iter()
+		.find_map(|href| base.join(href).ok());
 
 	if facts.author.is_none() || facts.published.is_none() {
 		for object in facts.json_ld.iter().flat_map(ld_objects) {
@@ -523,8 +516,7 @@ mod tests {
 		);
 		assert_eq!(f.text_chars, "onetwogetitagain".len());
 		assert_eq!(f.link_chars, "getitagain".len());
-		assert_eq!(f.document_links.len(), 1);
-		assert_eq!(f.document_links[0].as_str(), "https://example.test/files/report.PDF?dl=1");
+		assert_eq!(f.first_document.unwrap().as_str(), "https://example.test/files/report.PDF?dl=1");
 		assert_eq!(f.author.as_deref(), Some("Grace"));
 		assert_eq!(f.published.as_deref(), Some("2023"));
 		assert_eq!(f.json_ld.len(), 1);

@@ -2,7 +2,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { describe, expect, it, spyOn } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
-import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { sseResponse } from "./helpers/tai8";
 import { mockFetch } from "./helpers/fetch-mock";
 import { readThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
@@ -278,7 +278,7 @@ describe("unknown-model thinking negotiation", () => {
 		const gate = Promise.withResolvers<void>();
 		let seen = 0;
 		const test = probe(temp, async (body, signal) => {
-			if (++seen === THINKING_EFFORTS.length + 1) gate.resolve();
+			if (++seen === STANDARD_EFFORTS.length + 1) gate.resolve();
 			await untilAborted(signal, () => gate.promise);
 			const effort = body.reasoning_effort;
 			return effort === undefined || effort === "low" || effort === "high" || effort === "max"
@@ -291,7 +291,7 @@ describe("unknown-model thinking negotiation", () => {
 			.slice(0, 7)
 			.map(body => body.reasoning_effort)
 			.filter(Boolean);
-		expect(efforts.sort()).toEqual([...THINKING_EFFORTS].sort());
+		expect(efforts.sort()).toEqual([...STANDARD_EFFORTS].sort());
 		expect(test.requests).toHaveLength(8);
 		expect(test.sent().reasoning_effort).toBe("high");
 		const saved = test.saved();
@@ -403,7 +403,7 @@ describe("unknown-model thinking negotiation", () => {
 		gate.resolve();
 		expect((await second).stopReason).toBe("stop");
 		expect(calls).toBe(8);
-		expect(test.saved()?.efforts).toEqual(THINKING_EFFORTS);
+		expect(test.saved()?.efforts).toEqual(STANDARD_EFFORTS);
 	});
 
 	it("saves a finished alternate format when another format in the batch fails transiently", async () => {

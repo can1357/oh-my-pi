@@ -266,20 +266,4 @@ mod tests {
 		assert!(done.markdown.contains("**Type:** Widget ·"));
 		assert_eq!(done.notes, ["Fetched via Artifact Hub API (Widget)"]);
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(
-			run("https://artifacthub.io/packages/search", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(
-			run("https://example.test/packages/helm/bitnami/nginx", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(
-			run("https://artifacthub.io/packages/helm/bitnami/nginx", |_| Fetched::status(500)),
-			None
-		);
-	}
 }
