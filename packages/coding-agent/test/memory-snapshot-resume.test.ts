@@ -311,4 +311,39 @@ describe("resumed session memory block (issue #15704)", () => {
 			dir.removeSync();
 		}
 	});
+
+	// Failure mode: a host whose head refresh predates the startup's commit hook ignores the hook, so the startup
+	// summary reaches neither the session's memory cache nor its record, and a resumed process never sees it.
+	it("writes the startup summary for a host whose head refresh takes no commit hook", async () => {
+		const dir = TempDir.createSync("memory-snapshot-refresh-old-host-");
+		try {
+			const agentDir = dir.join("agent");
+			const cwd = dir.join("project");
+			const settings = Settings.isolated({ "memory.backend": "local" });
+			const manager = SessionManager.create(cwd, dir.join("sessions"));
+			await manager.ensureOnDisk();
+			const session = { sessionManager: manager, proposeHeadRefresh: async () => {} };
+			expect(await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session)).toBeUndefined();
+
+			await Bun.write(path.join(getMemoryRoot(agentDir, cwd), "memory_summary.md"), "Startup summary\n");
+			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings);
+
+			expect((await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session)) ?? "").toContain(
+				"Startup summary",
+			);
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("session has no file");
+			const resumed = await SessionManager.open(sessionFile, dir.join("sessions"));
+			try {
+				expect(
+					(await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, { sessionManager: resumed })) ?? "",
+				).toContain("Startup summary");
+			} finally {
+				await resumed.close();
+			}
+		} finally {
+			dir.removeSync();
+		}
+	});
 });

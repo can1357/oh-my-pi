@@ -320,6 +320,7 @@ import {
 	projectMountedMCPToolCommandGuidance,
 	type SettingsGatedToolDelta,
 	type SkillVisibilitySnapshot,
+	type SystemPromptBuild,
 	type SystemPromptRebuilder,
 	standbyTools,
 } from "./session/session-tools";
@@ -4918,11 +4919,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			pruneToolDescriptions = prune;
 			if (agent) agent.pruneToolDescriptions = prune;
 		};
-		// Latest memory backend instructions rendered for advisor system prompts.
-		// Populated by the initial rebuildSystemPrompt below (before the session is
-		// constructed) and refreshed on every later rebuild via
-		// `setAdvisorMemoryPrompt`.
-		let advisorMemoryPrompt: string | undefined;
 		// The process agent dir uses the process-wide store; a session rooted in
 		// another agent dir keeps its own, closed when the session is disposed.
 		// Either opens only when a hint is first looked up, so a session that
@@ -5007,7 +5003,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			tools,
 			toolCommands,
 			hiddenSkillNames,
-		): Promise<BuildSystemPromptResult> => {
+		): Promise<SystemPromptBuild> => {
 			const promptCwd = sessionManager.getCwd();
 			const modelInstructionsLoad = loadModelInstructions(promptCwd, agentDir);
 			let activeRepoContext = initialActiveRepoContext;
@@ -5084,9 +5080,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: undefined;
 			// Advisors get the same memory block (sharpshooter decisions, mnemopi/
 			// hindsight instructions) wrapped as shared background knowledge; the
-			// tool-availability caveat lives in the wrapper template.
-			advisorMemoryPrompt = formatAdvisorMemoryPrompt(memoryInstructions);
-			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
+			// tool-availability caveat lives in the wrapper template. The session hands
+			// it to them when this render commits.
+			const advisorMemory = { prompt: formatAdvisorMemoryPrompt(memoryInstructions) };
 			const inlineToolDescriptors = resolveInlineToolDescriptors();
 			// A fixed string or array in systemPrompt replaces all generated blocks.
 			// Preserve the bookkeeping above, but skip discovering or rendering a
@@ -5095,6 +5091,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				setPruneToolDescriptions(inlineToolDescriptors);
 				return {
 					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
+					advisorMemory,
 				};
 			}
 
@@ -5297,7 +5294,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 			if (typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(inlineToolDescriptors && defaultPrompt.toolCatalog !== undefined);
-				return defaultPrompt;
+				return { ...defaultPrompt, advisorMemory };
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
 			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
@@ -5309,6 +5306,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 				toolCatalog,
+				advisorMemory,
 			};
 		};
 
@@ -5486,7 +5484,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
-		const { systemPrompt, sources: systemPromptSources } = await logger.time(
+		const {
+			systemPrompt,
+			sources: systemPromptSources,
+			advisorMemory: initialAdvisorMemory,
+		} = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
 			initialToolNames,
@@ -6350,7 +6352,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			costGate: options.costGate,
 			advisorWatchdogPrompt,
 			advisorContextPrompt,
-			advisorMemoryPrompt,
+			advisorMemoryPrompt: initialAdvisorMemory?.prompt,
 			advisorSharedInstructions: discoveredAdvisors.sharedInstructions,
 			advisorSharedMaxNotesPerUpdate: discoveredAdvisors.sharedMaxNotesPerUpdate,
 			advisorConfigs: discoveredAdvisors.advisors,

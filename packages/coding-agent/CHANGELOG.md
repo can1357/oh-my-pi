@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `SessionToolsHost.onHeadFolded` now takes a required second argument, the branch's persisted head for the session's model (`PersistedHead | undefined`); code that calls it with only the fold must also pass `host.persistedHead(model)` ([#23992](https://github.com/can1357/oh-my-pi/pull/23992) by [@sjawhar](https://github.com/sjawhar))
+
 ### Added
 
 - Connect StepFun China and Step Plan accounts through `/login` or their respective API-key environment variables. The `stepfun` provider now supports Step 5, DeepSeek V4.1 Flash, and video input ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
@@ -16,6 +20,7 @@
 - Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
 - Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
+- Advisors now get a memory change only when it enters the session's system prompt; a change the session holds back to keep its prompt cache reaches them when it is applied ([#23992](https://github.com/can1357/oh-my-pi/pull/23992) by [@sjawhar](https://github.com/sjawhar))
 - `/copy` no longer lists hidden context messages, so pressing `Enter` right after resuming a session copies the last reply
 - `/copy` and `/annotate session` now navigate like `/rewind`: `←`/`→` jump between user turns and `f` filters turns by words. Browse a turn's blocks with `Tab` instead of `→`
 
@@ -31,6 +36,8 @@
 - Session ownership is reported as unknown, not available, if the daemon stalls while registering an offline claim ([#24659](https://github.com/can1357/oh-my-pi/pull/24659) by [@eggpeat](https://github.com/eggpeat)).
 - Rejected edits now retain a single explanation when they overlap an earlier operation in the same call ([#24534](https://github.com/can1357/oh-my-pi/pull/24534) by [@eggpeat](https://github.com/eggpeat)).
 - `read` now returns the requested bioRxiv or medRxiv preprint revision with version-specific article and PDF links. If the revision doesn’t exist, it returns the latest version and explains why ([#24528](https://github.com/can1357/oh-my-pi/pull/24528) by [@gudkovWay](https://github.com/gudkovWay)).
+- A memory summary that startup consolidation writes after the first prompt build no longer changes the prompt of a session whose first request already used it, and leaves no record that brings it back on resume; `/memory view` shows it only once the session's prompt carries it, and a session with no request yet still takes it ([#23992](https://github.com/can1357/oh-my-pi/pull/23992) by [@sjawhar](https://github.com/sjawhar))
+- A memory backend's prompt refresh (such as a Hindsight mental-model reload) that a request catches mid-render is now held for the next allowed rebuild instead of changing the prompt whose reply is being cached ([#23992](https://github.com/can1357/oh-my-pi/pull/23992) by [@sjawhar](https://github.com/sjawhar))
 - Starting `/live` mid-chat no longer fails when truncating an earlier message would split an emoji or icon ([#24515](https://github.com/can1357/oh-my-pi/pull/24515) by [@camjac251](https://github.com/camjac251)).
 - `tab.waitForText` now matches case-insensitively on non-native Tern tabs unless `exact` is set ([#24482](https://github.com/can1357/oh-my-pi/pull/24482) by [@eggpeat](https://github.com/eggpeat)).
 - `help://read` and its topics now work in `omp read` and through `read`, `grep`, and `bash` when a `read` override delegates without supplying its own documentation ([#24436](https://github.com/can1357/oh-my-pi/pull/24436) by [@DragonFSKY](https://github.com/DragonFSKY)).

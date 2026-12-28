@@ -3572,10 +3572,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				foldedAtSeq < this.#forcedHeadSeq ||
 				this.#promptCachePersistentFor(modelKey) ||
 				(!this.#promptCacheWarmFor(modelKey) && !this.#promptCacheBeingWritten(modelKey)),
-			onHeadFolded: fold => this.#onHeadFolded(fold),
+			onHeadFolded: (fold, persisted) => this.#onHeadFolded(fold, persisted),
 			persistedHead: model => this.#persistedHeadFor(model),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
 			captureMemoryPromotionSnapshot: prompt => this.#memory.capturePromotionSnapshot(prompt),
+			setAdvisorMemoryPrompt: memoryPrompt => this.setAdvisorMemoryPrompt(memoryPrompt),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			notifyCommandMetadataChanged: () => this.#notifyCommandMetadataChanged(),
 			localProtocolOptions: () => this.#localProtocolOptions(),
@@ -8228,11 +8229,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return head;
 	}
 
-	/** A fold drops an inherited cache key when it changed bytes, and is persisted ahead of the next model call. */
-	#onHeadFolded(fold: HeadFold): void {
+	/**
+	 * A fold drops an inherited cache key when it changed bytes, and is persisted ahead of the next model call.
+	 * `persistedHead` is the branch's newest persisted head for the fold's model, read before the fold.
+	 */
+	#onHeadFolded(fold: HeadFold, persistedHead: PersistedHead | undefined): void {
 		if (fold.changed) this.#clearInheritedProviderPromptCacheKey();
 		// A fold that reproduced the branch's persisted head changes nothing on disk or on the wire.
-		const persisted = this.#unpersistedHead ? undefined : this.#persistedHeadFor(this.model);
+		const persisted = this.#unpersistedHead ? undefined : persistedHead;
 		if (
 			persisted?.modelKey === fold.modelKey &&
 			persisted.promptHash === fold.promptHash &&
@@ -10328,10 +10332,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Proposes a head re-render for the live state: folds when allowed, else holds it (see
-	 * `SessionTools.proposeHeadRefresh`). `commitIf` discards a stale asynchronous render.
+	 * `SessionTools.proposeHeadRefresh`). `commitIf` discards a stale asynchronous render;
+	 * `onCommit` runs as the render becomes the committed head, after every other step that can
+	 * throw, and a throw from it leaves the prompt, the tool pin and the head as they were.
 	 */
-	proposeHeadRefresh(commitIf?: () => boolean): Promise<void> {
-		return this.#tools.proposeHeadRefresh(commitIf);
+	proposeHeadRefresh(commitIf?: () => boolean, onCommit?: () => void): Promise<void> {
+		return this.#tools.proposeHeadRefresh(commitIf, onCommit);
+	}
+
+	/** States that {@link proposeHeadRefresh} runs `onCommit`, for callers that publish state with the head. */
+	get headRefreshCommitHook(): true {
+		return true;
+	}
+
+	/** Whether a request bound the prompt: it captured or sent a head, or the transcript holds a reply. */
+	get promptBound(): boolean {
+		return this.#tools.promptBound;
 	}
 
 	/** Whether a head change is held for a warm cache, to land at the next fold. */

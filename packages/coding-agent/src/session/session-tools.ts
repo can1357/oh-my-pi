@@ -180,12 +180,17 @@ export interface SessionToolsHost {
 	 * happened since that fold.
 	 */
 	headFoldAllowed(modelKey: string, foldedAtSeq: number): boolean;
-	/** Called after every fold; persists the head and clears an inherited cache key when its bytes changed. */
-	onHeadFolded(fold: HeadFold): void;
+	/**
+	 * Called after every fold; persists the head and clears an inherited cache key when its bytes changed.
+	 * `persisted` is {@link persistedHead} for the fold's model, read before the fold published anything.
+	 */
+	onHeadFolded(fold: HeadFold, persisted: PersistedHead | undefined): void;
 	/** The newest head the branch persisted for `model` (see {@link PersistedHead}), if any. */
 	persistedHead(model: Model): PersistedHead | undefined;
 	clearMemoryPromotionSnapshot(): void;
 	captureMemoryPromotionSnapshot(prompt: string[]): void;
+	/** Installs the memory block advisor prompts carry; hosts without advisors omit it. */
+	setAdvisorMemoryPrompt?(memoryPrompt: string | undefined): void;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	notifyCommandMetadataChanged(): void;
 	localProtocolOptions(): LocalProtocolOptions;
@@ -207,6 +212,12 @@ export interface SettingsGatedToolDelta {
 	readonly toolCommands: ToolCommandState | undefined;
 }
 
+/** A head render: the base prompt, and the memory block advisors get once the render commits. */
+export interface SystemPromptBuild extends BuildSystemPromptResult {
+	/** Memory block for advisor prompts, published with this render's commit; absent leaves the advisors' block. */
+	advisorMemory?: { readonly prompt: string | undefined };
+}
+
 /**
  * Renders the base prompt for an active tool set. `toolCommands` is the tool command state
  * to render: the live state, or the committed head's roster when a fold
@@ -218,7 +229,7 @@ export type SystemPromptRebuilder = (
 	tools: Map<string, AgentTool>,
 	toolCommands: ToolCommandState | undefined,
 	hiddenSkillNames: ReadonlySet<string> | undefined,
-) => Promise<BuildSystemPromptResult>;
+) => Promise<SystemPromptBuild>;
 
 /** Session-local skill visibility retained across a warm park/revive. */
 export interface SkillVisibilitySnapshot {
@@ -542,6 +553,15 @@ interface CommittedHead {
 	readonly toolsHash: string;
 }
 
+/** A head's fields other than those read off the live state when the head is built. */
+type HeadFields = Omit<CommittedHead, "modelKey" | "parameterHashes" | "foldedAtSeq" | "promptHash" | "toolsHash">;
+
+/** What a head the branch persisted keeps when it is committed again. */
+interface RestoredHeadFields {
+	readonly foldedAtSeq: number;
+	readonly parameterHashes: Readonly<Record<string, string>> | undefined;
+}
+
 /** Content hashes of a head's two halves: equal hashes, equal bytes on the wire. */
 export function headHashes(
 	systemPrompt: readonly string[],
@@ -552,7 +572,7 @@ export function headHashes(
 
 /** A base prompt rendered for a candidate surface, not yet committed. */
 interface RenderedHead {
-	readonly built: BuildSystemPromptResult;
+	readonly built: SystemPromptBuild;
 	readonly candidate: PromptSurface;
 	readonly signature: string;
 	readonly activeToolNames: string[];
@@ -901,7 +921,9 @@ export class SessionTools {
 				false,
 			);
 			// Nothing was sent from this process yet: an inherited key still matches.
-			if (head) host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause: "start" });
+			if (head && model) {
+				host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause: "start" }, host.persistedHead(model));
+			}
 		}
 	}
 
@@ -2067,11 +2089,6 @@ export class SessionTools {
 		for (const name of names) mountedNames.add(name);
 	}
 
-	#setBasePromptToolCommandNames(names: readonly string[] | undefined): void {
-		this.#basePromptToolCommandNames = new Set(names);
-		this.#basePromptRoutedToolCommandNames = this.#routedSummaryToolCommandNames();
-	}
-
 	/** Mounted MCP commands the live route projection lists with their catalog summary. */
 	#routedSummaryToolCommandNames(): ReadonlySet<string> {
 		if (!this.#toolCommands) return new Set();
@@ -2138,15 +2155,20 @@ export class SessionTools {
 
 	/**
 	 * Publishes a rendered head (or, without a renderer, the live tools alone) as the committed
-	 * head for the current model: base prompt, pinned wire tools, and the surface the notices diff
-	 * against. The only writer of a fold.
+	 * head for the current model: base prompt, pinned wire tools, the surface the notices diff
+	 * against, and the advisors' memory block the render carries. The only writer of a fold.
+	 * It runs in two phases. The first reads and computes everything the commit publishes, the head
+	 * record included, and publishes nothing; the one write is the tool pin, since `commitWireTools`
+	 * computes and pins at once, and a throw up to and including `onCommit` puts the previous pin back.
+	 * `onCommit` publishes the caller's state with the head. The second phase assigns the prepared
+	 * values and reads no live tool, hashes nothing and does not await.
 	 *
 	 * `toolsOnly` moves just the tool half, on a model whose API carries mid-conversation tool
 	 * changes ({@link carriesToolChanges}: Anthropic tool controls, OpenAI `additional_tools`): the prompt, the
 	 * held drift and the fold sequence stay as they are. A declared tool whose spec moved is redefined where the
 	 * API allows ({@link redefinableTools}) and keeps its pinned spec elsewhere. A no-op when nothing moved.
 	 */
-	#commitHead(rendered: RenderedHead | undefined, cause: string, toolsOnly = false): void {
+	#commitHead(rendered: RenderedHead | undefined, cause: string, toolsOnly = false, onCommit?: () => void): void {
 		const model = this.#host.model();
 		const previous = model ? this.#heads.get(wireModelKey(model)) : undefined;
 		if (toolsOnly) {
@@ -2175,34 +2197,63 @@ export class SessionTools {
 				...NO_ROSTER_DIFFERENCE,
 				changed: this.#rosterAdvertised.changed.filter(name => !redefines(name)),
 			};
-			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause });
+			this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause }, this.#host.persistedHead(model));
 			return;
 		}
-		if (rendered) {
-			const { built } = rendered;
-			this.#baseSystemPrompt = built.systemPrompt;
-			this.#systemPromptSources = built.sources;
-			this.#promptSurface = rendered.candidate;
-			this.#headSignature = rendered.signature;
-			this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
-			this.#host.clearMemoryPromotionSnapshot();
-		}
-		// Notice baselines follow only what a render (or a renderer-less head) actually declares.
-		if (rendered || !this.#rebuildSystemPrompt) {
-			this.#promptSkills = this.#skills;
-		}
-		this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
+		const tools = this.#host.agent.state.tools;
+		const pinned = this.#host.agent.wireTools;
 		const wire = this.#host.agent.commitWireTools();
-		invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-		const head = this.#recordCommittedHead(wire, rendered?.activeToolNames ?? this.getActiveToolNames(), false);
+		let fields: HeadFields;
+		let head: CommittedHead | undefined;
+		let persisted: PersistedHead | undefined;
+		try {
+			fields = {
+				systemPrompt: rendered ? rendered.built.systemPrompt : this.#baseSystemPrompt,
+				sources: rendered ? rendered.built.sources : this.#systemPromptSources,
+				wire,
+				surface: rendered ? rendered.candidate : this.#promptSurface,
+				// Notice baselines follow only what a render (or a renderer-less head) actually declares.
+				promptSkills: rendered || !this.#rebuildSystemPrompt ? this.#skills : this.#promptSkills,
+				signature: rendered ? rendered.signature : this.#headSignature,
+				toolCommandNames: rendered
+					? new Set(rendered.built.toolCommandCatalogNames)
+					: this.#basePromptToolCommandNames,
+				routedToolCommandNames: rendered
+					? this.#routedSummaryToolCommandNames()
+					: this.#basePromptRoutedToolCommandNames,
+				activeToolNames: rendered?.activeToolNames ?? this.getActiveToolNames(),
+				sent: false,
+			};
+			head = model ? this.#headOf(model, fields) : undefined;
+			persisted = model ? this.#host.persistedHead(model) : undefined;
+			onCommit?.();
+		} catch (error) {
+			this.#host.agent.setWireTools(pinned);
+			throw error;
+		}
+		this.#baseSystemPrompt = fields.systemPrompt;
+		this.#systemPromptSources = fields.sources;
+		this.#promptSurface = fields.surface;
+		this.#promptSkills = fields.promptSkills;
+		this.#headSignature = fields.signature;
+		this.#basePromptToolCommandNames = fields.toolCommandNames;
+		this.#basePromptRoutedToolCommandNames = fields.routedToolCommandNames;
+		if (rendered) {
+			this.#host.clearMemoryPromotionSnapshot();
+			const { advisorMemory } = rendered.built;
+			if (advisorMemory) this.#host.setAdvisorMemoryPrompt?.(advisorMemory.prompt);
+		}
+		this.#applyAgentSystemPrompt(fields.systemPrompt);
+		invalidateToolSchemaMetadata(tools);
 		if (!head) return;
+		this.#storeHead(head);
 		// Only a replaced head some request sent can have moved sent bytes; a model's first head has
 		// nothing to differ from (a model switch retires the inherited key on its own).
 		const changed =
 			previous !== undefined &&
 			this.#headSent(previous) &&
 			(previous.promptHash !== head.promptHash || previous.toolsHash !== head.toolsHash);
-		this.#host.onHeadFolded({ ...this.#foldOf(head), changed, cause });
+		this.#host.onHeadFolded({ ...this.#foldOf(head), changed, cause }, persisted);
 	}
 
 	/** {@link parameterHash} of each live tool; a name `kept` answers for keeps the hash it was declared with. */
@@ -2223,6 +2274,33 @@ export class SessionTools {
 	}
 
 	/**
+	 * Builds `model`'s head from its published fields, reading what the head adds off the live state:
+	 * the parameter schemas and the forced sequence. Stores nothing. `restored` is a head the branch
+	 * persisted earlier: its fold sequence and declared schemas.
+	 */
+	#headOf(model: Model, fields: HeadFields, restored?: RestoredHeadFields): CommittedHead {
+		return {
+			...fields,
+			modelKey: wireModelKey(model),
+			activeToolNames: [...fields.activeToolNames],
+			// Older entries did not persist the declared schemas: the live ones are the best guess.
+			parameterHashes: restored?.parameterHashes
+				? new Map(Object.entries(restored.parameterHashes))
+				: this.#liveParameterHashes(),
+			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
+			...headHashes(fields.systemPrompt, fields.wire),
+		};
+	}
+
+	/** Makes `head` its model's committed head and the current one. */
+	#storeHead(head: CommittedHead): void {
+		this.#heads.set(head.modelKey, head);
+		this.#headModelKey = head.modelKey;
+		this.#headDrift = false;
+		this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
+	}
+
+	/**
 	 * Stores the committed fields as the current model's head; `sent` when its bytes are already on the
 	 * wire. `restored` is a head the branch persisted earlier: its fold sequence and declared schemas.
 	 */
@@ -2230,33 +2308,27 @@ export class SessionTools {
 		wire: WireTools | undefined,
 		activeToolNames: readonly string[],
 		sent: boolean,
-		restored?: { foldedAtSeq: number; parameterHashes: Readonly<Record<string, string>> | undefined },
+		restored?: RestoredHeadFields,
 	): CommittedHead | undefined {
 		const model = this.#host.model();
 		if (!model) return undefined;
-		const head: CommittedHead = {
-			modelKey: wireModelKey(model),
-			systemPrompt: this.#baseSystemPrompt,
-			sources: this.#systemPromptSources,
-			wire,
-			surface: this.#promptSurface,
-			promptSkills: this.#promptSkills,
-			signature: this.#headSignature,
-			toolCommandNames: this.#basePromptToolCommandNames,
-			routedToolCommandNames: this.#basePromptRoutedToolCommandNames,
-			activeToolNames: [...activeToolNames],
-			// Older entries did not persist the declared schemas: the live ones are the best guess.
-			parameterHashes: restored?.parameterHashes
-				? new Map(Object.entries(restored.parameterHashes))
-				: this.#liveParameterHashes(),
-			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
-			sent,
-			...headHashes(this.#baseSystemPrompt, wire),
-		};
-		this.#heads.set(head.modelKey, head);
-		this.#headModelKey = head.modelKey;
-		this.#headDrift = false;
-		this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
+		const head = this.#headOf(
+			model,
+			{
+				systemPrompt: this.#baseSystemPrompt,
+				sources: this.#systemPromptSources,
+				wire,
+				surface: this.#promptSurface,
+				promptSkills: this.#promptSkills,
+				signature: this.#headSignature,
+				toolCommandNames: this.#basePromptToolCommandNames,
+				routedToolCommandNames: this.#basePromptRoutedToolCommandNames,
+				activeToolNames,
+				sent,
+			},
+			restored,
+		);
+		this.#storeHead(head);
 		return head;
 	}
 
@@ -2337,8 +2409,14 @@ export class SessionTools {
 		this.#host.agent.adoptWireTools(owner);
 		// The owner's wording is already in its cache: the fork's head counts as sent.
 		const head = this.#recordCommittedHead(this.#host.agent.wireTools, this.getActiveToolNames(), true);
+		const model = this.#host.model();
 		// Persisted, so a revived or resumed fork keeps the owner's wording.
-		if (head) this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause: "fork" });
+		if (head && model) {
+			this.#host.onHeadFolded(
+				{ ...this.#foldOf(head), changed: false, cause: "fork" },
+				this.#host.persistedHead(model),
+			);
+		}
 	}
 
 	/** Every model's head and the current one, for a caller that may roll a transcript change back. */
@@ -2403,6 +2481,17 @@ export class SessionTools {
 	/** The run ended: a head a request captured but never sent is replaceable again. */
 	clearHeadInFlight(): void {
 		this.#inFlightHead = undefined;
+	}
+
+	/**
+	 * Whether a request bound the prompt: one captured a head and is about to send it, sent one, or
+	 * the transcript holds a reply. A request whose head a fold replaced before it went out counts
+	 * once its reply lands; its run is streaming until then.
+	 */
+	get promptBound(): boolean {
+		if (this.#inFlightHead) return true;
+		for (const head of this.#heads.values()) if (head.sent) return true;
+		return this.#host.agent.state.messages.some(message => message.role === "assistant");
 	}
 
 	/**
@@ -3290,29 +3379,45 @@ export class SessionTools {
 	/**
 	 * Proposes a head re-render after prompt inputs changed (settings, skills, memory, workspace
 	 * roots, MCP instructions): it folds now when allowed (see {@link #headFoldAllowed}), else the
-	 * change is held for the next allowed fold. `commitIf` lets an asynchronous producer discard
-	 * a stale render after its inputs were superseded.
+	 * change is held for the next allowed fold. A request may capture the head while this renders,
+	 * so the fold is checked again at the commit. `commitIf`, also tested at the commit, lets an
+	 * asynchronous producer discard a render whose inputs were superseded. `onCommit` runs only when
+	 * this render becomes the committed head, after every other step of that commit that can throw:
+	 * a throw from it puts the previous tool pin back and leaves the prompt and the head as they were.
 	 */
-	proposeHeadRefresh(commitIf?: () => boolean): Promise<void> {
+	proposeHeadRefresh(commitIf?: () => boolean, onCommit?: () => void): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			if (!this.#headFoldAllowed(false)) {
-				this.#commitHead(undefined, "tool-change", true);
-				// Held only when it would change what the head sends: a theme or keybinding change
-				// renders the same bytes, and reverting a setting clears what it held.
-				this.#headDrift = await this.#liveHeadDiffers();
-				// A held input change can reshape declared tools (e.g. a setting rewrites a schema).
-				if (this.#headDrift) this.#stepNoticesDue = true;
+				await this.#holdHeadChange();
 				return;
 			}
 			// Without a prompt renderer the head is the fixed prompt plus the live tools.
 			if (!this.#rebuildSystemPrompt) {
-				if (!this.#host.isDisposed() && (!commitIf || commitIf())) this.#commitHead(undefined, "refresh");
+				if (this.#host.isDisposed() || (commitIf && !commitIf())) return;
+				this.#commitHead(undefined, "refresh", false, onCommit);
 				return;
 			}
-			const prepared = await this.#prepareBaseSystemPrompt();
-			if (commitIf && !commitIf()) return;
-			prepared?.commit?.();
+			const prepared = await this.#prepareBaseSystemPrompt(undefined, onCommit);
+			if (!prepared || (commitIf && !commitIf())) return;
+			if (!this.#headFoldAllowed(false)) {
+				await this.#holdHeadChange();
+				return;
+			}
+			prepared.commit?.();
 		});
+	}
+
+	/**
+	 * Carries the live tools where the provider takes tool changes after the cached prefix, and holds the rest
+	 * of the live state for the next allowed fold, when committing it would change what the head sends.
+	 */
+	async #holdHeadChange(): Promise<void> {
+		this.#commitHead(undefined, "tool-change", true);
+		// Held only when it would change what the head sends: a theme or keybinding change
+		// renders the same bytes, and reverting a setting clears what it held.
+		this.#headDrift = await this.#liveHeadDiffers();
+		// A held input change can reshape declared tools (e.g. a setting rewrites a schema).
+		if (this.#headDrift) this.#stepNoticesDue = true;
 	}
 
 	/** Whether tool changes on `model` ride after the cached prefix: its provider carries them and has not refused to. */
@@ -3379,8 +3484,11 @@ export class SessionTools {
 		return live.toolsHash !== head.toolsHash;
 	}
 
-	/** Renders the base prompt for the live tools; committing it folds the head. */
-	async #prepareBaseSystemPrompt(isCurrent?: () => boolean): Promise<SystemPromptPreparation | undefined> {
+	/** Renders the base prompt for the live tools; committing it folds the head, running `onCommit` in that fold. */
+	async #prepareBaseSystemPrompt(
+		isCurrent?: () => boolean,
+		onCommit?: () => void,
+	): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
 		const activeToolNames = this.getActiveToolNames();
 		this.#setActiveToolNames?.(activeToolNames);
@@ -3405,7 +3513,7 @@ export class SessionTools {
 				// handler may have folded while this preparation awaited its commit.
 				if (this.#host.isDisposed() || isCurrent?.() === false) return false;
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
-				this.#commitHead(rendered, "refresh");
+				this.#commitHead(rendered, "refresh", false, onCommit);
 				return true;
 			},
 		};
