@@ -55,14 +55,14 @@ async function journalNet(journal: ChangeJournal, records: readonly ChangeRecord
 	const replayed = new Map<ChangeRecord, RecordedWrite>();
 	// The journal chains the records of each spelling of a path on their own.
 	for (const chain of Map.groupBy(records, record => record.path).values()) {
-		const writes = (await journal.snapshots(chain)) ?? [];
+		const writes = (await journal.snapshots(chain, undefined, "drop")) ?? [];
 		// What cannot be replayed is missing at the front.
 		for (const [index, write] of writes.entries()) replayed.set(chain[chain.length - writes.length + index], write);
 	}
 	const first = replayed.get(records[0]);
 	const last = replayed.get(records[records.length - 1]);
 	// History broken in the middle still has a first content, unless the first record is the broken one.
-	const start = first ?? (await journal.snapshots(records.slice(0, 1)))?.[0];
+	const start = first ?? (await journal.snapshots(records.slice(0, 1), undefined, "drop"))?.[0];
 	return {
 		net: {
 			before: records[0].base === null ? null : start?.before,

@@ -14,6 +14,7 @@ import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journa
 import { createCommitPrelude } from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { CHANGE_BLOBS_DIR } from "@oh-my-pi/pi-coding-agent/session/artifacts-dir-entries";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { $which } from "@oh-my-pi/pi-utils";
@@ -159,6 +160,16 @@ async function sharedWorkspace() {
 const paths = (draft: Draft) => draft.selection().map(change => change.path);
 
 describe("selective commit flow", () => {
+	it("refuses a draft when recorded content is damaged", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "a.txt": "one\n" });
+		await repo.edit({ "a.txt": "two\n" });
+		const blobs = path.join(repo.artifacts, CHANGE_BLOBS_DIR);
+		for (const blob of await fs.readdir(blobs)) await fs.truncate(path.join(blobs, blob), 5);
+
+		await expect(repo.draft()).rejects.toThrow();
+	});
+
 	it.skipIf(!jjBinary)("refuses a colocated Jujutsu workspace without advancing Git HEAD", async () => {
 		const repo = await emptyRepo();
 		await repo.seed({ "a.txt": "one\n" }, "base");

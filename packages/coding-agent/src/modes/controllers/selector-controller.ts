@@ -841,11 +841,6 @@ export class SelectorController {
 		);
 	}
 
-	/**
-	 * Fullscreen git UI on the alternate screen (the /models idiom): split
-	 * diff viewer, staging sidebar, and commit composer. Resolves focus back
-	 * to the editor when the user closes it.
-	 */
 	#changesOpen = false;
 
 	/** The `/changes` view; one at a time, also when asked again from Tern's button. */
@@ -867,6 +862,11 @@ export class SelectorController {
 		this.focusActiveEditorArea();
 	}
 
+	/**
+	 * Fullscreen git UI on the alternate screen (the /models idiom): split
+	 * diff viewer, staging sidebar, and commit composer. Resolves focus back
+	 * to the editor when the user closes it.
+	 */
 	async showGitTui(revision?: string): Promise<void> {
 		try {
 			await showGitOverlay(this.ctx.shell, {

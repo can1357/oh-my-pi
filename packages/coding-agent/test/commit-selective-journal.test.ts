@@ -127,4 +127,26 @@ describe("change journal", () => {
 			["a\r\n", "a\r\nb\r\n"],
 		]);
 	});
+
+	it("fails on a damaged or unreadable blob, unless told to drop the history up to it", async () => {
+		const dir = await artifactsDir();
+		const first = new ChangeJournal(dir);
+		record(first, "seed\n", "a\n");
+		await first.flush();
+		// A second process stores its own base, so its writes replay without the first one.
+		const journal = new ChangeJournal(dir);
+		record(journal, "a\nb\n", "c\n");
+		const records = await journal.read();
+		const blob = path.join(dir, CHANGE_BLOBS_DIR, String(records[0].base));
+		const rest = [{ agent: "Main", before: "a\nb\n", after: "c\n" }];
+
+		await fs.truncate(blob, 5);
+		await expect(journal.snapshots(records)).rejects.toThrow();
+		expect(await journal.snapshots(records, undefined, "drop")).toEqual(rest);
+
+		await fs.rm(blob);
+		await fs.mkdir(blob);
+		await expect(journal.snapshots(records)).rejects.toThrow("EISDIR");
+		expect(await journal.snapshots(records, undefined, "drop")).toEqual(rest);
+	});
 });

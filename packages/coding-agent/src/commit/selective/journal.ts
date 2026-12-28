@@ -86,6 +86,9 @@ export interface ChangeInput extends JournalAgent {
 	after: string | null;
 }
 
+/** What a replay does at a damaged or unreadable blob: fail, or drop the history up to it. */
+type UnreadableBlobs = "throw" | "drop";
+
 /** One recorded write with the content around it, as replayed by {@link ChangeJournal.snapshots}. */
 export interface RecordedWrite {
 	agent: string;
@@ -276,8 +279,15 @@ export class ChangeJournal {
 	 * A record that cannot be replayed (an unstored snapshot, a missing blob, a result that does
 	 * not match its recorded hash) drops the history up to it: the writes that follow the next
 	 * `base` are returned on their own. `undefined` when no write can be replayed.
+	 *
+	 * A damaged or unreadable blob throws, so a commit never attributes lines from part of a history
+	 * that is still there. With `unreadable` set to `"drop"` it counts as a missing one.
 	 */
-	async snapshots(records: readonly ChangeRecord[], settled?: string | null): Promise<RecordedWrite[] | undefined> {
+	async snapshots(
+		records: readonly ChangeRecord[],
+		settled?: string | null,
+		unreadable: UnreadableBlobs = "throw",
+	): Promise<RecordedWrite[] | undefined> {
 		let writes: RecordedWrite[] = [];
 		let tip: Content | undefined;
 		let start = 0;
@@ -295,8 +305,8 @@ export class ChangeJournal {
 			}
 		}
 		for (const record of records.slice(start)) {
-			const before = await this.#contentBefore(record, tip);
-			const edit = record.edit === undefined ? undefined : await this.#loadDelta(record.edit);
+			const before = await this.#contentBefore(record, tip, unreadable);
+			const edit = record.edit === undefined ? undefined : await this.#loadDelta(record.edit, unreadable);
 			const lines = before && edit && applyDelta(before.lines, edit);
 			tip = lines && { lines, text: fromLines(lines) };
 			if (!before || !tip || contentSum(tip.text) !== record.sum) {
@@ -310,13 +320,17 @@ export class ChangeJournal {
 	}
 
 	/** Content `record`'s write replaced: its `base`, else what the previous record left (`tip`) plus its `gap`. */
-	async #contentBefore(record: ChangeRecord, tip: Content | undefined): Promise<Content | undefined> {
+	async #contentBefore(
+		record: ChangeRecord,
+		tip: Content | undefined,
+		unreadable: UnreadableBlobs,
+	): Promise<Content | undefined> {
 		if (record.base !== undefined) {
-			const text = record.base === null ? null : await this.#loadBlob(record.base);
+			const text = record.base === null ? null : await this.#loadBlob(record.base, unreadable);
 			return text === undefined ? undefined : { lines: toLines(text), text };
 		}
 		if (!tip || record.gap === undefined) return tip;
-		const gap = await this.#loadDelta(record.gap);
+		const gap = await this.#loadDelta(record.gap, unreadable);
 		const lines = gap && applyDelta(tip.lines, gap);
 		return lines && { lines, text: fromLines(lines) };
 	}
@@ -364,9 +378,9 @@ export class ChangeJournal {
 		return json.length > INLINE_DELTA_CHARS ? this.#storeBlob(json) : delta;
 	}
 
-	async #loadDelta(stored: StoredDelta): Promise<LineDelta | undefined> {
+	async #loadDelta(stored: StoredDelta, unreadable: UnreadableBlobs): Promise<LineDelta | undefined> {
 		if (typeof stored !== "string") return stored;
-		const json = await this.#loadBlob(stored);
+		const json = await this.#loadBlob(stored, unreadable);
 		if (json === undefined) return undefined;
 		const delta: LineDelta = JSON.parse(json);
 		return delta;
@@ -383,14 +397,15 @@ export class ChangeJournal {
 		return key;
 	}
 
-	/** Content of a blob; `undefined` when it is missing or damaged. */
-	async #loadBlob(key: string): Promise<string | undefined> {
+	/** Content of a blob; `undefined` when it is missing, or cannot be read and `unreadable` is `"drop"`. */
+	async #loadBlob(key: string, unreadable: UnreadableBlobs): Promise<string | undefined> {
 		try {
 			const bytes = await fs.readFile(path.join(this.dir, CHANGE_BLOBS_DIR, key));
 			return UTF8.decode(Bun.gunzipSync(bytes));
 		} catch (error) {
-			if (!isEnoent(error))
-				logger.warn("Change journal blob is unreadable", { dir: this.dir, key, error: String(error) });
+			if (isEnoent(error)) return undefined;
+			if (unreadable === "throw") throw error;
+			logger.warn("Change journal blob is unreadable", { dir: this.dir, key, error: String(error) });
 			return undefined;
 		}
 	}

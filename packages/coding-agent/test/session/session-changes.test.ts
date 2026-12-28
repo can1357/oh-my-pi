@@ -399,20 +399,30 @@ describe("session changes on this machine", () => {
 		]);
 	});
 
-	it("shows everything but the file whose stored content is damaged", async () => {
+	it("shows everything but the files whose stored content is damaged or cannot be read", async () => {
 		const damaged = "stored whole\n";
+		const unreadable = "stored whole, too\n";
 		session.write("Main", path.join(root, "chat/a.txt"), damaged, "a\n");
 		session.write("Main", path.join(root, "chat/b.txt"), "one\n", "two\n");
+		session.write("Main", path.join(root, "chat/c.txt"), unreadable, "c\n");
 		session.call("Main", "bash", remoteStatus);
 		const changes = await session.open();
 		const blobs = path.join(session.file.slice(0, -6), "blobs");
-		const name = (await fs.readdir(blobs)).find(blob => blob.startsWith(`${damaged.length.toString(36)}-`))!;
-		await fs.truncate(path.join(blobs, name), 5);
+		const names = await fs.readdir(blobs);
+		const blobOf = (text: string) =>
+			path.join(
+				blobs,
+				names.find(blob => blob.startsWith(`${text.length.toString(36)}-`))!,
+			);
+		await fs.truncate(blobOf(damaged), 5);
+		await fs.rm(blobOf(unreadable));
+		await fs.mkdir(blobOf(unreadable));
 		const groups = await collectGroups(changes);
 		expect(groups.map(group => group.id)).toEqual(["outside", "ssh:box:/srv/app"]);
 		expect(groups[0].files.map(file => [path.basename(file.path), file.added, file.contentMissing])).toEqual([
 			["a.txt", 0, "unrecorded"],
 			["b.txt", 1, undefined],
+			["c.txt", 0, "unrecorded"],
 		]);
 	});
 
