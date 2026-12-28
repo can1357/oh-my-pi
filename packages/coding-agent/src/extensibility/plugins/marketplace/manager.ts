@@ -506,7 +506,7 @@ export class MarketplaceManager {
 		const { force, scope, registryPath, pluginId } = validation;
 		const { packageName, version } = identity;
 		const cachePrefix = getCachedPluginPrefix(this.#opts.pluginsCacheDir, marketplace, name);
-		await this.#repairCache(trash, { cachePrefix });
+		const referenced = await this.#repairCache(trash, { cachePrefix });
 		await removeAbandonedStagingCopies(staged.logicalPath);
 		await removeStagedPluginDirectoryLinks(this.#nodeModulesPath(scope));
 		const targetReg = await readInstalledPluginsRegistry(registryPath);
@@ -523,6 +523,9 @@ export class MarketplaceManager {
 		const peerEntries = (peerReg ? (getInstalledPlugin(peerReg, pluginId) ?? []) : []).filter(
 			entry => logicalCachePath(entry.installPath) === staged.logicalPath,
 		);
+		const publicationRecords = referenced.has(staged.logicalPath)
+			? []
+			: await recordCacheRetirement(cachePrefix, new Set([staged.logicalPath]));
 		const cachePath = await staged.publish();
 
 		const now = new Date().toISOString();
@@ -602,6 +605,7 @@ export class MarketplaceManager {
 		}
 
 		await this.#repairCache(trash, { cachePrefix, updateIndex: true });
+		for (const record of publicationRecords) await fs.rm(record, { force: true });
 
 		this.#clearCache();
 
@@ -751,14 +755,17 @@ export class MarketplaceManager {
 				const linked = await readPluginDirectoryLink(active);
 				const pendingTarget = await readPluginDirectoryLink(pending);
 				const ownPending = pendingTarget && getPublishedCacheVersion(cachePrefix, pendingTarget) !== undefined;
+				if (ownPending) retiredLinks.add(pending);
 				if (linked && getPublishedCacheVersion(cachePrefix, linked) !== undefined) {
 					// Keep the name's ownership recoverable until the lock expires it.
 					await renameWithRetries(active, pending);
 					retiredLinks.add(pending);
-				} else if (!ownPending) {
+				} else if (linked !== undefined) {
+					if (ownPending || (linked && path.dirname(logicalCachePath(linked)) === path.dirname(cachePrefix))) {
+						continue;
+					}
 					await this.#unlinkRuntimePlugin(targetScope, packageName);
 				}
-				if (ownPending) retiredLinks.add(pending);
 				delete config.plugins[packageName];
 				delete config.settings[packageName];
 			}
@@ -1430,8 +1437,8 @@ export class MarketplaceManager {
 		const referenced = new Set(
 			Array.from(collectReferencedPaths(...registries.values()), file => path.resolve(file)),
 		);
-		const contents = await collectCacheKeys(this.#opts.pluginsCacheDir);
-		for (const [key, entries] of contents) {
+		const contents = await collectCacheKeys(this.#opts.pluginsCacheDir, { referenced, unreadable });
+		cacheKeys: for (const [key, entries] of contents) {
 			for (const entry of entries) {
 				if (entry.kind === "trash") trash.add(entry.path);
 			}
@@ -1440,7 +1447,20 @@ export class MarketplaceManager {
 				continue;
 			const owned = referenced.has(key);
 			if (!owned && (!retirement || unreadable)) continue;
-			const mode = unreadable ? "keep" : owned ? "repair" : "reclaim";
+			if (!owned) {
+				// An upgrade can switch a runtime link before committing its new registry entry.
+				const [marketplace, name] = path.basename(key).split("___", 2);
+				const pluginId = buildPluginId(name, marketplace);
+				for (const [registryPath, registry] of registries) {
+					if (!getInstalledPlugin(registry, pluginId)?.length) continue;
+					const modules = path.join(path.dirname(registryPath), "node_modules");
+					for (const { linkPath } of await this.#readRuntimeLinks(modules)) {
+						const target = await readPluginDirectoryLink(linkPath);
+						if (target && logicalCachePath(target) === key) continue cacheKeys;
+					}
+				}
+			}
+			const mode = owned ? "repair" : "reclaim";
 			await repairCachedPlugin(key, entries, referenced, mode, trash);
 			if (retirement && !unreadable) await fs.rm(retirement.path, { force: true });
 		}
@@ -1450,6 +1470,7 @@ export class MarketplaceManager {
 		) {
 			await writeProjectRegistriesIndex(indexPath, live);
 		}
+		return referenced;
 	}
 
 	async checkPluginCache(mode: "report" | "fix"): Promise<Array<{ path: string; fixed: boolean }>> {

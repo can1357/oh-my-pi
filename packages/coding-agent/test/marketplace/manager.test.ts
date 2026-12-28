@@ -751,6 +751,35 @@ describe("MarketplaceManager", () => {
 		expect((await Bun.file(path.join(link, "package.json")).json()).version).toBe("9.9.9");
 	});
 
+	it.skipIf(process.platform === "win32")("doctor reports an occupied link created during its repair", async () => {
+		await installHelloIn("user");
+		const modules = path.join(root, "node_modules");
+		const alias = path.join(modules, "hello-plugin");
+		const concurrent = path.join(root, "concurrent");
+		put(path.join(concurrent, "package.json"), { name: "hello-plugin", version: "9.9.9" });
+		fs.unlinkSync(alias);
+		const mkdir = fs.promises.mkdir;
+		const mkdirWithConcurrentLink: typeof mkdir = async (dir, options) => {
+			await mkdir(dir, options);
+			if (dir === modules && !fs.existsSync(alias)) await fsp.symlink(concurrent, alias, "dir");
+			return undefined;
+		};
+		const race = spyOn(fs.promises, "mkdir").mockImplementation(mkdirWithConcurrentLink);
+		try {
+			const checks = await pluginManagerAt(root).doctor({ fix: true });
+			expect((await Bun.file(path.join(alias, "package.json")).json()).version).toBe("9.9.9");
+			expect(checks).toContainEqual(
+				expect.objectContaining({
+					name: "marketplace:hello-plugin:link",
+					message: expect.stringContaining("EEXIST"),
+					fixed: false,
+				}),
+			);
+		} finally {
+			race.mockRestore();
+		}
+	});
+
 	it("keeps same-name local runtime links visible to PluginManager", async () => {
 		await installHelloIn("user");
 		const localPlugin = path.join(root, "local-dev-plugin");
@@ -810,16 +839,16 @@ describe("MarketplaceManager", () => {
 
 	it("reinstall requires force, and force replaces the copy and keeps the enabled state", async () => {
 		const [first] = await installHelloIn("user");
+		const firstGeneration = fs.realpathSync(first.installPath);
 		const beforeRefusal = marketplaceState();
 		await expect(installHello()).rejects.toThrow();
 		expect(marketplaceState()).toEqual(beforeRefusal);
 		await manager.setPluginEnabled(HELLO, false);
 
 		const second = await installHello({ force: true });
-		// The first copy's directory is gone. Its path, which a project missing from the index may name, links to the new copy.
-		expect(fs.lstatSync(first.installPath).isSymbolicLink()).toBe(true);
-		expect(fs.realpathSync(first.installPath)).toBe(fs.realpathSync(second.installPath));
-		expect(fs.existsSync(second.installPath)).toBe(true);
+		expect(second.installPath).toBe(first.installPath);
+		expect(fs.realpathSync(second.installPath)).not.toBe(firstGeneration);
+		expect(fs.existsSync(firstGeneration)).toBe(true);
 		expect((await registered("user"))?.[0]?.installPath).toBe(second.installPath);
 		expect(realLink("hello-plugin")).toBe(fs.realpathSync(second.installPath));
 		expect((await lock()).plugins["hello-plugin"].enabled).toBe(false);

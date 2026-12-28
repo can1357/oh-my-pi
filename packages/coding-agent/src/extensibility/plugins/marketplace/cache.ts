@@ -20,6 +20,7 @@ const GENERATION_SUFFIX_RE = /@[a-zA-Z0-9]{6}$/;
 const STAGING_GENERATION_RE = /^[0-9a-f]{6}$/;
 const CACHE_BASENAME_RE = /^([a-zA-Z0-9.-]+)___([a-zA-Z0-9.-]+)___(.+)$/;
 const RETIREMENT_PREFIX = ".retire-";
+const PENDING_PREVIOUS_PREFIX = ".prev-next-";
 
 /** Return true when `version` is safe for use as a cache path component. */
 export function isValidVersionForCache(version: string): boolean {
@@ -103,10 +104,16 @@ async function readCacheDirectory(cacheDir: string): Promise<nodeFs.Dirent[]> {
 }
 
 /** The key and the entries that can be left by an interrupted operation on it. */
-export async function collectCacheKeys(cacheDir: string): Promise<Map<string, CacheEntry[]>> {
+export async function collectCacheKeys(
+	cacheDir: string,
+	protection?: { referenced: ReadonlySet<string>; unreadable: boolean },
+): Promise<Map<string, CacheEntry[]>> {
 	const keys = new Map<string, CacheEntry[]>();
-	for (const entry of await readCacheDirectory(cacheDir)) {
+	const directory = await readCacheDirectory(cacheDir);
+	const retirementRecords = new Set(directory.filter(entry => entry.isFile()).map(entry => entry.name));
+	for (const entry of directory) {
 		const name = entry.name;
+		const file = path.resolve(cacheDir, name);
 		const generation = GENERATION_SUFFIX_RE.exec(name)?.[0];
 		const published = name.slice(0, generation ? -generation.length : undefined);
 		const legacy = /^(.*)\.previous-\d+$/.exec(name)?.[1];
@@ -119,6 +126,9 @@ export async function collectCacheKeys(cacheDir: string): Promise<Map<string, Ca
 		} else if (name.startsWith(".link-") && generation && entry.isSymbolicLink()) {
 			key = published.slice(".link-".length);
 			kind = "pending";
+		} else if (name.startsWith(PENDING_PREVIOUS_PREFIX) && generation && entry.isSymbolicLink()) {
+			key = published.slice(PENDING_PREVIOUS_PREFIX.length);
+			kind = "pending-previous";
 		} else if (name.startsWith(".prev-") && entry.isSymbolicLink()) {
 			key = name.slice(".prev-".length);
 			kind = "previous";
@@ -128,10 +138,16 @@ export async function collectCacheKeys(cacheDir: string): Promise<Map<string, Ca
 		} else if (staging && (entry.isDirectory() || entry.isFile())) {
 			key = staging;
 			kind = "staging";
-		} else if (legacy && entry.isDirectory()) {
+		} else if (
+			legacy &&
+			entry.isDirectory() &&
+			!protection?.unreadable &&
+			!protection?.referenced.has(file) &&
+			!retirementRecords.has(`${RETIREMENT_PREFIX}${name}`)
+		) {
 			key = legacy;
 			kind = "legacy";
-		} else if ((entry.isDirectory() || entry.isSymbolicLink()) && !/\.staging-\d+$/.test(name)) {
+		} else if (entry.isDirectory() || entry.isSymbolicLink()) {
 			key = published;
 			kind = generation ? "generation" : "key";
 		} else {
@@ -140,7 +156,6 @@ export async function collectCacheKeys(cacheDir: string): Promise<Map<string, Ca
 		const parts = CACHE_BASENAME_RE.exec(key);
 		if (!parts || !isValidNameSegment(parts[1]) || !isValidNameSegment(parts[2]) || !isValidVersionForCache(parts[3]))
 			continue;
-		const file = path.resolve(cacheDir, name);
 		const logical = path.resolve(cacheDir, key);
 		const entries = keys.get(logical);
 		const artifact = { kind, path: file, generation };
@@ -151,13 +166,23 @@ export async function collectCacheKeys(cacheDir: string): Promise<Map<string, Ca
 }
 
 interface CacheEntry {
-	kind: "key" | "generation" | "pending" | "previous" | "trash" | "legacy" | "staging" | "retirement";
+	kind:
+		| "key"
+		| "generation"
+		| "pending"
+		| "previous"
+		| "pending-previous"
+		| "trash"
+		| "legacy"
+		| "staging"
+		| "retirement";
 	path: string;
 	generation?: string;
 }
 
 /** Record which keys a registry write may leave unreferenced. */
-export async function recordCacheRetirement(cachePrefix: string, keys: ReadonlySet<string>): Promise<void> {
+export async function recordCacheRetirement(cachePrefix: string, keys: ReadonlySet<string>): Promise<string[]> {
+	const records = [];
 	for (const key of keys) {
 		if (getPublishedCacheVersion(cachePrefix, key) === undefined) continue;
 		const file = path.join(path.dirname(key), `${RETIREMENT_PREFIX}${path.basename(key)}`);
@@ -166,7 +191,9 @@ export async function recordCacheRetirement(cachePrefix: string, keys: ReadonlyS
 		} catch (error) {
 			if (!hasFsCode(error, "EEXIST")) throw error;
 		}
+		records.push(file);
 	}
+	return records;
 }
 
 export async function cacheKeyIsPublished(key: string): Promise<boolean> {
@@ -183,14 +210,15 @@ export async function repairCachedPlugin(
 	key: string,
 	entries: readonly CacheEntry[],
 	referenced: ReadonlySet<string>,
-	mode: "repair" | "reclaim" | "keep",
+	mode: "repair" | "reclaim",
 	trash: Set<string>,
 ): Promise<void> {
 	const dir = path.dirname(key);
 	const basename = path.basename(key);
 	const registered = referenced.has(key);
 	const generations = new Set(entries.filter(entry => entry.kind === "generation").map(entry => entry.path));
-	const previous = await readPluginDirectoryLink(path.join(dir, `.prev-${basename}`));
+	const previousPath = path.join(dir, `.prev-${basename}`);
+	let previous = await readPluginDirectoryLink(previousPath);
 	let live = await readPluginDirectoryLink(key);
 	if (mode !== "reclaim" && registered && !(await cacheKeyIsPublished(key))) {
 		const pending = [];
@@ -208,14 +236,22 @@ export async function repairCachedPlugin(
 			live = previous;
 		}
 	}
+	for (const entry of entries) {
+		if (entry.kind !== "pending-previous") continue;
+		const target = await readPluginDirectoryLink(entry.path);
+		if (mode === "repair" && live === `${key}${entry.generation}` && target && generations.has(target)) {
+			if (process.platform === "win32" && previous) await fs.unlink(previousPath);
+			await renameWithRetries(entry.path, previousPath);
+			previous = target;
+		} else {
+			await fs.rm(entry.path, { force: true });
+		}
+	}
 	if (mode === "reclaim" && live) await fs.unlink(key);
 	for (const entry of entries) {
 		const existing = entry.path;
 		if (referenced.has(existing)) continue;
-		if (
-			(entry.kind === "pending" && (mode !== "keep" || registered)) ||
-			(entry.kind === "previous" && mode === "reclaim")
-		) {
+		if (entry.kind === "pending" || (entry.kind === "previous" && mode === "reclaim")) {
 			await fs.rm(existing, { force: true });
 		} else if (
 			(entry.kind === "legacy" && (registered || mode === "reclaim")) ||
@@ -248,18 +284,20 @@ async function publishStagedCache(stagingPath: string, key: string, generation: 
 	}
 	await renameWithRetries(stagingPath, target);
 	const prior = legacyCopy ?? previous;
+	const pendingPrevious = path.join(dir, `${PENDING_PREVIOUS_PREFIX}${basename}@${generation}`);
 	if (prior) {
-		await publishCacheLink(
-			prior,
-			path.join(dir, `.link-${basename}@${generation}`),
-			path.join(dir, `.prev-${basename}`),
-		);
+		await linkPluginDirectory(process.platform === "win32" ? prior : path.basename(prior), pendingPrevious);
 	}
 	const temporary = path.join(dir, `.link-${basename}@${generation}`);
 	await linkPluginDirectory(process.platform === "win32" ? target : path.basename(target), temporary);
 	if (legacyCopy) await fs.rename(key, legacyCopy);
 	else if (process.platform === "win32" && previous) await fs.unlink(key);
 	await renameWithRetries(temporary, key);
+	if (prior) {
+		const previousPath = path.join(dir, `.prev-${basename}`);
+		if (process.platform === "win32" && (await readPluginDirectoryLink(previousPath))) await fs.unlink(previousPath);
+		await renameWithRetries(pendingPrevious, previousPath);
+	}
 	return key;
 }
 

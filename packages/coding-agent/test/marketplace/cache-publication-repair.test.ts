@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { getEnabledPlugins } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
 
@@ -12,18 +13,63 @@ let manifest: string;
 let registry: string;
 const pluginId = "p@repair-market";
 
+function marketplaceOptions(projectInstalledRegistryPath?: string) {
+	return {
+		marketplacesRegistryPath: fixture.join("marketplaces.json"),
+		installedRegistryPath: registry,
+		projectInstalledRegistryPath,
+		marketplacesCacheDir: fixture.join("cache", "marketplaces"),
+		pluginsCacheDir: cache,
+	};
+}
+
+async function killAtRename(
+	operation: "reinstall" | "upgrade" | "uninstall",
+	destination: string,
+	options: {
+		phase?: "before" | "after";
+		project?: string;
+	} = {},
+) {
+	const module = path.resolve(import.meta.dir, "../../src/extensibility/plugins/marketplace/manager.ts");
+	const code = `
+		import { spyOn } from "bun:test";
+		import * as fs from "node:fs/promises";
+		import { promises } from "node:fs";
+		import { MarketplaceManager } from ${JSON.stringify(module)};
+		const manager = new MarketplaceManager(${JSON.stringify(marketplaceOptions(options.project))});
+		const stop = () => process.kill(process.pid, "SIGKILL");
+		for (const [api, rename] of [[fs, fs.rename], [promises, promises.rename]]) {
+			spyOn(api, "rename").mockImplementation(async (from, to) => {
+				if (to === ${JSON.stringify(destination)} && ${options.phase === "before"}) stop();
+				await rename(from, to);
+				if (to === ${JSON.stringify(destination)}) stop();
+			});
+		}
+		switch (${JSON.stringify(operation)}) {
+			case "reinstall": await manager.installPlugin("p", "repair-market", { force: true }); break;
+			case "upgrade": await manager.upgradePlugin("p@repair-market"); break;
+			case "uninstall": await manager.uninstallPlugin("p@repair-market", "project"); break;
+		}
+		throw new Error("Writer missed the requested rename");
+	`;
+	const child = Bun.spawn([process.execPath, "--no-env-file", "-e", code], {
+		cwd: import.meta.dir,
+		stdout: "ignore",
+		stderr: "pipe",
+		timeout: 15_000,
+	});
+	const [, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+	expect({ signal: child.signalCode, stderr }).toEqual({ signal: "SIGKILL", stderr: "" });
+}
+
 beforeEach(async () => {
 	fixture = TempDir.createSync("omp-publication-repair-");
 	cache = fixture.join("cache", "plugins");
 	key = path.join(cache, "repair-market___p___1.0.0");
 	manifest = fixture.join("market", "p", "package.json");
 	registry = fixture.join("installed_plugins.json");
-	manager = new MarketplaceManager({
-		marketplacesRegistryPath: fixture.join("marketplaces.json"),
-		installedRegistryPath: registry,
-		marketplacesCacheDir: fixture.join("cache", "marketplaces"),
-		pluginsCacheDir: cache,
-	});
+	manager = new MarketplaceManager(marketplaceOptions());
 	await Bun.write(manifest, '{"name":"p","version":"1.0.0","mark":"old"}');
 	await Bun.write(
 		fixture.join("market", ".omp-plugin", "marketplace.json"),
@@ -237,3 +283,160 @@ test.skipIf(process.platform === "win32")("never removes the version path before
 	expect(gaps).toEqual([]);
 	expect(await Bun.file(path.join(key, "package.json")).json()).toMatchObject({ mark: "new" });
 });
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"bounds generations while an indexed project registry is unreadable",
+	async () => {
+		const project = fixture.join("project", "installed_plugins.json");
+		await new MarketplaceManager(marketplaceOptions(project)).installPlugin("p", "repair-market", {
+			scope: "project",
+		});
+		await fs.chmod(project, 0o000);
+		try {
+			await expect(fs.readFile(project)).rejects.toMatchObject({ code: "EACCES" });
+			for (const mark of ["third", "fourth", "fifth"]) {
+				await Bun.write(manifest, JSON.stringify({ name: "p", version: "1.0.0", mark }));
+				await manager.installPlugin("p", "repair-market", { force: true });
+				const copies = (await fs.readdir(cache, { withFileTypes: true })).filter(
+					entry => entry.isDirectory() && entry.name.startsWith("repair-market___p___1.0.0@"),
+				);
+				expect(copies).toHaveLength(2);
+				const marks = await Promise.all(
+					copies.map(async entry => (await Bun.file(path.join(cache, entry.name, "package.json")).json()).mark),
+				);
+				expect(marks).toContain(mark);
+			}
+		} finally {
+			await fs.chmod(project, 0o600);
+		}
+	},
+);
+
+test.skipIf(process.platform === "win32").each([
+	{ phase: "before" as const, expected: "old", expectedLive: "second" },
+	{ phase: "after" as const, expected: "second", expectedLive: "third" },
+])(
+	"retains the correct previous import when a writer stops $phase the cache swap",
+	async ({ phase, expected, expectedLive }) => {
+		const source = path.dirname(manifest);
+		const entry = `export const late = () => import("./late.ts");`;
+		await Bun.write(path.join(source, "entry.ts"), entry);
+		await Bun.write(path.join(source, "late.ts"), 'export default "old"');
+		await manager.installPlugin("p", "repair-market", { force: true });
+		const original = await fs.realpath(key);
+		const originalSession = await import(path.join(original, "entry.ts"));
+		await Bun.write(manifest, '{"name":"p","version":"1.0.0","mark":"second"}');
+		await Bun.write(path.join(source, "late.ts"), 'export default "second"');
+		await manager.installPlugin("p", "repair-market", { force: true });
+		const previous = await fs.realpath(key);
+		const previousSession = await import(path.join(previous, "entry.ts"));
+		await Bun.write(manifest, '{"name":"p","version":"1.0.0","mark":"third"}');
+		await Bun.write(path.join(source, "late.ts"), 'export default "third"');
+		await killAtRename("reinstall", key, { phase });
+		expect(await Bun.file(path.join(key, "package.json")).json()).toMatchObject({ mark: expectedLive });
+		await manager.checkPluginCache("fix");
+		const session = phase === "before" ? originalSession : previousSession;
+		expect((await session.late()).default).toBe(expected);
+		expect((await fs.readdir(cache)).filter(name => name.startsWith("repair-market___p___1.0.0@"))).toHaveLength(2);
+		if (phase === "after") expect(await Bun.file(path.join(original, "entry.ts")).exists()).toBe(false);
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"reclaims a published upgrade that never took over the runtime link",
+	async () => {
+		const upgradeKey = path.join(cache, "repair-market___p___2.0.0");
+		const runtime = fixture.join("node_modules", "p");
+		await Bun.write(manifest, '{"name":"p","version":"2.0.0"}');
+		await Bun.write(path.join(path.dirname(manifest), "plugin.json"), '{"name":"p","version":"2.0.0"}');
+		await killAtRename("upgrade", runtime, { phase: "before" });
+		expect(await Bun.file(path.join(upgradeKey, "package.json")).exists()).toBe(true);
+		expect(await Bun.file(path.join(runtime, "package.json")).json()).toMatchObject({ version: "1.0.0" });
+		expect((await fs.readdir(cache)).some(name => /^\.stage-repair-market___p___2\.0\.0-.*\.lock$/.test(name))).toBe(
+			true,
+		);
+		await manager.checkPluginCache("fix");
+		expect(await Bun.file(path.join(runtime, "package.json")).json()).toMatchObject({ version: "1.0.0" });
+		expect((await fs.readdir(cache)).filter(name => name.includes("repair-market___p___2.0.0"))).toEqual([]);
+		await manager.uninstallPlugin(pluginId);
+		expect((await fs.readdir(cache)).filter(name => name.includes("repair-market___p___"))).toEqual([]);
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"keeps a published upgrade that took over the runtime link until uninstall",
+	async () => {
+		const runtime = fixture.join("node_modules", "p");
+		await Bun.write(manifest, '{"name":"p","version":"2.0.0"}');
+		await Bun.write(path.join(path.dirname(manifest), "plugin.json"), '{"name":"p","version":"2.0.0"}');
+		await killAtRename("upgrade", runtime);
+		expect((await Bun.file(registry).json()).plugins["p@repair-market"][0].version).toBe("1.0.0");
+		expect(await Bun.file(path.join(runtime, "package.json")).json()).toMatchObject({ version: "2.0.0" });
+		await manager.checkPluginCache("fix");
+		expect(await Bun.file(path.join(runtime, "package.json")).json()).toMatchObject({ version: "2.0.0" });
+		await manager.uninstallPlugin(pluginId);
+		expect((await fs.readdir(cache)).filter(name => name.includes("repair-market___p___"))).toEqual([]);
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"a project uninstall retry preserves the new owner's link, lock and settings",
+	async () => {
+		const project = fixture.join("project");
+		const plugins = path.join(project, ".omp", "plugins");
+		const projectRegistry = path.join(plugins, "installed_plugins.json");
+		const projectLock = path.join(plugins, "omp-plugins.lock.json");
+		const projectManager = new MarketplaceManager(marketplaceOptions(projectRegistry));
+		await projectManager.installPlugin("p", "repair-market", { scope: "project" });
+		await killAtRename("uninstall", projectLock, { project: projectRegistry });
+		expect(Object.keys((await Bun.file(projectRegistry).json()).plugins)).toEqual(["p@repair-market"]);
+		await Bun.write(manifest, '{"name":"p-renamed","version":"1.0.0"}');
+		await manager.installPlugin("p", "repair-market", { force: true });
+		await Bun.write(
+			fixture.join("market", "q", "package.json"),
+			'{"name":"p","version":"1.0.0","omp":{"extensions":["extension.ts"]}}',
+		);
+		await Bun.write(fixture.join("market", "q", "extension.ts"), "export default () => {};");
+		await projectManager.installPlugin("q", "repair-market", { scope: "project" });
+		const lock = await Bun.file(projectLock).json();
+		lock.settings.p = { greeting: "owned by q" };
+		await Bun.write(projectLock, JSON.stringify(lock));
+		await projectManager.uninstallPlugin("p@repair-market", "project");
+		expect((await Bun.file(projectLock).json()).settings).toEqual({ p: { greeting: "owned by q" } });
+		expect(Object.keys((await Bun.file(projectLock).json()).plugins)).toEqual(["p"]);
+		expect(await fs.readlink(path.join(plugins, "node_modules", "p"))).toBe(
+			path.join(cache, "repair-market___q___1.0.0"),
+		);
+		expect((await getEnabledPlugins(project, { home: fixture.join("home") })).map(plugin => plugin.name)).toEqual([
+			"p",
+		]);
+	},
+);
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(["1.0.0.previous-42", "1.0.0.staging-42"])(
+	"keeps a legacy directory for registered version %s and reclaims it on uninstall",
+	async version => {
+		const project = fixture.join("project", "installed_plugins.json");
+		const projectManager = new MarketplaceManager(marketplaceOptions(project));
+		await Bun.write(path.join(path.dirname(manifest), "plugin.json"), JSON.stringify({ name: "p", version }));
+		await Bun.write(manifest, JSON.stringify({ name: "p", version }));
+		const entry = await projectManager.installPlugin("p", "repair-market", { scope: "project" });
+		const generation = await fs.realpath(entry.installPath);
+		await fs.unlink(entry.installPath);
+		await fs.rename(generation, entry.installPath);
+		const manifestAt = path.join(entry.installPath, "package.json");
+		expect(await Bun.file(manifestAt).exists()).toBe(true);
+		await manager.setPluginEnabled("p@repair-market", false, "user");
+		expect(await Bun.file(manifestAt).exists()).toBe(true);
+		await fs.chmod(project, 0o000);
+		try {
+			await expect(fs.readFile(project)).rejects.toMatchObject({ code: "EACCES" });
+			await manager.setPluginEnabled("p@repair-market", true, "user");
+			expect(await Bun.file(manifestAt).exists()).toBe(true);
+		} finally {
+			await fs.chmod(project, 0o600);
+		}
+		await projectManager.uninstallPlugin("p@repair-market", "project");
+		expect(await Bun.file(manifestAt).exists()).toBe(false);
+	},
+);

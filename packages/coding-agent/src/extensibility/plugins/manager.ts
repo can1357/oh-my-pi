@@ -17,7 +17,7 @@ import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../
 import { loadExtensions } from "../extensions/loader";
 import { runBunCli } from "./bun-cli";
 import { refreshBunGitCache } from "./bun-git-cache";
-import { linkPluginDirectory, publishPluginDirectoryLink, readPluginDirectoryLink } from "./directory-link";
+import { linkPluginDirectory, readPluginDirectoryLink } from "./directory-link";
 import { type GitSource, parseGitUrl } from "./git-url";
 import { resolvePluginManifestEntries } from "./loader";
 import { DEPENDENCY_INSTALL_ARGS, logicalCachePath, readDeclaredDependencies } from "./marketplace/cache";
@@ -1116,7 +1116,7 @@ export class PluginManager {
 			try {
 				assertRuntimePackageName(name);
 				await fs.promises.mkdir(path.dirname(pluginPath), { recursive: true });
-				await publishPluginDirectoryLink(targets[0].installPath, pluginPath);
+				await linkPluginDirectory(targets[0].installPath, pluginPath);
 				check.fixed = true;
 				check.message = "Restored marketplace link";
 			} catch (error) {
