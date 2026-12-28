@@ -7,8 +7,8 @@ mod issues;
 
 use std::fmt::Write as _;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
+use stencil_encoding::base64::{Engine as _, STANDARD};
 use url::Url;
 
 use super::{Action, Context, Done, Fetch, Site, arr_of, fetch, segment, str_of, u64_of};

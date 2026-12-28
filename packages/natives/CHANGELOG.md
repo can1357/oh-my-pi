@@ -6,6 +6,11 @@
 
 - `editInspect()` results now include `sections`, each touched file's part of the payload, and `unseen`, the files that also get text the payload does not hold; an optional `roots` argument resolves paths as an edit session does ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 - `EditSession.targets()` reports the file an edit would write for each path it names, and passing that answer to `EditSession.apply()` as `targets` keeps the edit to those files; `EditUrlResolution.mirror` marks a URL answer that is a local copy of a remote file, which is no target ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- Read selected Finder files with `readMacFileUrlsFromClipboard()` and keep original Linux clipboard image encodings with `readImageFromClipboard({ preserveEncoding: true })`.
+
+### Changed
+
+- SVG and PDF previews can draw text on machines without installed fonts, and PDF extraction recognizes headings, lists, and tables from page layout.
 
 ### Fixed
 
