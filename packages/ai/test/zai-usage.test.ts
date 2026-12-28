@@ -212,9 +212,70 @@ describe("zai usage provider", () => {
 });
 
 describe("zhipu-coding-plan usage provider", () => {
-	it("registers zhipu-coding-plan in default usage providers and ranking strategies", () => {
-		expect(defaultUsageProvider("zhipu-coding-plan")).toBe(zhipuCodingPlanUsageProvider);
-		expect(defaultRankingStrategy("zhipu-coding-plan")).toBe(zhipuCodingPlanRankingStrategy);
+	it("resolves through the default registry and ranks a domestic Pro token window while ignoring zread", async () => {
+		const provider = defaultUsageProvider("zhipu-coding-plan");
+		const strategy = defaultRankingStrategy("zhipu-coding-plan");
+		expect(provider).toBeDefined();
+		expect(strategy).toBeDefined();
+
+		const fetch: FetchImpl = async input => {
+			const isModelUsage = String(input).includes("/api/monitor/usage/model-usage");
+			return Response.json(
+				isModelUsage
+					? { success: true, data: {} }
+					: {
+							success: true,
+							code: 200,
+							data: {
+								level: "pro",
+								limits: [
+									{
+										type: "TIME_LIMIT",
+										usage: 1000,
+										currentValue: 71,
+										remaining: 929,
+										percentage: 7,
+										unit: 5,
+										number: 1,
+										usageDetails: [
+											{ modelCode: "search-prime" },
+											{ modelCode: "web-reader" },
+											{ modelCode: "zread" },
+										],
+									},
+									{
+										type: "TOKENS_LIMIT",
+										percentage: 51,
+										unit: 3,
+										number: 5,
+									},
+								],
+							},
+						},
+			);
+		};
+
+		const report = await provider!.fetchUsage!(
+			{
+				provider: "zhipu-coding-plan",
+				credential: { type: "api_key", apiKey: "id.secret" },
+				signal: undefined,
+			},
+			{ fetch },
+		);
+		expect(report).not.toBeNull();
+		expect(report!.metadata?.planType).toBe("pro");
+		expect(report!.limits.map(limit => [limit.id, limit.label, limit.scope.windowId, limit.scope.shared])).toEqual([
+			["zhipu-coding-plan:features:zread:1mo", "Zhipu Zread Quota", "1mo", false],
+			["zhipu-coding-plan:tokens:5h", "Zhipu 5 Hours Token Quota", "5h", true],
+		]);
+		expect(report!.limits[0]?.scope.tier).toBe("zread");
+		expect(report!.limits[1]?.amount.usedFraction).toBeCloseTo(0.51, 5);
+
+		const ranked = strategy!.findWindowLimits(report!);
+		expect([ranked.primary?.id, ranked.secondary?.id]).toEqual(["zhipu-coding-plan:tokens:5h", undefined]);
+		expect(strategy!.scopeLimits!(report!).map(limit => limit.id)).toEqual(["zhipu-coding-plan:tokens:5h"]);
+		expect(strategy!.healableBlockScopes!(report!).map(entry => entry.blockScope)).toEqual(["credits", ""]);
 	});
 
 	it("queries open.bigmodel.cn by default, normalizes coding base URLs, and ranks 5h + weekly credit windows", async () => {
