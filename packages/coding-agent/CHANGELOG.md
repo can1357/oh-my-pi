@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- Automatic handoff falls back instead of saving oversized Codex handoffs or restarting generation after a mid-stream disconnect ([#24719](https://github.com/can1357/oh-my-pi/issues/24719)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.

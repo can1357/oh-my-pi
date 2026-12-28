@@ -172,12 +172,11 @@ export class SessionHandoff {
 					model,
 					{
 						streamOptions: handoffRequest.options,
-						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-							const message = await stream.result();
+						streamImpl: this.#host.sideStreamFn,
+						autoTriggered,
+						onAttempt: message => {
 							journal?.(message);
 							onAttempt?.(message);
-							return message;
 						},
 						telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
 						thinkingLevel: this.#host.thinkingLevel(),

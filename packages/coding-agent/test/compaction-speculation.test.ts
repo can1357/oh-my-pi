@@ -1083,6 +1083,15 @@ describe("async speculative compaction", () => {
 		it.each([
 			["an unusable document", undefined, 1, "snapcompact"],
 			["a generation timeout", new HandoffTimeoutError(60), 1, "snapcompact"],
+			[
+				"a disconnect after generation started",
+				AIError.attach(
+					new Error("ECONNRESET: The socket connection was closed unexpectedly."),
+					AIError.create(AIError.Flag.Transient, AIError.Flag.RetriesExhausted),
+				),
+				1,
+				"snapcompact",
+			],
 			["a failure a retry can clear", new AIError.ProviderHttpError("Overloaded", 529), 2, "handoff"],
 		] as const)("settles an awaited handoff that ends in %s", async (_label, failure, requests, method) => {
 			const held = gate();

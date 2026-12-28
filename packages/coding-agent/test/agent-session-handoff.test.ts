@@ -927,6 +927,34 @@ describe("AgentSession handoff", () => {
 		expect(compaction.summary).not.toContain("Let me find");
 	});
 
+	it("falls back without saving a completed handoff over the budget", async () => {
+		await rebuild({
+			settings: {
+				"compaction.methodOrder": ["handoff", "soft"],
+				"compaction.idleMethodOrder": ["handoff", "soft"],
+				"compaction.handoffSaveToDisk": true,
+			},
+			config: {
+				sideStreamFn: requestModel => {
+					const stream = new AssistantMessageEventStream();
+					stream.end(
+						assistantMessage(requestModel, [{ type: "text", text: HANDOFF_TEXT }], {
+							usage: usage(1, compactionModule.MAX_SUMMARY_TOKENS + 1),
+						}),
+					);
+					return stream;
+				},
+			},
+		});
+		mockPreparation({ messagesToSummarize: [{ role: "user", content: "original goal", timestamp: 1 }] });
+		mockCompact("## Goal\nKeep working on the original goal");
+		await session.runIdleCompaction();
+
+		expect(lastCompaction().method).toBe("soft");
+		expect(lastCompaction().summary).toContain("Keep working on the original goal");
+		expect(await Array.fromAsync(HANDOFF_ARTIFACTS.scan({ cwd: tempDir.path() }))).toEqual([]);
+	});
+
 	describe("with a handoff model that never stops streaming", () => {
 		let requests: { maxTokens?: number; sessionId?: string }[];
 

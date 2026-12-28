@@ -22,6 +22,7 @@ import {
 	type ProviderSessionState,
 	type SimpleStreamOptions,
 	standardEffort,
+	streamSimple,
 	type Tool,
 	type Usage,
 	withAuth,
@@ -49,7 +50,7 @@ import { isExcludedFromContext } from "../message-context";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { ThinkingLevel } from "../thinking";
 import { Tokenizer } from "../tokenizer";
-import type { AgentMessage } from "../types";
+import type { AgentMessage, StreamFn } from "../types";
 import {
 	buildAnthropicCompactionInstructions,
 	findAnthropicCompactionCut,
@@ -1232,12 +1233,12 @@ export interface HandoffFromContextOptions {
 	 * unless {@link conversationShaped}.
 	 */
 	streamOptions: SimpleStreamOptions;
-	/** Optional completion transport override for host-level request wrappers. */
-	completeImpl?: <TApi extends Api>(
-		model: Model<TApi>,
-		ctx: Context,
-		options: SimpleStreamOptions,
-	) => Promise<AssistantMessage>;
+	/** Optional host transport. The handoff reads its stream to enforce the document budget. */
+	streamImpl?: StreamFn;
+	/** Observes each attempt that returns a terminal message, for usage accounting. */
+	onAttempt?: (message: AssistantMessage) => void;
+	/** Prefer the next compaction method over replaying a failed generation that already started. */
+	autoTriggered?: boolean;
 	/** See {@link HandoffOptions.telemetry}. */
 	telemetry?: AgentTelemetry;
 	/** See {@link HandoffOptions.thinkingLevel}. Unused when {@link conversationShaped}. */
@@ -1255,6 +1256,8 @@ export interface HandoffFromContextOptions {
 	 */
 	liveSession?: boolean;
 }
+
+const HANDOFF_OUTPUT_LIMIT = `Handoff generation failed: output exceeded the ${MAX_SUMMARY_TOKENS}-token budget`;
 
 /**
  * Run the handoff oneshot against a fully-built provider {@link Context}.
@@ -1274,7 +1277,8 @@ export async function generateHandoffFromContext(
 	model: Model,
 	options: HandoffFromContextOptions,
 ): Promise<string> {
-	const overrun = countContextOverrun(context, model, new Tokenizer(model));
+	const tokenizer = new Tokenizer(model);
+	const overrun = countContextOverrun(context, model, tokenizer);
 	if (overrun !== undefined) {
 		throw new Error(
 			`Handoff input does not fit ${model.provider}/${model.id}: at least ${overrun} prompt tokens ` +
@@ -1283,27 +1287,73 @@ export async function generateHandoffFromContext(
 	}
 	const requestOptions: SimpleStreamOptions = {
 		...options.streamOptions,
-		// Bound the document like a summary: without an explicit cap a local
-		// server falls back to its own (possibly unlimited) output limit, so a
-		// runaway stream never ends and maintenance never reaches its next method.
-		// Hitting the cap ends with `stopReason: "length"`, rejected below.
 		maxTokens: MAX_SUMMARY_TOKENS,
 		...(!options.conversationShaped && { reasoning: resolveCompactionEffort(model, options.thinkingLevel) }),
-		toolChoice: "none",
 	};
-	let response = await instrumentedCompleteSimple(model, context, requestOptions, {
-		telemetry: options.telemetry,
-		oneshotKind: "handoff",
-		completeImpl: options.completeImpl,
-		retry: options.liveSession ? undefined : {},
-	});
-	if (response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response)) {
-		response = await instrumentedCompleteSimple(
+	const streamImpl = options.streamImpl ?? streamSimple;
+	const completeImpl = async (requestModel: Model, ctx: Context, opts: SimpleStreamOptions) => {
+		const controller = new AbortController();
+		const signal = opts.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal;
+		let generationStarted = false;
+		const stream = await streamImpl(requestModel, ctx, {
+			...opts,
+			signal,
+			onResponse: (response, responseModel, responseSignal) => {
+				if (response.status >= 200 && response.status < 300) generationStarted = true;
+				return opts.onResponse?.(response, responseModel, responseSignal);
+			},
+		});
+		let bytesUntilProbe = MAX_SUMMARY_TOKENS;
+		for await (const event of stream) {
+			if (event.type === "thinking_delta" && event.delta) generationStarted = true;
+			if (event.type === "text_delta" && event.delta) {
+				generationStarted = true;
+				bytesUntilProbe -= Buffer.byteLength(event.delta);
+				if (bytesUntilProbe > 0) continue;
+			} else if (event.type !== "text_end") {
+				continue;
+			}
+			// Probe the accumulated text, not individual deltas: a token can span
+			// several deltas. Batch probes so the tokenizer isn't run per token.
+			const fragments: string[] = [];
+			for (const block of event.partial.content) {
+				if (block.type === "text") fragments.push(block.text);
+			}
+			const probe = tokenizer.checkTokenBudget(fragments, MAX_SUMMARY_TOKENS);
+			if (!probe.fits) {
+				if (stream.resultSettled) break; // Let the terminal check retain any reported usage.
+				const error = new Error(HANDOFF_OUTPUT_LIMIT);
+				controller.abort(error);
+				throw error;
+			}
+			bytesUntilProbe = Math.max(512, MAX_SUMMARY_TOKENS - probe.tokens);
+		}
+		const message = await stream.result();
+		if (options.autoTriggered && generationStarted && message.stopReason === "error") {
+			const id = AIError.classifyMessage(message);
+			if (AIError.retriable(id) || AIError.isTransientStatus(message.errorStatus)) {
+				// Don't restart an accepted automatic handoff, even if it failed
+				// before providing visible text (e.g. during hidden reasoning).
+				message.errorId = AIError.addFlag(id, AIError.Flag.RetriesExhausted);
+			}
+		}
+		return message;
+	};
+	const complete = (toolChoice: "none" | "auto") =>
+		instrumentedCompleteSimple(
 			model,
 			context,
-			{ ...requestOptions, toolChoice: "auto" },
-			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
+			{ ...requestOptions, toolChoice, onAttempt: options.onAttempt },
+			{
+				telemetry: options.telemetry,
+				oneshotKind: "handoff",
+				completeImpl,
+				retry: options.liveSession ? undefined : {},
+			},
 		);
+	let response = await complete("none");
+	if (response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response)) {
+		response = await complete("auto");
 	}
 
 	if (response.stopReason === "error") {
@@ -1312,8 +1362,14 @@ export async function generateHandoffFromContext(
 	if (response.stopReason === "length") {
 		throw new Error(incompleteOutputError("Handoff generation failed"));
 	}
+	if (response.stopReason === "aborted") {
+		throw new AIError.AbortError("Handoff generation aborted", { cause: requestOptions.signal?.reason });
+	}
 
-	return joinTextContent(response.content);
+	if (response.usage.output > MAX_SUMMARY_TOKENS) throw new Error(HANDOFF_OUTPUT_LIMIT);
+	const document = joinTextContent(response.content);
+	if (!tokenizer.checkTokenBudget(document, MAX_SUMMARY_TOKENS).fits) throw new Error(HANDOFF_OUTPUT_LIMIT);
+	return document;
 }
 
 export async function generateHandoff(
