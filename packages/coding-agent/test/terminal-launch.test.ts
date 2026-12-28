@@ -58,6 +58,7 @@ const herdrLabels = (labels: Record<string, string>) => JSON.stringify({ address
 const ZELLIJ = { ZELLIJ: "0" };
 const LEAF = "12345678-1234-1234-1234-123456789abc";
 const ORCA = { ORCA_PANE_KEY: `tab-11:${LEAF}`, ORCA_WORKTREE_ID: "worktree-1" };
+const WINC = { WINC_TERMINAL: "\\\\.\\pipe\\winc-terminal-1" };
 
 const tmux = { multiplexer: "tmux", placement: "pane", command: ["omp"], cwd: "/repo" } as const;
 const zellij = { ...tmux, multiplexer: "zellij" } as const;
@@ -66,6 +67,7 @@ const cmux = { ...tmux, multiplexer: "cmux", shellGrammar: "posix" } as const;
 const orca = { ...cmux, multiplexer: "orca" } as const;
 const orcaPane = { ...orca, target: "term-target" } as const;
 const orcaTab = { ...orca, placement: "window", target: "id:worktree-1" } as const;
+const winc = { ...tmux, multiplexer: "winc" } as const;
 
 const orcaTerminal = (handle: string, worktreeId = "worktree-1", tabId = "tab-11") => ({
 	handle,
@@ -93,7 +95,21 @@ const acceptedRequestShapes: [
 		focus: true;
 		shellGrammar: "posix";
 	}>,
-] = [true, true, true, true];
+	Accepts<{
+		multiplexer: "winc";
+		placement: "pane";
+		name: string;
+		focus: false;
+		execution: "direct";
+	}>,
+	Accepts<{
+		multiplexer: "winc";
+		placement: "window";
+		name: string;
+		focus: true;
+		execution: "direct";
+	}>,
+] = [true, true, true, true, true, true];
 const rejectedRequestShapes: [
 	Accepts<{ multiplexer: "zellij"; placement: "window"; target: string }>,
 	Accepts<{ multiplexer: "zellij"; placement: "pane"; floating: true; direction: "right" }>,
@@ -104,7 +120,13 @@ const rejectedRequestShapes: [
 	Accepts<{ multiplexer: "orca"; placement: "pane"; shellGrammar: "posix"; focus: true }>,
 	Accepts<{ multiplexer: "orca"; placement: "pane" }>,
 	Accepts<{ multiplexer: "orca"; placement: "pane"; shellGrammar: "posix"; direction: "left" }>,
-] = [false, false, false, false, false, false, false, false, false];
+	Accepts<{ multiplexer: "winc"; placement: "pane"; target: string }>,
+	Accepts<{ multiplexer: "winc"; placement: "window"; target: string }>,
+	Accepts<{ multiplexer: "winc"; placement: "pane"; shellGrammar: "posix" }>,
+	Accepts<{ multiplexer: "winc"; placement: "pane"; direction: "right" }>,
+	Accepts<{ multiplexer: "winc"; placement: "window"; label: string }>,
+	Accepts<{ multiplexer: "winc"; placement: "window"; execution: "shell" }>,
+] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false];
 void [acceptedRequestShapes, rejectedRequestShapes];
 
 describe("generic terminal launch construction", () => {
@@ -112,7 +134,8 @@ describe("generic terminal launch construction", () => {
 		const missing = getTerminalLaunchPlacement(null, "pane");
 		if (!("error" in missing)) throw new Error("missing multiplexer unexpectedly resolved");
 		expect(missing.error).toContain("No terminal multiplexer was detected");
-		for (const provider of ["Herdr", "tmux", "Zellij", "CMUX"]) expect(missing.error).toContain(provider);
+		for (const provider of ["Herdr", "tmux", "Zellij", "CMUX", "Orca", "Winc"])
+			expect(missing.error).toContain(provider);
 
 		for (const multiplexer of ["screen", "wmux"] as const) {
 			const unsupported = getTerminalLaunchPlacement(multiplexer, "pane");
@@ -170,6 +193,15 @@ describe("terminal launch dispatcher", () => {
 		['requires shellGrammar: "posix"', CMUX, { ...tmux, multiplexer: "cmux", placement: "window" }],
 		["terminal control bytes", CMUX, { ...cmux, cwd: "/repo\u0003" }],
 		["ORCA_PANE_KEY", { ORCA_WORKTREE_ID: "worktree-1" }, orca],
+		["requires an active Winc terminal", {}, winc],
+		["does not accept a target", WINC, { ...winc, target: "valid-pane" }],
+		["does not use a shell-grammar assertion", WINC, { ...winc, shellGrammar: "posix" }],
+		["requested direction is not supported", WINC, { ...winc, direction: "down" }],
+		["does not support label", WINC, { ...winc, placement: "window", label: "x" }],
+		["env prefix has no program", WINC, { ...winc, command: ["env"] }],
+		["env prefix has an invalid -u variable name", WINC, { ...winc, command: ["env", "-u", "BAD=NAME", "omp"] }],
+		["env prefix has an invalid variable assignment", WINC, { ...winc, command: ["env", "1BAD=1", "omp"] }],
+		["env prefix has an unsupported option", WINC, { ...winc, command: ["env", "-i", "omp"] }],
 		...controlRows,
 	])("rejects (%s) before invoking a CLI", async (error, env, request, platform) => {
 		const { calls, launch } = harness(env, [], platform);
@@ -197,6 +229,7 @@ describe("terminal launch dispatcher", () => {
 		["no terminal handle", {}, orcaPane, '{"ok":true,"id":"rpc-id-only"}'],
 		["could not resolve ORCA_PANE_KEY", ORCA, orca, orcaList([orcaTerminal("term-wrong", "worktree-2")])],
 		["multiple terminal handles", ORCA, orca, orcaList([orcaTerminal("term-1"), orcaTerminal("term-2")])],
+		["exit 23", WINC, winc, { stdout: "SECRET_OUTPUT", exitCode: 23 }],
 	])("rejects backend output (%s) without leaking command data", async (error, env, request, response) => {
 		const { calls, launch } = harness(env, [response]);
 		const secretRequest = { ...request, command: ["omp", "SECRET_ARGUMENT"] };
@@ -634,5 +667,108 @@ describe("terminal launch dispatcher", () => {
 		expect(background.id).toBe("term-bg");
 		expect(background.warning).toContain("background terminal");
 		expect(await launch(window)).toEqual({ multiplexer: "orca", placement: "window", id: "term-visible" });
+	});
+
+	it("creates Winc tabs with structured environment options and the WINC_CLI override", async () => {
+		const command = [
+			"env",
+			"-u",
+			"OMP_PROFILE",
+			"-u",
+			"PI_PROFILE",
+			"PI_CODING_AGENT_DIR=/user/agent",
+			"OMP_PROFILE=work",
+			"/usr/bin/omp",
+			"--fork",
+			"/tmp/session file.jsonl",
+		];
+		const { calls, launch } = harness({ ...WINC, WINC_CLI: " /opt/winc/winc.exe " }, [""], "win32");
+		const result = await launch({
+			...winc,
+			placement: "window",
+			command,
+			cwd: "/repo path",
+			name: "omp fork",
+			focus: true,
+		});
+		expect(calls).toEqual([
+			{
+				argv: [
+					"/opt/winc/winc.exe",
+					"--terminal-new",
+					"--cwd",
+					"/repo path",
+					"--name",
+					"omp fork",
+					"--unset",
+					"OMP_PROFILE",
+					"--unset",
+					"PI_PROFILE",
+					"--set",
+					"PI_CODING_AGENT_DIR=/user/agent",
+					"--set",
+					"OMP_PROFILE=work",
+					"--",
+					"/usr/bin/omp",
+					"--fork",
+					"/tmp/session file.jsonl",
+				],
+				cwd: "/repo path",
+			},
+		]);
+		expect(result).toEqual({ multiplexer: "winc", placement: "window" });
+	});
+
+	it("splits Winc panes directly and falls back to the winc CLI on PATH", async () => {
+		const { calls, launch } = harness(WINC, ["", ""], "linux");
+		const pane = await launch({
+			...winc,
+			command: ["omp", "--fork", "session.jsonl"],
+			cwd: "/repo",
+			name: "omp fork",
+			focus: false,
+		});
+		const window = await launch({
+			...winc,
+			placement: "window",
+			command: ["env", "A=1=x", "B=", "/usr/bin/omp", "arg"],
+			cwd: "/repo",
+		});
+		expect(calls).toEqual([
+			{
+				argv: [
+					"winc",
+					"--terminal-split",
+					"--cwd",
+					"/repo",
+					"--name",
+					"omp fork",
+					"--no-focus",
+					"--",
+					"omp",
+					"--fork",
+					"session.jsonl",
+				],
+				cwd: "/repo",
+			},
+			{
+				argv: [
+					"winc",
+					"--terminal-new",
+					"--cwd",
+					"/repo",
+					"--set",
+					"A=1=x",
+					"--set",
+					"B=",
+					"--",
+					"/usr/bin/omp",
+					"arg",
+				],
+				cwd: "/repo",
+			},
+		]);
+		expect(pane).toEqual({ multiplexer: "winc", placement: "pane" });
+		expect(window).toEqual({ multiplexer: "winc", placement: "window" });
 	});
 });

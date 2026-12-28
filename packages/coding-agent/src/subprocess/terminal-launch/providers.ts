@@ -4,6 +4,7 @@ import { herdrLaunchProvider } from "./herdr";
 import { orcaLaunchProvider } from "./orca";
 import { tmuxLaunchProvider } from "./tmux";
 import type { SupportedMultiplexerCapabilities, UnsupportedMultiplexerCapabilities } from "./types";
+import { wincLaunchProvider } from "./winc";
 import { zellijLaunchProvider } from "./zellij";
 
 /**
@@ -32,6 +33,7 @@ export const terminalLaunchProviders = {
 		},
 	},
 	orca: orcaLaunchProvider,
+	winc: wincLaunchProvider,
 } as const satisfies Record<
 	MultiplexerId,
 	{ capabilities: SupportedMultiplexerCapabilities | UnsupportedMultiplexerCapabilities }

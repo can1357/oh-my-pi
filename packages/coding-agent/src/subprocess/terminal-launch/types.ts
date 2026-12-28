@@ -44,6 +44,7 @@ export interface TerminalLaunchPlacementInfo {
 	displayName: string;
 	placementLabel: string;
 	shellGrammar?: "posix";
+	name?: true;
 }
 
 type CapabilityValues<C, K extends PropertyKey> = K extends keyof C

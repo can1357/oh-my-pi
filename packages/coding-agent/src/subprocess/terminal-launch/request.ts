@@ -68,6 +68,7 @@ export function getTerminalLaunchPlacement(
 		displayName: provider.displayName,
 		placementLabel: placementCapabilities.displayName,
 		...(shellGrammar === "posix" ? { shellGrammar } : {}),
+		...(placementCapabilities.name === true ? { name: true } : {}),
 	};
 }
 
@@ -78,6 +79,7 @@ export function createDefaultTerminalLaunchRequest(
 	command: readonly string[],
 	cwd: string,
 	shellGrammar?: "posix",
+	options?: { readonly name?: string },
 ): { error: string } | { request: TerminalLaunchRequest } {
 	const placementInfo = getTerminalLaunchPlacement(multiplexer, placement);
 	if ("error" in placementInfo) return placementInfo;
@@ -88,6 +90,7 @@ export function createDefaultTerminalLaunchRequest(
 		command,
 		cwd,
 		...(shellGrammar === undefined ? {} : { shellGrammar }),
+		...(options?.name === undefined ? {} : { name: options.name }),
 	} as TerminalLaunchRequest;
 
 	try {

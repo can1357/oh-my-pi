@@ -233,6 +233,29 @@ describe("/fork terminal placement", () => {
 		expect(launchTerminal.mock.calls[0]?.[0]).toMatchObject({ multiplexer: "herdr", placement: "window" });
 	});
 
+	it("places a fork in Winc with the omp fork tab name", async () => {
+		const environment = () => ({ WINC_TERMINAL: "\\\\.\\pipe\\winc-terminal-1" });
+		const window = createContext({ environment });
+		await window.controller.handleForkCommand("window");
+		expect(window.ctx.showError).not.toHaveBeenCalled();
+		expect(window.ctx.showHookConfirm).not.toHaveBeenCalled();
+		expect(window.launchTerminal.mock.calls[0]?.[0]).toMatchObject({
+			multiplexer: "winc",
+			placement: "window",
+			name: "omp fork",
+		});
+
+		const pane = createContext({ environment });
+		await pane.controller.handleForkCommand("pane");
+		expect(pane.ctx.showError).not.toHaveBeenCalled();
+		expect(pane.ctx.showHookConfirm).not.toHaveBeenCalled();
+		expect(pane.launchTerminal.mock.calls[0]?.[0]).toMatchObject({
+			multiplexer: "winc",
+			placement: "pane",
+			name: "omp fork",
+		});
+	});
+
 	it("reports a launcher warning instead of claiming a visible placement", async () => {
 		const { controller, ctx } = createContext({ launchWarning: "it started in the background." });
 		await controller.handleForkCommand("pane");

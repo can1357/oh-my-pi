@@ -322,6 +322,7 @@ describe("createTerminalDriver terminal quirks", () => {
 			tmuxInsideHerdrDesktop: [{ multiplexer: "tmux" }, { HC_TERMINAL_ID: "t7" }],
 			herdrDesktopConpty: [{ conpty: true }, { HC_TERMINAL_ID: "t7" }],
 			herdrDesktopInOrca: [{ multiplexer: "orca" }, { HC_TERMINAL_ID: "t7" }],
+			herdrDesktopInWinc: [{ multiplexer: "winc" }, { HC_TERMINAL_ID: "t7" }],
 			// WSL counts as ConPTY, but there the core's Linux pty owns the history.
 			...(process.platform === "linux"
 				? { herdrDesktopWsl: [{ conpty: true }, { HC_TERMINAL_ID: "t7", WSL_DISTRO_NAME: "Ubuntu" }] }
@@ -343,6 +344,7 @@ describe("createTerminalDriver terminal quirks", () => {
 			tmuxInsideHerdrDesktop: true,
 			herdrDesktopConpty: true,
 			herdrDesktopInOrca: false,
+			herdrDesktopInWinc: false,
 			...(process.platform === "linux" ? { herdrDesktopWsl: false } : {}),
 		});
 	});

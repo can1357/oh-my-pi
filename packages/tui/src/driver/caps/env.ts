@@ -33,7 +33,7 @@ export function synchronizedOutputDefault(env: Env, id: TerminalId): boolean {
 	// Herdr renders panes in its own grid and implements 2026 itself.
 	if (hasMultiplexerSession("herdr", env)) return true;
 	const mux = classifyMultiplexer(env);
-	if ((mux !== null && mux !== "orca") || termFamilyIsMux(env)) return false;
+	if ((mux !== null && mux !== "orca" && mux !== "winc") || termFamilyIsMux(env)) return false;
 	// Outer-terminal hints are inherited into mux panes, so they are only trusted outside one.
 	// TERM_FEATURES is a run of capability tokens (`ClSyTc`); `Sy` advertises 2026.
 	if (env.TERM_FEATURES?.match(/[A-Z][a-z0-9]*/g)?.includes("Sy")) return true;

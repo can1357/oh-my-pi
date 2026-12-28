@@ -8,6 +8,7 @@ import {
 } from "../../src/driver/mux/detect";
 
 const ORCA = { ORCA_PANE_KEY: "tab-1:1234", ORCA_WORKTREE_ID: "worktree-1" };
+const WINC = { WINC_TERMINAL: "\\\\.\\pipe\\winc-terminal-1" };
 
 describe("hasMultiplexerSession", () => {
 	it.each<[MultiplexerId, Record<string, string>, boolean]>([
@@ -35,13 +36,16 @@ describe("hasMultiplexerSession", () => {
 		["orca", { ORCA_PANE_KEY: ORCA.ORCA_PANE_KEY }, false],
 		["orca", { ...ORCA, ORCA_WORKTREE_ID: " " }, false],
 		["orca", { TERM_PROGRAM: "orca" }, false],
+		["winc", WINC, true],
+		["winc", { WINC_TERMINAL: "" }, false],
+		["winc", { WINC_TERMINAL: " " }, false],
 	])("%s %j → %s", (id, env, expected) => {
 		expect(hasMultiplexerSession(id, env)).toBe(expected);
 	});
 });
 
 describe("classifyMultiplexer / insideMultiplexer", () => {
-	// Nested sessions resolve in precedence order, then TERM, then Orca, which keeps the direct render path.
+	// Nested sessions resolve in precedence order, then TERM, then Orca and Winc, which keep the direct render path.
 	it.each<[Record<string, string>, MultiplexerId | null, boolean]>([
 		[{ HERDR_PANE_ID: "p1", TMUX: "s" }, "herdr", true],
 		[{ TMUX: "s", STY: "x" }, "tmux", true],
@@ -56,6 +60,11 @@ describe("classifyMultiplexer / insideMultiplexer", () => {
 		[{ ...ORCA, ZELLIJ: "0" }, "zellij", true],
 		[{ ...ORCA, TERM: "tmux-256color" }, "tmux", true],
 		[{ TERM_PROGRAM: "orca" }, null, false],
+		[WINC, "winc", false],
+		[{ ...WINC, TMUX: "s" }, "tmux", true],
+		[{ ...WINC, ZELLIJ: "0" }, "zellij", true],
+		[{ ...WINC, TERM: "tmux-256color" }, "tmux", true],
+		[{ ...WINC, ...ORCA }, "orca", false],
 		[{ ORCA_WORKTREE_ID: ORCA.ORCA_WORKTREE_ID }, null, false],
 		[{ WMUX: "0" }, null, false],
 		[{}, null, false],

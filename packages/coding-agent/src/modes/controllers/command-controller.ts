@@ -1729,6 +1729,7 @@ export class CommandController {
 				command,
 				this.ctx.sessionManager.getCwd(),
 				shellGrammar,
+				placementInfo.name ? { name: "omp fork" } : undefined,
 			);
 			if ("error" in launchPlan) {
 				this.ctx.showError(launchPlan.error);

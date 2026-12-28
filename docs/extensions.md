@@ -1202,22 +1202,22 @@ argument offers `requestRender()` (repaint rows objects), `size()` and
 #### Launching terminal commands
 
 `ctx.ui.openTerminal(request)` is available only in the interactive TUI. It creates a
-multiplexer pane or provider-native group (a tmux window, Zellij/Herdr/Orca tab, or CMUX
-workspace—not an OS window) and returns the reported native ID, plus a `warning` when
-the provider started the command but could not show it where requested. RPC, ACP,
+multiplexer pane or provider-native group (a tmux window, Zellij/Herdr/Orca/Winc tab, or
+CMUX workspace—not an OS window) and returns the reported native ID, plus a `warning`
+when the provider started the command but could not show it where requested. RPC, ACP,
 print, and headless contexts do not provide this optional method. The request type and
 supported provider set derive from canonical launch capabilities: tmux, Zellij,
-Herdr, CMUX, and Orca are supported; screen and wmux remain recognized by the
+Herdr, CMUX, Orca, and Winc are supported; screen and wmux remain recognized by the
 multiplexer taxonomy but are currently unsupported.
 
 Provider-specific session detection is centralized in the pi-tui terminal driver,
 `@oh-my-pi/pi-tui/driver/mux/detect` (`MultiplexerId` names every recognized
 multiplexer). `hasMultiplexerSession(provider, env)` checks explicit session markers,
 while `classifyMultiplexer(env)` names the multiplexer hosting the process: session
-markers first, then a `tmux`/`screen` `TERM` fallback, then outer applications such as
-Orca, so a multiplexer running inside Orca wins. `insideMultiplexer(env)` is true only
-when the classified multiplexer owns the screen grid; Orca keeps the direct-terminal
-render path. A classified multiplexer does not prove that a nested provider session or
+markers first, then a `tmux`/`screen` `TERM` fallback, then outer applications: Orca,
+then Winc, so a multiplexer running inside either wins. `insideMultiplexer(env)` is true
+only when the classified multiplexer owns the screen grid; Orca and Winc keep the
+direct-terminal render path. A classified multiplexer does not prove that a nested provider session or
 a native pane ID exists. Every function takes the environment explicitly (pass
 `Bun.env` for the current process).
 
@@ -1228,12 +1228,13 @@ Built-in OMP callers can pass `detectTerminalLaunchMultiplexer(env)` (the classi
 multiplexer, else Herdr in a Herdr desktop terminal) to
 `getTerminalLaunchPlacement(...)` for support and presentation metadata or as the
 first argument to `createDefaultTerminalLaunchRequest(...)` for a validated
-provider-default request. The factory also takes a placement, command argv, cwd, and
-optional shell confirmation. These helpers are exported by
+provider-default request. The factory also takes a placement, command argv, cwd, optional
+shell confirmation, and an optional launch name. These helpers are exported by
 `src/subprocess/terminal-launch.ts`.
 Placement lookup returns the provider display name, user-facing group label (such as
-`pane`, `tab`, or `workspace`), and any required shell grammar, or an error when no
-multiplexer is detected or the provider does not support that placement. The request
+`pane`, `tab`, or `workspace`), any required shell grammar, and whether the placement
+accepts a name, or an error when no multiplexer is detected or the provider does not
+support that placement. The request
 factory returns `{ request }` or `{ error }`, validates the constructed request, and
 leaves provider-specific target, focus, direction, and execution options unset so the
 backend applies its own defaults. For shell-input launches, pass `shellGrammar: "posix"`
@@ -1277,6 +1278,10 @@ Targets are provider-native IDs/refs, with different meanings by placement:
   defaults to worktree `id:<ORCA_WORKTREE_ID>`; an application label alone is
   insufficient to detect an Orca session. Targets, titles, and commands are passed
   as `--flag=value`, so a value starting with `--` stays data.
+- Winc detection requires a non-empty `WINC_TERMINAL`. Pane placement splits the
+  current terminal tab and window placement creates a tab in the requesting
+  terminal's container; neither accepts an explicit target. The CLI is resolved
+  through `WINC_CLI` when set, otherwise `winc` from `PATH`.
 - CMUX pane placement targets a surface ID; workspace placement targets a window
   ID. Both targets may be omitted when the corresponding CMUX context is active.
   An explicit surface target is authoritative and is not combined with the ambient
@@ -1290,7 +1295,9 @@ apply only where a placement supports them: tmux uses `-d` when false, Zellij us
 passes `--focus true|false` to both split and workspace creation. Orca tab creation
 maps `focus: true` to `--focus`; otherwise focus follows Orca's default. Orca pane
 splits have no focus option. When Orca cannot show a new tab, it starts the command
-in a background terminal, and the result's `warning` says so.
+in a background terminal, and the result's `warning` says so. Winc passes `--no-focus`
+when focus is false and otherwise uses its focused default; both Winc placements accept
+names through `--name`.
 
 Execution is provider-specific. tmux execs a multi-argument command directly but runs
 a single argument through its configured `default-shell -c`, which may be fish, Nushell,
@@ -1314,6 +1321,10 @@ typed with `hc send` into a new shell started by `hc run --bg --no-parent`, so t
 command gets the user's shell environment rather than the core's; `result.id` is the
 new terminal's address. Herdr launches are rejected on Windows.
 
+Winc launches run argv directly after `--`, so they take no `shellGrammar`; `execution`
+is `"direct"`. An optional leading `env [-u NAME]... [NAME=VALUE]... <program>...`
+prefix is parsed into structured `--unset`/`--set` options; `env` itself is never run.
+
 CMUX `--command` and Orca `terminal split`/`terminal create`
 submit shell command text to the destination's interactive shell rather than
 launching argv directly. Their requests therefore require `shellGrammar: "posix"`.
@@ -1335,7 +1346,7 @@ workspace; CMUX and Orca also reject them in `cwd`, which is embedded in their
 shell command. The restriction is not applied to direct tmux or Zellij argv,
 where argument newlines remain data rather than terminal input.
 
-Herdr, Zellij, and Orca `window` placements create tabs; CMUX creates a workspace.
+Herdr, Zellij, Orca, and Winc `window` placements create tabs; CMUX creates a workspace.
 Provider-specific fields include pane direction, Zellij floating panes/names,
 Herdr tab labels, and CMUX workspace names. Zellij floating panes cannot specify a
 split direction, and Zellij new-tab creation cannot target a tab. tmux returns
@@ -1346,14 +1357,16 @@ its JSON response. CMUX reports workspace/pane IDs when present, but its JSON
 response may omit an ID, in which case `result.id` is unavailable.
 Orca returns a pane handle at `result.split.handle` or a tab handle at
 `result.terminal.handle`; the top-level JSON `id` is the RPC request ID, not the
-terminal handle.
+terminal handle. Winc does not report a terminal handle, so `result.id` is unavailable.
 
 `cwd` must be an absolute path. A request that is not an object or names an unknown
 multiplexer or placement rejects with a `TypeError`. Every other failure, including a
 recognized provider or placement without launch support, rejects with a sanitized
 `TerminalLaunchError` naming the provider, operation, and exit status when available;
 command argv and CLI output are not included. CMUX and Orca reject malformed JSON
-responses without retrying creation.
+responses without retrying creation. Winc rejects malformed `env` command prefixes
+before invoking its CLI and maps a non-zero CLI exit to `TerminalLaunchError` with the
+exit status.
 
 There is no shared environment override: each multiplexer applies its own
 environment propagation rules; the dispatcher does not synthesize uniform variable
