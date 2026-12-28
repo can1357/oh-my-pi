@@ -1967,6 +1967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resolve?.();
 			// Deliveries held while the transcript was swapped go to whichever session it settled on.
 			this.yieldQueue.requestIdleFlush();
+			this.#inLogContext(() => this.#processWatch?.resume());
 		},
 	};
 	#promptSequence = 0;
@@ -8671,6 +8672,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Before anything awaits: a reload keeps the session id, so only the transition itself can supersede
 		// a pending idle check or an in-flight recap that belong to the transcript being replaced.
 		this.#idleMaintenance?.invalidate();
+		// A look still reading the outgoing session's jobs would mask them with the next session's secrets.
+		this.#processWatch?.hold();
 		if (this.#sessionTransitionDepth++ === 0) {
 			const settled = Promise.withResolvers<void>();
 			this.#sessionTransitionSettled = settled.promise;

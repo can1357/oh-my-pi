@@ -94,12 +94,17 @@ async function open(
 	return { session: opened.session, settings };
 }
 
-/** The first look whose state holds `marker`: what the judge was sent, and the notice the session queued. */
+/**
+ * The first look whose state holds `marker`: what the judge was sent, and the notice the session queued.
+ * `requests` holds every request up to then.
+ */
 function nextLook(watched: AgentSession, marker: string) {
 	const asked = Promise.withResolvers<string>();
 	const noticed = Promise.withResolvers<string>();
+	const requests: string[] = [];
 	vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(async request => {
 		const state = JSON.stringify(request);
+		requests.push(state);
 		if (state.includes(marker)) asked.resolve(state);
 		const answer = { type: "choice", choice: "stalled", probabilities: { stalled: 1 }, confidence: 1 };
 		const answers = Object.fromEntries(Object.keys(request.questions).map(id => [id, answer])) as never;
@@ -113,7 +118,16 @@ function nextLook(watched: AgentSession, marker: string) {
 		}
 		return enqueue(kind, ...rest);
 	});
-	return async () => ({ request: await asked.promise, notice: await noticed.promise });
+	return async () => ({ request: await asked.promise, notice: await noticed.promise, requests });
+}
+
+/** The file of a saved session to switch to. */
+async function otherSession(dir: TempDir): Promise<string> {
+	const other = SessionManager.create(dir.path(), dir.join("sessions"));
+	other.appendMessage(userMsg("another session"));
+	await other.ensureOnDisk();
+	await other.close();
+	return other.getSessionFile()!;
 }
 
 /** A job body that runs until it is stopped, after `start`. */
@@ -324,6 +338,88 @@ describe("found values and the session's secrets", () => {
 
 		expect(seen.request).not.toMatch(LEAK);
 		expect(seen.notice).not.toMatch(LEAK);
+	});
+
+	it.each<[string, (session: AgentSession, dir: TempDir) => Promise<unknown>]>([
+		["a new session", opened => opened.newSession()],
+		["a switch to another session", async (opened, dir) => opened.switchSession(await otherSession(dir))],
+		["a branch", opened => opened.branch(opened.getUserMessagesForBranching()[0]!.entryId)],
+	])("never leave in clear from a look that was reading a job's output at %s", async (_what, change) => {
+		await using dir = await TempDir.create("process-watch-found-in-flight-");
+		const { session: opened } = await open(
+			dir,
+			{},
+			{ sessionManager: SessionManager.create(dir.path(), dir.join("sessions")) },
+		);
+		opened.sessionManager.appendMessage(userMsg("hello"));
+		opened.obfuscator!.obfuscate(REVEALED);
+		const look = nextLook(opened, "bun run fresh");
+		const reading = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const ownerId = opened.getAgentId()!;
+		opened.asyncJobManager!.register("bash", "job", running(), {
+			id: "old",
+			ownerId,
+			process: { command: `login ${VALUE}`, cwd: "/repo", pids: () => [] },
+			outputs: {
+				list: async () => {
+					reading.resolve();
+					await gate.promise;
+					return [];
+				},
+				readLines: async () => undefined,
+				readTail: async () => undefined,
+			},
+		});
+		await reading.promise;
+
+		await change(opened, dir);
+		gate.resolve();
+		// Looks never overlap, so the one that was reading has ended when this job's look is made.
+		opened.asyncJobManager!.register("bash", "job", running(), {
+			id: "fresh",
+			ownerId,
+			process: { command: "bun run fresh", cwd: "/repo", pids: () => [] },
+		});
+		const { requests } = await look();
+
+		expect(requests.join("\n")).not.toMatch(LEAK);
+		expect(requests).toHaveLength(1);
+	});
+
+	it("never leave in clear from the outgoing conversation while a switch is under way", async () => {
+		await using dir = await TempDir.create("process-watch-found-mid-switch-");
+		const asked = Promise.withResolvers<void>();
+		const { session: opened } = await open(
+			dir,
+			{},
+			{
+				sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+				extensions: [
+					pi => {
+						// The secrets are the resumed session's by now, the conversation still the outgoing one's.
+						pi.on("session_switch", async () => {
+							opened.asyncJobManager!.register("bash", "job", running(), {
+								id: "fresh",
+								ownerId: opened.getAgentId()!,
+								process: { command: "bun run fresh", cwd: "/repo", pids: () => [] },
+							});
+							// The session's own watch runs on real timers, and a look that is not made signals nothing.
+							await Promise.race([asked.promise, Bun.sleep(100)]);
+						});
+					},
+				],
+			},
+		);
+		opened.agent.replaceMessages([userMsg(`log in with ${VALUE}`)]);
+		opened.obfuscator!.obfuscate(REVEALED);
+		const look = nextLook(opened, "bun run fresh");
+		void look().then(() => asked.resolve());
+
+		expect(await opened.switchSession(await otherSession(dir))).toBe(true);
+		const { requests } = await look();
+
+		expect(requests.join("\n")).not.toMatch(LEAK);
 	});
 
 	it("are dropped by a new session", async () => {

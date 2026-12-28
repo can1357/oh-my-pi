@@ -85,6 +85,8 @@ const READ_TIMEOUT_MS = 5_000;
 const LATE_READ_RETRY_MS = 5_000;
 /** Aborts the look in flight when the setting is turned off. */
 const TURNED_OFF = new Error("the process watch was turned off");
+/** Aborts the look in flight when a session transition starts. */
+const HELD = new Error("the session is changing");
 
 /** Trailing output lines shown to the judge and in the notice. */
 const LAST_OUTPUT_LINES = 3;
@@ -166,6 +168,7 @@ export class ProcessWatch {
 	#inFlight: AbortController | undefined;
 	readonly #unsubscribe: () => void;
 	#disposed = false;
+	#held = false;
 
 	constructor(host: ProcessWatchHost) {
 		this.#host = host;
@@ -179,6 +182,25 @@ export class ProcessWatch {
 		else if (!cfgAsyncProcessWatchEnabled.get(this.#host.settings)) {
 			this.#inFlight.abort(TURNED_OFF);
 		}
+	}
+
+	/**
+	 * End the look in flight and make none until {@link resume}. While the session is replaced, its jobs,
+	 * conversation and secrets can belong to different sessions, so a look could show one session's text without
+	 * masking the secrets only that session knows.
+	 */
+	hold(): void {
+		this.#held = true;
+		clearTimeout(this.#timer);
+		this.#timer = undefined;
+		this.#inFlight?.abort(HELD);
+	}
+
+	/** Watch again after {@link hold}. */
+	resume(): void {
+		if (!this.#held) return;
+		this.#held = false;
+		this.poke();
 	}
 
 	/** Stop watching; an in-flight judgment is aborted and its answer ignored. */
@@ -195,7 +217,7 @@ export class ProcessWatch {
 	#arm(): void {
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
-		if (this.#disposed) return;
+		if (this.#disposed || this.#held) return;
 		if (!cfgAsyncProcessWatchEnabled.get(this.#host.settings)) return;
 		const jobs = this.#running();
 		if (!jobs?.length) return;
@@ -287,9 +309,11 @@ export class ProcessWatch {
 			if (this.#inFlight === controller) this.#inFlight = undefined;
 			if (!this.#disposed) {
 				// Count the look only for the jobs it judged: a job that started while it was in flight keeps its
-				// own schedule. A look the setting cut short judged none, so its jobs are still due. Recorded without
-				// a read, so a late one cannot repeat the look; arming forgets the jobs that are gone.
-				if (controller.signal.reason !== TURNED_OFF) this.#recordLook(jobs);
+				// own schedule. A look the setting or a session transition cut short judged none, so its jobs are
+				// still due. Recorded without a read, so a late one cannot repeat the look; arming forgets the jobs
+				// that are gone.
+				const { reason } = controller.signal;
+				if (reason !== TURNED_OFF && reason !== HELD) this.#recordLook(jobs);
 				this.#arm();
 			}
 		}

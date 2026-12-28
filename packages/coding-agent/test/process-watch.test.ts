@@ -820,6 +820,28 @@ describe("ProcessWatch", () => {
 		expect(judge.requests).toHaveLength(2);
 	});
 
+	it("makes no look during a session transition and repeats the one it cut short afterwards", async () => {
+		jobs = [job("bg1", "sleep 1000")];
+		judge.hang = true;
+		start();
+		await advance(30);
+		expect(judge.requests).toHaveLength(1);
+
+		watch.hold();
+		judge.hang = false;
+		judge.answer = () => ({ stalled: 1 });
+		// A job that starts meanwhile pokes the watch.
+		watch.poke();
+		await advance(120);
+		expect(judge.requests).toHaveLength(1);
+		expect(drain(queue)).toHaveLength(0);
+
+		watch.resume();
+		await advance(1);
+		expect(judge.requests).toHaveLength(2);
+		expect(drain(queue)).toHaveLength(1);
+	});
+
 	it("asks nothing while the setting is off", async () => {
 		jobs = [job("bg1", "sleep 100")];
 		start({ "async.processWatch.enabled": false });
