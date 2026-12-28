@@ -35,6 +35,7 @@
 - URL previews and their line and character counts no longer drop the text before a `---` separator ([#24316](https://github.com/can1357/oh-my-pi/pull/24316) by [@jorgoose](https://github.com/jorgoose)).
 - A script run with `bash x.sh` or `sh x.sh` keeps its own functions, such as `debug()`, when one has the name of a tool command, instead of running the tool ([#25361](https://github.com/can1357/oh-my-pi/pull/25361) by [@alphastorm](https://github.com/alphastorm)).
 - Extensions now work in `/tan` clones as they do in task subagents: `session_start` runs, and `pi.*` actions such as `getActiveTools` no longer throw "Extension runtime not initialized", which could end omp ([#25354](https://github.com/can1357/oh-my-pi/issues/25354)).
+- Text copied from a KDE notification or another Qt app no longer pastes with a space and a blank line in front of it ([#24310](https://github.com/can1357/oh-my-pi/pull/24310) by [@brainage04](https://github.com/brainage04)).
 
 ## [19.9.2] - 2027-01-01
 
@@ -288,7 +289,6 @@
 
 ### Fixed
 
-- Text copied from a KDE notification or another Qt app no longer pastes with a space and a blank line in front of it ([#24310](https://github.com/can1357/oh-my-pi/pull/24310) by [@brainage04](https://github.com/brainage04)).
 - The editor stays responsive while large sessions are saved after compaction, without losing history ([#24664](https://github.com/can1357/oh-my-pi/issues/24664)).
 - Chromium screenshots capture the selected element even if scrolling changes whether it matches the selector. A page that cannot render no longer breaks later screenshots; errors explain the cause, and fallback captures warn when they may be stale or show only the viewport ([#24648](https://github.com/can1357/oh-my-pi/pull/24648) by [@wolfiesch](https://github.com/wolfiesch), [#24492](https://github.com/can1357/oh-my-pi/pull/24492) by [@will-bogusz](https://github.com/will-bogusz)).
 - Switching sessions or working directories discards pending tool approvals instead of carrying them into the new context ([#23884](https://github.com/can1357/oh-my-pi/pull/23884) by [@geibos](https://github.com/geibos)).

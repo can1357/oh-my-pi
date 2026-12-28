@@ -82,9 +82,14 @@ describe("htmlToPaste", () => {
 			["first line\n\nsecond"],
 		],
 		[
-			"code beside prose with its mixed indentation",
+			"code beside prose with its space-first mixed indentation",
 			'<span style="white-space: pre">  \tcode()</span><p>note</p>',
 			["  \tcode()\n\nnote"],
+		],
+		[
+			"code beside prose with tab-first mixed indentation",
+			'<span style="white-space: pre">\t  code()</span><p>note</p>',
+			["\t  code()\n\nnote"],
 		],
 		["a copied word's leading space", '<meta charset="utf-8"><span> world</span>', [" world"]],
 		["nothing for markup without text or images", "<div> <br> </div>", undefined],
